@@ -7,6 +7,7 @@ use thiserror::Error;
 
 pub mod about;
 pub mod architecture;
+pub mod attribute;
 pub mod binary;
 pub mod buildinfo;
 pub mod collection;

@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM attribute_instances WHERE project_id = $1\n        AND package_id IS NOT DISTINCT FROM $2 AND \"binary\" IS NOT DISTINCT FROM $3 AND type_id = $4",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "90b078b1d44d2ee380423dfd20301c62062b47725b00aeadf700085c822a624a"
+}

@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use obsr_db::source::attributes::PgAttributes;
 use obsr_db::source::meta_revisions::{
     MetaFile, MetaFileName, MetaOwner, MetaRevisionError, MetaRevisionRepository, MetaTree,
     NewMetaRevision, PgMetaRevisions,
@@ -12,6 +13,7 @@ use obsr_db::source::projects::{PgProjects, ProjectRepository};
 use obsr_db::source::revisions::{NewRevision, PgSources, RevisionSelector, SourceRepository};
 use obsr_db::testing::TestDb;
 use obsr_model::types::{Login, Rev, SrcMd5};
+use obsr_model::xml::{attribute::Namespace, from_str_strict};
 use sqlx::{PgConnection, PgTransaction};
 use time::OffsetDateTime;
 use tokio::sync::Barrier;
@@ -147,6 +149,56 @@ async fn snapshots_preserve_bytes_audit_fields_and_mtime() {
         [first.revision, repeated.revision, updated.revision]
     );
     drop(conn);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn metadata_manifest_covers_both_files_in_obs_name_order() {
+    let (db, _, package) = fixture().await;
+    let owner = MetaOwner::Package(package);
+    let mut tx = db.db().pool().begin().await.expect("begin tree");
+    PgAttributes
+        .put_namespace(
+            &mut tx,
+            &Namespace {
+                name: "OBS".into(),
+                modifiable_by: vec![],
+            },
+        )
+        .await
+        .expect("create namespace");
+    let definition =
+        from_str_strict(r#"<definition namespace="OBS" name="Flag"/>"#).expect("definition");
+    PgAttributes
+        .put_definition(&mut tx, &definition)
+        .await
+        .expect("create flag");
+    let batch =
+        from_str_strict(r#"<attributes><attribute namespace="OBS" name="Flag"/></attributes>"#)
+            .expect("flag instance");
+    let first = PgAttributes
+        .replace(&mut tx, owner, &batch, &author())
+        .await
+        .expect("store flag");
+    let tree = snapshot(&mut tx, owner, OSC_META).await;
+    let [attributes, meta] = tree.files.as_slice() else {
+        panic!("expected both files")
+    };
+    assert_eq!(attributes.name, MetaFileName::Attribute);
+    assert_eq!(first.files, std::slice::from_ref(attributes));
+    assert_eq!(meta.name, MetaFileName::Meta);
+    let manifest = format!(
+        "{}  _attribute\n{}  _meta\n",
+        attributes.md5.as_str(),
+        meta.md5.as_str()
+    );
+    let digest: String = sqlx::query_scalar("SELECT md5($1::text)")
+        .bind(manifest)
+        .fetch_one(&mut *tx)
+        .await
+        .expect("hash complete manifest");
+    assert_eq!(tree.revision.srcmd5.as_str(), digest);
+    tx.rollback().await.expect("release tree");
     db.close().await;
 }
 

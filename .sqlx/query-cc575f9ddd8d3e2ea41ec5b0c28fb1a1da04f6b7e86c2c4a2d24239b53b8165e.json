@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO attribute_issues(instance_id, position, name, tracker)\n            SELECT $1, ord - 1, name, tracker FROM unnest($2::text[], $3::text[]) WITH ORDINALITY v(name, tracker, ord)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "TextArray",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "cc575f9ddd8d3e2ea41ec5b0c28fb1a1da04f6b7e86c2c4a2d24239b53b8165e"
+}

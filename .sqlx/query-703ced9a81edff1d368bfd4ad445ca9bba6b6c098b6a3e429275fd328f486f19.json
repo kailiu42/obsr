@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO attribute_types (namespace_id, name) VALUES ($1, 'UpdateProject')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "703ced9a81edff1d368bfd4ad445ca9bba6b6c098b6a3e429275fd328f486f19"
+}

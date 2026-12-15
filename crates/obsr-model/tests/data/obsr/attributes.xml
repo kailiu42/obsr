@@ -1,0 +1,12 @@
+<attributes>
+  <attribute name="Maintained" namespace="OBS"/>
+  <attribute name="Maintained" namespace="OBS" binary="kdelibs-devel"/>
+  <attribute name="Screenshots" namespace="OBS" binary="kdelibs-devel">
+    <value/>
+    <value>https://example.test/b.png</value>
+    <value>https://example.test/a.png</value>
+    <value>https://example.test/b.png</value>
+    <issue name="456" tracker="boo"/>
+    <issue name="123" tracker="bnc"/>
+  </attribute>
+</attributes>

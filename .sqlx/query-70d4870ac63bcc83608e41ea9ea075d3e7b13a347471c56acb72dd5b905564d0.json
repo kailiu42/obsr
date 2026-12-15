@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO attribute_namespaces (name) VALUES ('OBS')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "70d4870ac63bcc83608e41ea9ea075d3e7b13a347471c56acb72dd5b905564d0"
+}

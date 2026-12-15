@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO attribute_issues (instance_id, position, name, tracker)\n             VALUES ($1, 0, '2', 'cve')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "482d51aebf6f7252f06166050ab9a6db5844272dca5922f9d71aa66ab8b2e2a7"
+}

@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO groups (title) VALUES ('ReleaseTeam')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "ab209f2b4d5f174f561a0a61e3108c9faf0e3847db3806ef19540532ff286836"
+}

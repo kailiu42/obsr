@@ -938,6 +938,220 @@ async fn assert_trigger_constraint(
 }
 
 #[tokio::test]
+async fn attribute_migration_preserves_existing_metadata_files() {
+    static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+    const BEFORE_ATTRIBUTES: i64 = 20261215120000;
+    const LEGACY_META: &str = "SELECT rev.srcmd5, file.md5, file.content
+        FROM meta_revisions AS rev JOIN meta_revision_files AS file ON file.meta_revision_id = rev.id
+        WHERE file.name = '_meta'";
+    const INSERT_FILE: &str =
+        "INSERT INTO meta_revision_files (meta_revision_id, name, content, mtime)
+        SELECT id, $1, '<attributes/>'::bytea, time FROM meta_revisions";
+
+    let fixture = TestDb::empty().await;
+    let db = fixture.db();
+    let pool = db.pool();
+    MIGRATOR
+        .run_to(BEFORE_ATTRIBUTES, pool)
+        .await
+        .expect("apply migrations before attributes");
+    sqlx::query(
+        "WITH shards AS (
+             INSERT INTO storage_shards (kind, name, internal_url, external_url)
+             VALUES ('src', 'source', 'https://src.test', 'https://src.test'),
+                    ('repo', 'results', 'https://repo.test', 'https://repo.test')
+             RETURNING id, kind
+         ), project AS (
+             INSERT INTO projects (name, src_shard_id, repo_shard_id)
+             SELECT 'Test', s.id, r.id FROM shards s, shards r WHERE s.kind = 'src' AND r.kind = 'repo'
+             RETURNING id
+         ), revision AS (
+             INSERT INTO meta_revisions (project_id, rev, srcmd5, user_login)
+             SELECT id, 1, repeat('a', 32), 'legacy' FROM project
+             RETURNING id, time
+         )
+         INSERT INTO meta_revision_files (meta_revision_id, name, content, mtime)
+         SELECT id, '_meta', '<project name=\"Test\"/>'::bytea, time FROM revision",
+    )
+    .execute(pool)
+    .await
+    .expect("seed legacy metadata");
+    let legacy: (String, String, Vec<u8>) = sqlx::query_as(LEGACY_META)
+        .fetch_one(pool)
+        .await
+        .expect("read legacy metadata and digests");
+
+    migrate::run(db).await.expect("apply attribute migrations");
+    let migrated: (String, String, Vec<u8>) = sqlx::query_as(LEGACY_META)
+        .fetch_one(pool)
+        .await
+        .expect("read metadata after the upgrade");
+    assert_eq!(migrated, legacy, "preserve metadata bytes and digests");
+
+    sqlx::query(INSERT_FILE)
+        .bind("_attribute")
+        .execute(pool)
+        .await
+        .expect("accept an attribute file alongside legacy metadata");
+    let error = sqlx::query(INSERT_FILE)
+        .bind("_unknown")
+        .execute(pool)
+        .await
+        .expect_err("reject file names outside the metadata allowlist");
+    assert_eq!(
+        error.as_database_error().and_then(|db| db.constraint()),
+        Some("meta_revision_files_name_ck"),
+    );
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn attribute_schema_enforces_scope_and_cascades_catalog_deletions() {
+    const COUNTS: &str = "SELECT
+        (SELECT count(*) FROM attribute_types),
+        (SELECT count(*) FROM attribute_rules),
+        (SELECT count(*) FROM attribute_instances),
+        (SELECT count(*) FROM attribute_values),
+        (SELECT count(*) FROM attribute_issues)";
+
+    let fixture = TestDb::start().await;
+    let pool = fixture.db().pool();
+    sqlx::query(
+        "WITH shards AS (
+             INSERT INTO storage_shards (kind, name, internal_url, external_url)
+             VALUES ('src', 'source', 'https://src.test', 'https://src.test'),
+                    ('repo', 'results', 'https://repo.test', 'https://repo.test')
+             RETURNING id, kind
+         )
+         INSERT INTO projects (name, src_shard_id, repo_shard_id)
+         SELECT names.name, s.id, r.id
+         FROM shards s CROSS JOIN shards r CROSS JOIN (VALUES ('Test'), ('Other')) AS names(name)
+         WHERE s.kind = 'src' AND r.kind = 'repo'",
+    )
+    .execute(pool)
+    .await
+    .expect("create two projects to check package ownership");
+
+    sqlx::query(
+        "WITH namespace AS (
+             INSERT INTO attribute_namespaces (name) VALUES ('OBS') RETURNING id
+         ), types AS (
+             INSERT INTO attribute_types (namespace_id, name)
+             SELECT id, names.name FROM namespace CROSS JOIN (VALUES ('First'), ('Second')) AS names(name)
+             RETURNING id
+         ), author AS (
+             INSERT INTO users (login) VALUES ('tester') RETURNING id
+         ), team AS (
+             INSERT INTO groups (title) VALUES ('testers') RETURNING id
+         )
+         INSERT INTO attribute_rules (namespace_id, type_id, position, user_id, group_id, role)
+         SELECT namespace.id, NULL, 0, author.id, team.id, NULL FROM namespace, author, team
+         UNION ALL
+         SELECT NULL, types.id, 0, author.id, team.id, 'maintainer' FROM types, author, team",
+    )
+    .execute(pool)
+    .await
+    .expect("create two types and rules with combined subjects");
+
+    sqlx::query(
+        r#"WITH package AS (
+               INSERT INTO packages (project_id, name)
+               SELECT id, 'widget' FROM projects WHERE name = 'Test'
+               RETURNING id, project_id
+           ), instances AS (
+               INSERT INTO attribute_instances (project_id, package_id, "binary", type_id)
+               SELECT package.project_id, scopes.package_id, scopes.binary_name, attribute_types.id
+               FROM package
+               CROSS JOIN LATERAL (VALUES (NULL::bigint, NULL::text), (package.id, NULL),
+                                          (package.id, 'widget.rpm')) AS scopes(package_id, binary_name)
+               CROSS JOIN attribute_types
+               RETURNING id
+           ), values_inserted AS (
+               INSERT INTO attribute_values (instance_id, position, value)
+               SELECT id, positions.position, '' FROM instances CROSS JOIN (VALUES (0), (1)) AS positions(position)
+           )
+           INSERT INTO attribute_issues (instance_id, position, name, tracker)
+           SELECT id, 0, '123', 'tracker' FROM instances"#,
+    )
+    .execute(pool)
+    .await
+    .expect("store the same types at project, package, and binary scope with repeated values");
+
+    for (statement, constraint) in [
+        (
+            "UPDATE attribute_instances SET project_id = (SELECT id FROM projects WHERE name = 'Other')
+             WHERE package_id IS NOT NULL",
+            "attribute_instances_package_fk",
+        ),
+        (
+            r#"UPDATE attribute_instances SET "binary" = 'widget.rpm' WHERE package_id IS NULL"#,
+            "attribute_instances_binary_ck",
+        ),
+        (
+            r#"UPDATE attribute_instances SET "binary" = '' WHERE "binary" IS NOT NULL"#,
+            "attribute_instances_binary_ck",
+        ),
+        (
+            "INSERT INTO attribute_instances (project_id, type_id)
+             SELECT project_id, type_id FROM attribute_instances WHERE package_id IS NULL",
+            "attribute_instances_scope_key",
+        ),
+        (
+            r#"UPDATE attribute_instances SET "binary" = NULL WHERE "binary" IS NOT NULL"#,
+            "attribute_instances_scope_key",
+        ),
+        (
+            "UPDATE attribute_rules SET user_id = NULL, group_id = NULL WHERE namespace_id IS NOT NULL",
+            "attribute_rules_subject_ck",
+        ),
+        (
+            "UPDATE attribute_rules SET role = 'maintainer' WHERE namespace_id IS NOT NULL",
+            "attribute_rules_role_scope_ck",
+        ),
+        (
+            "UPDATE attribute_rules SET user_id = -1",
+            "attribute_rules_user_fk",
+        ),
+        (
+            "UPDATE attribute_rules SET group_id = -1",
+            "attribute_rules_group_fk",
+        ),
+    ] {
+        let error = sqlx::query(statement)
+            .execute(pool)
+            .await
+            .expect_err("reject an invalid attribute row");
+        assert_eq!(
+            error.as_database_error().and_then(|db| db.constraint()),
+            Some(constraint),
+            "{statement}: {error}",
+        );
+    }
+
+    for (statement, expected) in [
+        (
+            "DELETE FROM attribute_types WHERE name = 'First'",
+            (1, 2, 3, 6, 3),
+        ),
+        (
+            "DELETE FROM attribute_namespaces WHERE name = 'OBS'",
+            (0, 0, 0, 0, 0),
+        ),
+    ] {
+        sqlx::query(statement)
+            .execute(pool)
+            .await
+            .expect("delete catalog row with dependent attributes");
+        let remaining: (i64, i64, i64, i64, i64) = sqlx::query_as(COUNTS)
+            .fetch_one(pool)
+            .await
+            .expect("count rows surviving the cascade");
+        assert_eq!(remaining, expected, "after {statement}");
+    }
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn schema_checks_do_not_migrate_and_allow_newer_versions() {
     let fixture = TestDb::empty().await;
     let db = fixture.db();
@@ -984,6 +1198,12 @@ async fn schema_checks_do_not_migrate_and_allow_newer_versions() {
         "source_uploads",
         "meta_revisions",
         "meta_revision_files",
+        "attribute_namespaces",
+        "attribute_types",
+        "attribute_rules",
+        "attribute_instances",
+        "attribute_values",
+        "attribute_issues",
         "project_config_revisions",
         "project_service_revisions",
         "source_service_runs",

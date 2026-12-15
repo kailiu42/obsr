@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO attribute_issues (instance_id, position, name, tracker)\n         VALUES ($1, 0, '1', 'bugzilla')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "33864375cc2d02342c1b2fad2268288515b07c8df9c51bfd988dbd65d9b9a3d0"
+}

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO attribute_values (instance_id, position, value) VALUES ($1, 0, 'new')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e3f496f1b4354f6781e471e2c7fbbeac50ab15ba00dd69f76b25b31c6f3b1c83"
+}

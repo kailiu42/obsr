@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM attribute_rules WHERE namespace_id = $1 OR type_id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5f9076d443668dff58d333b85ec94a70147930b93f9fe2cfddebaf7169b506eb"
+}

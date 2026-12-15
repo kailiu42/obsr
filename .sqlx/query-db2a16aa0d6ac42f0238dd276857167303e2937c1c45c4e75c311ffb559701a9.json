@@ -1,0 +1,60 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT COALESCE(r.namespace_id, r.type_id) AS \"owner_id!\",\n               u.login AS \"login?\", g.title AS \"title?\", r.role\n        FROM attribute_rules r\n        LEFT JOIN users u ON u.id = r.user_id\n        LEFT JOIN groups g ON g.id = r.group_id\n        WHERE r.namespace_id = ANY($1::bigint[]) OR r.type_id = ANY($2::bigint[])\n        ORDER BY \"owner_id!\", r.position\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "owner_id!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "login?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "users",
+            "name": "login"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "title?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "groups",
+            "name": "title"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "role",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "attribute_rules",
+            "name": "role"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8Array",
+        "Int8Array"
+      ]
+    },
+    "nullable": [
+      null,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "db2a16aa0d6ac42f0238dd276857167303e2937c1c45c4e75c311ffb559701a9"
+}

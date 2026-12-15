@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH locked AS (\n            SELECT t.id, q.ord FROM unnest($1::text[], $2::text[]) WITH ORDINALITY q(ns, name, ord)\n            JOIN attribute_namespaces n ON n.name = q.ns\n            JOIN attribute_types t ON t.namespace_id = n.id AND t.name = q.name\n            WHERE n.id = ANY($3) ORDER BY t.id FOR SHARE OF t\n        ) SELECT id AS \"id!\" FROM locked ORDER BY ord",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "attribute_types",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "TextArray",
+        "Int8Array"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "cddab6d2ca0976b50fa3bca905305b5446ba33d154baa963dff2cafe3fefe6c8"
+}
