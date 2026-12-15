@@ -6,12 +6,10 @@ use std::fmt::Write as _;
 use anyhow::{Result, bail, ensure};
 use bstr::BString;
 use obsr_buildrecipe::prjconf::{BuildConfig, RepositoryFormat};
-use obsr_db::build::scheduling::{SchedulingTarget, load_project_build_inputs};
+use obsr_db::build::scheduling::{SchedulingTarget, load_package_publication_flags};
 use obsr_db::sign::{PgSigningKeys, PublicSigningKey, SigningKeyRepository};
 use obsr_db::source::{
-    Visibility,
     meta::{FlagSpec, RepositoryPathKind},
-    packages::{PackageError, PackageRepository, PgPackages},
     prjconf::{PgProjectConfigs, ProjectConfigRepository},
     projects::{PgProjects, ProjectError, ProjectMetaSpec, ProjectRepository},
 };
@@ -276,41 +274,9 @@ pub(crate) async fn snapshot(
     key: Option<&ResolvedKey>,
 ) -> Result<Option<Snapshot>> {
     let rules = &meta.children.flags;
-    let mut packages = BTreeMap::new();
-    if disabled(rules, FlagKind::SourceAccess) {
-        // Source visibility is inherited from the project here. The bulk
-        // scheduling read already exposes every package's publish flag.
-        let Some(project) = load_project_build_inputs(conn, target.project_id).await? else {
-            return Ok(None);
-        };
-        for package in project.packages {
-            if package
-                .flags
-                .iter()
-                .any(|flag| flag.kind == FlagKind::Publish)
-            {
-                packages.insert(package.package, package.flags);
-            }
-        }
-    } else {
-        // Only finished rounds need package source-access metadata. Read
-        // identities in one call; avoid loading descriptions of linked projects.
-        for package in PgPackages
-            .list(conn, target.project_id, Visibility::Live)
-            .await?
-        {
-            let meta = match PgPackages.load_meta(conn, package.id).await {
-                Ok(meta) => meta,
-                Err(PackageError::NotFound) => return Ok(None),
-                Err(error) => return Err(error.into()),
-            };
-            let mut flags = meta.children.flags;
-            flags.retain(|flag| matches!(flag.kind, FlagKind::Publish | FlagKind::SourceAccess));
-            if !flags.is_empty() {
-                packages.insert(package.name, flags);
-            }
-        }
-    }
+    let Some(packages) = load_package_publication_flags(conn, target.project_id).await? else {
+        return Ok(None);
+    };
     let architectures = prepared
         .other_configs
         .iter()
@@ -487,6 +453,62 @@ mod tests {
             }))
             .is_err(),
         );
+    }
+
+    #[test]
+    fn package_publish_overrides_are_scoped_and_source_access_cannot_be_reopened() -> Result<()> {
+        let x86: Arch = "x86_64".parse()?;
+        let arm = "aarch64".parse()?;
+        let repo: RepoName = "standard".parse()?;
+        let other = "other".parse()?;
+        let name: PackageName = "app".parse()?;
+        let config = BuildConfig::default();
+        let rules = [
+            FlagSpec {
+                kind: FlagKind::Publish,
+                state: FlagState::Disable,
+                repository: None,
+                arch: None,
+            },
+            FlagSpec {
+                kind: FlagKind::SourceAccess,
+                state: FlagState::Disable,
+                repository: None,
+                arch: None,
+            },
+        ];
+        let packages = BTreeMap::from([(
+            name.clone(),
+            vec![
+                FlagSpec {
+                    kind: FlagKind::Publish,
+                    state: FlagState::Enable,
+                    repository: Some(repo.clone()),
+                    arch: Some(x86.clone()),
+                },
+                FlagSpec {
+                    kind: FlagKind::SourceAccess,
+                    state: FlagState::Enable,
+                    repository: None,
+                    arch: None,
+                },
+            ],
+        )]);
+        let matching = Architecture::effective(&config, &x86, &repo, &rules, &packages);
+        assert_eq!(
+            matching.packages.get(&name),
+            Some(&PackageVisibility {
+                publish: true,
+                sourceaccess: false,
+            })
+        );
+        for (arch, repository) in [(&arm, &repo), (&x86, &other)] {
+            let inherited = Architecture::effective(&config, arch, repository, &rules, &packages);
+            assert!(!inherited.publish);
+            assert!(!inherited.sourceaccess);
+            assert!(!inherited.packages.contains_key(&name));
+        }
+        Ok(())
     }
 
     proptest! {
