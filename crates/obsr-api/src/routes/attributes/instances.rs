@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, HashSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashSet},
+};
 
 use axum::{
     Extension, Router,
@@ -14,6 +17,7 @@ use obsr_model::{
 };
 use serde::Deserialize;
 use sqlx::PgTransaction;
+use url::form_urlencoded;
 
 use crate::{
     app::AppState,
@@ -57,8 +61,16 @@ struct Target {
 
 type TargetPath = Result<Path<Target>, PathRejection>;
 
+#[derive(Default)]
+pub(super) struct ReadQuery<'a> {
+    pub(super) revision: Option<Cow<'a, str>>,
+    pub(super) history: bool,
+    pub(super) with_project: bool,
+    pub(super) with_default: bool,
+}
+
 impl Target {
-    fn parse(path: TargetPath) -> Result<Self, ApiError> {
+    fn parse(path: TargetPath, uri: &Uri) -> Result<(Self, ReadQuery<'_>), ApiError> {
         let Path(mut target) = path.map_err(|_| invalid("Invalid attribute path"))?;
         if target
             .package
@@ -67,12 +79,41 @@ impl Target {
         {
             target.package = None;
         }
+        let mut query = ReadQuery::default();
+        let mut binary = None;
+        for (name, value) in form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes()) {
+            match name.as_ref() {
+                "binary" => {
+                    if binary.replace(value).is_some() {
+                        return Err(invalid("Duplicate binary parameter"));
+                    }
+                }
+                // Rails switches on presence, not the parameter's string value.
+                "rev" => {
+                    query.revision = Some(value);
+                    query.history = true;
+                }
+                "meta" | "view" => query.history = true,
+                "with_project" => query.with_project = true,
+                "with_default" => query.with_default = true,
+                _ => {}
+            }
+        }
+        if let Some(binary) = binary {
+            match &target.binary {
+                Some(path) if path != &binary => {
+                    return Err(invalid("Binary in query does not match the path"));
+                }
+                None => target.binary = Some(binary.into_owned()),
+                Some(_) => {}
+            }
+        }
         if let Some(binary) = &target.binary
             && (target.package.is_none() || !valid_binary(binary))
         {
             return Err(invalid("Invalid binary attribute scope"));
         }
-        Ok(target)
+        Ok((target, query))
     }
 
     fn key(&self) -> Result<Option<(&str, &str)>, ApiError> {
@@ -144,13 +185,13 @@ async fn show(
     Extension(actor): Extension<Subject>,
     uri: Uri,
 ) -> Result<Response, ApiError> {
-    let mut target = Target::parse(path)?;
+    let (mut target, query) = Target::parse(path, &uri)?;
     let container = target.visible(&state, &actor).await?;
     let scope = container.scope(target.binary.take());
     // A catalog writer holding an exclusive lock may need the main pool to
     // refresh the subject. Readers waiting for that lock must not exhaust it.
     let mut tx = state.meta_locks.begin().await.map_err(ApiError::internal)?;
-    read::show(&mut tx, &scope, target.key()?, uri.query()).await
+    read::show(&mut tx, &scope, target.key()?, query).await
 }
 
 // DA holds shared namespace locks through the enclosing transaction. Acquire
@@ -179,7 +220,7 @@ async fn replace(
     request: Request,
 ) -> Result<Response, ApiError> {
     let login = login(&principal)?;
-    let target = Target::parse(path)?;
+    let (target, _) = Target::parse(path, request.uri())?;
     let batch = target.batch(super::parse_request(request, &state, "attributes").await?)?;
     let mut tx = write_lock(&state, &target.project).await?;
     // Refresh policy after both waits, but disclose lookup errors only after
@@ -223,9 +264,10 @@ async fn delete(
     State(state): State<AppState>,
     path: TargetPath,
     Extension(principal): Extension<Principal>,
+    uri: Uri,
 ) -> Result<Response, ApiError> {
     let login = login(&principal)?;
-    let mut target = Target::parse(path)?;
+    let (mut target, _) = Target::parse(path, &uri)?;
     let binary = target.binary.take();
     let (namespace, name) = target.key()?.ok_or_else(ApiError::missing)?;
     let mut tx = write_lock(&state, &target.project).await?;

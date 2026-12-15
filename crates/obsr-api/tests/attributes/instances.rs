@@ -441,6 +441,61 @@ async fn instance_validation_rejects_the_entire_request_and_preserves_history() 
 }
 
 #[tokio::test]
+async fn binary_query_selects_the_same_instance_for_reads_replacements_and_deletes() {
+    const NAMED: &str = "/source/home:alice:attrs/pkg/_attribute/Catalog:Text";
+    const TOOL: &str = "/source/home:alice:attrs/pkg/tool/_attribute/Catalog:Text";
+    const PACKAGE_VALUE: &str = r#"<attributes><attribute namespace="Catalog" name="Text"><value>package</value></attribute></attributes>"#;
+    const UPDATE: &str = r#"<attributes><attribute namespace="Catalog" name="Text"><value>updated</value></attribute></attributes>"#;
+    const OTHER: &str =
+        r#"<attributes><attribute namespace="Catalog" name="Text" binary="other"/></attributes>"#;
+    let api = SourceApi::start().await;
+    sources(&api, "<package/>").await;
+    setup_catalog(&api).await;
+    define(&api, "Text", "").await;
+    write(&api, Method::POST, NAMED, ALICE, PACKAGE_VALUE).await;
+    write(&api, Method::POST, TOOL, ALICE, PACKAGE_VALUE).await;
+    let query = format!("{NAMED}?binary=to%6Fl");
+    write(&api, Method::POST, &query, ALICE, UPDATE).await;
+    let tool = current(&api, &query).await;
+    let [item] = tool.attributes.as_slice() else {
+        panic!("expected only tool: {tool:?}")
+    };
+    assert_eq!(item.binary.as_deref(), Some("tool"));
+    assert_eq!(item.values, ["updated"]);
+    assert_eq!(current(&api, &format!("{TOOL}?binary=tool")).await, tool);
+    let before = history(&api, PACKAGE).await;
+    let all = current(&api, NAMED).await;
+    for path in [
+        format!("{TOOL}?binary=other"),
+        format!("{NAMED}?binary=tool&binary=other"),
+        format!("{NAMED}?binary="),
+        format!("{NAMED}?binary=a%2Fb"),
+        format!("{PROJECT_ATTRIBUTES}/Catalog:Text?binary=tool"),
+    ] {
+        for (method, body) in [
+            (Method::GET, ""),
+            (Method::POST, UPDATE),
+            (Method::DELETE, ""),
+        ] {
+            rejected(
+                &api.call(method, &path, Some(ALICE), body).await,
+                StatusCode::BAD_REQUEST,
+            );
+        }
+    }
+    rejected(
+        &api.call(Method::POST, &query, Some(ALICE), OTHER).await,
+        StatusCode::BAD_REQUEST,
+    );
+    assert_eq!(history(&api, PACKAGE).await, before);
+    assert_eq!(current(&api, NAMED).await, all);
+    write(&api, Method::DELETE, &query, ALICE, "").await;
+    assert!(current(&api, TOOL).await.attributes.is_empty());
+    assert_eq!(current(&api, NAMED).await, parse_attributes(PACKAGE_VALUE));
+    api.close().await;
+}
+
+#[tokio::test]
 async fn attribute_history_shares_meta_revisions_without_using_current_values() {
     const PROJECT_ALIAS: &str = "/source/home:alice:attrs/_project";
     const PROJECT_NAMED: &str = "/source/home:alice:attrs/_project/_attribute/Catalog:Text";

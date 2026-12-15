@@ -1,3 +1,5 @@
+use std::num::NonZeroUsize;
+
 use obsr_model::xml::{
     Directory,
     attribute::{Definition, Namespace},
@@ -5,8 +7,8 @@ use obsr_model::xml::{
 };
 
 use super::{
-    ADMIN, ALICE, BOB, Method, SourceApi, StatusCode, define, get, identify, rejected,
-    setup_catalog, write, xml,
+    ADMIN, ALICE, BOB, Method, PACKAGE_ATTRIBUTES, SourceApi, StatusCode, current, define, get,
+    identify, parse_attributes, rejected, setup_catalog, sources, write, xml,
 };
 
 async fn directory(api: &SourceApi, path: &str) -> Directory {
@@ -128,6 +130,79 @@ async fn catalog_validates_names_roots_defaults_and_rule_references() {
     get(&api, "/attribute/Catalog")
         .await
         .assert_status(StatusCode::NOT_FOUND);
+    api.close().await;
+}
+
+#[tokio::test]
+async fn catalog_validates_definition_values_and_preserves_explicit_empty_instances() {
+    const PATH: &str = "/attribute/Catalog/Probe/_meta";
+    let body_limit = NonZeroUsize::new(512 * 1024).expect("nonzero test limit");
+    let api = SourceApi::start_with_body_limit(body_limit).await;
+    sources(&api, "<package/>").await;
+    setup_catalog(&api).await;
+    define(&api, "Probe", "<default/><allowed/>").await;
+
+    let boundary = "é".repeat(65_535);
+    define(
+        &api,
+        "Probe",
+        &format!(
+            "<default><value>{boundary}</value><value>fallback</value></default>\
+             <allowed><value/><value>{boundary}</value><value>fallback</value></allowed>"
+        ),
+    )
+    .await;
+    let before = get(&api, PATH).await;
+    before.assert_api_xml(StatusCode::OK, "attrib_type.rng");
+    let definition: Definition = xml::from_str_strict(before.text()).expect("Probe definition");
+    assert!(
+        definition.defaults.expect("defaults").values == [boundary.as_str(), "fallback"],
+        "defaults at the multibyte limit must round-trip"
+    );
+    assert!(
+        definition.allowed.expect("allowed").values == ["", boundary.as_str(), "fallback"],
+        "empty and boundary-length allowed values must round-trip"
+    );
+
+    let oversized = format!("{boundary}é");
+    for (case, constraints) in [
+        (
+            "empty default",
+            "<default><value/></default><allowed><value/></allowed>".to_owned(),
+        ),
+        (
+            "whitespace-only default",
+            "<default><value>valid</value><value> \t\n\u{2003} </value></default>".to_owned(),
+        ),
+        (
+            "oversized default",
+            format!("<default><value>valid</value><value>{oversized}</value></default>"),
+        ),
+        (
+            "oversized allowed value",
+            format!("<allowed><value/><value>{oversized}</value></allowed>"),
+        ),
+    ] {
+        let body =
+            format!(r#"<definition namespace="Catalog" name="Probe">{constraints}</definition>"#);
+        api.call(Method::PUT, PATH, Some(ADMIN), body)
+            .await
+            .assert_error(StatusCode::BAD_REQUEST, "invalid_attribute_error");
+        let after = get(&api, PATH).await;
+        after.assert_status(StatusCode::OK);
+        assert!(
+            after.body == before.body,
+            "{case} changed the prior definition"
+        );
+    }
+
+    let instance = r#"<attributes><attribute namespace="Catalog" name="Probe"><value/></attribute></attributes>"#;
+    write(&api, Method::POST, PACKAGE_ATTRIBUTES, ALICE, instance).await;
+    assert_eq!(
+        current(&api, &format!("{PACKAGE_ATTRIBUTES}?with_default=1")).await,
+        parse_attributes(instance),
+        "an explicit empty value must suppress defaults"
+    );
     api.close().await;
 }
 

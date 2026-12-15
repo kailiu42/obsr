@@ -26,6 +26,8 @@ use crate::{
     source::{api_ok, xml as xml_response},
 };
 
+const MAX_DEFINITION_VALUE_CHARS: usize = 65_535;
+
 /// Routes for attribute namespaces and types, separate from their source instances.
 pub(super) fn router() -> Router<AppState> {
     Router::new()
@@ -185,14 +187,7 @@ async fn put_definition(
         action,
     )
     .await?;
-    // Empty containers are valid XML, but only actual defaults are persisted.
-    if let Some(defaults) = definition
-        .defaults
-        .as_ref()
-        .filter(|list| !list.values.is_empty())
-    {
-        validate_values(&definition, &defaults.values)?;
-    }
+    validate_definition_values(&definition)?;
     let result = PgAttributes.put_definition(&mut tx, &definition).await;
     catalog_result(&mut tx, &definition.modifiable_by, result).await?;
     tx.commit().await.map_err(ApiError::internal)?;
@@ -238,6 +233,35 @@ fn definition_path(
     check_name(&namespace)?;
     check_name(&name)?;
     Ok((namespace, name))
+}
+
+fn validate_definition_values(definition: &Definition) -> Result<(), ApiError> {
+    if [&definition.defaults, &definition.allowed]
+        .into_iter()
+        .flatten()
+        .flat_map(|list| &list.values)
+        .any(|value| {
+            value.len() > MAX_DEFINITION_VALUE_CHARS
+                && value.chars().nth(MAX_DEFINITION_VALUE_CHARS).is_some()
+        })
+    {
+        return Err(invalid(
+            "Attribute definition values must not exceed 65535 characters",
+        ));
+    }
+
+    // An empty container configures no defaults; an empty value is invalid.
+    if let Some(defaults) = definition
+        .defaults
+        .as_ref()
+        .filter(|list| !list.values.is_empty())
+    {
+        if defaults.values.iter().any(|value| value.trim().is_empty()) {
+            return Err(invalid("Attribute default values must not be blank"));
+        }
+        validate_values(definition, &defaults.values)?;
+    }
+    Ok(())
 }
 
 async fn namespace(tx: &mut PgTransaction<'_>, name: &str) -> Result<Namespace, ApiError> {

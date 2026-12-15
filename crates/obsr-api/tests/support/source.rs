@@ -58,8 +58,21 @@ impl SourceApi {
         Self::configured(None, |api, _| api).await
     }
 
+    /// Starts a source API with a custom request body limit.
+    pub async fn start_with_body_limit(body_limit: NonZeroUsize) -> Self {
+        Self::configured_with_body_limit(None, Some(body_limit), |api, _| api).await
+    }
+
     pub async fn configured(
         repo_url: Option<&str>,
+        configure: impl FnOnce(Api, &Db) -> Api,
+    ) -> Self {
+        Self::configured_with_body_limit(repo_url, None, configure).await
+    }
+
+    async fn configured_with_body_limit(
+        repo_url: Option<&str>,
+        body_limit: Option<NonZeroUsize>,
         configure: impl FnOnce(Api, &Db) -> Api,
     ) -> Self {
         let db = TestDb::start().await;
@@ -81,7 +94,10 @@ impl SourceApi {
             tx.commit().await.expect("commit shard setup");
         }
         let store = TestSourceStore::start(db.db()).await;
-        let (idp, config) = Self::identity().await;
+        let (idp, mut config) = Self::identity().await;
+        if let Some(body_limit) = body_limit {
+            config.api.max_body_size = body_limit;
+        }
         let router = configure(source_replica(&config, db.db(), &store), db.db()).router();
         Self {
             router,
