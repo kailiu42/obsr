@@ -1,0 +1,76 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT rules.name AS \"package?\", rules.kind AS \"kind?\",\n                  rules.state AS \"state?\", rules.repository, rules.arch\n           FROM projects project\n           LEFT JOIN (\n               SELECT package.project_id, package.name, flag.kind, flag.state,\n                      flag.repository, flag.arch, flag.position\n               FROM packages package\n               JOIN flags flag ON flag.project_id = package.project_id AND flag.package_id = package.id\n               WHERE package.deleted_at IS NULL AND flag.kind IN ('publish', 'sourceaccess')\n           ) rules ON rules.project_id = project.id\n           WHERE project.id = $1 AND project.deleted_at IS NULL\n           ORDER BY rules.name, rules.position",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "package?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "packages",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "kind?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "flags",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "state?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "flags",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "repository",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "flags",
+            "name": "repository"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "arch",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "flags",
+            "name": "arch"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "151813eeef18e21ea4b66fca7519e822cfc05cc33ff3376335561d32191db7fa"
+}

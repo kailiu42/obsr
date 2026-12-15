@@ -1,24 +1,32 @@
 #![cfg(feature = "testing")]
 
+use std::collections::BTreeMap;
+use std::time::Duration;
+
 use obsr_db::build::Target;
 use obsr_db::build::jobs::{BuildJobState, CancelMode, JobAttempt};
 use obsr_db::build::scheduling::{
     database_time, list_scheduled_for_scoring, list_scheduling_targets, list_target_jobs,
-    load_project_build_inputs, recent_builds,
+    load_package_publication_flags, load_project_build_inputs, recent_builds,
 };
 use obsr_db::source::meta::{FlagSpec, RepositoryPathKind};
 use obsr_db::source::projects::LinkRevisionMode;
 use obsr_db::testing::TestDb;
 use obsr_model::types::{
     Arch, Attempt, BlockMode, BuildOutcome, FlagKind, FlagState, JobId, LinkedBuildMode,
-    ProjectKind, RebuildMode, RepoName, Rev, VRev,
+    PackageName, ProjectKind, RebuildMode, RepoName, Rev, VRev,
 };
-use sqlx::PgConnection;
+use sqlx::{Connection, PgConnection};
 use time::OffsetDateTime;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, Lines};
+use tokio::time::timeout;
 
 const SOURCE: &str = "0123456789abcdef0123456789abcdef";
 const OLD_SOURCE: &str = "fedcba9876543210fedcba9876543210";
 const EMPTY_MD5: &str = "d41d8cd98f00b204e9800998ecf8427e";
+const PUBLICATION_LOG_BEGIN: &str = "SELECT 'obsr275 publication begin'";
+const PUBLICATION_LOG_END: &str = "SELECT 'obsr275 publication end'";
+const PUBLICATION_LOG_TIMEOUT: Duration = Duration::from_secs(10);
 
 struct Fixture {
     project: i64,
@@ -75,6 +83,308 @@ async fn bulk_reads_preserve_scheduler_inputs_and_filter_each_scope() {
     check_history(&mut tx, &arch).await;
     tx.rollback().await.expect("close read snapshot");
     db.close().await;
+}
+
+#[tokio::test]
+async fn package_publication_flags_filter_and_read_the_callers_transaction() {
+    let db = TestDb::start().await;
+    let pool = db.db().pool();
+    let mut conn = pool.acquire().await.expect("acquire fixture connection");
+    let fixture = seed_targets(&mut conn).await;
+
+    assert_eq!(
+        load_package_publication_flags(&mut conn, -1)
+            .await
+            .expect("look up missing project"),
+        None,
+        "a missing project is not an empty live project"
+    );
+    assert!(
+        publication_flags(&mut conn, fixture.project)
+            .await
+            .is_empty(),
+        "a live project with no packages has no package rules"
+    );
+
+    sqlx::query(
+        "WITH irrelevant AS (
+             INSERT INTO packages (project_id, name) VALUES ($1, 'irrelevant') RETURNING id
+         )
+         INSERT INTO flags (project_id, package_id, kind, state, position)
+         SELECT $1, id, 'build', 'enable', 0 FROM irrelevant
+         UNION ALL
+         SELECT $1, NULL, kind, 'disable', position
+         FROM (VALUES ('publish', 0), ('sourceaccess', 1)) AS project_rules(kind, position)",
+    )
+    .bind(fixture.project)
+    .execute(&mut *conn)
+    .await
+    .expect("seed irrelevant package rules and project-level publication rules");
+    assert!(
+        publication_flags(&mut conn, fixture.project)
+            .await
+            .is_empty(),
+        "irrelevant package rules and project rules do not match"
+    );
+
+    sqlx::query(
+        "WITH other AS (
+             INSERT INTO projects (name, src_shard_id, repo_shard_id)
+             VALUES ('Other', $3, $4) RETURNING id
+         ), pkgs AS (
+             INSERT INTO packages (project_id, name, deleted_at)
+             VALUES ($1, 'shared', NULL), ($1, 'flagless', NULL), ($1, 'retired', $5),
+                    ($2, 'shared', NULL), ((SELECT id FROM other), 'shared', NULL)
+             RETURNING id, project_id, name
+         )
+         INSERT INTO flags (project_id, package_id, kind, state, repository, arch, position)
+         SELECT p.project_id, p.id, rule.kind, rule.state, rule.repository, rule.arch, rule.position
+         FROM pkgs p JOIN (
+             VALUES ('shared', 'publish', 'enable', NULL, NULL, 0),
+                    ('shared', 'build', 'disable', 'standard', NULL, 10),
+                    ('shared', 'sourceaccess', 'disable', NULL, 'x86_64', 20),
+                    ('shared', 'access', 'enable', NULL, NULL, 40),
+                    ('shared', 'publish', 'disable', 'standard', 'aarch64', 60),
+                    ('shared', 'sourceaccess', 'enable', 'ports', NULL, 80),
+                    ('retired', 'publish', 'enable', NULL, NULL, 0)
+         ) AS rule(package, kind, state, repository, arch, position) ON rule.package = p.name
+         WHERE p.project_id = $1
+         UNION ALL
+         SELECT project_id, id, 'publish', 'disable', NULL, NULL, 0 FROM pkgs WHERE project_id <> $1
+         ORDER BY position DESC",
+    )
+    .bind(fixture.project)
+    .bind(fixture.archived)
+    .bind(fixture.src_shard)
+    .bind(fixture.repo_shard)
+    .bind(stamp(0))
+    .execute(&mut *conn)
+    .await
+    .expect("seed publication rules in descending position across projects");
+    assert_eq!(
+        load_package_publication_flags(&mut conn, fixture.archived)
+            .await
+            .expect("look up deleted project"),
+        None,
+        "a deleted project is absent even with live packages and matching rules"
+    );
+
+    let expected = |first_state| {
+        BTreeMap::from([(
+            PackageName::try_from("shared").expect("valid fixture package"),
+            vec![
+                FlagSpec {
+                    kind: FlagKind::Publish,
+                    state: first_state,
+                    repository: None,
+                    arch: None,
+                },
+                FlagSpec {
+                    kind: FlagKind::SourceAccess,
+                    state: FlagState::Disable,
+                    repository: None,
+                    arch: Some(Arch::try_from("x86_64").expect("valid architecture")),
+                },
+                FlagSpec {
+                    kind: FlagKind::Publish,
+                    state: FlagState::Disable,
+                    repository: Some(RepoName::try_from("standard").expect("valid repository")),
+                    arch: Some(Arch::try_from("aarch64").expect("valid architecture")),
+                },
+                FlagSpec {
+                    kind: FlagKind::SourceAccess,
+                    state: FlagState::Enable,
+                    repository: Some(RepoName::try_from("ports").expect("valid repository")),
+                    arch: None,
+                },
+            ],
+        )])
+    };
+    let committed = expected(FlagState::Enable);
+    assert_eq!(
+        publication_flags(&mut conn, fixture.project).await,
+        committed,
+        "only the requested project's live matching package rules, ordered by position"
+    );
+
+    let mut other = pool.acquire().await.expect("acquire independent session");
+    let mut tx = conn.begin().await.expect("begin caller transaction");
+    sqlx::query(
+        "UPDATE flags SET state = 'disable'
+         WHERE package_id = (SELECT id FROM packages WHERE project_id = $1 AND name = 'shared')
+           AND kind = 'publish' AND position = 0",
+    )
+    .bind(fixture.project)
+    .execute(&mut *tx)
+    .await
+    .expect("update a publication rule without committing");
+    assert_eq!(
+        publication_flags(&mut tx, fixture.project).await,
+        expected(FlagState::Disable),
+        "the caller's transaction sees its rule update"
+    );
+    assert_eq!(
+        publication_flags(&mut other, fixture.project).await,
+        committed,
+        "an independent session sees only the committed rules"
+    );
+    tx.rollback()
+        .await
+        .expect("roll back publication rule update");
+    assert_eq!(
+        publication_flags(&mut conn, fixture.project).await,
+        committed,
+        "the original session sees the old rules again after rollback"
+    );
+    drop(other);
+    drop(conn);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn package_publication_flags_use_one_statement_at_each_scale() {
+    // The external server's role and logs aren't controlled by the fixture.
+    if std::env::var_os("OBSR_TEST_DATABASE_URL").is_some() {
+        return;
+    }
+    let db = TestDb::start().await;
+    let mut stderr = db
+        .follow_docker_stderr()
+        .expect("Docker stderr reader")
+        .lines();
+    let mut tx = db
+        .db()
+        .pool()
+        .begin()
+        .await
+        .expect("begin measured transaction");
+    let fixture = seed_targets(&mut tx).await;
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *tx)
+        .await
+        .expect("read measured transaction's backend PID");
+    sqlx::query("SET LOCAL log_statement = 'all'")
+        .execute(&mut *tx)
+        .await
+        .expect("log all statements in the measured transaction");
+    let expected = [
+        FlagSpec {
+            kind: FlagKind::Publish,
+            state: FlagState::Enable,
+            repository: Some(RepoName::try_from("standard").expect("valid repository")),
+            arch: None,
+        },
+        FlagSpec {
+            kind: FlagKind::SourceAccess,
+            state: FlagState::Disable,
+            repository: None,
+            arch: Some(Arch::try_from("aarch64").expect("valid architecture")),
+        },
+    ];
+    let mut next_package = 1;
+    for package_count in [1_i32, 1_000] {
+        sqlx::query(
+            "WITH pkgs AS (
+                 INSERT INTO packages (project_id, name)
+                 SELECT $1, 'package-' || number
+                 FROM generate_series($2::integer, $3::integer) AS series(number)
+                 RETURNING id
+             )
+             INSERT INTO flags (project_id, package_id, kind, state, repository, arch, position)
+             SELECT $1, id, kind, state, repository, arch, position
+             FROM pkgs CROSS JOIN (
+                 VALUES ('sourceaccess', 'disable', NULL, 'aarch64', 1),
+                        ('publish', 'enable', 'standard', NULL, 0)
+             ) AS rules(kind, state, repository, arch, position)",
+        )
+        .bind(fixture.project)
+        .bind(next_package)
+        .bind(package_count)
+        .execute(&mut *tx)
+        .await
+        .expect("seed the publication workload in one insert");
+        next_package = package_count + 1;
+
+        sqlx::query(PUBLICATION_LOG_BEGIN)
+            .execute(&mut *tx)
+            .await
+            .expect("write the begin marker");
+        let flags = publication_flags(&mut tx, fixture.project).await;
+        sqlx::query(PUBLICATION_LOG_END)
+            .execute(&mut *tx)
+            .await
+            .expect("write the end marker");
+        let statements = publication_statement_logs(&mut stderr, pid).await;
+        println!(
+            "publication flags for {package_count} fixture packages: {} returned, {} statements",
+            flags.len(),
+            statements.len()
+        );
+        assert_eq!(
+            statements.len(),
+            1,
+            "statements for {package_count} packages: {statements:?}"
+        );
+        assert_eq!(
+            flags.len(),
+            usize::try_from(package_count).expect("nonnegative fixture size")
+        );
+        for number in 1..=package_count {
+            let name = format!("package-{number}");
+            assert_eq!(
+                flags.get(name.as_str()).map(Vec::as_slice),
+                Some(expected.as_slice()),
+                "ordered publication rules for {name}"
+            );
+        }
+    }
+    tx.rollback().await.expect("close measured transaction");
+    db.close().await;
+}
+
+async fn publication_flags(
+    conn: &mut PgConnection,
+    project: i64,
+) -> BTreeMap<PackageName, Vec<FlagSpec>> {
+    load_package_publication_flags(conn, project)
+        .await
+        .expect("load package publication flags")
+        .expect("project is live")
+}
+
+async fn publication_statement_logs(
+    stderr: &mut Lines<impl AsyncBufRead + Unpin>,
+    pid: i32,
+) -> Vec<String> {
+    let backend = format!(" [{pid}]");
+    timeout(PUBLICATION_LOG_TIMEOUT, async {
+        let mut between_markers = false;
+        let mut statements = Vec::new();
+        while let Some(line) = stderr.next_line().await.expect("read Docker stderr") {
+            // The standard PostgreSQL stderr prefix ends in the backend PID.
+            let Some((prefix, log)) = line.split_once(" LOG:") else {
+                continue;
+            };
+            if !prefix.ends_with(backend.as_str()) {
+                continue;
+            }
+            let Some((entry, statement)) = log.trim_start().split_once(": ") else {
+                continue;
+            };
+            if entry != "statement" && !entry.starts_with("execute ") {
+                continue;
+            }
+            match statement {
+                PUBLICATION_LOG_BEGIN => between_markers = true,
+                PUBLICATION_LOG_END if between_markers => return statements,
+                _ if between_markers => statements.push(line),
+                _ => {}
+            }
+        }
+        panic!("Docker stderr ended before the publication end marker for PID {pid}");
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for the publication end marker for PID {pid}"))
 }
 
 async fn check_targets(conn: &mut PgConnection, fixture: &Fixture, arch: &Arch) {
