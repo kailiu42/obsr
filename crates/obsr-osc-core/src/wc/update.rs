@@ -140,10 +140,7 @@ impl Source<'_> {
         link(&directory)
             .map(|info| {
                 if let Some(error) = info.error.as_deref().filter(|error| !error.is_empty()) {
-                    return Err(WcError::Invalid(format!(
-                        "LinkExpandError: {}/{}: {error}",
-                        self.project, self.package
-                    )));
+                    return Err(self.link_expand_error(error));
                 }
                 Ok(info.xsrcmd5.as_ref().map(ToString::to_string))
             })
@@ -175,16 +172,33 @@ impl Source<'_> {
                 })
                 .await?;
         }
+        let link = link(&raw.directory).filter(|info| is_link(info));
+        let is_unexpanded_link = || {
+            link.is_some_and(|info| !is_expanded(info))
+                || entries(&raw.directory).any(|entry| entry.name.as_deref() == Some("_link"))
+        };
         let info = service_info(&raw.directory);
-        if info.is_some_and(service_blocked) {
-            // A failed run can still advertise an xsrcmd5. Neither that mark
-            // nor an older expanded tree is a result for this revision.
+        if let Some(info) = info.filter(|info| service_blocked(info)) {
+            // The raw tree is usable for an ordinary package, but selecting it
+            // here would unexpand a link and remove its expanded working files.
+            if mode == LinkMode::Expand && is_unexpanded_link() {
+                let reason = info
+                    .error
+                    .as_deref()
+                    .filter(|reason| !reason.is_empty())
+                    .or(info
+                        .error_attribute
+                        .as_deref()
+                        .filter(|reason| !reason.is_empty()))
+                    .or(info.code.as_deref())
+                    .unwrap_or("no successful result");
+                return Err(self.link_expand_error(&format!("source service: {reason}")));
+            }
             return Ok(raw);
         }
         let mark = info
             .filter(|info| info.code.as_deref() == Some("succeeded"))
             .and_then(|info| info.xsrcmd5.as_ref());
-        let link = link(&raw.directory).filter(|info| is_link(info));
         let linked_result =
             if mode == LinkMode::Expand || (mode == LinkMode::Preserve && mark.is_some()) {
                 link.filter(|info| !is_expanded(info))
@@ -195,16 +209,16 @@ impl Source<'_> {
             if let Some(error) = link.error.as_deref().filter(|error| !error.is_empty()) {
                 // OBSR also reports a blocked target service as linkinfo
                 // error. Do not silently retry an older expanded target.
-                return Err(WcError::Invalid(format!(
-                    "LinkExpandError: {}/{}: {error}",
-                    self.project, self.package
-                )));
+                return Err(self.link_expand_error(error));
             }
             link.xsrcmd5.as_ref()
         } else {
             None
         };
         let Some(expected) = linked_mark.or(mark) else {
+            if mode == LinkMode::Expand && is_unexpanded_link() {
+                return Err(self.link_expand_error("the selected link has no expanded revision"));
+            }
             return Ok(raw);
         };
         // `expand=1` also expands links. For an explicitly unexpanded link,
@@ -243,6 +257,13 @@ impl Source<'_> {
             )));
         }
         Ok(listed)
+    }
+
+    fn link_expand_error(&self, reason: &str) -> WcError {
+        WcError::Invalid(format!(
+            "LinkExpandError: {}/{}: {reason}",
+            self.project, self.package
+        ))
     }
 
     pub(super) async fn download(
@@ -315,6 +336,10 @@ fn is_link(info: &LinkInfo) -> bool {
 
 fn is_expanded(info: &LinkInfo) -> bool {
     info.lsrcmd5.is_some() && info.xsrcmd5.is_none()
+}
+
+fn link_base(info: Option<&LinkInfo>) -> Option<&str> {
+    source_text(info?.srcmd5.as_ref()?)
 }
 
 pub(super) fn source_text(source: &DirectorySource) -> Option<&str> {
@@ -555,12 +580,15 @@ impl<F: FnMut(&str)> PackageUpdate<'_, F> {
             LinkMode::Preserve if expanded => LinkMode::Expand,
             mode => mode,
         };
-        let query = FilesQuery {
+        let mut query = FilesQuery {
             revision: options.revision.as_deref(),
             link_revision: options.linkrev.as_deref().or(default_linkrev(self.general)),
             empty_link: mode == LinkMode::Expand && self.wc.store.exists("_linkrepair")?,
             ..FilesQuery::default()
         };
+        if mode == LinkMode::Expand && self.retain_link_base(link, query)? {
+            query.link_revision = link_base(link).or(query.link_revision);
+        }
         let listing = self.source.service_listing(query, mode).await?;
         if options.revision.is_none() {
             if options.link == LinkMode::Expand && link.is_some() && !expanded {
@@ -646,11 +674,8 @@ impl<F: FnMut(&str)> PackageUpdate<'_, F> {
                 ..FilesQuery::default()
             };
             query.empty_link = self.wc.store.exists("_linkrepair")?;
-            let previous = link.and_then(|info| info.srcmd5.as_ref().and_then(source_text));
-            let rev = if !query.empty_link
-                && link.is_some()
-                && (self.wc.store.frozen_link()? || self.wc.store.exists("_pulled")?)
-            {
+            let previous = link_base(link);
+            let rev = if self.retain_link_base(link, query)? {
                 query.link_revision = previous.or(linkrev);
                 source.expanded(query).await?
             } else {
@@ -684,6 +709,18 @@ impl<F: FnMut(&str)> PackageUpdate<'_, F> {
             return Ok(self.report_expand(rev, link_mode, link));
         }
         Ok(None)
+    }
+
+    fn retain_link_base(
+        &self,
+        link: Option<&LinkInfo>,
+        query: FilesQuery<'_>,
+    ) -> Result<bool, WcError> {
+        let store = &self.wc.store;
+        Ok(link.is_some()
+            && query.revision.is_none()
+            && !query.empty_link
+            && (store.frozen_link()? || store.exists("_pulled")?))
     }
 
     fn report_expand(
