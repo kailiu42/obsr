@@ -30,9 +30,8 @@ struct Multibuild {
     package: Vec<String>,
 }
 
-/// Prefer the lexicographically last service output when `_service` exists.
-pub(super) fn find_file(tree: &[TreeEntry]) -> Option<&TreeEntry> {
-    let mut has_service = false;
+/// Prefer the lexicographically last generated output for active service trees.
+pub(super) fn find_file(tree: &[TreeEntry], mut has_service: bool) -> Option<&TreeEntry> {
     let mut plain = None;
     let mut generated: Option<&TreeEntry> = None;
     for entry in tree {
@@ -211,11 +210,11 @@ mod tests {
             file("_service:z:other"),
             file("_service"),
         ];
-        assert_eq!(find_file(&tree), Some(&tree[1]));
-        assert_eq!(find_file(&tree[..5]), Some(&tree[0]));
-        assert_eq!(find_file(&tree[1..5]), None);
+        assert_eq!(find_file(&tree, false), Some(&tree[1]));
+        assert_eq!(find_file(&tree[..5], false), Some(&tree[0]));
+        assert_eq!(find_file(&tree[1..5], false), None);
         assert_eq!(
-            find_file(&[tree[0].clone(), tree[5].clone()]),
+            find_file(&[tree[0].clone(), tree[5].clone()], false),
             Some(&tree[0])
         );
     }

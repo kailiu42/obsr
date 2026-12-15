@@ -1,10 +1,10 @@
 use obsr_db::pool::Db;
-use obsr_db::source::revisions::TreeEntry;
+use obsr_db::source::revisions::{PseudoEntry, TreeEntry};
 use obsr_model::types::{PackageName, ProjectName};
 use obsr_storage_client::StorageClient;
-use obsr_storage_client::v1::ExpandRequest;
+use obsr_storage_client::v1::{ExpandRequest, ExpandServiceState};
 
-use super::{BlobRead, SourceErrorKind, SourceServiceError, listing};
+use super::{BlobRead, SourceErrorKind, SourceServiceError, listing, services};
 
 // Limit how much of a stored diagnostic can be buffered for the build log.
 const MAX_SOURCE_ERROR_BYTES: u64 = 1024 * 1024;
@@ -29,7 +29,9 @@ pub(super) async fn build_source_error(
         }
         Err(error) => return Err(error),
     };
-    if !listing::contains_link(&tree.files) {
+    if !listing::contains_link(&tree.files)
+        && services::marker(&tree.files, PseudoEntry::Service).is_none()
+    {
         return Ok(None);
     }
 
@@ -39,6 +41,16 @@ pub(super) async fn build_source_error(
     };
     let mut message = match storage.expand_package(project, package, &request).await {
         Ok(expansion) => {
+            if let Some(service) = expansion.service {
+                match service.state {
+                    ExpandServiceState::Failed => {
+                        let summary = services::failure(service.error.as_deref()).summary;
+                        return Ok(Some(format!("{summary}\n")));
+                    }
+                    ExpandServiceState::Pending | ExpandServiceState::Running => return Ok(None),
+                    ExpandServiceState::Succeeded => {}
+                }
+            }
             let Some(error) = expansion.error else {
                 return Ok(None);
             };

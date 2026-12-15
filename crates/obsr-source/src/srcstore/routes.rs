@@ -45,6 +45,11 @@ pub fn router(state: SrcstoreState) -> Router {
     let worker_reads = get(worker_read).head(worker_read);
     let mut routes = Router::new()
         .without_v07_checks()
+        .merge(super::services::router())
+        .route(
+            obsr_storage_client::routes::SOURCE_SERVICES_PATH,
+            post(discover_services),
+        )
         .route(SHARD_PATH, get(shard_info))
         .route(SOURCE_PUT_PATH, put(put_blob))
         .route(SOURCE_READ_PATH, get(service_read).head(service_read))
@@ -65,6 +70,18 @@ pub fn router(state: SrcstoreState) -> Router {
         );
     }
     routes.with_state(state)
+}
+
+async fn discover_services(
+    _caller: ServiceCaller,
+    State(state): State<SrcstoreState>,
+    path: PackagePath,
+) -> Result<Json<obsr_storage_client::v1::ServicePlanPreview>, ApiError> {
+    let Path((project, package)) = path.map_err(invalid_path)?;
+    state.check_project(&project).await?;
+    super::plan::preview(&state, &project, &package)
+        .await
+        .map(Json)
 }
 
 async fn shard_info(_caller: ServiceCaller, State(state): State<SrcstoreState>) -> Response {

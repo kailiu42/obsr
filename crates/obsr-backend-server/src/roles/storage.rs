@@ -1,5 +1,6 @@
 //! Configuration and lifecycle shared by the source and repository storage roles.
 
+use std::collections::HashSet;
 use std::future::IntoFuture;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -9,7 +10,7 @@ use axum::Router;
 use obsr_config::components::{RepostoreConfig, SrcstoreConfig, StorageConfig};
 use obsr_config::sections::{
     CapabilityPublicKeyConfig, DatabaseConfig, LogConfig, LogFormat as ConfigLogFormat,
-    ProbesConfig, RedisConfig, ServiceAuthConfig,
+    ProbesConfig, RedisConfig, ServiceAuthConfig, SourceServicePolicy,
 };
 use obsr_config::{FileSource, LoadOptions, load};
 use obsr_db::pool::{Db, DbOptions};
@@ -55,14 +56,14 @@ struct Config {
 }
 
 enum StorageRole {
-    Source,
+    Source(SourceServicePolicy),
     Repository(SignClient),
 }
 
 impl StorageRole {
     fn kind(&self) -> ShardKind {
         match self {
-            Self::Source => ShardKind::Source,
+            Self::Source(_) => ShardKind::Source,
             Self::Repository(_) => ShardKind::Repository,
         }
     }
@@ -78,7 +79,7 @@ impl Config {
             ShardKind::Source => {
                 let config = load::<SrcstoreConfig>(&options)?;
                 Self {
-                    role: StorageRole::Source,
+                    role: StorageRole::Source(config.source_service),
                     log: config.log,
                     probes: config.probes,
                     database: config.database,
@@ -276,6 +277,7 @@ async fn serve(
         router,
         dependencies,
         repository,
+        source,
     } = tokio::select! {
         biased;
         () = shutdown.cancelled() => return Ok(()),
@@ -305,6 +307,9 @@ async fn serve(
                 });
                 result
             } else {
+                if let Some(state) = source {
+                    maintain_services(&state, &dependencies.db, &service_shutdown).await;
+                }
                 Ok(())
             }
         },
@@ -312,11 +317,36 @@ async fn serve(
     result.context("serve storage data listener").and(signing)
 }
 
+async fn maintain_services(state: &SrcstoreState, db: &Db, shutdown: &CancellationToken) {
+    let mut reap = time::interval(Duration::from_secs(15));
+    let sweep = Duration::from_secs(300);
+    let mut prune = time::interval_at(Instant::now() + sweep, sweep);
+    reap.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    prune.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return,
+            _ = reap.tick() => {
+                if let Err(error) = obsr_db::source::services::reap_expired(db.pool(), 64).await {
+                    tracing::warn!(%error, "could not reap expired source services");
+                }
+            }
+            _ = prune.tick() => {
+                if state.recover_service_staging().await.is_err() {
+                    tracing::warn!("could not prune source service staging");
+                }
+            }
+        }
+    }
+}
+
 struct RunningStorage {
     listener: TcpListener,
     router: Router,
     dependencies: Dependencies,
     repository: Option<(Repostore, SignClient)>,
+    source: Option<SrcstoreState>,
 }
 
 struct Dependencies {
@@ -349,7 +379,7 @@ async fn initialize(
             ShardDefault::Keep
         },
     };
-    let auth = load_authenticator(storage.capability_keys, storage.service_auth).await?;
+    let auth = load_authenticator(kind, storage.capability_keys, storage.service_auth).await?;
     let db_options = DbOptions::from(&database).application_name(component);
     let db = Db::connect(&db_options)
         .await
@@ -379,11 +409,20 @@ async fn initialize(
         internal_url: storage.internal_url,
         external_url: storage.external_url,
     };
-    let (router, repository) = match role {
-        StorageRole::Source => {
+    let (router, repository, source) = match role {
+        StorageRole::Source(policy) => {
             let state = SrcstoreState::new(volume.clone(), &endpoint, db.clone(), auth)
-                .context("configure source storage routes")?;
-            (obsr_source::srcstore::router(state), None)
+                .context("configure source storage routes")?
+                .with_service_policy(policy);
+            state
+                .recover_service_staging()
+                .await
+                .map_err(|_| anyhow::anyhow!("recover source service staging"))?;
+            (
+                obsr_source::srcstore::router(state.clone()),
+                None,
+                Some(state),
+            )
         }
         StorageRole::Repository(signer) => {
             let repository = Repostore::open(
@@ -409,6 +448,7 @@ async fn initialize(
             (
                 repository.router().merge(identity),
                 Some((repository, signer)),
+                None,
             )
         }
     };
@@ -427,6 +467,7 @@ async fn initialize(
             reserve_free_bytes: storage.reserve_free_bytes,
         },
         repository,
+        source,
     })
 }
 
@@ -445,7 +486,16 @@ async fn postgres_ready(db: &Db) -> bool {
     .is_ok_and(|result| result.is_ok())
 }
 
+// Helm names the dedicated controller `<release>-service-runner`. Classification
+// only partitions complete, explicitly configured TokenReview usernames.
+fn storage_accounts(accounts: Vec<String>) -> (HashSet<String>, HashSet<String>) {
+    accounts.into_iter().partition(|account| {
+        account.ends_with("-service-runner") || account.ends_with(":service-runner")
+    })
+}
+
 async fn load_authenticator(
+    kind: ShardKind,
     capability_keys: Vec<CapabilityPublicKeyConfig>,
     auth: ServiceAuthConfig,
 ) -> Result<CallerAuthenticator> {
@@ -463,17 +513,45 @@ async fn load_authenticator(
         .authorization()
         .await
         .context("read initial Kubernetes TokenReview service credential")?;
+    // Only explicitly allowlisted subjects are eligible. Never accept a runner
+    // as an ordinary storage peer, even on a repository shard.
+    let (runners, services) = storage_accounts(auth.allowed_service_accounts);
+    let runner = if kind == ShardKind::Source && !runners.is_empty() {
+        const AUDIENCE: &str = "obsr.source.service.v1";
+        ensure!(
+            auth.audience != AUDIENCE,
+            "runner and storage audiences must differ"
+        );
+        Some(
+            TokenReviewVerifier::new(TokenReviewOptions::new(
+                reviewer.api_server.clone(),
+                reviewer.ca_file.clone(),
+                reviewer.token_file.clone(),
+                AUDIENCE.to_owned(),
+                runners,
+                auth.cache_ttl.as_std(),
+            ))
+            .await
+            .context("configure source runner TokenReview")?,
+        )
+    } else {
+        None
+    };
     let service = TokenReviewVerifier::new(TokenReviewOptions::new(
         reviewer.api_server,
         reviewer.ca_file,
         reviewer.token_file,
         auth.audience,
-        auth.allowed_service_accounts.into_iter().collect(),
+        services,
         auth.cache_ttl.as_std(),
     ))
     .await
     .context("configure Kubernetes TokenReview")?;
-    Ok(CallerAuthenticator::new(keyring, service))
+    let auth = CallerAuthenticator::new(keyring, service);
+    Ok(match runner {
+        Some(verifier) => auth.with_runner(verifier),
+        None => auth,
+    })
 }
 
 fn component_name(kind: ShardKind) -> &'static str {
@@ -495,6 +573,16 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
+
+    #[test]
+    fn runner_accounts_are_never_ordinary_storage_peers() {
+        let runner = "system:serviceaccount:build:obsr-service-runner";
+        let plain = "system:serviceaccount:build:service-runner";
+        let api = "system:serviceaccount:service-runner:api";
+        let (runners, services) = storage_accounts(vec![runner.into(), plain.into(), api.into()]);
+        assert_eq!(runners, HashSet::from([runner.into(), plain.into()]));
+        assert_eq!(services, HashSet::from([api.into()]));
+    }
 
     fn storage_config(dir: &Path, shard: &str) -> StorageConfig {
         let file = dir.join(format!("{shard}.yaml"));

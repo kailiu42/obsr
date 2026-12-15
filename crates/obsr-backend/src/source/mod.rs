@@ -6,6 +6,7 @@ mod error;
 mod listing;
 mod metadata;
 mod service;
+mod services;
 
 use std::fmt;
 use std::future::Future;
@@ -17,10 +18,12 @@ use futures_util::Stream;
 use obsr_db::source::Visibility;
 use obsr_db::source::packages::{Package, PackageMetaSpec};
 use obsr_db::source::prjconf::{NewProjectConfig, ProjectConfigRevision};
+use obsr_db::source::project_services::{NewProjectService, ProjectServiceRevision};
 use obsr_db::source::projects::{Project, ProjectMetaSpec};
 use obsr_model::types::{
     FileName, LinkRev, Login, Md5, PackageName, ProjectName, Rev, RevSpec, Sha256,
 };
+use obsr_model::xml::revision::Revision;
 use obsr_model::xml::{Directory, RevisionList};
 
 pub use deletion::{DeleteMode, DeleteOptions, MetaRenderer};
@@ -33,6 +36,19 @@ pub type SourceFuture<'a, T> =
 
 /// An owned byte stream for source uploads and downloads.
 pub type SourceStream = Pin<Box<dyn Stream<Item = io::Result<Bytes>> + Send>>;
+
+/// Authorizes an inherited source service dependency before its definition is used.
+///
+/// The API must authorize the command's own target separately. A project-only
+/// dependency does not imply access to every package in that project.
+pub trait ServiceAccess: Sync {
+    /// Checks read access to one project or to one package within that project.
+    fn check<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        package: Option<&'a PackageName>,
+    ) -> SourceFuture<'a, ()>;
+}
 
 /// A single requested interval of a source file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -349,6 +365,18 @@ pub trait SourceService: Send + Sync {
         project: &'a ProjectName,
         config: NewProjectConfig<'a>,
     ) -> SourceFuture<'a, ProjectConfigRevision>;
+    /// Reads a project's `_service` definition or one of its previous revisions.
+    fn project_service_definition<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        rev: Option<Rev>,
+    ) -> SourceFuture<'a, Option<ProjectServiceRevision>>;
+    /// Records a new project `_service` definition or deletes it without queuing a run.
+    fn put_project_service_definition<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        definition: NewProjectService<'a>,
+    ) -> SourceFuture<'a, ProjectServiceRevision>;
     /// Archives a project and its live packages.
     fn delete_project<'a>(&'a self, project: &'a ProjectName) -> SourceFuture<'a, ()>;
     /// Archives a project with an audit snapshot. External package devel references
@@ -414,11 +442,40 @@ pub trait SourceService: Send + Sync {
         package: &'a PackageName,
         options: &'a ReadOptions,
     ) -> SourceFuture<'a, Directory>;
-    /// Returns the build log text when the latest committed local source link cannot expand.
+    /// Returns the inherited project portion of the package's service XML.
+    fn get_project_services<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        package: &'a PackageName,
+        access: &'a dyn ServiceAccess,
+    ) -> SourceFuture<'a, String>;
+    /// Creates one numbered revision of the current files and schedules its source services.
+    fn run_service<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        package: &'a PackageName,
+        options: CommitOptions<'a>,
+        access: &'a dyn ServiceAccess,
+    ) -> SourceFuture<'a, ()>;
+    /// Waits for the source service run selected by the current committed revision.
+    fn wait_service<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        package: &'a PackageName,
+    ) -> SourceFuture<'a, ()>;
+    /// Commits the current successful service output as ordinary source files.
+    fn merge_service<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        package: &'a PackageName,
+        options: CommitOptions<'a>,
+        access: &'a dyn ServiceAccess,
+    ) -> SourceFuture<'a, Revision>;
+    /// Returns build log text when the latest committed source service or link fails.
     ///
     /// Callers must strip any multibuild flavor from `package` first. The returned text
     /// is the `_log` response body as-is; for `view=entry`, use its byte length as `size`.
-    /// Returns `None` if there is no local source link to expand or expansion succeeds.
+    /// Returns `None` if no source error is recorded.
     ///
     /// # Errors
     ///

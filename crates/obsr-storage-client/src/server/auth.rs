@@ -1,4 +1,4 @@
-//! Distinct authentication boundaries for internal components and workers.
+//! Distinct authentication boundaries for internal components, runners and workers.
 
 use std::fmt;
 use std::future::Future;
@@ -25,10 +25,21 @@ pub trait ServiceTokenVerifier: Send + Sync {
     fn verify<'a>(&'a self, bearer: &'a str) -> Verification<'a>;
 }
 
+/// An asynchronous validation result carrying the authenticated runner's lease owner.
+pub type RunnerVerification<'a> =
+    Pin<Box<dyn Future<Output = Result<Arc<str>, AuthError>> + Send + 'a>>;
+
+/// Validates credentials against a policy reserved for source service runners.
+pub trait RunnerTokenVerifier: Send + Sync {
+    /// Returns the verified subject, not an identity provided in the request.
+    fn verify_runner<'a>(&'a self, bearer: &'a str) -> RunnerVerification<'a>;
+}
+
 /// Validates callers without forwarding worker credentials to the identity provider.
 #[derive(Clone)]
 pub struct CallerAuthenticator {
     inner: Arc<Inner>,
+    runner: Option<Arc<dyn RunnerTokenVerifier>>,
 }
 
 struct Inner {
@@ -51,7 +62,26 @@ impl CallerAuthenticator {
                 keyring,
                 service: Box::new(service),
             }),
+            runner: None,
         }
+    }
+
+    /// Enables the separately authorized source service runner routes.
+    ///
+    /// Use a runner-only audience and allowlist, distinct from the ordinary service verifier.
+    #[must_use]
+    pub fn with_runner(mut self, runner: impl RunnerTokenVerifier + 'static) -> Self {
+        self.runner = Some(Arc::new(runner));
+        self
+    }
+
+    fn service_bearer<'a>(&self, headers: &'a HeaderMap) -> Result<&'a str, AuthError> {
+        let bearer = bearer(headers)?;
+        if bearer.starts_with("obsrcap.") {
+            self.verify_capability(bearer)?;
+            return Err(AuthError::Forbidden);
+        }
+        Ok(bearer)
     }
 
     fn verify_capability(&self, bearer: &str) -> Result<VerifiedCapability, AuthError> {
@@ -131,14 +161,36 @@ where
     type Rejection = AuthError;
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
-        let bearer = bearer(&parts.headers)?;
         let auth = CallerAuthenticator::from_ref(state);
-        if bearer.starts_with("obsrcap.") {
-            auth.verify_capability(bearer)?;
-            return Err(AuthError::Forbidden);
-        }
+        let bearer = auth.service_bearer(&parts.headers)?;
         auth.inner.service.verify(bearer).await?;
         Ok(Self)
+    }
+}
+
+/// Extractor requiring an authenticated source service runner.
+#[derive(Debug)]
+pub struct RunnerCaller(Arc<str>);
+
+impl RunnerCaller {
+    /// Returns the authenticated subject to match against the source service task lease.
+    #[must_use]
+    pub fn owner(&self) -> &str {
+        &self.0
+    }
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for RunnerCaller
+where
+    CallerAuthenticator: FromRef<S>,
+{
+    type Rejection = AuthError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let auth = CallerAuthenticator::from_ref(state);
+        let bearer = auth.service_bearer(&parts.headers)?;
+        let runner = auth.runner.as_ref().ok_or(AuthError::Forbidden)?;
+        runner.verify_runner(bearer).await.map(Self)
     }
 }
 
@@ -176,10 +228,16 @@ mod tests {
         }
     }
 
+    impl RunnerTokenVerifier for NeverReview {
+        fn verify_runner<'a>(&'a self, _: &'a str) -> RunnerVerification<'a> {
+            panic!("worker credentials must never reach the runner verifier")
+        }
+    }
+
     #[tokio::test]
     async fn capability_namespace_never_reaches_token_review() {
         let keys = CapabilityKeyring::from_pem_entries([] as [(&str, &str); 0]).expect("keyring");
-        let auth = CallerAuthenticator::new(keys, NeverReview);
+        let auth = CallerAuthenticator::new(keys, NeverReview).with_runner(NeverReview);
         for token in ["obsrcap.v1.invalid", "obsrcap.v2.invalid"] {
             let (mut parts, ()) = Request::builder()
                 .header(AUTHORIZATION, format!("Bearer {token}"))
@@ -195,6 +253,91 @@ mod tests {
                 response.headers()[WWW_AUTHENTICATE],
                 INVALID_TOKEN_CHALLENGE
             );
+            assert_eq!(
+                RunnerCaller::from_request_parts(&mut parts, &auth)
+                    .await
+                    .expect_err("invalid capability"),
+                AuthError::InvalidToken
+            );
         }
+    }
+
+    const RUNNER: &str = "system:serviceaccount:obsr:obsr-service-runner";
+
+    struct DistinctCredentials;
+
+    impl ServiceTokenVerifier for DistinctCredentials {
+        fn verify<'a>(&'a self, bearer: &'a str) -> Verification<'a> {
+            Box::pin(async move {
+                if bearer == "ordinary-service" {
+                    Ok(())
+                } else {
+                    Err(AuthError::Forbidden)
+                }
+            })
+        }
+    }
+
+    impl RunnerTokenVerifier for DistinctCredentials {
+        fn verify_runner<'a>(&'a self, bearer: &'a str) -> RunnerVerification<'a> {
+            Box::pin(async move {
+                if bearer == "runner-credential" {
+                    Ok(Arc::from(RUNNER))
+                } else {
+                    Err(AuthError::Forbidden)
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn runner_authorization_is_opt_in_and_never_trusts_a_claimed_owner() {
+        let keys = CapabilityKeyring::from_pem_entries([] as [(&str, &str); 0]).expect("keyring");
+        let auth = CallerAuthenticator::new(keys, DistinctCredentials);
+        let (mut runner, ()) = Request::builder()
+            .header(AUTHORIZATION, "Bearer runner-credential")
+            .header("x-obsr-lease-owner", "some-other-owner")
+            .body(())
+            .expect("runner request")
+            .into_parts();
+        assert_eq!(
+            RunnerCaller::from_request_parts(&mut runner, &auth)
+                .await
+                .expect_err("runner auth is absent"),
+            AuthError::Forbidden
+        );
+
+        let auth = auth.with_runner(DistinctCredentials);
+        let caller = RunnerCaller::from_request_parts(&mut runner, &auth)
+            .await
+            .expect("runner credential");
+        assert_eq!(caller.owner(), RUNNER);
+        assert_eq!(
+            ServiceCaller::from_request_parts(&mut runner, &auth)
+                .await
+                .expect_err("runner is not an ordinary service"),
+            AuthError::Forbidden
+        );
+        assert_eq!(
+            WorkerCaller::from_request_parts(&mut runner, &auth)
+                .await
+                .expect_err("runner is not a worker"),
+            AuthError::Forbidden
+        );
+
+        let (mut service, ()) = Request::builder()
+            .header(AUTHORIZATION, "Bearer ordinary-service")
+            .body(())
+            .expect("service request")
+            .into_parts();
+        ServiceCaller::from_request_parts(&mut service, &auth)
+            .await
+            .expect("ordinary service credential");
+        assert_eq!(
+            RunnerCaller::from_request_parts(&mut service, &auth)
+                .await
+                .expect_err("ordinary service is not a runner"),
+            AuthError::Forbidden
+        );
     }
 }

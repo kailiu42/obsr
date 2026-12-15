@@ -15,7 +15,9 @@ use url::Url;
 
 use crate::credentials::ServiceToken;
 
-use super::auth::{AuthError, ServiceTokenVerifier, Verification};
+use super::auth::{
+    AuthError, RunnerTokenVerifier, RunnerVerification, ServiceTokenVerifier, Verification,
+};
 
 const MAX_CACHE_ENTRIES: usize = 4096;
 const MAX_REVIEW_BYTES: usize = 64 * 1024;
@@ -98,7 +100,8 @@ struct Inner {
 }
 
 type TokenKey = [u8; 32];
-type Flight = OnceCell<Result<(), AuthError>>;
+type ReviewResult = Result<Arc<str>, AuthError>;
+type Flight = OnceCell<ReviewResult>;
 
 struct ReviewState {
     cache: HashMap<TokenKey, Cached>,
@@ -121,9 +124,8 @@ impl Limits {
     };
 }
 
-#[derive(Clone, Copy)]
 struct Cached {
-    result: Result<(), AuthError>,
+    result: ReviewResult,
     expires: Instant,
 }
 
@@ -196,7 +198,7 @@ impl TokenReviewVerifier {
         }
     }
 
-    async fn review(&self, bearer: &str) -> Result<(), AuthError> {
+    async fn review(&self, bearer: &str) -> ReviewResult {
         let inner = &self.inner;
         let key: TokenKey = Sha256::digest(bearer.as_bytes()).into();
         let flight = {
@@ -205,7 +207,7 @@ impl TokenReviewVerifier {
             if let Some(cached) = state.cache.get(&key)
                 && cached.expires > now
             {
-                return cached.result;
+                return cached.result.clone();
             }
             if state.next_prune <= now {
                 state.cache.retain(|_, entry| entry.expires > now);
@@ -230,23 +232,18 @@ impl TokenReviewVerifier {
             flight.get_or_init(|| self.review_once(key, &flight, bearer)),
         )
         .await
-        .copied()
+        .cloned()
         .unwrap_or(Err(AuthError::Unavailable))
     }
 
-    async fn review_once(
-        &self,
-        key: TokenKey,
-        flight: &Arc<Flight>,
-        bearer: &str,
-    ) -> Result<(), AuthError> {
+    async fn review_once(&self, key: TokenKey, flight: &Arc<Flight>, bearer: &str) -> ReviewResult {
         let inner = &self.inner;
         let result = match timeout(inner.limits.permit_wait, inner.permits.acquire()).await {
             Ok(Ok(_permit)) => self.request_review(bearer).await,
             Ok(Err(_)) | Err(_) => Err(AuthError::Unavailable),
         };
         let ttl = match result {
-            Ok(()) => inner.cache_ttl,
+            Ok(_) => inner.cache_ttl,
             Err(AuthError::InvalidToken | AuthError::Forbidden) => NEGATIVE_CACHE_TTL,
             Err(AuthError::Unavailable) => Duration::ZERO,
         };
@@ -260,7 +257,7 @@ impl TokenReviewVerifier {
             state.cache.insert(
                 key,
                 Cached {
-                    result,
+                    result: result.clone(),
                     expires: Instant::now() + ttl,
                 },
             );
@@ -275,7 +272,7 @@ impl TokenReviewVerifier {
         result
     }
 
-    async fn request_review(&self, bearer: &str) -> Result<(), AuthError> {
+    async fn request_review(&self, bearer: &str) -> ReviewResult {
         let inner = &self.inner;
         let authorization = inner
             .reviewer
@@ -321,12 +318,18 @@ impl TokenReviewVerifier {
         if !inner.allowed_service_accounts.contains(&user.username) {
             return Err(AuthError::Forbidden);
         }
-        Ok(())
+        Ok(Arc::from(user.username))
     }
 }
 
 impl ServiceTokenVerifier for TokenReviewVerifier {
     fn verify<'a>(&'a self, bearer: &'a str) -> Verification<'a> {
+        Box::pin(async move { self.review(bearer).await.map(drop) })
+    }
+}
+
+impl RunnerTokenVerifier for TokenReviewVerifier {
+    fn verify_runner<'a>(&'a self, bearer: &'a str) -> RunnerVerification<'a> {
         Box::pin(self.review(bearer))
     }
 }
@@ -438,7 +441,10 @@ mod tests {
                 .mount(&server)
                 .await;
             assert_eq!(verifier.verify(token).await, outcome);
-            assert_eq!(verifier.verify(token).await, outcome);
+            assert_eq!(
+                verifier.verify_runner(token).await,
+                outcome.map(|()| Arc::from(user))
+            );
         }
         let next_token = dir.path().join("next-token");
         tokio::fs::write(&next_token, "rotated")

@@ -5,10 +5,13 @@ use obsr_db::pool::Db;
 use obsr_db::source::Visibility;
 use obsr_db::source::packages::{Package, PackageMetaSpec};
 use obsr_db::source::prjconf::{NewProjectConfig, ProjectConfigRevision};
+use obsr_db::source::project_services::{NewProjectService, ProjectServiceRevision};
 use obsr_db::source::projects::{Project, ProjectMetaSpec};
+use obsr_db::source::services::RunState;
 use obsr_model::types::{FileName, PackageName, ProjectName, Rev};
 use obsr_model::xml::directory::{DirectoryEntry, DirectoryItem};
-use obsr_model::xml::{Directory, RevisionList};
+use obsr_model::xml::revision::Revision;
+use obsr_model::xml::{Directory, RevisionList, services as service_xml};
 use obsr_storage_client::StorageClient;
 use obsr_storage_client::v1::{
     CommitEntry as WireEntry, CommitFiles, CommitTarget as WireTarget,
@@ -17,9 +20,9 @@ use obsr_storage_client::v1::{
 
 use super::{
     BlobInfo, BlobRead, ByteRange, CommitOptions, CommitTarget, DeleteOptions, FileDownload,
-    FileListCommit, FileUpload, MetaRenderer, MetaUpdate, ReadOptions, SourceErrorKind,
-    SourceFuture, SourceService, SourceServiceError, SourceStream, UploadFile, UploadTarget,
-    build_error, deletion, listing, metadata,
+    FileListCommit, FileUpload, MetaRenderer, MetaUpdate, ReadOptions, ServiceAccess,
+    SourceErrorKind, SourceFuture, SourceService, SourceServiceError, SourceStream, UploadFile,
+    UploadTarget, build_error, deletion, listing, metadata, services,
 };
 use crate::backend::service_storage_client;
 
@@ -28,13 +31,18 @@ use crate::backend::service_storage_client;
 pub struct BackendSourceService {
     db: Db,
     storage: StorageClient,
+    service_wakeups: services::WaitBus,
 }
 
 impl BackendSourceService {
     /// Combines the application database with an already configured storage client.
     #[must_use]
     pub fn new(db: Db, storage: StorageClient) -> Self {
-        Self { db, storage }
+        Self {
+            db,
+            storage,
+            service_wakeups: services::WaitBus::default(),
+        }
     }
 
     /// Uses the application database as the shard catalog and reads credentials from `token_path`.
@@ -136,6 +144,24 @@ impl SourceService for BackendSourceService {
         Box::pin(metadata::put_project_config(&self.db, project, config))
     }
 
+    fn project_service_definition<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        rev: Option<Rev>,
+    ) -> SourceFuture<'a, Option<ProjectServiceRevision>> {
+        Box::pin(services::project_definition(&self.db, project, rev))
+    }
+
+    fn put_project_service_definition<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        definition: NewProjectService<'a>,
+    ) -> SourceFuture<'a, ProjectServiceRevision> {
+        Box::pin(services::put_project_definition(
+            &self.db, project, definition,
+        ))
+    }
+
     fn delete_project<'a>(&'a self, project: &'a ProjectName) -> SourceFuture<'a, ()> {
         Box::pin(metadata::delete_project(&self.db, project))
     }
@@ -232,6 +258,145 @@ impl SourceService for BackendSourceService {
             package,
             options,
         ))
+    }
+
+    fn get_project_services<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        package: &'a PackageName,
+        access: &'a dyn ServiceAccess,
+    ) -> SourceFuture<'a, String> {
+        Box::pin(async move {
+            let preview = services::discover(&self.storage, project, package, access).await?;
+            // The authorization names are reusable. Do not return a plan from
+            // an old incarnation if a dependency was replaced before the checks.
+            if !preview.authorization.is_empty()
+                && self
+                    .storage
+                    .discover_services(project, package)
+                    .await
+                    .map_err(services::command_error)?
+                    .fingerprint
+                    != preview.fingerprint
+            {
+                return Err(services::conflict());
+            }
+            service_xml::to_xml(&preview.project_plan).map_err(SourceServiceError::internal)
+        })
+    }
+
+    fn run_service<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        package: &'a PackageName,
+        mut options: CommitOptions<'a>,
+        access: &'a dyn ServiceAccess,
+    ) -> SourceFuture<'a, ()> {
+        Box::pin(async move {
+            options.deferred.check()?;
+            if package.as_str() == listing::PROJECT_PACKAGE {
+                return Err(services::no_service());
+            }
+            let preview = services::discover(&self.storage, project, package, access).await?;
+            let head = preview.head.unwrap_or_else(|| Rev::new(0));
+            if options
+                .expected_rev
+                .is_some_and(|expected| expected != head)
+            {
+                return Err(services::conflict());
+            }
+            options.expected_rev = Some(head);
+            let files = CommitFiles::RerunServices {
+                plan: preview.fingerprint,
+            };
+            let request = commit_request(files, CommitTarget::Revision, options);
+            match self
+                .storage
+                .commit_package(project, package, &request)
+                .await
+                .map_err(services::command_error)?
+            {
+                CommitResponse::Committed {
+                    revision: Some(_), ..
+                } => Ok(()),
+                _ => Err(SourceServiceError::internal(
+                    "unexpected runservice response",
+                )),
+            }
+        })
+    }
+
+    fn wait_service<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        package: &'a PackageName,
+    ) -> SourceFuture<'a, ()> {
+        Box::pin(services::wait(
+            &self.db,
+            &self.service_wakeups,
+            project,
+            package,
+        ))
+    }
+
+    fn merge_service<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        package: &'a PackageName,
+        mut options: CommitOptions<'a>,
+        access: &'a dyn ServiceAccess,
+    ) -> SourceFuture<'a, Revision> {
+        Box::pin(async move {
+            options.deferred.check()?;
+            let run = services::head_run(&self.db, project, package)
+                .await?
+                .ok_or_else(|| {
+                    SourceServiceError::new(
+                        SourceErrorKind::BadRequest,
+                        "no_source_service",
+                        "package has no service result",
+                    )
+                })?;
+            if options
+                .expected_rev
+                .is_some_and(|expected| expected != run.rev)
+            {
+                return Err(services::conflict());
+            }
+            let preview = services::discover(&self.storage, project, package, access).await?;
+            if preview.package_id != Some(run.package_id) || preview.head != Some(run.rev) {
+                return Err(services::conflict());
+            }
+            match run.state {
+                RunState::Succeeded => {}
+                RunState::Failed => return Err(services::failure(run.error.as_deref())),
+                RunState::Pending | RunState::Running => return Err(services::in_progress()),
+            }
+            let put =
+                services::merge_files(&self.db, &self.storage, project, package, &run).await?;
+            options.expected_rev = Some(run.rev);
+            let files = CommitFiles::MergeServices {
+                put,
+                mark: run.mark,
+                package_id: run.package_id,
+                plan: preview.fingerprint,
+            };
+            let request = commit_request(files, CommitTarget::Revision, options);
+            let CommitResponse::Committed {
+                revision: Some(revision),
+                srcmd5,
+            } = self
+                .storage
+                .commit_package(project, package, &request)
+                .await
+                .map_err(services::command_error)?
+            else {
+                return Err(SourceServiceError::internal(
+                    "unexpected mergeservice response",
+                ));
+            };
+            listing::committed_revision(&self.db, run.package_id, revision, &srcmd5).await
+        })
     }
 
     fn build_source_error<'a>(

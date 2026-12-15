@@ -79,6 +79,13 @@ impl Writer<'_> {
         // Attach the potentially large configuration only to jobs
         // selected for dispatch, not every parsed recipe in the target.
         info.config = Some(self.config.to_owned());
+        if package.has_expanded_service()
+            && &package.origin_project != self.prepared.target.project()
+        {
+            // Keep the target project attribute for binaries/results. The
+            // project element names the owner of the pinned source tree.
+            info.legacy_project = Some(package.origin_project.clone());
+        }
         let buildinfo = xml::to_string(info)?;
         info.config = None;
         PgBuildJobs

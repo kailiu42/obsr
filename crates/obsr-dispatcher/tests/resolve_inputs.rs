@@ -14,7 +14,9 @@ use obsr_db::pool::Db;
 use obsr_db::source::meta::{ProjectMetaChildren, RepositorySpec};
 use obsr_db::source::packages::{PackageRepository, PgPackages};
 use obsr_db::source::projects::{PgProjects, ProjectMetaSpec, ProjectRepository};
-use obsr_db::source::revisions::{PgSources, PseudoEntry, SourceRepository, TreeEntry};
+use obsr_db::source::revisions::{
+    NewRevision, PgSources, PseudoEntry, SourceRepository, TreeEntry,
+};
 use obsr_db::storage::{
     NewStorageShard, PgStorageShards, ShardDefault, ShardKind, StorageShardRepository,
 };
@@ -24,7 +26,7 @@ use obsr_dispatcher::testing::{
     FakeWorker, FaultLiveness, JobFixture, Loopback, WORKER_BEARER, gateway, hello, rpc_request,
     settings,
 };
-use obsr_model::types::{Attempt, JobId, Producer, Prpa};
+use obsr_model::types::{Attempt, JobId, Producer, Prpa, Rev};
 use obsr_proto::worker::v1::{
     BeginUploadRequest, Ready, ResolveInputsRequest, SourceInput, session_request, session_response,
 };
@@ -42,7 +44,13 @@ const CURRENT_SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 
 #[tokio::test]
 async fn resolves_pinned_and_current_inputs_through_their_external_shards() -> anyhow::Result<()> {
-    resolve_fixture("", "rpm").await
+    resolve_fixture("", "rpm", false).await
+}
+
+#[tokio::test]
+async fn resolves_the_pinned_service_output_from_its_source_project_not_head() -> anyhow::Result<()>
+{
+    resolve_fixture("", "rpm", true).await
 }
 
 #[tokio::test]
@@ -70,22 +78,26 @@ async fn resolves_inputs_from_the_same_macro_config_sent_to_workers() -> anyhow:
             }],
             [b"x86_64".as_slice()],
         );
-        resolve_fixture(&format!("<config>{text}</config>"), suffix).await?;
+        resolve_fixture(&format!("<config>{text}</config>"), suffix, false).await?;
     }
     Ok(())
 }
 
 #[tokio::test]
 async fn resolves_only_the_configured_format_and_pinned_producer() -> anyhow::Result<()> {
-    resolve_fixture("<config>Type: dsc</config>", "deb").await?;
-    resolve_fixture("<config>Preinstall: pacman</config>", "pkg.tar.zst").await
+    resolve_fixture("<config>Type: dsc</config>", "deb", false).await?;
+    resolve_fixture("<config>Preinstall: pacman</config>", "pkg.tar.zst", false).await
 }
 
-async fn resolve_fixture(config: &str, suffix: &str) -> anyhow::Result<()> {
+async fn resolve_fixture(
+    config: &str,
+    suffix: &str,
+    inherited_service: bool,
+) -> anyhow::Result<()> {
     let db = TestDb::start().await;
     let jobs = JobFixture::seed(db.db()).await?;
     update_job_shard(db.db()).await?;
-    store_source(db.db()).await?;
+    let source_file = store_source(db.db(), inherited_service).await?;
     let near = repository(db.db(), "Repo:Near", "https://near.test/cache/near/").await?;
     let far = repository(db.db(), "Repo:Far", "https://far.test/cache/far/").await?;
     index(
@@ -163,7 +175,7 @@ async fn resolve_fixture(config: &str, suffix: &str) -> anyhow::Result<()> {
         ..file("uploaded", &format!("upload#1.{suffix}"), PIN, PIN_SHA)?
     };
     index(db.db(), &near, "_volatile", &[upload], true).await?;
-    let job_id = enqueue(db.db(), &jobs, config, suffix).await?;
+    let job_id = enqueue(db.db(), &jobs, config, suffix, inherited_service).await?;
 
     let now = OffsetDateTime::now_utc();
     let loopback = Loopback::start(
@@ -209,12 +221,13 @@ async fn resolve_fixture(config: &str, suffix: &str) -> anyhow::Result<()> {
     assert_eq!(
         resolved.sources,
         [SourceInput {
-            name: "demo#1.spec".into(),
+            name: source_file.into(),
             md5: PIN.into(),
             sha256: PIN_SHA.into(),
             size: 5,
             url: format!(
-                "https://sources.test/by-project/v1/worker/src/Source:Upstream/demo/{TREE}/demo%231.spec"
+                "https://sources.test/by-project/v1/worker/src/Source:Upstream/demo/{TREE}/{}",
+                source_file.replace('#', "%23")
             ),
         }]
     );
@@ -315,7 +328,7 @@ async fn update_job_shard(db: &Db) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn store_source(db: &Db) -> anyhow::Result<()> {
+async fn store_source(db: &Db, inherited_service: bool) -> anyhow::Result<&'static str> {
     let mut tx = db.pool().begin().await?;
     PgStorageShards
         .register_shard(
@@ -335,6 +348,44 @@ async fn store_source(db: &Db) -> anyhow::Result<()> {
     let package = PgPackages
         .create(&mut tx, project.id, &"demo".parse()?)
         .await?;
+    let (marker, source_file) = if inherited_service {
+        // Advance the source package before assignment. This newer marked
+        // tree has no generated recipe and is not the worker input.
+        let actor = "source-user".parse()?;
+        for (rev, source, mark) in [(1, OLD, TREE), (2, CURRENT, PIN)] {
+            let source = source.parse()?;
+            PgSources
+                .put_tree(
+                    &mut tx,
+                    package.id,
+                    &source,
+                    &[TreeEntry::Pseudo {
+                        kind: PseudoEntry::Service,
+                        md5: mark.parse()?,
+                    }],
+                )
+                .await?;
+            PgSources
+                .insert_revision(
+                    &mut tx,
+                    package.id,
+                    NewRevision {
+                        rev: Rev::new(rev),
+                        vrev: None,
+                        srcmd5: &source,
+                        version: None,
+                        user_login: &actor,
+                        comment: None,
+                        request_id: None,
+                    },
+                    None,
+                )
+                .await?;
+        }
+        (PseudoEntry::LService, "_service:generate:demo#1.spec")
+    } else {
+        (PseudoEntry::Link, "demo#1.spec")
+    };
     PgSources
         .put_tree(
             &mut tx,
@@ -342,11 +393,11 @@ async fn store_source(db: &Db) -> anyhow::Result<()> {
             &TREE.parse()?,
             &[
                 TreeEntry::Pseudo {
-                    kind: PseudoEntry::Link,
-                    md5: CURRENT.parse()?,
+                    kind: marker,
+                    md5: if inherited_service { OLD } else { CURRENT }.parse()?,
                 },
                 TreeEntry::File {
-                    name: "demo#1.spec".parse()?,
+                    name: source_file.parse()?,
                     md5: PIN.parse()?,
                     sha256: PIN_SHA.parse()?,
                     size: 5,
@@ -355,7 +406,7 @@ async fn store_source(db: &Db) -> anyhow::Result<()> {
         )
         .await?;
     tx.commit().await?;
-    Ok(())
+    Ok(source_file)
 }
 
 async fn repository(db: &Db, project: &str, external_url: &str) -> anyhow::Result<Target> {
@@ -464,14 +515,26 @@ async fn index(
     Ok(())
 }
 
-async fn enqueue(db: &Db, jobs: &JobFixture, config: &str, suffix: &str) -> anyhow::Result<JobId> {
+async fn enqueue(
+    db: &Db,
+    jobs: &JobFixture,
+    config: &str,
+    suffix: &str,
+    inherited_service: bool,
+) -> anyhow::Result<JobId> {
     let pin = if suffix == "rpm" {
         r#"package="header-source" binary="explicit-far.rpm""#
     } else {
         r#"package="producer:flavor""#
     };
+    let (project, source_project) = if inherited_service {
+        ("Test", "<project>Source:Upstream</project>")
+    } else {
+        ("Source:Upstream", "")
+    };
     let buildinfo = format!(
-        r#"<buildinfo project="Source:Upstream" repository="standard" package="demo:feature">
+        r#"<buildinfo project="{project}" repository="standard" package="demo:feature">
+            {source_project}
             <arch>x86_64</arch>
             {config}
             <srcmd5>{TREE}</srcmd5>

@@ -533,8 +533,12 @@ impl<'a> TestPackage<'a> {
 
     async fn draft(&self, change: &Commit<'_>) -> Draft {
         let listed: &[CommitEntry] = match &change.request.files {
-            CommitFiles::Full(entries) | CommitFiles::Delta { put: entries, .. } => entries,
-            CommitFiles::Upload | CommitFiles::DeleteUpload => &[],
+            CommitFiles::Full(entries)
+            | CommitFiles::MergeServices { put: entries, .. }
+            | CommitFiles::Delta { put: entries, .. } => entries,
+            CommitFiles::Upload | CommitFiles::DeleteUpload | CommitFiles::RerunServices { .. } => {
+                &[]
+            }
         };
         match change
             .draft(self.project.id, self.package.id, listed, self.conn().await)

@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use axum::http::StatusCode;
 use futures_util::StreamExt as _;
-use obsr_db::source::revisions::{PseudoEntry, TreeEntry};
+use obsr_db::source::revisions::TreeEntry;
 use obsr_filestore::ObjectInfo;
 use obsr_model::types::{FileName, Md5, PackageName, Sha256};
 use obsr_model::xml::link::{AddPatch, LinkPatch};
@@ -213,38 +213,28 @@ fn same(left: Option<&File>, right: Option<&File>) -> bool {
 }
 
 type Files = BTreeMap<FileName, File>;
-type Pseudos = BTreeMap<&'static str, TreeEntry>;
 
-fn split(entries: impl IntoIterator<Item = TreeEntry>, location: Location) -> (Files, Pseudos) {
-    let mut files = BTreeMap::new();
-    let mut pseudos = BTreeMap::new();
-    for entry in entries {
-        match entry {
+fn real_files(entries: impl IntoIterator<Item = TreeEntry>, location: Location) -> Files {
+    entries
+        .into_iter()
+        .filter_map(|entry| match entry {
             TreeEntry::File {
                 name,
                 md5,
                 sha256,
                 size,
-            } => {
-                files.insert(
-                    name,
-                    File {
-                        location,
-                        md5,
-                        sha256,
-                        size,
-                    },
-                );
-            }
-            TreeEntry::Pseudo { kind, .. }
-                if !matches!(kind, PseudoEntry::Link | PseudoEntry::Local) =>
-            {
-                pseudos.insert(kind.as_str(), entry);
-            }
-            _ => {}
-        }
-    }
-    (files, pseudos)
+            } => Some((
+                name,
+                File {
+                    location,
+                    md5,
+                    sha256,
+                    size,
+                },
+            )),
+            _ => None,
+        })
+        .collect()
 }
 
 pub(super) async fn apply(
@@ -260,16 +250,15 @@ pub(super) async fn apply(
         local: &step.local.package,
         target: target_package,
     };
-    let (mut local, local_pseudos) = split(step.local.entries.iter().cloned(), Location::Local);
-    let (mut target, mut pseudos) = split(target_entries, Location::Target);
+    // Service markers describe the individual inputs, not the merged tree.
+    let mut local = real_files(step.local.entries.iter().cloned(), Location::Local);
+    let mut target = real_files(target_entries, Location::Target);
     let local_services = local
         .keys()
         .any(|name| name.as_str().starts_with("_service"));
     if local_services {
         hide_service_files(&mut target);
     }
-    pseudos.extend(local_pseudos);
-
     let result = if let Some(base) = &step.branch_base {
         cx.branch(base, local, target, local_services).await?
     } else {
@@ -277,7 +266,7 @@ pub(super) async fn apply(
         cx.overlay(&step.spec, local, target).await?
     };
     match result {
-        Ok(files) => cx.materialize(files, pseudos).await.map(Ok),
+        Ok(files) => cx.materialize(files).await.map(Ok),
         Err(error) => Ok(Err(error)),
     }
 }
@@ -299,8 +288,8 @@ struct Worktree<'a> {
 }
 
 impl Worktree<'_> {
-    async fn materialize(self, files: Files, pseudos: Pseudos) -> Result<Vec<TreeEntry>, ApiError> {
-        let mut entries = Vec::with_capacity(files.len() + pseudos.len() + 2);
+    async fn materialize(self, files: Files) -> Result<Vec<TreeEntry>, ApiError> {
+        let mut entries = Vec::with_capacity(files.len() + 2);
         let cross_package = self.local != self.target;
         let dirs = if cross_package && files.values().any(|file| file.location == Location::Target)
         {
@@ -320,7 +309,6 @@ impl Worktree<'_> {
             }
             entries.push(file.entry(name));
         }
-        entries.extend(pseudos.into_values());
         Ok(entries)
     }
 
@@ -570,7 +558,7 @@ impl Worktree<'_> {
         mut theirs: Files,
         local_services: bool,
     ) -> Result<Result<Files, String>, ApiError> {
-        let (mut base, _) = split(entries.iter().cloned(), Location::Target);
+        let mut base = real_files(entries.iter().cloned(), Location::Target);
         if local_services {
             hide_service_files(&mut base);
         }

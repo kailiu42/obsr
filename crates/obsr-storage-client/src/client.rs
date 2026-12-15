@@ -29,6 +29,10 @@ use crate::{
     ShardId, ShardKind, ShardRouter,
 };
 
+mod runner;
+
+pub use runner::RunnerClient;
+
 // Error documents, shard descriptions, and blob upload metadata have a smaller limit.
 const MAX_RESPONSE_JSON_BYTES: usize = 8 * 1024;
 // A single architecture directory can contain hundreds of thousands of RPMs.
@@ -256,6 +260,19 @@ impl StorageClient {
             .await
     }
 
+    /// Discovers the service plan snapshot and ordered resources requiring authorization.
+    ///
+    /// # Errors
+    /// Returns a routing, transport, status or decoding error.
+    pub async fn discover_services(
+        &self,
+        project: &ProjectName,
+        package: &PackageName,
+    ) -> Result<crate::v1::ServicePlanPreview, ClientError> {
+        self.post_package(project, package, routes::source_services_url, &())
+            .await
+    }
+
     /// Requests expansion of the package's source link from its assigned shard.
     ///
     /// # Errors
@@ -279,7 +296,7 @@ impl StorageClient {
         url: impl FnOnce(&Url, &ProjectName, &PackageName) -> Result<Url, RouteError>,
         request: &impl Serialize,
     ) -> Result<T, ClientError> {
-        let body = encode_package_json(request)?;
+        let body = encode_json(request, MAX_PACKAGE_JSON_BYTES)?;
         let endpoint = self.router.route(project, ShardKind::Source).await?;
         let url = url(&endpoint.internal_url, project, package)?;
         let response = self
@@ -936,8 +953,11 @@ async fn decode_json<T: DeserializeOwned>(
     serde_json::from_slice(&bytes).map_err(ClientError::Metadata)
 }
 
-fn encode_package_json(value: &impl Serialize) -> Result<Vec<u8>, ClientError> {
-    let mut body = PackageJson(Vec::new());
+fn encode_json(value: &impl Serialize, limit: usize) -> Result<Vec<u8>, ClientError> {
+    let mut body = BoundedJson {
+        bytes: Vec::new(),
+        limit,
+    };
     serde_json::to_writer(&mut body, value).map_err(|error| {
         if error.io_error_kind() == Some(io::ErrorKind::FileTooLarge) {
             ClientError::RequestTooLarge
@@ -945,17 +965,20 @@ fn encode_package_json(value: &impl Serialize) -> Result<Vec<u8>, ClientError> {
             ClientError::Encode(error)
         }
     })?;
-    Ok(body.0)
+    Ok(body.bytes)
 }
 
-struct PackageJson(Vec<u8>);
+struct BoundedJson {
+    bytes: Vec<u8>,
+    limit: usize,
+}
 
-impl io::Write for PackageJson {
+impl io::Write for BoundedJson {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() > MAX_PACKAGE_JSON_BYTES - self.0.len() {
+        if bytes.len() > self.limit - self.bytes.len() {
             return Err(io::ErrorKind::FileTooLarge.into());
         }
-        self.0.extend_from_slice(bytes);
+        self.bytes.extend_from_slice(bytes);
         Ok(bytes.len())
     }
 

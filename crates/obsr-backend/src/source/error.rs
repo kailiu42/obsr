@@ -4,8 +4,10 @@ use obsr_db::source::meta::MetaError;
 use obsr_db::source::meta_revisions::MetaRevisionError;
 use obsr_db::source::packages::PackageError;
 use obsr_db::source::prjconf::ProjectConfigError;
+use obsr_db::source::project_services::ProjectServiceError;
 use obsr_db::source::projects::ProjectError;
 use obsr_db::source::revisions::SourceError;
+use obsr_db::source::services::ServiceError;
 use obsr_model::types::{PackageName, ProjectName};
 use obsr_storage_client::{ClientError, RoutingError};
 use reqwest::StatusCode;
@@ -163,6 +165,34 @@ impl From<sqlx::Error> for SourceServiceError {
                 Self::unavailable(error)
             }
             _ => Self::internal(error),
+        }
+    }
+}
+
+impl From<ProjectServiceError> for SourceServiceError {
+    fn from(error: ProjectServiceError) -> Self {
+        match error {
+            ProjectServiceError::InvalidDefinition => Self::new(
+                SourceErrorKind::BadRequest,
+                "invalid_service",
+                "invalid project service definition",
+            ),
+            ProjectServiceError::NotFound => Self::new(
+                SourceErrorKind::NotFound,
+                "unknown_project",
+                "project does not exist",
+            ),
+            ProjectServiceError::Database(error) => Self::from(error),
+            error => Self::internal(error),
+        }
+    }
+}
+
+impl From<ServiceError> for SourceServiceError {
+    fn from(error: ServiceError) -> Self {
+        match error {
+            ServiceError::Database(error) => Self::from(error),
+            error => Self::internal(error),
         }
     }
 }

@@ -5,6 +5,7 @@ use std::ops::RangeInclusive;
 use std::str::FromStr;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use obsr_model::service::ServiceMark;
 use obsr_model::types::{
     BuildOutcome, FileName, LeaseId, Login, Md5, MultibuildName, PackageName, ProjectName, Rev,
     Sha256, SrcMd5, VRev,
@@ -14,6 +15,8 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_perc
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Url;
+
+pub mod services;
 
 /// Maximum number of request-body bytes in one result upload PATCH.
 pub const MAX_UPLOAD_CHUNK_BYTES: usize = 8 * 1024 * 1024;
@@ -338,6 +341,30 @@ pub struct BlobInfo {
     pub size: u64,
 }
 
+/// A source-read authorization check required before exposing an inherited plan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceTarget {
+    /// Project defining the services or owning the linked package.
+    pub project: ProjectName,
+    /// Absent for project definitions.
+    pub package: Option<PackageName>,
+}
+
+/// Ordered authorization dependencies and the snapshot to fence a service command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServicePlanPreview {
+    /// Check these resources before exposing any plan content.
+    pub authorization: Vec<ServiceTarget>,
+    /// Binds the action to the versions observed during authorization.
+    pub fingerprint: Sha256,
+    /// Project steps only, in execution order.
+    pub project_plan: obsr_model::service::ServicePlan,
+    /// Stable package identity, absent for a project-only lookup.
+    pub package_id: Option<i64>,
+    /// Current numeric revision, if present.
+    pub head: Option<Rev>,
+}
+
 /// Request to update a package's source files.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PackageCommitRequest {
@@ -366,6 +393,22 @@ pub struct PackageCommitRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CommitFiles {
+    /// Commit the current files with a fresh service mark.
+    RerunServices {
+        /// Authorized plan fingerprint.
+        plan: Sha256,
+    },
+    /// Replace the head with the merged files of its successful run.
+    MergeServices {
+        /// Complete merged file list.
+        put: Vec<CommitEntry>,
+        /// Expected service result.
+        mark: obsr_model::service::ServiceMark,
+        /// Stable identity at authorization.
+        package_id: i64,
+        /// Authorized plan fingerprint.
+        plan: Sha256,
+    },
     /// Replace the entire file list.
     Full(Vec<CommitEntry>),
     /// Apply changes to the upload revision if present, or to the current revision otherwise.
@@ -439,6 +482,8 @@ pub struct ExpandRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExpandResponse {
     /// Digest of the expanded tree, or of the error tree if expansion failed.
+    /// When a source service blocks expansion, this is the requested digest
+    /// rather than an expanded result.
     pub xsrcmd5: SrcMd5,
     /// Version revision after accounting for the link chain.
     /// Checksum-selected targets contribute zero unless the link overrides vrev.
@@ -450,9 +495,42 @@ pub struct ExpandResponse {
     pub verifymd5: Option<SrcMd5>,
     /// Resolved link targets in traversal order.
     pub hops: Vec<LinkHop>,
+    /// Source service state affecting this expansion, if present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<ExpandService>,
     /// The link expansion failure, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+/// Source service state for the root package or a linked package.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExpandService {
+    /// Project owning the service run.
+    pub project: ProjectName,
+    /// Package owning the service run.
+    pub package: PackageName,
+    /// Marker for this run's tree.
+    pub mark: ServiceMark,
+    /// Execution state of the run.
+    pub state: ExpandServiceState,
+    /// Safe failure description, if the run failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Source service execution state observed during link expansion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExpandServiceState {
+    /// Awaiting execution.
+    Pending,
+    /// Claimed by a runner.
+    Running,
+    /// The generated tree was published.
+    Succeeded,
+    /// Execution ended without publishing a generated tree.
+    Failed,
 }
 
 /// Resolved target of one link in a linked source tree.
@@ -462,10 +540,16 @@ pub struct LinkHop {
     pub project: ProjectName,
     /// Target package.
     pub package: PackageName,
+    /// Stable target package ID, if the package exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_id: Option<i64>,
+    /// Whether this hop selected the target's current revision.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub floating: bool,
     /// Numbered revision of the target, if known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rev: Option<Rev>,
-    /// Digest of the target source tree.
+    /// Digest of the selected target tree before substituting any service result.
     pub srcmd5: SrcMd5,
     /// Base tree for the link, if specified.
     #[serde(skip_serializing_if = "Option::is_none")]

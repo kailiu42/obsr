@@ -198,10 +198,12 @@ fn claims(
 }
 
 pub(crate) fn source(buildinfo: &BuildInfo) -> Result<(&ProjectName, &str, &SrcMd5), Status> {
+    // With both spellings present, the project attribute is the build
+    // destination; the project element can pin an inherited source owner.
     let project = buildinfo
-        .project
+        .legacy_project
         .as_ref()
-        .or(buildinfo.legacy_project.as_ref())
+        .or(buildinfo.project.as_ref())
         .ok_or_else(|| Status::internal("buildinfo requires a source project"))?;
     let package = buildinfo
         .package

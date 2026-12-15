@@ -14,17 +14,21 @@ use obsr_db::source::meta::FlagSpec;
 use obsr_db::source::packages::{Package, PackageRepository, PgPackages};
 use obsr_db::source::projects::{PgProjects, Project, ProjectMetaSpec, ProjectRepository};
 use obsr_db::source::revisions::{NewRevision, PgSources, SourceRepository, TreeEntry};
+use obsr_db::source::services::{self, Failure, NewRun, Outcome, Receipt, RunSelector};
 use obsr_db::storage::{
     NewStorageShard, PgStorageShards, ShardDefault, ShardKind, ShardMatcher, ShardRule,
     StorageShardRepository,
 };
+use obsr_db::tasks::PgTaskQueue;
 use obsr_db::testing::TestDb;
 use obsr_filestore::{Volume, VolumeIdentity, VolumeOptions, VolumePath};
+use obsr_model::service::{ServiceMode, ServicePlan, ServiceStep};
 use obsr_model::types::{FlagKind, FlagState, Rev, SrcMd5, VRev};
 use obsr_proto::capability::CapabilityKeyring;
+use obsr_source::manifest::{mark_service_tree, tree_digest};
 use obsr_source::placement::PgShardCatalog;
 use obsr_source::srcstore::{SrcstoreState, router};
-use obsr_storage_client::v1::{ErrorBody, ExpandRequest, ExpandResponse};
+use obsr_storage_client::v1::{ErrorBody, ExpandRequest, ExpandResponse, ExpandServiceState};
 use obsr_storage_client::{ShardCatalog, ShardId};
 use sha2::Sha256;
 use tower::ServiceExt as _;
@@ -381,7 +385,7 @@ async fn expands_and_materializes_two_hops_and_recovers_a_pinned_result() {
         .modified()
         .expect("read target keep mtime before expansion");
 
-    let result = fixture.expand(&project, &outer, &top, None).await;
+    let mut result = fixture.expand(&project, &outer, &top, None).await;
     assert_eq!(result.error, None);
     let inner_xsrcmd5 = folded(&base, &link);
     assert_eq!(result.xsrcmd5, folded(&inner_xsrcmd5, &top));
@@ -430,6 +434,12 @@ async fn expands_and_materializes_two_hops_and_recovers_a_pinned_result() {
         .await;
     let latest = fixture.expand(&project, &outer, &top, None).await;
     assert_ne!(latest.xsrcmd5, result.xsrcmd5);
+    assert_eq!(result.hops[0].package_id, Some(inner.id));
+    assert_eq!(result.hops[1].package_id, Some(target.id));
+    assert!(result.hops.iter().all(|hop| hop.floating));
+    for hop in &mut result.hops {
+        hop.floating = false;
+    }
     let pinned = fixture
         .expand(&project, &outer, &result.xsrcmd5, None)
         .await;
@@ -443,6 +453,127 @@ async fn expands_and_materializes_two_hops_and_recovers_a_pinned_result() {
     assert_eq!(pinned_first_hop.xsrcmd5, result.xsrcmd5);
     assert_eq!(pinned_first_hop.hops, result.hops);
     assert_eq!(pinned_first_hop.vrev.as_ref().map(VRev::as_str), Some("2"));
+    fixture.pg.close().await;
+}
+
+#[tokio::test]
+async fn nested_service_status_takes_precedence_over_its_broken_link() {
+    let fixture = Fixture::start().await;
+    let project = fixture.project("Demo").await;
+    let target = fixture.package(&project, "target").await;
+    let inner = fixture.package(&project, "inner").await;
+    let outer = fixture.package(&project, "outer").await;
+    let old = fixture
+        .revision(&target, 1, "1", &[("_link", b"malformed link")])
+        .await;
+    fixture
+        .revision(&inner, 1, "1", &[("_link", br#"<link package="target"/>"#)])
+        .await;
+    let top = fixture
+        .revision(&outer, 1, "1", &[("_link", br#"<link package="inner"/>"#)])
+        .await;
+    let mut entries = fixture.tree(&target, &old).await;
+    let mark = mark_service_tree(
+        &project.name,
+        &target.name,
+        1,
+        Some(Rev::new(1)),
+        &mut entries,
+    );
+    let original = tree_digest(&entries);
+    let actor = "tester".parse().expect("valid fixture actor");
+    let plan = ServicePlan::new(vec![ServiceStep {
+        name: "download_files".parse().expect("valid fixture service"),
+        mode: ServiceMode::Default,
+        params: Vec::new(),
+    }])
+    .expect("valid fixture plan");
+    let pool = fixture.db().pool();
+    let mut tx = pool.begin().await.expect("begin service commit");
+    PgSources
+        .put_tree(&mut tx, target.id, &original, &entries)
+        .await
+        .expect("register marked tree");
+    let revision = PgSources
+        .insert_revision(
+            &mut tx,
+            target.id,
+            NewRevision {
+                rev: Rev::new(2),
+                vrev: None,
+                srcmd5: &original,
+                version: None,
+                user_login: &actor,
+                comment: None,
+                request_id: None,
+            },
+            None,
+        )
+        .await
+        .expect("register marked revision");
+    let run_id = services::enqueue(
+        &mut tx,
+        NewRun {
+            package_id: target.id,
+            revision_id: revision.id,
+            mark: &mark,
+            plan: &plan,
+            projects: &[],
+            actor: &actor,
+        },
+    )
+    .await
+    .expect("enqueue service");
+    tx.commit().await.expect("publish service commit");
+
+    let pending = fixture.expand(&project, &outer, &top, None).await;
+    assert_eq!(pending.xsrcmd5, top);
+    assert!(pending.verifymd5.is_none());
+    assert!(pending.error.is_none());
+    let service = pending.service.expect("nested service blocks the link");
+    assert_eq!(service.state, ExpandServiceState::Pending);
+    assert_eq!(service.package, target.name);
+    assert_eq!(service.mark, mark);
+    assert_eq!(pending.hops[1].rev, Some(Rev::new(2)));
+    assert_eq!(pending.hops[1].srcmd5, original);
+
+    let claim = PgTaskQueue::new(fixture.db())
+        .claim(services::QUEUE, 1, Duration::from_secs(60), "runner")
+        .await
+        .expect("claim service")
+        .pop()
+        .expect("one queued service");
+    let mut tx = pool.begin().await.expect("begin service settlement");
+    let run = services::get(&mut tx, RunSelector::Id(run_id))
+        .await
+        .expect("read frozen run")
+        .expect("run exists");
+    services::finish(
+        &mut tx,
+        Receipt {
+            run_id,
+            mark: &mark,
+            plan_digest: &run.plan_digest,
+            task_id: claim.id,
+            attempt: claim.attempt,
+            owner: "runner",
+        },
+        Outcome::Failure(Failure::Verification),
+    )
+    .await
+    .expect("settle terminal failure");
+    tx.commit().await.expect("publish service failure");
+
+    let failed = fixture.expand(&project, &outer, &top, None).await;
+    assert_eq!(failed.hops, pending.hops);
+    assert!(failed.error.is_none());
+    assert!(failed.verifymd5.is_none());
+    let service = failed
+        .service
+        .expect("nested failure precedes link parsing");
+    assert_eq!(service.state, ExpandServiceState::Failed);
+    assert_eq!(service.mark, mark);
+    assert_eq!(service.error.as_deref(), Some("verification"));
     fixture.pg.close().await;
 }
 
@@ -492,7 +623,7 @@ async fn checksum_selected_targets_follow_upstream_vrev() {
     let top = fixture
         .revision(&outer, 1, "3", &[("_link", br#"<link package="linked"/>"#)])
         .await;
-    let unpinned = fixture.expand(&project, &outer, &top, None).await;
+    let mut unpinned = fixture.expand(&project, &outer, &top, None).await;
     assert_eq!(unpinned.error, None);
     assert_eq!(unpinned.vrev.as_ref().map(VRev::as_str), Some("15"));
     let selected = fixture
@@ -500,6 +631,9 @@ async fn checksum_selected_targets_follow_upstream_vrev() {
         .await;
     assert_eq!(selected.error, None);
     assert_eq!(selected.xsrcmd5, unpinned.xsrcmd5);
+    for hop in &mut unpinned.hops {
+        hop.floating = false;
+    }
     assert_eq!(selected.hops, unpinned.hops);
     assert_eq!(selected.vrev.as_ref().map(VRev::as_str), Some("3"));
 
@@ -774,12 +908,14 @@ async fn caches_deterministic_patch_conflicts_but_rechecks_target_access() {
         cached, first,
         "a cached error does not open the original patch"
     );
+    let mut pinned = first.clone();
+    pinned.hops[0].floating = false;
     assert_eq!(
         fixture
             .expand(&project, &client, &first.xsrcmd5, None)
             .await,
-        first,
-        "an expanded error digest recovers its original link metadata",
+        pinned,
+        "an expanded error digest pins the original link target",
     );
 
     let missing = fixture

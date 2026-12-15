@@ -6,9 +6,13 @@ use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use futures_util::{TryStreamExt as _, stream};
+use obsr_model::service::ServiceRunId;
 use obsr_model::types::{
     Attempt, BuildOutcome, FileName, JobId, LeaseId, Md5, MultibuildName, PackageName, ProjectName,
     Prp, Prpa, Rev, Sha256, SrcMd5, VRev,
+};
+use obsr_storage_client::v1::services::{
+    ServiceAttempt, ServiceFinishOutcome, ServiceFinishRequest, ServiceOutputFile,
 };
 use obsr_storage_client::v1::{
     BuildMetaKind, ByteRange, CommitEntry, CommitFile, CommitFiles, CommitRequest, CommitResponse,
@@ -16,8 +20,8 @@ use obsr_storage_client::v1::{
     OBSR_FULL_GENERATION, PackageCommitRequest, PackageCommitResponse, SourceTreeMtimes,
 };
 use obsr_storage_client::{
-    BlobInfo, CatalogFuture, ClientError, ProjectPlacement, ServiceToken, ShardCatalog,
-    ShardEndpoint, ShardId, ShardKind, ShardRouter, StorageClient,
+    BlobInfo, CatalogFuture, ClientError, ProjectPlacement, RunnerClient, ServiceToken,
+    ShardCatalog, ShardEndpoint, ShardId, ShardKind, ShardRouter, StorageClient,
 };
 use reqwest::{Response, StatusCode};
 use serde_json::json;
@@ -37,6 +41,124 @@ const TREE_MTIMES_PATH: &str =
     "/v1/package/home:alice/pkg/trees/5d41402abc4b2a76b9719d911017c592/mtimes";
 const BUILD_META_PATH: &str = "/v1/repo/home:alice/standard/x86_64/_meta/pkg:flavor";
 const WIPE_PATH: &str = "/v1/repo/home:alice/standard/x86_64/_wipe";
+
+#[tokio::test]
+async fn runner_transfers_keep_the_frozen_input_and_use_storage_output_receipts() {
+    const RUN_PATH: &str = "/storage/v1/runner/services/82/91/2";
+    const LINKED: &str = "d41d8cd98f00b204e9800998ecf8427e";
+    let server = MockServer::start().await;
+    let shard = ShardId(12);
+    let fixture = Fixture::new([vec![endpoint(
+        shard.0,
+        &format!("{}/storage/", server.uri()),
+    )]]);
+    fixture.rotate_token("runner-token\n");
+    let runner = RunnerClient::new(
+        ShardRouter::new(fixture.catalog.clone()),
+        ServiceToken::new(fixture.dir.path().join("token")),
+    )
+    .expect("runner client");
+    let attempt = ServiceAttempt {
+        run_id: ServiceRunId::new(82).expect("run ID"),
+        task_id: 91,
+        attempt: Attempt::new(2),
+    };
+    let input = json!({ "srcmd5": MD5, "mark": MD5, "plan_digest": SHA256, "lsrcmd5": LINKED });
+    let stored = json!({ "step": 0, "name": "file", "size": 5, "md5": MD5, "sha256": SHA256 });
+
+    Mock::given(method("GET"))
+        .and(path(format!("{RUN_PATH}/manifest")))
+        .and(header("authorization", "Bearer runner-token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "project": "home:alice", "package": "pkg", "rev": 3, "input": input,
+            "plan": [{
+                "name": "recompress",
+                "params": [{ "name": "compression", "value": "gz" },
+                           { "name": "file", "value": "file" }]
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("{RUN_PATH}/archive")))
+        .and(header("authorization", "Bearer runner-token"))
+        .and(query_param("srcmd5", MD5))
+        .and(query_param("mark", MD5))
+        .and(query_param("plan_digest", SHA256))
+        .and(query_param("lsrcmd5", LINKED))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"070701"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path(format!("{RUN_PATH}/files/0/file")))
+        .and(header("authorization", "Bearer runner-token"))
+        .and(header("content-type", "application/octet-stream"))
+        .and(query_param("srcmd5", MD5))
+        .and(query_param("mark", MD5))
+        .and(query_param("plan_digest", SHA256))
+        .and(query_param("lsrcmd5", LINKED))
+        .and(|request: &wiremock::Request| request.body.as_slice() == b"hello")
+        .respond_with(ResponseTemplate::new(201).set_body_json(&stored))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(format!("{RUN_PATH}/finish")))
+        .and(header("authorization", "Bearer runner-token"))
+        .and(body_json(json!({
+            "project": "home:alice",
+            "package": "pkg",
+            "input": input,
+            "outcome": { "status": "succeeded", "files": [stored] }
+        })))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let manifest = runner.manifest(shard, attempt).await.expect("manifest");
+    assert_eq!(manifest.rev, Rev::new(3));
+    let archive = runner
+        .archive(shard, attempt, &manifest.input)
+        .await
+        .expect("archive response");
+    assert_eq!(
+        archive.bytes().await.expect("archive body").as_ref(),
+        b"070701"
+    );
+    let receipt = runner
+        .upload(
+            shard,
+            attempt,
+            &manifest.input,
+            0,
+            &fixture.name,
+            stream::iter([Ok::<_, io::Error>(Bytes::from_static(b"hello"))]),
+        )
+        .await
+        .expect("output receipt");
+    assert_eq!(
+        receipt,
+        serde_json::from_value::<ServiceOutputFile>(stored).expect("stored file metadata")
+    );
+    runner
+        .finish(
+            shard,
+            attempt,
+            &ServiceFinishRequest {
+                project: manifest.project,
+                package: manifest.package,
+                input: manifest.input,
+                outcome: ServiceFinishOutcome::Succeeded {
+                    files: vec![receipt],
+                },
+            },
+        )
+        .await
+        .expect("finish succeeds");
+}
 
 #[tokio::test]
 async fn commit_can_return_unlisted_staged_files_beyond_the_normal_metadata_limit() {
@@ -873,11 +995,14 @@ async fn expansion_preserves_the_endpoint_prefix_and_returns_link_metadata() {
             hops: vec![LinkHop {
                 project: "upstream".parse().expect("target project"),
                 package: "base".parse().expect("target package"),
+                package_id: None,
+                floating: false,
                 rev: Some(Rev::new(3)),
                 srcmd5: srcmd5.clone(),
                 baserev: Some(srcmd5),
                 missingok: true,
             }],
+            service: None,
             error: None,
         }
     );

@@ -70,24 +70,69 @@ pub(super) async fn expand_tree(
     package: &PackageName,
     request: ExpandRequest,
 ) -> Result<ExpandResponse, ApiError> {
-    let chain = match resolve::chain(state, project, package, &request).await? {
-        Ok(chain) => chain,
-        Err(error) => {
+    let resolved = resolve::chain(state, project, package, &request).await?;
+    finish(state, request.srcmd5, resolved).await
+}
+
+/// Computes the exact pre-service linked tree before the draft revision is inserted.
+pub(super) async fn expand_service_draft(
+    state: &SrcstoreState,
+    project: &ProjectName,
+    package: &PackageName,
+    package_id: i64,
+    srcmd5: &SrcMd5,
+    entries: &[TreeEntry],
+) -> Result<ExpandResponse, ApiError> {
+    let resolved =
+        resolve::draft_chain(state, project, package, package_id, srcmd5, entries).await?;
+    finish(state, srcmd5.clone(), resolved).await
+}
+
+/// Reads a bounded service or link definition and verifies its stored content.
+pub(super) async fn read_plan_blob(
+    state: &SrcstoreState,
+    package: &PackageName,
+    entry: &TreeEntry,
+    limit: u64,
+) -> Result<Option<Vec<u8>>, ApiError> {
+    let workspace = files::Workspace::acquire().await;
+    files::read_blob(state, package, entry, limit, &workspace).await
+}
+
+async fn finish(
+    state: &SrcstoreState,
+    requested: SrcMd5,
+    resolved: resolve::Resolution,
+) -> Result<ExpandResponse, ApiError> {
+    let resolve::Resolution {
+        outcome,
+        hops,
+        service,
+    } = resolved;
+    let chain = match outcome {
+        resolve::Outcome::Ready(chain) => chain,
+        resolve::Outcome::LinkError(error) => {
             return Ok(ExpandResponse {
-                xsrcmd5: request.srcmd5,
+                xsrcmd5: requested,
                 vrev: None,
                 verifymd5: None,
-                hops: Vec::new(),
+                hops,
+                service,
                 error: Some(error),
             });
         }
+        resolve::Outcome::ServiceBlocked(service) => {
+            return Ok(ExpandResponse {
+                xsrcmd5: requested,
+                vrev: None,
+                verifymd5: None,
+                hops,
+                service: Some(service),
+                error: None,
+            });
+        }
     };
-    let resolve::Chain {
-        links,
-        leaf,
-        hops,
-        vrev,
-    } = chain;
+    let resolve::Chain { links, leaf, vrev } = chain;
     let mut digest = leaf.srcmd5;
     let mut steps = Vec::with_capacity(links.len());
     for resolve::ResolvedLink {
@@ -133,6 +178,7 @@ pub(super) async fn expand_tree(
         vrev,
         verifymd5,
         hops,
+        service,
         error,
     })
 }
@@ -278,9 +324,7 @@ fn pseudo(kind: PseudoEntry, digest: &SrcMd5) -> TreeEntry {
 
 fn digest_marker(entries: &[TreeEntry], kind: PseudoEntry) -> Option<SrcMd5> {
     entries.iter().find_map(|entry| match entry {
-        TreeEntry::Pseudo { kind: found, md5 } if *found == kind => {
-            Some(SrcMd5::try_from(md5.as_str()).expect("an MD5 is a valid source checksum"))
-        }
+        TreeEntry::Pseudo { kind: found, md5 } if *found == kind => Some(md5.clone().into()),
         _ => None,
     })
 }

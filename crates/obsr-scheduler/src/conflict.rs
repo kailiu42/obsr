@@ -22,6 +22,8 @@ pub enum ConflictCause {
     Meta,
     /// Configuration, visibility, or signing policy changed during the check.
     Policy,
+    /// The source revision or floating expansion changed during the check.
+    Source,
     /// Another build state conflict occurred.
     Other,
 }
@@ -38,6 +40,7 @@ impl ConflictCause {
             Self::Wipe => "wipe",
             Self::Meta => "meta",
             Self::Policy => "policy",
+            Self::Source => "source",
             Self::Other => "other",
         }
     }
@@ -204,6 +207,7 @@ mod tests {
             (ConflictCause::Wipe, "wipe"),
             (ConflictCause::Meta, "meta"),
             (ConflictCause::Policy, "policy"),
+            (ConflictCause::Source, "source"),
             (ConflictCause::Other, "other"),
         ] {
             assert_eq!(cause.as_str(), label);

@@ -12,7 +12,7 @@ use crate::{
     jobs::Writer,
     meta::{Compared, MetaBatch, MetaRequest, MetaSnapshot, Metadata, QuickChecks},
     policy::{self, PackageSigning, ResolvedKey},
-    sources::{Prepared, SetupError, Sources},
+    sources::{Prepared, SetupError, Sources, base_name},
 };
 use anyhow::{Context, Result, anyhow, bail};
 use obsr_buildrecipe::prjconf::{
@@ -538,13 +538,28 @@ impl Checker {
             let key = ResolvedKey::read(&mut conn, &target.project).await?;
             (jobs, key)
         };
-        let prepared = match self.sources.prepare(&self.pool, target, &path).await {
+        let mut prepared = match self.sources.prepare(&self.pool, target, &path).await {
             Ok(v) => v,
             Err(e) if e.is::<SetupError>() => {
                 return self.broken(epoch, target, old, e.to_string()).await;
             }
             Err(e) => return Err(e),
         };
+        if let Some(old) = old {
+            for name in old.packstatus.packages.keys() {
+                if !prepared.packages.contains_key(name)
+                    && let Ok(base) = base_name(name)
+                    && let Some(package) = prepared
+                        .packages
+                        .get(base)
+                        .filter(|package| package.service_unavailable())
+                {
+                    // Keep known flavors blocked/broken without looking at
+                    // the preceding tree or prematurely wiping their binaries.
+                    prepared.packages.insert(name.clone(), package.clone());
+                }
+            }
+        }
         let (prepared, expanded) = tokio::task::spawn_blocking(move || {
             let result = expand(&prepared);
             (prepared, result)
@@ -592,6 +607,16 @@ impl Checker {
             deps: dependencies(&expanded, &path, states),
         };
         let (mut result, compared) = evaluation.decide(self, now).await?;
+        let job_sources = self
+            .sources
+            .job_sources(
+                result
+                    .decisions
+                    .iter()
+                    .filter(|(_, decision)| matches!(decision, Decision::Build(_)))
+                    .map(|(name, _)| (name, &prepared.packages[name])),
+            )
+            .await?;
         // Packstatus is ordered, so the wipe list is also binary-searchable.
         let mut obsolete = Vec::new();
         if let Some(old) = old {
@@ -630,6 +655,10 @@ impl Checker {
         }
         let mut tx = self.pool.begin().await?;
         epoch.fence(&mut tx).await?;
+        if let Err(error) = job_sources.lock(&mut tx).await {
+            self.invalidate_links();
+            return Err(error);
+        }
         let current = list_target_jobs(&mut tx, &target.target).await?;
         // Dispatch, start and completion do not invalidate a scheduling
         // decision. A settled job may disappear; its outbox event queues a
@@ -688,6 +717,10 @@ impl Checker {
                         PackageCode::Disabled | PackageCode::Excluded | PackageCode::Locked => true,
                         PackageCode::Blocked | PackageCode::Broken | PackageCode::Unresolvable => {
                             job.state == BuildJobState::Scheduled
+                                || prepared
+                                    .packages
+                                    .get(name)
+                                    .is_some_and(|package| package.service_unavailable())
                         }
                         _ => prepared
                             .packages

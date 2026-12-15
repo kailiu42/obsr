@@ -39,6 +39,8 @@ mod concurrency;
 mod packages;
 #[path = "source_service/projects.rs"]
 mod projects;
+#[path = "source_service/services.rs"]
+mod services;
 
 fn checked_options(user: &Login, mode: DeleteMode) -> DeleteOptions<'_> {
     DeleteOptions {
