@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (\n                   SELECT 1 FROM packages WHERE project_id = $1 AND deleted_at IS NULL\n               ) AS \"has_live_packages!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "has_live_packages!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "9f64cff23b6ce56e37a8c72cee3b943a3f00e30794ba6f8fc33e01b2ae7897d2"
+}
