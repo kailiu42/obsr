@@ -364,6 +364,16 @@ impl SourceService for BackendSourceService {
         Box::pin(metadata::delete_project(&self.db, project))
     }
 
+    fn delete_project_if_empty<'a>(
+        &'a self,
+        project_id: i64,
+        project: &'a ProjectName,
+    ) -> SourceFuture<'a, ()> {
+        Box::pin(metadata::delete_project_if_empty(
+            &self.db, project_id, project,
+        ))
+    }
+
     fn delete_project_checked<'a>(
         &'a self,
         project: &'a ProjectName,

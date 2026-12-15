@@ -10,6 +10,196 @@ use serde_json::{Value, json};
 use super::*;
 
 #[tokio::test]
+async fn delete_project_if_empty_archives_project_with_only_archived_and_inherited_packages() {
+    let (fixture, shard, service) = setup().await;
+    let db = fixture.db();
+    let project: ProjectName = "Target".parse().expect("target project");
+    let base = "Base".parse().expect("linked project");
+    let retired = "retired".parse().expect("archived package");
+    let inherited = "inherited".parse().expect("linked package");
+    let author = "author".parse().expect("fixture author");
+    let plain = PackageMetaSpec::default();
+
+    create_project(
+        service.as_ref(),
+        &base,
+        &ProjectMetaSpec::default(),
+        &author,
+    )
+    .await;
+    let inherited_id = create_package(service.as_ref(), &base, &inherited, &plain, &author).await;
+    let project_id = create_project(
+        service.as_ref(),
+        &project,
+        &ProjectMetaSpec {
+            links: vec![link(&base)],
+            ..Default::default()
+        },
+        &author,
+    )
+    .await;
+    create_package(service.as_ref(), &project, &retired, &plain, &author).await;
+    service
+        .delete_package(&project, &retired)
+        .await
+        .expect("archive the only local package");
+
+    let before = checkpoint(db).await;
+    service
+        .delete_project_if_empty(project_id, &project)
+        .await
+        .expect("neither an archived nor an inherited package makes the project nonempty");
+    let target = service
+        .list_projects(Visibility::IncludeDeleted)
+        .await
+        .expect("list projects including history")
+        .into_iter()
+        .find(|row| row.id == project_id)
+        .expect("deletion keeps the original project record");
+    assert!(target.deleted_at.is_some(), "the project must be archived");
+    let base_packages = service
+        .list_packages(&base, Visibility::Live)
+        .await
+        .expect("list live packages in linked project");
+    assert!(
+        base_packages.iter().any(|row| row.id == inherited_id),
+        "the inherited package must remain live in its own project"
+    );
+    assert_changes(db, before, &[event(project.as_str(), None, "deleted")], &[]).await;
+
+    let after = checkpoint(db).await;
+    let error = service
+        .delete_project_if_empty(project_id, &project)
+        .await
+        .expect_err("an archived project cannot be deleted again");
+    assert_eq!(error.kind, SourceErrorKind::NotFound);
+    assert_eq!(error.code, "unknown_project");
+    assert_changes(db, after, &[], &[]).await;
+
+    drop(service);
+    drop(shard);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn delete_project_if_empty_requires_matching_live_id_and_name() {
+    let (fixture, shard, service) = setup().await;
+    let db = fixture.db();
+    let project = "Target".parse().expect("target project");
+    let other = "Other".parse().expect("other live project");
+    let author = "author".parse().expect("fixture author");
+    let spec = ProjectMetaSpec::default();
+    let id = create_project(service.as_ref(), &project, &spec, &author).await;
+    create_project(service.as_ref(), &other, &spec, &author).await;
+    let projects = service
+        .list_projects(Visibility::IncludeDeleted)
+        .await
+        .expect("list the original project records");
+
+    let before = checkpoint(db).await;
+    for (id, name) in [(id, &other), (i64::MAX, &project)] {
+        let error = service
+            .delete_project_if_empty(id, name)
+            .await
+            .expect_err("the ID and name must identify the same live project");
+        assert_eq!(error.kind, SourceErrorKind::NotFound, "{id}/{name}");
+        assert_eq!(error.code, "unknown_project", "{id}/{name}");
+    }
+    assert_eq!(
+        service
+            .list_projects(Visibility::IncludeDeleted)
+            .await
+            .expect("list project records after rejected deletions"),
+        projects
+    );
+    assert_changes(db, before, &[], &[]).await;
+
+    drop(service);
+    drop(shard);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn delete_project_if_empty_does_not_delete_same_name_replacement() {
+    let (fixture, shard, service) = setup().await;
+    let db = fixture.db();
+    let project = "Target".parse().expect("target project");
+    let author = "author".parse().expect("fixture author");
+    let spec = ProjectMetaSpec::default();
+    let old_id = create_project(service.as_ref(), &project, &spec, &author).await;
+    service
+        .delete_project(&project)
+        .await
+        .expect("archive the original project");
+    let replacement_id = create_project(service.as_ref(), &project, &spec, &author).await;
+    assert_ne!(old_id, replacement_id, "the replacement is a new project");
+
+    let before = checkpoint(db).await;
+    let error = service
+        .delete_project_if_empty(old_id, &project)
+        .await
+        .expect_err("an archived ID cannot delete the live replacement");
+    assert_eq!(error.kind, SourceErrorKind::NotFound);
+    assert_eq!(error.code, "unknown_project");
+    let live = service
+        .list_projects(Visibility::Live)
+        .await
+        .expect("list live projects after the rejected deletion");
+    assert!(
+        live.iter().any(|row| row.id == replacement_id),
+        "the same-name replacement must remain live"
+    );
+    assert_changes(db, before, &[], &[]).await;
+
+    drop(service);
+    drop(shard);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn delete_project_if_empty_rolls_back_when_deleted_event_is_rejected() {
+    let (fixture, shard, service) = setup().await;
+    let db = fixture.db();
+    let project = "Target".parse().expect("target project");
+    let author = "author".parse().expect("fixture author");
+    let id = create_project(
+        service.as_ref(),
+        &project,
+        &ProjectMetaSpec::default(),
+        &author,
+    )
+    .await;
+    sqlx::query(
+        "ALTER TABLE events ADD CONSTRAINT reject_project_deleted
+         CHECK (NOT (kind = 'project.changed' AND payload ->> 'change' = 'deleted'))",
+    )
+    .execute(db.pool())
+    .await
+    .expect("reject only project deletion events in this test database");
+
+    let before = checkpoint(db).await;
+    let error = service
+        .delete_project_if_empty(id, &project)
+        .await
+        .expect_err("a failed event write must abort the deletion");
+    assert_eq!(error.kind, SourceErrorKind::Internal);
+    assert_eq!(error.code, "internal_error");
+    let live = service
+        .list_projects(Visibility::Live)
+        .await
+        .expect("list live projects after rollback");
+    assert!(
+        live.iter().any(|row| row.id == id),
+        "event write failure must leave the original project live"
+    );
+    assert_changes(db, before, &[], &[]).await;
+
+    drop(service);
+    drop(shard);
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn checked_project_delete_prioritizes_external_devel_in_both_modes() {
     let (fixture, shard, service) = setup().await;
     let db = fixture.db();
@@ -721,7 +911,7 @@ fn event(project: &str, package: Option<&str>, change: &str) -> (&'static str, i
     }
 }
 
-async fn assert_changes(
+pub(super) async fn assert_changes(
     db: &Db,
     (event_before, revision_before): (i64, i64),
     expected_events: &[(&str, i16, Value)],

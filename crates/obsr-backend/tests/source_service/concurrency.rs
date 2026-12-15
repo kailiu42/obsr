@@ -7,6 +7,7 @@ use obsr_db::source::projects::{PgProjects, ProjectRepository};
 use sqlx::{PgPool, PgTransaction};
 use tokio::time::{sleep, timeout};
 
+use super::projects::{assert_changes, checkpoint};
 use super::*;
 
 const DEADLINE: Duration = Duration::from_secs(5);
@@ -64,6 +65,113 @@ async fn backend_pid(tx: &mut PgTransaction<'_>) -> i32 {
         .fetch_one(&mut **tx)
         .await
         .expect("read backend PID")
+}
+
+#[tokio::test]
+async fn empty_project_delete_sees_package_created_by_waited_on_writer() {
+    assert_pending_package_blocks_empty_project_delete(PackageWrite::Create).await;
+}
+
+#[tokio::test]
+async fn empty_project_delete_sees_package_restored_by_waited_on_writer() {
+    assert_pending_package_blocks_empty_project_delete(PackageWrite::Restore).await;
+}
+
+enum PackageWrite {
+    Create,
+    Restore,
+}
+
+async fn assert_pending_package_blocks_empty_project_delete(write: PackageWrite) {
+    let f = Fixture::start().await;
+    let db = f.db.db();
+    let project = "EmptyTarget".parse().expect("project name");
+    let package = "private-race-package".parse().expect("package name");
+    let project_id = f
+        .service
+        .create_project(
+            &project,
+            meta_update(&ProjectMetaSpec::default(), b"<project/>", &f.user),
+        )
+        .await
+        .expect("create empty target project")
+        .id;
+
+    let archived_id = match write {
+        PackageWrite::Create => None,
+        PackageWrite::Restore => {
+            let mut tx = db.pool().begin().await.expect("begin archive setup");
+            let archived = PgPackages
+                .create(&mut tx, project_id, &package)
+                .await
+                .expect("seed package to archive");
+            PgPackages
+                .soft_delete(&mut tx, archived.id)
+                .await
+                .expect("archive package");
+            tx.commit().await.expect("commit archive setup");
+            Some(archived.id)
+        }
+    };
+
+    let before = checkpoint(db).await;
+    let mut writer = db.pool().begin().await.expect("begin package writer");
+    let package_id = if let Some(id) = archived_id {
+        PgPackages
+            .undelete(&mut writer, id)
+            .await
+            .expect("restore package without committing");
+        id
+    } else {
+        PgPackages
+            .create(&mut writer, project_id, &package)
+            .await
+            .expect("create package without committing")
+            .id
+    };
+    assert!(
+        f.service
+            .list_packages(&project, Visibility::Live)
+            .await
+            .expect("list committed live packages")
+            .is_empty(),
+        "the project must have no visible live packages until the writer commits"
+    );
+
+    let delete = f.service.delete_project_if_empty(project_id, &project);
+    let error = commit_writer_before_delete(writer, delete)
+        .await
+        .expect_err("the committed live package must prevent project deletion");
+    assert_eq!(error.kind, SourceErrorKind::Conflict, "{error}");
+    assert_eq!(error.code, "project_not_empty", "{error}");
+    assert!(
+        !error.summary.contains(package.as_str()),
+        "the conflict must not disclose the package name: {error}"
+    );
+
+    {
+        let mut conn = db.pool().acquire().await.expect("read committed rows");
+        let live_project = PgProjects
+            .get_by_name(&mut conn, &project)
+            .await
+            .expect("read project")
+            .expect("the project must remain live");
+        assert_eq!(
+            live_project.id, project_id,
+            "the original project must remain"
+        );
+        let live_package = PgPackages
+            .get_by_name(&mut conn, project_id, &package)
+            .await
+            .expect("read package")
+            .expect("the committed package must remain live");
+        assert_eq!(
+            live_package.id, package_id,
+            "the committed package must remain"
+        );
+    }
+    assert_changes(db, before, &[], &[]).await;
+    f.close().await;
 }
 
 #[tokio::test]
@@ -227,26 +335,34 @@ async fn assert_restored_devel(mode: DeleteMode) {
 
 async fn assert_restore_blocks(
     db: &Db,
-    mut restore: PgTransaction<'_>,
-    mut delete: obsr_backend::source::SourceFuture<'_, ()>,
+    restore: PgTransaction<'_>,
+    delete: obsr_backend::source::SourceFuture<'_, ()>,
     code: &str,
 ) {
-    let before = projects::checkpoint(db).await;
-    let pid = backend_pid(&mut restore).await;
-    let result = timeout(DEADLINE, async {
+    let before = checkpoint(db).await;
+    let error = commit_writer_before_delete(restore, delete)
+        .await
+        .expect_err("restored live reference must prevent deletion");
+    assert_eq!(error.kind, SourceErrorKind::BadRequest);
+    assert_eq!(error.code, code);
+    assert_changes(db, before, &[], &[]).await;
+}
+
+async fn commit_writer_before_delete(
+    mut writer: PgTransaction<'_>,
+    mut delete: obsr_backend::source::SourceFuture<'_, ()>,
+) -> Result<(), SourceServiceError> {
+    timeout(DEADLINE, async {
+        let pid = backend_pid(&mut writer).await;
         tokio::select! {
-            result = &mut delete => panic!("delete bypassed pending restore: {result:?}"),
-            _ = blocked_backend(&mut restore, pid) => {}
+            result = &mut delete => panic!("delete bypassed the pending writer: {result:?}"),
+            _ = blocked_backend(&mut writer, pid) => {}
         }
-        restore.commit().await.expect("commit restore");
+        writer.commit().await.expect("commit writer");
         delete.await
     })
     .await
-    .expect("delete waited for restore");
-    let error = result.expect_err("restored live reference must prevent deletion");
-    assert_eq!(error.kind, SourceErrorKind::BadRequest);
-    assert_eq!(error.code, code);
-    assert_eq!(projects::checkpoint(db).await, before);
+    .expect("observe the delete waiting and finish it after the writer commits")
 }
 
 async fn run_in_lock_order(
@@ -287,15 +403,14 @@ async fn run_in_lock_order(
 
 async fn blocked_backend(gate: &mut PgTransaction<'_>, blocker_pid: i32) -> i32 {
     loop {
-        // Inspect actual lock dependencies on the gate connection; the
-        // metadata writer and checked delete use separate connections.
+        // Inspect actual lock dependencies without releasing the gate.
         if let Some(pid) = sqlx::query_scalar(
             "SELECT pid FROM pg_locks WHERE NOT granted AND $1 = ANY(pg_blocking_pids(pid))",
         )
         .bind(blocker_pid)
         .fetch_optional(&mut **gate)
         .await
-        .expect("inspect the metadata lock wait")
+        .expect("inspect PostgreSQL lock waits")
         {
             return pid;
         }
