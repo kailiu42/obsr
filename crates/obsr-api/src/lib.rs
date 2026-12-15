@@ -5,6 +5,7 @@
 //!
 //! RFC-0001 §§4, 12–13; OBSR-11 and OBSR-24 through OBSR-28.
 
+mod aead;
 mod app;
 pub mod auth;
 pub mod authz;
@@ -16,6 +17,7 @@ mod middleware;
 mod routes;
 mod signing;
 mod source;
+mod trigger;
 mod ui;
 mod xml;
 

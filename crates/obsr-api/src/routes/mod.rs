@@ -6,6 +6,8 @@ pub(crate) mod keys;
 mod person;
 pub(crate) mod projects;
 mod published;
+mod tokens;
+pub(crate) mod trigger;
 pub(crate) mod worker;
 
 pub(crate) use instance::architecture_catalog;
@@ -21,6 +23,7 @@ use crate::error::ApiError;
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
         .merge(instance::router())
+        .merge(tokens::router())
         .merge(projects::router())
         .merge(keys::router())
         .merge(files::router())

@@ -1,10 +1,7 @@
 use std::iter;
 
 use anyhow::{Context, Result, anyhow, ensure};
-use aws_lc_rs::{
-    aead::{AES_256_GCM, Aad, NONCE_LEN, Nonce, RandomizedNonceKey},
-    rand,
-};
+use aws_lc_rs::rand;
 use base64::{
     Engine,
     engine::general_purpose::{
@@ -12,6 +9,8 @@ use base64::{
     },
 };
 use sha2::{Digest, Sha256};
+
+use crate::aead::{self, NONCE_LEN, TAG_LEN};
 
 const TOKEN_LEN: usize = 32;
 const ENCODED_TOKEN_LEN: usize = 43;
@@ -47,7 +46,7 @@ pub(super) fn hash(value: &str) -> [u8; TOKEN_LEN] {
 #[derive(Debug)]
 struct Key {
     id: [u8; KEY_ID_LEN],
-    cipher: RandomizedNonceKey,
+    cipher: aead::Key,
 }
 
 impl Key {
@@ -63,7 +62,7 @@ impl Key {
 
         let mut id = [0; KEY_ID_LEN];
         id.copy_from_slice(&Sha256::digest(bytes)[..KEY_ID_LEN]);
-        let cipher = RandomizedNonceKey::new(&AES_256_GCM, &bytes)
+        let cipher = aead::Key::new(&bytes)
             .map_err(|_| anyhow!("could not initialize session encryption key"))?;
         Ok(Self { id, cipher })
     }
@@ -107,16 +106,16 @@ impl KeyRing {
 
     pub(super) fn seal(&self, label: &[u8], row: &[u8; TOKEN_LEN], value: &str) -> Result<Vec<u8>> {
         let key = &self.current;
-        let mut sealed = Vec::with_capacity(HEADER_LEN + value.len() + AES_256_GCM.tag_len());
+        let mut sealed = Vec::with_capacity(HEADER_LEN + value.len() + TAG_LEN);
         sealed.push(VERSION);
         sealed.extend_from_slice(&key.id);
         sealed.resize(HEADER_LEN, 0);
         sealed.extend_from_slice(value.as_bytes());
         let (nonce, tag) = key
             .cipher
-            .seal_in_place_separate_tag(aad(label, row), &mut sealed[HEADER_LEN..])
+            .seal(&aad(label, row), &mut sealed[HEADER_LEN..])
             .map_err(|_| anyhow!("could not seal session data"))?;
-        sealed[NONCE_OFFSET..HEADER_LEN].copy_from_slice(nonce.as_ref());
+        sealed[NONCE_OFFSET..HEADER_LEN].copy_from_slice(&nonce);
         sealed.extend_from_slice(tag.as_ref());
         Ok(sealed)
     }
@@ -134,10 +133,7 @@ impl KeyRing {
         let (nonce, encrypted) = payload
             .split_first_chunk::<NONCE_LEN>()
             .context("truncated sealed session nonce")?;
-        ensure!(
-            encrypted.len() >= AES_256_GCM.tag_len(),
-            "truncated sealed session data"
-        );
+        ensure!(encrypted.len() >= TAG_LEN, "truncated sealed session data");
         let key = self
             .keys()
             .find(|key| key.id == header[1..])
@@ -145,11 +141,7 @@ impl KeyRing {
         let mut plaintext = encrypted.to_vec();
         let opened = key
             .cipher
-            .open_in_place(
-                Nonce::assume_unique_for_key(*nonce),
-                aad(label, row),
-                &mut plaintext,
-            )
+            .open(&aad(label, row), *nonce, &mut plaintext)
             .map_err(|_| anyhow!("could not authenticate sealed session data"))?;
         let len = opened.len();
         plaintext.truncate(len);
@@ -157,11 +149,11 @@ impl KeyRing {
     }
 }
 
-fn aad(label: &[u8], row: &[u8; TOKEN_LEN]) -> Aad<Vec<u8>> {
+fn aad(label: &[u8], row: &[u8; TOKEN_LEN]) -> Vec<u8> {
     let mut data = Vec::with_capacity(label.len() + row.len());
     data.extend_from_slice(label);
     data.extend_from_slice(row);
-    Aad::from(data)
+    data
 }
 
 #[cfg(test)]

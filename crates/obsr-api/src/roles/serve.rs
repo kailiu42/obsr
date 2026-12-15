@@ -74,6 +74,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         .with_published(builds.clone())
         .with_workers(builds.clone())
         .with_repository_uploads(builds);
+    api.check_trigger_keys().await?;
     if let Some(buildinfo) = config.buildinfo {
         let buildinfo = BuildInfoService::new(buildinfo.endpoints, BUILDINFO_CLIENT_TOKEN)
             .context("configure buildinfo schedulers")?;

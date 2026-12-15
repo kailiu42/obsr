@@ -23,9 +23,14 @@ use std::{fmt, future::Future, sync::Arc, time::Duration};
 use moka::future::Cache as LocalCache;
 use obsr_db::config::{Configuration, ConfigurationRepository, PgConfiguration};
 use obsr_db::redis::Redis;
+use obsr_db::source::{
+    meta::RepositorySpec,
+    packages::Package,
+    projects::{PgProjects, Project, ProjectError, ProjectRepository},
+};
 use obsr_model::types::{PackageName, ProjectName};
 use serde::{Serialize, de::DeserializeOwned};
-use sqlx::{PgPool, PgTransaction};
+use sqlx::{PgConnection, PgPool, PgTransaction};
 use uuid::Uuid;
 
 use crate::{auth::Principal, error::ApiError};
@@ -72,6 +77,67 @@ impl Subject {
         self.facts
             .as_ref()
             .is_some_and(|facts| !facts.suspended && permission::is_admin(facts))
+    }
+
+    /// Loads policy facts by stable owner ID after admission has locked the account.
+    pub(crate) async fn for_owner(conn: &mut PgConnection, owner_id: i64) -> Result<Self, Denial> {
+        let facts = store::subject_by_id(conn, owner_id)
+            .await
+            .map_err(|_| Denial::Unavailable)?
+            .filter(|facts| !facts.suspended)
+            .ok_or(Denial::InactiveUser)?;
+        Ok(Self {
+            facts: Some(Arc::new(facts)),
+            generation: None,
+        })
+    }
+
+    /// Loads policy and configured repositories for a project already locked in `tx`.
+    pub(crate) async fn project_in(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        project: Project,
+    ) -> Result<(ProjectScope<'_>, Vec<RepositorySpec>), Denial> {
+        let mut meta = PgProjects
+            .load_meta(tx, project.id)
+            .await
+            .map_err(|error| match error {
+                ProjectError::NotFound => Denial::UnknownProject(project.name.clone()),
+                _ => Denial::Unavailable,
+            })?
+            .children;
+        let repositories = std::mem::take(&mut meta.repositories);
+        let target = store::project_facts(project, meta);
+        if !policy::visible(self, &target) {
+            return Err(Denial::UnknownProject(target.name));
+        }
+        let mut chain = Vec::new();
+        // Ancestor roles can grant modification rights. Keep their metadata
+        // stable until admission commits, just like the target's metadata.
+        for parent in ancestor_names(&target.name) {
+            if let Some(facts) = store::locked_ancestor(tx, &parent)
+                .await
+                .map_err(|_| Denial::Unavailable)?
+            {
+                chain.push(facts);
+            }
+        }
+        chain.insert(0, target);
+        Ok((ProjectScope::new(self, chain), repositories))
+    }
+}
+
+impl<'subject> ProjectScope<'subject> {
+    /// Loads the policy of the package already locked in the project's transaction.
+    pub(crate) async fn package_in(
+        self,
+        conn: &mut PgConnection,
+        package: Package,
+    ) -> Result<PackageScope<'subject>, Denial> {
+        let facts = store::load_package(conn, package)
+            .await
+            .map_err(|_| Denial::Unavailable)?;
+        Ok(PackageScope::from_project(self, facts))
     }
 }
 
@@ -271,12 +337,8 @@ impl Authz {
         name: &ProjectName,
         chain: &mut Vec<ProjectFacts>,
     ) -> Result<(), Denial> {
-        let mut prefix = name.as_str();
-        while let Some((parent, _)) = prefix.rsplit_once(':') {
-            prefix = parent;
-            if let Ok(parent) = prefix.parse()
-                && let Some(facts) = self.project_facts(subject, &parent).await?
-            {
+        for parent in ancestor_names(name) {
+            if let Some(facts) = self.project_facts(subject, &parent).await? {
                 chain.push(facts);
             }
         }
@@ -300,4 +362,8 @@ impl Authz {
         self.0.cache.put(generation, &key, &facts).await;
         Ok(facts)
     }
+}
+
+fn ancestor_names(name: &ProjectName) -> impl Iterator<Item = ProjectName> + use<'_> {
+    name.parents().filter_map(|prefix| prefix.parse().ok())
 }
