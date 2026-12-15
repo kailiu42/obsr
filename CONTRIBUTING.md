@@ -255,17 +255,20 @@ or a session pooler, not a transaction pooler.
    task ID was scanned. Queuing a request does not count as completion.
    All counts are progress observations, not a readiness check: a new HEAD
    or snapshot can appear behind the cursor even when `Pending` is zero.
-4. Deploy the projection consumers and let them process the queue. Run
-   another backfill sweep to pick up changes behind the checkpoint or retry
-   a failed request that has no completion marker.
+4. Deploy `srcstore` and `publisher` on all configured shards and let them
+   process the queue. Run another backfill sweep to pick up changes behind
+   the checkpoint or retry a failed request that has no completion marker.
+   If a legacy snapshot lacks verifiable producer identity, the publisher
+   requests republication. If that still cannot establish provenance,
+   rebuild and publish the affected packages before retrying the sweep.
 5. For cutover, pause and drain writes that change source HEADs, publication
    pointers or which objects are live. Keep projection consumers running.
    With a single backfill operator, finish any interrupted sweep, then run
    `search backfill` again from the beginning. If anything is pending, let
    consumers complete it and repeat full sweeps until one started and
    finished under the write pause reports `Pending: 0`. Only then enable
-   search readers and live producers, and resume writes. If writes resume
-   early, repeat this cutover before exposing volume-backed results.
+   search readers and resume writes. If writes resume early, repeat this
+   cutover before exposing volume-backed results.
 
 ## Observability
 

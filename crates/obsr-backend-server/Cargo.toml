@@ -29,6 +29,8 @@ obsr-signer.workspace = true
 obsr-source.workspace = true
 obsr-storage-client = { workspace = true, features = ["server", "sign"] }
 obsr-telemetry.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 sqlx.workspace = true
 tokio = { workspace = true, features = ["fs", "signal", "sync"] }
 tokio-util.workspace = true
@@ -42,7 +44,6 @@ obsr-db = { workspace = true, features = ["testing"] }
 obsr-storage-client = { workspace = true, features = ["buildinfo"] }
 rcgen.workspace = true
 rustls.workspace = true
-serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 testcontainers-modules.workspace = true

@@ -119,6 +119,24 @@ module publish_test {
       and latest.last.pub.pgPolicy == 1 and latest.last.pub.current > pending.last.pub.current
       and not(latest.last.pub.pending))
   }
+  run projectionRequiredForBothPolicyPathsTest = {
+    val requests = [publishedOne.concat(signedImport(2)), publishedOne.append(policyChange)]
+    assert(requests.foldl(true, (ok, path) => {
+      val incomplete = path.concat(sealAt(2)).append(at("SwitchIncomplete", 2))
+      val retry = incomplete.concat(sealAt(1)).append(at("Switch", 1))
+      val failed = replay(TLC, incomplete)
+      val switched = replay(TLC, retry)
+      val recovered = replay(TLC, retry.concat(seqFor(1, ["CrashPub", "RestartPub", "RecoverPub"])))
+      val bypassed = replay(broken("switch_without_projection"), incomplete)
+      ok and good(failed) and failed.last.pub.status == "failed" and failed.last.pub.pending
+        and failed.last.pub.pg == 1 and failed.last.pub.current == 1
+        and not(failed.last.pub.snapshots.get(3).projected)
+        and good(switched) and switched.last.pub.pg == 5 and switched.last.pub.current == 1
+        and switched.last.pub.snapshots.get(5).projected
+        and good(recovered) and recovered.last.pub.pg == 5 and recovered.last.pub.current == 5
+        and bypassed.legal and not(ps1(bypassed.last.pub))
+    }))
+  }
   run withdrawnSourceLeavesNoCompanionTest = {
     val t = replay(TLC, orphanCompanion.concat(seqFor(2, ["Meta", "SignMeta", "Seal", "Switch", "Flip"])))
     val dir = t.last.pub.snapshots.get(t.last.pub.current)

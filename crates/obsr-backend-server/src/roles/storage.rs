@@ -38,7 +38,7 @@ use tokio::time::{self, Instant, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
 use super::storage_metrics::StorageMetrics;
-use super::{heartbeat, repostore};
+use super::{heartbeat, repostore, search};
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(5);
 const POSTGRES_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
@@ -311,8 +311,15 @@ async fn serve(
                 });
                 result
             } else {
-                if let Some(state) = source {
-                    maintain_services(&state, &dependencies.db, &service_shutdown).await;
+                if let Some((state, shard)) = source {
+                    tokio::join!(
+                        maintain_services(&state, &dependencies.db, &service_shutdown),
+                        search::run(
+                            &dependencies.db,
+                            search::Volume::Source(shard, state.clone()),
+                            &service_shutdown,
+                        ),
+                    );
                 }
                 Ok(())
             }
@@ -350,7 +357,7 @@ struct RunningStorage {
     router: Router,
     dependencies: Dependencies,
     repository: Option<(Repostore, SignClient)>,
-    source: Option<SrcstoreState>,
+    source: Option<(SrcstoreState, ShardId)>,
 }
 
 struct Dependencies {
@@ -432,7 +439,7 @@ async fn initialize(
             (
                 obsr_source::srcstore::router(state.clone()),
                 None,
-                Some(state),
+                Some((state, id)),
             )
         }
         StorageRole::Repository(signer) => {

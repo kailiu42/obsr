@@ -15,8 +15,11 @@ use obsr_db::publish::{
     PgPublishWithdrawals, PublishInputs, PublishState, PublishWithdrawalRepository as _,
     PublishedRepo,
 };
+use obsr_db::search::query::{Details, PgSearch};
 use obsr_db::source::meta::FlagSpec;
 use obsr_db::source::packages::{PackageMetaSpec, PackageRepository as _, PgPackages};
+use obsr_db::source::projects::ProjectViewer;
+use obsr_model::search::{Page, Predicate, Resource};
 use obsr_model::types::{FlagKind, FlagState, MultibuildName, RepoStateCode, Sha256};
 use obsr_publisher::{Publisher, testing};
 use obsr_storage_client::sign::testing::{Fault, TestSigner};
@@ -323,6 +326,62 @@ async fn assert_preserved(f: &Fixture, row: &PublishedRepo, snapshot: &Path) -> 
 }
 
 #[tokio::test]
+async fn published_version_order_survives_carrying_a_debian_build() -> Result<()> {
+    let f = Fixture::start().await?;
+    let make = |version: &str| deb(&CONTROL.replace("1:2.10-3", version));
+    let old = make("2-9")?;
+    f.replace(
+        X86,
+        1,
+        &[("hello-extra_2-9_all.deb", &old)],
+        RepoStateCode::Finished,
+    )
+    .await?;
+    checkpoint(&f, None).await?;
+    f.publisher.publish(f.id, None).await?;
+
+    let latest = make("10-1")?;
+    let prerelease = make("10~rc1-99")?;
+    f.replace(X86, 2, &[], RepoStateCode::Building).await?;
+    f.replace(
+        ARM,
+        2,
+        &[
+            ("hello-extra_10-1_all.deb", &latest),
+            ("hello-extra_10~rc1-99_all.deb", &prerelease),
+        ],
+        RepoStateCode::Finished,
+    )
+    .await?;
+    checkpoint(&f, None).await?;
+    f.publisher.publish(f.id, None).await?;
+    let page = PgSearch::search(
+        &mut *f.db().pool().acquire().await?,
+        ProjectViewer::Anonymous,
+        Resource::PublishedBinary,
+        &Predicate::All,
+        Page::default(),
+    )
+    .await?;
+    let versions: Vec<_> = page
+        .rows
+        .iter()
+        .filter_map(|row| match &row.details {
+            Details::Published {
+                version, versrel, ..
+            } => version.as_deref().zip(versrel.as_deref()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        versions,
+        [("10", "10-1"), ("10~rc1", "10~rc1-99"), ("2", "2-9")]
+    );
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn flat_indices_use_archive_fields_and_deduplicate_shared_outputs() -> Result<()> {
     let f = Fixture::start().await?;
     let publisher = f.with_tool("/bin/false");
@@ -373,6 +432,35 @@ async fn flat_indices_use_archive_fields_and_deduplicate_shared_outputs() -> Res
         &tree,
         &[(AMD_PATH, AMD.1), (ARM_PATH, ARM64.1), (ALL_PATH, &all)],
     )?;
+    let binaries = PgSearch::search(
+        &mut *f.db().pool().acquire().await?,
+        ProjectViewer::Anonymous,
+        Resource::PublishedBinary,
+        &Predicate::All,
+        Page::default(),
+    )
+    .await?;
+    let projected: BTreeSet<_> = binaries
+        .rows
+        .iter()
+        .filter_map(|row| match &row.details {
+            Details::Published {
+                filename,
+                version: Some(version),
+                versrel: Some(versrel),
+                ..
+            } => Some((filename.as_str(), version.as_str(), versrel.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        projected,
+        BTreeSet::from([
+            (AMD_PATH, "2.10", "2.10-3"),
+            (ARM_PATH, "2.10", "2.10-3"),
+            (ALL_PATH, "2.10", "2.10-3"),
+        ])
+    );
     let packages = fs::read_to_string(tree.join("Packages"))?;
     for expected in [
         "Version: 1:2.10-3\n",

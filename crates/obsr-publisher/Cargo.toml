@@ -25,6 +25,7 @@ obsr-db.workspace = true
 obsr-filestore.workspace = true
 obsr-model.workspace = true
 obsr-storage-client = { workspace = true, features = ["sign-rpm"] }
+quick-xml.workspace = true
 regex.workspace = true
 ruzstd.workspace = true
 serde.workspace = true
@@ -33,6 +34,7 @@ sha1.workspace = true
 sha2.workspace = true
 sqlx.workspace = true
 tar.workspace = true
+thiserror.workspace = true
 time = { workspace = true, features = ["formatting"] }
 tokio = { workspace = true, features = ["fs", "process"] }
 tokio-util.workspace = true
@@ -77,6 +79,10 @@ required-features = ["testing"]
 
 [[test]]
 name = "shutdown"
+required-features = ["testing"]
+
+[[test]]
+name = "search_projection"
 required-features = ["testing"]
 
 [[test]]

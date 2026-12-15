@@ -11,9 +11,10 @@ use obsr_db::publish::{
     AppliedWithdrawal, PgPublishWithdrawals, PgPublishedRepos, PublishError, PublishInputs,
     PublishState, PublishWithdrawalRepository, PublishedRepoRepository, SnapshotPublication,
 };
+use obsr_db::search::projection::{PgSearchProjection, ProjectionError, PublishedVersion};
 use obsr_db::sign::{PgSigningKeys, SigningKeyRepository};
 use obsr_db::source::projects::{PgProjects, ProjectError, ProjectRepository};
-use obsr_filestore::{PublishArea, SnapshotName, StagedSnapshot};
+use obsr_filestore::{PublishArea, SealedSnapshot, SnapshotName, StagedSnapshot};
 use obsr_model::types::{ProjectName, Sha256};
 use obsr_storage_client::sign::SignClient;
 use sqlx::PgTransaction;
@@ -21,6 +22,8 @@ use tokio::task;
 
 use crate::metadata::{Metadata, SigningTargets};
 use crate::policy::{PolicyKey, RepoFormat};
+use crate::search::Facts;
+use crate::select::manifest::Manifest;
 use crate::select::{self, SelectionFence};
 use crate::sign;
 
@@ -55,6 +58,7 @@ impl<State> fmt::Debug for Snapshot<State> {
     }
 }
 
+#[cfg(feature = "testing")]
 impl<State> Snapshot<State> {
     /// The final directory component, including the unique nonce.
     pub fn name(&self) -> &SnapshotName {
@@ -88,7 +92,10 @@ pub struct Signed {
 }
 
 /// Directory contents and the final name are durable.
-pub struct Sealed(SigningKey);
+pub struct Sealed {
+    directory: SealedSnapshot,
+    signing_key: SigningKey,
+}
 
 /// PostgreSQL has committed the snapshot. Flip is a separate recovery step.
 pub struct Current;
@@ -259,10 +266,13 @@ impl Snapshot<Signed> {
             directory,
             signing_key,
         } = self.state;
-        task::spawn_blocking(move || directory.seal()).await??;
+        let directory = task::spawn_blocking(move || directory.seal()).await??;
         Ok(Snapshot {
             round: self.round,
-            state: Sealed(signing_key),
+            state: Sealed {
+                directory,
+                signing_key,
+            },
         })
     }
 }
@@ -275,39 +285,85 @@ impl Snapshot<Sealed> {
     /// A superseding operation returns `PublishError::StaleGeneration`. A changed
     /// checkpoint, permission, withdrawal or signing key also prevents the switch.
     pub async fn switch(self, db: &Db) -> Result<Snapshot<Current>> {
+        let Snapshot { round, state } = self;
+        let id = round.repository_id;
+        let generation = round.name.generation();
+        let snapshot = round.name.as_str();
+        let version = PublishedVersion {
+            repository_id: id,
+            generation,
+            snapshot,
+        };
+        let publishing = |current: &obsr_db::publish::PublishedRepo| {
+            current.generation == generation && current.state == PublishState::Publishing
+        };
+        let check = async || {
+            let row = PgPublishedRepos
+                .get(&mut *db.pool().acquire().await?, id)
+                .await?;
+            ensure!(
+                row.as_ref().is_some_and(publishing),
+                PublishError::StaleGeneration
+            );
+            Ok::<_, anyhow::Error>(())
+        };
+        check().await?;
+        let Sealed {
+            directory,
+            signing_key,
+        } = state;
+        let inputs = round.inputs.clone();
+        let digest = round.policy_digest.clone();
+        let facts = task::spawn_blocking(move || {
+            let manifest = Manifest::read(&directory.read_manifest()?, &inputs, digest.as_ref())?;
+            Facts::extract(&directory, manifest)
+        })
+        .await?;
+        let facts = match facts {
+            Ok(facts) => facts,
+            Err(error) => {
+                check().await?;
+                return Err(error);
+            }
+        };
+        let entries = facts.entries();
+        let mut projection_tx = db.pool().begin().await?;
+        PgSearchProjection
+            .stage_published(&mut projection_tx, version, &entries)
+            .await
+            .map_err(projection_error)?;
+        projection_tx.commit().await?;
+
         let mut tx = db
             .pool()
             .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
             .await?;
-        let id = self.round.repository_id;
         advisory::xact_lock(&mut tx, crate::PUBLISH_REQUEST, &id.to_string()).await?;
-        let generation = self.name().generation();
         let current = PgPublishedRepos
             .get(&mut tx, id)
             .await?
             .ok_or(PublishError::StaleGeneration)?;
-        ensure!(
-            current.generation == generation && current.state == PublishState::Publishing,
-            PublishError::StaleGeneration
-        );
-        self.state
-            .0
+        ensure!(publishing(&current), PublishError::StaleGeneration);
+        signing_key
             .recheck(
                 &mut tx,
-                self.round.fence.project_id(),
-                self.round.signing_key.as_ref(),
+                round.fence.project_id(),
+                round.signing_key.as_ref(),
             )
             .await?;
-        self.round
+        round
             .fence
-            .recheck(&mut tx, id, self.inputs(), &current)
+            .recheck(&mut tx, id, &round.inputs, &current)
             .await?;
-        let snapshot = self.name().as_str();
-        if let Some(digest) = self.round.policy_digest.as_ref() {
+        PgSearchProjection
+            .require_published_complete(&mut tx, version)
+            .await
+            .map_err(projection_error)?;
+        if let Some(digest) = round.policy_digest.as_ref() {
             let publication = SnapshotPublication {
                 snapshot,
-                inputs: self.inputs(),
-                served_empty: self.round.served_empty,
+                inputs: &round.inputs,
+                served_empty: round.served_empty,
             };
             PgPublishedRepos
                 .switch_snapshot_with_policy(&mut tx, id, generation, publication, digest)
@@ -319,19 +375,26 @@ impl Snapshot<Sealed> {
                     id,
                     generation,
                     snapshot,
-                    self.inputs(),
-                    self.round.served_empty,
+                    &round.inputs,
+                    round.served_empty,
                 )
                 .await?;
         }
         PgPublishWithdrawals
-            .settle(&mut tx, id, &self.round.applied, self.inputs())
+            .settle(&mut tx, id, &round.applied, &round.inputs)
             .await?;
         tx.commit().await?;
         Ok(Snapshot {
-            round: self.round,
+            round,
             state: Current,
         })
+    }
+}
+
+fn projection_error(error: ProjectionError) -> anyhow::Error {
+    match error {
+        ProjectionError::Stale => PublishError::StaleGeneration.into(),
+        other => other.into(),
     }
 }
 

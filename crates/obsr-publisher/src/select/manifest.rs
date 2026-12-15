@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Read};
 
@@ -6,7 +6,7 @@ use anyhow::{Context, Result, ensure};
 use obsr_db::build::binaries::{BinaryFile, BinaryKind};
 use obsr_db::publish::PublishInputs;
 use obsr_filestore::{PublishedFormat, PublishedKind, PublishedPath};
-use obsr_model::types::{Arch, Attempt, FileName, JobId, MultibuildName, Sha256};
+use obsr_model::types::{Arch, Attempt, FileName, JobId, MultibuildName, RepoName, Sha256};
 use obsr_storage_client::sign::openpgp::verify_binary_detached;
 use obsr_storage_client::sign::rpm::{RpmHeaders, header_signature};
 use serde::{Deserialize, Serialize};
@@ -14,9 +14,9 @@ use sha2::{Digest, Sha256 as Hasher};
 
 use crate::policy::RepoFormat;
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
-pub(super) fn published_format(format: RepoFormat) -> PublishedFormat {
+pub(crate) fn published_format(format: RepoFormat) -> PublishedFormat {
     match format {
         RepoFormat::RpmMd => PublishedFormat::RpmMd,
         RepoFormat::Debian => PublishedFormat::Debian,
@@ -27,12 +27,16 @@ pub(super) fn published_format(format: RepoFormat) -> PublishedFormat {
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Manifest {
+pub(crate) struct Manifest {
     version: u32,
-    pub(super) format: RepoFormat,
+    pub(crate) format: RepoFormat,
     pub(super) policy_digest: Option<Sha256>,
-    pub(super) inputs: PublishInputs,
-    pub(super) groups: Vec<Group>,
+    pub(crate) inputs: PublishInputs,
+    pub(crate) groups: Vec<Group>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) repository: Option<RepoName>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) paths: BTreeMap<Arch, i64>,
 }
 
 #[derive(Deserialize)]
@@ -62,46 +66,62 @@ struct LegacyArtifact {
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Group {
-    pub(super) arch: Arch,
+pub(crate) struct Group {
+    pub(crate) arch: Arch,
     pub(super) package: MultibuildName,
     pub(super) job: Option<(JobId, Attempt)>,
-    pub(super) primary: Artifact,
+    pub(crate) primary: Artifact,
     pub(super) signature: Option<Artifact>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) references: Vec<Artifact>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) provenance: Option<Provenance>,
     // A sealed file must always be carried from the old tree, even if its job
     // still has a current build directory.
     #[serde(skip)]
     pub(super) from_build: bool,
 }
 
+/// Producer identities captured alongside a selected artifact, never re-resolved by name.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Provenance {
+    pub(crate) package_id: i64,
+    pub(crate) path_repository_id: Option<i64>,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Artifact {
+pub(crate) struct Artifact {
     pub(super) filename: FileName,
     // Arch debug packages are imported as Other even when renamed. A sealed
     // snapshot predating this field cannot prove that a package was ordinary.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     arch_installable: bool,
-    binary_id: i64,
-    pub(super) sha256: Sha256,
-    pub(super) size: u64,
-    pub(super) target: String,
+    pub(super) binary_id: i64,
+    pub(crate) sha256: Sha256,
+    pub(crate) size: u64,
+    pub(crate) target: String,
 }
 
 impl Manifest {
-    pub(super) fn new(format: RepoFormat, policy_digest: Option<Sha256>) -> Self {
+    pub(super) fn new(
+        format: RepoFormat,
+        policy_digest: Option<Sha256>,
+        repository: RepoName,
+    ) -> Self {
         Self {
             version: VERSION,
             format,
             policy_digest,
             inputs: PublishInputs::new(),
             groups: Vec::new(),
+            repository: Some(repository),
+            paths: BTreeMap::new(),
         }
     }
 
-    pub(super) fn read(
+    pub(crate) fn read(
         bytes: &[u8],
         inputs: &PublishInputs,
         policy_digest: Option<&Sha256>,
@@ -109,8 +129,15 @@ impl Manifest {
         let manifest = match serde_json::from_slice(bytes)? {
             ManifestOnDisk::Grouped(manifest) => manifest,
             ManifestOnDisk::Legacy(old) => {
-                let mut manifest = Self::new(RepoFormat::RpmMd, None);
-                manifest.inputs = old.inputs;
+                let mut manifest = Self {
+                    version: 1,
+                    format: RepoFormat::RpmMd,
+                    policy_digest: None,
+                    inputs: old.inputs,
+                    groups: Vec::with_capacity(old.files.len()),
+                    repository: None,
+                    paths: BTreeMap::new(),
+                };
                 for file in old.files {
                     let path = PublishedPath::artifact(
                         PublishedFormat::RpmMd,
@@ -131,6 +158,7 @@ impl Manifest {
                         },
                         signature: None,
                         references: Vec::new(),
+                        provenance: None,
                         from_build: false,
                     });
                 }
@@ -138,12 +166,24 @@ impl Manifest {
             }
         };
         ensure!(
-            manifest.version == VERSION,
+            matches!(manifest.version, 1 | VERSION),
             "unknown snapshot manifest version"
         );
         ensure!(
             &manifest.inputs == inputs && manifest.policy_digest.as_ref() == policy_digest,
             "snapshot manifest disagrees with PostgreSQL"
+        );
+        ensure!(
+            if manifest.legacy() {
+                manifest.repository.is_none() && manifest.paths.is_empty()
+            } else {
+                manifest.repository.is_some()
+                    && manifest
+                        .paths
+                        .iter()
+                        .all(|(arch, &id)| id > 0 && inputs.contains_key(arch))
+            },
+            "invalid snapshot repository provenance"
         );
         ensure!(
             manifest.policy_digest.is_some() || manifest.format == RepoFormat::RpmMd,
@@ -168,10 +208,25 @@ impl Manifest {
                 "invalid snapshot job for {}",
                 group.primary.filename
             );
+            ensure!(
+                match (manifest.version, group.provenance) {
+                    (VERSION, Some(origin)) => {
+                        origin.package_id > 0 && origin.path_repository_id.is_none_or(|id| id > 0)
+                    }
+                    (1, None) => true,
+                    _ => false,
+                },
+                "invalid stable provenance for {}",
+                group.primary.filename
+            );
             group.validate(format)?;
         }
         destinations(&manifest.groups)?;
         Ok(manifest)
+    }
+
+    pub(crate) fn legacy(&self) -> bool {
+        self.version < VERSION
     }
 
     pub(super) fn sort_groups(&mut self) {
@@ -185,7 +240,7 @@ impl Manifest {
 }
 
 impl Group {
-    pub(super) fn files(&self) -> impl Iterator<Item = &Artifact> {
+    pub(crate) fn files(&self) -> impl Iterator<Item = &Artifact> {
         std::iter::once(&self.primary)
             .chain(self.signature.as_ref())
             .chain(&self.references)
@@ -195,7 +250,7 @@ impl Group {
         format == PublishedFormat::Debian && self.primary.filename.as_str().ends_with(".dsc")
     }
 
-    pub(super) fn source_sensitive(&self, format: PublishedFormat) -> bool {
+    pub(crate) fn source_sensitive(&self, format: PublishedFormat) -> bool {
         (format == PublishedFormat::Arch && !self.primary.arch_installable)
             || kind(format, &self.primary.filename) == Some(PublishedKind::SourceOrDebug)
             || (format == PublishedFormat::Debian
@@ -302,7 +357,7 @@ impl Artifact {
         }
     }
 
-    pub(super) fn path(&self, format: PublishedFormat, arch: &Arch) -> Result<PublishedPath> {
+    pub(crate) fn path(&self, format: PublishedFormat, arch: &Arch) -> Result<PublishedPath> {
         let name = self.filename.as_str();
         let path = if format == PublishedFormat::Debian && crate::debian::needs_header_name(name) {
             let (_, canonical) = self
@@ -322,7 +377,7 @@ impl Artifact {
         Ok(path)
     }
 
-    pub(super) fn verify(&self, file: impl Read, buffer: &mut [u8]) -> Result<()> {
+    pub(crate) fn verify(&self, file: impl Read, buffer: &mut [u8]) -> Result<()> {
         self.verify_remaining(
             HashReader::new(file.take(self.size.saturating_add(1))),
             buffer,

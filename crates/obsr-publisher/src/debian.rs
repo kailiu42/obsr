@@ -9,6 +9,7 @@ mod control;
 mod index;
 pub(crate) mod sources;
 
+pub(crate) use control::binary as binary_control;
 pub(crate) use index::write;
 
 pub(crate) struct Inputs {

@@ -3,6 +3,7 @@ mod heartbeat;
 pub mod publisher;
 mod repostore;
 pub mod scheduler;
+mod search;
 pub mod signer;
 pub mod storage;
 mod storage_metrics;

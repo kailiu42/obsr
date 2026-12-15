@@ -13,6 +13,7 @@ mod reconcile;
 mod repo_file;
 mod requests;
 mod round;
+mod search;
 mod select;
 mod sign;
 
