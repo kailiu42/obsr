@@ -403,6 +403,19 @@ pub trait SourceService: Send + Sync {
     ) -> SourceFuture<'a, ProjectServiceRevision>;
     /// Archives a project and its live packages.
     fn delete_project<'a>(&'a self, project: &'a ProjectName) -> SourceFuture<'a, ()>;
+    /// Archives the authorized project instance only if it has no live local packages.
+    ///
+    /// The archive and its deletion event commit together.
+    ///
+    /// # Errors
+    ///
+    /// Returns `unknown_project` if the ID does not identify a live project
+    /// with the given name, or `project_not_empty` if a live local package exists.
+    fn delete_project_if_empty<'a>(
+        &'a self,
+        project_id: i64,
+        project: &'a ProjectName,
+    ) -> SourceFuture<'a, ()>;
     /// Archives a project with an audit snapshot. External package devel references
     /// always block deletion; repository paths and host systems require force.
     fn delete_project_checked<'a>(

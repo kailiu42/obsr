@@ -154,6 +154,29 @@ pub(super) async fn delete_project(db: &Db, name: &ProjectName) -> Result<(), So
     Ok(())
 }
 
+pub(super) async fn delete_project_if_empty(
+    db: &Db,
+    project_id: i64,
+    name: &ProjectName,
+) -> Result<(), SourceServiceError> {
+    let mut tx = db
+        .pool()
+        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+        .await?;
+    let target = PgProjects.lock(&mut tx, project_id).await?;
+    if target.name != *name {
+        return Err(SourceServiceError::unknown_project(name));
+    }
+    PgProjects.soft_delete_if_empty(&mut tx, project_id).await?;
+    emit(
+        &mut tx,
+        &ProjectChangedV1::new(target.name, ProjectChange::Deleted),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 pub(super) async fn undelete_project(
     db: &Db,
     name: &ProjectName,

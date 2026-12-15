@@ -252,6 +252,7 @@ impl From<ProjectError> for SourceServiceError {
         match error {
             ProjectError::ProjectExists => Self::new(Conflict, "project_exists", error.to_string()),
             ProjectError::NotFound => Self::new(NotFound, "unknown_project", error.to_string()),
+            ProjectError::NotEmpty => Self::new(Conflict, "project_not_empty", error.to_string()),
             ProjectError::UnknownProject(project) => Self::unknown_project(&project),
             ProjectError::DuplicateLink | ProjectError::Immutable => {
                 Self::new(BadRequest, "invalid_meta", error.to_string())
