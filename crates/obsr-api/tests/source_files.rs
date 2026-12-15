@@ -800,16 +800,14 @@ async fn expanded_link_can_be_downloaded_by_digest_but_not_through_source_protec
     api.call(Method::GET, METADATA, Some(BOB), "")
         .await
         .assert_api_xml(StatusCode::OK, "package.rng");
-    let services = api
-        .call(
-            Method::POST,
-            "/source/home:alice/simple?cmd=getprojectservices",
-            Some(BOB),
-            "",
-        )
-        .await;
-    services.assert_backend_wire_xml(StatusCode::OK);
-    assert_eq!(services.text().trim_end(), "<services/>");
+    api.call(
+        Method::POST,
+        "/source/home:alice/simple?cmd=getprojectservices",
+        Some(BOB),
+        "",
+    )
+    .await
+    .assert_error(StatusCode::FORBIDDEN, "source_access_no_permission");
     let allowed = api.call(Method::GET, linked_source, Some(ALICE), "").await;
     allowed.assert_status(StatusCode::OK);
     assert_eq!(allowed.text(), "new target content");

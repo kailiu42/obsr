@@ -22,7 +22,7 @@ use obsr_model::{
         directory::{DirectoryEntry, DirectoryItem},
     },
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use super::{
     files::{self, PackageWriteCommand},
@@ -36,7 +36,7 @@ use crate::{
     source::{
         self, api_ok, backend_ok, invalid,
         meta::{self, LockAction},
-        unsupported, xml,
+        services, unsupported, xml,
     },
     ui::events::results_changed,
 };
@@ -605,28 +605,47 @@ async fn package_command(
         "commit" => Some(PackageWriteCommand::Commit),
         "commitfilelist" => Some(PackageWriteCommand::CommitFileList),
         "deleteuploadrev" => Some(PackageWriteCommand::DeleteUploadRev),
+        "runservice" => Some(PackageWriteCommand::RunService),
+        "mergeservice" => {
+            let before = authorize_package_update(&state, &subject, &project, &package).await?;
+            let (expected_rev, expected_mark) = services::observe_merge(&state, &before).await?;
+            Some(PackageWriteCommand::MergeService {
+                package_id: before.target().id,
+                expected_rev,
+                expected_mark,
+            })
+        }
         _ => None,
     };
     if let Some(command) = file_command {
-        let scope = state.authz.package(&subject, &project, &package).await?;
-        let authorized = match scope.modify(LockMode::Enforce) {
-            Ok(target) => target,
-            Err(denial) => {
-                return Ok(denial.operation_response(
-                    "update_package_not_authorized",
-                    "No permission to update this package",
-                ));
-            }
+        let service_write = matches!(
+            command,
+            PackageWriteCommand::RunService | PackageWriteCommand::MergeService { .. }
+        );
+        let lock = if service_write {
+            Some(meta::write_lock(&state, &project).await?)
+        } else {
+            None
         };
-        let target = authorized.target();
+        let subject = if service_write {
+            state.authz.subject_uncached(&actor).await?
+        } else {
+            subject
+        };
+        let authorized = authorize_package_update(&state, &subject, &project, &package).await?;
         let (uri, body) = if matches!(command, PackageWriteCommand::CommitFileList) {
             let uri = request.uri().clone();
             (uri, read_body(&state, request).await?)
         } else {
             (request.into_parts().0.uri, Bytes::new())
         };
-        return files::package_command(&state, &actor, &subject, target, command, &uri, &body)
-            .await;
+        let response =
+            files::package_command(&state, &actor, &subject, &authorized, command, &uri, &body)
+                .await?;
+        if let Some(lock) = lock {
+            lock.commit().await.map_err(ApiError::internal)?;
+        }
+        return Ok(response);
     }
     match command {
         "undelete" => restore_package(&state, &subject, &project, &package, &query).await,
@@ -654,13 +673,17 @@ async fn package_command(
             .await
         }
         "getprojectservices" => {
-            if package.as_str() == "_project" {
-                state.authz.project(&subject, &project).await?;
-            } else {
-                state.authz.package(&subject, &project, &package).await?;
-            }
-            // source_package_command_controller.rb:113 forwards getprojectservices.
-            crate::xml::backend_response(&Services {})
+            let definition =
+                services::project_services(&state, &subject, &project, &package).await?;
+            Ok((
+                [(header::CONTENT_TYPE, crate::xml::BACKEND_XML_CONTENT_TYPE)],
+                definition,
+            )
+                .into_response())
+        }
+        "waitservice" => {
+            services::wait(&state, &actor, &project, &package).await?;
+            Ok(backend_ok())
         }
         "updatepatchinfo"
         | "importchannel"
@@ -677,9 +700,6 @@ async fn package_command(
         | "servicediff"
         | "copy"
         | "release"
-        | "waitservice"
-        | "mergeservice"
-        | "runservice"
         | "linktobranch"
         | "branch"
         | "fork"
@@ -689,9 +709,21 @@ async fn package_command(
     }
 }
 
-#[derive(Serialize)]
-#[serde(rename = "services")]
-struct Services {}
+async fn authorize_package_update(
+    state: &AppState,
+    subject: &Subject,
+    project: &ProjectName,
+    package: &PackageName,
+) -> Result<Authorized<ModifyPackage>, ApiError> {
+    let scope = state.authz.package(subject, project, package).await?;
+    scope.modify(LockMode::Enforce).map_err(|denial| {
+        meta::operation_denial(
+            denial,
+            "update_package_not_authorized",
+            "No permission to update this package",
+        )
+    })
+}
 
 async fn restore_package(
     state: &AppState,

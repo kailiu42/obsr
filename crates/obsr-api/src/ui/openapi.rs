@@ -13,6 +13,7 @@ use super::{
     problem::Problem,
     sse::delta::{ResetEvent, ResultEvent, TargetEvent},
     v1::logs::{LogChunk, LogEnd, LogRestart, LogStatus},
+    v1::services::SourceServiceEvent,
 };
 
 // Event data is carried inside text/event-stream, not as a JSON response body.
@@ -31,7 +32,8 @@ use super::{
         LogChunk<'_>,
         LogRestart,
         LogStatus,
-        LogEnd
+        LogEnd,
+        SourceServiceEvent
     ))
 )]
 struct UiApi;

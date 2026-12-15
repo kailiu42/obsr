@@ -143,6 +143,8 @@ fn public_operations_and_stream_payloads_are_documented() {
         ("get", "/{project}/packages/{package}"),
         ("get", "/{project}/packages/{package}/files"),
         ("get", "/{project}/packages/{package}/revisions"),
+        ("get", "/{project}/packages/{package}/services"),
+        ("get", "/{project}/packages/{package}/services/events"),
         ("get", "/{project}/packages/{package}/meta"),
         ("put", "/{project}/packages/{package}/meta"),
         ("get", "/{project}/results"),
@@ -195,6 +197,16 @@ fn public_operations_and_stream_payloads_are_documented() {
             "projects/{project}/packages/{package}/commits",
             "commitSources",
         ),
+        (
+            "post",
+            "projects/{project}/packages/{package}/services/runs",
+            "runSourceServices",
+        ),
+        (
+            "post",
+            "projects/{project}/packages/{package}/services/merge",
+            "mergeSourceServices",
+        ),
         ("post", "projects/{project}/rebuild", "rebuildPackages"),
     ] {
         let operation = &paths[format!("/ui-api/v1/{suffix}")][method];
@@ -227,10 +239,37 @@ fn public_operations_and_stream_payloads_are_documented() {
         "LogRestart",
         "LogStatus",
         "LogEnd",
+        "SourceServiceEvent",
     ] {
         assert!(
             api["components"]["schemas"][name].is_object(),
             "missing {name}"
         );
     }
+}
+
+#[test]
+fn source_service_contract_describes_acceptance_and_conditional_merge() {
+    let api = contract();
+    let base = "/ui-api/v1/projects/{project}/packages/{package}/services";
+    let paths = &api["paths"];
+    let accepted = &paths[format!("{base}/runs")]["post"]["responses"]["202"];
+    assert!(accepted.is_object() && accepted.get("content").is_none());
+    let merge = &paths[format!("{base}/merge")]["post"];
+    assert!(merge["responses"]["409"]["content"]["application/problem+json"].is_object());
+    let schemas = &api["components"]["schemas"];
+    let required = schemas["SourceServiceMerge"]["required"]
+        .as_array()
+        .expect("conditional merge fields");
+    assert!(required.contains(&json!("expectedRev")));
+    assert!(required.contains(&json!("expectedMark")));
+    let states = schemas["SourceServiceState"]["enum"]
+        .as_array()
+        .expect("service states");
+    assert_eq!(states.len(), 5);
+    for state in ["idle", "queued", "running", "succeeded", "failed"] {
+        assert!(states.contains(&json!(state)), "missing state {state}");
+    }
+    let stream = &paths[format!("{base}/events")]["get"]["responses"]["200"];
+    assert!(stream["content"]["text/event-stream"].is_object());
 }

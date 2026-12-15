@@ -61,13 +61,14 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     let pool = db.pool().clone();
     let keys: Arc<dyn obsr_api::ProjectKeys> = match &config.signer {
         Some(signer) => Arc::new(SigningKeys::new(
-            db,
+            db.clone(),
             signer.endpoint.as_str(),
             SIGNER_CLIENT_TOKEN.into(),
         )?),
-        None => Arc::new(obsr_api::ReadOnlyKeys(SigningKeys::read_only(db))),
+        None => Arc::new(obsr_api::ReadOnlyKeys(SigningKeys::read_only(db.clone()))),
     };
     let mut api = obsr_api::Api::new(&config, pool, cache, Arc::new(sources))?
+        .with_source_service_wakeups(&db)
         .with_signing_keys(keys)
         .with_build_reads(builds.clone())
         .with_build_control(builds.clone())

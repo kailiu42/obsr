@@ -28,8 +28,9 @@ use crate::{
     error::ApiError,
     routes::files::{
         authorize_stored_link, byte_range, check_upload_name, download_response, file_name,
-        open_source_file, read_error, upload_stream,
+        open_source_file, read_error, upload_stream, validate_stored_service,
     },
+    source::{meta::write_lock, services},
     ui::{UiError, problem::Problem},
 };
 
@@ -156,7 +157,13 @@ async fn upload_source_blob(
     };
     let result = state
         .sources
-        .upload_file(&target.project, &target.package, upload, stream)
+        .upload_file_authorized(
+            &target.project,
+            &target.package,
+            upload,
+            stream,
+            &services::Access::new(&state, &subject),
+        )
         .await?;
     Ok(Json(SourceBlob {
         md5: result.blob.md5.into(),
@@ -213,7 +220,9 @@ async fn commit_sources(
     Json(edit): Json<SourceCommit>,
 ) -> Result<Json<CommittedSources>, UiError> {
     let user = login(&principal)?;
-    let subject = state.authz.subject(&principal).await?;
+    // Keep the authorized incarnation stable through the name-based commit.
+    let metadata = write_lock(&state, &project).await?;
+    let subject = state.authz.subject_uncached(&principal).await?;
     let authorized = authorize_write(&state, &subject, &project, &package).await?;
     let target = authorized.target();
     let SourceCommit {
@@ -225,6 +234,7 @@ async fn commit_sources(
     let base_rev = Rev::new(base_rev);
     let edits = checked_edits(upsert, delete)?;
     let upserts_link = edits.get("_link").is_some_and(Option::is_some);
+    let upserts_service = edits.get("_service").is_some_and(Option::is_some);
     let base = base_tree(&state, target.id, base_rev).await?;
     let entries = apply_edits(base, edits)?;
     if upserts_link
@@ -233,6 +243,14 @@ async fn commit_sources(
     {
         // Do not submit a link whose content could show up after authorization.
         return Err(missing_content([link.name.as_str()]).into());
+    }
+    if upserts_service
+        && let Some(service) = entries
+            .iter()
+            .find(|entry| entry.name.as_str() == "_service")
+        && !validate_stored_service(&state, target, &service.name, &service.md5).await?
+    {
+        return Err(missing_content([service.name.as_str()]).into());
     }
     let request = FileListCommit {
         entries,
@@ -248,7 +266,12 @@ async fn commit_sources(
     };
     let directory = state
         .sources
-        .commit_filelist(&target.project, &target.package, request)
+        .commit_filelist_authorized(
+            &target.project,
+            &target.package,
+            request,
+            &services::Access::new(&state, &subject),
+        )
         .await
         .map_err(|error| match error.code.as_str() {
             "stale_revision" => stale_revision(),
@@ -257,7 +280,7 @@ async fn commit_sources(
                 "upload_pending",
                 "Commit or discard the pending XML upload before retrying.",
             ),
-            _ => error.into(),
+            _ => services::error(error),
         })?;
     if directory.error.as_deref() == Some("missing") {
         return Err(
@@ -283,6 +306,7 @@ async fn commit_sources(
         .map_err(SourceServiceError::from)?
         .ok_or_else(|| ApiError::internal("committed source revision disappeared"))?;
     drop(conn);
+    drop(metadata);
     let files = directory
         .items
         .into_iter()

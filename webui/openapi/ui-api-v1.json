@@ -2613,6 +2613,221 @@
         ]
       }
     },
+    "/ui-api/v1/projects/{project}/packages/{package}/services": {
+      "get": {
+        "summary": "Read the source service state of the authorized, committed package HEAD.",
+        "operationId": "getSourceServices",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "package",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SourceServiceStatus"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {},
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/ui-api/v1/projects/{project}/packages/{package}/services/events": {
+      "get": {
+        "summary": "Subscribe to package-local `reset` and `invalidate` events. Reconnects always reset.",
+        "operationId": "sourceServiceEvents",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "package",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "SourceServiceEvent data in reset and invalidate frames",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {},
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/ui-api/v1/projects/{project}/packages/{package}/services/merge": {
+      "post": {
+        "summary": "Commit the service result only if the observed revision and mark are still current.",
+        "operationId": "mergeSourceServices",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "package",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SourceServiceMerge"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SourceServiceMerged"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The source revision or mark changed, or an XML upload is pending",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/ui-api/v1/projects/{project}/packages/{package}/services/runs": {
+      "post": {
+        "summary": "Accept a run request. Fetch the status again to observe the committed HEAD.",
+        "operationId": "runSourceServices",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "package",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Run accepted; no run ID is returned"
+          },
+          "409": {
+            "description": "Source revision or service inputs changed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
     "/ui-api/v1/projects/{project}/prjconf": {
       "get": {
         "summary": "Read the current project configuration text.",
@@ -4727,6 +4942,100 @@
           },
           "xsrcmd5": {
             "type": ["string", "null"]
+          }
+        }
+      },
+      "SourceServiceEvent": {
+        "type": "object",
+        "description": "Empty data for both `reset` and `invalidate`. Refetch this package's service status."
+      },
+      "SourceServiceMerge": {
+        "type": "object",
+        "required": ["expectedRev", "expectedMark"],
+        "properties": {
+          "expectedMark": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$"
+          },
+          "expectedRev": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "SourceServiceMerged": {
+        "type": "object",
+        "required": ["revision"],
+        "properties": {
+          "revision": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "SourceServiceState": {
+        "type": "string",
+        "enum": ["idle", "queued", "running", "succeeded", "failed"]
+      },
+      "SourceServiceStatus": {
+        "type": "object",
+        "required": [
+          "revision",
+          "runId",
+          "mark",
+          "state",
+          "steps",
+          "error",
+          "canRun",
+          "canMerge"
+        ],
+        "properties": {
+          "canMerge": {
+            "type": "boolean"
+          },
+          "canRun": {
+            "type": "boolean"
+          },
+          "error": {
+            "type": ["string", "null"]
+          },
+          "mark": {
+            "type": ["string", "null"],
+            "pattern": "^[0-9a-f]{32}$"
+          },
+          "revision": {
+            "type": ["integer", "null"],
+            "format": "int64",
+            "description": "Current committed revision number, not an upload revision.",
+            "minimum": 0
+          },
+          "runId": {
+            "type": ["integer", "null"],
+            "format": "int64"
+          },
+          "state": {
+            "$ref": "#/components/schemas/SourceServiceState"
+          },
+          "steps": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SourceServiceStep"
+            }
+          }
+        }
+      },
+      "SourceServiceStep": {
+        "type": "object",
+        "required": ["name", "mode"],
+        "properties": {
+          "mode": {
+            "type": ["string", "null"],
+            "description": "The declared OBS mode, or null for the default mode."
+          },
+          "name": {
+            "type": "string"
           }
         }
       },

@@ -1,5 +1,5 @@
 use axum::http::StatusCode;
-use obsr_backend::BuildControlQuery;
+use obsr_backend::{BuildControlQuery, source::CommitOptions};
 use obsr_db::{
     auth::trigger_tokens::{
         MessageDigest, PgTriggerTokens, TriggerError, TriggerRequest, TriggerResult, TriggerTarget,
@@ -11,73 +11,134 @@ use obsr_db::{
         projects::{PgProjects, ProjectRepository},
     },
 };
-use obsr_model::types::{MultibuildName, PackageName, TriggerInvocationId};
+use obsr_model::types::{
+    MultibuildName, PackageName, ProjectName, TriggerInvocationId, TriggerOperation,
+};
 use sqlx::PgTransaction;
 
 use crate::{
     app::AppState,
-    authz::{Denial, LockMode, Subject},
+    authz::{Authorized, Denial, LockMode, ModifyPackage, Subject},
     build::access::source_package,
     error::ApiError,
     routes::build::rebuild_selection,
-    source::meta::write_lock,
+    source::{meta::write_lock, services, unsupported},
     ui::events,
 };
 
 use super::{Selection, bad_request, binding, invalid, storage};
 
-struct Rebuild {
-    query: BuildControlQuery,
-    source: Option<PackageName>,
+enum Selected {
+    Rebuild {
+        query: BuildControlQuery,
+        source: Option<PackageName>,
+    },
+    Runservice {
+        project: ProjectName,
+        package: PackageName,
+    },
 }
 
-/// Authorizes a rebuild with the token owner's current privileges and dispatches it once admitted.
-pub(crate) async fn rebuild(
+impl Selected {
+    fn target(&self) -> (&ProjectName, Option<&PackageName>) {
+        match self {
+            Self::Rebuild { query, source } => (&query.project, source.as_ref()),
+            Self::Runservice { project, package } => (project, Some(package)),
+        }
+    }
+}
+
+enum Dispatch {
+    Rebuild {
+        project_id: i64,
+        query: BuildControlQuery,
+    },
+    Runservice {
+        owner: Subject,
+        package: Authorized<ModifyPackage>,
+    },
+}
+
+impl Dispatch {
+    async fn run(&self, state: &AppState) -> Result<(), ApiError> {
+        match self {
+            Self::Rebuild { project_id, query } => {
+                rebuild_selection(state, *project_id, query).await
+            }
+            Self::Runservice { owner, package } => {
+                services::run(
+                    state,
+                    owner,
+                    package,
+                    CommitOptions {
+                        user: owner.login().ok_or_else(invalid)?,
+                        comment: None,
+                        request_id: None,
+                        expected_rev: None,
+                        deferred: Default::default(),
+                    },
+                )
+                .await
+            }
+        }
+    }
+}
+
+/// Authorizes and records an operation with the token owner's current privileges before dispatch.
+pub(crate) async fn invoke(
     state: &AppState,
     token: TriggerToken,
     digest: Option<MessageDigest>,
     selection: Selection,
 ) -> Result<(), ApiError> {
-    let rebuild = resolve_selection(state, token.package_id, selection).await?;
+    let selection = match token.operation {
+        TriggerOperation::Rebuild => select_rebuild(state, token.package_id, selection).await?,
+        TriggerOperation::Runservice => {
+            select_runservice(state, token.package_id, selection).await?
+        }
+        TriggerOperation::Release => return Err(unsupported(token.operation.as_str())),
+    };
     // Metadata writers take the same lock. Take it before opening the admission
     // transaction and keep it across the name-based backend dispatch.
-    let metadata = write_lock(state, &rebuild.query.project).await?;
+    let metadata = write_lock(state, selection.target().0).await?;
     let mut tx = state.pool.begin().await.map_err(database)?;
-    let (id, project_id) = admit(&mut tx, &token, digest, &rebuild).await?;
+    let (id, dispatch) = admit(&mut tx, &token, digest, selection).await?;
 
     // Once commit starts, client cancellation must not interrupt dispatch or settlement.
     let state = state.clone();
     tokio::spawn(async move {
         tx.commit().await.map_err(database)?;
-        let dispatch = rebuild_selection(&state, project_id, &rebuild.query).await;
+        let result = dispatch.run(&state).await;
         drop(metadata);
 
-        let outcome = if dispatch.is_ok() {
+        let outcome = if result.is_ok() {
             TriggerResult::Succeeded
         } else {
             TriggerResult::Failed
         };
         if finish(&state, id, outcome).await.is_err() {
-            // The build outcome is final even if recording it fails.
+            // The operation outcome is final even if recording it fails.
             tracing::error!(
                 invocation_id = id.get(),
                 "could not settle trigger invocation"
             );
         }
-        if dispatch.is_ok() {
-            events::results_changed(&state, rebuild.query.project.as_str()).await;
+        if result.is_ok()
+            && let Dispatch::Rebuild { query, .. } = dispatch
+        {
+            events::results_changed(&state, query.project.as_str()).await;
         }
-        dispatch
+        result
     })
     .await
     .map_err(|_| storage(TriggerError::Storage))?
 }
 
-async fn resolve_selection(
+async fn select_rebuild(
     state: &AppState,
     binding_id: Option<i64>,
     selection: Selection,
-) -> Result<Rebuild, ApiError> {
+) -> Result<Selected, ApiError> {
     let mut project = selector(selection.project)?;
     let mut package: Option<MultibuildName> = selector(selection.package)?;
     let mut source = package
@@ -87,17 +148,8 @@ async fn resolve_selection(
         .map_err(|_| bad_request())?;
 
     if let Some(id) = binding_id {
-        // Discover the canonical name without keeping a main-pool connection
-        // while waiting for the metadata lock.
-        let (bound_project, bound_source) = {
-            let mut conn = state.pool.acquire().await.map_err(database)?;
-            binding(&mut conn, id).await?.ok_or_else(target_missing)?
-        };
-        if project.as_ref().is_some_and(|name| *name != bound_project)
-            || source.as_ref().is_some_and(|name| *name != bound_source)
-        {
-            return Err(invalid());
-        }
+        let (bound_project, bound_source) =
+            bound_target(state, id, project.as_ref(), source.as_ref()).await?;
         if package.is_none() {
             package = Some(
                 bound_source
@@ -114,28 +166,73 @@ async fn resolve_selection(
     query.packages.extend(package);
     query.repository = selector(selection.repository)?;
     query.arch = selector(selection.arch)?;
-    Ok(Rebuild { query, source })
+    Ok(Selected::Rebuild { query, source })
+}
+
+async fn select_runservice(
+    state: &AppState,
+    binding_id: Option<i64>,
+    selection: Selection,
+) -> Result<Selected, ApiError> {
+    if selection.repository.is_some() || selection.arch.is_some() {
+        return Err(bad_request());
+    }
+    let project = selector(selection.project)?;
+    let package = selector(selection.package)?;
+    let (project, package) = match binding_id {
+        Some(id) => bound_target(state, id, project.as_ref(), package.as_ref()).await?,
+        None => (
+            project.ok_or_else(|| missing_parameter("project"))?,
+            package.ok_or_else(|| missing_parameter("package"))?,
+        ),
+    };
+    Ok(Selected::Runservice { project, package })
+}
+
+async fn bound_target(
+    state: &AppState,
+    id: i64,
+    project: Option<&ProjectName>,
+    package: Option<&PackageName>,
+) -> Result<(ProjectName, PackageName), ApiError> {
+    // Discover names without keeping a main-pool connection while waiting for the metadata lock.
+    let mut conn = state.pool.acquire().await.map_err(database)?;
+    let (bound_project, bound_package) =
+        binding(&mut conn, id).await?.ok_or_else(target_missing)?;
+    if project.is_some_and(|name| *name != bound_project)
+        || package.is_some_and(|name| *name != bound_package)
+    {
+        return Err(invalid());
+    }
+    Ok((bound_project, bound_package))
 }
 
 async fn admit(
     tx: &mut PgTransaction<'_>,
     token: &TriggerToken,
     digest: Option<MessageDigest>,
-    rebuild: &Rebuild,
-) -> Result<(TriggerInvocationId, i64), ApiError> {
+    selection: Selected,
+) -> Result<(TriggerInvocationId, Dispatch), ApiError> {
+    let missing: fn() -> ApiError =
+        if matches!(&selection, Selected::Runservice { .. }) && token.package_id.is_none() {
+            unknown_package
+        } else {
+            target_missing
+        };
+    let (project_name, package_name) = selection.target();
     let project = PgProjects
-        .get_by_name(tx, &rebuild.query.project)
+        .get_by_name(tx, project_name)
         .await
         .map_err(|_| storage(TriggerError::Storage))?
-        .ok_or_else(target_missing)?;
+        .ok_or_else(missing)?;
     let project_id = project.id;
-    let package = if let Some(source) = &rebuild.source {
+    let package = if let Some(source) = package_name {
         Some(
             PgPackages
                 .get_by_name(tx, project_id, source)
                 .await
                 .map_err(|_| storage(TriggerError::Storage))?
-                .ok_or_else(target_missing)?,
+                .ok_or_else(missing)?,
         )
     } else {
         None
@@ -166,28 +263,40 @@ async fn admit(
     let owner = Subject::for_owner(tx, token.owner_id)
         .await
         .map_err(admission_denial)?;
-    let (scope, repositories) = owner
-        .project_in(tx, project)
-        .await
-        .map_err(admission_denial)?;
-    let authorized_project = if let Some(package) = package {
-        scope
+    let (scope, repositories) =
+        owner
+            .project_in(tx, project)
+            .await
+            .map_err(|denial| match denial {
+                Denial::UnknownProject(_) => missing(),
+                denial => admission_denial(denial),
+            })?;
+    let (authorized_project, package) = if let Some(package) = package {
+        let package = scope
             .package_in(tx, package)
             .await
             .map_err(admission_denial)?
             .modify(LockMode::Enforce)
-            .map_err(admission_denial)?
-            .target()
-            .project_id
+            .map_err(admission_denial)?;
+        (package.target().project_id, Some(package))
     } else {
-        scope
-            .modify(LockMode::Enforce)
-            .map_err(admission_denial)?
-            .target()
-            .id
+        let project = scope.modify(LockMode::Enforce).map_err(admission_denial)?;
+        (project.target().id, None)
     };
-    validate_repositories(&rebuild.query, &repositories)?;
-    Ok((id, authorized_project))
+    let dispatch = match selection {
+        Selected::Rebuild { query, .. } => {
+            validate_repositories(&query, &repositories)?;
+            Dispatch::Rebuild {
+                project_id: authorized_project,
+                query,
+            }
+        }
+        Selected::Runservice { .. } => Dispatch::Runservice {
+            owner,
+            package: package.ok_or_else(missing)?,
+        },
+    };
+    Ok((id, dispatch))
 }
 
 fn validate_repositories(
@@ -258,6 +367,22 @@ fn admission_denial(denial: Denial) -> ApiError {
 
 fn target_missing() -> ApiError {
     storage(TriggerError::Target)
+}
+
+fn unknown_package() -> ApiError {
+    ApiError::new(
+        StatusCode::NOT_FOUND,
+        "unknown_package",
+        "Package not found",
+    )
+}
+
+fn missing_parameter(name: &str) -> ApiError {
+    ApiError::new(
+        StatusCode::BAD_REQUEST,
+        "missing_parameter",
+        format!("Missing parameter: {name}"),
+    )
 }
 
 fn database(_: sqlx::Error) -> ApiError {

@@ -20,10 +20,14 @@ use axum::{
     },
 };
 use futures_util::{Stream, StreamExt, stream};
-use obsr_db::auth::sessions::{PgSessions, SessionHash, SessionRepository};
+use obsr_db::{
+    auth::sessions::{PgSessions, SessionHash, SessionRepository},
+    pool::Db,
+    wakeup::{PgSubscription, PgWakeupBus, Topic, WakeupBus},
+};
 use time::OffsetDateTime;
 use tokio::{
-    sync::{Semaphore, SemaphorePermit},
+    sync::{OnceCell, Semaphore, SemaphorePermit},
     time::{Instant, sleep_until},
 };
 use tokio_util::sync::CancellationToken;
@@ -34,13 +38,13 @@ use crate::{app::AppState, error::ApiError};
 /// Per-replica limits and polling cadence for UI event streams.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SseOptions {
-    /// Minimum interval between periodic project snapshot refreshes.
+    /// Interval between periodic project and source service checks.
     pub poll_interval: Duration,
     /// Initial live log polling interval before idle backoff.
     pub log_poll_interval: Duration,
     /// Upper bound on a connection's lifetime, before reconnect jitter.
     pub max_lifetime: Duration,
-    /// Combined limit for log and result streams.
+    /// Combined limit for all UI event streams.
     pub max_streams: usize,
     /// Combined limit per browser session or anonymous client IP.
     pub max_per_client: usize,
@@ -59,7 +63,38 @@ impl Default for SseOptions {
 }
 
 pub(super) fn passive(path: &str) -> bool {
-    path.ends_with("/results/events") || path.ends_with("/log/events")
+    path.ends_with("/results/events")
+        || path.ends_with("/log/events")
+        || path.ends_with("/services/events")
+}
+
+/// A single lazy PostgreSQL wakeup listener shared by a replica's service feeds.
+pub(crate) struct ServiceWakeups {
+    db: Db,
+    bus: OnceCell<PgWakeupBus>,
+}
+
+impl ServiceWakeups {
+    pub(crate) fn new(db: Db) -> Self {
+        Self {
+            db,
+            bus: OnceCell::new(),
+        }
+    }
+
+    pub(crate) async fn subscribe(&self) -> Option<PgSubscription> {
+        match self
+            .bus
+            .get_or_try_init(|| PgWakeupBus::connect(&self.db))
+            .await
+        {
+            Ok(bus) => bus.subscribe(&[Topic::Events]).await.ok(),
+            Err(error) => {
+                tracing::warn!(%error, "source service feed is using polling");
+                None
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
@@ -98,7 +133,7 @@ impl Client {
 
     // The handler checks resource permissions against its original principal.
     // Close rather than keep using it after logout, expiry or an identity change.
-    async fn active(&self) -> Result<bool, ApiError> {
+    pub(crate) async fn active(&self) -> Result<bool, ApiError> {
         let Some((hash, account)) = &self.session else {
             return Ok(self.state.authz.settings().await?.anonymous);
         };

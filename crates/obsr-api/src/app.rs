@@ -13,6 +13,7 @@ use obsr_backend::source::SourceService;
 use obsr_config::components::ApiConfig;
 use obsr_db::{
     auth::trigger_tokens::{PgTriggerTokens, TriggerTokenRepository},
+    pool::Db,
     redis::Redis,
 };
 use obsr_telemetry::{Health, MetricsHandle};
@@ -40,7 +41,7 @@ use crate::{
     signing::ProjectKeys,
     trigger::Keys,
     ui,
-    ui::sse::{Sse, SseOptions, hub::ResultsHub},
+    ui::sse::{ServiceWakeups, Sse, SseOptions, hub::ResultsHub},
 };
 
 pub(crate) const REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
@@ -74,6 +75,7 @@ pub(crate) struct AppState {
     pub(crate) signing_keys: Option<Arc<dyn ProjectKeys>>,
     pub(crate) buildinfo: Option<Arc<dyn BuildInfoReads>>,
     pub(crate) sse: Sse,
+    pub(crate) source_service_wakeups: Option<Arc<ServiceWakeups>>,
 }
 
 pub(crate) struct StateInner {
@@ -148,6 +150,7 @@ impl Api {
             signing_keys: None,
             buildinfo: None,
             sse: Sse::new(SseOptions::default(), build_shutdown.clone()),
+            source_service_wakeups: None,
             inner: Arc::new(StateInner {
                 log_slots: Arc::new(Semaphore::new(128)),
                 result_slots: Arc::new(Semaphore::new(256)),
@@ -189,6 +192,13 @@ impl Api {
             "missing operation token key still referenced by stored tokens"
         );
         Ok(())
+    }
+
+    /// Enables PostgreSQL hints for Source Service streams, alongside periodic reconciliation.
+    #[must_use]
+    pub fn with_source_service_wakeups(mut self, db: &Db) -> Self {
+        self.0.source_service_wakeups = Some(Arc::new(ServiceWakeups::new(db.clone())));
+        self
     }
 
     /// Configures public key lookup and optional signer-backed administration.
