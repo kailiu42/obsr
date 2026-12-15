@@ -1,8 +1,9 @@
-//! Records complete, versioned search facts without advancing their authoritative pointers.
+//! Reads current projection targets and records versioned facts without advancing their pointers.
 
+use obsr_model::types::{NameError, PackageName, ProjectName, Prp, Rev, SrcMd5};
 use serde::Serialize;
-use sqlx::PgTransaction;
 use sqlx::types::Json;
+use sqlx::{PgConnection, PgTransaction};
 
 /// Identity of the source revision from which facts were extracted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +67,48 @@ pub struct PublishedVersion<'a> {
     pub snapshot: &'a str,
 }
 
+/// Live package identity and source volume for a projection task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SourceProjectionTarget {
+    /// Stable package ID.
+    pub package_id: i64,
+    /// Stable ID of the owning project.
+    pub project_id: i64,
+    /// Current project name.
+    pub project: ProjectName,
+    /// Current package name.
+    pub package: PackageName,
+    /// Owning source shard ID.
+    pub src_shard_id: i64,
+    /// Current committed revision, or `None` for a package with no commits.
+    pub head: Option<SourceProjectionHead>,
+}
+
+/// The current committed revision and its search projection status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SourceProjectionHead {
+    /// Stable revision ID to compare with a queued task.
+    pub revision_id: i64,
+    /// Package-local revision number.
+    pub rev: Rev,
+    /// Checksum of this revision's committed tree.
+    pub srcmd5: SrcMd5,
+    /// A complete batch exists for this revision, even if it has no facts.
+    pub complete: bool,
+}
+
+/// Repository volume and projection status for an exactly matched served snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PublishedProjectionTarget {
+    /// Owning repository shard ID.
+    pub repo_shard_id: i64,
+    /// A complete batch exists for this snapshot, even if it has no facts.
+    pub complete: bool,
+}
+
 /// One installable binary and its producer identity in a sealed snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct PublishedBinary<'a> {
@@ -122,7 +165,7 @@ pub enum ProjectionWrite {
     AlreadyComplete,
 }
 
-/// Failure to record or validate projection facts.
+/// Failure to read, record, or validate projection facts.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ProjectionError {
@@ -135,13 +178,154 @@ pub enum ProjectionError {
     /// PostgreSQL rejected a fact or could not run the operation.
     #[error("search projection database operation failed")]
     Database(#[from] sqlx::Error),
+    /// A stored name or source checksum did not satisfy the domain model.
+    #[error("invalid stored search projection identity")]
+    Name(#[from] NameError),
+    /// A stored revision number could not be represented as a source revision.
+    #[error("invalid stored search projection revision")]
+    Revision(#[from] std::num::TryFromIntError),
 }
 
-/// Writes complete projections in the caller's transaction.
+/// Reads projection targets and writes complete batches in caller-owned transactions.
+///
+/// Routing lookups take no row locks and do not perform user-facing visibility
+/// checks. Their results are point-in-time observations, not write authorization;
+/// the existing write methods still fence stale work.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PgSearchProjection;
 
 impl PgSearchProjection {
+    /// Resolves a repository by its live project and repository names, without an architecture.
+    ///
+    /// # Errors
+    ///
+    /// Returns a database error if the lookup fails.
+    pub async fn repository_id(
+        &self,
+        conn: &mut PgConnection,
+        prp: &Prp,
+    ) -> Result<Option<i64>, ProjectionError> {
+        let id = sqlx::query_scalar!(
+            "SELECT r.id FROM projects p JOIN repositories r ON r.project_id = p.id
+             WHERE p.name = $1 AND p.deleted_at IS NULL AND r.name = $2",
+            prp.project().as_str(),
+            prp.repository().as_str(),
+        )
+        .fetch_optional(conn)
+        .await?;
+        Ok(id)
+    }
+
+    /// Reads the repository shard by stable ID, even after all architectures are removed.
+    ///
+    /// Returns `None` for a removed repository or an archived project, without
+    /// resolving any replacement by name.
+    ///
+    /// # Errors
+    ///
+    /// Returns a database error if the lookup fails.
+    pub async fn repo_shard(
+        &self,
+        conn: &mut PgConnection,
+        repository_id: i64,
+    ) -> Result<Option<i64>, ProjectionError> {
+        let shard = sqlx::query_scalar!(
+            "SELECT p.repo_shard_id FROM repositories r JOIN projects p ON p.id = r.project_id
+             WHERE r.id = $1 AND p.deleted_at IS NULL",
+            repository_id,
+        )
+        .fetch_optional(conn)
+        .await?;
+        Ok(shard)
+    }
+
+    /// Reads a live package's route, HEAD, and completion status in one snapshot.
+    ///
+    /// Returns `None` for a missing or deleted package or an archived project.
+    /// A live package without commits is returned with no HEAD.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the lookup fails or stored domain values cannot be decoded.
+    pub async fn source_target(
+        &self,
+        conn: &mut PgConnection,
+        package_id: i64,
+    ) -> Result<Option<SourceProjectionTarget>, ProjectionError> {
+        let row = sqlx::query!(
+            r#"SELECT p.id AS project_id, p.name AS project, k.name AS package, p.src_shard_id,
+                      head.id AS "revision_id?", head.rev AS "rev?", head.srcmd5 AS "srcmd5?",
+                      (b.revision_id IS NOT NULL) AS "complete!"
+               FROM packages k JOIN projects p ON p.id = k.project_id
+               LEFT JOIN LATERAL (
+                   SELECT id, rev, srcmd5 FROM source_revisions
+                   WHERE package_id = k.id ORDER BY rev DESC LIMIT 1
+               ) head ON true
+               LEFT JOIN source_search_batches b ON b.package_id = k.id AND b.revision_id = head.id
+               WHERE k.id = $1 AND k.deleted_at IS NULL AND p.deleted_at IS NULL"#,
+            package_id,
+        )
+        .fetch_optional(conn)
+        .await?;
+        row.map(|row| {
+            // All three non-null revision columns come from the same optional HEAD row.
+            let head = row
+                .revision_id
+                .zip(row.rev)
+                .zip(row.srcmd5)
+                .map(|((revision_id, rev), srcmd5)| {
+                    Ok::<_, ProjectionError>(SourceProjectionHead {
+                        revision_id,
+                        rev: Rev::new(rev.try_into()?),
+                        srcmd5: srcmd5.try_into()?,
+                        complete: row.complete,
+                    })
+                })
+                .transpose()?;
+            Ok(SourceProjectionTarget {
+                package_id,
+                project_id: row.project_id,
+                project: row.project.try_into()?,
+                package: row.package.try_into()?,
+                src_shard_id: row.src_shard_id,
+                head,
+            })
+        })
+        .transpose()
+    }
+
+    /// Reads the route and completion status only if the publication task is still current.
+    ///
+    /// A superseded generation, different or withdrawn snapshot, or deleted
+    /// owner returns `None`. Publication in progress or failure does not hide a
+    /// snapshot still being served.
+    ///
+    /// # Errors
+    ///
+    /// Returns a database error if the lookup fails.
+    pub async fn published_target(
+        &self,
+        conn: &mut PgConnection,
+        version: PublishedVersion<'_>,
+    ) -> Result<Option<PublishedProjectionTarget>, ProjectionError> {
+        let target = sqlx::query_as!(
+            PublishedProjectionTarget,
+            r#"SELECT p.repo_shard_id, (b.snapshot IS NOT NULL) AS "complete!"
+               FROM published_repos pr JOIN repositories r ON r.id = pr.repository_id
+               JOIN projects p ON p.id = r.project_id
+               LEFT JOIN published_search_batches b ON b.repository_id = pr.repository_id
+                                                   AND b.snapshot = pr.current_snapshot
+               WHERE pr.repository_id = $1 AND pr.generation = $2 AND pr.current_snapshot = $3
+                 AND p.deleted_at IS NULL"#,
+            version.repository_id,
+            version.generation,
+            version.snapshot,
+        )
+        .fetch_optional(conn)
+        .await?;
+        Ok(target)
+    }
+
     /// Records an immutable source batch if its revision is still the live package HEAD.
     ///
     /// Call after inserting the revision in a source commit or with the version captured

@@ -1,0 +1,37 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT p.repo_shard_id, (b.snapshot IS NOT NULL) AS \"complete!\"\n               FROM published_repos pr JOIN repositories r ON r.id = pr.repository_id\n               JOIN projects p ON p.id = r.project_id\n               LEFT JOIN published_search_batches b ON b.repository_id = pr.repository_id\n                                                   AND b.snapshot = pr.current_snapshot\n               WHERE pr.repository_id = $1 AND pr.generation = $2 AND pr.current_snapshot = $3\n                 AND p.deleted_at IS NULL",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "repo_shard_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "projects",
+            "name": "repo_shard_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "complete!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      null
+    ]
+  },
+  "hash": "05663f5ac9698f99483b4f3260faa3188f2b6730c21bf6ddab36a688a670cd7c"
+}
