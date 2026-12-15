@@ -18,6 +18,7 @@ use time::OffsetDateTime;
 
 use super::revisions::SourceError;
 use crate::events::{self, NewEvent};
+use crate::lease::Attempt;
 use crate::tasks;
 use crate::transitions::StateMachine;
 
@@ -168,6 +169,83 @@ pub async fn get(
     .transpose()
 }
 
+/// Identity of a claimed task. Derive `owner` from the authenticated caller,
+/// never from the transfer request body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttemptIdentity<'a> {
+    pub run_id: ServiceRunId,
+    pub task_id: i64,
+    pub attempt: Attempt,
+    pub owner: &'a str,
+}
+
+/// Live storage route and frozen input to match against the requested transfer.
+#[derive(Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CheckedAttempt {
+    pub project_id: i64,
+    pub project: ProjectName,
+    pub package_id: i64,
+    pub package: PackageName,
+    pub src_shard_id: i64,
+    pub revision_id: i64,
+    pub rev: Rev,
+    pub srcmd5: SrcMd5,
+    pub mark: ServiceMark,
+    pub plan_digest: Sha256,
+}
+
+/// Check a transfer against a fresh READ COMMITTED snapshot without renewing
+/// the lease. A newer HEAD does not invalidate the run's frozen revision.
+///
+/// Release the connection before streaming. This is a point-in-time check,
+/// not a prerequisite for replaying a receipt: [`finish`] fences independently.
+///
+/// # Errors
+/// Returns [`ServiceError::LeaseLost`] for any unmatched identity, inactive
+/// lease or deleted target. Database and decoding errors propagate separately.
+pub async fn check_attempt(
+    conn: &mut PgConnection,
+    identity: AttemptIdentity<'_>,
+) -> Result<CheckedAttempt, ServiceError> {
+    let row = sqlx::query!(
+        "SELECT p.id AS project_id, p.name AS project, p.src_shard_id,
+                s.package_id, k.name AS package, s.revision_id, r.rev, r.srcmd5,
+                s.mark, s.plan_digest
+         FROM source_service_runs s
+         JOIN source_revisions r ON r.package_id = s.package_id AND r.id = s.revision_id
+         JOIN packages k ON k.id = s.package_id
+         JOIN projects p ON p.id = k.project_id
+         JOIN tasks t ON t.id = s.task_id
+         WHERE s.id = $1 AND s.finished_at IS NULL
+           AND k.deleted_at IS NULL AND p.deleted_at IS NULL
+           AND t.id = $2 AND t.queue = $3 AND t.kind = $3
+           AND t.payload = jsonb_build_object('run_id', s.id)
+           AND t.state = 'running' AND t.attempt = $4 AND t.lease_owner = $5
+           AND t.lease_expires_at > clock_timestamp()",
+        identity.run_id.get(),
+        identity.task_id,
+        QUEUE,
+        identity.attempt.number(),
+        identity.owner,
+    )
+    .fetch_optional(conn)
+    .await?
+    .ok_or(ServiceError::LeaseLost)?;
+    Ok(CheckedAttempt {
+        project_id: row.project_id,
+        project: ProjectName::try_from(row.project)?,
+        package_id: row.package_id,
+        package: PackageName::try_from(row.package)?,
+        src_shard_id: row.src_shard_id,
+        revision_id: row.revision_id,
+        rev: revision(row.rev)?,
+        srcmd5: SrcMd5::try_from(row.srcmd5)?,
+        mark: ServiceMark(Md5::try_from(row.mark)?),
+        plan_digest: Sha256::try_from(row.plan_digest)?,
+    })
+}
+
 struct Target {
     project: String,
     package: String,
@@ -280,4 +358,16 @@ pub async fn enqueue(
        id.get(),input.package_id,input.revision_id,mark,&plan,&projects,input.actor.as_str(),task).execute(&mut **tx).await?;
     target.notify(tx, rev, id, input.mark.clone()).await?;
     Ok(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frozen_revision_does_not_wrap_invalid_database_values() -> Result<(), ServiceError> {
+        assert!(matches!(revision(-1), Err(ServiceError::Invalid)));
+        assert_eq!(revision(i64::MAX)?.get(), i64::MAX.unsigned_abs());
+        Ok(())
+    }
 }

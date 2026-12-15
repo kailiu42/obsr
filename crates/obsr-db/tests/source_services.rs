@@ -8,18 +8,20 @@ use std::time::Duration;
 
 use obsr_db::lease::{Attempt, Claim};
 use obsr_db::source::packages::{PackageRepository, PgPackages};
+use obsr_db::source::projects::{PgProjects, ProjectRepository};
 use obsr_db::source::revisions::{
     NewRevision, PgSources, PseudoEntry, RevisionSelector, SourceError, SourceRepository,
     SourceRevision, TreeEntry,
 };
 use obsr_db::source::services::{
-    self, Failure, NewRun, Outcome, QUEUE, Receipt, RunSelector, RunState, ServiceError, ServiceRun,
+    self, AttemptIdentity, CheckedAttempt, Failure, NewRun, Outcome, QUEUE, Receipt, RunSelector,
+    RunState, ServiceError, ServiceRun,
 };
 use obsr_db::tasks::{PgTaskQueue, Task};
 use obsr_db::testing::TestDb;
 use obsr_model::service::{ServiceMark, ServiceMode, ServicePlan, ServiceRunId, ServiceStep};
 use obsr_model::types::{Login, Rev, SrcMd5};
-use serde_json::json;
+use serde_json::{Value, json};
 use sqlx::postgres::PgListener;
 use sqlx::{PgConnection, PgPool, PgTransaction};
 use time::OffsetDateTime;
@@ -63,6 +65,13 @@ async fn concurrent_enqueue_deduplicates_pending_and_running_but_allows_a_new_re
     assert_eq!(pending.state, RunState::Pending);
     assert_eq!(pending.plan, fixture.plan);
     assert_eq!(pending.actor, fixture.actor);
+    let unclaimed = AttemptIdentity {
+        run_id: id,
+        task_id: pending.task_id.ok_or("missing pending task")?,
+        attempt: Attempt::new(0),
+        owner: OWNER,
+    };
+    assert_lease_lost(check(pool, unclaimed).await);
 
     let queue = PgTaskQueue::new(test.db());
     let claim = claim_one(&queue, id).await?;
@@ -111,6 +120,34 @@ async fn concurrent_enqueue_deduplicates_pending_and_running_but_allows_a_new_re
     tx.commit().await?;
     assert_ne!(next_run, id);
 
+    let snapshot = || {
+        sqlx::query_as::<_, (Value, Value, i64)>(
+            "SELECT to_jsonb(t), to_jsonb(s), (SELECT count(*) FROM events)
+             FROM source_service_runs s JOIN tasks t ON t.id = s.task_id WHERE s.id = $1",
+        )
+        .bind(id.get())
+        .fetch_one(pool)
+    };
+    let before = snapshot().await?;
+    let attempt = identity(id, &claim);
+    let checked = check(pool, attempt).await?;
+    assert_eq!(checked.project_id, fixture.project);
+    assert_eq!(checked.package_id, fixture.package);
+    assert_eq!(checked.project.as_str(), "SourceTest");
+    assert_eq!(checked.package.as_str(), "pkg");
+    assert_eq!(checked.src_shard_id, fixture.src_shard_id);
+    assert_eq!(checked.revision_id, revision.id);
+    assert_eq!(checked.rev, revision.rev);
+    assert_eq!(checked.srcmd5, revision.srcmd5);
+    assert_eq!(checked.mark, first_mark);
+    assert_eq!(checked.plan_digest, running.plan_digest);
+    assert_eq!(check(pool, attempt).await?, checked);
+    assert_eq!(
+        snapshot().await?,
+        before,
+        "checking must not write or renew"
+    );
+
     let output = result_entries(&revision)?;
     assert_eq!(
         finish(pool, receipt(&running, &claim), Outcome::Success(&output)).await?,
@@ -130,6 +167,88 @@ async fn concurrent_enqueue_deduplicates_pending_and_running_but_allows_a_new_re
     );
     assert_eq!(event_count(pool).await?, 3);
     drop(conn);
+    test.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn check_attempt_requires_the_exact_claim_and_its_task_metadata() -> TestResult {
+    let test = TestDb::start().await;
+    let pool = test.db().pool();
+    let fixture = Fixture::create(pool).await?;
+    let (revision, id) = fixture.enqueue(pool, &mark(1)).await?;
+    let queue = PgTaskQueue::new(test.db());
+    let claim = claim_one(&queue, id).await?;
+    let attempt = identity(id, &claim);
+    assert_eq!(check(pool, attempt).await?.revision_id, revision.id);
+
+    let next_mark = mark(2);
+    let mut tx = pool.begin().await?;
+    let next = fixture
+        .write_revision(&mut tx, fixture.package, 2, &next_mark)
+        .await?;
+    let next_id = services::enqueue(&mut tx, fixture.input(&next, &next_mark)).await?;
+    tx.commit().await?;
+    let other = claim_one(&queue, next_id).await?;
+    let wrong_task = AttemptIdentity {
+        task_id: other.id,
+        ..attempt
+    };
+
+    for (case, invalid) in [
+        (
+            "owner",
+            AttemptIdentity {
+                owner: "other-runner",
+                ..attempt
+            },
+        ),
+        (
+            "attempt",
+            AttemptIdentity {
+                attempt: Attempt::new(claim.attempt.number() + 1),
+                ..attempt
+            },
+        ),
+        ("task", wrong_task),
+    ] {
+        let result = check(pool, invalid).await;
+        assert!(
+            matches!(result, Err(ServiceError::LeaseLost)),
+            "wrong {case}: {result:?}"
+        );
+    }
+
+    let kind = claim.item.kind.as_str();
+    let payload = &claim.item.payload;
+    for (case, invalid, queue, kind, payload) in [
+        ("queue", attempt, "unrelated", kind, payload),
+        ("kind", attempt, QUEUE, "unrelated", payload),
+        ("payload", attempt, QUEUE, kind, &other.item.payload),
+        (
+            "task with matching payload",
+            wrong_task,
+            QUEUE,
+            kind,
+            payload,
+        ),
+    ] {
+        let mut tx = pool.begin().await?;
+        sqlx::query("UPDATE tasks SET queue = $2, kind = $3, payload = $4 WHERE id = $1")
+            .bind(invalid.task_id)
+            .bind(queue)
+            .bind(kind)
+            .bind(payload)
+            .execute(&mut *tx)
+            .await?;
+        let result = services::check_attempt(&mut tx, invalid).await;
+        assert!(
+            matches!(result, Err(ServiceError::LeaseLost)),
+            "wrong {case}: {result:?}"
+        );
+        tx.rollback().await?;
+    }
+
     test.close().await;
     Ok(())
 }
@@ -289,11 +408,10 @@ async fn finish_rollback_and_receipt_replay_do_not_publish_extra_results() -> Te
     let done = run(pool, RunSelector::Id(id)).await?;
     assert_eq!(done.state, RunState::Succeeded);
     assert!(done.finished_at.is_some());
-    sqlx::query("UPDATE tasks SET finished_at = now() - interval '8 days' WHERE id = $1")
-        .bind(claim.id)
-        .execute(pool)
-        .await?;
-    assert_eq!(queue.purge().await?, 1);
+    let attempt = identity(id, &claim);
+    assert_lease_lost(check(pool, attempt).await);
+    purge_task(pool, &queue, claim.id).await?;
+    assert_lease_lost(check(pool, attempt).await);
     assert_eq!(finish(pool, valid, outcome).await?, RunState::Succeeded);
     // A task purge neither weakens the receipt fence nor makes the mark a content hash.
     assert!(matches!(
@@ -343,6 +461,8 @@ async fn expired_finish_waiter_loses_its_lease_and_recovery_exhausts_three_attem
     let entries = result_entries(&revision)?;
     let success = Outcome::Success(&entries);
     let late = receipt(&running, &first);
+    let first_attempt = identity(id, &first);
+    let checked = check(pool, first_attempt).await?;
 
     let mut lock = pool.begin().await?;
     PgSources
@@ -360,6 +480,7 @@ async fn expired_finish_waiter_loses_its_lease_and_recovery_exhausts_three_attem
         // The replacement deadline is after the worker's transaction timestamp but
         // before it can take the package lock. A transaction-clock check would pass.
         assert!(expire(&mut lock, first.id).await? > started);
+        assert_lease_lost(services::check_attempt(&mut lock, first_attempt).await);
         lock.commit().await?;
         assert!(matches!(
             timeout(WAIT, completion).await?,
@@ -374,8 +495,11 @@ async fn expired_finish_waiter_loses_its_lease_and_recovery_exhausts_three_attem
     );
     assert_eq!(event_count(pool).await?, 1);
     assert!(result_tree(pool, fixture.package, &mark).await?.is_none());
+    assert_lease_lost(check(pool, first_attempt).await);
 
     let second = retry_claim(pool, &queue, id, first.id, 2).await?;
+    assert_lease_lost(check(pool, first_attempt).await);
+    assert_eq!(check(pool, identity(id, &second)).await?, checked);
     assert!(matches!(
         reject(pool, late, success).await?,
         ServiceError::LeaseLost
@@ -451,6 +575,7 @@ async fn a_deleted_package_run_cannot_write_into_a_recreated_package() -> TestRe
     let new_id = services::enqueue(&mut tx, fixture.input(&replacement_revision, &mark)).await?;
     tx.commit().await?;
     assert_ne!(id, new_id);
+    assert_lease_lost(check(pool, identity(id, &old_claim)).await);
 
     let mut tx = pool.begin().await?;
     // The DB itself must reject assigning an existing revision to another package.
@@ -490,9 +615,18 @@ async fn a_deleted_package_run_cannot_write_into_a_recreated_package() -> TestRe
     let new_run = run(pool, RunSelector::Mark(replacement, &mark)).await?;
     let denied = Outcome::Failure(Failure::Policy);
     let new_receipt = receipt(&new_run, &new_claim);
+    let new_attempt = identity(new_id, &new_claim);
+    let checked = check(pool, new_attempt).await?;
+    assert_eq!(checked.package_id, replacement);
+    assert_eq!(checked.revision_id, replacement_revision.id);
     assert_eq!(finish(pool, new_receipt, denied).await?, RunState::Failed);
+    assert_lease_lost(check(pool, new_attempt).await);
     assert_eq!(finish(pool, new_receipt, denied).await?, RunState::Failed);
     assert_eq!(task_state(pool, new_claim.id).await?, "failed");
+    purge_task(pool, &queue, new_claim.id).await?;
+    assert_eq!(run(pool, RunSelector::Id(new_id)).await?.task_id, None);
+    assert_lease_lost(check(pool, new_attempt).await);
+    assert_eq!(finish(pool, new_receipt, denied).await?, RunState::Failed);
     assert_eq!(
         run(pool, RunSelector::Id(new_id)).await?.error.as_deref(),
         Some("policy")
@@ -505,9 +639,47 @@ async fn a_deleted_package_run_cannot_write_into_a_recreated_package() -> TestRe
     Ok(())
 }
 
+#[tokio::test]
+async fn check_attempt_rejects_an_archived_project_after_its_name_is_reused() -> TestResult {
+    let test = TestDb::start().await;
+    let pool = test.db().pool();
+    let fixture = Fixture::create(pool).await?;
+    let mark = mark(1);
+    let (_, id) = fixture.enqueue(pool, &mark).await?;
+    let queue = PgTaskQueue::new(test.db());
+    let old_claim = claim_one(&queue, id).await?;
+
+    let mut tx = pool.begin().await?;
+    PgProjects.soft_delete(&mut tx, fixture.project).await?;
+    // Isolate project liveness from the package tombstone set by the cascade.
+    sqlx::query(
+        "UPDATE packages SET deleted_at = NULL, deleted_with_project = false WHERE id = $1",
+    )
+    .bind(fixture.package)
+    .execute(&mut *tx)
+    .await?;
+    let (project, _) = create_project(&mut tx).await?;
+    let package = create_package(&mut tx, project).await?;
+    let revision = fixture.write_revision(&mut tx, package, 1, &mark).await?;
+    let replacement = services::enqueue(&mut tx, fixture.input(&revision, &mark)).await?;
+    tx.commit().await?;
+
+    assert_ne!(project, fixture.project);
+    assert_lease_lost(check(pool, identity(id, &old_claim)).await);
+    let new_claim = claim_one(&queue, replacement).await?;
+    let checked = check(pool, identity(replacement, &new_claim)).await?;
+    assert_eq!(checked.project_id, project);
+    assert_eq!(checked.package_id, package);
+    assert_eq!(checked.revision_id, revision.id);
+
+    test.close().await;
+    Ok(())
+}
+
 struct Fixture {
     project: i64,
     package: i64,
+    src_shard_id: i64,
     actor: Login,
     plan: ServicePlan,
 }
@@ -522,19 +694,13 @@ impl Fixture {
         )
         .execute(&mut *tx)
         .await?;
-        let project = sqlx::query_scalar(
-            "INSERT INTO projects (name, src_shard_id, repo_shard_id)
-             VALUES ('SourceTest', (SELECT id FROM storage_shards WHERE kind = 'src'),
-                     (SELECT id FROM storage_shards WHERE kind = 'repo'))
-             RETURNING id",
-        )
-        .fetch_one(&mut *tx)
-        .await?;
+        let (project, src_shard_id) = create_project(&mut tx).await?;
         let package = create_package(&mut tx, project).await?;
         tx.commit().await?;
         Ok(Self {
             project,
             package,
+            src_shard_id,
             actor: Login::try_from("unknown")?,
             plan: plan(ServiceMode::Default)?,
         })
@@ -604,6 +770,17 @@ impl Fixture {
     }
 }
 
+async fn create_project(tx: &mut PgTransaction<'_>) -> TestResult<(i64, i64)> {
+    Ok(sqlx::query_as(
+        "INSERT INTO projects (name, src_shard_id, repo_shard_id)
+         VALUES ('SourceTest', (SELECT id FROM storage_shards WHERE kind = 'src'),
+                 (SELECT id FROM storage_shards WHERE kind = 'repo'))
+         RETURNING id, src_shard_id",
+    )
+    .fetch_one(&mut **tx)
+    .await?)
+}
+
 async fn create_package(tx: &mut PgTransaction<'_>, project: i64) -> TestResult<i64> {
     Ok(sqlx::query_scalar(
         "INSERT INTO packages (project_id, name) VALUES ($1, 'pkg') RETURNING id",
@@ -671,6 +848,27 @@ async fn claim_one(queue: &PgTaskQueue, id: ServiceRunId) -> TestResult<Claim<Ta
     let claim = claims.pop().expect("one claim");
     assert_eq!(claim.item.payload, json!({"run_id": id.get()}));
     Ok(claim)
+}
+
+fn identity(run_id: ServiceRunId, claim: &Claim<Task>) -> AttemptIdentity<'static> {
+    AttemptIdentity {
+        run_id,
+        task_id: claim.id,
+        attempt: claim.attempt,
+        owner: OWNER,
+    }
+}
+
+async fn check(
+    pool: &PgPool,
+    attempt: AttemptIdentity<'_>,
+) -> Result<CheckedAttempt, ServiceError> {
+    services::check_attempt(&mut *pool.acquire().await?, attempt).await
+}
+
+#[track_caller]
+fn assert_lease_lost(result: Result<CheckedAttempt, ServiceError>) {
+    assert!(matches!(result, Err(ServiceError::LeaseLost)), "{result:?}");
 }
 
 fn receipt<'a>(run: &'a ServiceRun, claim: &Claim<Task>) -> Receipt<'a> {
@@ -771,6 +969,16 @@ async fn task_state(pool: &PgPool, task: i64) -> TestResult<String> {
         .bind(task)
         .fetch_one(pool)
         .await?)
+}
+
+async fn purge_task(pool: &PgPool, queue: &PgTaskQueue, task: i64) -> TestResult {
+    // Failed tasks have the longer, 30-day retention window.
+    sqlx::query("UPDATE tasks SET finished_at = now() - interval '31 days' WHERE id = $1")
+        .bind(task)
+        .execute(pool)
+        .await?;
+    assert_eq!(queue.purge().await?, 1);
+    Ok(())
 }
 
 async fn event_count(pool: &PgPool) -> TestResult<i64> {
