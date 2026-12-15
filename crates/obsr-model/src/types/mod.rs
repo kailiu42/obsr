@@ -10,7 +10,7 @@ mod sysrq;
 
 pub use enums::{
     BlockMode, BuildOutcome, FlagKind, FlagState, GlobalRole, LinkedBuildMode, LocalRole,
-    PackageCode, ProjectKind, PublishCode, RebuildMode, RepoStateCode,
+    PackageCode, ProjectKind, PublishCode, RebuildMode, RepoStateCode, TriggerOperation,
 };
 pub use hash::{Md5, Sha256, SrcMd5};
 pub use name::{
@@ -21,6 +21,6 @@ pub use producer::Producer;
 pub use prpa::{Prp, Prpa};
 pub use rev::{
     Attempt, InvalidId, JobId, LeaseId, LinkRev, PublicationGeneration, RepositoryId, Rev, RevSpec,
-    VRev,
+    TriggerInvocationId, TriggerTokenId, VRev,
 };
 pub use sysrq::{InvalidSysrqKey, SysrqKey};

@@ -12,7 +12,7 @@ use crate::{
     Component, ComponentConfig, Validate, ValidationIssues,
     sections::{
         ApiOidcConfig, DatabaseConfig, LogConfig, ProbesConfig, PublicConfig, RedisConfig,
-        validate_http_endpoint,
+        TriggerTokensConfig, validate_http_endpoint,
     },
 };
 
@@ -38,6 +38,8 @@ pub struct ApiConfig {
     pub api: ApiSettings,
     /// Authentication and identity settings.
     pub oidc: ApiOidcConfig,
+    /// Operation token encryption keys. Omit to leave token issuance and triggering disabled.
+    pub trigger_tokens: Option<TriggerTokensConfig>,
     /// Signer client settings for project key administration. If omitted,
     /// `createkey` and `extendkey` return 503 on this replica, while `_pubkey`
     /// and `_keyinfo` continue to read from PostgreSQL.
@@ -68,6 +70,14 @@ impl Validate for ApiConfig {
         self.public.validate(issues);
         self.api.validate(issues);
         self.oidc.validate(issues);
+        if let Some(tokens) = &self.trigger_tokens {
+            let session_keys = self
+                .oidc
+                .web_client
+                .as_ref()
+                .and_then(|client| client.session_keys.as_ref());
+            tokens.validate(session_keys, issues);
+        }
         if let Some(signer) = &self.signer {
             validate_http_endpoint(&signer.endpoint, "signer.endpoint", issues);
         }

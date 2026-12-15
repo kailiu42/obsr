@@ -1,5 +1,5 @@
 use crate::{
-    Component, ConfigError, LoadOptions,
+    Component, ConfigError, LoadOptions, SecretFiles,
     components::{
         AdminConfig, ApiConfig, DispatcherConfig, PublisherConfig, RepostoreConfig,
         SchedulerConfig, SignerConfig, SrcstoreConfig,
@@ -15,12 +15,15 @@ pub trait Validate {
 
 /// Accumulates field-level semantic diagnostics without holding input values.
 #[derive(Debug, Default)]
-pub struct ValidationIssues(pub(crate) Vec<(String, &'static str)>);
+pub struct ValidationIssues {
+    pub(crate) entries: Vec<(String, &'static str)>,
+    pub(crate) secret_files: SecretFiles,
+}
 
 impl ValidationIssues {
     /// Adds a field path and a static, non-secret explanation.
     pub fn add(&mut self, path: impl Into<String>, reason: &'static str) {
-        self.0.push((path.into(), reason));
+        self.entries.push((path.into(), reason));
     }
 }
 

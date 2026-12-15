@@ -415,6 +415,10 @@
         }
       ]
     },
+    "PrivateFileSecret": {
+      "description": "Sensitive text loaded from a file that grants no permissions to other users.\n\n[`crate::load`] enforces the file requirement and permissions. Debug and\ndisplay representations never reveal the value.",
+      "type": "string"
+    },
     "ProbesConfig": {
       "additionalProperties": false,
       "description": "Bind address for health, readiness, and metrics probes.",
@@ -565,6 +569,51 @@
       ],
       "type": "object"
     },
+    "TriggerTokenKeyConfig": {
+      "additionalProperties": false,
+      "description": "An operation token encryption key loaded from a private file.",
+      "properties": {
+        "key_file": {
+          "$ref": "#/$defs/PrivateFileSecret",
+          "description": "One base64-encoded 32-byte key, never logged or accepted inline."
+        },
+        "kid": {
+          "description": "Stable key identifier stored with sealed token material.",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kid",
+        "key_file"
+      ],
+      "type": "object"
+    },
+    "TriggerTokensConfig": {
+      "additionalProperties": false,
+      "description": "Encryption key ring used for operation tokens.",
+      "properties": {
+        "active_kid": {
+          "description": "ID of the key used for new writes; it must appear in `keys`.",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$",
+          "type": "string"
+        },
+        "keys": {
+          "description": "Current and previous keys, independent of list order.",
+          "items": {
+            "$ref": "#/$defs/TriggerTokenKeyConfig"
+          },
+          "maxItems": 4,
+          "minItems": 1,
+          "type": "array"
+        }
+      },
+      "required": [
+        "active_kid",
+        "keys"
+      ],
+      "type": "object"
+    },
     "WebClientConfig": {
       "additionalProperties": false,
       "description": "Confidential client used by the Web UI backend.",
@@ -711,6 +760,17 @@
         }
       ],
       "description": "Signer client settings for project key administration. If omitted,\n`createkey` and `extendkey` return 503 on this replica, while `_pubkey`\nand `_keyinfo` continue to read from PostgreSQL."
+    },
+    "trigger_tokens": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TriggerTokensConfig"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Operation token encryption keys. Omit to leave token issuance and triggering disabled."
     }
   },
   "required": [

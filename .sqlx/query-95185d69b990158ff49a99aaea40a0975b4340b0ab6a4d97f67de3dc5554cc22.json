@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE trigger_tokens SET state=$3, description=COALESCE($4, description),\n                version=version+1,\n                revoked_at=CASE WHEN $3='revoked' THEN clock_timestamp() END,\n                ciphertext=CASE WHEN $3<>'revoked' THEN ciphertext END,\n                nonce=CASE WHEN $3<>'revoked' THEN nonce END,\n                key_id=CASE WHEN $3<>'revoked' THEN key_id END\n             WHERE id=$1 AND owner_id=$2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "95185d69b990158ff49a99aaea40a0975b4340b0ab6a4d97f67de3dc5554cc22"
+}

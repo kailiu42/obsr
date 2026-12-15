@@ -103,14 +103,17 @@ pub(crate) fn load_for_check<T: ComponentConfig>(opts: &LoadOptions) -> Result<T
         None => file,
     };
     let config: T = tree.deserialize(opts.secret_files)?;
-    let mut validation = ValidationIssues::default();
+    let mut validation = ValidationIssues {
+        secret_files: opts.secret_files,
+        ..ValidationIssues::default()
+    };
     config.validate(&mut validation);
-    if validation.0.is_empty() {
+    if validation.entries.is_empty() {
         return Ok(config);
     }
     Err(ConfigError::new(
         validation
-            .0
+            .entries
             .into_iter()
             .map(|(path, reason)| {
                 let source = tree.source_for(&path);

@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE trigger_invocations SET result=$2,\n                     finished_at=GREATEST(started_at,clock_timestamp())\n                 WHERE id=$1 AND result='started'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "bfca842ed5d5ffba13fcb1119cc643beb763aeaeaa0e59391c198c0010f817f7"
+}

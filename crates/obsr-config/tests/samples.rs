@@ -28,6 +28,7 @@ fn mount_secrets(document: &mut Value, mount: &Path) {
                         b"sample-test-only\n"
                     }
                     "session_keys_file" => b"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n",
+                    "key_file" => b"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=\n",
                     _ => {
                         mount_secrets(value, mount);
                         continue;
@@ -40,9 +41,9 @@ fn mount_secrets(document: &mut Value, mount: &Path) {
                 let path = mount.join(name);
                 fs::write(&path, contents)
                     .unwrap_or_else(|err| panic!("write mounted secret {}: {err}", path.display()));
-                if key == "kek_file" {
+                if matches!(key.as_str(), "kek_file" | "key_file") {
                     fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
-                        .expect("set mounted KEK permissions");
+                        .expect("set mounted key permissions");
                 }
                 *value = Value::String(
                     path.into_os_string()
@@ -143,6 +144,12 @@ fn samples_load_with_mounted_secret_files() {
                 (
                     "dispatcher.capability.signing_key_file",
                     &document["dispatcher"]["capability"]["signing_key_file"],
+                )
+            }),
+            (component == Component::Api).then(|| {
+                (
+                    "trigger_tokens.keys[0].key_file",
+                    &document["trigger_tokens"]["keys"][0]["key_file"],
                 )
             }),
         ];

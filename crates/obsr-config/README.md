@@ -303,6 +303,27 @@ scheduler's buildinfo audience, and its service account must be on the
 scheduler's allowlist. If the top-level `buildinfo` section is omitted, GET
 and POST requests to `_buildinfo` return HTTP 503.
 
+### Operation token keys
+
+Omit the top-level `trigger_tokens` section to leave operation token issuance
+and triggering disabled. To configure the key ring, set `active_kid` and list
+one to four `keys`, each with a `kid` and a `key_file`. The active ID must
+identify one entry. Key IDs are case-sensitive, unique, and must contain
+1–64 ASCII letters, digits, underscores, or hyphens. List order does not
+choose the active key.
+
+Each file must contain one independently generated 32-byte key encoded as
+standard or URL-safe base64, with or without padding. Mount it separately
+with mode `0400` or `0440`; inline values are not accepted. Do not reuse
+keys within the ring, from Web UI sessions, or from the signer. The API
+does not read or fall back to the signer's KEK. `--skip-secret-files` checks
+paths and key IDs but does not verify file permissions or key contents.
+
+To rotate, add the new key under a new ID and restart all API replicas with
+the expanded ring. Then switch `active_kid` and restart them so new writes use
+the new key. Reseal existing token material and confirm no stored token still
+references the old ID before removing its entry and file.
+
 ## Identity provider
 
 For API and dispatcher, `oidc.ca_file` optionally adds a PEM CA to the system
