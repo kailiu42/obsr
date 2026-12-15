@@ -227,9 +227,7 @@ async fn settlement_rereads_first_architecture_after_waiting_for_metadata() {
     fixture.db.close().await;
 }
 
-#[tokio::test]
-async fn aggregate_rejects_filter_drift_under_an_unchanged_upstream_edge() {
-    let fixture = Fixture::start().await;
+async fn aggregate_plan(fixture: &Fixture, resign: Option<bool>) -> TransferPlan {
     let pool = fixture.pool();
     let mut plan = fixture.plan.clone();
     let mut tx = pool.begin().await.expect("begin aggregate definition");
@@ -253,15 +251,25 @@ async fn aggregate_rejects_filter_drift_under_an_unchanged_upstream_edge() {
         "INSERT INTO aggregate_inputs (
              revision_id, repository_id, arch, position, source_repository_id, source_arch,
              source_package, binaries, no_sources, no_updateinfo, resign
-         ) VALUES ($1, $2, 'x86_64', 0, $3, 'x86_64', 'app:extras', ARRAY[]::text[], false, false, NULL)",
+         ) VALUES ($1, $2, 'x86_64', 0, $3, 'x86_64', 'app:extras', ARRAY[]::text[], false, false, $4)",
     )
     .bind(revision)
     .bind(destination.repository_id)
     .bind(plan.inputs[0].repository_id)
+    .bind(resign)
     .execute(&mut *tx)
     .await
     .expect("configure the exact upstream flavor");
     tx.commit().await.expect("store aggregate definition");
+    plan
+}
+
+#[tokio::test]
+async fn aggregate_rejects_filter_drift_under_an_unchanged_upstream_edge() {
+    let fixture = Fixture::start().await;
+    let pool = fixture.pool();
+    let plan = aggregate_plan(&fixture, None).await;
+    let revision = plan.source_revision_id;
     let lease = register_and_verify(pool, &plan).await;
     sqlx::query(
         "UPDATE aggregate_inputs SET binaries = ARRAY['other'], no_sources = true, no_updateinfo = true
@@ -278,7 +286,7 @@ async fn aggregate_rejects_filter_drift_under_an_unchanged_upstream_edge() {
     ));
     let mut conn = pool.acquire().await.expect("inspect aggregate target");
     let history = PgSources
-        .history(&mut conn, package)
+        .history(&mut conn, plan.source_package_id)
         .await
         .expect("read aggregate source history");
     assert_eq!(
@@ -301,6 +309,70 @@ async fn aggregate_rejects_filter_drift_under_an_unchanged_upstream_edge() {
             .is_empty()
     );
     assert!(event_payloads(pool, "repo.finished").await.is_empty());
+    fixture.db.close().await;
+}
+
+#[tokio::test]
+async fn aggregate_cannot_preserve_unsigned_rpm_when_the_target_requires_signing() {
+    let fixture = Fixture::start().await;
+    let pool = fixture.pool();
+    let plan = aggregate_plan(&fixture, Some(false)).await;
+    let destination = target(plan.targets[0].repository_id);
+    // An unsigned receipt staged before key installation must also be rejected
+    // at settlement, not only when starting a fresh preflight.
+    let lease = register_and_verify(pool, &plan).await;
+    install_key(pool, Some(fixture.destination_project), TARGET_SIGNER).await;
+
+    let mut tx = snapshot(pool).await;
+    assert!(matches!(
+        PgTransfers
+            .freeze(&mut tx, &plan, TargetSelection::All)
+            .await,
+        Err(TransferError::Conflict)
+    ));
+    tx.rollback().await.expect("close rejected preflight");
+    assert!(matches!(
+        commit(pool, &lease).await,
+        Err(TransferError::Conflict)
+    ));
+
+    let mut conn = pool
+        .acquire()
+        .await
+        .expect("inspect the aggregate destination");
+    let producer = Producer::Package(plan.targets[0].producer.clone());
+    assert!(
+        PgBinaries
+            .list_package(&mut conn, &destination, &producer)
+            .await
+            .expect("read aggregate binaries")
+            .is_empty()
+    );
+    assert!(
+        PgBinaries
+            .resolve_full(
+                &mut conn,
+                &destination,
+                &["app.rpm".parse().expect("valid full name")]
+            )
+            .await
+            .expect("read aggregate full selection")
+            .is_empty()
+    );
+    assert_eq!(
+        PgBinaries
+            .full_generation(&mut conn, &destination)
+            .await
+            .expect("read destination generation"),
+        plan.targets[0].generation,
+    );
+    drop(conn);
+    for kind in ["artifact.transferred", "repo.finished", "source.changed"] {
+        assert!(
+            event_payloads(pool, kind).await.is_empty(),
+            "unexpected {kind} event"
+        );
+    }
     fixture.db.close().await;
 }
 
