@@ -16,7 +16,9 @@ use obsr_db::sign::{PgSigningKeys, SigningKeyRepository};
 use obsr_db::source::meta::FlagSpec;
 use obsr_db::source::packages::{PackageError, PackageRepository, PgPackages};
 use obsr_db::source::projects::{PgProjects, ProjectError, ProjectRepository};
-use obsr_filestore::{PublishArea, PublishedFormat, PublishedKind, SealedSnapshot, StagedSnapshot};
+use obsr_filestore::{
+    PublishArea, PublishedFormat, PublishedKind, PublishedPath, SealedSnapshot, StagedSnapshot,
+};
 use obsr_model::types::{
     Arch, FlagKind, FlagState, MultibuildName, PackageCode, PackageName, Producer, Prp, Sha256,
 };
@@ -307,12 +309,32 @@ pub(crate) async fn capture(area: &PublishArea, db: &Db, id: i64) -> Result<Sele
     // is unavailable. The new checkpoint fences the round, but cannot supply
     // any files or advance the published generations or policy digest.
     let withdrawal_only = vote.is_none() || Generator::for_format(policy.format()).is_none();
+    let mut previous = if let Some(name) = row.current_snapshot.as_deref() {
+        let area = area.clone();
+        let name = name.parse()?;
+        let old_digest = row.policy_digest.clone();
+        let old_inputs = row.inputs.clone();
+        Some(
+            task::spawn_blocking(move || -> Result<_> {
+                let snapshot = area.repository(id)?.snapshot(&name)?;
+                let old =
+                    Manifest::read(&snapshot.read_manifest()?, &old_inputs, old_digest.as_ref())?;
+                Ok((snapshot, old))
+            })
+            .await??,
+        )
+    } else {
+        None
+    };
     let mut manifest = if withdrawal_only {
+        let (_, old) = previous.as_mut().context("missing withdrawal snapshot")?;
         ensure!(
-            row.current_snapshot.is_some() && withdrawals.iter().any(|w| !w.applied),
-            "withdrawal requires a served snapshot and pending withdrawals"
+            Generator::for_format(old.format).is_some() && withdrawals.iter().any(|w| !w.applied),
+            "withdrawal requires a supported sealed snapshot and pending withdrawals"
         );
-        Manifest::new(RepoFormat::RpmMd, row.policy_digest.clone())
+        let mut manifest = Manifest::new(old.format, row.policy_digest.clone());
+        manifest.inputs = std::mem::take(&mut old.inputs);
+        manifest
     } else {
         Manifest::new(policy.format(), policy.digest().cloned())
     };
@@ -420,47 +442,22 @@ pub(crate) async fn capture(area: &PublishArea, db: &Db, id: i64) -> Result<Sele
     } else {
         None
     };
-    let mut previous = if let Some(name) = row.current_snapshot {
-        let area = area.clone();
-        let old_digest = row.policy_digest.clone();
-        let old_inputs = row.inputs;
-        Some(
-            task::spawn_blocking(move || -> Result<_> {
-                let snapshot = area.repository(id)?.snapshot(&name.parse()?)?;
-                let old =
-                    Manifest::read(&snapshot.read_manifest()?, &old_inputs, old_digest.as_ref())?;
-                Ok((snapshot, old))
-            })
-            .await??,
-        )
-    } else {
-        None
-    };
-    if withdrawal_only {
-        let (_, old) = previous.as_mut().context("missing withdrawal snapshot")?;
+    if !withdrawal_only && !carry.is_empty() {
+        let (_, old) = previous
+            .as_ref()
+            .context("missing snapshot for carried architecture inputs")?;
         ensure!(
-            old.format == RepoFormat::RpmMd,
-            "withdrawal requires a sealed rpm-md snapshot"
-        );
-        manifest.inputs = std::mem::take(&mut old.inputs);
-    } else if let Some((_, old)) = &previous {
-        ensure!(
-            carry.is_empty() || old.format == manifest.format,
+            old.format == manifest.format,
             "cannot carry architecture inputs between repository formats"
         );
         ensure!(
-            carry.is_empty() || row.policy_digest.as_ref() == policy.digest(),
+            row.policy_digest.as_ref() == policy.digest(),
             "cannot carry architecture inputs under a changed repository policy"
         );
         manifest.inputs.extend(
             carry
                 .iter()
                 .map(|(arch, &generation)| (arch.clone(), generation)),
-        );
-    } else {
-        ensure!(
-            carry.is_empty(),
-            "missing snapshot for carried architecture inputs"
         );
     }
 
@@ -552,6 +549,7 @@ pub(crate) async fn capture(area: &PublishArea, db: &Db, id: i64) -> Result<Sele
         instance: config.name,
         download_url: config.download_url,
         previous_tree,
+        arch_packages: BTreeMap::new(),
     };
     tx.commit().await?;
     Ok(Selection {
@@ -763,12 +761,20 @@ async fn package_permissions<'a>(
 
 impl Selection {
     pub(super) fn link(
-        self,
+        mut self,
         area: &PublishArea,
         id: i64,
         directory: &StagedSnapshot,
     ) -> Result<LinkedSelection> {
         let format = published_format(self.manifest.format);
+        if format == PublishedFormat::Arch {
+            for arch in self.manifest.inputs.keys() {
+                self.metadata
+                    .arch_packages
+                    .entry(PublishedPath::pacman_directory(arch)?.to_owned())
+                    .or_default();
+            }
+        }
         let mut linked = HashSet::new();
         let mut buffer = [0; 64 * 1024];
         for groups in self
@@ -821,6 +827,11 @@ impl Selection {
                             key,
                             fingerprint,
                         )?;
+                        self.metadata
+                            .arch_packages
+                            .get_mut(PublishedPath::pacman_directory(&group.arch)?)
+                            .context("signed package outside captured architectures")?
+                            .push(group.primary.target.as_str().into());
                     } else {
                         group
                             .primary

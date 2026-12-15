@@ -9,6 +9,7 @@ pub(crate) mod steps;
 #[cfg(feature = "testing")]
 pub mod steps;
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
@@ -19,6 +20,7 @@ use obsr_db::sign::{
 };
 use obsr_db::wakeup::{PgWakeupBus, Subscription as _, Topic, Wakeup, WakeupBus as _};
 use obsr_storage_client::sign::SignClient;
+use tokio::sync::RwLock;
 use tokio::time::{self, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -26,6 +28,8 @@ use uuid::Uuid;
 use crate::Repostore;
 
 use self::breaker::{Observation, SignerBreaker, Transition};
+use self::outputs::{WrittenOutputs, write_loaded_arch_outputs};
+use self::select::{Artifact, Batch};
 use self::steps::{Preparation, StepError, Task};
 
 const CONCURRENCY: u32 = 4;
@@ -93,7 +97,7 @@ pub(crate) async fn run_with_intervals(
         "obsr_repostore_sign_tasks_total",
         "Signing claims by result"
     );
-    metrics::describe_histogram!("obsr_repostore_sign_file_seconds", "RPM file signing time");
+    metrics::describe_histogram!("obsr_repostore_sign_file_seconds", "Package signing time");
     metrics::describe_counter!(
         "obsr_repostore_signer_unavailable_total",
         "Unavailable signer RPCs by status code"
@@ -284,12 +288,21 @@ async fn process(
     shutdown: &CancellationToken,
     observation: &mut Observation,
 ) -> Result<ClaimResult, SignTaskError> {
-    let result = sign_files(store, client, claim, lease_lost, shutdown, observation).await;
+    // Keep the RPM claim fence alive from observing the seal through settlement.
+    let job = claim.item;
+    let attempt = store.state.attempt_lock(job.job_id, job.job_attempt);
+    let result = sign_files(store, client, claim, &attempt, observation, || {
+        lease_lost.is_cancelled() || shutdown.is_cancelled()
+    })
+    .await;
     if lease_lost.is_cancelled() {
         return Ok(ClaimResult::LeaseLost);
     }
     match result {
-        Ok(Some(task)) => steps::complete(queue, claim, task.fingerprint())
+        Ok(Some(Completed::Embedded(fingerprint))) => steps::complete(queue, claim, &fingerprint)
+            .await
+            .map(ClaimResult::Settled),
+        Ok(Some(Completed::Arch(written))) => steps::complete_with_outputs(queue, claim, &written)
             .await
             .map(ClaimResult::Settled),
         Ok(None) if shutdown.is_cancelled() => release(queue, claim, SignDeferral::Shutdown).await,
@@ -341,37 +354,72 @@ async fn release(
     })
 }
 
-// Return the task only when every file has been processed. For an incomplete
-// task, the caller checks the stop tokens before attempting settlement.
+enum Completed {
+    Embedded(String),
+    Arch(WrittenOutputs),
+}
+
+// A batch is eligible for settlement only after every signature is durable.
 async fn sign_files(
     store: &Repostore,
     client: &SignClient,
     claim: &Claim<SignTask>,
-    lease_lost: &CancellationToken,
-    shutdown: &CancellationToken,
+    attempt: &Arc<RwLock<i32>>,
     observation: &mut Observation,
-) -> Result<Option<Task>, StepError> {
-    if lease_lost.is_cancelled() || shutdown.is_cancelled() {
+    stopped: impl Fn() -> bool,
+) -> Result<Option<Completed>, StepError> {
+    if stopped() {
         return Ok(None);
     }
-    let Some(task) = steps::load_observed(store, claim, client, observation).await? else {
+    let guard = attempt.read().await;
+    if stopped() {
+        return Ok(None);
+    }
+    let Some(inputs) = steps::sealed_inputs(store, claim).await? else {
         return Ok(None);
     };
+    if let Batch::Arch { count } = select::batch(&inputs.files)? {
+        return write_loaded_arch_outputs(
+            &store.state.volume,
+            claim,
+            client,
+            inputs,
+            count,
+            observation,
+            stopped,
+        )
+        .await
+        .map(|written| written.map(Completed::Arch));
+    }
+    // Embedded RPM signing takes the attempt lock exclusively for each inode swap.
+    drop(guard);
+    if stopped() {
+        return Ok(None);
+    }
+    let task = steps::load_rpm(
+        store,
+        claim,
+        client,
+        inputs,
+        Arc::clone(attempt),
+        observation,
+    )
+    .await?;
     for name in task.files() {
         // Finish an in-flight file, but release the claim if more
         // files remain. Shutdown must not interrupt an atomic replacement.
-        if lease_lost.is_cancelled() || shutdown.is_cancelled() {
+        if stopped() {
             return Ok(None);
         }
         let started = Instant::now();
         let result = sign_file(&task, name, client).await;
-        if select::classify(name) == select::Artifact::Rpm {
+        if select::classify(name) == Artifact::Rpm {
             metrics::histogram!("obsr_repostore_sign_file_seconds")
                 .record(started.elapsed().as_secs_f64());
         }
         result?;
     }
-    Ok(Some(task))
+    Ok(Some(Completed::Embedded(task.fingerprint().to_owned())))
 }
 
 async fn sign_file(task: &Task, name: &str, client: &SignClient) -> Result<(), StepError> {

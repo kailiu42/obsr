@@ -204,9 +204,6 @@ async fn a_durable_private_set_does_not_win_without_the_live_lease() -> Result<(
     assert!(!importer::import_one(&fixture.store.state).await?);
 
     let winner = reclaim(&fixture, &queue, &old).await?;
-    let written = steps::write_arch_outputs(&fixture.store, &winner, &client)
-        .await?
-        .context("write the replacement signing attempt")?;
     assert!(matches!(
         steps::complete_with_outputs(&queue, &old, &abandoned).await,
         Err(SignTaskError::LeaseLost(_))
@@ -217,6 +214,15 @@ async fn a_durable_private_set_does_not_win_without_the_live_lease() -> Result<(
     ));
     assert_eq!(fixture.state(lease).await?, BuildJobState::Signing);
 
+    run_claim(
+        &fixture.store,
+        &queue,
+        &client,
+        winner.clone(),
+        &CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(task_state(&fixture, winner.id).await?, "succeeded");
     let winner_path = disk_path(&winner)?;
     assert_ne!(
         tokio::fs::metadata(&abandoned_path).await?.ino(),
@@ -236,20 +242,18 @@ async fn a_durable_private_set_does_not_win_without_the_live_lease() -> Result<(
         1_700_000_011
     );
     assert_eq!(tokio::fs::read(abandoned_path).await?, abandoned_signature);
-    assert_eq!(
-        steps::complete_with_outputs(&queue, &winner, &written).await?,
-        SignCompletion::Succeeded
-    );
-    assert!(matches!(
-        steps::complete_with_outputs(&queue, &winner, &written).await,
-        Err(SignTaskError::LeaseLost(_))
-    ));
     let json: sqlx::types::Json<obsr_db::sign::SignedOutputs> =
         sqlx::query_scalar("SELECT signed_outputs FROM sign_tasks WHERE id = $1")
             .bind(winner.id)
             .fetch_one(fixture.db().pool())
             .await?;
-    assert_eq!(&json.0, written.manifest());
+    assert_eq!(json.0.sign_attempt, winner.attempt.number());
+    assert_eq!(json.0.format, obsr_db::sign::SignedFormat::Arch);
+    let [file] = json.0.files.as_slice() else {
+        anyhow::bail!("expected one winning signature, got {:?}", json.0.files);
+    };
+    assert_eq!(file.source_name, ARCH_NAME);
+    assert_eq!(file.name.as_str(), sidecar);
     assert_eq!(fixture.state(lease).await?, BuildJobState::Finished);
     assert_eq!(tokio::fs::read(original_manifest).await?, worker_manifest);
     let source = RepoLayout::job_file(lease.job.id, lease.job.attempt, ARCH_NAME)?;
@@ -706,65 +710,99 @@ async fn permanent_artifact_errors_finish_with_readable_build_diagnostics() -> R
     let signer = TestSigner::new().await?;
     let client = signer.client();
     let queue = PgSignTaskQueue::new(fixture.db());
-    for (name, body, missing, fault, diagnostic) in [
+    for (artifacts, missing, fault, diagnostic) in [
         (
-            "disk.iso",
-            RPM_1,
+            &[("disk.iso", RPM_1)][..],
             false,
             Fault::None,
             "signing is not supported for result disk.iso",
         ),
         (
-            ARCH_NAME,
-            ARCH_BYTES,
+            &[(ARCH_NAME, ARCH_BYTES), (RPM_NAME, RPM_1)],
             false,
             Fault::None,
-            "signing is not supported for result nested/package-1-1-any.pkg.tar.zst",
+            "mixed package formats",
         ),
         (
-            "package.apk",
-            ARCH_BYTES,
+            &[(ARCH_NAME, ARCH_BYTES), ("package.deb", ARCH_BYTES)],
             false,
             Fault::None,
-            "signing is not supported for result package.apk",
+            "mixed package formats",
         ),
         (
-            RPM_NAME,
-            &b"invalid RPM"[..],
+            &[("package.ddeb", ARCH_BYTES), (ARCH_NAME, ARCH_BYTES)],
             false,
             Fault::None,
-            "truncated RPM metadata",
+            "mixed package formats",
         ),
         (
-            RPM_NAME,
-            RPM_1,
-            true,
+            &[
+                (ARCH_NAME, ARCH_BYTES),
+                ("elsewhere/package-1-1-any.pkg.tar.zst", ARCH_BYTES),
+            ],
+            false,
             Fault::None,
-            "sealed result payload.rpm is missing",
+            "duplicate basename",
         ),
         (
-            RPM_NAME,
-            RPM_1,
+            &[
+                (ARCH_NAME, ARCH_BYTES),
+                ("elsewhere/package-1-1-any.pkg.tar.zst.sig", b"forged"),
+            ],
+            false,
+            Fault::None,
+            "reserved package sidecar",
+        ),
+        (
+            &[("unrelated/orphan.pkg.tar.gz.sig", b"forged")],
+            false,
+            Fault::None,
+            "reserved package sidecar",
+        ),
+        (
+            &[(ARCH_NAME, ARCH_BYTES)],
             false,
             Fault::MissingKey,
             "no signing key is available",
         ),
         (
-            RPM_NAME,
-            RPM_1,
+            &[("package.apk", ARCH_BYTES)],
+            false,
+            Fault::None,
+            "signing is not supported for result package.apk",
+        ),
+        (
+            &[(RPM_NAME, &b"invalid RPM"[..])],
+            false,
+            Fault::None,
+            "truncated RPM metadata",
+        ),
+        (
+            &[(RPM_NAME, RPM_1)],
+            true,
+            Fault::None,
+            "sealed result payload.rpm is missing",
+        ),
+        (
+            &[(RPM_NAME, RPM_1)],
+            false,
+            Fault::MissingKey,
+            "no signing key is available",
+        ),
+        (
+            &[(RPM_NAME, RPM_1)],
             false,
             Fault::Status(Code::InvalidArgument),
             "signer rejected the signing request",
         ),
         (
-            RPM_NAME,
-            RPM_1,
+            &[(RPM_NAME, RPM_1)],
             false,
             Fault::Status(Code::OutOfRange),
             "signer rejected the signing request",
         ),
     ] {
-        let lease = commit(&fixture, &[(name, body)]).await?;
+        let lease = commit(&fixture, artifacts).await?;
         if missing {
             tokio::fs::remove_file(rpm_path(&fixture, lease)?).await?;
         }
@@ -797,6 +835,13 @@ async fn permanent_artifact_errors_finish_with_readable_build_diagnostics() -> R
             "unexpected signing diagnostic: {diagnostic_on_task}"
         );
         assert!(importer::import_one(&fixture.store.state).await?);
+        for (name, _) in artifacts {
+            let name = name.rsplit('/').next().context("missing basename")?;
+            let response = fixture
+                .download(&format!("{REPO_URL}/{PACKAGE}/{name}"))
+                .await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{name}");
+        }
     }
     fixture.close().await;
     Ok(())
@@ -843,7 +888,7 @@ impl metrics::HistogramFn for ShutdownOnFile {
 struct SignMetrics {
     counters: RefCell<HashMap<Key, Arc<AtomicU64>>>,
     gauges: RefCell<HashMap<Key, Arc<AtomicU64>>>,
-    stop_after_rpm: Option<Histogram>,
+    stop_after_file: Option<Histogram>,
 }
 
 impl SignMetrics {
@@ -885,7 +930,7 @@ impl Recorder for SignMetrics {
 
     fn register_histogram(&self, key: &Key, _: &Metadata<'_>) -> Histogram {
         if key.name() == "obsr_repostore_sign_file_seconds"
-            && let Some(stop) = &self.stop_after_rpm
+            && let Some(stop) = &self.stop_after_file
         {
             return stop.clone();
         }
@@ -1010,7 +1055,7 @@ async fn shutdown_leaves_remaining_files_for_the_next_claim() -> Result<()> {
     let claim = claim_one(&fixture, &queue).await?;
     let shutdown = CancellationToken::new();
     let recorder = SignMetrics {
-        stop_after_rpm: Some(Histogram::from_arc(Arc::new(ShutdownOnFile(
+        stop_after_file: Some(Histogram::from_arc(Arc::new(ShutdownOnFile(
             shutdown.clone(),
         )))),
         ..SignMetrics::default()
@@ -1072,6 +1117,75 @@ async fn shutdown_leaves_remaining_files_for_the_next_claim() -> Result<()> {
     assert_eq!(fixture.state(lease).await?, BuildJobState::Finished);
     assert_eq!(tokio::fs::read(path).await?, first_signed);
     verified_rpm(&tokio::fs::read(second).await?, &client).await?;
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn arch_outage_and_shutdown_defer_without_exposing_partial_signatures() -> Result<()> {
+    const SECOND: &str = "second-1-1-x86_64.pkg.tar.xz";
+
+    let fixture = Fixture::start().await?;
+    let signer = TestSigner::new().await?;
+    let client = signer.client();
+    let lease = commit(&fixture, &[(ARCH_NAME, ARCH_BYTES), (SECOND, ARCH_BYTES)]).await?;
+    let queue = PgSignTaskQueue::new(fixture.db());
+    let first = claim_one(&fixture, &queue).await?;
+    let id = first.id;
+    let stop = CancellationToken::new();
+    signer.set_fault(Fault::Unavailable);
+    run_claim(&fixture.store, &queue, &client, first, &stop).await;
+    assert_task(&fixture, id, ("pending", 1, 1)).await?;
+    due(&fixture, id).await?;
+
+    signer.set_fault(Fault::None);
+    let interrupted = claim_one(&fixture, &queue).await?;
+    let recorder = SignMetrics {
+        stop_after_file: Some(Histogram::from_arc(Arc::new(ShutdownOnFile(stop.clone())))),
+        ..SignMetrics::default()
+    };
+    timeout(
+        VIEW_TIMEOUT,
+        recorder.record(run_claim(
+            &fixture.store,
+            &queue,
+            &client,
+            interrupted,
+            &stop,
+        )),
+    )
+    .await
+    .context("Arch signing claim did not stop")?;
+    assert_task(&fixture, id, ("pending", 2, 2)).await?;
+    let sidecar = |attempt, name| -> Result<PathBuf> {
+        let path = RepoLayout::signed_file(
+            lease.job.id,
+            lease.job.attempt,
+            attempt,
+            &format!("{name}.sig"),
+        )?;
+        Ok(fixture.dir.path().join(path.as_str()))
+    };
+    assert!(sidecar(2, ARCH_NAME)?.is_file());
+    assert!(!sidecar(2, SECOND)?.try_exists()?);
+    assert!(!importer::import_one(&fixture.store.state).await?);
+
+    let winner = claim_one(&fixture, &queue).await?;
+    run_claim(
+        &fixture.store,
+        &queue,
+        &client,
+        winner,
+        &CancellationToken::new(),
+    )
+    .await;
+    assert_task(&fixture, id, ("succeeded", 3, 2)).await?;
+    let key = client.prepare(PROJECT, SignatureType::Binary, None).await?;
+    for name in [ARCH_NAME, SECOND] {
+        let packet = tokio::fs::read(sidecar(3, name)?).await?;
+        DetachedSignature::from_bytes(packet.as_slice())?
+            .verify(&key.public_key().primary_key, ARCH_BYTES)?;
+    }
     fixture.close().await;
     Ok(())
 }

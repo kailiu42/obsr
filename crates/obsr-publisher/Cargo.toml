@@ -13,6 +13,11 @@ mbt = ["testing"]
 
 [dependencies]
 anyhow.workspace = true
+base64.workspace = true
+flate2.workspace = true
+hex.workspace = true
+lzma-rust2.workspace = true
+md-5.workspace = true
 metrics.workspace = true
 obsr-config.workspace = true
 obsr-db.workspace = true
@@ -20,10 +25,12 @@ obsr-filestore.workspace = true
 obsr-model.workspace = true
 obsr-storage-client = { workspace = true, features = ["sign-rpm"] }
 regex.workspace = true
+ruzstd.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 sqlx.workspace = true
+tar.workspace = true
 tokio = { workspace = true, features = ["fs", "process"] }
 tokio-util.workspace = true
 tracing.workspace = true
@@ -31,7 +38,7 @@ url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-hex.workspace = true
+lzma-rust2 = { workspace = true, features = ["encoder"] }
 obsr-db = { workspace = true, features = ["testing"] }
 obsr-storage-client = { workspace = true, features = ["sign-testing"] }
 pgp.workspace = true

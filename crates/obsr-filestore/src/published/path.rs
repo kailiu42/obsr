@@ -56,6 +56,21 @@ pub struct PublishedPath {
 }
 
 impl PublishedPath {
+    /// Directory shared by Arch packages and pacman indexes, including empty repositories.
+    ///
+    /// # Errors
+    ///
+    /// Rejects names outside the published artifact directory allowlist.
+    pub fn pacman_directory(arch: &Arch) -> Result<&str, StoreError> {
+        let name = match arch.as_str() {
+            "i586" => "i686",
+            name => name,
+        };
+        artifact_directory(PublishedFormat::Arch, name)
+            .then_some(name)
+            .ok_or(StoreError::InvalidPath)
+    }
+
     /// Identifies artifacts eligible for this format without choosing a destination.
     ///
     /// Eligibility is lexical, not proof that the payload, accompanying signature
@@ -153,10 +168,7 @@ impl PublishedPath {
                     (!name.is_empty() && !version.is_empty()).then_some(arch)
                 })
                 .filter(|arch| *arch != "src"),
-            PublishedFormat::Arch => Some(match arch.as_str() {
-                "i586" => "i686",
-                arch => arch,
-            }),
+            PublishedFormat::Arch => Some(Self::pacman_directory(arch)?),
             PublishedFormat::Apk => Some(match arch.as_str() {
                 "i586" => "x86",
                 arch => arch,

@@ -19,7 +19,7 @@ use obsr_storage_client::sign::SignClient;
 use sqlx::PgTransaction;
 use tokio::task;
 
-use crate::metadata::Metadata;
+use crate::metadata::{Metadata, SigningTargets};
 use crate::policy::{PolicyKey, RepoFormat};
 use crate::select::{self, SelectionFence};
 use crate::sign;
@@ -78,6 +78,7 @@ pub struct Staged {
 pub struct MetaReady {
     directory: StagedSnapshot,
     project: ProjectName,
+    targets: SigningTargets,
 }
 
 /// A verified signature and its public key have been written.
@@ -189,28 +190,42 @@ impl Snapshot<Staged> {
             metadata,
             format,
         } = self.state;
-        let project = metadata
+        let (project, targets) = metadata
             .write(&directory.tree_path(), format, createrepo)
             .await?;
         Ok(Snapshot {
             round: self.round,
-            state: MetaReady { directory, project },
+            state: MetaReady {
+                directory,
+                project,
+                targets,
+            },
         })
     }
 }
 
 impl Snapshot<MetaReady> {
-    /// Requests a verified detached signature over the exact repomd.xml bytes.
+    /// Signs and verifies all generated indexes under one key.
     ///
     /// # Errors
     ///
     /// Fails closed on missing keys, RPC errors and storage failures.
     pub async fn sign(self, signer: &SignClient) -> Result<Snapshot<Signed>> {
-        let MetaReady { directory, project } = self.state;
+        let MetaReady {
+            directory,
+            project,
+            targets,
+        } = self.state;
         let expected = expected_key(self.round.signing_key.as_ref())?;
-        let identity = sign::repomd(signer, &project, &directory.tree_path())
-            .await
-            .context("signing repomd.xml")?;
+        let tree = directory.tree_path();
+        let identity = match targets {
+            SigningTargets::Repomd => sign::repomd(signer, &project, &tree)
+                .await
+                .context("signing repomd.xml")?,
+            SigningTargets::Arch(paths) => sign::arch(signer, &project, &tree, paths)
+                .await
+                .context("signing pacman indexes")?,
+        };
         if let Some(expected) = expected {
             ensure!(
                 identity.key_id == expected.id

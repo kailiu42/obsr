@@ -246,7 +246,7 @@ impl Task {
     }
 }
 
-/// Read the current build attempt and resolve one key before any signature can be written.
+/// Read the current build attempt and resolve one key for embedded RPM signing.
 ///
 /// Absence means the job no longer needs this claim; settlement will report cancellation
 /// or fence the stale lease.
@@ -261,51 +261,72 @@ pub async fn load(
     claimed: &Claim<SignTask>,
     client: &SignClient,
 ) -> Result<Option<Task>, StepError> {
-    load_observed(store, claimed, client, &mut Observation::Inconclusive).await
+    let job = claimed.item;
+    let lock = store.state.attempt_lock(job.job_id, job.job_attempt);
+    let inputs = {
+        let _attempt = lock.read().await;
+        sealed_inputs(store, claimed).await?
+    };
+    let Some(inputs) = inputs else {
+        return Ok(None);
+    };
+    if !matches!(select::batch(&inputs.files)?, select::Batch::Embedded) {
+        return Err(StepError::permanent(
+            "Arch packages require detached signing outputs",
+        ));
+    }
+    load_rpm(
+        store,
+        claimed,
+        client,
+        inputs,
+        lock,
+        &mut Observation::Inconclusive,
+    )
+    .await
+    .map(Some)
 }
 
-/// Load the task and record whether its initial signer RPC demonstrated availability.
-pub(super) async fn load_observed(
+pub(super) async fn load_rpm(
     store: &Repostore,
     claimed: &Claim<SignTask>,
     client: &SignClient,
+    inputs: SealedInputs,
+    lock: Arc<RwLock<i32>>,
     observation: &mut Observation,
-) -> Result<Option<Task>, StepError> {
-    let job = claimed.item;
-    let state = &store.state;
-    // Retain the fence from before observing the job in signing until settlement.
-    let lock = state.attempt_lock(job.job_id, job.job_attempt);
-    let Some(SealedInputs {
+) -> Result<Task, StepError> {
+    let SealedInputs {
         project,
         build_time,
         files,
-    }) = sealed_inputs(store, claimed).await?
-    else {
-        return Ok(None);
-    };
-    for file in &files {
-        if !select::classify(&file.name).rpm_dispatchable() {
-            return Err(unsupported(&file.name));
-        }
-    }
-    let key = client
-        .prepare(project.as_str(), SignatureType::Binary, None)
-        .await
-        .map_err(StepError::from);
-    if !matches!(key, Err(StepError::Unavailable { .. })) {
-        *observation = Observation::Responded;
-    }
-    let key = key?;
-    Ok(Some(Task {
-        store: state.clone(),
-        job,
+    } = inputs;
+    let key = prepare_observed(client, &project, None, observation).await?;
+    Ok(Task {
+        store: store.state.clone(),
+        job: claimed.item,
         claim_number: claimed.attempt.number(),
         lock,
         project,
         build_time,
         key,
         files,
-    }))
+    })
+}
+
+pub(super) async fn prepare_observed(
+    client: &SignClient,
+    project: &ProjectName,
+    requested: Option<u32>,
+    observation: &mut Observation,
+) -> Result<Detached<SigParams>, StepError> {
+    let key = client
+        .prepare(project.as_str(), SignatureType::Binary, requested)
+        .await
+        .map_err(StepError::from);
+    if !matches!(key, Err(StepError::Unavailable { .. })) {
+        *observation = Observation::Responded;
+    }
+    key
 }
 
 pub(super) struct SealedInputs {
@@ -314,6 +335,7 @@ pub(super) struct SealedInputs {
     pub(super) files: Vec<CommitFile>,
 }
 
+// The caller holds the attempt's read lock while observing the job and its seal.
 pub(super) async fn sealed_inputs(
     store: &Repostore,
     claimed: &Claim<SignTask>,
@@ -442,7 +464,7 @@ pub async fn prepare(task: &Task, name: &str) -> Result<Preparation, StepError> 
         .open_object(&path)
         .await
         .map_err(|error| sealed_error(error, name))?;
-    if format == Artifact::Unsigned {
+    if format != Artifact::Rpm {
         return Ok(Preparation::Unsigned);
     }
     let ino = reader.ino();

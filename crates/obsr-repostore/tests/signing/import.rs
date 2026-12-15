@@ -49,13 +49,20 @@ pub(in crate::tests) async fn signed(
         .context("first attempt")?;
     assert!(!importer::import_one(&fixture.store.state).await?);
     let winner = reclaim(fixture, &queue, &abandoned).await?;
-    let written = crate::write_arch_outputs(&fixture.store, &winner, &client)
-        .await?
-        .context("reclaimed attempt")?;
-    assert_eq!(
-        crate::complete_with_outputs(&queue, &winner, &written).await?,
-        SignCompletion::Succeeded
-    );
+    run_claim(
+        &fixture.store,
+        &queue,
+        &client,
+        winner.clone(),
+        &CancellationToken::new(),
+    )
+    .await;
+    assert_task(
+        fixture,
+        winner.id,
+        ("succeeded", winner.attempt.number(), 0),
+    )
+    .await?;
     Ok((lease, winner))
 }
 
@@ -140,29 +147,25 @@ async fn debug_artifacts_stay_downloadable_without_entering_full() -> Result<()>
             (DEB, DEB_BYTES),
             (DEB_DEBUG, DEB_DEBUG_BYTES),
             (DEB_DEBUG_ALIAS, DEB_DEBUG_BYTES),
-            (ARCH_DEBUG, ARCH_DEBUG_BYTES),
         ];
-        let (lease, winner) = signed(&fixture, &signer, &artifacts).await?;
-        let sidecar = RepoLayout::signed_file(
-            lease.job.id,
-            lease.job.attempt,
-            winner.attempt.number(),
-            ARCH_DEBUG_SIG,
-        )?;
-        let signature = std::fs::read(fixture.dir.path().join(sidecar.as_str()))?;
-
-        let state = &fixture.store.state;
-        if replay {
-            let journal = fixture.journal_dir(lease)?;
-            importer::interrupt_import(state, importer::CrashPoint::PgCommitted).await?;
-            assert!(journal.join("prepared.json").is_file());
-            state.mark_settled(&fixture.target);
-            importer::recover(state).await?;
-            assert!(!journal.try_exists()?, "replay must retire the journal");
-        } else {
-            assert!(importer::import_one(state).await?);
-        }
-        assert_eq!(fixture.state(lease).await?, BuildJobState::Done);
+        let lease = fixture.schedule().await?;
+        let mut files = fixture.stage(lease, &artifacts).await;
+        files.extend(
+            fixture
+                .stage(
+                    lease,
+                    &[
+                        ("meta", b"fedcba9876543210fedcba9876543210  pkg\n"),
+                        ("logfile", LOG),
+                    ],
+                )
+                .await,
+        );
+        assert_eq!(
+            settlement(fixture.commit(lease, BuildOutcome::Succeeded, files).await).await,
+            CommitResponse::Accepted,
+        );
+        import_debug_build(&fixture, lease, replay).await?;
 
         let mut conn = fixture.db().pool().acquire().await?;
         let files = PgBinaries
@@ -170,16 +173,13 @@ async fn debug_artifacts_stay_downloadable_without_entering_full() -> Result<()>
             .await?;
         let full = PgBinaries.list_full(&mut conn, &fixture.target).await?;
         drop(conn);
-        assert_eq!(files.len(), artifacts.len() + 1, "{files:?}");
+        assert_eq!(files.len(), artifacts.len(), "{files:?}");
         let [selected] = full.as_slice() else {
             anyhow::bail!("expected only the installable Debian package in :full: {full:?}");
         };
         assert_eq!(selected.name.as_str(), FULL);
 
-        for (name, data) in artifacts
-            .into_iter()
-            .chain([(ARCH_DEBUG_SIG, signature.as_slice())])
-        {
+        for (name, data) in artifacts {
             let entry = files
                 .iter()
                 .find(|entry| entry.file.filename.as_str() == name)
@@ -207,16 +207,10 @@ async fn debug_artifacts_stay_downloadable_without_entering_full() -> Result<()>
             .await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(bytes(response).await, DEB_BYTES);
-        for name in [
-            "widget-dbgsym.deb",
-            "widget-debug.pkg.tar.zst",
-            ARCH_DEBUG_SIG,
-        ] {
-            let response = fixture
-                .download(&format!("{REPO_URL}/_repository/{name}"))
-                .await;
-            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{name}");
-        }
+        let response = fixture
+            .download(&format!("{REPO_URL}/_repository/widget-dbgsym.deb"))
+            .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
         let response = fixture.download(&format!("{REPO_URL}/_full.solv")).await;
         assert_eq!(response.status(), StatusCode::OK);
         let mut pool = Pool::new();
@@ -232,7 +226,50 @@ async fn debug_artifacts_stay_downloadable_without_entering_full() -> Result<()>
         assert_eq!(package.name(), "widget");
         assert_eq!(package.data().path.as_deref(), Some(FULL));
         assert!(entries.next().is_none(), "solv contains an extra package");
+
+        let (lease, winner) = signed(&fixture, &signer, &[(ARCH_DEBUG, ARCH_DEBUG_BYTES)]).await?;
+        let sidecar = RepoLayout::signed_file(
+            lease.job.id,
+            lease.job.attempt,
+            winner.attempt.number(),
+            ARCH_DEBUG_SIG,
+        )?;
+        let signature = std::fs::read(fixture.dir.path().join(sidecar.as_str()))?;
+        import_debug_build(&fixture, lease, replay).await?;
+        let mut conn = fixture.db().pool().acquire().await?;
+        let full = PgBinaries.list_full(&mut conn, &fixture.target).await?;
+        assert!(
+            full.is_empty(),
+            "Arch debug package or sidecar entered :full: {full:?}"
+        );
+        drop(conn);
+        for (name, data) in [
+            (ARCH_DEBUG, ARCH_DEBUG_BYTES),
+            (ARCH_DEBUG_SIG, signature.as_slice()),
+        ] {
+            let response = fixture
+                .download(&format!("{REPO_URL}/{PACKAGE}/{name}"))
+                .await;
+            assert_eq!(response.status(), StatusCode::OK, "{name}");
+            assert_eq!(bytes(response).await, data, "{name}");
+        }
         fixture.close().await;
     }
+    Ok(())
+}
+
+async fn import_debug_build(fixture: &Fixture, lease: JobLease, replay: bool) -> Result<()> {
+    let state = &fixture.store.state;
+    if replay {
+        let journal = fixture.journal_dir(lease)?;
+        importer::interrupt_import(state, importer::CrashPoint::PgCommitted).await?;
+        assert!(journal.join("prepared.json").is_file());
+        state.mark_settled(&fixture.target);
+        importer::recover(state).await?;
+        assert!(!journal.try_exists()?, "replay must retire the journal");
+    } else {
+        assert!(importer::import_one(state).await?);
+    }
+    assert_eq!(fixture.state(lease).await?, BuildJobState::Done);
     Ok(())
 }
