@@ -51,12 +51,17 @@ CREATE TRIGGER trigger_tokens_check_update BEFORE UPDATE ON trigger_tokens
 CREATE TABLE trigger_invocations (
     id bigserial PRIMARY KEY CONSTRAINT trigger_invocations_id_check CHECK (id > 0),
     token_id bigint NOT NULL REFERENCES trigger_tokens (id) ON DELETE RESTRICT,
-    package_id bigint NOT NULL REFERENCES packages (id) ON DELETE RESTRICT,
+    project_id bigint REFERENCES projects (id) ON DELETE RESTRICT,
+    package_id bigint REFERENCES packages (id) ON DELETE RESTRICT,
     started_at timestamptz NOT NULL,
     finished_at timestamptz,
     result text COLLATE "C" NOT NULL DEFAULT 'started',
     message_digest bytea
         CONSTRAINT trigger_invocations_digest_length CHECK (octet_length(message_digest) = 32),
+    CONSTRAINT trigger_invocations_target_check CHECK (
+        num_nonnulls(project_id, package_id) = 1
+        AND (message_digest IS NULL OR package_id IS NOT NULL)
+    ),
     CONSTRAINT trigger_invocations_result_time_check CHECK (
         (result = 'started' AND finished_at IS NULL)
         OR (result IN ('succeeded', 'failed') AND finished_at IS NOT NULL AND finished_at >= started_at)
@@ -64,14 +69,15 @@ CREATE TABLE trigger_invocations (
 );
 
 CREATE INDEX trigger_invocations_token_idx ON trigger_invocations (token_id);
+CREATE INDEX trigger_invocations_project_idx ON trigger_invocations (project_id) WHERE project_id IS NOT NULL;
 CREATE INDEX trigger_invocations_package_idx ON trigger_invocations (package_id);
 CREATE INDEX trigger_invocations_replay_idx ON trigger_invocations (token_id, message_digest, started_at DESC)
     WHERE message_digest IS NOT NULL;
 
 CREATE FUNCTION check_trigger_invocation_update() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-    IF (NEW.id, NEW.token_id, NEW.package_id, NEW.started_at, NEW.message_digest) IS DISTINCT FROM
-       (OLD.id, OLD.token_id, OLD.package_id, OLD.started_at, OLD.message_digest) THEN
+    IF (NEW.id, NEW.token_id, NEW.project_id, NEW.package_id, NEW.started_at, NEW.message_digest) IS DISTINCT FROM
+       (OLD.id, OLD.token_id, OLD.project_id, OLD.package_id, OLD.started_at, OLD.message_digest) THEN
         RAISE check_violation USING CONSTRAINT = 'trigger_invocations_identity_immutable',
             MESSAGE = 'trigger invocation attribution is immutable';
     END IF;

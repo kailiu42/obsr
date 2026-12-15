@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use obsr_db::auth::trigger_tokens::{
     MessageDigest, NewTriggerToken, PgTriggerTokens, TokenChange, TokenDigest, TokenSeal,
-    TokenState, TriggerError, TriggerRequest, TriggerResult, TriggerToken, TriggerTokenRepository,
+    TokenState, TriggerError, TriggerRequest, TriggerResult, TriggerTarget, TriggerToken,
+    TriggerTokenRepository,
 };
 use obsr_db::source::packages::{PackageRepository, PgPackages};
 use obsr_db::source::projects::{PgProjects, ProjectRepository};
@@ -131,7 +132,7 @@ impl Fixture {
 
     async fn audit(&self, token_id: TriggerTokenId) -> Vec<Audit> {
         sqlx::query_as(
-            "SELECT id, token_id, package_id, started_at, finished_at, result::text AS result, message_digest
+            "SELECT id, token_id, project_id, package_id, started_at, finished_at, result::text AS result, message_digest
              FROM trigger_invocations WHERE token_id = $1 ORDER BY id",
         )
         .bind(token_id.get())
@@ -153,7 +154,8 @@ impl Fixture {
 struct Audit {
     id: i64,
     token_id: i64,
-    package_id: i64,
+    project_id: Option<i64>,
+    package_id: Option<i64>,
     started_at: OffsetDateTime,
     finished_at: Option<OffsetDateTime>,
     result: String,
@@ -180,7 +182,7 @@ fn request(
         owner_id: token.owner_id,
         version: token.version,
         operation: token.operation,
-        package_id,
+        target: TriggerTarget::Package(package_id),
         message_digest,
     }
 }
@@ -240,6 +242,114 @@ async fn commit_while_waiting<T: Debug>(
     })
     .await
     .expect("waiter must block until the first transaction commits, then finish")
+}
+
+#[tokio::test]
+async fn project_rebuild_records_one_target_and_waits_for_archival() {
+    let f = Fixture::start().await;
+    let global = f.issue(TriggerOperation::Rebuild, None, 1).await;
+    let bound = f.issue(TriggerOperation::Rebuild, Some(f.package), 2).await;
+    let service = f.issue(TriggerOperation::Runservice, None, 3).await;
+    let release = f.issue(TriggerOperation::Release, None, 4).await;
+    let project = |token: &TriggerToken, message_digest| TriggerRequest {
+        token_id: token.id,
+        owner_id: token.owner_id,
+        operation: token.operation,
+        version: token.version,
+        target: TriggerTarget::Project(f.project),
+        message_digest,
+    };
+    for rejected in [
+        project(&bound, None),
+        project(&bound, Some(MessageDigest([1; 32]))),
+        project(&global, Some(MessageDigest([2; 32]))),
+        project(&service, None),
+        project(&release, None),
+    ] {
+        assert_eq!(f.submit(rejected).await, Err(TriggerError::Invalid));
+        assert!(f.audit(rejected.token_id).await.is_empty());
+        assert_eq!(f.token(rejected.token_id).await.triggered_at, None);
+    }
+
+    let rebuild = project(&global, None);
+    let id = f
+        .submit(rebuild)
+        .await
+        .expect("admit whole-project rebuild");
+    let audit = f.audit(global.id).await;
+    assert_eq!(audit.len(), 1);
+    assert_eq!(audit[0].id, id.get());
+    assert_eq!(audit[0].project_id, Some(f.project));
+    assert_eq!(audit[0].package_id, None);
+    assert_eq!(audit[0].message_digest, None);
+    let started = Some(audit[0].started_at);
+    assert_eq!(f.token(global.id).await.triggered_at, started);
+
+    let mut archive = f.pool().begin().await.expect("begin project archival");
+    PgProjects
+        .soft_delete(&mut archive, f.project)
+        .await
+        .expect("archive project");
+    let mut admission = f.pool().begin().await.expect("begin concurrent rebuild");
+    let pid = backend_pid(&mut admission).await;
+    let result =
+        commit_while_waiting(archive, pid, PgTriggerTokens.start(&mut admission, rebuild)).await;
+    assert_eq!(result, Err(TriggerError::Target));
+    admission.rollback().await.expect("end rejected admission");
+    assert_eq!(f.audit(global.id).await, audit);
+    assert_eq!(f.token(global.id).await.triggered_at, started);
+    f.db.close().await;
+}
+
+#[tokio::test]
+async fn concurrent_edits_use_the_locked_version_and_report_skipped_writes() {
+    let f = Fixture::start().await;
+    let token = f.issue(TriggerOperation::Rebuild, None, 1).await;
+    let mut disable = f.pool().begin().await.expect("begin disable");
+    PgTriggerTokens
+        .update(&mut disable, f.owner, token.id, TokenChange::Disable)
+        .await
+        .expect("disable before editing");
+    let mut edit = f.pool().begin().await.expect("begin concurrent edit");
+    let pid = backend_pid(&mut edit).await;
+    commit_while_waiting(
+        disable,
+        pid,
+        PgTriggerTokens.update(
+            &mut edit,
+            f.owner,
+            token.id,
+            TokenChange::Describe("changed"),
+        ),
+    )
+    .await
+    .expect("edit the committed disabled version");
+    edit.commit().await.expect("commit edit");
+    let edited = f.token(token.id).await;
+    assert_eq!(edited.state, TokenState::Disabled);
+    assert_eq!(edited.description, "changed");
+    assert_eq!(edited.version, token.version + 2);
+
+    // Induce a zero-row write after the lock without racing a second writer past it.
+    let mut tx = f.pool().begin().await.expect("begin skipped update");
+    sqlx::raw_sql(
+        "CREATE FUNCTION skip_edit() RETURNS trigger LANGUAGE plpgsql AS
+            $$ BEGIN RETURN NULL; END $$;
+         CREATE TRIGGER skip_edit BEFORE UPDATE ON trigger_tokens
+            FOR EACH ROW EXECUTE FUNCTION skip_edit()",
+    )
+    .execute(&mut *tx)
+    .await
+    .expect("suppress updates in this transaction");
+    assert_eq!(
+        PgTriggerTokens
+            .update(&mut tx, f.owner, token.id, TokenChange::Enable)
+            .await,
+        Err(TriggerError::Conflict)
+    );
+    tx.rollback().await.expect("remove fault injection");
+    assert_eq!(f.token(token.id).await, edited);
+    f.db.close().await;
 }
 
 #[tokio::test]
@@ -644,7 +754,7 @@ async fn admission_revalidates_owner_target_operation_and_version() {
         .expect("an unbound token may target the live replacement");
     let baseline = f.audit(global.id).await;
     assert_eq!(baseline[0].id, global_invocation.get());
-    assert_eq!(baseline[0].package_id, replacement);
+    assert_eq!(baseline[0].package_id, Some(replacement));
 
     let mut tx = f.pool().begin().await.expect("begin suspension");
     sqlx::query("UPDATE users SET suspended_at = clock_timestamp() WHERE id = $1")
@@ -923,6 +1033,7 @@ async fn audit_keeps_only_minimal_fields_and_settlement_does_not_overwrite_termi
             "id",
             "message_digest",
             "package_id",
+            "project_id",
             "result",
             "started_at",
             "token_id"
@@ -953,7 +1064,8 @@ async fn audit_keeps_only_minimal_fields_and_settlement_does_not_overwrite_termi
             .expect("read the new audit row");
         assert_eq!(started.id, invocation.get());
         assert_eq!(started.token_id, token.id.get());
-        assert_eq!(started.package_id, f.package);
+        assert_eq!(started.package_id, Some(f.package));
+        assert_eq!(started.project_id, None);
         assert_eq!(started.result, "started");
         assert_eq!(started.finished_at, None);
         assert_eq!(

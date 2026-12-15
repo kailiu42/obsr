@@ -11,6 +11,7 @@ use sqlx::{PgConnection, PgTransaction};
 use time::OffsetDateTime;
 
 use crate::source::packages::{PackageError, PackageRepository, PgPackages};
+use crate::source::projects::{PgProjects, ProjectError, ProjectRepository};
 use crate::transitions::StateMachine;
 
 /// SHA-256 of the high-entropy token value.
@@ -72,14 +73,22 @@ pub enum TokenChange<'a> {
     Describe(&'a str),
 }
 
-/// A concrete package is mandatory even when the token itself is unbound.
+/// Stable identity of the single target recorded for an invocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriggerTarget {
+    /// Only unsigned rebuilds with an unbound token may target a whole project.
+    Project(i64),
+    Package(i64),
+}
+
+/// Authenticated operation and requested scope, rechecked at admission.
 #[derive(Debug, Clone, Copy)]
 pub struct TriggerRequest {
     pub token_id: TriggerTokenId,
     pub owner_id: i64,
     pub version: i64,
     pub operation: TriggerOperation,
-    pub package_id: i64,
+    pub target: TriggerTarget,
     /// Set only after signature verification. Ordinary calls may be repeated freely.
     pub message_digest: Option<MessageDigest>,
 }
@@ -321,7 +330,7 @@ impl TryFrom<TokenRow> for TriggerToken {
 async fn lock_scope(
     tx: &mut PgTransaction<'_>,
     owner: i64,
-    package: Option<i64>,
+    target: Option<TriggerTarget>,
 ) -> Result<(), TriggerError> {
     sqlx::query_scalar!(
         "SELECT id FROM users WHERE id = $1 AND suspended_at IS NULL FOR SHARE",
@@ -330,11 +339,20 @@ async fn lock_scope(
     .fetch_optional(&mut **tx)
     .await?
     .ok_or(TriggerError::Invalid)?;
-    if let Some(id) = package {
-        PgPackages.lock(tx, id).await.map_err(|e| match e {
-            PackageError::NotFound => TriggerError::Target,
-            _ => TriggerError::Storage,
-        })?;
+    match target {
+        Some(TriggerTarget::Project(id)) => {
+            PgProjects.lock(tx, id).await.map_err(|e| match e {
+                ProjectError::NotFound => TriggerError::Target,
+                _ => TriggerError::Storage,
+            })?;
+        }
+        Some(TriggerTarget::Package(id)) => {
+            PgPackages.lock(tx, id).await.map_err(|e| match e {
+                PackageError::NotFound => TriggerError::Target,
+                _ => TriggerError::Storage,
+            })?;
+        }
+        None => {}
     }
     Ok(())
 }
@@ -357,7 +375,12 @@ impl TriggerTokenRepository for PgTriggerTokens {
         tx: &mut PgTransaction<'_>,
         token: &NewTriggerToken<'_>,
     ) -> Result<(), TriggerError> {
-        lock_scope(tx, token.owner_id, token.package_id).await?;
+        lock_scope(
+            tx,
+            token.owner_id,
+            token.package_id.map(TriggerTarget::Package),
+        )
+        .await?;
         sqlx::query!(
             "INSERT INTO trigger_tokens
              (id, owner_id, package_id, operation, description, digest, ciphertext, nonce, key_id)
@@ -468,15 +491,15 @@ impl TriggerTokenRepository for PgTriggerTokens {
         id: TriggerTokenId,
         change: TokenChange<'_>,
     ) -> Result<(), TriggerError> {
-        let current = sqlx::query_scalar!(
-            "SELECT state FROM trigger_tokens WHERE id=$1 AND owner_id=$2 FOR UPDATE",
+        let current = sqlx::query!(
+            "SELECT state, version FROM trigger_tokens WHERE id=$1 AND owner_id=$2 FOR UPDATE",
             id.get(),
             owner_id
         )
         .fetch_optional(&mut **tx)
         .await?
         .ok_or(TriggerError::Invalid)?;
-        let next = TokenState::from_db_str(&current)
+        let next = TokenState::from_db_str(&current.state)
             .ok_or(TriggerError::Storage)?
             .edited(change)?;
         let description = if let TokenChange::Describe(text) = change {
@@ -484,21 +507,26 @@ impl TriggerTokenRepository for PgTriggerTokens {
         } else {
             None
         };
-        sqlx::query!(
+        let updated = sqlx::query!(
             "UPDATE trigger_tokens SET state=$3, description=COALESCE($4, description),
                 version=version+1,
                 revoked_at=CASE WHEN $3='revoked' THEN clock_timestamp() END,
                 ciphertext=CASE WHEN $3<>'revoked' THEN ciphertext END,
                 nonce=CASE WHEN $3<>'revoked' THEN nonce END,
                 key_id=CASE WHEN $3<>'revoked' THEN key_id END
-             WHERE id=$1 AND owner_id=$2",
+             WHERE id=$1 AND owner_id=$2 AND state=$5 AND version=$6",
             id.get(),
             owner_id,
             next.as_str(),
             description,
+            current.state,
+            current.version,
         )
         .execute(&mut **tx)
         .await?;
+        if updated.rows_affected() == 0 {
+            return Err(TriggerError::Conflict);
+        }
         Ok(())
     }
 
@@ -533,7 +561,7 @@ impl TriggerTokenRepository for PgTriggerTokens {
         tx: &mut PgTransaction<'_>,
         request: TriggerRequest,
     ) -> Result<TriggerInvocationId, TriggerError> {
-        lock_scope(tx, request.owner_id, Some(request.package_id)).await?;
+        lock_scope(tx, request.owner_id, Some(request.target)).await?;
         let id = request.token_id.get();
         let row = sqlx::query!(
             "SELECT state, version, operation, package_id FROM trigger_tokens
@@ -551,26 +579,36 @@ impl TriggerTokenRepository for PgTriggerTokens {
         }
         if row.version != request.version
             || row.operation != request.operation.as_str()
-            || row.package_id.is_some_and(|p| p != request.package_id)
+            || row
+                .package_id
+                .is_some_and(|p| request.target != TriggerTarget::Package(p))
             || (request.message_digest.is_some() && row.package_id.is_none())
         {
             return Err(TriggerError::Invalid);
         }
+        let (project_id, package_id) = match request.target {
+            TriggerTarget::Project(id) if request.operation == TriggerOperation::Rebuild => {
+                (Some(id), None)
+            }
+            TriggerTarget::Project(_) => return Err(TriggerError::Invalid),
+            TriggerTarget::Package(id) => (None, Some(id)),
+        };
         // A separate statement after taking the lock sees the previous holder's commit.
         // Sample the clock once, not at transaction start or twice across a window edge.
         let digest = request.message_digest.as_ref().map(|d| &d.0[..]);
         let invocation = sqlx::query_scalar!(
             r#"WITH stamp AS (SELECT clock_timestamp() AS ts), accepted AS (
-               INSERT INTO trigger_invocations (token_id,package_id,started_at,message_digest)
-               SELECT $1,$2,ts,$3 FROM stamp
-               WHERE $3::bytea IS NULL OR NOT EXISTS (
-                   SELECT 1 FROM trigger_invocations WHERE token_id=$1 AND message_digest=$3
+               INSERT INTO trigger_invocations (token_id,project_id,package_id,started_at,message_digest)
+               SELECT $1,$2,$3,ts,$4 FROM stamp
+               WHERE $4::bytea IS NULL OR NOT EXISTS (
+                   SELECT 1 FROM trigger_invocations WHERE token_id=$1 AND message_digest=$4
                      AND started_at > stamp.ts - interval '5 minutes')
                RETURNING id, started_at)
             UPDATE trigger_tokens t SET triggered_at=a.started_at FROM accepted a
             WHERE t.id=$1 RETURNING a.id AS "id!""#,
             id,
-            request.package_id,
+            project_id,
+            package_id,
             digest
         )
         .fetch_optional(&mut **tx)
