@@ -1,34 +1,97 @@
+use std::collections::HashSet;
+
+use obsr_proto::dataplane::validate_result_name;
+use obsr_storage_client::v1::CommitFile;
+
+use crate::headers::{binary_suffix, is_arch_package};
+
+use super::steps::{StepError, unsupported};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Artifact {
     Rpm,
     Arch,
+    Debian,
     Unsupported,
     Unsigned,
 }
 
 impl Artifact {
     pub(super) fn rpm_dispatchable(self) -> bool {
-        matches!(self, Self::Rpm | Self::Unsigned)
+        matches!(self, Self::Rpm | Self::Debian | Self::Unsigned)
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Batch {
+    Embedded,
+    Arch { count: usize },
+}
+
+pub(super) const ARCH_SIGNATURE_SUFFIX: &str = ".sig";
+
+pub(super) fn batch(files: &[CommitFile]) -> Result<Batch, StepError> {
+    let mut names = HashSet::with_capacity(files.len());
+    let mut package_format = None;
+    let mut arch_count = 0;
+    for file in files {
+        let name = basename(&file.name);
+        if !names.insert(name) {
+            return Err(StepError::permanent(format!(
+                "duplicate basename {name} in the sealed manifest"
+            )));
+        }
+        if name
+            .strip_suffix(ARCH_SIGNATURE_SUFFIX)
+            .and_then(binary_suffix)
+            .is_some_and(|(_, suffix)| is_arch_package(suffix) || suffix == "apk")
+        {
+            return Err(StepError::permanent(format!(
+                "worker result contains a reserved package sidecar: {name}"
+            )));
+        }
+        let format = classify(name);
+        match format {
+            Artifact::Unsupported => return Err(unsupported(&file.name)),
+            Artifact::Unsigned => continue,
+            Artifact::Rpm | Artifact::Arch | Artifact::Debian => {}
+        }
+        if package_format.is_some_and(|first| first != format) {
+            return Err(StepError::permanent(format!(
+                "mixed package formats in the sealed manifest: {name}"
+            )));
+        }
+        package_format = Some(format);
+        if format == Artifact::Arch {
+            validate_result_name(&format!("{}{ARCH_SIGNATURE_SUFFIX}", file.name))
+                .map_err(|_| StepError::permanent("Arch signature name exceeds result limits"))?;
+            arch_count += 1;
+        }
+    }
+    Ok(if arch_count == 0 {
+        Batch::Embedded
+    } else {
+        Batch::Arch { count: arch_count }
+    })
+}
+
 pub(super) fn classify(path: &str) -> Artifact {
-    let name = path.rsplit('/').next().unwrap_or(path);
-    if name.ends_with(".rpm") {
-        Artifact::Rpm
-    } else if [".pkg.tar.gz", ".pkg.tar.xz", ".pkg.tar.zst"]
-        .iter()
-        .any(|suffix| name.ends_with(suffix))
-    {
-        Artifact::Arch
-    } else if [
+    let name = basename(path);
+    match binary_suffix(name) {
+        Some((_, "rpm")) => return Artifact::Rpm,
+        Some((_, "deb")) => return Artifact::Debian,
+        None if name.ends_with(".ddeb") || name.ends_with(".dsc") => return Artifact::Debian,
+        Some((_, "apk")) => return Artifact::Unsupported,
+        Some((_, suffix)) if is_arch_package(suffix) => return Artifact::Arch,
+        _ => {}
+    }
+    if [
         ".drpm",
         ".iso",
         ".sha256",
         ".sha512",
         ".AppImage",
         ".appx",
-        ".apk",
         ".helminfo",
         ".rsasign",
         "_slsa_provenance.json",
@@ -48,6 +111,10 @@ pub(super) fn classify(path: &str) -> Artifact {
     }
 }
 
+fn basename(path: &str) -> &str {
+    path.rsplit_once('/').map_or(path, |(_, name)| name)
+}
+
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
@@ -56,7 +123,7 @@ mod tests {
 
     proptest! {
         #[test]
-        fn only_rpm_basenames_are_signed(path in any::<String>()) {
+        fn embedded_signatures_require_rpm_basenames(path in any::<String>()) {
             if classify(&path) == Artifact::Rpm {
                 prop_assert!(path.ends_with(".rpm"), "signed {path:?} without an RPM suffix");
             }
@@ -78,13 +145,14 @@ mod tests {
     }
 
     #[test]
-    fn arch_sidecars_are_explicit_and_unsupported_formats_stay_closed() {
+    fn arch_formats_never_enter_the_embedded_signer() {
         for suffix in [".pkg.tar.gz", ".pkg.tar.xz", ".pkg.tar.zst"] {
             let artifact = classify(&format!("results/package{suffix}"));
             assert_eq!(artifact, Artifact::Arch);
             assert!(!artifact.rpm_dispatchable());
         }
         assert!(!classify("package.apk").rpm_dispatchable());
-        assert_eq!(classify("package.deb"), Artifact::Unsigned);
+        assert_eq!(classify("package.deb"), Artifact::Debian);
+        assert!(classify("package.deb").rpm_dispatchable());
     }
 }

@@ -49,6 +49,8 @@ use tokio::{fs, time};
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt as _;
 
+#[path = "fixture/arch.rs"]
+mod arch;
 #[path = "fixture/token_review.rs"]
 mod token_review;
 
@@ -275,7 +277,7 @@ signer:
     }
 
     /// Seeds a real committed build at the worker-to-signing boundary.
-    pub(super) async fn queue(&self, rpms: &[(&str, &[u8])]) -> Result<JobAttempt> {
+    pub(super) async fn queue(&self, artifacts: &[(&str, &[u8])]) -> Result<JobAttempt> {
         let db = self.db.db();
         let arch = &self.target.arch;
         let leader = LeaderElector::new(db)
@@ -332,8 +334,8 @@ signer:
         let dir = self.sealed_files(lease.job)?;
         fs::create_dir_all(&dir).await?;
         let metadata = [("meta", meta.as_bytes()), ("logfile", b"build passed\n")];
-        let mut files = Vec::with_capacity(rpms.len() + metadata.len());
-        for &(name, contents) in rpms.iter().chain(&metadata) {
+        let mut files = Vec::with_capacity(artifacts.len() + metadata.len());
+        for &(name, contents) in artifacts.iter().chain(&metadata) {
             fs::write(dir.join(name), contents).await?;
             files.push(CommitFile {
                 name: name.into(),

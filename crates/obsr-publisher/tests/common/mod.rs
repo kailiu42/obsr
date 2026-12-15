@@ -452,15 +452,19 @@ printf '<repomd>%s</repomd>\n' "$tree" >repodata/repomd.xml
                 fs::write(view.join(filename), bytes)?;
                 files.push(BinaryFile {
                     filename: filename.parse()?,
-                    kind: BinaryKind::Package(Box::new(BinaryPackage {
-                        name: PACKAGE.into(),
-                        epoch: 0,
-                        version: version.to_string(),
-                        release: "1".into(),
-                        arch: "noarch".parse()?,
-                        hdrmd5: "ab00ab00ab00ab00ab00ab00ab00ab00".parse()?,
-                        deps: Default::default(),
-                    })),
+                    kind: if filename.ends_with(".sig") {
+                        BinaryKind::Other
+                    } else {
+                        BinaryKind::Package(Box::new(BinaryPackage {
+                            name: PACKAGE.into(),
+                            epoch: 0,
+                            version: version.to_string(),
+                            release: "1".into(),
+                            arch: "noarch".parse()?,
+                            hdrmd5: "ab00ab00ab00ab00ab00ab00ab00ab00".parse()?,
+                            deps: Default::default(),
+                        }))
+                    },
                     sha256: hex::encode(Sha256::digest(bytes)).try_into()?,
                     size: bytes.len().try_into()?,
                     mtime: OffsetDateTime::UNIX_EPOCH,

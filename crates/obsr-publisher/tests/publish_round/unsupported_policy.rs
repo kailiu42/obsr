@@ -25,11 +25,11 @@ use crate::common::{
 
 const RPM_MD: [&str; 3] = ["spec", "rpm", "rpm-md"];
 const DEBIAN: [&str; 3] = ["dsc", "deb", "debian"];
-const ARCH: [&str; 3] = ["arch", "arch", "arch"];
+const APK: [&str; 3] = ["apk", "apk", "apk"];
 const DEB: &[u8] = include_bytes!("../../../obsr-repostore/tests/data/widget_1_amd64.deb");
 const FLAVOR: &str = "obsr-repostore-fixture:flavor";
 
-async fn update_checkpoint(
+pub(super) async fn update_checkpoint(
     f: &Fixture,
     arch: &str,
     update: impl FnOnce(&mut PrpaStateUpdate),
@@ -52,7 +52,11 @@ async fn update_checkpoint(
     Ok(())
 }
 
-async fn set_policy(f: &Fixture, format: [&str; 3], publishing: &[&str]) -> Result<Sha256> {
+pub(super) async fn set_policy(
+    f: &Fixture,
+    format: [&str; 3],
+    publishing: &[&str],
+) -> Result<Sha256> {
     let (mut check, mut digest) = publication_checkpoint(f, format).await?;
     if publishing != [X86, ARM] {
         let policy = &mut check["publication_policy"];
@@ -111,7 +115,7 @@ async fn unsupported_checkpoints_cannot_publish_an_empty_rpm_repo_or_replace_the
     for arch in [X86, ARM] {
         f.replace(arch, 3, &[], RepoStateCode::Finished).await?;
     }
-    for format in [DEBIAN, ARCH] {
+    for format in [DEBIAN, APK] {
         set_policy(&f, format, &[X86, ARM]).await?;
         assert_policy_refused(&f, Some(good.generation)).await;
         assert_eq!(f.status().await?, good);
@@ -178,12 +182,12 @@ fn entries(dir: &Path) -> Result<BTreeSet<OsString>> {
         .collect::<std::io::Result<_>>()?)
 }
 
-async fn withdrawals(f: &Fixture) -> Result<Vec<Withdrawal>> {
+pub(super) async fn withdrawals(f: &Fixture) -> Result<Vec<Withdrawal>> {
     let mut conn = f.db().pool().acquire().await?;
     Ok(PgPublishWithdrawals.list(&mut conn, f.id, None).await?)
 }
 
-async fn record_withdrawal(
+pub(super) async fn record_withdrawal(
     f: &Fixture,
     target: &Target,
     package: Option<&MultibuildName>,

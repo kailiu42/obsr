@@ -1,6 +1,5 @@
 //! Verified package files written outside the Worker manifest.
 
-use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, Read, Take};
 
@@ -11,7 +10,6 @@ use obsr_db::sign::{
 };
 use obsr_filestore::layout::RepoLayout;
 use obsr_filestore::{ObjectWriter, Volume, VolumePath};
-use obsr_proto::dataplane::validate_result_name;
 use obsr_storage_client::sign::openpgp::{Detached, SigParams, verify_binary_detached_with_key};
 use obsr_storage_client::sign::{SignClient, proto::SignatureType};
 use obsr_storage_client::v1::CommitFile;
@@ -21,8 +19,9 @@ use tonic::Status;
 use crate::Repostore;
 use crate::headers::lower_hex;
 
-use super::select::{self, Artifact};
-use super::steps::{StepError, sealed_error, sealed_inputs, unsupported};
+use super::breaker::Observation;
+use super::select::{self, ARCH_SIGNATURE_SUFFIX, Artifact, Batch};
+use super::steps::{SealedInputs, StepError, prepare_observed, sealed_error, sealed_inputs};
 
 /// A complete, verified set durably written by one signing attempt.
 #[derive(Debug)]
@@ -76,7 +75,6 @@ pub async fn complete_with_outputs(
 
 /// Creates a private detached signature for each Arch package in a sealed submission.
 ///
-/// This explicit operation does not enable Arch in the general signing dispatcher.
 /// The caller holds and renews the signing claim. A completed write is not
 /// importable until [`complete_with_outputs`] succeeds. `None` means the job no
 /// longer needs signing.
@@ -98,29 +96,68 @@ pub async fn write_arch_outputs(
     let Some(inputs) = sealed_inputs(store, claimed).await? else {
         return Ok(None);
     };
-    let count = arch_package_count(&inputs.files)?;
+    let Batch::Arch { count } = select::batch(&inputs.files)? else {
+        return Err(StepError::permanent(
+            "sealed result has no Arch packages to sign",
+        ));
+    };
+    write_loaded_arch_outputs(
+        &state.volume,
+        claimed,
+        client,
+        inputs,
+        count,
+        &mut Observation::Inconclusive,
+        || false,
+    )
+    .await
+}
+
+// Runs with the attempt read lock held so cleanup cannot remove or race a private write.
+pub(super) async fn write_loaded_arch_outputs(
+    volume: &Volume,
+    claimed: &Claim<SignTask>,
+    client: &SignClient,
+    inputs: SealedInputs,
+    count: usize,
+    observation: &mut Observation,
+    stopped: impl Fn() -> bool,
+) -> Result<Option<WrittenOutputs>, StepError> {
+    if stopped() {
+        return Ok(None);
+    }
     let requested = inputs
         .build_time
         .map(u32::try_from)
         .transpose()
         .map_err(|_| StepError::permanent("invalid Arch signing timestamp"))?;
-    let project = inputs.project.as_str();
-    let key = client
-        .prepare(project, SignatureType::Binary, requested)
-        .await?;
+    let key = prepare_observed(client, &inputs.project, requested, observation).await?;
     let mut outputs = OutputSet {
         claimed,
-        volume: &state.volume,
-        format: SignedFormat::Arch,
+        volume,
         files: Vec::with_capacity(count),
     };
-    for source in inputs.files {
-        if select::classify(&source.name) == Artifact::Arch {
-            write_arch_file(&mut outputs, source, key.clone(), client).await?;
+    for source in inputs
+        .files
+        .into_iter()
+        .filter(|file| select::classify(&file.name) == Artifact::Arch)
+    {
+        // A partial private set is never eligible for import.
+        if stopped() {
+            return Ok(None);
         }
+        let started = std::time::Instant::now();
+        let result = write_arch_file(&mut outputs, source, key.clone(), client).await;
+        metrics::histogram!("obsr_repostore_sign_file_seconds")
+            .record(started.elapsed().as_secs_f64());
+        result?;
     }
     let active = client
-        .prepare(project, SignatureType::Binary, Some(key.created()))
+        .prepare(
+            inputs.project.as_str(),
+            SignatureType::Binary,
+            Some(key.created()),
+        )
         .await?;
     if active.key_id() != key.key_id() || active.fingerprint() != key.fingerprint() {
         return Err(StepError::retry(anyhow::anyhow!(
@@ -130,51 +167,9 @@ pub async fn write_arch_outputs(
     Ok(Some(outputs.finish(key.fingerprint().to_owned())))
 }
 
-fn arch_package_count(files: &[CommitFile]) -> Result<usize, StepError> {
-    let mut names = HashSet::with_capacity(files.len());
-    let mut count = 0;
-    for file in files {
-        let name = file
-            .name
-            .rsplit_once('/')
-            .map_or(file.name.as_str(), |(_, name)| name);
-        if !names.insert(name) {
-            return Err(StepError::permanent(
-                "duplicate basename in the sealed manifest",
-            ));
-        }
-        match select::classify(name) {
-            Artifact::Arch => {
-                validate_result_name(&output_name(SignedFormat::Arch, &file.name)).map_err(
-                    |_| StepError::permanent("Arch signature name exceeds result limits"),
-                )?;
-                count += 1;
-            }
-            Artifact::Unsigned => {
-                if name
-                    .strip_suffix(".sig")
-                    .is_some_and(|name| select::classify(name) == Artifact::Arch)
-                {
-                    return Err(StepError::permanent(
-                        "worker result contains an Arch package signature",
-                    ));
-                }
-            }
-            Artifact::Rpm | Artifact::Unsupported => return Err(unsupported(name)),
-        }
-    }
-    if count == 0 {
-        return Err(StepError::permanent(
-            "sealed result has no Arch packages to sign",
-        ));
-    }
-    Ok(count)
-}
-
 struct OutputSet<'task> {
     claimed: &'task Claim<SignTask>,
     volume: &'task Volume,
-    format: SignedFormat,
     files: Vec<SignedFile>,
 }
 
@@ -186,7 +181,7 @@ impl OutputSet<'_> {
         verify: impl FnOnce(&mut File) -> Result<(), StepError> + Send + 'static,
     ) -> Result<(), StepError> {
         let task = self.claimed.item;
-        let name = output_name(self.format, &source.name);
+        let name = format!("{}{ARCH_SIGNATURE_SUFFIX}", source.name);
         let destination = RepoLayout::signed_file(
             task.job_id,
             task.job_attempt,
@@ -213,18 +208,11 @@ impl OutputSet<'_> {
             fingerprint,
             manifest: SignedOutputs {
                 version: 1,
-                format: self.format,
+                format: SignedFormat::Arch,
                 sign_attempt: self.claimed.attempt.number(),
                 files: self.files,
             },
         }
-    }
-}
-
-fn output_name(format: SignedFormat, source: &str) -> String {
-    match format {
-        SignedFormat::Arch => format!("{source}.sig"),
-        SignedFormat::Apk => source.to_owned(),
     }
 }
 

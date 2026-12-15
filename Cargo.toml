@@ -52,6 +52,7 @@ clap = { version = "4.6", features = ["derive"] }
 cmake = "0.1.58"
 cookie = { version = "0.18.1", default-features = false }
 ed25519-dalek = { version = "3.0.0", features = ["pem"] }
+flate2 = "1.1.11"
 futures-util = "0.3"
 governor = "0.10.4"
 hex = "0.4.3"
@@ -61,6 +62,7 @@ jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_r
 jsonschema = { version = "0.65", default-features = false }
 keyring-core = "1"
 loom = "0.7.3"
+lzma-rust2 = { version = "0.26.1", default-features = false, features = ["std", "xz"] }
 md-5 = "0.11"
 metrics = "0.25"
 metrics-exporter-prometheus = { version = "0.19", default-features = false }
@@ -92,6 +94,7 @@ rpm-version = "0.5.2"
 rsa = { version = "0.9.10", default-features = false }
 rustix = { version = "1", features = ["process", "fs", "system", "mount"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+ruzstd = "0.9.1"
 schemars = { version = "1.2", features = ["url2"] }
 serde = { version = "1", features = ["derive"] }
 serde-saphyr = { version = "3", default-features = false, features = ["deserialize"] }
@@ -102,6 +105,7 @@ shell-words = "1"
 similar = "3"
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "macros", "migrate", "json", "time", "tls-rustls-ring-webpki"] }
 syn = { version = "3", features = ["full"] }
+tar = { version = "0.4.47", default-features = false }
 tempfile = "3"
 testcontainers-modules = { version = "0.15", default-features = false, features = ["postgres", "valkey"] }
 thiserror = "2"

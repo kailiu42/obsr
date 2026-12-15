@@ -4,6 +4,8 @@ use obsr_db::source::packages::PackageMetaSpec;
 use obsr_model::types::{FlagKind, FlagState, Producer};
 use obsr_solv::expander::{ExpandRequest, Expander};
 use obsr_solv::{BinaryInfo, DistType, RepoOrder};
+use obsr_storage_client::sign::openpgp::verify_binary_detached_with_key;
+use obsr_storage_client::sign::proto::SignatureType;
 use obsr_storage_client::sign::testing::TestSigner;
 
 use super::*;
@@ -245,7 +247,18 @@ async fn import_arch(
     let results = PgBinaries
         .list_package(&mut conn, &fixture.target, &fixture.package.clone().into())
         .await?;
-    for (name, _) in binaries {
+    drop(conn);
+    let key = signer
+        .client()
+        .prepare(PROJECT, SignatureType::Binary, None)
+        .await?;
+    for (name, expected) in binaries {
+        let package = format!("{REPO_URL}/{}/{name}", fixture.package);
+        let response = fixture.download(&package).await;
+        assert_eq!(response.status(), StatusCode::OK, "{package}");
+        let downloaded = bytes(response).await;
+        assert_eq!(&downloaded[..], *expected, "{package}");
+
         let signature = format!("{name}.sig");
         assert!(
             results.iter().any(|row| {
@@ -255,6 +268,13 @@ async fn import_arch(
             }),
             "missing winning sidecar {signature}"
         );
+        let response = fixture.download(&format!("{package}.sig")).await;
+        assert_eq!(response.status(), StatusCode::OK, "{signature}");
+        verify_binary_detached_with_key(
+            &mut downloaded.as_ref(),
+            &bytes(response).await,
+            key.public_key(),
+        )?;
     }
     Ok(lease)
 }
