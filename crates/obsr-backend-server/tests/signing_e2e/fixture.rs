@@ -76,6 +76,7 @@ pub(super) struct Fixture {
     review: TokenReview,
     target: Target,
     package: MultibuildName,
+    package_id: i64,
 }
 
 pub(super) struct RunningSigner {
@@ -150,7 +151,7 @@ impl Fixture {
                 },
             )
             .await?;
-        PgPackages
+        let package = PgPackages
             .create(&mut tx, project.id, &PACKAGE.parse()?)
             .await?;
         let prpa = Prpa::new(PROJECT.parse()?, REPO.parse()?, ARCH.parse()?);
@@ -184,6 +185,7 @@ impl Fixture {
             review,
             target,
             package: PACKAGE.parse()?,
+            package_id: package.id,
         })
     }
 
@@ -305,7 +307,7 @@ signer:
         let mut tx = db.pool().begin().await?;
         let meta = format!("{SRCMD5}  {PACKAGE}\n");
         let id = PgBuildJobs
-            .create(
+            .create_with_producer(
                 &mut tx,
                 &SchedulerEpoch {
                     arch: arch.clone(),
@@ -328,6 +330,7 @@ signer:
                     sign,
                     dispatch_score: 0.0,
                 },
+                self.package_id,
             )
             .await?;
         tx.commit().await?;

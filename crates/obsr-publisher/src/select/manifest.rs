@@ -327,19 +327,13 @@ pub(crate) async fn prove_groups(
     groups: &mut [Group],
 ) -> Result<()> {
     // Group the batched answers by manifest order, preserving each file's identity.
-    let targets: BTreeMap<_, _> = groups
-        .iter()
-        .filter(|group| group.provenance.is_none())
-        .map(|group| {
-            (
-                &group.arch,
-                Target {
-                    repository_id,
-                    arch: group.arch.clone(),
-                },
-            )
-        })
-        .collect();
+    let mut targets = BTreeMap::new();
+    for group in groups.iter().filter(|group| group.provenance.is_none()) {
+        targets.entry(&group.arch).or_insert_with(|| Target {
+            repository_id,
+            arch: group.arch.clone(),
+        });
+    }
     if targets.is_empty() {
         return Ok(());
     }
@@ -358,22 +352,34 @@ pub(crate) async fn prove_groups(
             })
         })
         .collect();
-    let mut matches = PgBinaryProvenance
-        .verify(conn, &evidence)
-        .await?
-        .into_iter();
+    let matches = PgBinaryProvenance.verify(conn, &evidence).await?;
     drop(evidence);
     drop(targets);
+    apply_group_provenance(groups, matches)
+}
+
+pub(super) fn apply_group_provenance(
+    groups: &mut [Group],
+    matches: Vec<ProvenanceMatch>,
+) -> Result<()> {
+    let mut matches = matches.into_iter();
+    let mut first_missing = None;
     for group in groups.iter_mut().filter(|group| group.provenance.is_none()) {
         let mut origin = None;
+        let mut group_missing = false;
         for file in group.files() {
-            let pair = require_file_provenance(
-                matches
-                    .next()
-                    .expect("one verification result per supplied file"),
-                &file.target,
-                file.binary_id,
-            )?;
+            let result = matches
+                .next()
+                .expect("one verification result per supplied file");
+            if result == ProvenanceMatch::Missing {
+                group_missing = true;
+                first_missing.get_or_insert_with(|| MissingFileProvenance {
+                    file: file.target.clone(),
+                    binary_id: file.binary_id,
+                });
+                continue;
+            }
+            let pair = require_file_provenance(result, &file.target, file.binary_id)?;
             ensure!(
                 *origin.get_or_insert(pair) == pair,
                 "inconsistent build provenance for {} for {}/{}",
@@ -382,14 +388,21 @@ pub(crate) async fn prove_groups(
                 group.package
             );
         }
-        let (package_id, job) = origin.expect("a group always has a primary file");
-        group.job = Some((job.id, job.attempt));
-        group.provenance = Some(Provenance {
-            package_id,
-            path_repository_id: None,
-        });
+        if !group_missing {
+            let (package_id, job) = origin.expect("a group always has a primary file");
+            group.job = Some((job.id, job.attempt));
+            group.provenance = Some(Provenance {
+                package_id,
+                path_repository_id: None,
+            });
+        }
     }
-    Ok(())
+    // Only a missing receipt can request a republish. A conflicting receipt
+    // anywhere in the same batch must prevent that, regardless of file order.
+    match first_missing {
+        Some(missing) => Err(missing.into()),
+        None => Ok(()),
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
