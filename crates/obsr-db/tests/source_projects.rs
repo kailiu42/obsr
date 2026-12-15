@@ -165,6 +165,284 @@ async fn project_restore_does_not_restore_independently_deleted_packages() {
 }
 
 #[tokio::test]
+async fn soft_delete_if_empty_can_be_rolled_back_by_the_caller() {
+    let fixture = start().await;
+    let pool = fixture.db().pool();
+    let name: ProjectName = "Empty".parse().expect("valid project name");
+    let mut tx = pool.begin().await.expect("start create transaction");
+    let project = PgProjects
+        .create(&mut tx, &name)
+        .await
+        .expect("create empty project");
+    tx.commit().await.expect("commit create");
+
+    let mut tx = pool.begin().await.expect("start delete transaction");
+    PgProjects
+        .soft_delete_if_empty(&mut tx, project.id)
+        .await
+        .expect("delete empty project");
+    assert!(
+        PgProjects
+            .list(&mut tx, Visibility::IncludeDeleted)
+            .await
+            .expect("list projects after deleting")
+            .iter()
+            .any(|archived| archived.id == project.id && archived.deleted_at.is_some()),
+        "the caller must see the archived project before rollback"
+    );
+    tx.rollback().await.expect("roll back empty project delete");
+
+    let mut conn = pool.acquire().await.expect("connect after rollback");
+    assert_eq!(
+        PgProjects
+            .get_by_name(&mut conn, &name)
+            .await
+            .expect("look up project after rollback"),
+        Some(project)
+    );
+    drop(conn);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn soft_delete_if_empty_rejects_live_packages_without_writing() {
+    let fixture = start().await;
+    let pool = fixture.db().pool();
+    let name: ProjectName = "Nonempty".parse().expect("valid project name");
+    let package_name: PackageName = "pkg".parse().expect("valid package name");
+    let mut tx = pool.begin().await.expect("start create transaction");
+    let project = PgProjects
+        .create(&mut tx, &name)
+        .await
+        .expect("create project");
+    let package = PgPackages
+        .create(&mut tx, project.id, &package_name)
+        .await
+        .expect("create live package");
+    tx.commit().await.expect("commit creates");
+
+    let live_versions = || {
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT j.xmin::text, p.xmin::text FROM projects j JOIN packages p ON p.project_id = j.id
+             WHERE j.id = $1 AND p.id = $2 AND j.deleted_at IS NULL AND p.deleted_at IS NULL",
+        )
+        .bind(project.id)
+        .bind(package.id)
+    };
+    let before = live_versions()
+        .fetch_one(pool)
+        .await
+        .expect("read initial live row versions");
+
+    let mut tx = pool.begin().await.expect("start delete transaction");
+    assert!(matches!(
+        PgProjects.soft_delete_if_empty(&mut tx, project.id).await,
+        Err(ProjectError::NotEmpty)
+    ));
+    assert_eq!(
+        live_versions()
+            .fetch_one(&mut *tx)
+            .await
+            .expect("project and package remain live before rollback"),
+        before,
+        "refusing deletion must not update either row"
+    );
+    tx.rollback().await.expect("roll back refused delete");
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn soft_delete_if_empty_leaves_historical_packages_unchanged() {
+    let fixture = start().await;
+    let pool = fixture.db().pool();
+    let name: ProjectName = "Historical".parse().expect("valid project name");
+    let package_name: PackageName = "pkg".parse().expect("valid package name");
+    let mut tx = pool.begin().await.expect("start fixture transaction");
+    let project = PgProjects
+        .create(&mut tx, &name)
+        .await
+        .expect("create project");
+    let package = PgPackages
+        .create(&mut tx, project.id, &package_name)
+        .await
+        .expect("create package");
+    PgPackages
+        .soft_delete(&mut tx, package.id)
+        .await
+        .expect("archive package independently");
+    tx.commit().await.expect("commit historical package");
+
+    let archived_version = || {
+        sqlx::query_scalar::<_, String>(
+            "SELECT xmin::text FROM packages WHERE id = $1 AND deleted_at IS NOT NULL",
+        )
+        .bind(package.id)
+    };
+    let before = archived_version()
+        .fetch_one(pool)
+        .await
+        .expect("read the historical package version");
+
+    let mut tx = pool.begin().await.expect("start delete transaction");
+    PgProjects
+        .soft_delete_if_empty(&mut tx, project.id)
+        .await
+        .expect("archive project with only a historical package");
+    tx.commit().await.expect("commit project delete");
+
+    let mut tx = pool.begin().await.expect("start restore transaction");
+    PgProjects
+        .undelete(&mut tx, project.id)
+        .await
+        .expect("restore project");
+    tx.commit().await.expect("commit project restore");
+
+    let mut conn = pool.acquire().await.expect("connect after restore");
+    assert_eq!(
+        PgProjects
+            .get_by_name(&mut conn, &name)
+            .await
+            .expect("look up restored project"),
+        Some(project)
+    );
+    assert_eq!(
+        archived_version()
+            .fetch_one(&mut *conn)
+            .await
+            .expect("historical package remains deleted"),
+        before,
+        "deleting and restoring the project must not update the historical package"
+    );
+    drop(conn);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn soft_delete_if_empty_does_not_count_linked_packages() {
+    let fixture = start().await;
+    let pool = fixture.db().pool();
+    let name: ProjectName = "LinkOnly".parse().expect("valid project name");
+    let linked_name: ProjectName = "Linked".parse().expect("valid project name");
+    let package_name: PackageName = "pkg".parse().expect("valid package name");
+    let mut tx = pool.begin().await.expect("start fixture transaction");
+    let project = PgProjects
+        .create(&mut tx, &name)
+        .await
+        .expect("create link-only project");
+    let linked = PgProjects
+        .create(&mut tx, &linked_name)
+        .await
+        .expect("create linked project");
+    let package = PgPackages
+        .create(&mut tx, linked.id, &package_name)
+        .await
+        .expect("create package in linked project");
+    let spec = ProjectMetaSpec {
+        links: vec![ProjectLinkSpec {
+            project: linked_name,
+            vrevmode: LinkRevisionMode::Standard,
+        }],
+        ..ProjectMetaSpec::default()
+    };
+    PgProjects
+        .replace_meta(&mut tx, project.id, &spec)
+        .await
+        .expect("link the projects");
+    tx.commit().await.expect("commit linked projects");
+
+    let mut tx = pool.begin().await.expect("start delete transaction");
+    PgProjects
+        .soft_delete_if_empty(&mut tx, project.id)
+        .await
+        .expect("delete link-only project");
+    tx.commit().await.expect("commit project delete");
+
+    let mut conn = pool.acquire().await.expect("connect after delete");
+    assert!(
+        PgProjects
+            .get_by_name(&mut conn, &name)
+            .await
+            .expect("look up deleted project")
+            .is_none()
+    );
+    assert_eq!(
+        PgPackages
+            .get_by_name(&mut conn, linked.id, &package_name)
+            .await
+            .expect("look up live package in linked project"),
+        Some(package)
+    );
+    drop(conn);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn soft_delete_if_empty_requires_read_committed() {
+    let fixture = start().await;
+    let pool = fixture.db().pool();
+    let name: ProjectName = "Empty".parse().expect("valid project name");
+    let mut tx = pool.begin().await.expect("start create transaction");
+    let project = PgProjects
+        .create(&mut tx, &name)
+        .await
+        .expect("create empty project");
+    tx.commit().await.expect("commit create");
+
+    let mut tx = pool.begin().await.expect("start isolation check");
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .execute(&mut *tx)
+        .await
+        .expect("select repeatable read for the transaction");
+    assert!(matches!(
+        PgProjects.soft_delete_if_empty(&mut tx, project.id).await,
+        Err(ProjectError::RequiresReadCommitted)
+    ));
+    tx.rollback().await.expect("end isolation check");
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn soft_delete_if_empty_uses_the_live_project_id_not_its_name() {
+    let fixture = start().await;
+    let pool = fixture.db().pool();
+    let name: ProjectName = "Reused".parse().expect("valid project name");
+    let mut tx = pool.begin().await.expect("start fixture transaction");
+    let original = PgProjects
+        .create(&mut tx, &name)
+        .await
+        .expect("create original project");
+    PgProjects
+        .soft_delete(&mut tx, original.id)
+        .await
+        .expect("archive original project");
+    let replacement = PgProjects
+        .create(&mut tx, &name)
+        .await
+        .expect("create same-name replacement");
+    tx.commit().await.expect("commit fixture");
+
+    let mut tx = pool.begin().await.expect("start missing ID checks");
+    for id in [original.id, -1] {
+        assert!(
+            matches!(
+                PgProjects.soft_delete_if_empty(&mut tx, id).await,
+                Err(ProjectError::NotFound)
+            ),
+            "deleting missing or archived project {id}"
+        );
+    }
+    assert_eq!(
+        PgProjects
+            .get_by_name(&mut tx, &name)
+            .await
+            .expect("look up same-name replacement"),
+        Some(replacement)
+    );
+    tx.rollback().await.expect("end missing ID checks");
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn names_are_immutable_and_metadata_resolves_names_to_current_ids() {
     let fixture = start().await;
     let pool = fixture.db().pool();

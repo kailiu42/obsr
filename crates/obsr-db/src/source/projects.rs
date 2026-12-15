@@ -207,8 +207,13 @@ pub enum ProjectError {
     /// The requested live or deleted record was not found.
     #[error("project not found")]
     NotFound,
-    /// Reverse-reference operations require a fresh snapshot after locking.
-    #[error("project reference checks and detach require a read committed transaction")]
+    /// The project has at least one live local package.
+    #[error("project is not empty")]
+    NotEmpty,
+    /// The deletion operation requires a fresh snapshot after locking.
+    #[error(
+        "project deletion checks and reference detachment require a read committed transaction"
+    )]
     RequiresReadCommitted,
     /// The referenced project does not exist.
     #[error("unknown project {0}")]
@@ -413,6 +418,24 @@ pub trait ProjectRepository: Sync {
     ///
     /// Does not check or detach external references.
     fn soft_delete(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        id: i64,
+    ) -> impl Future<Output = Result<(), ProjectError>> + Send;
+
+    /// Archives only the project identified by `id` if it has no live local packages.
+    ///
+    /// Holds the project lock against package creation and restoration until the
+    /// caller ends the transaction. Archived and inherited packages do not count.
+    /// Does not check or detach external references.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProjectError::RequiresReadCommitted`] outside READ COMMITTED,
+    /// [`ProjectError::NotFound`] if the project is not live, or
+    /// [`ProjectError::NotEmpty`] without modifying rows if a live local package
+    /// exists. Propagates query and write errors.
+    fn soft_delete_if_empty(
         &self,
         tx: &mut PgTransaction<'_>,
         id: i64,
@@ -759,12 +782,7 @@ impl ProjectRepository for PgProjects {
 
     async fn soft_delete(&self, tx: &mut PgTransaction<'_>, id: i64) -> Result<(), ProjectError> {
         references::lock_project_target(tx, id).await?;
-        sqlx::query!(
-            "UPDATE projects SET deleted_at = now(), updated_at = now() WHERE id = $1",
-            id
-        )
-        .execute(&mut **tx)
-        .await?;
+        archive_locked_project(tx, id).await?;
         sqlx::query!(
             "UPDATE packages SET deleted_at = now(), updated_at = now(), deleted_with_project = true
              WHERE project_id = $1 AND deleted_at IS NULL",
@@ -773,6 +791,30 @@ impl ProjectRepository for PgProjects {
         .execute(&mut **tx)
         .await?;
         Ok(())
+    }
+
+    async fn soft_delete_if_empty(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        id: i64,
+    ) -> Result<(), ProjectError> {
+        if !references::read_committed(tx).await? {
+            return Err(ProjectError::RequiresReadCommitted);
+        }
+        references::lock_project_target(tx, id).await?;
+        // A new statement sees package writes that committed while we waited for the lock.
+        let has_live_packages = sqlx::query_scalar!(
+            r#"SELECT EXISTS (
+                   SELECT 1 FROM packages WHERE project_id = $1 AND deleted_at IS NULL
+               ) AS "has_live_packages!""#,
+            id
+        )
+        .fetch_one(&mut **tx)
+        .await?;
+        if has_live_packages {
+            return Err(ProjectError::NotEmpty);
+        }
+        archive_locked_project(tx, id).await
     }
 
     async fn undelete(&self, tx: &mut PgTransaction<'_>, id: i64) -> Result<(), ProjectError> {
@@ -800,6 +842,16 @@ impl ProjectRepository for PgProjects {
         .await?;
         Ok(())
     }
+}
+
+async fn archive_locked_project(tx: &mut PgTransaction<'_>, id: i64) -> Result<(), ProjectError> {
+    sqlx::query!(
+        "UPDATE projects SET deleted_at = now(), updated_at = now() WHERE id = $1",
+        id
+    )
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 async fn lock_live_project_id(

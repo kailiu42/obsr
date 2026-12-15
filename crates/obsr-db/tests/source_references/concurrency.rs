@@ -212,6 +212,177 @@ async fn package_writer_waits_for_deletion_and_rejects_archived_target() {
     db.close().await;
 }
 
+enum PackageWrite {
+    Create,
+    Restore,
+}
+
+struct EmptyProject {
+    id: i64,
+    archived_package: Option<i64>,
+}
+
+impl EmptyProject {
+    async fn create(pool: &PgPool, name: &str, write: PackageWrite) -> Self {
+        let mut setup = pool.begin().await.expect("begin empty project fixture");
+        let id = create_project(&mut setup, name).await;
+        let archived_package = match write {
+            PackageWrite::Create => None,
+            PackageWrite::Restore => {
+                let package = create_package(&mut setup, id, "package").await;
+                PgPackages
+                    .soft_delete(&mut setup, package)
+                    .await
+                    .expect("archive the package independently");
+                Some(package)
+            }
+        };
+        setup.commit().await.expect("commit empty project fixture");
+        Self {
+            id,
+            archived_package,
+        }
+    }
+
+    async fn write_package(&self, tx: &mut PgTransaction<'_>) -> Result<i64, PackageError> {
+        if let Some(id) = self.archived_package {
+            PgPackages.undelete(tx, id).await?;
+            Ok(id)
+        } else {
+            let name = "package".parse().expect("valid fixture package name");
+            PgPackages
+                .create(tx, self.id, &name)
+                .await
+                .map(|package| package.id)
+        }
+    }
+
+    async fn assert_live_rows(&self, pool: &PgPool, name: &str, package: Option<i64>) {
+        // Check package liveness independently: live lookups hide even an
+        // unarchived package if its owning project is archived.
+        let live: (bool, Option<i64>) = sqlx::query_as(
+            "SELECT EXISTS (SELECT 1 FROM projects WHERE id = $1 AND deleted_at IS NULL),
+                    (SELECT id FROM packages WHERE project_id = $1 AND deleted_at IS NULL)",
+        )
+        .bind(self.id)
+        .fetch_one(pool)
+        .await
+        .expect("read committed project and package liveness");
+        assert_eq!(live, (package.is_some(), package), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn conditional_project_deletion_waits_for_package_create_or_restore() {
+    let db = fixture().await;
+    let pool = db.db().pool();
+    for (name, write, commit_writer) in [
+        ("CreateCommit", PackageWrite::Create, true),
+        ("CreateRollback", PackageWrite::Create, false),
+        ("RestoreCommit", PackageWrite::Restore, true),
+        ("RestoreRollback", PackageWrite::Restore, false),
+    ] {
+        let project = EmptyProject::create(pool, name, write).await;
+        let mut writer = pool.begin().await.expect("begin package write");
+        let package = project
+            .write_package(&mut writer)
+            .await
+            .expect("write package without committing");
+
+        let mut deletion = pool
+            .begin()
+            .await
+            .expect("begin conditional project delete");
+        let deletion_pid = backend_pid(&mut deletion).await;
+        let result = timeout(DEADLINE, async {
+            let mut delete = pin!(PgProjects.soft_delete_if_empty(&mut deletion, project.id));
+            wait_until_blocked(&mut writer, &[deletion_pid], delete.as_mut()).await;
+            if commit_writer {
+                writer.commit().await.expect("commit package write");
+            } else {
+                writer.rollback().await.expect("roll back package write");
+            }
+            delete.await
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{name}: deletion must wait for the package write to finish"));
+
+        if commit_writer {
+            assert!(
+                matches!(result, Err(ProjectError::NotEmpty)),
+                "{name}: deletion must see the committed package, got {result:?}"
+            );
+            deletion.rollback().await.expect("end rejected deletion");
+            project.assert_live_rows(pool, name, Some(package)).await;
+        } else {
+            result.expect("deletion must succeed after package write rolls back");
+            deletion
+                .commit()
+                .await
+                .expect("commit conditional deletion");
+            project.assert_live_rows(pool, name, None).await;
+        }
+    }
+    db.close().await;
+}
+
+#[tokio::test]
+async fn package_create_or_restore_waits_for_conditional_project_deletion() {
+    let db = fixture().await;
+    let pool = db.db().pool();
+    for (name, write, commit_deletion) in [
+        ("CreateAfterCommit", PackageWrite::Create, true),
+        ("CreateAfterRollback", PackageWrite::Create, false),
+        ("RestoreAfterCommit", PackageWrite::Restore, true),
+        ("RestoreAfterRollback", PackageWrite::Restore, false),
+    ] {
+        let project = EmptyProject::create(pool, name, write).await;
+        let mut deletion = pool
+            .begin()
+            .await
+            .expect("begin conditional project delete");
+        PgProjects
+            .soft_delete_if_empty(&mut deletion, project.id)
+            .await
+            .expect("delete empty project without committing");
+
+        let mut writer = pool.begin().await.expect("begin package write");
+        let writer_pid = backend_pid(&mut writer).await;
+        let result = timeout(DEADLINE, async {
+            let mut write = pin!(project.write_package(&mut writer));
+            wait_until_blocked(&mut deletion, &[writer_pid], write.as_mut()).await;
+            if commit_deletion {
+                deletion
+                    .commit()
+                    .await
+                    .expect("commit conditional deletion");
+            } else {
+                deletion
+                    .rollback()
+                    .await
+                    .expect("roll back conditional deletion");
+            }
+            write.await
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{name}: package write must wait for the deletion to finish"));
+
+        if commit_deletion {
+            assert!(
+                matches!(result, Err(PackageError::NotFound)),
+                "{name}: package write must reject the archived project, got {result:?}"
+            );
+            writer.rollback().await.expect("end rejected package write");
+            project.assert_live_rows(pool, name, None).await;
+        } else {
+            let package = result.expect("package write must succeed after deletion rolls back");
+            writer.commit().await.expect("commit package write");
+            project.assert_live_rows(pool, name, Some(package)).await;
+        }
+    }
+    db.close().await;
+}
+
 #[tokio::test]
 async fn project_deletion_check_waits_for_writer_and_sees_the_committed_path() {
     let db = fixture().await;
