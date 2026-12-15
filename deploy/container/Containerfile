@@ -181,6 +181,14 @@ RUN set -eu; \
     zypper --non-interactive install --no-recommends --download-as-needed \
         "$tmp/build.rpm" "$tmp/build-mkbaselibs.rpm"; \
     zypper clean --all
+RUN --mount=type=bind,source=deploy/worker/obs-build-podman-dsc.patch,target=/tmp/obs-build-podman-dsc.patch \
+    set -eu; \
+    cd /usr/lib/build; \
+    printf '%s\n' \
+        'a799736aadde0a6b09573071d841cb81e36371505293fbb6b38a99c7ecf94e91  build-vm-podman' \
+        '2751836166bdf3fc2f02c8609612e78dd8a6df6715faaa4c78f0be8773afc634  unpackarchive' \
+        | sha256sum --check --strict; \
+    patch --batch --forward --fuzz=0 -p1 < /tmp/obs-build-podman-dsc.patch
 # Nested Podman must not depend on an overlay mount or on systemd running as PID 1.
 RUN mkdir -p /etc/containers/containers.conf.d \
     && printf '[engine]\ncgroup_manager = "cgroupfs"\n' \
