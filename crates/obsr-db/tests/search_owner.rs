@@ -9,6 +9,9 @@ use obsr_db::testing::TestDb;
 use obsr_model::types::LocalRole;
 use sqlx::{PgConnection, PgPool};
 
+#[path = "search_owner/binary_candidates.rs"]
+mod binary_candidates;
+
 const OWNERS: &[LocalRole] = &[LocalRole::Maintainer, LocalRole::Bugowner];
 
 async fn setup(projects: &[&str]) -> TestDb {

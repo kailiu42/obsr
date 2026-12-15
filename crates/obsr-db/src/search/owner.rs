@@ -1,5 +1,9 @@
 //! Visibility-scoped owner and missing-owner facts, independent of XPath search.
 
+mod binary;
+
+pub use binary::{BinaryOwnerCandidate, BinaryOwnerRead, BinaryOwnerRoleFact, OwnerPackage};
+
 use obsr_model::types::{GroupTitle, LocalRole, Login, NameError, PackageName, ProjectName};
 use sqlx::PgConnection;
 
@@ -288,19 +292,7 @@ impl TryFrom<OwnerRow> for OwnerFact {
     type Error = OwnerError;
 
     fn try_from(row: OwnerRow) -> Result<Self, Self::Error> {
-        let role = match row.role.as_str() {
-            "maintainer" => LocalRole::Maintainer,
-            "bugowner" => LocalRole::Bugowner,
-            "reviewer" => LocalRole::Reviewer,
-            "downloader" => LocalRole::Downloader,
-            "reader" => LocalRole::Reader,
-            _ => return Err(OwnerError::InvalidAssignment),
-        };
-        let principal = match (row.login, row.title) {
-            (Some(login), None) => OwnerPrincipal::User(login.try_into()?),
-            (None, Some(title)) => OwnerPrincipal::Group(title.try_into()?),
-            _ => return Err(OwnerError::InvalidAssignment),
-        };
+        let (role, principal) = assignment(&row.role, row.login, row.title)?;
         Ok(Self {
             origin: container(row.origin_project, row.origin_package)?,
             publication_project: row
@@ -313,6 +305,27 @@ impl TryFrom<OwnerRow> for OwnerFact {
             principal,
         })
     }
+}
+
+fn assignment(
+    role: &str,
+    login: Option<String>,
+    title: Option<String>,
+) -> Result<(LocalRole, OwnerPrincipal), OwnerError> {
+    let role = match role {
+        "maintainer" => LocalRole::Maintainer,
+        "bugowner" => LocalRole::Bugowner,
+        "reviewer" => LocalRole::Reviewer,
+        "downloader" => LocalRole::Downloader,
+        "reader" => LocalRole::Reader,
+        _ => return Err(OwnerError::InvalidAssignment),
+    };
+    let principal = match (login, title) {
+        (Some(login), None) => OwnerPrincipal::User(login.try_into()?),
+        (None, Some(title)) => OwnerPrincipal::Group(title.try_into()?),
+        _ => return Err(OwnerError::InvalidAssignment),
+    };
+    Ok((role, principal))
 }
 
 struct Selection<'a> {
