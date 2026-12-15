@@ -10,7 +10,7 @@ use obsr_db::config::{ConfigurationRepository, PgConfiguration};
 use obsr_db::pool::Db;
 use obsr_db::publish::{
     AppliedWithdrawal, PgPublishWithdrawals, PgPublishedRepos, PublishInputs,
-    PublishWithdrawalRepository, PublishedRepoRepository, Withdrawal,
+    PublishWithdrawalRepository, PublishedRepo, PublishedRepoRepository, Withdrawal,
 };
 use obsr_db::sign::{PgSigningKeys, SigningKeyRepository};
 use obsr_db::source::meta::FlagSpec;
@@ -25,7 +25,7 @@ use sqlx::{PgConnection, PgTransaction};
 use tokio::task;
 
 use crate::metadata::{Generator, Metadata};
-use crate::policy::{PublicationPolicy, RepoFormat};
+use crate::policy::{PolicyKey, PublicationPolicy, RepoFormat};
 use crate::round::RoundInvalidated;
 
 mod checkpoints;
@@ -145,7 +145,10 @@ pub(crate) async fn needed(
     if !checkpoints.needed(id, &repo.architectures, inputs, published_policy_digest)? {
         return Ok(Demand::Covered);
     }
-    let format = checkpoints.policy.format();
+    let format = checkpoints
+        .policy
+        .context("missing completion policy")?
+        .format();
     Ok(if Generator::for_format(format).is_some() {
         Demand::Publish
     } else {
@@ -160,7 +163,7 @@ pub(super) struct LinkedSelection {
     pub(super) metadata: Metadata,
     pub(super) applied: Vec<AppliedWithdrawal>,
     pub(super) served_empty: bool,
-    pub(super) policy: PublicationPolicy,
+    pub(super) signing_key: Option<PolicyKey>,
     pub(super) fence: SelectionFence,
 }
 
@@ -170,12 +173,14 @@ pub(crate) struct Selection {
     previous: Option<SealedSnapshot>,
     metadata: Metadata,
     applied: Vec<AppliedWithdrawal>,
-    policy: PublicationPolicy,
+    signing_key: Option<PolicyKey>,
     fence: SelectionFence,
 }
 
 pub(super) struct SelectionFence {
     repo: Repository,
+    vote: Option<PublicationPolicy>,
+    withdrawal_source: Option<String>,
     published_digest: Option<Sha256>,
     ready: BTreeMap<Arch, ReadyStamp>,
     withdrawals: Vec<Withdrawal>,
@@ -192,8 +197,16 @@ impl SelectionFence {
         tx: &mut PgTransaction<'_>,
         id: i64,
         inputs: &PublishInputs,
-        policy: &PublicationPolicy,
+        current: &PublishedRepo,
     ) -> Result<()> {
+        if let Some(source) = &self.withdrawal_source {
+            ensure!(
+                current.current_snapshot.as_ref() == Some(source)
+                    && &current.inputs == inputs
+                    && current.policy_digest == self.published_digest,
+                RoundInvalidated("withdrawal snapshot changed")
+            );
+        }
         match PgProjects.lock(tx, self.repo.project_id).await {
             Ok(_) => {}
             Err(ProjectError::NotFound) => {
@@ -251,7 +264,7 @@ impl SelectionFence {
         )
         .await?;
         ensure!(
-            &latest.policy == policy
+            latest.policy == self.vote
                 && latest
                     .ready
                     .iter()
@@ -277,8 +290,15 @@ pub(crate) async fn capture(area: &PublishArea, db: &Db, id: i64) -> Result<Sele
         .context("repository is no longer configured")?;
     let config = PgConfiguration.get(&mut tx).await?;
     let mut withdrawals = PgPublishWithdrawals.list(&mut tx, id, None).await?;
-    let Checkpoints { policy, ready, .. } =
-        Checkpoints::load(&mut tx, id, &repo.architectures, row.policy_digest.as_ref()).await?;
+    let Checkpoints {
+        policy: vote,
+        ready,
+        ..
+    } = Checkpoints::load(&mut tx, id, &repo.architectures, row.policy_digest.as_ref()).await?;
+    // Without a vote there are no scheduler filters to apply. Live access
+    // checks still govern every retained group.
+    let no_filters = PublicationPolicy::default();
+    let policy = vote.as_ref().unwrap_or(&no_filters);
     ensure!(
         policy.title().is_none_or(|title| title == repo.title),
         RoundInvalidated("project title changed since the publication checkpoint")
@@ -286,33 +306,57 @@ pub(crate) async fn capture(area: &PublishArea, db: &Db, id: i64) -> Result<Sele
     // A withdrawal may shrink the sealed tree even while the requested format
     // is unavailable. The new checkpoint fences the round, but cannot supply
     // any files or advance the published generations or policy digest.
-    let withdrawal_only = Generator::for_format(policy.format()).is_none();
+    let withdrawal_only = vote.is_none() || Generator::for_format(policy.format()).is_none();
     let mut manifest = if withdrawal_only {
         ensure!(
             row.current_snapshot.is_some() && withdrawals.iter().any(|w| !w.applied),
-            "no repository metadata generator for {:?}",
-            policy.format()
+            "withdrawal requires a served snapshot and pending withdrawals"
         );
         Manifest::new(RepoFormat::RpmMd, row.policy_digest.clone())
     } else {
         Manifest::new(policy.format(), policy.digest().cloned())
     };
     let format = published_format(manifest.format);
+    let mut signing_key = if policy.digest().is_some() {
+        Some(
+            policy
+                .key()
+                .context("publication policy has no signing key")?
+                .clone(),
+        )
+    } else {
+        None
+    };
     let package_key = if matches!(format, PublishedFormat::Arch | PublishedFormat::RpmMd)
         && manifest.policy_digest.is_some()
     {
-        let expected = policy
-            .key()
-            .context("package publication requires a signing key")?;
         let active = PgSigningKeys
             .resolve(&mut tx, repo.prp.project())
             .await?
-            .filter(|key| {
+            .ok_or(RoundInvalidated("missing active package signing key"))?;
+        if let Some(expected) = &signing_key {
+            ensure!(
                 expected.valid
-                    && key.id == expected.id
-                    && key.fingerprint.eq_ignore_ascii_case(&expected.fingerprint)
-            })
-            .ok_or(RoundInvalidated("package signing key changed"))?;
+                    && active.id == expected.id
+                    && active
+                        .fingerprint
+                        .eq_ignore_ascii_case(&expected.fingerprint),
+                RoundInvalidated("package signing key changed")
+            );
+        } else {
+            // The manifest authenticates the served digest, not a complete
+            // policy document. Pin the live key for both packages and metadata.
+            signing_key = Some(PolicyKey {
+                id: active.id,
+                fingerprint: active.fingerprint,
+                created_at_us: (active.created_at.unix_timestamp_nanos() / 1000).try_into()?,
+                expires_at_us: active
+                    .expires_at
+                    .map(|at| (at.unix_timestamp_nanos() / 1000).try_into())
+                    .transpose()?,
+                valid: true,
+            });
+        }
         Some(active.public_key)
     } else {
         None
@@ -321,7 +365,7 @@ pub(crate) async fn capture(area: &PublishArea, db: &Db, id: i64) -> Result<Sele
     let mut stamps = BTreeMap::new();
     let mut filters = HashMap::new();
     for arch in &repo.architectures {
-        if !participates(&policy, arch) {
+        if !participates(policy, arch) {
             continue;
         }
         if let Some(rules) = policy.architecture(arch)
@@ -361,14 +405,21 @@ pub(crate) async fn capture(area: &PublishArea, db: &Db, id: i64) -> Result<Sele
         withdrawal_only
             || !manifest.inputs.is_empty()
             || (row.current_snapshot.is_some()
-                && (row.inputs.keys().any(
-                    |arch| !repo.architectures.contains(arch) || !participates(&policy, arch)
-                ) || withdrawals.iter().any(|w| {
-                    !w.applied && carry.get(&w.arch).is_none_or(|&g| g <= w.full_generation)
-                }))),
+                && (row
+                    .inputs
+                    .keys()
+                    .any(|arch| !repo.architectures.contains(arch) || !participates(policy, arch))
+                    || withdrawals.iter().any(|w| {
+                        !w.applied && carry.get(&w.arch).is_none_or(|&g| g <= w.full_generation)
+                    }))),
         "no finished architecture ready for publication"
     );
 
+    let withdrawal_source = if withdrawal_only {
+        row.current_snapshot.clone()
+    } else {
+        None
+    };
     let mut previous = if let Some(name) = row.current_snapshot {
         let area = area.clone();
         let old_digest = row.policy_digest.clone();
@@ -439,7 +490,7 @@ pub(crate) async fn capture(area: &PublishArea, db: &Db, id: i64) -> Result<Sele
         }
     }
     let eligible = |group: &Group| {
-        eligible(group, format, &policy, &excluded)
+        eligible(group, format, policy, &excluded)
             && !filters
                 .get(&group.arch)
                 .is_some_and(|filter| filtered(group, filter))
@@ -452,14 +503,14 @@ pub(crate) async fn capture(area: &PublishArea, db: &Db, id: i64) -> Result<Sele
             .flat_map(|(_, old)| old.groups.iter())
             .filter(|group| carried(group)),
     );
-    let permissions = package_permissions(&mut tx, &repo, format, &policy, candidates).await?;
+    let check_publish = withdrawal_only || policy.digest().is_some();
+    let permissions =
+        package_permissions(&mut tx, &repo, format, check_publish, candidates).await?;
     let allowed = |group: &Group| {
         let flags = permissions
             .get(base_package(&group.package))
             .and_then(Option::as_deref);
-        if policy.digest().is_some()
-            && !flags.is_some_and(|flags| live_publish(&repo, &group.arch, flags))
-        {
+        if check_publish && !flags.is_some_and(|flags| live_publish(&repo, &group.arch, flags)) {
             return false;
         }
         !group.source_sensitive(format)
@@ -509,9 +560,11 @@ pub(crate) async fn capture(area: &PublishArea, db: &Db, id: i64) -> Result<Sele
         previous,
         applied,
         metadata,
-        policy,
+        signing_key,
         fence: SelectionFence {
             repo,
+            vote,
+            withdrawal_source,
             ready: stamps,
             published_digest: row.policy_digest,
             withdrawals,
@@ -689,12 +742,11 @@ async fn package_permissions<'a>(
     conn: &mut PgConnection,
     repo: &Repository,
     format: PublishedFormat,
-    policy: &PublicationPolicy,
+    check_publish: bool,
     groups: impl Iterator<Item = &'a Group>,
 ) -> Result<BTreeMap<PackageName, Option<Vec<FlagSpec>>>> {
     let mut allowed = BTreeMap::new();
-    for group in groups.filter(|group| policy.digest().is_some() || group.source_sensitive(format))
-    {
+    for group in groups.filter(|group| check_publish || group.source_sensitive(format)) {
         let base = base_package(&group.package);
         if allowed.contains_key(base) {
             continue;
@@ -756,7 +808,11 @@ impl Selection {
                 };
                 let package = link(&group.primary)?;
                 if let Some(key) = self.package_key.as_deref() {
-                    let fingerprint = &self.policy.key().context("missing policy key")?.fingerprint;
+                    let fingerprint = &self
+                        .signing_key
+                        .as_ref()
+                        .context("missing signing key")?
+                        .fingerprint;
                     if let Some(signature) = &group.signature {
                         group.primary.verify_signed(
                             package,
@@ -784,7 +840,7 @@ impl Selection {
             metadata: self.metadata,
             applied: self.applied,
             served_empty: self.manifest.groups.is_empty(),
-            policy: self.policy,
+            signing_key: self.signing_key,
             fence: self.fence,
         })
     }

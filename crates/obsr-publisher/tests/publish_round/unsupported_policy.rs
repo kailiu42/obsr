@@ -1,29 +1,33 @@
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
+use std::process::Command;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use obsr_db::advisory;
-use obsr_db::build::SchedulerEpoch;
 use obsr_db::build::prpa_state::{PgPrpaState, PrpaStateRepository as _, PrpaStateUpdate};
+use obsr_db::build::{SchedulerEpoch, Target};
 use obsr_db::publish::{
     PgPublishWithdrawals, PublishInputs, PublishState, PublishWithdrawalRepository as _, Withdrawal,
 };
 use obsr_model::types::{MultibuildName, RepoStateCode, Sha256};
 #[cfg(feature = "testing")]
 use obsr_publisher::testing::covered;
+use roxmltree::Document;
 use serde_json::json;
 use sha2::Digest as _;
 
 use crate::common::{
-    ARM, FIRST, Fixture, PACKAGE, SECOND, X86, publication_checkpoint, verify_metadata,
+    ARM, FIRST, Fixture, PACKAGE, SECOND, X86, publication_checkpoint, verify_metadata, verify_rpm,
 };
 
 const RPM_MD: [&str; 3] = ["spec", "rpm", "rpm-md"];
 const DEBIAN: [&str; 3] = ["dsc", "deb", "debian"];
 const ARCH: [&str; 3] = ["arch", "arch", "arch"];
 const DEB: &[u8] = include_bytes!("../../../obsr-repostore/tests/data/widget_1_amd64.deb");
+const FLAVOR: &str = "obsr-repostore-fixture:flavor";
 
 async fn update_checkpoint(
     f: &Fixture,
@@ -179,10 +183,23 @@ async fn withdrawals(f: &Fixture) -> Result<Vec<Withdrawal>> {
     Ok(PgPublishWithdrawals.list(&mut conn, f.id, None).await?)
 }
 
+async fn record_withdrawal(
+    f: &Fixture,
+    target: &Target,
+    package: Option<&MultibuildName>,
+) -> Result<()> {
+    let mut tx = f.db().pool().begin().await?;
+    advisory::xact_lock(&mut tx, "publish-request", &f.id.to_string()).await?;
+    PgPublishWithdrawals
+        .withdraw(&mut tx, target, package.map(std::slice::from_ref))
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn withdrawals_switch_only_sealed_rpms_without_acknowledging_completed_debian() -> Result<()>
 {
-    const FLAVOR: &str = "obsr-repostore-fixture:flavor";
     const FLAVOR_RPM: &str = "obsr-repostore-fixture-flavor-1-1.noarch.rpm";
     let f = Fixture::start().await?;
     f.import_signed(X86, 1).await?;
@@ -237,12 +254,7 @@ async fn withdrawals_switch_only_sealed_rpms_without_acknowledging_completed_deb
 
     let package: MultibuildName = PACKAGE.parse()?;
     for (settled, scope) in [Some(&package), None].into_iter().enumerate() {
-        let mut tx = f.db().pool().begin().await?;
-        advisory::xact_lock(&mut tx, "publish-request", &f.id.to_string()).await?;
-        PgPublishWithdrawals
-            .withdraw(&mut tx, &target, scope.map(std::slice::from_ref))
-            .await?;
-        tx.commit().await?;
+        record_withdrawal(&f, &target, scope).await?;
 
         let mut expected = withdrawals(&f).await?;
         assert_eq!(expected.len(), settled + 1);
@@ -299,5 +311,195 @@ async fn withdrawals_switch_only_sealed_rpms_without_acknowledging_completed_deb
         previous = current;
     }
     f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn retry_withdraws_a_signed_rpm_after_the_only_checkpoint_becomes_broken() -> Result<()> {
+    match Command::new("createrepo_c").arg("--version").output() {
+        Err(e)
+            if e.kind() == ErrorKind::NotFound
+                && std::env::var_os("OBSR_REQUIRE_CREATEREPO_C").is_none() =>
+        {
+            eprintln!("skipping: createrepo_c not found (OBSR_REQUIRE_CREATEREPO_C is unset)");
+            return Ok(());
+        }
+        result => ensure!(
+            result.context("starting createrepo_c")?.status.success(),
+            "createrepo_c --version failed"
+        ),
+    }
+    let f = Fixture::start().await?;
+    let publisher = f.with_tool("createrepo_c");
+    let target = f.target(X86)?;
+    f.import_signed(X86, 1).await?;
+    let rpm1 = fs::read(f.build(X86).join(FIRST))?;
+    f.import_signed(X86, 2).await?;
+    let rpm2 = fs::read(f.build(X86).join(SECOND))?;
+    let rpm_generation = f
+        .replace_packages(
+            X86,
+            2,
+            &[(PACKAGE, &[(FIRST, &rpm1)]), (FLAVOR, &[(SECOND, &rpm2)])],
+            RepoStateCode::Finished,
+        )
+        .await?;
+    let digest_a = set_policy(&f, RPM_MD, &[X86]).await?;
+    publisher.publish(f.id, None).await?;
+    let before = f.status().await?;
+    let previous = f.current()?;
+    let tree = previous.join("tree");
+    assert_eq!(
+        before.inputs,
+        PublishInputs::from([(target.arch.clone(), rpm_generation)])
+    );
+    assert_eq!(before.policy_digest.as_ref(), Some(&digest_a));
+    assert_eq!(fs::read(tree.join("noarch").join(FIRST))?, rpm1);
+    assert_eq!(fs::read(tree.join("noarch").join(SECOND))?, rpm2);
+    assert_primary_rpms(&tree, &[FIRST, SECOND])?;
+
+    let debian_generation = f
+        .replace_packages(
+            X86,
+            3,
+            &[
+                (PACKAGE, &[("app.deb", DEB)]),
+                (FLAVOR, &[("flavor.deb", DEB)]),
+            ],
+            RepoStateCode::Finished,
+        )
+        .await?;
+    let digest_b = set_policy(&f, DEBIAN, &[X86]).await?;
+    assert_ne!(digest_a, digest_b);
+    let fence = Some(before.generation);
+    let error = publisher
+        .publish(f.id, fence)
+        .await
+        .expect_err("the Finished Debian demand must not be acknowledged");
+    assert!(
+        error
+            .to_string()
+            .contains("no repository metadata generator for Debian"),
+        "expected unsupported Debian demand, got {error:#}"
+    );
+    assert_eq!(f.status().await?, before);
+    assert_eq!(f.current()?, previous);
+
+    // The scheduler leaves Finished without emitting another event or restoring A.
+    update_checkpoint(&f, X86, |state| state.state = RepoStateCode::Broken).await?;
+    {
+        let mut conn = f.db().pool().acquire().await?;
+        let broken = PgPrpaState
+            .load(&mut conn, &target)
+            .await?
+            .context("Broken x86 checkpoint")?;
+        assert_eq!(broken.content.state, RepoStateCode::Broken);
+        let lastcheck = broken
+            .content
+            .lastcheck
+            .context("retained Debian checkpoint")?;
+        assert_eq!(lastcheck["policy_digest"], json!(digest_b));
+        assert!(
+            PgPrpaState
+                .load(&mut conn, &f.target(ARM)?)
+                .await?
+                .is_none()
+        );
+    }
+
+    let package = PACKAGE.parse()?;
+    record_withdrawal(&f, &target, Some(&package)).await?;
+    let mut expected = withdrawals(&f).await?;
+    let [pending] = expected.as_mut_slice() else {
+        anyhow::bail!("expected one package withdrawal, got {expected:?}");
+    };
+    assert!(!pending.applied, "the withdrawal must start pending");
+    assert_eq!(pending.arch, target.arch);
+    assert_eq!(pending.package_name.as_ref(), Some(&package));
+    assert_eq!(pending.full_generation, debian_generation);
+    pending.applied = true;
+
+    publisher.publish(f.id, fence).await?;
+    let after = f.status().await?;
+    assert_eq!(after.state, PublishState::Published);
+    assert!(after.generation > before.generation);
+    assert!(!after.served_empty);
+    assert_eq!(after.inputs, before.inputs);
+    assert_eq!(after.policy_digest, before.policy_digest);
+    let current = f.current()?;
+    assert_ne!(current, previous);
+    assert_eq!(
+        current,
+        f.root().join(
+            after
+                .current_snapshot
+                .as_ref()
+                .context("switched snapshot")?
+        )
+    );
+    let tree = f.root().join("current/tree");
+    assert!(!tree.join("noarch").join(FIRST).try_exists()?);
+    let remaining = fs::read(tree.join("noarch").join(SECOND))?;
+    assert_eq!(remaining, rpm2);
+    let served_key = fs::read_to_string(tree.join("repodata/repomd.xml.key"))?;
+    verify_rpm(&remaining, &served_key)?;
+    assert_primary_rpms(&tree, &[SECOND])?;
+    assert_eq!(withdrawals(&f).await?, expected, "settle the captured seq");
+
+    #[cfg(feature = "testing")]
+    assert!(
+        covered(&publisher, f.id, Some(after.generation)).await?,
+        "historical Debian check must not keep the request uncovered"
+    );
+    publisher.publish(f.id, fence).await?;
+    assert_eq!(f.status().await?, after);
+    assert_eq!(f.current()?, current, "duplicate request must not switch");
+    assert_eq!(withdrawals(&f).await?, expected);
+    f.close().await;
+    Ok(())
+}
+
+fn assert_primary_rpms(tree: &Path, expected: &[&str]) -> Result<()> {
+    verify_metadata(tree)?;
+    let xml = fs::read_to_string(tree.join("repodata/repomd.xml"))?;
+    let repomd = Document::parse(&xml)?;
+    let primary = repomd
+        .descendants()
+        .find(|n| n.has_tag_name("data") && n.attribute("type") == Some("primary"))
+        .context("primary metadata entry")?;
+    let href = primary
+        .children()
+        .find(|n| n.has_tag_name("location"))
+        .and_then(|n| n.attribute("href"))
+        .context("primary metadata location")?;
+    let checksum = primary
+        .children()
+        .find(|n| n.has_tag_name("checksum") && n.attribute("type") == Some("sha256"))
+        .and_then(|n| n.text())
+        .context("primary metadata checksum")?;
+    let path = tree.join(href);
+    assert_eq!(
+        hex::encode(sha2::Sha256::digest(fs::read(&path)?)),
+        checksum
+    );
+    let decoded = Command::new("gzip").arg("-dc").arg(path).output()?;
+    ensure!(decoded.status.success(), "cannot decompress {href}");
+    let primary = Document::parse(std::str::from_utf8(&decoded.stdout)?)?;
+    let mut rpms = Vec::new();
+    for package in primary.descendants().filter(|n| n.has_tag_name("package")) {
+        let filename = package
+            .children()
+            .find(|n| n.has_tag_name("location"))
+            .and_then(|n| n.attribute("href"))
+            .and_then(|href| href.strip_prefix("noarch/"))
+            .context("noarch RPM location in primary metadata")?;
+        rpms.push(filename);
+    }
+    rpms.sort_unstable();
+    assert_eq!(
+        rpms.as_slice(),
+        expected,
+        "unexpected RPMs in primary metadata"
+    );
     Ok(())
 }

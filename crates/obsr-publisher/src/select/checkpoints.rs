@@ -12,7 +12,8 @@ use crate::policy::PublicationPolicy;
 use crate::round::RoundInvalidated;
 
 pub(super) struct Checkpoints {
-    pub(super) policy: PublicationPolicy,
+    // None means no current completion, not a legacy RPM completion.
+    pub(super) policy: Option<PublicationPolicy>,
     pub(super) ready: BTreeMap<Arch, Ready>,
     waiting: PublishInputs,
 }
@@ -95,40 +96,32 @@ impl Checkpoints {
         }
 
         // Finished checkpoints vote before any policy can exclude an architecture.
-        // Unpublished checkpoints may retain an old policy; without a vote, only
-        // the already published policy can be reused for a carry/withdrawal round.
+        // Historical lastchecks are not an archive of the served policy.
         let mut votes = checkpoints
             .iter()
             .filter(|check| check.current_generation().is_some());
-        let (policy, carried_from) = if let Some(first) = votes.next() {
-            let policy = first.policy(id)?;
-            for vote in votes {
-                ensure!(
-                    policy == vote.policy(id)?,
-                    RoundInvalidated("architectures disagree on publication policy")
-                );
+        let Some(first) = votes.next() else {
+            let mut waiting = PublishInputs::new();
+            for check in checkpoints {
+                // Validate retained data without promoting it to a vote.
+                check.policy(id)?;
+                if let Some(generation) = check.generation {
+                    waiting.insert(check.arch.clone(), generation);
+                }
             }
-            (policy, None)
-        } else {
-            let source = published_digest.and_then(|digest| {
-                checkpoints.iter().find(|check| {
-                    check
-                        .state
-                        .content
-                        .lastcheck
-                        .as_ref()
-                        .and_then(|lastcheck| lastcheck["policy_digest"].as_str())
-                        == Some(digest.as_str())
-                })
+            return Ok(Self {
+                policy: None,
+                ready: BTreeMap::new(),
+                waiting,
             });
-            (
-                source
-                    .map(|check| check.policy(id))
-                    .transpose()?
-                    .unwrap_or_default(),
-                source.map(|check| check.arch),
-            )
         };
+        let policy = first.policy(id)?;
+        for vote in votes {
+            ensure!(
+                policy == vote.policy(id)?,
+                RoundInvalidated("architectures disagree on publication policy")
+            );
+        }
         policy.validate_architectures(arches)?;
         ensure!(
             published_digest.is_none() || policy.digest().is_some(),
@@ -147,7 +140,6 @@ impl Checkpoints {
             ensure!(
                 current_generation.is_some()
                     || check.state.content.state == RepoStateCode::Unpublished
-                    || carried_from == Some(arch)
                     || policy == check.policy(id)?,
                 RoundInvalidated("architectures disagree on publication policy")
             );
@@ -183,7 +175,7 @@ impl Checkpoints {
             );
         }
         Ok(Self {
-            policy,
+            policy: Some(policy),
             ready,
             waiting,
         })
@@ -196,10 +188,19 @@ impl Checkpoints {
         inputs: &PublishInputs,
         published_digest: Option<&Sha256>,
     ) -> Result<bool> {
-        if self.policy.digest() != published_digest
+        let Some(policy) = &self.policy else {
+            // A dirty Finished checkpoint can still owe a retry. Broken and
+            // Building rely on the scheduler's next completion event.
+            ensure!(
+                self.waiting.is_empty(),
+                "waiting for scheduler checkpoint for repository {id}"
+            );
+            return Ok(false);
+        };
+        if policy.digest() != published_digest
             || inputs
                 .keys()
-                .any(|arch| !arches.contains(arch) || !participates(&self.policy, arch))
+                .any(|arch| !arches.contains(arch) || !participates(policy, arch))
             || self
                 .ready
                 .iter()

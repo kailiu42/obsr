@@ -20,7 +20,7 @@ use sqlx::PgTransaction;
 use tokio::task;
 
 use crate::metadata::Metadata;
-use crate::policy::{PolicyKey, PublicationPolicy, RepoFormat};
+use crate::policy::{PolicyKey, RepoFormat};
 use crate::select::{self, SelectionFence};
 use crate::sign;
 
@@ -31,7 +31,7 @@ struct Round {
     name: SnapshotName,
     inputs: PublishInputs,
     policy_digest: Option<Sha256>,
-    policy: PublicationPolicy,
+    signing_key: Option<PolicyKey>,
     fence: SelectionFence,
     applied: Vec<AppliedWithdrawal>,
     served_empty: bool,
@@ -151,7 +151,7 @@ pub async fn stage(
             format,
             policy_digest,
             metadata,
-            policy,
+            signing_key,
             fence,
             applied,
             served_empty,
@@ -162,7 +162,7 @@ pub async fn stage(
                 name,
                 inputs,
                 policy_digest,
-                policy,
+                signing_key,
                 fence,
                 applied,
                 served_empty,
@@ -207,7 +207,7 @@ impl Snapshot<MetaReady> {
     /// Fails closed on missing keys, RPC errors and storage failures.
     pub async fn sign(self, signer: &SignClient) -> Result<Snapshot<Signed>> {
         let MetaReady { directory, project } = self.state;
-        let expected = expected_key(&self.round.policy)?;
+        let expected = expected_key(self.round.signing_key.as_ref())?;
         let identity = sign::repomd(signer, &project, &directory.tree_path())
             .await
             .context("signing repomd.xml")?;
@@ -264,19 +264,25 @@ impl Snapshot<Sealed> {
         let id = self.round.repository_id;
         advisory::xact_lock(&mut tx, crate::PUBLISH_REQUEST, &id.to_string()).await?;
         let generation = self.name().generation();
+        let current = PgPublishedRepos
+            .get(&mut tx, id)
+            .await?
+            .ok_or(PublishError::StaleGeneration)?;
         ensure!(
-            PgPublishedRepos.get(&mut tx, id).await?.is_some_and(|row| {
-                row.generation == generation && row.state == PublishState::Publishing
-            }),
+            current.generation == generation && current.state == PublishState::Publishing,
             PublishError::StaleGeneration
         );
         self.state
             .0
-            .recheck(&mut tx, self.round.fence.project_id(), &self.round.policy)
+            .recheck(
+                &mut tx,
+                self.round.fence.project_id(),
+                self.round.signing_key.as_ref(),
+            )
             .await?;
         self.round
             .fence
-            .recheck(&mut tx, id, self.inputs(), &self.round.policy)
+            .recheck(&mut tx, id, self.inputs(), &current)
             .await?;
         let snapshot = self.name().as_str();
         if let Some(digest) = self.round.policy_digest.as_ref() {
@@ -311,13 +317,10 @@ impl Snapshot<Sealed> {
     }
 }
 
-fn expected_key(policy: &PublicationPolicy) -> Result<Option<&PolicyKey>> {
-    if policy.digest().is_none() {
+fn expected_key(expected: Option<&PolicyKey>) -> Result<Option<&PolicyKey>> {
+    let Some(key) = expected else {
         return Ok(None);
-    }
-    let key = policy
-        .key()
-        .context("publication policy has no signing key")?;
+    };
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
     ensure!(
         key.valid
@@ -334,7 +337,7 @@ impl SigningKey {
         &self,
         tx: &mut PgTransaction<'_>,
         project_id: i64,
-        policy: &PublicationPolicy,
+        expected: Option<&PolicyKey>,
     ) -> Result<()> {
         // Rotations and retirements lock the owning project row, including a
         // scope without a key that could shadow the formerly selected key.
@@ -357,7 +360,7 @@ impl SigningKey {
         } else {
             active
         };
-        let expected = expected_key(policy)?;
+        let expected = expected_key(expected)?;
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         ensure!(
             active.is_some_and(|key| {
