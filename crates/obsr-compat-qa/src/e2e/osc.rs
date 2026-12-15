@@ -58,7 +58,7 @@ impl Run {
         cmd
     }
 
-    async fn osc_args(&self, args: &[&str], cwd: Option<&Path>) -> Result<String> {
+    pub(super) async fn osc_args(&self, args: &[&str], cwd: Option<&Path>) -> Result<String> {
         let mut cmd = self.osc_command();
         cmd.args(args);
         if let Some(cwd) = cwd {
@@ -67,7 +67,7 @@ impl Run {
         self.exec(&mut cmd).await
     }
 
-    async fn python_args(&self, args: &[&str], cwd: Option<&Path>) -> Result<String> {
+    pub(super) async fn python_args(&self, args: &[&str], cwd: Option<&Path>) -> Result<String> {
         let mut cmd = self.python_command();
         cmd.args(args);
         if let Some(cwd) = cwd {
@@ -85,7 +85,7 @@ impl Run {
         Ok(())
     }
 
-    async fn project_meta(&self, kind: &str, project: &str, file: &str) -> Result<()> {
+    pub(super) async fn project_meta(&self, kind: &str, project: &str, file: &str) -> Result<()> {
         self.exec(
             self.osc_command()
                 .env_remove("OSC_OIDC_CLIENT_SECRET")

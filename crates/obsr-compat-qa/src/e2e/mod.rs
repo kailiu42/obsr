@@ -1,5 +1,6 @@
-//! Black-box RPM lifecycle checks against a disposable kind deployment.
+//! Black-box package lifecycle checks against a disposable kind deployment.
 
+mod arch;
 mod base;
 mod exec;
 mod obs;
@@ -21,7 +22,7 @@ use crate::http;
 
 #[derive(clap::Subcommand)]
 pub(crate) enum Command {
-    /// Delete and recreate obsr-e2e:hello and obsr-e2e:base, then test both clients.
+    /// Delete and recreate the selected scenario's disposable projects.
     Run(Args),
     /// Download and verify the locked build dependencies and pack them into a newc archive.
     BaseArchive(BaseArchiveArgs),
@@ -60,8 +61,16 @@ pub(crate) struct SeedBaseArgs {
     poll_ms: u64,
 }
 
+#[derive(Clone, Copy, clap::ValueEnum, Debug)]
+enum Scenario {
+    Rpm,
+    Arch,
+}
+
 #[derive(clap::Args)]
 pub(crate) struct Args {
+    #[arg(long, value_enum, default_value = "rpm")]
+    scenario: Scenario,
     #[arg(long)]
     api: String,
     /// Public repository root to set on the disposable instance.
@@ -136,14 +145,29 @@ pub(crate) async fn execute(
 
 async fn run(args: Args, root: PathBuf, artifacts: PathBuf) -> Result<ExitCode> {
     let root = root.canonicalize()?;
-    let pending = pending::load(
-        &args
-            .pending
-            .unwrap_or_else(|| root.join("e2e/pending.toml")),
-    )?;
+    let pending = match args.scenario {
+        Scenario::Rpm => pending::load(
+            &args
+                .pending
+                .unwrap_or_else(|| root.join("e2e/pending.toml")),
+        )?,
+        Scenario::Arch => {
+            ensure!(args.pending.is_none(), "--pending is forbidden for Arch");
+            ensure!(args.ca.is_some(), "Arch requires --ca");
+            pending::Pending::new()
+        }
+    };
     let api = http::credential_url(&args.api)?;
     let download_url = http::credential_url(&args.download_url)?;
     let token_url = http::credential_url(&args.token_url)?;
+    if matches!(args.scenario, Scenario::Arch) {
+        ensure!(
+            [&api, &download_url, &token_url]
+                .iter()
+                .all(|url| url.scheme() == "https"),
+            "Arch requires HTTPS for all endpoints"
+        );
+    }
     let ca = args.ca.map(fs::canonicalize).transpose()?;
     let client = obs::client(ca.as_deref())?;
     let secret = fs::read_to_string(args.secret_file).context("reading obsr-ci secret")?;
@@ -179,7 +203,7 @@ async fn run(args: Args, root: PathBuf, artifacts: PathBuf) -> Result<ExitCode> 
         build_timeout: Duration::from_secs(args.build_timeout_secs),
         cache: std::path::absolute(args.cache)?,
     };
-    run.execute(&pending).await
+    run.execute(args.scenario, &pending).await
 }
 
 #[cfg(test)]

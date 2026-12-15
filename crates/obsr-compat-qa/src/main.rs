@@ -37,7 +37,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
-    /// Exercise the RPM lifecycle on a disposable kind cluster.
+    /// Exercise package lifecycles on a disposable kind cluster.
     #[command(subcommand)]
     E2e(e2e::Command),
     /// Record the responses to a scenario suite.

@@ -59,10 +59,10 @@ impl Report {
         self.steps.push(Entry { id, status, detail });
     }
 
-    pub(super) fn write(&self, dir: &Path) -> Result<()> {
+    pub(super) fn write(&self, dir: &Path, scenario: super::Scenario) -> Result<()> {
         fs::write(dir.join("report.json"), serde_json::to_vec_pretty(self)?)?;
-        let mut md = String::from(
-            "# kind RPM lifecycle\n\n| Step | Status | Detail |\n| --- | --- | --- |\n",
+        let mut md = format!(
+            "# kind {scenario:?} lifecycle\n\n| Step | Status | Detail |\n| --- | --- | --- |\n",
         );
         for entry in &self.steps {
             let detail = entry.detail.replace('|', "\\|").replace(['\r', '\n'], " ");

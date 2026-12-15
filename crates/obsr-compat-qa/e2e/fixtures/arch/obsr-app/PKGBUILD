@@ -1,0 +1,20 @@
+pkgname=obsr-app
+pkgver=1.0
+pkgrel=1
+pkgdesc='Build-time and runtime version probe for libobsr'
+arch=(x86_64)
+url='https://github.com/kailiu42/obsr'
+license=(MIT)
+depends_x86_64=('obsr-lib' 'obsr-data')
+depends_aarch64=('obsr-wrong-arch')
+options=(!debug)
+source=(main.c)
+sha256sums=(ce0424cd6dc8725e4b4dd8773f61cb7fa632494e06f4b9fc9f9a8f463ab34b15)
+
+build() {
+    "${CC:-cc}" ${CPPFLAGS} ${CFLAGS} ${LDFLAGS} -o obsr-app main.c -lobsr
+}
+
+package() {
+    install -Dm755 obsr-app "$pkgdir/usr/bin/obsr-app"
+}

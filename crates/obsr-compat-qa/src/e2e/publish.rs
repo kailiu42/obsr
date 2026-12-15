@@ -102,19 +102,19 @@ impl BuildProgress {
     }
 }
 
-fn loopback_host(url: &Url) -> Option<String> {
+pub(super) fn loopback_host(url: &Url) -> Option<String> {
     url.domain().map(|domain| format!("{domain}:127.0.0.1"))
 }
 
-fn is_published(xml: &str) -> Result<bool> {
+pub(super) fn is_published(xml: &str, project: &str) -> Result<bool> {
     let doc = Document::parse(xml)?;
     Ok(doc.descendants().any(|n| {
         n.has_tag_name("result")
-            && n.attribute("project") == Some(PROJECT)
+            && n.attribute("project") == Some(project)
             && n.attribute("repository") == Some("standard")
             && n.attribute("arch") == Some("x86_64")
             && n.attribute("code") == Some("published")
-            && n.attribute("dirty") != Some("true")
+            && matches!(n.attribute("dirty"), None | Some("false" | "0"))
     }))
 }
 
@@ -159,7 +159,7 @@ fn rpm_name(xml: &str) -> Result<String> {
         .context("2.0 noarch RPM missing from binary list")
 }
 
-fn repository_url(xml: &str) -> Result<String> {
+pub(super) fn repository_url(xml: &str, project: &str) -> Result<String> {
     let doc = Document::parse(xml)?;
     let base = doc
         .descendants()
@@ -178,7 +178,7 @@ fn repository_url(xml: &str) -> Result<String> {
     Ok(format!(
         "{}/{}/standard",
         base.trim_end_matches('/'),
-        project_path(PROJECT)
+        project_path(project)
     ))
 }
 
@@ -260,7 +260,7 @@ impl Run {
         tokio::time::timeout(Duration::from_secs(10 * 60), async {
             loop {
                 self.refresh().await?;
-                if is_published(&self.get(RESULT).await?)? {
+                if is_published(&self.get(RESULT).await?, PROJECT)? {
                     return Ok(());
                 }
                 tokio::time::sleep(self.poll).await;
@@ -271,7 +271,7 @@ impl Run {
     }
 
     pub(super) async fn repomd_sig(&self) -> Result<()> {
-        let url = repository_url(&self.get("/configuration").await?)?;
+        let url = repository_url(&self.get("/configuration").await?, PROJECT)?;
         for name in ["repomd.xml", "repomd.xml.asc", "repomd.xml.key"] {
             let bytes = self
                 .client
@@ -356,7 +356,7 @@ mod tests {
         let status = package_status(xml).expect("valid result").expect("status");
         assert_eq!(status.code, "building");
         assert!(status.details.is_none());
-        assert!(!is_published(xml).expect("valid result"));
+        assert!(!is_published(xml, PROJECT).expect("valid result"));
         assert!(package_status("<broken").is_err());
     }
 
@@ -425,7 +425,7 @@ mod tests {
     #[test]
     fn download_url_uses_obs_project_path() {
         assert_eq!(project_path("a:b:c"), "a:/b:/c");
-        assert_eq!(repository_url("<configuration><download_url>https://example.test/repos/</download_url></configuration>").expect("valid repository"), "https://example.test/repos/obsr-e2e:/hello/standard");
-        assert!(repository_url("<configuration><download_url>https://example.test/?q=x</download_url></configuration>").is_err());
+        assert_eq!(repository_url("<configuration><download_url>https://example.test/repos/</download_url></configuration>", PROJECT).expect("valid repository"), "https://example.test/repos/obsr-e2e:/hello/standard");
+        assert!(repository_url("<configuration><download_url>https://example.test/?q=x</download_url></configuration>", PROJECT).is_err());
     }
 }

@@ -22,8 +22,12 @@ env:
 
 jobs:
   e2e:
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [rpm, arch]
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
+    timeout-minutes: ${{ matrix.scenario == 'arch' && 210 || 150 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -33,19 +37,22 @@ jobs:
           sudo rm -rf /usr/local/lib/android /opt/ghc /usr/share/dotnet
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cpio rpm python3-rpm libxml2-utils
+          if [[ '${{ matrix.scenario }}' == arch ]]; then
+            sudo apt-get install -y --no-install-recommends gnupg libarchive-tools
+          fi
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/compat/e2e/cache
-          key: e2e-rpms-${{ runner.os }}-${{ hashFiles('crates/obsr-compat-qa/e2e/fixtures/base/rpms.lock') }}
+          key: e2e-${{ matrix.scenario }}-${{ runner.os }}-${{ matrix.scenario == 'arch' && hashFiles('crates/obsr-compat-qa/e2e/fixtures/arch/lock.tsv', 'crates/obsr-compat-qa/e2e/fixtures/arch/seed-keyring.asc') || hashFiles('crates/obsr-compat-qa/e2e/fixtures/base/rpms.lock') }}
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           # target/compat/e2e contains a venv, private state and a separate RPM cache.
           # Restoring a pruned target can leave Python packages without bin scripts.
-          prefix-key: e2e-registry-v1
+          prefix-key: e2e-registry-${{ matrix.scenario }}-v1
           cache-targets: false
       - name: Install cluster tools and upstream osc
         run: |
@@ -93,11 +100,19 @@ jobs:
         run: |
           bash "$COMPAT_ROOT/e2e/env.sh" deploy
           docker image prune -f
+      - name: Start the pinned upstream OBS oracle
+        if: matrix.scenario == 'arch'
+        timeout-minutes: 40
+        run: '"$COMPAT_ROOT/oracle/up.sh"'
       - name: Run end-to-end flow
         run: |
+          mkdir -p target/compat/e2e/report
+          git rev-parse HEAD > target/compat/e2e/report/commit.txt
+          docker image inspect --format '{{.RepoTags}} {{.Id}}' \
+            obsr-{admin,backend,api,publisher,worker}:smoke > target/compat/e2e/report/images.txt
           target/debug/obsr-compat-qa \
             --root "$GITHUB_WORKSPACE/$COMPAT_ROOT" --report-dir "$GITHUB_WORKSPACE/target/compat/e2e/report" \
-            e2e run --api https://api.obsr.localhost:8443 \
+            e2e run --scenario "${{ matrix.scenario }}" --api https://api.obsr.localhost:8443 \
             --download-url https://download.obsr.localhost:8443/repositories \
             --token-url https://id.obsr.localhost:8443/realms/obsr/protocol/openid-connect/token \
             --secret-file "$GITHUB_WORKSPACE/target/compat/e2e/private/client-secret" \
@@ -105,6 +120,10 @@ jobs:
             --cache "$GITHUB_WORKSPACE/target/compat/e2e/cache" \
             --osc "$GITHUB_WORKSPACE/target/debug/osc" \
             --python-osc "$GITHUB_WORKSPACE/target/compat/e2e/venv/bin/osc"
+      - name: Stop the upstream oracle
+        if: always() && matrix.scenario == 'arch'
+        timeout-minutes: 5
+        run: '"$COMPAT_ROOT/oracle/down.sh"'
       - name: Collect cluster diagnostics
         if: always()
         timeout-minutes: 5
@@ -113,7 +132,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: e2e-kind-${{ github.run_attempt }}
+          name: e2e-kind-${{ matrix.scenario }}-${{ github.run_attempt }}
           path: target/compat/e2e/report/
           retention-days: 14
       - name: Tear down cluster

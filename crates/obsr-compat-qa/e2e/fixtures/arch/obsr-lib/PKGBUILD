@@ -1,0 +1,31 @@
+pkgbase=obsr-lib
+pkgname=(obsr-lib obsr-data)
+pkgver=1.0
+pkgrel=1
+arch=(x86_64)
+url='https://github.com/kailiu42/obsr'
+license=(MIT)
+options=(!debug)
+source=(obsr.c obsr.h)
+sha256sums=(e426db0a4210eb52a147dda0ae02aa378c9587f6c7f7d0689fd2b2d67bb4671c
+            a5bc57b177f4035526b46b933e136b7ddd9a7cac16531a12697916fefad7ce87)
+
+build() {
+    mkdir -p build
+    sed "s/@OBSR_VERSION@/$pkgver/" obsr.h > build/obsr.h
+    "${CC:-cc}" ${CPPFLAGS} ${CFLAGS} -Ibuild -fPIC -shared ${LDFLAGS} \
+        -Wl,-soname,libobsr.so -o build/libobsr.so obsr.c
+}
+
+package_obsr-lib() {
+    pkgdesc='Shared library and headers for the OBSR Arch lifecycle probe'
+    install -Dm755 build/libobsr.so "$pkgdir/usr/lib/libobsr.so"
+    install -Dm644 build/obsr.h "$pkgdir/usr/include/obsr.h"
+}
+
+package_obsr-data() {
+    pkgdesc='Architecture-independent data from the OBSR split package'
+    arch=(any)
+    install -dm755 "$pkgdir/usr/share/obsr"
+    printf '%s\n' "$pkgver" > "$pkgdir/usr/share/obsr/data"
+}

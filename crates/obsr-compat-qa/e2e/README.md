@@ -1,7 +1,8 @@
-# kind RPM lifecycle
+# kind package lifecycles
 
-Use a disposable Linux x86_64 runner. **The run deletes `obsr-e2e:hello` and
-`obsr-e2e:base` before recreating them.** The test-only Helm overlay maps the
+Use a disposable Linux x86_64 runner. **The default RPM run deletes `obsr-e2e:hello` and
+`obsr-e2e:base` before recreating them. Arch resets `obsr-e2e:arch` and
+`obsr-e2e:archbase` on both test instances.** The test-only Helm overlay maps the
 `obsr-ci` client to `obsr-e2e`. The runner signs in as the kind test user
 `admin` with Authorization Code + PKCE only for instance setup, project
 creation with `obsr-e2e` as maintainer, and build-root import. The machine
@@ -60,7 +61,57 @@ and retains that directory for 14 days.
    pins API and dispatcher replicas, and retains the storage smoke account
    on the repostore allowlist.
 
-## Interpret a run
+## Arch: independent build, publication and native verification
+
+Use the same clean runner and preparation through `env.sh deploy` above.
+Also install GnuPG, `libarchive-tools`, `jq` and Docker Compose with
+`!override` and `!reset` support. Reserve loopback port 3000 for the
+[upstream oracle](../oracle/up.sh). Replace the RPM invocation with:
+
+```bash
+trap 'bash "$qa/../oracle/down.sh"; bash "$qa/env.sh" collect; bash "$qa/env.sh" down' EXIT
+bash "$qa/../oracle/up.sh"
+target/debug/obsr-compat-qa --report-dir "$work/report" e2e run --scenario arch \
+  --api https://api.obsr.localhost:8443 \
+  --download-url https://download.obsr.localhost:8443/repositories \
+  --token-url https://id.obsr.localhost:8443/realms/obsr/protocol/openid-connect/token \
+  --secret-file "$work/private/client-secret" --ca deploy/kind/.state/ca.crt \
+  --cache "$work/cache" --osc target/debug/osc --python-osc "$work/venv/bin/osc"
+```
+
+Arch requires HTTPS and the kind CA. It neither accepts `--pending` nor
+loads RPM waivers. `fixtures/arch/lock.tsv` pins the 2026-12-01 Arch Archive
+packages and signatures. The seed verifier uses the separately reviewed
+distribution keys even on cache hits. Only packages enter the disabled
+base repository. The maintainer creates a project key and commits the split
+`obsr-lib` / `obsr-data` source and the `obsr-app` consumer. The project's
+authenticated `_keyinfo` fingerprint must match `_pubkey` before any build.
+The download server's `.key` is never a trust root.
+
+The v1 run compares the same inputs on the pinned upstream OBS stack and
+OBSR using Python osc 1.28.0 and HTTP. Inspect `report/arch-oracle/` for
+both observations. Any unexplained difference fails the run. Only the
+library source changes for v2. Require a new downstream job, changed app
+bytes, and `compiled=1.0 runtime=1.0` followed by `compiled=2.0 runtime=2.0`.
+The client in `images.toml` starts fresh for each phase. It checks detached
+signatures, the embedded package signatures and both signed indexes, then
+uses `pacman -Syy`, `-Fy`, `-Fl`, `-S`, `-Q` and `-Ql`. A damaged copy, a
+replacement key or an install from the saved v1 database against v2 must
+fail for the expected reason. After `unpublish`, the app and signature must
+return 404 and the resynced indexes must still allow installing the split pair.
+
+Run `cargo test --locked -p obsr-compat-qa --bin obsr-compat-qa e2e` and
+`cargo test --locked -p obsr-compat-qa --test e2e_arch --test e2e_mock`
+for the offline gates. For live acceptance, dispatch
+`gh workflow run e2e-kind.yml --ref main` after merge. Record the run URL,
+commit and both matrix artifacts (`e2e-kind-arch-*`, `e2e-kind-rpm-*`).
+Review input and image digests, key fingerprint, job histories, installed
+versions, positive and negative client logs, and the differential report.
+Neither merging the tests nor passing offline checks qualifies as a live
+result. A failed run blocks acceptance; Debian and Arch both need successful
+client evidence before starting Alpine.
+
+## Interpret the RPM run
 
 The runner sets the disposable instance's `download_url` through `/configuration`,
 uploads the locked Leap build root, commits the hello sources twice,

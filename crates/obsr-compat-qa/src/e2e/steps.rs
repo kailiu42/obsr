@@ -4,7 +4,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use tokio::time::timeout;
 
-use super::{Run, pending::Pending, report::Report};
+use super::{Run, Scenario, arch, pending::Pending, report::Report};
 
 // Only block consumers of a failed check. In particular, missing build APIs
 // must not prevent either client from exercising the source API.
@@ -38,41 +38,64 @@ fn step_timeout(id: &str, build_timeout: Duration) -> Duration {
     match id {
         // Let the inner deadline report the last package status first.
         "build.wait" => build_timeout.saturating_add(Duration::from_secs(60)),
-        "base.upload" => Duration::from_secs(1800),
+        "arch.build-v1" | "arch.build-v2" => build_timeout
+            .saturating_mul(2)
+            .saturating_add(Duration::from_secs(120)),
+        "base.upload" | "arch.seed" => Duration::from_secs(1800),
+        "arch.oracle" => build_timeout.saturating_add(Duration::from_secs(900)),
+        "arch.install-v1" | "arch.install-v2" | "arch.withdraw" => Duration::from_secs(1200),
         "publish.wait" => Duration::from_secs(600),
         _ => Duration::from_secs(900),
     }
 }
 
 impl Run {
-    pub(super) async fn execute(&mut self, pending: &Pending) -> Result<ExitCode> {
+    pub(super) async fn execute(
+        &mut self,
+        scenario: Scenario,
+        pending: &Pending,
+    ) -> Result<ExitCode> {
         let mut report = Report::default();
-        for &(id, deps) in STEPS {
+        let mut seed = Vec::new();
+        let steps = match scenario {
+            Scenario::Rpm => STEPS,
+            Scenario::Arch => arch::STEPS,
+        };
+        for &(id, deps) in steps {
             self.step = id;
             if let Some(dep) = deps.iter().find(|dep| !report.passed(dep)) {
                 report.skip(id, dep);
             } else {
                 println!("Running {id}");
-                let result = timeout(step_timeout(id, self.build_timeout), self.perform())
-                    .await
-                    .context("step timed out")
-                    .and_then(|result| result);
+                let result = timeout(
+                    step_timeout(id, self.build_timeout),
+                    self.perform(&mut seed),
+                )
+                .await
+                .context("step timed out")
+                .and_then(|result| result);
                 report.record(
                     id,
                     pending.get(id).map(String::as_str),
                     result.err().map(|error| self.scrub(&format!("{error:#}"))),
                 );
             }
-            report.write(&self.artifacts)?;
+            report.write(&self.artifacts, scenario)?;
         }
         if report.failed() {
-            self.diagnose().await?;
+            match scenario {
+                Scenario::Rpm => self.diagnose("obsr-e2e:hello", &["obsr-e2e-hello"]).await?,
+                Scenario::Arch => {
+                    self.diagnose(arch::PROJECT, &["obsr-lib", "obsr-app"])
+                        .await?
+                }
+            }
             return Ok(ExitCode::FAILURE);
         }
         Ok(ExitCode::SUCCESS)
     }
 
-    async fn perform(&mut self) -> Result<()> {
+    async fn perform(&mut self, seed: &mut Vec<std::path::PathBuf>) -> Result<()> {
         if self.step == "compat.smoke-replay" {
             return self.replay().await;
         }
@@ -80,9 +103,21 @@ impl Run {
         match self.step {
             "auth.token" => Ok(()),
             "osc.whois" => self.whois().await,
+            "arch.projects" => self.arch_projects().await,
+            "arch.seed" => {
+                *seed = self.arch_seed().await?;
+                Ok(())
+            }
+            "arch.build-v1" => self.arch_build("1.0").await,
+            "arch.install-v1" => self.arch_install("v1").await,
+            "arch.oracle" => self.arch_oracle(seed).await,
+            "arch.build-v2" => self.arch_build("2.0").await,
+            "arch.install-v2" => self.arch_install("v2").await,
+            "arch.withdraw" => self.arch_install("withdrawn").await,
             "base.project" => {
                 self.login_admin().await?;
-                self.reset_projects().await?;
+                self.reset_projects(&["obsr-e2e:hello", "obsr-e2e:base"])
+                    .await?;
                 self.base_project().await
             }
             "base.upload" => self.base_upload().await,
