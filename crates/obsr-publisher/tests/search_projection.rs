@@ -261,6 +261,68 @@ async fn switch_rejects_recreated_producer_without_revealing_staged_facts() -> R
 }
 
 #[tokio::test]
+async fn verified_v1_backfills_in_place_without_a_checkpoint_or_withdrawal() -> Result<()> {
+    let f = Fixture::start().await?;
+    f.import(X86, 1).await?;
+    f.publisher.publish(f.id, None).await?;
+    let row = f.status().await?;
+    erase_batch(&f, &row).await?;
+    let current = f.current()?;
+    let manifest = f.legacy_manifest()?;
+    let group = &manifest["groups"][0];
+    let artifact = &group["primary"];
+    // The oldest flat RPM manifest did not record an originating job.
+    let bytes = serde_json::to_vec(&serde_json::json!({
+        "inputs": manifest["inputs"],
+        "files": [{
+            "arch": group["arch"],
+            "package": group["package"],
+            "filename": artifact["filename"],
+            "binary_id": artifact["binary_id"],
+            "sha256": artifact["sha256"],
+            "size": artifact["size"],
+        }],
+    }))?;
+    fs::write(current.join("manifest.json"), &bytes)?;
+    fs::write(
+        current.join("tree/repoinfo.xml"),
+        "<repoinfo><name>archived-standard</name></repoinfo>",
+    )?;
+    // Make publication impossible without offering a withdrawal-only round.
+    sqlx::query("DELETE FROM prpa_state WHERE repository_id = $1")
+        .bind(f.id)
+        .execute(f.db().pool())
+        .await?;
+    sqlx::query("DELETE FROM repository_architectures WHERE repository_id = $1")
+        .bind(f.id)
+        .execute(f.db().pool())
+        .await?;
+
+    f.publisher.check_search_provenance().await?;
+    for _ in 0..2 {
+        f.publisher
+            .backfill_search(f.id, row.generation, name(&row)?)
+            .await?;
+        assert_binary(&f, FIRST, "1").await?;
+    }
+    let repoinfo = search(&f, Resource::PublishedRepoInfo).await?;
+    assert_eq!(repoinfo.matches, 1);
+    assert_eq!(repoinfo.rows[0].name, "archived-standard");
+    assert_eq!(f.status().await?, row);
+    assert_eq!(f.current()?, current);
+    assert_eq!(fs::read(current.join("manifest.json"))?, bytes);
+    assert!(
+        PgTaskQueue::new(f.db())
+            .claim(&f.queue(), 1, Duration::from_secs(30), "repair")
+            .await?
+            .is_empty(),
+        "a proven snapshot needs no republish",
+    );
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn legacy_gap_requests_normal_republish_only_after_digest_verification() -> Result<()> {
     let f = Fixture::start().await?;
     f.import(X86, 1).await?;
@@ -289,6 +351,29 @@ async fn legacy_gap_requests_normal_republish_only_after_digest_verification() -
 
     fs::write(path, good)?;
     f.publisher.check_search_provenance().await?;
+    sqlx::query(
+        "UPDATE binary_provenance SET job_attempt = job_attempt + 1 WHERE repository_id = $1",
+    )
+    .bind(f.id)
+    .execute(f.db().pool())
+    .await?;
+    let conflict = f
+        .publisher
+        .backfill_search(f.id, row.generation, name(&row)?)
+        .await
+        .expect_err("conflicting receipts are not recoverable by republication");
+    assert!(
+        conflict
+            .to_string()
+            .contains("conflicting build provenance")
+    );
+    assert!(
+        queue
+            .claim(&f.queue(), 1, Duration::from_secs(30), "repair")
+            .await?
+            .is_empty(),
+        "conflicts must not enqueue republication",
+    );
     sqlx::query("DELETE FROM binary_provenance WHERE repository_id = $1")
         .bind(f.id)
         .execute(f.db().pool())

@@ -21,15 +21,13 @@ use sha2::{Digest as _, Sha256 as Hasher};
 use sqlx::PgConnection;
 use tokio::task;
 
-use crate::select::manifest::{Group, Manifest, Provenance, prove_groups, published_format};
+use crate::select::manifest::{
+    Group, Manifest, MissingFileProvenance, Provenance, prove_groups, published_format,
+};
 use crate::{Publisher, debian};
 
 const MAX_XML_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_DESC_BYTES: u64 = 1024 * 1024;
-
-#[derive(Debug, thiserror::Error)]
-#[error("sealed snapshot lacks original search provenance; normal republish required")]
-pub(crate) struct LegacyProvenance;
 
 impl Publisher {
     /// Checks the served snapshots on this volume before enabling search publication.
@@ -71,6 +69,11 @@ impl Publisher {
                 })
                 .await?;
                 let mut conn = self.db.pool().acquire().await?;
+                let context = || format!("checking repository {id}, snapshot {}", row.snapshot);
+                let mut manifest = checked.with_context(context)?;
+                prove_groups(&mut conn, id, &mut manifest.groups)
+                    .await
+                    .with_context(context)?;
                 ensure!(
                     PgSearchProjection
                         .published_target(&mut conn, row.version())
@@ -78,11 +81,6 @@ impl Publisher {
                         .is_some_and(|target| target.repo_shard_id == self.shard_id),
                     "repository {id} changed during provenance preflight; rescan this shard"
                 );
-                let context = || format!("checking repository {id}, snapshot {}", row.snapshot);
-                let mut manifest = checked.with_context(context)?;
-                prove_groups(&mut conn, id, &mut manifest.groups)
-                    .await
-                    .with_context(context)?;
             }
         }
     }
@@ -142,27 +140,48 @@ impl Publisher {
         };
         let name: SnapshotName = snapshot.parse()?;
         let area = self.area.clone();
-        let facts = task::spawn_blocking(move || {
-            let sealed = area.repository(repository_id)?.snapshot(&name)?;
-            let manifest = Manifest::read(
-                &sealed.read_manifest()?,
-                &row.inputs,
-                row.policy_digest.as_ref(),
-            )?;
-            verify_artifacts(&sealed, &manifest)?;
-            Facts::extract(&sealed, manifest)
-        })
-        .await?;
+        let facts = async {
+            let (sealed, mut manifest) = task::spawn_blocking(move || {
+                let sealed = area.repository(repository_id)?.snapshot(&name)?;
+                let manifest = Manifest::read(
+                    &sealed.read_manifest()?,
+                    &row.inputs,
+                    row.policy_digest.as_ref(),
+                )?;
+                verify_artifacts(&sealed, &manifest)?;
+                Ok::<_, anyhow::Error>((sealed, manifest))
+            })
+            .await??;
+            if manifest.legacy() {
+                // Recover the original producer, not the current build index.
+                // v1 did not record the effective path, so it stays absent.
+                prove_groups(
+                    &mut *self.db.pool().acquire().await?,
+                    repository_id,
+                    &mut manifest.groups,
+                )
+                .await?;
+            }
+            task::spawn_blocking(move || Facts::extract(&sealed, manifest)).await?
+        }
+        .await;
         let facts = match facts {
             Ok(facts) => facts,
             Err(error) => {
-                let pending = if error.is::<LegacyProvenance>() {
+                let needs_republish = error.is::<MissingFileProvenance>();
+                let pending = if needs_republish {
                     self.request_search_republish(version).await?
                 } else {
                     self.search_pending(&mut *self.db.pool().acquire().await?, version)
                         .await?
                 };
-                return if pending { Err(error) } else { Ok(()) };
+                return if !pending {
+                    Ok(())
+                } else if needs_republish {
+                    Err(error.context("sealed snapshot lacks original search provenance; normal republish required"))
+                } else {
+                    Err(error)
+                };
             }
         };
         let entries = facts.entries();
@@ -203,9 +222,6 @@ pub(crate) struct Facts {
 
 impl Facts {
     pub(crate) fn extract(sealed: &SealedSnapshot, manifest: Manifest) -> Result<Self> {
-        // Old manifests have neither a package incarnation nor path provenance.
-        // The caller has verified the archived bytes but cannot attribute them.
-        ensure!(!manifest.legacy(), LegacyProvenance);
         let format = published_format(manifest.format);
         let mut binaries = Vec::new();
         let mut seen = HashSet::new();
@@ -351,10 +367,7 @@ fn arch(
         .keys()
         .map(PublishedPath::pacman_directory)
         .collect::<Result<_, _>>()?;
-    let repository = manifest
-        .repository
-        .as_ref()
-        .context("missing repository identity")?;
+    let repository = manifest.repository.as_ref();
     let mut refs = Vec::with_capacity(directories.len());
     for directory in directories {
         let tree = sealed.tree_path().join(directory);
@@ -433,7 +446,14 @@ fn arch(
             &mut refs,
             MetadataKind::Repoinfo,
             &format!("{directory}/{filename}"),
-            repository.as_str(),
+            repository.map_or_else(
+                || {
+                    filename
+                        .strip_suffix(".db.tar.gz")
+                        .expect("pacman index suffix checked")
+                },
+                |repository| repository.as_str(),
+            ),
             manifest,
             Some(directory),
         )?;
@@ -549,11 +569,12 @@ struct NamedRecord {
 
 fn metadata(sealed: &SealedSnapshot, manifest: &Manifest) -> Result<Vec<Metadata>> {
     let mut entries = Vec::new();
-    let repository = manifest
+    let mut repository = manifest
         .repository
         .as_ref()
-        .context("missing repository identity")?;
+        .map(|repository| repository.as_str());
     let index_path;
+    let release;
     if manifest.format == crate::policy::RepoFormat::RpmMd {
         index_path = "repodata/repomd.xml";
         let tree = sealed.tree_path();
@@ -612,11 +633,13 @@ fn metadata(sealed: &SealedSnapshot, manifest: &Manifest) -> Result<Vec<Metadata
         }
     } else {
         index_path = "Release";
-        let release = debian::parse(&read_bounded(sealed.open_root_file(index_path)?)?)?;
+        release = debian::parse(&read_bounded(sealed.open_root_file(index_path)?)?)?;
+        let codename = debian::field(&release, "Codename")?;
         ensure!(
-            debian::field(&release, "Codename")? == repository.as_str(),
+            repository.is_none_or(|name| name == codename),
             "Debian release disagrees with the sealed repository"
         );
+        repository = Some(codename);
     }
     match sealed.open_root_file("repoinfo.xml") {
         Ok(file) => {
@@ -625,15 +648,17 @@ fn metadata(sealed: &SealedSnapshot, manifest: &Manifest) -> Result<Vec<Metadata
         Err(StoreError::NotFound) => {}
         Err(error) => return Err(error.into()),
     }
-    if !entries
-        .iter()
-        .any(|entry| entry.kind == MetadataKind::Repoinfo)
+    // A v1 rpm-md index without a named repoinfo does not prove a label.
+    if let Some(repository) = repository
+        && !entries
+            .iter()
+            .any(|entry| entry.kind == MetadataKind::Repoinfo)
     {
         append_metadata(
             &mut entries,
             MetadataKind::Repoinfo,
             index_path,
-            repository.as_str(),
+            repository,
             manifest,
             None,
         )?;

@@ -1166,7 +1166,7 @@ impl Selection {
                 .groups
                 .iter()
                 .all(|group| group.provenance.is_some()),
-            crate::search::LegacyProvenance
+            "missing producer identity in staged publication"
         );
         directory.write_manifest(&serde_json::to_vec(&self.manifest)?)?;
         let served_empty = self.manifest.groups.is_empty();
