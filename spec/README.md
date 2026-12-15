@@ -371,6 +371,10 @@ If a requested generator is unavailable, a pending withdrawal can still
 remove groups from the sealed rpm-md tree. This round re-signs the reduced
 tree using only retained files. It commits the old inputs and policy digest
 with the captured withdrawals, so it cannot acknowledge the new format.
+If no current completion remains, a pending withdrawal still uses the
+sealed tree and its recorded digest. A historical policy on a `broken`
+checkpoint neither authorizes publication nor keeps the request pending
+after settlement. A later completion produces a fresh request.
 
 `Withdraw` records a selective withdrawal under the same request lock;
 `Stage` captures the withdrawal with the inputs it filters. A withdrawal
