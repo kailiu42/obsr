@@ -7,6 +7,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::time::Duration;
 
+use obsr_model::service::ServiceProgram;
 use reqwest::{Client, Method, Response, StatusCode};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -80,9 +81,33 @@ pub(crate) struct DownloadProxy {
 }
 
 /// A validated upstream executable and its already validated argument vector.
-pub(crate) struct JobStep<'a> {
-    pub(crate) service: &'a str,
-    pub(crate) args: &'a [String],
+pub(crate) struct JobStep {
+    program: ServiceProgram,
+    args: Vec<String>,
+}
+
+impl JobStep {
+    /// Bound the literal arguments before any Job in the plan can start.
+    pub(crate) fn new(program: ServiceProgram, args: Vec<String>) -> Result<Self> {
+        let valid = args.iter().try_fold(0usize, |total, argument| {
+            if argument.contains('\0') {
+                return None;
+            }
+            total
+                .checked_add(argument.len() + 1)
+                .filter(|&n| n <= MAX_ARG_BYTES)
+        });
+        valid.ok_or(JobError::Policy)?;
+        Ok(Self { program, args })
+    }
+
+    pub(crate) fn program(&self) -> ServiceProgram {
+        self.program
+    }
+
+    pub(crate) fn args(&self) -> &[String] {
+        &self.args
+    }
 }
 
 /// One-shot tickets and the independent budget for the send container.
@@ -221,36 +246,46 @@ impl Kube {
         // chain. Negative probes are valid Kubernetes Jobs but violate our admission
         // contract, independently of Pod Security admission and Kubernetes schema checks.
         let name = new_job_name();
-        for service in ["verify_file", "recompress", "download_files"] {
-            if service == "download_files" && self.proxy_host.is_none() {
-                continue;
-            }
-            let args = match service {
-                "verify_file" => vec![
-                    "--file".to_owned(),
-                    "probe".to_owned(),
-                    "--checksum".to_owned(),
-                    "0".repeat(64),
-                ],
-                "recompress" => ["--file", "probe", "--compression", "gz"]
-                    .map(str::to_owned)
-                    .to_vec(),
-                _ => Vec::new(),
+        for program in [
+            ServiceProgram::VerifyFile,
+            ServiceProgram::Recompress,
+            ServiceProgram::DownloadFiles,
+        ] {
+            let (args, output_bytes, output_count) = match program {
+                // A full input tree can leave no room for the output of an
+                // intermediate step. The real admission probe must allow
+                // this verification-only Job before the controller claims.
+                ServiceProgram::VerifyFile => (
+                    vec![
+                        "--file".to_owned(),
+                        "probe".to_owned(),
+                        "--checksum".to_owned(),
+                        "0".repeat(64),
+                    ],
+                    0,
+                    0,
+                ),
+                ServiceProgram::Recompress => (
+                    ["--file", "probe", "--compression", "gz"]
+                        .map(str::to_owned)
+                        .to_vec(),
+                    1,
+                    1,
+                ),
+                ServiceProgram::DownloadFiles if self.proxy_host.is_some() => (Vec::new(), 1, 1),
+                _ => continue,
             };
             let job = self.template(
                 &name,
-                JobStep {
-                    service,
-                    args: &args,
-                },
-                1,
-                1,
+                JobStep::new(program, args)?,
+                output_bytes,
+                output_count,
             )?;
             let admitted = self
                 .request(Method::POST, &self.jobs(), DRY_RUN, Some(&job), None)
                 .await?;
             verify_admitted_job(&job, decode(admitted).await?)?;
-            if service == "verify_file" {
+            if program == ServiceProgram::VerifyFile {
                 let mut wrong_account = job.clone();
                 wrong_account["spec"]["template"]["spec"]["serviceAccountName"] = json!("default");
                 let mut wrong_parallelism = job;
@@ -291,7 +326,7 @@ impl Kube {
     /// transfer tickets on lease loss independently of Kubernetes request latency.
     pub(crate) async fn run(
         &self,
-        step: JobStep<'_>,
+        step: JobStep,
         tickets: TransferTickets<'_>,
         cancelled: impl Future<Output = ()>,
     ) -> Result<()> {
@@ -655,29 +690,15 @@ impl Kube {
     fn template(
         &self,
         name: &str,
-        step: JobStep<'_>,
+        step: JobStep,
         output_bytes: u64,
         output_count: u32,
     ) -> Result<Value> {
-        let download = match step.service {
-            "download_files" if self.proxy_host.is_some() => true,
-            "extract_file" | "recompress" | "set_version" | "verify_file" => false,
-            _ => return Err(JobError::Policy),
-        };
-        if step.args.iter().any(|argument| argument.contains('\0'))
-            || step
-                .args
-                .iter()
-                .try_fold(0usize, |total, argument| {
-                    total
-                        .checked_add(argument.len() + 1)
-                        .filter(|&n| n <= MAX_ARG_BYTES)
-                })
-                .is_none()
-        {
+        let download = step.program == ServiceProgram::DownloadFiles;
+        if download && self.proxy_host.is_none() {
             return Err(JobError::Policy);
         }
-        let work_copy = step.service == "recompress";
+        let work_copy = step.program == ServiceProgram::Recompress;
         let labels = json!({
             (NAME): APP, (INSTANCE): self.config.release,
             (NETWORK): if download { "download" } else { "offline" },
@@ -709,14 +730,18 @@ impl Kube {
         );
         service["args"] = json!(
             [
-                step.service.to_owned(),
+                step.program.name().to_owned(),
                 "--outdir".to_owned(),
                 "/output".to_owned()
             ]
             .into_iter()
             // The kubelet expands $(VAR) even without a shell. Escape dollars
             // before submission to preserve the already validated literal argv.
-            .chain(step.args.iter().map(|argument| argument.replace('$', "$$")))
+            .chain(
+                step.args()
+                    .iter()
+                    .map(|argument| argument.replace('$', "$$"))
+            )
             .collect::<Vec<_>>()
         );
         service["workingDir"] = json!(if work_copy { "/work" } else { "/input" });

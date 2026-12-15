@@ -16,16 +16,20 @@
 
 {{- define "obsr.serviceRunner.transferEnv" -}}
 {{- $values := .root.Values.serviceRunner.sandbox -}}
-{{- $bytes := ternary (int64 $values.fileBytes) (int64 939524096) (eq .container "variables.receive") -}}
+{{- $receive := eq .container "variables.receive" -}}
+{{- $bytes := ternary (int64 $values.fileBytes) (int64 939524096) $receive -}}
+{{- $count := ternary (int $values.fileCount) 4096 $receive -}}
+{{- /* Only the send budget can be exhausted before the transfer starts. */ -}}
+{{- $decimal := ternary "^(0|[1-9][0-9]{0,%d})$" "^[1-9][0-9]{0,%d}$" (eq .container "variables.send") -}}
 {{- $env := list (dict "name" "OBSR_TRANSFER_URL" "value" (include "obsr.serviceRunner.transferURL" .root))
     (dict "name" "OBSR_TRANSFER_TICKET" "value" "/ticket/token") -}}
 {{- include "obsr.serviceRunner.env" (dict "container" .container "env" $env) -}}
-{{- printf `%s.env[2].name == 'OBSR_FILE_BYTES' && %s.env[2].value.matches('^[1-9][0-9]{0,9}$') &&
+{{- printf `%s.env[2].name == 'OBSR_FILE_BYTES' && %s.env[2].value.matches('%s') &&
       int(%s.env[2].value) <= %d &&
-      %s.env[3].name == 'OBSR_FILE_COUNT' && %s.env[3].value.matches('^[1-9][0-9]{0,3}$') &&
+      %s.env[3].name == 'OBSR_FILE_COUNT' && %s.env[3].value.matches('%s') &&
       int(%s.env[3].value) <= %d &&
       %s.env[4].name == 'OBSR_TRANSFER_CA' && %s.env[4].value == '/trust/ca.crt'`
-    .container .container .container $bytes
-    .container .container .container (ternary (int $values.fileCount) 4096 (eq .container "variables.receive"))
+    .container .container (printf $decimal 9) .container $bytes
+    .container .container (printf $decimal 3) .container $count
     .container .container -}}
 {{- end -}}
