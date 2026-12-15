@@ -1,0 +1,140 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT p.id AS project_id, p.name AS project, p.src_shard_id,\n                s.package_id, k.name AS package, s.revision_id, r.rev, r.srcmd5,\n                s.mark, s.plan_digest\n         FROM source_service_runs s\n         JOIN source_revisions r ON r.package_id = s.package_id AND r.id = s.revision_id\n         JOIN packages k ON k.id = s.package_id\n         JOIN projects p ON p.id = k.project_id\n         JOIN tasks t ON t.id = s.task_id\n         WHERE s.id = $1 AND s.finished_at IS NULL\n           AND k.deleted_at IS NULL AND p.deleted_at IS NULL\n           AND t.id = $2 AND t.queue = $3 AND t.kind = $3\n           AND t.payload = jsonb_build_object('run_id', s.id)\n           AND t.state = 'running' AND t.attempt = $4 AND t.lease_owner = $5\n           AND t.lease_expires_at > clock_timestamp()",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "project_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "projects",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "project",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "projects",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "src_shard_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "projects",
+            "name": "src_shard_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "package_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "source_service_runs",
+            "name": "package_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "package",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "packages",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "revision_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "source_service_runs",
+            "name": "revision_id"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "rev",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "source_revisions",
+            "name": "rev"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "srcmd5",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "source_revisions",
+            "name": "srcmd5"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "mark",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "source_service_runs",
+            "name": "mark"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "plan_digest",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "source_service_runs",
+            "name": "plan_digest"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8",
+        "Text",
+        "Int4",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "e38d66da9567e4fafcc04f30d74a59b4ec436692991108611c88b6cbe7e57b7a"
+}
