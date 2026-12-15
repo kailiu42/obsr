@@ -35,17 +35,12 @@ pub struct Definition {
     /// An optional description of the attribute.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    /// Configured default values, in wire order.
-    #[serde(
-        rename = "default",
-        default,
-        skip_serializing_if = "Vec::is_empty",
-        with = "value_list"
-    )]
-    pub defaults: Vec<String>,
-    /// Configured allowed values, in wire order.
-    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "value_list")]
-    pub allowed: Vec<String>,
+    /// Configured default values, or `None` if the list element is omitted.
+    #[serde(rename = "default", skip_serializing_if = "Option::is_none")]
+    pub defaults: Option<ValueList>,
+    /// Configured allowed values, or `None` if the list element is omitted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowed: Option<ValueList>,
     /// The exact value count, or no count constraint when omitted.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub count: Option<u32>,
@@ -64,6 +59,14 @@ pub struct Definition {
         deserialize_with = "rules"
     )]
     pub modifiable_by: Vec<Rule>,
+}
+
+/// The contents of a present `<default>` or `<allowed>` element.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ValueList {
+    /// Values in wire order; an empty string represents a present, empty `<value>` element.
+    #[serde(rename = "value", default, skip_serializing_if = "Vec::is_empty")]
+    pub values: Vec<String>,
 }
 
 /// One modification rule, retaining the principals named on the same element.
@@ -142,29 +145,6 @@ fn namespace_rules<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Rul
         ));
     }
     Ok(rules)
-}
-
-mod value_list {
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
-    #[derive(Serialize, Deserialize)]
-    struct Values<T> {
-        #[serde(rename = "value", default)]
-        values: T,
-    }
-
-    pub(super) fn serialize<S: Serializer>(
-        values: &[String],
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        Values { values }.serialize(serializer)
-    }
-
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Vec<String>, D::Error> {
-        Ok(Values::deserialize(deserializer)?.values)
-    }
 }
 
 mod issue_list {

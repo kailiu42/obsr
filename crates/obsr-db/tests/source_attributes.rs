@@ -14,7 +14,9 @@ use obsr_db::source::projects::{PgProjects, ProjectRepository};
 use obsr_db::source::revisions::RevisionSelector;
 use obsr_db::testing::TestDb;
 use obsr_model::types::{LocalRole, Login};
-use obsr_model::xml::attribute::{Attribute, Attributes, Definition, Issue, Namespace, Rule};
+use obsr_model::xml::attribute::{
+    Attribute, Attributes, Definition, Issue, Namespace, Rule, ValueList,
+};
 use sqlx::{PgConnection, PgTransaction};
 use tokio::time::timeout;
 
@@ -56,8 +58,12 @@ async fn catalog_preserves_ordered_rules_and_definition_fields() {
     let mut definition = Definition {
         description: Some("Where updates are staged".into()),
         count: Some(2),
-        allowed: vec!["Beta".into(), "Alpha".into(), String::new()],
-        defaults: vec!["Alpha".into(), "Beta".into()],
+        allowed: Some(ValueList {
+            values: vec!["Beta".into(), "Alpha".into(), String::new()],
+        }),
+        defaults: Some(ValueList {
+            values: vec!["Alpha".into(), "Beta".into()],
+        }),
         issue_list: true,
         modifiable_by: vec![
             Rule {
@@ -105,8 +111,8 @@ async fn catalog_preserves_ordered_rules_and_definition_fields() {
     namespace.modifiable_by.reverse();
     definition.description = None;
     definition.count = Some(0);
-    definition.allowed.clear();
-    definition.defaults.clear();
+    definition.allowed = None;
+    definition.defaults = None;
     definition.issue_list = false;
     definition.modifiable_by.clear();
     PgAttributes
@@ -203,6 +209,62 @@ async fn catalog_preserves_ordered_rules_and_definition_fields() {
 }
 
 #[tokio::test]
+async fn catalog_normalizes_empty_definition_lists_but_preserves_empty_values() {
+    let db = TestDb::start().await;
+    let mut tx = db.db().pool().begin().await.expect("begin catalog update");
+    PgAttributes
+        .put_namespace(
+            &mut tx,
+            &Namespace {
+                name: OBS.into(),
+                modifiable_by: vec![],
+            },
+        )
+        .await
+        .expect("create namespace for definition lists");
+
+    let empty = Definition {
+        allowed: Some(ValueList::default()),
+        defaults: Some(ValueList::default()),
+        ..plain_definition(OBS, UPDATE)
+    };
+    PgAttributes
+        .put_definition(&mut tx, &empty)
+        .await
+        .expect("store empty definition lists");
+    assert_eq!(
+        PgAttributes
+            .definitions(&mut tx, OBS)
+            .await
+            .expect("read normalized definition lists"),
+        [plain_definition(OBS, UPDATE)]
+    );
+
+    let single_empty_value = Definition {
+        allowed: Some(ValueList {
+            values: vec![String::new()],
+        }),
+        defaults: Some(ValueList {
+            values: vec![String::new()],
+        }),
+        ..empty
+    };
+    PgAttributes
+        .put_definition(&mut tx, &single_empty_value)
+        .await
+        .expect("store single empty values");
+    assert_eq!(
+        PgAttributes
+            .definitions(&mut tx, OBS)
+            .await
+            .expect("read retained empty values"),
+        [single_empty_value]
+    );
+    tx.commit().await.expect("finish catalog update");
+    db.close().await;
+}
+
+#[tokio::test]
 async fn current_queries_distinguish_project_package_and_binary_without_inheriting_values() {
     let (db, project, package) = fixture().await;
     let pool = db.db().pool();
@@ -212,7 +274,9 @@ async fn current_queries_distinguish_project_package_and_binary_without_inheriti
         .put_definition(
             &mut tx,
             &Definition {
-                defaults: vec!["configured default".into()],
+                defaults: Some(ValueList {
+                    values: vec!["configured default".into()],
+                }),
                 ..plain_definition(OBS, UPDATE)
             },
         )
@@ -673,6 +737,169 @@ async fn overlapping_writes_never_mix_batches_or_discard_either_metadata_file() 
 }
 
 #[tokio::test]
+async fn catalog_cascades_update_archived_package_and_project_snapshots_before_restore() {
+    let (db, project, package) = fixture().await;
+    let pool = db.db().pool();
+    let user = author();
+    let project_owner = MetaOwner::Project(project);
+    let package_owner = MetaOwner::Package(package);
+    let removed = item(OBS, UPDATE, None, &["obsolete"]);
+    let release = item(OBS, RELEASE, None, &["release"]);
+    let keep = item("Custom", "Keep", None, &["first", "second"]);
+    let binary = item("Custom", "Keep", Some("tool.rpm"), &["binary"]);
+    let mut tx = pool.begin().await.expect("seed live owners");
+    put_types(&mut tx, OBS, &[UPDATE, RELEASE]).await;
+    put_types(&mut tx, "Custom", &["Keep"]).await;
+    let project_tree = PgAttributes
+        .replace(
+            &mut tx,
+            project_owner,
+            &batch([release.clone(), keep.clone()]),
+            &user,
+        )
+        .await
+        .expect("project attributes");
+    let package_tree = PgAttributes
+        .replace(
+            &mut tx,
+            package_owner,
+            &batch([
+                removed.clone(),
+                release.clone(),
+                keep.clone(),
+                binary.clone(),
+            ]),
+            &user,
+        )
+        .await
+        .expect("package attributes");
+    PgPackages
+        .soft_delete(&mut tx, package)
+        .await
+        .expect("archive package");
+    tx.commit().await.expect("commit archive");
+
+    let mut tx = pool.begin().await.expect("remove definition");
+    assert!(
+        PgAttributes
+            .delete_definition(&mut tx, OBS, UPDATE, &user)
+            .await
+            .expect("delete type")
+    );
+    let package_scope = scope(project, Some(package), None);
+    assert_current(&mut tx, &package_scope, &[]).await;
+    assert!(
+        PgMetaRevisions
+            .read_file(
+                &mut tx,
+                package_owner,
+                RevisionSelector::Latest,
+                MetaFileName::Attribute
+            )
+            .await
+            .expect("archived history")
+            .is_none()
+    );
+    tx.commit().await.expect("commit definition deletion");
+
+    let mut tx = pool.begin().await.expect("restore package");
+    PgPackages
+        .undelete(&mut tx, package)
+        .await
+        .expect("restore original package");
+    assert_current(&mut tx, &package_scope, &[&release, &keep]).await;
+    let restored = read_file(
+        &mut tx,
+        package_owner,
+        RevisionSelector::Latest,
+        MetaFileName::Attribute,
+    )
+    .await;
+    assert_attributes(&decode(&restored), &[&release, &keep, &binary]);
+    PgProjects
+        .soft_delete(&mut tx, project)
+        .await
+        .expect("archive project and package");
+    tx.commit().await.expect("commit project archive");
+
+    let mut tx = pool.begin().await.expect("remove namespace");
+    assert!(
+        PgAttributes
+            .delete_namespace(&mut tx, OBS, &user)
+            .await
+            .expect("delete namespace")
+    );
+    assert!(
+        PgAttributes
+            .by_type(&mut tx, "Custom", "Keep")
+            .await
+            .expect("live instances")
+            .is_empty()
+    );
+    tx.commit().await.expect("commit namespace deletion");
+
+    let mut tx = pool.begin().await.expect("restore project");
+    PgProjects
+        .undelete(&mut tx, project)
+        .await
+        .expect("restore project and package");
+    assert_current(&mut tx, &scope(project, None, None), &[&keep]).await;
+    assert_current(&mut tx, &package_scope, &[&keep]).await;
+    assert_current(
+        &mut tx,
+        &scope(project, Some(package), Some("tool.rpm")),
+        &[&binary],
+    )
+    .await;
+    for (owner, old, before, after, meta) in [
+        (
+            project_owner,
+            project_tree,
+            &[&release, &keep][..],
+            &[&keep][..],
+            b"<project/>".as_slice(),
+        ),
+        (
+            package_owner,
+            package_tree,
+            &[&removed, &release, &keep, &binary][..],
+            &[&keep, &binary][..],
+            b"<package/>".as_slice(),
+        ),
+    ] {
+        let latest = read_file(
+            &mut tx,
+            owner,
+            RevisionSelector::Latest,
+            MetaFileName::Attribute,
+        )
+        .await;
+        assert_attributes(&decode(&latest), after);
+        write_meta(&mut tx, owner, meta, &user).await;
+        assert_eq!(
+            read_file(
+                &mut tx,
+                owner,
+                RevisionSelector::Latest,
+                MetaFileName::Attribute
+            )
+            .await,
+            latest
+        );
+        let original = read_file(
+            &mut tx,
+            owner,
+            RevisionSelector::SrcMd5(&old.revision.srcmd5),
+            MetaFileName::Attribute,
+        )
+        .await;
+        assert_attributes(&decode(&original), before);
+    }
+    tx.commit().await.expect("commit restored metadata");
+    db.close().await;
+}
+
+#[tokio::test]
 async fn a_writer_waiting_on_deletion_cannot_reanimate_an_owner_or_leak_history_to_recreation() {
     let (db, project, package) = fixture().await;
     let pool = db.db().pool();
@@ -913,8 +1140,8 @@ fn plain_definition(namespace: &str, name: &str) -> Definition {
         name: name.into(),
         description: None,
         count: None,
-        allowed: vec![],
-        defaults: vec![],
+        allowed: None,
+        defaults: None,
         issue_list: false,
         modifiable_by: vec![],
     }

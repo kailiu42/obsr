@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT project_id AS \"project_id!\", package_id, \"binary\", namespace AS \"namespace!\", name AS \"name!\",\n                  vals AS \"vals!\", issue_names AS \"issue_names!\", trackers AS \"trackers!\"\n           FROM live_attribute_instances\n           WHERE project_id = $1 AND package_id IS NOT DISTINCT FROM $2 AND ($3 OR \"binary\" IS NOT DISTINCT FROM $4)\n           ORDER BY \"binary\" NULLS FIRST, namespace, name",
+  "query": "SELECT project_id AS \"project_id!\", package_id, \"binary\", namespace AS \"namespace!\", name AS \"name!\",\n                      vals AS \"vals!\", issue_names AS \"issue_names!\", trackers AS \"trackers!\"\n               FROM live_attribute_instances\n               WHERE project_id = $1 AND package_id IS NOT DISTINCT FROM $2 AND \"binary\" IS NOT DISTINCT FROM $3\n               ORDER BY namespace, name",
   "describe": {
     "columns": [
       {
@@ -96,7 +96,6 @@
       "Left": [
         "Int8",
         "Int8",
-        "Bool",
         "Text"
       ]
     },
@@ -111,5 +110,5 @@
       true
     ]
   },
-  "hash": "2faef28c966e94d16ea35e6d94ac56fd51e49393388615793106ed9cb8b6bfb2"
+  "hash": "501f50a4635ff6bfae78db00b22e5495f4c27fca14bdcd13e02c24115e501bfe"
 }
