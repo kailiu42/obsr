@@ -10,6 +10,7 @@ mod public;
 mod redis;
 mod service_auth;
 mod source_service;
+mod trigger_tokens;
 
 pub use crate::duration::Duration;
 pub use capability::{CapabilityIssuerConfig, CapabilityPublicKeyConfig};
@@ -27,6 +28,7 @@ pub use source_service::{
     ApprovedSourceServiceStep, SourceServiceEgress, SourceServiceLimits, SourceServicePolicy,
     SourceServicePolicyError,
 };
+pub use trigger_tokens::{TriggerTokenKeyConfig, TriggerTokensConfig};
 
 pub(crate) use capability::validate_capability_keys;
 pub(crate) use public::{validate_base_url, validate_http_endpoint};

@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH stamp AS (SELECT clock_timestamp() AS ts), accepted AS (\n               INSERT INTO trigger_invocations (token_id,package_id,started_at,message_digest)\n               SELECT $1,$2,ts,$3 FROM stamp\n               WHERE $3::bytea IS NULL OR NOT EXISTS (\n                   SELECT 1 FROM trigger_invocations WHERE token_id=$1 AND message_digest=$3\n                     AND started_at > stamp.ts - interval '5 minutes')\n               RETURNING id, started_at)\n            UPDATE trigger_tokens t SET triggered_at=a.started_at FROM accepted a\n            WHERE t.id=$1 RETURNING a.id AS \"id!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "trigger_invocations",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8",
+        "Bytea"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "0d6035a6547d04ba3bbe60d3abe670b8689ee6deccf1b4240ceb3716f58432bd"
+}

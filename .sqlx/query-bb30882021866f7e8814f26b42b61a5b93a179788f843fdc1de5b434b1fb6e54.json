@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE trigger_tokens SET ciphertext=$4, nonce=$5, key_id=$6, version=version+1\n            WHERE id=$1 AND owner_id=$2 AND version=$3 AND state <> 'revoked'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8",
+        "Int8",
+        "Bytea",
+        "Bytea",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "bb30882021866f7e8814f26b42b61a5b93a179788f843fdc1de5b434b1fb6e54"
+}

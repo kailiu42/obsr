@@ -62,6 +62,12 @@ oidc:
       idle_timeout: "8h"
       max_lifetime: "24h"
       login_timeout: "10m"
+# Omit this section to leave operation tokens disabled.
+trigger_tokens:
+  active_kid: "ops-2026-01"
+  keys:
+    - kid: "ops-2026-01"
+      key_file: /run/secrets/obsr/trigger-token-key
 # Omit this section to return HTTP 503 for GET and POST requests to _buildinfo.
 buildinfo:
   endpoints:

@@ -153,6 +153,15 @@ closed_enum!(
 );
 
 closed_enum!(
+    /// The one operation authorized by an operation trigger token.
+    TriggerOperation {
+        Rebuild = "rebuild",
+        Runservice = "runservice",
+        Release = "release",
+    }
+);
+
+closed_enum!(
     /// How a repository waits for dependencies before building a package.
     BlockMode {
         All = "all",

@@ -5,6 +5,7 @@ use std::time::Duration;
 use obsr_db::migrate::{self, SchemaError};
 use obsr_db::pool::{Db, DbOptions};
 use obsr_db::testing::TestDb;
+use sqlx::PgPool;
 use sqlx::migrate::{Migrate, Migrator};
 use tokio::time;
 
@@ -764,6 +765,179 @@ async fn service_upgrade_preserves_legacy_revisions_and_rejects_foreign_packages
 }
 
 #[tokio::test]
+async fn trigger_token_migration_preserves_scope_revocation_and_audit() {
+    static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+    const BEFORE_TRIGGER_TOKENS: i64 = 20261214120100;
+    const TRIGGER_TOKENS: i64 = 20261215120000;
+
+    let fixture = TestDb::empty().await;
+    let pool = fixture.db().pool();
+    MIGRATOR
+        .run_to(BEFORE_TRIGGER_TOKENS, pool)
+        .await
+        .expect("apply migrations before trigger tokens");
+    let (owner_id, package_id): (i64, i64) = sqlx::query_as(
+        "WITH owner_row AS (
+             INSERT INTO users (login) VALUES ('owner') RETURNING id
+         ), shards AS (
+             INSERT INTO storage_shards (kind, name, internal_url, external_url)
+             VALUES ('src', 'source', 'https://src.test', 'https://src.test'),
+                    ('repo', 'results', 'https://repo.test', 'https://repo.test')
+             RETURNING id, kind
+         ), project AS (
+             INSERT INTO projects (name, src_shard_id, repo_shard_id)
+             SELECT 'Test', s.id, r.id FROM shards s, shards r WHERE s.kind = 'src' AND r.kind = 'repo'
+             RETURNING id
+         ), package_row AS (
+             INSERT INTO packages (project_id, name)
+             SELECT id, 'legacy' FROM project RETURNING id
+         )
+         SELECT owner_row.id, package_row.id FROM owner_row CROSS JOIN package_row",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("seed an owner and package before adding trigger tokens");
+    MIGRATOR
+        .run_to(TRIGGER_TOKENS, pool)
+        .await
+        .expect("apply trigger token migration to the populated schema");
+
+    let (token_id, global_id): (i64, i64) = sqlx::query_as(
+        "WITH tokens AS (
+             INSERT INTO trigger_tokens (owner_id, package_id, operation, description,
+                                         digest, ciphertext, nonce, key_id)
+             VALUES ($1, $2, 'rebuild', 'bound', sha256('bound'::bytea), 'sealed'::bytea,
+                     decode(repeat('00', 12), 'hex'), 'key-1'),
+                    ($1, NULL, 'runservice', 'global', sha256('global'::bytea), 'sealed'::bytea,
+                     decode(repeat('00', 12), 'hex'), 'key-1')
+             RETURNING id, description
+         )
+         SELECT b.id, g.id FROM tokens b, tokens g WHERE b.description = 'bound' AND g.description = 'global'",
+    )
+    .bind(owner_id)
+    .bind(package_id)
+    .fetch_one(pool)
+    .await
+    .expect("create bound and global tokens after the upgrade");
+
+    for (statement, id, constraint) in [
+        (
+            "UPDATE trigger_tokens SET package_id = NULL WHERE id = $1",
+            token_id,
+            "trigger_tokens_identity_immutable",
+        ),
+        (
+            "UPDATE trigger_tokens SET package_id = $1 WHERE description = 'global'",
+            package_id,
+            "trigger_tokens_identity_immutable",
+        ),
+        (
+            "UPDATE trigger_tokens SET operation = 'release' WHERE id = $1",
+            global_id,
+            "trigger_tokens_identity_immutable",
+        ),
+        (
+            "UPDATE trigger_tokens SET nonce = '\\x0000'::bytea WHERE id = $1",
+            token_id,
+            "trigger_tokens_state_material_check",
+        ),
+        (
+            "UPDATE trigger_tokens SET state = 'revoked', revoked_at = statement_timestamp() WHERE id = $1",
+            token_id,
+            "trigger_tokens_state_material_check",
+        ),
+        (
+            "DELETE FROM users WHERE id = $1",
+            owner_id,
+            "trigger_tokens_owner_id_fkey",
+        ),
+        (
+            "DELETE FROM packages WHERE id = $1",
+            package_id,
+            "trigger_tokens_package_id_fkey",
+        ),
+    ] {
+        assert_trigger_constraint(pool, statement, id, constraint).await;
+    }
+
+    let invocation_id: i64 = sqlx::query_scalar(
+        "INSERT INTO trigger_invocations (token_id, package_id, started_at, message_digest)
+         VALUES ($1, $2, statement_timestamp(), sha256('message'::bytea)) RETURNING id",
+    )
+    .bind(token_id)
+    .bind(package_id)
+    .fetch_one(pool)
+    .await
+    .expect("record acceptance");
+    assert_trigger_constraint(
+        pool,
+        "UPDATE trigger_invocations SET result = 'succeeded' WHERE id = $1",
+        invocation_id,
+        "trigger_invocations_result_time_check",
+    )
+    .await;
+    sqlx::query(
+        "UPDATE trigger_tokens SET state = 'revoked', revoked_at = statement_timestamp(),
+                ciphertext = NULL, nonce = NULL, key_id = NULL WHERE id = $1",
+    )
+    .bind(token_id)
+    .execute(pool)
+    .await
+    .expect("revoke the token and erase its sealed material");
+    assert_trigger_constraint(
+        pool,
+        "UPDATE trigger_tokens SET state = 'enabled', revoked_at = NULL, ciphertext = 'sealed'::bytea,
+                nonce = decode(repeat('00', 12), 'hex'), key_id = 'key-1' WHERE id = $1",
+        token_id,
+        "trigger_tokens_revocation_immutable",
+    )
+    .await;
+    sqlx::query(
+        "UPDATE trigger_invocations SET result = 'succeeded',
+                finished_at = greatest(started_at, statement_timestamp()) WHERE id = $1",
+    )
+    .bind(invocation_id)
+    .execute(pool)
+    .await
+    .expect("settle an already accepted invocation after token revocation");
+    assert_trigger_constraint(
+        pool,
+        "UPDATE trigger_invocations SET result = 'failed' WHERE id = $1",
+        invocation_id,
+        "trigger_invocations_result_immutable",
+    )
+    .await;
+    let audit: (i64, i64, String) = sqlx::query_as(
+        "SELECT token_id, package_id, result FROM trigger_invocations WHERE id = $1",
+    )
+    .bind(invocation_id)
+    .fetch_one(pool)
+    .await
+    .expect("read preserved audit attribution and terminal result");
+    assert_eq!(audit, (token_id, package_id, String::from("succeeded")));
+
+    fixture.close().await;
+}
+
+async fn assert_trigger_constraint(
+    pool: &PgPool,
+    statement: &'static str,
+    id: i64,
+    constraint: &str,
+) {
+    let error = sqlx::query(statement)
+        .bind(id)
+        .execute(pool)
+        .await
+        .expect_err("reject an invalid trigger write");
+    assert_eq!(
+        error.as_database_error().and_then(|db| db.constraint()),
+        Some(constraint),
+        "{statement}: {error}",
+    );
+}
+
+#[tokio::test]
 async fn schema_checks_do_not_migrate_and_allow_newer_versions() {
     let fixture = TestDb::empty().await;
     let db = fixture.db();
@@ -820,6 +994,8 @@ async fn schema_checks_do_not_migrate_and_allow_newer_versions() {
         "group_members",
         "ui_sessions",
         "ui_login_requests",
+        "trigger_tokens",
+        "trigger_invocations",
         "storage_shards",
         "storage_shard_rules",
         "architectures",

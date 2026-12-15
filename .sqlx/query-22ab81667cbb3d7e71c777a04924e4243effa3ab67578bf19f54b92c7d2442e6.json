@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT DISTINCT key_id AS \"key_id!\" FROM trigger_tokens\n               WHERE key_id IS NOT NULL ORDER BY key_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "key_id!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "trigger_tokens",
+            "name": "key_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "22ab81667cbb3d7e71c777a04924e4243effa3ab67578bf19f54b92c7d2442e6"
+}

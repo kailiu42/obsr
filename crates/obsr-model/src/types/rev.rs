@@ -223,6 +223,16 @@ positive_id!(
     PublicationGeneration
 );
 
+positive_id!(
+    /// The persistent identity of an operation trigger token, not its secret value.
+    TriggerTokenId
+);
+
+positive_id!(
+    /// The persistent identity of an accepted operation trigger invocation.
+    TriggerInvocationId
+);
+
 numeric_id!(
     /// The wire identifier for a particular build job lease generation.
     LeaseId(u64)
