@@ -150,6 +150,95 @@ async fn wait_service_and_expanded_reads_do_not_fall_back_to_older_success() -> 
 }
 
 #[tokio::test]
+async fn multibuild_download_prefers_the_last_generated_manifest_in_effective_trees()
+-> anyhow::Result<()> {
+    const PLAIN: &[u8] =
+        br#"<multibuild buildemptyflavor="true"><package>base</package></multibuild>"#;
+    const LAST: &[u8] = br#"<multibuild buildemptyflavor="false"><flavor>z</flavor><flavor>a</flavor><flavor>z</flavor></multibuild>"#;
+    let fixture = Fixture::new().await?;
+    let service = fixture.service();
+    let manifest = "_multibuild".parse()?;
+    // A project service does not contribute an authored `_service` to the tree.
+    service
+        .put_project_service_definition(
+            &fixture.project,
+            NewProjectService {
+                content: Some(ACTIVE_PLAN),
+                user_login: &fixture.user,
+            },
+        )
+        .await?;
+    service
+        .upload_file(
+            &fixture.project,
+            &fixture.package,
+            upload(&manifest, UploadTarget::Commit, commit(&fixture.user)),
+            body([PLAIN]),
+        )
+        .await?;
+    let run = fixture.head_run(1).await?;
+    let last = fixture.put_output("_service:z:_multibuild", LAST).await?;
+    let first = fixture
+        .put_output(
+            "_service:a:_multibuild",
+            b"<multibuild><flavor>other</flavor></multibuild>",
+        )
+        .await?;
+    fixture.finish_success(&run, [last, first]).await?;
+    let raw = ReadOptions::default();
+    let expanded = ReadOptions {
+        expand: true,
+        ..ReadOptions::default()
+    };
+    let pinned_service = ReadOptions {
+        rev: Some(run.mark.0.as_str().parse()?),
+        ..ReadOptions::default()
+    };
+    for (options, expected) in [(&raw, PLAIN), (&expanded, LAST), (&pinned_service, LAST)] {
+        let download = service
+            .open_file(&fixture.project, &fixture.package, &manifest, options, None)
+            .await?;
+        assert_eq!(collect(download.body).await, expected, "{options:?}");
+    }
+
+    let linked = "linked".parse()?;
+    service
+        .create_package(
+            &fixture.project,
+            &linked,
+            meta_update(
+                &PackageMetaSpec::default(),
+                br#"<package name="linked" project="ServiceTest"/>"#,
+                &fixture.user,
+            ),
+        )
+        .await?;
+    let link = "_link".parse()?;
+    service
+        .upload_file(
+            &fixture.project,
+            &linked,
+            upload(&link, UploadTarget::Upload, commit(&fixture.user)),
+            body([br#"<link package="sample"/>"#]),
+        )
+        .await?;
+    let directory = service
+        .list_files(&fixture.project, &linked, &expanded)
+        .await?;
+    let pinned_link = ReadOptions {
+        rev: Some(digest(&directory).as_str().parse()?),
+        ..ReadOptions::default()
+    };
+    for options in [&expanded, &pinned_link] {
+        let download = service
+            .open_file(&fixture.project, &linked, &manifest, options, None)
+            .await?;
+        assert_eq!(collect(download.body).await, LAST, "{options:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn merge_service_preserves_upload_and_cannot_commit_twice_from_the_same_mark()
 -> anyhow::Result<()> {
     let fixture = Fixture::new().await?;

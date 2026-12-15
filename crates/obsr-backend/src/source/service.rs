@@ -14,6 +14,7 @@ use obsr_model::xml::directory::{DirectoryEntry, DirectoryItem};
 use obsr_model::xml::revision::Revision;
 use obsr_model::xml::{Directory, RevisionList, services as service_xml};
 use obsr_storage_client::StorageClient;
+use obsr_storage_client::v1::collaboration::Mutation;
 use obsr_storage_client::v1::{
     CommitEntry as WireEntry, CommitFiles, CommitPreview, CommitTarget as WireTarget,
     PackageCommitRequest as CommitRequest, PackageCommitResponse as CommitResponse,
@@ -23,7 +24,7 @@ use super::{
     BlobInfo, BlobRead, ByteRange, CommitOptions, CommitTarget, DeleteOptions, FileDownload,
     FileListCommit, FileUpload, MetaRenderer, MetaUpdate, ReadOptions, ServiceAccess,
     SourceErrorKind, SourceFuture, SourceService, SourceServiceError, SourceStream, UploadFile,
-    UploadTarget, build_error, deletion, listing, metadata, services,
+    UploadTarget, build_error, collaboration, deletion, listing, metadata, services,
 };
 use crate::backend::service_storage_client;
 
@@ -250,6 +251,57 @@ impl BackendSourceService {
 }
 
 impl SourceService for BackendSourceService {
+    fn copy_sources<'a>(
+        &'a self,
+        request: collaboration::CopyOptions,
+        options: CommitOptions<'a>,
+        renderer: &'a dyn MetaRenderer,
+        access: &'a dyn collaboration::CollaborationAccess,
+    ) -> SourceFuture<'a, Revision> {
+        Box::pin(async move {
+            collaboration::mutate(
+                &self.db,
+                &self.storage,
+                Mutation::Copy(request.into()),
+                options,
+                renderer,
+                access,
+            )
+            .await
+            .map(|result| result.revision)
+        })
+    }
+
+    fn branch_sources<'a>(
+        &'a self,
+        request: collaboration::BranchOptions,
+        options: CommitOptions<'a>,
+        renderer: &'a dyn MetaRenderer,
+        access: &'a dyn collaboration::CollaborationAccess,
+    ) -> SourceFuture<'a, collaboration::BranchResult> {
+        Box::pin(collaboration::mutate(
+            &self.db,
+            &self.storage,
+            Mutation::Branch(request.into()),
+            options,
+            renderer,
+            access,
+        ))
+    }
+
+    fn diff_sources<'a>(
+        &'a self,
+        request: collaboration::DiffOptions,
+        access: &'a dyn ServiceAccess,
+    ) -> SourceFuture<'a, collaboration::SourceDiff> {
+        Box::pin(collaboration::diff(
+            &self.db,
+            &self.storage,
+            request,
+            access,
+        ))
+    }
+
     fn list_projects(&self, visibility: Visibility) -> SourceFuture<'_, Vec<Project>> {
         Box::pin(metadata::list_projects(&self.db, visibility))
     }

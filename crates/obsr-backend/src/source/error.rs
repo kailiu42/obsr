@@ -346,23 +346,21 @@ impl From<ClientError> for SourceServiceError {
                     StatusCode::FORBIDDEN
                         if matches!(
                             body.error.as_str(),
-                            "source_access_no_permission" | "service_authorization_required"
+                            "source_access_no_permission"
+                                | "service_authorization_required"
+                                | "create_project_no_permission"
                         ) =>
                     {
                         Forbidden
                     }
                     StatusCode::NOT_IMPLEMENTED => Unsupported,
-                    StatusCode::UNPROCESSABLE_ENTITY
-                        if body.error == "cross_shard_link_unsupported" =>
-                    {
-                        Unsupported
-                    }
                     StatusCode::BAD_REQUEST
                     | StatusCode::UNPROCESSABLE_ENTITY
                     | StatusCode::PAYLOAD_TOO_LARGE
                     | StatusCode::RANGE_NOT_SATISFIABLE => BadRequest,
                     StatusCode::UNAUTHORIZED
                     | StatusCode::FORBIDDEN
+                    | StatusCode::BAD_GATEWAY
                     | StatusCode::SERVICE_UNAVAILABLE
                     | StatusCode::INSUFFICIENT_STORAGE => {
                         return Self::unavailable(http);

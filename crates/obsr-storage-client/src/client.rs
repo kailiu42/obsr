@@ -29,6 +29,7 @@ use crate::{
     ShardId, ShardKind, ShardRouter,
 };
 
+mod collaboration;
 mod runner;
 
 pub use runner::RunnerClient;

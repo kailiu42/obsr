@@ -14,10 +14,12 @@ use obsr_storage_client::v1::{ExpandRequest, ExpandResponse};
 
 use super::SrcstoreState;
 use super::routes::invalid_path;
+use super::snapshot::Guards;
 use crate::manifest::{link_digest, verify_digest};
 
+pub(super) mod blob;
 mod files;
-mod resolve;
+pub(super) mod resolve;
 
 type ExpandPath = Result<Path<(ProjectName, PackageName)>, PathRejection>;
 type Expanded = Result<Vec<TreeEntry>, String>;
@@ -71,7 +73,9 @@ pub(super) async fn expand_tree(
     request: ExpandRequest,
 ) -> Result<ExpandResponse, ApiError> {
     let resolved = resolve::chain(state, project, package, &request).await?;
-    finish(state, request.srcmd5, resolved).await
+    finish(state, request.srcmd5, resolved)
+        .await
+        .map(|(response, _)| response)
 }
 
 /// Computes the exact pre-service linked tree before the draft revision is inserted.
@@ -83,9 +87,34 @@ pub(super) async fn expand_service_draft(
     srcmd5: &SrcMd5,
     entries: &[TreeEntry],
 ) -> Result<ExpandResponse, ApiError> {
+    let resolved = resolve::draft_chain(
+        state,
+        project,
+        package,
+        Some(package_id),
+        srcmd5,
+        entries,
+        &mut Guards::default(),
+    )
+    .await?;
+    finish(state, srcmd5.clone(), resolved)
+        .await
+        .map(|(response, _)| response)
+}
+
+/// Expands a prospective linked tree before the destination package has a row.
+pub(super) async fn expand_unregistered_draft(
+    state: &SrcstoreState,
+    project: &ProjectName,
+    package: &PackageName,
+    srcmd5: &SrcMd5,
+    entries: &[TreeEntry],
+) -> Result<(ExpandResponse, Vec<TreeEntry>, Guards), ApiError> {
+    let mut guards = Guards::default();
     let resolved =
-        resolve::draft_chain(state, project, package, package_id, srcmd5, entries).await?;
-    finish(state, srcmd5.clone(), resolved).await
+        resolve::draft_chain(state, project, package, None, srcmd5, entries, &mut guards).await?;
+    let (response, entries) = finish(state, srcmd5.clone(), resolved).await?;
+    Ok((response, entries, guards))
 }
 
 /// Reads a bounded service or link definition and verifies its stored content.
@@ -95,45 +124,76 @@ pub(super) async fn read_plan_blob(
     entry: &TreeEntry,
     limit: u64,
 ) -> Result<Option<Vec<u8>>, ApiError> {
-    let workspace = files::Workspace::acquire().await;
-    files::read_blob(state, package, entry, limit, &workspace).await
+    files::read_blob(state, blob::Location::local(state, package), entry, limit).await
 }
 
 async fn finish(
     state: &SrcstoreState,
     requested: SrcMd5,
     resolved: resolve::Resolution,
-) -> Result<ExpandResponse, ApiError> {
+) -> Result<(ExpandResponse, Vec<TreeEntry>), ApiError> {
     let resolve::Resolution {
         outcome,
         hops,
         service,
+        ..
     } = resolved;
     let chain = match outcome {
         resolve::Outcome::Ready(chain) => chain,
         resolve::Outcome::LinkError(error) => {
-            return Ok(ExpandResponse {
-                xsrcmd5: requested,
-                vrev: None,
-                verifymd5: None,
-                hops,
-                service,
-                error: Some(error),
-            });
+            return Ok((
+                ExpandResponse {
+                    xsrcmd5: requested,
+                    vrev: None,
+                    verifymd5: None,
+                    hops,
+                    service,
+                    error: Some(error),
+                },
+                Vec::new(),
+            ));
         }
         resolve::Outcome::ServiceBlocked(service) => {
-            return Ok(ExpandResponse {
-                xsrcmd5: requested,
-                vrev: None,
-                verifymd5: None,
-                hops,
-                service: Some(service),
-                error: None,
-            });
+            return Ok((
+                ExpandResponse {
+                    xsrcmd5: requested,
+                    vrev: None,
+                    verifymd5: None,
+                    hops,
+                    service: Some(service),
+                    error: None,
+                },
+                Vec::new(),
+            ));
         }
     };
-    let resolve::Chain { links, leaf, vrev } = chain;
-    let mut digest = leaf.srcmd5;
+    let vrev = chain.vrev.clone();
+    let (digest, _, expanded) = materialize(state, chain).await?;
+    let (verifymd5, error, entries) = match expanded {
+        Ok(entries) => (Some(verify_digest(&entries)), None, entries),
+        Err(error) => (None, Some(error), Vec::new()),
+    };
+    Ok((
+        ExpandResponse {
+            xsrcmd5: digest,
+            vrev,
+            verifymd5,
+            hops,
+            service,
+            error,
+        },
+        entries,
+    ))
+}
+
+pub(super) async fn materialize(
+    state: &SrcstoreState,
+    chain: resolve::Chain,
+) -> Result<(SrcMd5, resolve::Node, Expanded), ApiError> {
+    let resolve::Chain {
+        links, mut leaf, ..
+    } = chain;
+    let mut digest = leaf.srcmd5.clone();
     let mut steps = Vec::with_capacity(links.len());
     for resolve::ResolvedLink {
         local,
@@ -152,35 +212,23 @@ async fn finish(
         digest = xsrcmd5;
     }
 
-    let expanded = if let Some(root) = steps.last()
-        && let Some(cached) = cached_result(state, root).await?
-    {
-        cached
-    } else {
-        let mut target_project = &leaf.project;
-        let mut target_package = &leaf.package;
-        let mut expanded = Ok(leaf.entries);
-        for step in &steps {
-            expanded =
-                expanded.map_err(|error| format!("{target_project}/{target_package}: {error}"));
-            expanded = expand_step(state, step, target_package, expanded).await?;
-            target_project = &step.local.project;
-            target_package = &step.local.package;
-        }
-        expanded
+    let cached = match steps.last() {
+        Some(root) => cached_result(state, root).await?,
+        None => None,
     };
-    let (verifymd5, error) = match expanded {
-        Ok(entries) => (Some(verify_digest(&entries)), None),
-        Err(error) => (None, Some(error)),
-    };
-    Ok(ExpandResponse {
-        xsrcmd5: digest,
-        vrev,
-        verifymd5,
-        hops,
-        service,
-        error,
-    })
+    if let Some(cached) = cached {
+        let root = steps.pop().expect("matched the last expansion step");
+        return Ok((digest, root.local, cached));
+    }
+    let mut expanded = Ok(std::mem::take(&mut leaf.entries));
+    let mut target = leaf;
+    for step in steps {
+        expanded =
+            expanded.map_err(|error| format!("{}/{}: {error}", target.project, target.package));
+        expanded = expand_step(state, &step, &target, expanded).await?;
+        target = step.local;
+    }
+    Ok((digest, target, expanded))
 }
 
 struct Step {
@@ -191,28 +239,34 @@ struct Step {
     xsrcmd5: SrcMd5,
 }
 
-impl Step {
-    fn id(&self) -> i64 {
-        self.local
-            .id
-            .expect("only persisted trees can contain _link")
-    }
-}
-
 async fn expand_step(
     state: &SrcstoreState,
     step: &Step,
-    target_package: &PackageName,
+    target: &resolve::Node,
     inner: Expanded,
 ) -> Result<Expanded, ApiError> {
-    let key = (step.id(), step.xsrcmd5.clone());
+    let Some(id) = step.local.id else {
+        return match inner {
+            Ok(entries) => {
+                Ok(files::apply(state, step, target, entries)
+                    .await?
+                    .map(|mut entries| {
+                        entries.push(pseudo(PseudoEntry::Link, &step.inner));
+                        entries.push(pseudo(PseudoEntry::Local, &step.local.srcmd5));
+                        entries
+                    }))
+            }
+            Err(error) => Ok(Err(error)),
+        };
+    };
+    let key = (id, step.xsrcmd5.clone());
     let flight = Flight::join(&key);
     let _gate = flight.gate.lock().await;
     if let Some(cached) = cached_result(state, step).await? {
         return Ok(cached);
     }
     let result = match inner {
-        Ok(entries) => files::apply(state, step, target_package, entries).await?,
+        Ok(entries) => files::apply(state, step, target, entries).await?,
         Err(error) => Err(error),
     };
 
@@ -226,7 +280,7 @@ async fn expand_step(
             let summary = last_error_line(&error);
             let entry = files::write_blob(
                 state,
-                &step.local.package,
+                &step.local,
                 "_linkerror"
                     .parse()
                     .expect("_linkerror is a valid filename"),
@@ -242,7 +296,7 @@ async fn expand_step(
     };
     let mut tx = state.db().pool().begin().await.map_err(database_error)?;
     PgSources
-        .put_tree(&mut tx, step.id(), &step.xsrcmd5, &entries)
+        .put_tree(&mut tx, id, &step.xsrcmd5, &entries)
         .await
         .map_err(database_error)?;
     tx.commit().await.map_err(database_error)?;
@@ -253,9 +307,12 @@ async fn expand_step(
 }
 
 async fn cached_result(state: &SrcstoreState, step: &Step) -> Result<Option<Expanded>, ApiError> {
+    let Some(id) = step.local.id else {
+        return Ok(None);
+    };
     let mut conn = state.db().pool().acquire().await.map_err(database_error)?;
     let Some(entries) = PgSources
-        .get_tree(&mut conn, step.id(), &step.xsrcmd5)
+        .get_tree(&mut conn, id, &step.xsrcmd5)
         .await
         .map_err(database_error)?
     else {
@@ -270,7 +327,7 @@ async fn cached_result(state: &SrcstoreState, step: &Step) -> Result<Option<Expa
     if let [entry @ TreeEntry::File { name, .. }] = entries.as_slice()
         && name.as_str() == "_linkerror"
     {
-        let text = read_link_error(state, &step.local.package, entry).await?;
+        let text = read_link_error(state, step.local.location(), entry).await?;
         return Ok(Some(Err(last_error_line(&text))));
     }
     Err(corrupt_tree("expanded tree disagrees with link digests"))
@@ -291,11 +348,10 @@ const LINK_ERROR_HEADER: &str = "link tree: ";
 
 async fn read_link_error(
     state: &SrcstoreState,
-    package: &PackageName,
+    location: blob::Location<'_>,
     entry: &TreeEntry,
 ) -> Result<String, ApiError> {
-    let workspace = files::Workspace::acquire().await;
-    let bytes = files::read_blob(state, package, entry, files::MAX_TEXT_BYTES, &workspace)
+    let bytes = files::read_blob(state, location, entry, files::MAX_TEXT_BYTES)
         .await?
         .ok_or_else(|| corrupt_tree("cached link error exceeds its size limit"))?;
     String::from_utf8(bytes)
@@ -304,10 +360,10 @@ async fn read_link_error(
 
 async fn expanded_error_markers(
     state: &SrcstoreState,
-    package: &PackageName,
+    location: blob::Location<'_>,
     entry: &TreeEntry,
 ) -> Result<(SrcMd5, SrcMd5), ApiError> {
-    let text = read_link_error(state, package, entry).await?;
+    let text = read_link_error(state, location, entry).await?;
     let markers = text
         .lines()
         .next()
@@ -338,7 +394,7 @@ fn database_error(error: impl std::fmt::Display) -> ApiError {
     )
 }
 
-fn corrupt_tree(error: impl std::fmt::Display) -> ApiError {
+pub(super) fn corrupt_tree(error: impl std::fmt::Display) -> ApiError {
     tracing::error!(%error, "invalid stored source link tree");
     ApiError::new(
         StatusCode::INTERNAL_SERVER_ERROR,

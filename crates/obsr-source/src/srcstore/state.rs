@@ -10,6 +10,7 @@ use obsr_db::source::projects::{PgProjects, Project, ProjectRepository};
 use obsr_db::source::revisions::{PgSources, SourceRepository, TreeEntry};
 use obsr_filestore::Volume;
 use obsr_model::types::{FileName, PackageName, ProjectName, SrcMd5};
+use obsr_storage_client::StorageClient;
 use obsr_storage_client::server::auth::CallerAuthenticator;
 use obsr_storage_client::server::response::ApiError;
 use obsr_storage_client::{BlobInfo, ShardDescription, ShardEndpoint, ShardKind};
@@ -36,7 +37,12 @@ pub enum InvalidSourceShard {
 
 /// State shared between the service and worker routes on one source shard.
 #[derive(Clone)]
-pub struct SrcstoreState(Arc<Inner>, Arc<dyn RecipeBackend>, Arc<SourceServicePolicy>);
+pub struct SrcstoreState(
+    Arc<Inner>,
+    Arc<dyn RecipeBackend>,
+    Arc<SourceServicePolicy>,
+    Option<StorageClient>,
+);
 
 struct Inner {
     volume: Volume,
@@ -89,6 +95,7 @@ impl SrcstoreState {
             }),
             Arc::new(GatedRecipes),
             Arc::default(),
+            None,
         ))
     }
 
@@ -103,6 +110,17 @@ impl SrcstoreState {
         &self.2
     }
 
+    /// Uses the installation's storage service identity for reads and writes on other shards.
+    #[must_use]
+    pub fn with_peer_storage(mut self, peer_storage: StorageClient) -> Self {
+        self.3 = Some(peer_storage);
+        self
+    }
+
+    pub(super) fn peer_storage(&self) -> Option<&StorageClient> {
+        self.3.as_ref()
+    }
+
     /// Removes abandoned service uploads, retaining live attempts across restarts.
     ///
     /// # Errors
@@ -115,7 +133,12 @@ impl SrcstoreState {
     #[cfg(any(test, feature = "testing"))]
     #[must_use]
     pub fn with_ungated_spec_recipes(self) -> Self {
-        Self(self.0, Arc::new(crate::commitinfo::UngatedSpec), self.2)
+        Self(
+            self.0,
+            Arc::new(crate::commitinfo::UngatedSpec),
+            self.2,
+            self.3,
+        )
     }
 
     pub(crate) fn recipes(&self) -> &Arc<dyn RecipeBackend> {

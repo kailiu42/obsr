@@ -279,7 +279,7 @@ tests:
           path: spec.template.spec.containers[0].image
           value: ghcr.io/kailiu42/obsr-backend:source-ci
 
-  - it: mounts only projected review credentials and the requested public key
+  - it: uses separate projected review and peer storage credentials
     values: [../ci/storage-values.yaml]
     documentSelector:
       path: spec.template.metadata.labels["obsr.io/storage-shard"]
@@ -306,6 +306,23 @@ tests:
                     items:
                       - key: ca.crt
                         path: ca.crt
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: storage-client-token
+            projected:
+              defaultMode: 288
+              sources:
+                - serviceAccountToken:
+                    audience: ci-storage
+                    path: token
+                    expirationSeconds: 3600
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: storage-client-token
+            mountPath: /var/run/secrets/obsr/storage
+            readOnly: true
       - contains:
           path: spec.template.spec.volumes
           content:
@@ -386,7 +403,7 @@ tests:
           path: data["srcstore.yaml"]
           parse: yaml
           innerPath: storage.service_auth.allowed_service_accounts
-          value: [system:serviceaccount:obsr:check-api, system:serviceaccount:obsr:check-scheduler]
+          value: [system:serviceaccount:obsr:check-api, system:serviceaccount:obsr:check-scheduler, system:serviceaccount:obsr:check-srcstore]
 
   - it: allows chart-managed scheduling as the only repo store caller
     values: [../ci/storage-values.yaml, ../ci/scheduler-values.yaml]

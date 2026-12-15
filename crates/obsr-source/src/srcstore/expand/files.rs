@@ -2,16 +2,15 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::http::StatusCode;
-use futures_util::StreamExt as _;
 use obsr_db::source::revisions::TreeEntry;
-use obsr_filestore::ObjectInfo;
-use obsr_model::types::{FileName, Md5, PackageName, Sha256};
+use obsr_model::types::{FileName, Md5, Sha256};
 use obsr_model::xml::link::{AddPatch, LinkPatch};
 use obsr_storage_client::server::response::ApiError;
 use sha2::{Digest as _, Sha256 as Sha256Hasher};
 use tokio::sync::OwnedSemaphorePermit;
 
-use super::super::routes::{blob_path, lower_hex, package_dir, store_error};
+use super::super::routes::{lower_hex, package_dir, store_error};
+use super::blob::{self, Blob, hex_bytes};
 use super::{Expanded, SrcstoreState, Step, corrupt_tree};
 use crate::link::{self, patch, patchspec, spec};
 
@@ -49,111 +48,44 @@ impl Workspace {
 
 pub(super) async fn read_blob(
     state: &SrcstoreState,
-    package: &PackageName,
+    location: blob::Location<'_>,
     entry: &TreeEntry,
     limit: u64,
-    workspace: &Workspace,
 ) -> Result<Option<Vec<u8>>, ApiError> {
-    let TreeEntry::File {
-        name,
-        md5,
-        sha256,
-        size,
-    } = entry
-    else {
-        return Err(corrupt_tree("expected a file in source tree"));
-    };
-    read(
-        state,
-        package,
-        BlobRef {
-            name,
-            md5,
-            sha256,
-            size: *size,
-        },
-        limit,
-        workspace,
-    )
-    .await
-}
-
-struct BlobRef<'a> {
-    name: &'a FileName,
-    md5: &'a Md5,
-    sha256: &'a Sha256,
-    size: u64,
-}
-
-async fn read(
-    state: &SrcstoreState,
-    package: &PackageName,
-    blob: BlobRef<'_>,
-    limit: u64,
-    workspace: &Workspace,
-) -> Result<Option<Vec<u8>>, ApiError> {
-    let BlobRef {
-        name,
-        md5,
-        sha256,
-        size,
-    } = blob;
-    if size > limit {
-        return Ok(None);
-    }
-    let path = blob_path(package, md5, name)?;
-    let reader = state.volume().open_object(&path).await.map_err(|error| {
-        corrupt_tree(format_args!(
-            "could not open registered source blob: {error}"
-        ))
-    })?;
-    if reader.len() != size {
-        return Err(corrupt_tree("stored source blob has a different length"));
-    }
-    let mut stream = reader.range(0, size).await.map_err(store_error)?;
-    let size = usize::try_from(size).expect("bounded source read length fits usize");
-    let mut data = Vec::with_capacity(size);
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk
-            .map_err(|error| corrupt_tree(format_args!("could not read source blob: {error}")))?;
-        data.extend_from_slice(&chunk);
-    }
-    if data.len() != size {
-        return Err(corrupt_tree(
-            "registered source blob was truncated during read",
-        ));
-    }
-    let checksum = hex_bytes::<32>(sha256.as_str());
-    let data = workspace
-        .compute(move || {
-            (<[u8; 32]>::from(Sha256Hasher::digest(&data)) == checksum).then_some(data)
-        })
-        .await?
-        .ok_or_else(|| corrupt_tree("stored source blob has a different SHA-256"))?;
-    Ok(Some(data))
+    let blob = Blob::from_entry(entry).ok_or_else(|| corrupt_tree("expected a source file"))?;
+    blob::read(state, location, blob, limit).await
 }
 
 pub(super) async fn write_blob(
     state: &SrcstoreState,
-    package: &PackageName,
+    target: &super::resolve::Node,
     name: FileName,
     data: Vec<u8>,
 ) -> Result<TreeEntry, ApiError> {
-    let file = write_file(state, package, &name, data).await?;
+    let file = write_file(state, target, &name, data).await?;
     Ok(file.entry(name))
 }
 
 async fn write_file(
     state: &SrcstoreState,
-    package: &PackageName,
+    target: &super::resolve::Node,
     name: &FileName,
     data: Vec<u8>,
 ) -> Result<File, ApiError> {
+    if target.shard != state.shard().id.0 {
+        let info = blob::write_remote(state, target.location(), name, data.into()).await?;
+        return Ok(File {
+            location: Location::Local,
+            md5: info.md5,
+            sha256: info.sha256,
+            size: info.size,
+        });
+    }
     let mut writer = state.volume().writer().await.map_err(store_error)?;
     writer.write_bytes(data.into()).await.map_err(store_error)?;
     let info = writer.info();
     writer
-        .commit_content_addressed(&package_dir(package)?, name.as_str())
+        .commit_content_addressed(&package_dir(&target.package)?, name.as_str())
         .await
         .map_err(store_error)?;
     Ok(File {
@@ -187,19 +119,14 @@ impl File {
         }
     }
 
-    fn info(&self) -> ObjectInfo {
-        ObjectInfo {
-            md5: hex_bytes(self.md5.as_str()),
-            sha256: hex_bytes(self.sha256.as_str()),
+    fn blob<'a>(&'a self, name: &'a FileName) -> Blob<'a> {
+        Blob {
+            name,
+            md5: &self.md5,
+            sha256: &self.sha256,
             size: self.size,
         }
     }
-}
-
-fn hex_bytes<const N: usize>(checksum: &str) -> [u8; N] {
-    std::array::from_fn(|i| {
-        u8::from_str_radix(&checksum[2 * i..2 * i + 2], 16).expect("digest type validates hex")
-    })
 }
 
 fn same(left: Option<&File>, right: Option<&File>) -> bool {
@@ -240,15 +167,15 @@ fn real_files(entries: impl IntoIterator<Item = TreeEntry>, location: Location) 
 pub(super) async fn apply(
     state: &SrcstoreState,
     step: &Step,
-    target_package: &PackageName,
+    target: &super::resolve::Node,
     target_entries: Vec<TreeEntry>,
 ) -> Result<Expanded, ApiError> {
     let workspace = Workspace::acquire().await;
     let cx = Worktree {
         state,
         workspace,
-        local: &step.local.package,
-        target: target_package,
+        local: &step.local,
+        target,
     };
     // Service markers describe the individual inputs, not the merged tree.
     let mut local = real_files(step.local.entries.iter().cloned(), Location::Local);
@@ -283,29 +210,54 @@ fn hide_service_files(files: &mut Files) {
 struct Worktree<'a> {
     state: &'a SrcstoreState,
     workspace: Workspace,
-    local: &'a PackageName,
-    target: &'a PackageName,
+    local: &'a super::resolve::Node,
+    target: &'a super::resolve::Node,
 }
 
 impl Worktree<'_> {
     async fn materialize(self, files: Files) -> Result<Vec<TreeEntry>, ApiError> {
         let mut entries = Vec::with_capacity(files.len() + 2);
-        let cross_package = self.local != self.target;
-        let dirs = if cross_package && files.values().any(|file| file.location == Location::Target)
-        {
-            Some((package_dir(self.target)?, package_dir(self.local)?))
-        } else {
-            None
-        };
+        let local_shard = self.state.shard().id.0;
+        let dirs = (self.local.shard == local_shard
+            && self.target.shard == local_shard
+            && self.local.package != self.target.package
+            && files.values().any(|file| file.location == Location::Target))
+        .then(|| {
+            Ok::<_, ApiError>((
+                package_dir(&self.target.package)?,
+                package_dir(&self.local.package)?,
+            ))
+        })
+        .transpose()?;
         for (name, file) in files {
+            let needs_stage = match file.location {
+                Location::Local => false,
+                Location::Target => {
+                    self.local.shard != self.target.shard
+                        || self.local.package != self.target.package
+                }
+            };
             if let Some((source, destination)) = &dirs
                 && file.location == Location::Target
             {
                 self.state
                     .volume()
-                    .link_content_addressed(source, destination, name.as_str(), file.info())
+                    .link_content_addressed(
+                        source,
+                        destination,
+                        name.as_str(),
+                        file.blob(&name).info(),
+                    )
                     .await
                     .map_err(store_error)?;
+            } else if needs_stage {
+                blob::stage(
+                    self.state,
+                    self.location(file.location),
+                    self.local.location(),
+                    file.blob(&name),
+                )
+                .await?;
             }
             entries.push(file.entry(name));
         }
@@ -313,23 +265,20 @@ impl Worktree<'_> {
     }
 
     async fn load(&self, name: &FileName, file: &File) -> Result<Option<Vec<u8>>, ApiError> {
-        let package = match file.location {
-            Location::Local => self.local,
-            Location::Target => self.target,
-        };
-        read(
+        blob::read(
             self.state,
-            package,
-            BlobRef {
-                name,
-                md5: &file.md5,
-                sha256: &file.sha256,
-                size: file.size,
-            },
+            self.location(file.location),
+            file.blob(name),
             MAX_TEXT_BYTES,
-            &self.workspace,
         )
         .await
+    }
+
+    fn location(&self, location: Location) -> blob::Location<'_> {
+        match location {
+            Location::Local => self.local.location(),
+            Location::Target => self.target.location(),
+        }
     }
 
     async fn write(&self, name: &FileName, data: Vec<u8>) -> Result<File, ApiError> {

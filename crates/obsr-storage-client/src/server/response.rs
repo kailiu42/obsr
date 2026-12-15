@@ -31,6 +31,12 @@ impl ApiError {
         }
     }
 
+    /// Returns the status and protocol error body for in-process adapters.
+    #[must_use]
+    pub fn into_parts(self) -> (StatusCode, ErrorBody) {
+        (self.status, self.body)
+    }
+
     fn with_content_range(mut self, range: ContentRange) -> Self {
         self.content_range = Some(range);
         self

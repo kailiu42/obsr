@@ -39,6 +39,8 @@ tests:
 
   - it: allows storage data from callers and the Gateway but admin only from monitoring
     values: [../ci/storage-values.yaml]
+    set:
+      networkPolicy.egress.enabled: true
     documentSelector:
       path: metadata.name
       value: check-srcstore
@@ -56,6 +58,24 @@ tests:
                 app.kubernetes.io/component: api
                 app.kubernetes.io/instance: check
                 app.kubernetes.io/part-of: obsr
+      - contains:
+          path: spec.ingress[0].from
+          content:
+            podSelector:
+              matchLabels:
+                app.kubernetes.io/component: srcstore
+                app.kubernetes.io/instance: check
+                app.kubernetes.io/part-of: obsr
+      - contains:
+          path: spec.egress
+          content:
+            to:
+              - podSelector:
+                  matchLabels:
+                    app.kubernetes.io/component: srcstore
+                    app.kubernetes.io/instance: check
+                    app.kubernetes.io/part-of: obsr
+            ports: [{protocol: TCP, port: 8080}]
       - equal:
           path: spec.ingress[1]
           value:

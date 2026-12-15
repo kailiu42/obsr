@@ -131,6 +131,10 @@
 {{- if not $accounts -}}
   {{- fail (printf "%s.serviceAuth.allowedServiceAccounts must list at least one caller" .component) -}}
 {{- end -}}
+{{- if eq .component "srcstore" -}}
+  {{- $srcstore := include "obsr.componentFullname" . -}}
+  {{- $accounts = append $accounts (printf "system:serviceaccount:%s:%s" .root.Release.Namespace $srcstore) | mustUniq -}}
+{{- end -}}
 {{- if and (eq .component "srcstore") .root.Values.serviceRunner.enabled -}}
   {{- $accounts = append $accounts (include "obsr.serviceRunner.identity" .root) | mustUniq -}}
   {{- $_ := set $config "source_service" (include "obsr.serviceRunner.sourcePolicy" .root | fromJson) -}}
@@ -154,6 +158,9 @@
 {{- include "obsr.tokenReviewVolume" . | nindent 2 }}
 {{- if eq .component "repostore" }}
 {{- include "obsr.signer.tokenVolume" . | nindent 2 }}
+{{- end }}
+{{- if eq .component "srcstore" }}
+{{- include "obsr.storageClientTokenVolume" . | nindent 2 }}
 {{- end }}
   {{- with .publisher }}
   - name: {{ .configVolume }}
@@ -182,6 +189,9 @@
   {{- end }}
   {{- if or (eq .component "repostore") (eq .component "publisher") }}
   {{- include "obsr.signer.tokenMount" . | nindent 2 }}
+  {{- end }}
+  {{- if eq .component "srcstore" }}
+  {{- include "obsr.storageClientTokenMount" . | nindent 2 }}
   {{- end }}
 {{- end -}}
 

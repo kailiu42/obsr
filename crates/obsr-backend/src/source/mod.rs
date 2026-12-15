@@ -1,6 +1,7 @@
 //! Source operations used by the public API after authorizing the caller.
 
 mod build_error;
+pub mod collaboration;
 mod deletion;
 mod error;
 mod listing;
@@ -338,6 +339,28 @@ pub struct FileListCommit<'a> {
 /// Metadata writes commit the normalized state, supplied XML snapshot, and change
 /// event in the same transaction.
 pub trait SourceService: Send + Sync {
+    /// Copies a pinned source tree into the target package after authorizing both sides.
+    fn copy_sources<'a>(
+        &'a self,
+        request: collaboration::CopyOptions,
+        options: CommitOptions<'a>,
+        renderer: &'a dyn MetaRenderer,
+        access: &'a dyn collaboration::CollaborationAccess,
+    ) -> SourceFuture<'a, Revision>;
+    /// Creates or updates an independent branch and returns its real source and target names.
+    fn branch_sources<'a>(
+        &'a self,
+        request: collaboration::BranchOptions,
+        options: CommitOptions<'a>,
+        renderer: &'a dyn MetaRenderer,
+        access: &'a dyn collaboration::CollaborationAccess,
+    ) -> SourceFuture<'a, collaboration::BranchResult>;
+    /// Compares two authorized pinned trees in OBS text or XML form.
+    fn diff_sources<'a>(
+        &'a self,
+        request: collaboration::DiffOptions,
+        access: &'a dyn ServiceAccess,
+    ) -> SourceFuture<'a, collaboration::SourceDiff>;
     /// Lists project records in name order.
     fn list_projects(&self, visibility: Visibility) -> SourceFuture<'_, Vec<Project>>;
     /// Creates a project with its initial normalized metadata and `_meta` revision.

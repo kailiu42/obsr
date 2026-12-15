@@ -33,6 +33,8 @@ use obsr_storage_client::v1::SOURCE_MTIME;
 use obsr_storage_client::{ServiceToken, ShardRouter, StorageClient};
 use reqwest::Method;
 
+#[path = "source_service/collaboration.rs"]
+mod collaboration;
 #[path = "source_service/concurrency.rs"]
 mod concurrency;
 #[path = "source_service/packages.rs"]
