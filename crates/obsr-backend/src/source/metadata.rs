@@ -60,6 +60,9 @@ pub(super) async fn create_project(
     update: MetaUpdate<'_, ProjectMetaSpec>,
 ) -> Result<Project, SourceServiceError> {
     let mut tx = db.pool().begin().await?;
+    // Missing service/link targets have no project row to lock yet. Match
+    // srcstore and scheduler's name-before-row ordering until publication.
+    obsr_db::advisory::xact_lock(&mut tx, "source-project-name", name.as_str()).await?;
     let project = PgProjects.create(&mut tx, name).await?;
     replace_project_meta(&mut tx, project.id, update).await?;
     emit(
@@ -156,6 +159,7 @@ pub(super) async fn undelete_project(
     name: &ProjectName,
 ) -> Result<(), SourceServiceError> {
     let mut tx = db.pool().begin().await?;
+    obsr_db::advisory::xact_lock(&mut tx, "source-project-name", name.as_str()).await?;
     let archived = PgProjects
         .list(&mut tx, Visibility::IncludeDeleted)
         .await?

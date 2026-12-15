@@ -20,6 +20,7 @@ use obsr_db::source::packages::{Package, PackageMetaSpec};
 use obsr_db::source::prjconf::{NewProjectConfig, ProjectConfigRevision};
 use obsr_db::source::project_services::{NewProjectService, ProjectServiceRevision};
 use obsr_db::source::projects::{Project, ProjectMetaSpec};
+use obsr_model::service::ServiceMark;
 use obsr_model::types::{
     FileName, LinkRev, Login, Md5, PackageName, ProjectName, Rev, RevSpec, Sha256,
 };
@@ -464,11 +465,15 @@ pub trait SourceService: Send + Sync {
         package: &'a PackageName,
     ) -> SourceFuture<'a, ()>;
     /// Commits the current successful service output as ordinary source files.
+    ///
+    /// Pass the observed `expected_mark` along with the expected revision to
+    /// prevent merging a different run after deleting and recreating the package.
     fn merge_service<'a>(
         &'a self,
         project: &'a ProjectName,
         package: &'a PackageName,
         options: CommitOptions<'a>,
+        expected_mark: Option<&'a ServiceMark>,
         access: &'a dyn ServiceAccess,
     ) -> SourceFuture<'a, Revision>;
     /// Returns build log text when the latest committed source service or link fails.
@@ -513,6 +518,8 @@ pub trait SourceService: Send + Sync {
         request: BlobRead<'a>,
     ) -> SourceFuture<'a, Option<Bytes>>;
     /// Uploads a file without buffering its contents in the facade.
+    ///
+    /// A numbered commit may not queue inherited services that require authorization.
     fn upload_file<'a>(
         &'a self,
         project: &'a ProjectName,
@@ -520,7 +527,18 @@ pub trait SourceService: Send + Sync {
         request: UploadFile<'a>,
         body: SourceStream,
     ) -> SourceFuture<'a, FileUpload>;
+    /// Uploads a file and authorizes inherited service dependencies before a numbered commit.
+    fn upload_file_authorized<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        package: &'a PackageName,
+        request: UploadFile<'a>,
+        body: SourceStream,
+        access: &'a dyn ServiceAccess,
+    ) -> SourceFuture<'a, FileUpload>;
     /// Removes a file from the upload tree or commits the deletion.
+    ///
+    /// A numbered commit may not queue inherited services that require authorization.
     fn delete_file<'a>(
         &'a self,
         project: &'a ProjectName,
@@ -529,19 +547,51 @@ pub trait SourceService: Send + Sync {
         target: CommitTarget,
         options: CommitOptions<'a>,
     ) -> SourceFuture<'a, Directory>;
+    /// Deletes a file, checking the resulting service dependencies before a numbered commit.
+    fn delete_file_authorized<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        package: &'a PackageName,
+        name: &'a FileName,
+        target: CommitTarget,
+        options: CommitOptions<'a>,
+        access: &'a dyn ServiceAccess,
+    ) -> SourceFuture<'a, Directory>;
     /// Submits a complete file list and returns a directory (including `error="missing"`).
+    ///
+    /// A numbered commit may not queue inherited services that require authorization.
     fn commit_filelist<'a>(
         &'a self,
         project: &'a ProjectName,
         package: &'a PackageName,
         request: FileListCommit<'a>,
     ) -> SourceFuture<'a, Directory>;
+    /// Authorizes dependencies of the submitted file list and any upload committed with it.
+    ///
+    /// Missing-file negotiation does not commit either tree.
+    fn commit_filelist_authorized<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        package: &'a PackageName,
+        request: FileListCommit<'a>,
+        access: &'a dyn ServiceAccess,
+    ) -> SourceFuture<'a, Directory>;
     /// Commits the staged upload tree as a revision.
+    ///
+    /// A numbered commit may not queue inherited services that require authorization.
     fn commit_upload<'a>(
         &'a self,
         project: &'a ProjectName,
         package: &'a PackageName,
         options: CommitOptions<'a>,
+    ) -> SourceFuture<'a, Directory>;
+    /// Authorizes dependencies of the staged upload tree before committing it.
+    fn commit_upload_authorized<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        package: &'a PackageName,
+        options: CommitOptions<'a>,
+        access: &'a dyn ServiceAccess,
     ) -> SourceFuture<'a, Directory>;
     /// Discards the staged source tree without affecting committed history.
     fn delete_upload<'a>(

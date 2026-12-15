@@ -343,7 +343,12 @@ impl From<ClientError> for SourceServiceError {
                 let kind = match http.status() {
                     StatusCode::NOT_FOUND => NotFound,
                     StatusCode::CONFLICT => Conflict,
-                    StatusCode::FORBIDDEN if body.error == "source_access_no_permission" => {
+                    StatusCode::FORBIDDEN
+                        if matches!(
+                            body.error.as_str(),
+                            "source_access_no_permission" | "service_authorization_required"
+                        ) =>
+                    {
                         Forbidden
                     }
                     StatusCode::NOT_IMPLEMENTED => Unsupported,

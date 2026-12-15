@@ -365,6 +365,27 @@ pub struct ServicePlanPreview {
     pub head: Option<Rev>,
 }
 
+/// Authorization snapshot of an ordinary commit, including its staged predecessor.
+pub const OBSR_SERVICE_PLAN: &str = "obsr-service-plan";
+
+/// Preview of the numbered revisions that a package operation would enqueue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum CommitPreview {
+    /// The caller must check all listed resources before returning the fingerprint.
+    Ready {
+        /// Ordered dependencies of staged and requested revisions.
+        authorization: Vec<ServiceTarget>,
+        /// Binds both file sets and the inherited inputs to one package incarnation.
+        fingerprint: Sha256,
+    },
+    /// Negotiation is incomplete. No candidate revision can be authorized yet.
+    Missing {
+        /// Files that must be supplied before trying again.
+        entries: Vec<CommitEntry>,
+    },
+}
+
 /// Request to update a package's source files.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PackageCommitRequest {

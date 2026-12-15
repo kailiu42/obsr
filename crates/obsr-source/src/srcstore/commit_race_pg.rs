@@ -1,3 +1,6 @@
+use std::pin::pin;
+use std::time::Duration;
+
 use axum::body::{Body, to_bytes};
 use axum::response::IntoResponse as _;
 use obsr_db::source::packages::Package;
@@ -480,6 +483,124 @@ async fn stale_revision_takes_precedence_over_a_pending_upload() {
     fixture.close().await;
 }
 
+#[tokio::test]
+async fn same_project_link_target_cannot_change_between_recheck_and_enqueue() {
+    let fixture = Fixture::start().await;
+    let project = fixture.project("CommitRace", None).await;
+    let target = TestPackage::new(&fixture, &project, "target").await;
+    let old_base = target.upload("base.txt", b"old linked sources").await;
+    let old_md5 = old_base.md5.clone();
+    target.commit(vec![old_base]).await;
+    let new_base = target.upload("base.txt", b"new linked sources").await;
+    let target_change = target.change(CommitFiles::Full(vec![new_base.clone()]));
+    let target_draft = target.draft(&target_change).await;
+
+    let source = TestPackage::new(&fixture, &project, "source").await;
+    let link = source.upload("_link", br#"<link package="target"/>"#).await;
+    let service = source
+        .upload(
+            "_service",
+            br#"<services><service name="set_version"/></services>"#,
+        )
+        .await;
+    let change = source.change(CommitFiles::Full(vec![link, service]));
+    let Draft {
+        entries, prepared, ..
+    } = source.draft(&change).await;
+    let prepared = prepared.expect("prepare the linked revision");
+    let scan = &prepared
+        .current
+        .service
+        .as_ref()
+        .expect("scan the linked service inputs")
+        .scan;
+
+    {
+        // Split A's apply at the recheck so that B attempts to publish its new
+        // HEAD on a second connection before A has inserted or queued anything.
+        let mut tx = fixture.state.db().pool().begin().await.expect("begin A");
+        assert!(
+            Scan::lock_projects(&mut tx, project.id, source.package.id, [scan])
+                .await
+                .expect("lock the scanned dependencies"),
+            "the scanned packages are still live"
+        );
+        let head = PgSources
+            .lock_for_commit(&mut tx, source.package.id)
+            .await
+            .expect("lock A for commit");
+        assert!(
+            scan.is_current(&mut tx).await.expect("recheck A's inputs"),
+            "B has not yet changed the linked input"
+        );
+        let mut write_target = pin!(target.apply(&target_change, target_draft, OPTIMISTIC));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), &mut write_target)
+                .await
+                .is_err(),
+            "B completed while A held its checked service inputs but had not enqueued"
+        );
+        change
+            .insert(
+                &mut tx,
+                source.package.id,
+                head.as_ref(),
+                (entries, prepared.current, None),
+                None,
+            )
+            .await
+            .expect("insert A's linked revision and enqueue its service");
+        tx.commit().await.expect("publish A's revision and run");
+
+        let response = tokio::time::timeout(Duration::from_secs(5), write_target)
+            .await
+            .expect("B resumes after A commits")
+            .expect("apply B");
+        target.assert_commit(response, 2, &[&new_base]).await;
+    }
+
+    let mut conn = source.conn().await;
+    let run = services::get(
+        &mut conn,
+        RunSelector::Revision(source.package.id, Rev::new(1)),
+    )
+    .await
+    .expect("read A's service run")
+    .expect("A's service run was enqueued");
+    assert_eq!(
+        run.state,
+        RunState::Pending,
+        "A's run is ready for a worker"
+    );
+    let input = PgSources
+        .get_tree(
+            &mut conn,
+            source.package.id,
+            &plan::service_input_key(&run.mark),
+        )
+        .await
+        .expect("read the frozen service input")
+        .expect("the linked service has a frozen input tree");
+    let expanded = plan::marker(&input, PseudoEntry::LxService)
+        .expect("the run references the pre-service expansion")
+        .clone()
+        .into();
+    let tree = PgSources
+        .get_tree(&mut conn, source.package.id, &expanded)
+        .await
+        .expect("read the expansion referenced by the run")
+        .expect("the expansion is available");
+    assert!(
+        tree.iter().any(|entry| matches!(
+            entry,
+            TreeEntry::File { name, md5, .. } if name.as_str() == "base.txt" && md5 == &old_md5
+        )),
+        "the enqueued run must use B's old contents, not its new HEAD"
+    );
+    drop(conn);
+    fixture.close().await;
+}
+
 struct TestPackage<'a> {
     fixture: &'a Fixture,
     project: &'a Project,
@@ -501,6 +622,7 @@ impl<'a> TestPackage<'a> {
     fn change(&self, files: CommitFiles) -> Commit<'_> {
         Commit {
             state: &self.fixture.state,
+            authorization: Authorization::Local,
             project: &self.project.name,
             package: &self.package.name,
             request: CommitRequest {

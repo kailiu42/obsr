@@ -43,6 +43,85 @@ const NEW_OUTPUT: &[u8] = b"later generated result\n";
 const GENERATED: &str = "_service:set_version:generated.txt";
 
 #[tokio::test]
+async fn ordinary_commit_fences_both_new_and_autocommitted_links() {
+    use obsr_storage_client::v1::CommitPreview;
+
+    let f = Fixture::start().await;
+    let pkg = &f.package;
+    let base = f.create_project("Upstream").await;
+    let staged = f.create_package(&base, "staged").await;
+    let final_target = f.create_package(&base, "requested").await;
+    for target in [&staged, &final_target] {
+        let file = f.put(target, "base.txt", SOURCE).await;
+        f.checked_in(target, CommitFiles::Full(vec![file]), Rev::new(1))
+            .await;
+    }
+    f.definition(&base, &service_xml("one", "serveronly")).await;
+    let previous = f
+        .put(
+            pkg,
+            "_link",
+            br#"<link project="Upstream" package="staged"/>"#,
+        )
+        .await;
+    let proposed = f
+        .put(
+            pkg,
+            "_link",
+            br#"<link project="Upstream" package="requested"/>"#,
+        )
+        .await;
+    let first = request(CommitFiles::Full(vec![proposed]), CommitTarget::Revision);
+    let baseline = f.outbox().await;
+    f.commit(pkg, &first).await.expect(StatusCode::FORBIDDEN);
+    let CommitPreview::Ready {
+        fingerprint: before_upload,
+        ..
+    } = f.preview_commit(pkg, &first).await
+    else {
+        panic!("complete first revision");
+    };
+    f.commit(
+        pkg,
+        &request(CommitFiles::Full(vec![previous]), CommitTarget::Upload),
+    )
+    .await
+    .expect(StatusCode::OK);
+    let upload = f.upload_tree(pkg).await.expect("stored upload");
+    f.commit_with_plan(pkg, &first, &before_upload)
+        .await
+        .expect(StatusCode::CONFLICT);
+    let CommitPreview::Ready {
+        authorization,
+        fingerprint,
+    } = f.preview_commit(pkg, &first).await
+    else {
+        panic!("complete autocommit pair");
+    };
+    let targets: Vec<_> = authorization
+        .iter()
+        .filter(|hop| hop.project == base.name)
+        .filter_map(|hop| hop.package.as_ref())
+        .collect();
+    assert_eq!(targets, [&staged.name, &final_target.name]);
+    f.definition(&base, &service_xml("two", "serveronly")).await;
+    f.commit_with_plan(pkg, &first, &fingerprint)
+        .await
+        .expect(StatusCode::CONFLICT);
+    assert_eq!(f.upload_tree(pkg).await, Some(upload));
+    assert!(f.history(pkg).await.is_empty());
+    assert_eq!(f.outbox().await, baseline);
+    assert!(
+        f.queue()
+            .claim(QUEUE, 1, LEASE, RUNNER)
+            .await
+            .expect("queue")
+            .is_empty()
+    );
+    f.close().await;
+}
+
+#[tokio::test]
 async fn upload_negotiation_and_rejection_do_not_publish_runs_but_autocommit_does() {
     let f = Fixture::start().await;
     let pkg = &f.package;
@@ -213,6 +292,9 @@ async fn inheritance_deduplicates_cycles_and_freezes_linked_input_and_project_ve
 
     f.link_projects(&f.project, &[&linked_project]).await;
     f.link_projects(&linked_project, &[&common]).await;
+    for project in [&linked_project, &common, &service_project] {
+        f.create_package(project, pkg.name.as_str()).await;
+    }
     let local = f.definition(&f.project,
         r#"<services><service name="set_version"><param name="version">local</param></service><link project="Services"/><link project="Common"/></services>"#,
     ).await;
@@ -368,6 +450,163 @@ async fn inheritance_deduplicates_cycles_and_freezes_linked_input_and_project_ve
         replay.xsrcmd5, expanded.xsrcmd5,
         "the final linked tree is addressable by checksum"
     );
+    f.close().await;
+}
+
+#[tokio::test]
+async fn project_link_inherits_a_package_resolvable_through_project_links() {
+    let f = Fixture::start().await;
+    let pkg = &f.package;
+    let linked = f.create_project("Linked").await;
+    let origin = f.create_project("Origin").await;
+    f.create_package(&origin, pkg.name.as_str()).await;
+    f.link_projects(&f.project, &[&linked]).await;
+    f.link_projects(&linked, &[&origin]).await;
+    let linked_def = f
+        .definition(&linked, &service_xml("linked", "trylocal"))
+        .await;
+    let origin_def = f
+        .definition(&origin, &service_xml("origin", "trylocal"))
+        .await;
+    let preview = f.preview(pkg).await;
+    assert!(
+        preview
+            .authorization
+            .iter()
+            .any(|target| { target.project == linked.name && target.package.is_none() })
+    );
+    assert!(preview.authorization.iter().any(|target| {
+        target.project == origin.name && target.package.as_ref() == Some(&pkg.name)
+    }));
+    let source = f.put(pkg, "source.txt", SOURCE).await;
+    f.checked_in(pkg, CommitFiles::Full(vec![source]), Rev::new(1))
+        .await;
+    assert_eq!(
+        f.run(pkg, Rev::new(1)).await.projects,
+        [linked_def, origin_def].map(|row| ProjectVersion {
+            project_id: row.project_id,
+            rev: row.rev,
+        })
+    );
+    f.close().await;
+}
+
+#[tokio::test]
+async fn missing_project_link_packages_do_not_inherit_services_and_fence_creation() {
+    let f = Fixture::start().await;
+    let pkg = &f.package;
+    let metadata = f.create_project("MetadataLink").await;
+    let service = f.create_project("ServiceLink").await;
+    let fallback = f.create_project("Fallback").await;
+    f.link_projects(&f.project, &[&metadata]).await;
+    f.link_projects(&metadata, &[&fallback]).await;
+    f.definition(
+        &f.project,
+        r#"<services><link project="ServiceLink"/></services>"#,
+    )
+    .await;
+    for project in [&metadata, &service, &fallback] {
+        f.definition(project, &service_xml("not-inherited", "trylocal"))
+            .await;
+    }
+    let source = f.put(pkg, "source.txt", SOURCE).await;
+    f.checked_in(pkg, CommitFiles::Full(vec![source]), Rev::new(1))
+        .await;
+    assert!(
+        f.find_run(RunSelector::Revision(pkg.id, Rev::new(1)))
+            .await
+            .is_none()
+    );
+
+    let preview = f.preview(pkg).await;
+    assert!(preview.project_plan.steps().is_empty());
+    assert!(
+        preview
+            .authorization
+            .iter()
+            .all(|target| target.package.is_none())
+    );
+    f.create_package(&fallback, pkg.name.as_str()).await;
+    let mut stale = request(
+        CommitFiles::RerunServices {
+            plan: preview.fingerprint,
+        },
+        CommitTarget::Revision,
+    );
+    stale.expected_rev = Some(Rev::new(1));
+    f.commit(pkg, &stale).await.expect(StatusCode::CONFLICT);
+    assert_eq!(f.history(pkg).await.len(), 1);
+    f.close().await;
+}
+
+#[tokio::test]
+async fn project_inheritance_follows_the_package_links_of_the_selected_revision() {
+    let f = Fixture::start().await;
+    let pkg = &f.package;
+    let linked = f.create_project("Linked").await;
+    let intermediate = f.create_project("Intermediate").await;
+    let old = f.create_project("Old").await;
+    let new = f.create_project("New").await;
+    let linked_pkg = f.create_package(&linked, pkg.name.as_str()).await;
+    let intermediate_pkg = f.create_package(&intermediate, "base").await;
+    f.create_package(&old, "base").await;
+    f.create_package(&new, "base").await;
+    for (project, content, rev) in [
+        (&old, br#"<link project="Old"/>"#.as_slice(), Rev::new(1)),
+        (&new, br#"<link project="New"/>"#.as_slice(), Rev::new(2)),
+    ] {
+        let link = f.put(&intermediate_pkg, "_link", content).await;
+        f.checked_in(&intermediate_pkg, CommitFiles::Full(vec![link]), rev)
+            .await;
+        f.definition(project, &service_xml(project.name.as_str(), "trylocal"))
+            .await;
+    }
+    let link = f
+        .put(
+            &linked_pkg,
+            "_link",
+            br#"<link project="Intermediate" package="base" rev="1"/>"#,
+        )
+        .await;
+    f.checked_in(&linked_pkg, CommitFiles::Full(vec![link]), Rev::new(1))
+        .await;
+    f.link_projects(&f.project, &[&linked]).await;
+
+    let source = f.put(pkg, "source.txt", SOURCE).await;
+    f.checked_in(pkg, CommitFiles::Full(vec![source]), Rev::new(1))
+        .await;
+    let run = f.run(pkg, Rev::new(1)).await;
+    let [step] = run.plan.steps() else {
+        panic!("expected only the project reachable through the pinned revision");
+    };
+    assert_eq!(step.params[0].value, "Old");
+    let preview = f.preview(pkg).await;
+    assert!(preview.authorization.iter().any(|target| {
+        target.project == old.name
+            && target
+                .package
+                .as_ref()
+                .is_some_and(|p| p.as_str() == "base")
+    }));
+    assert!(
+        preview
+            .authorization
+            .iter()
+            .all(|target| target.project != new.name)
+    );
+
+    let source = f.put(&linked_pkg, "source.txt", SOURCE).await;
+    f.checked_in(&linked_pkg, CommitFiles::Full(vec![source]), Rev::new(2))
+        .await;
+    let mut stale = request(
+        CommitFiles::RerunServices {
+            plan: preview.fingerprint,
+        },
+        CommitTarget::Revision,
+    );
+    stale.expected_rev = Some(Rev::new(1));
+    f.commit(pkg, &stale).await.expect(StatusCode::CONFLICT);
+    assert_eq!(f.history(pkg).await.len(), 1);
     f.close().await;
 }
 
@@ -834,4 +1073,48 @@ fn archive(bytes: &[u8]) -> BTreeMap<&str, &[u8]> {
         );
         offset = align(start + size);
     }
+}
+
+#[tokio::test]
+async fn rerun_freezes_old_output_from_before_an_in_flight_revision() {
+    let f = Fixture::start().await;
+    let first = active_run(&f).await;
+    let first_path = attempt_path(&first, &f.claim(&first).await);
+    let first_input = f.manifest(&first_path).await.input;
+    let output = f
+        .output(&first_path, &first_input, "1/generated.txt", OUTPUT)
+        .await;
+    f.finish(&first_path, &first_input, success(vec![output]))
+        .await
+        .expect(StatusCode::NO_CONTENT);
+
+    rerun(&f, Rev::new(1)).await;
+    let second = f.run(&f.package, Rev::new(2)).await;
+    let second_path = attempt_path(&second, &f.claim(&second).await);
+    let second_input = f.manifest(&second_path).await.input;
+    rerun(&f, Rev::new(2)).await;
+
+    // Finishing revision 2 after revision 3 was enqueued must not change its archive.
+    let output = f
+        .output(&second_path, &second_input, "1/generated.txt", NEW_OUTPUT)
+        .await;
+    f.finish(&second_path, &second_input, success(vec![output]))
+        .await
+        .expect(StatusCode::NO_CONTENT);
+
+    let third = f.run(&f.package, Rev::new(3)).await;
+    let third_path = attempt_path(&third, &f.claim(&third).await);
+    let third_input = f.manifest(&third_path).await.input;
+    let reply = f.archive(&third_path, &third_input).await;
+    reply.expect(StatusCode::OK);
+    assert_eq!(
+        archive(&reply.body),
+        BTreeMap::from([
+            (".old/_service:set_version:generated.txt", OUTPUT),
+            ("_service", ACTIVE),
+            ("source.txt", SOURCE),
+        ]),
+        "revision 3 must contain revision 1's generated file only under .old/"
+    );
+    f.close().await;
 }

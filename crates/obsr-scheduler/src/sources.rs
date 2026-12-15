@@ -20,6 +20,7 @@ use obsr_buildrecipe::recipe::{
     PackageIncludes, RecipeContext, RecipeInfo, RecipeParser, RecipeType,
 };
 use obsr_buildrecipe::spec::MAX_INPUT_BYTES;
+use obsr_db::advisory;
 use obsr_db::build::scheduling::{
     PackageBuildInput, PackageBuildRevision, ProjectBuildInputs, SchedulingTarget,
     load_project_build_inputs,
@@ -27,7 +28,9 @@ use obsr_db::build::scheduling::{
 use obsr_db::source::meta::{FlagSpec, RepositoryPathKind};
 use obsr_db::source::packages::{PackageRepository as _, PgPackages};
 use obsr_db::source::prjconf::{PgProjectConfigs, ProjectConfigRepository as _};
-use obsr_db::source::projects::{LinkRevisionMode, PgProjects, ProjectRepository as _};
+use obsr_db::source::projects::{
+    LinkRevisionMode, PgProjects, ProjectError, ProjectRepository as _,
+};
 use obsr_db::source::revisions::{
     PgSources, PseudoEntry, SourceError as RevisionError, SourceRepository as _, TreeEntry,
 };
@@ -38,7 +41,7 @@ use obsr_model::types::{
 use obsr_model::xml::{self, Link};
 use obsr_storage_client::{
     StorageClient,
-    v1::{ExpandRequest, ExpandResponse, ExpandServiceState},
+    v1::{ExpandRequest, ExpandResponse, ExpandServiceState, LinkHop},
 };
 use sha2::{Digest as _, Sha256 as HashSha256};
 use sqlx::{PgPool, PgTransaction};
@@ -104,7 +107,7 @@ pub struct PreparedPackage {
     pub selected_file: Option<FileName>,
     /// Selected recipe, after parsing against this target's project config.
     pub recipe: Option<PreparedRecipe>,
-    source_package_id: Option<i64>,
+    source_ids: Option<SourceIds>,
     expansion: Option<Arc<ExpandResponse>>,
     source_error: Option<SourceError>,
     /// Recipe failure, evaluated after the build flag.
@@ -428,9 +431,16 @@ struct TargetContext<'a> {
 }
 
 struct ProjectSource<'a> {
+    id: i64,
     project: &'a ProjectName,
     origin: LinkOrigin,
     modes: &'a [LinkRevisionMode],
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SourceIds {
+    project: i64,
+    package: i64,
 }
 
 struct ResolvedSource {
@@ -443,8 +453,9 @@ struct ResolvedSource {
 /// Commit-time checks for the original revisions behind planned jobs.
 #[derive(Default)]
 pub(crate) struct JobSources<'a> {
+    origin_projects: BTreeSet<i64>,
     heads: BTreeMap<i64, Option<(Rev, &'a SrcMd5)>>,
-    missing: BTreeSet<(&'a ProjectName, &'a PackageName)>,
+    targets: BTreeMap<&'a ProjectName, BTreeMap<&'a PackageName, Option<i64>>>,
 }
 
 impl<'a> JobSources<'a> {
@@ -455,7 +466,79 @@ impl<'a> JobSources<'a> {
         Ok(())
     }
 
+    fn expect_target(&mut self, hop: &'a LinkHop) -> Result<()> {
+        if self
+            .targets
+            .entry(&hop.project)
+            .or_default()
+            .insert(&hop.package, hop.package_id)
+            .is_some_and(|old| old != hop.package_id)
+        {
+            return Err(CheckConflict::new(ConflictCause::Source).into());
+        }
+        if let Some(id) = hop.package_id {
+            self.expect_head(id, hop.rev.map(|rev| (rev, &hop.srcmd5)))?;
+        }
+        Ok(())
+    }
+
     pub(crate) async fn lock(self, tx: &mut PgTransaction<'_>) -> Result<()> {
+        let mut projects = self.origin_projects;
+        let mut missing = Vec::new();
+        for (name, packages) in self.targets {
+            let mut project = PgProjects.get_by_name(tx, name).await?;
+            if project.is_none() && packages.values().any(Option::is_none) {
+                // No row to lock: serialize with creation and restore by
+                // project name, before taking any project or package row locks.
+                advisory::xact_lock(tx, "source-project-name", name.as_str()).await?;
+                project = PgProjects.get_by_name(tx, name).await?;
+            }
+            let Some(project) = project else {
+                if packages.values().any(Option::is_some) {
+                    return Err(CheckConflict::new(ConflictCause::Source).into());
+                }
+                continue;
+            };
+            projects.insert(project.id);
+            for (name, id) in packages {
+                if let Some(id) = id {
+                    // Tie the expected package ID to this project incarnation
+                    // before locking projects in ID order.
+                    if PgPackages
+                        .get_by_name(tx, project.id, name)
+                        .await?
+                        .is_none_or(|package| package.id != id)
+                    {
+                        return Err(CheckConflict::new(ConflictCause::Source).into());
+                    }
+                } else {
+                    missing.push((project.id, name));
+                }
+            }
+        }
+        if projects.len() > 1 || !missing.is_empty() {
+            // Package writes acquire the parent first. Lock all parents in
+            // order before any package; the stronger project lock also
+            // conflicts with the parent share lock used by create and restore.
+            for id in projects {
+                match PgProjects.lock(tx, id).await {
+                    Ok(_) => {}
+                    Err(ProjectError::NotFound) => {
+                        return Err(CheckConflict::new(ConflictCause::Source).into());
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
+        for (project_id, name) in missing {
+            if PgPackages
+                .get_by_name(tx, project_id, name)
+                .await?
+                .is_some()
+            {
+                return Err(CheckConflict::new(ConflictCause::Source).into());
+            }
+        }
         // Source commits and service settlement use the same package lock.
         // Acquire in stable order when independent targets share sources.
         for (id, expected) in self.heads {
@@ -466,18 +549,6 @@ impl<'a> JobSources<'a> {
                 result => result?,
             };
             if live.as_ref().map(|rev| (rev.rev, &rev.srcmd5)) != expected {
-                return Err(CheckConflict::new(ConflictCause::Source).into());
-            }
-        }
-        // `missingok` floating links are allowed to resolve to no package.
-        // If it has since appeared, retry with its live identity.
-        for (project, package) in self.missing {
-            if let Some(project) = PgProjects.get_by_name(tx, project).await?
-                && PgPackages
-                    .get_by_name(tx, project.id, package)
-                    .await?
-                    .is_some()
-            {
                 return Err(CheckConflict::new(ConflictCause::Source).into());
             }
         }
@@ -689,7 +760,7 @@ impl Sources {
                     file: upload.filename,
                     info: Arc::new(info),
                 }),
-                source_package_id: None,
+                source_ids: None,
                 expansion: None,
                 source_error: None,
                 error: None,
@@ -774,6 +845,7 @@ impl Sources {
                 LinkOrigin::Indirect
             };
             let origin = ProjectSource {
+                id: project_id,
                 project: &project.project,
                 origin,
                 modes: &modes,
@@ -878,7 +950,10 @@ impl Sources {
                 constraintsmd5: None,
                 selected_file: None,
                 recipe: None,
-                source_package_id: Some(package_id),
+                source_ids: Some(SourceIds {
+                    project: origin.id,
+                    package: package_id,
+                }),
                 expansion: None,
                 source_error: None,
                 error: None,
@@ -1196,19 +1271,20 @@ impl Sources {
         let mut sources = JobSources::default();
         let mut seen = BTreeSet::new();
         for (name, package) in jobs {
-            let id = package
-                .source_package_id
+            let ids = package
+                .source_ids
                 .context("missing scheduled source package")?;
-            if !seen.insert(id) {
+            if !seen.insert(ids.package) {
                 continue;
             }
+            sources.origin_projects.insert(ids.project);
             let revision = package
                 .revision
                 .as_ref()
                 .context("missing scheduled source revision")?;
             // The original tree digest includes its service mark; a
             // successful result for that mark is immutable.
-            sources.expect_head(id, Some((revision.rev, &revision.srcmd5)))?;
+            sources.expect_head(ids.package, Some((revision.rev, &revision.srcmd5)))?;
             let Some(expansion) = &package.expansion else {
                 continue;
             };
@@ -1227,12 +1303,12 @@ impl Sources {
                 self.invalidate_links();
                 return Err(CheckConflict::new(ConflictCause::Source).into());
             }
-            for hop in expansion.hops.iter().filter(|hop| hop.floating) {
-                if let Some(id) = hop.package_id {
-                    sources.expect_head(id, hop.rev.map(|rev| (rev, &hop.srcmd5)))?;
-                } else {
-                    sources.missing.insert((&hop.project, &hop.package));
-                }
+            for hop in expansion
+                .hops
+                .iter()
+                .filter(|hop| hop.floating || hop.package_id.is_none())
+            {
+                sources.expect_target(hop)?;
             }
         }
         Ok(sources)

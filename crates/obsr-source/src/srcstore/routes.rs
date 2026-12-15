@@ -59,6 +59,10 @@ pub fn router(state: SrcstoreState) -> Router {
             post(commit::commit).layer(DefaultBodyLimit::max(MAX_PACKAGE_JSON_BYTES)),
         )
         .route(
+            obsr_storage_client::routes::SOURCE_COMMIT_PREVIEW_PATH,
+            post(commit::preview).layer(DefaultBodyLimit::max(MAX_PACKAGE_JSON_BYTES)),
+        )
+        .route(
             SOURCE_EXPAND_PATH,
             post(expand::expand).layer(DefaultBodyLimit::max(MAX_PACKAGE_JSON_BYTES)),
         )

@@ -8,13 +8,18 @@ use std::{
     collections::BTreeSet,
     io::Write as _,
     sync::atomic::{AtomicUsize, Ordering},
+    time::Duration,
 };
 
 use anyhow::{Context, Result};
 use common::{ARCH, Fixture, NEW_SOURCE, OLD_SOURCE, REPO};
 use obsr_db::sign::{NewSigningKey, PgSigningKeys, SigningKeyRepository, WrappedSecret};
+use obsr_db::source::{
+    packages::{PackageRepository as _, PgPackages},
+    revisions::{NewRevision, PgSources, SourceRepository as _},
+};
 use obsr_model::{
-    types::{MultibuildName, PackageCode, SrcMd5},
+    types::{MultibuildName, PackageCode, Rev, SrcMd5},
     xml::{self, BuildInfo, buildinfo::BuildDependency},
 };
 use obsr_scheduler::conflict::{CheckConflict, ConflictCause};
@@ -23,6 +28,7 @@ use obsr_storage_client::buildinfo::{
     proto::{GetBuildInfoRequest, get_build_info_request::Subject},
 };
 use serde_json::json;
+use sqlx::PgTransaction;
 use tonic::{Code, Status};
 use wiremock::{
     Mock, ResponseTemplate,
@@ -769,8 +775,11 @@ projects:
     packages:
       app:
         files:
-          _link: '<link package="upstream"/>'
+          _link: '<link project="Upstream" package="upstream"/>'
           app.spec: "Name: app\nVersion: 1\nRelease: 1\n"
+  Upstream:
+    config: "Type: spec"
+    packages:
       upstream:
         files:
           README: "No upstream recipe"
@@ -785,25 +794,42 @@ projects:
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "xsrcmd5": digest,
                 "hops": [{
-                    "project": "Links", "package": "upstream", "package_id": package_id,
+                    "project": "Upstream", "package": "upstream", "package_id": package_id,
                     "srcmd5": digest, "rev": rev, "floating": true, "missingok": false
                 }]
             })))
             .expect(2)
     };
     // The remote expansion can agree with itself and still race the actual
-    // latest target revision. Refuse to insert a job for that stale snapshot.
-    f.change_source("Links", "upstream").await?;
+    // target revision. Commit the writer only once the scheduler is blocked.
+    let mut writer = f.pool().begin().await?;
+    let old = OLD_SOURCE.parse()?;
+    let new = NEW_SOURCE.parse()?;
+    let tree = PgSources
+        .get_tree(&mut writer, package_id, &old)
+        .await?
+        .context("missing upstream source tree")?;
+    PgSources
+        .put_tree(&mut writer, package_id, &new, &tree)
+        .await?;
+    PgSources
+        .insert_revision(
+            &mut writer,
+            package_id,
+            NewRevision {
+                rev: Rev::new(2),
+                vrev: None,
+                srcmd5: &new,
+                version: None,
+                user_login: &"scenario".parse()?,
+                comment: None,
+                request_id: None,
+            },
+            Some(Rev::new(1)),
+        )
+        .await?;
     let stale = serving(1, OLD_SOURCE).mount_as_scoped(&f.server).await;
-    let error = f
-        .check("Links")
-        .await
-        .err()
-        .context("stale floating source must not queue")?;
-    assert!(
-        matches!(error.downcast_ref::<CheckConflict>(), Some(conflict) if conflict.cause == ConflictCause::Source)
-    );
-    assert_eq!(f.job_count("Links").await?, 0);
+    assert_enqueue_source_conflict(&mut f, writer).await?;
     drop(stale);
 
     let requests = AtomicUsize::new(0);
@@ -813,7 +839,7 @@ projects:
             ResponseTemplate::new(200).set_body_json(json!({
                 "xsrcmd5": if first { OLD_SOURCE } else { NEW_SOURCE },
                 "hops": [{
-                    "project": "Links", "package": "upstream", "package_id": package_id,
+                    "project": "Upstream", "package": "upstream", "package_id": package_id,
                     "srcmd5": NEW_SOURCE, "rev": 2, "floating": true, "missingok": false
                 }]
             }))
@@ -835,6 +861,84 @@ projects:
     serving(2, NEW_SOURCE).mount(&f.server).await;
     assert_eq!(f.check("Links").await?.created, 1);
     f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn enqueue_waits_for_creation_of_a_missingok_target() -> Result<()> {
+    let mut f = Fixture::start_inline(
+        r#"
+projects:
+  Links:
+    config: "Type: spec"
+    packages:
+      app:
+        files:
+          _link: '<link package="upstream" missingok="true"/>'
+          app.spec: "Name: app\nVersion: 1\nRelease: 1\n"
+"#,
+    )
+    .await?;
+    let serving = |package_id: Option<i64>| {
+        Mock::given(path("/v1/package/Links/app/expand"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "xsrcmd5": OLD_SOURCE,
+                "hops": [{
+                    "project": "Links", "package": "upstream", "package_id": package_id,
+                    "srcmd5": "d41d8cd98f00b204e9800998ecf8427e",
+                    "floating": true, "missingok": true
+                }]
+            })))
+            .expect(2)
+    };
+    let mut writer = f.pool().begin().await?;
+    let created = PgPackages
+        .create(
+            &mut writer,
+            f.target("Links").project_id,
+            &"upstream".parse()?,
+        )
+        .await?;
+    let missing = serving(None).mount_as_scoped(&f.server).await;
+    assert_enqueue_source_conflict(&mut f, writer).await?;
+    drop(missing);
+
+    serving(Some(created.id)).mount(&f.server).await;
+    assert_eq!(f.check("Links").await?.created, 1);
+    f.close().await;
+    Ok(())
+}
+
+async fn assert_enqueue_source_conflict(
+    f: &mut Fixture,
+    mut writer: PgTransaction<'_>,
+) -> Result<()> {
+    let commit = async move {
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (
+                 SELECT 1 FROM pg_locks
+                 WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
+             )",
+        )
+        .fetch_one(&mut *writer)
+        .await?
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        writer.commit().await
+    };
+    let (check, commit) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(f.check("Links"), commit)
+    })
+    .await
+    .context("scheduler must wait for the source writer without deadlocking")?;
+    commit?;
+    let error = check.err().context("stale source must not queue")?;
+    assert!(
+        matches!(error.downcast_ref::<CheckConflict>(), Some(conflict) if conflict.cause == ConflictCause::Source),
+        "expected source conflict, got {error:#}"
+    );
+    assert_eq!(f.job_count("Links").await?, 0);
     Ok(())
 }
 

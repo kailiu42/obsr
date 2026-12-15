@@ -4,7 +4,7 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use futures_util::TryStreamExt as _;
 use md5::{Digest as _, Md5};
 use obsr_db::events::{self, NewEvent};
@@ -19,12 +19,14 @@ use obsr_db::source::services::{self, NewRun, RunSelector, RunState};
 use obsr_filestore::StoreError;
 use obsr_model::events::{EventPayload, SourceChange, SourceChangedV1};
 use obsr_model::service::ServiceMark;
-use obsr_model::types::{FileName, PackageName, ProjectName, Rev, SrcMd5, VRev};
+use obsr_model::types::{
+    FileName, PackageName, ProjectName, Rev, Sha256 as Fingerprint, SrcMd5, VRev,
+};
 use obsr_storage_client::server::auth::ServiceCaller;
 use obsr_storage_client::server::response::ApiError;
 use obsr_storage_client::v1::{
-    CommitEntry, CommitFiles, CommitTarget, ExpandRequest, PackageCommitRequest as CommitRequest,
-    PackageCommitResponse as CommitResponse,
+    CommitEntry, CommitFiles, CommitPreview, CommitTarget, ExpandRequest, OBSR_SERVICE_PLAN,
+    PackageCommitRequest as CommitRequest, PackageCommitResponse as CommitResponse,
 };
 use sha2::Sha256;
 use sqlx::{PgConnection, PgTransaction};
@@ -46,23 +48,78 @@ pub(super) async fn commit(
     _caller: ServiceCaller,
     State(state): State<SrcstoreState>,
     path: PackagePath,
+    headers: HeaderMap,
     request: Result<Json<CommitRequest>, JsonRejection>,
 ) -> Result<Json<CommitResponse>, ApiError> {
     let Path((project, package)) = path.map_err(invalid_path)?;
-    let Json(request) = request.map_err(|error| {
-        ApiError::new(
-            error.status(),
-            "invalid_commit",
-            "invalid source commit document",
-        )
-    })?;
+    let Json(request) = request.map_err(invalid_commit)?;
+    let authorization = match headers.get(OBSR_SERVICE_PLAN) {
+        None => Authorization::Local,
+        Some(header) => Authorization::Checked(
+            header
+                .to_str()
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| bad_request("invalid_commit", "invalid service plan fingerprint"))?,
+        ),
+    };
     let change = Commit {
         state: &state,
         project: &project,
         package: &package,
         request,
+        authorization,
     };
     change.run().await.map(Json)
+}
+
+fn invalid_commit(error: JsonRejection) -> ApiError {
+    ApiError::new(
+        error.status(),
+        "invalid_commit",
+        "invalid source commit document",
+    )
+}
+
+pub(super) async fn preview(
+    _caller: ServiceCaller,
+    State(state): State<SrcstoreState>,
+    path: PackagePath,
+    request: Result<Json<CommitRequest>, JsonRejection>,
+) -> Result<Json<CommitPreview>, ApiError> {
+    let Path((project, package)) = path.map_err(invalid_path)?;
+    let Json(request) = request.map_err(invalid_commit)?;
+    let change = Commit {
+        state: &state,
+        project: &project,
+        package: &package,
+        request,
+        authorization: Authorization::Preview,
+    };
+    let listed = change.validate()?;
+    let mut conn = state.db().pool().acquire().await.map_err(database_error)?;
+    let (project_id, package_id) = change.target(&mut conn).await?;
+    match change.draft(project_id, package_id, listed, conn).await? {
+        Err(CommitResponse::Missing { entries }) => Ok(Json(CommitPreview::Missing { entries })),
+        Err(_) => unreachable!("draft only negotiates missing files"),
+        Ok(draft) => {
+            let prepared = draft.prepared.as_ref().expect("numbered commit");
+            let authorization = prepared
+                .services()
+                .flat_map(|service| service.scan.authorization().iter().cloned())
+                .collect();
+            Ok(Json(CommitPreview::Ready {
+                authorization,
+                fingerprint: draft.fingerprint(package_id, prepared)?,
+            }))
+        }
+    }
+}
+
+enum Authorization {
+    Local,
+    Preview,
+    Checked(Fingerprint),
 }
 
 struct Commit<'a> {
@@ -70,6 +127,7 @@ struct Commit<'a> {
     project: &'a ProjectName,
     package: &'a PackageName,
     request: CommitRequest,
+    authorization: Authorization,
 }
 
 struct Seed {
@@ -176,6 +234,34 @@ fn verdict(
 }
 
 impl Draft {
+    // Bind each candidate independently, even when both use the same service
+    // controls. Exclude the timestamp-derived mark, which is assigned at commit.
+    fn fingerprint(&self, package_id: i64, prepared: &Prepared) -> Result<Fingerprint, ApiError> {
+        let mut hash = Sha256::new();
+        hash.update(
+            serde_json::to_vec(&(package_id, &self.head, &self.upload)).map_err(database_error)?,
+        );
+        let candidates = prepared
+            .staged
+            .as_ref()
+            .map(|(seed, entries)| (seed, entries))
+            .into_iter()
+            .chain([(&prepared.current, &self.entries)]);
+        for (seed, entries) in candidates {
+            let service = seed.service.as_ref().expect("numbered revision has a scan");
+            hash.update(service.scan.fingerprint(Some(package_id), None)?.as_str());
+            for entry in entries {
+                if let TreeEntry::File { name, sha256, .. } = entry {
+                    hash.update((name.as_str().len() as u64).to_be_bytes());
+                    hash.update(name.as_str());
+                    hash.update(sha256.as_str());
+                }
+            }
+            hash.update(0u64.to_be_bytes());
+        }
+        Ok(lower_hex(&hash.finalize()).try_into().expect("SHA-256 hex"))
+    }
+
     fn rev(&self) -> Option<Rev> {
         self.head.as_ref().map(|(rev, _)| *rev)
     }
@@ -194,7 +280,19 @@ fn has_link(tree: &[TreeEntry]) -> bool {
 }
 
 impl Commit<'_> {
-    async fn run(&self) -> Result<CommitResponse, ApiError> {
+    fn validate(&self) -> Result<&[CommitEntry], ApiError> {
+        if !matches!(self.authorization, Authorization::Local)
+            && (self.request.target != CommitTarget::Revision
+                || !matches!(
+                    self.request.files,
+                    CommitFiles::Full(_) | CommitFiles::Delta { .. } | CommitFiles::Upload
+                ))
+        {
+            return Err(bad_request(
+                "invalid_commit",
+                "expected an ordinary numbered commit",
+            ));
+        }
         let (listed, removed) = match &self.request.files {
             CommitFiles::Full(entries) => (entries.as_slice(), &[][..]),
             CommitFiles::Delta { put, delete } => (put.as_slice(), delete.as_slice()),
@@ -225,28 +323,37 @@ impl Commit<'_> {
             }
         };
         validate_names(listed, removed)?;
-        let pool = self.state.db().pool();
-        let mut conn = pool.acquire().await.map_err(database_error)?;
+        Ok(listed)
+    }
+
+    async fn target(&self, conn: &mut PgConnection) -> Result<(i64, i64), ApiError> {
         let project = PgProjects
-            .get_by_name(&mut conn, self.project)
+            .get_by_name(conn, self.project)
             .await
             .map_err(database_error)?;
         let project = self.state.require_owner(project)?;
         let package_id = PgPackages
-            .get_by_name(&mut conn, project.id, self.package)
+            .get_by_name(conn, project.id, self.package)
             .await
             .map_err(database_error)?
             .ok_or_else(|| not_found("package_not_found", "source package not found"))?
             .id;
+        Ok((project.id, package_id))
+    }
 
+    async fn run(&self) -> Result<CommitResponse, ApiError> {
+        let listed = self.validate()?;
+        let pool = self.state.db().pool();
+        let mut conn = pool.acquire().await.map_err(database_error)?;
+        let (project_id, package_id) = self.target(&mut conn).await?;
         // Retry against the same package identity, even if its name is reused.
         let mut attempt = 1;
         loop {
-            let draft = match self.draft(project.id, package_id, listed, conn).await? {
+            let draft = match self.draft(project_id, package_id, listed, conn).await? {
                 Ok(draft) => draft,
                 Err(missing) => return Ok(missing),
             };
-            if let Some(response) = self.apply(project.id, package_id, draft, attempt).await? {
+            if let Some(response) = self.apply(project_id, package_id, draft, attempt).await? {
                 return Ok(response);
             }
             attempt += 1;
@@ -351,6 +458,14 @@ impl Commit<'_> {
                 );
             }
             let (mut entries, mut prepared) = self.prepare(snapshot, upload.as_ref(), puts).await?;
+            // Full requests may list files in any order. The service mark
+            // sorts the write-side tree, so use that order for both previews
+            // and writes even when two candidates share a single scan.
+            if !matches!(self.authorization, Authorization::Local)
+                && !entries.is_sorted_by(|a, b| a.name() <= b.name())
+            {
+                entries.sort_unstable_by(|a, b| a.name().cmp(b.name()));
+            }
             let previous = head.as_ref().map(|(rev, _)| *rev);
             let mut current_previous = previous;
             if let Some((staged, staged_entries)) = &mut prepared.staged {
@@ -426,6 +541,7 @@ impl Commit<'_> {
         let linked = if let ServicePreparation::Revision(previous) = preparation
             && active
             && has_link(entries)
+            && !matches!(self.authorization, Authorization::Preview)
         {
             let mark = mark_service_tree(
                 self.project,
@@ -526,6 +642,7 @@ impl Commit<'_> {
             && !Scan::lock_projects(
                 &mut tx,
                 project_id,
+                package_id,
                 prepared
                     .services()
                     .chain(draft.guard.iter())
@@ -576,6 +693,29 @@ impl Commit<'_> {
             if let Some(guard) = &draft.guard {
                 self.check_service_guard(&mut tx, package_id, head.as_ref(), guard)
                     .await?;
+            } else if let Authorization::Checked(expected) = &self.authorization {
+                if draft.head.as_ref().map(|(rev, digest)| (*rev, digest))
+                    != locked_head.zip(digest)
+                    || draft.upload != upload
+                    || draft.fingerprint(package_id, prepared)? != *expected
+                {
+                    return Err(stale_service_plan());
+                }
+            } else if prepared.services().any(|seed| {
+                seed.active
+                    && seed.scan.authorization().iter().any(|target| {
+                        target.project != *self.project
+                            || target
+                                .package
+                                .as_ref()
+                                .is_some_and(|name| name != self.package)
+                    })
+            }) {
+                return Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "service_authorization_required",
+                    "inherited source services require authorization",
+                ));
             }
             let changed = digest != draft.digest();
             let locked_is_link = changed
@@ -1149,17 +1289,30 @@ async fn write_service_input(
     service: &ServiceSeed,
     mark: &ServiceMark,
 ) -> Result<(), ApiError> {
-    let old = if let Some(previous) = previous {
-        services::get(tx, RunSelector::Revision(package_id, previous))
+    let mut candidate = previous;
+    let old = loop {
+        let Some(rev) = candidate else {
+            break None;
+        };
+        let Some(run) = services::get(tx, RunSelector::Revision(package_id, rev))
             .await
             .map_err(database_error)?
-            .filter(|run| run.state == RunState::Succeeded)
-            .map(|run| TreeEntry::Pseudo {
-                kind: PseudoEntry::LService,
-                md5: run.mark.0,
-            })
-    } else {
-        None
+        else {
+            break None;
+        };
+        // Only an in-flight run leaves the preceding result eligible for reuse.
+        match run.state {
+            RunState::Pending | RunState::Running => {
+                candidate = (rev.get() > 1).then(|| Rev::new(rev.get() - 1));
+            }
+            RunState::Succeeded => {
+                break Some(TreeEntry::Pseudo {
+                    kind: PseudoEntry::LService,
+                    md5: run.mark.0,
+                });
+            }
+            RunState::Failed => break None,
+        }
     };
     let linked = service
         .linked
@@ -1364,6 +1517,7 @@ mod tests {
             .expect("discover services for the empty package");
         let change = Commit {
             state: &fixture.state,
+            authorization: Authorization::Local,
             project: &project.name,
             package: &package.name,
             request: CommitRequest {
