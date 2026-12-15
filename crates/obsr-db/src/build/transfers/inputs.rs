@@ -43,12 +43,18 @@ pub(super) async fn load(
     drop(live);
 
     // Committed transfers attest the exact live output rows, including any
-    // changes from re-signing. A direct build still needs its winning attempt.
+    // changes from re-signing. Direct builds need a matching proof before
+    // checking the winning attempt. Keep unmatched rows so they conflict.
     let builds = sqlx::query!(
         r#"WITH needs_build AS (
-               SELECT b.job_id, b.job_attempt, array_agg(sel.position - 1) AS positions
+               SELECT proof.job_id, proof.job_attempt, array_agg(sel.position - 1) AS positions
                FROM unnest($1::bigint[]) WITH ORDINALITY AS sel(id, position)
                JOIN binaries b ON b.id = sel.id
+               LEFT JOIN binary_provenance proof ON proof.binary_id = b.id
+                   AND proof.repository_id = b.repository_id AND proof.arch = b.arch
+                   AND proof.producer = b.package_name AND proof.package_id = $5
+                   AND proof.sha256 = b.sha256 AND proof.size = b.size
+                   AND proof.job_id = b.job_id AND proof.job_attempt = b.job_attempt
                WHERE NOT EXISTS (
                    SELECT FROM artifact_transfer_targets dst
                    JOIN artifact_transfers op ON op.id = dst.transfer_id
@@ -60,7 +66,7 @@ pub(super) async fn load(
                          'binary_id', b.id, 'filename', b.filename, 'sha256', b.sha256
                      ))
                )
-               GROUP BY b.job_id, b.job_attempt
+               GROUP BY proof.job_id, proof.job_attempt
            )
            SELECT n.positions AS "positions!", j.sign AS "sign?",
                   j.manifest AS "manifest?: Json<Vec<ResultFile>>",

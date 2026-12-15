@@ -9,6 +9,7 @@ use sqlx::{PgConnection, PgTransaction};
 use time::OffsetDateTime;
 
 use crate::error::constraint;
+use crate::search::projection::PublishedVersion;
 use crate::transitions::StateMachine;
 
 mod withdrawals;
@@ -85,6 +86,38 @@ pub struct PublishedRepo {
     pub served_empty: bool,
     /// Policy digest of the served snapshot. A snapshot without a digest uses the legacy RPM path.
     pub policy_digest: Option<Sha256>,
+}
+
+/// A live repository's served snapshot and the metadata captured with its pointer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ServingSnapshot {
+    /// Repository owning the snapshot.
+    pub repository_id: i64,
+    /// Repository shard that serves the snapshot.
+    pub repo_shard_id: i64,
+    /// Relative directory name of the served snapshot.
+    pub snapshot: String,
+    /// Publication row generation when the pointer was captured.
+    pub generation: i64,
+    /// Architecture index generations included at the time of the switch.
+    pub inputs: PublishInputs,
+    /// Whether the snapshot still being served was published as an empty repository.
+    pub served_empty: bool,
+    /// Policy digest recorded with the snapshot, or `None` for the legacy path.
+    pub policy_digest: Option<Sha256>,
+}
+
+impl ServingSnapshot {
+    /// Borrows the captured identity for a current-pointer recheck.
+    #[must_use]
+    pub fn version(&self) -> PublishedVersion<'_> {
+        PublishedVersion {
+            repository_id: self.repository_id,
+            generation: self.generation,
+            snapshot: &self.snapshot,
+        }
+    }
 }
 
 /// A prepared snapshot and the inputs it contains.
@@ -244,6 +277,61 @@ pub trait PublishedRepoRepository: Send + Sync {
 /// Stateless PostgreSQL implementation of [`PublishedRepoRepository`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PgPublishedRepos;
+
+impl PgPublishedRepos {
+    /// Lists currently served snapshots of live projects in ascending repository ID order.
+    ///
+    /// Start with `after_repository_id = 0`, then pass the last returned repository ID
+    /// as the exclusive cursor. An existing pointer counts even during publishing or
+    /// after a failure, and even if the repository serves no binaries or has no
+    /// configured architectures.
+    ///
+    /// Pages do not freeze publication state. After reading the sealed files, recheck each
+    /// captured pointer and generation with
+    /// [`PgSearchProjection::published_target`](crate::search::projection::PgSearchProjection::published_target)
+    /// and rescan if the version or its serving shard changed. Report files with missing
+    /// or conflicting evidence using their repository, snapshot and file identities.
+    /// Keep using the old publisher for withdrawals until retained files can be proven,
+    /// rebuilt and republished, or legitimately withdrawn. Drain old writers before
+    /// the final sweep and keep them stopped through cutover. Do not modify sealed trees.
+    ///
+    /// # Errors
+    ///
+    /// Returns database and stored-value decoding failures.
+    pub async fn serving_snapshots(
+        &self,
+        conn: &mut PgConnection,
+        after_repository_id: i64,
+        limit: u32,
+    ) -> Result<Vec<ServingSnapshot>, PublishError> {
+        sqlx::query!(
+            r#"SELECT pr.repository_id, p.repo_shard_id, pr.current_snapshot AS "snapshot!",
+                      pr.generation, pr.inputs, pr.served_empty, pr.policy_digest
+               FROM published_repos pr JOIN repositories r ON r.id = pr.repository_id
+               JOIN projects p ON p.id = r.project_id
+               WHERE pr.repository_id > $1 AND pr.current_snapshot IS NOT NULL
+                 AND p.deleted_at IS NULL
+               ORDER BY pr.repository_id LIMIT $2"#,
+            after_repository_id,
+            i64::from(limit),
+        )
+        .fetch_all(conn)
+        .await?
+        .into_iter()
+        .map(|row| {
+            Ok(ServingSnapshot {
+                repository_id: row.repository_id,
+                repo_shard_id: row.repo_shard_id,
+                snapshot: row.snapshot,
+                generation: row.generation,
+                inputs: serde_json::from_value(row.inputs)?,
+                served_empty: row.served_empty,
+                policy_digest: decode_policy_digest(row.policy_digest)?,
+            })
+        })
+        .collect()
+    }
+}
 
 impl PublishedRepoRepository for PgPublishedRepos {
     async fn get(
@@ -457,11 +545,14 @@ impl TryFrom<PublishedRepoRow> for PublishedRepo {
             published_at: row.published_at,
             inputs: serde_json::from_value(row.inputs)?,
             served_empty: row.served_empty,
-            policy_digest: row
-                .policy_digest
-                .map(Sha256::try_from)
-                .transpose()
-                .map_err(PublishError::InvalidPolicyDigest)?,
+            policy_digest: decode_policy_digest(row.policy_digest)?,
         })
     }
+}
+
+fn decode_policy_digest(digest: Option<String>) -> Result<Option<Sha256>, PublishError> {
+    digest
+        .map(Sha256::try_from)
+        .transpose()
+        .map_err(PublishError::InvalidPolicyDigest)
 }

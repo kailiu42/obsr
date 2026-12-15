@@ -4,6 +4,8 @@
 mod arch;
 #[path = "transfers/full.rs"]
 mod full;
+#[path = "transfers/provenance.rs"]
+mod provenance;
 
 use std::time::Duration;
 
@@ -121,6 +123,7 @@ impl Fixture {
         let file = rpm(RPM, origin);
         let (generation, binary_id) =
             index(&mut tx, source_repo, &producer, &file, FULL_NAME).await;
+        seed_provenance(&mut tx, package, &[binary_id]).await;
         tx.commit().await.expect("commit fixture");
 
         let plan = TransferPlan {
@@ -263,6 +266,25 @@ async fn index(
         .await
         .expect("select fixture binary for :full");
     (generation, binary_id)
+}
+
+async fn seed_provenance(tx: &mut PgTransaction<'_>, package_id: i64, binary_ids: &[i64]) {
+    sqlx::query(
+        "WITH producers AS (
+             INSERT INTO build_job_producers (job_id, package_id)
+             SELECT DISTINCT job_id, $2 FROM binaries WHERE id = ANY($1)
+         )
+         INSERT INTO binary_provenance (
+             binary_id, repository_id, arch, producer, package_id, job_id, job_attempt, sha256, size
+         )
+         SELECT id, repository_id, arch, package_name, $2, job_id, job_attempt, sha256, size
+         FROM binaries WHERE id = ANY($1)",
+    )
+    .bind(binary_ids)
+    .bind(package_id)
+    .execute(&mut **tx)
+    .await
+    .expect("attest the exact outputs of fixture builds");
 }
 
 fn receipts(plan: &TransferPlan, lease: &Lease) -> Vec<Receipt> {
@@ -755,6 +777,10 @@ async fn commit_rejects_stale_input_generation() {
 async fn assert_no_release_import(pool: &PgPool, fixture: &Fixture) {
     let unpublished: bool = sqlx::query_scalar(
         "SELECT NOT EXISTS (SELECT FROM packages WHERE project_id = $1 AND name = 'released-app')
+                AND NOT EXISTS (
+                    SELECT FROM source_revisions r JOIN packages p ON p.id = r.package_id
+                    WHERE p.project_id = $1
+                )
                 AND NOT EXISTS (SELECT FROM binaries WHERE repository_id IN ($2, $3))
                 AND NOT EXISTS (SELECT FROM binary_full_entries WHERE repository_id IN ($2, $3))",
     )

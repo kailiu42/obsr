@@ -1,0 +1,119 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT requested.position AS \"position!\", p.repository_id, p.arch, p.producer,\n                      p.package_id, p.job_id, p.job_attempt, p.sha256, p.size\n               FROM unnest($1::bigint[]) WITH ORDINALITY AS requested(id, position)\n               JOIN binary_provenance p ON p.binary_id = requested.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "position!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "repository_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "binary_provenance",
+            "name": "repository_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "arch",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "binary_provenance",
+            "name": "arch"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "producer",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "binary_provenance",
+            "name": "producer"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "package_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "binary_provenance",
+            "name": "package_id"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "job_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "binary_provenance",
+            "name": "job_id"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "job_attempt",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "binary_provenance",
+            "name": "job_attempt"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "sha256",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "binary_provenance",
+            "name": "sha256"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "size",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "binary_provenance",
+            "name": "size"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8Array"
+      ]
+    },
+    "nullable": [
+      null,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "c5ab1bce0c4a95df8560684d03dfc8a3d6496d3e5ef8b20e7e6a623af7961b3b"
+}

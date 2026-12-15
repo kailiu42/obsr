@@ -1,0 +1,101 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT pr.repository_id, p.repo_shard_id, pr.current_snapshot AS \"snapshot!\",\n                      pr.generation, pr.inputs, pr.served_empty, pr.policy_digest\n               FROM published_repos pr JOIN repositories r ON r.id = pr.repository_id\n               JOIN projects p ON p.id = r.project_id\n               WHERE pr.repository_id > $1 AND pr.current_snapshot IS NOT NULL\n                 AND p.deleted_at IS NULL\n               ORDER BY pr.repository_id LIMIT $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "repository_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "published_repos",
+            "name": "repository_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "repo_shard_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "projects",
+            "name": "repo_shard_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "snapshot!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "published_repos",
+            "name": "current_snapshot"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "generation",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "published_repos",
+            "name": "generation"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "inputs",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "published_repos",
+            "name": "inputs"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "served_empty",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "published_repos",
+            "name": "served_empty"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "policy_digest",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "published_repos",
+            "name": "policy_digest"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "f6e74968dab1f0278f4ff9ca463372a7bc59f751f76f1eaae7f07f46ee9250bc"
+}

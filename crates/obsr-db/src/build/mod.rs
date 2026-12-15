@@ -5,6 +5,7 @@ pub mod binaries;
 pub mod history;
 pub mod jobs;
 pub mod meta;
+pub mod provenance;
 pub mod prpa_state;
 pub mod scheduling;
 pub mod success_meta;
