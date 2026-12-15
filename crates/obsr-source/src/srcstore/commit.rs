@@ -12,11 +12,13 @@ use obsr_db::source::packages::{PackageRepository, PgPackages};
 use obsr_db::source::prjconf::{PgProjectConfigs, ProjectConfigRepository};
 use obsr_db::source::projects::{PgProjects, ProjectRepository};
 use obsr_db::source::revisions::{
-    NewRevision, PgSources, RevisionSelector, SourceError, SourceRepository, SourceRevision,
-    TreeEntry,
+    NewRevision, PgSources, PseudoEntry, RevisionSelector, SourceError, SourceRepository,
+    SourceRevision, TreeEntry,
 };
+use obsr_db::source::services::{self, NewRun, RunSelector, RunState};
 use obsr_filestore::StoreError;
 use obsr_model::events::{EventPayload, SourceChange, SourceChangedV1};
+use obsr_model::service::ServiceMark;
 use obsr_model::types::{FileName, PackageName, ProjectName, Rev, SrcMd5, VRev};
 use obsr_storage_client::server::auth::ServiceCaller;
 use obsr_storage_client::server::response::ApiError;
@@ -28,11 +30,12 @@ use sha2::Sha256;
 use sqlx::{PgConnection, PgTransaction};
 
 use super::SrcstoreState;
-use super::expand::expand_tree;
+use super::expand::{expand_service_draft, expand_tree};
+use super::plan::{self, Scan};
 use super::routes::{PackagePath, blob_path, invalid_path, lower_hex, store_error};
 use super::state::{database_error, not_found};
 use crate::commitinfo::{self, CommitInfo};
-use crate::manifest::tree_digest;
+use crate::manifest::{mark_service_tree, tree_digest};
 use crate::revision::next_vrev;
 
 #[cfg(test)]
@@ -72,6 +75,26 @@ struct Commit<'a> {
 struct Seed {
     info: CommitInfo,
     has_link: bool,
+    service: Option<Arc<ServiceSeed>>,
+}
+
+struct ServiceSeed {
+    scan: Scan,
+    active: bool,
+    controls: [Option<TreeEntry>; 2],
+    linked: Option<LinkedInput>,
+}
+
+enum ServicePreparation {
+    Guard,
+    Revision(Option<Rev>),
+}
+
+struct LinkedInput {
+    previous: Option<Rev>,
+    mark: ServiceMark,
+    digest: SrcMd5,
+    expanded: Option<SrcMd5>,
 }
 
 struct Snapshot {
@@ -88,6 +111,7 @@ struct Draft {
     entries: Vec<TreeEntry>,
     prepared: Option<Prepared>,
     expansion: Option<Expansion>,
+    guard: Option<Arc<ServiceSeed>>,
 }
 
 // A broken link was still attempted: its replacement is allowed without a floor.
@@ -97,13 +121,23 @@ struct Expansion {
 }
 
 struct Prepared {
-    staged: Option<Seed>,
+    staged: Option<(Seed, Vec<TreeEntry>)>,
     current: Seed,
 }
 
 impl Prepared {
     fn first(&self) -> &Seed {
-        self.staged.as_ref().unwrap_or(&self.current)
+        self.staged.as_ref().map_or(&self.current, |(seed, _)| seed)
+    }
+
+    fn services(&self) -> impl Iterator<Item = &Arc<ServiceSeed>> {
+        let current = self.current.service.as_ref();
+        self.staged
+            .as_ref()
+            .and_then(|(seed, _)| seed.service.as_ref())
+            .filter(|staged| current.is_none_or(|current| !Arc::ptr_eq(staged, current)))
+            .into_iter()
+            .chain(current)
     }
 }
 
@@ -164,6 +198,22 @@ impl Commit<'_> {
         let (listed, removed) = match &self.request.files {
             CommitFiles::Full(entries) => (entries.as_slice(), &[][..]),
             CommitFiles::Delta { put, delete } => (put.as_slice(), delete.as_slice()),
+            CommitFiles::RerunServices { .. } | CommitFiles::MergeServices { .. } => {
+                if self.request.target != CommitTarget::Revision
+                    || self.request.validate
+                    || self.request.expected_rev.is_none()
+                {
+                    return Err(bad_request(
+                        "invalid_commit",
+                        "source service commands require a numbered revision",
+                    ));
+                }
+                let put = match &self.request.files {
+                    CommitFiles::MergeServices { put, .. } => put.as_slice(),
+                    _ => &[],
+                };
+                (put, &[][..])
+            }
             CommitFiles::Upload | CommitFiles::DeleteUpload => {
                 if self.request.target != CommitTarget::Revision || self.request.validate {
                     return Err(bad_request(
@@ -235,8 +285,17 @@ impl Commit<'_> {
             (head, upload)
         };
         let head = head.map(|rev| (rev.rev, rev.srcmd5));
+        if matches!(
+            self.request.files,
+            CommitFiles::RerunServices { .. } | CommitFiles::MergeServices { .. }
+        ) {
+            self.check_expected(head.as_ref().map(|(rev, _)| *rev))?;
+            if upload.is_some() {
+                return Err(upload_pending());
+            }
+        }
         let head_digest = head.as_ref().map(|(_, digest)| digest);
-        let snapshot = self
+        let mut snapshot = self
             .snapshot(
                 &mut conn,
                 project_id,
@@ -279,12 +338,51 @@ impl Commit<'_> {
             return Ok(Err(CommitResponse::Missing { entries: missing }));
         }
 
+        let mut guard = None;
         let (entries, prepared) = if revision {
             self.check_expected(head.as_ref().map(|(rev, _)| *rev))?;
             if self.isolates_upload() && upload.is_some() {
                 return Err(upload_pending());
             }
-            let (entries, prepared) = self.prepare(snapshot, upload.as_ref(), puts).await?;
+            if matches!(self.request.files, CommitFiles::MergeServices { .. }) {
+                guard = Some(
+                    self.service_seed(package_id, &mut snapshot.old, ServicePreparation::Guard)
+                        .await?,
+                );
+            }
+            let (mut entries, mut prepared) = self.prepare(snapshot, upload.as_ref(), puts).await?;
+            let previous = head.as_ref().map(|(rev, _)| *rev);
+            let mut current_previous = previous;
+            if let Some((staged, staged_entries)) = &mut prepared.staged {
+                staged.service = Some(
+                    self.service_seed(
+                        package_id,
+                        staged_entries,
+                        ServicePreparation::Revision(previous),
+                    )
+                    .await?,
+                );
+                current_previous = Some(next_revision(previous)?);
+            }
+            prepared.current.service = match prepared
+                .staged
+                .as_ref()
+                .and_then(|(staged, _)| staged.service.as_ref())
+                .filter(|staged| staged.reusable_for(&entries))
+            {
+                Some(staged) => Some(Arc::clone(staged)),
+                None => Some(
+                    self.service_seed(
+                        package_id,
+                        &mut entries,
+                        ServicePreparation::Revision(current_previous),
+                    )
+                    .await?,
+                ),
+            };
+            if matches!(self.request.files, CommitFiles::RerunServices { .. }) {
+                guard = prepared.current.service.clone();
+            }
             if let Some(digest) = link
                 && !prepared.first().has_link
                 && expansion.is_none()
@@ -303,6 +401,68 @@ impl Commit<'_> {
             prepared,
             expansion,
             head_bound: validating || !matches!(self.request.files, CommitFiles::Full(_)),
+            guard,
+        }))
+    }
+
+    async fn service_seed(
+        &self,
+        package_id: i64,
+        entries: &mut Vec<TreeEntry>,
+        preparation: ServicePreparation,
+    ) -> Result<Arc<ServiceSeed>, ApiError> {
+        let mut conn = self
+            .state
+            .db()
+            .pool()
+            .acquire()
+            .await
+            .map_err(database_error)?;
+        let scan =
+            Scan::package(self.state, &mut conn, self.project, self.package, entries).await?;
+        drop(conn);
+        let active = matches!(preparation, ServicePreparation::Revision(_))
+            && scan.selects_server_steps(self.state)?;
+        let linked = if let ServicePreparation::Revision(previous) = preparation
+            && active
+            && has_link(entries)
+        {
+            let mark = mark_service_tree(
+                self.project,
+                self.package,
+                time::OffsetDateTime::now_utc().unix_timestamp(),
+                previous,
+                entries,
+            );
+            let digest = tree_digest(entries);
+            let expanded = if scan.cross_shard_link {
+                None
+            } else {
+                let expansion = expand_service_draft(
+                    self.state,
+                    self.project,
+                    self.package,
+                    package_id,
+                    &digest,
+                    entries,
+                )
+                .await?;
+                expansion.verifymd5.map(|_| expansion.xsrcmd5)
+            };
+            Some(LinkedInput {
+                previous,
+                mark,
+                digest,
+                expanded,
+            })
+        } else {
+            None
+        };
+        Ok(Arc::new(ServiceSeed {
+            scan,
+            active,
+            controls: plan::controls(entries).map(|entry| entry.cloned()),
+            linked,
         }))
     }
 
@@ -362,6 +522,19 @@ impl Commit<'_> {
             .begin()
             .await
             .map_err(database_error)?;
+        if let Some(prepared) = &draft.prepared
+            && !Scan::lock_projects(
+                &mut tx,
+                project_id,
+                prepared
+                    .services()
+                    .chain(draft.guard.iter())
+                    .map(|seed| &seed.scan),
+            )
+            .await?
+        {
+            return retry_service_plan(tx, attempt).await;
+        }
         let mut head = PgSources
             .lock_for_commit(&mut tx, package_id)
             .await
@@ -387,7 +560,23 @@ impl Commit<'_> {
         }
         let digest = head.as_ref().map(|rev| &rev.srcmd5);
         let mut floor = None;
-        if draft.prepared.is_some() {
+        if let Some(prepared) = &draft.prepared {
+            for service in prepared
+                .services()
+                .chain(draft.guard.iter().filter(|guard| {
+                    !prepared
+                        .services()
+                        .any(|service| Arc::ptr_eq(service, guard))
+                }))
+            {
+                if !service.scan.is_current(&mut tx).await? {
+                    return retry_service_plan(tx, attempt).await;
+                }
+            }
+            if let Some(guard) = &draft.guard {
+                self.check_service_guard(&mut tx, package_id, head.as_ref(), guard)
+                    .await?;
+            }
             let changed = digest != draft.digest();
             let locked_is_link = changed
                 && !draft.head_bound
@@ -427,6 +616,20 @@ impl Commit<'_> {
                     }
                 }
             }
+            let prepared = draft.prepared.as_ref().expect("a revision is prepared");
+            let current_previous = if prepared.staged.is_some() {
+                Some(next_revision(locked_head)?)
+            } else {
+                locked_head
+            };
+            if !prepared.current.matches_previous(current_previous)
+                || prepared
+                    .staged
+                    .as_ref()
+                    .is_some_and(|(staged, _)| !staged.matches_previous(locked_head))
+            {
+                return retry_service_plan(tx, attempt).await;
+            }
         } else {
             if self.request.validate && !draft.entries.is_empty() && draft.rev() != locked_head {
                 return Err(conflict(
@@ -448,47 +651,44 @@ impl Commit<'_> {
         let Draft {
             entries, prepared, ..
         } = draft;
-        let srcmd5 = tree_digest(&entries);
-        PgSources
-            .put_tree(&mut tx, package_id, &srcmd5, &entries)
-            .await
-            .map_err(source_error)?;
-        let revision = match prepared {
+        let (revision, srcmd5) = match prepared {
             None => {
+                let srcmd5 = tree_digest(&entries);
+                PgSources
+                    .put_tree(&mut tx, package_id, &srcmd5, &entries)
+                    .await
+                    .map_err(source_error)?;
                 PgSources
                     .set_upload(&mut tx, package_id, &srcmd5)
                     .await
                     .map_err(source_error)?;
-                None
+                (None, srcmd5)
             }
             Some(plan) => {
                 // Only commitfilelist autocommits the old staged revision; direct PUT/DELETE
                 // already include it as the base, and cmd=commit is itself the upload commit.
-                if let (Some(staged), Some(upload)) = (plan.staged, upload) {
+                if let Some((staged, entries)) = plan.staged {
                     head = Some(
                         self.insert(
                             &mut tx,
                             package_id,
                             head.as_ref(),
-                            &upload,
-                            (staged.info, floor.take()),
+                            (entries, staged, floor.take()),
                             Some("autocommit update revision"),
                         )
                         .await?,
                     );
                 }
-                Some(
-                    self.insert(
+                let revision = self
+                    .insert(
                         &mut tx,
                         package_id,
                         head.as_ref(),
-                        &srcmd5,
-                        (plan.current.info, floor),
+                        (entries, plan.current, floor),
                         self.request.comment.as_deref(),
                     )
-                    .await?
-                    .rev,
-                )
+                    .await?;
+                (Some(revision.rev), revision.srcmd5)
             }
         };
         tx.commit().await.map_err(database_error)?;
@@ -524,14 +724,16 @@ impl Commit<'_> {
         };
         let mut puts = std::mem::take(&mut draft.entries);
         let listed = match &self.request.files {
-            CommitFiles::Full(entries) => entries.as_slice(),
+            CommitFiles::Full(entries) | CommitFiles::MergeServices { put: entries, .. } => {
+                entries.as_slice()
+            }
             CommitFiles::Delta { put, .. } => {
                 // Discard inherited entries, retaining just the inspected blobs.
                 let names: HashSet<_> = put.iter().map(|entry| entry.name.as_str()).collect();
                 puts.retain(|file| names.contains(file.name()));
                 put.as_slice()
             }
-            CommitFiles::Upload => {
+            CommitFiles::Upload | CommitFiles::RerunServices { .. } => {
                 puts.clear();
                 &[]
             }
@@ -556,12 +758,23 @@ impl Commit<'_> {
                 return Ok(Err(CommitResponse::Missing { entries: missing }));
             }
         }
-        let (entries, prepared) = self.prepare(snapshot, upload, puts).await?;
+        let (entries, mut prepared) = self.prepare(snapshot, upload, puts).await?;
         let floor = if link && !prepared.first().has_link {
             expansion.ok_or_else(need_expansion)?.floor.clone()
         } else {
             None
         };
+        let old = draft.prepared.as_ref().expect("a revision is prepared");
+        let reuse = |entries: &[TreeEntry]| {
+            old.services()
+                .find(|seed| seed.reusable_for(entries))
+                .cloned()
+                .ok_or_else(stale_service_plan)
+        };
+        prepared.current.service = Some(reuse(&entries)?);
+        if let Some((staged, entries)) = &mut prepared.staged {
+            staged.service = Some(reuse(entries)?);
+        }
         draft.entries = entries;
         draft.prepared = Some(prepared);
         Ok(Ok(floor))
@@ -572,7 +785,10 @@ impl Commit<'_> {
             && self.request.expected_rev.is_some()
             && matches!(
                 self.request.files,
-                CommitFiles::Full(_) | CommitFiles::Delta { .. }
+                CommitFiles::Full(_)
+                    | CommitFiles::Delta { .. }
+                    | CommitFiles::RerunServices { .. }
+                    | CommitFiles::MergeServices { .. }
             )
     }
 
@@ -611,23 +827,24 @@ impl Commit<'_> {
             Some(Seed {
                 info: commitinfo::probe(self.state, self.package, &staged, &config).await?,
                 has_link: has_link(&staged),
+                service: None,
             })
         } else {
             None
         };
-        let base = if upload.is_some() { staged } else { old };
+        let (base, staged) = if let Some(seed) = autocommit {
+            // A full commit ignores its base; preserve ownership of the upload entries.
+            (Vec::new(), Some((seed, staged)))
+        } else {
+            (if upload.is_some() { staged } else { old }, None)
+        };
         let entries = compose_entries(&self.request.files, base, puts)?;
         let current = Seed {
             info: commitinfo::probe(self.state, self.package, &entries, &config).await?,
             has_link: has_link(&entries),
+            service: None,
         };
-        Ok((
-            entries,
-            Prepared {
-                staged: autocommit,
-                current,
-            },
-        ))
+        Ok((entries, Prepared { staged, current }))
     }
 
     async fn floor_expansion(&self, digest: &SrcMd5) -> Expansion {
@@ -644,7 +861,9 @@ impl Commit<'_> {
         .await
         .ok();
         Expansion {
-            floor: result.filter(|r| r.error.is_none()).and_then(|r| r.vrev),
+            floor: result
+                .filter(|r| r.verifymd5.is_some())
+                .and_then(|r| r.vrev),
             entries: Vec::new(),
         }
     }
@@ -664,7 +883,7 @@ impl Commit<'_> {
             },
         )
         .await?;
-        if result.error.is_some() {
+        if result.verifymd5.is_none() {
             return Ok(Expansion {
                 floor: None,
                 entries: Vec::new(),
@@ -748,10 +967,32 @@ impl Commit<'_> {
         tx: &mut PgTransaction<'_>,
         package_id: i64,
         head: Option<&SourceRevision>,
-        srcmd5: &SrcMd5,
-        (info, floor): (CommitInfo, Option<VRev>),
+        (mut entries, seed, floor): (Vec<TreeEntry>, Seed, Option<VRev>),
         comment: Option<&str>,
     ) -> Result<SourceRevision, ApiError> {
+        let Seed { info, service, .. } = seed;
+        let active = service.as_deref().filter(|service| service.active);
+        let previous = head.map(|head| head.rev);
+        let (srcmd5, mark) = if let Some(linked) = active.and_then(|seed| seed.linked.as_ref()) {
+            // The same marked manifest was used to expand the draft's frozen input.
+            (linked.digest.clone(), Some(linked.mark.clone()))
+        } else if active.is_some() {
+            let mark = mark_service_tree(
+                self.project,
+                self.package,
+                time::OffsetDateTime::now_utc().unix_timestamp(),
+                previous,
+                &mut entries,
+            );
+            (tree_digest(&entries), Some(mark))
+        } else {
+            (tree_digest(&entries), None)
+        };
+        PgSources
+            .put_tree(tx, package_id, &srcmd5, &entries)
+            .await
+            .map_err(source_error)?;
+
         let version = info.version.as_deref();
         let vrev = if let Some(version) = version {
             let matching = PgSources
@@ -772,11 +1013,7 @@ impl Commit<'_> {
         } else {
             None
         };
-        let rev = head
-            .map_or(0, |head| head.rev.get())
-            .checked_add(1)
-            .map(Rev::new)
-            .ok_or_else(|| conflict("revision_exhausted", "no revision numbers remain"))?;
+        let rev = next_revision(previous)?;
         let revision = PgSources
             .insert_revision(
                 tx,
@@ -784,7 +1021,7 @@ impl Commit<'_> {
                 NewRevision {
                     rev,
                     vrev: vrev.as_ref(),
-                    srcmd5,
+                    srcmd5: &srcmd5,
                     version,
                     user_login: &self.request.user,
                     comment,
@@ -794,13 +1031,29 @@ impl Commit<'_> {
             )
             .await
             .map_err(source_error)?;
+        if let Some((service, mark)) = active.zip(mark.as_ref()) {
+            write_service_input(tx, package_id, previous, service, mark).await?;
+            services::enqueue(
+                tx,
+                NewRun {
+                    package_id,
+                    revision_id: revision.id,
+                    mark,
+                    plan: &service.scan.plan,
+                    projects: &service.scan.versions,
+                    actor: &self.request.user,
+                },
+            )
+            .await
+            .map_err(database_error)?;
+        }
         let mut payload = SourceChangedV1::new(
             self.project.clone(),
             self.package.clone(),
             SourceChange::Commit,
         );
         payload.rev = Some(rev);
-        payload.srcmd5 = Some(srcmd5.clone());
+        payload.srcmd5 = Some(srcmd5);
         let payload = serde_json::to_value(payload).map_err(database_error)?;
         events::append(
             tx,
@@ -815,6 +1068,142 @@ impl Commit<'_> {
         .map_err(database_error)?;
         Ok(revision)
     }
+
+    async fn check_service_guard(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        package_id: i64,
+        head: Option<&SourceRevision>,
+        service: &ServiceSeed,
+    ) -> Result<(), ApiError> {
+        let scan = &service.scan;
+        match &self.request.files {
+            CommitFiles::RerunServices { plan } => {
+                if scan.fingerprint(Some(package_id), head)? != *plan {
+                    return Err(stale_service_plan());
+                }
+                if !service.active && !scan.has_result(tx, package_id, head).await? {
+                    return Err(not_found("no_source_service", "no source service defined"));
+                }
+            }
+            CommitFiles::MergeServices {
+                plan,
+                mark,
+                package_id: expected_package,
+                ..
+            } => {
+                if *expected_package != package_id
+                    || scan.fingerprint(Some(package_id), head)? != *plan
+                {
+                    return Err(stale_service_plan());
+                }
+                let head = head.ok_or_else(stale_service_plan)?;
+                let run = services::get(tx, RunSelector::Revision(package_id, head.rev))
+                    .await
+                    .map_err(database_error)?;
+                if !run.is_some_and(|run| {
+                    run.mark == *mark
+                        && run.srcmd5 == head.srcmd5
+                        && run.state == RunState::Succeeded
+                }) {
+                    return Err(stale_service_plan());
+                }
+                let result = PgSources
+                    .get_tree(tx, package_id, &mark.0.clone().into())
+                    .await
+                    .map_err(source_error)?;
+                if result
+                    .as_deref()
+                    .and_then(|entries| plan::marker(entries, PseudoEntry::LService))
+                    .is_none_or(|original| original.as_str() != head.srcmd5.as_str())
+                {
+                    return Err(stale_service_plan());
+                }
+            }
+            _ => unreachable!("only service commands have an authorization guard"),
+        }
+        Ok(())
+    }
+}
+
+impl Seed {
+    fn matches_previous(&self, previous: Option<Rev>) -> bool {
+        self.service
+            .as_ref()
+            .and_then(|seed| seed.linked.as_ref())
+            .is_none_or(|input| input.previous == previous)
+    }
+}
+
+impl ServiceSeed {
+    fn reusable_for(&self, entries: &[TreeEntry]) -> bool {
+        self.linked.is_none()
+            && self.controls.each_ref().map(Option::as_ref) == plan::controls(entries)
+    }
+}
+
+async fn write_service_input(
+    tx: &mut PgTransaction<'_>,
+    package_id: i64,
+    previous: Option<Rev>,
+    service: &ServiceSeed,
+    mark: &ServiceMark,
+) -> Result<(), ApiError> {
+    let old = if let Some(previous) = previous {
+        services::get(tx, RunSelector::Revision(package_id, previous))
+            .await
+            .map_err(database_error)?
+            .filter(|run| run.state == RunState::Succeeded)
+            .map(|run| TreeEntry::Pseudo {
+                kind: PseudoEntry::LService,
+                md5: run.mark.0,
+            })
+    } else {
+        None
+    };
+    let linked = service
+        .linked
+        .as_ref()
+        .and_then(|linked| linked.expanded.as_ref())
+        .map(|digest| TreeEntry::Pseudo {
+            kind: PseudoEntry::LxService,
+            md5: digest.as_str().try_into().expect("link expansion uses MD5"),
+        });
+    if old.is_some() || linked.is_some() {
+        let input: Vec<_> = [old, linked].into_iter().flatten().collect();
+        PgSources
+            .put_tree(tx, package_id, &plan::service_input_key(mark), &input)
+            .await
+            .map_err(source_error)?;
+    }
+    Ok(())
+}
+
+async fn retry_service_plan(
+    tx: PgTransaction<'_>,
+    attempt: usize,
+) -> Result<Option<CommitResponse>, ApiError> {
+    tx.rollback().await.map_err(database_error)?;
+    if attempt < FINAL_ROUND {
+        Ok(None)
+    } else {
+        Err(stale_service_plan())
+    }
+}
+
+fn stale_service_plan() -> ApiError {
+    conflict(
+        "stale_revision",
+        "source service inputs changed during commit preparation",
+    )
+}
+
+fn next_revision(previous: Option<Rev>) -> Result<Rev, ApiError> {
+    previous
+        .map_or(0, Rev::get)
+        .checked_add(1)
+        .map(Rev::new)
+        .ok_or_else(|| conflict("revision_exhausted", "no revision numbers remain"))
 }
 
 fn compose_entries(
@@ -826,6 +1215,7 @@ fn compose_entries(
         CommitFiles::Delta { delete, .. } => {
             let mut entries: BTreeMap<_, _> = base
                 .into_iter()
+                .filter(|entry| matches!(entry, TreeEntry::File { .. }))
                 .map(|entry| (entry.name().to_owned(), entry))
                 .collect();
             for name in delete {
@@ -838,8 +1228,12 @@ fn compose_entries(
             }
             Ok(entries.into_values().collect())
         }
-        CommitFiles::Full(_) => Ok(puts),
-        CommitFiles::Upload => Ok(base),
+        CommitFiles::Full(_) | CommitFiles::MergeServices { .. } => Ok(puts),
+        CommitFiles::Upload | CommitFiles::RerunServices { .. } => {
+            let mut base = base;
+            base.retain(|entry| matches!(entry, TreeEntry::File { .. }));
+            Ok(base)
+        }
         CommitFiles::DeleteUpload => unreachable!("upload deletion has its own transaction path"),
     }
 }
@@ -935,7 +1329,105 @@ fn bad_request(code: &'static str, message: impl Into<String>) -> ApiError {
 
 #[cfg(test)]
 mod tests {
+    use obsr_db::source::project_services::{
+        NewProjectService, PgProjectServices, ProjectServiceRepository,
+    };
+
     use super::*;
+    use crate::commitinfo_pg::Fixture;
+
+    #[tokio::test]
+    async fn project_definition_change_fences_an_authorized_rerun() {
+        let fixture = Fixture::start().await;
+        let project = fixture.project("RerunPlanRace", None).await;
+        let package = fixture
+            .package(&project, &"pkg".parse().expect("valid package name"))
+            .await;
+        let actor = "tester".parse().expect("valid login");
+        let pool = fixture.state.db().pool();
+        let mut tx = pool.begin().await.expect("begin project definition");
+        PgProjectServices
+            .commit(
+                &mut tx,
+                project.id,
+                NewProjectService {
+                    content: Some(b"<services><service name='set_version'/></services>"),
+                    user_login: &actor,
+                },
+            )
+            .await
+            .expect("set active project services");
+        tx.commit().await.expect("publish project definition");
+
+        let preview = plan::preview(&fixture.state, &project.name, &package.name)
+            .await
+            .expect("discover services for the empty package");
+        let change = Commit {
+            state: &fixture.state,
+            project: &project.name,
+            package: &package.name,
+            request: CommitRequest {
+                files: CommitFiles::RerunServices {
+                    plan: preview.fingerprint,
+                },
+                target: CommitTarget::Revision,
+                validate: false,
+                user: actor.clone(),
+                comment: None,
+                request_id: None,
+                expected_rev: Some(Rev::new(0)),
+            },
+        };
+        let draft = change
+            .draft(
+                project.id,
+                package.id,
+                &[],
+                pool.acquire().await.expect("draft connection"),
+            )
+            .await
+            .expect("prepare an authorized rerun")
+            .expect("the empty package has no missing files");
+        let mut tx = pool.begin().await.expect("begin definition deletion");
+        PgProjectServices
+            .commit(
+                &mut tx,
+                project.id,
+                NewProjectService {
+                    content: None,
+                    user_login: &actor,
+                },
+            )
+            .await
+            .expect("delete definition after drafting");
+        tx.commit().await.expect("publish definition deletion");
+
+        assert_eq!(
+            change
+                .apply(project.id, package.id, draft, 1)
+                .await
+                .expect("a changed definition requires a fresh draft"),
+            None
+        );
+        let error = change
+            .run()
+            .await
+            .expect_err("the authorized plan is stale");
+        use axum::response::IntoResponse as _;
+        assert_eq!(error.into_response().status(), StatusCode::CONFLICT);
+
+        let mut conn = pool.acquire().await.expect("read current package");
+        let head = PgSources
+            .get_revision(&mut conn, package.id, RevisionSelector::Latest)
+            .await
+            .expect("read package HEAD");
+        assert!(
+            head.is_none(),
+            "a stale rerun must not materialize a revision"
+        );
+        drop(conn);
+        fixture.close().await;
+    }
 
     fn seed(has_link: bool) -> Seed {
         Seed {
@@ -944,6 +1436,7 @@ mod tests {
                 release: None,
             },
             has_link,
+            service: None,
         }
     }
 
@@ -966,6 +1459,7 @@ mod tests {
                 staged: None,
                 current: seed(false),
             }),
+            guard: None,
         };
         let advanced = Rev::new(2);
         let no_floor = Verdict::Write { floor: None };
@@ -1016,7 +1510,7 @@ mod tests {
             (false, true, Verdict::Write { floor }),
         ] {
             draft.prepared = Some(Prepared {
-                staged: Some(seed(staged_link)),
+                staged: Some((seed(staged_link), Vec::new())),
                 current: seed(current_link),
             });
             assert_eq!(verdict(&draft, same_tree, Some(&new), true), expected);

@@ -13,8 +13,9 @@ use obsr_db::events::{Event as OutboxEvent, EventConsumer};
 use obsr_model::events::{
     AbortMode, BuildCancelledV1, BuildFinishedV1, Event, EventPayload, ProjectChangedV1,
     RepoAbortV1, RepoAbortV2, RepoRebuildV1, RepoScanV1, RepoWipeV1, SourceChangedV1,
+    SourceServiceChangedV1,
 };
-use obsr_model::types::{Arch, MultibuildName, ProjectName, Prpa};
+use obsr_model::types::{Arch, MultibuildName, PackageName, ProjectName, Prpa};
 use sqlx::{Connection as _, PgConnection, PgPool, PgTransaction};
 use time::OffsetDateTime;
 
@@ -35,10 +36,21 @@ const KINDS: [&str; 8] = [
     RepoAbortV1::TYPE, // V2 uses the same kind.
     RepoScanV1::TYPE,
 ];
+const SERVICE_KINDS: [&str; 1] = [SourceServiceChangedV1::TYPE];
 
 pub(crate) async fn consumer(pool: &PgPool, arch: &Arch) -> Result<EventConsumer> {
     let kinds = KINDS.map(str::to_owned);
     Ok(EventConsumer::register(pool, &format!("scheduler:{arch}:v1"), Some(&kinds)).await?)
+}
+
+pub(crate) async fn service_consumer(pool: &PgPool, arch: &Arch) -> Result<EventConsumer> {
+    let kinds = SERVICE_KINDS.map(str::to_owned);
+    Ok(EventConsumer::register(
+        pool,
+        &format!("scheduler:{arch}:source-service:v1"),
+        Some(&kinds),
+    )
+    .await?)
 }
 
 pub(crate) async fn process_batch(
@@ -49,11 +61,43 @@ pub(crate) async fn process_batch(
     checker: &Checker,
     buildavg: &mut BuildAverage,
 ) -> Result<bool> {
+    process(consumer, epoch, state, queue, checker, buildavg, KINDS).await
+}
+
+pub(crate) async fn process_service_batch(
+    consumer: &EventConsumer,
+    epoch: &SchedulerEpoch,
+    state: &mut ArchState,
+    queue: &mut Lookat,
+    checker: &Checker,
+    buildavg: &mut BuildAverage,
+) -> Result<bool> {
+    process(
+        consumer,
+        epoch,
+        state,
+        queue,
+        checker,
+        buildavg,
+        SERVICE_KINDS,
+    )
+    .await
+}
+
+async fn process<const N: usize>(
+    consumer: &EventConsumer,
+    epoch: &SchedulerEpoch,
+    state: &mut ArchState,
+    queue: &mut Lookat,
+    checker: &Checker,
+    buildavg: &mut BuildAverage,
+    kinds: [&'static str; N],
+) -> Result<bool> {
     let mut batch = consumer
         .begin(BATCH_SIZE)
         .await
         .context("read scheduler outbox")?;
-    let mut counts = [0_u64; KINDS.len()];
+    let mut counts = [0_u64; N];
     let mut jobtimes = Vec::new();
     let has_more = batch.events().len() == BATCH_SIZE.get() as usize;
     {
@@ -70,7 +114,7 @@ pub(crate) async fn process_batch(
             let Some(event) = decode(record) else {
                 continue;
             };
-            if let Some(index) = KINDS.iter().position(|&kind| kind == record.kind) {
+            if let Some(index) = kinds.iter().position(|&kind| kind == record.kind) {
                 counts[index] += 1;
             }
             match &event {
@@ -78,7 +122,9 @@ pub(crate) async fn process_batch(
                     changed_projects.insert(event.project.clone());
                     links_changed = true;
                 }
-                Event::SourceChangedV1(_) => links_changed = true,
+                Event::SourceChangedV1(_) | Event::SourceServiceChangedV1(_) => {
+                    links_changed = true
+                }
                 _ => {}
             }
             decoded.push((event, record.created_at));
@@ -121,7 +167,7 @@ pub(crate) async fn process_batch(
     for seconds in jobtimes {
         buildavg.record(seconds);
     }
-    for (kind, count) in KINDS.into_iter().zip(counts) {
+    for (kind, count) in kinds.into_iter().zip(counts) {
         if count != 0 {
             metrics::counter!("obsr_scheduler_events_total", "kind" => kind).increment(count);
         }
@@ -189,6 +235,23 @@ fn decode(record: &OutboxEvent) -> Option<Event> {
     }
 }
 
+fn source_changed(
+    state: &ArchState,
+    queue: &mut Lookat,
+    dirty: &mut BTreeSet<i64>,
+    project: &ProjectName,
+    package: &PackageName,
+) {
+    for id in state.repositories(project, None) {
+        queue.push(id, Priority::High);
+        dirty.insert(id);
+    }
+    for id in state.link_dependents(project, package) {
+        queue.push(id, Priority::Med);
+        dirty.insert(id);
+    }
+}
+
 async fn apply(
     (event, created_at): (Event, OffsetDateTime),
     epoch: &SchedulerEpoch,
@@ -199,13 +262,12 @@ async fn apply(
 ) -> Result<Option<i64>> {
     match event {
         Event::SourceChangedV1(event) => {
-            for id in state.repositories(&event.project, None) {
-                queue.push(id, Priority::High);
-                dirty.insert(id);
-            }
-            for id in state.link_dependents(&event.project, &event.package) {
-                queue.push(id, Priority::Med);
-            }
+            source_changed(state, queue, dirty, &event.project, &event.package);
+        }
+        Event::SourceServiceChangedV1(event) => {
+            // Completion may be for a superseded run. Wake checks, but don't
+            // install any revision or status from the event payload.
+            source_changed(state, queue, dirty, &event.project, &event.package);
         }
         Event::BuildFinishedV1(event) if event.arch == epoch.arch => {
             if let Some(id) = state
@@ -382,7 +444,9 @@ mod tests {
     use obsr_model::events::{
         AbortMode, BuildFinishedV1, Event, EventPayload, ProjectChange, ProjectChangedV1,
         RepoAbortV1, RepoAbortV2, RepoRebuildV1, RepoScanV1, SourceChange, SourceChangedV1,
+        SourceServiceChangedV1,
     };
+    use obsr_model::service::{ServiceMark, ServiceRunId};
     use obsr_model::types::{
         Attempt, BuildOutcome, JobId, MultibuildName, PackageCode, PackageName, ProjectName,
         RepoStateCode, Rev,
@@ -397,7 +461,9 @@ mod tests {
     use time::OffsetDateTime;
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
 
-    use super::{apply, clear_exhaustion, consumer, process_batch};
+    use super::{
+        apply, clear_exhaustion, consumer, process_batch, process_service_batch, service_consumer,
+    };
     use crate::checker::Checker;
     use crate::core::lookat::{Lookat, Priority};
     use crate::runtime::fixtures::{Fixture, SRCMD5, empty_storage};
@@ -696,7 +762,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deletion_rechecks_a_source_link_to_an_empty_package() -> Result<()> {
+    async fn service_change_and_deletion_recheck_links_to_an_empty_package() -> Result<()> {
         const EMPTY: &str = "d41d8cd98f00b204e9800998ecf8427e";
         const EXPANDED: &str = "cccccccccccccccccccccccccccccccc";
         const LINK: &str = r#"<link project="P" package="missing"/>"#;
@@ -822,13 +888,58 @@ mod tests {
         state.replace_links(id, initial.links, initial.link_projects);
         drop(existing);
 
+        let services = service_consumer(pool, &fixture.epoch.arch).await?;
+        let mut queue = Lookat::default();
+        let service_update = SourceServiceChangedV1::new(
+            "P".parse()?,
+            target_name.clone(),
+            Rev::new(1),
+            ServiceRunId::new(1)?,
+            ServiceMark(EMPTY.parse()?),
+        );
+        append_event(pool, &services, &service_update).await?;
+        process_service_batch(
+            &services,
+            &fixture.epoch,
+            &mut state,
+            &mut queue,
+            &checker,
+            &mut BuildAverage::default(),
+        )
+        .await?;
+        assert_eq!(
+            queue.pop(0),
+            Some(id),
+            "service change must requeue its source link"
+        );
+        assert!(state.state(id).expect("requeued source link state").dirty);
+        let pending = Mock::given(path(route))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "xsrcmd5": SRCMD5,
+                "hops": [{"project": "P", "package": "missing", "srcmd5": EMPTY, "missingok": false}],
+                "service": { "project": "P", "package": "missing", "mark": EMPTY, "state": "pending" }
+            })))
+            .mount_as_scoped(&server)
+            .await;
+        let checking = checker
+            .check(&fixture.epoch, id, &state.targets, state.states())
+            .await?;
+        let status = &checking.state.packstatus.packages[&package];
+        assert_eq!(
+            status.code,
+            PackageCode::Blocked,
+            "service events invalidate cached link resolutions"
+        );
+        state.set_state(id, checking.state);
+        state.replace_links(id, checking.links, checking.link_projects);
+        drop(pending);
+
         let consumer = consumer(pool, &fixture.epoch.arch).await?;
         let mut tx = pool.begin().await?;
         PgPackages.soft_delete(&mut tx, target.id).await?;
         tx.commit().await?;
         let event = SourceChangedV1::new("P".parse()?, target_name, SourceChange::Deleted);
         append_event(pool, &consumer, &event).await?;
-        let mut queue = Lookat::default();
         process_batch(
             &consumer,
             &fixture.epoch,

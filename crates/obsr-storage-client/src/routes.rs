@@ -8,6 +8,7 @@ use obsr_proto::dataplane::{InvalidResultName, validate_result_name};
 use thiserror::Error;
 use url::Url;
 
+use crate::v1::services::{ServiceAttempt, ServiceInput};
 use crate::v1::{BuildMetaKind, CpioQuery, LogSelect, RepositoryUploadOptions};
 
 /// Service shard identity.
@@ -18,10 +19,21 @@ pub const SOURCE_PUT_PATH: &str = "/v1/src/{project}/{package}/{name}";
 pub const SOURCE_READ_PATH: &str = "/v1/src/{project}/{package}/{md5}/{name}";
 /// Service-side source commit and upload revision operations.
 pub const SOURCE_COMMIT_PATH: &str = "/v1/package/{project}/{package}/commit";
+/// Resolve inherited project services before authorizing a source command.
+pub const SOURCE_SERVICES_PATH: &str = "/v1/package/{project}/{package}/services";
 /// Service-side source link expansion.
 pub const SOURCE_EXPAND_PATH: &str = "/v1/package/{project}/{package}/expand";
 /// Service-side modification times for the files in a source tree.
 pub const SOURCE_TREE_MTIMES_PATH: &str = "/v1/package/{project}/{package}/trees/{srcmd5}/mtimes";
+/// Runner-only manifest of a claimed source service attempt.
+pub const SERVICE_MANIFEST_PATH: &str = "/v1/runner/services/{run}/{task}/{attempt}/manifest";
+/// Runner-only streaming newc input for a claimed source service attempt.
+pub const SERVICE_ARCHIVE_PATH: &str = "/v1/runner/services/{run}/{task}/{attempt}/archive";
+/// Runner-only upload of one source service output file.
+pub const SERVICE_UPLOAD_PATH: &str =
+    "/v1/runner/services/{run}/{task}/{attempt}/files/{step}/{name}";
+/// Runner-only settlement of a claimed source service attempt.
+pub const SERVICE_FINISH_PATH: &str = "/v1/runner/services/{run}/{task}/{attempt}/finish";
 /// Capability-authenticated source input access.
 pub const WORKER_SOURCE_READ_PATH: &str = "/v1/worker/src/{project}/{package}/{srcmd5}/{name}";
 /// Worker-facing resumable upload of one result file.
@@ -148,6 +160,23 @@ pub fn source_commit_url(
             project.as_str(),
             package.as_str(),
             "commit",
+        ],
+    )
+}
+
+pub(crate) fn source_services_url(
+    base: &Url,
+    project: &ProjectName,
+    package: &PackageName,
+) -> Result<Url, RouteError> {
+    append(
+        base,
+        [
+            "v1",
+            "package",
+            project.as_str(),
+            package.as_str(),
+            "services",
         ],
     )
 }
@@ -476,6 +505,87 @@ pub fn genbuildreqs_url(
 /// Returns [`RouteError`] if `base` is not a valid HTTP base URL.
 pub fn commit_url(base: &Url, job: JobId, attempt: Attempt) -> Result<Url, RouteError> {
     job_url(base, job, attempt, "commit")
+}
+
+/// Builds the URL for a claimed source service's frozen manifest.
+///
+/// # Errors
+///
+/// Returns [`RouteError`] if `base` is not a valid HTTP base URL.
+pub fn service_manifest_url(base: &Url, attempt: ServiceAttempt) -> Result<Url, RouteError> {
+    service_url(base, attempt, ["manifest"])
+}
+
+/// Builds the URL for a claimed source service's frozen input archive.
+///
+/// # Errors
+///
+/// Returns [`RouteError`] if `base` is not a valid HTTP base URL.
+pub fn service_archive_url(
+    base: &Url,
+    attempt: ServiceAttempt,
+    input: &ServiceInput,
+) -> Result<Url, RouteError> {
+    let mut url = service_url(base, attempt, ["archive"])?;
+    append_service_input(&mut url, input);
+    Ok(url)
+}
+
+/// Builds the URL for staging a single output from the selected service step.
+///
+/// # Errors
+///
+/// Returns [`RouteError`] if `base` is not a valid HTTP base URL.
+pub fn service_upload_url(
+    base: &Url,
+    attempt: ServiceAttempt,
+    input: &ServiceInput,
+    step: usize,
+    name: &FileName,
+) -> Result<Url, RouteError> {
+    let mut url = service_url(base, attempt, ["files", &step.to_string(), name.as_str()])?;
+    append_service_input(&mut url, input);
+    Ok(url)
+}
+
+/// Builds the URL for settling a claimed source service attempt.
+///
+/// # Errors
+///
+/// Returns [`RouteError`] if `base` is not a valid HTTP base URL.
+pub fn service_finish_url(base: &Url, attempt: ServiceAttempt) -> Result<Url, RouteError> {
+    service_url(base, attempt, ["finish"])
+}
+
+fn service_url<const N: usize>(
+    base: &Url,
+    attempt: ServiceAttempt,
+    tail: [&str; N],
+) -> Result<Url, RouteError> {
+    append(
+        base,
+        [
+            "v1",
+            "runner",
+            "services",
+            &attempt.run_id.to_string(),
+            &attempt.task_id.to_string(),
+            &attempt.attempt.to_string(),
+        ]
+        .into_iter()
+        .chain(tail),
+    )
+}
+
+fn append_service_input(url: &mut Url, input: &ServiceInput) {
+    let mut query = url.query_pairs_mut();
+    query
+        .append_pair("srcmd5", input.srcmd5.as_str())
+        .append_pair("mark", input.mark.as_str())
+        .append_pair("plan_digest", input.plan_digest.as_str());
+    if let Some(lsrcmd5) = &input.lsrcmd5 {
+        query.append_pair("lsrcmd5", lsrcmd5.as_str());
+    }
 }
 
 fn job_url(base: &Url, job: JobId, attempt: Attempt, name: &str) -> Result<Url, RouteError> {

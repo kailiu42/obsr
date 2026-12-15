@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use axum::extract::FromRef;
 use axum::http::StatusCode;
+use obsr_config::sections::SourceServicePolicy;
 use obsr_db::pool::Db;
 use obsr_db::source::packages::{PackageRepository, PgPackages};
 use obsr_db::source::projects::{PgProjects, Project, ProjectRepository};
@@ -35,7 +36,7 @@ pub enum InvalidSourceShard {
 
 /// State shared between the service and worker routes on one source shard.
 #[derive(Clone)]
-pub struct SrcstoreState(Arc<Inner>, Arc<dyn RecipeBackend>);
+pub struct SrcstoreState(Arc<Inner>, Arc<dyn RecipeBackend>, Arc<SourceServicePolicy>);
 
 struct Inner {
     volume: Volume,
@@ -87,14 +88,34 @@ impl SrcstoreState {
                 trees: Mutex::default(),
             }),
             Arc::new(GatedRecipes),
+            Arc::default(),
         ))
+    }
+
+    /// Applies this installation's program, egress and resource policy.
+    #[must_use]
+    pub fn with_service_policy(mut self, policy: SourceServicePolicy) -> Self {
+        self.2 = Arc::new(policy);
+        self
+    }
+
+    pub(super) fn policy(&self) -> &SourceServicePolicy {
+        &self.2
+    }
+
+    /// Removes abandoned service uploads, retaining live attempts across restarts.
+    ///
+    /// # Errors
+    /// Returns an error when the volume or lease registry is unavailable.
+    pub async fn recover_service_staging(&self) -> Result<(), ApiError> {
+        super::services::recover_staging(self).await
     }
 
     /// Uses the real spec parser independently of its production rollout gate.
     #[cfg(any(test, feature = "testing"))]
     #[must_use]
     pub fn with_ungated_spec_recipes(self) -> Self {
-        Self(self.0, Arc::new(crate::commitinfo::UngatedSpec))
+        Self(self.0, Arc::new(crate::commitinfo::UngatedSpec), self.2)
     }
 
     pub(crate) fn recipes(&self) -> &Arc<dyn RecipeBackend> {

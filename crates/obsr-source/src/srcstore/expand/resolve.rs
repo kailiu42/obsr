@@ -7,10 +7,12 @@ use obsr_db::source::projects::{PgProjects, ProjectRepository};
 use obsr_db::source::revisions::{
     PgSources, PseudoEntry, RevisionSelector, SourceRepository, SourceRevision, TreeEntry,
 };
+use obsr_db::source::services::{self, RunSelector, RunState};
+use obsr_model::service::ServiceMark;
 use obsr_model::types::{FlagKind, FlagState, PackageName, ProjectName, Rev, SrcMd5, VRev};
 use obsr_model::xml::{Link, link::LinkPatch};
 use obsr_storage_client::server::response::ApiError;
-use obsr_storage_client::v1::{ExpandRequest, LinkHop};
+use obsr_storage_client::v1::{ExpandRequest, ExpandService, ExpandServiceState, LinkHop};
 
 use super::{
     SrcstoreState, corrupt_tree, database_error, digest_marker, expanded_error_markers, files,
@@ -29,6 +31,7 @@ pub(super) struct Node {
     pub(super) entries: Vec<TreeEntry>,
     rev: Option<Rev>,
     vrev: Option<VRev>,
+    service_source: Option<SrcMd5>,
 }
 
 impl Node {
@@ -49,11 +52,101 @@ impl Node {
             entries,
             rev,
             vrev,
+            service_source: None,
         }
     }
 
     fn empty(project: ProjectName, package: PackageName, id: Option<i64>) -> Self {
         Self::new(project, package, id, tree_digest(&[]), Vec::new(), None)
+    }
+
+    fn original_srcmd5(&self) -> &SrcMd5 {
+        self.service_source.as_ref().unwrap_or(&self.srcmd5)
+    }
+
+    async fn resolve_service(
+        &mut self,
+        state: &SrcstoreState,
+    ) -> Result<Option<ExpandService>, ApiError> {
+        let (mut marked, mut original) = (None, None);
+        for entry in &self.entries {
+            match entry {
+                TreeEntry::Pseudo {
+                    kind: PseudoEntry::Service,
+                    md5,
+                } => marked = Some(md5),
+                TreeEntry::Pseudo {
+                    kind: PseudoEntry::LService,
+                    md5,
+                } => original = Some(md5),
+                _ => {}
+            }
+        }
+        let (mark, source) = match (marked, original) {
+            (None, None) => return Ok(None),
+            (Some(mark), None) => (ServiceMark(mark.clone()), self.srcmd5.as_str()),
+            (None, Some(source)) => (
+                self.srcmd5
+                    .as_str()
+                    .parse()
+                    .map_err(|_| corrupt_tree("service result has a non-MD5 key"))?,
+                source.as_str(),
+            ),
+            (Some(_), Some(_)) => return Err(corrupt_tree("conflicting service tree markers")),
+        };
+        let id = self.id.expect("a marked service tree is persisted");
+        let mut conn = state.db().pool().acquire().await.map_err(database_error)?;
+        let run = services::get(&mut conn, RunSelector::Mark(id, &mark))
+            .await
+            .map_err(database_error)?
+            .ok_or_else(|| corrupt_tree("service tree has no associated run"))?;
+        if run.srcmd5.as_str() != source {
+            return Err(corrupt_tree("service run points to another source tree"));
+        }
+        let service_state = match run.state {
+            RunState::Pending => ExpandServiceState::Pending,
+            RunState::Running => ExpandServiceState::Running,
+            RunState::Succeeded => ExpandServiceState::Succeeded,
+            RunState::Failed => ExpandServiceState::Failed,
+        };
+        if run.state == RunState::Succeeded {
+            if original.is_none() {
+                let digest = mark.0.clone().into();
+                let entries = PgSources
+                    .get_tree(&mut conn, id, &digest)
+                    .await
+                    .map_err(database_error)?
+                    .ok_or_else(|| corrupt_tree("successful service run has no result tree"))?;
+                if digest_marker(&entries, PseudoEntry::LService)
+                    .as_ref()
+                    .map(SrcMd5::as_str)
+                    != Some(source)
+                    || digest_marker(&entries, PseudoEntry::Service).is_some()
+                {
+                    return Err(corrupt_tree("service result has inconsistent provenance"));
+                }
+                self.entries = entries;
+                self.srcmd5 = digest;
+            } else {
+                let revision = PgSources
+                    .get_revision(&mut conn, id, RevisionSelector::Number(run.rev))
+                    .await
+                    .map_err(database_error)?
+                    .ok_or_else(|| corrupt_tree("service result has no original revision"))?;
+                self.rev = Some(revision.rev);
+                self.vrev = revision.vrev;
+            }
+            self.service_source = Some(run.srcmd5);
+        } else if original.is_some() {
+            return Err(corrupt_tree("unsettled service run has a published result"));
+        }
+        Ok(Some(ExpandService {
+            project: self.project.clone(),
+            package: self.package.clone(),
+            mark,
+            state: service_state,
+            error: run.error,
+        }))
     }
 
     async fn unpin(&mut self, state: &SrcstoreState) -> Result<Option<SrcMd5>, ApiError> {
@@ -97,8 +190,41 @@ impl Node {
 pub(super) struct Chain {
     pub(super) links: Vec<ResolvedLink>,
     pub(super) leaf: Node,
-    pub(super) hops: Vec<LinkHop>,
     pub(super) vrev: Option<VRev>,
+}
+
+pub(super) enum Outcome {
+    Ready(Chain),
+    LinkError(String),
+    ServiceBlocked(ExpandService),
+}
+
+pub(super) struct Resolution {
+    pub(super) outcome: Outcome,
+    pub(super) hops: Vec<LinkHop>,
+    pub(super) service: Option<ExpandService>,
+}
+
+#[derive(Default)]
+struct Trace {
+    hops: Vec<LinkHop>,
+    service: Option<ExpandService>,
+}
+
+impl Trace {
+    fn finish(self, outcome: Outcome) -> Resolution {
+        Resolution {
+            outcome,
+            hops: self.hops,
+            service: self.service,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    Published,
+    ServiceDraft,
 }
 
 pub(super) struct ResolvedLink {
@@ -112,7 +238,7 @@ pub(super) async fn chain(
     project: &ProjectName,
     package: &PackageName,
     request: &ExpandRequest,
-) -> Result<Result<Chain, String>, ApiError> {
+) -> Result<Resolution, ApiError> {
     if let Some(value) = request.linkrev.as_deref()
         && value != "base"
         && !matches!(TargetRef::parse(value), Ok(TargetRef::Tree(_)))
@@ -123,19 +249,74 @@ pub(super) async fn chain(
             "linkrev must be base or a source checksum",
         ));
     }
-    let mut node = root(state, project, package, &request.srcmd5).await?;
-    let mut pinned = node.unpin(state).await?;
+    let node = root(state, project, package, &request.srcmd5).await?;
+    let mut trace = Trace::default();
+    let outcome = walk(
+        state,
+        node,
+        request.linkrev.as_deref(),
+        Purpose::Published,
+        &mut trace,
+    )
+    .await?;
+    Ok(trace.finish(outcome))
+}
+
+pub(super) async fn draft_chain(
+    state: &SrcstoreState,
+    project: &ProjectName,
+    package: &PackageName,
+    package_id: i64,
+    srcmd5: &SrcMd5,
+    entries: &[TreeEntry],
+) -> Result<Resolution, ApiError> {
+    let node = Node::new(
+        project.clone(),
+        package.clone(),
+        Some(package_id),
+        srcmd5.clone(),
+        entries.to_vec(),
+        None,
+    );
+    let mut trace = Trace::default();
+    let outcome = walk(state, node, None, Purpose::ServiceDraft, &mut trace).await?;
+    Ok(trace.finish(outcome))
+}
+
+async fn walk(
+    state: &SrcstoreState,
+    mut node: Node,
+    linkrev: Option<&str>,
+    purpose: Purpose,
+    trace: &mut Trace,
+) -> Result<Outcome, ApiError> {
+    let mut pinned = if purpose == Purpose::Published {
+        let pinned = node.unpin(state).await?;
+        if let Some(service) = node.resolve_service(state).await? {
+            if service.state != ExpandServiceState::Succeeded {
+                return Ok(Outcome::ServiceBlocked(service));
+            }
+            trace.service = Some(service);
+        }
+        pinned
+    } else {
+        // This marked tree is the input to its own run and not yet published.
+        None
+    };
     let mut vrev = LinkVRev::new(node.vrev.as_ref());
     let mut seen = HashSet::new();
     let mut links = Vec::new();
-    let mut hops = Vec::new();
 
     while let Some(entry) = node.entries.iter().find(|entry| entry.name() == "_link") {
         if node.srcmd5.as_str().len() != 32 {
-            return Ok(Err("source links require an MD5 source checksum".to_owned()));
+            return Ok(Outcome::LinkError(
+                "source links require an MD5 source checksum".to_owned(),
+            ));
         }
         if links.len() == MAX_DEPTH {
-            return Ok(Err(format!("package link depth exceeds {MAX_DEPTH}")));
+            return Ok(Outcome::LinkError(format!(
+                "package link depth exceeds {MAX_DEPTH}"
+            )));
         }
         let workspace = files::Workspace::acquire().await;
         let Some(input) = files::read_blob(
@@ -147,12 +328,19 @@ pub(super) async fn chain(
         )
         .await?
         else {
-            return Ok(Err("_link exceeds the source link size limit".to_owned()));
+            return Ok(Outcome::LinkError(
+                "_link exceeds the source link size limit".to_owned(),
+            ));
         };
         let link = match workspace.compute(move || spec::parse(&input)).await? {
             Ok(link) => link,
-            Err(error) if links.is_empty() => return Ok(Err(error)),
-            Err(error) => return Ok(Err(format!("{}/{}: {error}", node.project, node.package))),
+            Err(error) if links.is_empty() => return Ok(Outcome::LinkError(error)),
+            Err(error) => {
+                return Ok(Outcome::LinkError(format!(
+                    "{}/{}: {error}",
+                    node.project, node.package
+                )));
+            }
         };
         drop(workspace);
 
@@ -163,7 +351,7 @@ pub(super) async fn chain(
         );
         let missingok = link.missingok.is_some();
         let check_access = missingok || (link.package.is_none() && project != node.project);
-        let override_revision = request.linkrev.as_deref().filter(|_| links.is_empty());
+        let override_revision = linkrev.filter(|_| links.is_empty());
         let revision = match pinned.as_ref() {
             Some(checksum) => TargetRef::Tree(checksum.clone()),
             None => {
@@ -175,12 +363,12 @@ pub(super) async fn chain(
                 };
                 match TargetRef::parse(value.unwrap_or("latest")) {
                     Ok(rev) => rev,
-                    Err(error) => return Ok(Err(error)),
+                    Err(error) => return Ok(Outcome::LinkError(error)),
                 }
             }
         };
         if !seen.insert((project.clone(), package.clone(), revision.clone())) {
-            return Ok(Err("circular package link".to_owned()));
+            return Ok(Outcome::LinkError("circular package link".to_owned()));
         }
 
         let target = Target {
@@ -194,14 +382,14 @@ pub(super) async fn chain(
         let mut target_node = match target.resolve(state).await? {
             Ok(node) => node,
             Err(error) => {
-                return Ok(Err(format!(
+                return Ok(Outcome::LinkError(format!(
                     "{}/{}: {error}",
                     target.project, target.package
                 )));
             }
         };
         if target_node.srcmd5.as_str().len() != 32 {
-            return Ok(Err(format!(
+            return Ok(Outcome::LinkError(format!(
                 "linked package '{}' is strange",
                 target.package
             )));
@@ -209,7 +397,7 @@ pub(super) async fn chain(
         if let Some(checksum) = &pinned
             && checksum != &target_node.srcmd5
         {
-            return Ok(Err(format!(
+            return Ok(Outcome::LinkError(format!(
                 "{}/{}: linked source tree does not exist",
                 target.project, target.package
             )));
@@ -225,15 +413,39 @@ pub(super) async fn chain(
                 Ok(TargetRef::Tree(checksum)) => Some(checksum),
                 _ => None,
             });
+        // Resolve success before using a target's link or generated files.
+        // Draft inputs may still use the exact original if its service is
+        // unavailable, matching OBS's ignoreserviceerrors behavior.
+        let service = target_node.resolve_service(state).await?;
+        trace.hops.push(LinkHop {
+            project: target_node.project.clone(),
+            package: target_node.package.clone(),
+            package_id: target_node.id,
+            floating: matches!(target.revision, TargetRef::Latest),
+            rev: target_node.rev,
+            srcmd5: target_node.original_srcmd5().clone(),
+            baserev: baserev.clone(),
+            missingok,
+        });
+        if purpose == Purpose::Published
+            && let Some(service) = service
+        {
+            if service.state != ExpandServiceState::Succeeded {
+                return Ok(Outcome::ServiceBlocked(service));
+            }
+            if trace.service.is_none() {
+                trace.service = Some(service);
+            }
+        }
         let branch_base = if matches!(spec::operations(&link).next(), Some(LinkPatch::Branch)) {
             let Some(base) = &baserev else {
-                return Ok(Err("baserev is not srcmd5".to_owned()));
+                return Ok(Outcome::LinkError("baserev is not srcmd5".to_owned()));
             };
             // A missing exact tree may be registered later without moving the
             // target head. Resolve it before computing cacheable work.
             match load_branch_base(state, target_node.id, base).await? {
                 Ok(entries) => Some(entries),
-                Err(error) => return Ok(Err(error)),
+                Err(error) => return Ok(Outcome::LinkError(error)),
             }
         } else {
             None
@@ -249,14 +461,6 @@ pub(super) async fn chain(
             // and hop metadata without counting its inner revisions.
             vrev.freeze();
         }
-        hops.push(LinkHop {
-            project: target_node.project.clone(),
-            package: target_node.package.clone(),
-            rev: target_node.rev,
-            srcmd5: target_node.srcmd5.clone(),
-            baserev,
-            missingok,
-        });
         links.push(ResolvedLink {
             local: node,
             spec: link,
@@ -265,10 +469,9 @@ pub(super) async fn chain(
         node = target_node;
     }
 
-    Ok(Ok(Chain {
+    Ok(Outcome::Ready(Chain {
         links,
         leaf: node,
-        hops,
         vrev: vrev.finish(),
     }))
 }

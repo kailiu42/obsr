@@ -25,22 +25,26 @@ use obsr_db::build::scheduling::{
     load_project_build_inputs,
 };
 use obsr_db::source::meta::{FlagSpec, RepositoryPathKind};
+use obsr_db::source::packages::{PackageRepository as _, PgPackages};
 use obsr_db::source::prjconf::{PgProjectConfigs, ProjectConfigRepository as _};
-use obsr_db::source::projects::LinkRevisionMode;
-use obsr_db::source::revisions::{PgSources, SourceRepository as _, TreeEntry};
+use obsr_db::source::projects::{LinkRevisionMode, PgProjects, ProjectRepository as _};
+use obsr_db::source::revisions::{
+    PgSources, PseudoEntry, SourceError as RevisionError, SourceRepository as _, TreeEntry,
+};
 use obsr_model::types::{
     Arch, FileName, KNOWN_ARCHS, LinkedBuildMode, Md5, MultibuildName, PackageName, ProjectName,
-    Prp, Prpa, RepoName, Sha256, SrcMd5, VRev,
+    Prp, Prpa, RepoName, Rev, Sha256, SrcMd5, VRev,
 };
 use obsr_model::xml::{self, Link};
 use obsr_storage_client::{
     StorageClient,
-    v1::{ExpandRequest, ExpandResponse},
+    v1::{ExpandRequest, ExpandResponse, ExpandServiceState},
 };
 use sha2::{Digest as _, Sha256 as HashSha256};
 use sqlx::{PgPool, PgTransaction};
 use tonic::Status;
 
+use crate::conflict::{CheckConflict, ConflictCause};
 use crate::core::LinkOrigin;
 use crate::multibuild::{self, Flavors};
 use crate::ondemand::upload::Upload;
@@ -100,6 +104,8 @@ pub struct PreparedPackage {
     pub selected_file: Option<FileName>,
     /// Selected recipe, after parsing against this target's project config.
     pub recipe: Option<PreparedRecipe>,
+    source_package_id: Option<i64>,
+    expansion: Option<Arc<ExpandResponse>>,
     source_error: Option<SourceError>,
     /// Recipe failure, evaluated after the build flag.
     pub error: Option<String>,
@@ -111,15 +117,33 @@ impl PreparedPackage {
     pub fn source_error(&self) -> Option<&str> {
         match self.source_error.as_ref()? {
             SourceError::Link(error) => Some(error),
-            SourceError::Service => Some("source update failed"),
+            SourceError::ServicePending => Some("source update running"),
+            SourceError::ServiceFailed => Some("source update failed"),
             SourceError::EmptyFlavor => Some("excluded"),
         }
+    }
+
+    pub(crate) fn service_unavailable(&self) -> bool {
+        matches!(
+            self.source_error,
+            Some(SourceError::ServicePending | SourceError::ServiceFailed)
+        )
+    }
+
+    pub(crate) fn has_expanded_service(&self) -> bool {
+        self.expansion.as_ref().is_some_and(|expanded| {
+            expanded
+                .service
+                .as_ref()
+                .is_some_and(|service| service.state == ExpandServiceState::Succeeded)
+        })
     }
 
     fn buildinfo_source_error(&self) -> Option<Status> {
         let message = match &self.source_error {
             Some(SourceError::Link(error)) => error.as_str(),
-            Some(SourceError::Service) => "source service failed",
+            Some(SourceError::ServicePending) => "source service in progress",
+            Some(SourceError::ServiceFailed) => "source service failed",
             Some(SourceError::EmptyFlavor) => "excluded",
             None if self.revision.is_none() => "no source uploaded",
             None => return None,
@@ -139,7 +163,8 @@ impl PreparedPackage {
 #[derive(Clone, Debug)]
 enum SourceError {
     Link(String),
-    Service,
+    ServicePending,
+    ServiceFailed,
     EmptyFlavor,
 }
 
@@ -415,6 +440,51 @@ struct ResolvedSource {
     flavors: Option<Flavors>,
 }
 
+/// Commit-time checks for the original revisions behind planned jobs.
+#[derive(Default)]
+pub(crate) struct JobSources<'a> {
+    heads: BTreeMap<i64, Option<(Rev, &'a SrcMd5)>>,
+    missing: BTreeSet<(&'a ProjectName, &'a PackageName)>,
+}
+
+impl<'a> JobSources<'a> {
+    fn expect_head(&mut self, id: i64, rev: Option<(Rev, &'a SrcMd5)>) -> Result<()> {
+        if self.heads.insert(id, rev).is_some_and(|old| old != rev) {
+            return Err(CheckConflict::new(ConflictCause::Source).into());
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn lock(self, tx: &mut PgTransaction<'_>) -> Result<()> {
+        // Source commits and service settlement use the same package lock.
+        // Acquire in stable order when independent targets share sources.
+        for (id, expected) in self.heads {
+            let live = match PgSources.lock_for_commit(tx, id).await {
+                Err(RevisionError::NotFound) => {
+                    return Err(CheckConflict::new(ConflictCause::Source).into());
+                }
+                result => result?,
+            };
+            if live.as_ref().map(|rev| (rev.rev, &rev.srcmd5)) != expected {
+                return Err(CheckConflict::new(ConflictCause::Source).into());
+            }
+        }
+        // `missingok` floating links are allowed to resolve to no package.
+        // If it has since appeared, retry with its live identity.
+        for (project, package) in self.missing {
+            if let Some(project) = PgProjects.get_by_name(tx, project).await?
+                && PgPackages
+                    .get_by_name(tx, project.id, package)
+                    .await?
+                    .is_some()
+            {
+                return Err(CheckConflict::new(ConflictCause::Source).into());
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy)]
 enum PackageSelection<'a> {
     All,
@@ -424,12 +494,16 @@ enum PackageSelection<'a> {
 
 impl<'a> PackageSelection<'a> {
     fn base(package: &'a MultibuildName) -> Result<Self> {
-        let context = RecipeContext::for_package(package.as_str().as_bytes());
-        let base = context
-            .obs_package
-            .context("expected a base package name")?;
-        Ok(Self::One(str::from_utf8(base)?))
+        Ok(Self::One(base_name(package)?))
     }
+}
+
+pub(crate) fn base_name(package: &MultibuildName) -> Result<&str> {
+    let context = RecipeContext::for_package(package.as_str().as_bytes());
+    let base = context
+        .obs_package
+        .context("expected a base package name")?;
+    Ok(str::from_utf8(base)?)
 }
 
 impl Sources {
@@ -615,6 +689,8 @@ impl Sources {
                     file: upload.filename,
                     info: Arc::new(info),
                 }),
+                source_package_id: None,
+                expansion: None,
                 source_error: None,
                 error: None,
             };
@@ -724,6 +800,14 @@ impl Sources {
                     )
                     .await?;
                 let tree = Arc::new(tree);
+                // A service decides which flavors exist. Don't return the
+                // flavors of an older tree when the requested run cannot build.
+                if requested.is_some()
+                    && prepared.service_unavailable()
+                    && let Some(error) = prepared.buildinfo_source_error()
+                {
+                    return Err(error.into());
+                }
                 if name.as_str() != base.as_str() {
                     if !flavors.is_some_and(|flavors| flavors.names.contains(&name)) {
                         return Err(Status::invalid_argument("no such package").into());
@@ -794,6 +878,8 @@ impl Sources {
                 constraintsmd5: None,
                 selected_file: None,
                 recipe: None,
+                source_package_id: Some(package_id),
+                expansion: None,
                 source_error: None,
                 error: None,
             },
@@ -811,7 +897,31 @@ impl Sources {
 
         let mut srcmd5 = revision.srcmd5.clone();
         let mut vrev = revision.vrev.clone();
-        if revision.has_link {
+        // Only linked/marked revisions need a srcstore expansion; the normal
+        // package path reads its manifest once directly from the database.
+        let mut original = if revision.has_link {
+            None
+        } else {
+            Some(
+                self.inner
+                    .source
+                    .tree(context.pool, package_id, &srcmd5)
+                    .await?,
+            )
+        };
+        if revision.has_link
+            || original.as_ref().is_some_and(|tree| {
+                tree.iter().any(|entry| {
+                    matches!(
+                        entry,
+                        TreeEntry::Pseudo {
+                            kind: PseudoEntry::Service | PseudoEntry::LService,
+                            ..
+                        }
+                    )
+                })
+            })
+        {
             let expanded = match self
                 .expand_link(origin.project, name, &srcmd5, links.is_some())
                 .await
@@ -819,15 +929,17 @@ impl Sources {
                 Ok(expanded) => expanded,
                 Err(error) => {
                     if let Some(links) = links {
-                        self.index_broken_link(
-                            context.pool,
-                            origin.project,
-                            name,
-                            package_id,
-                            &srcmd5,
-                            links,
-                        )
-                        .await;
+                        if revision.has_link {
+                            self.index_broken_link(
+                                context.pool,
+                                origin.project,
+                                name,
+                                package_id,
+                                &srcmd5,
+                                links,
+                            )
+                            .await;
+                        }
                     } else {
                         // The RPC maps provider failures to a generic UNAVAILABLE.
                         // Only the scheduler records diagnostics in packstatus.
@@ -844,7 +956,7 @@ impl Sources {
                         .iter()
                         .map(|hop| (hop.project.clone(), hop.package.clone())),
                 );
-                if expanded.error.is_some() && expanded.hops.is_empty() {
+                if revision.has_link && expanded.error.is_some() && expanded.hops.is_empty() {
                     self.index_broken_link(
                         context.pool,
                         origin.project,
@@ -856,13 +968,29 @@ impl Sources {
                     .await;
                 }
             }
+            if let Some(service) = &expanded.service {
+                output.source_error = match service.state {
+                    ExpandServiceState::Pending | ExpandServiceState::Running => {
+                        Some(SourceError::ServicePending)
+                    }
+                    ExpandServiceState::Failed => Some(SourceError::ServiceFailed),
+                    ExpandServiceState::Succeeded => None,
+                };
+                if output.source_error.is_some() {
+                    return Ok(resolved);
+                }
+            }
             if let Some(error) = &expanded.error {
                 output.source_error = Some(SourceError::Link(error.clone()));
                 return Ok(resolved);
             }
+            if srcmd5 != expanded.xsrcmd5 {
+                original = None;
+            }
             srcmd5 = expanded.xsrcmd5.clone();
             output.verifymd5.clone_from(&expanded.verifymd5);
             vrev = expanded.vrev.clone().or(vrev);
+            output.expansion = Some(expanded);
         }
         output.vrev = match apply_revision_modes(vrev, origin.modes) {
             Ok(vrev) => vrev,
@@ -871,11 +999,15 @@ impl Sources {
                 return Ok(resolved);
             }
         };
-        let tree = self
-            .inner
-            .source
-            .tree(context.pool, package_id, &srcmd5)
-            .await?;
+        let tree = match original {
+            Some(tree) => tree,
+            None => {
+                self.inner
+                    .source
+                    .tree(context.pool, package_id, &srcmd5)
+                    .await?
+            }
+        };
         output.constraintsmd5 = tree.iter().find_map(|entry| match entry {
             TreeEntry::File { name, md5, .. } if name.as_str() == "_constraints" => {
                 Some(md5.clone())
@@ -883,13 +1015,13 @@ impl Sources {
             _ => None,
         });
         if tree.iter().any(|file| file.name() == "_serviceerror") {
-            output.source_error = Some(SourceError::Service);
+            output.source_error = Some(SourceError::ServiceFailed);
         } else if let Some(TreeEntry::File {
             name: file,
             md5,
             sha256,
             size,
-        }) = multibuild::find_file(&tree)
+        }) = multibuild::find_file(&tree, output.has_expanded_service())
         {
             if *size > multibuild::MAX_MULTIBUILD_BYTES as u64 {
                 tracing::warn!(package = %name, size, "ignoring oversized _multibuild");
@@ -931,7 +1063,13 @@ impl Sources {
             md5,
             sha256,
             ..
-        }) = select_recipe_file(stem, context.target.repository(), kind, tree)
+        }) = select_recipe_file(
+            stem,
+            context.target.repository(),
+            kind,
+            tree,
+            output.has_expanded_service(),
+        )
         else {
             return;
         };
@@ -1018,6 +1156,13 @@ impl Sources {
         srcmd5: &SrcMd5,
         populate_cache: bool,
     ) -> Result<Arc<ExpandResponse>> {
+        if !populate_cache {
+            // Independent buildinfo requests must not rely on the leader's
+            // event cursor to observe a floating source change.
+            return Ok(Arc::new(
+                self.inner.source.expand(project, package, srcmd5).await?,
+            ));
+        }
         let key = LinkKey {
             project: project.clone(),
             package: package.clone(),
@@ -1030,13 +1175,67 @@ impl Sources {
         // Only leader checks run serially with event invalidation. A concurrent
         // RPC could otherwise repopulate the cache with a pre-event expansion.
         // Missing targets may have no useful hop to index for invalidation.
-        if populate_cache && expanded.error.is_none() {
+        if expanded.error.is_none()
+            && expanded
+                .service
+                .as_ref()
+                .is_none_or(|service| service.state == ExpandServiceState::Succeeded)
+        {
             self.inner
                 .expansions
                 .insert(key, Arc::clone(&expanded))
                 .await;
         }
         Ok(expanded)
+    }
+
+    pub(crate) async fn job_sources<'a>(
+        &self,
+        jobs: impl Iterator<Item = (&'a MultibuildName, &'a PreparedPackage)>,
+    ) -> Result<JobSources<'a>> {
+        let mut sources = JobSources::default();
+        let mut seen = BTreeSet::new();
+        for (name, package) in jobs {
+            let id = package
+                .source_package_id
+                .context("missing scheduled source package")?;
+            if !seen.insert(id) {
+                continue;
+            }
+            let revision = package
+                .revision
+                .as_ref()
+                .context("missing scheduled source revision")?;
+            // The original tree digest includes its service mark; a
+            // successful result for that mark is immutable.
+            sources.expect_head(id, Some((revision.rev, &revision.srcmd5)))?;
+            let Some(expansion) = &package.expansion else {
+                continue;
+            };
+            if !revision.has_link && expansion.hops.is_empty() {
+                continue;
+            }
+            // Repeat on the source shard without the event-driven cache. Do
+            // not hold any database connection or locks during the request.
+            let package_name = base_name(name)?.parse()?;
+            let live = self
+                .inner
+                .source
+                .expand(&package.origin_project, &package_name, &revision.srcmd5)
+                .await?;
+            if live != **expansion {
+                self.invalidate_links();
+                return Err(CheckConflict::new(ConflictCause::Source).into());
+            }
+            for hop in expansion.hops.iter().filter(|hop| hop.floating) {
+                if let Some(id) = hop.package_id {
+                    sources.expect_head(id, hop.rev.map(|rev| (rev, &hop.srcmd5)))?;
+                } else {
+                    sources.missing.insert((&hop.project, &hop.package));
+                }
+            }
+        }
+        Ok(sources)
     }
 
     async fn parse_recipe(
@@ -1371,11 +1570,15 @@ fn select_recipe_file<'a>(
     repository: &RepoName,
     kind: RecipeType,
     tree: &'a [TreeEntry],
+    has_expanded_service: bool,
 ) -> Option<&'a TreeEntry> {
-    let names = tree.iter().filter_map(|entry| match entry {
-        TreeEntry::File { name, .. } => Some(name.as_str().as_bytes()),
-        _ => None,
-    });
+    let names = tree
+        .iter()
+        .filter_map(|entry| match entry {
+            TreeEntry::File { name, .. } => Some(name.as_str().as_bytes()),
+            _ => None,
+        })
+        .chain(has_expanded_service.then_some(b"_service".as_slice()));
     let selected = find_recipe(names, package, Some(repository.as_str().as_bytes()), kind)?;
     tree.iter().find(|entry| {
         matches!(entry, TreeEntry::File { name, .. } if name.as_str().as_bytes() == selected)
@@ -1408,7 +1611,13 @@ mod tests {
             file("_service:z:widget-standard.spec"),
             file("widget-standard.spec"),
         ];
-        let selected = select_recipe_file(b"widget", &"standard".parse()?, RecipeType::Spec, &tree);
+        let selected = select_recipe_file(
+            b"widget",
+            &"standard".parse()?,
+            RecipeType::Spec,
+            &tree,
+            false,
+        );
         assert_eq!(
             selected.map(TreeEntry::name),
             Some("_service:z:widget-standard.spec")
@@ -1426,7 +1635,8 @@ mod tests {
                 b"Widget.variant.debug",
                 &repository,
                 RecipeType::Spec,
-                &dotted
+                &dotted,
+                false,
             )
             .map(TreeEntry::name),
             Some("Widget.spec")
@@ -1437,10 +1647,14 @@ mod tests {
             file("Widget-test.spec"),
         ];
         assert_eq!(
-            select_recipe_file(package, &repository, RecipeType::Spec, &tree).map(TreeEntry::name),
+            select_recipe_file(package, &repository, RecipeType::Spec, &tree, false)
+                .map(TreeEntry::name),
             Some("widget-standard-extra.spec")
         );
-        assert!(select_recipe_file(package, &"other".parse()?, RecipeType::Spec, &tree).is_none());
+        assert!(
+            select_recipe_file(package, &"other".parse()?, RecipeType::Spec, &tree, false)
+                .is_none()
+        );
         Ok(())
     }
 
@@ -1454,8 +1668,14 @@ mod tests {
         ];
         for (index, entry) in tree.iter().enumerate() {
             assert_eq!(
-                select_recipe_file(b"extra", &repository, RecipeType::Spec, &tree[..=index])
-                    .map(TreeEntry::name),
+                select_recipe_file(
+                    b"extra",
+                    &repository,
+                    RecipeType::Spec,
+                    &tree[..=index],
+                    false
+                )
+                .map(TreeEntry::name),
                 Some(entry.name())
             );
         }
@@ -1479,7 +1699,7 @@ mod tests {
             (RecipeType::Arch, "_service:generated:PKGBUILD"),
         ] {
             assert_eq!(
-                select_recipe_file(b"pkg", &repository, kind, &tree).map(TreeEntry::name),
+                select_recipe_file(b"pkg", &repository, kind, &tree, false).map(TreeEntry::name),
                 Some(expected)
             );
         }

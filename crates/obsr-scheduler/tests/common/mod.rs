@@ -30,7 +30,7 @@ use obsr_db::{
         success_meta::{PgSuccessMeta, SuccessMeta, SuccessMetaRepository},
     },
     leader::{LeaderElector, Leadership},
-    source::revisions::{PgSources, SourceRepository, TreeEntry},
+    source::revisions::{PgSources, PseudoEntry, SourceRepository, TreeEntry},
     testing::TestDb,
 };
 use obsr_model::{
@@ -647,6 +647,50 @@ impl Fixture {
     ) -> Result<()> {
         self.commit_source(project, package, revision, source, Some(files))
             .await
+    }
+
+    pub async fn commit_service_source(
+        &self,
+        project: &str,
+        package: &str,
+        revision: i64,
+        source: &str,
+        mark: &str,
+        output: &[(&str, &str)],
+    ) -> Result<()> {
+        let mut tx = self.pool().begin().await?;
+        let id: i64 =
+            sqlx::query_scalar("SELECT id FROM packages WHERE project_id = $1 AND name = $2")
+                .bind(self.target(project).project_id)
+                .bind(package)
+                .fetch_one(&mut *tx)
+                .await?;
+        let (original, expanded) = {
+            let mut files = self.files.write().expect("source fixture lock");
+            let mut original = files.manifests[&id][OLD_SOURCE].clone();
+            original.push(TreeEntry::Pseudo {
+                kind: PseudoEntry::Service,
+                md5: mark.parse()?,
+            });
+            let mut expanded = output
+                .iter()
+                .map(|(name, content)| files.file(name, content.as_bytes().to_vec()))
+                .collect::<Result<Vec<_>>>()?;
+            expanded.push(TreeEntry::Pseudo {
+                kind: PseudoEntry::LService,
+                md5: source.parse()?,
+            });
+            (original, expanded)
+        };
+        insert_revision(&mut tx, id, revision, source, &original).await?;
+        PgSources
+            .put_tree(&mut tx, id, &mark.parse()?, &expanded)
+            .await?;
+        tx.commit().await?;
+        let mut files = self.files.write().expect("source fixture lock");
+        files.insert_tree(id, source, original);
+        files.insert_tree(id, mark, expanded);
+        Ok(())
     }
 
     async fn commit_source(

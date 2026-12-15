@@ -1,8 +1,10 @@
 use obsr_db::source::revisions::{PseudoEntry, TreeEntry};
-use obsr_model::types::{Sha256, SrcMd5};
+use obsr_model::types::{Rev, Sha256, SrcMd5};
 use obsr_model::xml::directory::{DirectoryItem, DirectorySource};
 use obsr_model::xml::{Directory, from_str};
-use obsr_source::manifest::{EMPTY_SRCMD5, link_digest, tree_digest, verify_digest};
+use obsr_source::manifest::{
+    EMPTY_SRCMD5, link_digest, mark_service_tree, seal_service_tree, tree_digest, verify_digest,
+};
 use proptest::prelude::*;
 use proptest::test_runner::RngSeed;
 
@@ -79,6 +81,83 @@ fn upstream_notmuch_manifest_and_expansion_are_byte_exact() {
     assert_ne!(tree_digest(&entries), expected_srcmd5);
     assert_eq!(verify_digest(&entries), expected_srcmd5);
     assert_eq!(tree_digest(&[]).as_str(), EMPTY_SRCMD5);
+}
+
+#[test]
+fn same_second_service_rerun_replaces_the_mark_before_hashing() {
+    let project = "home:alice:q0-services".parse().unwrap();
+    let package = "chain".parse().unwrap();
+    let file = |name: &str, md5: &str| TreeEntry::File {
+        name: name.try_into().unwrap(),
+        md5: md5.try_into().unwrap(),
+        sha256: NO_SHA.parse().unwrap(),
+        size: 0,
+    };
+    let mut entries = vec![
+        file("hello.txt", "a50fbf9fe847b7dd34a032b206c1d45c"),
+        file("_service", "578ea8fa3af0e7f793e36dc143ad3ca2"),
+    ];
+    let first = mark_service_tree(&project, &package, 1700102000, None, &mut entries);
+    assert_eq!(first.0.as_str(), "c2db8478cbbdc7d67ce04ccf0235c1df");
+    let rerun = mark_service_tree(
+        &project,
+        &package,
+        1700102000,
+        Some(Rev::new(7)),
+        &mut entries,
+    );
+    assert_eq!(rerun.0.as_str(), "0f989e5b58de0da3be539cf85aa49cc8");
+    let raw = tree_digest(&entries);
+    assert_eq!(raw.as_str(), "81bffe740deb5484ef956e4784b63c63");
+    let generated = file(
+        "_service:set_version:hello.txt",
+        "329ffba8af828e6cff655df25b259694",
+    );
+    entries.push(generated.clone());
+    seal_service_tree(&mut entries, &raw, None);
+    assert_eq!(manifest_md5(&entries), "2a679918ee1a2c70073593780ffb65ea");
+    assert_eq!(
+        verify_digest(&entries).as_str(),
+        "f45ba86aa14f5ed10022ba2c7a86a62a"
+    );
+
+    let mut linked = vec![
+        file("_link", "bc57a32389c01b1aca995c42995aafd0"),
+        file("_service", "578ea8fa3af0e7f793e36dc143ad3ca2"),
+    ];
+    let linked_mark = mark_service_tree(
+        &project,
+        &"linked".parse().expect("package"),
+        1700102001,
+        None,
+        &mut linked,
+    );
+    assert_eq!(linked_mark.as_str(), "4d3dee112175631d0ca0607a36fd3a64");
+    let linked_raw = tree_digest(&linked);
+    assert_eq!(linked_raw.as_str(), "c720ce9c81176e6d5790bce63a6f0873");
+    let target = SrcMd5::from(rerun.0);
+    let input = link_digest(&target, &linked_raw);
+    assert_eq!(input.as_str(), "b130d5237c6040ccdb885c87b302e520");
+    linked.push(generated);
+    seal_service_tree(&mut linked, &linked_raw, Some(&input));
+    assert_eq!(manifest_md5(&linked), "003a3bc9d702afc8de8448ea0dc1b45a");
+    assert_eq!(
+        link_digest(&target, &linked_mark.0.into()).as_str(),
+        "6793a06f2eb88cd4cab7bf7a674f1be0"
+    );
+}
+
+fn manifest_md5(entries: &[TreeEntry]) -> String {
+    use md5::{Digest as _, Md5};
+    let mut hash = Md5::new();
+    for entry in entries {
+        let digest = match entry {
+            TreeEntry::File { md5, .. } | TreeEntry::Pseudo { md5, .. } => md5,
+            _ => panic!("unknown manifest entry"),
+        };
+        hash.update(format!("{digest}  {}\n", entry.name()));
+    }
+    format!("{:032x}", u128::from_be_bytes(hash.finalize().into()))
 }
 
 proptest! {

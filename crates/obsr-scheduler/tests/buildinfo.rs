@@ -4,7 +4,11 @@
 )]
 mod common;
 
-use std::{collections::BTreeSet, io::Write as _};
+use std::{
+    collections::BTreeSet,
+    io::Write as _,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 use anyhow::{Context, Result};
 use common::{ARCH, Fixture, NEW_SOURCE, OLD_SOURCE, REPO};
@@ -13,12 +17,17 @@ use obsr_model::{
     types::{MultibuildName, PackageCode, SrcMd5},
     xml::{self, BuildInfo, buildinfo::BuildDependency},
 };
+use obsr_scheduler::conflict::{CheckConflict, ConflictCause};
 use obsr_storage_client::buildinfo::{
     MAX_UPLOAD_BYTES,
     proto::{GetBuildInfoRequest, get_build_info_request::Subject},
 };
+use serde_json::json;
 use tonic::{Code, Status};
-use wiremock::{Mock, ResponseTemplate, matchers::path};
+use wiremock::{
+    Mock, ResponseTemplate,
+    matchers::{body_json, path},
+};
 
 const ROOT: &str = "BuildRoot";
 const APP: &str = "app";
@@ -564,7 +573,7 @@ async fn get_ignores_build_filters_linkedbuild_and_blocking() -> Result<()> {
 }
 
 #[tokio::test]
-async fn only_scheduler_checks_populate_the_floating_link_cache() -> Result<()> {
+async fn buildinfo_never_serves_an_old_cached_floating_link() -> Result<()> {
     let mut f = Fixture::start_inline(
         r#"
 projects:
@@ -579,22 +588,22 @@ projects:
     )
     .await?;
     let route = "/v1/package/Links/app/expand";
-    let expansion = |digest: &str| {
+    let expansion = |digest: &str, calls| {
         Mock::given(path(route))
             .respond_with(
                 ResponseTemplate::new(200)
                     .set_body_json(serde_json::json!({"xsrcmd5": digest, "hops": []})),
             )
-            .expect(1)
+            .expect(calls)
     };
-    let old = expansion(OLD_SOURCE).mount_as_scoped(&f.server).await;
+    let old = expansion(OLD_SOURCE, 1).mount_as_scoped(&f.server).await;
     let first = f.checker.buildinfo(get("Links", APP)).await?;
     assert_eq!(first.srcmd5, Some(OLD_SOURCE.parse()?));
     drop(old);
 
     // The link itself is unchanged. A scheduler check must still observe
     // the newer target rather than reusing an RPC's unindexed result.
-    let new = expansion(NEW_SOURCE).mount_as_scoped(&f.server).await;
+    let new = expansion(NEW_SOURCE, 2).mount_as_scoped(&f.server).await;
     let checked = f.check("Links").await?;
     assert_eq!(checked.created, 1);
     assert_eq!(
@@ -610,19 +619,221 @@ projects:
     );
     drop(new);
 
+    let changed = expansion(OLD_SOURCE, 1).mount_as_scoped(&f.server).await;
+    let current = f.checker.buildinfo(get("Links", APP)).await?;
+    assert_eq!(current.srcmd5, Some(OLD_SOURCE.parse()?));
+    drop(changed);
     Mock::given(path(route))
         .respond_with(ResponseTemplate::new(503).set_body_string("srcstore internal failure"))
         .expect(1)
         .mount(&f.server)
         .await;
-    let cached = f.checker.buildinfo(get("Links", APP)).await?;
-    assert_eq!(cached.srcmd5, Some(NEW_SOURCE.parse()?));
-    f.checker.invalidate_links();
     assert_status(
         f.checker.buildinfo(get("Links", APP)).await,
         Code::Unavailable,
         "build information is unavailable",
     );
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn service_run_blocks_old_flavors_and_builds_the_current_generated_tree() -> Result<()> {
+    const PROJECT: &str = "Services";
+    const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const C: &str = "cccccccccccccccccccccccccccccccc";
+    const MARK_A: &str = "dddddddddddddddddddddddddddddddd";
+    const MARK_B: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    const MARK_C: &str = "ffffffffffffffffffffffffffffffff";
+    const VERIFIED: &str = "44444444444444444444444444444444";
+    const GENERATED: &str = "app:fresh";
+    const RECIPE: &str = "_service:generate:fresh.spec";
+    let mut f = Fixture::start_inline(
+        r#"
+projects:
+  Services:
+    config: "Type: spec"
+    packages:
+      app:
+        files:
+          app.spec: "Name: app\nVersion: 1\nRelease: 1\n"
+          _multibuild: '<multibuild buildemptyflavor="false"><flavor>old</flavor></multibuild>'
+"#,
+    )
+    .await?;
+    let old: MultibuildName = "app:old".parse()?;
+    let fresh: MultibuildName = GENERATED.parse()?;
+    assert_eq!(f.check(PROJECT).await?.created, 1);
+    let output = [
+        (RECIPE, "Name: fresh\nVersion: 2\nRelease: 1\n"),
+        (
+            "_service:generate:_multibuild",
+            "<multibuild buildemptyflavor=\"false\"><flavor>fresh</flavor></multibuild>",
+        ),
+    ];
+    let serving = |source: &str, mark: &str, state: &str| {
+        Mock::given(path("/v1/package/Services/app/expand"))
+            .and(body_json(json!({"srcmd5": source})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "xsrcmd5": if state == "succeeded" { mark } else { source },
+                "verifymd5": (state == "succeeded").then_some(VERIFIED),
+                "hops": [],
+                "service": { "project": PROJECT, "package": APP, "mark": mark, "state": state, "error": (state == "failed").then_some("private runner detail") }
+            })))
+    };
+    f.commit_service_source(PROJECT, APP, 2, A, MARK_A, &output)
+        .await?;
+    let pending = serving(A, MARK_A, "pending")
+        .mount_as_scoped(&f.server)
+        .await;
+    let checked = f.check(PROJECT).await?;
+    assert_eq!(checked.created, 0);
+    assert_eq!(
+        checked.state.packstatus.packages[&old].code,
+        PackageCode::Blocked
+    );
+    assert!(!checked.state.packstatus.packages.contains_key(&fresh));
+    assert_status(
+        f.checker.buildinfo(get(PROJECT, GENERATED)).await,
+        Code::InvalidArgument,
+        "source service in progress",
+    );
+    drop(pending);
+
+    // The previous run completes after a new HEAD arrives. It stays
+    // readable by checksum but can't schedule jobs for the current revision.
+    f.commit_service_source(PROJECT, APP, 3, B, MARK_B, &[])
+        .await?;
+    serving(A, MARK_A, "succeeded")
+        .expect(0)
+        .mount(&f.server)
+        .await;
+    serving(B, MARK_B, "failed").mount(&f.server).await;
+    let checked = f.check(PROJECT).await?;
+    let status = &checked.state.packstatus.packages[&old];
+    assert_eq!(checked.created, 0);
+    assert_eq!(status.code, PackageCode::Broken);
+    assert_eq!(status.details.as_deref(), Some("source update failed"));
+    assert_status(
+        f.checker.buildinfo(get(PROJECT, GENERATED)).await,
+        Code::InvalidArgument,
+        "source service failed",
+    );
+
+    f.commit_service_source(PROJECT, APP, 4, C, MARK_C, &output)
+        .await?;
+    let running = serving(C, MARK_C, "running")
+        .mount_as_scoped(&f.server)
+        .await;
+    assert_eq!(
+        f.check(PROJECT).await?.state.packstatus.packages[&old].code,
+        PackageCode::Blocked
+    );
+    drop(running);
+    // Periodic rescans work even when no service invalidation was consumed.
+    serving(C, MARK_C, "succeeded").mount(&f.server).await;
+    Mock::given(path("/v1/repo/Services/standard/x86_64/_wipe"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"generation": 0})))
+        .mount(&f.server)
+        .await;
+    let checked = f.check(PROJECT).await?;
+    assert_eq!(checked.created, 1);
+    assert!(!checked.state.packstatus.packages.contains_key(&old));
+    assert_eq!(
+        checked.state.packstatus.packages[&fresh].code,
+        PackageCode::Scheduled
+    );
+    let live = f.checker.buildinfo(get(PROJECT, GENERATED)).await?;
+    let job: String =
+        sqlx::query_scalar("SELECT buildinfo FROM build_jobs WHERE package_name = $1")
+            .bind(GENERATED)
+            .fetch_one(f.pool())
+            .await?;
+    let job: BuildInfo = xml::from_str(&job)?;
+    assert_eq!(job.srcmd5, Some(MARK_C.parse()?));
+    assert_eq!(job.srcmd5, live.srcmd5);
+    assert_eq!(job.verifymd5, Some(VERIFIED.parse()?));
+    assert_eq!(job.file.as_deref(), Some(RECIPE));
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn enqueue_rechecks_the_floating_target_head_not_only_the_expansion_response() -> Result<()> {
+    let mut f = Fixture::start_inline(
+        r#"
+projects:
+  Links:
+    config: "Type: spec"
+    packages:
+      app:
+        files:
+          _link: '<link package="upstream"/>'
+          app.spec: "Name: app\nVersion: 1\nRelease: 1\n"
+      upstream:
+        files:
+          README: "No upstream recipe"
+"#,
+    )
+    .await?;
+    let package_id: i64 = sqlx::query_scalar("SELECT id FROM packages WHERE name = 'upstream'")
+        .fetch_one(f.pool())
+        .await?;
+    let serving = |rev, digest: &str| {
+        Mock::given(path("/v1/package/Links/app/expand"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "xsrcmd5": digest,
+                "hops": [{
+                    "project": "Links", "package": "upstream", "package_id": package_id,
+                    "srcmd5": digest, "rev": rev, "floating": true, "missingok": false
+                }]
+            })))
+            .expect(2)
+    };
+    // The remote expansion can agree with itself and still race the actual
+    // latest target revision. Refuse to insert a job for that stale snapshot.
+    f.change_source("Links", "upstream").await?;
+    let stale = serving(1, OLD_SOURCE).mount_as_scoped(&f.server).await;
+    let error = f
+        .check("Links")
+        .await
+        .err()
+        .context("stale floating source must not queue")?;
+    assert!(
+        matches!(error.downcast_ref::<CheckConflict>(), Some(conflict) if conflict.cause == ConflictCause::Source)
+    );
+    assert_eq!(f.job_count("Links").await?, 0);
+    drop(stale);
+
+    let requests = AtomicUsize::new(0);
+    let raced = Mock::given(path("/v1/package/Links/app/expand"))
+        .respond_with(move |_: &wiremock::Request| {
+            let first = requests.fetch_add(1, Ordering::Relaxed) == 0;
+            ResponseTemplate::new(200).set_body_json(json!({
+                "xsrcmd5": if first { OLD_SOURCE } else { NEW_SOURCE },
+                "hops": [{
+                    "project": "Links", "package": "upstream", "package_id": package_id,
+                    "srcmd5": NEW_SOURCE, "rev": 2, "floating": true, "missingok": false
+                }]
+            }))
+        })
+        .expect(2)
+        .mount_as_scoped(&f.server)
+        .await;
+    let error = f
+        .check("Links")
+        .await
+        .err()
+        .context("changed expansion must not queue")?;
+    assert!(
+        matches!(error.downcast_ref::<CheckConflict>(), Some(conflict) if conflict.cause == ConflictCause::Source)
+    );
+    assert_eq!(f.job_count("Links").await?, 0);
+    drop(raced);
+
+    serving(2, NEW_SOURCE).mount(&f.server).await;
+    assert_eq!(f.check("Links").await?.created, 1);
     f.close().await;
     Ok(())
 }

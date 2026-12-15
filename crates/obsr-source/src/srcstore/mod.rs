@@ -3,7 +3,9 @@
 mod commit;
 pub(crate) mod cpu;
 mod expand;
+mod plan;
 pub(crate) mod routes;
+mod services;
 mod state;
 
 pub use routes::router;
