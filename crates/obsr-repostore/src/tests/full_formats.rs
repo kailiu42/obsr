@@ -103,12 +103,14 @@ async fn arch_split_owners_and_winner_changes_survive_incremental_and_cold_solv(
     let volatile_id = catalog(&fixture).await?[0].binary.id;
 
     // This producer would sort before the flavored build and the upload.
+    let base_package_id = fixture.package_id;
     fixture.package = "a-disabled".parse()?;
-    disable_current_package(&fixture).await?;
+    fixture.package_id = disable_current_package(&fixture).await?;
     import_arch(&fixture, &signer, &[("disabled.pkg.tar.xz", ARCH_XZ)]).await?;
     assert_eq!(catalog(&fixture).await?[0].binary.id, volatile_id);
 
     fixture.package = "pkg:feature".parse()?;
+    fixture.package_id = base_package_id;
     let lease = import_arch(
         &fixture,
         &signer,
@@ -332,7 +334,7 @@ fn arch_packages(bytes: &[u8]) -> anyhow::Result<Vec<(BinaryInfo, Option<String>
     Ok(packages)
 }
 
-async fn disable_current_package(fixture: &Fixture) -> anyhow::Result<()> {
+async fn disable_current_package(fixture: &Fixture) -> anyhow::Result<i64> {
     let mut tx = fixture.db().pool().begin().await?;
     let project = PgProjects
         .get_by_name(&mut tx, &PROJECT.parse()?)
@@ -360,5 +362,5 @@ async fn disable_current_package(fixture: &Fixture) -> anyhow::Result<()> {
         )
         .await?;
     tx.commit().await?;
-    Ok(())
+    Ok(package.id)
 }

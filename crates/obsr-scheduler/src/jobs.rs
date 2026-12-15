@@ -5,7 +5,7 @@ use md5::{Digest, Md5};
 use obsr_db::build::{
     SchedulerEpoch, Target,
     history::next_bcnt,
-    jobs::{BuildJobRepository, NewBuildJob, PgBuildJobs},
+    jobs::{NewBuildJob, PgBuildJobs},
 };
 use obsr_model::{
     types::{MultibuildName, Prp, SrcMd5},
@@ -51,6 +51,8 @@ impl Writer<'_> {
         reason: &str,
     ) -> Result<()> {
         let package = &self.prepared.packages[name];
+        // The checker has already locked the prepared source project and base package.
+        let producer_id = package.producer_id()?;
         let srcmd5 = info
             .srcmd5
             .as_ref()
@@ -89,7 +91,7 @@ impl Writer<'_> {
         let buildinfo = xml::to_string(info)?;
         info.config = None;
         PgBuildJobs
-            .create(
+            .create_with_producer(
                 tx,
                 self.epoch,
                 NewBuildJob {
@@ -115,6 +117,7 @@ impl Writer<'_> {
                         0,
                     ),
                 },
+                producer_id,
             )
             .await?;
         Ok(())

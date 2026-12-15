@@ -68,11 +68,15 @@ pub(in crate::tests) async fn signed(
 
 #[tokio::test]
 async fn replay_installs_only_the_winning_package_and_signature() -> Result<()> {
+    const NESTED_PACKAGE: &str = "nested/widget-1-1-x86_64.pkg.tar.gz";
+    const NESTED_SIDECAR: &str = "nested/widget-1-1-x86_64.pkg.tar.gz.sig";
+
     let fixture = Fixture::start().await?;
     let signer = TestSigner::new().await?;
-    let (lease, winner) = signed(&fixture, &signer, &[(ARCH_PACKAGE, ARCH_BYTES)]).await?;
+    let (lease, winner) = signed(&fixture, &signer, &[(NESTED_PACKAGE, ARCH_BYTES)]).await?;
     let private = |attempt| -> Result<PathBuf> {
-        let path = RepoLayout::signed_file(lease.job.id, lease.job.attempt, attempt, SIDECAR)?;
+        let path =
+            RepoLayout::signed_file(lease.job.id, lease.job.attempt, attempt, NESTED_SIDECAR)?;
         Ok(fixture.dir.path().join(path.as_str()))
     };
     let attempt = winner.attempt.number();
@@ -110,6 +114,16 @@ async fn replay_installs_only_the_winning_package_and_signature() -> Result<()> 
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(bytes(response).await, data);
     }
+    fixture
+        .assert_provenance(
+            &mut conn,
+            lease.job,
+            &[
+                (package.id, &file(ARCH_PACKAGE, ARCH_BYTES)),
+                (signature.id, &file(SIDECAR, &expected)),
+            ],
+        )
+        .await?;
     let full = PgBinaries.list_full(&mut conn, &fixture.target).await?;
     let [entry] = full.as_slice() else {
         anyhow::bail!("only the signed Arch package belongs in :full: {full:?}");

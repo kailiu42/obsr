@@ -1,16 +1,28 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read as _, Seek as _};
 
 use anyhow::{Context, Result, ensure};
+use obsr_db::build::Target;
 use obsr_db::build::binaries::{BinaryFile, BinaryKind, BinaryOrigin};
+use obsr_db::build::jobs::JobAttempt;
+use obsr_db::build::provenance::{BinaryEvidence, PgBinaryProvenance, ProvenanceMatch};
 use obsr_filestore::{PublishArea, PublishedFormat, PublishedKind, PublishedPath, SealedSnapshot};
 use obsr_model::types::{Arch, MultibuildName};
 use obsr_storage_client::sign::openpgp::verify_armored_detached;
 use regex::RegexSet;
+use sqlx::PgConnection;
 
 use crate::debian::sources;
 
+use super::manifest::require_file_provenance;
 use super::{Artifact, Group, Provenance, build_reader};
+
+fn attempt(origin: BinaryOrigin) -> Option<JobAttempt> {
+    match origin {
+        BinaryOrigin::Job { id, attempt } => Some(JobAttempt { id, attempt }),
+        BinaryOrigin::Upload => None,
+    }
+}
 
 pub(super) struct BuildBinary {
     pub(super) arch: Arch,
@@ -49,10 +61,14 @@ impl BuildBinary {
         }
     }
 
+    pub(super) fn job(&self) -> Option<JobAttempt> {
+        attempt(self.file.origin)
+    }
+
     pub(super) fn resolve(self, area: &PublishArea, repository: i64) -> Result<Group> {
-        let BinaryOrigin::Job { id, attempt } = self.file.origin else {
-            anyhow::bail!("missing job identity for {}", self.file.filename)
-        };
+        let JobAttempt { id, attempt } = self
+            .job()
+            .with_context(|| format!("missing job identity for {}", self.file.filename))?;
         let original = self.file.filename.as_str();
         let format = PublishedFormat::Debian;
         let path = if !crate::debian::needs_header_name(original) {
@@ -94,9 +110,15 @@ impl BuildBinary {
     }
 }
 
+pub(super) struct BuildCompanion {
+    pub(super) origin: BinaryOrigin,
+    pub(super) artifact: Artifact,
+    pub(super) proof: Option<ProvenanceMatch>,
+}
+
 #[derive(Default)]
 pub(super) struct BuildSources {
-    by_arch: BTreeMap<Arch, BTreeMap<MultibuildName, Vec<(BinaryOrigin, Artifact)>>>,
+    by_arch: BTreeMap<Arch, BTreeMap<MultibuildName, Vec<BuildCompanion>>>,
 }
 
 impl BuildSources {
@@ -104,17 +126,100 @@ impl BuildSources {
         &mut self,
         arch: &Arch,
         package: MultibuildName,
-        mut companions: Vec<(BinaryOrigin, Artifact)>,
+        mut companions: Vec<BuildCompanion>,
     ) {
-        if !companions.is_empty() {
-            companions.sort_unstable_by(|(_, a), (_, b)| a.filename.cmp(&b.filename));
-            self.by_arch
-                .entry(arch.clone())
-                .or_default()
-                .insert(package, companions);
-        }
+        companions.sort_unstable_by(|a, b| a.artifact.filename.cmp(&b.artifact.filename));
+        self.by_arch
+            .entry(arch.clone())
+            .or_default()
+            .insert(package, companions);
     }
+}
 
+#[derive(Default)]
+pub(super) struct DebianResults {
+    pub(super) sources: BuildSources,
+    pub(super) binaries: Vec<BuildBinary>,
+}
+
+impl DebianResults {
+    pub(super) async fn prove(
+        &mut self,
+        conn: &mut PgConnection,
+        repository_id: i64,
+        groups: &[Group],
+    ) -> Result<()> {
+        let by_arch = &mut self.sources.by_arch;
+        if !by_arch.is_empty() {
+            let declarations: HashSet<_> = groups
+                .iter()
+                .filter(|group| group.debian_source(PublishedFormat::Debian))
+                .map(|group| (&group.arch, &group.package))
+                .collect();
+            by_arch.retain(|arch, packages| {
+                packages.retain(|package, _| declarations.contains(&(arch, package)));
+                !packages.is_empty()
+            });
+        }
+        let proofs = {
+            let mut targets = HashMap::new();
+            for arch in self
+                .binaries
+                .iter()
+                .map(|binary| &binary.arch)
+                .chain(by_arch.keys())
+            {
+                targets.entry(arch).or_insert_with(|| Target {
+                    repository_id,
+                    arch: arch.clone(),
+                });
+            }
+            let binary_evidence = self.binaries.iter().map(|binary| BinaryEvidence {
+                binary_id: binary.binary_id,
+                target: &targets[&binary.arch],
+                producer: &binary.package,
+                sha256: &binary.file.sha256,
+                size: binary.file.size,
+                job: binary.job(),
+            });
+            let companion_evidence = by_arch.iter().flat_map(|(arch, packages)| {
+                let target = &targets[arch];
+                packages.iter().flat_map(move |(package, companions)| {
+                    companions.iter().map(move |companion| BinaryEvidence {
+                        binary_id: companion.artifact.binary_id,
+                        target,
+                        producer: package,
+                        sha256: &companion.artifact.sha256,
+                        size: companion.artifact.size,
+                        job: attempt(companion.origin),
+                    })
+                })
+            });
+            let evidence: Vec<_> = binary_evidence.chain(companion_evidence).collect();
+            PgBinaryProvenance.verify(conn, &evidence).await?
+        };
+        let (binary_proofs, companion_proofs) = proofs.split_at(self.binaries.len());
+        for (binary, &proof) in self.binaries.iter_mut().zip(binary_proofs) {
+            let (package_id, _) =
+                require_file_provenance(proof, binary.file.filename.as_str(), binary.binary_id)?;
+            binary.provenance = Some(Provenance {
+                package_id,
+                path_repository_id: None,
+            });
+        }
+        // Only members cited by a selected declaration can enter its group.
+        // Keep the result per candidate until the pinned declaration is read.
+        let companions = by_arch
+            .values_mut()
+            .flat_map(|packages| packages.values_mut().flatten());
+        for (companion, &proof) in companions.zip(companion_proofs) {
+            companion.proof = Some(proof);
+        }
+        Ok(())
+    }
+}
+
+impl BuildSources {
     pub(super) fn resolve(
         &self,
         area: &PublishArea,
@@ -156,20 +261,36 @@ impl BuildSources {
                 }) {
                     continue;
                 }
-                let (id, attempt) = group.job.context("missing Debian source job")?;
-                let expected = BinaryOrigin::Job { id, attempt };
+                let (id, number) = group.job.context("missing Debian source job")?;
+                let expected = JobAttempt {
+                    id,
+                    attempt: number,
+                };
+                let package_id = group
+                    .provenance
+                    .context("missing Debian declaration provenance")?
+                    .package_id;
                 group.references = source
                     .references
                     .into_iter()
                     .map(|(name, declaration)| {
-                        let (_, artifact) = candidates
-                            .binary_search_by(|(_, file)| file.filename.as_str().cmp(&name))
+                        let companion = candidates
+                            .binary_search_by(|entry| entry.artifact.filename.as_str().cmp(&name))
                             .ok()
                             .map(|index| &candidates[index])
-                            .filter(|(origin, _)| *origin == expected)
+                            .filter(|entry| attempt(entry.origin) == Some(expected))
                             .with_context(|| {
                                 format!("{path} references missing build artifact {name}")
                             })?;
+                        let artifact = &companion.artifact;
+                        let proof = companion
+                            .proof
+                            .context("missing captured Debian evidence")?;
+                        let actual = require_file_provenance(proof, &name, artifact.binary_id)?;
+                        ensure!(
+                            actual == (package_id, expected),
+                            "{path} disagrees with build provenance for {name}"
+                        );
                         ensure!(
                             artifact.size == declaration.size
                                 && artifact.sha256.as_str() == declaration.sha256,

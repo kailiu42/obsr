@@ -246,7 +246,9 @@ async fn write_settlement(
                 .await?;
         }
     }
-    PgBuildJobs.mark_imported(tx, import.job).await?;
+    PgBuildJobs
+        .mark_imported_with_files(tx, import.job, &prepared.binaries)
+        .await?;
     Ok((prepared.publish, delta))
 }
 

@@ -945,7 +945,7 @@ async fn import_job(
             )
             .await?;
     }
-    if let Some((binary, format)) = binary {
+    let file = if let Some((binary, format)) = binary {
         let target = &import.target;
         let generation = PgBinaries.full_generation(tx, target).await?;
         let file = binary_file(
@@ -957,14 +957,26 @@ async fn import_job(
             format,
         )?;
         let producer = Producer::Package(import.package_name);
-        let (generation, entries) =
-            replace_results(tx, target, &producer, &[file], generation, format).await?;
+        let (generation, entries) = replace_results(
+            tx,
+            target,
+            &producer,
+            std::slice::from_ref(&file),
+            generation,
+            format,
+        )
+        .await?;
         let changes: Vec<_> = entries.into_iter().map(FullChange::Select).collect();
         PgBinaries
             .update_full_entries(tx, target, &changes, generation)
             .await?;
-    }
-    PgBuildJobs.mark_imported(tx, import.job).await?;
+        Some(file)
+    } else {
+        None
+    };
+    PgBuildJobs
+        .mark_imported_with_files(tx, import.job, file.as_slice())
+        .await?;
     Ok(())
 }
 

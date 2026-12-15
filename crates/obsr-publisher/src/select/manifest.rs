@@ -2,8 +2,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Read};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
+use obsr_db::build::Target;
 use obsr_db::build::binaries::{BinaryFile, BinaryKind};
+use obsr_db::build::jobs::JobAttempt;
+use obsr_db::build::provenance::{BinaryEvidence, PgBinaryProvenance, ProvenanceMatch};
 use obsr_db::publish::PublishInputs;
 use obsr_filestore::{PublishedFormat, PublishedKind, PublishedPath};
 use obsr_model::types::{Arch, Attempt, FileName, JobId, MultibuildName, RepoName, Sha256};
@@ -11,6 +14,7 @@ use obsr_storage_client::sign::openpgp::verify_binary_detached;
 use obsr_storage_client::sign::rpm::{RpmHeaders, header_signature};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256 as Hasher};
+use sqlx::PgConnection;
 
 use crate::policy::RepoFormat;
 
@@ -313,6 +317,94 @@ impl Group {
             file.path(format, &self.arch)?;
         }
         Ok(())
+    }
+}
+
+/// Restores missing source IDs from the exact imported file receipts.
+pub(crate) async fn prove_groups(
+    conn: &mut PgConnection,
+    repository_id: i64,
+    groups: &mut [Group],
+) -> Result<()> {
+    // Group the batched answers by manifest order, preserving each file's identity.
+    let targets: BTreeMap<_, _> = groups
+        .iter()
+        .filter(|group| group.provenance.is_none())
+        .map(|group| {
+            (
+                &group.arch,
+                Target {
+                    repository_id,
+                    arch: group.arch.clone(),
+                },
+            )
+        })
+        .collect();
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let evidence: Vec<_> = groups
+        .iter()
+        .filter(|group| group.provenance.is_none())
+        .flat_map(|group| {
+            let target = &targets[&group.arch];
+            group.files().map(move |file| BinaryEvidence {
+                binary_id: file.binary_id,
+                target,
+                producer: &group.package,
+                sha256: &file.sha256,
+                size: file.size,
+                job: group.job.map(|(id, attempt)| JobAttempt { id, attempt }),
+            })
+        })
+        .collect();
+    let mut matches = PgBinaryProvenance
+        .verify(conn, &evidence)
+        .await?
+        .into_iter();
+    drop(evidence);
+    drop(targets);
+    for group in groups.iter_mut().filter(|group| group.provenance.is_none()) {
+        let mut origin = None;
+        for file in group.files() {
+            let pair = require_file_provenance(
+                matches
+                    .next()
+                    .expect("one verification result per supplied file"),
+                &file.target,
+                file.binary_id,
+            )?;
+            ensure!(
+                *origin.get_or_insert(pair) == pair,
+                "inconsistent build provenance for {} for {}/{}",
+                file.target,
+                group.arch,
+                group.package
+            );
+        }
+        let (package_id, job) = origin.expect("a group always has a primary file");
+        group.job = Some((job.id, job.attempt));
+        group.provenance = Some(Provenance {
+            package_id,
+            path_repository_id: None,
+        });
+    }
+    Ok(())
+}
+
+pub(super) fn require_file_provenance(
+    result: ProvenanceMatch,
+    file: &str,
+    binary_id: i64,
+) -> Result<(i64, JobAttempt)> {
+    match result {
+        ProvenanceMatch::Verified { package_id, job } => Ok((package_id, job)),
+        ProvenanceMatch::Missing => {
+            bail!("missing build provenance for {file} (binary ID {binary_id})")
+        }
+        ProvenanceMatch::Mismatch => {
+            bail!("conflicting build provenance for {file} (binary ID {binary_id})")
+        }
     }
 }
 

@@ -373,6 +373,19 @@ printf '<repomd>%s</repomd>\n' "$tree" >repodata/repomd.xml
         self.row().await?.context("published_repos row")
     }
 
+    pub fn legacy_manifest(&self) -> Result<serde_json::Value> {
+        let bytes = fs::read(self.current()?.join("manifest.json"))?;
+        let mut manifest: serde_json::Value = serde_json::from_slice(&bytes)?;
+        manifest["version"] = 1.into();
+        let fields = manifest.as_object_mut().context("manifest")?;
+        fields.remove("repository");
+        fields.remove("paths");
+        for group in manifest["groups"].as_array_mut().context("groups")? {
+            group.as_object_mut().context("group")?.remove("provenance");
+        }
+        Ok(manifest)
+    }
+
     pub async fn import(&self, arch: &str, version: u8) -> Result<i64> {
         let (name, bytes) = rpm_fixture(version)?;
         self.replace(arch, version, &[(name, bytes)], RepoStateCode::Finished)
@@ -447,11 +460,14 @@ printf '<repomd>%s</repomd>\n' "$tree" >repodata/repomd.xml
         other: &[&str],
     ) -> Result<i64> {
         let target = self.target(arch)?;
-        let job_id = i64::from(version) + if arch == X86 { 10 } else { 20 };
         let mut tx = self.db().pool().begin().await?;
         let mut generation = None;
         let mut packages = BTreeMap::new();
         for &(package, results) in results {
+            let job_id: i64 =
+                sqlx::query_scalar("SELECT nextval(pg_get_serial_sequence('build_jobs', 'id'))")
+                    .fetch_one(&mut *tx)
+                    .await?;
             let view = self.package_view(arch, package);
             // Never overwrite an inode that may be linked into an immutable snapshot.
             if view.try_exists()? {
@@ -498,6 +514,24 @@ printf '<repomd>%s</repomd>\n' "$tree" >repodata/repomd.xml
                     )
                     .await?,
             );
+            // The publisher fixture starts after import; record the exact final
+            // file receipts an import transaction would have persisted.
+            sqlx::query(
+                "INSERT INTO binary_provenance
+                    (binary_id, repository_id, arch, producer, package_id, job_id, job_attempt, sha256, size)
+                 SELECT b.id, b.repository_id, b.arch, b.package_name, k.id,
+                        b.job_id, b.job_attempt, b.sha256, b.size
+                 FROM binaries b JOIN repositories r ON r.id = b.repository_id
+                 JOIN packages k ON k.project_id = r.project_id AND k.deleted_at IS NULL
+                     AND k.name = split_part(b.package_name, ':', 1)
+                 WHERE b.repository_id = $1 AND b.arch = $2 AND b.package_name = $3 AND b.job_id = $4",
+            )
+            .bind(target.repository_id)
+            .bind(target.arch.as_str())
+            .bind(package.as_str())
+            .bind(job_id)
+            .execute(&mut *tx)
+            .await?;
             packages.insert(
                 package,
                 PackageStatus {

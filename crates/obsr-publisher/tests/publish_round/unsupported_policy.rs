@@ -239,6 +239,11 @@ async fn withdrawals_switch_only_sealed_rpms_without_acknowledging_completed_apk
     assert_eq!(fs::read(noarch.join(FLAVOR_RPM))?, rpm1);
     assert_eq!(fs::read(noarch.join(SECOND))?, rpm2);
 
+    // Model a snapshot written by the old publisher after the new importer
+    // began recording receipts. All current result rows will be replaced below.
+    let legacy = f.legacy_manifest()?;
+    fs::write(previous.join("manifest.json"), serde_json::to_vec(&legacy)?)?;
+    f.publisher.check_search_provenance().await?;
     let apk_x86 = f
         .replace_packages(
             X86,
@@ -307,6 +312,18 @@ async fn withdrawals_switch_only_sealed_rpms_without_acknowledging_completed_apk
         assert_eq!(fs::read(noarch.join(SECOND))?, rpm2);
         verify_metadata(&tree)?;
         assert_eq!(withdrawals(&f).await?, expected, "settle the captured seq");
+        let searchable: Vec<String> = sqlx::query_scalar(
+            "SELECT filename FROM current_published_search_entries
+             WHERE repository_id = $1 AND kind = 'binary'",
+        )
+        .bind(f.id)
+        .fetch_all(f.db().pool())
+        .await?;
+        let expected: BTreeSet<_> = names
+            .iter()
+            .map(|name| format!("noarch/{}", name.to_string_lossy()))
+            .collect();
+        assert_eq!(searchable.into_iter().collect::<BTreeSet<_>>(), expected);
 
         let fence = Some(after.generation);
         #[cfg(feature = "testing")]

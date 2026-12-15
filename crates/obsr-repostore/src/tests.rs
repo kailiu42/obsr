@@ -23,10 +23,11 @@ use bytes::Bytes;
 use md5::{Digest as _, Md5};
 use obsr_db::build::binaries::{BinaryKind, BinaryRepository as _, PgBinaries};
 use obsr_db::build::jobs::{
-    BuildJobRepository as _, BuildJobSelector, BuildJobState, JobLease, NewBuildJob,
+    BuildJobRepository as _, BuildJobSelector, BuildJobState, JobAttempt, JobLease, NewBuildJob,
     PgBuildJobQueue, PgBuildJobs,
 };
 use obsr_db::build::meta::{BuildMetaContents, BuildMetaRepository as _, PgBuildMeta, meta_md5};
+use obsr_db::build::provenance::{BinaryEvidence, PgBinaryProvenance, ProvenanceMatch};
 use obsr_db::build::{SchedulerEpoch, Target, resolve_target};
 use obsr_db::dispatch::DispatchQueue as _;
 use obsr_db::events::{EventBatch, EventConsumer};
@@ -102,6 +103,7 @@ struct Fixture {
     app: Router,
     target: Target,
     package: MultibuildName,
+    package_id: i64,
 }
 
 impl Fixture {
@@ -176,7 +178,7 @@ impl Fixture {
         for id in [project.id, remote_project.id] {
             PgProjects.replace_meta(&mut tx, id, &spec).await?;
         }
-        PgPackages
+        let package = PgPackages
             .create(&mut tx, project.id, &PACKAGE.parse()?)
             .await?;
         let prpa = Prpa::new(PROJECT.parse()?, REPO.parse()?, ARCH.parse()?);
@@ -224,6 +226,7 @@ impl Fixture {
             app,
             target,
             package: PACKAGE.parse()?,
+            package_id: package.id,
         })
     }
 
@@ -254,7 +257,7 @@ impl Fixture {
             .expect("own scheduler leadership");
         let mut tx = db.pool().begin().await?;
         let id = PgBuildJobs
-            .create(
+            .create_with_producer(
                 &mut tx,
                 &SchedulerEpoch {
                     arch: arch.clone(),
@@ -277,6 +280,7 @@ impl Fixture {
                     sign,
                     dispatch_score: 0.0,
                 },
+                self.package_id,
             )
             .await?;
         tx.commit().await?;
@@ -298,6 +302,38 @@ impl Fixture {
             .lease;
         assert_eq!(lease.job.id, id);
         Ok(lease)
+    }
+
+    async fn assert_provenance(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        job: JobAttempt,
+        files: &[(i64, &CommitFile)],
+    ) -> anyhow::Result<()> {
+        let evidence: Vec<_> = files
+            .iter()
+            .map(|(id, file)| BinaryEvidence {
+                binary_id: *id,
+                target: &self.target,
+                producer: &self.package,
+                sha256: &file.sha256,
+                size: file.size,
+                job: Some(job),
+            })
+            .collect();
+        let matched = PgBinaryProvenance.verify(conn, &evidence).await?;
+        assert_eq!(
+            matched,
+            vec![
+                ProvenanceMatch::Verified {
+                    package_id: self.package_id,
+                    job,
+                };
+                files.len()
+            ],
+            "provenance for indexed files: {evidence:?}",
+        );
+        Ok(())
     }
 
     async fn make_legacy(&self, job: JobId) -> anyhow::Result<()> {
@@ -762,8 +798,12 @@ async fn rpm_import_updates_full_and_serves_consistent_ranged_representations() 
             panic!("RPM indexed as a non-package file")
         };
         assert_eq!(pkg.name.as_str(), RPM_NAME);
-        assert_eq!(entry.binary.file.sha256, file("payload.rpm", rpm).sha256);
+        let expected = file("payload.rpm", rpm);
+        assert_eq!(entry.binary.file.sha256, expected.sha256);
         assert_eq!(entry.binary.file.origin.job_id(), Some(lease.job.id));
+        fixture
+            .assert_provenance(&mut conn, lease.job, &[(entry.binary.id, &expected)])
+            .await?;
         drop(conn);
 
         let repo = fixture.target.repository_id;
@@ -1019,6 +1059,11 @@ async fn failed_retry_and_generated_requirements_preserve_the_successful_binary(
         CommitResponse::Accepted
     );
     assert!(importer::import_one(&fixture.store.state).await?);
+    let original_binary = {
+        let mut conn = fixture.db().pool().acquire().await?;
+        let full = PgBinaries.list_full(&mut conn, &fixture.target).await?;
+        full[0].binary.id
+    };
 
     let (id, arch, pkg) = (
         fixture.target.repository_id,
@@ -1091,6 +1136,7 @@ async fn failed_retry_and_generated_requirements_preserve_the_successful_binary(
             .expect("metadata");
         let full = PgBinaries.list_full(&mut conn, &fixture.target).await?;
         assert_eq!(full.len(), 1);
+        assert_eq!(full[0].binary.id, original_binary);
         assert_eq!(full[0].binary.file.origin.job_id(), Some(initial.job.id));
         let last = send(
             &fixture.app,
@@ -1129,6 +1175,44 @@ async fn failed_retry_and_generated_requirements_preserve_the_successful_binary(
     .await;
     assert_eq!(requirements.status(), StatusCode::OK);
     assert_eq!(bytes(requirements).await, "BuildRequires: demo\n");
+
+    let empty = fixture.schedule().await?;
+    let files = fixture
+        .stage(
+            empty,
+            &[
+                ("meta", b"0123456789abcdef0123456789abcdef  pkg\n"),
+                ("logfile", b"build produced no packages\n"),
+            ],
+        )
+        .await;
+    assert_eq!(
+        settlement(fixture.commit(empty, BuildOutcome::Succeeded, files).await).await,
+        CommitResponse::Accepted,
+    );
+    assert!(importer::import_one(&fixture.store.state).await?);
+    assert_eq!(fixture.state(empty).await?, BuildJobState::Done);
+    let mut conn = fixture.db().pool().acquire().await?;
+    assert!(
+        PgBinaries
+            .list_package(&mut conn, &fixture.target, &fixture.package.clone().into())
+            .await?
+            .is_empty()
+    );
+    assert!(
+        PgBinaries
+            .list_full(&mut conn, &fixture.target)
+            .await?
+            .is_empty()
+    );
+    fixture
+        .assert_provenance(
+            &mut conn,
+            initial.job,
+            &[(original_binary, &file("payload.rpm", RPM_1))],
+        )
+        .await?;
+    drop(conn);
     fixture.close().await;
     Ok(())
 }
