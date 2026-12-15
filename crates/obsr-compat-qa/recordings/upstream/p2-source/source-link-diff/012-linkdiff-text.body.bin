@@ -1,0 +1,12 @@
+Index: local-alpha.txt
+===================================================================
+--- local-alpha.txt (added)
++++ local-alpha.txt (revision 159c08528e15f187a301aff24cb33082)
+@@ -0,0 +1,1 @@
++local alpha
+Index: local-beta.txt
+===================================================================
+--- local-beta.txt (added)
++++ local-beta.txt (revision 159c08528e15f187a301aff24cb33082)
+@@ -0,0 +1,1 @@
++local beta

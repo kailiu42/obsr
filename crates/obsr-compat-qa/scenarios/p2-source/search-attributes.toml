@@ -1,0 +1,415 @@
+id = "p2-source/search-attributes"
+description = "Read and update project, package and binary attributes; preserve value order and reject writes atomically"
+tags = ["p2-source", "search", "attributes", "stateful"]
+
+[[setup]]
+kind = "http"
+name = "reset-project"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:q0-search-attributes?force=1" }
+expect = { allow_not_found = true }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "reset-namespace"
+identity = "admin"
+request = { method = "DELETE", path = "/attribute/Q0SourceSearch/_meta" }
+expect = { allow_not_found = true }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-project"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:q0-search-attributes/_meta", body_file = "data/search-attributes/project.xml", headers = { "content-type" = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-package"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:q0-search-attributes/attrib-probe/_meta", body_file = "data/search-attributes/package.xml", headers = { "content-type" = "application/xml" } }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[steps]]
+kind = "http"
+name = "create-namespace"
+identity = "admin"
+request = { method = "PUT", path = "/attribute/Q0SourceSearch/_meta", body = '<namespace name="Q0SourceSearch"><modifiable_by user="alice"/></namespace>', headers = { Accept = "application/xml", "content-type" = "application/xml" } }
+expect = { status = 200, schema = "status.rng" }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "read-namespace"
+identity = "alice"
+request = { method = "GET", path = "/attribute/Q0SourceSearch/_meta", headers = { Accept = "application/xml" } }
+expect = { status = 200, schema = "attribute_namespace_meta.xsd" }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "create-ordered-definition"
+identity = "alice"
+request = { method = "PUT", path = "/attribute/Q0SourceSearch/Ordered/_meta", body_file = "data/search-attributes/ordered-definition.xml", headers = { Accept = "application/xml", "content-type" = "application/xml" } }
+expect = { status = 200, schema = "status.rng" }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "create-fixed-count-definition"
+identity = "alice"
+request = { method = "POST", path = "/attribute/Q0SourceSearch/Single/_meta", body = '<definition namespace="Q0SourceSearch" name="Single"><count>1</count></definition>', headers = { Accept = "application/xml", "content-type" = "application/xml" } }
+expect = { status = 200, schema = "status.rng" }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "list-namespace-definitions"
+identity = "bob"
+request = { method = "GET", path = "/attribute/Q0SourceSearch", headers = { Accept = "application/xml" } }
+expect = { status = 200, schema = "directory.xsd" }
+body = { kind = "xml", unordered = ["/directory"] }
+until = [
+    { selector = "/directory/@count", equals = "2" },
+    { selector = "/directory/entry[@name='Ordered']/@name", equals = "Ordered" },
+    { selector = "/directory/entry[@name='Single']/@name", equals = "Single" },
+]
+timeout = 10
+interval = 1
+
+[[steps]]
+kind = "http"
+name = "read-ordered-definition"
+identity = "bob"
+request = { method = "GET", path = "/attribute/Q0SourceSearch/Ordered/_meta", headers = { Accept = "application/xml" } }
+expect = { status = 200, schema = "attrib_type.rng" }
+body = { kind = "xml", unordered = ["/definition/allowed"] }
+until = [
+    { selector = "/definition/default/value[1]", equals = "default-z" },
+    { selector = "/definition/default/value[2]", equals = "default-a" },
+    { selector = "/definition/modifiable_by/@user", equals = "alice" },
+]
+timeout = 10
+interval = 1
+
+[[steps]]
+kind = "http"
+name = "set-project-attribute"
+identity = "alice"
+request = { method = "POST", path = "/source/home:alice:q0-search-attributes/_attribute", body = '<attributes><attribute namespace="Q0SourceSearch" name="Ordered"><value>project-z</value><value>project-a</value></attribute></attributes>', headers = { Accept = "application/xml", "content-type" = "application/xml" } }
+expect = { status = 200, schema = "status.rng" }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "read-project-value-order"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:q0-search-attributes/_attribute/Q0SourceSearch:Ordered", headers = { Accept = "application/xml" } }
+expect = { status = 200, schema = "compat/source-attributes.rng" }
+body = { kind = "xml" }
+until = [
+    { selector = "/attributes/attribute/value[1]", equals = "project-z" },
+    { selector = "/attributes/attribute/value[2]", equals = "project-a" },
+]
+timeout = 10
+interval = 1
+
+[[steps]]
+kind = "http"
+name = "search-project-by-attribute"
+identity = "bob"
+request = { method = "GET", path = "/search/project/id?match=%40name%3D%27home%3Aalice%3Aq0-search-attributes%27%20and%20attribute%2F%40name%3D%27Q0SourceSearch%3AOrdered%27", headers = { Accept = "application/xml" } }
+expect = { status = 200, schema = "compat/search-ids.rng" }
+body = { kind = "xml" }
+until = [
+    { selector = "/collection/@matches", equals = "1" },
+    { selector = "/collection/project/@name", equals = "home:alice:q0-search-attributes" },
+]
+timeout = 10
+interval = 1
+
+[[steps]]
+kind = "http"
+name = "search-package-by-project-attribute"
+identity = "bob"
+request = { method = "GET", path = "/search/package/id?match=%40project%3D%27home%3Aalice%3Aq0-search-attributes%27%20and%20project%2Fattribute%2F%40name%3D%27Q0SourceSearch%3AOrdered%27", headers = { Accept = "application/xml" } }
+expect = { status = 200, schema = "compat/search-ids.rng" }
+body = { kind = "xml" }
+until = [
+    { selector = "/collection/@matches", equals = "1" },
+    { selector = "/collection/package/@name", equals = "attrib-probe" },
+]
+timeout = 10
+interval = 1
+
+[[steps]]
+kind = "http"
+name = "with-default-does-not-create-missing-instance"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:q0-search-attributes/attrib-probe/_attribute/Q0SourceSearch:Ordered?with_default=1", headers = { Accept = "application/xml" } }
+expect = { status = 200, schema = "compat/source-attributes.rng" }
+body = { kind = "xml" }
+until = [{ selector = "/attributes/attribute", absent = true }]
+timeout = 10
+interval = 1
+
+[[steps]]
+kind = "http"
+name = "create-empty-package-instance"
+identity = "alice"
+request = { method = "POST", path = "/source/home:alice:q0-search-attributes/attrib-probe/_attribute/Q0SourceSearch:Ordered", body = '<attributes><attribute namespace="Q0SourceSearch" name="Ordered"/></attributes>', headers = { Accept = "application/xml", "content-type" = "application/xml" } }
+expect = { status = 200, schema = "status.rng" }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "read-empty-instance"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:q0-search-attributes/attrib-probe/_attribute/Q0SourceSearch:Ordered", headers = { Accept = "application/xml" } }
+expect = { status = 200, schema = "compat/source-attributes.rng" }
+body = { kind = "xml" }
+until = [
+    { selector = "/attributes/attribute/@name", equals = "Ordered" },
+    { selector = "/attributes/attribute/value", absent = true },
+]
+timeout = 10
+interval = 1
+
+[[steps]]
+kind = "http"
+name = "with-default-fills-existing-empty-instance"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:q0-search-attributes/attrib-probe/_attribute/Q0SourceSearch:Ordered?with_default=1", headers = { Accept = "application/xml" } }
+expect = { status = 200, schema = "compat/source-attributes.rng" }
+body = { kind = "xml" }
+until = [
+    { selector = "/attributes/attribute/@name", equals = "Ordered" },
+    { selector = "/attributes/attribute/value[1]", equals = "default-z" },
+    { selector = "/attributes/attribute/value[2]", equals = "default-a" },
+]
+timeout = 10
+interval = 1
+
+[[steps]]
+kind = "http"
+name = "set-package-attributes"
+identity = "alice"
+request = { method = "POST", path = "/source/home:alice:q0-search-attributes/attrib-probe/_attribute", body_file = "data/search-attributes/package-attributes.xml", headers = { Accept = "application/xml", "content-type" = "application/xml" } }
+expect = { status = 200, schema = "status.rng" }
+body = { kind = "xml" }
+
+# with_project appends project data after the package's same-named instance.
+# with_default must not replace or append to either nonempty value list.
+[[steps]]
+kind = "http"
+name = "with-project-appends-instead-of-overriding"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:q0-search-attributes/attrib-probe/_attribute/Q0SourceSearch:Ordered?with_project=1&with_default=1", headers = { Accept = "application/xml" } }
+expect = { status = 200, schema = "compat/source-attributes.rng" }
+body = { kind = "xml" }
+until = [
+    { selector = "/attributes/attribute[1]/value[1]", equals = "package-z" },
+    { selector = "/attributes/attribute[1]/value[2]", equals = "package-a" },
+    { selector = "/attributes/attribute[1]/value[3]", absent = true },
+    { selector = "/attributes/attribute[2]/value[1]", equals = "project-z" },
+    { selector = "/attributes/attribute[2]/value[2]", equals = "project-a" },
+    { selector = "/attributes/attribute[2]/value[3]", absent = true },
+    { selector = "/attributes/attribute[3]", absent = true },
+]
+timeout = 10
+interval = 1
+
+[[steps]]
+kind = "http"
+name = "search-package-by-own-attribute"
+identity = "bob"
+request = { method = "GET", path = "/search/package/id?match=%40project%3D%27home%3Aalice%3Aq0-search-attributes%27%20and%20attribute%2F%40name%3D%27Q0SourceSearch%3ASingle%27", headers = { Accept = "application/xml" } }
+expect = { status = 200, schema = "compat/search-ids.rng" }
+body = { kind = "xml" }
+until = [
+    { selector = "/collection/@matches", equals = "1" },
+    { selector = "/collection/package/@name", equals = "attrib-probe" },
+]
+timeout = 10
+interval = 1
+
+# An osc --add is a client-side read/modify/write: the HTTP request replaces
+# the complete list with the old values followed by the new one.
+[[steps]]
+kind = "http"
+name = "replace-with-client-appended-values"
+identity = "alice"
+request = { method = "POST", path = "/source/home:alice:q0-search-attributes/attrib-probe/_attribute/Q0SourceSearch:Ordered", body = '<attributes><attribute namespace="Q0SourceSearch" name="Ordered"><value>package-z</value><value>package-a</value><value>appended</value></attribute></attributes>', headers = { Accept = "application/xml", "content-type" = "application/xml" } }
+expect = { status = 200, schema = "status.rng" }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "reject-disallowed-value"
+identity = "alice"
+request = { method = "POST", path = "/source/home:alice:q0-search-attributes/attrib-probe/_attribute/Q0SourceSearch:Ordered", body = '<attributes><attribute namespace="Q0SourceSearch" name="Ordered"><value>not-allowed</value></attribute></attributes>', headers = { Accept = "application/xml", "content-type" = "application/xml" } }
+expect = { status = 400, media_type = "application/xml", schema = "status.rng" }
+body = { kind = "xml" }
+headers = ["x-opensuse-errorcode"]
+
+# The first replacement is valid. The second has the wrong count, so neither
+# instance may be changed, even if implementations process XML in input order.
+[[steps]]
+kind = "http"
+name = "reject-whole-batch-on-wrong-count"
+identity = "alice"
+request = { method = "POST", path = "/source/home:alice:q0-search-attributes/attrib-probe/_attribute", body_file = "data/search-attributes/rejected-batch.xml", headers = { Accept = "application/xml", "content-type" = "application/xml" } }
+expect = { status = 400, media_type = "application/xml", error_code = "has 2 values, but only 1 are allowed", schema = "status.rng" }
+body = { kind = "xml" }
+headers = ["x-opensuse-errorcode"]
+
+# Bob can modify the package, but the type's explicit rule grants only Alice.
+[[steps]]
+kind = "http"
+name = "reject-update-without-type-permission"
+identity = "bob"
+request = { method = "POST", path = "/source/home:alice:q0-search-attributes/attrib-probe/_attribute/Q0SourceSearch:Ordered", body = '<attributes><attribute namespace="Q0SourceSearch" name="Ordered"><value>package-a</value></attribute></attributes>', headers = { Accept = "application/xml", "content-type" = "application/xml" } }
+expect = { status = 403, media_type = "application/xml", error_code = "create_attrib_not_authorized", schema = "status.rng" }
+body = { kind = "xml" }
+headers = ["x-opensuse-errorcode"]
+
+[[steps]]
+kind = "http"
+name = "reject-delete-without-type-permission"
+identity = "bob"
+request = { method = "DELETE", path = "/source/home:alice:q0-search-attributes/attrib-probe/_attribute/Q0SourceSearch:Ordered", headers = { Accept = "application/xml" } }
+expect = { status = 403, media_type = "application/xml", error_code = "change_attribute_no_permission", schema = "status.rng" }
+body = { kind = "xml" }
+headers = ["x-opensuse-errorcode"]
+
+[[steps]]
+kind = "http"
+name = "rejected-writes-preserve-ordered-values"
+identity = "alice"
+request = { method = "GET", path = "/source/home:alice:q0-search-attributes/attrib-probe/_attribute/Q0SourceSearch:Ordered", headers = { Accept = "application/xml" } }
+expect = { status = 200, schema = "compat/source-attributes.rng" }
+body = { kind = "xml" }
+until = [
+    { selector = "/attributes/attribute/value[1]", equals = "package-z" },
+    { selector = "/attributes/attribute/value[2]", equals = "package-a" },
+    { selector = "/attributes/attribute/value[3]", equals = "appended" },
+    { selector = "/attributes/attribute/value[4]", absent = true },
+]
+timeout = 10
+interval = 1
+
+[[steps]]
+kind = "http"
+name = "rejected-batch-preserves-fixed-count-value"
+identity = "alice"
+request = { method = "GET", path = "/source/home:alice:q0-search-attributes/attrib-probe/_attribute/Q0SourceSearch:Single", headers = { Accept = "application/xml" } }
+expect = { status = 200, schema = "compat/source-attributes.rng" }
+body = { kind = "xml" }
+until = [{ selector = "/attributes/attribute/value", equals = "original" }]
+timeout = 10
+interval = 1
+
+[[steps]]
+kind = "http"
+name = "set-binary-attribute"
+identity = "alice"
+request = { method = "POST", path = "/source/home:alice:q0-search-attributes/attrib-probe/q0-bin/_attribute/Q0SourceSearch:Ordered", body = '<attributes><attribute namespace="Q0SourceSearch" name="Ordered"><value>binary-z</value><value>binary-a</value></attribute></attributes>', headers = { Accept = "application/xml", "content-type" = "application/xml" } }
+expect = { status = 200, schema = "status.rng" }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "read-binary-value-order"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:q0-search-attributes/attrib-probe/q0-bin/_attribute/Q0SourceSearch:Ordered", headers = { Accept = "application/xml" } }
+expect = { status = 200, schema = "compat/source-attributes.rng" }
+body = { kind = "xml" }
+until = [
+    { selector = "/attributes/attribute/@binary", equals = "q0-bin" },
+    { selector = "/attributes/attribute/value[1]", equals = "binary-z" },
+    { selector = "/attributes/attribute/value[2]", equals = "binary-a" },
+    { selector = "/attributes/attribute/value[3]", absent = true },
+]
+timeout = 10
+interval = 1
+
+[[steps]]
+kind = "http"
+name = "other-binary-has-no-instance"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:q0-search-attributes/attrib-probe/q0-other-bin/_attribute/Q0SourceSearch:Ordered?with_default=1", headers = { Accept = "application/xml" } }
+expect = { status = 200, schema = "compat/source-attributes.rng" }
+body = { kind = "xml" }
+until = [{ selector = "/attributes/attribute", absent = true }]
+timeout = 10
+interval = 1
+
+[[steps]]
+kind = "http"
+name = "delete-binary-attribute"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:q0-search-attributes/attrib-probe/q0-bin/_attribute/Q0SourceSearch:Ordered", headers = { Accept = "application/xml" } }
+expect = { status = 200, schema = "status.rng" }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "binary-deletion-removes-only-binary-instance"
+identity = "bob"
+request = { method = "GET", path = "/source/home:alice:q0-search-attributes/attrib-probe/_attribute/Q0SourceSearch:Ordered", headers = { Accept = "application/xml" } }
+expect = { status = 200, schema = "compat/source-attributes.rng" }
+body = { kind = "xml" }
+until = [
+    { selector = "/attributes/attribute/@binary", absent = true },
+    { selector = "/attributes/attribute/value[1]", equals = "package-z" },
+    { selector = "/attributes/attribute/value[2]", equals = "package-a" },
+    { selector = "/attributes/attribute/value[3]", equals = "appended" },
+    { selector = "/attributes/attribute[2]", absent = true },
+]
+timeout = 10
+interval = 1
+
+[[steps]]
+kind = "http"
+name = "delete-definition-legacy"
+identity = "alice"
+request = { method = "DELETE", path = "/attribute/Q0SourceSearch/Single", headers = { Accept = "application/xml" } }
+expect = { status = 200, schema = "status.rng" }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "read-deleted-definition"
+identity = "alice"
+request = { method = "GET", path = "/attribute/Q0SourceSearch/Single/_meta", headers = { Accept = "application/xml" } }
+expect = { status = 404, media_type = "application/xml", error_code = "unknown_attribute", schema = "status.rng" }
+body = { kind = "xml" }
+headers = ["x-opensuse-errorcode"]
+
+[[steps]]
+kind = "http"
+name = "delete-namespace-legacy"
+identity = "admin"
+request = { method = "DELETE", path = "/attribute/Q0SourceSearch", headers = { Accept = "application/xml" } }
+expect = { status = 200, schema = "status.rng" }
+body = { kind = "xml" }
+
+[[teardown]]
+kind = "http"
+name = "remove-project"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:q0-search-attributes?force=1" }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[teardown]]
+kind = "http"
+name = "remove-namespace"
+identity = "admin"
+request = { method = "DELETE", path = "/attribute/Q0SourceSearch/_meta" }
+expect = { status = 200 }
+body = { kind = "ignore" }

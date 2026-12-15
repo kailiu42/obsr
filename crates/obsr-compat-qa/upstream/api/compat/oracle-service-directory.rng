@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- OBS places serviceinfo before entries and uses an error element. -->
+<grammar xmlns="http://relaxng.org/ns/structure/1.0"
+         datatypeLibrary="http://www.w3.org/2001/XMLSchema-datatypes">
+  <start>
+    <element name="directory">
+      <attribute name="name"><text/></attribute>
+      <optional><attribute name="rev"><text/></attribute></optional>
+      <optional><attribute name="vrev"><text/></attribute></optional>
+      <attribute name="srcmd5"><ref name="md5"/></attribute>
+      <element name="serviceinfo">
+        <choice>
+          <group>
+            <attribute name="code"><value>succeeded</value></attribute>
+            <choice>
+              <attribute name="xsrcmd5"><ref name="md5"/></attribute>
+              <attribute name="lsrcmd5"><ref name="md5"/></attribute>
+            </choice>
+          </group>
+          <group>
+            <attribute name="code"><value>failed</value></attribute>
+            <attribute name="xsrcmd5"><ref name="md5"/></attribute>
+            <element name="error"><text/></element>
+          </group>
+          <attribute name="lsrcmd5"><ref name="md5"/></attribute>
+        </choice>
+      </element>
+      <oneOrMore>
+        <element name="entry">
+          <attribute name="name"><text/></attribute>
+          <attribute name="md5"><ref name="md5"/></attribute>
+          <attribute name="size"><data type="nonNegativeInteger"/></attribute>
+          <attribute name="mtime"><data type="nonNegativeInteger"/></attribute>
+        </element>
+      </oneOrMore>
+    </element>
+  </start>
+  <define name="md5">
+    <data type="string"><param name="pattern">[0-9a-f]{32}</param></data>
+  </define>
+</grammar>

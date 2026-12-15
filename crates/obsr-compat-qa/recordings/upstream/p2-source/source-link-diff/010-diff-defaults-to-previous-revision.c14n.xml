@@ -1,0 +1,4 @@
+<sourcediff key="633efdd4439fea12914eee90b5bdd79e"><old package="origin" project="home:{{login:alice}}:q0-link-diff" rev="3" srcmd5="c161288d4c7af858be8e09de2ed9a5b8"></old><new package="origin" project="home:{{login:alice}}:q0-link-diff" rev="4" srcmd5="e7c9ed2082d6bc9e93b598e89c82393c"></new><files><file state="changed"><old md5="7af10899c738ba7bb5172ddc92de9325" name="alpha.txt" size="18"></old><new md5="bedae15e01b2f9e2dfb29f3c345bab73" name="alpha.txt" size="21"></new><diff lines="3">@@ -1,1 +1,1 @@
+-alpha from origin
++alpha at origin HEAD
+</diff></file></files></sourcediff>

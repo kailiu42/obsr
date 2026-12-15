@@ -1,0 +1,250 @@
+{
+  "format": 2,
+  "scenario": "p2-source/token-release",
+  "provenance": {
+    "target": "upstream",
+    "harness": "0.1.0",
+    "upstream": "d0db5019b21101973cd2024a11ad0dc3c11525c8",
+    "images": {
+      "backend": "sha256:5402041cd9d6d9c086de29dacc2736302d75bbb837263bce93988cfbc073c7b7",
+      "cache": "sha256:d09297bbdabba2dc79e7b6ae2fd5c4a0f245991a488d4ad51098b2bf2dbf9445",
+      "db": "sha256:0be53586822ad387143d32bfb1710e10303c941b6fb09266457f81f294c13799",
+      "frontend": "sha256:e6cccfff5ef5b516d4add01b9ee1c6c70d9e242fc8df37b310416198f22c9a60",
+      "service_packages": [
+        "obs-service-download_files-0.9.2-bp160.99.1.noarch",
+        "obs-service-verify_file-0.1.1-bp160.38.7.noarch",
+        "obs-service-recompress-0.5.2-bp160.58.1.noarch",
+        "obs-service-set_version-0.6.6-bp160.157.1.noarch",
+        "obs-service-extract_file-0.4-bp160.21.7.noarch"
+      ],
+      "worker": "sha256:5402041cd9d6d9c086de29dacc2736302d75bbb837263bce93988cfbc073c7b7"
+    }
+  },
+  "rewrites": {
+    "base_url": "http://127.0.0.1:3000",
+    "logins": {
+      "admin": "Admin",
+      "alice": "alice",
+      "alice-basic": "alice",
+      "bob": "bob"
+    }
+  },
+  "steps": [
+    {
+      "name": "create-release-token",
+      "method": "POST",
+      "path": "/person/alice/token?operation=release",
+      "identity": "alice",
+      "request_md5": "86713d0b723c9f40042c10ea816ee47b",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "10e9d4f5e7d73f74cb05bff40966effb",
+      "size": 19,
+      "retained": true
+    },
+    {
+      "name": "no-release-target-configured",
+      "method": "POST",
+      "path": "/trigger?project=home:alice:q0-token-release-source&package=observed",
+      "identity": "anonymous",
+      "request_md5": "e39808dda7bf073fc316c1f152108b9a",
+      "status": 404,
+      "media_type": "application/xml",
+      "headers": {
+        "x-opensuse-errorcode": [
+          "no_release_target_found"
+        ]
+      },
+      "md5": "67e3f5504e61c265c611ffd771ae8be5",
+      "size": 40,
+      "retained": true
+    },
+    {
+      "name": "configure-manual-target",
+      "method": "PUT",
+      "path": "/source/home:alice:q0-token-release-source/_meta",
+      "identity": "alice",
+      "request_md5": "461620477cfc8425601ba2dd7aa8effa",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "8a11499e6daf72f4ebe002b1d90fcd9b",
+      "size": 53,
+      "retained": true
+    },
+    {
+      "name": "unknown-release-package",
+      "method": "POST",
+      "path": "/trigger/release?project=home:alice:q0-token-release-source&package=missing",
+      "identity": "anonymous",
+      "request_md5": "e39808dda7bf073fc316c1f152108b9a",
+      "status": 404,
+      "media_type": "application/xml",
+      "headers": {
+        "x-opensuse-errorcode": [
+          "unknown_package"
+        ]
+      },
+      "md5": "13ed23cc574df740abc8201482425113",
+      "size": 32,
+      "retained": true
+    },
+    {
+      "name": "missing-release-package-empty-success",
+      "method": "POST",
+      "path": "/trigger?project=home:alice:q0-token-release-source",
+      "identity": "anonymous",
+      "request_md5": "e39808dda7bf073fc316c1f152108b9a",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "10e9d4f5e7d73f74cb05bff40966effb",
+      "size": 19,
+      "retained": true
+    },
+    {
+      "name": "no-transfer-without-package",
+      "method": "GET",
+      "path": "/source/home:alice:q0-token-release-target/observed/payload",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 404,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "6b03e381b7bd59182cb1b0520855b46a",
+      "size": 126,
+      "retained": true
+    },
+    {
+      "name": "matching-manual-repository-empty-success",
+      "method": "POST",
+      "path": "/trigger/release?project=home:alice:q0-token-release-source&package=observed&repository=stage",
+      "identity": "anonymous",
+      "request_md5": "e39808dda7bf073fc316c1f152108b9a",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "10e9d4f5e7d73f74cb05bff40966effb",
+      "size": 19,
+      "retained": true
+    },
+    {
+      "name": "no-transfer-with-matching-filter",
+      "method": "GET",
+      "path": "/source/home:alice:q0-token-release-target/observed/payload",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 404,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "6b03e381b7bd59182cb1b0520855b46a",
+      "size": 126,
+      "retained": true
+    },
+    {
+      "name": "release-to-configured-manual-target",
+      "method": "POST",
+      "path": "/trigger/release?project=home:alice:q0-token-release-source&package=observed",
+      "identity": "anonymous",
+      "request_md5": "e39808dda7bf073fc316c1f152108b9a",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "10e9d4f5e7d73f74cb05bff40966effb",
+      "size": 19,
+      "retained": true
+    },
+    {
+      "name": "configured-target-first-source",
+      "method": "GET",
+      "path": "/source/home:alice:q0-token-release-target/observed/payload",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "application/octet-stream",
+      "headers": {},
+      "md5": "fd990b2d963d2c066c3aa7069686bde7",
+      "size": 17,
+      "retained": true
+    },
+    {
+      "name": "advance-source",
+      "method": "PUT",
+      "path": "/source/home:alice:q0-token-release-source/observed/payload",
+      "identity": "alice",
+      "request_md5": "bde6b1f089365dc6ed2c83db499b6622",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "5704357b83b6008da8424b26ffb309b4",
+      "size": 205,
+      "retained": true
+    },
+    {
+      "name": "explicit-unconfigured-target",
+      "method": "POST",
+      "path": "/trigger?project=home:alice:q0-token-release-source&package=observed&repository=stage&targetproject=home:alice:q0-token-release-unconfigured&targetrepository=stable",
+      "identity": "anonymous",
+      "request_md5": "e39808dda7bf073fc316c1f152108b9a",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "10e9d4f5e7d73f74cb05bff40966effb",
+      "size": 19,
+      "retained": true
+    },
+    {
+      "name": "unconfigured-target-received-source",
+      "method": "GET",
+      "path": "/source/home:alice:q0-token-release-unconfigured/observed/payload",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "application/octet-stream",
+      "headers": {},
+      "md5": "2ae10ed141f3221bab05eb2ad3bc7f38",
+      "size": 17,
+      "retained": true
+    },
+    {
+      "name": "unselected-configured-target-unchanged",
+      "method": "GET",
+      "path": "/source/home:alice:q0-token-release-target/observed/payload",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "application/octet-stream",
+      "headers": {},
+      "md5": "fd990b2d963d2c066c3aa7069686bde7",
+      "size": 17,
+      "retained": true
+    },
+    {
+      "name": "explicit-configured-target",
+      "method": "POST",
+      "path": "/trigger/release?project=home:alice:q0-token-release-source&package=observed&repository=stage&targetproject=home:alice:q0-token-release-target&targetrepository=stable",
+      "identity": "anonymous",
+      "request_md5": "e39808dda7bf073fc316c1f152108b9a",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "10e9d4f5e7d73f74cb05bff40966effb",
+      "size": 19,
+      "retained": true
+    },
+    {
+      "name": "configured-target-received-second-source",
+      "method": "GET",
+      "path": "/source/home:alice:q0-token-release-target/observed/payload",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "application/octet-stream",
+      "headers": {},
+      "md5": "2ae10ed141f3221bab05eb2ad3bc7f38",
+      "size": 17,
+      "retained": true
+    }
+  ]
+}

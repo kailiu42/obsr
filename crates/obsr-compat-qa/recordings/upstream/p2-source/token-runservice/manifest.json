@@ -1,0 +1,263 @@
+{
+  "format": 2,
+  "scenario": "p2-source/token-runservice",
+  "provenance": {
+    "target": "upstream",
+    "harness": "0.1.0",
+    "upstream": "d0db5019b21101973cd2024a11ad0dc3c11525c8",
+    "images": {
+      "backend": "sha256:5402041cd9d6d9c086de29dacc2736302d75bbb837263bce93988cfbc073c7b7",
+      "cache": "sha256:d09297bbdabba2dc79e7b6ae2fd5c4a0f245991a488d4ad51098b2bf2dbf9445",
+      "db": "sha256:0be53586822ad387143d32bfb1710e10303c941b6fb09266457f81f294c13799",
+      "frontend": "sha256:e6cccfff5ef5b516d4add01b9ee1c6c70d9e242fc8df37b310416198f22c9a60",
+      "service_packages": [
+        "obs-service-download_files-0.9.2-bp160.99.1.noarch",
+        "obs-service-verify_file-0.1.1-bp160.38.7.noarch",
+        "obs-service-recompress-0.5.2-bp160.58.1.noarch",
+        "obs-service-set_version-0.6.6-bp160.157.1.noarch",
+        "obs-service-extract_file-0.4-bp160.21.7.noarch"
+      ],
+      "worker": "sha256:5402041cd9d6d9c086de29dacc2736302d75bbb837263bce93988cfbc073c7b7"
+    }
+  },
+  "rewrites": {
+    "base_url": "http://127.0.0.1:3000",
+    "logins": {
+      "admin": "Admin",
+      "alice": "alice",
+      "alice-basic": "alice",
+      "bob": "bob"
+    }
+  },
+  "steps": [
+    {
+      "name": "settle-initial-run",
+      "method": "GET",
+      "path": "/source/home:alice:q0-token-service/observed?rev=2",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "cbebafdcfe8af9cc31c5a6de05fedc71",
+      "size": 367,
+      "retained": true
+    },
+    {
+      "name": "token-initial-by-mark",
+      "method": "GET",
+      "path": "/source/home:alice:q0-token-service/observed?rev={{token-initial-mark}}",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "af579635ef8a13b44f6c2ebcb7605c9a",
+      "size": 372,
+      "retained": true
+    },
+    {
+      "name": "create-default-service-token",
+      "method": "POST",
+      "path": "/person/alice/token",
+      "identity": "alice",
+      "request_md5": "281b6a2c36e2af7b8f96bd9ce7705b7f",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "10e9d4f5e7d73f74cb05bff40966effb",
+      "size": 19,
+      "retained": true
+    },
+    {
+      "name": "list-default-service-token",
+      "method": "GET",
+      "path": "/person/alice/token",
+      "identity": "alice",
+      "request_md5": "963f3993d121067a6338801e5e3e78bc",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "8ae37d681afaf31600c64f2d4de3d930",
+      "size": 50,
+      "retained": true
+    },
+    {
+      "name": "no-package-parameter",
+      "method": "POST",
+      "path": "/trigger/runservice?project=home:alice:q0-token-service",
+      "identity": "anonymous",
+      "request_md5": "cc10d037473a2a8e976976c05c6697c9",
+      "status": 400,
+      "media_type": "application/xml",
+      "headers": {
+        "x-opensuse-errorcode": [
+          "missing_parameter"
+        ]
+      },
+      "md5": "31dcaf9a14bba3599f8dbed4fb000caf",
+      "size": 34,
+      "retained": true
+    },
+    {
+      "name": "unknown-package",
+      "method": "POST",
+      "path": "/trigger?project=home:alice:q0-token-service&package=missing",
+      "identity": "anonymous",
+      "request_md5": "cc10d037473a2a8e976976c05c6697c9",
+      "status": 404,
+      "media_type": "application/xml",
+      "headers": {
+        "x-opensuse-errorcode": [
+          "unknown_package"
+        ]
+      },
+      "md5": "13ed23cc574df740abc8201482425113",
+      "size": 32,
+      "retained": true
+    },
+    {
+      "name": "rejected-service-calls-not-triggered",
+      "method": "GET",
+      "path": "/person/alice/token",
+      "identity": "alice",
+      "request_md5": "963f3993d121067a6338801e5e3e78bc",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "8ae37d681afaf31600c64f2d4de3d930",
+      "size": 50,
+      "retained": true
+    },
+    {
+      "name": "accept-generic-service-run",
+      "method": "POST",
+      "path": "/trigger?project=home:alice:q0-token-service&package=observed",
+      "identity": "anonymous",
+      "request_md5": "cc10d037473a2a8e976976c05c6697c9",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "10e9d4f5e7d73f74cb05bff40966effb",
+      "size": 19,
+      "retained": true
+    },
+    {
+      "name": "generic-run-produced-new-revision",
+      "method": "GET",
+      "path": "/source/home:alice:q0-token-service/observed?rev=3",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "880f54c8235e04270821e12ac0899df6",
+      "size": 367,
+      "retained": true
+    },
+    {
+      "name": "token-generic-by-mark",
+      "method": "GET",
+      "path": "/source/home:alice:q0-token-service/observed?rev={{token-generic-mark}}",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "4d1f01dec56d33d783e4adcc09b06661",
+      "size": 372,
+      "retained": true
+    },
+    {
+      "name": "accept-dedicated-service-run",
+      "method": "POST",
+      "path": "/trigger/runservice?project=home:alice:q0-token-service&package=observed",
+      "identity": "anonymous",
+      "request_md5": "cc10d037473a2a8e976976c05c6697c9",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "10e9d4f5e7d73f74cb05bff40966effb",
+      "size": 19,
+      "retained": true
+    },
+    {
+      "name": "dedicated-run-produced-new-revision",
+      "method": "GET",
+      "path": "/source/home:alice:q0-token-service/observed?rev=4",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "25d1608cc9bd8f219f76f693d0d7532c",
+      "size": 367,
+      "retained": true
+    },
+    {
+      "name": "token-dedicated-by-mark",
+      "method": "GET",
+      "path": "/source/home:alice:q0-token-service/observed?rev={{token-dedicated-mark}}",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "ee8d0f66f72c73fbee55b4d2b0be5bef",
+      "size": 372,
+      "retained": true
+    },
+    {
+      "name": "token-service-history",
+      "method": "GET",
+      "path": "/source/home:alice:q0-token-service/observed/_history",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "b2865dc0e807502ee964ce26b080f453",
+      "size": 837,
+      "retained": true
+    },
+    {
+      "name": "token-service-file-payload",
+      "method": "GET",
+      "path": "/source/home:alice:q0-token-service/observed/payload?rev=2",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "application/octet-stream",
+      "headers": {},
+      "md5": "a51d86df222d33bf706bd9bd70030feb",
+      "size": 14,
+      "retained": true
+    },
+    {
+      "name": "token-service-file-plan",
+      "method": "GET",
+      "path": "/source/home:alice:q0-token-service/observed/_service?rev=2",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "application/octet-stream",
+      "headers": {},
+      "md5": "3860a27029c2dfbd2e3a6e697bfd78aa",
+      "size": 225,
+      "retained": true
+    },
+    {
+      "name": "list-triggered-service-token",
+      "method": "GET",
+      "path": "/person/alice/token",
+      "identity": "alice",
+      "request_md5": "4fc8846f4b7600cb591983d54b2eac1e",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "b6d51834efe46ecfed568d9adfc8cf47",
+      "size": 54,
+      "retained": true
+    }
+  ]
+}

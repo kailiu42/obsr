@@ -1,0 +1,11 @@
+<status code="ok">
+  <summary>Ok</summary>
+  <data name="target_project">home:alice:q0-copy-destination</data>
+  <data name="target_package">branched</data>
+  <data name="project">home:alice:q0-copy-origin</data>
+  <data name="package">original</data>
+  <data name="targetproject">home:alice:q0-copy-destination</data>
+  <data name="targetpackage">branched</data>
+  <data name="sourceproject">home:alice:q0-copy-origin</data>
+  <data name="sourcepackage">original</data>
+</status>

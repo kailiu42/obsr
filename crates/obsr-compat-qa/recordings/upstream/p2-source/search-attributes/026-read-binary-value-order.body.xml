@@ -1,0 +1,6 @@
+<attributes>
+  <attribute name="Ordered" namespace="Q0SourceSearch" binary="q0-bin">
+    <value>binary-z</value>
+    <value>binary-a</value>
+  </attribute>
+</attributes>

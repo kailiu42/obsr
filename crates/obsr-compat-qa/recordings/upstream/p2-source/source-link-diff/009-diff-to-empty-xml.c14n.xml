@@ -1,0 +1,5 @@
+<sourcediff key="1ac6c21274239ec55b40a3110da221c3"><old package="origin" project="home:{{login:alice}}:q0-link-diff" rev="3" srcmd5="c161288d4c7af858be8e09de2ed9a5b8"></old><new package="origin" project="home:{{login:alice}}:q0-link-diff" rev="0" srcmd5="d41d8cd98f00b204e9800998ecf8427e"></new><files><file state="deleted"><old md5="7af10899c738ba7bb5172ddc92de9325" name="alpha.txt" size="18"></old><diff lines="2">@@ -1,1 +0,0 @@
+-alpha from origin
+</diff></file><file state="deleted"><old md5="d0bb17c8b84a79d0ddf41197eb6d855d" name="beta.txt" size="17"></old><diff lines="2">@@ -1,1 +0,0 @@
+-beta from origin
+</diff></file></files></sourcediff>

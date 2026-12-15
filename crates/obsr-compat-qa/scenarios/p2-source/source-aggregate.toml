@@ -1,0 +1,97 @@
+id = "p2-source/source-aggregate"
+description = "Write and read an aggregate control file with an explicit source-to-target repository mapping"
+tags = ["source", "aggregate"]
+
+[[setup]]
+kind = "http"
+name = "remove-old-destination-project"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:q0-aggregate-destination?force=1" }
+expect = { allow_not_found = true }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "remove-old-origin-project"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:q0-aggregate-origin?force=1" }
+expect = { allow_not_found = true }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-origin-project"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:q0-aggregate-origin/_meta", body = '<project name="home:alice:q0-aggregate-origin"><title>Aggregate origin</title><description>Origin repository for a mapped aggregate</description><publish><disable/></publish><repository name="origin-repo"><arch>x86_64</arch></repository></project>', headers = { "content-type" = "application/xml" } }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-destination-project"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:q0-aggregate-destination/_meta", body = '<project name="home:alice:q0-aggregate-destination"><title>Aggregate destination</title><description>Different repository name from the origin</description><publish><disable/></publish><repository name="destination-repo"><arch>x86_64</arch></repository></project>', headers = { "content-type" = "application/xml" } }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-origin-package"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:q0-aggregate-origin/original/_meta", body = '<package project="home:alice:q0-aggregate-origin" name="original"><title>Original package</title><description>Origin of the aggregate</description></package>', headers = { "content-type" = "application/xml" } }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-aggregate-package"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:q0-aggregate-destination/aggregated/_meta", body = '<package project="home:alice:q0-aggregate-destination" name="aggregated"><title>Aggregate package</title><description>Target of the repository mapping</description></package>', headers = { "content-type" = "application/xml" } }
+body = { kind = "ignore" }
+
+# osc aggregatepac checks the named repositories before uploading _aggregate.
+[[steps]]
+kind = "http"
+name = "read-origin-repository"
+identity = "alice"
+request = { method = "GET", path = "/source/home:alice:q0-aggregate-origin/_meta" }
+expect = { status = 200, schema = "project.rng" }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "read-destination-repository"
+identity = "alice"
+request = { method = "GET", path = "/source/home:alice:q0-aggregate-destination/_meta" }
+expect = { status = 200, schema = "project.rng" }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "write-mapped-aggregate"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:q0-aggregate-destination/aggregated/_aggregate", body_file = "data/source-aggregate/_aggregate", headers = { "content-type" = "application/xml" } }
+expect = { status = 200, schema = "compat/source-revision.rng" }
+capture = { aggregate_rev = "/revision/@rev" }
+body = { kind = "xml", mask = ["/revision/time"] }
+
+[[steps]]
+kind = "http"
+name = "read-mapped-aggregate"
+identity = "alice"
+request = { method = "GET", path = "/source/home:alice:q0-aggregate-destination/aggregated/_aggregate?rev={{aggregate_rev}}" }
+expect = { status = 200, schema = "aggregate.rng" }
+body = { kind = "xml" }
+
+[[teardown]]
+kind = "http"
+name = "remove-destination-project"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:q0-aggregate-destination?force=1" }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[teardown]]
+kind = "http"
+name = "remove-origin-project"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:q0-aggregate-origin?force=1" }
+expect = { status = 200 }
+body = { kind = "ignore" }

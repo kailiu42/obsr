@@ -1,0 +1,10 @@
+<project name="home:alice:q0-search-public">
+  <title>Public compatibility search project</title>
+  <description>Stable metadata for XPath search.</description>
+  <person userid="alice" role="maintainer"/>
+  <build><disable/></build>
+  <publish><disable/></publish>
+  <repository name="q0-search">
+    <arch>x86_64</arch>
+  </repository>
+</project>

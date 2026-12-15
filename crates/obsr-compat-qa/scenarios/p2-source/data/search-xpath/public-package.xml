@@ -1,0 +1,6 @@
+<package name="q0-search_alpha" project="home:alice:q0-search-public">
+  <title>Search match 100% complete</title>
+  <description>Two distinct people and roles in the same package.</description>
+  <person userid="alice" role="maintainer"/>
+  <person userid="bob" role="bugowner"/>
+</package>

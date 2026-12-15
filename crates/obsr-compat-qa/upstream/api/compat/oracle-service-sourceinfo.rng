@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- The successful package view=info&nofilename=1 response has no published
+     schema. A linked tree also reports the unexpanded tree and link target. -->
+<grammar xmlns="http://relaxng.org/ns/structure/1.0"
+         datatypeLibrary="http://www.w3.org/2001/XMLSchema-datatypes">
+  <start>
+    <element name="sourceinfo">
+      <attribute name="package"><text/></attribute>
+      <attribute name="rev"><data type="nonNegativeInteger"/></attribute>
+      <attribute name="vrev"><data type="nonNegativeInteger"/></attribute>
+      <attribute name="srcmd5"><ref name="md5"/></attribute>
+      <attribute name="verifymd5"><ref name="md5"/></attribute>
+      <optional>
+        <group>
+          <attribute name="lsrcmd5"><ref name="md5"/></attribute>
+          <element name="linked">
+            <attribute name="project"><text/></attribute>
+            <attribute name="package"><text/></attribute>
+          </element>
+        </group>
+      </optional>
+    </element>
+  </start>
+  <define name="md5">
+    <data type="string"><param name="pattern">[0-9a-f]{32}</param></data>
+  </define>
+</grammar>

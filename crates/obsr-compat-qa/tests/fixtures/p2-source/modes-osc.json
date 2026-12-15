@@ -1,0 +1,106 @@
+{
+  "osc_commit": "5471c710af05139f9e39b2fad3b43e425629e69f",
+  "osc_version": "1.28.0",
+  "samples": [
+    {
+      "args": [
+        "service",
+        "run"
+      ],
+      "exit": 0,
+      "stdout": "Running source_service 'mode-omitted' ...\nRunning source_service 'mode-default' ...\nRunning source_service 'mode-trylocal' ...\nRunning source_service 'mode-localonly' ...\n",
+      "stderr": "",
+      "outputs": {
+        "_service:mode-default:mode-default.txt": "mode-default\n",
+        "_service:mode-omitted:mode-omitted.txt": "mode-omitted\n",
+        "mode-localonly.txt": "mode-localonly\n",
+        "mode-trylocal.txt": "mode-trylocal\n"
+      }
+    },
+    {
+      "args": [
+        "service",
+        "precommit"
+      ],
+      "exit": 0,
+      "stdout": "Running source_service 'mode-trylocal' ...\nRunning source_service 'mode-localonly' ...\n",
+      "stderr": "",
+      "outputs": {
+        "mode-localonly.txt": "mode-localonly\n",
+        "mode-trylocal.txt": "mode-trylocal\n"
+      }
+    },
+    {
+      "args": [
+        "service",
+        "localrun"
+      ],
+      "exit": 0,
+      "stdout": "Running source_service 'mode-omitted' ...\nRunning source_service 'mode-default' ...\nRunning source_service 'mode-trylocal' ...\nRunning source_service 'mode-localonly' ...\nRunning source_service 'mode-serveronly' ...\n",
+      "stderr": "WARNING: Command 'localrun' is obsolete, please use 'run' instead.\n",
+      "outputs": {
+        "mode-default.txt": "mode-default\n",
+        "mode-localonly.txt": "mode-localonly\n",
+        "mode-omitted.txt": "mode-omitted\n",
+        "mode-serveronly.txt": "mode-serveronly\n",
+        "mode-trylocal.txt": "mode-trylocal\n"
+      }
+    },
+    {
+      "args": [
+        "service",
+        "manualrun"
+      ],
+      "exit": 0,
+      "stdout": "Running source_service 'mode-manual' ...\n",
+      "stderr": "",
+      "outputs": {
+        "mode-manual.txt": "mode-manual\n"
+      }
+    },
+    {
+      "args": [
+        "service",
+        "disabledrun"
+      ],
+      "exit": 0,
+      "stdout": "Running source_service 'mode-disabled' ...\n",
+      "stderr": "WARNING: Command 'disabledrun' is obsolete,\nplease convert your _service to use 'manual' and then 'manualrun/mr' instead.\n",
+      "outputs": {
+        "mode-disabled.txt": "mode-disabled\n"
+      }
+    },
+    {
+      "args": [
+        "service",
+        "runall"
+      ],
+      "exit": 0,
+      "stdout": "Running source_service 'mode-omitted' ...\nRunning source_service 'mode-default' ...\nRunning source_service 'mode-trylocal' ...\nRunning source_service 'mode-localonly' ...\nRunning source_service 'mode-serveronly' ...\nRunning source_service 'mode-manual' ...\nRunning source_service 'mode-disabled' ...\nRunning source_service 'mode-buildtime' ...\n",
+      "stderr": "",
+      "outputs": {
+        "mode-buildtime.txt": "mode-buildtime\n",
+        "mode-default.txt": "mode-default\n",
+        "mode-disabled.txt": "mode-disabled\n",
+        "mode-localonly.txt": "mode-localonly\n",
+        "mode-manual.txt": "mode-manual\n",
+        "mode-omitted.txt": "mode-omitted\n",
+        "mode-serveronly.txt": "mode-serveronly\n",
+        "mode-trylocal.txt": "mode-trylocal\n"
+      }
+    },
+    {
+      "args": [
+        "service",
+        "run",
+        "mode-buildtime"
+      ],
+      "exit": 0,
+      "stdout": "Running source_service 'mode-buildtime' ...\n",
+      "stderr": "",
+      "outputs": {
+        "_service:mode-buildtime:mode-buildtime.txt": "mode-buildtime\n"
+      }
+    }
+  ]
+}

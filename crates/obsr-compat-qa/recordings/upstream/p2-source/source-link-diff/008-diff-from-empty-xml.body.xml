@@ -1,0 +1,18 @@
+<sourcediff key="6afba5e9e18b375d018d11175847e19b">
+  <old project="home:alice:q0-link-diff" package="origin" rev="0" srcmd5="d41d8cd98f00b204e9800998ecf8427e"/>
+  <new project="home:alice:q0-link-diff" package="origin" rev="3" srcmd5="c161288d4c7af858be8e09de2ed9a5b8"/>
+  <files>
+    <file state="added">
+      <new name="alpha.txt" md5="7af10899c738ba7bb5172ddc92de9325" size="18"/>
+      <diff lines="2">@@ -0,0 +1,1 @@
++alpha from origin
+</diff>
+    </file>
+    <file state="added">
+      <new name="beta.txt" md5="d0bb17c8b84a79d0ddf41197eb6d855d" size="17"/>
+      <diff lines="2">@@ -0,0 +1,1 @@
++beta from origin
+</diff>
+    </file>
+  </files>
+</sourcediff>

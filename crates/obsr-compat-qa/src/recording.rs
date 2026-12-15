@@ -75,6 +75,7 @@ struct RecordedStep<Text, Headers> {
 }
 
 pub(crate) struct Recording {
+    pub(crate) tree: crate::service_tree::Validated,
     pub(crate) provenance: Provenance,
     pub(crate) rewrites: Rewrites,
     pub(crate) steps: Vec<Response>,
@@ -199,16 +200,22 @@ pub(crate) fn load(directory: &Path, scenario: &Scenario) -> Result<Recording> {
         } else {
             None
         };
-        steps.push(Response {
+        let response = Response {
             status: stored.status,
             media_type: stored.media_type,
             headers: stored.headers,
             md5: stored.md5,
             size: stored.size,
             body,
-        });
+        };
+        crate::token::validate_recording(step, &response)?;
+        crate::poll::check_terminal(step, &response)
+            .with_context(|| format!("{}/{}", scenario.id, step.name))?;
+        steps.push(response);
     }
     Ok(Recording {
+        tree: crate::service_tree::validate(scenario, &steps)
+            .with_context(|| format!("{}: invalid service version chain", scenario.id))?,
         provenance: manifest.provenance,
         rewrites: manifest.rewrites,
         steps,
@@ -246,6 +253,9 @@ fn request_digest(scenario: &Scenario, step: &Step) -> Result<String> {
             &step.request.body_file,
         ),
     )?;
+    if let Some(operation) = &step.token {
+        serde_json::to_writer(DigestWriter(&mut hash), &(&scenario.token_scope, operation))?;
+    }
     if let Some(file) = &step.request.body_file {
         let path = crate::scenario::resolve_body_file(&scenario.directory, file)?;
         std::io::copy(&mut File::open(path)?, &mut DigestWriter(&mut hash))?;

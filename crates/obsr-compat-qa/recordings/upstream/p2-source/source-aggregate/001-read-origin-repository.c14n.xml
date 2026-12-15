@@ -1,0 +1,1 @@
+<project name="home:{{login:alice}}:q0-aggregate-origin"><title>Aggregate origin</title><description>Origin repository for a mapped aggregate</description><person role="maintainer" userid="{{login:alice}}"></person><publish><disable></disable></publish><repository name="origin-repo"><arch>x86_64</arch></repository></project>

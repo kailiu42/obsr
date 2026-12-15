@@ -1,0 +1,237 @@
+{
+  "format": 2,
+  "scenario": "p2-source/source-copy-branch",
+  "provenance": {
+    "target": "upstream",
+    "harness": "0.1.0",
+    "upstream": "d0db5019b21101973cd2024a11ad0dc3c11525c8",
+    "images": {
+      "backend": "sha256:5402041cd9d6d9c086de29dacc2736302d75bbb837263bce93988cfbc073c7b7",
+      "cache": "sha256:d09297bbdabba2dc79e7b6ae2fd5c4a0f245991a488d4ad51098b2bf2dbf9445",
+      "db": "sha256:0be53586822ad387143d32bfb1710e10303c941b6fb09266457f81f294c13799",
+      "frontend": "sha256:e6cccfff5ef5b516d4add01b9ee1c6c70d9e242fc8df37b310416198f22c9a60",
+      "service_packages": [
+        "obs-service-download_files-0.9.2-bp160.99.1.noarch",
+        "obs-service-verify_file-0.1.1-bp160.38.7.noarch",
+        "obs-service-recompress-0.5.2-bp160.58.1.noarch",
+        "obs-service-set_version-0.6.6-bp160.157.1.noarch",
+        "obs-service-extract_file-0.4-bp160.21.7.noarch"
+      ],
+      "worker": "sha256:5402041cd9d6d9c086de29dacc2736302d75bbb837263bce93988cfbc073c7b7"
+    }
+  },
+  "rewrites": {
+    "base_url": "http://127.0.0.1:3000",
+    "logins": {
+      "admin": "Admin",
+      "alice": "alice",
+      "alice-basic": "alice",
+      "bob": "bob"
+    }
+  },
+  "steps": [
+    {
+      "name": "copy-to-new-target",
+      "method": "POST",
+      "path": "/source/home:alice:q0-copy-destination/copied?cmd=copy&oproject=home:alice:q0-copy-origin&opackage=original&orev={{old_rev}}&comment=copy%20historical%20source",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "5e600472578b099967b922e6ee1a8433",
+      "size": 227,
+      "retained": true
+    },
+    {
+      "name": "read-copied-revision",
+      "method": "GET",
+      "path": "/source/home:alice:q0-copy-destination/copied/message.txt?rev={{copied_rev}}",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "application/octet-stream",
+      "headers": {},
+      "md5": "0c2d6a4515fdc60aaa8953c8fd9b55a3",
+      "size": 19,
+      "retained": true
+    },
+    {
+      "name": "read-original-after-copy",
+      "method": "GET",
+      "path": "/source/home:alice:q0-copy-origin/original/message.txt",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "application/octet-stream",
+      "headers": {},
+      "md5": "172c5015496090405dce7ed6cf4c6d23",
+      "size": 16,
+      "retained": true
+    },
+    {
+      "name": "branch-missingok-rejects-existing-source",
+      "method": "POST",
+      "path": "/source/home:alice:q0-copy-origin/original?cmd=branch&target_project=home:alice:q0-copy-destination&target_package=branched&missingok=1&ignoredevel=1",
+      "identity": "alice",
+      "request_md5": "04fcffac75fc05bff4e46fae0074b6b0",
+      "status": 400,
+      "media_type": "application/xml",
+      "headers": {
+        "x-opensuse-errorcode": [
+          "not_missing"
+        ]
+      },
+      "md5": "f961e7e76e21c7f1a7162827147dcfd3",
+      "size": 161,
+      "retained": true
+    },
+    {
+      "name": "branch-from-source",
+      "method": "POST",
+      "path": "/source/home:alice:q0-copy-origin/original?cmd=branch&target_project=home:alice:q0-copy-destination&target_package=branched&rev={{old_rev}}&ignoredevel=1",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "d3b7051074c367a655e1e098e1b7ba7c",
+      "size": 481,
+      "retained": true
+    },
+    {
+      "name": "read-branch-link",
+      "method": "GET",
+      "path": "/source/home:alice:q0-copy-destination/branched/_link",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "application/octet-stream",
+      "headers": {},
+      "md5": "6773ee983753bfabd9268871a39003af",
+      "size": 191,
+      "retained": true
+    },
+    {
+      "name": "branch-conflict",
+      "method": "POST",
+      "path": "/source/home:alice:q0-copy-origin/original?cmd=branch&target_project=home:alice:q0-copy-destination&target_package=branched&rev={{current_rev}}&ignoredevel=1",
+      "identity": "alice",
+      "request_md5": "04fcffac75fc05bff4e46fae0074b6b0",
+      "status": 400,
+      "media_type": "application/xml",
+      "headers": {
+        "x-opensuse-errorcode": [
+          "double_branch_package"
+        ]
+      },
+      "md5": "ce47fc48df333fe20881220b55f41aff",
+      "size": 147,
+      "retained": true
+    },
+    {
+      "name": "read-branch-link-after-conflict",
+      "method": "GET",
+      "path": "/source/home:alice:q0-copy-destination/branched/_link",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "application/octet-stream",
+      "headers": {},
+      "md5": "6773ee983753bfabd9268871a39003af",
+      "size": 191,
+      "retained": true
+    },
+    {
+      "name": "read-unchanged-branch-content",
+      "method": "GET",
+      "path": "/source/home:alice:q0-copy-destination/branched/message.txt?expand=1",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "application/octet-stream",
+      "headers": {},
+      "md5": "0c2d6a4515fdc60aaa8953c8fd9b55a3",
+      "size": 19,
+      "retained": true
+    },
+    {
+      "name": "force-branch-from-current-revision",
+      "method": "POST",
+      "path": "/source/home:alice:q0-copy-origin/original?cmd=branch&target_project=home:alice:q0-copy-destination&target_package=branched&rev={{current_rev}}&ignoredevel=1&force=1",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "d3b7051074c367a655e1e098e1b7ba7c",
+      "size": 481,
+      "retained": true
+    },
+    {
+      "name": "read-forced-branch-link",
+      "method": "GET",
+      "path": "/source/home:alice:q0-copy-destination/branched/_link",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "application/octet-stream",
+      "headers": {},
+      "md5": "11aac3fe6052ad9e84003436cc03dfc4",
+      "size": 191,
+      "retained": true
+    },
+    {
+      "name": "read-forced-branch-content",
+      "method": "GET",
+      "path": "/source/home:alice:q0-copy-destination/branched/message.txt?expand=1",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "application/octet-stream",
+      "headers": {},
+      "md5": "172c5015496090405dce7ed6cf4c6d23",
+      "size": 16,
+      "retained": true
+    },
+    {
+      "name": "copy-and-keep-target-link",
+      "method": "POST",
+      "path": "/source/home:alice:q0-copy-destination/branched?cmd=copy&oproject=home:alice:q0-copy-origin&opackage=original&orev={{old_rev}}&expand=1&keeplink=1&comment=copy%20and%20keep%20branch",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "e6cb6589071acf8f81da7a0fd630554c",
+      "size": 225,
+      "retained": true
+    },
+    {
+      "name": "read-kept-branch-link",
+      "method": "GET",
+      "path": "/source/home:alice:q0-copy-destination/branched/_link",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "application/octet-stream",
+      "headers": {},
+      "md5": "11aac3fe6052ad9e84003436cc03dfc4",
+      "size": 191,
+      "retained": true
+    },
+    {
+      "name": "read-kept-branch-content",
+      "method": "GET",
+      "path": "/source/home:alice:q0-copy-destination/branched/message.txt?expand=1",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "application/octet-stream",
+      "headers": {},
+      "md5": "0c2d6a4515fdc60aaa8953c8fd9b55a3",
+      "size": 19,
+      "retained": true
+    }
+  ]
+}

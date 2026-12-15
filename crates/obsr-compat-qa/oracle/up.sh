@@ -42,7 +42,10 @@ sed -E 's/^((web|clock|search): )(bin\/)/\1bundle exec ruby \3/;
 cat > "$override" <<EOF
 services:
   frontend:
-    image: $project-frontend
+    image: ${OBSR_COMPAT_FRONTEND_IMAGE:-$project-frontend}
+    logging: { driver: "none" }
+    tmpfs:
+      - /obs/src/api/log:uid=$uid,mode=0700
     command: ["foreman", "start", "-p", "3000", "-f", "/obs/src/api/Procfile.oracle"]
     volumes:
       - type: bind
@@ -58,9 +61,27 @@ services:
         CONTAINER_USERID: "$uid"
     ports: !override ["127.0.0.1:3000:3000"]
   db:
+    logging: { driver: "none" }
+    tmpfs:
+      - /run/oracle-db:mode=0700
+    # Keep the image's pre-seeded users, but never persist operation tokens.
+    command:
+      - sh
+      - -ec
+      - |
+        cp -a /var/lib/mysql /run/oracle-db/data
+        chown mysql /run/oracle-db
+        exec /usr/sbin/mariadbd --user=mysql --datadir=/run/oracle-db/data
     ports: !reset []
   cache:
+    logging: { driver: "none" }
     ports: !reset []
+  backend:
+    logging: { driver: "none" }
+    volumes:
+      - "$oracle_scripts/../scenarios/p2-source/data/services:/service-input:ro"
+  worker:
+    logging: { driver: "none" }
 EOF
 
 # Reject providers that parse the override but leave upstream's public ports in place.
@@ -75,8 +96,10 @@ if ! "${compose[@]}" config --format json | jq -e '
     exit 1
 fi
 
-"${compose[@]}" build --pull frontend
-"${compose[@]}" pull --policy always db cache backend
+if [[ -z ${OBSR_COMPAT_FRONTEND_IMAGE:-} ]]; then
+    "${compose[@]}" build --pull frontend
+    "${compose[@]}" pull --policy always db cache backend
+fi
 "${compose[@]}" up -d --pull never db
 
 wait_for() {
@@ -84,7 +107,7 @@ wait_for() {
     shift 2
     until "$@"; do
         if (( SECONDS >= deadline )); then
-            printf 'Timed out waiting for %s. Run %s/down.sh to collect logs and shut down.\n' \
+            printf 'Timed out waiting for %s. Run %s/down.sh to shut down.\n' \
                 "$label" "$oracle_scripts" >&2
             return 1
         fi
@@ -112,6 +135,9 @@ wait_for 'MariaDB' 120 db_ready
 "${compose[@]}" run --no-deps --rm -T --pull never frontend \
     bundle exec rake dev:bootstrap RAILS_ENV=development 2>&1 | tee "$oracle_dir/bootstrap.log"
 "${compose[@]}" up -d --pull never
+if [[ ${OBSR_COMPAT_P2_SOURCE:-0} == 1 ]]; then
+    source "$oracle_scripts/services.sh"
+fi
 
 http_ok() {
     local path=$1 status
@@ -171,5 +197,10 @@ for service in db cache backend worker frontend; do
     ')
     image_args+=(--arg "$service" "$digest")
 done
+if [[ ${OBSR_COMPAT_P2_SOURCE:-0} == 1 ]]; then
+    packages=$("${compose[@]}" exec -T backend rpm -q \
+        obs-service-{download_files,verify_file,recompress,set_version,extract_file})
+    image_args+=(--argjson service_packages "$(jq -Rn '[inputs]' <<< "$packages")")
+fi
 jq -n "${image_args[@]}" '$ARGS.named' > "$oracle_dir/images.json"
 printf 'Oracle ready at http://127.0.0.1:3000 (images: %s/images.json)\n' "$oracle_dir"

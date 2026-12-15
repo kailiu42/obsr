@@ -1,0 +1,86 @@
+{
+  "format": 2,
+  "scenario": "p2-source/source-aggregate",
+  "provenance": {
+    "target": "upstream",
+    "harness": "0.1.0",
+    "upstream": "d0db5019b21101973cd2024a11ad0dc3c11525c8",
+    "images": {
+      "backend": "sha256:5402041cd9d6d9c086de29dacc2736302d75bbb837263bce93988cfbc073c7b7",
+      "cache": "sha256:d09297bbdabba2dc79e7b6ae2fd5c4a0f245991a488d4ad51098b2bf2dbf9445",
+      "db": "sha256:0be53586822ad387143d32bfb1710e10303c941b6fb09266457f81f294c13799",
+      "frontend": "sha256:e6cccfff5ef5b516d4add01b9ee1c6c70d9e242fc8df37b310416198f22c9a60",
+      "service_packages": [
+        "obs-service-download_files-0.9.2-bp160.99.1.noarch",
+        "obs-service-verify_file-0.1.1-bp160.38.7.noarch",
+        "obs-service-recompress-0.5.2-bp160.58.1.noarch",
+        "obs-service-set_version-0.6.6-bp160.157.1.noarch",
+        "obs-service-extract_file-0.4-bp160.21.7.noarch"
+      ],
+      "worker": "sha256:5402041cd9d6d9c086de29dacc2736302d75bbb837263bce93988cfbc073c7b7"
+    }
+  },
+  "rewrites": {
+    "base_url": "http://127.0.0.1:3000",
+    "logins": {
+      "admin": "Admin",
+      "alice": "alice",
+      "alice-basic": "alice",
+      "bob": "bob"
+    }
+  },
+  "steps": [
+    {
+      "name": "read-origin-repository",
+      "method": "GET",
+      "path": "/source/home:alice:q0-aggregate-origin/_meta",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "18eb1fc88833dfd25284be63abe780f2",
+      "size": 322,
+      "retained": true
+    },
+    {
+      "name": "read-destination-repository",
+      "method": "GET",
+      "path": "/source/home:alice:q0-aggregate-destination/_meta",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "315017b08fa3fad7856caa8e12c9c824",
+      "size": 338,
+      "retained": true
+    },
+    {
+      "name": "write-mapped-aggregate",
+      "method": "PUT",
+      "path": "/source/home:alice:q0-aggregate-destination/aggregated/_aggregate",
+      "identity": "alice",
+      "request_md5": "b0b3683773e1e5021ab2de56fcb950c5",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "03ebfc8fdfda6740bcf62dfe8832c29b",
+      "size": 205,
+      "retained": true
+    },
+    {
+      "name": "read-mapped-aggregate",
+      "method": "GET",
+      "path": "/source/home:alice:q0-aggregate-destination/aggregated/_aggregate?rev={{aggregate_rev}}",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "application/octet-stream",
+      "headers": {},
+      "md5": "9ecccafa3765b2c5a7285d7364ce45d8",
+      "size": 231,
+      "retained": true
+    }
+  ]
+}

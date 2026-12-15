@@ -10,7 +10,7 @@ use reqwest::header::{HeaderName, HeaderValue};
 use reqwest::{Method, StatusCode};
 use serde::Deserialize;
 
-use crate::xml;
+use crate::{token, xml};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -27,6 +27,7 @@ pub(crate) struct Scenario {
     pub(crate) setup: Vec<Step>,
     #[serde(default)]
     pub(crate) teardown: Vec<Step>,
+    pub(crate) token_scope: Option<String>,
     #[serde(skip)]
     pub(crate) directory: PathBuf,
 }
@@ -42,6 +43,7 @@ pub(crate) struct Step {
     #[serde(default)]
     pub(crate) expect: Expect,
     pub(crate) body: Body,
+    pub(crate) token: Option<token::Step>,
     #[serde(default)]
     pub(crate) capture: BTreeMap<String, String>,
     #[serde(default)]
@@ -144,6 +146,9 @@ pub(crate) struct Request {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Expect {
     pub(crate) status: Option<u16>,
+    pub(crate) media_type: Option<String>,
+    pub(crate) error_code: Option<String>,
+    pub(crate) body_md5: Option<String>,
     pub(crate) schema: Option<String>,
     pub(crate) oracle_schema: Option<String>,
     #[serde(default)]
@@ -306,6 +311,7 @@ fn read_scenario(path: &Path) -> Result<Scenario> {
             step.name
         );
     }
+    token::lint_scenario(&scenario)?;
     scenario.directory = directory.to_owned();
     Ok(scenario)
 }
@@ -323,6 +329,7 @@ fn validate_step(step: &mut Step, directory: &Path, setup: bool) -> Result<()> {
     }
     let request = &step.request;
     validate_request_path(&request.path)?;
+    token::lint_step(step, &method)?;
     lint_template(&request.path)?;
     ensure!(
         !(request.body.is_some() && request.body_file.is_some()),
@@ -374,6 +381,10 @@ fn validate_step(step: &mut Step, directory: &Path, setup: bool) -> Result<()> {
             || (step.expect.schema.is_none() && step.expect.oracle_schema.is_none()),
         "cpio responses cannot be validated against an XML schema"
     );
+    if step.token.is_some() {
+        // The private HTTP path admits only the status code it checked in memory.
+        step.headers.push(token::ERROR_CODE.to_owned());
+    }
     names.clear();
     for name in &mut step.headers {
         let header = comparable_header(name)?;
@@ -480,6 +491,10 @@ pub(crate) fn comparable_header(name: &str) -> Result<HeaderName> {
                 | "cookie2"
                 | "set-cookie"
                 | "set-cookie2"
+                | "x-gitlab-token"
+                | "x-obs-signature"
+                | "x-hub-signature-256"
+                | "x-pagure-signature-256"
         ),
         "authentication and cookie headers cannot be declared"
     );

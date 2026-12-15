@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::checksum::lowercase_hex;
 use crate::rewrite::{self, Rewrites};
 use crate::scenario::{self, Step};
+use crate::token::{self, Session, Wire};
 
 const RESPONSE_LIMIT: usize = 8 * 1024 * 1024;
 const TOKEN_RESPONSE_LIMIT: usize = 64 * 1024;
@@ -213,6 +214,14 @@ impl Target {
     ) -> Result<Response> {
         let path = scenario::render(&step.request.path, variables)?;
         let url = self.request_url(&path)?;
+        let relative = url
+            .path()
+            .strip_prefix(self.base_url.path().trim_end_matches('/'))
+            .context("request left the target base path")?;
+        ensure!(
+            !token::is_endpoint(&path) && !token::is_endpoint(relative),
+            "token endpoints require an in-memory token step"
+        );
         let method = step.request.method.parse().context("invalid HTTP method")?;
         let mut request = self.client.request(method, url);
         for (name, value) in &step.request.headers {
@@ -238,6 +247,92 @@ impl Target {
             .with_context(|| format!("authenticating identity {:?}", step.identity))?;
         let response = send(request).await?;
         read_response(response, &step.headers).await
+    }
+
+    /// Sends token operations through the bounded, assertion-only response path.
+    pub(crate) async fn execute_token(
+        &mut self,
+        step: &Step,
+        operation: &token::Step,
+        session: &mut Session<'_>,
+    ) -> Result<Response> {
+        session.check_oracle()?;
+        ensure!(
+            is_loopback(&self.base_url),
+            "live token steps require a loopback oracle target"
+        );
+        let url = self.request_url(&step.request.path)?;
+        if matches!(operation, token::Step::Cleanup) {
+            return self.cleanup_tokens(step, session, url).await;
+        }
+        let url = session.request_url(operation, url)?;
+        let request = self.client.request(
+            step.request.method.parse().context("invalid HTTP method")?,
+            url.clone(),
+        );
+        let request = match operation {
+            token::Step::Trigger { header } => session.authenticate_trigger(request, *header)?,
+            token::Step::Update { enabled } => {
+                let request = request
+                    .header(CONTENT_TYPE, "application/xml")
+                    .body(format!("<token enabled=\"{enabled}\"/>"));
+                self.authenticate_token_owner(step, request).await?
+            }
+            _ => self.authenticate_token_owner(step, request).await?,
+        };
+        let wire = read_token_response(request).await?;
+        session.assert_response(operation, &url, wire)
+    }
+
+    async fn authenticate_token_owner(
+        &mut self,
+        step: &Step,
+        request: RequestBuilder,
+    ) -> Result<RequestBuilder> {
+        let identity = self
+            .identities
+            .get_mut(&step.identity)
+            .context("target has no token owner identity")?;
+        identity
+            .apply(&self.client, request)
+            .await
+            .context("authenticating token owner")
+    }
+
+    async fn cleanup_tokens(
+        &mut self,
+        step: &Step,
+        session: &mut Session<'_>,
+        url: Url,
+    ) -> Result<Response> {
+        let list = self.client.get(url.clone());
+        let list = self.authenticate_token_owner(step, list).await?;
+        let ids = read_token_response(list)
+            .await
+            .and_then(|wire| session.cleanup_ids(wire));
+        // A broken list must not prevent revocation of an ID we already know.
+        let (mut ids_to_delete, list_error) = match ids {
+            Ok(ids) => (ids, None),
+            Err(error) => (Default::default(), Some(error)),
+        };
+        if let Some(id) = session.created_id() {
+            ids_to_delete.insert(id);
+        }
+        let mut failed = false;
+        for id in ids_to_delete {
+            let request = self.client.delete(token::id_url(url.clone(), id)?);
+            let request = self.authenticate_token_owner(step, request).await?;
+            failed |= match read_token_response(request).await {
+                Ok(wire) => !token::cleanup_deleted(wire),
+                Err(_) => true,
+            };
+        }
+        session.clear();
+        if let Some(error) = list_error {
+            return Err(error);
+        }
+        ensure!(!failed, "could not revoke all scenario tokens");
+        Ok(token::cleanup_response())
     }
 
     fn request_url(&self, path: &str) -> Result<Url> {
@@ -409,16 +504,22 @@ fn require_secure_transport(url: &Url) -> Result<()> {
     if url.scheme() == "https" {
         return Ok(());
     }
-    let loopback = url.host_str().is_some_and(|host| {
+    ensure!(
+        is_loopback(url),
+        "credentials require HTTPS or a loopback address"
+    );
+    Ok(())
+}
+
+fn is_loopback(url: &Url) -> bool {
+    url.host_str().is_some_and(|host| {
         host == "localhost"
             || host
                 .trim_start_matches('[')
                 .trim_end_matches(']')
                 .parse::<IpAddr>()
                 .is_ok_and(|ip| ip.to_canonical().is_loopback())
-    });
-    ensure!(loopback, "credentials require HTTPS or a loopback address");
-    Ok(())
+    })
 }
 
 fn bearer_header(token: &str) -> Result<HeaderValue> {
@@ -522,6 +623,31 @@ async fn read_response(mut response: reqwest::Response, selected: &[String]) -> 
         size,
         body: body.bytes,
     })
+}
+
+async fn read_token_response(request: RequestBuilder) -> Result<Wire> {
+    let mut response = send(request)
+        .await
+        .map_err(|_| anyhow!("sending token request failed"))?;
+    let mut body = BoundedBody::new(TOKEN_RESPONSE_LIMIT, response.content_length());
+    ensure!(
+        body.bytes.is_some(),
+        "token response exceeded retention limit"
+    );
+    while let Some(chunk) = read_chunk(&mut response)
+        .await
+        .map_err(|_| anyhow!("reading token response failed"))?
+    {
+        body.push(chunk.as_ref());
+        ensure!(
+            body.bytes.is_some(),
+            "token response exceeded retention limit"
+        );
+    }
+    let bytes = body
+        .bytes
+        .context("token response exceeded retention limit")?;
+    Wire::new(response.status().as_u16(), response.headers(), bytes)
 }
 
 fn selected_headers(
@@ -747,5 +873,124 @@ mod tests {
         body.push(b"trailer");
         assert_eq!(body.bytes, None);
         assert!(BoundedBody::new(8, Some(9)).bytes.is_none());
+    }
+
+    #[tokio::test]
+    async fn sensitive_http_body_never_returns_overflow_or_partial_bytes() -> Result<()> {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        const SECRET: &str = "SentinelHttpCredential7Z8X9";
+        let chunks = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nTransfer-Encoding: chunked\r\n\r\n\
+             {:x}\r\n{SECRET}\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+            SECRET.len(),
+            TOKEN_RESPONSE_LIMIT,
+            "x".repeat(TOKEN_RESPONSE_LIMIT)
+        );
+        let truncated = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: 128\r\n\r\n{SECRET}"
+        );
+        for (wire, expected) in [
+            (chunks, "token response exceeded retention limit"),
+            (truncated, "reading token response failed"),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let address = listener.local_addr()?;
+            let server = thread::spawn(move || {
+                let (mut socket, _) = listener.accept()?;
+                socket.set_read_timeout(Some(Duration::from_secs(2)))?;
+                socket.set_write_timeout(Some(Duration::from_secs(2)))?;
+                let mut connection = BufReader::new(&mut socket);
+                let mut line = String::new();
+                while connection.read_line(&mut line)? != 0 && line != "\r\n" {
+                    line.clear();
+                }
+                socket.write_all(wire.as_bytes())
+            });
+            let client = Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(3))
+                .build()?;
+            let error = read_token_response(client.get(format!("http://{address}/token")))
+                .await
+                .err()
+                .context("bad network body was accepted")?;
+            assert_eq!(error.to_string(), expected);
+            assert!(!format!("{error:#}").contains(SECRET));
+            server
+                .join()
+                .map_err(|_| anyhow!("loopback server panicked"))??;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_cleanup_list_still_revokes_the_created_token() -> Result<()> {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::Router;
+        use axum::routing::{delete, get};
+        use tokio::net::TcpListener;
+
+        const SECRET: &str = "SentinelHttpCredential7Z8X9";
+        let deletions = Arc::new(AtomicUsize::new(0));
+        let observe_delete = Arc::clone(&deletions);
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let app = Router::new()
+            .route(
+                "/person/alice/token",
+                get(|| async { ([(CONTENT_TYPE, "text/xml")], format!("<directory {SECRET}")) }),
+            )
+            .route(
+                "/person/alice/token/17",
+                delete(move || async move {
+                    observe_delete.fetch_add(1, Ordering::SeqCst);
+                    ([(CONTENT_TYPE, "text/xml")], "<status code=\"ok\"/>")
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let directory = tempfile::tempdir()?;
+        let config = directory.path().join("target.toml");
+        fs::write(
+            &config,
+            format!("base_url = 'http://{address}'\n[identities.alice]\nauth = 'anonymous'"),
+        )?;
+        let mut target = Target::load(&config)?;
+        let validator = crate::schema::Validator::load(Path::new(env!("CARGO_MANIFEST_DIR")))?;
+        let mut session = Session::new(Some("p2-source-token-test"), true, &validator);
+        let step: Step = toml::from_str(
+            r#"
+            kind = "http"
+            name = "cleanup"
+            identity = "alice"
+            request = { method = "GET", path = "/person/alice/token" }
+            body = { kind = "xml" }
+            token = { action = "cleanup" }
+            "#,
+        )?;
+        let url = target.request_url(&step.request.path)?;
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/xml"));
+        let created = Wire::new(
+            200,
+            &headers,
+            format!(
+                "<status code=\"ok\"><data name=\"id\">17</data>\
+                 <data name=\"token\">{SECRET}</data></status>"
+            )
+            .into_bytes(),
+        )?;
+        session.assert_response(&token::Step::Create, &url, created)?;
+        let result = target.cleanup_tokens(&step, &mut session, url).await;
+        server.abort();
+        let error = result.err().context("malformed token list was accepted")?;
+        assert!(!format!("{error:#}").contains(SECRET));
+        assert_eq!(deletions.load(Ordering::SeqCst), 1);
+        assert!(session.created_id().is_none());
+        Ok(())
     }
 }

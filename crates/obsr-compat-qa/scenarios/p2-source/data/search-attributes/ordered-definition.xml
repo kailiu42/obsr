@@ -1,0 +1,19 @@
+<definition namespace="Q0SourceSearch" name="Ordered">
+  <description>An ordered list with optional defaults and explicit write permission.</description>
+  <default>
+    <value>default-z</value>
+    <value>default-a</value>
+  </default>
+  <allowed>
+    <value>default-z</value>
+    <value>default-a</value>
+    <value>project-z</value>
+    <value>project-a</value>
+    <value>package-z</value>
+    <value>package-a</value>
+    <value>appended</value>
+    <value>binary-z</value>
+    <value>binary-a</value>
+  </allowed>
+  <modifiable_by user="alice"/>
+</definition>

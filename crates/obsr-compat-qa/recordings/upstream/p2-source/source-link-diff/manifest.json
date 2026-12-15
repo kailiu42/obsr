@@ -1,0 +1,242 @@
+{
+  "format": 2,
+  "scenario": "p2-source/source-link-diff",
+  "provenance": {
+    "target": "upstream",
+    "harness": "0.1.0",
+    "upstream": "d0db5019b21101973cd2024a11ad0dc3c11525c8",
+    "images": {
+      "backend": "sha256:5402041cd9d6d9c086de29dacc2736302d75bbb837263bce93988cfbc073c7b7",
+      "cache": "sha256:d09297bbdabba2dc79e7b6ae2fd5c4a0f245991a488d4ad51098b2bf2dbf9445",
+      "db": "sha256:0be53586822ad387143d32bfb1710e10303c941b6fb09266457f81f294c13799",
+      "frontend": "sha256:e6cccfff5ef5b516d4add01b9ee1c6c70d9e242fc8df37b310416198f22c9a60",
+      "service_packages": [
+        "obs-service-download_files-0.9.2-bp160.99.1.noarch",
+        "obs-service-verify_file-0.1.1-bp160.38.7.noarch",
+        "obs-service-recompress-0.5.2-bp160.58.1.noarch",
+        "obs-service-set_version-0.6.6-bp160.157.1.noarch",
+        "obs-service-extract_file-0.4-bp160.21.7.noarch"
+      ],
+      "worker": "sha256:5402041cd9d6d9c086de29dacc2736302d75bbb837263bce93988cfbc073c7b7"
+    }
+  },
+  "rewrites": {
+    "base_url": "http://127.0.0.1:3000",
+    "logins": {
+      "admin": "Admin",
+      "alice": "alice",
+      "alice-basic": "alice",
+      "bob": "bob"
+    }
+  },
+  "steps": [
+    {
+      "name": "write-link",
+      "method": "PUT",
+      "path": "/source/home:alice:q0-link-diff/linked/_link",
+      "identity": "alice",
+      "request_md5": "89846b378d90a95632babe70155f197d",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "0e8bfd2fcb5db57a647add5a6337e87c",
+      "size": 205,
+      "retained": true
+    },
+    {
+      "name": "read-link",
+      "method": "GET",
+      "path": "/source/home:alice:q0-link-diff/linked/_link",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "application/octet-stream",
+      "headers": {},
+      "md5": "0ced53b9ecc599026358ab9c7ee65090",
+      "size": 81,
+      "retained": true
+    },
+    {
+      "name": "read-pinned-base-file",
+      "method": "GET",
+      "path": "/source/home:alice:q0-link-diff/linked/alpha.txt?expand=1",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "application/octet-stream",
+      "headers": {},
+      "md5": "7af10899c738ba7bb5172ddc92de9325",
+      "size": 18,
+      "retained": true
+    },
+    {
+      "name": "add-local-alpha",
+      "method": "PUT",
+      "path": "/source/home:alice:q0-link-diff/linked/local-alpha.txt",
+      "identity": "alice",
+      "request_md5": "7a21b00f39030b05151a581e2273f8f8",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "72537dfc34117c5df51550b21bd79ec9",
+      "size": 205,
+      "retained": true
+    },
+    {
+      "name": "add-local-beta",
+      "method": "PUT",
+      "path": "/source/home:alice:q0-link-diff/linked/local-beta.txt",
+      "identity": "alice",
+      "request_md5": "923e0a6d529d8ad65be10357d73fc275",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "1d4c5aa1c124f54aa87b0a178d6388cb",
+      "size": 205,
+      "retained": true
+    },
+    {
+      "name": "add-unselected-local-file",
+      "method": "PUT",
+      "path": "/source/home:alice:q0-link-diff/linked/local-excluded.txt",
+      "identity": "alice",
+      "request_md5": "43d7492a6a6572ffc16d4852e0b244d4",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "e3d686aa08d28ec7326472dca71c4c3b",
+      "size": 205,
+      "retained": true
+    },
+    {
+      "name": "diff-from-empty-text",
+      "method": "POST",
+      "path": "/source/home:alice:q0-link-diff/origin?cmd=diff&orev=0&rev={{baseline_rev}}&unified=1&filelimit=0&tarlimit=0&file%5B%5D=alpha.txt&file%5B%5D=beta.txt&file%5B%5D=alpha.txt",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "text/plain",
+      "headers": {},
+      "md5": "97ea08c5afa266f220b85b8e8282ad0b",
+      "size": 334,
+      "retained": true
+    },
+    {
+      "name": "diff-from-empty-xml",
+      "method": "POST",
+      "path": "/source/home:alice:q0-link-diff/origin?cmd=diff&orev=0&rev={{baseline_rev}}&view=xml&file%5B%5D=alpha.txt&file%5B%5D=beta.txt&file%5B%5D=alpha.txt",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "3f6a8b1dba9d24b3164e4996555f5e3a",
+      "size": 667,
+      "retained": true
+    },
+    {
+      "name": "diff-to-empty-xml",
+      "method": "POST",
+      "path": "/source/home:alice:q0-link-diff/origin?cmd=diff&orev={{baseline_rev}}&rev=0&view=xml&file%5B%5D=alpha.txt&file%5B%5D=beta.txt",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "c17eb040f0ca135f10dacc590e6d6dc5",
+      "size": 671,
+      "retained": true
+    },
+    {
+      "name": "diff-defaults-to-previous-revision",
+      "method": "POST",
+      "path": "/source/home:alice:q0-link-diff/origin?cmd=diff&view=xml",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "b6dbfad62b7006ec98b9c82bfdd65e76",
+      "size": 591,
+      "retained": true
+    },
+    {
+      "name": "diff-expanded-link-against-explicit-origin",
+      "method": "POST",
+      "path": "/source/home:alice:q0-link-diff/linked?cmd=diff&oproject=home:alice:q0-link-diff&opackage=origin&orev={{baseline_rev}}&rev={{linked_rev}}&expand=1&view=xml",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "4e0ec27d84b0e19e1b7ccadd34105671",
+      "size": 867,
+      "retained": true
+    },
+    {
+      "name": "linkdiff-text",
+      "method": "POST",
+      "path": "/source/home:alice:q0-link-diff/linked?cmd=linkdiff&rev={{linked_rev}}&unified=1&file%5B%5D=local-alpha.txt&file%5B%5D=local-beta.txt&file%5B%5D=local-alpha.txt",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "text/plain",
+      "headers": {},
+      "md5": "77eef3d04625d6b16d3e47b555311ded",
+      "size": 420,
+      "retained": true
+    },
+    {
+      "name": "linkdiff-xml",
+      "method": "POST",
+      "path": "/source/home:alice:q0-link-diff/linked?cmd=linkdiff&rev={{linked_rev}}&view=xml&file%5B%5D=local-alpha.txt&file%5B%5D=local-beta.txt&file%5B%5D=local-alpha.txt",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "0c8bf1189ae11144093bd8b3fe23ffcb",
+      "size": 729,
+      "retained": true
+    },
+    {
+      "name": "linkdiff-rejects-empty-revision",
+      "method": "POST",
+      "path": "/source/home:alice:q0-link-diff/linked?cmd=linkdiff&rev=0",
+      "identity": "alice",
+      "request_md5": "04fcffac75fc05bff4e46fae0074b6b0",
+      "status": 400,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "5e94d9e60f1c1b508259bf6dc83ced0c",
+      "size": 78,
+      "retained": true
+    },
+    {
+      "name": "copy-expanded-link",
+      "method": "POST",
+      "path": "/source/home:alice:q0-link-diff/expanded?cmd=copy&oproject=home:alice:q0-link-diff&opackage=linked&orev={{linked_rev}}&expand=1",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "bf6e4c8882f702da61a68cf5bed41705",
+      "size": 205,
+      "retained": true
+    },
+    {
+      "name": "read-expanded-copy-tree",
+      "method": "GET",
+      "path": "/source/home:alice:q0-link-diff/expanded",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "54e6734d75e6a0e9e2ebb42ed3975385",
+      "size": 698,
+      "retained": true
+    }
+  ]
+}

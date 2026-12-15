@@ -1,0 +1,10 @@
+<services>
+  <service name="mode-omitted"/>
+  <service name="mode-default" mode="default"/>
+  <service name="mode-trylocal" mode="trylocal"/>
+  <service name="mode-localonly" mode="localonly"/>
+  <service name="mode-serveronly" mode="serveronly"/>
+  <service name="mode-manual" mode="manual"/>
+  <service name="mode-disabled" mode="disabled"/>
+  <service name="mode-buildtime" mode="buildtime"/>
+</services>

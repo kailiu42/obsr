@@ -1,0 +1,100 @@
+//! Mutate real upstream observations, including the manifest's integrity fields.
+
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+use anyhow::{Context, Result, ensure};
+use md5::{Digest, Md5};
+use serde_json::{Value, json};
+
+#[path = "../src/checksum.rs"]
+mod checksum;
+
+const SUITE: &str = "p2-source/source-copy-branch";
+
+fn check(root: &Path, diagnostic: Option<&str>) -> Result<()> {
+    let output = Command::new(env!("CARGO_BIN_EXE_obsr-compat-qa"))
+        .current_dir(root)
+        .env_remove("GITHUB_STEP_SUMMARY")
+        .args(["check-recordings", "--recordings", ".", "--suite", SUITE])
+        .output()?;
+    let report = String::from_utf8(output.stdout)?;
+    ensure!(
+        output.status.success() == diagnostic.is_none()
+            && diagnostic.is_none_or(|text| report.contains(text)),
+        "expected {diagnostic:?}: {report}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+#[test]
+fn independent_wire_contract_survives_rehashed_recordings() -> Result<()> {
+    let original = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("recordings/upstream")
+        .join(SUITE);
+    let temp = tempfile::tempdir()?;
+    let copy = temp.path().join(SUITE);
+    fs::create_dir_all(&copy)?;
+    for file in original.read_dir()? {
+        let file = file?;
+        fs::copy(file.path(), copy.join(file.file_name()))?;
+    }
+    check(temp.path(), None)?;
+    let path = copy.join("manifest.json");
+    let baseline = fs::read(&path)?;
+    for (change, diagnostic) in [
+        ("schema", "schema validation"),
+        ("status", "expected HTTP"),
+        ("code", "unexpected XML error code"),
+        ("header", "unexpected X-Opensuse-Errorcode"),
+        ("media", "unexpected response media type"),
+        ("byte", "response bytes differ from fixture"),
+    ] {
+        let mut manifest: Value = serde_json::from_slice(&baseline)?;
+        let (name, ext) = if change == "byte" {
+            ("read-copied-revision", "bin")
+        } else {
+            ("branch-conflict", "xml")
+        };
+        let (index, step) = manifest["steps"]
+            .as_array_mut()
+            .context("missing steps")?
+            .iter_mut()
+            .enumerate()
+            .find(|(_, step)| step["name"] == name)
+            .context("missing observation")?;
+        let file = copy.join(format!("{:03}-{name}.body.{ext}", index + 1));
+        let saved = fs::read(&file)?;
+        match change {
+            "status" => step["status"] = json!(201),
+            "header" => step["headers"]["x-opensuse-errorcode"] = json!(["other"]),
+            "media" => step["media_type"] = json!("text/plain"),
+            _ => {
+                let mut body = saved.clone();
+                if change == "byte" {
+                    body[0] ^= 1;
+                } else {
+                    let text = std::str::from_utf8(&body)?;
+                    body = if change == "schema" {
+                        text.replacen("<status ", "<status unsupported=\"true\" ", 1)
+                    } else {
+                        let code = step["headers"]["x-opensuse-errorcode"][0]
+                            .as_str()
+                            .context("missing error header")?;
+                        text.replacen(code, "other", 1)
+                    }
+                    .into_bytes();
+                }
+                step["md5"] = json!(checksum::lowercase_hex(&Md5::digest(&body)));
+                step["size"] = json!(body.len());
+                fs::write(&file, body)?;
+            }
+        }
+        fs::write(&path, serde_json::to_vec(&manifest)?)?;
+        check(temp.path(), Some(diagnostic))?;
+        fs::write(&file, saved)?;
+    }
+    Ok(())
+}

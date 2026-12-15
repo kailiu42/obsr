@@ -1,0 +1,12 @@
+<services>
+  <service name="recompress">
+    <param name="file">_service:extract_file:package.txt</param>
+    <param name="compression">gz</param>
+    <param name="keep">enable</param>
+  </service>
+  <service name="extract_file">
+    <param name="archive">service-input.tar</param>
+    <param name="files">q0/payload.txt</param>
+    <param name="outfilename">inherited.txt</param>
+  </service>
+</services>

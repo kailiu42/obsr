@@ -1,0 +1,4 @@
+<package name="q0-searchXalpha" project="home:alice:q0-search-public">
+  <title>Search match 1000 complete</title>
+  <description>Matches only if a literal underscore or percent is treated as a wildcard.</description>
+</package>

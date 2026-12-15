@@ -1,0 +1,191 @@
+id = "p2-source/source-multibuild"
+description = "Read and replace a base package's multibuild manifest, observe empty-flavor selection, and read it through an expanded link"
+tags = ["source", "multibuild"]
+
+[[setup]]
+kind = "http"
+name = "remove-old-project"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:q0-multibuild?force=1" }
+expect = { allow_not_found = true }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-project"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:q0-multibuild/_meta", body = '<project name="home:alice:q0-multibuild"><title>Multibuild flavors</title><description>Named and empty flavors</description><publish><disable/></publish><repository name="standard"><arch>x86_64</arch></repository></project>', headers = { "content-type" = "application/xml" } }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "set-config"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:q0-multibuild/_config", body = "Type: spec\n", headers = { "content-type" = "text/plain" } }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-base-package"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:q0-multibuild/multiflavor/_meta", body = '<package project="home:alice:q0-multibuild" name="multiflavor"><title>Base package</title><description>Intentionally unresolvable, even when enabled</description></package>', headers = { "content-type" = "application/xml" } }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "seed-spec"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:q0-multibuild/multiflavor/multiflavor.spec", body_file = "data/source-multibuild/multiflavor.spec", headers = { "content-type" = "text/plain" } }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-link-package"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:q0-multibuild/linked/_meta", body = '<package project="home:alice:q0-multibuild" name="linked"><title>Linked manifest</title><description>Read the effective multibuild file without scheduling a second build</description><build><disable/></build></package>', headers = { "content-type" = "application/xml" } }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "seed-link"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:q0-multibuild/linked/_link", body = '<link package="multiflavor" cicount="copy"/>', headers = { "content-type" = "application/xml" } }
+body = { kind = "ignore" }
+
+[[steps]]
+kind = "http"
+name = "write-manifest-without-empty-flavor"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:q0-multibuild/multiflavor/_multibuild", body = '<multibuild buildemptyflavor="false"><flavor>extras</flavor><flavor>extras</flavor><flavor>tools</flavor></multibuild>', headers = { "content-type" = "application/xml" } }
+expect = { status = 200, schema = "compat/source-revision.rng" }
+capture = { named_rev = "/revision/@rev" }
+body = { kind = "xml", mask = ["/revision/time"] }
+
+[[steps]]
+kind = "http"
+name = "read-base-manifest"
+identity = "alice"
+request = { method = "GET", path = "/source/home:alice:q0-multibuild/multiflavor/_multibuild" }
+expect = { status = 200, schema = "multibuild.rng" }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "read-effective-linked-manifest"
+identity = "alice"
+request = { method = "GET", path = "/source/home:alice:q0-multibuild/linked/_multibuild?expand=1" }
+expect = { status = 200, schema = "multibuild.rng" }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "result-without-empty-flavor"
+identity = "alice"
+request = { method = "GET", path = "/build/home:alice:q0-multibuild/_result?repository=standard&arch=x86_64&package=multiflavor&multibuild=1" }
+expect = { status = 200, schema = "buildresult.rng" }
+until = [
+    { selector = "//result/@dirty", absent = true },
+    { selector = "//status[@package='multiflavor']/@code", equals = "excluded" },
+    { selector = "//status[@package='multiflavor:extras']/@code", equals = "unresolvable" },
+    { selector = "//status[@package='multiflavor:tools']/@code", equals = "unresolvable" },
+]
+timeout = 30
+interval = 1
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "list-only-base-source-packages"
+identity = "alice"
+request = { method = "GET", path = "/source/home:alice:q0-multibuild" }
+expect = { status = 200, schema = "directory.xsd" }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "reject-mixed-flavor-and-package"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:q0-multibuild/multiflavor/_multibuild", body = "<multibuild><flavor>extras</flavor><package>tools</package></multibuild>", headers = { "content-type" = "application/xml", Accept = "application/xml" } }
+expect = { status = 400, media_type = "application/xml", error_code = "validation_failed", schema = "status.rng" }
+headers = ["x-opensuse-errorcode"]
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "read-manifest-after-rejection"
+identity = "alice"
+request = { method = "GET", path = "/source/home:alice:q0-multibuild/multiflavor/_multibuild" }
+expect = { status = 200, schema = "multibuild.rng" }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "write-manifest-with-empty-flavor"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:q0-multibuild/multiflavor/_multibuild", body = '<multibuild buildemptyflavor="true"><package>extras</package></multibuild>', headers = { "content-type" = "application/xml" } }
+expect = { status = 200, schema = "compat/source-revision.rng" }
+body = { kind = "xml", mask = ["/revision/time"] }
+
+[[steps]]
+kind = "http"
+name = "result-with-empty-flavor"
+identity = "alice"
+request = { method = "GET", path = "/build/home:alice:q0-multibuild/_result?repository=standard&arch=x86_64&package=multiflavor&multibuild=1" }
+expect = { status = 200, schema = "buildresult.rng" }
+until = [
+    { selector = "//result/@dirty", absent = true },
+    { selector = "//status[@package='multiflavor']/@code", equals = "unresolvable" },
+    { selector = "//status[@package='multiflavor:extras']/@code", equals = "unresolvable" },
+    { selector = "//status[@package='multiflavor:tools']", absent = true },
+]
+timeout = 30
+interval = 1
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "delete-manifest"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:q0-multibuild/multiflavor/_multibuild" }
+expect = { status = 200, schema = "status.rng" }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "read-deleted-manifest"
+identity = "alice"
+request = { method = "GET", path = "/source/home:alice:q0-multibuild/multiflavor/_multibuild", headers = { Accept = "application/xml" } }
+expect = { status = 404, media_type = "text/xml", schema = "status.rng" }
+headers = ["x-opensuse-errorcode"]
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "read-historical-manifest"
+identity = "alice"
+request = { method = "GET", path = "/source/home:alice:q0-multibuild/multiflavor/_multibuild?rev={{named_rev}}" }
+expect = { status = 200, schema = "multibuild.rng" }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "result-after-deleting-manifest"
+identity = "alice"
+request = { method = "GET", path = "/build/home:alice:q0-multibuild/_result?repository=standard&arch=x86_64&package=multiflavor&multibuild=1" }
+expect = { status = 200, schema = "buildresult.rng" }
+until = [
+    { selector = "//result/@dirty", absent = true },
+    { selector = "//status[@package='multiflavor']/@code", equals = "unresolvable" },
+    { selector = "//status[@package='multiflavor:extras']", absent = true },
+]
+timeout = 30
+interval = 1
+body = { kind = "xml" }
+
+[[teardown]]
+kind = "http"
+name = "remove-project"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:q0-multibuild?force=1" }
+expect = { status = 200 }
+body = { kind = "ignore" }

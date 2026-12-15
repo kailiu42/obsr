@@ -1,0 +1,125 @@
+{
+  "format": 2,
+  "scenario": "p2-source/service-failure",
+  "provenance": {
+    "target": "upstream",
+    "harness": "0.1.0",
+    "upstream": "d0db5019b21101973cd2024a11ad0dc3c11525c8",
+    "images": {
+      "backend": "sha256:5402041cd9d6d9c086de29dacc2736302d75bbb837263bce93988cfbc073c7b7",
+      "cache": "sha256:d09297bbdabba2dc79e7b6ae2fd5c4a0f245991a488d4ad51098b2bf2dbf9445",
+      "db": "sha256:0be53586822ad387143d32bfb1710e10303c941b6fb09266457f81f294c13799",
+      "frontend": "sha256:e6cccfff5ef5b516d4add01b9ee1c6c70d9e242fc8df37b310416198f22c9a60",
+      "service_packages": [
+        "obs-service-download_files-0.9.2-bp160.99.1.noarch",
+        "obs-service-verify_file-0.1.1-bp160.38.7.noarch",
+        "obs-service-recompress-0.5.2-bp160.58.1.noarch",
+        "obs-service-set_version-0.6.6-bp160.157.1.noarch",
+        "obs-service-extract_file-0.4-bp160.21.7.noarch"
+      ],
+      "worker": "sha256:5402041cd9d6d9c086de29dacc2736302d75bbb837263bce93988cfbc073c7b7"
+    }
+  },
+  "rewrites": {
+    "base_url": "http://127.0.0.1:3000",
+    "logins": {
+      "admin": "Admin",
+      "alice": "alice",
+      "alice-basic": "alice",
+      "bob": "bob"
+    }
+  },
+  "steps": [
+    {
+      "name": "wait-fails",
+      "method": "POST",
+      "path": "/source/home:alice:q0-service-failure/demo?cmd=waitservice",
+      "identity": "bob",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 400,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "31f1f19b5ca947d935a44aacdff1a732",
+      "size": 110,
+      "retained": true
+    },
+    {
+      "name": "failure-raw",
+      "method": "GET",
+      "path": "/source/home:alice:q0-service-failure/demo?rev=2",
+      "identity": "bob",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "4aeb7dc0571aa94e7dc97421ff5142d7",
+      "size": 451,
+      "retained": true
+    },
+    {
+      "name": "no-partial-result",
+      "method": "GET",
+      "path": "/source/home:alice:q0-service-failure/demo/_service:extract_file:payload.txt?rev=2&expand=1",
+      "identity": "bob",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 400,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "c3a6671716215b2baa2a3373892d6103",
+      "size": 94,
+      "retained": true
+    },
+    {
+      "name": "failed-merge",
+      "method": "POST",
+      "path": "/source/home:alice:q0-service-failure/demo?cmd=mergeservice",
+      "identity": "alice",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 400,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "31f1f19b5ca947d935a44aacdff1a732",
+      "size": 110,
+      "retained": true
+    },
+    {
+      "name": "failure-file-archive",
+      "method": "GET",
+      "path": "/source/home:alice:q0-service-failure/demo/service-input.tar?rev=2",
+      "identity": "bob",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "application/octet-stream",
+      "headers": {},
+      "md5": "ec8c4f340f9644b3f98de19cb2537803",
+      "size": 10240,
+      "retained": true
+    },
+    {
+      "name": "failure-file-plan",
+      "method": "GET",
+      "path": "/source/home:alice:q0-service-failure/demo/_service?rev=2",
+      "identity": "bob",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "application/octet-stream",
+      "headers": {},
+      "md5": "9b5569f902fa69efd87a0e1bf6e338ec",
+      "size": 379,
+      "retained": true
+    },
+    {
+      "name": "failure-history",
+      "method": "GET",
+      "path": "/source/home:alice:q0-service-failure/demo/_history",
+      "identity": "bob",
+      "request_md5": "5f42a828047e7027d56dc8fbe441f87d",
+      "status": 200,
+      "media_type": "text/xml",
+      "headers": {},
+      "md5": "bed6b6ecaf2c5de0105f2fc36004f5de",
+      "size": 391,
+      "retained": true
+    }
+  ]
+}

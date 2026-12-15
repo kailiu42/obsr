@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SearchController#project wraps the public project metadata in a collection. -->
+<grammar xmlns="http://relaxng.org/ns/structure/1.0"
+         datatypeLibrary="http://www.w3.org/2001/XMLSchema-datatypes">
+  <include href="../project.rng">
+    <start>
+      <element name="collection" ns="">
+        <attribute name="matches"><data type="nonNegativeInteger"/></attribute>
+        <zeroOrMore><ref name="project-element"/></zeroOrMore>
+      </element>
+    </start>
+  </include>
+</grammar>

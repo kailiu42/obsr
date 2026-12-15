@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Single-revision source mutation response, as returned in OBS's
+     Packages/Viewing_a_package_that/was_branched cassette. Unlike history,
+     a missing request ID can be encoded as an empty element. -->
+<element name="revision" xmlns="http://relaxng.org/ns/structure/1.0"
+         datatypeLibrary="http://www.w3.org/2001/XMLSchema-datatypes">
+  <attribute name="rev"><data type="positiveInteger"/></attribute>
+  <attribute name="vrev"><data type="positiveInteger"/></attribute>
+  <element name="srcmd5">
+    <data type="string"><param name="pattern">[0-9a-f]{32}</param></data>
+  </element>
+  <element name="version"><text/></element>
+  <element name="time"><data type="nonNegativeInteger"/></element>
+  <element name="user"><text/></element>
+  <optional><element name="comment"><text/></element></optional>
+  <optional>
+    <element name="requestid">
+      <choice><empty/><data type="positiveInteger"/></choice>
+    </element>
+  </optional>
+</element>

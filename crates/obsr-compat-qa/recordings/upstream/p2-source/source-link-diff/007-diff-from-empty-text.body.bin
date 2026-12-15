@@ -1,0 +1,12 @@
+Index: alpha.txt
+===================================================================
+--- alpha.txt (added)
++++ alpha.txt (revision 3)
+@@ -0,0 +1,1 @@
++alpha from origin
+Index: beta.txt
+===================================================================
+--- beta.txt (added)
++++ beta.txt (revision 3)
+@@ -0,0 +1,1 @@
++beta from origin

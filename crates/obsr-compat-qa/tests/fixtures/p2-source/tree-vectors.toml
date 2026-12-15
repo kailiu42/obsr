@@ -1,0 +1,51 @@
+# OBS d0db5019: BSSrcServer/Service.pm genservicemark,
+# BSSrcrep.pm addmeta/addmeta_service, BSSrcServer/Link.pm handlelinks.
+# Expected manifests and digest constants were calculated with printf and md5sum.
+chain_second = 1700102000
+previous_rev = 7
+first_mark = "c2db8478cbbdc7d67ce04ccf0235c1df"
+rerun_mark = "0f989e5b58de0da3be539cf85aa49cc8"
+raw_srcmd5 = "81bffe740deb5484ef956e4784b63c63"
+verifymd5 = "f45ba86aa14f5ed10022ba2c7a86a62a"
+result_manifest_md5 = "2a679918ee1a2c70073593780ffb65ea"
+
+linked_second = 1700102001
+linked_mark = "4d3dee112175631d0ca0607a36fd3a64"
+linked_raw_srcmd5 = "c720ce9c81176e6d5790bce63a6f0873"
+linked_lxservicemd5 = "b130d5237c6040ccdb885c87b302e520"
+linked_result_manifest_md5 = "003a3bc9d702afc8de8448ea0dc1b45a"
+linked_final_srcmd5 = "6793a06f2eb88cd4cab7bf7a674f1be0"
+outer_srcmd5 = "095d022c3f4ca0bd796c74365bf63bd1"
+
+raw_manifest = '''
+0f989e5b58de0da3be539cf85aa49cc8  /SERVICE
+578ea8fa3af0e7f793e36dc143ad3ca2  _service
+a50fbf9fe847b7dd34a032b206c1d45c  hello.txt
+'''
+result_manifest = '''
+578ea8fa3af0e7f793e36dc143ad3ca2  _service
+329ffba8af828e6cff655df25b259694  _service:set_version:hello.txt
+a50fbf9fe847b7dd34a032b206c1d45c  hello.txt
+81bffe740deb5484ef956e4784b63c63  /LSERVICE
+'''
+linked_result_manifest = '''
+bc57a32389c01b1aca995c42995aafd0  _link
+578ea8fa3af0e7f793e36dc143ad3ca2  _service
+329ffba8af828e6cff655df25b259694  _service:set_version:hello.txt
+c720ce9c81176e6d5790bce63a6f0873  /LSERVICE
+b130d5237c6040ccdb885c87b302e520  /LXSERVICE
+'''
+
+[chain_files]
+"hello.txt" = "source\n"
+_service = "<services/>\n"
+
+[outputs]
+"_service:set_version:hello.txt" = "generated\n"
+
+[linked_files]
+_service = "<services/>\n"
+_link = "<link package=\"chain\"/>\n"
+
+[outer_files]
+_link = "<link package=\"linked\"/>\n"

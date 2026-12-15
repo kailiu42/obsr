@@ -8,6 +8,7 @@ use tokio::time;
 
 use crate::http::{Response, Target};
 use crate::scenario::{Poll, Step};
+use crate::token::Session;
 use crate::xml::{self, Condition};
 
 /// Returns only the final response; provisional responses never reach captures or recordings.
@@ -16,7 +17,11 @@ pub(crate) async fn execute(
     step: &Step,
     directory: &Path,
     variables: &BTreeMap<String, String>,
+    tokens: &mut Session<'_>,
 ) -> Result<Response> {
+    if let Some(operation) = &step.token {
+        return target.execute_token(step, operation, tokens).await;
+    }
     let Some(poll) = step.poll() else {
         return target.execute(step, directory, variables).await;
     };
@@ -26,11 +31,7 @@ pub(crate) async fn execute(
     .await
 }
 
-async fn run(
-    poll: Poll<'_>,
-    head: bool,
-    mut request: impl AsyncFnMut() -> Result<Response>,
-) -> Result<Response> {
+fn predicate<'a>(poll: &Poll<'a>, head: bool) -> Result<impl Fn(&Response) -> Result<bool> + 'a> {
     let status = if head {
         Some(
             poll.until[0]
@@ -50,19 +51,36 @@ async fn run(
             .map(|condition| Condition::new(&condition.selector, condition.equals.as_deref()))
             .collect::<Result<Vec<_>>>()?
     };
+    Ok(move |response: &Response| {
+        if let Some(status) = status {
+            return Ok(response.status == status);
+        }
+        let body = response
+            .body
+            .as_deref()
+            .context("polling requires a retained XML response")?;
+        xml::conditions_met(body, &conditions).context("evaluating polling conditions")
+    })
+}
+
+pub(crate) fn check_terminal(step: &Step, response: &Response) -> Result<()> {
+    if let Some(poll) = step.poll() {
+        let ready = predicate(&poll, step.request.method == "HEAD")?;
+        anyhow::ensure!(ready(response)?, "recording does not satisfy until");
+    }
+    Ok(())
+}
+
+async fn run(
+    poll: Poll<'_>,
+    head: bool,
+    mut request: impl AsyncFnMut() -> Result<Response>,
+) -> Result<Response> {
+    let ready = predicate(&poll, head)?;
     time::timeout(poll.timeout, async {
         loop {
             let response = request().await?;
-            let ready = if let Some(status) = status {
-                response.status == status
-            } else {
-                let body = response
-                    .body
-                    .as_deref()
-                    .context("polling requires a retained XML response")?;
-                xml::conditions_met(body, &conditions).context("evaluating polling conditions")?
-            };
-            if ready {
+            if ready(&response)? {
                 return Ok(response);
             }
             drop(response);

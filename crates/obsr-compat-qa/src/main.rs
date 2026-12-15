@@ -13,6 +13,8 @@ mod rewrite;
 mod runner;
 mod scenario;
 mod schema;
+mod service_tree;
+mod token;
 mod xml;
 
 use std::io::{self, Write as _};

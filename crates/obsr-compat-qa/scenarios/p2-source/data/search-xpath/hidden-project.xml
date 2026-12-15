@@ -1,0 +1,5 @@
+<project name="home:alice:q0-search-hidden">
+  <title>Hidden compatibility search project</title>
+  <description>Matches the same search as the public project but is not visible to Bob.</description>
+  <access><disable/></access>
+</project>

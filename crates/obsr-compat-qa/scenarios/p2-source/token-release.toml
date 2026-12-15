@@ -1,0 +1,236 @@
+id = "p2-source/token-release"
+description = "Release token empty success, repository filtering, and visible manual source transfer"
+tags = ["token", "release", "stateful"]
+token_scope = "p2-source-token-release"
+
+[[setup]]
+kind = "http"
+name = "remove-stale-token"
+identity = "alice"
+request = { method = "GET", path = "/person/alice/token" }
+token = { action = "cleanup" }
+body = { kind = "xml" }
+
+[[setup]]
+kind = "http"
+name = "remove-old-source"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:q0-token-release-source?force=1" }
+expect = { allow_not_found = true }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "remove-old-target"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:q0-token-release-target?force=1" }
+expect = { allow_not_found = true }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "remove-old-unconfigured-target"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:q0-token-release-unconfigured?force=1" }
+expect = { allow_not_found = true }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-source-project"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:q0-token-release-source/_meta", headers = { "content-type" = "application/xml" }, body = '<project name="home:alice:q0-token-release-source"><title>Token release source</title><description/><person userid="alice" role="maintainer"/><build><disable/></build><repository name="stage"><arch>x86_64</arch></repository></project>' }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-target-project"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:q0-token-release-target/_meta", headers = { "content-type" = "application/xml" }, body = '<project name="home:alice:q0-token-release-target"><title>Token release target</title><description/><person userid="alice" role="maintainer"/><build><disable/></build><repository name="stable"><arch>x86_64</arch></repository></project>' }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-unconfigured-target-project"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:q0-token-release-unconfigured/_meta", headers = { "content-type" = "application/xml" }, body = '<project name="home:alice:q0-token-release-unconfigured"><title>Not a configured release target</title><description/><person userid="alice" role="maintainer"/><build><disable/></build><repository name="stable"><arch>x86_64</arch></repository></project>' }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-source-package"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:q0-token-release-source/observed/_meta", headers = { "content-type" = "application/xml" }, body = '<package name="observed" project="home:alice:q0-token-release-source"><title>Token release package</title><description/></package>' }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "upload-source"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:q0-token-release-source/observed/payload", body = "token-release v1\n" }
+body = { kind = "ignore" }
+
+[[steps]]
+kind = "http"
+name = "create-release-token"
+identity = "alice"
+request = { method = "POST", path = "/person/alice/token?operation=release" }
+token = { action = "create" }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "no-release-target-configured"
+identity = "anonymous"
+request = { method = "POST", path = "/trigger?project=home:alice:q0-token-release-source&package=observed" }
+token = { action = "trigger" }
+expect = { status = 404, error_code = "no_release_target_found" }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "configure-manual-target"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:q0-token-release-source/_meta", headers = { "content-type" = "application/xml" }, body = '<project name="home:alice:q0-token-release-source"><title>Token release source</title><description/><person userid="alice" role="maintainer"/><build><disable/></build><repository name="stage"><releasetarget project="home:alice:q0-token-release-target" repository="stable" trigger="manual"/><arch>x86_64</arch></repository></project>' }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "unknown-release-package"
+identity = "anonymous"
+request = { method = "POST", path = "/trigger/release?project=home:alice:q0-token-release-source&package=missing" }
+token = { action = "trigger" }
+expect = { status = 404, error_code = "unknown_package" }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "missing-release-package-empty-success"
+identity = "anonymous"
+request = { method = "POST", path = "/trigger?project=home:alice:q0-token-release-source" }
+token = { action = "trigger" }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "no-transfer-without-package"
+identity = "alice"
+request = { method = "GET", path = "/source/home:alice:q0-token-release-target/observed/payload" }
+expect = { status = 404 }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "matching-manual-repository-empty-success"
+identity = "anonymous"
+request = { method = "POST", path = "/trigger/release?project=home:alice:q0-token-release-source&package=observed&repository=stage" }
+token = { action = "trigger" }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "no-transfer-with-matching-filter"
+identity = "alice"
+request = { method = "GET", path = "/source/home:alice:q0-token-release-target/observed/payload" }
+expect = { status = 404 }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "release-to-configured-manual-target"
+identity = "anonymous"
+request = { method = "POST", path = "/trigger/release?project=home:alice:q0-token-release-source&package=observed" }
+token = { action = "trigger" }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "configured-target-first-source"
+identity = "alice"
+request = { method = "GET", path = "/source/home:alice:q0-token-release-target/observed/payload" }
+expect = { status = 200, body_md5 = "fd990b2d963d2c066c3aa7069686bde7" }
+body = { kind = "bytes" }
+
+[[steps]]
+kind = "http"
+name = "advance-source"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:q0-token-release-source/observed/payload", body = "token-release v2\n" }
+expect = { status = 200 }
+body = { kind = "ignore" }
+
+[[steps]]
+kind = "http"
+name = "explicit-unconfigured-target"
+identity = "anonymous"
+request = { method = "POST", path = "/trigger?project=home:alice:q0-token-release-source&package=observed&repository=stage&targetproject=home:alice:q0-token-release-unconfigured&targetrepository=stable" }
+token = { action = "trigger" }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "unconfigured-target-received-source"
+identity = "alice"
+request = { method = "GET", path = "/source/home:alice:q0-token-release-unconfigured/observed/payload" }
+expect = { status = 200, body_md5 = "2ae10ed141f3221bab05eb2ad3bc7f38" }
+body = { kind = "bytes" }
+
+[[steps]]
+kind = "http"
+name = "unselected-configured-target-unchanged"
+identity = "alice"
+request = { method = "GET", path = "/source/home:alice:q0-token-release-target/observed/payload" }
+expect = { status = 200, body_md5 = "fd990b2d963d2c066c3aa7069686bde7" }
+body = { kind = "bytes" }
+
+[[steps]]
+kind = "http"
+name = "explicit-configured-target"
+identity = "anonymous"
+request = { method = "POST", path = "/trigger/release?project=home:alice:q0-token-release-source&package=observed&repository=stage&targetproject=home:alice:q0-token-release-target&targetrepository=stable" }
+token = { action = "trigger" }
+expect = { status = 200 }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "configured-target-received-second-source"
+identity = "alice"
+request = { method = "GET", path = "/source/home:alice:q0-token-release-target/observed/payload" }
+expect = { status = 200, body_md5 = "2ae10ed141f3221bab05eb2ad3bc7f38" }
+body = { kind = "bytes" }
+
+[[teardown]]
+kind = "http"
+name = "revoke-remaining-token"
+identity = "alice"
+request = { method = "GET", path = "/person/alice/token" }
+token = { action = "cleanup" }
+body = { kind = "xml" }
+
+[[teardown]]
+kind = "http"
+name = "remove-source"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:q0-token-release-source?force=1" }
+body = { kind = "ignore" }
+
+[[teardown]]
+kind = "http"
+name = "remove-target"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:q0-token-release-target?force=1" }
+body = { kind = "ignore" }
+
+[[teardown]]
+kind = "http"
+name = "remove-unconfigured-target"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:q0-token-release-unconfigured?force=1" }
+body = { kind = "ignore" }
