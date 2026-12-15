@@ -142,6 +142,7 @@ fn timestamp(at: OffsetDateTime) -> String {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CreateQuery {
+    cmd: Option<String>,
     operation: Option<TriggerOperation>,
     project: Option<ProjectName>,
     package: Option<PackageName>,
@@ -165,6 +166,9 @@ async fn create(
         .as_ref()
         .ok_or_else(trigger::unavailable)?;
     let Query(query) = query.map_err(|_| trigger::bad_request())?;
+    if query.cmd.as_deref().is_some_and(|cmd| cmd != "create") {
+        return Err(trigger::bad_request());
+    }
     check_description(&query.description)?;
     let operation = query.operation.unwrap_or(TriggerOperation::Runservice);
     let package_id = match (query.project, query.package) {
