@@ -7,6 +7,7 @@ pub mod diff;
 mod download;
 mod files_xml;
 mod merge;
+pub mod service;
 pub mod state;
 pub mod update;
 
@@ -73,6 +74,9 @@ pub enum WcError {
     /// Nothing by this name is tracked or present in the working copy.
     #[error("osc: '{0}' is not under version control")]
     Unversioned(String),
+    /// A local source service exited unsuccessfully.
+    #[error("a source service failed with exit code {0}")]
+    ServiceExit(u8),
     /// Operation-specific invalid input or working-copy state.
     #[error("{0}")]
     Invalid(String),

@@ -9,17 +9,19 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use md5::{Digest, Md5};
+use obsr_model::service::ServiceSelection;
 use obsr_model::types::{FileName, PackageName};
 use obsr_model::xml::directory::{
     DirectoryEntry, DirectoryItem, DirectoryRevision, DirectorySource, LinkInfo, ServiceInfo,
 };
 use obsr_model::xml::{self, Directory};
 use reqwest::{Method, StatusCode};
-use serde::Deserialize;
 use sha2::Sha256;
 use tokio::sync::Notify;
 
-use super::{FileState, PackageWc, ProjectWc, WcError, files_xml, state::PackageState, update};
+use super::{
+    FileState, PackageWc, ProjectWc, WcError, files_xml, service, state::PackageState, update,
+};
 use crate::api::{ApiError, QueryValue, RequestBody};
 use crate::config::GeneralOptions;
 use crate::remote::Remote;
@@ -36,7 +38,7 @@ pub struct CommitOptions<'a> {
     pub user: Option<&'a str>,
     /// Allow an empty commit or force deletion of a tracked package.
     pub force: bool,
-    /// Suppress local and project-level source service checks.
+    /// Skip local precommit services without suppressing server-side execution.
     pub skip_local_services: bool,
     /// Path prefix used in progress messages.
     pub display_path: Option<&'a Path>,
@@ -120,7 +122,7 @@ impl PackageWc {
         let listing = self.store.files()?;
         let mut link = Link::new(&self.store, &listing, general)?;
         let upstream = link
-            .latest(remote, &names, &self.store, &mut output)
+            .latest(remote, &names, &self.store, &listing, &mut output)
             .await?;
         if listing.rev != upstream {
             return Err(WcError::Invalid(format!(
@@ -131,11 +133,15 @@ impl PackageWc {
                 revision_text(upstream.as_ref()),
             )));
         }
-        if general.local_service_run
-            && !options.skip_local_services
-            && !names.package.starts_with('_')
-        {
-            check_services(remote, &names, self.store.root()).await?;
+        if general.local_service_run && !options.skip_local_services {
+            service::run_local(remote, self, ServiceSelection::PreCommit, None, &mut output)
+                .await
+                .map_err(|error| match error {
+                    WcError::ServiceExit(code) => {
+                        WcError::Invalid(format!("A service failed with error: {code}"))
+                    }
+                    error => error,
+                })?;
         }
         if names.package != "_project"
             && let Some(Metadata::Package(meta)) = self.store.metadata()?
@@ -245,6 +251,7 @@ impl PackageWc {
 
         let critical = options.critical.map(CommitCritical::enter);
         let committed_revision = revision_text(response.directory.rev.as_ref()).to_owned();
+        let mut unexpanded_receipt = None;
         if link.expanded {
             let revision = link_info(&response.directory)
                 .and_then(|info| info.xsrcmd5.as_ref())
@@ -254,9 +261,13 @@ impl PackageWc {
                         String::from_utf8_lossy(&response.raw),
                     ))
                 })?;
-            response = names
+            let expanded = names
                 .files(remote, revision.as_str(), None, false, &link)
                 .await?;
+            let original = std::mem::replace(&mut response, expanded);
+            if service_info(&original.directory).is_some() {
+                unexpanded_receipt = Some(original.directory);
+            }
             if let Some(error) = &response.directory.error {
                 return Err(WcError::Invalid(format!(
                     "could not load committed files: {error}"
@@ -274,32 +285,32 @@ impl PackageWc {
             output("The source link has been repaired. This directory can now be removed.\n");
         }
 
-        if service_info(&response.directory).is_some() {
-            output("Waiting for server side source service run\n");
-            for _ in 0..options.service_poll.attempts {
-                if !response.service_running() {
-                    break;
-                }
-                let interval = options.service_poll.interval;
-                if !interval.is_zero() {
-                    tokio::time::sleep(interval).await;
-                }
-                output(".");
-                response =
-                    Reply::receive(remote, Method::GET, &names.path(), &[], RequestBody::Empty)
-                        .await?;
-            }
-            output("\n");
-            if response.service_running() {
-                output(
-                    "Warning: server-side source services are still running; run 'osc update' once they finish.\n",
-                );
+        let receipt = unexpanded_receipt.unwrap_or(response.directory);
+        if service_info(&receipt).is_some() {
+            let Some(terminal) = names
+                .poll_services(remote, receipt, options.service_poll, &mut output)
+                .await?
+            else {
                 return Ok(CommitOutcome::Committed);
+            };
+            if let Some(info) = service_info(&terminal)
+                && info.code.as_deref() == Some("failed")
+            {
+                let reason = info.error.as_deref().or(info.error_attribute.as_deref());
+                output("Warning: server-side source services failed");
+                if let Some(reason) = reason {
+                    output(&format!(": {reason}"));
+                }
+                output("\n");
             }
-            let mut link = Link::new(&self.store, &self.store.files()?, general)?;
-            let revision = link
-                .latest(remote, &names, &self.store, &mut output)
-                .await?;
+            let revision = if link.expanded {
+                match expanded_revision(&names, terminal)? {
+                    Some(revision) => Some(revision),
+                    None => self.store.files()?.rev,
+                }
+            } else {
+                terminal.rev
+            };
             let options = update::UpdateOptions {
                 revision: revision
                     .as_ref()
@@ -642,6 +653,62 @@ impl Source {
         .await
     }
 
+    async fn poll_services(
+        &self,
+        remote: &Remote<'_>,
+        mut listing: Directory,
+        policy: ServicePoll,
+        output: &mut impl FnMut(&str),
+    ) -> Result<Option<Directory>, WcError> {
+        // The commit is already durable. Never let a slow status request extend the
+        // ten-minute polling window, or treat a different HEAD as its result.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
+        let revision = listing.rev.clone();
+        let source = listing.srcmd5.clone();
+        let mark = service_info(&listing).and_then(|info| info.xsrcmd5.clone());
+        output("Waiting for server side source service run\n");
+        for _ in 0..policy.attempts {
+            if !service_is_running(&listing) {
+                break;
+            }
+            let request = async {
+                if !policy.interval.is_zero() {
+                    tokio::time::sleep(policy.interval).await;
+                }
+                output(".");
+                Reply::receive(remote, Method::GET, &self.path(), &[], RequestBody::Empty).await
+            };
+            let Ok(reply) = tokio::time::timeout_at(deadline, request).await else {
+                break;
+            };
+            listing = reply?.directory;
+            let info = service_info(&listing);
+            if listing.rev != revision
+                || source
+                    .as_ref()
+                    .is_some_and(|source| listing.srcmd5.as_ref() != Some(source))
+                || mark
+                    .as_ref()
+                    .zip(info.and_then(|info| info.xsrcmd5.as_ref()))
+                    .is_some_and(|(committed, head)| committed != head)
+                || info.is_none()
+            {
+                output(
+                    "\nWarning: server no longer reports this revision's source service run; run 'osc up' to update.\n",
+                );
+                return Ok(None);
+            }
+        }
+        output("\n");
+        if service_is_running(&listing) {
+            output(
+                "Warning: server-side source services are still running; run 'osc up' once they finish.\n",
+            );
+            return Ok(None);
+        }
+        Ok(Some(listing))
+    }
+
     async fn send_filelist(
         &self,
         remote: &Remote<'_>,
@@ -720,10 +787,6 @@ impl Reply {
             ))),
         }
     }
-
-    fn service_running(&self) -> bool {
-        service_info(&self.directory).and_then(|info| info.code.as_deref()) == Some("running")
-    }
 }
 
 struct Link {
@@ -762,6 +825,7 @@ impl Link {
         remote: &Remote<'_>,
         names: &Source,
         store: &Store,
+        local: &Directory,
         output: &mut impl FnMut(&str),
     ) -> Result<Option<DirectoryRevision>, WcError> {
         if self.repair {
@@ -769,11 +833,17 @@ impl Link {
             return expanded_revision(names, reply.directory);
         }
         if !self.expanded {
-            return Ok(names
+            let head = names
                 .files(remote, "latest", None, false, self)
                 .await?
-                .directory
-                .rev);
+                .directory;
+            // A checkout by service mark (also written by Python osc) has the
+            // unexpanded revision's base files, but a different wire revision.
+            // Match both tree identities before treating it as current.
+            if is_current_service_tree(local, &head) {
+                return Ok(local.rev.clone());
+            }
+            return Ok(head.rev);
         }
         if self.frozen || self.pulled.is_some() {
             let reply = names
@@ -878,70 +948,21 @@ fn service_info(listing: &Directory) -> Option<&ServiceInfo> {
     })
 }
 
-#[derive(Debug, Deserialize)]
-struct Services {
-    #[serde(rename = "service", default)]
-    services: Vec<Service>,
+fn service_is_running(listing: &Directory) -> bool {
+    service_info(listing).and_then(|info| info.code.as_deref()) == Some("running")
 }
 
-#[derive(Debug, Deserialize)]
-struct Service {
-    #[serde(rename = "@mode")]
-    mode: Option<String>,
-}
-
-impl Services {
-    fn requires_local_run(&self) -> bool {
-        self.services
-            .iter()
-            .any(|service| matches!(service.mode.as_deref(), Some("trylocal" | "localonly")))
-    }
-}
-
-async fn check_services(remote: &Remote<'_>, source: &Source, root: &Path) -> Result<(), WcError> {
-    let local = match fs::read(root.join("_service")) {
-        Ok(raw) => xml::from_str::<Services>(xml_text(&raw)?)?.requires_local_run(),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-        Err(error) => return Err(error.into()),
+fn is_current_service_tree(local: &Directory, head: &Directory) -> bool {
+    let Some(local_origin) = service_info(local).and_then(|info| info.lsrcmd5.as_ref()) else {
+        return false;
     };
-    let query = [("cmd", QueryValue::Text("getprojectservices"))];
-    let mut result = remote
-        .send(Method::POST, &source.path(), &query, RequestBody::Empty)
-        .await;
-    if matches!(
-        result,
-        Err(ApiError::Http {
-            code: StatusCode::NOT_FOUND,
-            ..
-        })
-    ) {
-        result = remote
-            .send(
-                Method::POST,
-                &["source", &source.project, "_project"],
-                &query,
-                RequestBody::Empty,
-            )
-            .await;
-    }
-    let global = match result {
-        Ok(response) => {
-            let raw = response.bytes().await.map_err(ApiError::from)?;
-            xml::from_str::<Services>(xml_text(&raw)?)?.requires_local_run()
-        }
-        Err(ApiError::Http {
-            code: StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND,
-            ..
-        }) => false,
-        Err(error) => return Err(error.into()),
+    let Some(head_info) =
+        service_info(head).filter(|info| info.code.as_deref() == Some("succeeded"))
+    else {
+        return false;
     };
-    if local || global {
-        return Err(WcError::Invalid(
-            "Running local source services is not supported yet; use --noservice to skip them"
-                .into(),
-        ));
-    }
-    Ok(())
+    matches!(head.srcmd5.as_ref(), Some(DirectorySource::Digest(source)) if source == local_origin)
+        && matches!(local.srcmd5.as_ref(), Some(DirectorySource::Digest(mark)) if Some(mark) == head_info.xsrcmd5.as_ref())
 }
 
 #[derive(Debug, Clone, Copy)]

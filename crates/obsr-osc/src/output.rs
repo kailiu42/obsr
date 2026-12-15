@@ -44,6 +44,9 @@ pub(crate) fn report(error: &Error, traceback: bool, osc_output: bool) -> ExitCo
         return ExitCode::from(cli.code);
     }
     let wc = error.downcast_ref::<WcError>();
+    if let Some(WcError::ServiceExit(code)) = wc {
+        return ExitCode::from(*code);
+    }
     let api = error.downcast_ref::<ApiError>().or(match wc {
         Some(WcError::Api(error)) => Some(error),
         _ => None,
@@ -127,4 +130,17 @@ pub(crate) fn visible(text: &str) -> String {
     text.chars()
         .filter(|character| !character.is_control())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::report;
+    use obsr_osc_core::wc::WcError;
+    use std::process::ExitCode;
+
+    #[test]
+    fn local_service_returns_the_program_exit_code() {
+        let error = WcError::ServiceExit(255).into();
+        assert_eq!(report(&error, false, true), ExitCode::from(255));
+    }
 }

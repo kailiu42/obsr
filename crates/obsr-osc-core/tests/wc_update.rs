@@ -380,9 +380,9 @@ transcript!(size_limit_and_remote_deletion, "limitsize", None, Some(10), false, 
 
 transcript!(service_files_requested, "services", None, None, true, [
     "/source/osctest/services?rev=latest" => "testUpdateServiceFilesAddDelete_filesremote",
-    "/source/osctest/services/bigfile?rev=2" => "testUpdateServiceFilesAddDelete_bigfile",
-    "/source/osctest/services/_service:bar?rev=2" => "testUpdateServiceFilesAddDelete__service:bar",
-    "/source/osctest/services/_service:foo?rev=2" => "testUpdateServiceFilesAddDelete__service:foo",
+    "/source/osctest/services/bigfile?rev=1c5d541a029694c43d5341cabcb4f40f" => "testUpdateServiceFilesAddDelete_bigfile",
+    "/source/osctest/services/_service:bar?rev=1c5d541a029694c43d5341cabcb4f40f" => "testUpdateServiceFilesAddDelete__service:bar",
+    "/source/osctest/services/_service:foo?rev=1c5d541a029694c43d5341cabcb4f40f" => "testUpdateServiceFilesAddDelete__service:foo",
     "/source/osctest/services/_meta" => META,
 ], "testUpdateServiceFilesAddDelete_files", "A    bigfile\nD    _service:exists\nA    _service:bar\nA    _service:foo\nAt revision 2.\n", |f: &Fixture| {
     f.assert_file("_service:bar", b"another service\n");
@@ -399,6 +399,280 @@ transcript!(service_files_skipped, "services", None, None, false, [
     assert!(!f.root.join("_service:foo").exists());
     assert!(f.root.join("_service:exists").exists());
 });
+
+const RAW_SOURCE: &str = "0123456789abcdef0123456789abcdef";
+const SERVICE_MARK: &str = "fedcba9876543210fedcba9876543210";
+const PRODUCT: &str = "_service:extract_file:payload";
+const PRODUCT_BYTES: &[u8] = b"generated payload\n";
+
+fn service_listing(rev: u64, digest: &str, info: &str, sources: &[(&str, &[u8])]) -> String {
+    listing(rev, sources).replacen(
+        &format!("<directory rev=\"{rev}\">"),
+        &format!("<directory rev=\"{rev}\" srcmd5=\"{digest}\">{info}"),
+        1,
+    )
+}
+
+#[tokio::test]
+async fn service_update_pins_the_selected_result_and_reuses_unchanged_outputs() {
+    let f = Fixture::with_sources(&[("source", b"old")]);
+    let current = [("source", b"new".as_slice())];
+    let raw = service_listing(
+        2,
+        RAW_SOURCE,
+        &format!(r#"<serviceinfo code="succeeded" xsrcmd5="{SERVICE_MARK}"/>"#),
+        &current,
+    );
+    let expanded = service_listing(
+        2,
+        SERVICE_MARK,
+        &format!(r#"<serviceinfo code="succeeded" lsrcmd5="{RAW_SOURCE}"/>"#),
+        &[current[0], (PRODUCT, PRODUCT_BYTES)],
+    );
+    for initial in [true, false] {
+        let mut steps = vec![
+            ScriptedStep::new("GET", "/source/osctest/replay?rev=2", 200, &raw),
+            ScriptedStep::new(
+                "GET",
+                "/source/osctest/replay?rev=2&expand=1",
+                200,
+                &expanded,
+            ),
+        ];
+        if initial {
+            steps.extend([
+                ScriptedStep::new(
+                    "GET",
+                    &format!("/source/osctest/replay/source?rev={SERVICE_MARK}"),
+                    200,
+                    b"new",
+                ),
+                ScriptedStep::new(
+                    "GET",
+                    &format!("/source/osctest/replay/{PRODUCT}?rev={SERVICE_MARK}"),
+                    200,
+                    PRODUCT_BYTES,
+                ),
+            ]);
+        }
+        steps.push(get("/source/osctest/replay/_meta", META));
+        let (result, output) = f.update(steps, Some("2"), None, true).await;
+        result.expect("update to successful service result");
+        if initial {
+            assert_eq!(
+                output,
+                format!("U    source\nA    {PRODUCT}\nAt revision 2.\n")
+            );
+        } else {
+            assert_eq!(output, "At revision 2.\n");
+        }
+        f.assert_file("source", b"new");
+        f.assert_file(PRODUCT, PRODUCT_BYTES);
+        assert_eq!(f.status(PRODUCT), FileState::Skipped);
+        assert!(!f.root.join(".osc/sources").join(PRODUCT).exists());
+    }
+}
+
+#[tokio::test]
+async fn service_update_rejects_a_different_result_or_unverifiable_output_before_download() {
+    let raw = service_listing(
+        2,
+        RAW_SOURCE,
+        &format!(r#"<serviceinfo code="succeeded" xsrcmd5="{SERVICE_MARK}"/>"#),
+        &[],
+    );
+    let success = format!(r#"<serviceinfo code="succeeded" lsrcmd5="{RAW_SOURCE}"/>"#);
+    for (expanded, error) in [
+        (
+            service_listing(2, RAW_SOURCE, &success, &[(PRODUCT, PRODUCT_BYTES)]),
+            "did not match successful service result",
+        ),
+        (
+            service_listing(
+                2,
+                SERVICE_MARK,
+                &format!(r#"<serviceinfo code="succeeded" lsrcmd5="{SERVICE_MARK}"/>"#),
+                &[(PRODUCT, PRODUCT_BYTES)],
+            ),
+            "did not originate from",
+        ),
+        (
+            service_listing(
+                2,
+                SERVICE_MARK,
+                &format!(r#"{success}<entry name="{PRODUCT}" size="5" mtime="1282054323"/>"#),
+                &[],
+            ),
+            "incomplete files meta",
+        ),
+    ] {
+        let f = Fixture::with_sources(&[]);
+        let (result, _) = f
+            .update(
+                vec![
+                    ScriptedStep::new("GET", "/source/osctest/replay?rev=latest", 200, &raw),
+                    ScriptedStep::new(
+                        "GET",
+                        "/source/osctest/replay?rev=2&expand=1",
+                        200,
+                        expanded,
+                    ),
+                ],
+                None,
+                None,
+                true,
+            )
+            .await;
+        let actual = result
+            .expect_err("reject an untrusted expansion")
+            .to_string();
+        assert!(actual.contains(error), "{actual}");
+        assert!(!f.root.join(".osc/_in_update").exists());
+        assert!(!f.root.join(PRODUCT).exists());
+    }
+}
+
+#[tokio::test]
+async fn service_update_does_not_resolve_or_download_a_non_successful_mark() {
+    for code in [
+        r#"code="failed""#,
+        r#"code="running""#,
+        r#"code="queued""#,
+        "",
+        r#"code="succeeded" error="not a usable result""#,
+    ] {
+        let f = Fixture::with_sources(&[("source", b"old")]);
+        let raw = service_listing(
+            2,
+            RAW_SOURCE,
+            &format!(r#"<serviceinfo {code} xsrcmd5="{SERVICE_MARK}"/>"#),
+            &[("source", b"new"), (PRODUCT, PRODUCT_BYTES)],
+        );
+        let (result, _) = f
+            .update(
+                vec![
+                    ScriptedStep::new("GET", "/source/osctest/replay?rev=2", 200, raw),
+                    ScriptedStep::new(
+                        "GET",
+                        &format!("/source/osctest/replay/source?rev={RAW_SOURCE}"),
+                        200,
+                        b"new",
+                    ),
+                    get("/source/osctest/replay/_meta", META),
+                ],
+                Some("2"),
+                None,
+                true,
+            )
+            .await;
+        result.expect("ordinary source update despite unavailable service");
+        f.assert_file("source", b"new");
+        assert!(!f.root.join(PRODUCT).exists(), "{code}");
+    }
+}
+
+#[tokio::test]
+async fn interrupted_service_update_replays_its_pinned_result_without_the_flag() {
+    let f = Fixture::with_sources(&[]);
+    let raw = service_listing(
+        2,
+        RAW_SOURCE,
+        &format!(r#"<serviceinfo code="succeeded" xsrcmd5="{SERVICE_MARK}"/>"#),
+        &[],
+    );
+    let expanded = service_listing(
+        2,
+        SERVICE_MARK,
+        &format!(r#"<serviceinfo code="succeeded" lsrcmd5="{RAW_SOURCE}"/>"#),
+        &[(PRODUCT, PRODUCT_BYTES)],
+    );
+    let product = format!("/source/osctest/replay/{PRODUCT}?rev={SERVICE_MARK}");
+    let (result, _) = f
+        .update(
+            vec![
+                ScriptedStep::new("GET", "/source/osctest/replay?rev=latest", 200, &raw),
+                ScriptedStep::new(
+                    "GET",
+                    "/source/osctest/replay?rev=2&expand=1",
+                    200,
+                    &expanded,
+                ),
+                ScriptedStep::new("GET", &product, 200, b"wrong checksum"),
+            ],
+            None,
+            None,
+            true,
+        )
+        .await;
+    assert!(
+        result
+            .expect_err("reject corrupt output")
+            .to_string()
+            .contains("MD5 mismatch")
+    );
+    assert!(!f.root.join(PRODUCT).exists());
+    let (result, output) = f
+        .update(
+            vec![
+                ScriptedStep::new("GET", &product, 200, PRODUCT_BYTES),
+                get("/source/osctest/replay/_meta", META),
+                ScriptedStep::new("GET", "/source/osctest/replay?rev=latest", 200, &raw),
+                get("/source/osctest/replay/_meta", META),
+            ],
+            None,
+            None,
+            false,
+        )
+        .await;
+    result.expect("resume and then update ordinary sources");
+    assert!(output.starts_with(&format!("resuming broken update...\nA    {PRODUCT}\n")));
+    f.assert_file(PRODUCT, PRODUCT_BYTES);
+    assert!(!f.root.join(".osc/_in_update").exists());
+    assert!(!f.root.join(".osc/sources").join(PRODUCT).exists());
+}
+
+#[tokio::test]
+async fn service_update_does_not_fall_back_to_an_old_linked_result() {
+    let f = Fixture::with_sources(&[]);
+    let wc = PackageWc::open(&f.root).expect("working copy");
+    wc.store
+        .set_files_raw(
+            service_listing(
+                1,
+                SERVICE_MARK,
+                &format!(r#"<linkinfo srcmd5="{SERVICE_MARK}" lsrcmd5="{RAW_SOURCE}"/>"#),
+                &[],
+            )
+            .as_bytes(),
+        )
+        .expect("expanded link checkout");
+    let raw = service_listing(
+        2,
+        RAW_SOURCE,
+        r#"<linkinfo error="service in progress"/>"#,
+        &[("_link", b"linked")],
+    );
+    let (result, _) = f
+        .update(
+            vec![ScriptedStep::new(
+                "GET",
+                "/source/osctest/replay?rev=latest",
+                200,
+                raw,
+            )],
+            None,
+            None,
+            true,
+        )
+        .await;
+    assert!(
+        result
+            .expect_err("target service is still running")
+            .to_string()
+            .contains("service in progress")
+    );
+    assert!(!f.root.join(PRODUCT).exists());
+}
 
 transcript!(metadata_mode, "metamode", None, None, false, [
     "/source/osctest/metamode?meta=1&rev=latest" => "testUpdateMetaMode_filesremote",
@@ -984,6 +1258,92 @@ async fn project_update_skips_local_links_and_tracks_new_packages() {
 }
 
 #[tokio::test]
+async fn project_update_fetches_service_results_before_running_local_services_for_a_new_package() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let raw = service_listing(
+        2,
+        RAW_SOURCE,
+        &format!(r#"<serviceinfo code="succeeded" xsrcmd5="{SERVICE_MARK}"/>"#),
+        &[],
+    );
+    let expanded = service_listing(
+        2,
+        SERVICE_MARK,
+        &format!(r#"<serviceinfo code="succeeded" lsrcmd5="{RAW_SOURCE}"/>"#),
+        &[(PRODUCT, PRODUCT_BYTES)],
+    );
+    let server = ScriptedServer::start([
+        ScriptedStep::new(
+            "GET",
+            "/source/project",
+            200,
+            r#"<directory><entry name="new"/></directory>"#,
+        ),
+        ScriptedStep::new(
+            "GET",
+            "/source/project?view=info&nofilename=1&package=new",
+            200,
+            r#"<sourceinfolist><sourceinfo package="new"/></sourceinfolist>"#,
+        ),
+        ScriptedStep::new("GET", "/source/project/new/_meta", 200, "<package />"),
+        ScriptedStep::new("GET", "/source/project/new?rev=latest", 200, raw),
+        ScriptedStep::new("GET", "/source/project/new?rev=2&expand=1", 200, expanded),
+        ScriptedStep::new(
+            "GET",
+            &format!("/source/project/new/{PRODUCT}?rev={SERVICE_MARK}"),
+            200,
+            PRODUCT_BYTES,
+        ),
+        ScriptedStep::new("GET", "/source/project/new/_meta", 200, "<package />"),
+        ScriptedStep::new(
+            "POST",
+            "/source/project/new?cmd=getprojectservices",
+            200,
+            "<services />",
+        ),
+    ])
+    .await;
+    let (client, url) = client(&server, &temp);
+    let remote = Remote::new(&client, &url).expect("remote");
+    let root = temp.path().join("project");
+    let general = GeneralOptions::default();
+    let wc = checkout::init_project(&root, &url, "project", &general).expect("init project");
+    let mut output = String::new();
+    update::update_project(
+        &remote,
+        &url,
+        &wc,
+        &root,
+        &UpdateOptions {
+            service_files: true,
+            run_local_services: true,
+            ..UpdateOptions::default()
+        },
+        &general,
+        |line| output.push_str(line),
+    )
+    .await
+    .expect("project update with services");
+    server
+        .verify()
+        .expect("remote expansion before local service resolution");
+    let package = root.join("new");
+    assert_eq!(
+        fs::read(package.join(PRODUCT)).expect("service result"),
+        PRODUCT_BYTES
+    );
+    assert!(!package.join(".osc/sources").join(PRODUCT).exists());
+    assert!(
+        output.ends_with("At revision 2.\nRunning all source services local\n"),
+        "{output}"
+    );
+    assert_eq!(
+        wc.tracked_packages().expect("tracker").packages[0].name,
+        "new"
+    );
+}
+
+#[tokio::test]
 async fn canceled_update_can_be_resumed_with_local_edits_saved() {
     let f = Fixture::new("resume");
     fs::write(f.root.join("foo"), b"local edits after interruption\n").expect("local edits");
@@ -1148,6 +1508,189 @@ async fn checkout_a_broken_link_at_its_last_working_revision() {
     );
     assert!(output.contains("currently broken. Checking\nout the last working version"));
     assert!(output.ends_with("At revision 5.\n"));
+}
+
+#[tokio::test]
+async fn file_checkout_pins_inherited_service_output_to_the_expanded_link() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let raw = service_listing(
+        1,
+        RAW_SOURCE,
+        &format!(r#"<linkinfo lsrcmd5="{RAW_SOURCE}" xsrcmd5="{SERVICE_MARK}"/>"#),
+        &[("_link", b"linked")],
+    );
+    let expanded = service_listing(
+        1,
+        SERVICE_MARK,
+        &format!(r#"<linkinfo lsrcmd5="{RAW_SOURCE}"/>"#),
+        &[(PRODUCT, PRODUCT_BYTES)],
+    );
+    let server = ScriptedServer::start([
+        ScriptedStep::new("GET", "/source/project/alias?rev=1", 200, raw),
+        ScriptedStep::new("GET", "/source/project/alias?rev=1&expand=1", 200, expanded),
+        ScriptedStep::new(
+            "GET",
+            &format!("/source/project/alias/{PRODUCT}?rev={SERVICE_MARK}"),
+            200,
+            PRODUCT_BYTES,
+        ),
+    ])
+    .await;
+    let (client, url) = client(&server, &temp);
+    let remote = Remote::new(&client, &url).expect("remote");
+    checkout::checkout_file(
+        &remote,
+        "project",
+        "alias",
+        PRODUCT,
+        temp.path(),
+        &CheckoutOptions {
+            revision: Some("1".into()),
+            service_files: true,
+            run_local_services: true,
+            ..CheckoutOptions::default()
+        },
+        &GeneralOptions::default(),
+    )
+    .await
+    .expect("checkout only the inherited service file");
+    server
+        .verify()
+        .expect("selected link, pinned expansion and download");
+    assert_eq!(
+        fs::read(temp.path().join(PRODUCT)).expect("file checkout"),
+        PRODUCT_BYTES
+    );
+    assert!(!temp.path().join(".osc").exists());
+}
+
+#[tokio::test]
+async fn file_checkout_can_read_own_service_result_without_expanding_link() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let raw = service_listing(
+        1,
+        RAW_SOURCE,
+        &format!(
+            r#"<linkinfo lsrcmd5="{RAW_SOURCE}" xsrcmd5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"/><serviceinfo code="succeeded" xsrcmd5="{SERVICE_MARK}"/>"#
+        ),
+        &[("_link", b"linked")],
+    );
+    let expanded = service_listing(
+        1,
+        SERVICE_MARK,
+        &format!(r#"<serviceinfo lsrcmd5="{RAW_SOURCE}"/>"#),
+        &[("_link", b"linked"), (PRODUCT, PRODUCT_BYTES)],
+    );
+    let server = ScriptedServer::start([
+        ScriptedStep::new("GET", "/source/project/alias?rev=1", 200, raw),
+        ScriptedStep::new(
+            "GET",
+            &format!("/source/project/alias?rev={SERVICE_MARK}"),
+            200,
+            expanded,
+        ),
+        ScriptedStep::new(
+            "GET",
+            &format!("/source/project/alias/{PRODUCT}?rev={SERVICE_MARK}"),
+            200,
+            PRODUCT_BYTES,
+        ),
+    ])
+    .await;
+    let (client, url) = client(&server, &temp);
+    let remote = Remote::new(&client, &url).expect("remote");
+    checkout::checkout_file(
+        &remote,
+        "project",
+        "alias",
+        PRODUCT,
+        temp.path(),
+        &CheckoutOptions {
+            revision: Some("1".into()),
+            service_files: true,
+            link: update::LinkMode::Unexpand,
+            ..CheckoutOptions::default()
+        },
+        &GeneralOptions::default(),
+    )
+    .await
+    .expect("select the package's own service result");
+    server.verify().expect("do not expand the link");
+    assert_eq!(
+        fs::read(temp.path().join(PRODUCT)).expect("file checkout"),
+        PRODUCT_BYTES
+    );
+}
+
+#[tokio::test]
+async fn project_checkout_includes_server_service_results_in_package_checkouts() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let raw = service_listing(
+        2,
+        RAW_SOURCE,
+        &format!(r#"<serviceinfo code="succeeded" xsrcmd5="{SERVICE_MARK}"/>"#),
+        &[],
+    );
+    let expanded = service_listing(
+        2,
+        SERVICE_MARK,
+        &format!(r#"<serviceinfo code="succeeded" lsrcmd5="{RAW_SOURCE}"/>"#),
+        &[(PRODUCT, PRODUCT_BYTES)],
+    );
+    let server = ScriptedServer::start([
+        ScriptedStep::new("GET", "/source/project/_meta", 200, "<project />"),
+        ScriptedStep::new(
+            "GET",
+            "/source/project",
+            200,
+            r#"<directory><entry name="pkg"/><entry name="alias"/></directory>"#,
+        ),
+        ScriptedStep::new("GET", "/source/project/pkg?rev=latest", 200, &raw),
+        ScriptedStep::new("GET", "/source/project/pkg/_meta", 200, "<package />"),
+        ScriptedStep::new("GET", "/source/project/pkg?rev=latest", 200, &raw),
+        ScriptedStep::new("GET", "/source/project/pkg?rev=2&expand=1", 200, expanded),
+        ScriptedStep::new(
+            "GET",
+            &format!("/source/project/pkg/{PRODUCT}?rev={SERVICE_MARK}"),
+            200,
+            PRODUCT_BYTES,
+        ),
+        ScriptedStep::new("GET", "/source/project/pkg/_meta", 200, "<package />"),
+        ScriptedStep::new(
+            "GET",
+            "/source/project/alias?rev=latest",
+            200,
+            r#"<directory><linkinfo project="project" package="pkg"/></directory>"#,
+        ),
+    ])
+    .await;
+    let (client, url) = client(&server, &temp);
+    let remote = Remote::new(&client, &url).expect("remote");
+    let root = temp.path().join("project");
+    checkout::checkout_project(
+        &remote,
+        &url,
+        "project",
+        &root,
+        &CheckoutOptions {
+            revision: Some("1".into()),
+            service_files: true,
+            ..CheckoutOptions::default()
+        },
+        &GeneralOptions::default(),
+        |_| (),
+        |warning| panic!("unexpected warning: {warning}"),
+    )
+    .await
+    .expect("project checkout with server service files");
+    server
+        .verify()
+        .expect("check out latest source only for native packages");
+    assert_eq!(
+        fs::read(root.join("pkg").join(PRODUCT)).expect("server output"),
+        PRODUCT_BYTES
+    );
+    assert!(!root.join("alias").exists());
 }
 
 #[tokio::test]

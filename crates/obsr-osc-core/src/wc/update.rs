@@ -6,9 +6,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use md5::{Digest as _, Md5 as ManifestHash};
+use obsr_model::service::ServiceSelection;
 use obsr_model::types::Md5;
 use obsr_model::xml::directory::{
-    DirectoryEntry, DirectoryItem, DirectoryRevision, DirectorySource, LinkInfo,
+    DirectoryEntry, DirectoryItem, DirectoryRevision, DirectorySource, LinkInfo, ServiceInfo,
 };
 use obsr_model::xml::{self, Directory};
 use reqwest::{Method, StatusCode};
@@ -19,6 +20,7 @@ use super::checkout::{self, CheckoutOptions};
 use super::download;
 use super::files_xml::{self, entries, file_name, package_name, set_packages, xml_text};
 use super::merge::{self, Outcome};
+use super::service;
 use super::state::PackageState;
 use super::{FileState, PackageWc, ProjectWc, WcError};
 use crate::api::{ApiError, QueryValue, RequestBody};
@@ -32,6 +34,7 @@ const JOURNAL: &str = "_in_update";
 const MANIFEST: &str = "_in_update/_files";
 // Keep Rust's completion record outside the journal parsed by Python osc.
 const MERGE_MARKER: &str = "_in_update_merge";
+const SERVICE_MARKER: &str = "_in_update_services";
 const BACKUP_TEMP_PREFIX: &str = ".in_update-";
 // `_files` is also a valid source name, so its backup cannot use the ordinary slot.
 const FILES_BACKUP: &str = ".files-update.copy";
@@ -59,6 +62,8 @@ pub struct UpdateOptions {
     pub size_limit: Option<u64>,
     /// Include server-generated sources, without adding them to the pristine cache.
     pub service_files: bool,
+    /// Run local source services once the package update succeeds.
+    pub run_local_services: bool,
     /// Change or preserve link expansion.
     pub link: LinkMode,
 }
@@ -68,6 +73,11 @@ pub(super) struct Source<'a> {
     pub(super) remote: &'a Remote<'a>,
     pub(super) project: &'a str,
     pub(super) package: &'a str,
+}
+
+pub(super) struct ServiceListing {
+    pub(super) raw: bytes::Bytes,
+    pub(super) directory: Directory,
 }
 
 impl Source<'_> {
@@ -141,7 +151,101 @@ impl Source<'_> {
             .map(Option::flatten)
     }
 
-    async fn download(
+    async fn service_view(&self, query: FilesQuery<'_>) -> Result<ServiceListing, WcError> {
+        let raw = self.list(query).await?;
+        let directory = files_xml::pending(&raw)?;
+        Ok(ServiceListing { raw, directory })
+    }
+
+    pub(super) async fn service_listing(
+        &self,
+        query: FilesQuery<'_>,
+        mode: LinkMode,
+    ) -> Result<ServiceListing, WcError> {
+        let mut raw = self.service_view(query).await?;
+        if mode == LinkMode::Unexpand
+            && let Some(origin) = link(&raw.directory)
+                .filter(|info| is_expanded(info))
+                .and_then(|info| info.lsrcmd5.as_ref())
+        {
+            raw = self
+                .service_view(FilesQuery {
+                    revision: Some(origin.as_str()),
+                    ..query
+                })
+                .await?;
+        }
+        let info = service_info(&raw.directory);
+        if info.is_some_and(service_blocked) {
+            // A failed run can still advertise an xsrcmd5. Neither that mark
+            // nor an older expanded tree is a result for this revision.
+            return Ok(raw);
+        }
+        let mark = info
+            .filter(|info| info.code.as_deref() == Some("succeeded"))
+            .and_then(|info| info.xsrcmd5.as_ref());
+        let link = link(&raw.directory).filter(|info| is_link(info));
+        let linked_result =
+            if mode == LinkMode::Expand || (mode == LinkMode::Preserve && mark.is_some()) {
+                link.filter(|info| !is_expanded(info))
+            } else {
+                None
+            };
+        let linked_mark = if let Some(link) = linked_result {
+            if let Some(error) = link.error.as_deref().filter(|error| !error.is_empty()) {
+                // OBSR also reports a blocked target service as linkinfo
+                // error. Do not silently retry an older expanded target.
+                return Err(WcError::Invalid(format!(
+                    "LinkExpandError: {}/{}: {error}",
+                    self.project, self.package
+                )));
+            }
+            link.xsrcmd5.as_ref()
+        } else {
+            None
+        };
+        let Some(expected) = linked_mark.or(mark) else {
+            return Ok(raw);
+        };
+        // `expand=1` also expands links. For an explicitly unexpanded link,
+        // the package's own service mark selects its result without following it.
+        let expand = mode != LinkMode::Unexpand || link.is_none();
+        let revision = if expand {
+            query
+                .revision
+                .filter(|revision| !matches!(*revision, "" | "latest"))
+                .or_else(|| revision_text(&raw.directory))
+                .map_or_else(|| pinned_source(&raw.directory), Ok)?
+        } else {
+            expected.as_str()
+        };
+        let listed = self
+            .service_view(FilesQuery {
+                revision: Some(revision),
+                expand,
+                ..query
+            })
+            .await?;
+        if pinned_source(&listed.directory)? != expected.as_str()
+            || !service_results_allowed(&listed.directory)
+        {
+            return Err(WcError::Invalid(format!(
+                "source directory did not match successful service result {expected}"
+            )));
+        }
+        if mark.is_some()
+            && let Some(DirectorySource::Digest(origin)) = &raw.directory.srcmd5
+            && service_info(&listed.directory).and_then(|info| info.lsrcmd5.as_ref())
+                != Some(origin)
+        {
+            return Err(WcError::Invalid(format!(
+                "source service result {expected} did not originate from {origin}"
+            )));
+        }
+        Ok(listed)
+    }
+
+    pub(super) async fn download(
         &self,
         entry: &DirectoryEntry,
         revision: Option<&str>,
@@ -171,6 +275,38 @@ pub(super) fn link(directory: &Directory) -> Option<&LinkInfo> {
         DirectoryItem::LinkInfo(info) => Some(info),
         _ => None,
     })
+}
+
+fn service_info(directory: &Directory) -> Option<&ServiceInfo> {
+    directory.items.iter().find_map(|item| match item {
+        DirectoryItem::ServiceInfo(info) => Some(info),
+        _ => None,
+    })
+}
+
+fn service_blocked(info: &ServiceInfo) -> bool {
+    info.error.as_deref().is_some_and(|error| !error.is_empty())
+        || info
+            .error_attribute
+            .as_deref()
+            .is_some_and(|error| !error.is_empty())
+        || match info.code.as_deref() {
+            Some(code) => code != "succeeded",
+            None => info.xsrcmd5.is_some(),
+        }
+}
+
+pub(super) fn service_results_allowed(directory: &Directory) -> bool {
+    service_info(directory).is_none_or(|info| !service_blocked(info))
+}
+
+pub(super) fn pinned_source(directory: &Directory) -> Result<&str, WcError> {
+    match &directory.srcmd5 {
+        Some(DirectorySource::Digest(digest)) => Ok(digest.as_str()),
+        _ => Err(WcError::Invalid(
+            "missing source checksum in directory".into(),
+        )),
+    }
 }
 
 fn is_link(info: &LinkInfo) -> bool {
@@ -258,6 +394,18 @@ pub async fn update_package(
     display_path: &Path,
     options: &UpdateOptions,
     general: &GeneralOptions,
+    output: impl FnMut(&str),
+) -> Result<(), WcError> {
+    update_package_from_listing(remote, wc, display_path, options, general, None, output).await
+}
+
+pub(super) async fn update_package_from_listing(
+    remote: &Remote<'_>,
+    wc: &PackageWc,
+    display_path: &Path,
+    options: &UpdateOptions,
+    general: &GeneralOptions,
+    listing: Option<bytes::Bytes>,
     mut output: impl FnMut(&str),
 ) -> Result<(), WcError> {
     let (project, package) = identifiers(&wc.store)?;
@@ -267,6 +415,7 @@ pub async fn update_package(
         package: &package,
     };
     let meta = wc.store.meta_mode()?;
+    let service_files = options.service_files && !meta;
     let limit = match options.size_limit {
         Some(limit) => Some(limit),
         None => wc.store.size_limit()?,
@@ -286,13 +435,17 @@ pub async fn update_package(
         (update.output)("resuming broken update...\n");
         let target = files_xml::pending(&pending)?;
         files_xml::validate_entries(&target)?;
+        let replay_services = wc
+            .store
+            .read_file(SERVICE_MARKER)?
+            .is_some_and(|saved| saved.as_slice() == &ManifestHash::digest(&pending)[..]);
         let active = update.restore_backup(&current)?;
         update
             .apply(
                 &current,
                 &target,
                 &pending,
-                options.service_files,
+                replay_services || service_files && pinned_source(&target).is_ok(),
                 Pass::Resume {
                     active: active.as_deref(),
                 },
@@ -305,29 +458,68 @@ pub async fn update_package(
         current = target;
     } else {
         wc.store.write_file(MERGE_MARKER, None)?;
+        wc.store.write_file(SERVICE_MARKER, None)?;
     }
 
-    let revision = update.select_revision(&current, options).await?;
-    let raw = source
-        .list(FilesQuery {
-            revision: revision.as_deref(),
-            link_revision: options.linkrev.as_deref().or(default_linkrev(general)),
-            meta,
-            ..FilesQuery::default()
-        })
-        .await?;
+    let raw = if let Some(raw) = listing {
+        raw
+    } else if service_files {
+        update.select_service_listing(&current, options).await?.raw
+    } else {
+        let revision = update.select_revision(&current, options).await?;
+        source
+            .list(FilesQuery {
+                revision: revision.as_deref(),
+                link_revision: options.linkrev.as_deref().or(default_linkrev(general)),
+                meta,
+                ..FilesQuery::default()
+            })
+            .await?
+    };
     let raw = files_xml::annotate(&raw, general, limit)?;
     let target = files_xml::pending(&raw)?;
     files_xml::validate_entries(&target)?;
+    if service_files {
+        pinned_revision(&target)?;
+        // Bind the optional Rust journal record to this exact manifest,
+        // leaving the transaction layout readable by Python osc.
+        wc.store
+            .write_file(SERVICE_MARKER, Some(&ManifestHash::digest(&raw)[..]))?;
+    }
     wc.store.write_file(MANIFEST, Some(&raw))?;
     update
-        .apply(&current, &target, &raw, options.service_files, Pass::New)
+        .apply(&current, &target, &raw, service_files, Pass::New)
         .await?;
     update.clean_transaction()?;
     if options.link == LinkMode::Unexpand {
         wc.store.unmark_frozen_link()?;
     }
+    if options.run_local_services && !meta {
+        output("Running local source services\n");
+        run_local_services(remote, wc, service_files, output).await?;
+    }
     Ok(())
+}
+
+pub(super) async fn run_local_services(
+    remote: &Remote<'_>,
+    wc: &PackageWc,
+    with_server_results: bool,
+    output: impl FnMut(&str),
+) -> Result<(), WcError> {
+    if with_server_results && service_results_allowed(&wc.store.files()?) {
+        service::run_local_with_server_results(remote, wc, output).await
+    } else {
+        service::run_local(remote, wc, ServiceSelection::Local, None, output).await
+    }
+}
+
+fn pinned_revision(listing: &Directory) -> Result<Option<&str>, WcError> {
+    if entries(listing).next().is_none() {
+        Ok(None)
+    } else {
+        pinned_source(listing).map(Some)
+    }
 }
 
 struct PackageUpdate<'a, F> {
@@ -352,6 +544,42 @@ struct MergePaths {
 }
 
 impl<F: FnMut(&str)> PackageUpdate<'_, F> {
+    async fn select_service_listing(
+        &mut self,
+        local: &Directory,
+        options: &UpdateOptions,
+    ) -> Result<ServiceListing, WcError> {
+        let link = link(local).filter(|info| is_link(info));
+        let expanded = link.is_some_and(is_expanded);
+        let mode = match options.link {
+            LinkMode::Preserve if expanded => LinkMode::Expand,
+            mode => mode,
+        };
+        let query = FilesQuery {
+            revision: options.revision.as_deref(),
+            link_revision: options.linkrev.as_deref().or(default_linkrev(self.general)),
+            empty_link: mode == LinkMode::Expand && self.wc.store.exists("_linkrepair")?,
+            ..FilesQuery::default()
+        };
+        let listing = self.source.service_listing(query, mode).await?;
+        if options.revision.is_none() {
+            if options.link == LinkMode::Expand && link.is_some() && !expanded {
+                let revision = listing.directory.srcmd5.as_ref().and_then(source_text);
+                (self.output)(&format!(
+                    "Expanding to rev {}\n",
+                    revision.unwrap_or("None")
+                ));
+            } else if options.link == LinkMode::Unexpand && expanded {
+                let revision = revision_text(&listing.directory);
+                (self.output)(&format!(
+                    "Unexpanding to rev {}\n",
+                    revision.unwrap_or("None")
+                ));
+            }
+        }
+        Ok(listing)
+    }
+
     async fn select_revision(
         &mut self,
         local: &Directory,
@@ -570,7 +798,11 @@ impl<F: FnMut(&str)> PackageUpdate<'_, F> {
                 .status(store, name, general)
         };
         let mut changes = Changes::new(local, target, &prior);
-        let revision = revision_text(target);
+        let revision = if service_files {
+            pinned_revision(target)?
+        } else {
+            revision_text(target)
+        };
         if let Some(index) = changes
             .kept
             .iter()
@@ -689,10 +921,19 @@ impl<F: FnMut(&str)> PackageUpdate<'_, F> {
                 _ => {}
             }
         }
-        if service_files {
+        if service_files && service_results_allowed(target) {
             for (name, entry) in changes.services {
+                let path = self.wc.store.root().join(name);
+                if path
+                    .symlink_metadata()
+                    .is_ok_and(|metadata| metadata.is_file())
+                    && let Some(md5) = &entry.md5
+                    && download::matches_file(&path, md5)?
+                {
+                    continue;
+                }
                 self.source
-                    .download(entry, revision, self.meta, &self.wc.store.root().join(name))
+                    .download(entry, revision, self.meta, &path)
                     .await?;
                 self.stat('A', name);
             }
@@ -706,7 +947,10 @@ impl<F: FnMut(&str)> PackageUpdate<'_, F> {
                 self.wc.store.write_file("_meta", Some(&stored))?;
             }
         }
-        (self.output)(&format!("At revision {}.\n", revision.unwrap_or("None")));
+        (self.output)(&format!(
+            "At revision {}.\n",
+            revision_text(target).unwrap_or("None")
+        ));
         Ok(())
     }
 
@@ -882,6 +1126,7 @@ impl<F: FnMut(&str)> PackageUpdate<'_, F> {
     fn clean_transaction(&self) -> Result<(), WcError> {
         self.wc.store.write_file(MERGE_MARKER, None)?;
         download::unlink(&self.wc.store.path(MANIFEST)?)?;
+        self.wc.store.write_file(SERVICE_MARKER, None)?;
         match fs::remove_dir(self.wc.store.path(JOURNAL)?) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -912,7 +1157,7 @@ impl<'a> Changes<'a> {
             let name = entry.name.as_deref().unwrap_or_default();
             names.insert(name);
             if entry.skipped.is_some() {
-                if name.starts_with("_service:") {
+                if files_xml::is_service_file(name) {
                     changes.services.push((name, entry));
                 } else {
                     changes.deleted.push((name, entry));
@@ -1049,6 +1294,8 @@ async fn update_project_packages(
         link: options.link,
         linkrev: options.linkrev.clone(),
         size_limit: options.size_limit,
+        service_files: options.service_files,
+        run_local_services: options.run_local_services,
         ..CheckoutOptions::default()
     };
     for index in 0..tracker.packages.len() {
@@ -1107,10 +1354,17 @@ async fn update_project_packages(
             linkrev: options.linkrev.clone(),
             size_limit: options.size_limit,
             service_files: options.service_files,
+            run_local_services: options.run_local_services,
+            link: if options.service_files {
+                options.link
+            } else {
+                LinkMode::Preserve
+            },
             ..UpdateOptions::default()
         };
         if entry.state == " " {
-            if options.link == LinkMode::Expand
+            if !options.service_files
+                && options.link == LinkMode::Expand
                 && link.is_some_and(|info| is_link(info) && !is_expanded(info))
             {
                 let link = link.filter(|info| is_link(info));
@@ -1145,7 +1399,10 @@ async fn update_project_packages(
                     rev.as_deref().unwrap_or("None")
                 ));
                 update.revision = rev;
-            } else if options.link == LinkMode::Unexpand && link.is_some_and(is_expanded) {
+            } else if !options.service_files
+                && options.link == LinkMode::Unexpand
+                && link.is_some_and(is_expanded)
+            {
                 update.revision = link
                     .and_then(|info| info.lsrcmd5.as_ref())
                     .map(ToString::to_string);
@@ -1157,7 +1414,9 @@ async fn update_project_packages(
             output(&format!("Updating {name}\n"));
         }
         if update.revision.is_some()
-            || needs_update(&local, info.get(name), options.service_files)
+            || options.service_files
+            || options.run_local_services
+            || needs_update(&local, info.get(name))
             || package.store.exists(MANIFEST)?
         {
             update_package(remote, &package, &display, &update, general, &mut *output).await?;
@@ -1358,7 +1617,7 @@ async fn source_info(
     Ok(packages)
 }
 
-fn needs_update(local: &Directory, upstream: Option<&SourceInfo>, service_files: bool) -> bool {
+fn needs_update(local: &Directory, upstream: Option<&SourceInfo>) -> bool {
     let Some(upstream) = upstream else {
         return true;
     };
@@ -1376,18 +1635,14 @@ fn needs_update(local: &Directory, upstream: Option<&SourceInfo>, service_files:
         _ => None,
     }) {
         let expanded = service.lsrcmd5.is_some() && service.xsrcmd5.is_none();
-        if expanded && !service_files {
+        if expanded {
             return true;
         }
         if let Some(_link) = link {
             return upstream.lsrcmd5.as_deref()
-                != if expanded {
-                    source
-                } else {
-                    service.xsrcmd5.as_ref().map(|hash| hash.as_str())
-                };
+                != service.xsrcmd5.as_ref().map(|hash| hash.as_str());
         }
-        return !expanded || upstream.srcmd5.as_deref() != source;
+        return true;
     }
     if let Some(link) = link {
         upstream.lsrcmd5.as_deref() != link.lsrcmd5.as_ref().map(|hash| hash.as_str())

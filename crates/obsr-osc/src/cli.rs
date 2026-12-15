@@ -83,6 +83,8 @@ pub(crate) enum Command {
     /// Commit changes to the server.
     #[command(visible_aliases = ["ci", "checkin"])]
     Commit(commands::commit::Args),
+    /// Run or manage source services.
+    Service(commands::service::Args),
     /// List projects, packages, or files.
     #[command(visible_alias = "ls")]
     List(commands::list::Args),

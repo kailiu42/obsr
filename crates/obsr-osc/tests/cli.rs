@@ -2,6 +2,7 @@ use std::path::Path;
 use std::process::Output;
 
 use obsr_osc_core::config::GeneralOptions;
+use obsr_osc_core::testing::{ScriptedServer, ScriptedStep};
 use obsr_osc_core::wc::PackageWc;
 use obsr_osc_core::wc::checkout::{CheckoutOptions, init_package, init_project};
 use tempfile::TempDir;
@@ -89,7 +90,7 @@ async fn help_lists_delivered_commands() {
     let output = osc(&dir).arg("--help").output().await.expect("osc --help");
     success(&output);
     let text = String::from_utf8(output.stdout).expect("UTF-8 help");
-    for command in ["login", "logout", "api"] {
+    for command in ["login", "logout", "api", "service"] {
         assert!(
             text.lines()
                 .any(|line| line.split_whitespace().next() == Some(command))
@@ -565,6 +566,73 @@ async fn checkout_and_update_trust_sectionless_defaults() {
             "update from the default URL (OSC_APIURL set: {from_env}) did not send its bearer"
         );
     }
+}
+
+#[tokio::test]
+async fn checkout_and_update_accept_both_source_service_flags() {
+    const SOURCE: &str = "/source/P/pkg?rev=latest";
+    const META: &str = "/source/P/pkg/_meta";
+    const PROJECT_SERVICES: &str = "/source/P/pkg?cmd=getprojectservices";
+    const RAW: &str = r#"<directory rev="3" srcmd5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"><serviceinfo code="succeeded" xsrcmd5="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"/></directory>"#;
+    const EXPANDED: &str = r#"<directory rev="3" srcmd5="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"><serviceinfo code="succeeded" lsrcmd5="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"/><entry name="_service:extract_file:note" md5="5d41402abc4b2a76b9719d911017c592" size="5" mtime="1200000000"/></directory>"#;
+    const RESULT: &str = "/source/P/pkg?rev=3&expand=1";
+    const FILE: &str = "_service:extract_file:note";
+    let server = ScriptedServer::start([
+        ScriptedStep::new("GET", META, 200, "<package />"),
+        ScriptedStep::new("GET", SOURCE, 200, RAW),
+        ScriptedStep::new("GET", RESULT, 200, EXPANDED),
+        ScriptedStep::new(
+            "GET",
+            "/source/P/pkg/_service:extract_file:note?rev=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            200,
+            "hello",
+        ),
+        ScriptedStep::new("GET", META, 200, "<package />"),
+        ScriptedStep::new("POST", PROJECT_SERVICES, 200, "<services />"),
+        ScriptedStep::new("GET", SOURCE, 200, RAW),
+        ScriptedStep::new("GET", RESULT, 200, EXPANDED),
+        ScriptedStep::new("GET", META, 200, "<package />"),
+        ScriptedStep::new("POST", PROJECT_SERVICES, 200, "<services />"),
+    ])
+    .await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let url = server.uri();
+    std::fs::write(
+        dir.path().join("oscrc"),
+        format!("[general]\napiurl={url}\n[{url}]\nallow_http=1\noidc_token_store=file\n"),
+    )
+    .expect("write oscrc");
+    let checkout = osc(&dir)
+        .args(["co", "-s", "-S", "-o", "pkg", "P/pkg"])
+        .output()
+        .await
+        .expect("checkout with both flags");
+    success(&checkout);
+    assert!(
+        checkout
+            .stdout
+            .ends_with(b"At revision 3.\nRunning all source services local\n")
+    );
+    let root = dir.path().join("pkg");
+    let update = osc(&dir)
+        .current_dir(&root)
+        .args(["up", "-s", "-S"])
+        .output()
+        .await
+        .expect("update with both flags");
+    success(&update);
+    assert_eq!(
+        update.stdout,
+        b"At revision 3.\nRunning local source services\n"
+    );
+    assert_eq!(
+        std::fs::read(root.join(FILE)).expect("server service output"),
+        b"hello"
+    );
+    assert!(!root.join(".osc/sources").join(FILE).exists());
+    server
+        .verify()
+        .expect("server results before local services in co and up");
 }
 
 #[tokio::test]

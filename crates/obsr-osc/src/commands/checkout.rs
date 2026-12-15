@@ -45,11 +45,6 @@ pub(crate) struct Args {
 }
 
 pub(crate) async fn run(context: &Context, options: Args) -> Result<()> {
-    if options.source_service_files || options.server_side_source_service_files {
-        return Err(wrong_options(
-            "source services (-s/-S) are not supported yet",
-        ));
-    }
     if options.native_obs_package {
         return Err(wrong_options("--native-obs-package is not supported yet"));
     }
@@ -146,6 +141,8 @@ pub(crate) async fn run(context: &Context, options: Args) -> Result<()> {
         linkrev: options.linkrev,
         size_limit: options.limit_size,
         meta: options.meta,
+        service_files: options.server_side_source_service_files,
+        run_local_services: options.source_service_files,
         link: if options.unexpand_link {
             LinkMode::Unexpand
         } else if options.expand_link {

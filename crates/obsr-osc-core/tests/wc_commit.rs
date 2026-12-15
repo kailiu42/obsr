@@ -737,7 +737,7 @@ async fn added_missing2_sha256() {
 }
 
 #[tokio::test]
-async fn rejects_required_local_services_after_project_fallback() {
+async fn rejects_unknown_inherited_service_before_upload_after_project_fallback() {
     let mut tx = Transaction::new("simple", "testSimple_filesremote");
     tx.steps.pop();
     tx.steps.push(ScriptedStep::new(
@@ -757,7 +757,7 @@ async fn rejects_required_local_services_after_project_fallback() {
         result
             .expect_err("unsupported service should stop the commit")
             .to_string()
-            .contains("--noservice")
+            .contains("sample")
     );
     assert_eq!(output, "");
     assert_manifest(&wc, "testSimple_filesremote");
@@ -835,20 +835,90 @@ async fn ongoing_service_warns_without_updating_after_the_poll_limit() {
     );
     assert!(output.contains("Committed revision 2."));
     assert!(output.contains("Warning: server-side source services are still running"));
+    assert!(output.contains("osc up"));
     assert_manifest_raw(&wc, running.as_bytes());
     assert_states(&wc, &[("nochange", Unchanged)]);
 }
 
 #[tokio::test]
-async fn completed_service_triggers_a_follow_up_update() {
+async fn noservice_skips_local_steps_but_completed_server_service_refreshes_committed_revision() {
     let (mut tx, running) = pending_service_transaction();
+    tx.steps.remove(1); // --noservice does not request project services.
     let succeeded = running.replace(r#"code="running""#, r#"code="succeeded""#);
-    let updated = succeeded.replacen(r#"rev="2""#, r#"rev="3""#, 1);
     tx.steps.extend([
         ScriptedStep::new("GET", "/source/osctest/simple", 200, running),
-        ScriptedStep::new("GET", "/source/osctest/simple", 200, &updated),
-        ScriptedStep::new("GET", "/source/osctest/simple?rev=latest", 200, &updated),
-        ScriptedStep::new("GET", "/source/osctest/simple?rev=3", 200, &updated),
+        ScriptedStep::new("GET", "/source/osctest/simple", 200, &succeeded),
+        ScriptedStep::new("GET", "/source/osctest/simple?rev=2", 200, &succeeded),
+        ScriptedStep::new(
+            "GET",
+            "/source/osctest/simple/_meta",
+            200,
+            r#"<package name="simple" project="osctest" />"#,
+        ),
+    ]);
+    let (temp, wc) = checkout(tx.package);
+    fs::write(wc.store.root().join("_service"), b"invalid local XML")
+        .expect("a definition that must not be read with --noservice");
+    let (result, output) = tx
+        .run_in(
+            &temp,
+            &wc,
+            CommitOptions {
+                skip_local_services: true,
+                ..service_poll_options()
+            },
+            &GeneralOptions::default(),
+        )
+        .await;
+    assert_eq!(
+        result.expect("commit and service update"),
+        CommitOutcome::Committed
+    );
+    assert!(!output.contains("still running"));
+    assert!(output.contains("At revision 2."));
+    assert_manifest_raw(&wc, succeeded.as_bytes());
+    assert_states(&wc, &[("nochange", Unchanged)]);
+}
+
+#[tokio::test]
+async fn poll_does_not_treat_a_concurrent_head_as_the_committed_service_run() {
+    let (mut tx, running) = pending_service_transaction();
+    let next_head = running
+        .replacen(r#"rev="2""#, r#"rev="3""#, 1)
+        .replace(r#"code="running""#, r#"code="succeeded""#);
+    tx.steps.push(ScriptedStep::new(
+        "GET",
+        "/source/osctest/simple",
+        200,
+        next_head,
+    ));
+    let (temp, wc) = checkout(tx.package);
+    let (result, output) = tx
+        .run_in(
+            &temp,
+            &wc,
+            service_poll_options(),
+            &GeneralOptions::default(),
+        )
+        .await;
+    assert_eq!(
+        result.expect("revision 2 was already committed"),
+        CommitOutcome::Committed
+    );
+    assert!(output.contains("server no longer reports this revision's source service run"));
+    assert_manifest_raw(&wc, running.as_bytes());
+}
+
+#[tokio::test]
+async fn failed_server_service_reports_its_error_and_refreshes_the_committed_revision() {
+    let (mut tx, running) = pending_service_transaction();
+    let failed = running.replace(
+        r#"<serviceinfo code="running" />"#,
+        r#"<serviceinfo code="failed"><error>checksum mismatch</error></serviceinfo>"#,
+    );
+    tx.steps.extend([
+        ScriptedStep::new("GET", "/source/osctest/simple", 200, &failed),
+        ScriptedStep::new("GET", "/source/osctest/simple?rev=2", 200, &failed),
         ScriptedStep::new(
             "GET",
             "/source/osctest/simple/_meta",
@@ -866,13 +936,62 @@ async fn completed_service_triggers_a_follow_up_update() {
         )
         .await;
     assert_eq!(
-        result.expect("commit and service update"),
+        result.expect("service failed after acceptance"),
         CommitOutcome::Committed
     );
-    assert!(!output.contains("still running"));
-    assert!(output.contains("At revision 3."));
-    assert_manifest_raw(&wc, updated.as_bytes());
-    assert_states(&wc, &[("nochange", Unchanged)]);
+    assert!(output.contains("server-side source services failed: checksum mismatch"));
+    assert_manifest_raw(&wc, failed.as_bytes());
+}
+
+#[tokio::test]
+async fn commits_base_changes_from_a_service_mark_checkout_without_submitting_generated_files() {
+    const SOURCE: &str = "2df1eacfe03a3bec2112529e7f4dc39a";
+    const MARK: &str = "0123456789abcdef0123456789abcdef";
+    let mut tx = simple_transaction();
+    tx.steps[0] = ScriptedStep::new(
+        "GET",
+        "/source/osctest/simple?rev=latest",
+        200,
+        extra_listing(
+            "testSimple_filesremote",
+            &format!(r#"<serviceinfo code="succeeded" xsrcmd5="{MARK}" />"#),
+        ),
+    );
+    tx.upload("nochange", 200);
+    tx.filelist("", "testSimple_lfilelist", 200, "testSimple_cfilesremote");
+    let (temp, wc) = checkout(tx.package);
+    let generated = "_service:set_version:generated.spec";
+    let manifest = extra_listing(
+        "testSimple_filesremote",
+        &format!(
+            r#"<serviceinfo lsrcmd5="{SOURCE}" />
+<entry name="{generated}" md5="ffffffffffffffffffffffffffffffff" skipped="true" />"#
+        ),
+    )
+    .replacen(r#"rev="1""#, &format!(r#"rev="{MARK}""#), 1)
+    .replacen(
+        &format!(r#"srcmd5="{SOURCE}""#),
+        &format!(r#"srcmd5="{MARK}""#),
+        1,
+    );
+    wc.store
+        .set_files_raw(manifest.as_bytes())
+        .expect("service-expanded manifest");
+    fs::write(wc.store.root().join(generated), b"generated output").expect("generated source");
+    let (result, output) = tx
+        .run_in(
+            &temp,
+            &wc,
+            transaction_options(&[]),
+            &GeneralOptions::default(),
+        )
+        .await;
+    assert_eq!(
+        result.expect("matching unexpanded revision"),
+        CommitOutcome::Committed
+    );
+    assert!(output.contains("Committed revision 2."));
+    assert_manifest(&wc, "testSimple_cfilesremote");
 }
 
 #[tokio::test]

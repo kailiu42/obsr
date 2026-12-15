@@ -18,6 +18,7 @@ pub(crate) mod rdelete;
 pub(crate) mod rebuild;
 pub(crate) mod remove;
 pub(crate) mod results;
+pub(crate) mod service;
 pub(crate) mod signkey;
 pub(crate) mod status;
 pub(crate) mod update;
@@ -38,6 +39,7 @@ pub(crate) async fn run(cli: Cli, context: &Context) -> Result<()> {
         Command::Add(args) => add::run(context, args).await,
         Command::Checkout(args) => checkout::run(context, args).await,
         Command::Commit(args) => commit::run(context, args).await,
+        Command::Service(args) => service::run(context, args).await,
         Command::Update(args) => update::run(context, args).await,
         Command::Status(args) => status::run(context, args, verbose, quiet).await,
         Command::Remove(args) => remove::run(context, args).await,
