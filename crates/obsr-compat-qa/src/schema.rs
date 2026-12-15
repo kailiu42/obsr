@@ -125,13 +125,10 @@ impl Validator {
         self.validate(Some(schema), input)
     }
 
-    /// Checks a secret-bearing token list without temp files or parser diagnostics.
-    pub(crate) fn validate_token_list(&self, input: &[u8]) -> Result<()> {
-        ensure!(
-            root_name(input) == Ok("directory"),
-            "invalid token list document"
-        );
-        let (option, schema) = self.resolve("tokenlist.rng")?;
+    /// Validate raw token responses without temp files or parser diagnostics.
+    pub(crate) fn validate_sensitive(&self, name: &str, input: &[u8]) -> Result<()> {
+        ensure!(root_name(input).is_ok(), "invalid token document");
+        let (option, schema) = self.resolve(name)?;
         let mut child = Command::new("xmllint")
             .args(["--nonet", "--noout", "--noenc", "--nocatalogs", option])
             .arg(schema)
@@ -140,18 +137,18 @@ impl Validator {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .context("starting token list schema validator")?;
+            .context("starting token schema validator")?;
         let written = child
             .stdin
             .take()
-            .context("opening token list validator input")
+            .context("opening token validator input")
             .and_then(|mut stdin| {
                 stdin
                     .write_all(input)
-                    .context("sending token list to validator")
+                    .context("sending token XML to validator")
             });
-        let status = child.wait().context("waiting for token list validator")?;
-        ensure!(status.success(), "token list does not match tokenlist.rng");
+        let status = child.wait().context("waiting for token validator")?;
+        ensure!(status.success(), "token response does not match {name}");
         written
     }
 

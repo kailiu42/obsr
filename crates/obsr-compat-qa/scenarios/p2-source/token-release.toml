@@ -161,8 +161,8 @@ kind = "http"
 name = "advance-source"
 identity = "alice"
 request = { method = "PUT", path = "/source/home:alice:q0-token-release-source/observed/payload", body = "token-release v2\n" }
-expect = { status = 200 }
-body = { kind = "ignore" }
+expect = { status = 200, schema = "compat/source-revision.rng" }
+body = { kind = "xml", mask = ["/revision/time"] }
 
 [[steps]]
 kind = "http"
