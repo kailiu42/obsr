@@ -43,8 +43,8 @@ mod tests;
 use checkpoints::{Checkpoints, ReadyStamp, participates};
 use debian::{BuildBinary, BuildCompanion, DebianResults};
 use manifest::{
-    Artifact, Group, Manifest, Provenance, debian_source_member, destinations, kind, prove_groups,
-    published_format, reusable,
+    Artifact, Group, Manifest, MissingFileProvenance, Provenance, debian_source_member,
+    destinations, kind, prove_groups, published_format, reusable,
 };
 
 #[derive(PartialEq, Eq)]
@@ -357,6 +357,25 @@ impl SelectionFence {
 }
 
 pub(crate) async fn capture(area: &PublishArea, db: &Db, id: i64) -> Result<Selection> {
+    match capture_selection(area, db, id, CaptureMode::Normal).await {
+        Err(error) if error.is::<MissingFileProvenance>() => {
+            capture_selection(area, db, id, CaptureMode::WithdrawalAfterMissing(error)).await
+        }
+        result => result,
+    }
+}
+
+enum CaptureMode {
+    Normal,
+    WithdrawalAfterMissing(anyhow::Error),
+}
+
+async fn capture_selection(
+    area: &PublishArea,
+    db: &Db,
+    id: i64,
+    mode: CaptureMode,
+) -> Result<Selection> {
     let mut tx = db
         .pool()
         .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
@@ -370,6 +389,19 @@ pub(crate) async fn capture(area: &PublishArea, db: &Db, id: i64) -> Result<Sele
         .context("repository is no longer configured")?;
     let config = PgConfiguration.get(&mut tx).await?;
     let mut withdrawals = PgPublishWithdrawals.list(&mut tx, id, None).await?;
+    let force_withdrawal = match mode {
+        CaptureMode::Normal => false,
+        CaptureMode::WithdrawalAfterMissing(error) => {
+            if row.current_snapshot.is_none()
+                || !withdrawals
+                    .iter()
+                    .any(|w| !w.applied && applies(w, &row.inputs))
+            {
+                return Err(error);
+            }
+            true
+        }
+    };
     let Checkpoints {
         policy: vote,
         ready,
@@ -378,15 +410,25 @@ pub(crate) async fn capture(area: &PublishArea, db: &Db, id: i64) -> Result<Sele
     // Without a vote there are no scheduler filters to apply. Live access
     // checks still govern every retained group.
     let no_filters = PublicationPolicy::default();
-    let policy = vote.as_ref().unwrap_or(&no_filters);
+    let voted_policy = vote.as_ref().unwrap_or(&no_filters);
     ensure!(
-        policy.title().is_none_or(|title| title == repo.title),
+        voted_policy.title().is_none_or(|title| title == repo.title),
         RoundInvalidated("project title changed since the publication checkpoint")
     );
     // A withdrawal may shrink the sealed tree even while the requested format
     // is unavailable. The new checkpoint fences the round, but cannot supply
     // any files or advance the published generations or policy digest.
-    let withdrawal_only = vote.is_none() || Generator::for_format(policy.format()).is_none();
+    let withdrawal_only = force_withdrawal
+        || vote.is_none()
+        || Generator::for_format(voted_policy.format()).is_none();
+    // A missing receipt in newer inputs must not hold an older withdrawal
+    // hostage. Keep using live permissions, but don't adopt the new policy's
+    // selection rules when the underlying publication is not being advanced.
+    let policy = if force_withdrawal {
+        &no_filters
+    } else {
+        voted_policy
+    };
     let mut previous = if let Some(name) = row.current_snapshot.as_deref() {
         let area = area.clone();
         let name = name.parse()?;
