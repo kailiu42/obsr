@@ -434,6 +434,18 @@ printf '<repomd>%s</repomd>\n' "$tree" >repodata/repomd.xml
         results: &[PackageResults<'_>],
         state: RepoStateCode,
     ) -> Result<i64> {
+        self.replace_classified(arch, version, results, state, &[])
+            .await
+    }
+
+    pub async fn replace_classified(
+        &self,
+        arch: &str,
+        version: u8,
+        results: &[PackageResults<'_>],
+        state: RepoStateCode,
+        other: &[&str],
+    ) -> Result<i64> {
         let target = self.target(arch)?;
         let job_id = i64::from(version) + if arch == X86 { 10 } else { 20 };
         let mut tx = self.db().pool().begin().await?;
@@ -452,7 +464,7 @@ printf '<repomd>%s</repomd>\n' "$tree" >repodata/repomd.xml
                 fs::write(view.join(filename), bytes)?;
                 files.push(BinaryFile {
                     filename: filename.parse()?,
-                    kind: if filename.ends_with(".sig") {
+                    kind: if filename.ends_with(".sig") || other.contains(&filename) {
                         BinaryKind::Other
                     } else {
                         BinaryKind::Package(Box::new(BinaryPackage {
