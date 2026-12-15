@@ -1,3 +1,4 @@
+mod attributes;
 pub(crate) mod build;
 pub(crate) mod files;
 mod group;
@@ -22,6 +23,7 @@ use crate::error::ApiError;
 
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
+        .merge(attributes::router())
         .merge(instance::router())
         .merge(tokens::router())
         .merge(projects::router())

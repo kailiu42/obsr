@@ -1,12 +1,13 @@
 use std::{fmt::Debug, mem, slice, sync::Arc};
 
 use obsr_db::source::meta::{FlagSpec, GroupSpec, PersonSpec};
-use obsr_model::types::{
-    Arch, FlagKind, FlagState, GlobalRole, LocalRole, PackageName, ProjectName, RepoName,
+use obsr_model::{
+    types::{Arch, FlagKind, FlagState, GlobalRole, LocalRole, PackageName, ProjectName, RepoName},
+    xml::attribute::{Attribute, Attributes, Definition, Namespace, Rule},
 };
 
 use super::{
-    Denial, Subject,
+    AttributeContainer, Denial, Subject,
     facts::{PackageFacts, ProjectFacts, SubjectFacts},
     policy::{self, LockMode, PackageScope, ProjectScope},
     protection::{self, ExistingPackage},
@@ -97,6 +98,120 @@ fn denied(result: Result<impl Debug, Denial>, expected: Denial, case: &str) {
         ),
         Ok(proof) => panic!("{case}: expected {expected:?}, got {proof:?}"),
     }
+}
+
+fn attribute_definition(name: &str, modifiable_by: Vec<Rule>) -> Definition {
+    Definition {
+        namespace: "Test".into(),
+        name: name.into(),
+        description: None,
+        defaults: None,
+        allowed: None,
+        count: None,
+        issue_list: false,
+        modifiable_by,
+    }
+}
+
+fn attribute_item(definition: &Definition) -> Attribute {
+    Attribute {
+        namespace: definition.namespace.clone(),
+        name: definition.name.clone(),
+        binary: None,
+        values: vec![],
+        issues: vec![],
+    }
+}
+
+#[test]
+fn attribute_rules_distinguish_replacement_from_deletion_and_fallback() {
+    let user = alice();
+    let mut owner = project("A:B");
+    owner.groups.push(group(Reviewer));
+    let mut ancestor = project("A");
+    ancestor.people.push(person(Maintainer));
+    let container = AttributeContainer::Package(PackageScope::new(
+        &user,
+        vec![owner, ancestor],
+        package("target"),
+    ));
+    let restricted = attribute_definition(
+        "Restricted",
+        vec![Rule {
+            user: Some("bob".parse().expect("valid login")),
+            group: None,
+            role: Some(Reviewer),
+        }],
+    );
+    let inherited_role = attribute_definition(
+        "InheritedRole",
+        vec![Rule {
+            user: None,
+            group: None,
+            role: Some(Maintainer),
+        }],
+    );
+    let fallback = attribute_definition("Fallback", vec![]);
+    let lookup = |_: &str, name: &str| {
+        [&restricted, &inherited_role, &fallback]
+            .into_iter()
+            .find(|def| def.name == name)
+    };
+
+    let mut batch = Attributes {
+        attributes: vec![attribute_item(&restricted), attribute_item(&fallback)],
+    };
+    assert!(
+        container.replace_attributes(&batch, lookup).is_ok(),
+        "replacement accepts the owning project group role; an empty rule list inherits permission"
+    );
+    assert_eq!(
+        container.delete_attribute(None, &restricted).unwrap_err(),
+        Denial::ChangeAttribute("alice".parse().expect("valid login")),
+        "deletion also requires the rule's named user"
+    );
+    assert!(
+        container.delete_attribute(None, &fallback).is_ok(),
+        "deletion without rules also inherits the container permission"
+    );
+
+    batch.attributes.push(attribute_item(&inherited_role));
+    assert_eq!(
+        container.replace_attributes(&batch, lookup).unwrap_err(),
+        Denial::CreateAttribute,
+        "an ancestor's role is not an exact local role and invalidates the entire batch"
+    );
+}
+
+#[test]
+fn attribute_type_management_uses_only_stored_user_and_group_grants() {
+    let user = alice();
+    let login = "alice".parse().expect("valid login");
+    let other: obsr_model::types::Login = "bob".parse().expect("valid login");
+    let mut namespace = Namespace {
+        name: "Test".into(),
+        modifiable_by: vec![],
+    };
+    let mut old = attribute_definition(
+        "Existing",
+        vec![Rule {
+            user: None,
+            group: None,
+            role: Some(Maintainer),
+        }],
+    );
+
+    assert!(!user.can_manage_attribute_type(&login, &namespace, None));
+    assert!(!user.can_manage_attribute_type(&login, &namespace, Some(&old)));
+    old.modifiable_by[0].user = Some(login.clone());
+    assert!(user.can_manage_attribute_type(&login, &namespace, Some(&old)));
+    namespace.modifiable_by.push(Rule {
+        user: Some(other.clone()),
+        group: Some("team".parse().expect("valid group")),
+        role: None,
+    });
+    assert!(user.can_manage_attribute_type(&login, &namespace, None));
+    assert!(!user.can_manage_attribute_type(&other, &namespace, None));
 }
 
 #[test]

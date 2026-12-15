@@ -1,4 +1,4 @@
-//! Authorization of OBS projects, packages, and build artifacts.
+//! Authorization of OBS projects, packages, attributes, and build artifacts.
 //!
 //! PostgreSQL is authoritative. Writers must call [`Authz::commit_and_invalidate`]
 //! after changing roles, memberships, suspensions, flags, or project/package
@@ -39,6 +39,7 @@ use facts::{ProjectFacts, SubjectFacts};
 
 pub use authorized::{Authorized, CreatePackage, CreateProject, ModifyPackage, ModifyProject};
 pub use denial::Denial;
+pub(crate) use policy::AttributeContainer;
 pub use policy::{LockMode, PackageScope, ProjectScope};
 
 const SETTINGS_TTL: Duration = Duration::from_secs(30);

@@ -4,7 +4,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use obsr_model::types::{PackageName, ProjectName};
+use obsr_model::types::{Login, PackageName, ProjectName};
 
 use crate::error::ApiError;
 
@@ -47,6 +47,12 @@ pub enum Denial {
     /// The subject lacks the required permission.
     #[error("Permission denied")]
     Forbidden,
+    /// An attribute replacement is not permitted for at least one type in the batch.
+    #[error("Sorry, you are not authorized to create this attrib.")]
+    CreateAttribute,
+    /// Deleting the named instance is not permitted for this user.
+    #[error("User {0} has no permission to change attribute")]
+    ChangeAttribute(Login),
     /// PostgreSQL policy data could not be loaded.
     #[error("Internal server error")]
     Unavailable,
@@ -65,6 +71,8 @@ impl Denial {
             Self::PackageProtection => "change_package_protection_level",
             Self::Locked => "locked",
             Self::Forbidden => "permission_denied",
+            Self::CreateAttribute => "create_attrib_not_authorized",
+            Self::ChangeAttribute(_) => "change_attribute_no_permission",
             Self::Unavailable => "uncaught_exception",
         }
     }
