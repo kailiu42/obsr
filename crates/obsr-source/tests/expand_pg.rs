@@ -10,8 +10,10 @@ use axum::body::{Body, to_bytes};
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
 use axum::http::{Method, Request, StatusCode};
 use md5::{Digest as _, Md5};
+use obsr_db::events::EventConsumer;
 use obsr_db::pool::Db;
 use obsr_db::source::meta::FlagSpec;
+use obsr_db::source::meta_revisions::{MetaOwner, MetaRevisionRepository, PgMetaRevisions};
 use obsr_db::source::packages::{Package, PackageRepository, PgPackages};
 use obsr_db::source::projects::{
     LinkRevisionMode, PgProjects, Project, ProjectLinkSpec, ProjectMetaSpec, ProjectRepository,
@@ -32,6 +34,7 @@ use obsr_model::types::{FlagKind, FlagState, Rev, SrcMd5, VRev};
 use obsr_proto::capability::CapabilityKeyring;
 use obsr_source::manifest::{mark_service_tree, tree_digest};
 use obsr_source::placement::PgShardCatalog;
+use obsr_source::srcstore::collaboration::{preview_mutation, stage_mutation};
 use obsr_source::srcstore::{SrcstoreState, router};
 use obsr_storage_client::v1::collaboration::{
     CopyOptions, GuardedMutation, Mutation, RenderedMetadata, SourceMutation, SourcePackage,
@@ -47,6 +50,7 @@ struct Fixture {
     pg: TestDb,
     root: tempfile::TempDir,
     volume: Volume,
+    state: SrcstoreState,
     app: Router,
     storage: StorageClient,
     shard: ShardId,
@@ -181,11 +185,10 @@ impl Fixture {
                 .await
                 .expect("serve remote source");
         });
-        let app = router(
-            SrcstoreState::new(volume.clone(), endpoint, db.clone(), auth)
-                .expect("initialize source shard")
-                .with_peer_storage(peers.clone()),
-        );
+        let state = SrcstoreState::new(volume.clone(), endpoint, db.clone(), auth)
+            .expect("initialize source shard")
+            .with_peer_storage(peers.clone());
+        let app = router(state.clone());
         let primary_app = app.clone();
         let primary_task = tokio::spawn(async move {
             axum::serve(primary_listener, primary_app)
@@ -196,6 +199,7 @@ impl Fixture {
             pg,
             root,
             volume,
+            state,
             app,
             storage: peers,
             shard: ShardId(shard.id),
@@ -1281,6 +1285,148 @@ async fn cross_volume_copy_never_registers_a_corrupt_or_short_source() {
         fs::read(fixture.blob(&target, "file", contents)).expect("read copied blob"),
         contents
     );
+    fixture.pg.close().await;
+}
+
+#[tokio::test]
+async fn caller_rollback_discards_staged_copy_revision_metadata_and_outbox() {
+    let fixture = Fixture::start().await;
+    let origin = fixture.project("Origin").await;
+    let destination = fixture.project("Destination").await;
+    let package = fixture.package(&origin, "original").await;
+    let digest = fixture
+        .revision(&package, 1, "1", &[("file", b"pinned content")])
+        .await;
+    let target = SourcePackage {
+        project: destination.name,
+        package: "released".parse().expect("valid target package"),
+    };
+    let request = SourceMutation {
+        operation: Mutation::Copy(CopyOptions {
+            source: SourcePackage {
+                project: origin.name,
+                package: package.name,
+            },
+            target: target.clone(),
+            orev: Some("1".parse().expect("valid revision selector")),
+            olinkrev: None,
+            expand: false,
+            keeplink: false,
+        }),
+        user: "builder".parse().expect("valid committer"),
+        comment: None,
+        request_id: None,
+        expected_rev: Some(Rev::new(0)),
+    };
+    let consumer = EventConsumer::register(fixture.db().pool(), "release", None)
+        .await
+        .expect("register event consumer");
+    for publish in [false, true] {
+        let preview = preview_mutation(&fixture.state, &request)
+            .await
+            .expect("preview staged copy");
+        let staged = stage_mutation(&fixture.state, request.clone(), &preview.fingerprint)
+            .await
+            .expect("stage copy before opening transaction");
+        let approved = staged.authorization().fingerprint;
+        let mut tx = fixture.db().pool().begin().await.expect("begin release");
+        let revision = staged
+            .register(
+                &mut tx,
+                &approved,
+                RenderedMetadata {
+                    fingerprint: preview.metadata,
+                    project: None,
+                    package: Some("<package name=\"released\" project=\"Destination\"/>\n".into()),
+                },
+            )
+            .await
+            .expect("register in caller transaction");
+        let row = PgPackages
+            .get_by_name(&mut tx, destination.id, &target.package)
+            .await
+            .expect("look up registered package")
+            .expect("caller sees package before settlement");
+        assert_eq!(revision.srcmd5, digest);
+        assert_eq!(
+            PgSources
+                .get_revision(&mut tx, row.id, RevisionSelector::Latest)
+                .await
+                .expect("look up registered revision")
+                .expect("caller sees revision")
+                .srcmd5,
+            digest
+        );
+        assert!(
+            PgMetaRevisions
+                .get_tree(
+                    &mut tx,
+                    MetaOwner::Package(row.id),
+                    RevisionSelector::Latest
+                )
+                .await
+                .expect("read metadata history")
+                .is_some()
+        );
+        if publish {
+            tx.commit().await.expect("commit caller transaction");
+        } else {
+            tx.rollback().await.expect("roll back caller transaction");
+        }
+
+        let mut conn = fixture
+            .db()
+            .pool()
+            .acquire()
+            .await
+            .expect("read after settlement");
+        assert_eq!(
+            PgPackages
+                .get_by_name(&mut conn, destination.id, &target.package)
+                .await
+                .expect("read settled destination")
+                .is_some(),
+            publish
+        );
+        assert_eq!(
+            PgSources
+                .get_revision(&mut conn, row.id, RevisionSelector::Latest)
+                .await
+                .expect("read settled revision")
+                .is_some(),
+            publish
+        );
+        assert_eq!(
+            PgMetaRevisions
+                .get_tree(
+                    &mut conn,
+                    MetaOwner::Package(row.id),
+                    RevisionSelector::Latest
+                )
+                .await
+                .expect("read settled metadata")
+                .is_some(),
+            publish
+        );
+        drop(conn);
+        let events = consumer
+            .begin(32.try_into().expect("nonzero event limit"))
+            .await
+            .expect("read committed outbox");
+        assert_eq!(
+            events
+                .events()
+                .iter()
+                .filter(|event| {
+                    event.payload["project"] == "Destination"
+                        && event.payload["package"] == "released"
+                })
+                .count(),
+            if publish { 2 } else { 0 },
+            "only a committed operation publishes metadata and source events"
+        );
+        events.commit().await.expect("advance event cursor");
+    }
     fixture.pg.close().await;
 }
 
