@@ -1,0 +1,9 @@
+Source: obsr-oracle-probe
+Section: misc
+Priority: optional
+Maintainer: OBSR Fixture <fixture@example.invalid>
+Build-Depends: obsr-oracle-missing
+
+Package: obsr-oracle-probe
+Architecture: amd64
+Description: Probe for an unavailable Debian build dependency

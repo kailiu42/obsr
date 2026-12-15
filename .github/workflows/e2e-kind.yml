@@ -25,9 +25,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [rpm, arch]
+        scenario: [rpm, arch, debian]
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ matrix.scenario == 'arch' && 210 || 150 }}
+    timeout-minutes: ${{ matrix.scenario == 'rpm' && 150 || 210 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -39,6 +39,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends cpio rpm python3-rpm libxml2-utils
           if [[ '${{ matrix.scenario }}' == arch ]]; then
             sudo apt-get install -y --no-install-recommends gnupg libarchive-tools
+          elif [[ '${{ matrix.scenario }}' == debian ]]; then
+            sudo apt-get install -y --no-install-recommends binutils gnupg dpkg-dev xz-utils
           fi
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -46,7 +48,7 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/compat/e2e/cache
-          key: e2e-${{ matrix.scenario }}-${{ runner.os }}-${{ matrix.scenario == 'arch' && hashFiles('crates/obsr-compat-qa/e2e/fixtures/arch/lock.tsv', 'crates/obsr-compat-qa/e2e/fixtures/arch/seed-keyring.asc') || hashFiles('crates/obsr-compat-qa/e2e/fixtures/base/rpms.lock') }}
+          key: e2e-${{ matrix.scenario }}-${{ runner.os }}-${{ matrix.scenario == 'rpm' && hashFiles('crates/obsr-compat-qa/e2e/fixtures/base/rpms.lock') || hashFiles(format('crates/obsr-compat-qa/e2e/fixtures/{0}/*', matrix.scenario)) }}
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -60,6 +62,9 @@ jobs:
           echo "$GITHUB_WORKSPACE/target/compat/e2e/bin" >> "$GITHUB_PATH"
       - name: Build harness and osc
         run: cargo build --locked -p obsr-compat-qa -p obsr-osc
+      - name: Check APT failure diagnostics and source filtering
+        if: matrix.scenario == 'debian'
+        run: python3 -B -m unittest discover -s "$COMPAT_ROOT/e2e/container" -p test_verify_apt.py
       - name: Build admin image
         uses: ./.github/actions/build-image
         with:
@@ -101,7 +106,7 @@ jobs:
           bash "$COMPAT_ROOT/e2e/env.sh" deploy
           docker image prune -f
       - name: Start the pinned upstream OBS oracle
-        if: matrix.scenario == 'arch'
+        if: matrix.scenario != 'rpm'
         timeout-minutes: 40
         run: '"$COMPAT_ROOT/oracle/up.sh"'
       - name: Run end-to-end flow
@@ -121,7 +126,7 @@ jobs:
             --osc "$GITHUB_WORKSPACE/target/debug/osc" \
             --python-osc "$GITHUB_WORKSPACE/target/compat/e2e/venv/bin/osc"
       - name: Stop the upstream oracle
-        if: always() && matrix.scenario == 'arch'
+        if: always() && matrix.scenario != 'rpm'
         timeout-minutes: 5
         run: '"$COMPAT_ROOT/oracle/down.sh"'
       - name: Collect cluster diagnostics

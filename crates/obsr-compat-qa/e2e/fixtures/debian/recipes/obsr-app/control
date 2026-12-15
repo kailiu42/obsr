@@ -1,0 +1,13 @@
+Source: obsr-app
+Section: misc
+Priority: optional
+Maintainer: OBSR Fixture <fixture@example.invalid>
+Standards-Version: 4.6.2
+Build-Depends: obsr-lib
+Rules-Requires-Root: no
+
+Package: obsr-app
+Architecture: amd64
+Depends: ${shlibs:Depends}
+Description: Linked executable for the OBSR Debian lifecycle probe
+ Prints the generation from the header and from the shared library.

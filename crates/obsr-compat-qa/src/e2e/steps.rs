@@ -4,7 +4,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use tokio::time::timeout;
 
-use super::{Run, Scenario, arch, pending::Pending, report::Report};
+use super::{Run, Scenario, arch, debian, pending::Pending, report::Report};
 
 // Only block consumers of a failed check. In particular, missing build APIs
 // must not prevent either client from exercising the source API.
@@ -38,11 +38,13 @@ fn step_timeout(id: &str, build_timeout: Duration) -> Duration {
     match id {
         // Let the inner deadline report the last package status first.
         "build.wait" => build_timeout.saturating_add(Duration::from_secs(60)),
-        "arch.build-v1" | "arch.build-v2" => build_timeout
+        "arch.build-v1" | "arch.build-v2" | "debian.build-v1" | "debian.build-v2"
+        | "debian.support" | "debian.dsc" => build_timeout
             .saturating_mul(2)
             .saturating_add(Duration::from_secs(120)),
-        "base.upload" | "arch.seed" => Duration::from_secs(1800),
-        "arch.oracle" => build_timeout.saturating_add(Duration::from_secs(900)),
+        "base.upload" | "arch.seed" | "debian.seed" => Duration::from_secs(1800),
+        "arch.oracle" | "debian.oracle" => build_timeout.saturating_add(Duration::from_secs(900)),
+        "debian.install-v1" | "debian.install-v2" | "debian.restrict" => Duration::from_secs(2100),
         "arch.install-v1" | "arch.install-v2" | "arch.withdraw" => Duration::from_secs(1200),
         "publish.wait" => Duration::from_secs(600),
         _ => Duration::from_secs(900),
@@ -60,6 +62,7 @@ impl Run {
         let steps = match scenario {
             Scenario::Rpm => STEPS,
             Scenario::Arch => arch::STEPS,
+            Scenario::Debian => debian::STEPS,
         };
         for &(id, deps) in steps {
             self.step = id;
@@ -89,6 +92,10 @@ impl Run {
                     self.diagnose(arch::PROJECT, &["obsr-lib", "obsr-app"])
                         .await?
                 }
+                Scenario::Debian => {
+                    self.diagnose(debian::PROJECT, &["obsr-support", "obsr-lib", "obsr-app"])
+                        .await?
+                }
             }
             return Ok(ExitCode::FAILURE);
         }
@@ -103,6 +110,19 @@ impl Run {
         match self.step {
             "auth.token" => Ok(()),
             "osc.whois" => self.whois().await,
+            "debian.projects" => self.debian_projects().await,
+            "debian.seed" => self.debian_seed().await,
+            "debian.dsc" => self.debian_dsc().await,
+            "debian.build-v1" => self.debian_build("v1").await,
+            "debian.install-v1" => self.debian_install("v1").await,
+            "debian.oracle" => self.debian_oracle().await,
+            "debian.support" => self.debian_build("support").await,
+            "debian.build-v2" => self.debian_build("v2").await,
+            "debian.install-v2" => self.debian_install("v2").await,
+            "debian.restrict" => {
+                self.debian_restrict().await?;
+                self.debian_install("restricted").await
+            }
             "arch.projects" => self.arch_projects().await,
             "arch.seed" => {
                 *seed = self.arch_seed().await?;

@@ -1,0 +1,9 @@
+<project name="obsr-e2e:debian">
+  <title>Debian rebuild and publication</title>
+  <description>Disposable flat APT repository.</description>
+  <person userid="obsr-e2e" role="maintainer"/>
+  <repository name="standard">
+    <path project="obsr-e2e:debianbase" repository="standard"/>
+    <arch>x86_64</arch>
+  </repository>
+</project>

@@ -76,20 +76,23 @@ owned_cluster() {
     fi
 }
 
-admin_login() (
+kind_login() {
     # Only the harness consumes this pipe. Never print the token to a terminal.
     [[ -p /dev/stdout && -s $state/kubeconfig ]] && owned_cluster || exit 1
-    domain=$(<"$state/domain")
-    [[ $1 == "https://api.$domain:8443" ]] || exit 1
-    local scratch
+    local login_domain
+    login_domain=$(<"$state/domain")
+    [[ $1 == "https://api.$login_domain:8443" ]] || exit 1
     scratch=$(mktemp -d "$work/private/login.XXXXXXXX")
     trap 'rm -rf "$scratch"' EXIT
     # shellcheck source=/dev/null
     source "$state/credentials.env"
     # shellcheck source=../scripts/kind-login.sh
     source "$here/../scripts/kind-login.sh"
-    login admin "$OBSR_ADMIN_PASSWORD" "$state" "$domain" "$scratch"
-)
+    case $2 in
+        admin-login) login admin "$OBSR_ADMIN_PASSWORD" "$state" "$login_domain" "$scratch" ;;
+        reader-login) login bob "$OBSR_BOB_PASSWORD" "$state" "$login_domain" "$scratch" ;;
+    esac
+}
 
 deploy() {
     owned_cluster || { printf '%s\n' 'Not an e2e-owned cluster.' >&2; return 1; }
@@ -135,7 +138,7 @@ collect() {
 }
 
 case ${1:-} in
-    admin-login) admin_login "$2" ;;
+    admin-login|reader-login) kind_login "$2" "$1" ;;
     tools|images|up|deploy) "$1" ;;
     collect) shift; collect "$@" ;;
     down)

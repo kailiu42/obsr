@@ -1,0 +1,46 @@
+#!/usr/bin/make -f
+
+include /usr/share/dpkg/architecture.mk
+include /usr/share/dpkg/buildflags.mk
+stage := debian/obsr-app
+debug := debian/obsr-app-dbgsym
+exe := $(stage)/usr/bin/obsr-app
+version = $(shell dpkg-parsechangelog -SVersion)
+ddeb = obsr-app-dbgsym_$(version)_$(DEB_HOST_ARCH).ddeb
+
+.PHONY: clean build build-arch build-indep binary binary-arch binary-indep
+
+clean:
+	rm -rf $(stage) $(debug) obsr-app debian/files debian/substvars
+
+build: build-arch build-indep
+build-arch: obsr-app
+build-indep:
+
+obsr-app: main.c
+	$(CC) $(CPPFLAGS) $(CFLAGS) -g $(LDFLAGS) -Wl,--build-id -o $@ $< -lobsr
+
+binary: binary-arch binary-indep
+binary-indep:
+binary-arch: build-arch
+	install -Dm755 obsr-app $(exe)
+	mkdir -p $(stage)/DEBIAN $(debug)/DEBIAN
+	# Put the real DWARF at the standard build-ID path and strip the executable.
+	set -eu; \
+	build_id=$$(readelf -n $(exe) | sed -n 's/^[[:blank:]]*Build ID: //p'); \
+	test -n "$$build_id"; \
+	debug_file=$(debug)/usr/lib/debug/.build-id/$$(printf '%s\n' "$$build_id" | sed 's|^..|&/|').debug; \
+	mkdir -p "$${debug_file%/*}"; \
+	objcopy --only-keep-debug $(exe) "$$debug_file"; \
+	strip --strip-unneeded $(exe); \
+	objcopy --add-gnu-debuglink="$$debug_file" $(exe); \
+	printf '%s\n' 'Package: obsr-app-dbgsym' 'Source: obsr-app' 'Version: $(version)' \
+		'Architecture: $(DEB_HOST_ARCH)' 'Maintainer: OBSR Fixture <fixture@example.invalid>' \
+		'Section: debug' 'Priority: optional' 'Auto-Built-Package: debug-symbols' \
+		'Depends: obsr-app (= $(version))' "Build-Ids: $$build_id" \
+		'Description: Debug symbols for obsr-app' > $(debug)/DEBIAN/control
+	dpkg-shlibdeps $(exe)
+	dpkg-gencontrol -P$(stage)
+	dpkg-deb --root-owner-group --build $(stage) ..
+	dpkg-deb --root-owner-group --build $(debug) ../$(ddeb)
+	dpkg-distaddfile $(ddeb) debug optional
