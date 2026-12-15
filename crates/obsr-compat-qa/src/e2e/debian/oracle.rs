@@ -407,6 +407,11 @@ fn repository_archive(body: &[u8], artifacts: &Artifacts, packages: &[&str]) -> 
     Ok(members.join("\n"))
 }
 
+fn upstream_publication_path(file: &str) -> String {
+    // OBS publishes a flat Debian repository, not a build-arch subtree.
+    format!("/published/{PROJECT}/standard/{file}")
+}
+
 async fn indexes(run: &Run, side: Side, fixtures: &Path, directory: &Path) -> Result<String> {
     let obsr_url = match side {
         Side::Upstream => None,
@@ -416,12 +421,7 @@ async fn indexes(run: &Run, side: Side, fixtures: &Path, directory: &Path) -> Re
         if let Some(url) = &obsr_url {
             run.client.get(format!("{url}/{file}"))
         } else {
-            upstream(
-                run,
-                "alice",
-                Method::GET,
-                &format!("/published/{PROJECT}/{TARGET}/{file}"),
-            )
+            upstream(run, "alice", Method::GET, &upstream_publication_path(file))
         }
     };
     for file in [
@@ -806,6 +806,27 @@ impl Run {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upstream_debian_publication_uses_flat_repository_paths() {
+        for (file, path) in [
+            ("Release", "/published/obsr-e2e:debian/standard/Release"),
+            (
+                "obsr-lib_1.0.dsc",
+                "/published/obsr-e2e:debian/standard/obsr-lib_1.0.dsc",
+            ),
+            (
+                "amd64/obsr-lib_1.0_amd64.deb",
+                "/published/obsr-e2e:debian/standard/amd64/obsr-lib_1.0_amd64.deb",
+            ),
+            (
+                "all/obsr-support_1.0_all.deb",
+                "/published/obsr-e2e:debian/standard/all/obsr-support_1.0_all.deb",
+            ),
+        ] {
+            assert_eq!(upstream_publication_path(file), path);
+        }
+    }
 
     #[test]
     fn buildinfo_keeps_dependency_order_flags_and_seed_checksums() -> Result<()> {
