@@ -21,8 +21,12 @@ macro_rules! archive {
     };
 }
 
+const HELLO: (&str, &[u8]) = archive!("hello_2.10-3_amd64.deb");
+const HELLO_PATH: &str = "amd64/hello_2.10-3_amd64.deb";
+const HELLO_SHA256: &str = "2e6e2f1a0007dc43bc91c273fd36e91e40a4f1c2765a03eca68b70a42103878a";
+const WITH_DEBUG: [(&str, &[u8]); 2] = [HELLO, ("debug.ddeb", b"opaque debug artifact")];
 const ARCHIVES: [(&str, &[u8]); 5] = [
-    archive!("hello_2.10-3_amd64.deb"),
+    HELLO,
     archive!("hello_2.10-3.dsc"),
     archive!("hello_2.10-3.debian.tar.xz"),
     archive!("hello_2.10.orig.tar.gz"),
@@ -114,6 +118,90 @@ async fn debian_clients_authenticate_the_published_binary_and_complete_source_gr
         "APT verification in {image}:{version} exited {code:?}\n{}\n{}",
         String::from_utf8_lossy(&stdout),
         String::from_utf8_lossy(&stderr)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn renamed_debian_build_output_is_served_under_its_canonical_filename() -> Result<()> {
+    for alias in ["build-output.deb", "my_build_output.deb"] {
+        assert_renamed_binary(alias).await?;
+    }
+    Ok(())
+}
+
+async fn assert_renamed_binary(alias: &str) -> Result<()> {
+    let fixture = Fixture::start().await?;
+    let signer = fixture.signer("debian", [0x41; 32]).await?;
+    signer.admin.create_key(PROJECT, None).await?;
+
+    fixture
+        .publish_debian(&signer.client, &[(alias, HELLO.1)])
+        .await?;
+    assert_published_hello(&fixture).await?;
+    fixture
+        .assert_not_published(&format!("amd64/{alias}"))
+        .await?;
+
+    signer.stop().await?;
+    fixture.close().await
+}
+
+#[tokio::test]
+async fn disabling_debian_source_access_keeps_regular_binary_published() -> Result<()> {
+    let fixture = Fixture::start().await?;
+    let signer = fixture.signer("debian", [0x41; 32]).await?;
+    signer.admin.create_key(PROJECT, None).await?;
+
+    fixture
+        .publish_debian_without_source_access(&signer.client, &WITH_DEBUG)
+        .await?;
+    assert_published_hello(&fixture).await?;
+    fixture.assert_not_published("amd64/debug.ddeb").await?;
+
+    signer.stop().await?;
+    fixture.close().await
+}
+
+#[tokio::test]
+async fn debian_publish_filter_matches_debug_basename_without_blocking_regular_binary() -> Result<()>
+{
+    let fixture = Fixture::start().await?;
+    let signer = fixture.signer("debian", [0x41; 32]).await?;
+    signer.admin.create_key(PROJECT, None).await?;
+
+    fixture
+        .publish_debian_with_filter(&signer.client, &WITH_DEBUG, r"^debug\.ddeb$")
+        .await?;
+    assert_published_hello(&fixture).await?;
+    fixture.assert_not_published("amd64/debug.ddeb").await?;
+
+    signer.stop().await?;
+    fixture.close().await
+}
+
+async fn assert_published_hello(fixture: &Fixture) -> Result<()> {
+    let packages = fixture.published_bytes("Packages").await?;
+    let package = str::from_utf8(&packages)?.trim_end();
+    assert!(
+        !package.contains("\n\n"),
+        "expected only the hello stanza in Packages: {package}"
+    );
+    for field in [
+        "Package: hello",
+        &format!("Filename: {HELLO_PATH}"),
+        &format!("SHA256: {HELLO_SHA256}"),
+        &format!("Size: {}", HELLO.1.len()),
+    ] {
+        assert!(
+            package.lines().any(|line| line == field),
+            "missing {field:?} in Packages: {package}"
+        );
+    }
+    let served = fixture.published_bytes(HELLO_PATH).await?;
+    assert!(
+        served.as_ref() == HELLO.1,
+        "publishing changed {HELLO_PATH}"
     );
     Ok(())
 }

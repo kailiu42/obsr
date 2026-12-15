@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::{Read as _, Seek as _};
 
 use anyhow::{Context, Result, ensure};
-use obsr_db::build::binaries::BinaryOrigin;
-use obsr_filestore::{PublishArea, PublishedFormat, SealedSnapshot};
+use obsr_db::build::binaries::{BinaryFile, BinaryKind, BinaryOrigin};
+use obsr_filestore::{PublishArea, PublishedFormat, PublishedKind, PublishedPath, SealedSnapshot};
 use obsr_model::types::{Arch, MultibuildName};
 use obsr_storage_client::sign::openpgp::verify_armored_detached;
 use regex::RegexSet;
@@ -11,6 +11,85 @@ use regex::RegexSet;
 use crate::debian::sources;
 
 use super::{Artifact, Group, build_reader};
+
+pub(super) struct BuildBinary {
+    pub(super) arch: Arch,
+    pub(super) package: MultibuildName,
+    pub(super) binary_id: i64,
+    pub(super) file: BinaryFile,
+    pub(super) sensitive: bool,
+}
+
+impl BuildBinary {
+    pub(super) fn new(
+        arch: Arch,
+        package: MultibuildName,
+        binary_id: i64,
+        mut file: BinaryFile,
+        kind: PublishedKind,
+    ) -> Self {
+        // Retain only naming information across producers, not the dependency graph.
+        // Import deliberately discards indexed headers for debug packages.
+        let sensitive = match &mut file.kind {
+            BinaryKind::Other => true,
+            BinaryKind::Package(header) => {
+                header.deps = Default::default();
+                kind == PublishedKind::SourceOrDebug
+                    || PublishedFormat::Debian.is_debug_package(&header.name)
+            }
+        };
+        Self {
+            arch,
+            package,
+            binary_id,
+            file,
+            sensitive,
+        }
+    }
+
+    pub(super) fn resolve(self, area: &PublishArea, repository: i64) -> Result<Group> {
+        let BinaryOrigin::Job { id, attempt } = self.file.origin else {
+            anyhow::bail!("missing job identity for {}", self.file.filename)
+        };
+        let original = self.file.filename.as_str();
+        let format = PublishedFormat::Debian;
+        let path = if !crate::debian::needs_header_name(original) {
+            PublishedPath::artifact(format, original, &self.arch)?
+        } else {
+            let extension = original
+                .rsplit_once('.')
+                .context("missing Debian suffix")?
+                .1;
+            let canonical = match &self.file.kind {
+                BinaryKind::Package(header) => {
+                    let revision = if header.release.is_empty() { "" } else { "-" };
+                    format!(
+                        "{}_{}{revision}{}_{}.{extension}",
+                        header.name, header.version, header.release, header.arch
+                    )
+                }
+                BinaryKind::Other => {
+                    let reader = area.build_package(repository, &self.arch, &self.package)?;
+                    ensure!(
+                        reader.matches_job(id, attempt)?,
+                        "debug build view not ready"
+                    );
+                    crate::debian::debug_filename(reader.open_debian_binary(original)?, extension)?
+                }
+            };
+            PublishedPath::debian_binary(original, &canonical, &self.arch)?
+        };
+        Ok(Group {
+            arch: self.arch,
+            package: self.package,
+            job: Some((id, attempt)),
+            primary: Artifact::at_path(self.binary_id, self.file, path),
+            signature: None,
+            references: Vec::new(),
+            from_build: true,
+        })
+    }
+}
 
 #[derive(Default)]
 pub(super) struct BuildSources {

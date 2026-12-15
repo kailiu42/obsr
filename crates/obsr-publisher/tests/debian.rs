@@ -541,6 +541,37 @@ async fn missing_corrupt_or_mislabeled_debian_results_cannot_replace_a_good_tree
 }
 
 #[tokio::test]
+async fn renamed_binary_is_filtered_by_build_name_and_rechecked_after_linking() -> Result<()> {
+    let f = Fixture::start().await?;
+    let renamed = ("build-output.deb", AMD.1);
+    f.replace(X86, 1, &[AMD, renamed], RepoStateCode::Finished)
+        .await?;
+    checkpoint(&f, Some(r"^build-output\.deb$")).await?;
+    f.publisher.publish(f.id, None).await?;
+    let previous = f.current()?;
+    assert_packages(&previous.join("tree"), &[(AMD_PATH, AMD.1)])?;
+    let before = f.status().await?;
+
+    // This fixture deliberately indexes the producer's name and version
+    // rather than the hello control identity. A digest match isn't enough.
+    f.replace(X86, 2, &[renamed], RepoStateCode::Finished)
+        .await?;
+    checkpoint(&f, None).await?;
+    let err = f
+        .publisher
+        .publish(f.id, None)
+        .await
+        .expect_err("incorrect imported header");
+    assert!(
+        format!("{err:#}").contains("invalid Debian identity"),
+        "{err:#}"
+    );
+    assert_preserved(&f, &before, &previous).await?;
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn reference_filter_and_live_sourceaccess_remove_the_entire_source_group() -> Result<()> {
     const DEBUG: &str = "hello-dbgsym_2.10-3_amd64.deb";
     const DDEB: &str = "hello-symbols_2.10-3_amd64.ddeb";
@@ -575,7 +606,10 @@ async fn reference_filter_and_live_sourceaccess_remove_the_entire_source_group()
     assert_packages(&tree, &[(AMD_PATH, AMD.1)])?;
     assert!(tree.join("amd64").join(DEBUG).is_file());
 
-    f.replace(X86, 2, &files, RepoStateCode::Finished).await?;
+    let mut protected_files = files.to_vec();
+    protected_files.push(("debug.ddeb", b"not visible"));
+    f.replace(X86, 2, &protected_files, RepoStateCode::Finished)
+        .await?;
     checkpoint(&f, None).await?;
     let mut protected = PackageMetaSpec::default();
     protected.children.flags.push(FlagSpec {
@@ -596,6 +630,7 @@ async fn reference_filter_and_live_sourceaccess_remove_the_entire_source_group()
     assert_packages(&tree, &[(AMD_PATH, AMD.1)])?;
     assert!(!tree.join("amd64").join(DEBUG).try_exists()?);
     assert!(!tree.join("amd64").join(DDEB).try_exists()?);
+    assert!(!tree.join("amd64/debug.ddeb").try_exists()?);
     verify_release(&tree, f.signer.public_key())?;
     f.close().await;
     Ok(())
