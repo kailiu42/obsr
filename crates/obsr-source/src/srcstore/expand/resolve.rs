@@ -260,7 +260,7 @@ enum Purpose {
 
 pub(in crate::srcstore) struct ResolvedLink {
     pub(super) local: Node,
-    pub(super) spec: Link,
+    pub(in crate::srcstore) spec: Link,
     pub(super) branch_base: Option<Vec<TreeEntry>>,
 }
 

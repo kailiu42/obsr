@@ -5,7 +5,7 @@ use axum::http::StatusCode;
 use obsr_db::source::packages::{Package, PackageMetaSpec, PackageRepository, PgPackages};
 use obsr_db::source::projects::{PgProjects, Project, ProjectMetaSpec, ProjectRepository};
 use obsr_db::source::revisions::{
-    PgSources, RevisionSelector, SourceRepository, SourceRevision, TreeEntry,
+    PgSources, PseudoEntry, RevisionSelector, SourceRepository, SourceRevision, TreeEntry,
 };
 use obsr_db::source::services::{self, RunSelector, RunState, ServiceRun};
 use obsr_model::service::{ServiceMark, ServiceRunId};
@@ -55,8 +55,16 @@ pub(super) struct Snapshot {
     pub(super) srcmd5: SrcMd5,
     pub(super) xsrcmd5: SrcMd5,
     pub(super) link_target: Option<LinkHop>,
+    pub(super) floating_link_base: Option<FloatingLinkBase>,
     pub(super) entries: Vec<TreeEntry>,
     location: PhysicalLocation,
+}
+
+/// Declared target of a link with no `rev`, together with its exact expanded input tree.
+pub(super) struct FloatingLinkBase {
+    pub(super) project: ProjectName,
+    pub(super) package: PackageName,
+    pub(super) digest: SrcMd5,
 }
 
 struct PhysicalLocation {
@@ -138,6 +146,7 @@ pub(super) async fn read(
     let head = node.head;
     let mut srcmd5 = node.srcmd5.clone();
     let mut link_target = None;
+    let mut floating_link_base = None;
     let (xsrcmd5, location, mut entries) = if view == View::Raw {
         let location = PhysicalLocation {
             project: node.project,
@@ -173,8 +182,30 @@ pub(super) async fn read(
             }
             chain.links.remove(0);
         }
+        let declared_target = chain
+            .links
+            .first()
+            .filter(|_| view == View::Expanded && linkrev.is_some())
+            .filter(|root| root.spec.rev.is_none())
+            .map(|root| {
+                let target_project = root.spec.project.as_ref().unwrap_or(&project).clone();
+                let target_package = root.spec.package.as_ref().map_or_else(
+                    || package.clone(),
+                    |name| PackageName::try_from(name.as_str()).expect("link target was validated"),
+                );
+                (target_project, target_package)
+            });
         let (digest, node, expansion) = expand::materialize(state, chain).await?;
         let entries = expansion.map_err(|_| snapshot_link_error())?;
+        if let Some((project, package)) = declared_target
+            && let Some(md5) = super::plan::marker(&entries, PseudoEntry::Link)
+        {
+            floating_link_base = Some(FloatingLinkBase {
+                project,
+                package,
+                digest: md5.clone().into(),
+            });
+        }
         (
             digest,
             PhysicalLocation {
@@ -199,6 +230,7 @@ pub(super) async fn read(
         xsrcmd5,
         entries,
         link_target,
+        floating_link_base,
         location,
     };
     Ok(Lookup {
