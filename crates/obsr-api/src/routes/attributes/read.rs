@@ -1,7 +1,4 @@
-use std::{
-    borrow::Cow,
-    collections::{BTreeSet, HashMap},
-};
+use std::collections::{BTreeSet, HashMap};
 
 use axum::{
     http::{StatusCode, header::CONTENT_TYPE},
@@ -21,58 +18,18 @@ use obsr_model::{
 };
 use serde::{Serialize, Serializer};
 use sqlx::PgTransaction;
-use url::form_urlencoded;
 
 use crate::error::{ApiError, XML_CONTENT_TYPE};
 
-use super::{db, invalid, load_definition};
-
-#[derive(Default)]
-struct ReadQuery<'query> {
-    revision: Option<Cow<'query, str>>,
-    binary: Option<Cow<'query, str>>,
-    history: bool,
-    with_project: bool,
-    with_default: bool,
-}
-
-impl<'query> ReadQuery<'query> {
-    fn parse(raw: Option<&'query str>) -> Self {
-        let mut query = Self::default();
-        // Rails uses presence here, not the string's numeric or boolean value.
-        for (name, value) in form_urlencoded::parse(raw.unwrap_or_default().as_bytes()) {
-            match name.as_ref() {
-                "rev" => {
-                    query.revision = Some(value);
-                    query.history = true;
-                }
-                "meta" | "view" => query.history = true,
-                "binary" => query.binary = Some(value),
-                "with_project" => query.with_project = true,
-                "with_default" => query.with_default = true,
-                _ => {}
-            }
-        }
-        query
-    }
-}
+use super::{db, instances::ReadQuery, load_definition};
 
 /// Renders the current attributes or returns the original file from metadata history.
 pub(super) async fn show(
     tx: &mut PgTransaction<'_>,
     scope: &Scope,
     key: Option<(&str, &str)>,
-    query: Option<&str>,
+    query: ReadQuery<'_>,
 ) -> Result<Response, ApiError> {
-    let query = ReadQuery::parse(query);
-    if let Some(binary) = query.binary.as_deref() {
-        if binary.chars().any(char::is_control) {
-            return Err(invalid("Invalid binary name"));
-        }
-        if scope.binary.as_deref().is_some_and(|path| path != binary) {
-            return Err(invalid("Binary in query does not match the path"));
-        }
-    }
     let definition = match key {
         Some((namespace, name)) => Some(load_definition(tx, namespace, name).await?),
         None => None,
@@ -85,18 +42,6 @@ pub(super) async fn show(
         return historical(tx, owner, query.revision.as_deref()).await;
     }
 
-    let query_scope;
-    let scope = if let Some(binary) = query.binary
-        && scope.binary.is_none()
-    {
-        query_scope = Scope {
-            binary: Some(binary.into_owned()),
-            ..*scope
-        };
-        &query_scope
-    } else {
-        scope
-    };
     let mut attributes = current(tx, scope).await?;
     // The binary filter applies to both collections; project instances have no binary.
     if query.with_project && scope.package_id.is_some() && scope.binary.is_none() {
