@@ -515,6 +515,16 @@ async fn project_command(
     let command = required(query.cmd.as_deref(), "cmd")?;
     match command {
         "undelete" => restore_project(&state, &subject, &project, &query).await,
+        "deleteifempty" => {
+            let authorized = authorize_delete_project(&state, &subject, &project).await?;
+            let target = authorized.target();
+            state
+                .sources
+                .delete_project_if_empty(target.id, &target.name)
+                .await?;
+            state.authz.invalidate().await;
+            Ok(api_ok())
+        }
         "deletepac" => {
             let package = required(query.package.as_deref(), "package")?
                 .parse()
