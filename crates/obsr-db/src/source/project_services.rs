@@ -5,7 +5,7 @@ use std::future::Future;
 use std::num::TryFromIntError;
 
 use obsr_model::types::{Login, NameError, Rev, Sha256};
-use obsr_model::xml::Services;
+use obsr_model::xml::ProjectServices;
 use sqlx::{PgConnection, PgTransaction};
 use time::OffsetDateTime;
 
@@ -135,7 +135,7 @@ impl ProjectServiceRepository for PgProjectServices {
         definition: NewProjectService<'_>,
     ) -> Result<ProjectServiceRevision, ProjectServiceError> {
         if let Some(bytes) = definition.content {
-            Services::parse(bytes).map_err(|_| ProjectServiceError::InvalidDefinition)?;
+            ProjectServices::parse(bytes).map_err(|_| ProjectServiceError::InvalidDefinition)?;
         }
         sqlx::query_scalar!(
             "SELECT id FROM projects WHERE id = $1 AND deleted_at IS NULL FOR NO KEY UPDATE",

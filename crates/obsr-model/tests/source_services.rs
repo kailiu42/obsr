@@ -227,57 +227,134 @@ fn validates_the_upstream_program_contract_even_for_unselected_modes() {
     }
 }
 
-#[test]
-fn enforces_document_and_combined_plan_limits() {
-    let padding = " ".repeat(MAX_SERVICE_BYTES - "<services/>".len());
-    let mut document = format!("<services/>{padding}");
-    Services::parse(document.as_bytes()).expect("maximum byte length is allowed");
-    document.push(' ');
-    assert!(matches!(
-        Services::parse(document.as_bytes()),
-        Err(ServicesError::DocumentTooLarge)
-    ));
+fn read_frozen_steps(steps: &[ServiceStep]) -> Result<ServicePlan, serde_json::Error> {
+    let json = serde_json::to_string(steps).expect("serialize source service steps");
+    serde_json::from_str(&json)
+}
 
-    let item = "<service name='download_files'/>";
-    let mut entries = item.repeat(MAX_SERVICE_STEPS);
-    let document = format!("<services>{entries}</services>");
-    let plan = Services::parse(document.as_bytes())
-        .expect("maximum steps allowed")
-        .into_plan();
-    entries.push_str(item);
-    assert!(matches!(
-        Services::parse(format!("<services>{entries}</services>").as_bytes()),
-        Err(ServicesError::Plan(ServicePlanError::TooManySteps))
-    ));
-    let mut steps = plan.into_steps();
-    steps.push(step("download_files", ServiceMode::Default, &[]));
-    assert_eq!(ServicePlan::new(steps), Err(ServicePlanError::TooManySteps));
+fn assert_plan_readers(
+    document: &str,
+    steps: Vec<ServiceStep>,
+    expected: Result<(), ServicePlanError>,
+) {
+    let xml = Services::parse(document.as_bytes()).map(Services::into_plan);
+    let frozen = read_frozen_steps(&steps);
+    match expected {
+        Ok(()) => {
+            assert_eq!(xml.expect("readable service XML").steps(), steps);
+            assert_eq!(frozen.expect("readable frozen plan").steps(), steps);
+        }
+        Err(error) => {
+            assert_eq!(xml, Err(ServicesError::Plan(error.clone())));
+            assert!(frozen.is_err(), "frozen plan accepted despite {error}");
+            assert_eq!(ServicePlan::new(steps), Err(error));
+        }
+    }
+}
 
-    let first = "<service name='extract_file'><param name='archive'>source.tar</param>";
-    let files = "<param name='files'>README</param>".repeat(MAX_SERVICE_PARAMS - 1);
-    let document = format!("<services>{first}{files}</service></services>");
-    let mut combined = Services::parse(document.as_bytes())
-        .expect("maximum parameters allowed")
-        .into_plan()
-        .into_steps();
-    combined.push(step(
-        "set_version",
-        ServiceMode::BuildTime,
-        &[("version", "1")],
-    ));
+fn assert_xml_document_byte_limit(author: &str) {
+    let plan = ServicePlan::new(vec![step(
+        "download_files",
+        ServiceMode::Default,
+        &[("changesauthor", author)],
+    )])
+    .expect("valid plan");
+    let mut document = to_xml(&plan).expect("valid XML").into_bytes();
+    document.reserve_exact(MAX_SERVICE_BYTES + 1 - document.len());
+    document.resize(MAX_SERVICE_BYTES - 1, b' ');
+    for bytes in [MAX_SERVICE_BYTES - 1, MAX_SERVICE_BYTES] {
+        let parsed = Services::parse(&document).expect("readable XML at or below byte limit");
+        assert_eq!(parsed.plan(), &plan, "{bytes}-byte document");
+        document.push(b' ');
+    }
     assert_eq!(
-        ServicePlan::new(combined),
-        Err(ServicePlanError::TooManyParameters)
+        Services::parse(&document),
+        Err(ServicesError::DocumentTooLarge)
     );
-    // The overflow case must still be otherwise structurally valid.
-    let document = format!(
-        "<services>{first}{files}</service>\
-        <service name='set_version'><param name='version'>1</param></service></services>"
+}
+
+const EMPTY_DOWNLOAD: &str = "<service name='download_files'/>";
+
+fn assert_service_count_limit(split: usize) {
+    for (count, expected) in [
+        (MAX_SERVICE_STEPS - 1, Ok(())),
+        (MAX_SERVICE_STEPS, Ok(())),
+        (MAX_SERVICE_STEPS + 1, Err(ServicePlanError::TooManySteps)),
+    ] {
+        let document = format!(
+            "<services>{}{}</services>",
+            EMPTY_DOWNLOAD.repeat(split),
+            "<service name='set_version' mode='manual'/>".repeat(count - split)
+        );
+        let mut steps = vec![step("download_files", ServiceMode::Default, &[]); split];
+        steps.resize(count, step("set_version", ServiceMode::Manual, &[]));
+        assert_plan_readers(&document, steps, expected);
+    }
+}
+
+fn assert_total_parameter_limit(first_count: usize) {
+    const START: &str = "<service name='extract_file'><param name='archive'>source.tar</param>";
+    const FILE: &str = "<param name='files'>README</param>";
+    let first_files = FILE.repeat(first_count - 1);
+    for (total, expected) in [
+        (MAX_SERVICE_PARAMS - 1, Ok(())),
+        (MAX_SERVICE_PARAMS, Ok(())),
+        (
+            MAX_SERVICE_PARAMS + 1,
+            Err(ServicePlanError::TooManyParameters),
+        ),
+    ] {
+        let second_count = total - first_count;
+        let document = format!(
+            "<services>{START}{first_files}</service>{START}{}</service></services>",
+            FILE.repeat(second_count - 1)
+        );
+        let steps = [first_count, second_count]
+            .into_iter()
+            .map(|count| {
+                let mut service = step(
+                    "extract_file",
+                    ServiceMode::Default,
+                    &[("archive", "source.tar")],
+                );
+                service.params.resize(
+                    count,
+                    ServiceParam {
+                        name: "files".to_owned(),
+                        value: "README".to_owned(),
+                    },
+                );
+                service
+            })
+            .collect();
+        assert_plan_readers(&document, steps, expected);
+    }
+}
+
+#[test]
+fn enforces_combined_plan_text_byte_limit() {
+    let mut steps = vec![
+        step(
+            "download_files",
+            ServiceMode::Default,
+            &[("changesauthor", "a")],
+        );
+        2
+    ];
+    let value_bytes = MAX_SERVICE_BYTES - 2 * ("download_files".len() + "changesauthor".len());
+    steps[0].params[0].value = "a".repeat(value_bytes / 2);
+    steps[1].params[0].value = "b".repeat(value_bytes - value_bytes / 2 - 1);
+    for bytes in [MAX_SERVICE_BYTES - 1, MAX_SERVICE_BYTES] {
+        let frozen =
+            read_frozen_steps(&steps).expect("readable frozen plan at or below byte limit");
+        assert_eq!(frozen.steps(), steps, "{bytes} bytes of combined text");
+        steps[1].params[0].value.push('b');
+    }
+    assert!(
+        read_frozen_steps(&steps).is_err(),
+        "accepted frozen plan above combined text limit"
     );
-    assert!(matches!(
-        Services::parse(document.as_bytes()),
-        Err(ServicesError::Plan(ServicePlanError::TooManyParameters))
-    ));
+    assert_eq!(ServicePlan::new(steps), Err(ServicePlanError::TooMuchText));
 }
 
 #[test]
@@ -297,15 +374,6 @@ fn json_deserialization_cannot_bypass_plan_validation() {
         assert!(!message.contains("hidden"));
         assert!(!message.contains("123456"));
     }
-    let oversized_text = "a".repeat(MAX_SERVICE_BYTES);
-    let steps = vec![step(
-        "download_files",
-        ServiceMode::Default,
-        &[("changesauthor", &oversized_text)],
-    )];
-    let json = serde_json::to_string(&steps).expect("JSON encoding");
-    assert!(serde_json::from_str::<ServicePlan>(&json).is_err());
-    assert_eq!(ServicePlan::new(steps), Err(ServicePlanError::TooMuchText));
 }
 
 #[test]
@@ -349,7 +417,88 @@ const MATRIX: [(&str, [bool; 7]); 7] = [
     ),
 ];
 
+// Each case parses two full-size documents. Vary the split between valid
+// steps, but always exercise all three points around every limit.
 proptest! {
+    #![proptest_config(proptest::test_runner::Config::with_cases(8))]
+    #[test]
+    fn bounds_apply_to_the_whole_definition(
+        author in "Zoë[a-z]{1,24}",
+        split in 1..MAX_SERVICE_STEPS - 1,
+        first_count in 2..MAX_SERVICE_PARAMS - 2,
+    ) {
+        assert_xml_document_byte_limit(&author);
+        assert_service_count_limit(split);
+        assert_total_parameter_limit(first_count);
+    }
+}
+
+proptest! {
+    #[test]
+    fn rejects_one_invalid_mutation_of_a_valid_plan(
+        before in 0..4usize,
+        after in 0..4usize,
+        member in "dir/[a-z]{1,8}",
+        mutation in 0..5,
+    ) {
+        let mut steps = vec![step("download_files", ServiceMode::Default, &[]); before + after + 1];
+        steps[before] = if mutation == 0 {
+            step("download_files", ServiceMode::Disabled, &[])
+        } else {
+            step(
+                "extract_file",
+                ServiceMode::Disabled,
+                &[("archive", "source.tar"), ("files", &member)],
+            )
+        };
+        let mut steps = ServicePlan::new(steps).expect("valid generated plan").into_steps();
+        let target = &mut steps[before];
+        let source = match mutation {
+            0 => {
+                target.name = "tar_scm".parse().expect("syntactically valid service name");
+                ServiceParameterError::UnsupportedProgram
+            }
+            1 => {
+                target.params.push(ServiceParam {
+                    name: "outdir".to_owned(),
+                    value: member,
+                });
+                ServiceParameterError::UnknownParameter { position: 3 }
+            }
+            2 => {
+                target.params[1].value.insert_str(0, "../");
+                ServiceParameterError::InvalidValue { position: 2, name: "files" }
+            }
+            3 => {
+                target.params.push(target.params[0].clone());
+                ServiceParameterError::Duplicate { position: 3, name: "archive" }
+            }
+            _ => {
+                target.params.remove(0);
+                ServiceParameterError::Missing { name: "archive" }
+            }
+        };
+        let error = ServicePlanError::Step {
+            position: before + 1,
+            service: target.name.clone(),
+            source,
+        };
+
+        // Encode the mutated invocation directly: to_xml only accepts validated plans.
+        let mut document = format!(
+            "<services>{}<service name='{}' mode='disabled'>",
+            EMPTY_DOWNLOAD.repeat(before),
+            target.name
+        );
+        for param in &target.params {
+            write!(document, "<param name='{}'>{}</param>", param.name, param.value)
+                .expect("writing to String");
+        }
+        write!(document, "</service>{}</services>", EMPTY_DOWNLOAD.repeat(after))
+            .expect("writing to String");
+        assert_plan_readers(&document, steps, Err(error));
+    }
+
     #[test]
     fn selection_preserves_order_across_mixed_mode_plans(
         modes in proptest::collection::vec(0..MATRIX.len(), 0..16),

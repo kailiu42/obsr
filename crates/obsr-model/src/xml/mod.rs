@@ -51,7 +51,7 @@ pub use project::ProjectMeta;
 pub use published::{PublishedPath, PublishedRepoStatus};
 pub use result::{BuildRepoStatus, BuildStatus, ResultList};
 pub use revision::RevisionList;
-pub use services::{Services, ServicesError};
+pub use services::{ProjectServiceLink, ProjectServices, Services, ServicesError};
 pub use status::ApiStatus;
 pub use wire_value::WireValue;
 pub use worker::WorkerStatus;
