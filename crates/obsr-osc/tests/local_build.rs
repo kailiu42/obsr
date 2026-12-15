@@ -1,7 +1,9 @@
 #![cfg(unix)]
 
 use std::fs;
+use std::io::Write as _;
 use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::Path;
 use std::process::{Output, Stdio};
 use std::time::Duration;
 
@@ -20,6 +22,17 @@ const BUILDINFO: &[u8] = br#"<buildinfo project="P" repository="standard" packag
 const RPM: &[u8] = include_bytes!(
     "../../obsr-compat-qa/scenarios/p2/data/osc-build/fixtures/compat-filesystem-1-1.noarch.rpm"
 );
+const DEB: &[u8] = include_bytes!("../../obsr-repostore/tests/data/fixture.deb");
+const ARCH_ANY: &[u8] = include_bytes!("../../obsr-repostore/tests/data/fixture-split.pkg.tar.zst");
+const ARCH_XZ: &[u8] = include_bytes!("../../obsr-repostore/tests/data/fixture-2.pkg.tar.xz");
+const ARCH_GZ: &[u8] = include_bytes!("../../obsr-repostore/tests/data/fixture-1.pkg.tar.gz");
+const DSC: &[u8] = include_bytes!("fixtures/multiformat/pkg.dsc");
+const DEB_CONFIG: &[u8] = include_bytes!("fixtures/multiformat/debian.config");
+const DEB_ALIAS_CONFIG: &[u8] = include_bytes!("fixtures/multiformat/debian-alias.config");
+const DEB_INFO: &[u8] = include_bytes!("fixtures/multiformat/debian-buildinfo.xml");
+const PKGBUILD: &[u8] = include_bytes!("fixtures/multiformat/PKGBUILD");
+const ARCH_CONFIG: &[u8] = include_bytes!("fixtures/multiformat/arch.config");
+const ARCH_INFO: &[u8] = include_bytes!("fixtures/multiformat/arch-buildinfo.xml");
 const BUILDER: &str = r#"#!/bin/sh
 set -eu
 printf '%s\n' "$@" > "$CAPTURE/argv"
@@ -86,6 +99,336 @@ fn assert_exit(output: &Output, code: i32) {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+// A minimal native Debian binary with an all-architecture control file,
+// repacked from the existing widget fixture with its original data member.
+fn deb_all() -> Vec<u8> {
+    include_str!("fixtures/multiformat/widget-common_1_all.deb.hex")
+        .lines()
+        .flat_map(|line| line.as_bytes().as_chunks::<2>().0)
+        .map(|pair| {
+            u8::from_str_radix(str::from_utf8(pair).expect("ASCII hex"), 16)
+                .expect("Debian fixture is hex")
+        })
+        .collect()
+}
+
+fn cpio(members: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut archive = Vec::new();
+    for (name, contents) in members
+        .iter()
+        .copied()
+        .chain(std::iter::once(("TRAILER!!!", &[][..])))
+    {
+        let size = contents.len();
+        let namesize = name.len() + 1;
+        write!(
+            archive,
+            "07070100000000000081a400000000000000000000000100000000{size:08x}00000000000000000000000000000000{namesize:08x}00000000{name}\0",
+        )
+        .expect("memory buffer");
+        archive.resize(archive.len().next_multiple_of(4), 0);
+        archive.extend_from_slice(contents);
+        archive.resize(archive.len().next_multiple_of(4), 0);
+    }
+    archive
+}
+
+fn prep_steps(config: &[u8], info: &[u8], recipe: &[u8]) -> [ScriptedStep; 2] {
+    [
+        ScriptedStep::new("GET", "/build/P/standard/_buildconfig", 200, config),
+        ScriptedStep::new("POST", "/build/P/standard/x86_64/pkg/_buildinfo", 200, info)
+            .with_body(recipe, false),
+    ]
+}
+
+fn assert_executor(dir: &TempDir, recipe: &str, config: &[u8]) -> Result<String> {
+    let cwd = dir.path().canonicalize()?;
+    let argv = fs::read_to_string(cwd.join("argv"))?;
+    assert!(argv.ends_with(&format!("{}/{recipe}\n", cwd.display())));
+    for flag in [
+        format!("--root={}/roots/standard-x86_64", cwd.display()),
+        "--arch=x86_64".to_owned(),
+    ] {
+        assert!(argv.lines().any(|arg| arg == flag), "{argv}");
+    }
+    for flag in ["--dist=", "--rpmlist="] {
+        assert!(argv.lines().any(|arg| arg.starts_with(flag)), "{argv}");
+    }
+    assert_eq!(fs::read(cwd.join("dist"))?, config);
+    Ok(fs::read_to_string(cwd.join("rpmlist"))?)
+}
+
+fn assert_downloads<'a>(
+    entries: &'a str,
+    expected: &[(&str, &str, &[u8])],
+) -> Result<Vec<&'a Path>> {
+    let mut paths = Vec::new();
+    for (line, &(name, filename, bytes)) in entries.lines().zip(expected) {
+        let path = Path::new(line.strip_prefix(name).context("rpmlist name and order")?);
+        assert!(path.is_absolute(), "{line}");
+        assert_eq!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some(filename)
+        );
+        assert_eq!(fs::read(path)?, bytes, "{line}");
+        paths.push(path);
+    }
+    assert_eq!(paths.len(), expected.len(), "{entries}");
+    Ok(paths)
+}
+
+#[tokio::test]
+async fn debian_resolves_epoch_all_and_cross_repository_inputs_then_rebuilds_offline() -> Result<()>
+{
+    let all = deb_all();
+    // concat_configs_for_arches appends a canonical Type: dsc override to the
+    // effective configuration while retaining the original Type: deb directive.
+    for config in [DEB_CONFIG, DEB_ALIAS_CONFIG] {
+        let steps = [
+            ScriptedStep::new("GET", "/build/P/standard/_buildconfig", 200, config),
+            ScriptedStep::new(
+                "POST",
+                "/build/P/standard/x86_64/pkg/_buildinfo",
+                200,
+                DEB_INFO,
+            )
+            .with_body(DSC, false),
+        ];
+        let server = ScriptedServer::start(
+            steps.into_iter().chain(prep_steps(config, DEB_INFO, DSC)).chain([
+                ScriptedStep::new("GET", "/build/Deps/R/x86_64/_repository?view=cpio&binary=obsr-fixture-deb&binary=widget-common", 200,
+                    cpio(&[("widget-common.deb", &all), ("obsr-fixture-deb.deb", DEB)])),
+                ScriptedStep::new("GET", "/build/Alt/R/aarch64/_repository?view=cpio&binary=widget-common", 200,
+                    cpio(&[("widget-common.deb", &all)])),
+                ScriptedStep::new("GET", "/build/Alt/R/x86_64/_repository?view=cpio&binary=widget-common", 200,
+                    cpio(&[("widget-common.deb", &all)])),
+            ]),
+        )
+        .await;
+        let dir = setup(&server)?;
+        fs::remove_file(dir.path().join("pkg.spec"))?;
+        fs::write(dir.path().join("pkg.dsc"), DSC)?;
+        let output = command(&dir, &["buildconfig", "standard"]).output().await?;
+        assert_exit(&output, 0);
+        assert_eq!(output.stdout, config);
+        assert!(output.stderr.is_empty());
+        let output = command(&dir, &["buildinfo", "standard", "x86_64", "pkg.dsc"])
+            .output()
+            .await?;
+        assert_exit(&output, 0);
+        assert_eq!(output.stdout, DEB_INFO);
+        assert!(output.stderr.is_empty());
+
+        let output = command(&dir, &["build", "standard", "x86_64"])
+            .output()
+            .await?;
+        assert_exit(&output, 0);
+        assert!(output.stdout.is_empty() && output.stderr.is_empty());
+        let list = assert_executor(&dir, "pkg.dsc", config)?;
+        let (entries, flags) = list.split_once("preinstall: ").expect("rpmlist flags");
+        let paths = assert_downloads(
+            entries,
+            &[
+                (
+                    "obsr-fixture-deb ",
+                    "obsr-fixture-deb_2.0~rc1-3_amd64.deb",
+                    DEB,
+                ),
+                ("widget-common ", "widget-common_1_all.deb", &all),
+                ("widget-common ", "widget-common_1_all.deb", &all),
+                ("sysroot: widget-common ", "widget-common_1_all.deb", &all),
+            ],
+        )?;
+        assert_eq!(entries.lines().count(), 4);
+        assert_ne!(paths[1], paths[2], "different source projects");
+        assert_ne!(paths[2], paths[3], "different repository architectures");
+        assert_eq!(
+            flags,
+            "obsr-fixture-deb\nvminstall: widget-common\nrunscripts: obsr-fixture-deb\nnoinstall: widget-common\ninstallonly: widget-common\n",
+        );
+
+        fs::remove_file(dir.path().join("argv"))?;
+        let output = command(&dir, &["build", "--offline"]).output().await?;
+        assert_exit(&output, 0);
+        assert_eq!(assert_executor(&dir, "pkg.dsc", config)?, list);
+
+        fs::remove_file(dir.path().join("argv"))?;
+        // Only alter data.tar.gz, leaving the compressed control header unchanged.
+        let mut damaged = DEB.to_vec();
+        let last = damaged.len() - 4;
+        damaged[last] ^= 1;
+        fs::write(paths[0], &damaged)?;
+        let output = command(&dir, &["build", "--offline"]).output().await?;
+        assert_exit(&output, 1);
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            error.contains("obsr-fixture-deb") && error.contains("SHA-256"),
+            "{error}"
+        );
+        assert!(!dir.path().join("argv").exists());
+        server
+            .verify()
+            .expect("offline hits and corruption sent no requests");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn arch_prefers_the_configured_recipe_and_preserves_actual_package_suffixes() -> Result<()> {
+    let exact = "obsr-fixture-arch-1.9-1-x86_64.pkg.tar.gz";
+    let next_info =
+        str::from_utf8(ARCH_INFO)?.replacen(r#"version="1.10""#, r#"version="1.11""#, 1);
+    let server = ScriptedServer::start(
+        prep_steps(ARCH_CONFIG, ARCH_INFO, PKGBUILD)
+            .into_iter()
+            .chain([
+                ScriptedStep::new(
+                    "GET",
+                    "/build/Deps/R/x86_64/_repository?view=cpio&binary=obsr-fixture-split&binary=obsr-fixture-arch",
+                    200,
+                    cpio(&[("obsr-fixture-arch.pkg.tar.xz", ARCH_XZ), ("obsr-fixture-split.pkg.tar.zst", ARCH_ANY)]),
+                ),
+                ScriptedStep::new(
+                    "GET",
+                    &format!("/build/Other/R/x86_64/arch-header-base?view=cpio&binary={exact}"),
+                    200,
+                    cpio(&[(exact, ARCH_GZ)]),
+                ),
+            ])
+            .chain(prep_steps(ARCH_CONFIG, next_info.as_bytes(), PKGBUILD))
+            .chain([ScriptedStep::new(
+                "GET",
+                "/build/Deps/R/x86_64/_repository?view=cpio&binary=obsr-fixture-split",
+                404,
+                b"no longer present",
+            )]),
+    )
+    .await;
+    let dir = setup(&server)?; // Deliberately also contains pkg.spec.
+    fs::write(dir.path().join("PKGBUILD"), PKGBUILD)?;
+    fs::write(dir.path().join("pkg.dsc"), DSC)?;
+    let output = command(&dir, &["build", "standard", "x86_64"])
+        .output()
+        .await?;
+    assert_exit(&output, 0);
+    let list = assert_executor(&dir, "PKGBUILD", ARCH_CONFIG)?;
+    let (entries, flags) = list.split_once("preinstall: ").expect("rpmlist flags");
+    let paths = assert_downloads(
+        entries,
+        &[
+            (
+                "obsr-fixture-split ",
+                "obsr-fixture-split-1.10-2-any.pkg.tar.zst",
+                ARCH_ANY,
+            ),
+            (
+                "obsr-fixture-arch ",
+                "obsr-fixture-arch-1.10-2-x86_64.pkg.tar.xz",
+                ARCH_XZ,
+            ),
+            ("obsr-fixture-arch ", exact, ARCH_GZ),
+        ],
+    )?;
+    assert_eq!(entries.lines().count(), 3);
+    assert_eq!(flags, "obsr-fixture-split\nvminstall: \nrunscripts: \n");
+
+    fs::remove_file(dir.path().join("argv"))?;
+    let output = command(&dir, &["build", "standard", "x86_64"])
+        .output()
+        .await?;
+    assert_exit(&output, 1);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("404"));
+    assert!(!dir.path().join("argv").exists());
+
+    let output = command(&dir, &["build", "--offline"]).output().await?;
+    assert_exit(&output, 0);
+    assert_eq!(assert_executor(&dir, "PKGBUILD", ARCH_CONFIG)?, list);
+
+    fs::remove_file(dir.path().join("argv"))?;
+    fs::write(dir.path().join("PKGBUILD"), b"pkgname=other\npkgver=2\n")?;
+    let output = command(&dir, &["build", "--offline"]).output().await?;
+    assert_exit(&output, 1);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--offline"));
+    assert!(!dir.path().join("argv").exists());
+    fs::write(dir.path().join("PKGBUILD"), PKGBUILD)?;
+
+    fs::remove_file(paths[0])?;
+    let output = command(&dir, &["build", "--offline"]).output().await?;
+    assert_exit(&output, 1);
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("--offline") && error.contains("obsr-fixture-split"),
+        "{error}"
+    );
+    assert!(!dir.path().join("argv").exists());
+    server.verify().expect("no HTTP in offline mode");
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejected_dependency_archives_never_start_the_executor_or_create_an_offline_snapshot()
+-> Result<()> {
+    let info = br#"<buildinfo><arch>x86_64</arch><bdep name="obsr-fixture-deb" epoch="1" version="2.0~rc1" release="3" arch="amd64" project="Deps" repository="R" hdrmd5="9f7c69aeb22f5a1affa8b7a91c890549"/></buildinfo>"#;
+    let archive = cpio(&[("obsr-fixture-deb.deb", DEB)]);
+    let all = deb_all();
+    for (status, body) in [
+        (403, b"forbidden".to_vec()),
+        (404, b"not found".to_vec()),
+        (200, archive[..archive.len() - 1].to_vec()),
+        (
+            200,
+            cpio(&[
+                ("obsr-fixture-deb.deb", DEB),
+                (".errors", b"missing other binary\n"),
+            ]),
+        ),
+        (200, cpio(&[])),
+        (
+            200,
+            cpio(&[("obsr-fixture-deb.deb", DEB), ("obsr-fixture-deb.deb", DEB)]),
+        ),
+        (200, cpio(&[("other.deb", DEB)])),
+        (200, cpio(&[("obsr-fixture-deb.deb", &all)])),
+    ] {
+        let server = ScriptedServer::start(prep_steps(DEB_CONFIG, info, DSC).into_iter().chain([
+            ScriptedStep::new(
+                "GET",
+                "/build/Deps/R/x86_64/_repository?view=cpio&binary=obsr-fixture-deb",
+                status,
+                body,
+            ),
+        ]))
+        .await;
+        let dir = setup(&server)?;
+        fs::write(dir.path().join("pkg.dsc"), DSC)?;
+        let args = ["build", "standard", "x86_64", "pkg.dsc"];
+        let output = command(&dir, &args).output().await?;
+        assert_exit(&output, 1);
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("Deps/R/x86_64/_repository"), "{error}");
+        if status != 200 {
+            assert!(error.contains(&status.to_string()), "{error}");
+        }
+        assert!(!dir.path().join("argv").exists());
+
+        let output = command(
+            &dir,
+            &["build", "--offline", "standard", "x86_64", "pkg.dsc"],
+        )
+        .output()
+        .await?;
+        assert_exit(&output, 1);
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            error.contains("--offline") && error.contains("buildinfo"),
+            "{error}"
+        );
+        assert!(!dir.path().join("argv").exists());
+        server.verify().expect("do not retry other sources");
+    }
+    Ok(())
 }
 
 #[tokio::test]

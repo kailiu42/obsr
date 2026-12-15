@@ -651,16 +651,191 @@ async fn buildinfo_upload_keeps_the_recipe_first_and_respects_its_directory() {
 }
 
 #[tokio::test]
-async fn buildinfo_does_not_retry_with_remote_sources_for_unsupported_local_recipe() {
+async fn buildinfo_posts_unambiguous_debian_and_arch_recipes_as_plain_bytes() {
+    let xml = b"<buildinfo/>";
+    for (filename, recipe) in [
+        ("pkg.dsc", b"Format: 3.0 (native)\nSource: pkg\n".as_slice()),
+        ("PKGBUILD", b"pkgname=pkg\npkgver=1\npkgrel=1\n"),
+    ] {
+        let server = ScriptedServer::start([ScriptedStep::new(
+            "POST",
+            "/build/P/repo/x86_64/pkg/_buildinfo",
+            200,
+            xml,
+        )
+        .with_body(recipe, false)])
+        .await;
+        let dir = setup(&server, "");
+        package_checkout(&dir, &server);
+        fs::write(dir.path().join(filename), recipe).expect("write local recipe");
+        let output = invoke(&server, &dir, &["buildinfo", "repo", "x86_64"]).await;
+        assert_output(&output, 0, xml, b"");
+    }
+}
+
+#[tokio::test]
+async fn buildinfo_architecture_specific_type_precedes_debian_filename_preferences() {
+    let selected = b"Format: 3.0 (native)\nSource: qualified\n";
+    let xml = b"<buildinfo/>";
+    let config = b"Type: spec\n%define description dsc\n%ifarch x86_64\nType: %{description}\n%endif\nMacros:\nType: arch\n:Macros\n";
+    let server = ScriptedServer::start([
+        get("/build/P/repo/_buildconfig", config),
+        ScriptedStep::new("POST", "/build/P/repo/x86_64/pkg/_buildinfo", 200, xml)
+            .with_body(selected, false),
+    ])
+    .await;
+    let dir = setup(&server, "");
+    package_checkout(&dir, &server);
+    for (name, data) in [
+        ("pkg.spec", b"Name: wrong-family\n".as_slice()),
+        ("pkg.dsc", b"Source: unqualified\n"),
+        ("pkg-repo.dsc", selected),
+        ("PKGBUILD", b"pkgname=wrong-family\n"),
+    ] {
+        fs::write(dir.path().join(name), data).expect("write local recipe");
+    }
+    let output = invoke(&server, &dir, &["buildinfo", "repo", "x86_64"]).await;
+    assert_output(&output, 0, xml, b"");
+}
+
+#[tokio::test]
+async fn buildinfo_uploads_the_explicit_recipe_instead_of_selecting_a_candidate() {
+    let recipe = b"Source: explicit\n";
+    let xml = b"<buildinfo/>";
+    let server = ScriptedServer::start([ScriptedStep::new(
+        "POST",
+        "/build/P/repo/x86_64/pkg/_buildinfo",
+        200,
+        xml,
+    )
+    .with_body(recipe, false)])
+    .await;
+    let dir = setup(&server, "");
+    package_checkout(&dir, &server);
+    fs::write(dir.path().join("pkg.spec"), "Name: pkg\n").expect("write RPM recipe");
+    fs::write(dir.path().join("pkg-repo.dsc"), "Source: preferred-name\n")
+        .expect("write preferred automatic recipe");
+    fs::write(dir.path().join("explicit.dsc"), recipe).expect("write explicit recipe");
+    let output = invoke(
+        &server,
+        &dir,
+        &["buildinfo", "repo", "x86_64", "explicit.dsc"],
+    )
+    .await;
+    assert_output(&output, 0, xml, b"");
+}
+
+#[tokio::test]
+async fn buildinfo_does_not_fall_back_when_mixed_recipes_cannot_be_resolved() {
+    for (config, diagnostic) in [
+        ("Type: dsc\nBinarytype: rpm\n", "conflicting Binarytype"),
+        ("Type: arch\n", "buildconfig selects PKGBUILD"),
+        ("Type: dsc\n", "multiple build recipes found: a.dsc, b.dsc"),
+        ("Type: %{undefined}\n", "cannot resolve effective Type"),
+    ] {
+        let server = ScriptedServer::start([get("/build/P/repo/_buildconfig", config)]).await;
+        let dir = setup(&server, "");
+        package_checkout(&dir, &server);
+        for (name, text) in [
+            ("a.dsc", "Source: a\n"),
+            ("b.dsc", "Source: b\n"),
+            ("pkg.spec", "Name: pkg\n"),
+        ] {
+            fs::write(dir.path().join(name), text).expect("write local recipe");
+        }
+        let output = invoke(&server, &dir, &["buildinfo", "repo", "x86_64"]).await;
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(diagnostic),
+            "{output:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn buildinfo_uploads_dsc_first_with_only_its_present_named_sources() {
+    let recipe = b"Format: 3.0 (quilt)\nSource: pkg\nFiles:\n 9e9e 5 pkg_1.orig.tar.gz\n 7a7a 3 absent.debian.tar.xz\nChecksums-Sha256:\n 9f9f 5 pkg_1.orig.tar.gz\n 7b7b 4 pkg_1.debian.tar.xz\n";
+    let archive = newc_upload(&[
+        ("pkg.dsc", recipe),
+        ("pkg_1.debian.tar.xz", b"diff"),
+        ("pkg_1.orig.tar.gz", b"hello"),
+    ]);
+    let xml = b"<buildinfo/>";
+    let server = ScriptedServer::start([ScriptedStep::new(
+        "POST",
+        "/build/P/repo/x86_64/pkg/_buildinfo",
+        200,
+        xml,
+    )
+    .with_body(archive, false)])
+    .await;
+    let dir = setup(&server, "");
+    package_checkout(&dir, &server);
+    for (name, data) in [
+        ("pkg.dsc", recipe.as_slice()),
+        ("pkg_1.debian.tar.xz", b"diff"),
+        ("pkg_1.orig.tar.gz", b"hello"),
+        ("unrelated.tar.gz", b"don't upload"),
+    ] {
+        fs::write(dir.path().join(name), data).expect("write local source");
+    }
+    let output = invoke(&server, &dir, &["buildinfo", "repo", "x86_64"]).await;
+    assert_output(&output, 0, xml, b"");
+}
+
+fn newc_upload(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut archive = Vec::new();
+    for &(name, data) in files.iter().chain(&[("TRAILER!!!", b"".as_slice())]) {
+        let head = concat!(
+            "070701", "00000000", "000081A4", "00000000", "00000000", "00000000", "00000000"
+        );
+        archive.extend_from_slice(head.as_bytes());
+        let fields = format!(
+            "{:08X}00000000000000000000000000000000{:08X}00000000",
+            data.len(),
+            name.len() + 1,
+        );
+        archive.extend_from_slice(fields.as_bytes());
+        archive.extend_from_slice(name.as_bytes());
+        archive.resize((archive.len() + 1).next_multiple_of(4), 0);
+        archive.extend_from_slice(data);
+        archive.resize(archive.len().next_multiple_of(4), 0);
+    }
+    archive.resize(archive.len().next_multiple_of(512), 0);
+    archive
+}
+
+#[tokio::test]
+async fn buildinfo_rejects_paths_in_dsc_checksum_entries() {
     let server = ScriptedServer::start([]).await;
     let dir = setup(&server, "");
     package_checkout(&dir, &server);
-    fs::write(dir.path().join("pkg.dsc"), "Format: 3.0 (native)\n").expect("write local recipe");
+    fs::write(
+        dir.path().join("pkg.dsc"),
+        "Source: pkg\nChecksums-Sha256:\n abab 1 ../outside.tar.gz\n",
+    )
+    .expect("write unsafe .dsc");
     let output = invoke(&server, &dir, &["buildinfo", "repo", "x86_64"]).await;
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("only .spec is supported"),
+        String::from_utf8_lossy(&output.stderr).contains("invalid buildinfo archive member name"),
+        "{output:?}"
+    );
+}
+
+#[tokio::test]
+async fn buildinfo_does_not_retry_with_remote_sources_for_unsupported_local_recipe() {
+    let server = ScriptedServer::start([]).await;
+    let dir = setup(&server, "");
+    package_checkout(&dir, &server);
+    fs::write(dir.path().join("APKBUILD"), "pkgname=pkg\n").expect("write local recipe");
+    let output = invoke(&server, &dir, &["buildinfo", "repo", "x86_64"]).await;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("unsupported build recipe"),
         "{output:?}"
     );
 }

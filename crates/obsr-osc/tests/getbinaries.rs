@@ -256,6 +256,92 @@ async fn short_download_leaves_the_previous_file_intact() {
 }
 
 #[tokio::test]
+async fn exact_multiformat_downloads_preserve_file_names_and_bytes() {
+    let listing = br#"<binarylist>
+        <binary filename="pkg.dsc"/>
+        <binary filename="pkg_1.0.tar.xz"/>
+        <binary filename="pkg-dbgsym_1.0_amd64.ddeb"/>
+        <binary filename="widget-debug-1-1-x86_64.pkg.tar.zst"/>
+        <binary filename="widget-debug-1-1-x86_64.pkg.tar.zst.sig"/>
+    </binarylist>"#;
+    let files: [(&str, &[u8]); 5] = [
+        ("pkg.dsc", include_bytes!("fixtures/multiformat/pkg.dsc")),
+        (
+            "pkg_1.0.tar.xz",
+            include_bytes!("../../obsr-repostore/tests/data/fixture-2.pkg.tar.xz"),
+        ),
+        (
+            "pkg-dbgsym_1.0_amd64.ddeb",
+            include_bytes!("../../obsr-repostore/tests/data/widget-dbgsym_1_amd64.deb"),
+        ),
+        (
+            "widget-debug-1-1-x86_64.pkg.tar.zst",
+            include_bytes!("../../obsr-repostore/tests/data/widget-debug-1-1-x86_64.pkg.tar.zst"),
+        ),
+        (
+            "widget-debug-1-1-x86_64.pkg.tar.zst.sig",
+            &[0x88, 0x00, 0xfe, 0x0a],
+        ),
+    ];
+    for (name, bytes) in files {
+        let server = ScriptedServer::start([
+            get("/build/P/repo/x86_64/pkg", listing),
+            get(&format!("/build/P/repo/x86_64/pkg/{name}"), bytes),
+        ])
+        .await;
+        let dir = tempfile::tempdir().expect("test directory");
+        let output = invoke(&server, &dir, &["P", "pkg", "repo", "x86_64", name]).await;
+        assert_eq!(output.status.code(), Some(0), "{:?}", output.stderr);
+        assert_eq!(output.stdout, b"Creating directory \"binaries\"\n");
+        assert_eq!(output.stderr, format!("{name}\n").as_bytes());
+        let destination = dir.path().join("binaries");
+        assert_eq!(
+            fs::read(destination.join(name)).expect("requested artifact"),
+            bytes
+        );
+        assert_eq!(
+            fs::read_dir(destination).expect("binary directory").count(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_rejected_or_short_detached_signature_keeps_the_previous_download() {
+    let name = "widget-1-1-x86_64.pkg.tar.zst.sig";
+    let listing = format!(r#"<binarylist><binary filename="{name}" size="4"/></binarylist>"#);
+    for status in [200, 403, 404] {
+        let server = ScriptedServer::start([
+            get("/build/P/repo/x86_64/pkg", &listing),
+            ScriptedStep::new(
+                "GET",
+                &format!("/build/P/repo/x86_64/pkg/{name}"),
+                status,
+                [0xff, 0],
+            ),
+        ])
+        .await;
+        let dir = tempfile::tempdir().expect("test directory");
+        let dest = dir.path().join("binaries");
+        fs::create_dir(&dest).expect("binary directory");
+        let file = dest.join(name);
+        let previous = [0x00, 0x01, 0xfe, 0xff];
+        fs::write(&file, previous).expect("previous signature");
+        let output = invoke(&server, &dir, &["-q", "P", "pkg", "repo", "x86_64", name]).await;
+        assert_eq!(output.status.code(), Some(1));
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains(name), "{error}");
+        if status == 200 {
+            assert!(error.contains("size mismatch"), "{error}");
+        } else {
+            assert!(error.contains(&status.to_string()), "{error}");
+        }
+        assert_eq!(fs::read(file).expect("previous signature"), previous);
+        assert_eq!(fs::read_dir(dest).expect("binary directory").count(), 1);
+    }
+}
+
+#[tokio::test]
 async fn rejects_an_escaping_filename_in_a_binary_listing() {
     let server = ScriptedServer::start([get(
         "/build/P/repo/x86_64/pkg",

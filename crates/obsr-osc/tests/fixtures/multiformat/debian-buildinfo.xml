@@ -1,0 +1,7 @@
+<buildinfo project="P" repository="standard" package="pkg">
+  <arch>x86_64</arch><crossarch>aarch64</crossarch>
+  <bdep name="obsr-fixture-deb" epoch="1" version="2.0~rc1" release="3" arch="amd64" repoarch="x86_64" project="Deps" repository="R" hdrmd5="9f7c69aeb22f5a1affa8b7a91c890549" preinstall="1" runscripts="1"/>
+  <bdep name="widget-common" version="1" arch="all" repoarch="x86_64" project="Deps" repository="R" hdrmd5="9054b9c5947c810079478c4053bed8aa" vminstall="1" installonly="1"/>
+  <bdep name="widget-common" version="1" arch="all" project="Alt" repository="R" hdrmd5="9054b9c5947c810079478c4053bed8aa" noinstall="1"/>
+  <bdep name="widget-common" version="1" arch="all" project="Alt" repository="R" hdrmd5="9054b9c5947c810079478c4053bed8aa" sysroot="1"/>
+</buildinfo>

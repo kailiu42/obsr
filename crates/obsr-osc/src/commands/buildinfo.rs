@@ -9,6 +9,7 @@ use obsr_model::xml::project::{ProjectChild, RepositoryChild};
 use obsr_osc_core::local_build::recipe as local_recipe;
 use obsr_osc_core::remote::Remote;
 use obsr_osc_core::remote::build::LogTarget;
+use obsr_osc_core::store::{Store, StoreKind};
 
 use super::build::{host_arch, select_repository};
 use super::results::{project_name, working_copy};
@@ -94,18 +95,44 @@ pub(crate) async fn run(ctx: &Context, args: Args) -> Result<()> {
             (base, Some(flavor))
         });
     let flavor = args.flavor.as_deref().or(embedded_flavor);
-    let selected;
-    let path = if explicit_recipe.is_some() {
-        explicit_recipe
+    let candidates = if let Some(path) = explicit_recipe {
+        Some(local_recipe::Recipes::explicit(cwd.join(path))?)
     } else if from_checkout {
-        selected = local_recipe::select(&cwd, flavor.unwrap_or(base_package), &repository)?;
-        selected.as_deref()
+        Some(local_recipe::Recipes::discover(&cwd)?)
     } else {
         None
     };
-    let body = path
-        .map(|path| recipe_for_target(path, &repository, arch))
-        .transpose()?;
+    let body = if let Some(candidates) = candidates {
+        let kind = if candidates.is_mixed() {
+            let config = remote.build_config(&project, &repository).await?;
+            Some(local_recipe::Kind::from_config(arch, &config)?)
+        } else {
+            None
+        };
+        let local_package = if args.alternative_project.is_some() && explicit_recipe.is_none() {
+            let store = Store::open_unchecked(&cwd)?;
+            (store.kind()? == Some(StoreKind::Package))
+                .then(|| store.package())
+                .transpose()?
+                .flatten()
+        } else {
+            None
+        };
+        let local_name = if args.alternative_project.is_some() {
+            local_package
+                .as_deref()
+                .or_else(|| cwd.file_name().and_then(|name| name.to_str()))
+                .unwrap_or(base_package)
+        } else {
+            base_package
+        };
+        candidates
+            .select(flavor.unwrap_or(local_name), &repository, kind)?
+            .map(|recipe| recipe.upload(&repository, arch))
+            .transpose()?
+    } else {
+        None
+    };
     let flavored;
     let package = if let Some(flavor) = flavor {
         flavored = format!("{base_package}:{flavor}");
@@ -126,11 +153,6 @@ pub(crate) async fn run(ctx: &Context, args: Args) -> Result<()> {
         .await?;
     io::stdout().lock().write_all(&xml)?;
     Ok(())
-}
-
-pub(crate) fn recipe_for_target(path: &Path, repository: &str, arch: &str) -> Result<Vec<u8>> {
-    let buildenv = local_recipe::target_buildenv(path, repository, arch)?;
-    Ok(local_recipe::upload(path, buildenv.as_deref())?)
 }
 
 fn split_positionals(args: &[String]) -> (Vec<&str>, Option<&Path>) {

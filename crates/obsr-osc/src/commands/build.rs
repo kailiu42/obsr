@@ -14,10 +14,11 @@ use obsr_osc_core::remote::{Remote, build::LogTarget};
 use obsr_osc_core::store::{BuildRepository, BuildRoot, Store, StoreKind};
 use tokio::process::Command;
 
-use super::buildinfo;
 use super::results::normalize_project;
 use crate::context::Context;
 use crate::errors::{CliError, wrong_args, wrong_options};
+
+const SNAPSHOT_MAGIC: &[u8] = b"OSCBLD\0\x01";
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct Args {
@@ -224,34 +225,31 @@ pub(crate) async fn run(context: &Context, args: Args, shell: bool) -> Result<()
         .as_deref()
         .or_else(|| cwd.file_name().and_then(OsStr::to_str))
         .unwrap_or("_repository");
-    let recipe = if enter_existing {
+    let recipes = if enter_existing {
         None
-    } else if let Some(recipe) = position.recipe {
-        Some(cwd.join(recipe))
     } else {
-        Some(
-            recipe::select(&cwd, flavor.unwrap_or(local_name), repo)?
-                .ok_or_else(|| wrong_args("no local build description; specify BUILD_DESCR"))?,
-        )
+        let recipes = if let Some(recipe) = position.recipe {
+            recipe::Recipes::explicit(cwd.join(recipe))?
+        } else {
+            recipe::Recipes::discover(&cwd)?
+        };
+        if recipes.is_empty() {
+            return Err(wrong_args(
+                "no local build description; specify BUILD_DESCR",
+            ));
+        }
+        Some(recipes)
     };
-    let local_name = if store.is_none() {
-        recipe
-            .as_deref()
-            .and_then(Path::file_stem)
-            .and_then(OsStr::to_str)
-            .unwrap_or(local_name)
-    } else {
-        local_name
-    };
-    check_component("package", local_name)?;
+    if store.is_some() {
+        check_component("package", local_name)?;
+    }
     let source_name = if alternate_project {
         "_repository"
     } else {
         local_name
     };
-    let with_flavor = |package| flavor.map(|flavor| format!("{package}:{flavor}"));
+    let with_flavor = |package: &str| flavor.map(|flavor| format!("{package}:{flavor}"));
     let source_flavor = with_flavor(source_name);
-    let local_flavor = with_flavor(local_name);
     let target = LogTarget {
         project,
         repository: repo,
@@ -276,15 +274,66 @@ pub(crate) async fn run(context: &Context, args: Args, shell: bool) -> Result<()
     } else {
         format!("-{user}")
     };
-    let variables = [
+    let source_package = with_flavor(local_name);
+    let mut variables = [
         ("repo", repo),
         ("arch", arch),
         ("project", project),
-        ("package", local_flavor.as_deref().unwrap_or(local_name)),
+        ("package", source_package.as_deref().unwrap_or(local_name)),
         ("apihost", host_name.as_str()),
         ("user", user.as_str()),
         ("dash_user", dash_user.as_str()),
     ];
+    let online_config;
+    let offline_snapshot;
+    let selected = if let Some(recipes) = recipes {
+        // The snapshot must be locatable before reading its config to choose a
+        // recipe, even when a standalone package cache template uses %(package)s.
+        let metadata_dir = resolve_path(&general.package_cache_dir, &variables, &cwd)?;
+        let local_source =
+            alternate_project.then_some((stored_project.as_deref().unwrap_or(project), local_name));
+        let metadata_path =
+            metadata_path(&metadata_dir, host.apiurl.as_str(), target, local_source)?;
+        let metadata = if let Some(remote) = &remote {
+            online_config = remote.build_config(project, repo).await?;
+            BuildMetadata::Online {
+                remote,
+                dist: &online_config,
+            }
+        } else {
+            offline_snapshot = fs::read(&metadata_path).with_context(|| {
+                format!(
+                    "--offline: cannot read cached buildconfig and buildinfo at {}",
+                    metadata_path.display()
+                )
+            })?;
+            BuildMetadata::Offline(decode_metadata(&offline_snapshot)?)
+        };
+        let dist = metadata.dist();
+        ensure!(
+            !dist.iter().all(u8::is_ascii_whitespace),
+            "empty buildconfig for {project}/{repo}"
+        );
+        let kind = recipe::Kind::from_config(arch, dist)?;
+        let recipe = recipes
+            .select(flavor.unwrap_or(local_name), repo, Some(kind))?
+            .ok_or_else(|| wrong_args("no local build description; specify BUILD_DESCR"))?;
+        Some((recipe, metadata_path, metadata))
+    } else {
+        None
+    };
+    let local_name = if store.is_none() {
+        selected
+            .as_ref()
+            .and_then(|(recipe, ..)| recipe.path().file_stem())
+            .and_then(OsStr::to_str)
+            .unwrap_or(local_name)
+    } else {
+        local_name
+    };
+    check_component("package", local_name)?;
+    let local_flavor = with_flavor(local_name);
+    variables[3].1 = local_flavor.as_deref().unwrap_or(local_name);
     let root = resolve_path(
         args.root.as_deref().unwrap_or(&general.build_root),
         &variables,
@@ -305,17 +354,17 @@ pub(crate) async fn run(context: &Context, args: Args, shell: bool) -> Result<()
     if shell {
         command.arg("--shell");
     }
-    let Some(recipe) = recipe.as_deref() else {
+    let Some((recipe, metadata_path, metadata)) = selected.as_ref() else {
         command.arg("--noinit");
         return execute(&mut command).await;
     };
     let cache_dir = resolve_path(&general.package_cache_dir, &variables, &cwd)?;
-    let local_source =
-        alternate_project.then_some((stored_project.as_deref().unwrap_or(project), local_name));
     let (inputs, build_arch) = prepare_build(
         target,
         recipe,
-        local_source,
+        &cwd,
+        metadata_path,
+        metadata,
         deps::DependencyOptions {
             remote: remote.as_ref(),
             api_url: host.apiurl.as_str(),
@@ -337,7 +386,7 @@ pub(crate) async fn run(context: &Context, args: Args, shell: bool) -> Result<()
     if args.clean {
         command.arg("--clean");
     }
-    command.arg(recipe);
+    command.arg(recipe.path());
     if let Some(store) = &store {
         if remote.is_some()
             && !alternate_project
@@ -354,28 +403,21 @@ pub(crate) async fn run(context: &Context, args: Args, shell: bool) -> Result<()
     execute(&mut command).await
 }
 
-async fn prepare_build(
+fn metadata_path(
+    cache_dir: &Path,
+    api_url: &str,
     target: LogTarget<'_>,
-    recipe: &Path,
     local_source: Option<(&str, &str)>,
-    options: deps::DependencyOptions<'_>,
-) -> Result<(tempfile::TempDir, String)> {
-    if !recipe.is_file() || recipe.extension() != Some(OsStr::new("spec")) {
-        return Err(wrong_args(format!(
-            "a local RPM spec file is required: {}",
-            recipe.display()
-        )));
-    }
+) -> Result<PathBuf> {
     let LogTarget {
         project,
         repository,
         arch,
         package,
     } = target;
-    let mut metadata = options
-        .cache_dir
+    let mut metadata = cache_dir
         .join("build-metadata")
-        .join(deps::api_cache_key(options.api_url))
+        .join(deps::api_cache_key(api_url))
         .join(project)
         .join(repository)
         .join(arch)
@@ -387,35 +429,40 @@ async fn prepare_build(
         metadata.push(package);
     }
     metadata.push("snapshot");
-    let online;
-    let offline;
-    let (dist, info) = if let Some(remote) = options.remote {
-        let upload = buildinfo::recipe_for_target(recipe, repository, arch)?;
-        online = (
-            remote.build_config(project, repository).await?,
-            remote.build_info(target, Some(upload)).await?,
-        );
-        (online.0.as_ref(), online.1.as_ref())
-    } else {
-        offline = fs::read(&metadata).with_context(|| {
-            format!(
-                "--offline: cannot read cached buildconfig and buildinfo at {}",
-                metadata.display()
-            )
-        })?;
-        decode_metadata(&offline)?
+    Ok(metadata)
+}
+
+async fn prepare_build(
+    target: LogTarget<'_>,
+    recipe: &recipe::Recipe,
+    checkout: &Path,
+    metadata_path: &Path,
+    metadata: &BuildMetadata<'_, '_>,
+    options: deps::DependencyOptions<'_>,
+) -> Result<(tempfile::TempDir, String)> {
+    let upload = recipe.upload(target.repository, target.arch)?;
+    let dist = metadata.dist();
+    let fingerprint = recipe.fingerprint(checkout, dist, &upload);
+    let online_info;
+    let info = match metadata {
+        BuildMetadata::Offline(cached) => {
+            ensure!(
+                cached.fingerprint == &fingerprint,
+                "--offline: cached buildconfig and buildinfo do not match the selected recipe or its inputs; rerun without --offline"
+            );
+            cached.info
+        }
+        BuildMetadata::Online { remote, .. } => {
+            online_info = remote.build_info(target, Some(upload)).await?;
+            online_info.as_ref()
+        }
     };
-    ensure!(
-        !dist.iter().all(u8::is_ascii_whitespace),
-        "empty buildconfig for {project}/{repository}"
-    );
     let dependencies = deps::BuildDependencies::parse(info)?;
-    let build_arch = dependencies.build_arch().unwrap_or(arch);
+    let build_arch = dependencies.build_arch().unwrap_or(target.arch);
     check_component("build architecture", build_arch)?;
-    let online = options.remote.is_some();
-    let rpmlist = dependencies.prepare(options).await?;
-    if online {
-        save_metadata(&metadata, dist, info)?;
+    let rpmlist = dependencies.prepare(options, recipe.kind()).await?;
+    if matches!(metadata, BuildMetadata::Online { .. }) {
+        save_metadata(metadata_path, &fingerprint, dist, info)?;
     }
     let inputs = tempfile::tempdir()?;
     fs::write(inputs.path().join("buildconfig"), dist)?;
@@ -562,23 +609,55 @@ fn lock_root(path: &Path, cwd: &Path, existing: bool) -> Result<(PathBuf, File)>
     }
 }
 
-fn decode_metadata(snapshot: &[u8]) -> Result<(&[u8], &[u8])> {
-    let corrupt = || {
-        anyhow::anyhow!(
-            "--offline: corrupt cached buildconfig and buildinfo; rerun without --offline"
-        )
-    };
-    let (prefix, data) = snapshot.split_first_chunk::<8>().ok_or_else(corrupt)?;
-    let len = usize::try_from(u64::from_le_bytes(*prefix)).map_err(|_| corrupt())?;
-    data.split_at_checked(len).ok_or_else(corrupt)
+enum BuildMetadata<'a, 'api> {
+    Online {
+        remote: &'a Remote<'api>,
+        dist: &'a [u8],
+    },
+    Offline(Snapshot<'a>),
 }
 
-fn save_metadata(path: &Path, dist: &[u8], info: &[u8]) -> Result<()> {
+impl<'a> BuildMetadata<'a, '_> {
+    fn dist(&self) -> &'a [u8] {
+        match self {
+            Self::Online { dist, .. } => dist,
+            Self::Offline(snapshot) => snapshot.dist,
+        }
+    }
+}
+
+struct Snapshot<'a> {
+    fingerprint: &'a [u8; 32],
+    dist: &'a [u8],
+    info: &'a [u8],
+}
+
+fn decode_metadata(snapshot: &[u8]) -> Result<Snapshot<'_>> {
+    let corrupt = || {
+        anyhow::anyhow!(
+            "--offline: incompatible or corrupt cached buildconfig and buildinfo; rerun without --offline"
+        )
+    };
+    let data = snapshot.strip_prefix(SNAPSHOT_MAGIC).ok_or_else(corrupt)?;
+    let (fingerprint, data) = data.split_first_chunk::<32>().ok_or_else(corrupt)?;
+    let (prefix, data) = data.split_first_chunk::<8>().ok_or_else(corrupt)?;
+    let len = usize::try_from(u64::from_le_bytes(*prefix)).map_err(|_| corrupt())?;
+    let (dist, info) = data.split_at_checked(len).ok_or_else(corrupt)?;
+    Ok(Snapshot {
+        fingerprint,
+        dist,
+        info,
+    })
+}
+
+fn save_metadata(path: &Path, fingerprint: &[u8; 32], dist: &[u8], info: &[u8]) -> Result<()> {
     let parent = path
         .parent()
         .context("build metadata has no parent directory")?;
     fs::create_dir_all(parent)?;
     let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+    staged.write_all(SNAPSHOT_MAGIC)?;
+    staged.write_all(fingerprint)?;
     staged.write_all(&u64::try_from(dist.len())?.to_le_bytes())?;
     staged.write_all(dist)?;
     staged.write_all(info)?;
@@ -685,7 +764,9 @@ mod tests {
 
     #[test]
     fn offline_metadata_refuses_a_truncated_buildconfig() {
-        let mut snapshot = 20_u64.to_le_bytes().to_vec();
+        let mut snapshot = SNAPSHOT_MAGIC.to_vec();
+        snapshot.extend_from_slice(&[0; 32]);
+        snapshot.extend_from_slice(&20_u64.to_le_bytes());
         snapshot.extend_from_slice(b"Macros:\n");
         assert!(decode_metadata(&snapshot).is_err());
     }

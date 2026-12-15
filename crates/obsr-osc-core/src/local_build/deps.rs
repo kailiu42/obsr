@@ -1,21 +1,27 @@
 //! OBS build dependency resolution, integrity checks, and obs-build package lists.
 
 use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
-use std::fs::File;
-use std::io::{self, BufReader, Read as _, Seek as _, SeekFrom};
+use std::fs::{self, File};
+use std::io::{self, BufReader, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use md5::{Digest as _, Md5};
 use obsr_model::types::{Arch, FileName, Md5 as HeaderMd5, MultibuildName, ProjectName, RepoName};
 use obsr_model::xml::buildinfo::BuildDependency;
-use obsr_model::xml::{self, BuildInfo};
+use obsr_model::xml::{self, BinaryList, BuildInfo};
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use sha2::Sha256;
 use thiserror::Error;
 
+use super::{
+    cpio,
+    package::{self, Metadata},
+    recipe::Kind,
+};
 use crate::api::ApiError;
 use crate::remote::Remote;
 use crate::remote::build::{LogTarget, validate_binary_name};
@@ -119,12 +125,14 @@ impl BuildDependencies {
     ///
     /// Returns an error for incomplete dependency records or unusable packages. Offline mode
     /// reports every missing or unusable package without contacting the API or changing the cache.
-    pub async fn prepare(&self, options: DependencyOptions<'_>) -> Result<String, DependencyError> {
+    pub async fn prepare(
+        &self,
+        options: DependencyOptions<'_>,
+        kind: Kind,
+    ) -> Result<String, DependencyError> {
         let arch = options.build_arch;
         Arch::try_from(arch).map_err(invalid)?;
-        let cache = std::path::absolute(options.cache_dir)?
-            .join(api_cache_key(options.api_url))
-            .join("binaries");
+        let cache = std::path::absolute(options.cache_dir)?.join(api_cache_key(options.api_url));
         let reported_arch = self.build_arch().unwrap_or(arch);
         let packages = self
             .0
@@ -141,10 +149,25 @@ impl BuildDependencies {
                     dep,
                     cross_arch.unwrap_or(arch),
                     cross_arch.unwrap_or(reported_arch),
+                    kind,
                 )
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let cache = match kind {
+            Kind::Rpm => cache.join("binaries"),
+            Kind::Debian => cache.join("package-binaries").join("deb"),
+            Kind::Arch => cache.join("package-binaries").join("arch"),
+        };
         let mut list = String::new();
+        if kind != Kind::Rpm {
+            let paths = prepare_archives(&packages, &cache, kind, options.remote).await?;
+            for (package, path) in packages.iter().zip(paths) {
+                package.append_entry(&mut list, &path)?;
+            }
+            append_flags(&mut list, &packages);
+            return Ok(list);
+        }
+
         let mut missing = String::new();
         for package in &packages {
             let path = package.cache_path(&cache);
@@ -198,7 +221,8 @@ struct Package<'a> {
     dep: &'a BuildDependency,
     name: &'a str,
     target: LogTarget<'a>,
-    filename: Cow<'a, str>,
+    filename: Option<Cow<'a, str>>,
+    build_arch: &'a str,
     is_rpm: bool,
     checksum: Option<[u8; 16]>,
 }
@@ -207,13 +231,17 @@ impl<'a> Package<'a> {
     fn new(
         dep: &'a BuildDependency,
         repo_arch: &'a str,
-        binary_arch: &str,
+        build_arch: &'a str,
+        kind: Kind,
     ) -> Result<Self, DependencyError> {
-        let name = dep
-            .name
-            .as_deref()
-            .or(dep.binary.as_ref().map(FileName::as_str))
-            .ok_or_else(|| invalid("build dependency has no name"))?;
+        let name = match kind {
+            Kind::Rpm => dep
+                .name
+                .as_deref()
+                .or_else(|| dep.binary.as_ref().map(FileName::as_str)),
+            _ => dep.name.as_deref(),
+        }
+        .ok_or_else(|| invalid("build dependency has no name"))?;
         if name.starts_with("container:") {
             return Err(invalid(format_args!(
                 "unsupported container dependency {name}"
@@ -222,9 +250,11 @@ impl<'a> Package<'a> {
         if name.is_empty()
             || name.starts_with(['.', '-'])
             || name.starts_with("__sysroot__")
-            || !name
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"._+-".contains(&byte))
+            || !name.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric()
+                    || b"._+-".contains(&byte)
+                    || (kind == Kind::Arch && byte == b'@')
+            })
         {
             return Err(invalid(format_args!(
                 "invalid build dependency name {name:?}"
@@ -255,8 +285,9 @@ impl<'a> Package<'a> {
                 .map_or("_repository", MultibuildName::as_str),
         };
         let filename = if let Some(filename) = &dep.binary {
-            Cow::Borrowed(filename.as_str())
-        } else {
+            validate_binary_name(filename.as_str()).map_err(invalid)?;
+            Some(Cow::Borrowed(filename.as_str()))
+        } else if kind == Kind::Rpm {
             let version = dep
                 .version
                 .as_deref()
@@ -271,24 +302,51 @@ impl<'a> Package<'a> {
                 .as_deref()
                 .filter(|release| !release.is_empty())
                 .unwrap_or("0");
-            let arch = dep.arch.as_ref().map_or(binary_arch, Arch::as_str);
+            let arch = dep.arch.as_ref().map_or(build_arch, Arch::as_str);
             let filename = FileName::try_from(format!("{name}-{version}-{release}.{arch}.rpm"))
                 .map_err(invalid)?;
-            Cow::Owned(filename.into())
+            validate_binary_name(filename.as_str()).map_err(invalid)?;
+            Some(Cow::Owned(filename.into()))
+        } else {
+            None
         };
-        validate_binary_name(&filename).map_err(invalid)?;
         let checksum = dep.hdrmd5.as_ref().map(|digest| hex_md5(digest.as_str()));
-        let is_rpm = filename.ends_with(".rpm");
-        if !is_rpm {
-            if !matches!(filename.as_ref(), "updateinfo.xml" | "_modulemd.yaml") {
+        let is_rpm = filename
+            .as_deref()
+            .is_some_and(|name| name.ends_with(".rpm"));
+        if kind == Kind::Rpm {
+            if let Some(filename) = filename.as_deref().filter(|_| !is_rpm) {
+                if !matches!(filename, "updateinfo.xml" | "_modulemd.yaml") {
+                    return Err(invalid(format_args!(
+                        "unsupported build dependency {filename}"
+                    )));
+                }
+                if checksum.is_none() {
+                    return Err(invalid(format_args!(
+                        "dependency {filename} has no checksum"
+                    )));
+                }
+            }
+        } else {
+            if dep.version.as_deref().is_none_or(str::is_empty) {
+                return Err(invalid(format_args!("dependency {name} has no version")));
+            }
+            if dep.epoch.as_deref().is_some_and(|epoch| {
+                epoch.is_empty() || !epoch.bytes().all(|byte| byte.is_ascii_digit())
+            }) {
                 return Err(invalid(format_args!(
-                    "unsupported build dependency {filename}"
+                    "dependency {name} has an invalid epoch"
+                )));
+            }
+            if filename.as_deref().is_some_and(|filename| {
+                package::suffix(kind, filename).is_none() || filename.len() > cpio::MAX_FILENAME
+            }) {
+                return Err(invalid(format_args!(
+                    "dependency {name} has an invalid filename for {kind:?}"
                 )));
             }
             if checksum.is_none() {
-                return Err(invalid(format_args!(
-                    "dependency {filename} has no checksum"
-                )));
+                return Err(invalid(format_args!("dependency {name} has no hdrmd5")));
             }
         }
         Ok(Self {
@@ -296,6 +354,7 @@ impl<'a> Package<'a> {
             name,
             target,
             filename,
+            build_arch,
             is_rpm,
             checksum,
         })
@@ -307,7 +366,7 @@ impl<'a> Package<'a> {
         if self.target.package == "_repository" && self.dep.binary.is_none() {
             self.name
         } else {
-            &self.filename
+            self.filename.as_deref().unwrap_or(self.name)
         }
     }
 
@@ -324,7 +383,6 @@ impl<'a> Package<'a> {
     }
 
     fn cache_path(&self, cache: &Path) -> PathBuf {
-        let target = self.target;
         let mut identity = Sha256::new();
         for field in [
             self.name,
@@ -337,13 +395,138 @@ impl<'a> Package<'a> {
             identity.update(field.as_bytes());
             identity.update([0]);
         }
-        cache
-            .join(target.project)
-            .join(target.repository)
-            .join(target.arch)
-            .join(target.package)
+        self.source_cache_dir(cache)
             .join(hex(&identity.finalize()))
-            .join(self.filename.as_ref())
+            .join(self.rpm_filename())
+    }
+
+    fn rpm_filename(&self) -> &str {
+        self.filename
+            .as_deref()
+            .expect("RPM dependencies always have a filename")
+    }
+
+    fn source_cache_dir(&self, cache: &Path) -> PathBuf {
+        cache
+            .join(self.target.project)
+            .join(self.target.repository)
+            .join(self.target.arch)
+            .join(self.target.package)
+    }
+
+    fn archive_cache_dir(&self, cache: &Path, kind: Kind) -> PathBuf {
+        let mut identity = Sha256::new();
+        let fallback = if self.dep.arch.is_none() {
+            package_arch(kind, self.build_arch)
+        } else {
+            ""
+        };
+        for field in [
+            self.name,
+            effective_epoch(self.dep.epoch.as_deref()),
+            self.dep.version.as_deref().unwrap_or_default(),
+            self.dep.release.as_deref().unwrap_or_default(),
+            self.dep.arch.as_ref().map_or("", Arch::as_str),
+            fallback,
+            self.dep.hdrmd5.as_ref().map_or("", HeaderMd5::as_str),
+            self.filename.as_deref().unwrap_or_default(),
+        ] {
+            // Length prefixes also distinguish untrusted XML values containing delimiters.
+            identity.update((field.len() as u64).to_le_bytes());
+            identity.update(field.as_bytes());
+        }
+        self.source_cache_dir(cache).join(hex(&identity.finalize()))
+    }
+
+    fn matches_arch(&self, kind: Kind, actual: &str) -> bool {
+        if let Some(arch) = &self.dep.arch {
+            return arch.as_str() == actual;
+        }
+        actual == package_arch(kind, self.build_arch)
+            || matches!((kind, actual), (Kind::Debian, "all") | (Kind::Arch, "any"))
+    }
+
+    fn verify_metadata(&self, kind: Kind, metadata: &Metadata) -> io::Result<()> {
+        if metadata.name != self.name
+            || self.dep.version.as_deref() != Some(metadata.version.as_str())
+            || self.dep.release.as_deref() != metadata.release.as_deref()
+            || effective_epoch(self.dep.epoch.as_deref())
+                != effective_epoch(metadata.epoch.as_deref())
+            || !self.matches_arch(kind, &metadata.arch)
+        {
+            return Err(corrupt(
+                "package metadata does not match buildinfo identity",
+            ));
+        }
+        if Some(metadata.hdrmd5) != self.checksum {
+            return Err(corrupt("hdrmd5 mismatch"));
+        }
+        Ok(())
+    }
+
+    fn verify_filename(&self, kind: Kind, metadata: &Metadata, filename: &str) -> io::Result<()> {
+        if let Some(expected) = self.filename.as_deref() {
+            if filename != expected {
+                return Err(corrupt("package filename does not match buildinfo binary"));
+            }
+        } else if !metadata.matches_filename(kind, filename) {
+            return Err(corrupt("package filename does not match package metadata"));
+        }
+        Ok(())
+    }
+
+    fn listed_filename<'b>(
+        &self,
+        kind: Kind,
+        listing: &'b BinaryList,
+    ) -> Result<&'b str, DependencyError> {
+        let mut matches = listing
+            .binaries
+            .iter()
+            .map(|binary| binary.filename.as_str())
+            .filter(|filename| self.matches_listed_filename(kind, filename));
+        let Some(filename) = matches.next() else {
+            return Err(self.verification_error(corrupt(
+                "no binary in the package listing matches buildinfo",
+            )));
+        };
+        if matches.next().is_some() {
+            return Err(self.verification_error(corrupt("ambiguous binary in the package listing")));
+        }
+        validate_binary_name(filename).map_err(invalid)?;
+        if filename.len() > cpio::MAX_FILENAME {
+            return Err(self.verification_error(corrupt("listed binary filename is too long")));
+        }
+        Ok(filename)
+    }
+
+    fn matches_listed_filename(&self, kind: Kind, filename: &str) -> bool {
+        let Some(suffix) = package::suffix(kind, filename) else {
+            return false;
+        };
+        let separator = if kind == Kind::Debian { '_' } else { '-' };
+        let Some((evr, arch)) = filename
+            .strip_suffix(suffix)
+            .and_then(|stem| stem.strip_prefix(self.name)?.strip_prefix(separator))
+            .and_then(|tail| tail.rsplit_once(separator))
+        else {
+            return false;
+        };
+        let (version, release) = evr
+            .rsplit_once('-')
+            .map_or((evr, None), |(version, release)| (version, Some(release)));
+        let (epoch, version) = version
+            .split_once(':')
+            .map_or((None, version), |(epoch, version)| (Some(epoch), version));
+        let epoch_matches = if kind == Kind::Debian {
+            epoch.is_none()
+        } else {
+            effective_epoch(epoch) == effective_epoch(self.dep.epoch.as_deref())
+        };
+        self.dep.version.as_deref() == Some(version)
+            && self.dep.release.as_deref() == release
+            && self.matches_arch(kind, arch)
+            && epoch_matches
     }
 
     fn verification_error(&self, source: io::Error) -> DependencyError {
@@ -378,7 +561,7 @@ impl<'a> Package<'a> {
         // A private staging directory on the same filesystem avoids exposing
         // unverified bytes or disrupting builds already using the cache.
         let dir = tempfile::tempdir_in(parent)?;
-        let staged = dir.path().join(self.filename.as_ref());
+        let staged = dir.path().join(self.rpm_filename());
         remote
             .download_binary(self.target, self.requested_filename(), &staged, None)
             .await
@@ -402,6 +585,344 @@ impl<'a> Package<'a> {
         }
         writeln!(list, "{} {path}", self.name).expect("writing to String cannot fail");
         Ok(())
+    }
+}
+
+fn effective_epoch(epoch: Option<&str>) -> &str {
+    epoch
+        .map(|epoch| epoch.trim_start_matches('0'))
+        .filter(|epoch| !epoch.is_empty())
+        .unwrap_or("0")
+}
+
+fn package_arch(kind: Kind, build_arch: &str) -> &str {
+    match (kind, build_arch) {
+        (Kind::Debian, "noarch") => "all",
+        (Kind::Debian, "x86_64") => "amd64",
+        (Kind::Debian, "i486" | "i586" | "i686") => "i386",
+        (Kind::Debian, "aarch64") => "arm64",
+        (Kind::Debian, "armv4l" | "armv5l" | "armv6l" | "armv7el") => "armel",
+        (Kind::Debian, "armv7hl" | "armv7l") => "armhf",
+        (Kind::Debian, "ppc") => "powerpc",
+        (Kind::Debian, "ppc64le") => "ppc64el",
+        (Kind::Arch, "noarch") => "any",
+        (_, arch) => arch,
+    }
+}
+
+async fn prepare_archives(
+    packages: &[Package<'_>],
+    cache: &Path,
+    kind: Kind,
+    remote: Option<&Remote<'_>>,
+) -> Result<Vec<PathBuf>, DependencyError> {
+    let mut paths = Vec::with_capacity(packages.len());
+    let mut groups = Vec::<(LogTarget<'_>, Vec<usize>)>::new();
+    let mut sources = HashMap::new();
+    let mut offline_errors = String::new();
+    for (index, package) in packages.iter().enumerate() {
+        let dir = package.archive_cache_dir(cache, kind);
+        let cached = tokio::task::spawn_blocking(move || read_selection(&dir, kind)).await?;
+        let cached = cached.and_then(|cached| {
+            if let Some((path, metadata)) = cached {
+                package.verify_metadata(kind, &metadata)?;
+                package.verify_filename(kind, &metadata, cached_filename(&path)?)?;
+                Ok(Some(path))
+            } else {
+                Ok(None)
+            }
+        });
+        if remote.is_none() {
+            match cached {
+                Ok(Some(path)) => paths.push(Some(path)),
+                Ok(None) => {
+                    writeln!(
+                        offline_errors,
+                        "  {}: no cached package",
+                        package.location()
+                    )
+                    .expect("writing to String cannot fail");
+                }
+                Err(error) => {
+                    writeln!(offline_errors, "  {}: {error}", package.location())
+                        .expect("writing to String cannot fail");
+                }
+            }
+            continue;
+        }
+        let path = cached.map_err(|error| package.verification_error(error))?;
+        if path.is_none() {
+            let target = package.target;
+            let source = (
+                target.project,
+                target.repository,
+                target.arch,
+                target.package,
+            );
+            let group = *sources.entry(source).or_insert_with(|| {
+                groups.push((target, Vec::new()));
+                groups.len() - 1
+            });
+            groups[group].1.push(index);
+        }
+        paths.push(path);
+    }
+    if !offline_errors.is_empty() {
+        offline_errors.pop();
+        return Err(DependencyError::Offline(offline_errors));
+    }
+    if let Some(remote) = remote {
+        for (target, indices) in groups {
+            fetch_archives(remote, cache, kind, target, packages, &indices, &mut paths).await?;
+        }
+    }
+    Ok(paths
+        .into_iter()
+        .map(|path| path.expect("every dependency was cached or downloaded"))
+        .collect())
+}
+
+async fn fetch_archives(
+    remote: &Remote<'_>,
+    cache: &Path,
+    kind: Kind,
+    target: LogTarget<'_>,
+    packages: &[Package<'_>],
+    indices: &[usize],
+    paths: &mut [Option<PathBuf>],
+) -> Result<(), DependencyError> {
+    let source = format!(
+        "{}/{}/{}/{}",
+        target.project, target.repository, target.arch, target.package
+    );
+    let repository = target.package == "_repository";
+    let binaries = if !repository
+        && indices
+            .iter()
+            .any(|&index| packages[index].filename.is_none())
+    {
+        remote
+            .dependency_binary_list(target)
+            .await
+            .map_err(|error| DependencyError::Download {
+                dependency: source.clone(),
+                source: error,
+            })?
+    } else {
+        BinaryList::default()
+    };
+    let mut requests = HashMap::<&str, Vec<usize>>::new();
+    let mut selectors = Vec::new();
+    for &index in indices {
+        let package = &packages[index];
+        let name = if repository {
+            package.name
+        } else if let Some(filename) = &package.filename {
+            filename
+        } else {
+            package.listed_filename(kind, &binaries)?
+        };
+        let entries = requests.entry(name).or_default();
+        if entries.is_empty() {
+            selectors.push(name);
+        }
+        entries.push(index);
+    }
+    for batch in selectors.chunks(cpio::BATCH_SIZE) {
+        let verification = |error| DependencyError::Verification {
+            dependency: source.clone(),
+            source: error,
+        };
+        tokio::fs::create_dir_all(cache).await?;
+        let dir = tempfile::tempdir_in(cache)?;
+        let archive = dir.path().join("archive");
+        remote
+            .download_binary_archive(target, batch, &archive, cpio::MAX_ARCHIVE_SIZE)
+            .await
+            .map_err(|error| DependencyError::Download {
+                dependency: source.clone(),
+                source: error,
+            })?;
+        let count = batch.len();
+        let (dir, members, unpacked) = tokio::task::spawn_blocking(move || {
+            let members = dir.path().join("members");
+            fs::create_dir(&members)?;
+            let unpacked = cpio::unpack(&archive, &members, count)?;
+            fs::remove_file(archive)?;
+            Ok::<_, io::Error>((dir, members, unpacked))
+        })
+        .await?
+        .map_err(verification)?;
+        let mut seen = HashSet::with_capacity(count);
+        let mut validated = Vec::with_capacity(count);
+        for member in unpacked {
+            let member_error = |error| DependencyError::Verification {
+                dependency: format!("{source}/{}", member.name),
+                source: error,
+            };
+            let suffix = package::suffix(kind, &member.name)
+                .ok_or_else(|| member_error(corrupt("unexpected cpio member suffix")))?;
+            let staged = members.join(&member.name);
+            let (staged, metadata) = tokio::task::spawn_blocking(move || {
+                let metadata = package::inspect(&staged, kind)?;
+                Ok::<_, io::Error>((staged, metadata))
+            })
+            .await?
+            .map_err(member_error)?;
+            let selector = if repository {
+                metadata.name.as_str()
+            } else {
+                &member.name
+            };
+            let (&selector, indices) = requests
+                .get_key_value(selector)
+                .filter(|&(&selector, _)| batch.contains(&selector))
+                .ok_or_else(|| member_error(corrupt("unexpected cpio member")))?;
+            if !seen.insert(selector) {
+                return Err(member_error(corrupt(
+                    "repeated cpio member for one dependency",
+                )));
+            }
+            let filename = if repository && member.name.strip_suffix(suffix) == Some(selector) {
+                metadata.filename(kind, suffix)
+            } else {
+                member.name
+            };
+            validate_binary_name(&filename).map_err(invalid)?;
+            if filename.len() > cpio::MAX_FILENAME {
+                return Err(verification(corrupt(
+                    "canonical package filename is too long",
+                )));
+            }
+            for &index in indices {
+                let package = &packages[index];
+                package
+                    .verify_metadata(kind, &metadata)
+                    .and_then(|()| package.verify_filename(kind, &metadata, &filename))
+                    .map_err(|error| package.verification_error(error))?;
+            }
+            validated.push((indices, staged, filename, member.digest));
+        }
+        if let Some(missing) = batch.iter().find(|name| !seen.contains(*name)) {
+            return Err(DependencyError::Verification {
+                dependency: format!("{source}/{missing}"),
+                source: corrupt("requested member missing from cpio archive"),
+            });
+        }
+        // Publish nothing from this response until every member and the trailer passed validation.
+        for (indices, staged, filename, digest) in validated {
+            let entries: Vec<_> = indices
+                .iter()
+                .map(|&index| (index, packages[index].archive_cache_dir(cache, kind)))
+                .collect();
+            let published = tokio::task::spawn_blocking(move || {
+                entries
+                    .into_iter()
+                    .map(|(index, entry)| {
+                        publish_selection(&entry, &staged, &filename, &digest)
+                            .map(|path| (index, path))
+                            .map_err(|error| (index, error))
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .await?
+            .map_err(|(index, error)| packages[index].verification_error(error))?;
+            for (index, path) in published {
+                paths[index] = Some(path);
+            }
+        }
+        drop(dir);
+    }
+    Ok(())
+}
+
+fn cached_filename(path: &Path) -> io::Result<&str> {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| corrupt("invalid cached package filename"))
+}
+
+fn read_selection(dir: &Path, kind: Kind) -> io::Result<Option<(PathBuf, Metadata)>> {
+    let selected = dir.join("selected");
+    match selected.symlink_metadata() {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Ok(stat) if stat.is_file() => {}
+        Ok(_) => return Err(corrupt("cache selection is not a regular file")),
+        Err(error) => return Err(error),
+    }
+    let mut content = String::new();
+    File::open(selected)?
+        .take((64 + 1 + cpio::MAX_FILENAME + 2) as u64)
+        .read_to_string(&mut content)?;
+    let (digest, filename) = content
+        .strip_suffix('\n')
+        .and_then(|content| content.split_once('\n'))
+        .filter(|(digest, filename)| {
+            digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                && filename.len() <= cpio::MAX_FILENAME
+                && package::suffix(kind, filename).is_some()
+        })
+        .ok_or_else(|| corrupt("invalid cache selection"))?;
+    validate_binary_name(filename).map_err(|_| corrupt("invalid cached package filename"))?;
+    let path = dir.join(digest).join(filename);
+    verify_digest(&path, digest)?;
+    let metadata = package::inspect(&path, kind)?;
+    Ok(Some((path, metadata)))
+}
+
+fn verify_digest(path: &Path, expected: &str) -> io::Result<()> {
+    let stat = path.symlink_metadata()?;
+    if !stat.is_file() || stat.len() > cpio::MAX_PACKAGE_SIZE {
+        return Err(corrupt("cached package is not a bounded regular file"));
+    }
+    let mut sha = Sha256::new();
+    digest(File::open(path)?.take(cpio::MAX_PACKAGE_SIZE + 1), &mut sha)?;
+    if hex(&sha.finalize()) != expected {
+        return Err(corrupt("cached package SHA-256 mismatch"));
+    }
+    Ok(())
+}
+
+fn publish_selection(
+    dir: &Path,
+    staged: &Path,
+    filename: &str,
+    digest: &[u8; 32],
+) -> io::Result<PathBuf> {
+    let digest = hex(digest);
+    let object_dir = dir.join(&digest);
+    fs::create_dir_all(&object_dir)?;
+    let path = object_dir.join(filename);
+    match fs::hard_link(staged, &path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            verify_digest(&path, &digest)?;
+        }
+        Err(error) => return Err(error),
+    }
+    let mut selection = tempfile::NamedTempFile::new_in(dir)?;
+    writeln!(selection, "{digest}\n{filename}")?;
+    match selection.persist_noclobber(dir.join("selected")) {
+        Ok(_) => Ok(path),
+        Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
+            // A concurrent build may have published these same verified bytes.
+            let selected = dir.join("selected");
+            let mut recorded = String::new();
+            File::open(selected)?
+                .take((64 + 1 + cpio::MAX_FILENAME + 2) as u64)
+                .read_to_string(&mut recorded)?;
+            if recorded == format!("{digest}\n{filename}\n") {
+                Ok(path)
+            } else {
+                Err(corrupt(
+                    "concurrent build published a different cache selection",
+                ))
+            }
+        }
+        Err(error) => Err(error.error),
     }
 }
 
@@ -732,6 +1253,47 @@ mod tests {
         assert!(BuildDependencies::parse(b"<status/>").is_err());
     }
 
+    #[test]
+    fn package_listing_requires_one_matching_filename_without_guessing_a_suffix() {
+        let deps = BuildDependencies::parse(
+            br#"<buildinfo><bdep name="pkg-tools" version="2" release="3" arch="any"
+                project="Deps" repository="standard" package="tools"
+                hdrmd5="00000000000000000000000000000000"/></buildinfo>"#,
+        )
+        .expect("buildinfo");
+        let package = Package::new(
+            &deps.0.build_dependencies[0],
+            "x86_64",
+            "x86_64",
+            Kind::Arch,
+        )
+        .expect("package");
+        let mut listing: BinaryList = xml::from_str(
+            r#"<binarylist>
+            <binary filename="pkg-tools-2-3-x86_64.pkg.tar.gz"/>
+            <binary filename="pkg-tools-2-3-any.pkg.tar.xz"/>
+            <binary filename="pkg-tools-2-3-any.pkg.tar.xz.sig"/>
+            <binary filename="pkg-tools-2-3-any.pkg.tar.zst"/>
+            <binary filename="pkg-tools-2-4-any.pkg.tar.gz"/>
+            </binarylist>"#,
+        )
+        .expect("binary listing");
+        assert!(
+            package
+                .listed_filename(Kind::Arch, &listing)
+                .expect_err("ambiguous package")
+                .to_string()
+                .contains("ambiguous binary")
+        );
+        listing.binaries.remove(3);
+        assert_eq!(
+            package
+                .listed_filename(Kind::Arch, &listing)
+                .expect("unique package filename"),
+            "pkg-tools-2-3-any.pkg.tar.xz"
+        );
+    }
+
     #[tokio::test]
     async fn rpmlist_uses_source_coordinates_and_preserves_install_flags() {
         let cache = tempfile::tempdir().expect("dependency cache");
@@ -759,7 +1321,8 @@ mod tests {
                 "debugger-2-0.x86_64.rpm",
             ),
         ] {
-            let package = Package::new(dep, "x86_64", "x86_64").expect("valid build dependency");
+            let package =
+                Package::new(dep, "x86_64", "x86_64", Kind::Rpm).expect("valid build dependency");
             assert_eq!(package.location(), expected_source);
             let path = package.cache_path(&namespace);
             assert_eq!(
@@ -777,7 +1340,10 @@ mod tests {
                 .expect("write rpmlist");
         }
         expected.push_str("preinstall: filesystem\nvminstall: toolchain\nrunscripts: filesystem\nnoinstall: debugger\ninstallonly: toolchain\n");
-        assert_eq!(deps.prepare(options).await.expect("rpmlist"), expected);
+        assert_eq!(
+            deps.prepare(options, Kind::Rpm).await.expect("rpmlist"),
+            expected
+        );
     }
 
     #[tokio::test]
@@ -789,13 +1355,13 @@ mod tests {
             .path()
             .join(api_cache_key(options.api_url))
             .join("binaries");
-        let package = Package::new(&deps.0.build_dependencies[0], "x86_64", "x86_64")
+        let package = Package::new(&deps.0.build_dependencies[0], "x86_64", "x86_64", Kind::Rpm)
             .expect("valid build dependency");
         let path = package.cache_path(&namespace);
         std::fs::create_dir_all(path.parent().expect("cache parent")).expect("cache directory");
         std::fs::write(&path, b"corrupt").expect("cache entry");
         let error = deps
-            .prepare(options)
+            .prepare(options, Kind::Rpm)
             .await
             .expect_err("offline cache error");
         let error = error.to_string();
@@ -868,10 +1434,10 @@ mod tests {
         let deps = BuildDependencies::parse(FIXTURE.as_bytes()).expect("buildinfo");
         let mut other_version = deps.0.build_dependencies[1].clone();
         other_version.epoch = Some("1".to_owned());
-        let expected = Package::new(&deps.0.build_dependencies[1], "x86_64", "x86_64")
+        let expected = Package::new(&deps.0.build_dependencies[1], "x86_64", "x86_64", Kind::Rpm)
             .expect("valid build dependency");
-        let other_version =
-            Package::new(&other_version, "x86_64", "x86_64").expect("valid build dependency");
+        let other_version = Package::new(&other_version, "x86_64", "x86_64", Kind::Rpm)
+            .expect("valid build dependency");
         for path in [
             other_version.cache_path(
                 &cache
@@ -890,7 +1456,7 @@ mod tests {
             std::fs::write(path, fake_rpm(b"test payload")).expect("cache entry");
         }
         let error = deps
-            .prepare(options)
+            .prepare(options, Kind::Rpm)
             .await
             .expect_err("offline cache error");
         assert!(
