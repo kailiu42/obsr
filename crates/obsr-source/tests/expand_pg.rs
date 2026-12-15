@@ -2,6 +2,7 @@ mod support;
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
+use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use axum::Router;
@@ -12,8 +13,12 @@ use md5::{Digest as _, Md5};
 use obsr_db::pool::Db;
 use obsr_db::source::meta::FlagSpec;
 use obsr_db::source::packages::{Package, PackageRepository, PgPackages};
-use obsr_db::source::projects::{PgProjects, Project, ProjectMetaSpec, ProjectRepository};
-use obsr_db::source::revisions::{NewRevision, PgSources, SourceRepository, TreeEntry};
+use obsr_db::source::projects::{
+    LinkRevisionMode, PgProjects, Project, ProjectLinkSpec, ProjectMetaSpec, ProjectRepository,
+};
+use obsr_db::source::revisions::{
+    NewRevision, PgSources, RevisionSelector, SourceRepository, TreeEntry,
+};
 use obsr_db::source::services::{self, Failure, NewRun, Outcome, Receipt, RunSelector};
 use obsr_db::storage::{
     NewStorageShard, PgStorageShards, ShardDefault, ShardKind, ShardMatcher, ShardRule,
@@ -28,8 +33,11 @@ use obsr_proto::capability::CapabilityKeyring;
 use obsr_source::manifest::{mark_service_tree, tree_digest};
 use obsr_source::placement::PgShardCatalog;
 use obsr_source::srcstore::{SrcstoreState, router};
-use obsr_storage_client::v1::{ErrorBody, ExpandRequest, ExpandResponse, ExpandServiceState};
-use obsr_storage_client::{ShardCatalog, ShardId};
+use obsr_storage_client::v1::collaboration::{
+    CopyOptions, GuardedMutation, Mutation, RenderedMetadata, SourceMutation, SourcePackage,
+};
+use obsr_storage_client::v1::{ExpandRequest, ExpandResponse, ExpandServiceState};
+use obsr_storage_client::{ServiceToken, ShardCatalog, ShardId, ShardRouter, StorageClient};
 use sha2::Sha256;
 use tower::ServiceExt as _;
 
@@ -40,29 +48,58 @@ struct Fixture {
     root: tempfile::TempDir,
     volume: Volume,
     app: Router,
+    storage: StorageClient,
+    shard: ShardId,
+    remote: Remote,
+}
+
+struct Remote {
+    volume: Volume,
+    root: tempfile::TempDir,
+    task: tokio::task::JoinHandle<()>,
+    primary_task: tokio::task::JoinHandle<()>,
+    _token: tempfile::NamedTempFile,
+}
+
+impl Drop for Remote {
+    fn drop(&mut self) {
+        self.task.abort();
+        self.primary_task.abort();
+    }
 }
 
 impl Fixture {
     async fn start() -> Self {
         let pg = TestDb::start().await;
         let db = pg.db();
+        let primary_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind primary source server");
+        let primary_url = format!(
+            "http://{}/",
+            primary_listener.local_addr().expect("primary address"),
+        );
         let shard = register(
             db,
             NewStorageShard {
                 kind: ShardKind::Src,
                 name: "main",
-                internal_url: "http://src-main.test",
+                internal_url: &primary_url,
                 external_url: "https://storage.test/srcstore/main/",
                 default: ShardDefault::Promote,
             },
         )
         .await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind remote source server");
+        let remote_url = format!("http://{}/", listener.local_addr().expect("remote address"));
         let remote = register(
             db,
             NewStorageShard {
                 kind: ShardKind::Src,
                 name: "remote",
-                internal_url: "http://src-remote.test",
+                internal_url: &remote_url,
                 external_url: "https://storage.test/srcstore/remote/",
                 default: ShardDefault::Keep,
             },
@@ -100,29 +137,75 @@ impl Fixture {
         )
         .await
         .expect("open the source volume");
-        let endpoint = PgShardCatalog::new(db.clone())
+        let catalog = PgShardCatalog::new(db.clone());
+        let endpoints = catalog
             .endpoints()
             .await
-            .expect("list registered source endpoints")
-            .into_iter()
+            .expect("list registered source endpoints");
+        let endpoint = endpoints
+            .iter()
             .find(|endpoint| endpoint.id == ShardId(shard.id))
             .expect("find the default source endpoint");
         let keyring = CapabilityKeyring::from_pem_entries(std::iter::empty::<(&str, &str)>())
             .expect("service-only fixture uses no worker keys");
+        let auth = authenticator(keyring);
+        let remote_root = tempfile::tempdir().expect("create independent remote volume root");
+        let remote_volume = Volume::open(
+            remote_root.path(),
+            VolumeIdentity::new("src", remote.id),
+            VolumeOptions::default(),
+        )
+        .await
+        .expect("open the distinct remote source volume");
+        let remote_endpoint = endpoints
+            .iter()
+            .find(|endpoint| endpoint.id == ShardId(remote.id))
+            .expect("find the remote source endpoint");
+        let token = tempfile::NamedTempFile::new().expect("create peer token file");
+        fs::write(token.path(), SERVICE_TOKEN).expect("write peer service token");
+        let peers = StorageClient::new(
+            ShardRouter::new(Arc::new(catalog)),
+            ServiceToken::new(token.path()),
+        )
+        .expect("connect source shard to its peers");
+        let remote_state = SrcstoreState::new(
+            remote_volume.clone(),
+            remote_endpoint,
+            db.clone(),
+            auth.clone(),
+        )
+        .expect("initialize remote source shard")
+        .with_peer_storage(peers.clone());
+        let remote_task = tokio::spawn(async move {
+            axum::serve(listener, router(remote_state))
+                .await
+                .expect("serve remote source");
+        });
         let app = router(
-            SrcstoreState::new(
-                volume.clone(),
-                &endpoint,
-                db.clone(),
-                authenticator(keyring),
-            )
-            .expect("initialize source shard"),
+            SrcstoreState::new(volume.clone(), endpoint, db.clone(), auth)
+                .expect("initialize source shard")
+                .with_peer_storage(peers.clone()),
         );
+        let primary_app = app.clone();
+        let primary_task = tokio::spawn(async move {
+            axum::serve(primary_listener, primary_app)
+                .await
+                .expect("serve primary source");
+        });
         Self {
             pg,
             root,
             volume,
             app,
+            storage: peers,
+            shard: ShardId(shard.id),
+            remote: Remote {
+                volume: remote_volume,
+                root: remote_root,
+                task: remote_task,
+                primary_task,
+                _token: token,
+            },
         }
     }
 
@@ -178,13 +261,25 @@ impl Fixture {
         vrev: &str,
         files: &[(&str, &[u8])],
     ) -> SrcMd5 {
+        self.revision_on(&self.volume, package, rev, vrev, files)
+            .await
+    }
+
+    async fn revision_on(
+        &self,
+        volume: &Volume,
+        package: &Package,
+        rev: u64,
+        vrev: &str,
+        files: &[(&str, &[u8])],
+    ) -> SrcMd5 {
         let dir: VolumePath = format!("sources/{}", package.name)
             .parse()
             .expect("source package volume path");
         let mut entries = Vec::new();
         let mut manifest = BTreeMap::new();
         for (name, bytes) in files {
-            let mut writer = self.volume.writer().await.expect("stage source file");
+            let mut writer = volume.writer().await.expect("stage source file");
             writer
                 .write_chunk(bytes)
                 .await
@@ -869,11 +964,9 @@ async fn caches_deterministic_patch_conflicts_but_rechecks_target_access() {
     let fixture = Fixture::start().await;
     let project = fixture.project("Demo").await;
     let protected = fixture.project("Protected").await;
-    let remote = fixture.project("Remote:Core").await;
     let target = fixture.package(&protected, "target").await;
     let client = fixture.package(&project, "client").await;
     let guard = fixture.package(&project, "target").await;
-    fixture.package(&remote, "target").await;
     let target_head = fixture
         .revision(&target, 1, "1", &[("file", b"original\n")])
         .await;
@@ -1000,24 +1093,193 @@ async fn caches_deterministic_patch_conflicts_but_rechecks_target_access() {
             .as_deref(),
         Some("circular package link")
     );
+    fixture.pg.close().await;
+}
+
+#[tokio::test]
+async fn expands_and_verifies_a_virtual_target_across_distinct_volumes() {
+    let fixture = Fixture::start().await;
+    let project = fixture.project("Demo").await;
+    let remote = fixture.project("Remote:Core").await;
+    let virtual_project = fixture.project("Virtual").await;
+    let cycle = fixture.project("Cycle").await;
+    let meta = |projects: &[&Project]| ProjectMetaSpec {
+        links: projects
+            .iter()
+            .map(|project| ProjectLinkSpec {
+                project: project.name.clone(),
+                vrevmode: LinkRevisionMode::Standard,
+            })
+            .collect(),
+        ..ProjectMetaSpec::default()
+    };
+    let mut tx = fixture
+        .db()
+        .pool()
+        .begin()
+        .await
+        .expect("begin project link setup");
+    PgProjects
+        .replace_meta(&mut tx, virtual_project.id, &meta(&[&cycle, &remote]))
+        .await
+        .expect("give the virtual project ordered providers");
+    PgProjects
+        .replace_meta(&mut tx, cycle.id, &meta(&[&virtual_project]))
+        .await
+        .expect("create a cycle in the first provider");
+    tx.commit().await.expect("commit project links");
+    let client = fixture.package(&project, "client").await;
+    let target = fixture.package(&remote, "target").await;
+    let contents = b"remote original\n";
+    let head = fixture
+        .revision_on(
+            &fixture.remote.volume,
+            &target,
+            1,
+            "1",
+            &[("file", contents)],
+        )
+        .await;
     let foreign = fixture
         .revision(
             &client,
-            4,
-            "4",
-            &[(
-                "_link",
-                br#"<link project="Remote:Core" package="target"/>"#,
-            )],
+            1,
+            "1",
+            &[("_link", br#"<link project="Virtual" package="target"/>"#)],
         )
         .await;
-    let (status, body) = fixture.request(&project, &client, &foreign, None).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let remote_file = fixture.remote.root.path().join(format!(
+        "sources/{}/{}-file",
+        target.name,
+        hex(&Md5::digest(contents)),
+    ));
+    fs::write(&remote_file, vec![b'x'; contents.len()])
+        .expect("corrupt peer file without changing its length");
+    let (status, _) = fixture.request(&project, &client, &foreign, None).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!fixture.blob(&client, "file", contents).exists());
+    fs::write(remote_file, contents).expect("restore the peer blob");
+    let expanded = fixture.expand(&project, &client, &foreign, None).await;
+    assert_eq!(expanded.error, None);
+    assert_eq!(expanded.xsrcmd5, folded(&head, &foreign));
+    assert_eq!(expanded.hops[0].package_id, Some(target.id));
     assert_eq!(
-        serde_json::from_slice::<ErrorBody>(&body)
-            .expect("decode shard error")
-            .error,
-        "cross_shard_link_unsupported"
+        fs::read(fixture.blob(&client, "file", contents)).expect("read materialized local blob"),
+        contents,
+    );
+    let direct = fixture.package(&virtual_project, "target").await;
+    let direct_head = fixture
+        .revision(&direct, 1, "1", &[("file", b"preferred local source")])
+        .await;
+    let preferred = fixture.expand(&project, &client, &foreign, None).await;
+    assert_eq!(preferred.xsrcmd5, folded(&direct_head, &foreign));
+    assert_eq!(preferred.hops[0].package_id, Some(direct.id));
+    fixture.pg.close().await;
+}
+
+#[tokio::test]
+async fn cross_volume_copy_never_registers_a_corrupt_or_short_source() {
+    let fixture = Fixture::start().await;
+    let primary = fixture.project("Destination").await;
+    let remote = fixture.project("Remote:Origin").await;
+    let source = fixture.package(&remote, "original").await;
+    let target = fixture.package(&primary, "copy").await;
+    let contents = b"bytes stored only on the origin shard";
+    let source_digest = fixture
+        .revision_on(
+            &fixture.remote.volume,
+            &source,
+            1,
+            "1",
+            &[("file", contents)],
+        )
+        .await;
+    let request = SourceMutation {
+        operation: Mutation::Copy(CopyOptions {
+            source: SourcePackage {
+                project: remote.name,
+                package: source.name.clone(),
+            },
+            target: SourcePackage {
+                project: primary.name,
+                package: target.name.clone(),
+            },
+            orev: Some("1".parse().expect("source revision number")),
+            olinkrev: None,
+            expand: false,
+            keeplink: false,
+        }),
+        user: "builder".parse().expect("valid committer"),
+        comment: None,
+        request_id: None,
+        expected_rev: Some(Rev::new(0)),
+    };
+    let preview = fixture
+        .storage
+        .preview_source_mutation(fixture.shard, &request)
+        .await
+        .expect("freeze the remote source revision");
+    let mut guarded = GuardedMutation {
+        request,
+        preview: preview.fingerprint,
+        apply: None,
+    };
+    let remote_file = fixture.remote.root.path().join(format!(
+        "sources/{}/{}-file",
+        source.name,
+        hex(&Md5::digest(contents)),
+    ));
+    let corrupt = vec![b'x'; contents.len()];
+    for invalid in [&corrupt[..], &contents[..contents.len() - 1]] {
+        fs::write(&remote_file, invalid).expect("inject corrupt peer bytes");
+        assert!(
+            fixture
+                .storage
+                .prepare_source_mutation(fixture.shard, &guarded)
+                .await
+                .is_err(),
+            "staging must fail on digest or length mismatch",
+        );
+        assert!(!fixture.blob(&target, "file", contents).exists());
+        let mut conn = fixture
+            .db()
+            .pool()
+            .acquire()
+            .await
+            .expect("read copy target");
+        assert!(
+            PgSources
+                .get_revision(&mut conn, target.id, RevisionSelector::Latest)
+                .await
+                .expect("read target revision")
+                .is_none(),
+            "failed staging must not create the target revision",
+        );
+    }
+    fs::write(remote_file, contents).expect("restore the original peer file");
+    let prepared = fixture
+        .storage
+        .prepare_source_mutation(fixture.shard, &guarded)
+        .await
+        .expect("stage the verified cross-volume copy");
+    guarded.apply = Some((
+        prepared.fingerprint,
+        RenderedMetadata {
+            fingerprint: preview.metadata,
+            project: None,
+            package: None,
+        },
+    ));
+    let result = fixture
+        .storage
+        .apply_source_mutation(fixture.shard, &guarded)
+        .await
+        .expect("publish the prepared copy");
+    assert_eq!(result.srcmd5, source_digest);
+    assert_eq!(result.rev, Rev::new(1));
+    assert_eq!(
+        fs::read(fixture.blob(&target, "file", contents)).expect("read copied blob"),
+        contents
     );
     fixture.pg.close().await;
 }

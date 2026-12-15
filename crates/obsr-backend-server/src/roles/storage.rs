@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::future::IntoFuture;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
@@ -22,11 +23,14 @@ use obsr_db::storage::{
 use obsr_filestore::{StoreError, Volume, VolumeIdentity, VolumeOptions};
 use obsr_proto::capability::CapabilityKeyring;
 use obsr_repostore::{Repostore, VolumeSettings};
+use obsr_source::placement::PgShardCatalog;
 use obsr_source::srcstore::SrcstoreState;
 use obsr_storage_client::server::auth::CallerAuthenticator;
 use obsr_storage_client::server::token_review::{TokenReviewOptions, TokenReviewVerifier};
 use obsr_storage_client::sign::{DEFAULT_SIGNER_TOKEN_PATH, SignClient};
-use obsr_storage_client::{ServiceToken, ShardDescription, ShardEndpoint, ShardId, ShardKind};
+use obsr_storage_client::{
+    ServiceToken, ShardDescription, ShardEndpoint, ShardId, ShardKind, ShardRouter, StorageClient,
+};
 use obsr_telemetry::{Health, LogFormat, LogOptions, Readiness, admin_router, init_logging};
 use sqlx::Connection;
 use tokio::net::TcpListener;
@@ -411,9 +415,16 @@ async fn initialize(
     };
     let (router, repository, source) = match role {
         StorageRole::Source(policy) => {
+            let peers = StorageClient::new(
+                ShardRouter::new(Arc::new(PgShardCatalog::new(db.clone()))),
+                ServiceToken::default(),
+            )
+            .map_err(|error| error.without_url())
+            .context("configure source peer storage client")?;
             let state = SrcstoreState::new(volume.clone(), &endpoint, db.clone(), auth)
                 .context("configure source storage routes")?
-                .with_service_policy(policy);
+                .with_service_policy(policy)
+                .with_peer_storage(peers);
             state
                 .recover_service_staging()
                 .await

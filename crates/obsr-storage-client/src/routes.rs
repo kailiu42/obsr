@@ -25,6 +25,10 @@ pub const SOURCE_COMMIT_PREVIEW_PATH: &str = "/v1/package/{project}/{package}/co
 pub const SOURCE_SERVICES_PATH: &str = "/v1/package/{project}/{package}/services";
 /// Service-side source link expansion.
 pub const SOURCE_EXPAND_PATH: &str = "/v1/package/{project}/{package}/expand";
+/// Service-side source collaboration previews, preparation and settlement.
+pub const SOURCE_COLLABORATION_PATH: &str = "/v1/source-collaboration/{action}";
+/// Service-side diff discovery and rendering.
+pub const SOURCE_DIFF_PATH: &str = "/v1/source-collaboration/diff";
 /// Service-side modification times for the files in a source tree.
 pub const SOURCE_TREE_MTIMES_PATH: &str = "/v1/package/{project}/{package}/trees/{srcmd5}/mtimes";
 /// Runner-only manifest of a claimed source service attempt.
@@ -94,6 +98,10 @@ pub enum UploadRouteError {
 /// Returns [`RouteError`] if `base` is not a valid HTTP base URL.
 pub fn shard_url(base: &Url) -> Result<Url, RouteError> {
     append(base, ["v1", "shard"])
+}
+
+pub(crate) fn source_collaboration_url(base: &Url, action: &str) -> Result<Url, RouteError> {
+    append(base, ["v1", "source-collaboration", action])
 }
 
 /// Appends the source blob upload route to a service endpoint.

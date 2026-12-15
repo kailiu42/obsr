@@ -46,6 +46,7 @@ base64 = "0.23.1"
 bindgen = "0.73.2"
 bstr = { version = "1.14", default-features = false, features = ["std"] }
 bytes = "1"
+bzip2 = "0.6.1"
 cargo_metadata = "0.23"
 cc = "1"
 clap = { version = "4.6", features = ["derive"] }
@@ -132,6 +133,8 @@ windows-native-keyring-store = "1"
 wiremock = "0.6"
 zbus-secret-service-keyring-store = { version = "1", features = ["rt-tokio-crypto-rust"] }
 zeroize = "1.9.2"
+# The directly enabled flate2 backend is shared by the ZIP inflater.
+zip = { version = "9.9.0", default-features = false, features = ["bzip2", "deflate-flate2"] }
 
 [workspace.lints.rust]
 rust_2018_idioms = { level = "warn", priority = -1 }

@@ -33,6 +33,7 @@ use super::{
 };
 
 const CONFIG: &str = "_config";
+const MULTIBUILD: &str = "_multibuild";
 pub(super) const PROJECT_PACKAGE: &str = "_project";
 // This read only supplies linkinfo. Use the same input bound as srcstore's
 // expansion engine and bound concurrently buffered XML even for broken links.
@@ -47,7 +48,14 @@ pub(super) struct Tree {
     rev: Option<DirectoryRevision>,
     vrev: Option<VRev>,
     upload: bool,
+    view: TreeView,
     pub(super) files: Vec<TreeEntry>,
+}
+
+#[derive(Clone, Copy)]
+enum TreeView {
+    Raw,
+    Expanded { serviced: bool },
 }
 
 #[derive(Default)]
@@ -303,17 +311,32 @@ pub(super) async fn open_file(
         Purpose::Download,
     )
     .await?;
+    let index = if name.as_str() == MULTIBUILD
+        && (options.expand || matches!(tree.view, TreeView::Expanded { .. }))
+    {
+        multibuild_file(&tree)
+    } else {
+        tree.files
+            .iter()
+            .position(|entry| entry.name() == name.as_str())
+    };
     let Some(TreeEntry::File {
-        md5, sha256, size, ..
-    }) = tree
-        .files
-        .into_iter()
-        .find(|entry| entry.name() == name.as_str())
+        name: actual_name,
+        md5,
+        sha256,
+        size,
+    }) = index.and_then(|index| tree.files.into_iter().nth(index))
     else {
         return Err(SourceServiceError::unknown_file(name));
     };
     let response = storage
-        .get_source_blob(project, package, &md5, name, range.map(ByteRange::wire))
+        .get_source_blob(
+            project,
+            package,
+            &md5,
+            &actual_name,
+            range.map(ByteRange::wire),
+        )
         .await?;
     let (content_length, content_range) = blob_extent(&response, size)?;
     Ok(FileDownload {
@@ -328,6 +351,35 @@ pub(super) async fn open_file(
                 .map_err(|error| io::Error::other(error.without_url())),
         ),
     })
+}
+
+fn multibuild_file(tree: &Tree) -> Option<usize> {
+    let mut serviced = matches!(tree.view, TreeView::Expanded { serviced: true });
+    let mut plain = None;
+    let mut generated: Option<(usize, &str)> = None;
+    for (index, entry) in tree.files.iter().enumerate() {
+        let TreeEntry::File { name, .. } = entry else {
+            continue;
+        };
+        match name.as_str() {
+            MULTIBUILD => plain = Some(index),
+            "_service" => serviced = true,
+            name if name
+                .strip_prefix("_service:")
+                .is_some_and(|suffix| suffix.ends_with(":_multibuild"))
+                && generated.is_none_or(|(_, previous)| previous < name) =>
+            {
+                generated = Some((index, name));
+            }
+            _ => {}
+        }
+    }
+    // Match scheduler discovery in the already-selected effective tree.
+    if serviced {
+        generated.map(|(index, _)| index).or(plain)
+    } else {
+        plain
+    }
 }
 
 pub(super) async fn select(
@@ -384,6 +436,7 @@ pub(super) async fn select(
         rev,
         vrev,
         upload,
+        view: TreeView::Raw,
         files,
     })
 }
@@ -409,6 +462,9 @@ async fn resolve(
     let source_mark = services::marker(&tree.files, PseudoEntry::Service)
         .cloned()
         .map(SrcMd5::from);
+    if origin.is_some() {
+        tree.view = TreeView::Expanded { serviced: true };
+    }
     if source_mark.is_none() && origin.is_none() {
         let (tree, link) =
             resolve_link(db, storage, project, package, tree, options, purpose).await?;
@@ -498,6 +554,9 @@ async fn resolve(
             tree.files = expanded;
             tree.digest = expansion.xsrcmd5;
             tree.upload = false;
+            tree.view = TreeView::Expanded {
+                serviced: expansion.service.is_some(),
+            };
         }
     }
     Ok((tree, view))
@@ -552,7 +611,7 @@ async fn resolve_link(
                 },
             )
             .await?;
-        if let Some(service) = checked.service
+        if let Some(service) = &checked.service
             && let Some(error) = services::blocked(service.state, service.error.as_deref())
         {
             return Err(error);
@@ -565,6 +624,9 @@ async fn resolve_link(
                 "source storage did not resolve the pinned expansion",
             ));
         }
+        tree.view = TreeView::Expanded {
+            serviced: checked.service.is_some(),
+        };
         if matches!(purpose, Purpose::Download) {
             return Ok((tree, None));
         }
@@ -616,22 +678,7 @@ async fn resolve_link(
         srcmd5: tree.digest.clone(),
         linkrev: options.linkrev.as_ref().map(ToString::to_string),
     };
-    let expansion = match storage.expand_package(project, package, &request).await {
-        Ok(expansion) => expansion,
-        Err(error) => {
-            let error = SourceServiceError::from(error);
-            if !options.expand && error.code == "cross_shard_link_unsupported" {
-                let mut info = link_info(
-                    project,
-                    package,
-                    read_link(storage, project, package, &tree.files).await?,
-                );
-                info.error = Some(error.summary);
-                return Ok((tree, Some(info)));
-            }
-            return Err(error);
-        }
-    };
+    let expansion = storage.expand_package(project, package, &request).await?;
     if let Some(service) = &expansion.service
         && let Some(error) = services::blocked(service.state, service.error.as_deref())
     {
@@ -688,6 +735,9 @@ async fn resolve_link(
         tree.digest = expansion.xsrcmd5;
         tree.vrev = expansion.vrev;
         tree.upload = false;
+        tree.view = TreeView::Expanded {
+            serviced: expansion.service.is_some(),
+        };
         if matches!(purpose, Purpose::Download) {
             return Ok((tree, None));
         }

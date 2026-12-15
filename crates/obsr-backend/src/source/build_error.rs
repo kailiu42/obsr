@@ -63,8 +63,7 @@ pub(super) async fn build_source_error(
                 SourceErrorKind::BadRequest
                     | SourceErrorKind::Forbidden
                     | SourceErrorKind::NotFound
-            ) || error.code == "cross_shard_link_unsupported"
-            {
+            ) {
                 error.summary
             } else {
                 return Err(error);

@@ -1,0 +1,583 @@
+use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write as _;
+
+use axum::http::StatusCode;
+use obsr_db::source::packages::{Package, PackageMetaSpec, PackageRepository, PgPackages};
+use obsr_db::source::projects::{PgProjects, Project, ProjectMetaSpec, ProjectRepository};
+use obsr_db::source::revisions::{
+    PgSources, RevisionSelector, SourceRepository, SourceRevision, TreeEntry,
+};
+use obsr_db::source::services::{self, RunSelector, RunState, ServiceRun};
+use obsr_model::service::{ServiceMark, ServiceRunId};
+use obsr_model::types::{PackageName, ProjectName, Rev, Sha256, SrcMd5};
+use obsr_storage_client::server::response::ApiError;
+use obsr_storage_client::v1::{LinkHop, ServiceTarget};
+use sha2::{Digest as _, Sha256 as Hasher};
+use sqlx::PgConnection;
+
+use super::SrcstoreState;
+use super::expand::{self, blob, resolve};
+use super::routes::lower_hex;
+use crate::manifest::tree_digest;
+
+/// The starting point for freezing a package's original input tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Selection {
+    Latest,
+    Upload,
+    Number(Rev),
+    Tree(SrcMd5),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum View {
+    Raw,
+    Expanded,
+    LinkTarget,
+}
+
+/// Resolving an absent package still produces guards for its lookup precedence.
+pub(super) struct Lookup {
+    pub(super) snapshot: Option<Snapshot>,
+    pub(super) guards: Guards,
+}
+
+/// A selected manifest with an exact physical source for each content address.
+pub(super) struct Snapshot {
+    pub(super) project: ProjectName,
+    pub(super) package: PackageName,
+    pub(super) project_id: i64,
+    pub(super) package_id: i64,
+    pub(super) shard: i64,
+    pub(super) rev: Option<Rev>,
+    pub(super) is_upload: bool,
+    pub(super) head: Option<Rev>,
+    pub(super) srcmd5: SrcMd5,
+    pub(super) xsrcmd5: SrcMd5,
+    pub(super) link_target: Option<LinkHop>,
+    pub(super) entries: Vec<TreeEntry>,
+    location: PhysicalLocation,
+}
+
+struct PhysicalLocation {
+    project: ProjectName,
+    package: PackageName,
+    shard: i64,
+}
+
+impl Snapshot {
+    fn location(&self) -> blob::Location<'_> {
+        blob::Location::project(
+            &self.location.project,
+            &self.location.package,
+            self.location.shard,
+        )
+    }
+
+    pub(super) async fn read_blob(
+        &self,
+        state: &SrcstoreState,
+        entry: &TreeEntry,
+        limit: usize,
+    ) -> Result<Option<Vec<u8>>, ApiError> {
+        let blob = blob::Blob::from_entry(entry)
+            .ok_or_else(|| expand::corrupt_tree("expected a source file"))?;
+        blob::read(state, self.location(), blob, limit as u64).await
+    }
+
+    pub(super) async fn stage_entries(
+        &self,
+        state: &SrcstoreState,
+        target_package: &PackageName,
+        entries: &[TreeEntry],
+    ) -> Result<(), ApiError> {
+        let destination = blob::Location::local(state, target_package);
+        for entry in entries {
+            if let Some(blob) = blob::Blob::from_entry(entry) {
+                blob::stage(state, self.location(), destination, blob).await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) async fn read(
+    state: &SrcstoreState,
+    project: &ProjectName,
+    package: &PackageName,
+    selection: Selection,
+    view: View,
+    linkrev: Option<&str>,
+) -> Result<Lookup, ApiError> {
+    resolve::validate_linkrev(linkrev)?;
+    let mut guards = Guards::default();
+    let mut conn = state.db().pool().acquire().await.map_err(database_error)?;
+    let Some(rows) = lookup_package(&mut conn, project, package, &mut guards).await? else {
+        return Ok(Lookup {
+            snapshot: None,
+            guards,
+        });
+    };
+    let Some(node) =
+        resolve::selected_node(&mut conn, &rows, &selection, &mut guards, false).await?
+    else {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "revision_not_found",
+            "source revision not found",
+        ));
+    };
+    drop(conn);
+    let project = node.project.clone();
+    let package = node.package.clone();
+    let project_id = rows.project.id;
+    let package_id = rows.package.id;
+    let shard = node.shard;
+    let mut rev = node.rev;
+    let is_upload = node.is_upload;
+    let head = node.head;
+    let mut srcmd5 = node.srcmd5.clone();
+    let mut link_target = None;
+    let (xsrcmd5, location, mut entries) = if view == View::Raw {
+        let location = PhysicalLocation {
+            project: node.project,
+            package: node.package,
+            shard,
+        };
+        (node.srcmd5, location, node.entries)
+    } else {
+        let resolved = resolve::snapshot_chain(state, node, linkrev, &mut guards).await?;
+        if let Some((original_rev, original_srcmd5)) = resolved.source {
+            rev = original_rev;
+            srcmd5 = original_srcmd5;
+        }
+        let mut chain = match resolved.outcome {
+            resolve::Outcome::Ready(chain) => chain,
+            resolve::Outcome::LinkError(_) => return Err(snapshot_link_error()),
+            resolve::Outcome::ServiceBlocked(_) => {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "source_service_unavailable",
+                    "source service result is not ready",
+                ));
+            }
+        };
+        link_target = resolved.hops.into_iter().next();
+        if view == View::LinkTarget {
+            if chain.links.is_empty() {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "not_link",
+                    "source is not a package link",
+                ));
+            }
+            chain.links.remove(0);
+        }
+        let (digest, node, expansion) = expand::materialize(state, chain).await?;
+        let entries = expansion.map_err(|_| snapshot_link_error())?;
+        (
+            digest,
+            PhysicalLocation {
+                project: node.project,
+                package: node.package,
+                shard: node.shard,
+            },
+            entries,
+        )
+    };
+    entries.retain(|entry| matches!(entry, TreeEntry::File { .. }));
+    let snapshot = Snapshot {
+        project,
+        package,
+        project_id,
+        package_id,
+        shard,
+        rev,
+        is_upload,
+        head,
+        srcmd5,
+        xsrcmd5,
+        entries,
+        link_target,
+        location,
+    };
+    Ok(Lookup {
+        snapshot: Some(snapshot),
+        guards,
+    })
+}
+
+fn link_error(error: String) -> ApiError {
+    ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "link_error", error)
+}
+
+fn snapshot_link_error() -> ApiError {
+    // Preview authorization follows resolution. Do not return diagnostics from
+    // files or package links whose contents have not yet been authorized.
+    link_error("source package link could not be expanded".to_owned())
+}
+
+pub(in crate::srcstore) struct PackageRows {
+    pub(in crate::srcstore) project: Project,
+    pub(in crate::srcstore) package: Package,
+    pub(in crate::srcstore) project_meta: ProjectMetaSpec,
+    pub(in crate::srcstore) package_meta: PackageMetaSpec,
+}
+
+type ProjectInput = Option<(Project, ProjectMetaSpec)>;
+type PackageInput = Option<(Package, PackageMetaSpec)>;
+
+#[derive(Debug, Default)]
+pub(super) struct Guards {
+    projects: BTreeMap<ProjectName, ProjectInput>,
+    packages: BTreeMap<(i64, PackageName), PackageInput>,
+    revisions: Vec<(i64, Selection, RevisionInput)>,
+    services: Vec<(i64, ServiceMark, ServiceInput)>,
+    exact_trees: Vec<(i64, SrcMd5)>,
+    pub(super) access: Vec<ServiceTarget>,
+}
+
+impl Guards {
+    pub(in crate::srcstore) fn has_project(&self, name: &ProjectName) -> bool {
+        self.projects.get(name).is_some_and(Option::is_some)
+    }
+
+    pub(in crate::srcstore) fn project_flags(
+        &self,
+        name: &ProjectName,
+    ) -> &[obsr_db::source::meta::FlagSpec] {
+        self.projects
+            .get(name)
+            .and_then(Option::as_ref)
+            .map_or(&[], |(_, meta)| meta.children.flags.as_slice())
+    }
+
+    pub(super) fn project_ids(&self) -> impl Iterator<Item = i64> + '_ {
+        self.projects
+            .values()
+            .filter_map(|p| p.as_ref().map(|(p, _)| p.id))
+    }
+
+    pub(super) fn package_ids(&self) -> impl Iterator<Item = i64> + '_ {
+        self.packages
+            .values()
+            .filter_map(|p| p.as_ref().map(|(p, _)| p.id))
+    }
+
+    pub(super) fn missing_projects(&self) -> impl Iterator<Item = &ProjectName> + '_ {
+        self.projects
+            .iter()
+            .filter_map(|(name, p)| p.is_none().then_some(name))
+    }
+
+    /// Fence the exact metadata consulted by the caller's read-authorization checks.
+    pub(super) async fn observe_authorization(
+        &mut self,
+        conn: &mut PgConnection,
+        targets: &[ServiceTarget],
+    ) -> Result<(), ApiError> {
+        for target in targets {
+            capture_project(conn, &target.project, self).await?;
+            if let (Some((project, _)), Some(name)) =
+                (&self.projects[&target.project], &target.package)
+                && let std::collections::btree_map::Entry::Vacant(slot) =
+                    self.packages.entry((project.id, name.clone()))
+            {
+                slot.insert(package_input(conn, project.id, name).await?);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn fingerprint(&self) -> Result<Sha256, ApiError> {
+        // These ordered inputs contain both successful identities and negative lookups.
+        // Write directly to the digest rather than building a second copy of the metadata.
+        struct InputHash(Hasher);
+        impl std::fmt::Write for InputHash {
+            fn write_str(&mut self, part: &str) -> std::fmt::Result {
+                self.0.update(part.as_bytes());
+                Ok(())
+            }
+        }
+        let mut hash = InputHash(Hasher::new());
+        write!(&mut hash, "{self:?}").expect("writing to a digest cannot fail");
+        Ok(lower_hex(&hash.0.finalize())
+            .parse()
+            .expect("32 digest bytes form SHA-256"))
+    }
+
+    pub(super) async fn is_current(&self, conn: &mut PgConnection) -> Result<bool, ApiError> {
+        for (name, previous) in &self.projects {
+            if &project_input(conn, name).await? != previous {
+                return Ok(false);
+            }
+        }
+        for ((project, name), previous) in &self.packages {
+            if &package_input(conn, *project, name).await? != previous {
+                return Ok(false);
+            }
+        }
+        for (package, selection, previous) in &self.revisions {
+            if &read_revision(conn, *package, selection).await? != previous {
+                return Ok(false);
+            }
+        }
+        for (package, mark, previous) in &self.services {
+            let run = services::get(conn, RunSelector::Mark(*package, mark))
+                .await
+                .map_err(database_error)?;
+            if run.as_ref().map(ServiceInput::from).as_ref() != Some(previous) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    pub(in crate::srcstore) fn service(&mut self, run: &ServiceRun) {
+        self.services
+            .push((run.package_id, run.mark.clone(), ServiceInput::from(run)));
+    }
+
+    pub(in crate::srcstore) fn revision(
+        &mut self,
+        package: i64,
+        selection: &Selection,
+        previous: &RevisionInput,
+    ) {
+        let selector = if let Selection::Tree(digest) = selection {
+            self.exact_trees.push((package, digest.clone()));
+            let Some(revision) = &previous.revision else {
+                // Trees are immutable, and package incarnations are checked separately.
+                return;
+            };
+            Selection::Number(revision.rev)
+        } else {
+            selection.clone()
+        };
+        let input = if matches!(selection, Selection::Tree(_)) {
+            RevisionInput {
+                srcmd5: Some(
+                    previous
+                        .revision
+                        .as_ref()
+                        .expect("matched revision exists")
+                        .srcmd5
+                        .clone(),
+                ),
+                revision: previous.revision.clone(),
+                upload: None,
+            }
+        } else {
+            previous.clone()
+        };
+        self.revisions.push((package, selector, input));
+    }
+
+    fn add_access(&mut self, project: &ProjectName, package: Option<&PackageName>) {
+        let target = ServiceTarget {
+            project: project.clone(),
+            package: package.cloned(),
+        };
+        if !self.access.contains(&target) {
+            self.access.push(target);
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ServiceInput {
+    id: ServiceRunId,
+    state: RunState,
+    rev: Rev,
+    srcmd5: SrcMd5,
+    plan: Sha256,
+}
+
+impl From<&ServiceRun> for ServiceInput {
+    fn from(run: &ServiceRun) -> Self {
+        Self {
+            id: run.id,
+            state: run.state,
+            rev: run.rev,
+            srcmd5: run.srcmd5.clone(),
+            plan: run.plan_digest.clone(),
+        }
+    }
+}
+
+async fn project_input(
+    conn: &mut PgConnection,
+    name: &ProjectName,
+) -> Result<ProjectInput, ApiError> {
+    let project = PgProjects
+        .get_by_name(conn, name)
+        .await
+        .map_err(database_error)?;
+    let Some(project) = project else {
+        return Ok(None);
+    };
+    let meta = PgProjects
+        .load_meta(conn, project.id)
+        .await
+        .map_err(database_error)?;
+    Ok(Some((project, meta)))
+}
+
+async fn package_input(
+    conn: &mut PgConnection,
+    project: i64,
+    name: &PackageName,
+) -> Result<PackageInput, ApiError> {
+    let package = PgPackages
+        .get_by_name(conn, project, name)
+        .await
+        .map_err(database_error)?;
+    let Some(package) = package else {
+        return Ok(None);
+    };
+    let meta = PgPackages
+        .load_meta(conn, package.id)
+        .await
+        .map_err(database_error)?;
+    Ok(Some((package, meta)))
+}
+
+pub(super) async fn lookup_project(
+    conn: &mut PgConnection,
+    name: &ProjectName,
+    guards: &mut Guards,
+) -> Result<Option<Project>, ApiError> {
+    capture_project(conn, name, guards).await?;
+    let project = guards.projects[name]
+        .as_ref()
+        .map(|(project, _)| project.clone());
+    if project.is_some() {
+        guards.add_access(name, None);
+    }
+    Ok(project)
+}
+
+async fn capture_project(
+    conn: &mut PgConnection,
+    name: &ProjectName,
+    guards: &mut Guards,
+) -> Result<(), ApiError> {
+    if !guards.projects.contains_key(name) {
+        guards
+            .projects
+            .insert(name.clone(), project_input(conn, name).await?);
+    }
+    Ok(())
+}
+
+pub(in crate::srcstore) async fn lookup_package(
+    conn: &mut PgConnection,
+    project: &ProjectName,
+    package: &PackageName,
+    guards: &mut Guards,
+) -> Result<Option<PackageRows>, ApiError> {
+    let mut seen = HashSet::new();
+    let mut pending = vec![project.clone()];
+    while let Some(project_name) = pending.pop() {
+        if !seen.insert(project_name.clone()) {
+            continue;
+        }
+        if seen.len() > 128 {
+            return Err(link_error(
+                "project link search exceeds its limit".to_owned(),
+            ));
+        }
+        capture_project(conn, &project_name, guards).await?;
+        let Some((project, _)) = &guards.projects[&project_name] else {
+            continue;
+        };
+        let project_id = project.id;
+        guards.add_access(&project_name, None);
+        let key = (project_id, package.clone());
+        if !guards.packages.contains_key(&key) {
+            let input = package_input(conn, project_id, package).await?;
+            guards.packages.insert(key.clone(), input);
+        }
+        let (project, project_meta) = guards.projects[&project_name]
+            .as_ref()
+            .expect("observed live project");
+        if let Some((package, package_meta)) = guards.packages[&key].as_ref().cloned() {
+            let rows = PackageRows {
+                project: project.clone(),
+                package,
+                project_meta: project_meta.clone(),
+                package_meta,
+            };
+            guards.add_access(&project_name, Some(&rows.package.name));
+            return Ok(Some(rows));
+        }
+        pending.extend(
+            project_meta
+                .links
+                .iter()
+                .rev()
+                .map(|link| link.project.clone()),
+        );
+    }
+    Ok(None)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::srcstore) struct RevisionInput {
+    pub(in crate::srcstore) srcmd5: Option<SrcMd5>,
+    pub(in crate::srcstore) revision: Option<SourceRevision>,
+    pub(in crate::srcstore) upload: Option<SrcMd5>,
+}
+
+pub(in crate::srcstore) async fn read_revision(
+    conn: &mut PgConnection,
+    package: i64,
+    selection: &Selection,
+) -> Result<RevisionInput, ApiError> {
+    let upload = if matches!(selection, Selection::Upload) {
+        PgSources
+            .get_upload(conn, package)
+            .await
+            .map_err(database_error)?
+    } else {
+        None
+    };
+    let selector = match selection {
+        Selection::Number(rev) if rev.get() == 0 => None,
+        Selection::Number(rev) => Some(RevisionSelector::Number(*rev)),
+        Selection::Tree(digest) => Some(RevisionSelector::SrcMd5(digest)),
+        _ => Some(RevisionSelector::Latest),
+    };
+    let revision = match selector {
+        Some(selector) => PgSources
+            .get_revision(conn, package, selector)
+            .await
+            .map_err(database_error)?,
+        None => None,
+    };
+    let srcmd5 = match selection {
+        Selection::Tree(digest) => Some(digest.clone()),
+        Selection::Upload if upload.is_some() => upload.clone(),
+        Selection::Number(rev) if rev.get() == 0 => Some(tree_digest(&[])),
+        Selection::Number(_) => revision.as_ref().map(|r| r.srcmd5.clone()),
+        _ => Some(
+            revision
+                .as_ref()
+                .map_or_else(|| tree_digest(&[]), |r| r.srcmd5.clone()),
+        ),
+    };
+    Ok(RevisionInput {
+        srcmd5,
+        revision,
+        upload,
+    })
+}
+
+fn database_error(error: impl std::fmt::Display) -> ApiError {
+    tracing::error!(%error, "read source collaboration snapshot");
+    ApiError::new(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "source_database_error",
+        "could not read source metadata",
+    )
+}

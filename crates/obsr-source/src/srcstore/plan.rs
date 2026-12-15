@@ -22,6 +22,7 @@ use obsr_storage_client::v1::{ServicePlanPreview, ServiceTarget};
 use sqlx::{PgConnection, PgTransaction};
 
 use super::SrcstoreState;
+use super::expand::blob::{self, Blob, Location};
 use super::expand::read_plan_blob;
 use super::routes::lower_hex;
 use super::state::{database_error, not_found};
@@ -99,7 +100,6 @@ pub(super) async fn preview(
 pub(super) struct Scan {
     pub(super) plan: ServicePlan,
     pub(super) versions: Vec<ProjectVersion>,
-    pub(super) cross_shard_link: bool,
     package_steps: usize,
     projects: BTreeMap<ProjectName, Option<ProjectInput>>,
     packages: Vec<PackageInput>,
@@ -245,11 +245,8 @@ impl Scan {
             }
             if let Some(selection) = &visit.selection {
                 let link = if let Some(entries) = candidate.take() {
-                    link_visit(state, &visit.project, selection, entries, None).await?
+                    link_visit(state, &visit.project, selection, entries, None, None).await?
                 } else {
-                    if selection.source_chain {
-                        self.cross_shard_link |= self.is_remote(state, &visit.project);
-                    }
                     let Some(index) = self
                         .resolve_package(conn, &visit.project, selection)
                         .await?
@@ -257,21 +254,22 @@ impl Scan {
                         continue;
                     };
                     let input = &self.packages[index];
-                    let remote = self.is_remote(state, &input.project);
-                    if selection.source_chain {
-                        self.cross_shard_link |= remote;
-                        if let (Some(id), Some(rev)) = (
+                    if selection.source_chain
+                        && let (Some(id), Some(rev)) = (
                             input.snapshot.id,
                             input.snapshot.revision.as_ref().and_then(|row| row.rev),
-                        ) {
-                            self.linked_results.insert((id, rev));
-                        }
+                        )
+                    {
+                        self.linked_results.insert((id, rev));
                     }
                     // When a package is inherited from a project link, the metadata
                     // traversal below already visits the actual package. Follow its
                     // link here only if this is also the root's source chain.
-                    if !remote && (selection.source_chain || input.project == visit.project) {
-                        input.link(state, conn, selection).await?
+                    if selection.source_chain || input.project == visit.project {
+                        let shard = self.projects[&input.project]
+                            .as_ref()
+                            .map(|project| project.shard);
+                        input.link(state, conn, selection, shard).await?
                     } else {
                         None
                     }
@@ -299,13 +297,6 @@ impl Scan {
             }
         }
         Ok(())
-    }
-
-    fn is_remote(&self, state: &SrcstoreState, name: &ProjectName) -> bool {
-        self.projects
-            .get(name)
-            .and_then(Option::as_ref)
-            .is_some_and(|project| project.shard != state.shard().id.0)
     }
 
     async fn load_project(
@@ -445,10 +436,30 @@ impl Scan {
         root_package: i64,
         scans: impl IntoIterator<Item = &'scan Self>,
     ) -> Result<bool, ApiError> {
-        let mut missing_projects = BTreeSet::new();
-        let mut project_ids = BTreeSet::from([root_project]);
-        let mut package_ids = BTreeSet::from([root_package]);
-        let mut missing_package = false;
+        Self::lock_inputs(
+            tx,
+            Some(root_project),
+            Some(root_package),
+            LockInputs::default(),
+            scans,
+        )
+        .await
+    }
+
+    pub(super) async fn lock_inputs<'scan>(
+        tx: &mut PgTransaction<'_>,
+        root_project: Option<i64>,
+        root_package: Option<i64>,
+        LockInputs {
+            mut missing_projects,
+            mut project_ids,
+            mut package_ids,
+            mut exclusive_project,
+        }: LockInputs,
+        scans: impl IntoIterator<Item = &'scan Self>,
+    ) -> Result<bool, ApiError> {
+        project_ids.extend(root_project);
+        package_ids.extend(root_package);
         for scan in scans {
             for (name, input) in &scan.projects {
                 match input {
@@ -456,7 +467,7 @@ impl Scan {
                         project_ids.insert(project.id);
                     }
                     None => {
-                        missing_projects.insert(name);
+                        missing_projects.insert(name.clone());
                     }
                 }
             }
@@ -464,7 +475,7 @@ impl Scan {
                 if let Some(id) = input.snapshot.id {
                     package_ids.insert(id);
                 } else if input.project_id.is_some() {
-                    missing_package = true;
+                    exclusive_project = true;
                 }
             }
         }
@@ -476,11 +487,11 @@ impl Scan {
         // A missing package has no row to lock. Its creator or restorer takes
         // a shared lock on the parent, so take an exclusive lock on that parent.
         // Without a missing package, same-project commits can share their parent lock.
-        if project_ids.len() > 1 || missing_package {
+        if project_ids.len() > 1 || exclusive_project {
             for id in project_ids {
                 match PgProjects.lock(tx, id).await {
                     Ok(_) => {}
-                    Err(ProjectError::NotFound) if id != root_project => return Ok(false),
+                    Err(ProjectError::NotFound) if Some(id) != root_project => return Ok(false),
                     Err(ProjectError::NotFound) => {
                         return Err(not_found("project_not_found", "source project not found"));
                     }
@@ -488,11 +499,11 @@ impl Scan {
                 }
             }
         }
-        if package_ids.len() > 1 {
+        if package_ids.len() > 1 || exclusive_project {
             for id in package_ids {
                 match PgPackages.lock(tx, id).await {
                     Ok(_) => {}
-                    Err(PackageError::NotFound) if id != root_package => return Ok(false),
+                    Err(PackageError::NotFound) if Some(id) != root_package => return Ok(false),
                     Err(PackageError::NotFound) => {
                         return Err(not_found("package_not_found", "source package not found"));
                     }
@@ -619,6 +630,14 @@ impl Scan {
     }
 }
 
+#[derive(Default)]
+pub(super) struct LockInputs {
+    pub missing_projects: BTreeSet<ProjectName>,
+    pub project_ids: BTreeSet<i64>,
+    pub package_ids: BTreeSet<i64>,
+    pub exclusive_project: bool,
+}
+
 impl Selection {
     fn for_project_link(&self) -> Self {
         Self {
@@ -634,6 +653,7 @@ impl PackageInput {
         state: &SrcstoreState,
         conn: &mut PgConnection,
         selection: &Selection,
+        shard: Option<i64>,
     ) -> Result<Option<Visit>, ApiError> {
         let (Some(id), Some(revision)) = (self.snapshot.id, &self.snapshot.revision) else {
             return Ok(None);
@@ -643,9 +663,9 @@ impl PackageInput {
             && let Some(local) = marker(&entries, PseudoEntry::Local)
         {
             let local = read_tree(conn, id, &local.clone().into()).await?;
-            return link_visit(state, &self.project, selection, &local, Some(inner)).await;
+            return link_visit(state, &self.project, selection, &local, Some(inner), shard).await;
         }
-        link_visit(state, &self.project, selection, &entries, None).await
+        link_visit(state, &self.project, selection, &entries, None, shard).await
     }
 }
 
@@ -744,17 +764,24 @@ async fn link_visit(
     selection: &Selection,
     entries: &[TreeEntry],
     pinned: Option<&obsr_model::types::Md5>,
+    shard: Option<i64>,
 ) -> Result<Option<Visit>, ApiError> {
     let Some(link) = find(entries, "_link") else {
         return Ok(None);
     };
-    let bytes = read_plan_blob(
-        state,
-        &selection.package,
-        link,
-        crate::link::patch::MAX_BYTES as u64,
-    )
-    .await?;
+    let limit = crate::link::patch::MAX_BYTES as u64;
+    let bytes = if let Some(shard) = shard.filter(|shard| *shard != state.shard().id.0) {
+        let blob = Blob::from_entry(link).ok_or_else(|| invalid_plan("invalid link tree"))?;
+        blob::read(
+            state,
+            Location::project(project, &selection.package, shard),
+            blob,
+            limit,
+        )
+        .await?
+    } else {
+        read_plan_blob(state, &selection.package, link, limit).await?
+    };
     // Broken links remain check-in-able. Link expansion reports their diagnostic.
     let Some(link) = bytes.and_then(|bytes| spec::parse(&bytes).ok()) else {
         return Ok(None);

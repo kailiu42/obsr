@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Url;
 
+pub mod collaboration;
 pub mod services;
 
 /// Maximum number of request-body bytes in one result upload PATCH.

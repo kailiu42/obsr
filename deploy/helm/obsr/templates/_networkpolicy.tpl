@@ -30,6 +30,9 @@
 {{- if and (eq .component "srcstore") .root.Values.serviceRunner.enabled -}}
   {{- $components = append $components "serviceRunner" | mustUniq -}}
 {{- end -}}
+{{- if eq .component "srcstore" -}}
+  {{- $components = append $components "srcstore" | mustUniq -}}
+{{- end -}}
 {{- $gateway := $allow.gateway -}}
 {{- if and (eq .component "repostore") (not (hasKey $allow "gateway")) (include "obsr.downloadEnabled" .root) -}}
   {{- $gateway = true -}}
@@ -65,6 +68,11 @@
 {{- if and $policy.egress.enabled (eq .component "api") $buildinfo -}}
   {{- $peer := include "obsr.selectorLabels" (dict "root" .root "component" "scheduler") | fromYaml -}}
   {{- $port := include "obsr.scheduler.buildinfoPort" . | int -}}
+  {{- $egress = append $egress (dict "to" (list (dict "podSelector" (dict "matchLabels" $peer))) "ports" (list (dict "protocol" "TCP" "port" $port))) -}}
+{{- end -}}
+{{- if and $policy.egress.enabled (eq .component "srcstore") -}}
+  {{- $peer := include "obsr.selectorLabels" . | fromYaml -}}
+  {{- $port := include "obsr.storagePort" . | int -}}
   {{- $egress = append $egress (dict "to" (list (dict "podSelector" (dict "matchLabels" $peer))) "ports" (list (dict "protocol" "TCP" "port" $port))) -}}
 {{- end -}}
 {{- if or $ingress $egress }}

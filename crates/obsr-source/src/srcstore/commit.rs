@@ -32,13 +32,15 @@ use sha2::Sha256;
 use sqlx::{PgConnection, PgTransaction};
 
 use super::SrcstoreState;
-use super::expand::{expand_service_draft, expand_tree};
+use super::expand::{expand_service_draft, expand_tree, expand_unregistered_draft};
+use super::multibuild;
 use super::plan::{self, Scan};
 use super::routes::{PackagePath, blob_path, invalid_path, lower_hex, store_error};
 use super::state::{database_error, not_found};
 use crate::commitinfo::{self, CommitInfo};
 use crate::manifest::{mark_service_tree, tree_digest};
 use crate::revision::next_vrev;
+use obsr_storage_client::v1::collaboration::{SourceMutation, SourcePackage};
 
 #[cfg(test)]
 #[path = "commit_race_pg.rs"]
@@ -444,6 +446,9 @@ impl Commit<'_> {
         if !missing.is_empty() {
             return Ok(Err(CommitResponse::Missing { entries: missing }));
         }
+        if !revision {
+            multibuild::validate_tree(self.state, self.package, &puts).await?;
+        }
 
         let mut guard = None;
         let (entries, prepared) = if revision {
@@ -551,20 +556,16 @@ impl Commit<'_> {
                 entries,
             );
             let digest = tree_digest(entries);
-            let expanded = if scan.cross_shard_link {
-                None
-            } else {
-                let expansion = expand_service_draft(
-                    self.state,
-                    self.project,
-                    self.package,
-                    package_id,
-                    &digest,
-                    entries,
-                )
-                .await?;
-                expansion.verifymd5.map(|_| expansion.xsrcmd5)
-            };
+            let expansion = expand_service_draft(
+                self.state,
+                self.project,
+                self.package,
+                package_id,
+                &digest,
+                entries,
+            )
+            .await?;
+            let expanded = expansion.verifymd5.map(|_| expansion.xsrcmd5);
             Some(LinkedInput {
                 previous,
                 mark,
@@ -964,6 +965,7 @@ impl Commit<'_> {
             && upload.is_some()
             && !self.isolates_upload()
         {
+            multibuild::validate_tree(self.state, self.package, &staged).await?;
             Some(Seed {
                 info: commitinfo::probe(self.state, self.package, &staged, &config).await?,
                 has_link: has_link(&staged),
@@ -979,6 +981,7 @@ impl Commit<'_> {
             (if upload.is_some() { staged } else { old }, None)
         };
         let entries = compose_entries(&self.request.files, base, puts)?;
+        multibuild::validate_tree(self.state, self.package, &entries).await?;
         let current = Seed {
             info: commitinfo::probe(self.state, self.package, &entries, &config).await?,
             has_link: has_link(&entries),
@@ -1264,6 +1267,174 @@ impl Commit<'_> {
         }
         Ok(())
     }
+}
+
+/// The invisible files and frozen inputs required to register one collaboration commit.
+pub(super) struct CollaborationCommit {
+    initial_digest: SrcMd5,
+    project_id: Option<i64>,
+    package_id: Option<i64>,
+    config_rev: Option<Rev>,
+    entries: Vec<TreeEntry>,
+    expanded: Option<(SrcMd5, Vec<TreeEntry>)>,
+    expansion_guards: super::snapshot::Guards,
+    seed: Seed,
+}
+
+impl CollaborationCommit {
+    pub(super) fn scan(&self) -> &Scan {
+        &self
+            .seed
+            .service
+            .as_ref()
+            .expect("collaboration always scans services")
+            .scan
+    }
+
+    pub(super) fn fingerprint(&self) -> Result<Fingerprint, ApiError> {
+        let scan = self.scan().fingerprint(self.package_id, None)?;
+        let inputs = self.expansion_guards.fingerprint()?;
+        Ok(super::collaboration::hash(format_args!(
+            "{}{scan}{inputs}{:?}",
+            self.initial_digest, self.config_rev
+        )))
+    }
+
+    pub(super) fn expansion_guards(&self) -> &super::snapshot::Guards {
+        &self.expansion_guards
+    }
+}
+
+pub(super) async fn prepare_collaboration(
+    state: &SrcstoreState,
+    target: &SourcePackage,
+    project_id: Option<i64>,
+    package_id: Option<i64>,
+    previous: Option<Rev>,
+    mut entries: Vec<TreeEntry>,
+) -> Result<CollaborationCommit, ApiError> {
+    entries.sort_unstable_by(|a, b| a.name().cmp(b.name()));
+    let initial_digest = tree_digest(&entries);
+    let mut conn = state.db().pool().acquire().await.map_err(database_error)?;
+    let config = if let Some(id) = project_id {
+        PgProjectConfigs
+            .get(&mut conn, id, None)
+            .await
+            .map_err(database_error)?
+    } else {
+        None
+    };
+    let scan = Scan::package(state, &mut conn, &target.project, &target.package, &entries).await?;
+    drop(conn);
+    let (config_rev, config) = config.map_or((None, None), |config| {
+        (Some(config.rev), Some(config.content))
+    });
+    let config = Arc::new(commitinfo::config(config).await?);
+    let active = scan.selects_server_steps(state)?;
+    let has_link = has_link(&entries);
+    let info = commitinfo::probe(state, &target.package, &entries, &config).await?;
+    let mut expanded = None;
+    let mut expansion_guards = super::snapshot::Guards::default();
+    let linked = if has_link && active {
+        let mark = mark_service_tree(
+            &target.project,
+            &target.package,
+            time::OffsetDateTime::now_utc().unix_timestamp(),
+            previous,
+            &mut entries,
+        );
+        let digest = tree_digest(&entries);
+        let (result, files, guards) =
+            expand_unregistered_draft(state, &target.project, &target.package, &digest, &entries)
+                .await?;
+        expansion_guards = guards;
+        let expanded_key = result.verifymd5.map(|_| result.xsrcmd5);
+        if let Some(key) = &expanded_key {
+            expanded = Some((key.clone(), files));
+        }
+        Some(LinkedInput {
+            previous,
+            mark,
+            digest,
+            expanded: expanded_key,
+        })
+    } else {
+        None
+    };
+    let mut conn = state.db().pool().acquire().await.map_err(database_error)?;
+    expansion_guards
+        .observe_authorization(&mut conn, scan.authorization())
+        .await?;
+    let service = ServiceSeed {
+        scan,
+        active,
+        controls: plan::controls(&entries).map(|entry| entry.cloned()),
+        linked,
+    };
+    Ok(CollaborationCommit {
+        initial_digest,
+        project_id,
+        package_id,
+        config_rev,
+        entries,
+        expanded,
+        expansion_guards,
+        seed: Seed {
+            info,
+            has_link,
+            service: Some(Arc::new(service)),
+        },
+    })
+}
+
+pub(super) async fn register_collaboration(
+    state: &SrcstoreState,
+    tx: &mut PgTransaction<'_>,
+    request: &SourceMutation,
+    target: &SourcePackage,
+    package_id: i64,
+    head: Option<&SourceRevision>,
+    prepared: CollaborationCommit,
+) -> Result<SourceRevision, ApiError> {
+    if let Some(project_id) = prepared.project_id {
+        let config = PgProjectConfigs
+            .get(tx, project_id, None)
+            .await
+            .map_err(database_error)?;
+        if config.map(|config| config.rev) != prepared.config_rev {
+            return Err(stale_service_plan());
+        }
+    }
+    if let Some((digest, entries)) = prepared.expanded {
+        PgSources
+            .put_tree(tx, package_id, &digest, &entries)
+            .await
+            .map_err(source_error)?;
+    }
+    let change = Commit {
+        state,
+        project: &target.project,
+        package: &target.package,
+        request: CommitRequest {
+            files: CommitFiles::Full(Vec::new()),
+            target: CommitTarget::Revision,
+            user: request.user.clone(),
+            request_id: request.request_id,
+            comment: None,
+            expected_rev: request.expected_rev,
+            validate: false,
+        },
+        authorization: Authorization::Local,
+    };
+    change
+        .insert(
+            tx,
+            package_id,
+            head,
+            (prepared.entries, prepared.seed, None),
+            request.comment.as_deref(),
+        )
+        .await
 }
 
 impl Seed {

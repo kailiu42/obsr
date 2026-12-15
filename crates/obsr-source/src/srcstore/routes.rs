@@ -47,6 +47,15 @@ pub fn router(state: SrcstoreState) -> Router {
         .without_v07_checks()
         .merge(super::services::router())
         .route(
+            obsr_storage_client::routes::SOURCE_DIFF_PATH,
+            post(super::diff_command::command).layer(DefaultBodyLimit::max(MAX_PACKAGE_JSON_BYTES)),
+        )
+        .route(
+            obsr_storage_client::routes::SOURCE_COLLABORATION_PATH,
+            post(super::collaboration::command)
+                .layer(DefaultBodyLimit::max(MAX_PACKAGE_JSON_BYTES)),
+        )
+        .route(
             obsr_storage_client::routes::SOURCE_SERVICES_PATH,
             post(discover_services),
         )
@@ -107,6 +116,7 @@ async fn put_blob(
 
     let mut writer = state.volume().writer().await.map_err(store_error)?;
     let mut chunks = body.into_data_stream();
+    let mut manifest = (name.as_str() == super::multibuild::FILE_NAME).then(Vec::new);
     while let Some(chunk) = chunks.next().await {
         let chunk = chunk.map_err(|_| {
             ApiError::new(
@@ -115,7 +125,20 @@ async fn put_blob(
                 "source upload body could not be read",
             )
         })?;
+        if let Some(manifest) = &mut manifest {
+            if chunk.len() > super::multibuild::MAX_BYTES - manifest.len() {
+                return Err(ApiError::new(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "validation_failed",
+                    "_multibuild exceeds the source manifest size limit",
+                ));
+            }
+            manifest.extend_from_slice(&chunk);
+        }
         writer.write_bytes(chunk).await.map_err(store_error)?;
+    }
+    if let Some(manifest) = manifest {
+        super::multibuild::validate_manifest(&package, &manifest)?;
     }
     let info = writer.info();
     if expected.is_some_and(|expected| expected != info.sha256) {
