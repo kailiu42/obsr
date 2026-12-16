@@ -661,12 +661,16 @@ permitted deferral (39,969,377 generated, 3,882,166 distinct) and 76:19
 for the full budget. Concrete safety including view preservation took
 106:49. The [runner calibration at `e94f62d`](https://github.com/kailiu42/obsr/actions/runs/49127774674)
 completed signing liveness in 38:50 and signing safety in 77:57.
-Only signing safety needs an override: 77:57 × 1.5 rounds up to 120
-minutes, with 110 for TLC.
+Both signing and publication safety use a 120-minute job limit with
+110 minutes for TLC. The publication safety job took 73:30 after
+compaction; 1.5 times that duration rounds up to 120 minutes.
 
 #### TLC measurements
 
-Historical baseline: all six TLC jobs passed in the [nightly run at `41a7f8d`](https://github.com/kailiu42/obsr/actions/runs/49136471260).
+Dispatch measurements are from the [run at `41a7f8d`](https://github.com/kailiu42/obsr/actions/runs/49136471260).
+All four publish TLC jobs passed in the [runner calibration at `c3cd4c36`](https://github.com/kailiu42/obsr/actions/runs/49770896058).
+The table lists nightly limits, not the temporary 180 / 170 publication
+safety limit used for that calibration.
 Counts and proof times exclude observation searches. The TLC step includes
 compilation and searches; the job also includes runner setup and teardown.
 
@@ -674,10 +678,10 @@ compilation and searches; the job also includes runner setup and teardown.
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `dispatch/safety` | 248,402 | 186,316 | 7.352 | 00:22 | 00:40 | 60 / 50 |
 | `dispatch/liveness` | 53,220 | 6,320 | 2.438 | 00:12 | 00:40 | 60 / 50 |
-| `publish/safety/sign` | 204,767,899 | 21,326,566 | 2818.857 | 47:25 | 47:46 | 120 / 110 |
-| `publish/safety/pub` | 66,368,676 | 13,713,913 | 1519.295 | 25:40 | 26:01 | 60 / 50 |
-| `publish/liveness/pub` | 515,776 | 85,966 | 2.658 | 00:19 | 00:37 | 60 / 50 |
-| `publish/liveness/sign` | 42,942,185 | 4,161,320 | 1652.495 | 27:49 | 28:15 | 60 / 50 |
+| `publish/safety/sign` | 153,064,438 | 16,585,107 | 3694.355 | 62:20 | 63:04 | 120 / 110 |
+| `publish/safety/pub` | 159,201,823 | 29,676,074 | 4351.625 | 72:59 | 73:30 | 120 / 110 |
+| `publish/liveness/pub` | 681,664 | 113,614 | 3.446 | 00:25 | 01:03 | 60 / 50 |
+| `publish/liveness/sign` | 13,095,594 | 1,294,967 | 508.788 | 08:52 | 09:32 | 60 / 50 |
 
 All safety searches found their witnesses: `handover`, `discarded`,
 `deferredSigned`, `deferredExhausted`, `fenced` and `interruptedFlip`.
