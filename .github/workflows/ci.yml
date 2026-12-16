@@ -48,8 +48,7 @@ jobs:
           persist-credentials: false
       - name: Install Helm check tools
         run: |
-          sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends jq python3-yaml
+          bash .github/scripts/apt-install.sh jq python3-yaml
           deploy/helm/obsr/hack/install-check-tools.sh "$RUNNER_TEMP/obsr-helm-check-tools"
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -76,7 +75,7 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install
       # obsr-solv-sys builds the vendored libsolv and runs bindgen.
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake libclang-dev zlib1g-dev liblzma-dev libzstd-dev
+      - run: bash .github/scripts/apt-install.sh cmake libclang-dev zlib1g-dev liblzma-dev libzstd-dev
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo clippy --workspace --all-targets --locked --features "$CI_TEST_FEATURES" -- -D warnings
 
@@ -92,8 +91,10 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install
       # obsr-solv-sys builds the vendored libsolv and runs bindgen.
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake libclang-dev zlib1g-dev liblzma-dev libzstd-dev libxml2-utils createrepo-c
+      - run: bash .github/scripts/apt-install.sh cmake libclang-dev zlib1g-dev liblzma-dev libzstd-dev libxml2-utils createrepo-c
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Self-test APT installs
+        run: bash .github/scripts/apt-install-test.sh
       - name: Self-test image pulls
         run: bash .github/scripts/pull-test-images-test.sh
       - name: Pull test images
@@ -124,7 +125,7 @@ jobs:
           fi
       - name: Install libsolv build dependencies
         if: steps.plan.outputs.packages != '[]'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake libclang-dev zlib1g-dev liblzma-dev libzstd-dev
+        run: bash .github/scripts/apt-install.sh cmake libclang-dev zlib1g-dev liblzma-dev libzstd-dev
       - uses: ./.github/actions/setup-kani
         if: steps.plan.outputs.packages != '[]'
       - name: Verify Kani harnesses
@@ -309,7 +310,7 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install
       # obsr-solv-sys builds the vendored libsolv and runs bindgen.
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake libclang-dev zlib1g-dev liblzma-dev libzstd-dev
+      - run: bash .github/scripts/apt-install.sh cmake libclang-dev zlib1g-dev liblzma-dev libzstd-dev
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo install sqlx-cli --version 0.9.1 --locked --no-default-features --features postgres,rustls
       - run: cargo run --locked -p obsr-admin -- migrate
