@@ -264,7 +264,6 @@ struct ActorView {
 #[derive(Debug, PartialEq, Eq, Deserialize)]
 struct Directory {
     inputs: BTreeSet<i64>,
-    packages: BTreeSet<i64>,
     withdrawals: BTreeSet<i64>,
     policy: usize,
     sealed: bool,
@@ -766,14 +765,12 @@ impl Trace {
             let inputs = project_inputs(&manifest.inputs)?;
             let tree = root.join("tree");
             let mut omitted = BTreeSet::new();
-            let mut packages = BTreeSet::new();
             for (j, filename) in [(1, FIRST), (2, SECOND)] {
                 let path = tree.join("noarch").join(filename);
                 if path.try_exists()? {
                     ensure!(inputs.contains(&j), "RPM outside captured inputs");
                     let signed = self.signed_rpms.get(&j).context("RPM was not imported")?;
                     ensure!(fs::read(path)? == *signed, "incorrect signed RPM contents");
-                    packages.insert(j);
                     if pg.as_ref() == Some(&entry.name) {
                         expected_binaries.push((format!("noarch/{filename}"), f.package_id));
                     }
@@ -788,7 +785,6 @@ impl Trace {
                 entry.name.generation(),
                 Directory {
                     inputs,
-                    packages,
                     withdrawals: omitted,
                     policy: self.policy_revision(manifest.policy_digest.as_ref())?,
                     sealed: !entry.staged,
