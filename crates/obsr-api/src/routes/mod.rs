@@ -7,6 +7,7 @@ pub(crate) mod keys;
 mod person;
 pub(crate) mod projects;
 mod published;
+mod search;
 mod tokens;
 pub(crate) mod trigger;
 pub(crate) mod worker;
@@ -31,6 +32,7 @@ pub(crate) fn router() -> Router<AppState> {
         .merge(files::router())
         .merge(build::router())
         .merge(published::router())
+        .merge(search::router())
         .merge(worker::router())
         .merge(crate::source::meta::router())
         .route(cmd::PERSON, post(person::command))
