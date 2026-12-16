@@ -18,6 +18,7 @@ use url::Url;
 
 pub mod collaboration;
 pub mod services;
+pub mod transfer;
 
 /// Maximum number of request-body bytes in one result upload PATCH.
 pub const MAX_UPLOAD_CHUNK_BYTES: usize = 8 * 1024 * 1024;

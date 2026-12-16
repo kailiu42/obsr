@@ -18,6 +18,9 @@
   {{- if .root.Values.scheduler.enabled -}}
     {{- $components = append $components "scheduler" | mustUniq -}}
   {{- end -}}
+  {{- if and (eq .component "srcstore" "repostore") .root.Values.repostore.enabled -}}
+    {{- $components = append $components "repostore" | mustUniq -}}
+  {{- end -}}
   {{- range $allow.ports -}}
     {{- if ne (toString .) (first $ports) -}}
       {{- fail (printf "networkPolicy.allow.%s.ports may only list storage port %s" $.component (first $ports)) -}}
@@ -42,8 +45,8 @@
 {{- $egress := list -}}
 {{- if or $signer $policy.egress.enabled -}}
   {{- $egress = $allow.egress | default list -}}
-  {{- if eq .component "scheduler" -}}
-    {{- if not $egress -}}
+  {{- if eq .component "scheduler" "repostore" -}}
+    {{- if and (eq .component "scheduler") (not $egress) -}}
       {{- $tokenReview := ternary ", the Kubernetes API," "" $buildinfo -}}
       {{- fail (printf "networkPolicy.allow.scheduler.egress must allow PostgreSQL%s and DNS when scheduler egress is restricted" $tokenReview) -}}
     {{- end -}}

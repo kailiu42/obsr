@@ -539,6 +539,8 @@ pub(crate) fn expand_buildinfo(
     let recipe = package.recipe.as_ref();
     if let Some(error) = &package.error {
         info.error = Some(error.clone());
+    } else if package.aggregate.is_some() {
+        info.error = Some("aggregate packages do not have a build job".into());
     } else if let Some(recipe) = recipe {
         let version = if options.upload {
             Ok(())

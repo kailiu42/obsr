@@ -35,26 +35,16 @@ pub(super) fn batch(files: &[CommitFile]) -> Result<Batch, StepError> {
     let mut package_format = None;
     let mut arch_count = 0;
     for file in files {
-        let name = basename(&file.name);
+        let path = &file.name;
+        let name = basename(path);
         if !names.insert(name) {
             return Err(StepError::permanent(format!(
                 "duplicate basename {name} in the sealed manifest"
             )));
         }
-        if name
-            .strip_suffix(ARCH_SIGNATURE_SUFFIX)
-            .and_then(binary_suffix)
-            .is_some_and(|(_, suffix)| is_arch_package(suffix) || suffix == "apk")
-        {
-            return Err(StepError::permanent(format!(
-                "worker result contains a reserved package sidecar: {name}"
-            )));
-        }
-        let format = classify(name);
-        match format {
-            Artifact::Unsupported => return Err(unsupported(&file.name)),
-            Artifact::Unsigned => continue,
-            Artifact::Rpm | Artifact::Arch | Artifact::Debian => {}
+        let format = signing_input(path)?;
+        if format == Artifact::Unsigned {
+            continue;
         }
         if package_format.is_some_and(|first| first != format) {
             return Err(StepError::permanent(format!(
@@ -63,8 +53,6 @@ pub(super) fn batch(files: &[CommitFile]) -> Result<Batch, StepError> {
         }
         package_format = Some(format);
         if format == Artifact::Arch {
-            validate_result_name(&format!("{}{ARCH_SIGNATURE_SUFFIX}", file.name))
-                .map_err(|_| StepError::permanent("Arch signature name exceeds result limits"))?;
             arch_count += 1;
         }
     }
@@ -73,6 +61,28 @@ pub(super) fn batch(files: &[CommitFile]) -> Result<Batch, StepError> {
     } else {
         Batch::Arch { count: arch_count }
     })
+}
+
+pub(super) fn signing_input(path: &str) -> Result<Artifact, StepError> {
+    let name = basename(path);
+    if name
+        .strip_suffix(ARCH_SIGNATURE_SUFFIX)
+        .and_then(binary_suffix)
+        .is_some_and(|(_, suffix)| is_arch_package(suffix) || suffix == "apk")
+    {
+        return Err(StepError::permanent(format!(
+            "worker result contains a reserved package sidecar: {name}"
+        )));
+    }
+    let format = classify(name);
+    if format == Artifact::Unsupported {
+        return Err(unsupported(path));
+    }
+    if format == Artifact::Arch {
+        validate_result_name(&format!("{path}{ARCH_SIGNATURE_SUFFIX}"))
+            .map_err(|_| StepError::permanent("Arch signature name exceeds result limits"))?;
+    }
+    Ok(format)
 }
 
 pub(super) fn classify(path: &str) -> Artifact {

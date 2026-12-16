@@ -4,18 +4,19 @@ use std::collections::BTreeSet;
 use std::num::NonZeroU32;
 
 use anyhow::{Context as _, Result};
+use obsr_db::build::aggregate::PgAggregateInputs;
 use obsr_db::build::history::{JobHistoryFilter, job_history};
 use obsr_db::build::jobs::{BuildJobRepository, BuildJobState, CancelMode, PgBuildJobs};
 use obsr_db::build::prpa_state::{PgPrpaState, PrpaStateRepository, PrpaStateUpdate};
 use obsr_db::build::scheduling::list_target_jobs;
-use obsr_db::build::{SchedulerEpoch, Target};
+use obsr_db::build::{SchedulerEpoch, Target, resolve_target};
 use obsr_db::events::{Event as OutboxEvent, EventConsumer};
 use obsr_model::events::{
-    AbortMode, BuildCancelledV1, BuildFinishedV1, Event, EventPayload, ProjectChangedV1,
-    RepoAbortV1, RepoAbortV2, RepoRebuildV1, RepoScanV1, RepoWipeV1, SourceChangedV1,
-    SourceServiceChangedV1,
+    AbortMode, ArtifactTransferredV1, BuildCancelledV1, BuildFinishedV1, Event, EventPayload,
+    ProjectChangedV1, RepoAbortV1, RepoAbortV2, RepoRebuildV1, RepoScanV1, RepoWipeV1,
+    SourceChangedV1, SourceServiceChangedV1,
 };
-use obsr_model::types::{Arch, MultibuildName, PackageName, ProjectName, Prpa};
+use obsr_model::types::{Arch, MultibuildName, PackageName, ProjectName, Prpa, RepoName};
 use sqlx::{Connection as _, PgConnection, PgPool, PgTransaction};
 use time::OffsetDateTime;
 
@@ -37,6 +38,7 @@ const KINDS: [&str; 8] = [
     RepoScanV1::TYPE,
 ];
 const SERVICE_KINDS: [&str; 1] = [SourceServiceChangedV1::TYPE];
+const TRANSFER_KINDS: [&str; 1] = [ArtifactTransferredV1::TYPE];
 
 pub(crate) async fn consumer(pool: &PgPool, arch: &Arch) -> Result<EventConsumer> {
     let kinds = KINDS.map(str::to_owned);
@@ -48,6 +50,16 @@ pub(crate) async fn service_consumer(pool: &PgPool, arch: &Arch) -> Result<Event
     Ok(EventConsumer::register(
         pool,
         &format!("scheduler:{arch}:source-service:v1"),
+        Some(&kinds),
+    )
+    .await?)
+}
+
+pub(crate) async fn transfer_consumer(pool: &PgPool, arch: &Arch) -> Result<EventConsumer> {
+    let kinds = TRANSFER_KINDS.map(str::to_owned);
+    Ok(EventConsumer::register(
+        pool,
+        &format!("scheduler:{arch}:artifact-transfer:v1"),
         Some(&kinds),
     )
     .await?)
@@ -80,6 +92,26 @@ pub(crate) async fn process_service_batch(
         checker,
         buildavg,
         SERVICE_KINDS,
+    )
+    .await
+}
+
+pub(crate) async fn process_transfer_batch(
+    consumer: &EventConsumer,
+    epoch: &SchedulerEpoch,
+    state: &mut ArchState,
+    queue: &mut Lookat,
+    checker: &Checker,
+    buildavg: &mut BuildAverage,
+) -> Result<bool> {
+    process(
+        consumer,
+        epoch,
+        state,
+        queue,
+        checker,
+        buildavg,
+        TRANSFER_KINDS,
     )
     .await
 }
@@ -146,6 +178,38 @@ async fn process<const N: usize>(
             }
         }
         for event in decoded {
+            if let Event::ArtifactTransferredV1(event) = &event.0 {
+                for target in checker.transfer_results(event.transfer_id).await? {
+                    let receipt = target.receipt;
+                    if receipt.attempt != event.attempt {
+                        continue;
+                    }
+                    let source = Target {
+                        repository_id: receipt.repository_id,
+                        arch: receipt.arch,
+                    };
+                    if source.arch == epoch.arch
+                        && state.targets.contains_key(&source.repository_id)
+                    {
+                        queue.push(source.repository_id, Priority::High);
+                        dirty.insert(source.repository_id);
+                        for dependent in state.path_dependents(source.repository_id) {
+                            queue.push(dependent, Priority::Next);
+                            dirty.insert(dependent);
+                        }
+                    }
+                    wake_aggregates(
+                        &mut tx,
+                        epoch,
+                        queue,
+                        &mut dirty,
+                        &source,
+                        &receipt.producer,
+                    )
+                    .await?;
+                }
+                continue;
+            }
             if let Some(seconds) = apply(event, epoch, state, queue, &mut dirty, &mut tx).await? {
                 jobtimes.push(seconds);
             }
@@ -179,6 +243,7 @@ fn project_changes(state: &ArchState, projects: &BTreeSet<ProjectName>) -> BTree
     let mut dirty = BTreeSet::new();
     for project in projects {
         dirty.extend(state.project_affected(project));
+        dirty.extend(state.aggregate_affected(project));
     }
     // Adding or deleting an ancestor can change the inherited signing key,
     // independent of repository paths and explicit project links.
@@ -250,6 +315,53 @@ fn source_changed(
         queue.push(id, Priority::Med);
         dirty.insert(id);
     }
+    for id in state.aggregate_affected(project) {
+        queue.push(id, Priority::Med);
+        dirty.insert(id);
+    }
+}
+
+async fn source_target(
+    conn: &mut PgConnection,
+    state: &ArchState,
+    epoch: &SchedulerEpoch,
+    project: &ProjectName,
+    repository: &RepoName,
+    arch: &Arch,
+) -> Result<Option<Target>> {
+    if arch == &epoch.arch {
+        Ok(state
+            .repositories(project, Some(repository))
+            .next()
+            .map(|id| state.targets[&id].target.clone()))
+    } else {
+        Ok(resolve_target(
+            conn,
+            &Prpa::new(project.clone(), repository.clone(), arch.clone()),
+        )
+        .await?)
+    }
+}
+
+async fn wake_aggregates(
+    conn: &mut PgConnection,
+    epoch: &SchedulerEpoch,
+    queue: &mut Lookat,
+    dirty: &mut BTreeSet<i64>,
+    upstream: &Target,
+    producer: &MultibuildName,
+) -> Result<()> {
+    for dependent in PgAggregateInputs
+        .dependents(conn, upstream, producer)
+        .await?
+    {
+        if dependent.target.arch == epoch.arch {
+            let id = dependent.target.repository_id;
+            queue.push(id, Priority::Med);
+            dirty.insert(id);
+        }
+    }
+    Ok(())
 }
 
 async fn apply(
@@ -269,21 +381,44 @@ async fn apply(
             // install any revision or status from the event payload.
             source_changed(state, queue, dirty, &event.project, &event.package);
         }
-        Event::BuildFinishedV1(event) if event.arch == epoch.arch => {
-            if let Some(id) = state
-                .repositories(&event.project, Some(&event.repository))
-                .next()
+        Event::BuildFinishedV1(event) => {
+            if let Some(source) = source_target(
+                tx,
+                state,
+                epoch,
+                &event.project,
+                &event.repository,
+                &event.arch,
+            )
+            .await?
             {
-                queue.push(id, Priority::Med);
-                for dependent in state.path_dependents(id) {
-                    queue.push(dependent, Priority::Next);
+                wake_aggregates(tx, epoch, queue, dirty, &source, &event.package).await?;
+                if source.arch == epoch.arch {
+                    queue.push(source.repository_id, Priority::Med);
+                    for dependent in state.path_dependents(source.repository_id) {
+                        queue.push(dependent, Priority::Next);
+                    }
                 }
             }
-            return completed_jobtime(tx, created_at, event).await;
+            if event.arch == epoch.arch {
+                return completed_jobtime(tx, created_at, event).await;
+            }
         }
-        Event::BuildCancelledV1(event) if event.arch == epoch.arch => {
-            for id in state.repositories(&event.project, Some(&event.repository)) {
-                queue.push(id, Priority::Med);
+        Event::BuildCancelledV1(event) => {
+            if let Some(source) = source_target(
+                tx,
+                state,
+                epoch,
+                &event.project,
+                &event.repository,
+                &event.arch,
+            )
+            .await?
+            {
+                wake_aggregates(tx, epoch, queue, dirty, &source, &event.package).await?;
+                if source.arch == epoch.arch {
+                    queue.push(source.repository_id, Priority::Med);
+                }
             }
         }
         Event::RepoRebuildV1(event) if matches_arch(event.arch.as_ref(), &epoch.arch) => {
@@ -294,7 +429,8 @@ async fn apply(
                 queue.push(id, Priority::High);
                 dirty.insert(id);
                 let cleared = state.update_state(id, |previous| {
-                    let cleared = clear_exhaustion(previous, &event);
+                    let cleared =
+                        clear_exhaustion(previous, &event) | rebuild_release(previous, &event);
                     previous.dirty |= cleared;
                     cleared
                 });
@@ -306,22 +442,41 @@ async fn apply(
                 }
             }
         }
-        Event::RepoWipeV1(event) if matches_arch(event.arch.as_ref(), &epoch.arch) => {
-            for id in state.repositories(&event.project, event.repository.as_ref()) {
-                queue.push(id, Priority::High);
+        Event::RepoWipeV1(event) => {
+            if matches_arch(event.arch.as_ref(), &epoch.arch) {
+                for id in state.repositories(&event.project, event.repository.as_ref()) {
+                    queue.push(id, Priority::High);
+                    dirty.insert(id);
+                }
+            }
+            // Broad wipes do not enumerate the producers that disappeared.
+            for id in state.aggregate_affected(&event.project) {
+                queue.push(id, Priority::Med);
                 dirty.insert(id);
             }
+            if let (Some(repo), Some(arch), Some(package)) =
+                (&event.repository, &event.arch, &event.package)
+                && let Some(source) =
+                    source_target(tx, state, epoch, &event.project, repo, arch).await?
+            {
+                wake_aggregates(tx, epoch, queue, dirty, &source, package).await?;
+            }
         }
-        Event::RepoScanV1(event) if event.arch == epoch.arch => {
-            if let Some(id) = state
-                .repositories(&event.project, Some(&event.repository))
-                .next()
+        Event::RepoScanV1(event) => {
+            if event.arch == epoch.arch
+                && let Some(id) = state
+                    .repositories(&event.project, Some(&event.repository))
+                    .next()
             {
                 queue.push(id, Priority::High);
                 dirty.insert(id);
                 for dependent in state.path_dependents(id) {
                     queue.push(dependent, Priority::Next);
                 }
+            }
+            for id in state.aggregate_affected(&event.project) {
+                queue.push(id, Priority::Med);
+                dirty.insert(id);
             }
         }
         Event::RepoAbortV1(event) if matches_arch(event.arch.as_ref(), &epoch.arch) => {
@@ -337,6 +492,41 @@ async fn apply(
 
 fn matches_arch(filter: Option<&Arch>, arch: &Arch) -> bool {
     filter.is_none_or(|filter| filter == arch)
+}
+
+fn rebuild_release(state: &mut PrpaStateUpdate, scope: &RepoRebuildV1) -> bool {
+    let Some(check) = state
+        .lastcheck
+        .as_mut()
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return false;
+    };
+    let receipts = check
+        .get("release_transfers")
+        .and_then(serde_json::Value::as_object);
+    let candidates: Vec<_> = state
+        .packstatus
+        .packages
+        .iter()
+        .filter_map(|(name, status)| {
+            let named = scope.package.as_ref() == Some(name);
+            let receipt = receipts.and_then(|items| items.get(name.as_str()));
+            ((named || (scope.package.is_none() && receipt.is_some()))
+                && scope.code.as_ref().is_none_or(|code| code == &status.code))
+            .then(|| (name.to_string(), receipt.cloned().unwrap_or_default()))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return false;
+    }
+    let overrides = check
+        .entry("release_rebuild")
+        .or_insert_with(|| serde_json::json!({}));
+    if let Some(overrides) = overrides.as_object_mut() {
+        overrides.extend(candidates);
+    }
+    true
 }
 
 fn clear_exhaustion(state: &mut PrpaStateUpdate, scope: &RepoRebuildV1) -> bool {
@@ -469,6 +659,132 @@ mod tests {
     use crate::runtime::fixtures::{Fixture, SRCMD5, empty_storage};
     use crate::state::ArchState;
     use crate::status::BuildAverage;
+
+    #[tokio::test]
+    async fn completion_wakes_an_exact_aggregate_dependent_on_another_architecture() -> Result<()> {
+        use obsr_db::build::aggregate::{
+            AggregateInput, AggregateOptions, AggregateSelector, PgAggregateInputs,
+        };
+
+        let test = TestDb::start().await;
+        let fixture = Fixture::new(test.db()).await;
+        let pool = test.db().pool();
+        let mut tx = pool.begin().await?;
+        let project: i64 = sqlx::query_scalar("SELECT project_id FROM repositories WHERE id = $1")
+            .bind(fixture.target.repository_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        let upstream = Target {
+            repository_id: sqlx::query_scalar(
+                "WITH repo AS (
+                     INSERT INTO repositories (project_id, name) VALUES ($1, 'upstream') RETURNING id
+                 )
+                 INSERT INTO repository_architectures (repository_id, arch, position)
+                 SELECT id, 'aarch64', 0 FROM repo RETURNING repository_id",
+            ).bind(project).fetch_one(&mut *tx).await?,
+            arch: "aarch64".parse()?,
+        };
+        let package = PgPackages
+            .create(&mut tx, project, &"bundle".parse()?)
+            .await?;
+        let source = SRCMD5.parse()?;
+        PgSources
+            .put_tree(&mut tx, package.id, &source, &[])
+            .await?;
+        let revision = PgSources
+            .insert_revision(
+                &mut tx,
+                package.id,
+                NewRevision {
+                    rev: Rev::new(1),
+                    vrev: None,
+                    srcmd5: &source,
+                    version: None,
+                    user_login: &"tester".parse()?,
+                    comment: None,
+                    request_id: None,
+                },
+                None,
+            )
+            .await?;
+        PgAggregateInputs
+            .replace(
+                &mut tx,
+                &fixture.epoch,
+                revision.id,
+                &fixture.target,
+                &[AggregateInput {
+                    source: upstream,
+                    selector: AggregateSelector::Package("provider:tools".parse()?),
+                    binaries: Vec::new(),
+                    options: AggregateOptions::default(),
+                }],
+            )
+            .await?;
+        PgPrpaState
+            .store_if_changed(
+                &mut tx,
+                &fixture.epoch,
+                &fixture.target,
+                &PrpaStateUpdate {
+                    state: RepoStateCode::Blocked,
+                    details: None,
+                    dirty: false,
+                    packstatus: PackStatusSnapshot {
+                        format: 1,
+                        packages: BTreeMap::new(),
+                    },
+                    lastcheck: None,
+                },
+            )
+            .await?;
+        let mut state = ArchState::default();
+        state.reload(&mut tx, &fixture.epoch.arch).await?;
+        tx.commit().await?;
+
+        let temp = tempfile::tempdir()?;
+        let checker = Checker::new(
+            pool.clone(),
+            empty_storage(temp.path())?,
+            temp.path().into(),
+        );
+        let consumer = consumer(pool, &fixture.epoch.arch).await?;
+        let mut queue = Lookat::default();
+        let mut average = BuildAverage::default();
+        for (package, expected) in [
+            ("provider", None),
+            ("provider:tools", Some(fixture.target.repository_id)),
+        ] {
+            let completion = BuildFinishedV1::new(
+                "Project/upstream/aarch64".parse()?,
+                package.parse()?,
+                JobId::new(1),
+                Attempt::new(1),
+                BuildOutcome::Succeeded,
+            );
+            append_event(pool, &consumer, &completion).await?;
+            process_batch(
+                &consumer,
+                &fixture.epoch,
+                &mut state,
+                &mut queue,
+                &checker,
+                &mut average,
+            )
+            .await?;
+            assert_eq!(queue.pop(0), expected);
+            assert_eq!(
+                state
+                    .state(fixture.target.repository_id)
+                    .context("persisted state")?
+                    .dirty,
+                expected.is_some()
+            );
+        }
+        drop(fixture);
+        test.close().await;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn ancestor_project_event_dirties_key_inheritors_but_not_a_name_prefix() -> Result<()> {

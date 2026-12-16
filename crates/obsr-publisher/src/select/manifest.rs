@@ -18,6 +18,8 @@ use sqlx::PgConnection;
 
 use crate::policy::RepoFormat;
 
+use super::transfer::{FileReceipt, Receipt};
+
 const VERSION: u32 = 2;
 
 pub(crate) fn published_format(format: RepoFormat) -> PublishedFormat {
@@ -80,6 +82,8 @@ pub(crate) struct Group {
     pub(super) references: Vec<Artifact>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) provenance: Option<Provenance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) transfer: Option<Receipt>,
     // A sealed file must always be carried from the old tree, even if its job
     // still has a current build directory.
     #[serde(skip)]
@@ -106,6 +110,8 @@ pub(crate) struct Artifact {
     pub(crate) sha256: Sha256,
     pub(crate) size: u64,
     pub(crate) target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) transfer: Option<FileReceipt>,
 }
 
 impl Manifest {
@@ -159,10 +165,12 @@ impl Manifest {
                             sha256: file.sha256,
                             size: file.size,
                             target: path.as_str().to_owned(),
+                            transfer: None,
                         },
                         signature: None,
                         references: Vec::new(),
                         provenance: None,
+                        transfer: None,
                         from_build: false,
                     });
                 }
@@ -223,6 +231,14 @@ impl Manifest {
                 "invalid stable provenance for {}",
                 group.primary.filename
             );
+            if let Some(transfer) = &group.transfer {
+                ensure!(
+                    !manifest.legacy()
+                        && transfer.marker.generation <= manifest.inputs[&group.arch],
+                    "invalid transfer generation for {}",
+                    group.primary.filename
+                );
+            }
             group.validate(format)?;
         }
         destinations(&manifest.groups)?;
@@ -268,6 +284,26 @@ impl Group {
     }
 
     pub(super) fn validate(&self, format: PublishedFormat) -> Result<()> {
+        if let Some(transfer) = &self.transfer {
+            let marker = transfer.marker;
+            ensure!(
+                marker.transfer_id > 0
+                    && marker.attempt > 0
+                    && marker.generation > 0
+                    && transfer.position >= 0
+                    && transfer.revision_id > 0
+                    && self.provenance.is_some()
+                    && self
+                        .primary
+                        .transfer
+                        .is_some_and(|file| Some(file.job) == self.job)
+                    && transfer.signature.as_ref().is_none_or(|sig| {
+                        sig.sign_attempt > 0 && !sig.fingerprint.trim().is_empty()
+                    }),
+                "invalid committed transfer for {}",
+                self.primary.filename
+            );
+        }
         ensure!(
             matches!(
                 kind(format, &self.primary.filename),
@@ -310,7 +346,16 @@ impl Group {
         }
         for file in self.files() {
             ensure!(
-                file.binary_id > 0,
+                file.binary_id > 0
+                    && match (self.transfer.as_ref(), file.transfer) {
+                        (Some(_), Some(proof)) => {
+                            proof.input_binary_id > 0
+                                && proof.job.0.get() > 0
+                                && proof.job.1.get() > 0
+                        }
+                        (None, None) => true,
+                        _ => false,
+                    },
                 "invalid binary identity for {}",
                 file.filename
             );
@@ -468,6 +513,7 @@ impl Artifact {
             sha256: file.sha256,
             size: file.size,
             target: path.as_str().to_owned(),
+            transfer: None,
         }
     }
 

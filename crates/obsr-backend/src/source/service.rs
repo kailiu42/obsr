@@ -9,7 +9,7 @@ use obsr_db::source::project_services::{NewProjectService, ProjectServiceRevisio
 use obsr_db::source::projects::{Project, ProjectMetaSpec};
 use obsr_db::source::services::RunState;
 use obsr_model::service::ServiceMark;
-use obsr_model::types::{FileName, PackageName, ProjectName, Rev};
+use obsr_model::types::{FileName, Login, PackageName, ProjectName, Rev};
 use obsr_model::xml::directory::{DirectoryEntry, DirectoryItem};
 use obsr_model::xml::revision::Revision;
 use obsr_model::xml::{Directory, RevisionList, services as service_xml};
@@ -24,7 +24,7 @@ use super::{
     BlobInfo, BlobRead, ByteRange, CommitOptions, CommitTarget, DeleteOptions, FileDownload,
     FileListCommit, FileUpload, MetaRenderer, MetaUpdate, ReadOptions, ServiceAccess,
     SourceErrorKind, SourceFuture, SourceService, SourceServiceError, SourceStream, UploadFile,
-    UploadTarget, build_error, collaboration, deletion, listing, metadata, services,
+    UploadTarget, build_error, collaboration, deletion, listing, metadata, release, services,
 };
 use crate::backend::service_storage_client;
 
@@ -251,6 +251,36 @@ impl BackendSourceService {
 }
 
 impl SourceService for BackendSourceService {
+    fn preview_release<'a>(
+        &'a self,
+        request: &'a release::ReleaseOptions,
+        actor: &'a Login,
+        access: &'a dyn ServiceAccess,
+    ) -> SourceFuture<'a, release::ReleasePreview> {
+        Box::pin(release::preview(
+            &self.db,
+            &self.storage,
+            request,
+            actor,
+            access,
+        ))
+    }
+
+    fn release<'a>(
+        &'a self,
+        request: &'a release::ReleaseOptions,
+        actor: &'a Login,
+        access: &'a dyn release::ReleaseAccess,
+    ) -> SourceFuture<'a, release::ReleaseResult> {
+        Box::pin(release::apply(
+            &self.db,
+            &self.storage,
+            request,
+            actor,
+            access,
+        ))
+    }
+
     fn copy_sources<'a>(
         &'a self,
         request: collaboration::CopyOptions,

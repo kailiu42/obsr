@@ -8,6 +8,7 @@ mod select;
 pub(crate) mod steps;
 #[cfg(feature = "testing")]
 pub mod steps;
+mod transfer;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -31,6 +32,7 @@ use self::breaker::{Observation, SignerBreaker, Transition};
 use self::outputs::{WrittenOutputs, write_loaded_arch_outputs};
 use self::select::{Artifact, Batch};
 use self::steps::{Preparation, StepError, Task};
+pub(crate) use self::transfer::sign_transfer;
 
 const CONCURRENCY: u32 = 4;
 const RENEW_INTERVAL: Duration = Duration::from_secs(20);

@@ -38,7 +38,7 @@ use tokio::time::{self, Instant, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
 use super::storage_metrics::StorageMetrics;
-use super::{heartbeat, repostore, search};
+use super::{heartbeat, repostore, search, transfer};
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(5);
 const POSTGRES_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
@@ -301,14 +301,18 @@ async fn serve(
         },
         checks.monitor(&dependencies, metrics, &service_shutdown),
         async {
-            if let Some((repository, signer)) = repository {
-                let ((), result) = tokio::join!(repository.run(&service_shutdown), async {
-                    let result = repository.run_signing(&signer, &service_shutdown).await;
-                    if result.is_err() {
-                        shutdown.cancel();
+            if let Some((repository, signer, transfers)) = repository {
+                let ((), (), result) = tokio::join!(
+                    repository.run(&service_shutdown),
+                    transfers.recover(&service_shutdown),
+                    async {
+                        let result = repository.run_signing(&signer, &service_shutdown).await;
+                        if result.is_err() {
+                            shutdown.cancel();
+                        }
+                        result
                     }
-                    result
-                });
+                );
                 result
             } else {
                 if let Some((state, shard)) = source {
@@ -356,7 +360,7 @@ struct RunningStorage {
     listener: TcpListener,
     router: Router,
     dependencies: Dependencies,
-    repository: Option<(Repostore, SignClient)>,
+    repository: Option<(Repostore, SignClient, transfer::Coordinator)>,
     source: Option<(SrcstoreState, ShardId)>,
 }
 
@@ -443,6 +447,12 @@ async fn initialize(
             )
         }
         StorageRole::Repository(signer) => {
+            let peers = StorageClient::new(
+                ShardRouter::new(Arc::new(PgShardCatalog::new(db.clone()))),
+                ServiceToken::default(),
+            )
+            .map_err(|error| error.without_url())
+            .context("configure repository transfer peer client")?;
             let repository = Repostore::open(
                 volume.clone(),
                 &endpoint,
@@ -455,6 +465,8 @@ async fn initialize(
             )
             .await
             .context("initialize repository storage")?;
+            let transfers = transfer::Coordinator::new(db.clone(), id, auth.clone(), peers.clone());
+            let transfer_routes = repository.transfer_router(peers, signer.clone());
             let identity = repostore::router(
                 auth,
                 ShardDescription {
@@ -464,8 +476,12 @@ async fn initialize(
                 },
             );
             (
-                repository.router().merge(identity),
-                Some((repository, signer)),
+                repository
+                    .router()
+                    .merge(identity)
+                    .merge(transfer_routes)
+                    .merge(transfers.router()),
+                Some((repository, signer, transfers)),
                 None,
             )
         }

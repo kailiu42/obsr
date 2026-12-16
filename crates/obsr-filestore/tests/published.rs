@@ -380,6 +380,22 @@ async fn build_reader_only_uses_legacy_marker_when_success_marker_is_absent() ->
         reader.matches_job(job, attempt),
         Err(StoreError::UnexpectedEntry)
     ));
+    fs::remove_file(&success)?;
+    let transfer = dir.join(".success-transfer");
+    let marker = br#"{"transfer_id":71,"attempt":2,"generation":5}"#;
+    fs::write(&transfer, marker)?;
+    assert_eq!(
+        reader.transfer_marker()?.as_deref(),
+        Some(marker.as_slice())
+    );
+    assert!(!reader.matches_job(job, attempt)?);
+    fs::remove_file(&transfer)?;
+    symlink(".job", &transfer)?;
+    assert!(matches!(
+        reader.transfer_marker(),
+        Err(StoreError::UnexpectedEntry)
+    ));
+    assert!(!reader.matches_job(job, attempt)?);
     Ok(())
 }
 

@@ -7,6 +7,7 @@ mod search;
 pub mod signer;
 pub mod storage;
 mod storage_metrics;
+mod transfer;
 
 async fn instance_name() -> std::io::Result<String> {
     if let Ok(hostname) = std::env::var("HOSTNAME")

@@ -98,7 +98,10 @@ projects:
             Name: excluded
             Version: 1
             ExcludeArch: x86_64
-      aggregate: { files: { _aggregate: "<aggregatelist/>" } }
+      aggregate:
+        files:
+          _aggregate: "<aggregatelist><aggregate><package>nameless</package></aggregate></aggregatelist>"
+      patch: { files: { _patchinfo: "<patchinfo/>" } }
       unresolved:
         files:
           unresolved.spec: |
@@ -1089,13 +1092,27 @@ async fn get_distinguishes_request_failures_broken_inputs_and_unavailable_repos(
             .await?
             .error
             .as_deref(),
-        Some("package type aggregate is not supported yet")
+        Some("aggregate packages do not have a build job")
     );
     assert_eq!(
-        scheduled.state.packstatus.packages[&aggregate]
+        scheduled.state.packstatus.packages[&aggregate].code,
+        PackageCode::Blocked
+    );
+    let patch: MultibuildName = "patch".parse()?;
+    let patchinfo_error = Some("package type patchinfo is not supported yet");
+    assert_eq!(
+        f.checker
+            .buildinfo(get("Failures", "patch"))
+            .await?
+            .error
+            .as_deref(),
+        patchinfo_error
+    );
+    assert_eq!(
+        scheduled.state.packstatus.packages[&patch]
             .details
             .as_deref(),
-        Some("package type aggregate is not supported yet")
+        patchinfo_error
     );
 
     for (project, error) in [

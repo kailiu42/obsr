@@ -403,9 +403,9 @@ tests:
           path: data["srcstore.yaml"]
           parse: yaml
           innerPath: storage.service_auth.allowed_service_accounts
-          value: [system:serviceaccount:obsr:check-api, system:serviceaccount:obsr:check-scheduler, system:serviceaccount:obsr:check-srcstore]
+          value: [system:serviceaccount:obsr:check-api, system:serviceaccount:obsr:check-scheduler, system:serviceaccount:obsr:check-repostore, system:serviceaccount:obsr:check-srcstore]
 
-  - it: allows chart-managed scheduling as the only repo store caller
+  - it: authorizes chart-managed scheduling and repository transfer peers
     values: [../ci/storage-values.yaml, ../ci/scheduler-values.yaml]
     set:
       repostore.serviceAuth.allowedServiceAccounts: []
@@ -417,4 +417,28 @@ tests:
           path: data["repostore.yaml"]
           parse: yaml
           innerPath: storage.service_auth.allowed_service_accounts
-          value: [system:serviceaccount:obsr:check-scheduler]
+          value: [system:serviceaccount:obsr:check-scheduler, system:serviceaccount:obsr:check-repostore]
+
+  - it: projects a separate storage credential into the repository transfer peer
+    values: [../ci/storage-values.yaml]
+    documentSelector:
+      path: spec.serviceName
+      value: check-pods-repostore-main
+    asserts:
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: storage-client-token
+            projected:
+              defaultMode: 288
+              sources:
+                - serviceAccountToken:
+                    audience: ci-storage
+                    path: token
+                    expirationSeconds: 3600
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: storage-client-token
+            mountPath: /var/run/secrets/obsr/storage
+            readOnly: true

@@ -29,6 +29,20 @@ pub const SOURCE_EXPAND_PATH: &str = "/v1/package/{project}/{package}/expand";
 pub const SOURCE_COLLABORATION_PATH: &str = "/v1/source-collaboration/{action}";
 /// Service-side diff discovery and rendering.
 pub const SOURCE_DIFF_PATH: &str = "/v1/source-collaboration/diff";
+/// Coordinator endpoint on a transfer's first destination repository shard.
+pub const TRANSFER_EXECUTE_PATH: &str = "/v1/transfers/{transfer_id}/execute";
+/// Instructs a destination repository shard to prepare its own receipts.
+pub const TRANSFER_PREPARE_PATH: &str = "/v1/transfers/prepare";
+/// Reconciles a destination repository shard's committed files and views.
+pub const TRANSFER_FINALIZE_PATH: &str = "/v1/transfers/{transfer_id}/{attempt}/finalize";
+/// Opens a file pinned by the selected transfer attempt.
+pub const TRANSFER_INPUT_PATH: &str = "/v1/transfers/inputs/{binary_id}";
+/// Transfer marker for an installed package view on a repository shard.
+pub const TRANSFER_VIEW_PATH: &str = "/v1/repo/{project}/{repo}/{arch}/{package}/_transfer";
+/// Asks the source shard to stage a self-contained source tree before release.
+pub const RELEASE_TREE_PATH: &str = "/v1/transfers/release-tree";
+/// Resolves the actual source chain before release authorization.
+pub const RELEASE_SOURCE_PREVIEW_PATH: &str = "/v1/package/{project}/{package}/release-preview";
 /// Service-side modification times for the files in a source tree.
 pub const SOURCE_TREE_MTIMES_PATH: &str = "/v1/package/{project}/{package}/trees/{srcmd5}/mtimes";
 /// Runner-only manifest of a claimed source service attempt.
@@ -102,6 +116,60 @@ pub fn shard_url(base: &Url) -> Result<Url, RouteError> {
 
 pub(crate) fn source_collaboration_url(base: &Url, action: &str) -> Result<Url, RouteError> {
     append(base, ["v1", "source-collaboration", action])
+}
+
+pub(crate) fn transfer_execute_url(base: &Url, id: i64) -> Result<Url, RouteError> {
+    append(base, ["v1", "transfers", &id.to_string(), "execute"])
+}
+
+pub(crate) fn transfer_prepare_url(base: &Url) -> Result<Url, RouteError> {
+    append(base, ["v1", "transfers", "prepare"])
+}
+
+pub(crate) fn transfer_finalize_url(base: &Url, id: i64, attempt: i64) -> Result<Url, RouteError> {
+    append(
+        base,
+        [
+            "v1",
+            "transfers",
+            &id.to_string(),
+            &attempt.to_string(),
+            "finalize",
+        ],
+    )
+}
+
+pub(crate) fn transfer_input_url(base: &Url, binary_id: i64) -> Result<Url, RouteError> {
+    append(base, ["v1", "transfers", "inputs", &binary_id.to_string()])
+}
+
+pub(crate) fn transfer_view_url(
+    base: &Url,
+    target: &Prpa,
+    producer: &MultibuildName,
+) -> Result<Url, RouteError> {
+    repo_url(base, target, [producer.as_str(), "_transfer"])
+}
+
+pub(crate) fn release_preview_url(
+    base: &Url,
+    project: &ProjectName,
+    package: &PackageName,
+) -> Result<Url, RouteError> {
+    append(
+        base,
+        [
+            "v1",
+            "package",
+            project.as_str(),
+            package.as_str(),
+            "release-preview",
+        ],
+    )
+}
+
+pub(crate) fn release_tree_url(base: &Url) -> Result<Url, RouteError> {
+    append(base, ["v1", "transfers", "release-tree"])
 }
 
 /// Appends the source blob upload route to a service endpoint.

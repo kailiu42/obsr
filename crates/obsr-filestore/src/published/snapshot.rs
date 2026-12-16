@@ -11,7 +11,7 @@ use rustix::fs::{self, AtFlags, Dev, Dir, FileType, Mode, OFlags, RenameFlags};
 
 use crate::{
     StoreError,
-    layout::{PACKAGE_SUCCESS_JOB, RepoLayout},
+    layout::{PACKAGE_SUCCESS_JOB, PACKAGE_SUCCESS_TRANSFER, RepoLayout},
     path::valid_component,
     volume::{
         FILE_FLAGS, check_device, dot_entry, entry_stat, entry_type, new_directory, new_file,
@@ -31,7 +31,85 @@ pub struct BuildReader {
     dir: OwnedFd,
 }
 
+type TransferMarkers = Vec<(MultibuildName, Vec<u8>)>;
+
 impl PublishArea {
+    fn transfer_pending(&self, repository_id: i64, arch: &Arch) -> Result<bool, StoreError> {
+        let path = RepoLayout::tmp(repository_id, arch)?;
+        let device = self.0.device;
+        let dir = match walk(&self.0.root, Some(path.as_str()), |parent, component| {
+            open_child(parent, component, device)
+        }) {
+            Ok(dir) => dir,
+            Err(StoreError::NotFound) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        for entry in Dir::read_from(&dir)? {
+            if entry?.file_name().to_bytes().starts_with(b"transfer-") {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Finds transfer-marked producer directories on the requested repository architecture.
+    ///
+    /// Returns `None` if an armed journal may still be installing a view. Capture the
+    /// database snapshot before discovering markers, then independently verify each result.
+    ///
+    /// # Errors
+    ///
+    /// Fails on unreadable or unsafe paths or markers.
+    pub fn transferred_packages(
+        &self,
+        repository_id: i64,
+        arch: &Arch,
+    ) -> Result<Option<TransferMarkers>, StoreError> {
+        if repository_id <= 0 {
+            return Err(StoreError::InvalidPath);
+        }
+        // A transfer visible to the caller armed its journal before committing.
+        // If its journal is already gone, the view was installed before this scan.
+        if self.transfer_pending(repository_id, arch)? {
+            return Ok(None);
+        }
+        let path = RepoLayout::build_arch(repository_id, arch)?;
+        let device = self.0.device;
+        let dir = match walk(&self.0.root, Some(path.as_str()), |parent, component| {
+            open_child(parent, component, device)
+        }) {
+            Ok(dir) => dir,
+            Err(StoreError::NotFound) => return Ok(Some(Vec::new())),
+            Err(error) => return Err(error),
+        };
+        let mut packages = Vec::new();
+        for entry in Dir::read_from(&dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(producer) = name
+                .to_str()
+                .ok()
+                .filter(|name| !name.starts_with('.'))
+                .and_then(|name| name.parse().ok())
+            else {
+                continue;
+            };
+            let producer_dir = match entry_type(&dir, name, device) {
+                Ok(FileType::Directory) => match open_child(&dir, name, device) {
+                    Ok(dir) => dir,
+                    Err(StoreError::NotFound) => continue,
+                    Err(error) => return Err(error),
+                },
+                Ok(_) | Err(StoreError::NotFound) => continue,
+                Err(error) => return Err(error),
+            };
+            if let Some(marker) = transfer_marker(&producer_dir, device)? {
+                packages.push((producer, marker));
+            }
+        }
+        Ok(Some(packages))
+    }
+
     /// Pins a package directory without following symlinks or crossing a filesystem.
     ///
     /// # Errors
@@ -63,6 +141,7 @@ impl BuildReader {
     ///
     /// Failed and unchanged imports preserve the successful artifact producer.
     /// Only legacy views without that marker fall back to the last import marker.
+    /// A transfer view never matches a build job.
     /// The caller must check the producer before linking artifacts.
     ///
     /// # Errors
@@ -77,6 +156,11 @@ impl BuildReader {
         let len = MAX_MARKER_LEN - remaining.len();
         let mut actual = [0; MAX_MARKER_LEN];
         let device = self.area.0.device;
+        match entry_stat(&self.dir, PACKAGE_SUCCESS_TRANSFER, device) {
+            Ok(_) => return Ok(false),
+            Err(StoreError::NotFound) => {}
+            Err(error) => return Err(error),
+        }
         let mut file = match open_regular(&self.dir, PACKAGE_SUCCESS_JOB, device) {
             Err(StoreError::NotFound) => open_regular(&self.dir, ".job", device)?,
             result => result?,
@@ -89,9 +173,18 @@ impl BuildReader {
         Ok(actual[..len] == expected[..len] && file.read(&mut [0])? == 0)
     }
 
+    /// Reads the transfer identity marker from this pinned directory, if present.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the marker is not a regular file, cannot be read, or exceeds 128 bytes.
+    pub fn transfer_marker(&self) -> Result<Option<Vec<u8>>, StoreError> {
+        transfer_marker(&self.dir, self.area.0.device)
+    }
+
     /// Opens an artifact in the pinned build directory before linking it.
     ///
-    /// The caller must check the successful producer with [`Self::matches_job`].
+    /// The caller must verify the job or transfer marker before opening artifacts.
     ///
     /// # Errors
     ///
@@ -102,7 +195,7 @@ impl BuildReader {
 
     /// Opens a Debian binary by its build basename before its canonical destination is known.
     ///
-    /// The caller must check the successful producer with [`Self::matches_job`].
+    /// The caller must verify the job or transfer marker before opening artifacts.
     ///
     /// # Errors
     ///
@@ -112,6 +205,21 @@ impl BuildReader {
         debian_build_binary_parts(filename).ok_or(StoreError::InvalidPath)?;
         open_regular(&self.dir, filename, self.area.0.device)
     }
+}
+
+fn transfer_marker(dir: &OwnedFd, device: Dev) -> Result<Option<Vec<u8>>, StoreError> {
+    const MAX_MARKER_LEN: u64 = 128;
+    let file = match open_regular(dir, PACKAGE_SUCCESS_TRANSFER, device) {
+        Ok(file) => file,
+        Err(StoreError::NotFound) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut marker = Vec::new();
+    file.take(MAX_MARKER_LEN + 1).read_to_end(&mut marker)?;
+    if marker.len() as u64 > MAX_MARKER_LEN {
+        return Err(StoreError::ObjectTooLarge);
+    }
+    Ok(Some(marker))
 }
 
 /// An exclusively created snapshot that is not visible to download readers.

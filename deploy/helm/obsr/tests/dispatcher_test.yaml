@@ -243,7 +243,7 @@ tests:
           path: data["repostore.yaml"]
           parse: yaml
           innerPath: storage.service_auth.allowed_service_accounts
-          value: [system:serviceaccount:build:custom-dispatcher]
+          value: [system:serviceaccount:build:custom-dispatcher, system:serviceaccount:build:custom-repostore]
 
   - it: does not project the dispatcher's private key into the repostore Pod
     templates: [templates/storage/shards.yaml]
@@ -270,6 +270,11 @@ tests:
           path: spec.ingress
           value:
             - from:
+                - podSelector:
+                    matchLabels:
+                      app.kubernetes.io/component: repostore
+                      app.kubernetes.io/instance: check
+                      app.kubernetes.io/part-of: obsr
                 - podSelector:
                     matchLabels:
                       app.kubernetes.io/component: dispatcher

@@ -231,7 +231,7 @@ pub(in crate::srcstore) struct Resolution {
     pub(in crate::srcstore) outcome: Outcome,
     pub(in crate::srcstore) hops: Vec<LinkHop>,
     pub(in crate::srcstore) source: Option<(Option<Rev>, SrcMd5)>,
-    pub(super) service: Option<ExpandService>,
+    pub(in crate::srcstore) service: Option<ExpandService>,
 }
 
 #[derive(Default)]

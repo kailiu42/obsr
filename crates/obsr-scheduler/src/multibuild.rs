@@ -31,7 +31,15 @@ struct Multibuild {
 }
 
 /// Prefer the lexicographically last generated output for active service trees.
-pub(super) fn find_file(tree: &[TreeEntry], mut has_service: bool) -> Option<&TreeEntry> {
+pub(super) fn find_file(tree: &[TreeEntry], has_service: bool) -> Option<&TreeEntry> {
+    service_file(tree, "_multibuild", has_service)
+}
+
+pub(crate) fn service_file<'tree>(
+    tree: &'tree [TreeEntry],
+    filename: &str,
+    mut has_service: bool,
+) -> Option<&'tree TreeEntry> {
     let mut plain = None;
     let mut generated: Option<&TreeEntry> = None;
     for entry in tree {
@@ -40,10 +48,11 @@ pub(super) fn find_file(tree: &[TreeEntry], mut has_service: bool) -> Option<&Tr
         };
         match name.as_str() {
             "_service" => has_service = true,
-            "_multibuild" => plain = Some(entry),
+            name if name == filename => plain = Some(entry),
             name if name
                 .strip_prefix("_service:")
-                .is_some_and(|suffix| suffix.ends_with(":_multibuild"))
+                .and_then(|suffix| suffix.rsplit_once(':'))
+                .is_some_and(|(_, suffix)| suffix == filename)
                 && generated.is_none_or(|previous| previous.name() < name) =>
             {
                 generated = Some(entry);

@@ -1,6 +1,7 @@
 //! Orchestrate one dependency-ordered target check. The write transaction
 //! starts only after source, repository, and metadata reads are complete.
 use crate::{
+    aggregate,
     conflict::{CheckConflict, ConflictCause},
     core::{
         CheckResult, Decision, Dependency, PackageInput, PrpaInput, Recipe,
@@ -40,7 +41,7 @@ use obsr_db::{
     },
 };
 use obsr_model::{
-    events::{EventPayload, RepoFinishedV2},
+    events::{EventPayload, RepoFinishedV2, RepoScanV1},
     types::{
         BlockMode, FlagKind, FlagState, LinkedBuildMode, MultibuildName, PackageCode, PackageName,
         ProjectName, Prp, Prpa, RebuildMode, RepoStateCode,
@@ -292,7 +293,7 @@ fn exhaustion<'a>(previous: &'a Value, name: &MultibuildName, binary: &str) -> O
     (exhausted["binary"].as_str() == Some(binary)).then_some(exhausted)
 }
 
-struct Evaluation<'a> {
+struct Evaluation<'a, 'imports> {
     target: &'a SchedulingTarget,
     prepared: &'a Prepared,
     expanded: &'a Expanded,
@@ -300,8 +301,9 @@ struct Evaluation<'a> {
     metadata: &'a MetaSnapshot,
     current_jobs: BTreeSet<&'a MultibuildName>,
     deps: BTreeMap<MultibuildName, Vec<Dependency<'a>>>,
+    imports: &'imports BTreeMap<MultibuildName, PackageStatus>,
 }
-impl Evaluation<'_> {
+impl Evaluation<'_, '_> {
     async fn decide(
         &self,
         checker: &Checker,
@@ -328,6 +330,8 @@ impl Evaluation<'_> {
                     package.error.as_ref().or_else(|| invalid_meta.get(name))
                 {
                     Recipe::Broken(error)
+                } else if let Some(status) = self.imports.get(name) {
+                    Recipe::Import(status)
                 } else if package.recipe.is_some() {
                     Recipe::Rpm
                 } else {
@@ -463,6 +467,14 @@ impl Checker {
     pub fn invalidate_links(&self) {
         self.sources.invalidate_links();
     }
+    pub(crate) async fn transfer_results(
+        &self,
+        transfer_id: i64,
+    ) -> Result<Vec<obsr_db::build::transfers::CommittedTarget>> {
+        Ok(obsr_db::build::transfers::PgTransfers
+            .results(&self.pool, transfer_id)
+            .await?)
+    }
     pub fn new(pool: PgPool, storage: StorageClient, cache: PathBuf) -> Self {
         let sources = Sources::new(storage.clone(), cache);
         Self::with_sources(pool, storage, sources)
@@ -569,6 +581,16 @@ impl Checker {
             Ok(v) => v,
             Err(e) => return self.broken(epoch, target, old, e.to_string()).await,
         };
+        let mut imports = aggregate::evaluate(
+            &self.pool,
+            &self.storage,
+            &self.sources,
+            epoch,
+            target,
+            &prepared,
+            previous,
+        )
+        .await?;
         let mut conn = self.pool.acquire().await?;
         let replaced = expanded
             .resolve_producers(&mut conn, &path, |name| {
@@ -605,8 +627,80 @@ impl Checker {
             metadata: &metadata,
             current_jobs,
             deps: dependencies(&expanded, &path, states),
+            imports: &imports.statuses,
         };
-        let (mut result, compared) = evaluation.decide(self, now).await?;
+        let (mut result, mut compared) = evaluation.decide(self, now).await?;
+        let mut released = BTreeMap::new();
+        let mut release_rebuild: BTreeMap<MultibuildName, Option<i64>> = previous
+            .get("release_rebuild")
+            .map(serde::Deserialize::deserialize)
+            .transpose()?
+            .unwrap_or_default();
+        let mut release_statuses = BTreeMap::new();
+        for (name, decision) in &result.decisions {
+            if imports.statuses.contains_key(name)
+                || !(matches!(
+                    decision,
+                    Decision::Build(_)
+                        | Decision::Status(PackageStatus {
+                            code: PackageCode::Scheduled,
+                            ..
+                        })
+                ) || previous["release_transfers"].get(name.as_str()).is_some())
+                || prepared.packages[name].origin != crate::core::LinkOrigin::Own
+            {
+                continue;
+            }
+            let Some(receipt) = aggregate::live_release(
+                &self.pool,
+                &self.storage,
+                target,
+                name,
+                &prepared.packages[name],
+            )
+            .await?
+            else {
+                release_rebuild.remove(name);
+                continue;
+            };
+            if let Some(bypass) = release_rebuild.get_mut(name)
+                && bypass.is_none_or(|id| id == receipt)
+            {
+                *bypass = Some(receipt);
+                continue;
+            }
+            release_rebuild.remove(name);
+            released.insert(name.clone(), receipt);
+            release_statuses.insert(
+                name.clone(),
+                PackageStatus {
+                    code: PackageCode::Succeeded,
+                    details: None,
+                },
+            );
+        }
+        if !release_statuses.is_empty() {
+            let Evaluation {
+                deps, current_jobs, ..
+            } = evaluation;
+            imports.statuses.extend(release_statuses);
+            (result, compared) = Evaluation {
+                target,
+                prepared: &prepared,
+                expanded: &expanded,
+                previous,
+                metadata: &metadata,
+                current_jobs,
+                deps,
+                imports: &imports.statuses,
+            }
+            .decide(self, now)
+            .await?;
+        }
+        imports.work.retain(|name, _| {
+            matches!(result.decisions.get(name), Some(Decision::Status(status)) if imports.statuses.get(name) == Some(status))
+            && !jobs.iter().any(|job| &job.package_name == name)
+        });
         let job_sources = self
             .sources
             .job_sources(
@@ -614,7 +708,13 @@ impl Checker {
                     .decisions
                     .iter()
                     .filter(|(_, decision)| matches!(decision, Decision::Build(_)))
-                    .map(|(name, _)| (name, &prepared.packages[name])),
+                    .map(|(name, _)| (name, &prepared.packages[name]))
+                    .chain(
+                        imports
+                            .work
+                            .keys()
+                            .map(|name| (name, &prepared.packages[name])),
+                    ),
             )
             .await?;
         // Packstatus is ordered, so the wipe list is also binary-searchable.
@@ -674,6 +774,13 @@ impl Checker {
         }) {
             return Err(CheckConflict::new(ConflictCause::Jobs).into());
         }
+        if !imports.work.is_empty()
+            && policy::live_inputs(&mut tx, &path, &prepared)
+                .await?
+                .is_none()
+        {
+            return Err(CheckConflict::new(ConflictCause::Policy).into());
+        }
         let (sign, config) = if result
             .decisions
             .values()
@@ -710,7 +817,12 @@ impl Checker {
         let mut reserved = BTreeMap::new();
         for job in &current {
             let name = &job.package_name;
-            let cancel = other_formats.contains(&job.job.id)
+            let cancel = prepared
+                .packages
+                .get(name)
+                .is_some_and(crate::sources::PreparedPackage::is_aggregate)
+                || released.contains_key(name)
+                || other_formats.contains(&job.job.id)
                 || match result.decisions.get(name) {
                     None | Some(Decision::Build(_)) => true,
                     Some(Decision::Status(status)) => match status.code {
@@ -882,7 +994,36 @@ impl Checker {
             .iter()
             .filter_map(|(name, c)| c.quick.as_ref().map(|q| (name, q)))
             .collect();
+        release_rebuild.retain(|name, _| prepared.packages.contains_key(name));
         let mut lastcheck = json!({"notready":result.notready,"quick":quick,"import_formats":metadata.formats,"published_generation":published,"reserved":reserved,"jobs":digests,"exhausted":exhausted,"packagechange":changes});
+        if !imports.definitions.is_empty() {
+            lastcheck["aggregate_definitions"] = json!(imports.definitions);
+        }
+        if !imports.projects.is_empty() {
+            lastcheck["aggregate_projects"] = json!(imports.projects);
+        }
+        if !imports.committed.is_empty() {
+            lastcheck["aggregate_transfers"] = json!(imports.committed);
+            let effective: BTreeMap<_, _> = imports
+                .committed
+                .keys()
+                .filter_map(|name| {
+                    prepared.packages[name]
+                        .srcmd5
+                        .as_ref()
+                        .map(|source| (name, source))
+                })
+                .collect();
+            lastcheck["aggregate_sources"] = json!(effective);
+        }
+        let aggregate_ready = !imports.committed.is_empty()
+            && lastcheck["aggregate_transfers"] != previous["aggregate_transfers"];
+        if !released.is_empty() {
+            lastcheck["release_transfers"] = json!(released);
+        }
+        if !release_rebuild.is_empty() {
+            lastcheck["release_rebuild"] = json!(release_rebuild);
+        }
         if completion == Publication::Finished {
             let policy::Snapshot { policy, digest } =
                 publication_policy.context("finished check missing publication policy")?;
@@ -910,6 +1051,20 @@ impl Checker {
         PgPrpaState
             .store_if_changed(&mut tx, epoch, &target.target, &state)
             .await?;
+        if aggregate_ready {
+            // An import event may reach a downstream scheduler before this
+            // scheduler validates the installed aggregate and stores readiness.
+            let payload = serde_json::to_value(RepoScanV1::new(prepared.target.clone()))?;
+            events::append(
+                &mut tx,
+                &NewEvent {
+                    kind: RepoScanV1::TYPE,
+                    version: RepoScanV1::VERSION.try_into()?,
+                    payload: &payload,
+                },
+            )
+            .await?;
+        }
         if completion == Publication::Finished {
             let publication_generation = PgPublishedRepos
                 .get(&mut tx, repository_id)
@@ -932,6 +1087,10 @@ impl Checker {
             .await?;
         }
         tx.commit().await?;
+        for work in imports.work.into_values() {
+            work.execute(&self.pool, &self.storage, epoch).await?;
+            stale.insert(ConflictCause::Generation);
+        }
         let created = reasons.len();
         for reason in reasons {
             metrics::counter!("obsr_scheduler_jobs_created_total","reason"=>reason).increment(1);

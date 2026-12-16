@@ -5,7 +5,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use anyhow::{Context, Result, bail, ensure};
 use obsr_buildrecipe::prjconf::SearchPath;
 use obsr_db::build::binaries::{BinaryOrigin, BinaryRepository, PgBinaries};
-use obsr_db::build::prpa_state::PackStatusSnapshot;
 use obsr_db::build::{Target, TargetInfo, describe_target, resolve_target};
 use obsr_db::config::{ConfigurationRepository, PgConfiguration};
 use obsr_db::pool::Db;
@@ -39,8 +38,9 @@ mod debian;
 pub(crate) mod manifest;
 #[cfg(test)]
 mod tests;
+mod transfer;
 
-use checkpoints::{Checkpoints, ReadyStamp, participates};
+use checkpoints::{Checkpoints, Ready, ReadyStamp, participates};
 use debian::{BuildBinary, BuildCompanion, DebianResults};
 use manifest::{
     Artifact, Group, Manifest, MissingFileProvenance, Provenance, debian_source_member,
@@ -358,8 +358,8 @@ impl SelectionFence {
 
 pub(crate) async fn capture(area: &PublishArea, db: &Db, id: i64) -> Result<Selection> {
     match capture_selection(area, db, id, CaptureMode::Normal).await {
-        Err(error) if error.is::<MissingFileProvenance>() => {
-            capture_selection(area, db, id, CaptureMode::WithdrawalAfterMissing(error)).await
+        Err(error) if error.is::<MissingFileProvenance>() || error.is::<TransferPending>() => {
+            capture_selection(area, db, id, CaptureMode::WithdrawalOnly(error)).await
         }
         result => result,
     }
@@ -367,8 +367,12 @@ pub(crate) async fn capture(area: &PublishArea, db: &Db, id: i64) -> Result<Sele
 
 enum CaptureMode {
     Normal,
-    WithdrawalAfterMissing(anyhow::Error),
+    WithdrawalOnly(anyhow::Error),
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error("transfer result views are not ready for {0}/{1}")]
+struct TransferPending(i64, Arch);
 
 async fn capture_selection(
     area: &PublishArea,
@@ -391,7 +395,7 @@ async fn capture_selection(
     let mut withdrawals = PgPublishWithdrawals.list(&mut tx, id, None).await?;
     let force_withdrawal = match mode {
         CaptureMode::Normal => false,
-        CaptureMode::WithdrawalAfterMissing(error) => {
+        CaptureMode::WithdrawalOnly(error) => {
             if row.current_snapshot.is_none()
                 || !withdrawals
                     .iter()
@@ -421,8 +425,8 @@ async fn capture_selection(
     let withdrawal_only = force_withdrawal
         || vote.is_none()
         || Generator::for_format(voted_policy.format()).is_none();
-    // A missing receipt in newer inputs must not hold an older withdrawal
-    // hostage. Keep using live permissions, but don't adopt the new policy's
+    // Unavailable newer inputs must not hold an older withdrawal hostage.
+    // Keep using live permissions, but don't adopt the new policy's
     // selection rules when the underlying publication is not being advanced.
     let policy = if force_withdrawal {
         &no_filters
@@ -544,15 +548,6 @@ async fn capture_selection(
         );
     }
     let format = published_format(manifest.format);
-    let (signing_key, verification_key) = signing_keys(
-        &mut tx,
-        &repo,
-        format,
-        manifest.policy_digest.is_some(),
-        (!withdrawal_only).then_some(policy),
-    )
-    .await?;
-
     withdrawals.retain(|w| applies(w, &manifest.inputs));
     let excluded = withdrawn_groups(&withdrawals);
     let mut debian = DebianResults::default();
@@ -572,13 +567,16 @@ async fn capture_selection(
                     arch,
                 };
                 add_results(
+                    area,
                     &mut tx,
                     &target,
-                    ready.status,
+                    ready,
                     format,
                     &excluded,
-                    &mut manifest.groups,
-                    &mut debian,
+                    CaptureResults {
+                        groups: &mut manifest.groups,
+                        debian: &mut debian,
+                    },
                 )
                 .await?;
             }
@@ -662,7 +660,8 @@ async fn capture_selection(
         previous_groups
             .get(&(arch, package, filename))
             .filter(|group| {
-                (group.primary.binary_id == binary_id || (job.is_some() && job == group.job))
+                (group.primary.binary_id == binary_id
+                    || (group.transfer.is_none() && job.is_some() && job == group.job))
                     && group
                         .provenance
                         .is_none_or(|old| old.package_id == package_id)
@@ -685,7 +684,11 @@ async fn capture_selection(
             &group.package,
             &group.primary.filename,
             group.primary.binary_id,
-            group.job,
+            if group.transfer.is_none() {
+                group.job
+            } else {
+                None
+            },
             origin.package_id,
         );
         true
@@ -693,7 +696,11 @@ async fn capture_selection(
     if format == PublishedFormat::Debian {
         debian.prove(&mut tx, id, &manifest.groups).await?;
         debian.binaries.retain_mut(|binary| {
-            let job = binary.job().map(|job| (job.id, job.attempt));
+            let job = if binary.transfer.is_none() {
+                binary.job().map(|job| (job.id, job.attempt))
+            } else {
+                None
+            };
             let Some(origin) = &mut binary.provenance else {
                 return true;
             };
@@ -732,6 +739,21 @@ async fn capture_selection(
     } else {
         (None, None)
     };
+    let versioned = manifest.policy_digest.is_some();
+    let signed_transfer = manifest.groups.iter().any(|group| {
+        group
+            .transfer
+            .as_ref()
+            .is_some_and(|receipt| receipt.signature.is_some())
+    });
+    let (signing_key, verification_key) = signing_keys(
+        &mut tx,
+        &repo,
+        format,
+        versioned || signed_transfer,
+        (versioned && !withdrawal_only).then_some(policy),
+    )
+    .await?;
     let applied = withdrawals
         .iter()
         .filter(|w| !w.applied)
@@ -780,10 +802,10 @@ async fn signing_keys(
     conn: &mut PgConnection,
     repo: &Repository,
     format: PublishedFormat,
-    versioned: bool,
+    requires_key: bool,
     policy: Option<&PublicationPolicy>,
 ) -> Result<(Option<PolicyKey>, Option<String>)> {
-    if !versioned {
+    if !requires_key {
         return Ok((None, None));
     }
     let mut signing_key = policy
@@ -892,37 +914,81 @@ fn permitted(
         })
 }
 
+struct CaptureResults<'a> {
+    groups: &'a mut Vec<Group>,
+    debian: &'a mut DebianResults,
+}
+
 async fn add_results(
+    area: &PublishArea,
     conn: &mut PgConnection,
     target: &Target,
-    status: PackStatusSnapshot,
+    ready: Ready,
     format: PublishedFormat,
     excluded: &WithdrawnGroups<'_>,
-    groups: &mut Vec<Group>,
-    debian: &mut DebianResults,
+    results: CaptureResults<'_>,
 ) -> Result<()> {
+    let Ready { stamp, status } = ready;
     ensure!(
         status.format == 1,
         "unknown scheduler package status format"
     );
+    let mut candidates: BTreeMap<_, _> = {
+        let area = area.clone();
+        let repository_id = target.repository_id;
+        let arch = target.arch.clone();
+        task::spawn_blocking(move || -> Result<_> {
+            area.transferred_packages(repository_id, &arch)?
+                .ok_or(TransferPending(repository_id, arch).into())
+        })
+        .await??
+        .into_iter()
+        .map(|(package, marker)| (package, Some(marker)))
+        .collect()
+    };
+    // Released producers can appear in a finished target without a package
+    // status entry. Ordinary build results still need the scheduler's entry.
     for (package, status) in status.packages {
-        if status.code == PackageCode::Excluded
-            || excluded.contains(&(&target.arch, Some(&package)))
-        {
+        if status.code == PackageCode::Excluded {
+            candidates.remove(&package);
+        } else {
+            candidates.entry(package).or_insert(None);
+        }
+    }
+    let CaptureResults { groups, debian } = results;
+    for (package, marker) in candidates {
+        if excluded.contains(&(&target.arch, Some(&package))) {
             continue;
         }
         let producer = Producer::Package(package.clone());
         // Only package producers can enter selection; standalone administrator
         // uploads remain available to build dependency resolution, not publication.
+        let binaries = PgBinaries.list_package(conn, target, &producer).await?;
+        if binaries.is_empty() {
+            continue;
+        }
+        let (receipt, provenance, proofs) = if let Some(marker) = marker {
+            let marker =
+                serde_json::from_slice(&marker).context("invalid transfer readiness marker")?;
+            let (receipt, provenance, proofs) =
+                transfer::prove(conn, target, &package, stamp.generation, marker, &binaries)
+                    .await?;
+            (Some(receipt), Some(provenance), Some(proofs))
+        } else {
+            (None, None, None)
+        };
+        let mut proofs = proofs.into_iter().flatten();
         let mut originals = Vec::new();
         let mut signatures = HashMap::new();
         let mut companions = Vec::new();
         let mut job = None;
-        for binary in PgBinaries.list_package(conn, target, &producer).await? {
+        for binary in binaries {
+            let file_proof = proofs.next();
             let file = binary.file;
             if format == PublishedFormat::Debian && debian_source_member(&file.filename) {
                 let origin = file.origin;
-                let artifact = Artifact::from_result(format, &target.arch, binary.id, file)?;
+                let mut artifact = Artifact::from_result(format, &target.arch, binary.id, file)?;
+                artifact.transfer = file_proof;
                 companions.push(BuildCompanion {
                     origin,
                     artifact,
@@ -936,23 +1002,27 @@ async fn add_results(
             let BinaryOrigin::Job { id, attempt } = file.origin else {
                 bail!("missing job identity for {}", file.filename);
             };
-            ensure!(
-                *job.get_or_insert((id, attempt)) == (id, attempt),
-                "inconsistent job identity for {producer}"
-            );
+            if receipt.is_none() {
+                ensure!(
+                    *job.get_or_insert((id, attempt)) == (id, attempt),
+                    "inconsistent job identity for {producer}"
+                );
+            }
             if format == PublishedFormat::Debian && !file.filename.as_str().ends_with(".dsc") {
                 // A result basename is not necessarily a repository filename.
                 // Delay destination choice until both permission checks pass.
-                debian.binaries.push(BuildBinary::new(
-                    target.arch.clone(),
-                    package.clone(),
-                    binary.id,
-                    file,
-                    kind,
-                ));
+                let mut binary =
+                    BuildBinary::new(target.arch.clone(), package.clone(), binary.id, file, kind);
+                binary.provenance = provenance;
+                binary.transfer = receipt
+                    .as_ref()
+                    .zip(file_proof)
+                    .map(|(receipt, file)| (receipt.clone(), file));
+                debian.binaries.push(binary);
                 continue;
             }
-            let file = Artifact::from_result(format, &target.arch, binary.id, file)?;
+            let mut file = Artifact::from_result(format, &target.arch, binary.id, file)?;
+            file.transfer = file_proof;
             if kind == PublishedKind::Signature {
                 let primary = file
                     .filename
@@ -981,11 +1051,12 @@ async fn add_results(
             groups.push(Group {
                 arch: target.arch.clone(),
                 package: package.clone(),
-                job,
+                job: primary.transfer.map(|file| file.job).or(job),
                 primary,
                 signature,
                 references: Vec::new(),
-                provenance: None,
+                provenance,
+                transfer: receipt.clone(),
                 from_build: true,
             });
         }
@@ -1072,14 +1143,32 @@ async fn package_permissions<'a>(
 }
 
 fn build_reader(area: &PublishArea, id: i64, group: &Group) -> Result<BuildReader> {
-    let (job, attempt) = group.job.context("missing selected build job")?;
-    let reader = area.build_package(id, &group.arch, &group.package)?;
-    ensure!(
-        reader.matches_job(job, attempt)?,
-        "build view not ready for {id}/{}/{}",
-        group.arch,
-        group.package
-    );
+    result_reader(
+        area,
+        id,
+        &group.arch,
+        &group.package,
+        group.job,
+        group.transfer.as_ref(),
+    )
+}
+
+fn result_reader(
+    area: &PublishArea,
+    id: i64,
+    arch: &Arch,
+    package: &MultibuildName,
+    job: Option<(JobId, Attempt)>,
+    transfer: Option<&transfer::Receipt>,
+) -> Result<BuildReader> {
+    let reader = area.build_package(id, arch, package)?;
+    let matches = if let Some(transfer) = transfer {
+        transfer::check_view(transfer.marker, &reader)?
+    } else {
+        let (job, attempt) = job.context("missing selected build job")?;
+        reader.matches_job(job, attempt)?
+    };
+    ensure!(matches, "build view not ready for {id}/{arch}/{package}");
     Ok(reader)
 }
 
@@ -1172,25 +1261,51 @@ impl Selection {
                     }
                     continue;
                 }
-                if pending.remove(group.primary.target.as_str()).is_none() {
+                let first_destination = pending.remove(group.primary.target.as_str()).is_some();
+                if !first_destination && group.transfer.is_none() {
                     continue;
                 }
-                let package = link(&group.primary)?;
-                if let Some(key) = self.verification_key.as_deref() {
+                let open = |file: &Artifact| {
+                    if first_destination {
+                        return link(file);
+                    }
+                    let path = file.path(format, &first.arch)?;
+                    Ok(match &reader {
+                        Some(reader) => reader.open_artifact(&path)?,
+                        None => previous()?.open_artifact(&path)?,
+                    })
+                };
+                let package = open(&group.primary)?;
+                let transfer_signature = group
+                    .transfer
+                    .as_ref()
+                    .and_then(|receipt| receipt.signature.as_ref());
+                if self.manifest.policy_digest.is_some() || transfer_signature.is_some() {
+                    let key = self
+                        .verification_key
+                        .as_deref()
+                        .context("missing package key")?;
                     let fingerprint = fingerprint.context("missing signing key")?;
+                    ensure!(
+                        transfer_signature
+                            .is_none_or(|s| s.fingerprint.eq_ignore_ascii_case(fingerprint)),
+                        "transfer receipt signing key differs from the publication key"
+                    );
                     if let Some(signature) = &group.signature {
                         group.primary.verify_signed(
                             package,
                             signature,
-                            link(signature)?,
+                            open(signature)?,
                             key,
                             fingerprint,
                         )?;
-                        self.metadata
-                            .arch_packages
-                            .get_mut(PublishedPath::pacman_directory(&group.arch)?)
-                            .context("signed package outside captured architectures")?
-                            .push(group.primary.target.as_str().into());
+                        if first_destination {
+                            self.metadata
+                                .arch_packages
+                                .get_mut(PublishedPath::pacman_directory(&group.arch)?)
+                                .context("signed package outside captured architectures")?
+                                .push(group.primary.target.as_str().into());
+                        }
                     } else {
                         group
                             .primary

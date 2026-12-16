@@ -6,6 +6,7 @@ mod published;
 mod repository;
 #[path = "../tests/signing.rs"]
 mod signing;
+mod transfer;
 mod wipe;
 
 use std::num::NonZeroU32;
@@ -43,7 +44,7 @@ use obsr_db::storage::{
 use obsr_db::testing::{TestDb, expire_build_job_lease};
 use obsr_filestore::{Volume, VolumeIdentity, VolumeOptions, layout::RepoLayout};
 use obsr_model::events::{BuildFinishedV1, EventPayload as _};
-use obsr_model::types::{BuildOutcome, JobId, MultibuildName, Prpa};
+use obsr_model::types::{BuildOutcome, JobId, MultibuildName, Prpa, RevSpec};
 use obsr_proto::capability::{CapabilityKeyring, CapabilitySigner, CapabilityToken};
 use obsr_proto::dataplane::{REPR_DIGEST, UPLOAD_CONTENT_TYPE, UPLOAD_OFFSET};
 use obsr_proto::worker::v1::{BinaryGrant, CapabilityClaims};
@@ -249,6 +250,17 @@ impl Fixture {
         sign: bool,
         buildinfo: &str,
     ) -> anyhow::Result<JobLease> {
+        self.schedule_job_from_revision(meta, sign, buildinfo, None)
+            .await
+    }
+
+    async fn schedule_job_from_revision(
+        &self,
+        meta: &str,
+        sign: bool,
+        buildinfo: &str,
+        rev: Option<&RevSpec>,
+    ) -> anyhow::Result<JobLease> {
         let db = self.db();
         let arch = &self.target.arch;
         let leadership = LeaderElector::new(db)
@@ -271,7 +283,7 @@ impl Fixture {
                     meta,
                     meta_md5: &meta_md5(meta),
                     verifymd5: Some(&VERIFY.parse()?),
-                    rev: None,
+                    rev,
                     versrel: "1-1",
                     bcnt: 1,
                     reason: None,

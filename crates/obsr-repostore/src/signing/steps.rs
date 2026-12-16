@@ -1,5 +1,6 @@
 //! Individually callable signing actions for the executor and model-based tests.
 
+use std::fs::File;
 #[cfg(any(test, feature = "testing"))]
 use std::path::Path;
 use std::sync::Arc;
@@ -15,9 +16,9 @@ use obsr_db::sign::{
     SignTaskError,
 };
 use obsr_filestore::layout::RepoLayout;
-use obsr_filestore::{StoreError, VolumePath};
+use obsr_filestore::{ObjectInfo, ObjectWriter, StoreError, Volume, VolumePath};
 #[cfg(any(test, feature = "testing"))]
-use obsr_filestore::{Volume, VolumeIdentity, VolumeOptions};
+use obsr_filestore::{VolumeIdentity, VolumeOptions};
 use obsr_model::types::ProjectName;
 use obsr_model::xml::{self, BuildInfo};
 use obsr_proto::dataplane::validate_result_name;
@@ -407,6 +408,7 @@ pub struct Prepared {
     path: VolumePath,
     rpm: RpmFile,
     requested: u32,
+    already_signed: bool,
 }
 
 impl Prepared {
@@ -428,14 +430,24 @@ impl Prepared {
         task: &Task,
         client: &SignClient,
     ) -> Result<Detached<SigParams>, StepError> {
+        self.params_for(&task.project, task.fingerprint(), client)
+            .await
+    }
+
+    async fn params_for(
+        &self,
+        project: &ProjectName,
+        fingerprint: &str,
+        client: &SignClient,
+    ) -> Result<Detached<SigParams>, StepError> {
         let params = client
             .prepare(
-                task.project.as_str(),
+                project.as_str(),
                 SignatureType::Binary,
                 Some(self.requested),
             )
             .await?;
-        if params.fingerprint() != task.fingerprint() {
+        if params.fingerprint() != fingerprint {
             return Err(StepError::retry(anyhow::anyhow!(
                 "signing key changed during the task"
             )));
@@ -468,6 +480,34 @@ pub async fn prepare(task: &Task, name: &str) -> Result<Preparation, StepError> 
         return Ok(Preparation::Unsigned);
     }
     let ino = reader.ino();
+    let file = prepare_rpm(reader, path, name, task.build_time, &task.key).await?;
+    if file.already_signed {
+        let mut newest = task.lock.write().await;
+        check_claim(*newest, task.claim_number)?;
+        let current = task
+            .store
+            .volume
+            .open_object(&file.path)
+            .await
+            .map_err(|error| sealed_error(error, name))?;
+        if current.ino() != ino {
+            return Err(replaced(&file.path));
+        }
+        // Treat a verified skip like a replacement: older claims may not
+        // invalidate the signature even when the inode has not changed.
+        *newest = task.claim_number;
+        return Ok(Preparation::AlreadySigned);
+    }
+    Ok(Preparation::Prepared(file))
+}
+
+async fn prepare_rpm(
+    reader: obsr_filestore::ObjectReader,
+    path: VolumePath,
+    name: &str,
+    build_time: Option<u64>,
+    key: &Detached<SigParams>,
+) -> Result<Prepared, StepError> {
     let len = reader.len();
     let rpm = tokio::task::spawn_blocking(move || RpmFile::read(reader.into_file(), len))
         .await
@@ -476,42 +516,26 @@ pub async fn prepare(task: &Task, name: &str) -> Result<Preparation, StepError> 
             StepError::Permanent(message) => StepError::permanent(format!("{name}: {message}")),
             error => error,
         })?;
-    let requested = match task.build_time {
+    let timestamp = match build_time {
         Some(time) => time,
         None => rpm.build_time()?,
     };
-    let now = task.key.created();
-    let requested = requested_time(requested, now).ok_or_else(|| {
+    let now = key.created();
+    let requested = requested_time(timestamp, now).ok_or_else(|| {
         StepError::permanent(format!(
-            "{name}: build timestamp {requested} is too far in the future \
+            "{name}: build timestamp {timestamp} is too far in the future \
              (signer time {now}, tolerance {FUTURE_TOLERANCE} seconds)"
         ))
     })?;
-    let key_created = task.key.public_key().primary_key.created_at().as_secs();
-    if let Some(created) = expected_created(requested, key_created, now)
-        && rpm.already_signed(&task.key, created)
-    {
-        let mut newest = task.lock.write().await;
-        check_claim(*newest, task.claim_number)?;
-        let current = task
-            .store
-            .volume
-            .open_object(&path)
-            .await
-            .map_err(|error| sealed_error(error, name))?;
-        if current.ino() != ino {
-            return Err(replaced(&path));
-        }
-        // Treat a verified skip like a replacement: older claims may not
-        // invalidate the signature even when the inode has not changed.
-        *newest = task.claim_number;
-        return Ok(Preparation::AlreadySigned);
-    }
-    Ok(Preparation::Prepared(Prepared {
+    let key_created = key.public_key().primary_key.created_at().as_secs();
+    let already_signed = expected_created(requested, key_created, now)
+        .is_some_and(|created| rpm.already_signed(key, created));
+    Ok(Prepared {
         rpm,
         path,
         requested,
-    }))
+        already_signed,
+    })
 }
 
 /// Durably replace the sealed path with a new inode, leaving existing hard links intact.
@@ -522,45 +546,12 @@ pub async fn prepare(task: &Task, name: &str) -> Result<Preparation, StepError> 
 /// the result, or storage cannot write an atomic replacement.
 pub async fn write_back(
     task: &Task,
-    mut file: Prepared,
+    file: Prepared,
     signed: Detached<Signed>,
 ) -> Result<(), StepError> {
-    let packet = signed.to_binary()?;
-    if signed.fingerprint() != task.fingerprint()
-        || !rpm::verifies(
-            &packet,
-            task.key.public_key(),
-            signed.created(),
-            file.header(),
-        )
-    {
-        return Err(StepError::retry(anyhow::anyhow!(
-            "signature does not match the prepared RPM"
-        )));
-    }
-    let prefix = file.rpm.signed_prefix(packet)?;
     check_claim(*task.lock.read().await, task.claim_number)?;
-    let mut writer = task.store.volume.writer().await.map_err(StepError::retry)?;
-    writer
-        .write_bytes(prefix.into())
-        .await
-        .map_err(StepError::retry)?;
-    writer
-        .write_bytes(file.rpm.header.into())
-        .await
-        .map_err(StepError::retry)?;
-    let mut payload = tokio::fs::File::from_std(file.rpm.payload);
-    let mut stream = ReaderStream::with_capacity(&mut payload, COPY_CHUNK_BYTES);
-    while let Some(chunk) = stream
-        .try_next()
-        .await
-        .context("reading pinned RPM payload")
-        .map_err(StepError::retry)?
-    {
-        writer.write_bytes(chunk).await.map_err(StepError::retry)?;
-    }
-    let pinned = payload.into_std().await;
-    let path = file.path;
+    let (path, writer, pinned) =
+        write_signed_rpm(&task.store.volume, &task.key, file, signed).await?;
     let lock = Arc::clone(&task.lock);
     let claim_number = task.claim_number;
     // The final operation owns the lock through renaming and recording the
@@ -580,6 +571,74 @@ pub async fn write_back(
     })
     .await
     .map_err(StepError::retry)?
+}
+
+pub(super) async fn sign_private_rpm(
+    volume: &Volume,
+    path: VolumePath,
+    name: &str,
+    project: &ProjectName,
+    key: &Detached<SigParams>,
+    client: &SignClient,
+) -> Result<Option<ObjectInfo>, StepError> {
+    let reader = volume
+        .open_object(&path)
+        .await
+        .map_err(|error| sealed_error(error, name))?;
+    let file = prepare_rpm(reader, path, name, None, key).await?;
+    if file.already_signed {
+        return Ok(None);
+    }
+    let signed = file
+        .params_for(project, key.fingerprint(), client)
+        .await?
+        .digest(file.header())?
+        .sign(client)
+        .await?;
+    let (path, writer, pinned) = write_signed_rpm(volume, key, file, signed).await?;
+    let info = writer.info();
+    if !writer.commit_replace_if_current(&path, pinned).await? {
+        return Err(replaced(&path));
+    }
+    Ok(Some(info))
+}
+
+async fn write_signed_rpm(
+    volume: &Volume,
+    key: &Detached<SigParams>,
+    mut file: Prepared,
+    signed: Detached<Signed>,
+) -> Result<(VolumePath, ObjectWriter, File), StepError> {
+    let packet = signed.to_binary()?;
+    if signed.fingerprint() != key.fingerprint()
+        || !rpm::verifies(&packet, key.public_key(), signed.created(), file.header())
+    {
+        return Err(StepError::retry(anyhow::anyhow!(
+            "signature does not match the prepared RPM"
+        )));
+    }
+    let prefix = file.rpm.signed_prefix(packet)?;
+    let mut writer = volume.writer().await?;
+    writer
+        .write_bytes(prefix.into())
+        .await
+        .map_err(StepError::retry)?;
+    writer
+        .write_bytes(file.rpm.header.into())
+        .await
+        .map_err(StepError::retry)?;
+    let mut payload = tokio::fs::File::from_std(file.rpm.payload);
+    let mut stream = ReaderStream::with_capacity(&mut payload, COPY_CHUNK_BYTES);
+    while let Some(chunk) = stream
+        .try_next()
+        .await
+        .context("reading pinned RPM payload")
+        .map_err(StepError::retry)?
+    {
+        writer.write_bytes(chunk).await.map_err(StepError::retry)?;
+    }
+    let pinned = payload.into_std().await;
+    Ok((file.path, writer, pinned))
 }
 
 fn check_claim(newest: i32, claim_number: i32) -> Result<(), StepError> {

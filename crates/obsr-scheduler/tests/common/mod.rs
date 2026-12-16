@@ -22,7 +22,7 @@ use obsr_db::{
         },
         jobs::{
             BuildJobRepository, BuildJobSelector, JobLease, MatchCursor, PgBuildJobQueue,
-            PgBuildJobs,
+            PgBuildJobs, ResultFile,
         },
         meta::{BuildMeta, BuildMetaContents, BuildMetaRepository, PgBuildMeta, meta_md5},
         prpa_state::{PgPrpaState, PrpaStateRepository, PrpaStateUpdate},
@@ -48,14 +48,15 @@ use obsr_scheduler::{
 use obsr_solv::{BinaryInfo, DistType, Pool};
 use obsr_storage_client::{
     CatalogFuture, ProjectPlacement, ServiceToken, ShardCatalog, ShardEndpoint, ShardId, ShardKind,
-    ShardRouter, StorageClient, v1::ExpandResponse,
+    ShardRouter, StorageClient,
+    v1::{ExpandResponse, transfer::TransferView},
 };
 use serde::Deserialize;
 use serde_json::Value;
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use tempfile::TempDir;
 use time::OffsetDateTime;
-use wiremock::MockServer;
+use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 pub(super) const ARCH: &str = "x86_64";
 pub(super) const REPO: &str = "standard";
@@ -374,6 +375,7 @@ pub(super) struct Fixture {
     repo_shard: i64,
     files: Arc<RwLock<SourceFiles>>,
     solv: SolvFixtures,
+    transfer_views: Arc<RwLock<BTreeMap<String, TransferView>>>,
 }
 
 impl Fixture {
@@ -400,6 +402,22 @@ impl Fixture {
         expected: BTreeMap<String, ExpectedTarget>,
     ) -> Result<Self> {
         let server = MockServer::start().await;
+        let transfer_views = Arc::new(RwLock::new(BTreeMap::<String, TransferView>::new()));
+        Mock::given(|request: &Request| request.url.path().ends_with("/_transfer"))
+            .respond_with({
+                let views = Arc::clone(&transfer_views);
+                move |request: &Request| {
+                    ResponseTemplate::new(200).set_body_json(
+                        views
+                            .read()
+                            .expect("transfer views lock")
+                            .get(request.url.path())
+                            .copied(),
+                    )
+                }
+            })
+            .mount(&server)
+            .await;
         let token = tempfile::tempdir()?;
         let token_path = token.path().join("token");
         fs::write(&token_path, "scheduler-scenario-token\n")?;
@@ -476,7 +494,28 @@ impl Fixture {
             repo_shard,
             files,
             solv,
+            transfer_views,
         })
+    }
+
+    pub async fn install_transfer_view(
+        &self,
+        project: &str,
+        producer: &str,
+        view: TransferView,
+    ) -> Result<()> {
+        let target = &self.target(project).target;
+        self.transfer_views
+            .write()
+            .expect("transfer views lock")
+            .insert(
+                format!("/v1/repo/{project}/{REPO}/{ARCH}/{producer}/_transfer"),
+                view,
+            );
+        let mut conn = self.pool().acquire().await?;
+        let snapshot = read_solv(&mut conn, project, target, RepositoryFormat::Rpm).await?;
+        self.solv.store(project, snapshot);
+        Ok(())
     }
 
     pub fn target(&self, project: &str) -> &SchedulingTarget {
@@ -879,7 +918,28 @@ async fn import_job(
     outcome: BuildOutcome,
     binary: Option<(BinaryInfo, RepositoryFormat)>,
 ) -> Result<()> {
-    PgBuildJobs.commit_result(tx, lease, &outcome, &[]).await?;
+    let output = binary
+        .map(|(binary, format)| {
+            binary_file(
+                binary,
+                BinaryOrigin::Job {
+                    id: lease.job.id,
+                    attempt: lease.job.attempt,
+                },
+                format,
+            )
+            .map(|file| (file, format))
+        })
+        .transpose()?;
+    let manifest = output.as_ref().map(|(file, _)| ResultFile {
+        name: file.filename.to_string(),
+        size: file.size,
+        sha256: file.sha256.clone(),
+        md5: meta_md5("fixture"),
+    });
+    PgBuildJobs
+        .commit_result(tx, lease, &outcome, manifest.as_slice())
+        .await?;
     let mut claims = PgBuildJobs.claim_imports(tx, shard, 1).await?;
     let import = claims.pop().context("claim committed job for import")?;
     assert_eq!(import.job, lease.job, "import the submitted job");
@@ -945,17 +1005,9 @@ async fn import_job(
             )
             .await?;
     }
-    let file = if let Some((binary, format)) = binary {
+    let file = if let Some((file, format)) = output {
         let target = &import.target;
         let generation = PgBinaries.full_generation(tx, target).await?;
-        let file = binary_file(
-            binary,
-            BinaryOrigin::Job {
-                id: import.job.id,
-                attempt: import.job.attempt,
-            },
-            format,
-        )?;
         let producer = Producer::Package(import.package_name);
         let (generation, entries) = replace_results(
             tx,

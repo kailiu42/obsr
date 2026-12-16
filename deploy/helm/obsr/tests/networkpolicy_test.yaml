@@ -24,7 +24,7 @@ tests:
             from: [{podSelector: {matchLabels: {app: scraper}}}]
             ports: [{protocol: TCP, port: 9464}, {protocol: TCP, port: 9465}]
 
-  - it: respects an explicit refusal of Gateway access to published repositories
+  - it: refuses Gateway access without blocking repository transfer peers
     values: [../ci/signer-values.yaml]
     set:
       publisher.enabled: true
@@ -34,8 +34,16 @@ tests:
       path: metadata.name
       value: check-repostore
     asserts:
-      - notExists:
+      - equal:
           path: spec.ingress
+          value:
+            - from:
+                - podSelector:
+                    matchLabels:
+                      app.kubernetes.io/component: repostore
+                      app.kubernetes.io/instance: check
+                      app.kubernetes.io/part-of: obsr
+              ports: [{protocol: TCP, port: 8080}]
 
   - it: allows storage data from callers and the Gateway but admin only from monitoring
     values: [../ci/storage-values.yaml]
@@ -173,7 +181,7 @@ tests:
                     app.kubernetes.io/name: obsr-valkey
             ports: [{protocol: TCP, port: 6379}]
 
-  - it: adds only the signer Service's destination port for repostore egress
+  - it: restricts repostore egress to the signer and configured storage peers
     values: [../ci/signer-values.yaml]
     set:
       networkPolicy.egress.enabled: true
@@ -184,6 +192,13 @@ tests:
       - equal:
           path: spec.egress
           value:
+            - to:
+                - podSelector:
+                    matchLabels:
+                      app.kubernetes.io/component: repostore
+                      app.kubernetes.io/instance: check
+                      app.kubernetes.io/part-of: obsr
+              ports: [{protocol: TCP, port: 8080}]
             - to:
                 - podSelector:
                     matchLabels:
@@ -434,6 +449,11 @@ tests:
                 - podSelector:
                     matchLabels:
                       app.kubernetes.io/component: scheduler
+                      app.kubernetes.io/instance: check
+                      app.kubernetes.io/part-of: obsr
+                - podSelector:
+                    matchLabels:
+                      app.kubernetes.io/component: repostore
                       app.kubernetes.io/instance: check
                       app.kubernetes.io/part-of: obsr
               ports: [{protocol: TCP, port: 8080}]

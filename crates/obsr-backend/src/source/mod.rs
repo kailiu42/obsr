@@ -6,6 +6,7 @@ mod deletion;
 mod error;
 mod listing;
 mod metadata;
+pub mod release;
 mod service;
 mod services;
 
@@ -339,6 +340,20 @@ pub struct FileListCommit<'a> {
 /// Metadata writes commit the normalized state, supplied XML snapshot, and change
 /// event in the same transaction.
 pub trait SourceService: Send + Sync {
+    /// Previews the actual source chain and all selected manual release destinations.
+    fn preview_release<'a>(
+        &'a self,
+        request: &'a release::ReleaseOptions,
+        actor: &'a Login,
+        access: &'a dyn ServiceAccess,
+    ) -> SourceFuture<'a, release::ReleasePreview>;
+    /// Authorizes and completes one manual package release across every selected target.
+    fn release<'a>(
+        &'a self,
+        request: &'a release::ReleaseOptions,
+        actor: &'a Login,
+        access: &'a dyn release::ReleaseAccess,
+    ) -> SourceFuture<'a, release::ReleaseResult>;
     /// Copies a pinned source tree into the target package after authorizing both sides.
     fn copy_sources<'a>(
         &'a self,
