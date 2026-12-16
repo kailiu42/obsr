@@ -29,10 +29,10 @@ module sign_mbt {
   }
 
   // Mix unconstrained choices with progress steps so faults do not dominate
-  // the two complete RPC/writeback sequences needed for a successful import.
+  // signing through to import or settling claims that no longer need signing.
   val choices = signEvents.filter(runnable)
   val forward = choices.filter(e => Set("Claim", "Prepare", "SignParams",
-    "SignDigest", "WriteBack", "Complete", "Import").contains(e.kind))
+    "SignDigest", "WriteBack", "Complete", "Obsolete", "Import").contains(e.kind))
   action ReplayEvent = {
     nondet progress = Bool.oneOf()
     nondet e = (if (progress and forward != Set()) forward else choices).oneOf()

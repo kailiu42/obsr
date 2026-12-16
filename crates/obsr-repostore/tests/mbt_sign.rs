@@ -509,7 +509,7 @@ impl Trace {
                     work.write_rpm(job, &self.fixture).await?;
                 }
             }
-            "Complete" | "CompleteFail" | "Defer" => {
+            "Complete" | "CompleteFail" | "Defer" | "Obsolete" => {
                 let work = self.executors[index].work()?;
                 let result = if event.kind == "Defer" {
                     // Both reasons have the same projection; Claim advances backoff.
@@ -531,6 +531,25 @@ impl Trace {
                             let task = work.task.as_ref().context("missing detached outputs")?;
                             steps::complete(&self.queue, &work.claim, task.fingerprint()).await
                         }
+                    } else if event.kind == "Obsolete" {
+                        // Obsolescence must be detected even when every signer is down.
+                        let client = self.signers[0].client();
+                        let store = self.fixture.store();
+                        let job = &self.fixture.jobs[work.j - 1];
+                        let obsolete = if job.has_companion() {
+                            steps::write_arch_outputs(store, &work.claim, &client)
+                                .await?
+                                .is_none()
+                        } else {
+                            steps::load(store, &work.claim, &client).await?.is_none()
+                        };
+                        ensure!(obsolete, "obsolete claim still has signing work");
+                        steps::fail(
+                            &self.queue,
+                            &work.claim,
+                            "build attempt no longer needs signing",
+                        )
+                        .await
                     } else {
                         steps::fail(&self.queue, &work.claim, "permanent signing failure").await
                     };
