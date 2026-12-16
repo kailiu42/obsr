@@ -1401,7 +1401,6 @@ async fn search_migrations_upgrade_existing_catalog_and_build_usable_indexes() {
 #[tokio::test]
 async fn search_token_upgrade_preserves_catalog_writes_across_online_index_builds() {
     static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
-    const BEFORE_TOKEN_UPGRADE: i64 = 20261215144500;
     const FIRST_TOKEN_MIGRATION: i64 = 20261216100000;
     const LAST_TOKEN_MIGRATION: i64 = 20261216100006;
     const STABLE_INDEX_OIDS: &str = "SELECT 'projects_search_fts_idx'::regclass::oid::bigint,
@@ -1416,10 +1415,31 @@ async fn search_token_upgrade_preserves_catalog_writes_across_online_index_build
     let fixture = TestDb::empty().await;
     let db = fixture.db();
     let pool = db.pool();
+    let before_token_upgrade = MIGRATOR
+        .iter()
+        .map(|migration| migration.version)
+        .filter(|version| *version < FIRST_TOKEN_MIGRATION)
+        .max()
+        .expect("migrations precede the FTS token upgrade");
     MIGRATOR
-        .run_to(BEFORE_TOKEN_UPGRADE, pool)
+        .run_to(before_token_upgrade, pool)
         .await
         .expect("apply the schema with the original FTS indexes");
+    let pending = migrate::status(db)
+        .await
+        .expect("read pending migrations before the FTS token upgrade")
+        .pending;
+    let later_migrations = MIGRATOR
+        .iter()
+        .map(|migration| migration.version)
+        .filter(|version| *version > LAST_TOKEN_MIGRATION);
+    assert!(
+        pending
+            .iter()
+            .copied()
+            .eq((FIRST_TOKEN_MIGRATION..=LAST_TOKEN_MIGRATION).chain(later_migrations)),
+        "expected the contiguous FTS token upgrade before any later migrations, got {pending:?}"
+    );
     let old_indexes: (i64, i64) = sqlx::query_as(STABLE_INDEX_OIDS)
         .fetch_one(pool)
         .await
@@ -1519,12 +1539,13 @@ async fn search_token_upgrade_preserves_catalog_writes_across_online_index_build
         (shadow_indexes, report)
     };
     assert!(
-        report
-            .newly_applied
-            .iter()
-            .copied()
-            .take_while(|version| *version <= LAST_TOKEN_MIGRATION)
-            .eq(FIRST_TOKEN_MIGRATION..=LAST_TOKEN_MIGRATION),
+        report.newly_applied.first() == Some(&FIRST_TOKEN_MIGRATION)
+            && report
+                .newly_applied
+                .iter()
+                .copied()
+                .filter(|version| *version <= LAST_TOKEN_MIGRATION)
+                .eq(FIRST_TOKEN_MIGRATION..=LAST_TOKEN_MIGRATION),
         "expected the full FTS upgrade, got {:?}",
         report.newly_applied
     );
