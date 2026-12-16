@@ -12,6 +12,7 @@ use obsr_model::service::{ServiceMark, ServiceRunId};
 use obsr_model::types::{PackageName, ProjectName, Rev, Sha256, SrcMd5};
 use obsr_storage_client::server::response::ApiError;
 use obsr_storage_client::v1::{LinkHop, ServiceTarget};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256 as Hasher};
 use sqlx::PgConnection;
 
@@ -21,7 +22,7 @@ use super::routes::lower_hex;
 use crate::manifest::tree_digest;
 
 /// The starting point for freezing a package's original input tree.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum Selection {
     Latest,
     Upload,
@@ -58,6 +59,8 @@ pub(super) struct Snapshot {
     pub(super) floating_link_base: Option<FloatingLinkBase>,
     pub(super) entries: Vec<TreeEntry>,
     location: PhysicalLocation,
+    pub(super) hops: Vec<LinkHop>,
+    pub(super) has_service: bool,
 }
 
 /// Declared target of a link with no `rev`, together with its exact expanded input tree.
@@ -146,6 +149,8 @@ pub(super) async fn read(
     let head = node.head;
     let mut srcmd5 = node.srcmd5.clone();
     let mut link_target = None;
+    let mut hops = Vec::new();
+    let mut has_service = false;
     let mut floating_link_base = None;
     let (xsrcmd5, location, mut entries) = if view == View::Raw {
         let location = PhysicalLocation {
@@ -171,7 +176,9 @@ pub(super) async fn read(
                 ));
             }
         };
-        link_target = resolved.hops.into_iter().next();
+        hops = resolved.hops;
+        has_service = resolved.service.is_some();
+        link_target = hops.first().cloned();
         if view == View::LinkTarget {
             if chain.links.is_empty() {
                 return Err(ApiError::new(
@@ -232,6 +239,8 @@ pub(super) async fn read(
         link_target,
         floating_link_base,
         location,
+        hops,
+        has_service,
     };
     Ok(Lookup {
         snapshot: Some(snapshot),
@@ -269,7 +278,77 @@ pub(super) struct Guards {
     pub(super) access: Vec<ServiceTarget>,
 }
 
+/// SQL selectors and the fingerprint of the source observations they produced.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct FrozenSource {
+    pub(super) projects: Vec<ProjectName>,
+    packages: Vec<(i64, PackageName)>,
+    revisions: Vec<(i64, Selection)>,
+    services: Vec<(i64, ServiceMark)>,
+    exact_trees: Vec<(i64, SrcMd5)>,
+    access: Vec<ServiceTarget>,
+    digest: Sha256,
+}
+
+impl FrozenSource {
+    pub(super) fn packages(&self) -> impl Iterator<Item = &(i64, PackageName)> {
+        self.packages.iter()
+    }
+
+    pub(super) async fn is_current(&self, conn: &mut PgConnection) -> Result<bool, ApiError> {
+        let mut guards = Guards::default();
+        for name in &self.projects {
+            capture_project(conn, name, &mut guards).await?;
+        }
+        for (project, name) in &self.packages {
+            guards.packages.insert(
+                (*project, name.clone()),
+                package_input(conn, *project, name).await?,
+            );
+        }
+        for (package, selection) in &self.revisions {
+            let revision = read_revision(conn, *package, selection).await?;
+            guards
+                .revisions
+                .push((*package, selection.clone(), revision));
+        }
+        for (package, mark) in &self.services {
+            let Some(run) = services::get(conn, RunSelector::Mark(*package, mark))
+                .await
+                .map_err(database_error)?
+            else {
+                return Ok(false);
+            };
+            guards.service(&run);
+        }
+        guards.exact_trees.clone_from(&self.exact_trees);
+        guards.access.clone_from(&self.access);
+        Ok(guards.fingerprint()? == self.digest)
+    }
+}
+
 impl Guards {
+    pub(super) fn freeze(self) -> Result<FrozenSource, ApiError> {
+        let digest = self.fingerprint()?;
+        Ok(FrozenSource {
+            projects: self.projects.into_keys().collect(),
+            packages: self.packages.into_keys().collect(),
+            revisions: self
+                .revisions
+                .into_iter()
+                .map(|(id, selector, _)| (id, selector))
+                .collect(),
+            services: self
+                .services
+                .into_iter()
+                .map(|(id, mark, _)| (id, mark))
+                .collect(),
+            exact_trees: self.exact_trees,
+            access: self.access,
+            digest,
+        })
+    }
+
     pub(in crate::srcstore) fn has_project(&self, name: &ProjectName) -> bool {
         self.projects.get(name).is_some_and(Option::is_some)
     }

@@ -7,6 +7,7 @@ use obsr_model::types::{Arch, Attempt, JobId, MultibuildName, Producer};
 use crate::{StoreError, VolumePath};
 
 pub(crate) const PACKAGE_SUCCESS_JOB: &str = ".success-job";
+pub(crate) const PACKAGE_SUCCESS_TRANSFER: &str = ".success-transfer";
 
 /// Builds paths for worker uploads, sealed attempts, and repository build views.
 ///
@@ -17,6 +18,10 @@ pub(crate) const PACKAGE_SUCCESS_JOB: &str = ".success-job";
 pub struct RepoLayout;
 
 impl RepoLayout {
+    pub(crate) fn build_arch(repository_id: i64, arch: &Arch) -> Result<VolumePath, StoreError> {
+        VolumePath::from_owned(format!("build/{repository_id}/{arch}"))
+    }
+
     /// Returns the incoming staging directory for a job attempt.
     ///
     /// # Errors

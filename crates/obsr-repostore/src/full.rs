@@ -4,10 +4,11 @@ mod flags;
 mod select;
 mod solv;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use obsr_db::build::binaries::{BinaryFile, BinaryRepository, FullChange, FullEntry, PgBinaries};
+use obsr_db::build::transfers::{Selection as TransferSelection, TransferError};
 use obsr_db::build::{Target, describe_target};
 use obsr_db::source::projects::{PgProjects, ProjectRepository};
 use obsr_filestore::{ObjectReader, VolumePath};
@@ -17,6 +18,7 @@ use sqlx::PgTransaction;
 
 use crate::RepostoreState;
 use crate::headers::SUFFIXES;
+pub(crate) use flags::base_package;
 use select::Candidate;
 
 /// Previously committed generation and exactly the selections changed by this import.
@@ -56,23 +58,15 @@ pub(crate) async fn replace_many(
         }
         let files = replacement.unwrap_or_default();
         changes.push((producer, files));
-        for file in old.iter().map(|row| &row.file).chain(files) {
-            if let Some((header, _)) = Candidate::header(file) {
-                names.insert(header.name.clone());
-            }
-        }
+        add_names(&mut names, old.iter().map(|row| &row.file).chain(files));
     }
     if changes.is_empty() {
         return Ok(None);
     }
     let affected: Vec<_> = names.iter().map(String::as_str).collect();
-    let mut affected_paths = Vec::with_capacity(affected.len() * SUFFIXES.len());
-    for name in &affected {
-        for suffix in SUFFIXES {
-            affected_paths.push(select::full_name(name, suffix)?);
-        }
-    }
-    let previous = PgBinaries.resolve_full(tx, target, &affected_paths).await?;
+    let previous = PgBinaries
+        .resolve_full(tx, target, &affected_paths(&affected)?)
+        .await?;
 
     let mut replaced = before;
     for (producer, files) in changes {
@@ -81,27 +75,11 @@ pub(crate) async fn replace_many(
             .await?;
     }
     let rows = PgBinaries.list_by_names(tx, target, &affected).await?;
-    let mut candidates: Vec<_> = rows
+    let candidates: Vec<_> = rows
         .iter()
         .filter_map(|row| Candidate::new(&row.file, &row.package, row.id))
         .collect();
-    let mut order = PackageOrder::Standard;
-    if candidates
-        .iter()
-        .any(|candidate| candidate.producer.as_package().is_some())
-    {
-        let info = describe_target(tx, target)
-            .await?
-            .context("build target disappeared during import")?;
-        let project = PgProjects.load_meta(tx, info.project_id).await?;
-        if project.fields.kind == ProjectKind::MaintenanceRelease {
-            order = PackageOrder::MaintenanceRelease;
-        }
-        let enabled =
-            flags::enabled_producers(tx, &info, &project.children.flags, &candidates).await?;
-        candidates.retain(|candidate| flags::use_for_build(candidate.producer, &enabled));
-    }
-    let winners = select::select(order, candidates);
+    let winners = choose(tx, target, candidates, &BTreeSet::new()).await?;
 
     let mut previous: BTreeMap<_, _> = previous
         .into_iter()
@@ -137,6 +115,127 @@ pub(crate) async fn replace_many(
         removed,
         selected,
     }))
+}
+
+/// Calculates transfer receipts against a single pinned generation, without touching live rows.
+pub(crate) async fn transfer_selections(
+    tx: &mut PgTransaction<'_>,
+    target: &Target,
+    generation: i64,
+    replacements: &[(Producer, Vec<BinaryFile>)],
+    new_packages: &BTreeSet<&str>,
+) -> Result<Vec<Vec<TransferSelection>>> {
+    ensure!(
+        PgBinaries.full_generation(tx, target).await? == generation,
+        TransferError::Conflict
+    );
+    let replaced: HashMap<_, _> = replacements
+        .iter()
+        .enumerate()
+        .map(|(position, (producer, _))| (producer.as_str(), position))
+        .collect();
+    let mut names = BTreeSet::new();
+    for (producer, files) in replacements {
+        let old = PgBinaries.list_package(tx, target, producer).await?;
+        add_names(&mut names, old.iter().map(|row| &row.file).chain(files));
+    }
+    let mut changes = vec![Vec::new(); replacements.len()];
+    if names.is_empty() {
+        return Ok(changes);
+    }
+    let affected: Vec<_> = names.iter().map(String::as_str).collect();
+    let mut previous: BTreeMap<_, _> = PgBinaries
+        .resolve_full(tx, target, &affected_paths(&affected)?)
+        .await?
+        .into_iter()
+        .map(|row| (row.name, row.binary.id))
+        .collect();
+    let rows = PgBinaries.list_by_names(tx, target, &affected).await?;
+    let mut candidates: Vec<_> = rows
+        .iter()
+        .filter(|row| !replaced.contains_key(row.package.as_str()))
+        .filter_map(|row| Candidate::new(&row.file, &row.package, row.id))
+        .collect();
+    candidates.extend(replacements.iter().flat_map(|(producer, files)| {
+        // Staged files do not have a destination binary ID yet.
+        files
+            .iter()
+            .filter_map(|file| Candidate::new(file, producer, 0))
+    }));
+    for winner in choose(tx, target, candidates, new_packages)
+        .await?
+        .into_values()
+    {
+        let name = select::full_name(&winner.header.name, winner.suffix)?;
+        name.as_str().parse::<VolumePath>()?;
+        let old = previous.remove(&name);
+        if let Some(&position) = replaced.get(winner.producer.as_str()) {
+            changes[position].push(TransferSelection::Output {
+                name,
+                filename: winner.file.filename.clone(),
+            });
+        } else if old != Some(winner.id) {
+            changes[0].push(TransferSelection::Existing {
+                name,
+                binary_id: winner.id,
+            });
+        }
+    }
+    changes[0].extend(
+        previous
+            .into_keys()
+            .map(|name| TransferSelection::Remove { name }),
+    );
+    Ok(changes)
+}
+
+fn add_names<'a>(names: &mut BTreeSet<String>, files: impl Iterator<Item = &'a BinaryFile>) {
+    for file in files {
+        if let Some((header, _)) = Candidate::header(file) {
+            names.insert(header.name.clone());
+        }
+    }
+}
+
+fn affected_paths(affected: &[&str]) -> Result<Vec<FileName>> {
+    let mut paths = Vec::with_capacity(affected.len() * SUFFIXES.len());
+    for name in affected {
+        for suffix in SUFFIXES {
+            paths.push(select::full_name(name, suffix)?);
+        }
+    }
+    Ok(paths)
+}
+
+async fn choose<'a>(
+    tx: &mut PgTransaction<'_>,
+    target: &Target,
+    mut candidates: Vec<Candidate<'a>>,
+    new_packages: &BTreeSet<&str>,
+) -> Result<BTreeMap<&'a str, Candidate<'a>>> {
+    let mut order = PackageOrder::Standard;
+    if candidates
+        .iter()
+        .any(|candidate| candidate.producer.as_package().is_some())
+    {
+        let info = describe_target(tx, target)
+            .await?
+            .context("build target disappeared during import")?;
+        let project = PgProjects.load_meta(tx, info.project_id).await?;
+        if project.fields.kind == ProjectKind::MaintenanceRelease {
+            order = PackageOrder::MaintenanceRelease;
+        }
+        let enabled = flags::enabled_producers(
+            tx,
+            &info,
+            &project.children.flags,
+            &candidates,
+            new_packages,
+        )
+        .await?;
+        candidates.retain(|candidate| flags::use_for_build(candidate.producer, &enabled));
+    }
+    Ok(select::select(order, candidates))
 }
 
 /// Publishes the catalog delta after the caller commits PostgreSQL and installs the package view.

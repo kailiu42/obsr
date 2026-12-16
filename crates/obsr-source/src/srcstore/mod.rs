@@ -9,6 +9,7 @@ mod diff_command;
 mod expand;
 mod multibuild;
 mod plan;
+pub mod release;
 pub(crate) mod routes;
 mod search;
 mod services;

@@ -15,9 +15,10 @@ use sqlx::PgConnection;
 use crate::debian::sources;
 
 use super::manifest::require_file_provenance;
-use super::{Artifact, Group, Provenance, build_reader};
+use super::transfer::{FileReceipt, Receipt};
+use super::{Artifact, Group, Provenance, build_reader, result_reader};
 
-fn attempt(origin: BinaryOrigin) -> Option<JobAttempt> {
+pub(super) fn attempt(origin: BinaryOrigin) -> Option<JobAttempt> {
     match origin {
         BinaryOrigin::Job { id, attempt } => Some(JobAttempt { id, attempt }),
         BinaryOrigin::Upload => None,
@@ -31,6 +32,7 @@ pub(super) struct BuildBinary {
     pub(super) file: BinaryFile,
     pub(super) sensitive: bool,
     pub(super) provenance: Option<Provenance>,
+    pub(super) transfer: Option<(Receipt, FileReceipt)>,
 }
 
 impl BuildBinary {
@@ -58,6 +60,7 @@ impl BuildBinary {
             file,
             sensitive,
             provenance: None,
+            transfer: None,
         }
     }
 
@@ -87,24 +90,33 @@ impl BuildBinary {
                     )
                 }
                 BinaryKind::Other => {
-                    let reader = area.build_package(repository, &self.arch, &self.package)?;
-                    ensure!(
-                        reader.matches_job(id, attempt)?,
-                        "debug build view not ready"
-                    );
+                    let reader = result_reader(
+                        area,
+                        repository,
+                        &self.arch,
+                        &self.package,
+                        Some((id, attempt)),
+                        self.transfer.as_ref().map(|(receipt, _)| receipt),
+                    )?;
                     crate::debian::debug_filename(reader.open_debian_binary(original)?, extension)?
                 }
             };
             PublishedPath::debian_binary(original, &canonical, &self.arch)?
         };
+        let mut primary = Artifact::at_path(self.binary_id, self.file, path);
+        let transfer = self.transfer.map(|(receipt, file)| {
+            primary.transfer = Some(file);
+            receipt
+        });
         Ok(Group {
             arch: self.arch,
             package: self.package,
             job: Some((id, attempt)),
-            primary: Artifact::at_path(self.binary_id, self.file, path),
+            primary,
             signature: None,
             references: Vec::new(),
             provenance: self.provenance,
+            transfer,
             from_build: true,
         })
     }
@@ -174,32 +186,44 @@ impl DebianResults {
                     arch: arch.clone(),
                 });
             }
-            let binary_evidence = self.binaries.iter().map(|binary| BinaryEvidence {
-                binary_id: binary.binary_id,
-                target: &targets[&binary.arch],
-                producer: &binary.package,
-                sha256: &binary.file.sha256,
-                size: binary.file.size,
-                job: binary.job(),
-            });
+            let binary_evidence = self
+                .binaries
+                .iter()
+                .filter(|binary| binary.transfer.is_none())
+                .map(|binary| BinaryEvidence {
+                    binary_id: binary.binary_id,
+                    target: &targets[&binary.arch],
+                    producer: &binary.package,
+                    sha256: &binary.file.sha256,
+                    size: binary.file.size,
+                    job: binary.job(),
+                });
             let companion_evidence = by_arch.iter().flat_map(|(arch, packages)| {
                 let target = &targets[arch];
                 packages.iter().flat_map(move |(package, companions)| {
-                    companions.iter().map(move |companion| BinaryEvidence {
-                        binary_id: companion.artifact.binary_id,
-                        target,
-                        producer: package,
-                        sha256: &companion.artifact.sha256,
-                        size: companion.artifact.size,
-                        job: attempt(companion.origin),
-                    })
+                    companions
+                        .iter()
+                        .filter(|companion| companion.artifact.transfer.is_none())
+                        .map(move |companion| BinaryEvidence {
+                            binary_id: companion.artifact.binary_id,
+                            target,
+                            producer: package,
+                            sha256: &companion.artifact.sha256,
+                            size: companion.artifact.size,
+                            job: attempt(companion.origin),
+                        })
                 })
             });
             let evidence: Vec<_> = binary_evidence.chain(companion_evidence).collect();
             PgBinaryProvenance.verify(conn, &evidence).await?
         };
-        let (binary_proofs, companion_proofs) = proofs.split_at(self.binaries.len());
-        for (binary, &proof) in self.binaries.iter_mut().zip(binary_proofs) {
+        let mut proofs = proofs.into_iter();
+        for binary in self
+            .binaries
+            .iter_mut()
+            .filter(|binary| binary.transfer.is_none())
+        {
+            let proof = proofs.next().expect("one proof per supplied Debian binary");
             let (package_id, _) =
                 require_file_provenance(proof, binary.file.filename.as_str(), binary.binary_id)?;
             binary.provenance = Some(Provenance {
@@ -211,8 +235,9 @@ impl DebianResults {
         // Keep the result per candidate until the pinned declaration is read.
         let companions = by_arch
             .values_mut()
-            .flat_map(|packages| packages.values_mut().flatten());
-        for (companion, &proof) in companions.zip(companion_proofs) {
+            .flat_map(|packages| packages.values_mut().flatten())
+            .filter(|companion| companion.artifact.transfer.is_none());
+        for (companion, proof) in companions.zip(proofs) {
             companion.proof = Some(proof);
         }
         Ok(())
@@ -278,19 +303,27 @@ impl BuildSources {
                             .binary_search_by(|entry| entry.artifact.filename.as_str().cmp(&name))
                             .ok()
                             .map(|index| &candidates[index])
-                            .filter(|entry| attempt(entry.origin) == Some(expected))
+                            .filter(|entry| {
+                                if group.transfer.is_some() {
+                                    entry.artifact.transfer.is_some()
+                                } else {
+                                    attempt(entry.origin) == Some(expected)
+                                }
+                            })
                             .with_context(|| {
                                 format!("{path} references missing build artifact {name}")
                             })?;
                         let artifact = &companion.artifact;
-                        let proof = companion
-                            .proof
-                            .context("missing captured Debian evidence")?;
-                        let actual = require_file_provenance(proof, &name, artifact.binary_id)?;
-                        ensure!(
-                            actual == (package_id, expected),
-                            "{path} disagrees with build provenance for {name}"
-                        );
+                        if group.transfer.is_none() {
+                            let proof = companion
+                                .proof
+                                .context("missing captured Debian evidence")?;
+                            let actual = require_file_provenance(proof, &name, artifact.binary_id)?;
+                            ensure!(
+                                actual == (package_id, expected),
+                                "{path} disagrees with build provenance for {name}"
+                            );
+                        }
                         ensure!(
                             artifact.size == declaration.size
                                 && artifact.sha256.as_str() == declaration.sha256,

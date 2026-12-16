@@ -101,6 +101,8 @@ pub enum Recipe<'a> {
     Missing,
     /// A usable RPM recipe.
     Rpm,
+    /// An independently evaluated import, never a worker job.
+    Import(&'a PackageStatus),
     /// Recipe parsing failed or the recipe type is unsupported.
     Broken(&'a str),
     /// The recipe does not build on this architecture.

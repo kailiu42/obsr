@@ -31,7 +31,11 @@ pub fn checkpkgs(input: &PrpaInput<'_>) -> CheckResult {
         .filter(|cycle| cycle.len() > 1)
         .flat_map(|cycle| cycle.iter().map(move |member| (member, cycle.as_slice())))
         .collect();
-    for name in input.order.iter().chain(input.packages.keys()) {
+    let imports = input
+        .packages
+        .iter()
+        .filter_map(|(name, package)| matches!(package.recipe, Recipe::Import(_)).then_some(name));
+    for name in imports.chain(input.order).chain(input.packages.keys()) {
         if check.decisions.contains_key(name) {
             continue;
         }
@@ -152,6 +156,7 @@ impl Check<'_, '_> {
         match package.recipe {
             Recipe::Missing => return Some(status_with(PackageCode::Broken, "no recipe file")),
             Recipe::Broken(error) => return Some(status_with(PackageCode::Broken, error)),
+            Recipe::Import(status) => return Some(Decision::Status(status.clone())),
             Recipe::Excluded | Recipe::Rpm => {}
         }
         if package.current_job {

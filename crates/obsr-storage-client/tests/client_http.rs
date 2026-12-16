@@ -14,6 +14,7 @@ use obsr_model::types::{
 use obsr_storage_client::v1::services::{
     ServiceAttempt, ServiceFinishOutcome, ServiceFinishRequest, ServiceOutputFile,
 };
+use obsr_storage_client::v1::transfer::{ReleaseTreeRequest, TransferAttempt, TransferView};
 use obsr_storage_client::v1::{
     BuildMetaKind, ByteRange, CommitEntry, CommitFile, CommitFiles, CommitRequest, CommitResponse,
     CommitTarget, ContentRange, ExpandRequest, ExpandResponse, LinkHop, MAX_WIPE_PACKAGES,
@@ -41,6 +42,126 @@ const TREE_MTIMES_PATH: &str =
     "/v1/package/home:alice/pkg/trees/5d41402abc4b2a76b9719d911017c592/mtimes";
 const BUILD_META_PATH: &str = "/v1/repo/home:alice/standard/x86_64/_meta/pkg:flavor";
 const WIPE_PATH: &str = "/v1/repo/home:alice/standard/x86_64/_wipe";
+
+#[tokio::test]
+async fn transfer_uses_selected_shards_and_preserves_attempt_identity() {
+    let source = MockServer::start().await;
+    let repository = MockServer::start().await;
+    let fixture = Fixture::new([vec![
+        endpoint(1, &source.uri()),
+        repository_endpoint(&repository.uri()),
+    ]]);
+    let attempt = TransferAttempt {
+        transfer_id: 21,
+        attempt: 3,
+        owner: "repostore:100".into(),
+    };
+    let lease = json!({"transfer_id": 21, "attempt": 3, "owner": "repostore:100"});
+    let tree = json!({"effective_srcmd5": MD5});
+    let repo = ShardId(100);
+    Mock::given(method("POST"))
+        .and(path("/v1/transfers/release-tree"))
+        .and(body_json(
+            json!({"attempt": lease, "target_project_id": 10}),
+        ))
+        .and(header("authorization", "Bearer first-token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&tree))
+        .expect(1)
+        .mount(&source)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/transfers/inputs/55"))
+        .and(body_json(lease))
+        .and(header("authorization", "Bearer first-token"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"an artifact"))
+        .expect(1)
+        .mount(&repository)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(
+            "/v1/repo/home:alice/standard/x86_64/pkg:flavor/_transfer",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "transfer_id": 21, "attempt": 3, "generation": 9
+        })))
+        .expect(1)
+        .mount(&repository)
+        .await;
+    assert_eq!(
+        fixture
+            .client
+            .prepare_release_tree(
+                ShardId(1),
+                &ReleaseTreeRequest {
+                    attempt: attempt.clone(),
+                    target_project_id: 10,
+                }
+            )
+            .await
+            .expect("prepare source tree"),
+        tree,
+    );
+    assert_eq!(
+        fixture
+            .client
+            .transfer_input(repo, &attempt, 55)
+            .await
+            .expect("stream selected input")
+            .bytes()
+            .await
+            .expect("read input"),
+        b"an artifact".as_slice(),
+    );
+    let target = "home:alice/standard/x86_64".parse().expect("target");
+    let producer = "pkg:flavor".parse().expect("producer");
+    assert_eq!(
+        fixture
+            .client
+            .transfer_view(repo, &target, &producer)
+            .await
+            .expect("read view"),
+        Some(TransferView {
+            transfer_id: 21,
+            attempt: 3,
+            generation: 9
+        }),
+    );
+}
+
+#[tokio::test]
+async fn a_misdirected_transfer_execution_is_not_replayed() {
+    let stale = MockServer::start().await;
+    let current = MockServer::start().await;
+    let fixture = Fixture::new([
+        vec![repository_endpoint(&stale.uri())],
+        vec![repository_endpoint(&current.uri())],
+    ]);
+    let route = "/v1/transfers/21/execute";
+    for (shard, status) in [(&stale, 421), (&current, 204)] {
+        Mock::given(method("POST"))
+            .and(path(route))
+            .respond_with(ResponseTemplate::new(status))
+            .expect(1)
+            .mount(shard)
+            .await;
+    }
+    assert!(matches!(
+        fixture.client.execute_transfer(ShardId(100), 21).await,
+        Err(ClientError::Misdirected),
+    ));
+    assert!(
+        current
+            .received_requests()
+            .await
+            .expect("request history")
+            .is_empty()
+    );
+    fixture
+        .client
+        .execute_transfer(ShardId(100), 21)
+        .await
+        .expect("explicit retry");
+}
 
 #[tokio::test]
 async fn runner_transfers_keep_the_frozen_input_and_use_storage_output_receipts() {

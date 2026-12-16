@@ -52,6 +52,7 @@ fn group(
         arch,
         package: package.parse()?,
         job: Some((JobId::new(1), Attempt::new(1))),
+        transfer: None,
         from_build: true,
     })
 }

@@ -63,7 +63,7 @@ impl Fixture {
         policy: DebianPolicy<'_>,
     ) -> Result<()> {
         let leader = self.scheduling_leadership().await?;
-        let job = self.commit_build(files, false, &leader).await?;
+        let job = self.commit_build(files, false, &leader, None).await?;
         self.import(job).await?;
         let shard = self.mark_debian_ready(&leader, policy).await?;
         let publisher = Publisher::new(

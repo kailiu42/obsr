@@ -47,6 +47,7 @@ use sha2::{Digest as _, Sha256 as HashSha256};
 use sqlx::{PgPool, PgTransaction};
 use tonic::Status;
 
+use crate::aggregate::{Definition, MAX_BYTES};
 use crate::conflict::{CheckConflict, ConflictCause};
 use crate::core::LinkOrigin;
 use crate::multibuild::{self, Flavors};
@@ -107,6 +108,7 @@ pub struct PreparedPackage {
     pub selected_file: Option<FileName>,
     /// Selected recipe, after parsing against this target's project config.
     pub recipe: Option<PreparedRecipe>,
+    pub(crate) aggregate: Option<Arc<Definition>>,
     source_ids: Option<SourceIds>,
     expansion: Option<Arc<ExpandResponse>>,
     source_error: Option<SourceError>,
@@ -147,6 +149,19 @@ impl PreparedPackage {
                 .service
                 .as_ref()
                 .is_some_and(|service| service.state == ExpandServiceState::Succeeded)
+        })
+    }
+
+    pub(crate) fn aggregate_links(&self) -> &[LinkHop] {
+        self.expansion
+            .as_ref()
+            .map_or(&[], |response| &response.hops)
+    }
+
+    pub(crate) fn is_aggregate(&self) -> bool {
+        self.selected_file.as_ref().is_some_and(|file| {
+            let name = file.as_str();
+            name == "_aggregate" || (name.starts_with("_service:") && name.ends_with(":_aggregate"))
         })
     }
 
@@ -458,6 +473,11 @@ struct ResolvedSource {
     flavors: Option<Flavors>,
 }
 
+pub(crate) struct AggregateSource {
+    pub(crate) package: PreparedPackage,
+    pub(crate) names: Vec<MultibuildName>,
+}
+
 /// Commit-time checks for the original revisions behind planned jobs.
 #[derive(Default)]
 pub(crate) struct JobSources<'a> {
@@ -474,7 +494,7 @@ impl<'a> JobSources<'a> {
         Ok(())
     }
 
-    fn expect_target(&mut self, hop: &'a LinkHop) -> Result<()> {
+    pub(crate) fn expect_target(&mut self, hop: &'a LinkHop) -> Result<()> {
         if self
             .targets
             .entry(&hop.project)
@@ -768,6 +788,7 @@ impl Sources {
                     file: upload.filename,
                     info: Arc::new(info),
                 }),
+                aggregate: None,
                 source_ids: None,
                 expansion: None,
                 source_error: None,
@@ -873,7 +894,7 @@ impl Sources {
                     flavors,
                 } = self
                     .resolve_source(
-                        &context,
+                        context.pool,
                         &origin,
                         package,
                         requested.is_none().then_some(&mut links),
@@ -937,7 +958,7 @@ impl Sources {
 
     async fn resolve_source(
         &self,
-        context: &TargetContext<'_>,
+        pool: &PgPool,
         origin: &ProjectSource<'_>,
         package: PackageBuildInput,
         mut links: Option<&mut BTreeSet<(ProjectName, PackageName)>>,
@@ -958,6 +979,7 @@ impl Sources {
                 constraintsmd5: None,
                 selected_file: None,
                 recipe: None,
+                aggregate: None,
                 source_ids: Some(SourceIds {
                     project: origin.id,
                     package: package_id,
@@ -985,12 +1007,7 @@ impl Sources {
         let mut original = if revision.has_link {
             None
         } else {
-            Some(
-                self.inner
-                    .source
-                    .tree(context.pool, package_id, &srcmd5)
-                    .await?,
-            )
+            Some(self.inner.source.tree(pool, package_id, &srcmd5).await?)
         };
         if revision.has_link
             || original.as_ref().is_some_and(|tree| {
@@ -1014,7 +1031,7 @@ impl Sources {
                     if let Some(links) = links {
                         if revision.has_link {
                             self.index_broken_link(
-                                context.pool,
+                                pool,
                                 origin.project,
                                 name,
                                 package_id,
@@ -1040,15 +1057,8 @@ impl Sources {
                         .map(|hop| (hop.project.clone(), hop.package.clone())),
                 );
                 if revision.has_link && expanded.error.is_some() && expanded.hops.is_empty() {
-                    self.index_broken_link(
-                        context.pool,
-                        origin.project,
-                        name,
-                        package_id,
-                        &srcmd5,
-                        links,
-                    )
-                    .await;
+                    self.index_broken_link(pool, origin.project, name, package_id, &srcmd5, links)
+                        .await;
                 }
             }
             if let Some(service) = &expanded.service {
@@ -1084,12 +1094,7 @@ impl Sources {
         };
         let tree = match original {
             Some(tree) => tree,
-            None => {
-                self.inner
-                    .source
-                    .tree(context.pool, package_id, &srcmd5)
-                    .await?
-            }
+            None => self.inner.source.tree(pool, package_id, &srcmd5).await?,
         };
         output.constraintsmd5 = tree.iter().find_map(|entry| match entry {
             TreeEntry::File { name, md5, .. } if name.as_str() == "_constraints" => {
@@ -1118,6 +1123,74 @@ impl Sources {
         Ok(resolved)
     }
 
+    pub(crate) async fn aggregate_source(
+        &self,
+        pool: &PgPool,
+        target: &SchedulingTarget,
+        package: PackageBuildInput,
+    ) -> Result<AggregateSource> {
+        let origin = ProjectSource {
+            id: target.project_id,
+            project: &target.project,
+            origin: LinkOrigin::Own,
+            modes: &[],
+        };
+        let ResolvedSource {
+            base,
+            mut package,
+            tree,
+            flavors,
+        } = self.resolve_source(pool, &origin, package, None).await?;
+        let mut names = Vec::new();
+        if flavors.as_ref().is_none_or(|flavors| flavors.build_empty) {
+            names.push(base.as_str().parse()?);
+        }
+        if let Some(flavors) = flavors {
+            names.extend(flavors.names);
+        }
+        self.read_aggregate(&base, &tree, &mut package).await;
+        Ok(AggregateSource { package, names })
+    }
+
+    async fn read_aggregate(
+        &self,
+        base: &PackageName,
+        tree: &[TreeEntry],
+        output: &mut PreparedPackage,
+    ) -> bool {
+        let Some(TreeEntry::File {
+            name: file,
+            md5,
+            sha256,
+            size,
+        }) = multibuild::service_file(tree, "_aggregate", output.has_expanded_service())
+        else {
+            return false;
+        };
+        output.selected_file = Some(file.clone());
+        if *size > MAX_BYTES as u64 {
+            output.error = Some(format!("_aggregate exceeds {MAX_BYTES} bytes"));
+            return true;
+        }
+        let bytes = match self
+            .blob(&output.origin_project, base, md5, sha256, file)
+            .await
+        {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                tracing::warn!(package = %base, %error, "could not load aggregate definition");
+                output.error = Some("could not read _aggregate".into());
+                return true;
+            }
+        };
+        let definition = Definition::parse(&bytes);
+        match definition {
+            Ok(definition) => output.aggregate = Some(Arc::new(definition)),
+            Err(error) => output.error = Some(format!("{error:#}")),
+        }
+        true
+    }
+
     async fn select_recipe(
         &self,
         context: &TargetContext<'_>,
@@ -1126,14 +1199,17 @@ impl Sources {
         tree: &Arc<Vec<TreeEntry>>,
         output: &mut PreparedPackage,
     ) {
+        if output.srcmd5.is_none() || output.source_error.is_some() {
+            return;
+        }
+        if self.read_aggregate(base, tree, output).await {
+            return;
+        }
         let Some(srcmd5) = &output.srcmd5 else {
             return;
         };
-        if output.source_error.is_some() {
-            return;
-        }
-        if let Some(kind) = package_type(tree) {
-            output.error = Some(format!("package type {kind} is not supported yet"));
+        if tree.iter().any(|entry| entry.name() == "_patchinfo") {
+            output.error = Some("package type patchinfo is not supported yet".into());
             return;
         }
         let recipe_context = RecipeContext::for_package(name.as_str().as_bytes());
@@ -1636,15 +1712,6 @@ fn apply_revision_modes(
         vrev = Some(revision.into());
     }
     Ok(vrev)
-}
-
-fn package_type(tree: &[TreeEntry]) -> Option<&'static str> {
-    const TYPES: [(&str, &str); 2] = [("_aggregate", "aggregate"), ("_patchinfo", "patchinfo")];
-    TYPES.into_iter().find_map(|(file, kind)| {
-        tree.iter()
-            .any(|entry| entry.name() == file)
-            .then_some(kind)
-    })
 }
 
 fn select_recipe_file<'a>(

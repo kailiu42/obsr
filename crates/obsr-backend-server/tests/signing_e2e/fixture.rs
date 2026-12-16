@@ -32,7 +32,7 @@ use obsr_db::storage::{
 };
 use obsr_db::testing::TestDb;
 use obsr_filestore::{Volume, VolumeIdentity, VolumeOptions, layout::RepoLayout};
-use obsr_model::types::{BuildOutcome, MultibuildName, Prpa};
+use obsr_model::types::{BuildOutcome, MultibuildName, Prpa, RevSpec, SrcMd5};
 use obsr_proto::capability::CapabilityKeyring;
 use obsr_repostore::{Repostore, VolumeSettings};
 use obsr_signer::{Signer, SignerAuthLayer};
@@ -55,6 +55,8 @@ mod apt;
 mod arch;
 #[path = "fixture/token_review.rs"]
 mod token_review;
+#[path = "fixture/transfer.rs"]
+mod transfer;
 
 use token_review::{ADMIN_ACCOUNT, SIGNING_ACCOUNT, Server, TokenReview};
 
@@ -283,7 +285,7 @@ signer:
     /// Seeds a real committed build at the worker-to-signing boundary.
     pub(super) async fn queue(&self, artifacts: &[(&str, &[u8])]) -> Result<JobAttempt> {
         let leader = self.scheduling_leadership().await?;
-        self.commit_build(artifacts, true, &leader).await
+        self.commit_build(artifacts, true, &leader, None).await
     }
 
     async fn scheduling_leadership(&self) -> Result<Leadership> {
@@ -301,11 +303,15 @@ signer:
         artifacts: &[(&str, &[u8])],
         sign: bool,
         leader: &Leadership,
+        source: Option<(&SrcMd5, &RevSpec)>,
     ) -> Result<JobAttempt> {
         let db = self.db.db();
         let arch = &self.target.arch;
         let mut tx = db.pool().begin().await?;
-        let meta = format!("{SRCMD5}  {PACKAGE}\n");
+        let fixture_srcmd5 = SRCMD5.parse()?;
+        let (srcmd5, rev) =
+            source.map_or((&fixture_srcmd5, None), |(srcmd5, rev)| (srcmd5, Some(rev)));
+        let meta = format!("{srcmd5}  {PACKAGE}\n");
         let id = PgBuildJobs
             .create_with_producer(
                 &mut tx,
@@ -317,11 +323,11 @@ signer:
                     target: &self.target,
                     package_name: &self.package,
                     job_name: "signing-e2e",
-                    srcmd5: &SRCMD5.parse()?,
+                    srcmd5,
                     meta: &meta,
                     meta_md5: &meta_md5(&meta),
                     verifymd5: None,
-                    rev: None,
+                    rev,
                     versrel: "1-1",
                     bcnt: 1,
                     reason: None,

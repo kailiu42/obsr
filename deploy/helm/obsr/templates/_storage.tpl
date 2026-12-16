@@ -131,6 +131,10 @@
 {{- if not $accounts -}}
   {{- fail (printf "%s.serviceAuth.allowedServiceAccounts must list at least one caller" .component) -}}
 {{- end -}}
+{{- if .root.Values.repostore.enabled -}}
+  {{- $repostore := include "obsr.componentFullname" (dict "root" .root "component" "repostore") -}}
+  {{- $accounts = append $accounts (printf "system:serviceaccount:%s:%s" .root.Release.Namespace $repostore) | mustUniq -}}
+{{- end -}}
 {{- if eq .component "srcstore" -}}
   {{- $srcstore := include "obsr.componentFullname" . -}}
   {{- $accounts = append $accounts (printf "system:serviceaccount:%s:%s" .root.Release.Namespace $srcstore) | mustUniq -}}
@@ -159,7 +163,7 @@
 {{- if eq .component "repostore" }}
 {{- include "obsr.signer.tokenVolume" . | nindent 2 }}
 {{- end }}
-{{- if eq .component "srcstore" }}
+{{- if eq .component "srcstore" "repostore" }}
 {{- include "obsr.storageClientTokenVolume" . | nindent 2 }}
 {{- end }}
   {{- with .publisher }}
@@ -190,7 +194,7 @@
   {{- if or (eq .component "repostore") (eq .component "publisher") }}
   {{- include "obsr.signer.tokenMount" . | nindent 2 }}
   {{- end }}
-  {{- if eq .component "srcstore" }}
+  {{- if eq .component "srcstore" "repostore" }}
   {{- include "obsr.storageClientTokenMount" . | nindent 2 }}
   {{- end }}
 {{- end -}}

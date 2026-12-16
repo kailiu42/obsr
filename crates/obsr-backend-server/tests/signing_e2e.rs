@@ -17,6 +17,8 @@ use tonic::Code;
 
 #[path = "signing_e2e/apt.rs"]
 mod apt;
+#[path = "../src/roles/transfer.rs"]
+mod coordinator;
 #[path = "signing_e2e/fixture.rs"]
 mod fixture;
 

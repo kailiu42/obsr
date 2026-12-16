@@ -9,7 +9,8 @@ use obsr_db::sign::{
     SignedFormat, SignedOutputs,
 };
 use obsr_filestore::layout::RepoLayout;
-use obsr_filestore::{ObjectWriter, Volume, VolumePath};
+use obsr_filestore::{ObjectInfo, Volume, VolumePath};
+use obsr_model::types::Sha256 as ContentHash;
 use obsr_storage_client::sign::openpgp::{Detached, SigParams, verify_binary_detached_with_key};
 use obsr_storage_client::sign::{SignClient, proto::SignatureType};
 use obsr_storage_client::v1::CommitFile;
@@ -174,33 +175,6 @@ struct OutputSet<'task> {
 }
 
 impl OutputSet<'_> {
-    async fn write(
-        &mut self,
-        source: CommitFile,
-        staged: ObjectWriter,
-        verify: impl FnOnce(&mut File) -> Result<(), StepError> + Send + 'static,
-    ) -> Result<(), StepError> {
-        let task = self.claimed.item;
-        let name = format!("{}{ARCH_SIGNATURE_SUFFIX}", source.name);
-        let destination = RepoLayout::signed_file(
-            task.job_id,
-            task.job_attempt,
-            self.claimed.attempt.number(),
-            &name,
-        )?;
-        let info = staged.commit_new_verified(&destination, verify).await?;
-        self.files.push(SignedFile {
-            source_name: source.name,
-            source_sha256: source.sha256,
-            name,
-            size: info.size,
-            sha256: lower_hex(&info.sha256)
-                .try_into()
-                .expect("encoded SHA-256 is valid"),
-        });
-        Ok(())
-    }
-
     fn finish(self, fingerprint: String) -> WrittenOutputs {
         WrittenOutputs {
             task_id: self.claimed.id,
@@ -225,18 +199,35 @@ async fn write_arch_file(
     let job = outputs.claimed.item;
     let source_path = RepoLayout::job_file(job.job_id, job.job_attempt, &source.name)
         .map_err(|error| sealed_error(error, &source.name))?;
-    let input = Source {
-        path: source_path,
-        size: source.size,
-        // The commit manifest uses a validated, fixed-width hexadecimal checksum.
-        sha256: source
-            .sha256
-            .as_str()
-            .as_bytes()
+    let input = Source::new(source_path, source.size, &source.sha256);
+    let name = format!("{}{ARCH_SIGNATURE_SUFFIX}", source.name);
+    let destination = RepoLayout::signed_file(
+        job.job_id,
+        job.job_attempt,
+        outputs.claimed.attempt.number(),
+        &name,
+    )?;
+    let info = write_arch_signature(outputs.volume, &destination, input, key, client).await?;
+    outputs.files.push(SignedFile {
+        source_name: source.name,
+        source_sha256: source.sha256,
+        name,
+        size: info.size,
+        sha256: lower_hex(&info.sha256)
             .try_into()
-            .expect("validated SHA-256 width"),
-    };
-    let reader = input.open(outputs.volume).await?;
+            .expect("encoded SHA-256 is valid"),
+    });
+    Ok(())
+}
+
+pub(super) async fn write_arch_signature(
+    volume: &Volume,
+    destination: &VolumePath,
+    input: Source,
+    key: Detached<SigParams>,
+    client: &SignClient,
+) -> Result<ObjectInfo, StepError> {
+    let reader = input.open(volume).await?;
     let (input, ready) = tokio::task::spawn_blocking(move || {
         let ready = input.check(reader, |reader| key.digest_reader(reader))?;
         Ok::<_, StepError>((input, ready))
@@ -247,11 +238,11 @@ async fn write_arch_file(
     let signed = ready.sign(client).await?;
     let packet = signed.to_binary()?;
     let size = packet.len();
-    let mut writer = outputs.volume.writer().await?;
+    let mut writer = volume.writer().await?;
     writer.write_bytes(packet.into()).await?;
-    let reader = input.open(outputs.volume).await?;
-    outputs
-        .write(source, writer, move |staged| {
+    let reader = input.open(volume).await?;
+    writer
+        .commit_new_verified(destination, move |staged| {
             let mut packet = vec![0; size];
             staged.read_exact(&mut packet).map_err(StepError::retry)?;
             input.check(reader, |source| {
@@ -261,13 +252,25 @@ async fn write_arch_file(
         .await
 }
 
-struct Source {
+pub(super) struct Source {
     path: VolumePath,
     size: u64,
     sha256: [u8; 64],
 }
 
 impl Source {
+    pub(super) fn new(path: VolumePath, size: u64, sha256: &ContentHash) -> Self {
+        Self {
+            path,
+            size,
+            sha256: sha256
+                .as_str()
+                .as_bytes()
+                .try_into()
+                .expect("validated SHA-256 width"),
+        }
+    }
+
     async fn open(&self, volume: &Volume) -> Result<File, StepError> {
         let reader = volume
             .open_object(&self.path)

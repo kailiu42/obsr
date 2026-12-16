@@ -1,5 +1,7 @@
 //! Validation of the base source manifest before publication.
 
+use std::collections::HashSet;
+
 use axum::http::StatusCode;
 use obsr_db::source::revisions::TreeEntry;
 use obsr_model::{
@@ -27,6 +29,14 @@ struct Manifest {
 
 /// Validates an authored manifest without normalizing its bytes or flavor order.
 pub(super) fn validate_manifest(package: &PackageName, bytes: &[u8]) -> Result<(), ApiError> {
+    names(package, bytes, |_| {}).map(|_| ())
+}
+
+fn names(
+    package: &PackageName,
+    bytes: &[u8],
+    mut flavor_name: impl FnMut(MultibuildName),
+) -> Result<bool, ApiError> {
     if bytes.len() > MAX_BYTES {
         return Err(invalid(
             "_multibuild exceeds the source manifest size limit",
@@ -48,10 +58,71 @@ pub(super) fn validate_manifest(package: &PackageName, bytes: &[u8]) -> Result<(
     }
     // Duplicate declarations are valid; the scheduler deduplicates them in order.
     for flavor in manifest.flavor.into_iter().chain(manifest.package) {
-        MultibuildName::try_from(format!("{package}:{flavor}"))
-            .map_err(|_| invalid("Invalid _multibuild flavor name"))?;
+        flavor_name(
+            MultibuildName::try_from(format!("{package}:{flavor}"))
+                .map_err(|_| invalid("Invalid _multibuild flavor name"))?,
+        );
     }
-    Ok(())
+    Ok(!matches!(
+        manifest.build_empty.as_deref(),
+        Some("false" | "0")
+    ))
+}
+
+/// Returns the base and flavor producers declared by the effective source manifest.
+pub(super) async fn producers(
+    state: &SrcstoreState,
+    snapshot: &super::snapshot::Snapshot,
+) -> Result<Vec<MultibuildName>, ApiError> {
+    let mut plain = None;
+    let mut generated: Option<&TreeEntry> = None;
+    let mut has_service = snapshot.has_service;
+    for entry in &snapshot.entries {
+        match entry.name() {
+            "_service" => has_service = true,
+            FILE_NAME => plain = Some(entry),
+            name if name
+                .strip_prefix("_service:")
+                .is_some_and(|tail| tail.ends_with(":_multibuild"))
+                && generated.is_none_or(|previous| previous.name() < name) =>
+            {
+                generated = Some(entry);
+            }
+            _ => {}
+        }
+    }
+    let entry = if has_service {
+        generated.or(plain)
+    } else {
+        plain
+    };
+    let mut producers = Vec::new();
+    let include_base = if let Some(entry) = entry {
+        let bytes = snapshot.read_blob(state, entry, MAX_BYTES).await?;
+        let mut seen = HashSet::new();
+        match bytes.as_deref().map(|bytes| {
+            names(&snapshot.package, bytes, |name| {
+                if seen.insert(name.clone()) {
+                    producers.push(name);
+                }
+            })
+        }) {
+            Some(Ok(include)) => include,
+            // The scheduler ignores an invalid manifest as a whole.
+            _ => {
+                producers.clear();
+                true
+            }
+        }
+    } else {
+        true
+    };
+    if include_base {
+        let base = MultibuildName::try_from(snapshot.package.as_str())
+            .map_err(|_| invalid("Invalid _multibuild base package name"))?;
+        producers.insert(0, base);
+    }
+    Ok(producers)
 }
 
 /// Validates the immutable base manifest, if present, under its registered checksum.

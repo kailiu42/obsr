@@ -22,11 +22,12 @@ pub(crate) async fn lock_writer(tx: &mut PgTransaction<'_>, target: &Target) -> 
 #[error("repository writer transaction still in progress")]
 pub(crate) struct WriterInFlight;
 
-/// The import lock excludes new writers. Once PostgreSQL releases the previous
-/// transaction's lock, fresh snapshots see its outcome; no need to hold the
-/// dedicated session open during replay.
-pub(crate) async fn await_writers(state: &RepostoreState, target: &Target) -> Result<()> {
-    let fence = advisory::try_session_lock(&state.db, NAMESPACE, &lock_name(target)).await?;
-    drop(fence.ok_or(WriterInFlight)?);
-    Ok(())
+/// Keep external transfer settlement out while distinguishing active and committed intents.
+pub(crate) async fn fence(
+    state: &RepostoreState,
+    target: &Target,
+) -> Result<advisory::SessionLock> {
+    advisory::try_session_lock(&state.db, NAMESPACE, &lock_name(target))
+        .await?
+        .ok_or_else(|| WriterInFlight.into())
 }

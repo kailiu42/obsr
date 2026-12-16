@@ -56,6 +56,14 @@ pub fn router(state: SrcstoreState) -> Router {
                 .layer(DefaultBodyLimit::max(MAX_PACKAGE_JSON_BYTES)),
         )
         .route(
+            obsr_storage_client::routes::RELEASE_SOURCE_PREVIEW_PATH,
+            get(super::release::preview_release_source),
+        )
+        .route(
+            obsr_storage_client::routes::RELEASE_TREE_PATH,
+            post(super::release::prepare_release_tree),
+        )
+        .route(
             obsr_storage_client::routes::SOURCE_SERVICES_PATH,
             post(discover_services),
         )

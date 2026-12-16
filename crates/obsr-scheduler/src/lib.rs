@@ -5,6 +5,7 @@
 //!
 //! RFC-0001 §§4, 7; OBSR-19.
 
+mod aggregate;
 pub mod buildinfo;
 pub mod checker;
 pub mod conflict;
@@ -24,6 +25,7 @@ pub mod sources;
 mod state;
 pub mod status;
 
+pub use aggregate::check_aggregate_conditions;
 pub use ondemand::BuildInfoServer;
 pub use runtime::Scheduler;
 

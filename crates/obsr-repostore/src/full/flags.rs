@@ -16,6 +16,7 @@ pub(super) async fn enabled_producers<'a>(
     target: &TargetInfo,
     project_flags: &[FlagSpec],
     candidates: &[Candidate<'a>],
+    new_packages: &BTreeSet<&str>,
 ) -> Result<BTreeSet<&'a str>> {
     let repo = target.prpa.repository();
     let arch = target.prpa.arch();
@@ -31,6 +32,9 @@ pub(super) async fn enabled_producers<'a>(
             .get_by_name(conn, target.project_id, &name)
             .await?
         else {
+            if project_default && new_packages.contains(producer) {
+                selected.insert(producer);
+            }
             continue;
         };
         let meta = PgPackages.load_meta(conn, package.id).await?;
@@ -47,7 +51,7 @@ pub(super) fn use_for_build(producer: &Producer, enabled: &BTreeSet<&str>) -> bo
         .is_none_or(|package| enabled.contains(base_package(package)))
 }
 
-fn base_package(package: &MultibuildName) -> &str {
+pub(crate) fn base_package(package: &MultibuildName) -> &str {
     let name = package.as_str();
     match name.split_once(':') {
         Some((base, _)) if !matches!(base, "_product" | "_patchinfo") => base,

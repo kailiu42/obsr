@@ -442,6 +442,14 @@ async fn inherit_success_marker(
     package: &MultibuildName,
     marker: &VolumePath,
 ) -> Result<()> {
+    let package_path = RepoLayout::package(target.repository_id, &target.arch, package)?;
+    if crate::transfer::read_marker(volume, &package_path)
+        .await?
+        .is_some()
+    {
+        // This snapshot kept transferred binaries, not the last successful build.
+        return Ok(());
+    }
     match volume.open_object(marker).await {
         Ok(_) => return Ok(()),
         Err(StoreError::NotFound) => {}

@@ -159,6 +159,23 @@ impl ArchState {
         affected
     }
 
+    pub(crate) fn aggregate_affected<'a>(
+        &'a self,
+        project: &'a ProjectName,
+    ) -> impl Iterator<Item = i64> + 'a {
+        self.states.iter().filter_map(move |(&id, state)| {
+            let projects = state
+                .lastcheck
+                .as_ref()?
+                .get("aggregate_projects")?
+                .as_array()?;
+            projects
+                .iter()
+                .any(|value| value.as_str() == Some(project.as_str()))
+                .then_some(id)
+        })
+    }
+
     fn extend_dependents(&self, affected: &mut RepositoryIds) {
         let mut pending: Vec<_> = affected.iter().copied().collect();
         while let Some(id) = pending.pop() {

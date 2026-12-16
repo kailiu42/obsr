@@ -8,7 +8,7 @@ use obsr_filestore::tree::TreeDirectory;
 use obsr_filestore::{StoreError, Volume, VolumePath};
 use obsr_model::types::{Attempt, JobId};
 
-use crate::{full, state::RepostoreState, upload, writer};
+use crate::{full, state::RepostoreState, transfer, upload, writer};
 
 use super::journal::Journal;
 
@@ -30,7 +30,7 @@ pub(super) async fn recover(state: &RepostoreState) -> Result<()> {
             let lock = state.import_lock(&target);
             let _guard = lock.lock().await;
             if let Err(error) = repair_target(state, &target).await {
-                if !error.is::<writer::WriterInFlight>() {
+                if !error.is::<writer::WriterInFlight>() && !error.is::<transfer::Pending>() {
                     return Err(error);
                 }
                 tracing::warn!(?target, %error, "deferring repository recovery");
@@ -59,15 +59,32 @@ pub(crate) async fn repair_target(state: &RepostoreState, target: &Target) -> Re
     Ok(())
 }
 
+/// Retries interrupted publication without walking the volume or waiting for active imports.
+pub(crate) async fn repair_unsettled(state: &RepostoreState) {
+    for target in state.unsettled_targets() {
+        if let Ok(_import) = state.import_lock(&target).try_lock_owned()
+            && let Err(error) = repair_target(state, &target).await
+            && !error.is::<writer::WriterInFlight>()
+            && !error.is::<transfer::Pending>()
+        {
+            tracing::warn!(?target, %error, "repository view remains unsettled");
+        }
+    }
+}
+
 pub(super) struct Pending {
     imports: Vec<Journal>,
+    transfers: Vec<transfer::Journal>,
     wipe: Option<VolumePath>,
     repository: Option<VolumePath>,
 }
 
 impl Pending {
     fn has_journals(&self) -> bool {
-        !self.imports.is_empty() || self.wipe.is_some() || self.repository.is_some()
+        !self.imports.is_empty()
+            || !self.transfers.is_empty()
+            || self.wipe.is_some()
+            || self.repository.is_some()
     }
 }
 
@@ -101,6 +118,7 @@ pub(crate) async fn replay_target(state: &RepostoreState, target: &Target) -> Re
 async fn journals(state: &RepostoreState, target: &Target) -> Result<Pending> {
     let tmp = RepoLayout::tmp(target.repository_id, &target.arch)?;
     let mut imports = Vec::new();
+    let mut transfers = Vec::new();
     let mut wipe = None;
     let mut repository = None;
     for entry in directories(&state.volume, &tmp).await? {
@@ -111,6 +129,10 @@ async fn journals(state: &RepostoreState, target: &Target) -> Result<Pending> {
         }
         if entry.name == crate::wipe::DIRECTORY {
             wipe = Some(path);
+            continue;
+        }
+        if let Some(journal) = transfer::Journal::from_directory(&entry.name, &path)? {
+            transfers.push(journal);
             continue;
         }
         let (job, attempt) = entry
@@ -124,16 +146,19 @@ async fn journals(state: &RepostoreState, target: &Target) -> Result<Pending> {
     }
     Ok(Pending {
         imports,
+        transfers,
         wipe,
         repository,
     })
 }
 
 async fn replay(state: &RepostoreState, target: &Target, pending: Pending) -> Result<()> {
-    if pending.has_journals() {
+    let _fence = if pending.has_journals() {
         state.mark_unsettled(target);
-        writer::await_writers(state, target).await?;
-    }
+        Some(writer::fence(state, target).await?)
+    } else {
+        None
+    };
     for journal in pending.imports {
         let Some(publish) = journal.read(&state.volume).await? else {
             state.volume.remove_tree(&journal.path).await?;
@@ -170,7 +195,7 @@ async fn replay(state: &RepostoreState, target: &Target, pending: Pending) -> Re
     if let Some(path) = pending.repository {
         crate::repository::replay(state, target, &path).await?;
     }
-    Ok(())
+    transfer::replay(state, target, pending.transfers).await
 }
 
 async fn sweep_jobs(state: &RepostoreState) -> Result<()> {

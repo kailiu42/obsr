@@ -31,6 +31,7 @@ use crate::{
 
 mod collaboration;
 mod runner;
+mod transfer;
 
 pub use runner::RunnerClient;
 

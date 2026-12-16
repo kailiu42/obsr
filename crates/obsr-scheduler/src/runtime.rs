@@ -116,6 +116,7 @@ impl Scheduler {
         let pool = self.db.pool();
         let consumer = events::consumer(pool, &self.arch).await?;
         let service_consumer = events::service_consumer(pool, &self.arch).await?;
+        let transfer_consumer = events::transfer_consumer(pool, &self.arch).await?;
         let checker =
             Checker::with_sources(pool.clone(), self.storage.clone(), self.sources.clone());
         checker.invalidate_links();
@@ -138,6 +139,7 @@ impl Scheduler {
         let exhausted_hint = format!("exhausted:{}", self.arch);
         let mut events_pending = true;
         let mut service_events_pending = true;
+        let mut transfer_events_pending = true;
         let mut exhausted_pending = settle_exhausted(pool, epoch, &mut state, &mut queue).await?;
         let mut checks_pending = true;
         score::refresh(pool, epoch)
@@ -150,6 +152,7 @@ impl Scheduler {
                 _ = poll.tick() => {
                     events_pending = true;
                     service_events_pending = true;
+                    transfer_events_pending = true;
                     exhausted_pending = true;
                     checks_pending = true;
                 }
@@ -168,6 +171,7 @@ impl Scheduler {
                     Some(Wakeup::Hint { topic: Topic::Events, .. }) => {
                         events_pending = true;
                         service_events_pending = true;
+                        transfer_events_pending = true;
                     }
                     Some(Wakeup::Hint { topic: Topic::Dispatch, hint }) if hint == exhausted_hint => {
                         exhausted_pending = true;
@@ -175,6 +179,7 @@ impl Scheduler {
                     Some(Wakeup::Resync) => {
                         events_pending = true;
                         service_events_pending = true;
+                        transfer_events_pending = true;
                         exhausted_pending = true;
                     }
                     None => anyhow::bail!("scheduler wakeup subscription closed"),
@@ -187,6 +192,10 @@ impl Scheduler {
                 }
                 () = async {}, if service_events_pending => {
                     service_events_pending = events::process_service_batch(&service_consumer, epoch, &mut state, &mut queue, &checker, &mut buildavg).await?;
+                    checks_pending = true;
+                }
+                () = async {}, if transfer_events_pending => {
+                    transfer_events_pending = events::process_transfer_batch(&transfer_consumer, epoch, &mut state, &mut queue, &checker, &mut buildavg).await?;
                     checks_pending = true;
                 }
                 () = async {}, if exhausted_pending => {

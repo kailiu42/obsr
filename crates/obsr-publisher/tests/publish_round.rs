@@ -1,6 +1,8 @@
 #[path = "publish_round/arch.rs"]
 mod arch;
 pub mod common;
+#[path = "publish_round/transfer.rs"]
+mod transfer;
 #[path = "publish_round/unsupported_policy.rs"]
 mod unsupported_policy;
 

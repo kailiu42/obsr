@@ -37,6 +37,7 @@ pub(crate) struct RepostoreState {
     pub(super) staging: Locks<u64, AsyncMutex<()>>,
     // The protected value is the newest signing claim to validate or replace an RPM.
     pub(super) attempts: Locks<(JobId, Attempt), RwLock<i32>>,
+    pub(super) transfers: Locks<i64, AsyncMutex<()>>,
     pub(super) imports: Locks<Target, AsyncMutex<()>>,
     pub(super) views: Locks<Target, RwLock<()>>,
     // Survives cancellation and eviction of both weak lock entries. Startup
@@ -52,6 +53,10 @@ impl RepostoreState {
 
     pub(crate) fn attempt_lock(&self, job: JobId, attempt: Attempt) -> Arc<RwLock<i32>> {
         self.attempts.get(&(job, attempt))
+    }
+
+    pub(crate) fn transfer_lock(&self, id: i64) -> Arc<AsyncMutex<()>> {
+        self.transfers.get(&id)
     }
 
     /// Acquire before staging or replay, never while holding a view lock.
@@ -70,6 +75,15 @@ impl RepostoreState {
             .lock()
             .expect("publication set poisoned")
             .contains(target)
+    }
+
+    pub(crate) fn unsettled_targets(&self) -> Vec<Target> {
+        self.unsettled
+            .lock()
+            .expect("publication set poisoned")
+            .iter()
+            .cloned()
+            .collect()
     }
 
     /// Under the view writer, fence readers before attempting PG commit.
