@@ -612,6 +612,10 @@ The concrete safety pass checks `viewPreserved` at every reachable state:
 Fault accounting is identical on both sides. This gives a matching step
 in both directions for each event label. Fair events change retained
 state, so the same per-event weak fairness and P-L3 predicates apply.
+`Obsolete` is fair: a claimed job that no longer needs signing can settle
+without a signer. It cancels the task if the claim still holds the lease
+and releases the executor either way. `CompleteFail` represents permanent
+errors and is not fair.
 If guards start using absolute attempts, deferral counts or erased history,
 update `liveView` too: a difference in enabledness or projected successors
 will fail `viewPreserved`.

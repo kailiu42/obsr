@@ -1261,6 +1261,35 @@ async fn cancellation_settles_both_deferred_and_running_signing_tasks() -> Resul
 }
 
 #[tokio::test]
+async fn cancelled_arch_claim_settles_without_outputs() -> Result<()> {
+    let fixture = Fixture::start().await?;
+    let signer = TestSigner::new().await?;
+    let client = signer.client();
+    let lease = commit(&fixture, &[(ARCH_NAME, ARCH_BYTES)]).await?;
+    let queue = PgSignTaskQueue::new(fixture.db());
+    let claim = claim_one(&fixture, &queue).await?;
+    let destination =
+        RepoLayout::signed_attempt(lease.job.id, lease.job.attempt, claim.attempt.number())?;
+
+    cancel(&fixture, lease).await?;
+    assert!(
+        steps::write_arch_outputs(&fixture.store, &claim, &client)
+            .await?
+            .is_none(),
+        "a cancelled build must not produce signed outputs"
+    );
+    assert_eq!(
+        steps::fail(&queue, &claim, "build attempt no longer needs signing").await?,
+        SignCompletion::Cancelled
+    );
+    assert_eq!(task_state(&fixture, claim.id).await?, "cancelled");
+    assert!(!fixture.store.state.volume.tree_exists(&destination).await?);
+    assert!(!importer::import_one(&fixture.store.state).await?);
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn cancellation_settles_claim_without_recreating_swept_attempt() -> Result<()> {
     let fixture = Fixture::start().await?;
     let signer = TestSigner::new().await?;

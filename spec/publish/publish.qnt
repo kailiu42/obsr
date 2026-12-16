@@ -39,7 +39,7 @@ module publish_core {
   pure def rpc(e: Event): Event = if (e.kind == "SignerCrash") at("SignerDown", e.i) else e
   pure val jobActions = Set("Reap", "CancelJob", "Import")
   pure val executorActions = Set("Prepare", "SignParams", "SignDigest", "WriteBack",
-    "Complete", "CompleteFail", "Defer", "Renew", "SignCrash", "SignRestart", "SignRecover", "BackendError",
+    "Complete", "CompleteFail", "Obsolete", "Defer", "Renew", "SignCrash", "SignRestart", "SignRecover", "BackendError",
     "SignerDown", "SignerCrash", "SignerUp")
   pure val publisherActions = Set("Acquire", "RecoverPub", "Begin", "Stage", "Meta",
     "SignMeta", "Seal", "Switch", "SwitchIncomplete", "Flip", "Ack", "LockLoss", "Fail", "Unpublish",
@@ -97,6 +97,7 @@ module publish {
   action WriteBack = { nondet i = ids.oneOf() takeEvent(at("WriteBack", i)) }
   action Complete = { nondet i = ids.oneOf() takeEvent(at("Complete", i)) }
   action CompleteFail = { nondet i = ids.oneOf() takeEvent(at("CompleteFail", i)) }
+  action Obsolete = { nondet i = ids.oneOf() takeEvent(at("Obsolete", i)) }
   action Defer = { nondet i = ids.oneOf() takeEvent(at("Defer", i)) }
   action Renew = { nondet i = ids.oneOf() takeEvent(at("Renew", i)) }
   action Reap = { nondet j = ids.oneOf() takeEvent(event("Reap", 1, j)) }
@@ -139,7 +140,7 @@ module publish {
   action Tick = takeEvent(at("Tick", 1))
   action Idle = x' = x
   action step = any {
-    Claim, Prepare, SignParams, SignDigest, WriteBack, Complete, CompleteFail, Defer, Renew, Reap, Import,
+    Claim, Prepare, SignParams, SignDigest, WriteBack, Complete, CompleteFail, Obsolete, Defer, Renew, Reap, Import,
     SignCrash, SignRestart, SignRecover, SignerCrash, SignerUp, SignerDown,
     BackendError, BackendUp, CancelJob, Acquire, RecoverPub, Begin, Stage, Meta,
     SignMeta, Seal, Switch, SwitchIncomplete, Flip, Ack, GC, LockLoss, Fail, Unpublish, Withdraw, PolicyChange, Redeliver,
@@ -149,7 +150,7 @@ module publish {
   observation allEdgesCovered = signEdges(x.sign).size() == 6 and pubEdges(x.pub).size() == 8
   temporal fair = all {
     weakFair(Claim, x), weakFair(Prepare, x), weakFair(SignParams, x), weakFair(SignDigest, x),
-    weakFair(WriteBack, x), weakFair(Complete, x), weakFair(Reap, x), weakFair(Import, x),
+    weakFair(WriteBack, x), weakFair(Complete, x), weakFair(Obsolete, x), weakFair(Reap, x), weakFair(Import, x),
     weakFair(SignRestart, x), weakFair(SignRecover, x), weakFair(SignerUp, x), weakFair(Tick, x),
     weakFair(Acquire, x), weakFair(RecoverPub, x), weakFair(Begin, x), weakFair(Stage, x),
     weakFair(Meta, x), weakFair(SignMeta, x), weakFair(Seal, x), weakFair(Switch, x),

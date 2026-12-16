@@ -29,10 +29,11 @@ module sign_component {
     val row = s.jobs.get(j)
     row.deferrals > 0 and row.exhausted
   })
-  // Permanent errors and disturbances (including Defer) are not fair actions.
   pure val progress = signEvents.filter(e => not(crashes.contains(e.kind)) and
     not(disruptions.contains(e.kind)) and
       not(Set("BackendUp", "Renew", "CompleteFail").contains(e.kind)))
+  // Obsolete settles a claim that no longer needs signing without relying on
+  // a signer. Unlike CompleteFail, it needs no permanent error to occur.
   temporal fair = progress.forall(e => weakFair(move(e), (s, f)))
   temporal liveness = (fair and eventually(always(signerOk(s)))) implies eventually(always(terminal(s)))
 }

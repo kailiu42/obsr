@@ -61,6 +61,21 @@ module publish_test {
       and good(cancelled) and stopped.task == "cancelled" and stopped.finishes == 0
       and not(enabledEvent(cancelled.last, at("Import", 1), TLC)))
   }
+  run obsoleteDetachedClaimTest = {
+    val claim = event("Claim", 1, 2)
+    val cancel = event("CancelJob", 1, 2)
+    val obsolete = at("Obsolete", 1)
+    val signing = replay(TLC, [claim])
+    val settled = replay(TLC, [claim, cancel, obsolete])
+    val lost = replay(TLC, [claim, cancel, at("Tick", 1), at("Tick", 1), obsolete])
+    val row = settled.last.sign.jobs.get(2)
+    val expired = lost.last.sign.jobs.get(2)
+    assert(good(signing) and not(enabledEvent(signing.last, obsolete, TLC))
+      and good(settled) and row.task == "cancelled" and row.lease == 0
+      and row.finishes == 0 and row.winner == 0 and row.staged == Map()
+      and good(lost) and expired.task == "running" and lost.last.sign.executors.get(1) == signIdle
+      and enabledEvent(lost.last, event("Reap", 1, 2), TLC))
+  }
   run signRecoveryTest = {
     val t = replay(TLC, digest(1, 1).concat(seqFor(1, ["WriteBack", "SignCrash", "SignRestart",
       "SignRecover"])).concat(expiry).concat(seqFor(1, ["Claim", "Prepare", "Complete", "Import"])))
