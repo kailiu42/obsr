@@ -307,7 +307,7 @@ async fn binary_owner_search_uses_the_roleless_producer_and_its_project_links() 
 }
 
 #[tokio::test]
-async fn binary_owner_search_does_not_use_intermediate_development_assignments() {
+async fn binary_owner_search_uses_only_the_last_readable_development_package() {
     let api = SourceApi::start().await;
     identify(&api).await;
     for (path, meta) in [
@@ -354,6 +354,7 @@ async fn binary_owner_search_does_not_use_intermediate_development_assignments()
     let lookup = ("binary", "chain-binary");
     let root = ("project", "ChainOrigin");
     let origin = ("ChainOrigin", "ChainOrigin", Some("start"));
+    let middle = ("ChainOrigin", "ChainMiddle", Some("middle"));
     let terminal = ("ChainOrigin", "ChainEnd", Some("terminal"));
     assert_owner(
         &get(&api, BOB, OWNER, &[lookup, root, ("filter", "maintainer")]).await,
@@ -369,7 +370,7 @@ async fn binary_owner_search_does_not_use_intermediate_development_assignments()
         "<package><sourceaccess><disable/></sourceaccess></package>",
     )
     .await;
-    assert_owner(&get(&api, BOB, OWNER, &bare).await, origin, &[]);
+    assert_owner(&get(&api, BOB, OWNER, &bare).await, middle, &[]);
     assert_owner(&get(&api, ADMIN, OWNER, &bare).await, terminal, &[]);
     api.close().await;
 }
