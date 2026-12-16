@@ -5,8 +5,8 @@ use obsr_db::source::packages::{
     DevelopmentPackage, PackageError, PackageFields, PackageMetaSpec, PackageRepository, PgPackages,
 };
 use obsr_db::source::projects::{
-    LinkRevisionMode, PgProjects, ProjectError, ProjectFields, ProjectLinkSpec, ProjectMetaSpec,
-    ProjectRepository, home_project_name,
+    LinkRevisionMode, PageLimit, PgProjects, ProjectError, ProjectFields, ProjectLinkSpec,
+    ProjectMetaSpec, ProjectRepository, home_project_name,
 };
 use obsr_db::testing::TestDb;
 use obsr_model::types::{PackageName, ProjectKind, ProjectName};
@@ -22,6 +22,77 @@ async fn start() -> TestDb {
     .await
     .expect("register standalone default shards");
     fixture
+}
+
+#[tokio::test]
+async fn live_package_name_pages_are_bounded_and_keyset_ordered() {
+    let fixture = start().await;
+    let mut tx = fixture.db().pool().begin().await.expect("start fixture");
+    let project_name: ProjectName = "Paged".parse().expect("valid project name");
+    let project = PgProjects
+        .create(&mut tx, &project_name)
+        .await
+        .expect("create project");
+    let [zeta, beta, delta, alpha, upper] = ["zeta", "beta", "delta", "alpha", "Zeta"]
+        .map(|name| name.parse::<PackageName>().expect("valid package name"));
+    for name in [&zeta, &beta, &delta, &alpha, &upper] {
+        let package = PgPackages
+            .create(&mut tx, project.id, name)
+            .await
+            .expect("create package");
+        if name == &beta {
+            PgPackages
+                .soft_delete(&mut tx, package.id)
+                .await
+                .expect("archive package between pages");
+        }
+    }
+
+    let limit = PageLimit::new(2).expect("valid page size");
+    let first = PgPackages
+        .list_live_names_page(&mut tx, project.id, None, limit)
+        .await
+        .expect("list first page");
+    assert_eq!(first.items, [upper, alpha]);
+    assert_eq!(
+        first.next_after.as_ref(),
+        first.items.last(),
+        "lookahead must return the last included name as the cursor"
+    );
+    let second = PgPackages
+        .list_live_names_page(&mut tx, project.id, first.next_after.as_ref(), limit)
+        .await
+        .expect("list second page");
+    assert_eq!(second.items, [delta, zeta]);
+    assert_eq!(second.next_after, None, "a full last page has no cursor");
+
+    let live = PgPackages
+        .list(&mut tx, project.id, Visibility::Live)
+        .await
+        .expect("list all live packages");
+    assert!(
+        first
+            .items
+            .into_iter()
+            .chain(second.items)
+            .eq(live.into_iter().map(|package| package.name)),
+        "pages must match the live package listing"
+    );
+
+    // Leave the package rows live so the project filter is tested independently.
+    sqlx::query("UPDATE projects SET deleted_at = now() WHERE id = $1")
+        .bind(project.id)
+        .execute(&mut *tx)
+        .await
+        .expect("archive just the project row");
+    let archived = PgPackages
+        .list_live_names_page(&mut tx, project.id, None, limit)
+        .await
+        .expect("list names from archived project");
+    assert!(archived.items.is_empty());
+    assert_eq!(archived.next_after, None);
+    tx.rollback().await.expect("roll back fixture");
+    fixture.close().await;
 }
 
 #[tokio::test]

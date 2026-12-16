@@ -490,6 +490,27 @@ async fn binary_candidates_follow_the_unowned_terminal_and_prioritize_package_ed
     .await;
     seed(
         pool,
+        r"
+        UPDATE packages k SET devel_package_id = target.id
+          FROM packages target, projects p
+         WHERE k.project_id = p.id AND p.name = 'Fallback' AND k.name = 'middle'
+           AND target.name = 'terminal';
+        INSERT INTO flags (project_id, package_id, kind, state, position)
+        SELECT k.project_id, k.id, 'sourceaccess', 'disable', 0
+          FROM packages k WHERE k.name = 'terminal';
+        ",
+    )
+    .await;
+    assert_terminal(
+        &mut conn,
+        viewer,
+        ("A", "sample"),
+        Development::Follow,
+        Some((fallback_middle, "Fallback", "middle")),
+    )
+    .await;
+    seed(
+        pool,
         "UPDATE packages SET deleted_at = now() WHERE name = 'middle'
           AND project_id = (SELECT id FROM projects WHERE name = 'Fallback')",
     )
@@ -520,7 +541,7 @@ async fn binary_candidates_follow_the_unowned_terminal_and_prioritize_package_ed
 }
 
 #[tokio::test]
-async fn binary_candidates_reject_broken_hidden_and_unreadable_hops() {
+async fn binary_candidates_stop_at_the_last_readable_development_package() {
     let db = setup(&["Publisher", "A", "B", "C", "Fallback"]).await;
     let pool = db.db().pool();
     seed(
@@ -548,8 +569,14 @@ async fn binary_candidates_reject_broken_hidden_and_unreadable_hops() {
     let follow = Development::Follow;
     let terminal = package_id(&mut conn, "C", "sample").await;
     let expected = Some((terminal, "C", "sample"));
+    let middle = package_id(&mut conn, "B", "sample").await;
+    let last_readable = Some((middle, "B", "sample"));
+    let fallback = package_id(&mut conn, "Fallback", "sample").await;
     assert_terminal(&mut conn, viewer, ("A", "sample"), follow, expected).await;
-    for project in ["B", "C"] {
+    for (project, stopped_at) in [
+        ("B", Some((fallback, "Fallback", "sample"))),
+        ("C", last_readable),
+    ] {
         sqlx::query(
             "UPDATE packages k SET deleted_at = now() FROM projects p
               WHERE k.project_id = p.id AND p.name = $1",
@@ -558,7 +585,7 @@ async fn binary_candidates_reject_broken_hidden_and_unreadable_hops() {
         .execute(&mut *conn)
         .await
         .expect("break the development edge with a retired target");
-        assert_terminal(&mut conn, viewer, ("A", "sample"), follow, None).await;
+        assert_terminal(&mut conn, viewer, ("A", "sample"), follow, stopped_at).await;
         sqlx::query(
             "UPDATE packages k SET deleted_at = NULL FROM projects p
               WHERE k.project_id = p.id AND p.name = $1",
@@ -575,7 +602,7 @@ async fn binary_candidates_reject_broken_hidden_and_unreadable_hops() {
         .execute(&mut *conn)
         .await
         .expect("hide the development project");
-        assert_terminal(&mut conn, viewer, ("A", "sample"), follow, None).await;
+        assert_terminal(&mut conn, viewer, ("A", "sample"), follow, stopped_at).await;
         assert_terminal(
             &mut conn,
             ProjectViewer::Admin,
@@ -597,13 +624,69 @@ async fn binary_candidates_reject_broken_hidden_and_unreadable_hops() {
     seed(
         pool,
         r"
+        INSERT INTO flags (project_id, kind, state, position)
+        SELECT id, 'access', 'disable', 0 FROM projects WHERE name = 'B';
+        UPDATE packages k SET deleted_at = now() FROM projects p
+         WHERE k.project_id = p.id AND p.name = 'Fallback';
+        ",
+    )
+    .await;
+    assert_terminal(&mut conn, viewer, ("A", "sample"), follow, None).await;
+    seed(
+        pool,
+        r"
+        UPDATE packages k SET deleted_at = NULL FROM projects p
+         WHERE k.project_id = p.id AND p.name = 'Fallback';
+        INSERT INTO flags (project_id, package_id, kind, state, position)
+        SELECT k.project_id, k.id, 'sourceaccess', 'disable', 0
+          FROM packages k JOIN projects p ON p.id = k.project_id WHERE p.name = 'Fallback';
+        ",
+    )
+    .await;
+    assert_terminal(&mut conn, viewer, ("A", "sample"), follow, None).await;
+    seed(
+        pool,
+        r"
+        DELETE FROM flags f USING projects p
+         WHERE f.project_id = p.id AND p.name = 'Fallback' AND f.kind = 'sourceaccess';
+        INSERT INTO flags (project_id, kind, state, position)
+        SELECT id, 'access', 'disable', 0 FROM projects WHERE name = 'Fallback';
+        ",
+    )
+    .await;
+    assert_terminal(&mut conn, viewer, ("A", "sample"), follow, None).await;
+    seed(
+        pool,
+        r"
+        DELETE FROM flags f USING projects p
+         WHERE f.project_id = p.id AND p.name = 'Fallback' AND f.kind = 'access';
+        UPDATE projects SET deleted_at = now() WHERE name = 'Fallback';
+        ",
+    )
+    .await;
+    assert_terminal(&mut conn, viewer, ("A", "sample"), follow, None).await;
+    assert_terminal(
+        &mut conn,
+        ProjectViewer::Admin,
+        ("A", "sample"),
+        follow,
+        expected,
+    )
+    .await;
+
+    seed(
+        pool,
+        r"
+        DELETE FROM flags f USING projects p
+         WHERE f.project_id = p.id AND p.name = 'B' AND f.kind = 'access';
         INSERT INTO flags (project_id, package_id, kind, state, position)
         SELECT k.project_id, k.id, 'sourceaccess', 'disable', 0
           FROM packages k JOIN projects p ON p.id = k.project_id WHERE p.name IN ('B', 'C');
         ",
     )
     .await;
-    for (project, visible_terminal) in [("B", None), ("C", expected)] {
+    assert_terminal(&mut conn, viewer, ("A", "sample"), follow, None).await;
+    for (project, visible_terminal) in [("B", last_readable), ("C", expected)] {
         sqlx::query(
             "INSERT INTO role_assignments (project_id, package_id, user_id, role)
              SELECT k.project_id, k.id, $2, 'reader' FROM packages k JOIN projects p ON p.id = k.project_id
@@ -674,6 +757,23 @@ async fn binary_candidates_reject_cycles_and_bound_development_to_64_edges() {
         )
         .await;
     }
+    seed(
+        pool,
+        r"
+        INSERT INTO flags (project_id, package_id, kind, state, position)
+        SELECT project_id, id, 'sourceaccess', 'disable', 0 FROM packages WHERE name = 'walk-65';
+        ",
+    )
+    .await;
+    let last_readable = package_id(&mut conn, "Sources", "walk-64").await;
+    assert_terminal(
+        &mut conn,
+        ProjectViewer::Anonymous,
+        ("Sources", "walk-0"),
+        Development::Follow,
+        Some((last_readable, "Sources", "walk-64")),
+    )
+    .await;
 }
 
 #[tokio::test]

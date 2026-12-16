@@ -29,6 +29,10 @@ api:
     enabled: true
     authenticated: { per_second: 50, burst: 200 }
     anonymous: { per_second: 10, burst: 50 }
+  owner_search:
+    max_fact_rows: 50000
+    max_projects: 1000
+    max_package_lookups: 2000
 # Omit this section to disable project key administration on this replica.
 signer:
   endpoint: http://obsr-signer.obsr.svc:9443/

@@ -29,7 +29,7 @@ pub struct BinaryOwnerCandidate {
     pub publication_project: ProjectName,
     /// Source package identified by the publication entry's stable producer ID.
     pub producer: OwnerPackage,
-    /// Terminal development package, if following the entire visible chain succeeded.
+    /// Last readable development package when the chain stops after at least one hop.
     pub development: Option<OwnerPackage>,
 }
 
@@ -247,34 +247,49 @@ SELECT publication.name, k.id, producer.name, k.name
  ORDER BY publication.name, producer.name, k.name, k.id
  LIMIT $3 OFFSET $6";
 
-// Same budget as source branch development resolution. A package at the limit
-// qualifies only if it has no further configured edge.
+// Same budget as source branch development resolution. Stopping at the limit
+// is valid, but taking one more hop is not.
 const MAX_DEVELOPMENT_HOPS: i32 = 64;
 
+// Inline the step lookup so the seed and recursive term can restrict it to
+// their current package IDs. Only a stop can be an endpoint: neither a
+// missing same-name package nor an untraversed hop emits a result.
 const TERMINAL_DEVELOPMENT: &str = ",
+development_steps AS NOT MATERIALIZED (
+    SELECT source.id, p.name AS project, source.name AS package,
+           CASE
+               WHEN explicit.id IS NOT NULL THEN
+                   CASE WHEN explicit.readable THEN 'hop' ELSE 'stop' END
+               WHEN devel_project.id IS NULL THEN 'stop'
+               WHEN by_name.id IS NULL THEN 'fallback'
+               WHEN by_name.readable THEN 'hop'
+               ELSE 'stop'
+           END AS kind,
+           COALESCE(explicit.id, by_name.id) AS next_id
+      FROM visible_packages source
+      JOIN visible_projects p ON p.id = source.project_id
+      LEFT JOIN visible_packages explicit ON explicit.id = source.devel_package_id
+      LEFT JOIN visible_projects devel_project
+        ON explicit.id IS NULL AND devel_project.id = p.devel_project_id
+      LEFT JOIN visible_packages by_name
+        ON by_name.project_id = devel_project.id AND by_name.name = source.name
+),
 walk AS (
     WITH RECURSIVE hops AS (
-        SELECT DISTINCT id AS origin_id, id, 0 AS depth, ARRAY[id] AS seen
-          FROM unnest($3::bigint[]) origins(id)
+        SELECT step.id AS origin_id, step.id, step.project, step.package,
+               step.kind, step.next_id, 0 AS depth, ARRAY[step.id] AS seen
+          FROM (SELECT DISTINCT id FROM unnest($3::bigint[]) origins(id)) origin
+          JOIN development_steps step ON step.id = origin.id
         UNION ALL
-        SELECT h.origin_id, target.id, h.depth + 1, h.seen || target.id
+        SELECT h.origin_id, step.id, step.project, step.package,
+               step.kind, step.next_id, h.depth + 1, h.seen || step.id
           FROM hops h
-          JOIN visible_packages source ON source.id = h.id
-          JOIN visible_projects p ON p.id = source.project_id
-          JOIN visible_packages target ON target.readable AND target.id = COALESCE(
-              source.devel_package_id,
-              (SELECT k.id FROM visible_packages k
-                WHERE k.project_id = p.devel_project_id AND k.name = source.name)
-          )
-         WHERE h.depth < $4 AND NOT target.id = ANY (h.seen)
+          JOIN development_steps step ON step.id = h.next_id
+         WHERE h.kind = 'hop' AND h.depth < $4 AND NOT h.next_id = ANY (h.seen)
     )
-    SELECT origin_id, id FROM hops WHERE depth > 0
+    SELECT origin_id, id, project, package FROM hops WHERE depth > 0 AND kind = 'stop'
 )
-SELECT w.origin_id, k.id, p.name, k.name
-  FROM walk w
-  JOIN visible_packages k ON k.id = w.id
-  JOIN visible_projects p ON p.id = k.project_id
- WHERE k.devel_package_id IS NULL AND p.devel_project_id IS NULL";
+SELECT origin_id, id, project, package FROM walk";
 
 const ROLES: &str = ",
 selected AS (

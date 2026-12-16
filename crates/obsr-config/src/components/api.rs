@@ -144,6 +144,8 @@ pub struct ApiSettings {
     pub trusted_proxies: Vec<IpNet>,
     /// Per-replica token bucket settings.
     pub rate_limit: RateLimitConfig,
+    /// Per-request limits for owner searches.
+    pub owner_search: OwnerSearchLimits,
 }
 
 impl Default for ApiSettings {
@@ -153,6 +155,7 @@ impl Default for ApiSettings {
             max_body_size: NonZeroUsize::new(16 * 1024 * 1024).expect("16 MiB is nonzero"),
             trusted_proxies: Vec::new(),
             rate_limit: RateLimitConfig::default(),
+            owner_search: OwnerSearchLimits::default(),
         }
     }
 }
@@ -213,4 +216,28 @@ pub struct RateLimitQuota {
     pub per_second: NonZeroU32,
     /// Maximum tokens held in the bucket.
     pub burst: NonZeroU32,
+}
+
+/// Work limits for a single owner or missing-owner search request.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
+pub struct OwnerSearchLimits {
+    /// Maximum owner, missing-owner, binary candidate and role rows, and live package names read.
+    pub max_fact_rows: NonZeroU32,
+    /// Maximum project expansion results, counting repeats and cached results.
+    pub max_projects: NonZeroU32,
+    /// Maximum package existence and source-read checks, and package or project metadata
+    /// lookups during linked development traversal.
+    pub max_package_lookups: NonZeroU32,
+}
+
+impl Default for OwnerSearchLimits {
+    fn default() -> Self {
+        Self {
+            max_fact_rows: NonZeroU32::new(50_000).expect("fact row limit is nonzero"),
+            max_projects: NonZeroU32::new(1_000).expect("project limit is nonzero"),
+            max_package_lookups: NonZeroU32::new(2_000).expect("package lookup limit is nonzero"),
+        }
+    }
 }
