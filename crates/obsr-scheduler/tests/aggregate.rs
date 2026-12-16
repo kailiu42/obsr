@@ -187,6 +187,94 @@ async fn aggregate_imports_exact_flavor_once_and_rechecks_the_committed_view() -
 }
 
 #[tokio::test]
+async fn aggregate_skips_excluded_and_filter_empty_exact_inputs() -> Result<()> {
+    let mut f = Fixture::start_inline(
+        r#"
+projects:
+  Up:
+    config: |
+      Type: spec
+      BuildFlags: excludebuild:excluded
+    packages:
+      excluded: { files: { excluded.spec: "Name: excluded\nVersion: 1" } }
+      filtered: { files: { filtered.spec: "Name: filtered\nVersion: 1" } }
+      ready: { files: { ready.spec: "Name: ready\nVersion: 1" } }
+  Down:
+    config: "Type: spec"
+    packages:
+      bundle:
+        files:
+          _aggregate: |
+            <aggregatelist>
+              <aggregate project="Up"><package>excluded</package></aggregate>
+              <aggregate project="Up"><package>filtered</package><binary>absent</binary></aggregate>
+              <aggregate project="Up"><package>ready</package></aggregate>
+            </aggregatelist>
+      empty:
+        files:
+          _aggregate: '<aggregatelist><aggregate project="Up"><package>excluded</package></aggregate></aggregatelist>'
+"#,
+    )
+    .await?;
+    let bundle: MultibuildName = "bundle".parse()?;
+    let empty: MultibuildName = "empty".parse()?;
+    let excluded: MultibuildName = "excluded".parse()?;
+    let upstream = f.check("Up").await?;
+    assert_eq!(
+        upstream.state.packstatus.packages[&excluded].code,
+        PackageCode::Excluded
+    );
+    f.import_binary(
+        "Up",
+        f.claim("Up", "ready").await?,
+        binary("ready", "ready", HDR),
+        RepositoryFormat::Rpm,
+    )
+    .await?;
+    let blocked = f.check("Down").await?;
+    assert_eq!(
+        blocked.state.packstatus.packages[&bundle]
+            .details
+            .as_deref(),
+        Some("waiting for aggregate input Up/standard/x86_64/filtered")
+    );
+    assert_eq!(
+        blocked.state.packstatus.packages[&empty].code,
+        PackageCode::Excluded
+    );
+    assert!(PgTransfers.recover(f.pool(), 10).await?.is_empty());
+
+    f.import_binary(
+        "Up",
+        f.claim("Up", "filtered").await?,
+        binary("filtered", "filtered", HDR),
+        RepositoryFormat::Rpm,
+    )
+    .await?;
+    Mock::given(|request: &Request| {
+        request.url.path().starts_with("/v1/transfers/") && request.url.path().ends_with("/execute")
+    })
+    .respond_with(ResponseTemplate::new(204))
+    .expect(1)
+    .mount(&f.server)
+    .await;
+    f.check("Down").await?;
+    let [id] = PgTransfers
+        .recover(f.pool(), 10)
+        .await?
+        .try_into()
+        .ok()
+        .context("expected a transfer for the remaining exact input")?;
+    let transfer = PgTransfers.get(f.pool(), id).await?;
+    let [input] = transfer.plan.inputs.as_slice() else {
+        anyhow::bail!("expected the ready producer to be the only aggregate input");
+    };
+    assert_eq!(input.producer.as_str(), "ready");
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn scheduler_uses_the_completed_service_aggregate_not_the_original_tree() -> Result<()> {
     use serde_json::json;
     use wiremock::matchers::{body_json, path};

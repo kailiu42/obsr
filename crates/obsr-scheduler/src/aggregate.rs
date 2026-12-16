@@ -340,6 +340,9 @@ impl Planner<'_> {
                     Candidates::Found(vec![(name.clone(), Arc::clone(source))])
                 } else if source.package.source_error().is_some() {
                     Candidates::Waiting
+                } else if name.as_str() == package.package.as_str() {
+                    // The base exists, but _multibuild excludes the empty flavor.
+                    Candidates::Found(Vec::new())
                 } else {
                     Candidates::Missing
                 });
@@ -610,7 +613,7 @@ impl Planner<'_> {
                 )
                 .await?;
                 let proof::Input::Selected(mut input) = selected else {
-                    if matches!(selected, proof::Input::Waiting) || exact.is_some() {
+                    if matches!(selected, proof::Input::Waiting) {
                         waiting.get_or_insert_with(|| {
                             format!("waiting for aggregate input {prpa}/{producer}")
                         });
@@ -644,9 +647,7 @@ impl Planner<'_> {
             return Ok(Readiness::Status(blocked(waiting)));
         }
         if inputs.is_empty() {
-            return Ok(Readiness::Status(blocked(
-                "aggregate has no eligible artifacts",
-            )));
+            return Ok(Readiness::Status(status(PackageCode::Excluded, None)));
         }
         let mut conn = self.pool.acquire().await?;
         let package_id = definition.producer_id()?;

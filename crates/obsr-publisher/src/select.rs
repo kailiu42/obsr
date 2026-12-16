@@ -960,6 +960,14 @@ async fn add_results(
         if excluded.contains(&(&target.arch, Some(&package))) {
             continue;
         }
+        let marker: Option<obsr_storage_client::v1::transfer::TransferView> = marker
+            .map(|bytes| {
+                serde_json::from_slice(&bytes).context("invalid transfer readiness marker")
+            })
+            .transpose()?;
+        if marker.is_some_and(|marker| marker.generation > stamp.generation) {
+            return Err(TransferPending(target.repository_id, target.arch.clone()).into());
+        }
         let producer = Producer::Package(package.clone());
         // Only package producers can enter selection; standalone administrator
         // uploads remain available to build dependency resolution, not publication.
@@ -968,8 +976,6 @@ async fn add_results(
             continue;
         }
         let (receipt, provenance, proofs) = if let Some(marker) = marker {
-            let marker =
-                serde_json::from_slice(&marker).context("invalid transfer readiness marker")?;
             let (receipt, provenance, proofs) =
                 transfer::prove(conn, target, &package, stamp.generation, marker, &binaries)
                     .await?;
