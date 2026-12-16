@@ -36,6 +36,26 @@ fn api_schema_signer_section_is_optional() {
 }
 
 #[test]
+fn api_schema_allows_partial_owner_search_limits_but_rejects_invalid_fields() {
+    let validator = jsonschema::validator_for(&schema(Component::Api)).expect("compile API schema");
+    let mut sample: Value =
+        serde_saphyr::from_str(include_str!("../samples/api.yaml")).expect("parse API sample");
+    sample["api"]
+        .as_object_mut()
+        .expect("API settings")
+        .remove("owner_search")
+        .expect("sample owner search limits");
+    assert!(validator.is_valid(&sample));
+    sample["api"]["owner_search"] = json!({"max_projects": 5});
+    assert!(validator.is_valid(&sample));
+
+    for invalid in [json!({"max_fact_rows": 0}), json!({"max_rows": 1})] {
+        sample["api"]["owner_search"] = invalid;
+        assert!(!validator.is_valid(&sample), "{}", sample["api"]);
+    }
+}
+
+#[test]
 fn dispatcher_schema_allows_empty_but_not_invalid_secure_sandboxes() {
     let schema = schema(Component::Dispatcher);
     let list = &schema["$defs"]["DispatcherSettings"]["properties"]["secure_sandboxes"];

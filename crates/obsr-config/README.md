@@ -286,6 +286,21 @@ of 200. The anonymous bucket is keyed by client IP and defaults to 10 requests
 per second with a burst of 50. To override a bucket, supply both `per_second`
 and `burst` as positive integers in the effective configuration.
 
+`api.owner_search` sets per-request work limits for `/search/owner` and
+`/search/missing_owner`. Omit the section to use all defaults, or override
+only the fields you need. Every limit must be a positive integer.
+
+- `max_fact_rows` defaults to `50000` and counts search fact rows and live
+  package names read.
+- `max_projects` defaults to `1000` and counts expanded projects, including
+  repeats and cached results.
+- `max_package_lookups` defaults to `2000` and counts package existence and
+  source-read checks and metadata lookups along linked development chains.
+
+When these limits are enforced by the API, exceeding any one of them
+returns HTTP 403 (`search_results_exceed_configured_limit`) rather than
+partial results.
+
 Use the top-level `buildinfo.endpoints` mapping to route on-demand `_buildinfo`
 requests to schedulers by OBS architecture name. The mapping must have at
 least one entry; architecture keys are case-sensitive, and each value must
