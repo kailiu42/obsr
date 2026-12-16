@@ -25,7 +25,7 @@ use obsr_db::config::{Configuration, ConfigurationRepository, PgConfiguration};
 use obsr_db::redis::Redis;
 use obsr_db::source::{
     meta::RepositorySpec,
-    packages::Package,
+    packages::{Package, PackageError, PackageRepository, PgPackages},
     projects::{PgProjects, Project, ProjectError, ProjectRepository},
 };
 use obsr_model::types::{Login, PackageName, ProjectName};
@@ -65,6 +65,45 @@ impl Subject {
         Self {
             facts: None,
             generation: None,
+        }
+    }
+
+    /// Resolves a source-readable package on the caller's connection without using cached facts.
+    pub(crate) async fn readable_package(
+        &self,
+        conn: &mut PgConnection,
+        project: &ProjectName,
+        name: &PackageName,
+    ) -> Result<Option<i64>, ApiError> {
+        let Some(target) = store::project_on_connection(conn, project).await? else {
+            return Ok(None);
+        };
+        if !policy::visible(self, &target) {
+            return Ok(None);
+        }
+        let Some(package) = PgPackages
+            .get_by_name(conn, target.id, name)
+            .await
+            .map_err(ApiError::internal)?
+        else {
+            return Ok(None);
+        };
+        let id = package.id;
+        let facts = match store::load_package(conn, package).await {
+            Ok(facts) => facts,
+            Err(PackageError::NotFound) => return Ok(None),
+            Err(error) => return Err(ApiError::internal(error)),
+        };
+        let mut chain = vec![target];
+        for parent in ancestor_names(project) {
+            if let Some(parent) = store::project_on_connection(conn, &parent).await? {
+                chain.push(parent);
+            }
+        }
+        match PackageScope::new(self, chain, facts).source_access() {
+            Ok(()) => Ok(Some(id)),
+            Err(Denial::SourceAccess) => Ok(None),
+            Err(error) => Err(error.into()),
         }
     }
 
