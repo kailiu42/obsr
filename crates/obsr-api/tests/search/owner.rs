@@ -242,6 +242,139 @@ async fn owner_search_uses_published_producers_role_policy_and_container_fallbac
 }
 
 #[tokio::test]
+async fn binary_owner_search_uses_the_roleless_producer_and_its_project_links() {
+    let api = SourceApi::start().await;
+    identify(&api).await;
+    let producer_meta = r#"<project><link project="Linked"/></project>"#;
+    for (path, meta) in [
+        (
+            "/source/Publisher/_meta",
+            r#"<project><repository name="standard"><arch>x86_64</arch></repository></project>"#,
+        ),
+        ("/source/Linked/_meta", "<project/>"),
+        ("/source/Producer/_meta", producer_meta),
+        (
+            "/source/Publisher/sample/_meta",
+            r#"<package><person userid="alice" role="maintainer"/></package>"#,
+        ),
+        ("/source/Producer/sample/_meta", "<package/>"),
+        (
+            "/source/Linked/sample/_meta",
+            r#"<package><person userid="bob" role="maintainer"/></package>"#,
+        ),
+    ] {
+        put(&api, path, meta).await;
+    }
+    // Remove the implicit creator assignment without dropping the project link.
+    put(&api, "/source/Producer/_meta", producer_meta).await;
+    let repository = repository_id(&api, "Publisher").await;
+    let producer = package_id(&api, "Producer", "sample").await;
+    let snapshot = stage(
+        &api,
+        repository,
+        "cross-project",
+        &[binary(
+            producer,
+            "sample-binary",
+            "sample-binary.rpm",
+            "1",
+            "1-1",
+            &[1],
+        )],
+    )
+    .await;
+    serve(&api, snapshot).await;
+
+    let lookup = ("binary", "sample-binary");
+    let root = ("project", "Publisher");
+    assert_owner(
+        &get(
+            &api,
+            BOB,
+            OWNER,
+            &[lookup, root, ("filter", ""), ("limit", "-1")],
+        )
+        .await,
+        ("Publisher", "Producer", Some("sample")),
+        &[],
+    );
+    assert_owner(
+        &get(&api, BOB, OWNER, &[lookup, root, ("filter", "maintainer")]).await,
+        ("Publisher", "Linked", Some("sample")),
+        &[("person", "bob", "maintainer")],
+    );
+    api.close().await;
+}
+
+#[tokio::test]
+async fn binary_owner_search_does_not_use_intermediate_development_assignments() {
+    let api = SourceApi::start().await;
+    identify(&api).await;
+    for (path, meta) in [
+        (
+            "/source/ChainOrigin/_meta",
+            r#"<project><repository name="standard"><arch>x86_64</arch></repository></project>"#,
+        ),
+        ("/source/ChainMiddle/_meta", "<project/>"),
+        ("/source/ChainEnd/_meta", "<project/>"),
+        ("/source/ChainEnd/terminal/_meta", "<package/>"),
+        (
+            "/source/ChainMiddle/middle/_meta",
+            r#"<package><devel project="ChainEnd" package="terminal"/>
+              <person userid="bob" role="maintainer"/></package>"#,
+        ),
+        (
+            "/source/ChainOrigin/start/_meta",
+            r#"<package><devel project="ChainMiddle" package="middle"/>
+              <person userid="alice" role="maintainer"/></package>"#,
+        ),
+    ] {
+        put(&api, path, meta).await;
+    }
+    // The terminal must have neither package nor project assignments.
+    put(&api, "/source/ChainEnd/_meta", "<project/>").await;
+    let repository = repository_id(&api, "ChainOrigin").await;
+    let producer = package_id(&api, "ChainOrigin", "start").await;
+    let snapshot = stage(
+        &api,
+        repository,
+        "development-chain",
+        &[binary(
+            producer,
+            "chain-binary",
+            "chain-binary.rpm",
+            "1",
+            "1-1",
+            &[1],
+        )],
+    )
+    .await;
+    serve(&api, snapshot).await;
+
+    let lookup = ("binary", "chain-binary");
+    let root = ("project", "ChainOrigin");
+    let origin = ("ChainOrigin", "ChainOrigin", Some("start"));
+    let terminal = ("ChainOrigin", "ChainEnd", Some("terminal"));
+    assert_owner(
+        &get(&api, BOB, OWNER, &[lookup, root, ("filter", "maintainer")]).await,
+        origin,
+        &[("person", "alice", "maintainer")],
+    );
+    let bare = [lookup, root, ("filter", "")];
+    assert_owner(&get(&api, BOB, OWNER, &bare).await, terminal, &[]);
+
+    put(
+        &api,
+        "/source/ChainEnd/terminal/_meta",
+        "<package><sourceaccess><disable/></sourceaccess></package>",
+    )
+    .await;
+    assert_owner(&get(&api, BOB, OWNER, &bare).await, origin, &[]);
+    assert_owner(&get(&api, ADMIN, OWNER, &bare).await, terminal, &[]);
+    api.close().await;
+}
+
+#[tokio::test]
 async fn missing_owner_search_uses_only_visible_marked_projects_and_active_roles() {
     let api = SourceApi::start().await;
     identify(&api).await;

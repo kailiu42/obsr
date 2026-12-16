@@ -70,14 +70,21 @@ pub(super) async fn project(
     name: &ProjectName,
 ) -> Result<Option<ProjectFacts>, ApiError> {
     let mut conn = pool.acquire().await.map_err(ApiError::internal)?;
+    project_on_connection(&mut conn, name).await
+}
+
+pub(super) async fn project_on_connection(
+    conn: &mut PgConnection,
+    name: &ProjectName,
+) -> Result<Option<ProjectFacts>, ApiError> {
     let Some(project) = PgProjects
-        .get_by_name(&mut conn, name)
+        .get_by_name(conn, name)
         .await
         .map_err(ApiError::internal)?
     else {
         return Ok(None);
     };
-    load_project(&mut conn, project).await
+    load_project(conn, project).await
 }
 
 pub(super) async fn locked_ancestor(

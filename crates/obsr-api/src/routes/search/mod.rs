@@ -13,7 +13,6 @@ use axum::{
     routing::get,
 };
 use obsr_db::search::query::{PgSearch, SearchError};
-use obsr_db::source::projects::ProjectViewer;
 use obsr_model::search::{Page, Resource};
 
 use crate::{
@@ -85,7 +84,7 @@ pub(super) fn router() -> Router<AppState> {
             let handler = move |State(state): State<AppState>,
                                 Extension(subject): Extension<Subject>,
                                 request: Request| async move {
-                search.run(&state, project_viewer(&subject), request).await
+                search.run(&state, &subject, request).await
             };
             router.route(path, get(handler).post(handler))
         })
@@ -95,14 +94,14 @@ impl Search {
     async fn run(
         self,
         state: &AppState,
-        viewer: ProjectViewer,
+        subject: &Subject,
         request: Request,
     ) -> Result<Response, ApiError> {
         let params = Params::read(request, state).await?;
         let resource = match self {
             Self::Full(resource) | Self::Id(resource) => resource,
             Self::Owners | Self::MissingOwners => {
-                return owner::search(state, viewer, matches!(self, Self::MissingOwners), &params)
+                return owner::search(state, subject, matches!(self, Self::MissingOwners), &params)
                     .await;
             }
         };
@@ -153,9 +152,15 @@ impl Search {
         };
         let page = {
             let mut conn = state.pool.acquire().await.map_err(ApiError::internal)?;
-            PgSearch::search(&mut conn, viewer, resource, &predicate, page)
-                .await
-                .map_err(search_error)?
+            PgSearch::search(
+                &mut conn,
+                project_viewer(subject),
+                resource,
+                &predicate,
+                page,
+            )
+            .await
+            .map_err(search_error)?
         };
         render::collection(resource, complete, page)
     }

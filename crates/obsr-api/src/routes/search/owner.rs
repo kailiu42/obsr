@@ -10,8 +10,8 @@ use obsr_db::{
         users::{PgUsers, UserRepository},
     },
     search::owner::{
-        Development, MAX_OWNER_PAGE_SIZE, OwnerContainer, OwnerFact, OwnerOptions, OwnerPrincipal,
-        OwnerTarget, PageRequest, PgOwners,
+        BinaryOwnerRead, Development, MAX_OWNER_PAGE_SIZE, OwnerContainer, OwnerFact, OwnerOptions,
+        OwnerPackage, OwnerPrincipal, OwnerTarget, PageRequest, PgOwners,
     },
     source::{
         Visibility,
@@ -25,7 +25,13 @@ use serde::{Serialize, Serializer};
 use sqlx::{Connection, PgConnection};
 
 use super::params::Params;
-use crate::{app::AppState, authz::Denial, error::ApiError, source::invalid, xml};
+use crate::{
+    app::AppState,
+    authz::{Denial, Subject},
+    error::ApiError,
+    source::{invalid, project_viewer},
+    xml,
+};
 
 const ROOT_ATTRIBUTE: &str = "OBS:OwnerRootProject";
 const DEFAULT_ROLES: &[LocalRole] = &[LocalRole::Maintainer, LocalRole::Bugowner];
@@ -33,10 +39,11 @@ const DEFAULT_ROLES: &[LocalRole] = &[LocalRole::Maintainer, LocalRole::Bugowner
 /// Finds owners or unowned packages using only viewer-scoped ownership facts.
 pub(super) async fn search(
     state: &AppState,
-    viewer: ProjectViewer,
+    subject: &Subject,
     missing: bool,
     params: &Params,
 ) -> Result<Response, ApiError> {
+    let viewer = project_viewer(subject);
     let selector = Selector::parse(missing, params)?;
     let project = present(params, "project")
         .map(ProjectName::from_str)
@@ -60,7 +67,7 @@ pub(super) async fn search(
             missing_owners(&mut conn, viewer, &mut catalog, &roots, &options).await?
         }
         Selector::Binary(binary) => {
-            binary_owners(&mut conn, viewer, &mut catalog, &roots, &options, binary).await?
+            binary_owners(&mut conn, subject, &mut catalog, &roots, &options, binary).await?
         }
         Selector::User(ref login) => {
             principal_owners(
@@ -475,6 +482,15 @@ impl From<OwnerContainer> for Scope {
     }
 }
 
+impl From<OwnerPackage> for Scope {
+    fn from(package: OwnerPackage) -> Self {
+        Self {
+            project: package.project,
+            package: Some(package.package),
+        }
+    }
+}
+
 struct AssignmentFact {
     scope: Scope,
     depth: i32,
@@ -487,13 +503,7 @@ fn split_fact(fact: OwnerFact) -> (Scope, AssignmentFact) {
         AssignmentFact {
             scope: fact.scope.into(),
             depth: fact.development_depth,
-            assignment: Assignment {
-                role: fact.role,
-                party: match fact.principal {
-                    OwnerPrincipal::User(name) => Party::Person(name),
-                    OwnerPrincipal::Group(name) => Party::Group(name),
-                },
-            },
+            assignment: Assignment::new(fact.role, fact.principal),
         },
     )
 }
@@ -746,12 +756,13 @@ async fn missing_owners(
 
 async fn binary_owners(
     conn: &mut PgConnection,
-    viewer: ProjectViewer,
+    subject: &Subject,
     catalog: &mut Catalog,
     roots: &[ProjectName],
     options: &Options,
     binary: &str,
 ) -> Result<Vec<Owner>, ApiError> {
+    let viewer = project_viewer(subject);
     let mut rows = Vec::new();
     let deepest_only = matches!(options.limit, Limit::Deepest);
     let limit = options.binary_limit();
@@ -763,74 +774,68 @@ async fn binary_owners(
         let mut emitted = HashSet::new();
         let mut deepest = None;
         'publication: for project in catalog.expand(conn, root).await? {
-            let mut producers = BTreeMap::<Scope, Vec<AssignmentFact>>::new();
-            // Fetch all roles so a publication with a non-requested role
-            // can still seed linked-project fallback or a bare result.
-            visit_owners(
-                conn,
-                viewer,
-                OwnerTarget::Binary {
-                    project: Some(&project),
-                    name: binary,
-                },
-                &[],
-                development,
-                |fact| {
-                    let (origin, fact) = split_fact(fact);
-                    producers.entry(origin).or_default().push(fact);
-                },
-            )
-            .await?;
-            for (origin, facts) in producers {
-                let Some(package) = origin.package.as_ref() else {
-                    continue;
-                };
-                if is_patchinfo(package) || !checked.insert(origin.clone()) {
-                    continue;
-                }
-                let mut owner = binary_scope(conn, catalog, &origin, roles, facts).await?;
-                if owner.is_none() {
-                    for project in catalog
-                        .expand(conn, &origin.project)
-                        .await?
-                        .into_iter()
-                        .skip(1)
-                    {
-                        let candidate = Scope {
-                            project,
-                            package: Some(package.clone()),
-                        };
-                        if !checked.insert(candidate.clone()) {
-                            continue;
+            let mut candidate_pages = FactPages::default();
+            loop {
+                let mut read = PgOwners
+                    .read_binary_candidates(
+                        conn,
+                        viewer,
+                        binary,
+                        Some(&project),
+                        development,
+                        candidate_pages.request()?,
+                    )
+                    .await
+                    .map_err(ApiError::internal)?;
+                let facts = binary_role_pages(&mut read, roles).await?;
+                let page = read.finish().await.map_err(ApiError::internal)?;
+                for candidate in page.items {
+                    let producer = candidate.producer;
+                    if is_patchinfo(&producer.package) || !checked.insert(producer.package_id) {
+                        continue;
+                    }
+                    let owner = if roles.is_empty() {
+                        Some((
+                            candidate.development.unwrap_or(producer).into(),
+                            Assignees::new(),
+                        ))
+                    } else {
+                        let owner = candidate
+                            .development
+                            .as_ref()
+                            .and_then(|package| published_scope(package, &facts))
+                            .or_else(|| published_scope(&producer, &facts));
+                        if owner.is_some() {
+                            owner
+                        } else {
+                            linked_owner(
+                                conn,
+                                subject,
+                                catalog,
+                                &mut checked,
+                                &producer,
+                                BinaryPolicy {
+                                    roles,
+                                    development,
+                                    deepest_only,
+                                },
+                            )
+                            .await?
                         }
-                        let mut facts = Vec::new();
-                        let target = OwnerTarget::Package {
-                            project: Some(&candidate.project),
-                            name: package,
-                        };
-                        visit_owners(conn, viewer, target, roles, development, |fact| {
-                            facts.push(split_fact(fact).1)
-                        })
-                        .await?;
-                        if let Some(fallback) =
-                            binary_scope(conn, catalog, &candidate, roles, facts).await?
-                        {
-                            owner = Some(fallback);
-                            if !deepest_only {
-                                break;
+                    };
+                    if let Some((scope, assignees)) = owner {
+                        if deepest_only {
+                            deepest = Some(Owner::new(root.as_str(), scope, assignees));
+                        } else if emitted.insert(scope.clone()) {
+                            rows.push(Owner::new(root.as_str(), scope, assignees));
+                            if limit == Some(emitted.len()) {
+                                break 'publication;
                             }
                         }
                     }
                 }
-                if let Some((scope, assignees)) = owner {
-                    if deepest_only {
-                        deepest = Some(Owner::new(root.as_str(), scope, assignees));
-                    } else if emitted.insert(scope.clone()) {
-                        rows.push(Owner::new(root.as_str(), scope, assignees));
-                        if limit == Some(emitted.len()) {
-                            break 'publication;
-                        }
-                    }
+                if !candidate_pages.advance(page.limited)? {
+                    break;
                 }
             }
         }
@@ -843,108 +848,217 @@ fn is_patchinfo(package: &PackageName) -> bool {
     package.as_str() == "_patchinfo" || package.as_str().starts_with("_patchinfo:")
 }
 
-async fn binary_scope(
-    conn: &mut PgConnection,
-    catalog: &Catalog,
-    origin: &Scope,
+type BinaryFacts = HashMap<i64, BTreeMap<Scope, Assignees>>;
+
+async fn binary_role_pages(
+    read: &mut BinaryOwnerRead<'_>,
     roles: &[LocalRole],
-    facts: Vec<AssignmentFact>,
-) -> Result<Option<(Scope, Assignees)>, ApiError> {
-    if roles.is_empty() {
-        // Empty filters ask for producers rather than assignments. Only
-        // return a producer established by a readable publication fact.
-        let scope = facts
-            .iter()
-            .filter(|fact| fact.scope.package.is_some())
-            .max_by_key(|fact| fact.depth)
-            .map_or(origin, |fact| &fact.scope);
-        return Ok(Some((scope.clone(), Assignees::new())));
+) -> Result<BinaryFacts, ApiError> {
+    let mut facts = BinaryFacts::new();
+    if roles.is_empty() || read.candidates().items.is_empty() {
+        return Ok(facts);
     }
-    let depth = facts
-        .iter()
-        .map(|fact| fact.depth)
-        .max()
-        .unwrap_or_default();
-    if depth == 0 {
-        return Ok(select_binary_scope(
-            std::slice::from_ref(origin),
-            roles,
-            facts,
-        ));
-    }
-    // Parent-project assignments in the fact stream do not identify the
-    // immediate development project. Check the actual hop before accepting one.
-    let mut path = vec![origin.clone()];
-    for _ in 0..depth {
-        let Some(previous) = path.last() else { break };
-        let Some((id, package)) = catalog
-            .visible
-            .get(&previous.project)
-            .zip(previous.package.as_ref())
-        else {
-            break;
-        };
-        let Some(package) = PgPackages
-            .get_by_name(conn, *id, package)
+    let mut pages = FactPages::default();
+    loop {
+        let page = read
+            .roles(roles, pages.request()?)
             .await
-            .map_err(ApiError::internal)?
-        else {
-            break;
+            .map_err(ApiError::internal)?;
+        for fact in page.items {
+            facts
+                .entry(fact.package_id)
+                .or_default()
+                .entry(fact.scope.into())
+                .or_default()
+                .insert(Assignment::new(fact.role, fact.principal));
+        }
+        if !pages.advance(page.limited)? {
+            return Ok(facts);
+        }
+    }
+}
+
+fn immediate_scope(
+    project: &ProjectName,
+    package: &PackageName,
+    scopes: &BTreeMap<Scope, Assignees>,
+) -> Option<(Scope, Assignees)> {
+    scopes
+        .iter()
+        .filter(|(scope, _)| {
+            &scope.project == project && scope.package.as_ref().is_none_or(|name| name == package)
+        })
+        .max_by_key(|(scope, _)| scope.package.is_some())
+        .map(|(scope, assignees)| (scope.clone(), assignees.clone()))
+}
+
+fn published_scope(package: &OwnerPackage, facts: &BinaryFacts) -> Option<(Scope, Assignees)> {
+    immediate_scope(
+        &package.project,
+        &package.package,
+        facts.get(&package.package_id)?,
+    )
+}
+
+#[derive(Clone, Copy)]
+struct BinaryPolicy<'a> {
+    roles: &'a [LocalRole],
+    development: Development,
+    deepest_only: bool,
+}
+
+async fn linked_owner(
+    conn: &mut PgConnection,
+    subject: &Subject,
+    catalog: &mut Catalog,
+    checked: &mut HashSet<i64>,
+    producer: &OwnerPackage,
+    policy: BinaryPolicy<'_>,
+) -> Result<Option<(Scope, Assignees)>, ApiError> {
+    let mut owner = None;
+    for project in catalog
+        .expand(conn, &producer.project)
+        .await?
+        .into_iter()
+        .skip(1)
+    {
+        let package = &producer.package;
+        let Some(id) = subject.readable_package(conn, &project, package).await? else {
+            continue;
         };
-        let target = match PgPackages.load_meta(conn, package.id).await {
-            Ok(meta) => meta.fields.devel_package,
-            Err(PackageError::NotFound) => None,
+        if !checked.insert(id) {
+            continue;
+        }
+        let terminal = if policy.development == Development::Follow {
+            linked_development(conn, subject, catalog, &project, package, id).await?
+        } else {
+            None
+        };
+        let mut found = None;
+        if let Some((project, package, id)) = terminal {
+            found = linked_scope(conn, subject, (&project, &package, id), policy.roles).await?;
+        }
+        if found.is_none() {
+            found = linked_scope(conn, subject, (&project, package, id), policy.roles).await?;
+        }
+        if found.is_some() {
+            owner = found;
+            if !policy.deepest_only {
+                break;
+            }
+        }
+    }
+    Ok(owner)
+}
+
+async fn linked_scope(
+    conn: &mut PgConnection,
+    subject: &Subject,
+    package: (&ProjectName, &PackageName, i64),
+    roles: &[LocalRole],
+) -> Result<Option<(Scope, Assignees)>, ApiError> {
+    let (project, name, id) = package;
+    let mut scopes = BTreeMap::<Scope, Assignees>::new();
+    visit_owners(
+        conn,
+        project_viewer(subject),
+        OwnerTarget::Package {
+            project: Some(project),
+            name,
+        },
+        roles,
+        Development::Ignore,
+        |fact| {
+            let (_, fact) = split_fact(fact);
+            scopes
+                .entry(fact.scope)
+                .or_default()
+                .insert(fact.assignment);
+        },
+    )
+    .await?;
+    let owner = immediate_scope(project, name, &scopes);
+    if owner.is_some() && subject.readable_package(conn, project, name).await? != Some(id) {
+        return Ok(None);
+    }
+    Ok(owner)
+}
+
+async fn linked_development(
+    conn: &mut PgConnection,
+    subject: &Subject,
+    catalog: &Catalog,
+    project: &ProjectName,
+    package: &PackageName,
+    id: i64,
+) -> Result<Option<(ProjectName, PackageName, i64)>, ApiError> {
+    // Linked packages are not publication candidates. Walk them independently
+    // under source-read authorization, with the same hop budget as PgOwners.
+    const MAX_HOPS: usize = 64;
+    let mut seen = HashSet::from([id]);
+    let (mut project, mut package, mut id) = (project.clone(), package.clone(), id);
+    for depth in 0..=MAX_HOPS {
+        let target = match PgPackages.load_meta(conn, id).await {
+            Ok(meta) => meta
+                .fields
+                .devel_package
+                .map(|target| (target.project, target.package)),
+            Err(PackageError::NotFound) => return Ok(None),
             Err(error) => return Err(ApiError::internal(error)),
         };
-        let Some(target) = target else { break };
-        path.push(Scope {
-            project: target.project,
-            package: Some(target.package),
-        });
-    }
-    Ok(select_binary_scope(&path, roles, facts))
-}
-
-fn select_binary_scope(
-    path: &[Scope],
-    roles: &[LocalRole],
-    facts: impl IntoIterator<Item = AssignmentFact>,
-) -> Option<(Scope, Assignees)> {
-    let mut best = None;
-    let mut owner: Option<(Scope, Assignees)> = None;
-    for fact in facts {
-        let Some(candidate) = usize::try_from(fact.depth)
-            .ok()
-            .and_then(|depth| path.get(depth))
-        else {
-            continue;
+        let target = match target {
+            Some(target) => Some(target),
+            None => {
+                let Some(&project_id) = catalog.visible.get(&project) else {
+                    return Ok(None);
+                };
+                match PgProjects.load_meta(conn, project_id).await {
+                    Ok(meta) => meta
+                        .fields
+                        .devel_project
+                        .map(|project| (project, package.clone())),
+                    Err(ProjectError::NotFound) => return Ok(None),
+                    Err(error) => return Err(ApiError::internal(error)),
+                }
+            }
         };
-        if !roles.contains(&fact.assignment.role)
-            || candidate.project != fact.scope.project
-            || (fact.scope.package.is_some() && candidate.package != fact.scope.package)
-        {
-            continue;
+        let Some((next_project, next_package)) = target else {
+            return Ok((depth > 0).then_some((project, package, id)));
+        };
+        if depth == MAX_HOPS {
+            break;
         }
-        let rank = (fact.depth, fact.scope.package.is_some());
-        if best.is_none_or(|previous| rank > previous) {
-            best = Some(rank);
-            owner = Some((fact.scope, BTreeSet::from([fact.assignment])));
-        } else if best == Some(rank)
-            && let Some((_, assignees)) = owner.as_mut()
-        {
-            assignees.insert(fact.assignment);
+        let Some(next_id) = subject
+            .readable_package(conn, &next_project, &next_package)
+            .await?
+        else {
+            break;
+        };
+        if !seen.insert(next_id) {
+            break;
         }
+        (project, package, id) = (next_project, next_package, next_id);
     }
-    owner
+    Ok(None)
 }
 
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Assignment {
     role: LocalRole,
     party: Party,
 }
 
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
+impl Assignment {
+    fn new(role: LocalRole, principal: OwnerPrincipal) -> Self {
+        let party = match principal {
+            OwnerPrincipal::User(name) => Party::Person(name),
+            OwnerPrincipal::Group(name) => Party::Group(name),
+        };
+        Self { role, party }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Party {
     Person(Login),
     Group(GroupTitle),
@@ -1019,55 +1133,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn binary_fallback_uses_actual_development_project_not_its_parent() {
-        let origin = Scope {
-            project: "Origin".parse().unwrap(),
-            package: Some("example".parse().unwrap()),
+    fn binary_does_not_use_ownership_from_a_namespace_ancestor() {
+        let project = "Parent:Devel".parse().unwrap();
+        let package = "development".parse().unwrap();
+        let assignments = |user: &str| {
+            Assignees::from([Assignment::new(
+                LocalRole::Maintainer,
+                OwnerPrincipal::User(user.parse().unwrap()),
+            )])
         };
-        let devel = Scope {
-            project: "Parent:Devel".parse().unwrap(),
-            package: Some("development".parse().unwrap()),
-        };
-        let fact = |scope, depth, user: &str| AssignmentFact {
-            scope,
-            depth,
-            assignment: Assignment {
-                role: LocalRole::Maintainer,
-                party: Party::Person(user.parse().unwrap()),
-            },
-        };
-        let ancestor = fact(
-            Scope {
-                project: "Parent".parse().unwrap(),
-                package: None,
-            },
-            1,
-            "ancestor",
-        );
-        let local = fact(origin.clone(), 0, "local");
-        let (scope, _) = select_binary_scope(
-            &[origin.clone(), devel.clone()],
-            DEFAULT_ROLES,
-            [ancestor, local],
-        )
-        .unwrap();
-        assert_eq!(scope, origin);
-
-        let devel_project = Scope {
-            project: devel.project.clone(),
+        let ancestor = Scope {
+            project: "Parent".parse().unwrap(),
             package: None,
         };
-        let (scope, assignees) = select_binary_scope(
-            &[origin, devel],
-            DEFAULT_ROLES,
-            [
-                fact(devel_project.clone(), 1, "first"),
-                fact(devel_project.clone(), 1, "second"),
-                fact(devel_project.clone(), 1, "first"),
-            ],
-        )
-        .unwrap();
+        let mut scopes = BTreeMap::from([(ancestor, assignments("ancestor"))]);
+        assert!(immediate_scope(&project, &package, &scopes).is_none());
+        let devel_project = Scope {
+            project,
+            package: None,
+        };
+        scopes.insert(devel_project.clone(), assignments("local"));
+        let (scope, _) = immediate_scope(&devel_project.project, &package, &scopes).unwrap();
         assert_eq!(scope, devel_project);
-        assert_eq!(assignees.len(), 2);
     }
 }
