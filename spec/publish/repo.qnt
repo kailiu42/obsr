@@ -238,8 +238,9 @@ module publishing {
         // preserve provenance, and GC must not erase a source violation.
         val projectionOk = packages == snapshotPackages(dir) and companions == snapshotCompanions(dir)
         val staged = writeSnapshot(p, i, g, dir)
-        val checked = staged.with("ghost", staged.ghost.with("sourceOk", staged.ghost.sourceOk and projectionOk))
-        setActor(checked, i, a.with("phase", "staged"))
+        val stagedWithProvenance = staged.with("ghost",
+          staged.ghost.with("sourceOk", staged.ghost.sourceOk and projectionOk))
+        setActor(stagedWithProvenance, i, a.with("phase", "staged"))
       } else if (e.kind == "Meta")
         // P4: OBSR-22 generates repository metadata.
         // GC can remove a superseded temporary directory; release the session.
