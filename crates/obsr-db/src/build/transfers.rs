@@ -176,6 +176,18 @@ struct SettlementConditions {
 }
 
 const CONDITIONS_VERSION: u32 = 1;
+const KEY_VERSION: u32 = 2;
+
+fn operation_key(plan: &TransferPlan) -> Result<Vec<u8>, TransferError> {
+    Ok(serde_json::to_vec(&(
+        KEY_VERSION,
+        plan.kind,
+        plan.source_package_id,
+        plan.source_revision_id,
+        &plan.inputs,
+        &plan.targets,
+    ))?)
+}
 
 impl TryFrom<Row> for Transfer {
     type Error = TransferError;
@@ -271,8 +283,9 @@ impl PgTransfers {
         committed_results(&mut *pool.acquire().await?, id).await
     }
 
-    /// Register once per active or committed operation. Abort retains history
-    /// but releases the key for a new plan with refreshed preconditions.
+    /// Deduplicate active and committed operations with the same source inputs
+    /// and target preconditions. Changed target preconditions get a new key;
+    /// abort retains history but frees the key for another registration.
     ///
     /// `database` comes from [`Self::freeze`]. Capture `caller_facts` in the
     /// same preflight snapshot. They are passed to the mandatory settlement
@@ -282,6 +295,7 @@ impl PgTransfers {
     ///
     /// Returns a conflict if the plan differs from the frozen conditions or
     /// conflicts with an existing registration for the same operation.
+    /// Settlement, not registration, rejects stale target preconditions.
     pub async fn register(
         &self,
         pool: &PgPool,
@@ -292,18 +306,7 @@ impl PgTransfers {
         plan.normalize()?;
         let mut tx = pool.begin().await?;
         database.check_plan(&mut tx, &plan).await?;
-        let targets: Vec<_> = plan
-            .targets
-            .iter()
-            .map(|t| (t.repository_id, &t.arch, &t.producer, &t.inputs))
-            .collect();
-        let key = serde_json::to_vec(&(
-            plan.kind,
-            plan.source_package_id,
-            plan.source_revision_id,
-            &plan.inputs,
-            targets,
-        ))?;
+        let key = operation_key(&plan)?;
         let data = serde_json::to_value(&plan)?;
         let conditions = serde_json::to_value(SettlementConditions {
             version: CONDITIONS_VERSION,
@@ -667,4 +670,74 @@ async fn lock(
         sqlx::query!("SELECT id FROM artifact_transfers WHERE id=$1 AND owner=$2 AND attempt=$3 AND lease_until>clock_timestamp()",lease.id,lease.owner,lease.attempt).fetch_optional(&mut **tx).await?.ok_or(Fenced)?;
     }
     Ok(transfer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn operation_key_uses_canonical_plan_except_actor() {
+        let digest = "a".repeat(64).parse::<Sha256>().unwrap();
+        let target = TransferTarget {
+            repository_id: 4,
+            arch: "x86_64".parse().unwrap(),
+            producer: "app".parse().unwrap(),
+            package_id: Some(5),
+            head_id: Some(6),
+            generation: 7,
+            inputs: vec![0],
+            policy_digest: None,
+        };
+        let mut plan = TransferPlan {
+            kind: TransferKind::Release,
+            source_package_id: 1,
+            source_revision_id: 2,
+            actor: "maintainer".parse().unwrap(),
+            inputs: vec![TransferInput {
+                package_id: 1,
+                revision_id: 2,
+                repository_id: 3,
+                arch: target.arch.clone(),
+                producer: target.producer.clone(),
+                generation: 1,
+                files: vec![InputFile {
+                    binary_id: 1,
+                    filename: "app.rpm".parse().unwrap(),
+                    sha256: digest.clone(),
+                }],
+                selection: digest.clone(),
+            }],
+            targets: vec![
+                TransferTarget {
+                    repository_id: 8,
+                    ..target.clone()
+                },
+                target,
+            ],
+        };
+        plan.normalize().unwrap();
+        let key = operation_key(&plan).unwrap();
+
+        let mut retry = plan.clone();
+        retry.actor = "reviewer".parse().unwrap();
+        retry.targets.reverse();
+        retry.normalize().unwrap();
+        assert_eq!(operation_key(&retry).unwrap(), key);
+
+        let assert_changes_key = |field: &str, change: fn(&mut TransferPlan)| {
+            let mut changed = plan.clone();
+            change(&mut changed);
+            assert_ne!(operation_key(&changed).unwrap(), key, "{field}");
+        };
+        assert_changes_key("kind", |p| p.kind = TransferKind::Aggregate);
+        assert_changes_key("source package", |p| p.source_package_id += 1);
+        assert_changes_key("source revision", |p| p.source_revision_id += 1);
+        assert_changes_key("source inputs", |p| p.inputs[0].generation += 1);
+        assert_changes_key("target package", |p| p.targets[0].package_id = Some(9));
+        assert_changes_key("target HEAD", |p| p.targets[0].head_id = None);
+        assert_changes_key("target generation", |p| p.targets[0].generation += 1);
+        plan.targets[0].policy_digest = Some(digest);
+        assert_ne!(operation_key(&plan).unwrap(), key, "target policy");
+    }
 }
