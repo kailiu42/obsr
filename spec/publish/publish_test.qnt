@@ -154,9 +154,11 @@ module publish_test {
   }
   run withdrawnSourceLeavesNoCompanionTest = {
     val t = replay(TLC, orphanCompanion.concat(seqFor(2, ["Meta", "SignMeta", "Seal", "Switch", "Flip"])))
+    val original = t.last.pub.snapshots.get(1)
     val dir = t.last.pub.snapshots.get(t.last.pub.current)
     assert(good(t) and dir.committed and dir.withdrawals == Set(2)
-      and dir.packages == Set() and dir.companions == Set())
+      and snapshotPackages(original) == Set(2) and snapshotCompanions(original) == Set(2)
+      and snapshotPackages(dir) == Set() and snapshotCompanions(dir) == Set())
   }
   run unpublishClearsWithdrawalsAndFencesStaleSwitchTest = {
     val t = replay(TLC, withdrawalAck.concat(sealAt(1)).append(at("Unpublish", 2))

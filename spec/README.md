@@ -517,18 +517,37 @@ bound (`< MAX_GEN`) is checked on successors, never a guard on `Begin`.
 
 The following reductions preserve the reads of every action:
 
-* Rename the two job IDs by first successful import. Publication uses
-  only membership, subset and cardinality; actor IDs are independent.
-  `Redeliver` ignores the caller. Both publishers otherwise remain
-  distinct, including their local phases after `LockLoss`.
+* Explore both import orders: job ID 2 carries a detached companion,
+  so job IDs are not interchangeable. `Redeliver` ignores the caller;
+  both publishers remain distinct after `LockLoss`.
 * Keep PG, `current`, and all directories of building actors, even
   superseded ones. `Stage` uses the fresh generation from `Begin`;
   `Meta`, `SignMeta` and `Seal` must see whether GC removed their
   directory. `Switch` can reference only its own sealed generation,
   and `Flip`/`RecoverPub` read PG. No action can reintroduce an omitted
   name: generations increase, and even a delayed `Stage` has reserved
-  its name in the retained footprint. After the build phase, cached
-  inputs, withdrawals, generation and target are dead; only the phase is read.
+  its name in the retained footprint. After the build phase, the
+  representative needs only the actor phase: normal `Flip` reads PG,
+  not the actor's cached target.
+* Derive packages and companions from each directory's provenance.
+  `Stage` checks the actual projected contents against that provenance
+  before recording `sourceOk`; the orphan-companion mutant still fails
+  that check. Keep policy and projection/commit flags for directories
+  that can still switch or serve: `Switch` fences on policy and projection
+  completeness, and PG and `current` must point to committed directories.
+  A superseded, unreferenced build can no longer pass the CAS or become
+  served. Its remaining steps only need its presence, owner, seal and
+  grace; `Seal` copies the provenance without changing it.
+* Compact older live generation names in increasing order. Keep zero
+  and the actual PG row generation unchanged, including the generation
+  used by the rank and by `Begin`. The renaming is injective over the
+  footprint and the monotonicity floor, so lookup, equality, ordering,
+  and fenced-write checks agree. Each new `Begin` still allocates above
+  all live names; a new `Stage` uses the actor's retained reservation.
+  GC's directory argument follows the renaming; no other event names a
+  directory directly. `retainedFrameCase` compares enabled events and
+  projected successors for current and superseded builds, including
+  missing directories at `Begin` and both grace values.
 * A discarded directory is never written again except for its timer
   and deletion. `Tick` updates each retained timer independently. A
   `GC` of a discarded directory stutters on the representative;
@@ -647,7 +666,7 @@ minutes, with 110 for TLC.
 
 #### TLC measurements
 
-All six TLC jobs passed in the [nightly run at `41a7f8d`](https://github.com/kailiu42/obsr/actions/runs/49136471260).
+Historical baseline: all six TLC jobs passed in the [nightly run at `41a7f8d`](https://github.com/kailiu42/obsr/actions/runs/49136471260).
 Counts and proof times exclude observation searches. The TLC step includes
 compilation and searches; the job also includes runner setup and teardown.
 
@@ -662,6 +681,12 @@ compilation and searches; the job also includes runner setup and teardown.
 
 All safety searches found their witnesses: `handover`, `discarded`,
 `deferredSigned`, `deferredExhausted`, `fenced` and `interruptedFlip`.
+
+Before compacting the publication state, the [runner calibration at
+`03c20a18`](https://github.com/kailiu42/obsr/actions/runs/49708249492/job/153122317236)
+reached 334,588,677 generated and 64,659,010 distinct states, with
+6,348,773 still queued, before the 170-minute step timeout. The proof
+did not complete and neither observation search ran.
 
 #### Running the passes
 

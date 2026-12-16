@@ -14,8 +14,7 @@ module publishing {
   }
   type Snapshot = {
     owner: int, inputs: Set[int], withdrawals: Set[int], policy: int,
-    packages: Set[int], companions: Set[int], sealed: bool,
-    projected: bool, committed: bool, grace: int
+    sealed: bool, projected: bool, committed: bool, grace: int
   }
   type PubGhost = {
     sealedOk: bool, sourceOk: bool, fenceOk: bool, gcOk: bool,
@@ -48,6 +47,9 @@ module publishing {
   pure def requested(p: PubState): int = p.inputs.size()
   pure def withdrawn(p: PubState): bool = p.unpublished
   pure def converged(p: PubState): bool = p.current == p.pg
+  pure def snapshotPackages(s: Snapshot): Set[int] = s.inputs.exclude(s.withdrawals)
+  // Input 2 represents the package with a required detached companion.
+  pure def snapshotCompanions(s: Snapshot): Set[int] = snapshotPackages(s).intersect(Set(2))
   pure def linked(p: PubState, g: int): bool =
     if (p.snapshots.keys().contains(g)) p.snapshots.get(g).sealed else false
   pure def committed(p: PubState, g: int): bool =
@@ -116,8 +118,7 @@ module publishing {
     val signed = not(s.sealed) or p.actors.get(i).phase == "signed"
     val sourced = if (hasDirectory) {
       val old = p.snapshots.get(g)
-      s.inputs == old.inputs and s.withdrawals == old.withdrawals and s.policy == old.policy and
-        s.packages == old.packages and s.companions == old.companions
+      s.inputs == old.inputs and s.withdrawals == old.withdrawals and s.policy == old.policy
     } else freshInputs(p, s) and freshPolicy(p, s)
     {
       ...p, snapshots: p.snapshots.put(g, s),
@@ -227,14 +228,18 @@ module publishing {
         // P3: stage in this generation's unique temporary directory.
         // Generation models generation+nonce without PITR in this protocol.
         val packages = p.inputs.exclude(p.withdrawals)
-        // Input 2 represents a package plus its required detached companion.
         val companionSources = if (c.bugs.contains("withdraw_keeps_companion")) p.inputs else packages
-        val staged = writeSnapshot(p, i, g, {
+        val companions = companionSources.intersect(Set(2))
+        val dir = {
           owner: i, inputs: p.inputs, withdrawals: p.withdrawals, policy: p.policy,
-          packages: packages, companions: companionSources.intersect(Set(2)),
           sealed: false, projected: false, committed: false, grace: GRACE_TICKS
-        })
-        setActor(staged, i, a.with("phase", "staged"))
+        }
+        // Check the concrete projection before discarding it. Later writes
+        // preserve provenance, and GC must not erase a source violation.
+        val projectionOk = packages == snapshotPackages(dir) and companions == snapshotCompanions(dir)
+        val staged = writeSnapshot(p, i, g, dir)
+        val checked = staged.with("ghost", staged.ghost.with("sourceOk", staged.ghost.sourceOk and projectionOk))
+        setActor(checked, i, a.with("phase", "staged"))
       } else if (e.kind == "Meta")
         // P4: OBSR-22 generates repository metadata.
         // GC can remove a superseded temporary directory; release the session.
@@ -327,8 +332,7 @@ module publishing {
   pure def ps2Pub(p: PubState): bool = p.ghost.sourceOk and p.snapshots.keys().forall(g => {
     val s = p.snapshots.get(g)
     s.inputs.subseteq(p.inputs) and s.withdrawals.subseteq(s.inputs) and
-      (not(s.projected) or s.sealed) and
-      s.packages == s.inputs.exclude(s.withdrawals) and s.companions == s.packages.intersect(Set(2))
+      (not(s.projected) or s.sealed)
   })
   pure def ps4(p: PubState): bool = p.ghost.fenceOk
   pure def ps5(p: PubState): bool = p.ghost.gcOk
