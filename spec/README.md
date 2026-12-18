@@ -518,8 +518,20 @@ bound (`< MAX_GEN`) is checked on successors, never a guard on `Begin`.
 The following reductions preserve the reads of every action:
 
 * Explore both import orders: job ID 2 carries a detached companion,
-  so job IDs are not interchangeable. `Redeliver` ignores the caller;
-  both publishers remain distinct after `LockLoss`.
+  so input IDs, withdrawals and directory provenance are not renamed.
+* Merge states that differ only by exchanging the two publisher IDs.
+  The representative chooses an orientation by lock owner, `Begin`
+  owner, actor records, then newest retained directory owner. The
+  exchange renames actor keys and every publisher owner together and
+  fixes zero. Each publisher event has its exchanged counterpart;
+  global controls ignore the caller and keep their arguments. In
+  particular, both publishers can still act after `LockLoss`: a stale
+  publisher need not hold the lock to attempt a fenced write.
+  Guards, writes, safety and shape commute with this exchange. Rank
+  sums over both publishers and the witness set is renamed as a unit;
+  neither observation depends on particular IDs. This is a state
+  reduction for the induction pass, not a fairness assumption about
+  alternating or interchangeable concrete actions.
 * Keep PG, `current`, and all directories of building actors, even
   superseded ones. `Stage` uses the fresh generation from `Begin`;
   `Meta`, `SignMeta` and `Seal` must see whether GC removed their
@@ -544,10 +556,13 @@ The following reductions preserve the reads of every action:
   footprint and the monotonicity floor, so lookup, equality, ordering,
   and fenced-write checks agree. Each new `Begin` still allocates above
   all live names; a new `Stage` uses the actor's retained reservation.
-  GC's directory argument follows the renaming; no other event names a
-  directory directly. `retainedFrameCase` compares enabled events and
-  projected successors for current and superseded builds, including
-  missing directories at `Begin` and both grace values.
+  GC's directory argument follows the generation renaming independently
+  of its publisher argument; no other event names a directory directly.
+  `retainedFrameCase` compares enabled events and projected successors
+  for current and superseded builds, including missing directories at
+  `Begin` and both grace values. `publisherReplicaSymmetryTest` compares
+  guards and real writes under replica exchange, including a stale
+  switch, GC, an interrupted flip, policy changes and withdrawals.
 * A discarded directory is never written again except for its timer
   and deletion. `Tick` updates each retained timer independently. A
   `GC` of a discarded directory stutters on the representative;
@@ -685,6 +700,21 @@ compilation and searches; the job also includes runner setup and teardown.
 
 All safety searches found their witnesses: `handover`, `discarded`,
 `deferredSigned`, `deferredExhausted`, `fenced` and `interruptedFlip`.
+
+These publication safety figures predate replica symmetry. With the
+same compacted model and 110-minute limit, the
+[nightly run at `2939e98e`](https://github.com/kailiu42/obsr/actions/runs/50009135999/job/154154229359)
+timed out at 26,584,050 distinct states with 409,907 still queued, before
+the observation searches. The timeout was not a property violation.
+
+A local comparison used Temurin 21.0.13.1+2, four TLC workers and
+an 8 GiB heap. To isolate representative cost, both runs expanded only
+states with PG generation below 3 and excluded disruptions other
+than `LockLoss` (crashes were still allowed). Replica symmetry reduced
+the completed search from 439,676 generated / 100,845 distinct states
+in 27 seconds to 219,979 / 50,453 in 15 seconds. Both runs found `fenced`
+and `interruptedFlip`. These bounds are only for calibration; nightly
+still checks the full model.
 
 Before compacting the publication state, the [runner calibration at
 `03c20a18`](https://github.com/kailiu42/obsr/actions/runs/49708249492/job/153122317236)
