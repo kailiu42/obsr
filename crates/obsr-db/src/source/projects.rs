@@ -48,7 +48,7 @@ pub enum ProjectViewer {
     Admin,
 }
 
-/// Number of projects requested per page, from 1 through 500.
+/// Number of items requested per page, from 1 through 500.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PageLimit(u16);
 
@@ -60,6 +60,10 @@ impl PageLimit {
     #[must_use]
     pub fn new(limit: u16) -> Option<Self> {
         (1..=Self::MAX).contains(&limit).then_some(Self(limit))
+    }
+
+    pub(super) fn get(self) -> u16 {
+        self.0
     }
 }
 

@@ -147,6 +147,10 @@ fn api_defaults_keep_separate_domains_and_enable_probes() {
         [anonymous.per_second, anonymous.burst].map(NonZeroU32::get),
         [10, 50]
     );
+    let owner_search = config.api.owner_search;
+    assert_eq!(owner_search.max_fact_rows.get(), 50_000);
+    assert_eq!(owner_search.max_projects.get(), 1_000);
+    assert_eq!(owner_search.max_package_lookups.get(), 2_000);
     assert_eq!(
         config.oidc.identity_cache_ttl.as_std(),
         Duration::from_secs(60)
@@ -200,6 +204,35 @@ fn api_limits_require_positive_values_and_complete_quotas() {
                 &format!("api.rate_limit.{bucket}.{field}"),
             );
         }
+    }
+}
+
+#[test]
+fn api_owner_search_overrides_only_supplied_limits() {
+    let (_file, options) = write_config(&format!(
+        "{DATABASE}{REDIS}{SINGLE}{OIDC}api:\n  owner_search: {{max_projects: 5}}\n"
+    ));
+    let config = load::<ApiConfig>(&options).expect("load partial owner search limits");
+    let limits = config.api.owner_search;
+    assert_eq!(limits.max_fact_rows.get(), 50_000);
+    assert_eq!(limits.max_projects.get(), 5);
+    assert_eq!(limits.max_package_lookups.get(), 2_000);
+}
+
+#[test]
+fn api_owner_search_rejects_zero_and_unknown_limits() {
+    let base = format!("{DATABASE}{REDIS}{SINGLE}{OIDC}api:\n  owner_search:\n");
+    for (field, value) in [
+        ("max_fact_rows", 0),
+        ("max_projects", 0),
+        ("max_package_lookups", 0),
+        ("max_rows", 1),
+    ] {
+        let yaml = format!("{base}    {field}: {value}\n");
+        assert_failure(
+            check_yaml(Component::Api, &yaml),
+            &format!("api.owner_search.{field}"),
+        );
     }
 }
 

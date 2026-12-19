@@ -8,6 +8,7 @@ use time::OffsetDateTime;
 
 use super::Visibility;
 use super::meta::{self, MetaError, PackageMetaChildren};
+use super::projects::PageLimit;
 use super::references::{self, DevelReferrer, PackageRef};
 use crate::error::constraint;
 
@@ -51,6 +52,15 @@ pub struct PackageSummary {
     pub name: PackageName,
     /// Display title, which may be empty.
     pub title: String,
+}
+
+/// A page of live package names in bytewise order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageNamePage {
+    /// Live names within the requested project.
+    pub items: Vec<PackageName>,
+    /// Last returned name if another name exists, otherwise `None`.
+    pub next_after: Option<PackageName>,
 }
 
 /// Named external reference to the package used for development.
@@ -165,6 +175,23 @@ pub trait PackageRepository: Sync {
         project_id: i64,
         visibility: Visibility,
     ) -> impl Future<Output = Result<Vec<Package>, PackageError>> + Send;
+
+    /// Lists one page of live package names in a live project, in bytewise order.
+    ///
+    /// Reads at most `limit + 1` rows. The cursor is an exclusive lower bound,
+    /// even if the cursor name no longer exists. Missing or archived projects
+    /// return an empty page. The caller is responsible for checking project access.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the query fails or a returned package name is invalid.
+    fn list_live_names_page(
+        &self,
+        conn: &mut PgConnection,
+        project_id: i64,
+        after: Option<&PackageName>,
+        limit: PageLimit,
+    ) -> impl Future<Output = Result<PackageNamePage, PackageError>> + Send;
 
     /// Lists live packages by name and then by ID within a live project.
     ///
@@ -326,6 +353,41 @@ impl PackageRepository for PgPackages {
         .into_iter()
         .map(|row| Ok(row.try_into()?))
         .collect()
+    }
+
+    async fn list_live_names_page(
+        &self,
+        conn: &mut PgConnection,
+        project_id: i64,
+        after: Option<&PackageName>,
+        limit: PageLimit,
+    ) -> Result<PackageNamePage, PackageError> {
+        let limit = limit.get();
+        let mut rows = sqlx::query!(
+            "SELECT p.name FROM packages p
+             JOIN projects j ON j.id = p.project_id
+             WHERE p.project_id = $1 AND p.deleted_at IS NULL AND j.deleted_at IS NULL
+               AND ($2::text IS NULL OR p.name > $2)
+             ORDER BY p.name LIMIT $3",
+            project_id,
+            after.map(PackageName::as_str),
+            i64::from(limit) + 1,
+        )
+        .fetch_all(conn)
+        .await?;
+
+        let has_more = rows.len() > usize::from(limit);
+        rows.truncate(usize::from(limit));
+        let items = rows
+            .into_iter()
+            .map(|row| row.name.try_into())
+            .collect::<Result<Vec<_>, NameError>>()?;
+        let next_after = if has_more {
+            items.last().cloned()
+        } else {
+            None
+        };
+        Ok(PackageNamePage { items, next_after })
     }
 
     async fn list_summaries(

@@ -114,6 +114,15 @@
           "minimum": 1,
           "type": "integer"
         },
+        "owner_search": {
+          "$ref": "#/$defs/OwnerSearchLimits",
+          "default": {
+            "max_fact_rows": 50000,
+            "max_package_lookups": 2000,
+            "max_projects": 1000
+          },
+          "description": "Per-request limits for owner searches."
+        },
         "rate_limit": {
           "$ref": "#/$defs/RateLimitConfig",
           "default": {
@@ -415,6 +424,34 @@
         }
       ]
     },
+    "OwnerSearchLimits": {
+      "additionalProperties": false,
+      "description": "Work limits for a single owner or missing-owner search request.",
+      "properties": {
+        "max_fact_rows": {
+          "default": 50000,
+          "description": "Maximum owner, missing-owner, binary candidate and role rows, and live package names read.",
+          "format": "uint32",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "max_package_lookups": {
+          "default": 2000,
+          "description": "Maximum package existence and source-read checks, and package or project metadata\nlookups during linked development traversal.",
+          "format": "uint32",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "max_projects": {
+          "default": 1000,
+          "description": "Maximum project expansion results, counting repeats and cached results.",
+          "format": "uint32",
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
     "PrivateFileSecret": {
       "description": "Sensitive text loaded from a file that grants no permissions to other users.\n\n[`crate::load`] enforces the file requirement and permissions. Debug and\ndisplay representations never reveal the value.",
       "type": "string"
@@ -693,6 +730,11 @@
       "default": {
         "listen": "0.0.0.0:8080",
         "max_body_size": 16777216,
+        "owner_search": {
+          "max_fact_rows": 50000,
+          "max_package_lookups": 2000,
+          "max_projects": 1000
+        },
         "rate_limit": {
           "anonymous": {
             "burst": 50,

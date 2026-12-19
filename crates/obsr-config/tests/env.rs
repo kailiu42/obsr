@@ -173,6 +173,7 @@ fn api_request_guard_settings_accept_environment_overrides() {
             ("OBSR__API__TRUSTED_PROXIES", r#"[10.0.0.0/8, "fd00::/8"]"#),
             ("OBSR__API__RATE_LIMIT__ENABLED", "false"),
             ("OBSR__API__MAX_BODY_SIZE", "1048576"),
+            ("OBSR__API__OWNER_SEARCH__MAX_PACKAGE_LOOKUPS", "7"),
             ("OBSR__OIDC__IDENTITY_CACHE_TTL", "5m"),
         ],
     )
@@ -182,6 +183,7 @@ fn api_request_guard_settings_accept_environment_overrides() {
     assert_eq!(config.api.trusted_proxies, expected);
     assert!(!config.api.rate_limit.enabled);
     assert_eq!(config.api.max_body_size.get(), 1_048_576);
+    assert_eq!(config.api.owner_search.max_package_lookups.get(), 7);
     assert_eq!(
         config.oidc.identity_cache_ttl.as_std(),
         Duration::from_secs(300)

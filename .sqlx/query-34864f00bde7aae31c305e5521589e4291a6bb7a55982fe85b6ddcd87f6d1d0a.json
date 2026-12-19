@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT p.name FROM packages p\n             JOIN projects j ON j.id = p.project_id\n             WHERE p.project_id = $1 AND p.deleted_at IS NULL AND j.deleted_at IS NULL\n               AND ($2::text IS NULL OR p.name > $2)\n             ORDER BY p.name LIMIT $3",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "packages",
+            "name": "name"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "34864f00bde7aae31c305e5521589e4291a6bb7a55982fe85b6ddcd87f6d1d0a"
+}
