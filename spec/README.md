@@ -666,8 +666,10 @@ nightly `quint-tlc` job: one per dispatch property and one per publish
 property and component. The default is 60 minutes per job, including 50
 for TLC. For publish jobs over 40 minutes, round 1.5 times the measured
 job duration up to 15-minute increments and reserve 10 minutes for setup
-and log upload. Record overrides in `verify-nightly.yml` (180 minutes
-maximum); runs over 120 minutes require model reduction instead.
+and log upload. If a new measurement would lower an existing override,
+keep the existing budget to allow for runner throughput variation. Record
+overrides in `verify-nightly.yml` (180 minutes maximum); runs over 120
+minutes require model reduction instead.
 A TLC timeout is inconclusive: it provides neither a proof nor a
 counterexample.
 
@@ -677,15 +679,18 @@ for the full budget. Concrete safety including view preservation took
 106:49. The [runner calibration at `e94f62d`](https://github.com/kailiu42/obsr/actions/runs/49127774674)
 completed signing liveness in 38:50 and signing safety in 77:57.
 Both signing and publication safety use a 120-minute job limit with
-110 minutes for TLC. The publication safety job took 73:30 after
-compaction; 1.5 times that duration rounds up to 120 minutes.
+110 minutes for TLC. The earlier 73:30 publication safety measurement
+rounded up to 120 minutes after applying the 1.5 multiplier. The faster
+post-symmetry measurement would round up to 90 minutes; the existing
+120-minute budget remains in place.
 
 #### TLC measurements
 
 Dispatch measurements are from the [run at `41a7f8d`](https://github.com/kailiu42/obsr/actions/runs/49136471260).
-All four publish TLC jobs passed in the [runner calibration at `c3cd4c36`](https://github.com/kailiu42/obsr/actions/runs/49770896058).
-The table lists nightly limits, not the temporary 180 / 170 publication
-safety limit used for that calibration.
+Publish measurements are from the [runner calibration at `c3cd4c36`](https://github.com/kailiu42/obsr/actions/runs/49770896058),
+except `publish/safety/pub`, which is from the
+[nightly job at `05d09382`](https://github.com/kailiu42/obsr/actions/runs/50461595723/job/155702343836).
+The table lists nightly limits.
 Counts and proof times exclude observation searches. The TLC step includes
 compilation and searches; the job also includes runner setup and teardown.
 
@@ -694,18 +699,26 @@ compilation and searches; the job also includes runner setup and teardown.
 | `dispatch/safety` | 248,402 | 186,316 | 7.352 | 00:22 | 00:40 | 60 / 50 |
 | `dispatch/liveness` | 53,220 | 6,320 | 2.438 | 00:12 | 00:40 | 60 / 50 |
 | `publish/safety/sign` | 153,064,438 | 16,585,107 | 3694.355 | 62:20 | 63:04 | 120 / 110 |
-| `publish/safety/pub` | 159,201,823 | 29,676,074 | 4351.625 | 72:59 | 73:30 | 120 / 110 |
+| `publish/safety/pub` | 79,603,579 | 14,839,042 | 2950.819 | 49:43 | 50:02 | 120 / 110 |
 | `publish/liveness/pub` | 681,664 | 113,614 | 3.446 | 00:25 | 01:03 | 60 / 50 |
 | `publish/liveness/sign` | 13,095,594 | 1,294,967 | 508.788 | 08:52 | 09:32 | 60 / 50 |
 
 All safety searches found their witnesses: `handover`, `discarded`,
 `deferredSigned`, `deferredExhausted`, `fenced` and `interruptedFlip`.
 
-These publication safety figures predate replica symmetry. With the
-same compacted model and 110-minute limit, the
-[nightly run at `2939e98e`](https://github.com/kailiu42/obsr/actions/runs/50009135999/job/154154229359)
-timed out at 26,584,050 distinct states with 409,907 still queued, before
-the observation searches. The timeout was not a property violation.
+The two nightly timeouts at `2939e98e` both predate replica symmetry:
+[run 50009135999](https://github.com/kailiu42/obsr/actions/runs/50009135999/job/154154229359)
+had 26,584,050 distinct states and 409,907 queued;
+[run 50253500822](https://github.com/kailiu42/obsr/actions/runs/50253500822/job/154994579230)
+had 26,760,561 distinct states and 401,528 queued. Neither reached the
+observation searches or reported a property violation.
+
+After replica symmetry, the nightly proof completed with an empty queue
+and no violation, and the observation searches reached both `fenced` and
+`interruptedFlip`. The GitHub-hosted Ubuntu 24.04 runner used Linux
+`7.0.0-1020-azure` (amd64), Eclipse Adoptium JVM `21.0.13.1`, four TLC
+workers and an 8 GiB heap. The first full progress interval generated
+1,803,131 states per minute.
 
 A local comparison used Temurin 21.0.13.1+2, four TLC workers and
 an 8 GiB heap. To isolate representative cost, both runs expanded only
