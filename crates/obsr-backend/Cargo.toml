@@ -16,6 +16,8 @@ testing = [
     "dep:serde",
     "dep:tempfile",
     "dep:tokio-stream",
+    "tokio/io-util",
+    "tokio/process",
     "tonic/router",
     "tonic/server",
 ]
@@ -45,7 +47,7 @@ tracing.workspace = true
 anyhow.workspace = true
 obsr-db = { workspace = true, features = ["testing"] }
 obsr-source = { workspace = true, features = ["testing"] }
-obsr-storage-client = { workspace = true, features = ["sign-testing"] }
+obsr-storage-client = { workspace = true, features = ["sign-rpm", "sign-testing"] }
 redis.workspace = true
 tempfile.workspace = true
 time.workspace = true

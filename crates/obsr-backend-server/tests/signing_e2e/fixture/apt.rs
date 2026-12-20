@@ -19,7 +19,8 @@ use serde_json::json;
 use sha2::{Digest as _, Sha256};
 use tower::ServiceExt as _;
 
-use super::{ARCH, Fixture, PROJECT, REPO, hex};
+use super::{ARCH, Fixture, PROJECT, REPO};
+use crate::build_fixture::hex;
 
 enum DebianPolicy<'a> {
     Unrestricted,
@@ -62,24 +63,26 @@ impl Fixture {
         files: &[(&str, &[u8])],
         policy: DebianPolicy<'_>,
     ) -> Result<()> {
-        let leader = self.scheduling_leadership().await?;
-        let job = self.commit_build(files, false, &leader, None).await?;
+        let leader = self.build.scheduling_leadership().await?;
+        let job = self.build.commit(files, false, &leader, None).await?;
         self.import(job).await?;
         let shard = self.mark_debian_ready(&leader, policy).await?;
         let publisher = Publisher::new(
             self.db.db().clone(),
-            PublishArea::open(&self.repo_root())?,
+            PublishArea::open(self.build.root())?,
             client.clone(),
             "/bin/false".into(),
             shard,
         );
-        publisher.publish(self.target.repository_id, None).await
+        publisher
+            .publish(self.build.target.repository_id, None)
+            .await
     }
 
     // Model the scheduler's finished checkpoint over the imported build and actual key.
     async fn mark_debian_ready(&self, leader: &Leadership, rules: DebianPolicy<'_>) -> Result<i64> {
         let db = self.db.db();
-        let arch = &self.target.arch;
+        let arch = &self.build.target.arch;
         let mut tx = db.pool().begin().await?;
         let project = PgProjects
             .get_by_name(&mut tx, &PROJECT.parse()?)
@@ -90,7 +93,9 @@ impl Fixture {
             .resolve(&mut tx, &project.name)
             .await?
             .context("fixture signing key")?;
-        let generation = PgBinaries.full_generation(&mut tx, &self.target).await?;
+        let generation = PgBinaries
+            .full_generation(&mut tx, &self.build.target)
+            .await?;
         let publishfilter = match rules {
             DebianPolicy::PublishFilter(pattern) => json!([pattern.as_bytes()]),
             _ => json!([]),
@@ -137,7 +142,7 @@ impl Fixture {
                     arch: arch.clone(),
                     epoch: leader.epoch(),
                 },
-                &self.target,
+                &self.build.target,
                 &PrpaStateUpdate {
                     state: RepoStateCode::Finished,
                     details: None,
@@ -145,7 +150,7 @@ impl Fixture {
                     packstatus: PackStatusSnapshot {
                         format: 1,
                         packages: BTreeMap::from([(
-                            self.package.clone(),
+                            self.build.package.clone(),
                             PackageStatus {
                                 code: PackageCode::Succeeded,
                                 details: None,

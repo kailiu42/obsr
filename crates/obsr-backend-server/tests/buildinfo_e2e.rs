@@ -4,7 +4,6 @@ use std::future::pending;
 use std::num::NonZeroU32;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::Result;
 use obsr_config::components::BuildInfoAuthConfig;
@@ -33,17 +32,19 @@ use tonic::metadata::{Ascii, MetadataValue};
 use tonic::transport::Endpoint;
 use tonic::{Code, Request};
 
-#[path = "signing_e2e/fixture/token_review.rs"]
+#[path = "support/server.rs"]
+mod fixture_server;
+#[path = "support/token_review.rs"]
 mod token_review;
 
-use token_review::{ADMIN_ACCOUNT, Server, TokenReview};
+use fixture_server::{DEADLINE, Server};
+use token_review::{ADMIN_ACCOUNT, TokenReview};
 
 const AUDIENCE: &str = "obsr-buildinfo";
 const PROJECT: &str = "Test:BuildInfo";
 const REPO: &str = "standard";
 const ARCH: &str = "x86_64";
 const SPEC: &[u8] = b"Name: test\nVersion: 1\nRelease: 1\nSummary: Test\nLicense: MIT\n";
-const DEADLINE: Duration = Duration::from_secs(20);
 
 #[tokio::test]
 async fn standby_rpc_authenticates_callers_and_limits_messages() -> Result<()> {

@@ -12,9 +12,11 @@ use obsr_db::storage::{
 use obsr_source::testing::TestSrcstore;
 
 mod buildinfo;
+mod release;
 mod repo_shard;
 
 pub use buildinfo::{BuildInfoCall, TestBuildInfoServer};
+pub use release::{ReleasePause, ReleaseScenario, ReleaseTarget, TestRelease, TestReleaseError};
 pub use repo_shard::TestRepoShard;
 
 const TEST_REPO_SHARD_NAME: &str = "test-repo";
