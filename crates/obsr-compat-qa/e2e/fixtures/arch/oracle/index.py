@@ -73,7 +73,8 @@ def check_pkginfo(pkg, desc):
     for line in raw.splitlines():
         if line and not line.startswith("#"):
             key, value = line.split(" = ", 1)
-            package.setdefault(key, []).append(value)
+            # repo-add ignores horizontal whitespace following the '=' delimiter.
+            package.setdefault(key, []).append(value.lstrip(" \t"))
     for tag, key in (
         ("%NAME%", "pkgname"),
         ("%BASE%", "pkgbase"),
