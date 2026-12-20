@@ -130,6 +130,16 @@ impl<'pool> PkgRef<'pool> {
         self.native().build_id()
     }
 
+    /// Source name from the binary header, or the binary name if absent.
+    ///
+    /// Unlike [`Self::obs_producer`], this identity does not use the OBS catalog.
+    pub fn source_name(self) -> &'pool str {
+        self.native()
+            .source()
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| self.name())
+    }
+
     /// OBS build producer from the snapshot, separate from the physical source header.
     pub fn obs_producer(self) -> Option<&'pool str> {
         self.native().obs_producer()
