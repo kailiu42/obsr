@@ -22,15 +22,15 @@ const MAX_GENERATION_BYTES: u64 = 20;
 struct SolvEntry {
     name: FileName,
     id: String,
-    arch_producer: Option<MultibuildName>,
+    producer: Option<MultibuildName>,
 }
 
 impl From<FullBinary> for SolvEntry {
     fn from(entry: FullBinary) -> Self {
-        let arch_producer = match entry.binary.package {
+        let producer = match entry.binary.package {
             Producer::Package(package)
                 if binary_suffix(entry.name.as_str())
-                    .is_some_and(|(_, suffix)| is_arch_package(suffix)) =>
+                    .is_some_and(|(_, suffix)| is_arch_package(suffix) || suffix == "apk") =>
             {
                 Some(package)
             }
@@ -39,7 +39,7 @@ impl From<FullBinary> for SolvEntry {
         Self {
             name: entry.name,
             id: entry.binary.id.to_string(),
-            arch_producer,
+            producer,
         }
     }
 }
@@ -275,7 +275,7 @@ fn update_solv(old: Option<Vec<u8>>, path: PathBuf, entries: Vec<SolvEntry>) -> 
         .collect();
     let producers: HashMap<_, _> = entries
         .iter()
-        .filter_map(|entry| Some((entry.id.as_str(), entry.arch_producer.as_ref()?.as_str())))
+        .filter_map(|entry| Some((entry.id.as_str(), entry.producer.as_ref()?.as_str())))
         .collect();
     let mut pool = Pool::new();
     if let Some(old) = old {
@@ -359,7 +359,7 @@ mod tests {
             vec![SolvEntry {
                 name: "keep.rpm".parse().expect("valid full name"),
                 id: "10".into(),
-                arch_producer: None,
+                producer: None,
             }],
         )
         .expect("reuse cached metadata instead of reopening the unchanged binary");
@@ -394,5 +394,45 @@ mod tests {
             .repo_from_solv(REPOSITORY, &bytes)
             .expect("load rebuilt empty repository");
         assert!(pool.packages(repo).next().is_none());
+    }
+
+    #[test]
+    fn alpine_full_cache_keeps_header_origin_and_exact_producer_after_rebuild() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let apk = include_bytes!("../../../obsr-solv/difftest/corpus/busybox-binsh-1.37.0-r24.apk");
+        std::fs::write(directory.path().join("busybox-binsh.apk"), apk)?;
+        let entries = || -> Result<Vec<SolvEntry>> {
+            Ok(vec![SolvEntry {
+                name: "busybox-binsh.apk".parse()?,
+                id: "11".into(),
+                producer: Some("shells:alpine".parse()?),
+            }])
+        };
+        let path = directory.path();
+        let initial = update_solv(None, path.into(), entries()?)?;
+        let incremental = update_solv(Some(initial.to_vec()), path.into(), entries()?)?;
+        let rebuilt = update_solv(Some(b"bad cache".to_vec()), path.into(), entries()?)?;
+        for bytes in [&incremental, &rebuilt] {
+            let mut pool = Pool::new();
+            pool.set_disttype(obsr_solv::DistType::Apk);
+            let repo = pool.repo_from_solv(REPOSITORY, bytes)?;
+            let mut packages = pool.packages(repo);
+            let bin = pool
+                .pkg(packages.next().context("missing APK provider")?)
+                .context("missing APK metadata")?;
+            let header = bin.data();
+            assert_eq!(bin.obs_producer(), Some("shells:alpine"));
+            assert_eq!(header.source.as_deref(), Some("busybox"));
+            assert_eq!(header.name, "busybox-binsh");
+            assert_eq!(header.arch, "noarch");
+            assert_eq!(header.version, "1.37.0");
+            assert_eq!(header.release.as_deref(), Some("r24"));
+            assert_eq!(
+                header.hdrmd5.as_deref(),
+                Some("68da2315549125ed1316d027f55e8150")
+            );
+            assert!(packages.next().is_none());
+        }
+        Ok(())
     }
 }

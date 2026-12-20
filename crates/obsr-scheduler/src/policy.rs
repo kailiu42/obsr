@@ -74,7 +74,7 @@ impl ResolvedKey {
 pub(crate) enum PackageSigning {
     Off,
     Required,
-    MissingKey,
+    MissingKey(&'static str),
 }
 
 pub(crate) fn package_signing(
@@ -88,10 +88,14 @@ fn signing(format: RepositoryFormat, key_valid: Option<bool>) -> PackageSigning 
     match (format, key_valid) {
         // Preserve RPM's existing policy: an expired configured key still
         // requires signing. The signer, not the scheduler, rejects it.
-        (RepositoryFormat::Rpm, Some(_)) | (RepositoryFormat::Arch, Some(true)) => {
-            PackageSigning::Required
+        (RepositoryFormat::Rpm, Some(_))
+        | (RepositoryFormat::Arch | RepositoryFormat::Apk, Some(true)) => PackageSigning::Required,
+        (RepositoryFormat::Arch, None | Some(false)) => {
+            PackageSigning::MissingKey("Arch package signing requires an active, unexpired key")
         }
-        (RepositoryFormat::Arch, None | Some(false)) => PackageSigning::MissingKey,
+        (RepositoryFormat::Apk, None | Some(false)) => {
+            PackageSigning::MissingKey("APK package signing requires an active, unexpired key")
+        }
         (RepositoryFormat::Rpm | RepositoryFormat::Debian, _) => PackageSigning::Off,
     }
 }
@@ -198,13 +202,19 @@ fn format_controls_package_signing_without_a_fail_open_arch_path() {
         signing(RepositoryFormat::Debian, key_valid),
         PackageSigning::Off
     );
+    let format = if kani::any() {
+        RepositoryFormat::Arch
+    } else {
+        RepositoryFormat::Apk
+    };
+    let signing_policy = signing(format, key_valid);
     assert_eq!(
-        signing(RepositoryFormat::Arch, key_valid),
-        if key_valid == Some(true) {
-            PackageSigning::Required
-        } else {
-            PackageSigning::MissingKey
-        },
+        signing_policy == PackageSigning::Required,
+        key_valid == Some(true)
+    );
+    assert_eq!(
+        matches!(signing_policy, PackageSigning::MissingKey(_)),
+        key_valid != Some(true)
     );
     assert_eq!(
         signing(RepositoryFormat::Rpm, key_valid) == PackageSigning::Required,
@@ -376,6 +386,20 @@ mod tests {
         recipe: "dsc",
         repository: "debian",
     };
+
+    #[test]
+    fn apk_package_signing_fails_closed_without_an_active_key() {
+        assert_eq!(
+            signing(RepositoryFormat::Apk, Some(true)),
+            PackageSigning::Required
+        );
+        for key_valid in [None, Some(false)] {
+            assert_eq!(
+                signing(RepositoryFormat::Apk, key_valid),
+                PackageSigning::MissingKey("APK package signing requires an active, unexpired key")
+            );
+        }
+    }
 
     #[test]
     fn v1_checkpoint_preserves_binary_directives_and_architecture_visibility() -> Result<()> {

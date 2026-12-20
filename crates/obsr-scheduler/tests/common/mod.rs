@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    io::Write as _,
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
     time::Duration,
@@ -886,10 +887,20 @@ impl Fixture {
         project: &str,
         binaries: impl IntoIterator<Item = BinaryInfo>,
     ) -> Result<()> {
+        self.update_solv_with_format(project, binaries, RepositoryFormat::Rpm)
+            .await
+    }
+
+    pub async fn update_solv_with_format(
+        &self,
+        project: &str,
+        binaries: impl IntoIterator<Item = BinaryInfo>,
+        format: RepositoryFormat,
+    ) -> Result<()> {
         let mut tx = self.pool().begin().await?;
         let target = &self.target(project).target;
-        set_binaries(&mut tx, target, binaries, RepositoryFormat::Rpm).await?;
-        let snapshot = read_solv(&mut tx, project, target, RepositoryFormat::Rpm).await?;
+        set_binaries(&mut tx, target, binaries, format).await?;
+        let snapshot = read_solv(&mut tx, project, target, format).await?;
         tx.commit().await?;
         self.solv.store(project, snapshot);
         Ok(())
@@ -959,9 +970,9 @@ async fn import_job(
         "source is the first line of scheduled meta"
     );
 
-    // Copy metadata on success and record fake metadata on failure, in the
-    // same transaction as the binary index and build.finished outbox event.
-    let metadata = if outcome == BuildOutcome::Succeeded {
+    // A no-change build still imports the scheduled metadata, but keeps the
+    // existing binaries and their last-success provenance.
+    let metadata = if matches!(outcome, BuildOutcome::Succeeded | BuildOutcome::Unchanged) {
         BuildMeta {
             srcmd5,
             meta_md5: job_meta_md5,
@@ -1045,11 +1056,42 @@ pub(super) fn binary(name: &str, source: &str, hdrmd5: &str) -> BinaryInfo {
     }
 }
 
+pub(super) fn newc(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut archive = Vec::new();
+    for (ino, &(name, contents)) in files.iter().chain(&[("TRAILER!!!", &[][..])]).enumerate() {
+        archive.extend_from_slice(b"070701");
+        for field in [
+            ino + 1,
+            0o100644,
+            0,
+            0,
+            1,
+            0,
+            contents.len(),
+            0,
+            0,
+            0,
+            0,
+            name.len() + 1,
+            0,
+        ] {
+            write!(archive, "{field:08x}").expect("write cpio header in memory");
+        }
+        archive.extend_from_slice(name.as_bytes());
+        archive.push(0);
+        archive.resize(archive.len().next_multiple_of(4), 0);
+        archive.extend_from_slice(contents);
+        archive.resize(archive.len().next_multiple_of(4), 0);
+    }
+    archive
+}
+
 fn binary_extension(format: RepositoryFormat) -> &'static str {
     match format {
         RepositoryFormat::Rpm => ".rpm",
         RepositoryFormat::Debian => ".deb",
         RepositoryFormat::Arch => ".pkg.tar.zst",
+        RepositoryFormat::Apk => ".apk",
     }
 }
 
@@ -1073,6 +1115,7 @@ fn binary_file(
             "{}-{}-{release}-{}{suffix}",
             binary.name, binary.version, binary.arch
         ),
+        RepositoryFormat::Apk => format!("{}-{}-{release}{suffix}", binary.name, binary.version),
     }
     .parse()?;
     Ok(BinaryFile {
@@ -1090,12 +1133,17 @@ fn binary_file(
             deps: BinaryDeps {
                 provides: binary.provides,
                 requires: binary.requires,
+                conflicts: binary.conflicts,
+                obsoletes: binary.obsoletes,
+                recommends: binary.recommends,
+                suggests: binary.suggests,
+                supplements: binary.supplements,
+                enhances: binary.enhances,
                 source: if format == RepositoryFormat::Arch {
                     None
                 } else {
                     binary.source
                 },
-                ..BinaryDeps::default()
             },
         })),
         sha256: "0".repeat(64).parse()?,
@@ -1186,7 +1234,7 @@ async fn read_solv(
                 anyhow::bail!("non-binary :full entry in fixture for {project}");
             };
             let id = entry.binary.id.to_string();
-            if format == RepositoryFormat::Arch
+            if matches!(format, RepositoryFormat::Arch | RepositoryFormat::Apk)
                 && let Producer::Package(owner) = entry.binary.package
             {
                 owners.insert(id.clone(), owner);
@@ -1203,6 +1251,12 @@ async fn read_solv(
                 hdrmd5: Some(header.hdrmd5.to_string()),
                 provides: header.deps.provides,
                 requires: header.deps.requires,
+                conflicts: header.deps.conflicts,
+                obsoletes: header.deps.obsoletes,
+                recommends: header.deps.recommends,
+                suggests: header.deps.suggests,
+                supplements: header.deps.supplements,
+                enhances: header.deps.enhances,
                 ..BinaryInfo::default()
             })
         })
@@ -1212,6 +1266,7 @@ async fn read_solv(
         RepositoryFormat::Rpm => DistType::Rpm,
         RepositoryFormat::Debian => DistType::Deb,
         RepositoryFormat::Arch => DistType::Arch,
+        RepositoryFormat::Apk => DistType::Apk,
     });
     let repo = pool.repo_from_data(project, &binaries)?;
     if !owners.is_empty() {

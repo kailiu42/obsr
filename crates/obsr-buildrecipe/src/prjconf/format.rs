@@ -12,6 +12,8 @@ pub enum RepositoryFormat {
     Debian,
     /// PKGBUILD recipes, Arch dependencies, and Arch metadata.
     Arch,
+    /// APKBUILD recipes, APK dependencies, and Alpine repository metadata.
+    Apk,
 }
 
 impl RepositoryFormat {
@@ -22,6 +24,7 @@ impl RepositoryFormat {
             Self::Rpm => "spec",
             Self::Debian => "dsc",
             Self::Arch => "arch",
+            Self::Apk => "apk",
         }
     }
 
@@ -32,6 +35,7 @@ impl RepositoryFormat {
             Self::Rpm => "rpm",
             Self::Debian => "deb",
             Self::Arch => "arch",
+            Self::Apk => "apk",
         }
     }
 
@@ -42,6 +46,7 @@ impl RepositoryFormat {
             Self::Rpm => "rpm-md",
             Self::Debian => "debian",
             Self::Arch => "arch",
+            Self::Apk => "apk",
         }
     }
 
@@ -52,18 +57,20 @@ impl RepositoryFormat {
             Self::Rpm => &[".rpm"],
             Self::Debian => &[".deb"],
             Self::Arch => &[".pkg.tar.gz", ".pkg.tar.xz", ".pkg.tar.zst"],
+            Self::Apk => &[".apk"],
         }
     }
 }
 
 /// Validates the format triplet of a parsed, architecture-specific project config.
 ///
-/// An absent `Repotype` defaults to the format implied by `Binarytype`.
+/// An absent `Repotype` defaults to the format implied by `Binarytype`, except
+/// for APK, which requires an explicit `Repotype: apk`.
 ///
 /// # Errors
 ///
-/// Returns the offending directive and value when a format is unsupported or
-/// conflicts with another directive.
+/// Reports missing APK `Repotype` or the offending directive and value when a
+/// format is unsupported or conflicts with another directive.
 pub fn effective_format(config: &BuildConfig) -> Result<RepositoryFormat, String> {
     validate_formats(
         config.recipe_type.as_slice(),
@@ -75,6 +82,7 @@ pub fn effective_format(config: &BuildConfig) -> Result<RepositoryFormat, String
             .map(|value| value.split(|&b| b == b':').next().unwrap_or_default()),
     )
     .map_err(|error| match error {
+        FormatError::MissingApkRepository => "APK format requires explicit Repotype: apk".into(),
         FormatError::Unsupported { directive, value } => format!(
             "unsupported {directive}: {:?}",
             String::from_utf8_lossy(value)
@@ -92,6 +100,7 @@ pub fn effective_format(config: &BuildConfig) -> Result<RepositoryFormat, String
 
 #[derive(Debug)]
 pub(super) enum FormatError<'config> {
+    MissingApkRepository,
     Unsupported {
         directive: &'static str,
         value: &'config [u8],
@@ -112,6 +121,7 @@ pub(super) fn validate_formats<'config>(
         b"spec" => RepositoryFormat::Rpm,
         b"dsc" => RepositoryFormat::Debian,
         b"arch" => RepositoryFormat::Arch,
+        b"apk" => RepositoryFormat::Apk,
         _ => {
             return Err(FormatError::Unsupported {
                 directive: "Type",
@@ -123,6 +133,7 @@ pub(super) fn validate_formats<'config>(
         b"rpm" => RepositoryFormat::Rpm,
         b"deb" => RepositoryFormat::Debian,
         b"arch" => RepositoryFormat::Arch,
+        b"apk" => RepositoryFormat::Apk,
         _ => {
             return Err(FormatError::Unsupported {
                 directive: "Binarytype",
@@ -137,11 +148,13 @@ pub(super) fn validate_formats<'config>(
             expected: recipe_format.binary(),
         });
     }
+    let mut has_repository = false;
     for value in repositories {
         let repository_format = match value {
             b"rpm-md" | b"rpm-md-legacy" => RepositoryFormat::Rpm,
             b"debian" => RepositoryFormat::Debian,
             b"arch" => RepositoryFormat::Arch,
+            b"apk" => RepositoryFormat::Apk,
             _ => {
                 return Err(FormatError::Unsupported {
                     directive: "Repotype",
@@ -156,6 +169,10 @@ pub(super) fn validate_formats<'config>(
                 expected: binary_format.repository(),
             });
         }
+        has_repository = true;
+    }
+    if binary_format == RepositoryFormat::Apk && !has_repository {
+        return Err(FormatError::MissingApkRepository);
     }
     Ok(binary_format)
 }

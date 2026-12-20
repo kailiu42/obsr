@@ -518,7 +518,7 @@ impl Pool {
         Ok(PackageId(p))
     }
 
-    /// Imports an RPM, DEB, Arch, or APK artifact from a filesystem path.
+    /// Imports an RPM, DEB, Arch, or APK v2 artifact from a filesystem path.
     ///
     /// # Errors
     /// Returns an error for an invalid repository, path, or package.

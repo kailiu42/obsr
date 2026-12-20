@@ -4,11 +4,13 @@
 #include "evr.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <zlib.h>
 #include <zstd.h>
 
 /* Wrap inline functions/macros so Rust never needs to duplicate their layout or bit arithmetic. */
@@ -302,6 +304,151 @@ obsr_has_suffix(const char *s, const char *suffix)
   return n >= m && !strcmp(s + n - m, suffix);
 }
 
+/* APK v2 signature and control members are gzip-compressed TAR segments.
+ * The payload is a different member and is not part of header ingestion. */
+enum {
+  APK_TAR_BLOCK = 512,
+  /* Match libsolv's 16 MiB .PKGINFO ceiling, but bound each entire member. */
+  APK_HEADER_MEMBER_LIMIT = 16 * 1024 * 1024
+};
+
+static int
+obsr_tar_octal(const unsigned char *p, size_t len, uint64_t *value)
+{
+  const unsigned char *end = p + len;
+  *value = 0;
+  while (p < end && *p == ' ')
+    p++;
+  if (p == end || *p < '0' || *p > '7')
+    return 0;
+  while (p < end && *p >= '0' && *p <= '7')
+    *value = (*value << 3) | (*p++ - '0');
+  while (p < end && (*p == 0 || *p == ' '))
+    p++;
+  return p == end;
+}
+
+static int
+obsr_apk_control_block(const unsigned char *block, uint64_t *remaining, int *ended)
+{
+  uint64_t checksum;
+  unsigned sum = 0;
+  size_t i;
+
+  if (*remaining)
+    {
+      *remaining -= *remaining < APK_TAR_BLOCK ? *remaining : APK_TAR_BLOCK;
+      return 1;
+    }
+  if (!block[0])
+    {
+      for (i = 0; i < APK_TAR_BLOCK; i++)
+        if (block[i])
+          return 0;
+      *ended = 1;
+      return 1;
+    }
+  if (*ended || !obsr_tar_octal(block + 124, 12, remaining) ||
+      !obsr_tar_octal(block + 148, 8, &checksum))
+    return 0;
+  for (i = 0; i < APK_TAR_BLOCK; i++)
+    sum += i >= 148 && i < 156 ? ' ' : block[i];
+  return sum == checksum;
+}
+
+static const char *
+obsr_apk_v2_header_error(int fd)
+{
+  unsigned char input[8192], block[APK_TAR_BLOCK];
+  z_stream stream = {0};
+  uint64_t remaining = 0;
+  int member, status, ended = 0;
+  ssize_t n;
+  const char *error = "malformed APK v2 header";
+
+  if (inflateInit2(&stream, MAX_WBITS + 16) != Z_OK)
+    return "cannot initialize APK v2 header decompression";
+  for (member = 0; member < 2; member++)
+    {
+      stream.next_out = block;
+      stream.avail_out = sizeof(block);
+      do
+        {
+          if (!stream.avail_in)
+            {
+              n = read(fd, input, sizeof(input));
+              if (n <= 0)
+                goto done;
+              stream.next_in = input;
+              stream.avail_in = n;
+            }
+          status = inflate(&stream, Z_NO_FLUSH);
+          if (stream.total_in > APK_HEADER_MEMBER_LIMIT ||
+              stream.total_out > APK_HEADER_MEMBER_LIMIT)
+            {
+              error = "APK v2 header member exceeds 16 MiB";
+              goto done;
+            }
+          if (status != Z_OK && status != Z_STREAM_END)
+            goto done;
+          if (!stream.avail_out)
+            {
+              if (member == 1 && !obsr_apk_control_block(block, &remaining, &ended))
+                goto done;
+              stream.next_out = block;
+              stream.avail_out = sizeof(block);
+            }
+        }
+      while (status != Z_STREAM_END);
+      if (stream.avail_out != sizeof(block) || remaining)
+        goto done;
+      if (member == 0 && inflateReset(&stream) != Z_OK)
+        goto done;
+    }
+  error = 0;
+done:
+  inflateEnd(&stream);
+  return error;
+}
+
+static Id
+obsr_import_apk(Repo *repo, const char *path, int flags)
+{
+  unsigned char magic[3];
+  char fdpath[64];
+  const char *error;
+  Id p = 0;
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+
+  if (fd < 0)
+    return pool_error(repo->pool, 0, "%s: %s", path, strerror(errno));
+  if (pread(fd, magic, sizeof(magic), 0) != (ssize_t)sizeof(magic))
+    pool_error(repo->pool, 0, "%s: invalid APK header", path);
+  else if (!memcmp(magic, "ADB", sizeof(magic)))
+    pool_error(repo->pool, 0, "%s: APK v3 (ADB) is unsupported; expected APK v2", path);
+  else if ((error = obsr_apk_v2_header_error(fd)) != 0)
+    pool_error(repo->pool, 0, "%s: %s", path, error);
+  else
+    {
+      /* libsolv only accepts a path. Keep the checked file open across its reopen. */
+      snprintf(fdpath, sizeof(fdpath), "/proc/self/fd/%d", fd);
+      p = repo_add_apk_pkg(repo, fdpath, flags | APK_ADD_WITH_PKGID | APK_ADD_WITH_HDRID);
+      if (!p)
+        pool_error(repo->pool, 0, "%s: missing or invalid APK v2 .PKGINFO", path);
+      else
+        {
+          Solvable *s = pool_id2solvable(repo->pool, p);
+          if (s->name <= ID_EMPTY || s->evr <= ID_EMPTY || s->arch <= ID_EMPTY)
+            {
+              repo_free_solvable(repo, p, 1);
+              p = pool_error(repo->pool, 0, "%s: missing APK v2 package identity", path);
+            }
+        }
+    }
+  close(fd);
+  return p;
+}
+
 Id
 obsr_import(Repo *repo, const char *path, int dist)
 {
@@ -319,7 +466,7 @@ obsr_import(Repo *repo, const char *path, int dist)
     case DISTTYPE_ARCH:
       return repo_add_arch_pkg(repo, path, flags | ARCH_ADD_WITH_PKGID);
     case DISTTYPE_APK:
-      return repo_add_apk_pkg(repo, path, flags | APK_ADD_WITH_PKGID | APK_ADD_WITH_HDRID);
+      return obsr_import_apk(repo, path, flags);
     }
   return 0;
 }

@@ -17,7 +17,8 @@
 //!   bytes) and `last_open_macro_block` (8 bytes) return subslices of their
 //!   input without panicking.
 //! - Format validation accepts only the supported matching triplets, across
-//!   missing and up to two repository names after option separation.
+//!   missing and up to two repository names after option separation. APK
+//!   requires a repository name.
 //!
 //! Not proven here: preprocessing, whole-config parsing, and `combine_configs`
 //! (see the proptest properties for idempotence and layer order).
@@ -57,7 +58,8 @@ fn validates_recipe_binary_and_publication_format_combinations() {
     );
 
     let expected = if recipe == binary
-        && recipe < 3
+        && recipe < 4
+        && (recipe != 3 || count != 0)
         && (count == 0 || first == recipe || (recipe == 0 && first == 4))
         && (count < 2 || second == recipe || (recipe == 0 && second == 4))
     {
@@ -66,6 +68,7 @@ fn validates_recipe_binary_and_publication_format_combinations() {
                 RepositoryFormat::Rpm,
                 RepositoryFormat::Debian,
                 RepositoryFormat::Arch,
+                RepositoryFormat::Apk,
             ][recipe],
         )
     } else {

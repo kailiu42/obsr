@@ -2,8 +2,38 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::Path;
 
-use obsr_solv::expander::{ExpandRequest, Expander};
+use obsr_solv::expander::{ExpandProblem, ExpandRequest, Expander};
 use obsr_solv::{BinRef, BinaryInfo, DistType, Pool, PrpNotReady, RepoOrder, SolvError};
+
+const BUSYBOX: &str = "busybox-1.37.0-r24.apk";
+const BUSYBOX_BINSH: &str = "busybox-binsh-1.37.0-r24.apk";
+const APK_FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/difftest/corpus");
+
+struct FixtureDirectory(std::path::PathBuf);
+
+impl FixtureDirectory {
+    fn new() -> Self {
+        (0..)
+            .find_map(|attempt| {
+                let dir = std::env::temp_dir().join(format!(
+                    "obsr-solv-repository-{}-{attempt}",
+                    std::process::id()
+                ));
+                match std::fs::create_dir(&dir) {
+                    Ok(()) => Some(Self(dir)),
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => None,
+                    Err(err) => panic!("create fixture directory: {err}"),
+                }
+            })
+            .expect("create fixture directory")
+    }
+}
+
+impl Drop for FixtureDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 fn package(name: &str, version: &str) -> BinaryInfo {
     BinaryInfo {
@@ -226,6 +256,7 @@ fn full_snapshots_isolate_formats_before_applying_path_precedence() {
             &[
                 binary("tool", "99", "noarch", "tool.rpm"),
                 binary("tool", "7", "any", "tool.pkg.tar.zst"),
+                binary("tool", "3", "noarch", "tool.apk"),
                 binary("debug", "1", "all", "debug.ddeb"),
                 binary("source", "1", "noarch", "source.src.rpm"),
                 binary("signature", "1", "any", "signature.pkg.tar.zst.sig"),
@@ -248,6 +279,7 @@ fn full_snapshots_isolate_formats_before_applying_path_precedence() {
     for (dist, winner, version) in [
         (DistType::Deb, "parent", "2"),
         (DistType::Arch, "local", "7"),
+        (DistType::Apk, "local", "3"),
         (DistType::Rpm, "local", "99"),
     ] {
         let mut reader = Pool::new();
@@ -330,6 +362,187 @@ fn arch_split_subpackages_use_the_trusted_local_flavored_producer() {
     );
 }
 
+#[test]
+fn apk_v2_headers_supply_native_and_noarch_fuzzy_providers() {
+    let mut writer = Pool::new();
+    writer.set_disttype(DistType::Apk);
+    let repo = writer
+        .repo_from_bins(
+            "local",
+            Path::new(APK_FIXTURES),
+            &[BUSYBOX, BUSYBOX_BINSH].map(|name| BinRef {
+                path: Path::new(name),
+                id: name,
+            }),
+        )
+        .expect("read Alpine APK v2 headers");
+    let mut reader = Pool::new();
+    reader.set_disttype(DistType::Apk);
+    reader
+        .repo_from_full_solv(
+            "local",
+            &writer.solv_bytes(repo).expect("serialize headers"),
+        )
+        .expect("load APK snapshot");
+    reader
+        .repo_from_data(
+            "runtime",
+            &[
+                BinaryInfo {
+                    provides: vec!["so:libc.musl-x86_64.so.1".into()],
+                    ..package("musl", "1.2.5")
+                },
+                BinaryInfo {
+                    conflicts: vec!["cmd:sh = ~1.37".into()],
+                    ..package("other-shell", "1")
+                },
+            ],
+        )
+        .expect("load runtime dependencies");
+    reader
+        .create_whatprovides(RepoOrder::Ordered)
+        .expect("index providers");
+    for (query, binary, arch) in [
+        ("cmd:busybox = ~1.37", "busybox", "x86_64"),
+        ("cmd:sh = ~1.37", "busybox-binsh", "noarch"),
+    ] {
+        let providers = reader.whatprovides(query);
+        let [id] = providers.as_slice() else {
+            panic!("{query}: expected one provider, got {providers:?}");
+        };
+        let pkg = reader.pkg(*id).expect("provider");
+        assert_eq!(
+            (pkg.name(), pkg.arch(), pkg.source_name()),
+            (binary, arch, "busybox")
+        );
+    }
+    assert!(reader.whatprovides("cmd:sh = ~1.3").is_empty());
+    assert!(reader.whatprovides("cmd:sh = 1.37").is_empty());
+
+    let config = Default::default();
+    let expander = Expander::new(&mut reader, &config);
+    for dependency in ["cmd:sh~1.37", "cmd:sh=~1.37", "cmd:sh<~1.37"] {
+        let mut packages = expander
+            .expand(&mut reader, &ExpandRequest::from_args([dependency]))
+            .expect("resolve fuzzy APK requirement")
+            .packages;
+        packages.sort_unstable();
+        assert_eq!(packages, ["busybox", "busybox-binsh", "musl"]);
+    }
+    let problems = expander
+        .expand(
+            &mut reader,
+            &ExpandRequest::from_args(["busybox-binsh~1.37", "other-shell"]),
+        )
+        .expect_err("a fuzzy conflict excludes the selected command provider");
+    assert!(
+        problems.iter().any(|problem| matches!(
+            problem,
+            ExpandProblem::Conflict { other, .. } if other == "busybox-binsh"
+        )),
+        "{problems:?}"
+    );
+    let problems = expander
+        .expand(&mut reader, &ExpandRequest::from_args(["cmd:sh~"]))
+        .expect_err("missing fuzzy version is not a wildcard");
+    assert!(matches!(
+        problems.as_slice(),
+        [ExpandProblem::BadDependency { .. }]
+    ));
+}
+
+#[test]
+fn apk_full_snapshots_keep_remote_origin_and_group_only_local_catalog_owners() {
+    let apk = |name: &str, origin: &str| BinaryInfo {
+        source: Some(origin.into()),
+        ..package(name, "1")
+    };
+    let mut pool = Pool::new();
+    pool.set_disttype(DistType::Apk);
+    let local = pool
+        .repo_from_data(
+            "local",
+            &[
+                apk("manual", "local-origin"),
+                apk("upload", "upload-origin"),
+            ],
+        )
+        .expect("local packages");
+    let remote = pool
+        .repo_from_data("remote", &[apk("extras", "remote-origin")])
+        .expect("remote package");
+    let manual = pool.packages(local).next().expect("manual");
+    let extras = pool.packages(remote).next().expect("extras");
+    pool.set_repo_producers(local, [(manual, "package:flavor")])
+        .expect("local owner");
+    pool.set_repo_producers(remote, [(extras, "package:flavor")])
+        .expect("remote owner");
+    pool.create_whatprovides(RepoOrder::Ordered)
+        .expect("index providers");
+    let waiting = PrpNotReady::from([("remote".into(), BTreeSet::from(["remote-origin".into()]))]);
+    let hashes = pool.prepare_full_hashes("local", &waiting);
+    assert_eq!(hashes.dep2src["manual"], "package:flavor");
+    assert_eq!(hashes.dep2src["upload"], "upload-origin");
+    assert_eq!(hashes.dep2src["extras"], "remote-origin");
+    assert_eq!(hashes.notready, BTreeSet::from(["remote-origin".into()]));
+    assert_eq!(hashes.subpacks.len(), 1);
+    assert_eq!(hashes.subpacks["package:flavor"], ["manual"]);
+    assert_eq!(
+        pool.prepare_hashes("local", &waiting).dep2src["manual"],
+        "local-origin"
+    );
+}
+
+#[test]
+fn apk_v2_ingestion_rejects_bad_control_and_keeps_repository_on_failed_update() {
+    let fixtures = FixtureDirectory::new();
+    let dir = &fixtures.0;
+    let apk = include_bytes!("../difftest/corpus/busybox-binsh-1.37.0-r24.apk");
+    // First two gzip members of this pinned fixture: 725 signature bytes,
+    // then 561 control bytes. Header ingestion does not inspect the payload.
+    let control_end = 725 + 561;
+    let mut unreadable_payload = apk[..control_end].to_vec();
+    unreadable_payload.extend_from_slice(b"not a gzip payload");
+    std::fs::write(dir.join(BUSYBOX_BINSH), unreadable_payload).expect("write header");
+    let original = BinRef {
+        path: Path::new(BUSYBOX_BINSH),
+        id: "original",
+    };
+    let mut pool = Pool::new();
+    pool.set_disttype(DistType::Apk);
+    let repo = pool
+        .repo_from_bins("apk", dir, &[original])
+        .expect("read intact header");
+    let original_id = pool.packages(repo).next().expect("original binary");
+    let mut bad_control = apk[..control_end].to_vec();
+    bad_control[control_end - 8] ^= 1; // gzip control CRC
+    for (bad, explanation) in [
+        (&b"ADB.foo"[..], "APK v3 (ADB) is unsupported"),
+        (&apk[..control_end - 1], "malformed APK v2 header"),
+        (&bad_control, "malformed APK v2 header"),
+        (&b"not an apk"[..], "malformed APK v2 header"),
+    ] {
+        std::fs::write(dir.join(BUSYBOX_BINSH), bad).expect("write invalid replacement");
+        let replacement = BinRef {
+            id: "changed",
+            ..original
+        };
+        let error = pool
+            .repo_from_bins("bad", dir, &[replacement])
+            .expect_err("invalid header on initial load");
+        assert!(error.to_string().contains(explanation), "{error}");
+        let error = pool
+            .update_from_bins(repo, dir, &[replacement])
+            .expect_err("invalid header on replacement");
+        assert!(error.to_string().contains(explanation), "{error}");
+        assert_eq!(pool.packages(repo).collect::<Vec<_>>(), [original_id]);
+        assert_eq!(
+            pool.pkg(original_id).expect("retained binary").build_id(),
+            Some("original")
+        );
+    }
+}
+
 fn deb_fixture(name: &str, version: &str) -> Vec<u8> {
     // A Debian package's control.tar is sufficient to import its package header.
     let control = format!(
@@ -373,25 +586,7 @@ fn deb_fixture(name: &str, version: &str) -> Vec<u8> {
 
 #[test]
 fn updates_reuse_unchanged_headers_and_keep_old_package_on_io_failure() {
-    struct Cleanup(std::path::PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let cleanup = (0..)
-        .find_map(|attempt| {
-            let dir = std::env::temp_dir().join(format!(
-                "obsr-solv-repository-{}-{attempt}",
-                std::process::id()
-            ));
-            match std::fs::create_dir(&dir) {
-                Ok(()) => Some(Cleanup(dir)),
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => None,
-                Err(err) => panic!("create fixture directory: {err}"),
-            }
-        })
-        .expect("create fixture directory");
+    let cleanup = FixtureDirectory::new();
     let dir = &cleanup.0;
     let binary = Path::new("utility.deb");
     let skipped = BinRef {

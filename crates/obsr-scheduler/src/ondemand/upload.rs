@@ -42,6 +42,7 @@ impl<'input> Upload<'input> {
                 RepositoryFormat::Rpm => "build.spec",
                 RepositoryFormat::Debian => "build.dsc",
                 RepositoryFormat::Arch => "PKGBUILD",
+                RepositoryFormat::Apk => "APKBUILD",
             };
             return Ok(Self {
                 format: configured,
@@ -82,6 +83,13 @@ impl<'input> Upload<'input> {
         let format = RecipeType::from_recipe_name(name.as_bytes())
             .and_then(recipe_format)
             .ok_or_else(|| Status::invalid_argument("unsupported build recipe type"))?;
+        if format != configured && [format, configured].contains(&RepositoryFormat::Apk) {
+            return Err(Status::invalid_argument(format!(
+                "recipe type '{}' does not match repository type '{}'",
+                format.recipe(),
+                configured.recipe()
+            )));
+        }
         let (filename, &recipe) = files
             .get_key_value(name)
             .expect("selected member was inserted into files");
@@ -309,9 +317,34 @@ mod tests {
     }
 
     #[test]
+    fn apkbuild_upload_requires_an_apk_repository() {
+        let bytes = b"pkgname=demo\npkgver=1\npkgrel=0\n";
+        let upload = Upload::parse(bytes, RepositoryFormat::Apk).expect("raw APKBUILD");
+        assert_eq!(upload.filename.as_str(), "APKBUILD");
+        assert_eq!(upload.recipe, bytes);
+        for name in ["APKBUILD", "_service:generated:APKBUILD"] {
+            let archive = archive(&[(name, bytes)]);
+            let upload = Upload::parse(&archive, RepositoryFormat::Apk).expect("cpio APKBUILD");
+            assert_eq!(upload.filename.as_str(), name);
+            assert_eq!(upload.recipe, bytes);
+            rejected(
+                &archive,
+                "recipe type 'apk' does not match repository type 'spec'",
+            );
+        }
+        let other = archive(&[("PKGBUILD", b"")]);
+        let error = Upload::parse(&other, RepositoryFormat::Apk).expect_err("mixed format");
+        assert_eq!(error.code(), Code::InvalidArgument);
+        assert_eq!(
+            error.message(),
+            "recipe type 'arch' does not match repository type 'apk'"
+        );
+    }
+
+    #[test]
     fn rejects_missing_recipe_and_unsupported_members() {
         rejected(&archive(&[("deps", b"")]), "no build recipe file found");
-        for first in ["README", "APKBUILD"] {
+        for first in ["README", "Dockerfile"] {
             rejected(
                 &archive(&[(first, b""), ("upload.spec", b"")]),
                 "unsupported build recipe type",

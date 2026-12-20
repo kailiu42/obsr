@@ -22,6 +22,10 @@ see upstream [COPYING][] and the notices in `Build.pm` and `Build/`.
 | `t/richdeps.t` | `upstream_expand.rs::richdeps` | 47 |
 | `t/supplements.t` | `upstream_expand.rs::supplements` | 7 |
 
+[`configs/alpine.conf`][] is copied unchanged under `tests/upstream/configs/`.
+The buildconfig test adds its own overlay; the upstream file does not set
+`Repotype`.
+
 Upstream has no tests for `Build::Arch::parse` or `Build::Apk::parse`. The
 dsc, `debian/control`, PKGBUILD, and APKBUILD fixtures under
 `tests/golden/recipe/` and the version pairs under `tests/golden/version/` are
@@ -36,6 +40,7 @@ diagnostics. The Perl oracle is not required to replay these tests.
 [COPYING]: https://github.com/openSUSE/obs-build/blob/a1d70618b41ab5bc2f31985ae20d9af106060745/COPYING
 [`t/parse_dsc.t`]: https://github.com/openSUSE/obs-build/blob/a1d70618b41ab5bc2f31985ae20d9af106060745/t/parse_dsc.t
 [`t/parse_spec.t`]: https://github.com/openSUSE/obs-build/blob/a1d70618b41ab5bc2f31985ae20d9af106060745/t/parse_spec.t
+[`configs/alpine.conf`]: https://github.com/openSUSE/obs-build/blob/a1d70618b41ab5bc2f31985ae20d9af106060745/configs/alpine.conf
 
 ## Changelog conversion
 

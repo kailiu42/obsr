@@ -138,6 +138,8 @@ impl Expanded {
                         {
                             let source = dep.package.replace(owner.clone());
                             if !origin.local
+                                // APK scheduler states are keyed by the actual producer.
+                                && self.format != RepositoryFormat::Apk
                                 && let Some(source) = source
                                 && !self.remote_sources.contains_key(name)
                             {
@@ -268,16 +270,14 @@ struct CheckedInstalls {
     missing: Option<String>,
 }
 
-fn load_repositories(input: &Prepared, pool: &mut Pool) -> Result<PreparedHashes> {
+fn load_repositories(input: &Prepared, pool: &mut Pool) -> Result<()> {
     for repo in &input.solv {
         let name = repo.target.prp().to_string();
         pool.repo_from_full_solv(&name, &repo.bytes)
             .with_context(|| format!("repository '{name}' is unavailable"))?;
     }
-    let name = input.target.prp().to_string();
     pool.create_whatprovides(RepoOrder::Ordered)
-        .with_context(|| format!("repository '{name}' is unavailable"))?;
-    Ok(pool.prepare_full_hashes(&name, &Default::default()))
+        .with_context(|| format!("repository '{}' is unavailable", input.target.prp()))
 }
 
 fn expand_package(
@@ -349,7 +349,8 @@ pub fn expand(input: &Prepared) -> Result<Expanded> {
     let format =
         effective_format(&input.config).map_err(|error| anyhow!("project config: {error}"))?;
     let mut pool = pool_for(format);
-    let hashes = load_repositories(input, &mut pool)?;
+    load_repositories(input, &mut pool)?;
+    let hashes = pool.prepare_full_hashes(&input.target.prp().to_string(), &Default::default());
     let (excluded, only) = build_filters(&input.config);
     let target = &input.target;
     let project_build = flags::enabled(
@@ -420,7 +421,7 @@ pub fn expand(input: &Prepared) -> Result<Expanded> {
                     &hashes,
                     &mut installs,
                     recipe,
-                    subpackages(name, recipe, &hashes),
+                    subpackages(source_name(name, recipe), &hashes),
                     &[],
                 ),
             );
@@ -468,7 +469,7 @@ pub fn expand(input: &Prepared) -> Result<Expanded> {
                     name,
                     package,
                     recipe,
-                    subpackages(name, recipe, &hashes),
+                    subpackages(source_name(name, recipe), &hashes),
                     package_debuginfo(input, package, project_debug),
                 )?;
                 info.build_dependencies = build_dependencies;
@@ -611,14 +612,27 @@ fn solve_buildinfo(
                 .map_err(|error| invalid(error.to_string()))?;
         }
     }
-    let hashes = load_repositories(input, &mut pool).map_err(BuildInfoIssue::Unavailable)?;
-    // A repository POST has no OBS producer. Its map key is not an Arch
-    // package identity; other recipe types look up the parsed source name.
+    load_repositories(input, &mut pool).map_err(BuildInfoIssue::Unavailable)?;
+    let repository = input.target.prp().to_string();
+    let (hashes, source) = if options.upload && format == RepositoryFormat::Apk {
+        // An APKBUILD upload takes the origin from the recipe, not regular
+        // scheduling's OBS producer identity (which can include a flavor).
+        (
+            pool.prepare_hashes(&repository, &Default::default()),
+            recipe_source_name(options.name, recipe),
+        )
+    } else {
+        (
+            pool.prepare_full_hashes(&repository, &Default::default()),
+            source_name(options.name, recipe),
+        )
+    };
+    // A repository POST has no OBS producer. Its map key is not an Arch package identity.
     let anonymous_arch = options.repository_upload && recipe.kind == RecipeType::Arch;
     let previous_subpacks = if anonymous_arch {
         &[][..]
     } else {
-        subpackages(options.name, recipe, &hashes)
+        subpackages(source, &hashes)
     };
     let mut config = config_for_solv(&input.config).map_err(broken_config)?;
     if options.debug {
@@ -668,7 +682,6 @@ fn solve_buildinfo(
         .expect("dependencies resolved after install checks")
         .lists;
     let producers = if options.internal && !anonymous_arch {
-        let source = source_name(options.name, recipe);
         HashMap::from([(source, info.package.as_ref())])
     } else {
         HashMap::new()
@@ -685,7 +698,10 @@ fn solve_buildinfo(
         .dependencies(installs, &pending.tracked, &build)
         .map_err(BuildInfoIssue::Unresolvable)?;
     info.paths = JobInfo::paths(input);
-    if !options.upload || options.internal || recipe.kind == RecipeType::Dsc {
+    if !options.upload
+        || options.internal
+        || matches!(recipe.kind, RecipeType::Dsc | RecipeType::Apk)
+    {
         return Ok(previous_subpacks.to_vec());
     }
     if anonymous_arch
@@ -764,11 +780,16 @@ fn link_eligible(origin: LinkOrigin, mode: Option<LinkedBuildMode>) -> bool {
 }
 
 fn source_name<'a>(name: &'a MultibuildName, recipe: &'a PreparedRecipe) -> &'a str {
-    if recipe.kind == RecipeType::Arch {
-        // Arch headers have no source identity. Repostore records the actual
-        // producer (including the flavor) independently of the recipe's pkgname.
-        return name.as_str();
+    if matches!(recipe.kind, RecipeType::Arch | RecipeType::Apk) {
+        // The catalog producer includes the OBS flavor and need not match
+        // either the recipe name or, for APK, the header's origin.
+        name.as_str()
+    } else {
+        recipe_source_name(name, recipe)
     }
+}
+
+fn recipe_source_name<'a>(name: &'a MultibuildName, recipe: &'a PreparedRecipe) -> &'a str {
     recipe
         .info
         .name
@@ -777,15 +798,8 @@ fn source_name<'a>(name: &'a MultibuildName, recipe: &'a PreparedRecipe) -> &'a 
         .unwrap_or(name.as_str())
 }
 
-fn subpackages<'a>(
-    name: &MultibuildName,
-    recipe: &PreparedRecipe,
-    hashes: &'a PreparedHashes,
-) -> &'a [String] {
-    hashes
-        .subpacks
-        .get(source_name(name, recipe))
-        .map_or(&[], Vec::as_slice)
+fn subpackages<'a>(source: &str, hashes: &'a PreparedHashes) -> &'a [String] {
+    hashes.subpacks.get(source).map_or(&[], Vec::as_slice)
 }
 
 fn details(error: &ExpandError) -> String {
@@ -830,11 +844,12 @@ fn sort<'a>(
     producers: &HashMap<&str, Option<&'a MultibuildName>>,
 ) -> Sorted<'a> {
     let packages: Vec<_> = input.packages.keys().map(MultibuildName::as_str).collect();
+    let uses_catalog_owner = matches!(format, RepositoryFormat::Arch | RepositoryFormat::Apk);
     let dep2src: HashMap<_, _> = hashes
         .dep2src
         .iter()
         .filter(|(bin, _)| {
-            format != RepositoryFormat::Arch
+            !uses_catalog_owner
                 || (hashes.depislocal.contains(*bin)
                     && pool
                         .pkg(hashes.dep2pkg[*bin])
@@ -866,7 +881,7 @@ fn sort<'a>(
             .iter()
             .filter_map(|dep| str::from_utf8(dep.as_slice()).ok())
             .filter(|dep| {
-                format != RepositoryFormat::Arch
+                !uses_catalog_owner
                     || dep2src.contains_key(dep)
                     || !hashes.dep2pkg.contains_key(*dep)
             })
@@ -1103,5 +1118,76 @@ mod tests {
                 .packages,
             ["consumer", "fixture-support", "support-leaf"].map(BString::from)
         );
+    }
+
+    #[test]
+    fn versioned_apk_support_is_installed_without_preceding_real_build_dependencies() -> Result<()>
+    {
+        let config = read_config(
+            b"x86_64",
+            b"Type: apk\nRepotype: apk\nSupport: abuild>1.0_rc1",
+        );
+        let mut pool = pool_for(RepositoryFormat::Apk);
+        pool.repo_from_data(
+            LOCAL_DEPS_REPO,
+            &[
+                BinaryInfo {
+                    name: "abuild".into(),
+                    arch: "noarch".into(),
+                    version: "1.0".into(),
+                    release: Some("r2".into()),
+                    provides: vec!["abuild = 1.0-r2".into()],
+                    ..BinaryInfo::default()
+                },
+                BinaryInfo {
+                    name: "recipe-dep".into(),
+                    arch: "x86_64".into(),
+                    version: "2.0".into(),
+                    release: Some("r0".into()),
+                    provides: vec!["recipe-dep = 2.0-r0".into()],
+                    ..BinaryInfo::default()
+                },
+            ],
+        )?;
+        pool.create_whatprovides(RepoOrder::Ordered)?;
+        let target = "Main/default/x86_64".parse()?;
+        let hashes = pool.prepare_hashes("Main/default", &Default::default());
+        let engine = Expander::new(&mut pool, &config_for_solv(&config).expect("config"));
+        for explicit_support in [false, true] {
+            let mut recipe = RecipeInfo::default();
+            recipe.deps.push("recipe-dep".into());
+            if explicit_support {
+                recipe.deps.push("abuild>1.0_rc1".into());
+            }
+            let recipe = PreparedRecipe {
+                file: "APKBUILD".parse()?,
+                kind: RecipeType::Apk,
+                info: Arc::new(recipe),
+            };
+            let adapter = SolvExpander {
+                pool: &mut pool,
+                engine: &engine,
+            };
+            let mut env = BuildEnv::new(&config, adapter);
+            let mut installs = None;
+            let pending =
+                expand_package(&mut env, &config, &hashes, &mut installs, &recipe, &[], &[])
+                    .map_err(anyhow::Error::msg)?;
+            let build = pending.build.map_err(anyhow::Error::msg)?;
+            let lists = installs.expect("install lists").lists;
+            let deps = BinaryInputs::new(&pool, &hashes, &target, HashMap::new(), [])
+                .dependencies(&lists, &pending.tracked, &build)
+                .map_err(anyhow::Error::msg)?;
+            let [required, support] = &deps[..] else {
+                panic!("expected the recipe and Support dependencies, got {deps:?}");
+            };
+            assert_eq!(required.name.as_deref(), Some("recipe-dep"));
+            assert_eq!(required.notmeta, None);
+            assert_eq!(support.name.as_deref(), Some("abuild"));
+            assert_eq!(support.version.as_deref(), Some("1.0"));
+            assert_eq!(support.release.as_deref(), Some("r2"));
+            assert_eq!(support.notmeta, (!explicit_support).then_some(true));
+        }
+        Ok(())
     }
 }
