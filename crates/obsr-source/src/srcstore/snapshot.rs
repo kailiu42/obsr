@@ -188,13 +188,7 @@ pub(super) async fn read_guarded(
         let mut chain = match resolved.outcome {
             resolve::Outcome::Ready(chain) => chain,
             resolve::Outcome::LinkError(_) => return Err(snapshot_link_error()),
-            resolve::Outcome::ServiceBlocked(_) => {
-                return Err(ApiError::new(
-                    StatusCode::CONFLICT,
-                    "source_service_unavailable",
-                    "source service result is not ready",
-                ));
-            }
+            resolve::Outcome::ServiceBlocked(_) => return Err(source_service_unavailable()),
         };
         hops = resolved.hops;
         has_service = resolved.service.is_some();
@@ -269,8 +263,16 @@ fn link_error(error: String) -> ApiError {
     ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "link_error", error)
 }
 
-fn snapshot_link_error() -> ApiError {
+pub(super) fn snapshot_link_error() -> ApiError {
     link_error("source package link could not be expanded".to_owned())
+}
+
+pub(super) fn source_service_unavailable() -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "source_service_unavailable",
+        "source service result is not ready",
+    )
 }
 
 pub(in crate::srcstore) struct PackageRows {
@@ -783,6 +785,16 @@ pub(in crate::srcstore) async fn lookup_package(
     package: &PackageName,
     guards: &mut Guards,
 ) -> Result<Option<PackageRows>, ApiError> {
+    lookup_package_until(conn, project, package, guards, |_| false).await
+}
+
+pub(in crate::srcstore) async fn lookup_package_until(
+    conn: &mut PgConnection,
+    project: &ProjectName,
+    package: &PackageName,
+    guards: &mut Guards,
+    mut stop: impl FnMut(&ProjectName) -> bool,
+) -> Result<Option<PackageRows>, ApiError> {
     let mut seen = HashSet::new();
     let mut pending = vec![project.clone()];
     while let Some(project_name) = pending.pop() {
@@ -795,6 +807,9 @@ pub(in crate::srcstore) async fn lookup_package(
             ));
         }
         capture_project(conn, &project_name, guards).await?;
+        if stop(&project_name) {
+            return Ok(None);
+        }
         let Some((project, _)) = &guards.projects[&project_name] else {
             continue;
         };

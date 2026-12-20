@@ -12,6 +12,7 @@ use obsr_model::service::ServiceMark;
 use obsr_model::types::{FlagKind, FlagState, PackageName, ProjectName, Rev, SrcMd5, VRev};
 use obsr_model::xml::{Link, link::LinkPatch};
 use obsr_storage_client::server::response::ApiError;
+use obsr_storage_client::v1::collaboration::MutationPreview;
 use obsr_storage_client::v1::{ExpandRequest, ExpandService, ExpandServiceState, LinkHop};
 use sqlx::PgConnection;
 
@@ -73,6 +74,25 @@ impl Node {
             shard,
             tree_digest(&[]),
             Vec::new(),
+            None,
+        )
+    }
+
+    fn draft(
+        state: &SrcstoreState,
+        project: &ProjectName,
+        package: &PackageName,
+        package_id: Option<i64>,
+        srcmd5: &SrcMd5,
+        entries: &[TreeEntry],
+    ) -> Self {
+        Self::new(
+            project.clone(),
+            package.clone(),
+            package_id,
+            state.shard().id.0,
+            srcmd5.clone(),
+            entries.to_vec(),
             None,
         )
     }
@@ -252,10 +272,11 @@ impl Trace {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Purpose {
+#[derive(Clone, Copy)]
+enum Purpose<'a> {
     Published,
     ServiceDraft,
+    Collaboration(&'a MutationPreview),
 }
 
 pub(in crate::srcstore) struct ResolvedLink {
@@ -315,17 +336,37 @@ pub(super) async fn draft_chain(
     entries: &[TreeEntry],
     guards: &mut Guards,
 ) -> Result<Resolution, ApiError> {
-    let node = Node::new(
-        project.clone(),
-        package.clone(),
-        package_id,
-        state.shard().id.0,
-        srcmd5.clone(),
-        entries.to_vec(),
-        None,
-    );
+    let node = Node::draft(state, project, package, package_id, srcmd5, entries);
     let mut trace = Trace::default();
     let outcome = walk(state, node, None, Purpose::ServiceDraft, &mut trace, guards).await?;
+    Ok(trace.finish(outcome))
+}
+
+pub(super) async fn collaboration_chain(
+    state: &SrcstoreState,
+    preview: &MutationPreview,
+    srcmd5: &SrcMd5,
+    entries: &[TreeEntry],
+    guards: &mut Guards,
+) -> Result<Resolution, ApiError> {
+    let node = Node::draft(
+        state,
+        &preview.target.project,
+        &preview.target.package,
+        None,
+        srcmd5,
+        entries,
+    );
+    let mut trace = Trace::default();
+    let outcome = walk(
+        state,
+        node,
+        None,
+        Purpose::Collaboration(preview),
+        &mut trace,
+        guards,
+    )
+    .await?;
     Ok(trace.finish(outcome))
 }
 
@@ -333,11 +374,11 @@ async fn walk(
     state: &SrcstoreState,
     mut node: Node,
     linkrev: Option<&str>,
-    purpose: Purpose,
+    purpose: Purpose<'_>,
     trace: &mut Trace,
     guards: &mut Guards,
 ) -> Result<Outcome, ApiError> {
-    let mut pinned = if purpose == Purpose::Published {
+    let mut pinned = if matches!(purpose, Purpose::Published) {
         let pinned_expansion = node.entries.iter().any(|entry| {
             matches!(
                 entry,
@@ -442,7 +483,7 @@ async fn walk(
             missingok,
             pinned: pinned.is_some(),
         };
-        let mut target_node = match target.resolve(state, guards).await? {
+        let mut target_node = match target.resolve(state, purpose, guards).await? {
             Ok(node) => node,
             Err(error) => {
                 return Ok(Outcome::LinkError(format!(
@@ -492,10 +533,10 @@ async fn walk(
         });
         if let Some(service) = service {
             let published = service.state == ExpandServiceState::Succeeded;
-            if purpose == Purpose::Published && !published {
+            if !published && !matches!(purpose, Purpose::ServiceDraft) {
                 return Ok(Outcome::ServiceBlocked(service));
             }
-            if trace.service.is_none() && (purpose == Purpose::Published || !published) {
+            if trace.service.is_none() && (matches!(purpose, Purpose::Published) || !published) {
                 trace.service = Some(service);
             }
         }
@@ -627,11 +668,36 @@ impl Target {
     async fn resolve(
         &self,
         state: &SrcstoreState,
+        purpose: Purpose<'_>,
         guards: &mut Guards,
     ) -> Result<Result<Node, String>, ApiError> {
         let mut conn = state.db().pool().acquire().await.map_err(database_error)?;
-        let rows =
-            snapshot::lookup_package(&mut conn, &self.project, &self.package, guards).await?;
+        let shadow = match purpose {
+            Purpose::Collaboration(preview)
+                if preview.target.package == self.package
+                    && (preview.package_id.is_none()
+                        || matches!(self.revision, TargetRef::Latest)) =>
+            {
+                Some(&preview.target.project)
+            }
+            _ => None,
+        };
+        let mut shadowed = false;
+        let rows = snapshot::lookup_package_until(
+            &mut conn,
+            &self.project,
+            &self.package,
+            guards,
+            |project| {
+                shadowed = shadow == Some(project);
+                shadowed
+            },
+        )
+        .await?;
+        // A new package also shadows inherited packages selected by an exact revision.
+        if shadowed {
+            return Ok(Err("circular package link".to_owned()));
+        }
         if self.check_access {
             let project_flags = guards.project_flags(&self.project);
             let (physical_flags, package_flags) =

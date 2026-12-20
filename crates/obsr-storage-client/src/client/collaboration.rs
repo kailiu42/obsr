@@ -1,12 +1,10 @@
-use obsr_model::types::Sha256;
-
 use super::{
     ClientError, DeserializeOwned, MAX_PACKAGE_JSON_BYTES, Method, Serialize, ShardId, ShardKind,
     StatusCode, StorageClient, decode_json, encode_json, expect_status, header,
 };
 use crate::v1::collaboration::{
-    CommandFailure, DiffRequest, DiffResponse, GuardedMutation, MutationDiscovery, MutationResult,
-    Observed, SourceMutation,
+    CommandFailure, DiffRequest, DiffResponse, GuardedMutation, MutationAuthorization,
+    MutationDiscovery, MutationResult, Observed, SourceMutation,
 };
 
 const MAX_DIFF_JSON_BYTES: usize = 32 * 1024 * 1024;
@@ -25,7 +23,7 @@ impl StorageClient {
             .await
     }
 
-    /// Stages a mutation and discovers service inputs without making any revision visible.
+    /// Stages a mutation and its authorization candidate without publishing any revision.
     ///
     /// # Errors
     /// Staging errors carry any additional observations that must be authorized.
@@ -33,7 +31,7 @@ impl StorageClient {
         &self,
         shard: ShardId,
         request: &GuardedMutation,
-    ) -> Result<Observed<Sha256>, ClientError> {
+    ) -> Result<Observed<MutationAuthorization>, ClientError> {
         self.collaboration(shard, "prepare", request, MAX_PACKAGE_JSON_BYTES)
             .await
     }

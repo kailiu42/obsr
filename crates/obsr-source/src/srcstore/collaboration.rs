@@ -27,9 +27,9 @@ use obsr_model::xml::link::{LinkPatch, LinkPatches, MissingOk, NamedPatch};
 use obsr_storage_client::server::auth::ServiceCaller;
 use obsr_storage_client::server::response::ApiError;
 use obsr_storage_client::v1::collaboration::{
-    CommandFailure, GuardedMutation, Mutation, MutationDiscovery, MutationPreview, MutationResult,
-    MutationTarget, Observed, PreparedMutation, ReadObservation, RenderedMetadata, SourceMutation,
-    SourcePackage,
+    AggregateCandidate, CommandFailure, GuardedMutation, Mutation, MutationAuthorization,
+    MutationDiscovery, MutationPreview, MutationResult, MutationTarget, Observed, PreparedMutation,
+    ReadObservation, RenderedMetadata, SourceMutation, SourcePackage,
 };
 use serde::de::DeserializeOwned;
 use sqlx::{PgConnection, PgPool, PgTransaction};
@@ -99,11 +99,23 @@ pub(super) async fn command(
                 Json(revision).into_response()
             } else {
                 let mut read = Vec::new();
-                let outcome = stage_observed(&state, request, &preview, &mut read)
-                    .await
-                    .map(|staged| staged.prepared.fingerprint)
-                    .map_err(command_failure);
-                Json(Observed { read, outcome }).into_response()
+                let observed = match stage_observed(&state, request, &preview, &mut read).await {
+                    Ok(staged) => {
+                        let PreparedMutation {
+                            authorization,
+                            read,
+                        } = staged.authorization;
+                        Observed {
+                            read,
+                            outcome: Ok(authorization),
+                        }
+                    }
+                    Err(error) => Observed {
+                        read,
+                        outcome: Err(command_failure(error)),
+                    },
+                };
+                Json(observed).into_response()
             }
         }
         _ => {
@@ -157,14 +169,16 @@ async fn stage_observed(
     if &current.fingerprint != approved_preview || state.shard().id.0 != current.target_shard {
         return Err(conflict());
     }
-    let prepared = draft
-        .prepare(state, &request, approved_preview, read)
-        .await?;
+    let (commit, authorization) = draft.prepare(state, &request, &current, read).await?;
     Ok(StagedMutation {
         state: state.clone(),
         request,
         draft,
-        prepared,
+        commit,
+        authorization: PreparedMutation {
+            authorization,
+            read: std::mem::take(read),
+        },
         metadata: current.metadata,
     })
 }
@@ -174,7 +188,8 @@ pub struct StagedMutation {
     state: SrcstoreState,
     request: SourceMutation,
     draft: Draft,
-    prepared: Prepared,
+    commit: commit::CollaborationCommit,
+    authorization: PreparedMutation,
     metadata: Sha256,
 }
 
@@ -182,23 +197,16 @@ impl std::fmt::Debug for StagedMutation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StagedMutation")
             .field("target", &self.draft.target.name)
-            .field("fingerprint", &self.prepared.fingerprint)
+            .field("fingerprint", &self.authorization.authorization.fingerprint)
             .finish_non_exhaustive()
     }
 }
 
 impl StagedMutation {
-    /// Returns the fingerprint and service/link dependencies still requiring authorization.
+    /// Returns the aggregate and read dependencies still requiring authorization.
     #[must_use]
-    pub fn authorization(&self) -> PreparedMutation {
-        let commit = &self.prepared.commit;
-        let mut read = Vec::new();
-        commit.scan().read_observations(&mut read);
-        commit.expansion_guards().read_observations(&mut read);
-        PreparedMutation {
-            fingerprint: self.prepared.fingerprint.clone(),
-            read,
-        }
+    pub fn authorization(&self) -> &PreparedMutation {
+        &self.authorization
     }
 
     /// Registers the authorized source in a caller-owned transaction on the storage database.
@@ -216,11 +224,19 @@ impl StagedMutation {
         approved: &Sha256,
         xml: RenderedMetadata,
     ) -> Result<MutationResult, ApiError> {
-        if approved != &self.prepared.fingerprint || xml.fingerprint != self.metadata {
+        let authorization = self.authorization.authorization;
+        if approved != &authorization.fingerprint || xml.fingerprint != self.metadata {
             return Err(conflict());
         }
         self.draft
-            .register(tx, &self.state, &self.request, self.prepared, xml)
+            .register(
+                tx,
+                &self.state,
+                &self.request,
+                self.commit,
+                &authorization.project_meta,
+                xml,
+            )
             .await
     }
 }
@@ -228,9 +244,29 @@ impl StagedMutation {
 /// Read-only normalized metadata plan. The writer re-derives and checks its fingerprint.
 #[derive(Debug)]
 pub struct MetadataPlan {
-    pub project: Option<ProjectMetaSpec>,
+    update_project: bool,
     pub package: Option<PackageMetaSpec>,
+    /// Exact normalized policy at the destination, including unmodified metadata.
+    pub final_project: ProjectMetaSpec,
     pub fingerprint: Sha256,
+}
+
+impl MetadataPlan {
+    /// Returns the project metadata to render when it will be written by the mutation.
+    #[must_use]
+    pub fn project_update(&self) -> Option<&ProjectMetaSpec> {
+        self.update_project.then_some(&self.final_project)
+    }
+
+    /// Binds the rendered or retained project policy to the storage candidate.
+    #[must_use]
+    pub fn project_meta_digest(&self) -> Sha256 {
+        project_meta_digest(&self.final_project)
+    }
+}
+
+fn project_meta_digest(meta: &ProjectMetaSpec) -> Sha256 {
+    hash(format_args!("target-project-meta-v1:{meta:?}"))
 }
 
 /// Reconstructs metadata to render through the facade's canonical renderer.
@@ -245,11 +281,19 @@ pub async fn metadata_plan(
     let mut tx = pool.begin().await.map_err(database_error)?;
     let target = Destination::load(&mut tx, &preview.target).await?;
     let metadata = Metadata::load(&mut tx, request, &target, &preview.source).await?;
-    let plan = metadata.normalize();
-    if plan.fingerprint != preview.metadata {
+    let fingerprint = metadata.fingerprint();
+    if fingerprint != preview.metadata {
         return Err(conflict());
     }
-    Ok(plan)
+    let (project, package) = metadata.into_changes();
+    let update_project = project.is_some();
+    let final_project = project.or(target.project_meta).ok_or_else(conflict)?;
+    Ok(MetadataPlan {
+        update_project,
+        package,
+        final_project,
+        fingerprint,
+    })
 }
 
 #[derive(Debug)]
@@ -310,16 +354,21 @@ impl Metadata {
         }
     }
 
-    fn normalize(self) -> MetadataPlan {
-        let fingerprint = self.fingerprint();
-        let (project, package) = match self {
+    fn final_project<'a>(
+        &'a self,
+        target: &'a Destination,
+    ) -> Result<&'a ProjectMetaSpec, ApiError> {
+        let change = match self {
+            Self::Copy { .. } => None,
+            Self::Branch(plan) => plan.project_meta.as_ref(),
+        };
+        change.or(target.project_meta.as_ref()).ok_or_else(conflict)
+    }
+
+    fn into_changes(self) -> (Option<ProjectMetaSpec>, Option<PackageMetaSpec>) {
+        match self {
             Self::Copy { package, .. } => (None, package.map(|spec| *spec)),
             Self::Branch(plan) => (plan.project_meta, plan.package_meta),
-        };
-        MetadataPlan {
-            project,
-            package,
-            fingerprint,
         }
     }
 
@@ -843,9 +892,9 @@ impl Draft {
         &self,
         state: &SrcstoreState,
         request: &SourceMutation,
-        preview: &Sha256,
+        preview: &MutationPreview,
         read: &mut Vec<ReadObservation>,
-    ) -> Result<Prepared, ApiError> {
+    ) -> Result<(commit::CollaborationCommit, MutationAuthorization), ApiError> {
         if let Mutation::Branch(options) = &request.operation {
             if self.target.project.is_some() && options.noaccess {
                 return Err(ApiError::new(
@@ -945,25 +994,33 @@ impl Draft {
             entries.push(write_link(state, package, &link).await?);
         }
         multibuild::validate_tree(state, package, &entries).await?;
-        let commit = commit::prepare_collaboration(
-            state,
-            &self.target.name,
-            self.target.project_id(),
-            self.target.package_id(),
-            self.target.head(),
-            entries,
-            read,
-        )
-        .await?;
+        let project_meta = self.meta.final_project(&self.target)?;
+        let (commit, candidate) =
+            commit::prepare_collaboration(state, preview, project_meta, entries, read).await?;
+        let project_meta = project_meta_digest(project_meta);
+        // The verified blob identity binds the bytes; hash only the parsed policy facts here.
+        let aggregate_facts = match &candidate {
+            AggregateCandidate::Absent => None,
+            AggregateCandidate::Present {
+                blob,
+                inputs,
+                repositories,
+                ..
+            } => Some((blob, inputs, repositories)),
+        };
         let fingerprint = hash(format_args!(
-            "{preview}{:?}{}",
-            request,
+            "{}{request:?}{}{project_meta}{aggregate_facts:?}",
+            preview.fingerprint,
             commit.fingerprint()?
         ));
-        Ok(Prepared {
+        Ok((
             commit,
-            fingerprint,
-        })
+            MutationAuthorization {
+                fingerprint,
+                candidate,
+                project_meta,
+            },
+        ))
     }
 
     async fn keep_link(
@@ -1036,17 +1093,15 @@ impl Draft {
         tx: &mut PgTransaction<'_>,
         state: &SrcstoreState,
         request: &SourceMutation,
-        prepared: Prepared,
+        commit: commit::CollaborationCommit,
+        approved_meta: &Sha256,
         xml: RenderedMetadata,
     ) -> Result<MutationResult, ApiError> {
         let mut lock = LockInputs {
             exclusive_project: true,
             ..LockInputs::default()
         };
-        let guards: Vec<_> = self
-            .guards()
-            .chain([prepared.commit.expansion_guards()])
-            .collect();
+        let guards: Vec<_> = self.guards().chain([commit.expansion_guards()]).collect();
         for guards in &guards {
             lock.project_ids.extend(guards.project_ids());
             lock.package_ids.extend(guards.package_ids());
@@ -1063,7 +1118,7 @@ impl Draft {
             self.target.project_id(),
             self.target.package_id(),
             lock,
-            [prepared.commit.scan()],
+            [commit.scan()],
         )
         .await
         .map_err(|error| {
@@ -1078,9 +1133,7 @@ impl Draft {
             return Err(conflict());
         }
         let target = Destination::load(tx, &self.target.name).await?;
-        if target.fingerprint() != self.target.fingerprint()
-            || !prepared.commit.scan().is_current(tx).await?
-        {
+        if target.fingerprint() != self.target.fingerprint() || !commit.is_current(tx).await? {
             return Err(conflict());
         }
         for guard in guards {
@@ -1091,10 +1144,12 @@ impl Draft {
         let meta = Metadata::load(tx, request, &target, &self.source)
             .await
             .map_err(|_| conflict())?;
-        if meta.fingerprint() != xml.fingerprint {
+        if meta.fingerprint() != xml.fingerprint
+            || &project_meta_digest(meta.final_project(&target)?) != approved_meta
+        {
             return Err(conflict());
         }
-        let persisted = register_metadata(tx, request, &target, meta.normalize(), xml).await?;
+        let persisted = register_metadata(tx, request, &target, meta, xml).await?;
         let revision = commit::register_collaboration(
             state,
             tx,
@@ -1102,7 +1157,7 @@ impl Draft {
             &target.name,
             persisted,
             target.head.as_ref(),
-            prepared.commit,
+            commit,
         )
         .await?;
         Ok(MutationResult {
@@ -1117,16 +1172,11 @@ impl Draft {
     }
 }
 
-struct Prepared {
-    commit: commit::CollaborationCommit,
-    fingerprint: Sha256,
-}
-
 async fn register_metadata(
     tx: &mut PgTransaction<'_>,
     request: &SourceMutation,
     target: &Destination,
-    plan: MetadataPlan,
+    metadata: Metadata,
     xml: RenderedMetadata,
 ) -> Result<i64, ApiError> {
     let project = if let Some(project) = &target.project {
@@ -1147,7 +1197,8 @@ async fn register_metadata(
         comment: request.comment.as_deref(),
         request_id: request.request_id,
     };
-    match (plan.project, xml.project.as_deref()) {
+    let (project_meta, package_meta) = metadata.into_changes();
+    match (project_meta, xml.project.as_deref()) {
         (Some(project_meta), Some(bytes)) => {
             PgProjects
                 .replace_meta(tx, project, &project_meta)
@@ -1178,7 +1229,7 @@ async fn register_metadata(
             ));
         }
     }
-    match (target.package_id(), plan.package, xml.package.as_deref()) {
+    match (target.package_id(), package_meta, xml.package.as_deref()) {
         (Some(id), None, None) => Ok(id),
         (None, Some(spec), Some(bytes)) => {
             let pkg = PgPackages

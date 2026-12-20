@@ -1,6 +1,6 @@
 use obsr_backend::source::collaboration::{
-    BranchOptions, CollaborationAccess, CopyOptions, DiffOptions, MutationPreview, ReadObservation,
-    SourcePackage,
+    BranchOptions, CollaborationAccess, CollaborationCandidate, CopyOptions, DiffOptions,
+    MutationPreview, ReadObservation, SourcePackage,
 };
 use obsr_backend::source::{ServiceAccess, SourceFuture};
 use obsr_db::auth::users::{OidcIdentity, PgUsers, UserProfile, UserRepository};
@@ -18,6 +18,8 @@ use super::*;
 
 #[path = "branch_policy.rs"]
 mod branch_policy;
+#[path = "collaboration_aggregate.rs"]
+mod collaboration_aggregate;
 
 const EARLY: &[u8] = b"early content\n";
 const LATE: &[u8] = b"later content\n";
@@ -1181,6 +1183,22 @@ impl CollaborationAccess for Gate<'_> {
             }
         })
     }
+
+    fn check_candidate<'a>(
+        &'a self,
+        candidate: &'a CollaborationCandidate<'_>,
+    ) -> SourceFuture<'a, ()> {
+        Box::pin(async move {
+            assert_absent_aggregate(candidate);
+            Ok(())
+        })
+    }
+}
+
+fn assert_absent_aggregate(candidate: &CollaborationCandidate<'_>) {
+    assert!(candidate.aggregate().is_none(), "no aggregate was proposed");
+    assert!(candidate.inputs().next().is_none());
+    assert!(candidate.repositories().next().is_none());
 }
 
 struct Fixture {

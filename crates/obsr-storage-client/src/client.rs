@@ -23,7 +23,7 @@ use crate::v1::{
     BuildMetaKind, ByteRange, CommitRequest, CommitResponse, ContentRange, ErrorBody,
     ExpandRequest, ExpandResponse, LogSelect, MAX_PACKAGE_JSON_BYTES, MAX_WIPE_PACKAGES,
     PackageCommitRequest, PackageCommitResponse, PublishedListEntry, RepositoryChange,
-    RepositoryUploadOptions, SourceTreeMtimes, WipeResponse, repr_digest_header,
+    RepositoryUploadOptions, SourceTreeMtimes, WipeResponse, matches_sha256, repr_digest_header,
 };
 use crate::{
     BlobInfo, RoutingError, ServiceToken, ServiceTokenError, ShardDescription, ShardEndpoint,
@@ -347,13 +347,10 @@ impl StorageClient {
             hash.update(&chunk);
             bytes.extend_from_slice(&chunk);
         }
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        let matches_digest = hash
-            .finalize()
-            .iter()
-            .flat_map(|&byte| [HEX[usize::from(byte >> 4)], HEX[usize::from(byte & 0x0f)]])
-            .eq(blob.sha256.as_str().bytes());
-        Ok((bytes.len() == length && matches_digest).then(|| bytes.freeze()))
+        Ok(
+            (bytes.len() == length && matches_sha256(&hash.finalize(), &blob.sha256))
+                .then(|| bytes.freeze()),
+        )
     }
 
     /// Discovers the service plan snapshot and ordered resources requiring authorization.

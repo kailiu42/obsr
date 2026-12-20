@@ -1274,7 +1274,7 @@ async fn cross_volume_copy_never_registers_a_corrupt_or_short_source() {
         .outcome
         .expect("stage the verified cross-volume copy");
     guarded.apply = Some((
-        prepared,
+        prepared.fingerprint,
         RenderedMetadata {
             fingerprint: preview.metadata,
             project: None,
@@ -1335,7 +1335,7 @@ async fn caller_rollback_discards_staged_copy_revision_metadata_and_outbox() {
         let staged = stage_mutation(&fixture.state, request.clone(), &preview.fingerprint)
             .await
             .expect("stage copy before opening transaction");
-        let approved = staged.authorization().fingerprint;
+        let approved = staged.authorization().authorization.fingerprint.clone();
         let mut tx = fixture.db().pool().begin().await.expect("begin release");
         let revision = staged
             .register(
@@ -1434,6 +1434,174 @@ async fn caller_rollback_discards_staged_copy_revision_metadata_and_outbox() {
         );
         events.commit().await.expect("advance event cursor");
     }
+    fixture.pg.close().await;
+}
+
+#[tokio::test]
+async fn staged_aggregate_copy_rechecks_wildcard_inputs_under_lock() {
+    let fixture = Fixture::start().await;
+    let origin = fixture.project("Origin").await;
+    let artifacts = fixture.project("Artifacts").await;
+    let destination = fixture.project("Destination").await;
+    let source = fixture.package(&origin, "aggregate").await;
+    let input = fixture.package(&artifacts, "producer").await;
+    let target = fixture.package(&destination, "copy").await;
+    fixture
+        .revision(
+            &source,
+            1,
+            "1",
+            &[(
+                "_aggregate",
+                br#"<aggregatelist><aggregate project="Artifacts"/></aggregatelist>"#,
+            )],
+        )
+        .await;
+    fixture
+        .revision(&input, 1, "1", &[("file", b"first")])
+        .await;
+    let request = SourceMutation {
+        operation: Mutation::Copy(CopyOptions {
+            source: SourcePackage {
+                project: origin.name,
+                package: source.name,
+            },
+            target: SourcePackage {
+                project: destination.name,
+                package: target.name,
+            },
+            orev: Some("1".parse().expect("valid revision selector")),
+            olinkrev: None,
+            expand: false,
+            keeplink: false,
+        }),
+        user: "builder".parse().expect("valid committer"),
+        comment: None,
+        request_id: None,
+        expected_rev: Some(Rev::new(0)),
+    };
+    #[derive(Debug)]
+    enum Change {
+        Revision,
+        Membership,
+        ProjectMeta,
+    }
+    for change in [Change::Revision, Change::Membership, Change::ProjectMeta] {
+        let preview = preview_mutation(&fixture.state, &request)
+            .await
+            .expect("preview aggregate copy");
+        let staged = stage_mutation(&fixture.state, request.clone(), &preview.fingerprint)
+            .await
+            .expect("authorize the staged aggregate before changing its inputs");
+        let approved = staged.authorization().authorization.fingerprint.clone();
+        match change {
+            Change::Revision => {
+                fixture
+                    .revision(&input, 2, "2", &[("file", b"second")])
+                    .await;
+            }
+            Change::Membership => {
+                fixture.package(&artifacts, "another-producer").await;
+            }
+            Change::ProjectMeta => {
+                let mut tx = fixture
+                    .db()
+                    .pool()
+                    .begin()
+                    .await
+                    .expect("edit project metadata");
+                let mut meta = ProjectMetaSpec::default();
+                meta.fields.title = "revised input policy".into();
+                PgProjects
+                    .replace_meta(&mut tx, artifacts.id, &meta)
+                    .await
+                    .expect("change the wildcard project's metadata");
+                tx.commit().await.expect("commit metadata change");
+            }
+        }
+        let mut tx = fixture
+            .db()
+            .pool()
+            .begin()
+            .await
+            .expect("begin apply transaction");
+        let error = staged
+            .register(
+                &mut tx,
+                &approved,
+                RenderedMetadata {
+                    fingerprint: preview.metadata,
+                    project: None,
+                    package: None,
+                },
+            )
+            .await
+            .expect_err("a staged aggregate cannot publish against changed dependencies");
+        assert_eq!(error.into_parts().0, StatusCode::CONFLICT, "{change:?}");
+        tx.rollback().await.expect("roll back the rejected apply");
+    }
+    let mut conn = fixture
+        .db()
+        .pool()
+        .acquire()
+        .await
+        .expect("read copy target");
+    assert!(
+        PgSources
+            .get_revision(&mut conn, target.id, RevisionSelector::Latest)
+            .await
+            .expect("read rejected target HEAD")
+            .is_none()
+    );
+    drop(conn);
+    fixture.pg.close().await;
+}
+
+#[tokio::test]
+async fn copy_does_not_authorize_a_new_self_link_against_the_predecessor() {
+    let fixture = Fixture::start().await;
+    let origin = fixture.project("Origin").await;
+    let destination = fixture.project("Destination").await;
+    let source = fixture.package(&origin, "linked").await;
+    let target = fixture.package(&destination, "copy").await;
+    fixture
+        .revision(
+            &source,
+            1,
+            "1",
+            &[("_link", br#"<link project="Destination" package="copy"/>"#)],
+        )
+        .await;
+    fixture.revision(&target, 1, "1", &[("file", b"old")]).await;
+    let request = SourceMutation {
+        operation: Mutation::Copy(CopyOptions {
+            source: SourcePackage {
+                project: origin.name,
+                package: source.name,
+            },
+            target: SourcePackage {
+                project: destination.name,
+                package: target.name,
+            },
+            orev: Some("1".parse().expect("valid revision selector")),
+            olinkrev: None,
+            expand: false,
+            keeplink: false,
+        }),
+        user: "builder".parse().expect("valid committer"),
+        comment: None,
+        request_id: None,
+        expected_rev: Some(Rev::new(1)),
+    };
+    let preview = preview_mutation(&fixture.state, &request)
+        .await
+        .expect("preview raw source copy");
+    let error = stage_mutation(&fixture.state, request, &preview.fingerprint)
+        .await
+        .expect_err("the destination's prospective HEAD links to itself");
+    let (status, body) = error.into_parts();
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(body.error, "link_error");
     fixture.pg.close().await;
 }
 
