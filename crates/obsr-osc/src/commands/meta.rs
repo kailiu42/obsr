@@ -16,6 +16,8 @@ use crate::context::Context;
 use crate::errors::{failure, wrong_args};
 use crate::output::visible;
 
+mod attribute;
+
 #[derive(clap::Args)]
 pub(crate) struct Args {
     /// Edit metadata using the configured editor.
@@ -42,7 +44,9 @@ pub(crate) struct Args {
     /// Delete a pattern or attribute.
     #[arg(long)]
     delete: bool,
-    #[arg(value_name = "TYPE [PROJECT [PACKAGE] | USER | GROUP]")]
+    #[command(flatten)]
+    attribute: attribute::AttributeArgs,
+    #[arg(value_name = "TYPE [PROJECT [PACKAGE [BINARY]] | USER | GROUP]")]
     positional: Vec<String>,
 }
 
@@ -51,13 +55,14 @@ pub(crate) async fn run(context: &Context, args: Args) -> Result<()> {
     let Some((kind, names)) = positional.split_first() else {
         return Err(unknown_type());
     };
+    if *kind == "attribute" {
+        return attribute::run(context, names, &args).await;
+    }
     let (min, max) = match *kind {
         "pkg" => (0, 2),
         "prj" | "prjconf" => (0, 1),
         "user" | "group" => (1, 1),
-        "attribute" | "pattern" => {
-            return Err(wrong_args(format!("meta {kind} is not supported yet")));
-        }
+        "pattern" => return Err(wrong_args("meta pattern is not supported yet")),
         _ => return Err(unknown_type()),
     };
     if names.len() < min {
@@ -66,6 +71,10 @@ pub(crate) async fn run(context: &Context, args: Args) -> Result<()> {
     if names.len() > max {
         return Err(wrong_args("Too many arguments."));
     }
+    if args.attribute.is_used() {
+        return Err(wrong_args("attribute options require 'meta attribute'"));
+    }
+
     let cwd = env::current_dir()?;
     let project_name;
     let package_name;
@@ -121,16 +130,8 @@ pub(crate) async fn run(context: &Context, args: Args) -> Result<()> {
     };
 
     let project_meta = matches!(target, MetaTarget::Project(_));
-    let project_or_config = project_meta || matches!(target, MetaTarget::Config(_));
-    if !project_or_config
-        && [args.revision.as_deref(), args.message.as_deref()]
-            .into_iter()
-            .flatten()
-            .any(|value| !value.is_empty())
-    {
-        return Err(wrong_args(
-            "options --revision and --message are only supported for the prj or prjconf subcommand",
-        ));
+    if !project_meta && !matches!(target, MetaTarget::Config(_)) {
+        args.check_revision_and_message()?;
     }
     let host = context.for_remote(&cwd)?;
     let client = context.client(Some(host))?;
@@ -160,6 +161,21 @@ pub(crate) async fn run(context: &Context, args: Args) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+impl Args {
+    fn check_revision_and_message(&self) -> Result<()> {
+        if [self.revision.as_deref(), self.message.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|value| !value.is_empty())
+        {
+            return Err(wrong_args(
+                "options --revision and --message are only supported for the prj or prjconf subcommand",
+            ));
+        }
+        Ok(())
+    }
 }
 
 fn unknown_type() -> anyhow::Error {

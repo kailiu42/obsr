@@ -90,7 +90,9 @@ async fn help_lists_delivered_commands() {
     let output = osc(&dir).arg("--help").output().await.expect("osc --help");
     success(&output);
     let text = String::from_utf8(output.stdout).expect("UTF-8 help");
-    for command in ["login", "logout", "api", "service"] {
+    for command in [
+        "login", "logout", "api", "service", "search", "bse", "token",
+    ] {
         assert!(
             text.lines()
                 .any(|line| line.split_whitespace().next() == Some(command))

@@ -1,9 +1,12 @@
 //! Transport shared by typed OBS command endpoints.
 
+pub mod attribute;
 pub mod build;
 pub mod person;
+pub mod search;
 pub mod service;
 pub mod source;
+pub mod token;
 
 use reqwest::header::HeaderMap;
 use reqwest::{Method, Response};
