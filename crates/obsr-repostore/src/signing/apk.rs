@@ -1,5 +1,6 @@
 //! Bounded validation of the three gzip members of an Alpine APK v2 package.
 
+use std::collections::HashSet;
 use std::io::{self, BufRead, BufReader, Read};
 
 use flate2::bufread::GzDecoder;
@@ -94,6 +95,7 @@ pub(crate) fn inspect<R: Read>(reader: R) -> io::Result<Apk> {
     let control_offset = input.size;
 
     let mut expected_data = None;
+    let mut control_paths = HashSet::<Box<[u8]>>::new();
     input.decode(Section::Control, |entry, tar| {
         if !entry.regular()
             || !entry.path.starts_with(b".")
@@ -103,10 +105,11 @@ pub(crate) fn inspect<R: Read>(reader: R) -> io::Result<Apk> {
         {
             return Err(invalid("invalid APK control entry"));
         }
+        // `entry.path` already incorporates the local PAX path override.
+        if !control_paths.insert(entry.path.into()) {
+            return Err(invalid("duplicate APK control entry"));
+        }
         if entry.path == b".PKGINFO" {
-            if expected_data.is_some() {
-                return Err(invalid("duplicate APK .PKGINFO"));
-            }
             expected_data = Some(data_hash(&tar.read_body(entry.size, MAX_PKGINFO)?)?);
         } else {
             tar.skip_body(entry.size)?;
@@ -896,6 +899,42 @@ mod tests {
             &archive(&sig, &control(&modified), &modified),
             "invalid gzip CRC even with matching digest",
         );
+    }
+
+    #[test]
+    fn rejects_duplicate_control_scripts_after_resolving_pax_paths() {
+        let sig = signature();
+        let data = gzip(&end_tar(file("usr/bin/test", b"test")));
+        let ctrl = control(&data);
+        let first = file(".post-install", b"first script");
+        let second = file(".post-install", b"second script");
+        let mut pax_aliases = ctrl.clone();
+        for (name, script) in [
+            (".original-first", b"first script".as_slice()),
+            (".original-second", b"second script".as_slice()),
+        ] {
+            entry(
+                &mut pax_aliases,
+                "./PaxHeaders/script",
+                b'x',
+                "",
+                b"22 path=.post-install\n",
+            );
+            entry(&mut pax_aliases, name, b'0', "", script);
+        }
+        for control in [[ctrl.as_slice(), &first, &second].concat(), pax_aliases] {
+            let error = inspect(archive(&sig, &control, &data).as_slice()).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "duplicate APK control entry");
+        }
+
+        let distinct = [
+            ctrl.as_slice(),
+            &first,
+            &file(".pre-install", b"second script"),
+        ]
+        .concat();
+        inspect(archive(&sig, &distinct, &data).as_slice()).unwrap();
     }
 
     #[test]
