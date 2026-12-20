@@ -79,28 +79,79 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo clippy --workspace --all-targets --locked --features "$CI_TEST_FEATURES" -- -D warnings
 
-  test:
-    runs-on: ubuntu-24.04
-    env:
+  test-api:
+    runs-on: &test-runner ubuntu-24.04
+    env: &test-env
       OBSR_REQUIRE_CREATEREPO_C: '1'
       OBSR_REQUIRE_XMLLINT: '1'
       PROPTEST_RNG_SEED: '1'
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &test-checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install
+      - &test-toolchain
+        run: rustup toolchain install
       # obsr-solv-sys builds the vendored libsolv and runs bindgen.
-      - run: bash .github/scripts/apt-install.sh cmake libclang-dev zlib1g-dev liblzma-dev libzstd-dev libxml2-utils createrepo-c
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - &test-deps
+        run: bash .github/scripts/apt-install.sh cmake libclang-dev zlib1g-dev liblzma-dev libzstd-dev libxml2-utils createrepo-c
+      # rust-cache keys each shard separately by job ID.
+      - &test-cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - &test-images
+        name: Pull test images
+        run: bash .github/scripts/pull-test-images.sh
+      - run: cargo test --locked -p obsr-api
+
+  test-backend:
+    runs-on: *test-runner
+    env: *test-env
+    steps:
+      - *test-checkout
+      - *test-toolchain
+      - *test-deps
+      - *test-cache
+      - *test-images
+      # The workspace run also enabled this feature via API dev-dependencies.
+      - run: >-
+          cargo test --locked -p obsr-backend -p obsr-backend-server -p obsr-db
+          --features obsr-backend/testing
+
+  test-rest:
+    runs-on: *test-runner
+    env: *test-env
+    steps:
+      - *test-checkout
+      - *test-toolchain
+      - *test-deps
+      - *test-cache
       - name: Self-test APT installs
         run: bash .github/scripts/apt-install-test.sh
       - name: Self-test image pulls
         run: bash .github/scripts/pull-test-images-test.sh
-      - name: Pull test images
-        run: bash .github/scripts/pull-test-images.sh
-      - run: cargo test --workspace --locked --features "$CI_TEST_FEATURES"
+      - *test-images
+      # Keep source's workspace test feature after excluding API and backend.
+      - run: >-
+          cargo test --locked --workspace
+          --exclude obsr-api --exclude obsr-backend --exclude obsr-backend-server --exclude obsr-db
+          --features "$CI_TEST_FEATURES,obsr-source/testing"
       - run: cargo run -p obsr-compat-qa --locked -- check-recordings
+
+  test:
+    name: test
+    if: ${{ always() }}
+    needs: [test-api, test-backend, test-rest]
+    runs-on: *test-runner
+    steps:
+      - name: Require every test shard to pass
+        shell: bash
+        env:
+          SHARD_RESULTS: ${{ toJSON(needs) }}
+        run: |
+          jq -e '
+            keys == ["test-api", "test-backend", "test-rest"] and
+            all(.[]; .result == "success")
+          ' <<< "$SHARD_RESULTS"
 
   kani:
     needs: changes
