@@ -118,58 +118,100 @@ jobs:
             target/recipe-gen-diff/cases/
           retention-days: 7
 
+  arch-corpus-cache:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    outputs:
+      corpus-hash: ${{ steps.corpus-ref.outputs.hash }}
+      complete-key: ${{ steps.arch-cache.outputs.cache-primary-key }}
+    steps:
+      - &recipe-corpus-checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - &recipe-corpus-ref
+        id: corpus-ref
+        env:
+          CORPUS_HASH: ${{ hashFiles('crates/obsr-buildrecipe/corpus/recipes.toml', 'crates/obsr-buildrecipe/corpus/recipes/*.py', 'crates/obsr-buildrecipe/corpus/manifest.toml') }}
+        run: echo "hash=$CORPUS_HASH" >> "$GITHUB_OUTPUT"
+      - name: Restore complete Arch corpus or latest progress
+        id: arch-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/recipe-corpus-cache/arch
+          key: recipe-corpus-arch-complete-v1-${{ steps.corpus-ref.outputs.hash }}
+          restore-keys: recipe-corpus-arch-progress-v1-${{ steps.corpus-ref.outputs.hash }}-
+      - name: Fetch Arch corpus
+        id: fetch
+        if: steps.arch-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p target
+          status=0
+          python3 -B crates/obsr-buildrecipe/corpus/recipes fetch arch target/recipe-corpus-cache --max-seconds 6300 \
+            > target/arch-corpus-fetch.log 2>&1 || status=$?
+          cat target/arch-corpus-fetch.log
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+      - name: Save complete Arch corpus
+        if: steps.fetch.outputs.status == '0'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/recipe-corpus-cache/arch
+          key: ${{ steps.arch-cache.outputs.cache-primary-key }}
+      - name: Save Arch corpus progress
+        if: steps.fetch.outputs.status != '' && steps.fetch.outputs.status != '0'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/recipe-corpus-cache/arch
+          key: recipe-corpus-arch-progress-v1-${{ steps.corpus-ref.outputs.hash }}-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Report unsuccessful Arch fetch
+        if: ${{ !cancelled() && steps.fetch.outputs.status != '' && steps.fetch.outputs.status != '0' }}
+        env:
+          FETCH_STATUS: ${{ steps.fetch.outputs.status }}
+        run: |
+          if [[ $FETCH_STATUS == 75 ]]; then
+            echo "::error::Arch corpus fetch reached its time limit (exit 75); rerun to resume."
+          else
+            echo "::error::Arch corpus fetch failed (exit $FETCH_STATUS); see the fetch log."
+          fi
+          exit "$FETCH_STATUS"
+      - name: Upload Arch fetch log
+        if: ${{ failure() && hashFiles('target/arch-corpus-fetch.log') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: recipe-arch-corpus-fetch
+          path: target/arch-corpus-fetch.log
+          retention-days: 7
+
   recipe-corpus:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
-        family: [debian-dsc, debian-control, arch, alpine, versions]
-    env:
+        family: [debian-dsc, debian-control, alpine]
+    env: &recipe-corpus-env
       CONTAINER_RUNTIME: docker
       RECIPE_FAMILY: ${{ matrix.family }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - id: corpus-ref
-        env:
-          CORPUS_HASH: ${{ hashFiles('crates/obsr-buildrecipe/corpus/recipes.toml', 'crates/obsr-buildrecipe/corpus/recipes/*.py', 'crates/obsr-buildrecipe/corpus/manifest.toml') }}
-        run: echo "hash=$CORPUS_HASH" >> "$GITHUB_OUTPUT"
+      - *recipe-corpus-checkout
+      - *recipe-corpus-ref
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: corpus-cache
-        if: matrix.family != 'versions'
         with:
           path: target/recipe-corpus-cache/${{ matrix.family }}
           key: recipe-corpus-v1-${{ matrix.family }}-${{ steps.corpus-ref.outputs.hash }}
           restore-keys: recipe-corpus-v1-${{ matrix.family }}-
-      # Versions are collected from parsed inputs; reuse the three input caches.
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: matrix.family == 'versions'
-        with:
-          path: target/recipe-corpus-cache/debian-dsc
-          key: recipe-corpus-v1-debian-dsc-${{ steps.corpus-ref.outputs.hash }}
-          restore-keys: recipe-corpus-v1-debian-dsc-
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: matrix.family == 'versions'
-        with:
-          path: target/recipe-corpus-cache/arch
-          key: recipe-corpus-v1-arch-${{ steps.corpus-ref.outputs.hash }}
-          restore-keys: recipe-corpus-v1-arch-
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: matrix.family == 'versions'
-        with:
-          path: target/recipe-corpus-cache/alpine
-          key: recipe-corpus-v1-alpine-${{ steps.corpus-ref.outputs.hash }}
-          restore-keys: recipe-corpus-v1-alpine-
-      - run: rustup toolchain install
-      - run: crates/obsr-buildrecipe/oracle/corpus-diff.sh --recipes "$RECIPE_FAMILY"
+      - &recipe-corpus-toolchain
+        run: rustup toolchain install
+      - &recipe-corpus-compare
+        run: crates/obsr-buildrecipe/oracle/corpus-diff.sh --recipes "$RECIPE_FAMILY"
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: ${{ !cancelled() && matrix.family != 'versions' && steps.corpus-cache.outputs.cache-hit != 'true' && hashFiles('target/recipe-oracle/run.*/corpus-ready') != '' }}
+        if: ${{ !cancelled() && steps.corpus-cache.outputs.cache-hit != 'true' && hashFiles('target/recipe-oracle/run.*/corpus-ready') != '' }}
         with:
           path: target/recipe-corpus-cache/${{ matrix.family }}
           key: recipe-corpus-v1-${{ matrix.family }}-${{ steps.corpus-ref.outputs.hash }}
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      - &recipe-corpus-report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: recipe-corpus-${{ matrix.family }}
@@ -180,3 +222,45 @@ jobs:
             target/recipe-oracle/run.*/version-pairs.tsv
             target/recipe-oracle/run.*/samples/
           retention-days: 7
+
+  recipe-corpus-with-arch:
+    name: recipe-corpus (${{ matrix.family }})
+    needs: arch-corpus-cache
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        family: [arch, versions]
+    env: *recipe-corpus-env
+    steps:
+      - *recipe-corpus-checkout
+      - name: Restore complete Arch corpus
+        id: arch-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/recipe-corpus-cache/arch
+          key: ${{ needs.arch-corpus-cache.outputs.complete-key }}
+      - name: Require exact Arch corpus cache
+        if: steps.arch-cache.outputs.cache-hit != 'true'
+        env:
+          ARCH_CACHE_KEY: ${{ needs.arch-corpus-cache.outputs.complete-key }}
+        run: |
+          echo "::error::Could not restore the exact complete Arch corpus cache: $ARCH_CACHE_KEY"
+          exit 1
+      # Versions also uses the Debian and Alpine recipe inputs.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: matrix.family == 'versions'
+        with:
+          path: target/recipe-corpus-cache/debian-dsc
+          key: recipe-corpus-v1-debian-dsc-${{ needs.arch-corpus-cache.outputs.corpus-hash }}
+          restore-keys: recipe-corpus-v1-debian-dsc-
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: matrix.family == 'versions'
+        with:
+          path: target/recipe-corpus-cache/alpine
+          key: recipe-corpus-v1-alpine-${{ needs.arch-corpus-cache.outputs.corpus-hash }}
+          restore-keys: recipe-corpus-v1-alpine-
+      - *recipe-corpus-toolchain
+      - *recipe-corpus-compare
+      - *recipe-corpus-report

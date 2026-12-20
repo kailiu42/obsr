@@ -19,7 +19,7 @@ from random import Random, random
 from tempfile import NamedTemporaryFile, TemporaryFile
 from threading import Lock
 from time import monotonic, sleep, time
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
 from urllib.request import Request, urlopen
 import json
@@ -148,7 +148,8 @@ def download(urls, limit, *, digest=None, size=None):
     failures = []
     with (BytesIO() if limit <= RECIPE_LIMIT else TemporaryFile()) as file:
         for url in urls:
-            throttle = throttles[urlsplit(url).hostname]
+            host = urlsplit(url).hostname
+            throttle = throttles[host]
             attempt = rejections = 0
             while True:
                 throttle.wait()
@@ -183,7 +184,14 @@ def download(urls, limit, *, digest=None, size=None):
                         transient = error.code >= 500
                     else:
                         transient = not isinstance(error, InvalidDownload)
-                    if transient and attempt < 2:
+                    reason = error.reason if isinstance(error, URLError) else error
+                    if host == "gitlab.archlinux.org" and isinstance(reason, TimeoutError):
+                        print(f"{url}: attempt {attempt + 1}/5 timed out: {reason}", file=sys.stderr)
+                        if attempt < 4:
+                            sleep(backoff(attempt))
+                            attempt += 1
+                            continue
+                    elif transient and attempt < 2:
                         sleep(2**attempt)
                         attempt += 1
                         continue
