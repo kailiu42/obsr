@@ -46,7 +46,7 @@ test("signs out with the session CSRF token and follows the BFF destination", as
   await banner.getByRole("button", { name: "alice", exact: true }).click();
   const [request] = await Promise.all([
     page.waitForRequest(logoutPath),
-    banner.getByRole("button", { name: "Log Out", exact: true }).click(),
+    page.getByRole("menuitem", { name: "Log Out", exact: true }).click(),
   ]);
 
   expect(request.method()).toBe("POST");

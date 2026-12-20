@@ -16,6 +16,10 @@ as the redirect and post-logout URLs with the identity provider. Keep client
 secrets and session keys on the API server. Without a web client the session
 endpoint reports login as unavailable.
 
+Use **Theme** in the top navigation to choose **Light**, **Dark**, or
+**System**. The browser remembers your choice; **System** follows your
+device's appearance setting.
+
 ## Browsing projects and builds
 
 **Show all projects** remembers your choice in this browser. Open

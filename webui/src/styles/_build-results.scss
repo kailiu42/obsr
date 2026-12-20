@@ -25,7 +25,7 @@
 
 .repository-state {
   display: block;
-  color: $gray-700;
+  color: var(--bs-secondary-color);
   font-size: 0.875rem;
   font-weight: normal;
 }
@@ -58,11 +58,11 @@
 }
 
 .build-state-success {
-  color: $success;
+  color: var(--bs-success-text-emphasis);
 }
 
 .build-state-danger {
-  color: $red-600;
+  color: var(--bs-danger-text-emphasis);
 }
 
 .build-state-blocked {
@@ -86,11 +86,11 @@
 }
 
 .build-state-muted {
-  color: $gray-700;
+  color: var(--bs-secondary-color);
 }
 
 .build-state-unknown {
-  color: $orange-800;
+  color: var(--bs-warning-text-emphasis);
 }
 
 .build-state-neutral {
@@ -99,7 +99,7 @@
 
 .build-status-key {
   summary {
-    color: $link-color;
+    color: var(--bs-link-color);
     width: fit-content;
     min-block-size: var(--target-size);
   }

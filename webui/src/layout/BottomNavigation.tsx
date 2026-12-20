@@ -1,50 +1,39 @@
-import { FontAwesomeIcon } from "@fortawesome/react-fontawesome";
+import { Popover } from "@base-ui/react/popover";
+import { ChevronUp, Compass } from "lucide-react";
 import { useRef, useState } from "react";
-import Dropdown from "react-bootstrap/Dropdown";
-import Navbar from "react-bootstrap/Navbar";
-import { icons } from "../icons";
+import { Button } from "../components/ui/button";
 import { PlaceLinks } from "./PlaceLinks";
 
 export function BottomNavigation({ login }: { login?: string }) {
   const [open, setOpen] = useState(false);
-  const toggle = useRef<HTMLButtonElement>(null);
-
-  function closePlaces() {
-    setOpen(false);
-    toggle.current?.focus();
-  }
+  const region = useRef<HTMLElement>(null);
 
   return (
-    <div id="bottom-navigation-area">
-      <Navbar
-        className="bottom-navigation navbar-themed-colors"
-        aria-label="Places"
-      >
-        <Dropdown
-          className="mobile-places"
-          drop="up"
-          show={open}
-          onToggle={setOpen}
-        >
-          <Dropdown.Toggle
-            ref={toggle}
-            variant="outline-light"
-            className="mobile-places-toggle"
-            aria-controls="mobile-places-links"
+    <nav
+      id="bottom-navigation-area"
+      className="shell-bottom"
+      ref={region}
+      aria-label="Places"
+    >
+      <Popover.Root open={open} onOpenChange={setOpen}>
+        <Popover.Trigger render={<Button variant="ghost" />}>
+          <Compass aria-hidden="true" />
+          Places
+          <ChevronUp aria-hidden="true" />
+        </Popover.Trigger>
+        <Popover.Portal container={region}>
+          <Popover.Positioner
+            side="top"
+            align="start"
+            sideOffset={8}
+            className="shell-places-position"
           >
-            <FontAwesomeIcon icon={icons.places} />
-            Places
-          </Dropdown.Toggle>
-          <Dropdown.Menu
-            id="mobile-places-links"
-            variant="dark"
-            renderOnMount
-            hidden={!open}
-          >
-            <PlaceLinks login={login} onNavigate={closePlaces} />
-          </Dropdown.Menu>
-        </Dropdown>
-      </Navbar>
-    </div>
+            <Popover.Popup className="shell-places-popup" aria-label="Places">
+              <PlaceLinks login={login} onNavigate={() => setOpen(false)} />
+            </Popover.Popup>
+          </Popover.Positioner>
+        </Popover.Portal>
+      </Popover.Root>
+    </nav>
   );
 }

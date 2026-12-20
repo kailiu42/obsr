@@ -5,88 +5,62 @@
 @import "bootstrap/scss/maps";
 @import "bootstrap/scss/utilities";
 @import "bootstrap/scss/mixins";
-@import "bootstrap/scss/root";
-@import "bootstrap/scss/reboot";
-@import "bootstrap/scss/type";
-@import "bootstrap/scss/containers";
-@import "bootstrap/scss/grid";
-@import "bootstrap/scss/forms";
-@import "bootstrap/scss/tables";
-@import "bootstrap/scss/badge";
-@import "bootstrap/scss/utilities/api";
-@import "bootstrap/scss/buttons";
-@import "bootstrap/scss/dropdown";
-@import "bootstrap/scss/nav";
-@import "bootstrap/scss/navbar";
-@import "bootstrap/scss/breadcrumb";
-@import "bootstrap/scss/alert";
-@import "bootstrap/scss/close";
+@layer legacy {
+  @import "bootstrap/scss/root";
+}
+
+// React Bootstrap portals escape the Outlet. Only the old .modal subtree
+// shares its styles; Base UI portals do not use these Bootstrap classes.
 @import "bootstrap/scss/modal";
-@import "bootstrap/scss/helpers/visually-hidden";
-@import "grid";
-@import "navbar";
-@import "sidebar-collapsible";
-@import "content";
-@import "tabs";
-@import "virtual-table";
-@import "browse";
-@import "build-results";
-@import "live-build-log";
 
-:root {
-  --navbar-themed-bg: #{$gray-800};
-  --navbar-themed-text: #{$gray-200};
-  --navbar-themed-border: #{$gray-600};
-  --navbar-focus-color: #a9df9f;
-  --navbar-active-color: #a9df9f;
-  --top-navigation-size: calc(
-    #{$top-navigation-height} + env(safe-area-inset-top, 0px)
-  );
-  --bottom-navigation-size: calc(
-    #{$bottom-navigation-height} + env(safe-area-inset-bottom, 0px)
-  );
-  --target-size: 2rem;
-  --focus-color: #{$secondary};
-
-  scroll-padding-block: var(--top-navigation-size) var(--bottom-navigation-size);
+.modal {
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
 }
 
-@media (pointer: coarse) {
-  :root {
-    --target-size: 2.75rem;
+:where(.legacy-ui, .modal) {
+  --bs-body-bg: var(--background);
+  --bs-body-color: var(--foreground);
+  --bs-font-monospace: var(--font-mono);
+  color: var(--bs-body-color);
+  line-height: var(--bs-body-line-height);
+
+  @import "bootstrap/scss/reboot";
+  @import "bootstrap/scss/type";
+  @import "bootstrap/scss/containers";
+  @import "bootstrap/scss/grid";
+  @import "bootstrap/scss/forms";
+  @import "bootstrap/scss/tables";
+  @import "bootstrap/scss/badge";
+  @import "bootstrap/scss/utilities/api";
+  @import "bootstrap/scss/buttons";
+  @import "bootstrap/scss/dropdown";
+  @import "bootstrap/scss/nav";
+  @import "bootstrap/scss/alert";
+  @import "bootstrap/scss/close";
+  @import "bootstrap/scss/helpers/visually-hidden";
+  @import "legacy-pages";
+  @import "tabs";
+  @import "virtual-table";
+  @import "browse";
+  @import "build-results";
+  @import "live-build-log";
+
+  :where(a[href], button):focus-visible,
+  .btn:focus-visible {
+    outline: 2px solid var(--focus-color);
+    outline-offset: 2px;
   }
 }
 
-@include media-breakpoint-up(xl) {
-  :root {
-    --bottom-navigation-size: 0px;
+[data-bs-theme="dark"] :where(.legacy-ui, .modal) {
+  .btn-outline-primary {
+    --bs-btn-color: var(--bs-primary-text-emphasis);
   }
-}
-
-:where(a[href], button):focus-visible,
-.btn:focus-visible,
-#content:focus-visible {
-  outline: 2px solid var(--focus-color);
-  outline-offset: 2px;
-}
-
-#content:focus-visible {
-  outline-offset: -3px;
-}
-
-.skip-link {
-  position: fixed;
-  z-index: $zindex-fixed + 1;
-  inset-block-start: calc(env(safe-area-inset-top, 0px) + 0.5rem);
-  inset-inline-start: calc(env(safe-area-inset-left, 0px) + 0.5rem);
-  padding: 0.5rem 0.75rem;
-  background: var(--bs-body-bg);
-  color: var(--bs-link-color);
-}
-
-.navbar-themed-colors {
-  --focus-color: var(--navbar-focus-color);
-
-  background: var(--navbar-themed-bg);
-  color: var(--navbar-themed-text);
+  .btn-outline-secondary {
+    --bs-btn-color: var(--bs-link-color);
+  }
+  .btn-outline-danger {
+    --bs-btn-color: var(--bs-danger-text-emphasis);
+  }
 }

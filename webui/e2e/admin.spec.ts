@@ -108,7 +108,7 @@ for (const [visitor, session, message] of [
       await page.goto(path);
       await expect(page.getByRole("main").getByText(message)).toBeVisible();
       await expect(
-        page.getByRole("banner").getByText("Site Admin", { exact: true }),
+        page.getByRole("banner").getByRole("button", { name: "Site Admin" }),
       ).toHaveCount(0);
     }
     expect(adminRequests).toEqual([]);
@@ -130,14 +130,16 @@ test("an administrator can open both admin pages from the Site Admin menu", asyn
     .getByRole("button", { name: "Site Admin" });
   await adminMenu.press("Enter");
   await page
-    .getByRole("link", { name: "Site Configuration", exact: true })
+    .getByRole("menuitem", { name: "Site Configuration", exact: true })
     .click();
   await expect(page).toHaveURL("/admin/configuration");
   await expect(page.getByRole("textbox", { name: "Site title" })).toHaveValue(
     configuration.title,
   );
   await adminMenu.press("Enter");
-  await page.getByRole("link", { name: "Worker Monitor", exact: true }).click();
+  await page
+    .getByRole("menuitem", { name: "Worker Monitor", exact: true })
+    .click();
   await expect(page).toHaveURL("/admin/workers");
   await expect(
     page.getByRole("heading", {
@@ -164,7 +166,7 @@ test("entering an admin page rechecks a previously authorized session before fet
   session = authenticated;
   await toggle.press("Enter");
   await page
-    .getByRole("link", { name: "Site Configuration", exact: true })
+    .getByRole("menuitem", { name: "Site Configuration", exact: true })
     .click();
 
   await expect(

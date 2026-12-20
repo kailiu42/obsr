@@ -4,7 +4,7 @@ import { homeProjectName, places } from "./places";
 export function Footer({ login }: { login?: string }) {
   return (
     <footer id="footer">
-      <div className="container-xxl d-flex flex-wrap align-items-center gap-3">
+      <div className="shell-container shell-footer-links">
         <strong>OBSR</strong>
         <Link to={places.projects.to}>{places.projects.label}</Link>
         {login && (

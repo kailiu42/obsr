@@ -50,16 +50,18 @@ export function RouteErrorPage({ error, reset }: ErrorComponentProps) {
 
 export function RootErrorPage() {
   return (
-    <main className="container-xxl root-error">
-      <PageHeading title="Could Not Open OBSR" />
-      <p>Reload the page to try again.</p>
-      <button
-        className="btn btn-secondary"
-        type="button"
-        onClick={() => window.location.reload()}
-      >
-        Reload Page
-      </button>
+    <main className="legacy-ui">
+      <div className="container-xxl root-error">
+        <PageHeading title="Could Not Open OBSR" />
+        <p>Reload the page to try again.</p>
+        <button
+          className="btn btn-secondary"
+          type="button"
+          onClick={() => window.location.reload()}
+        >
+          Reload Page
+        </button>
+      </div>
     </main>
   );
 }

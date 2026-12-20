@@ -7,7 +7,6 @@ $warning: #f0ad4e;
 $link-color: $secondary;
 $font-family-sans-serif:
   "Segoe UI", "Helvetica Neue", Arial, "Liberation Sans", sans-serif;
-$enable-dark-mode: false;
 $rfs-base-font-size: 1rem;
 $rfs-factor: 2.5;
 
@@ -27,8 +26,3 @@ $container-max-widths: (
   xl: 1140px,
   xxl: 1540px,
 );
-
-$top-navigation-height: 3.5625rem;
-$bottom-navigation-height: 3.5rem;
-$left-navigation-width: 16rem;
-$left-navigation-collapsed-width: 4rem;
