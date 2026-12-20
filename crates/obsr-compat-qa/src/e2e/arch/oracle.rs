@@ -96,8 +96,7 @@ fn is_published(result: &str) -> Result<bool> {
     }))
 }
 
-async fn provision(run: &Run, fixtures: &Path, seed: &[PathBuf], work: &Path) -> Result<String> {
-    provision_projects(run, fixtures, BASE, PROJECT, seed).await?;
+async fn build_sources(run: &Run, fixtures: &Path, work: &Path) -> Result<String> {
     for &(name, files) in SOURCES {
         let checkout = checkout_fixture(run, PROJECT, name, work).await?;
         for file in files {
@@ -137,7 +136,33 @@ pub(in crate::e2e) async fn provision_projects(
     project: &str,
     seed: &[PathBuf],
 ) -> Result<()> {
+    setup_projects(run, fixtures, base_project, project).await?;
     let base = format!("/build/{base_project}/{TARGET}/_repository");
+    for (i, path) in seed.iter().enumerate() {
+        let filename = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("invalid locked base filename")?;
+        let wipe = if i == 0 { "?wipe=1" } else { "" };
+        write_upstream(
+            run,
+            "Admin",
+            Method::PUT,
+            &format!("{base}/{filename}{wipe}"),
+            "application/octet-stream",
+            fs::read(path)?,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+pub(super) async fn setup_projects(
+    run: &Run,
+    fixtures: &Path,
+    base_project: &str,
+    project: &str,
+) -> Result<()> {
     for project in [project, base_project] {
         let path = format!("/source/{project}?force=1");
         let status = upstream(run, "Admin", Method::DELETE, &path)
@@ -182,22 +207,6 @@ pub(in crate::e2e) async fn provision_projects(
         Vec::new(),
     )
     .await?;
-    for (i, path) in seed.iter().enumerate() {
-        let filename = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .context("invalid locked base filename")?;
-        let wipe = if i == 0 { "?wipe=1" } else { "" };
-        write_upstream(
-            run,
-            "Admin",
-            Method::PUT,
-            &format!("{base}/{filename}{wipe}"),
-            "application/octet-stream",
-            fs::read(path)?,
-        )
-        .await?;
-    }
     Ok(())
 }
 
@@ -248,6 +257,7 @@ pub(in crate::e2e) struct Differential<'a> {
     pub(in crate::e2e) run: &'a mut Run,
     reports: PathBuf,
     failures: Vec<String>,
+    raw_xml: &'static [&'static str],
 }
 
 #[derive(Clone, Copy)]
@@ -278,7 +288,18 @@ impl<'a> Differential<'a> {
             run,
             reports,
             failures: Vec::new(),
+            raw_xml: &[],
         }
+    }
+
+    fn save_raw(&self, name: &str, side: &str, body: &[u8]) -> Result<()> {
+        if self.raw_xml.contains(&name) {
+            fs::write(
+                self.reports.join(format!("{name}.{side}.xml")),
+                self.run.scrub(&String::from_utf8_lossy(body)),
+            )?;
+        }
+        Ok(())
     }
 
     pub(in crate::e2e) fn finish(self) -> Result<()> {
@@ -354,6 +375,7 @@ impl<'a> Differential<'a> {
                 .transpose()?
                 .unwrap_or_default();
             let body = fetched.bytes().await?;
+            self.save_raw(name, side, &body)?;
             let summary = if observed == status {
                 normalize(source, &body)
             } else {
@@ -386,6 +408,11 @@ impl<'a> Differential<'a> {
         self.run.refresh().await?;
         let baseline = upstream_osc(self.run, work, args, work).await;
         let candidate = self.run.python_args(args, Some(work)).await;
+        for (side, result) in [("upstream", &baseline), ("obsr", &candidate)] {
+            if let Ok(text) = result {
+                self.save_raw(name, side, text.as_bytes())?;
+            }
+        }
         self.compare_results(
             name,
             baseline.and_then(|text| normalize(Side::Upstream, text.as_bytes())),
@@ -701,12 +728,16 @@ impl Run {
         let fixtures = self.root.join("e2e/fixtures/arch");
         let work = self.private.join("arch-oracle");
         let reports = self.artifacts.join("arch-oracle");
-        prepare(self, &work, &reports).await?;
-        let result = provision(self, &fixtures, seed, &work).await?;
+        let result = build_sources(self, &fixtures, &work).await?;
         fs::write(reports.join("v1-result.upstream.xml"), self.scrub(&result))?;
         // Building on the oracle can outlast the OBSR token lifetime.
         self.refresh().await?;
         let mut diff = Differential::new(self, reports);
+        diff.raw_xml = &[
+            "buildinfo-get",
+            "buildinfo-post-raw",
+            "osc-buildinfo-post-newc",
+        ];
         let recipe = fs::read(fixtures.join("obsr-app/PKGBUILD"))?;
         // osc splits arguments at slashes before deciding which one is the recipe.
         fs::write(work.join("PKGBUILD"), &recipe)?;

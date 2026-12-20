@@ -37,7 +37,8 @@ jobs:
           sudo rm -rf /usr/local/lib/android /opt/ghc /usr/share/dotnet
           bash .github/scripts/apt-install.sh cpio rpm python3-rpm libxml2-utils
           if [[ '${{ matrix.scenario }}' == arch ]]; then
-            sudo apt-get install -y --no-install-recommends gnupg libarchive-tools
+            sudo apt-get install -y --no-install-recommends gnupg libarchive-tools \
+              cmake libclang-dev zlib1g-dev liblzma-dev libzstd-dev
           elif [[ '${{ matrix.scenario }}' == debian ]]; then
             sudo apt-get install -y --no-install-recommends binutils gnupg dpkg-dev xz-utils
           fi
@@ -61,6 +62,11 @@ jobs:
           echo "$GITHUB_WORKSPACE/target/compat/e2e/bin" >> "$GITHUB_PATH"
       - name: Build harness and osc
         run: cargo build --locked -p obsr-compat-qa -p obsr-osc
+      - name: Build Arch decoder and check snapshot observation
+        if: matrix.scenario == 'arch'
+        run: |
+          cargo build --locked -p obsr-solv --example arch-solv
+          python3 -B -m unittest discover -s "$COMPAT_ROOT/e2e" -p test_arch_watch.py
       - name: Check Debian APT and oracle assertions
         if: matrix.scenario == 'debian'
         run: |
