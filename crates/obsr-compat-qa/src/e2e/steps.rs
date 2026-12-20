@@ -125,6 +125,10 @@ impl Run {
                 self.login_admin().await?;
                 self.p2_clients().await
             }
+            "p2.policy" => {
+                self.login_admin().await?;
+                self.p2_policy().await
+            }
             "p2.base-project" => {
                 self.login_admin().await?;
                 self.reset_projects(&["obsr-e2e:base"]).await?;
