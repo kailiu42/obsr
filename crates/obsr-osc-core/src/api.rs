@@ -383,6 +383,35 @@ impl ApiClient {
         }
     }
 
+    // This credential must not share the management transport's custom headers,
+    // redirect handling, authentication refresh, or retry loop.
+    pub(crate) async fn send_operation_trigger(
+        &self,
+        url: Url,
+        mut authorization: HeaderValue,
+    ) -> Result<Response, ApiError> {
+        validate_url(&url)?;
+        let host = self
+            .host
+            .as_ref()
+            .filter(|host| host.apiurl.origin() == url.origin())
+            .ok_or(ApiError::Url)?;
+        check_http(&url, host.allow_http)?;
+        authorization.set_sensitive(true);
+        let response = self
+            .http
+            .request(Method::POST, url)
+            .header(AUTHORIZATION, authorization)
+            .header(CONTENT_TYPE, "application/octet-stream")
+            .send()
+            .await?;
+        if response.status().is_success() {
+            Ok(response)
+        } else {
+            Err(http_error(response).await)
+        }
+    }
+
     /// Decode a successful XML response using shared OBS DTOs.
     ///
     /// # Errors

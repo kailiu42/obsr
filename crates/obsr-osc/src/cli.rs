@@ -102,6 +102,13 @@ pub(crate) enum Command {
     Blame(commands::cat::Args),
     /// Read or edit OBS metadata.
     Meta(commands::meta::Args),
+    /// Search projects, packages, or published binaries.
+    #[command(visible_alias = "se")]
+    Search(commands::search::SearchArgs),
+    /// Search published binaries.
+    Bse(commands::search::SearchArgs),
+    /// Manage or trigger an operation token.
+    Token(commands::token::TokenArgs),
     /// Show build results for a package or project.
     #[command(visible_alias = "r")]
     Results(commands::results::Args),

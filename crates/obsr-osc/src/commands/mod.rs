@@ -18,9 +18,11 @@ pub(crate) mod rdelete;
 pub(crate) mod rebuild;
 pub(crate) mod remove;
 pub(crate) mod results;
+pub(crate) mod search;
 pub(crate) mod service;
 pub(crate) mod signkey;
 pub(crate) mod status;
+pub(crate) mod token;
 pub(crate) mod update;
 pub(crate) mod whois;
 
@@ -52,6 +54,9 @@ pub(crate) async fn run(cli: Cli, context: &Context) -> Result<()> {
         Command::Less(args) => cat::run(context, args, cat::Mode::Less, cli.no_pager).await,
         Command::Blame(args) => cat::run(context, args, cat::Mode::Blame, cli.no_pager).await,
         Command::Meta(args) => meta::run(context, args).await,
+        Command::Search(args) => search::run(context, args, false).await,
+        Command::Bse(args) => search::run(context, args, true).await,
+        Command::Token(args) => token::run(context, args).await,
         Command::Results(args) => results::run(context, args, verbose, false).await,
         Command::ProjectResults(args) => results::run(context, args, verbose, true).await,
         Command::Buildlog(args) => buildlog::run(context, args, false).await,
