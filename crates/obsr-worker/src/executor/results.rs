@@ -12,7 +12,6 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{Context, Result, bail, ensure};
 use md5::{Digest, Md5};
 use obsr_buildrecipe::recipe::RecipeType;
-use obsr_model::xml::BuildInfo;
 use obsr_proto::dataplane::validate_result_name;
 use obsr_proto::worker::v1::JobOutcome;
 use rustix::fs::{
@@ -22,12 +21,15 @@ use rustix::fs::{
 use rustix::io::Errno;
 
 use super::{BuildResult, VmType};
-use super::{process, vm};
+use super::{process, result_metadata::Metadata, vm};
 
 const RESULT_DIR: &str = ".build.packages";
 const GENERATED: &CStr = c"_generated_buildreqs";
 const MARKER: &CStr = c"same_result_marker";
+const BUILDENV: &CStr = c"_buildenv";
+const STATISTICS: &CStr = c"_statistics";
 const GENERATED_MAX_BYTES: u64 = 100_000;
+const STATISTICS_MAX_BYTES: u64 = 16 * 1024;
 const DIR_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::CLOEXEC)
     .union(OFlags::DIRECTORY)
@@ -44,10 +46,11 @@ pub(super) async fn collect(
     root: &Path,
     vm: VmType,
     layout: Layout,
-    info: &BuildInfo,
+    metadata: Metadata<'_>,
     code: Option<i32>,
     package_error: bool,
 ) -> Result<BuildResult> {
+    let info = metadata.info;
     let counter_sync = info.reason.as_deref() == Some("rebuild counter sync");
     let mut result = exit_result(code, package_error);
     if counter_sync && result.outcome == JobOutcome::Unchanged {
@@ -62,14 +65,28 @@ pub(super) async fn collect(
         .and_then(|md5| u128::from_str_radix(md5.as_str(), 16).ok());
     let mount = vm::build_root(root, vm);
     let collected = tokio::task::spawn_blocking(move || {
-        collect_files(&mount, layout, expected, counter_sync, result)
+        collect_files(
+            &mount,
+            layout,
+            expected,
+            counter_sync,
+            matches!(vm, VmType::Kvm | VmType::Qemu),
+            result,
+        )
     })
     .await?;
     let verified = async {
-        let (result, source_links) = collected?;
+        let Collected {
+            mut result,
+            source_links,
+            vm_stats,
+        } = collected?;
         if result.outcome == JobOutcome::Succeeded && layout.is_debian() {
             debian::verify(&result.files, &source_links).await?;
         }
+        metadata
+            .write(root, &mut result, vm_stats.as_deref())
+            .await?;
         Ok::<_, anyhow::Error>(result)
     }
     .await;
@@ -161,19 +178,31 @@ impl Layout {
     }
 }
 
+#[derive(Debug)]
+struct Collected {
+    result: BuildResult,
+    source_links: BTreeSet<String>,
+    vm_stats: Option<String>,
+}
+
 fn collect_files(
     mount: &Path,
     layout: Layout,
     expected: Option<u128>,
     counter_sync: bool,
+    read_vm_statistics: bool,
     mut result: BuildResult,
-) -> Result<(BuildResult, BTreeSet<String>)> {
+) -> Result<Collected> {
     let Some(dir) = result_dir(mount)? else {
         ensure!(
             result.outcome != JobOutcome::Succeeded,
             "obs-build produced no result directory"
         );
-        return Ok((result, BTreeSet::new()));
+        return Ok(Collected {
+            result,
+            source_links: BTreeSet::new(),
+            vm_stats: None,
+        });
     };
     if result.outcome == JobOutcome::Succeeded && !counter_sync && regular(&dir, MARKER)? {
         result.outcome = JobOutcome::Unchanged;
@@ -208,13 +237,29 @@ fn collect_files(
         }
         JobOutcome::Unchanged => {
             if let Some(other) = &other {
-                staged.add_auxiliary(other, c"_statistics")?;
+                regular(other, BUILDENV)?;
+                regular(other, STATISTICS)?;
             }
         }
         _ => {}
     }
+    let vm_stats = if read_vm_statistics
+        && matches!(
+            result.outcome,
+            JobOutcome::Succeeded | JobOutcome::Unchanged
+        )
+        && let Some(other) = &other
+    {
+        read_statistics(other)?
+    } else {
+        None
+    };
     result.files = staged.files;
-    Ok((result, staged.source_links))
+    Ok(Collected {
+        result,
+        source_links: staged.source_links,
+        vm_stats,
+    })
 }
 
 fn result_dir(mount: &Path) -> Result<Option<OwnedFd>> {
@@ -279,6 +324,30 @@ fn regular(dir: &OwnedFd, name: &CStr) -> Result<bool> {
         "unsafe result {name:?}"
     );
     Ok(true)
+}
+
+fn read_statistics(dir: &OwnedFd) -> Result<Option<String>> {
+    if !regular(dir, STATISTICS)? {
+        return Ok(None);
+    }
+    let fd = openat2(dir, STATISTICS, FILE_FLAGS, Mode::empty(), CONFINED)?;
+    let meta = fstat(&fd)?;
+    ensure!(
+        meta.st_nlink == 1 && FileType::from_raw_mode(meta.st_mode).is_file(),
+        "unsafe guest statistics file"
+    );
+    let size = u64::try_from(meta.st_size)?;
+    if size > STATISTICS_MAX_BYTES {
+        return Ok(None);
+    }
+    let mut bytes = Vec::with_capacity(size as usize);
+    File::from(fd)
+        .take(STATISTICS_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > STATISTICS_MAX_BYTES {
+        return Ok(None);
+    }
+    Ok(String::from_utf8(bytes).ok())
 }
 
 fn generated_requirements(dir: &OwnedFd, expected: Option<u128>) -> Result<Option<bool>> {
@@ -418,6 +487,13 @@ impl Stage {
                 continue;
             };
             let kind = FileType::from_raw_mode(meta.st_mode);
+            if [BUILDENV, STATISTICS].contains(&name) {
+                ensure!(
+                    meta.st_nlink == 1 && kind.is_file(),
+                    "unsafe result {name:?}"
+                );
+                continue;
+            }
             if kind.is_dir() {
                 continue;
             }
@@ -540,7 +616,10 @@ fn upstream_signature(name: &str) -> bool {
 mod tests {
     use std::os::unix::fs::{MetadataExt, symlink};
 
+    use obsr_model::xml::BuildInfo;
+
     use super::*;
+    use crate::executor::BuildClock;
 
     const ARCHIVE: &str = "demo_1.orig.tar.gz";
     const DSC: &[u8] = b"Files:\n 900150983cd24fb0d6963f7d28e17f72 3 demo_1.orig.tar.gz\n";
@@ -557,11 +636,104 @@ mod tests {
             root,
             VmType::Chroot,
             layout,
-            &BuildInfo::default(),
+            test_metadata(&BuildInfo::default()),
             Some(0),
             false,
         )
         .await
+    }
+
+    fn test_metadata(info: &BuildInfo) -> Metadata<'_> {
+        Metadata {
+            info,
+            config: "",
+            dependencies: &[],
+            hostarch: "x86_64",
+            workerid: "test-worker",
+            jobid: 7,
+            recipe: "test.spec",
+            clock: BuildClock::start(),
+        }
+    }
+
+    #[tokio::test]
+    async fn unchanged_without_guest_results_has_worker_statistics() -> Result<()> {
+        let slot = tempfile::tempdir()?;
+        fs::create_dir(vm::build_root(slot.path(), VmType::Chroot))?;
+        let result = collect(
+            slot.path(),
+            VmType::Chroot,
+            Layout::Rpm,
+            test_metadata(&BuildInfo::default()),
+            Some(2),
+            false,
+        )
+        .await?;
+        assert_eq!(result.outcome, JobOutcome::Unchanged);
+        assert_eq!(
+            result.files.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["_statistics"]
+        );
+        assert!(fs::read_to_string(&result.files["_statistics"])?.contains("<buildstatistics>"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reserves_metadata_names_without_accepting_guest_files() -> Result<()> {
+        for unsafe_link in [false, true] {
+            let slot = tempfile::tempdir()?;
+            let topdir = vm::build_root(slot.path(), VmType::Chroot).join(RESULT_DIR);
+            write_result(&topdir, "RPMS/x86_64/test.rpm", b"package")?;
+            write_result(&topdir, "_buildenv", b"not the real build environment")?;
+            write_result(&topdir, "OTHER/_buildenv", b"another guest collision")?;
+            let stats = "OTHER/_statistics";
+            if unsafe_link {
+                symlink(slot.path().join("untrusted-target"), topdir.join(stats))?;
+            } else {
+                write_result(&topdir, stats, b"TIME_main_build: 321")?;
+            }
+            let result = collect_success(slot.path(), Layout::Rpm).await?;
+            if unsafe_link {
+                assert_eq!(result.outcome, JobOutcome::Failed);
+                assert!(result.files.is_empty());
+            } else {
+                assert_eq!(result.outcome, JobOutcome::Succeeded);
+                assert!(fs::read_to_string(&result.files["_buildenv"])?.contains("<buildinfo"));
+                assert!(!fs::read_to_string(&result.files["_statistics"])?.contains("<main>"));
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn disk_vm_reads_only_bounded_other_statistics() -> Result<()> {
+        for oversized in [false, true] {
+            let slot = tempfile::tempdir()?;
+            let topdir = vm::build_root(slot.path(), VmType::Kvm).join(RESULT_DIR);
+            write_result(&topdir, "RPMS/x86_64/test.rpm", b"package")?;
+            write_result(&topdir, "_statistics", b"TIME_postchecks: 123\n")?;
+            write_result(&topdir, "OTHER/_statistics", b"TIME_main_build: 17\n")?;
+            if oversized {
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(topdir.join("OTHER/_statistics"))?
+                    .set_len(STATISTICS_MAX_BYTES + 1)?;
+            }
+            let result = collect(
+                slot.path(),
+                VmType::Kvm,
+                Layout::Rpm,
+                test_metadata(&BuildInfo::default()),
+                Some(0),
+                false,
+            )
+            .await?;
+            assert_eq!(result.outcome, JobOutcome::Succeeded);
+            let stats = fs::read_to_string(&result.files["_statistics"])?;
+            assert_eq!(stats.contains("<main>"), !oversized);
+            assert!(!stats.contains("<postchecks>"));
+        }
+        Ok(())
     }
 
     #[test]
@@ -823,7 +995,7 @@ mod tests {
             fs::write(dir.join("same.rpm"), arch)?;
         }
         let result = exit_result(Some(0), false);
-        let error = collect_files(&mount, Layout::Rpm, None, false, result)
+        let error = collect_files(&mount, Layout::Rpm, None, false, false, result)
             .expect_err("duplicate result basenames must not overwrite each other");
         assert!(
             error
@@ -857,15 +1029,19 @@ mod tests {
                 Layout::Rpm,
                 expected,
                 false,
+                false,
                 exit_result(Some(0), false),
             );
             assert_eq!(
-                actual.as_ref().ok().map(|(result, _)| result.outcome),
+                actual
+                    .as_ref()
+                    .ok()
+                    .map(|collected| collected.result.outcome),
                 outcome,
                 "{contents:?}"
             );
             if outcome == Some(JobOutcome::Genbuildreqs) {
-                let (result, _) = actual?;
+                let result = actual?.result;
                 assert_eq!(fs::read(&result.files["_generated_buildreqs"])?, contents);
                 assert!(!result.files.contains_key("test.rpm"));
             }
@@ -898,8 +1074,15 @@ mod tests {
             fs::write(packages.join("same_result_marker"), b"")?;
             fs::write(packages.join("OTHER/_statistics"), b"stat")?;
             write_result(&packages, "RPMS/x86_64/test.rpm", b"package")?;
-            let result =
-                collect(root.path(), VmType::Chroot, Layout::Rpm, &info, code, false).await?;
+            let result = collect(
+                root.path(),
+                VmType::Chroot,
+                Layout::Rpm,
+                test_metadata(&info),
+                code,
+                false,
+            )
+            .await?;
             assert_eq!(result.outcome, expected, "{code:?} {reason:?}");
             assert_eq!(
                 result.files.contains_key("test.rpm"),
@@ -911,6 +1094,14 @@ mod tests {
                     ["_statistics"]
                 );
             }
+            assert_eq!(
+                result.files.contains_key("_buildenv"),
+                expected == JobOutcome::Succeeded
+            );
+            assert_eq!(
+                result.files.contains_key("_statistics"),
+                matches!(expected, JobOutcome::Succeeded | JobOutcome::Unchanged)
+            );
         }
         Ok(())
     }

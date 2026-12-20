@@ -6,14 +6,16 @@ mod support;
 
 use std::fs;
 use std::os::unix::process::ExitStatusExt as _;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::http::Method;
+use obsr_model::xml::{self, BuildInfo};
 use obsr_proto::worker::v1::session_request::Message as FromWorker;
 use obsr_proto::worker::v1::session_response::Message as ToWorker;
 use obsr_proto::worker::v1::{
     CancelMode, Drain, JobFinished, JobOutcome, ResumeJob, SlotState, Sysrq, UpgradeRequired,
 };
+use serde::Deserialize;
 use tokio::sync::oneshot;
 use tokio::time::interval;
 use tonic::Status;
@@ -26,6 +28,7 @@ use support::{
 
 const LEASE: u64 = 11;
 const RENEWED: u64 = LEASE + 1;
+const SPEC_SUCCESS: &[&str] = &["_buildenv", "_statistics", "demo.rpm", "logfile", "meta"];
 
 async fn ready(worker: &mut Worker, slots: u32) -> Session {
     let mut session = worker.connect().await;
@@ -67,6 +70,122 @@ fn manifest(commit: &Published, expected_outcome: JobOutcome, names: &[&str]) {
     assert_eq!(actual, names, "job {} publication", commit.request.job_id);
 }
 
+fn buildenv(document: &str, dispatched: &BuildInfo) -> BuildInfo {
+    let published: BuildInfo = xml::from_str_strict(document).expect("decode uploaded _buildenv");
+    assert_eq!(published.project, dispatched.project);
+    assert_eq!(published.repository, dispatched.repository);
+    assert_eq!(published.package, dispatched.package);
+    assert_eq!(published.arch, dispatched.arch);
+    assert_eq!(published.srcmd5, dispatched.srcmd5);
+    assert_eq!(published.verifymd5, dispatched.verifymd5);
+    assert_eq!(published.release, dispatched.release);
+    assert_eq!(
+        published.config, dispatched.config,
+        "effective build config"
+    );
+    assert!(
+        !document.contains("https://") && !document.contains("obsrcap.fixture-"),
+        "build environment exposed a dispatch or download credential"
+    );
+    published
+}
+
+#[derive(Deserialize)]
+struct BuildStatistics {
+    disk: Option<Resource>,
+    memory: Option<Resource>,
+    times: StatisticsTimes,
+    info: StatisticsInfo,
+}
+
+#[derive(Deserialize)]
+struct Resource {
+    usage: ResourceUsage,
+}
+
+#[derive(Deserialize)]
+struct ResourceUsage {
+    size: Measurement,
+    io_requests: Option<u64>,
+    io_sectors: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct StatisticsTimes {
+    total: Phase,
+    preinstall: Option<Phase>,
+    main: Option<Phase>,
+}
+
+#[derive(Deserialize)]
+struct Phase {
+    time: Measurement,
+}
+
+#[derive(Deserialize)]
+struct Measurement {
+    #[serde(rename = "@unit")]
+    unit: String,
+    #[serde(rename = "$text")]
+    value: u64,
+}
+
+#[derive(Deserialize)]
+struct StatisticsInfo {
+    hostarch: String,
+    starttime: u64,
+    endtime: u64,
+    jobid: u64,
+    workerid: String,
+    file: String,
+    buildtype: String,
+}
+
+fn unix_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("fixture clock is after the Unix epoch")
+        .as_secs()
+}
+
+struct BuildObservation {
+    unix: u64,
+    monotonic: Instant,
+}
+
+impl BuildObservation {
+    fn start() -> Self {
+        Self {
+            unix: unix_seconds(),
+            monotonic: Instant::now(),
+        }
+    }
+
+    fn statistics(&self, document: &str, job: u64) -> BuildStatistics {
+        assert!(
+            document.contains("<buildstatistics>"),
+            "missing OBS buildstatistics root"
+        );
+        let stats: BuildStatistics = xml::from_str(document).expect("decode uploaded _statistics");
+        let info = &stats.info;
+        assert_eq!(info.hostarch, "x86_64");
+        assert_eq!(info.workerid, "integration-worker");
+        assert_eq!(info.jobid, job);
+        assert!(
+            (self.unix..=info.endtime).contains(&info.starttime) && info.endtime <= unix_seconds(),
+            "unexpected job {job} timestamps: {}–{}",
+            info.starttime,
+            info.endtime,
+        );
+        assert_eq!(stats.times.total.time.unit, "s");
+        assert!(
+            stats.times.total.time.value <= self.monotonic.elapsed().as_secs(),
+            "job {job} reported more elapsed seconds than the whole assignment took"
+        );
+        stats
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires pinned obs-build and locked root packages in a disposable x86_64 container"]
 async fn real_obs_build_debian_dsc() {
@@ -89,6 +208,11 @@ async fn real_obs_build(scenario: Scenario) {
     let job = 1;
     let (mut worker, job_assignment) = scenario.launch(job, LEASE).await;
     let mut session = ready(&mut worker, 1).await;
+    let dispatched: BuildInfo = xml::from_str(
+        str::from_utf8(&job_assignment.buildinfo).expect("replay buildinfo is UTF-8"),
+    )
+    .expect("decode dispatched replay buildinfo");
+    let observation = BuildObservation::start();
     session.send(ToWorker::AssignJob(job_assignment)).await;
     assert_eq!(session.started(job).await.attempt, 1);
     let finished = session.finished_within(job, replay::DEADLINE).await;
@@ -101,6 +225,39 @@ async fn real_obs_build(scenario: Scenario) {
     let names = scenario.expected_results();
     worker.gateway.check_publication(job, 1, |calls| {
         manifest(calls[0], JobOutcome::Succeeded, names);
+        if matches!(scenario, Scenario::Dsc | Scenario::Control) {
+            let (document, file) = replay::uploaded_xml(&worker, calls[0], "_buildenv");
+            let env = buildenv(&document, &dispatched);
+            assert_eq!(env.build_dependencies, dispatched.build_dependencies);
+            let package = env.package.as_ref().expect("replay package identity");
+            println!(
+                "{package} _buildenv: {} bytes, SHA-256 {}, project={}, repository={}, arch={}, srcmd5={}, config_bytes={}, dependencies={}",
+                file.size,
+                file.sha256,
+                env.project.as_ref().expect("replay project identity"),
+                env.repository.as_ref().expect("replay repository identity"),
+                env.arch.as_ref().expect("replay build arch").as_str(),
+                env.srcmd5.as_ref().expect("replay source digest").as_str(),
+                env.config.as_ref().expect("replay project config").len(),
+                env.build_dependencies.len(),
+            );
+            let (document, file) = replay::uploaded_xml(&worker, calls[0], "_statistics");
+            let stats = observation.statistics(&document, job);
+            assert_eq!(Some(stats.info.file.as_str()), dispatched.file.as_deref());
+            assert_eq!(stats.info.buildtype, "dsc");
+            println!(
+                "{package} _statistics: {} bytes, SHA-256 {}, recipe={}, hostarch={}, workerid={}, jobid={}, starttime={}, endtime={}, total={}s",
+                file.size,
+                file.sha256,
+                stats.info.file,
+                stats.info.hostarch,
+                stats.info.workerid,
+                stats.info.jobid,
+                stats.info.starttime,
+                stats.info.endtime,
+                stats.times.total.time.value,
+            );
+        }
     });
     assert_eq!(worker.storage.staged_names(job), names);
     scenario.check_packages(&worker, job);
@@ -125,6 +282,7 @@ async fn mtls_handshake_heartbeat_and_successful_publication() {
     );
 
     let job = 1;
+    let observation = BuildObservation::start();
     let build = begin(&worker, &mut session, job).await;
     let heartbeat = session.heartbeat().await;
     let [slot] = heartbeat.slots.as_slice() else {
@@ -153,13 +311,33 @@ async fn mtls_handshake_heartbeat_and_successful_publication() {
         }
     })
     .await;
+    // Ensure a whole second elapses while the fixture is still running.
+    tokio::time::sleep(Duration::from_secs(1)).await;
     build.finish();
     outcome(&session.finished(job).await, JobOutcome::Succeeded, true);
     worker.gateway.check_publication(job, 1, |calls| {
-        manifest(
-            calls[0],
-            JobOutcome::Succeeded,
-            &["demo.rpm", "logfile", "meta"],
+        manifest(calls[0], JobOutcome::Succeeded, SPEC_SUCCESS);
+        let (document, _) = replay::uploaded_xml(&worker, calls[0], "_statistics");
+        let stats = observation.statistics(&document, job);
+        assert!(
+            stats.times.total.time.value >= 1,
+            "worker elapsed time omitted a whole second held in the build gate"
+        );
+        let main = stats.times.main.expect("VM main build time");
+        assert_eq!(main.time.unit, "s");
+        assert_eq!(main.time.value, 7);
+        let disk = stats.disk.expect("VM disk statistics").usage;
+        assert_eq!(disk.size.unit, "M");
+        assert_eq!(disk.size.value, 17);
+        assert_eq!(disk.io_requests, Some(24));
+        assert_eq!(disk.io_sectors, Some(44));
+        let memory = stats.memory.expect("VM memory statistics").usage;
+        assert_eq!(memory.size.unit, "M");
+        assert_eq!(memory.size.value, 42);
+        assert!(stats.times.preinstall.is_none(), "invalid VM duration");
+        assert!(
+            !document.contains("guest-ignored"),
+            "unrecognized guest statistics were copied"
         );
     });
     assert_eq!(
@@ -178,6 +356,83 @@ async fn mtls_handshake_heartbeat_and_successful_publication() {
         worker.storage.staged(job, "meta"),
         format!("{}  demo\n{BINARY_MD5}  toolchain\n", revision()).as_bytes(),
     );
+}
+
+#[tokio::test]
+async fn result_metadata_is_worker_owned_and_follows_final_outcome() {
+    let mut worker = Worker::start(1, 120).await;
+    let mut session = ready(&mut worker, 1).await;
+    for (job, fixture_result, expected, names) in [
+        (1, "success", JobOutcome::Succeeded, SPEC_SUCCESS),
+        (
+            2,
+            "unchanged",
+            JobOutcome::Unchanged,
+            &["_statistics", "logfile", "meta"][..],
+        ),
+        (3, "failed", JobOutcome::Failed, &["logfile", "meta"][..]),
+        (
+            4,
+            "genbuildreqs",
+            JobOutcome::Genbuildreqs,
+            &["_generated_buildreqs", "logfile", "meta"][..],
+        ),
+    ] {
+        let mut assignment = assign(job, LEASE);
+        let mut dispatched: BuildInfo = xml::from_str(
+            str::from_utf8(&assignment.buildinfo).expect("fixture buildinfo is UTF-8"),
+        )
+        .expect("decode fixture buildinfo");
+        dispatched.config = Some(format!(
+            "Type: spec\n# Preserve two  spaces & <markup>\n# fixture-result: {fixture_result}"
+        ));
+        dispatched.srcserver = Some("https://dispatch.invalid/source".into());
+        dispatched.reposerver = Some("https://dispatch.invalid/binaries".into());
+        dispatched.downloadurl = Some("https://dispatch.invalid/download".into());
+        let dep = &mut dispatched.build_dependencies[0];
+        dep.binary = None;
+        dep.repoarch = None;
+        dep.preinstall = Some(true);
+        dep.vminstall = Some(true);
+        dep.runscripts = Some(true);
+        assignment.buildinfo = xml::to_string(&dispatched)
+            .expect("encode fixture buildinfo")
+            .into_bytes();
+
+        let observation = BuildObservation::start();
+        session.send(ToWorker::AssignJob(assignment)).await;
+        let started = session.started(job).await;
+        worker.wait_build(started.slot).await.finish();
+        outcome(&session.finished(job).await, expected, true);
+        worker.gateway.check_publication(job, 1, |calls| {
+            let commit = calls[0];
+            manifest(commit, expected, names);
+            if expected == JobOutcome::Succeeded {
+                let (document, _) = replay::uploaded_xml(&worker, commit, "_buildenv");
+                let env = buildenv(&document, &dispatched);
+                let mut resolved = dispatched.build_dependencies[0].clone();
+                resolved.binary = Some("toolchain.rpm".parse().expect("resolved binary name"));
+                resolved.repoarch = Some("x86_64".parse().expect("resolved repository arch"));
+                resolved.package = Some("toolchain:bootstrap".parse().expect("resolved producer"));
+                assert_eq!(env.build_dependencies, [resolved]);
+            }
+            if matches!(expected, JobOutcome::Succeeded | JobOutcome::Unchanged) {
+                let (document, _) = replay::uploaded_xml(&worker, commit, "_statistics");
+                let stats = observation.statistics(&document, job);
+                assert!(
+                    stats.disk.is_none() && stats.memory.is_none() && stats.times.main.is_none(),
+                    "chroot statistics unexpectedly came from the guest"
+                );
+            }
+        });
+        assert_eq!(worker.storage.staged_names(job), names);
+        if expected == JobOutcome::Genbuildreqs {
+            assert_eq!(
+                worker.storage.staged(job, "_generated_buildreqs"),
+                b"fixture-generated-build-requirements\n"
+            );
+        }
+    }
 }
 
 /// W4: every cancellation mode has its own publication contract.
@@ -211,6 +466,7 @@ async fn cancel_modes_limit_which_results_can_be_published() {
             worker
                 .gateway
                 .check_publication(job, 1, |calls| manifest(calls[0], result, names));
+            assert_eq!(worker.storage.staged_names(job), names);
             let log = worker.storage.staged(job, "logfile");
             let log = String::from_utf8_lossy(&log);
             assert!(log.contains(LOG_START) && !log.contains(LOG_END), "{log}");
@@ -370,11 +626,7 @@ async fn fencing_reclassifies_a_racing_kill_without_losing_immutable_results() {
     .expect("return cancellation fence to client");
     outcome(&session.finished(job).await, JobOutcome::Failed, true);
     worker.gateway.check_publication(job, 2, |calls| {
-        manifest(
-            calls[0],
-            JobOutcome::Succeeded,
-            &["demo.rpm", "logfile", "meta"],
-        );
+        manifest(calls[0], JobOutcome::Succeeded, SPEC_SUCCESS);
         manifest(calls[1], JobOutcome::Failed, &["logfile", "meta"]);
         for file in &calls[1].request.files {
             assert!(

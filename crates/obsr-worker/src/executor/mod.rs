@@ -3,6 +3,7 @@
 mod args;
 pub(crate) mod meta;
 mod process;
+mod result_metadata;
 mod results;
 mod rpmlist;
 mod vm;
@@ -21,6 +22,7 @@ use crate::inputs;
 
 pub(crate) use args::{BuildPlan, validate};
 pub(crate) use process::note;
+pub(crate) use result_metadata::BuildClock;
 pub(crate) use vm::{VmType, clear_root};
 
 const MAX_RECIPE_BYTES: u64 = 16 * 1024 * 1024;
@@ -42,13 +44,20 @@ impl BuildResult {
     }
 }
 
+/// Inputs and timing owned by the current job attempt.
+pub(crate) struct BuildAttempt<'a> {
+    pub(crate) jobid: u64,
+    pub(crate) clock: BuildClock,
+    pub(crate) inputs: &'a inputs::PreparedInputs,
+}
+
 pub(crate) trait Executor {
     async fn execute(
         &self,
         cfg: &WorkerConfig,
         root: &Path,
         plan: &BuildPlan<'_>,
-        packages: &BTreeMap<String, PathBuf>,
+        attempt: BuildAttempt<'_>,
         stop: watch::Receiver<CancelMode>,
         sysrq: mpsc::Receiver<String>,
     ) -> Result<BuildResult>;
@@ -63,10 +72,15 @@ impl Executor for ObsBuildExecutor {
         cfg: &WorkerConfig,
         root: &Path,
         plan: &BuildPlan<'_>,
-        packages: &BTreeMap<String, PathBuf>,
+        attempt: BuildAttempt<'_>,
         stop: watch::Receiver<CancelMode>,
         sysrq: mpsc::Receiver<String>,
     ) -> Result<BuildResult> {
+        let BuildAttempt {
+            jobid,
+            clock,
+            inputs,
+        } = attempt;
         let info = plan.info;
         let recipe = plan.name;
         let recipe_path = root.join(".build-srcdir").join(recipe);
@@ -97,11 +111,11 @@ impl Executor for ObsBuildExecutor {
         };
         drop(recipe_bytes);
         if exposes_binary_archives {
-            inputs::isolate_packages(packages)
+            inputs::isolate_packages(&inputs.packages)
                 .await
                 .context("isolating exposed build binaries")?;
         }
-        let rpmlist = match rpmlist::render(info, packages) {
+        let rpmlist = match rpmlist::render(info, &inputs.packages) {
             Ok(rpmlist) => rpmlist,
             Err(error) => return failed(root, &error).await,
         };
@@ -155,7 +169,19 @@ impl Executor for ObsBuildExecutor {
             process::End::Exited {
                 code,
                 package_error,
-            } => results::collect(root, vm_type, layout, info, code, package_error).await,
+            } => {
+                let metadata = result_metadata::Metadata {
+                    info,
+                    config: std::str::from_utf8(&config).context("invalid build config UTF-8")?,
+                    dependencies: &inputs.dependencies,
+                    hostarch: &cfg.worker.hostarch,
+                    workerid: &cfg.worker.id,
+                    jobid,
+                    recipe,
+                    clock,
+                };
+                results::collect(root, vm_type, layout, metadata, code, package_error).await
+            }
             process::End::Stopped(outcome) => Ok(BuildResult::empty(outcome)),
             process::End::Unreaped => Ok(BuildResult {
                 drain: true,

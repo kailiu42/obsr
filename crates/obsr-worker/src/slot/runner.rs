@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, path::PathBuf, time::Duration};
+use std::{collections::BTreeMap, time::Duration};
 
 use obsr_model::xml::{self, BuildInfo};
 use obsr_proto::worker::v1::{CancelMode, CommitResultStatus, JobOutcome, ResolveInputsRequest};
@@ -13,7 +13,9 @@ use super::{
     state::{Effect, Event, Publication},
 };
 use crate::{
-    executor::{self, BuildPlan, BuildResult, Executor, ObsBuildExecutor},
+    executor::{
+        self, BuildAttempt, BuildClock, BuildPlan, BuildResult, Executor, ObsBuildExecutor,
+    },
     inputs, logs, upload,
 };
 
@@ -103,6 +105,7 @@ impl Job {
         bytes: Vec<u8>,
         sysrq: mpsc::Receiver<String>,
     ) -> Result<BuildResult, Superseded> {
+        let clock = BuildClock::start();
         let Some(info) = std::str::from_utf8(&bytes)
             .ok()
             .and_then(|s| xml::from_str::<BuildInfo>(s).ok())
@@ -127,12 +130,12 @@ impl Job {
                 .await);
         }
         let mut cancel = self.cancel.clone();
-        let packages = tokio::select! {
+        let inputs = tokio::select! {
             biased;
             _ = cancel.wait_for(|mode| *mode != CancelMode::Unspecified) => None,
             result = self.prepare(&plan) => Some(result),
         };
-        let packages = match packages {
+        let inputs = match inputs {
             None => {
                 return Ok(self
                     .failed(JobOutcome::Failed, "job cancelled during preparation")
@@ -147,7 +150,7 @@ impl Job {
                     .await);
             }
             Some(Err(Failure::Fenced)) => return Err(Superseded),
-            Some(Ok(packages)) => packages,
+            Some(Ok(inputs)) => inputs,
         };
         Ok(
             match ObsBuildExecutor
@@ -155,7 +158,11 @@ impl Job {
                     &self.runtime.config,
                     &self.root,
                     &plan,
-                    &packages,
+                    BuildAttempt {
+                        jobid: self.id,
+                        clock,
+                        inputs: &inputs,
+                    },
                     self.cancel.clone(),
                     sysrq,
                 )
@@ -170,7 +177,7 @@ impl Job {
         )
     }
 
-    async fn prepare(&self, plan: &BuildPlan<'_>) -> Result<BTreeMap<String, PathBuf>, Failure> {
+    async fn prepare(&self, plan: &BuildPlan<'_>) -> Result<inputs::PreparedInputs, Failure> {
         let mut retries = 0;
         let resolved = loop {
             match self
@@ -197,7 +204,7 @@ impl Job {
             self.connected().await?;
             let previous = self.cap.borrow().clone();
             match inputs::prepare(&self.runtime, &self.root, plan, &resolved, &self.cap).await {
-                Ok(packages) => return Ok(packages),
+                Ok(inputs) => return Ok(inputs),
                 Err(err) if err.unauthorized() && !renewed => {
                     self.refreshed(&previous).await?;
                     renewed = true;

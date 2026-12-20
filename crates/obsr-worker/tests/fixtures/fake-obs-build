@@ -6,6 +6,8 @@ export PATH
 control="${0%/*}/control"
 root=
 log=
+dist=
+statistics=no
 kill_build=no
 recipe=
 sysrq=
@@ -14,6 +16,8 @@ while [ "$#" -gt 0 ]; do
         --root) root=$2; shift ;;
         --rpmlist) rpmlist=$2; shift ;;
         --logfile) log=$2; shift ;;
+        --dist) dist=$2; shift ;;
+        --statistics) statistics=yes ;;
         --kill) kill_build=yes ;;
         --sysrq) sysrq=$2; shift ;;
         */demo.spec) recipe=$1 ;;
@@ -54,7 +58,8 @@ if [ "$name" != toolchain ] || [ "${archive##*/}" != toolchain.rpm ] || [ "$(cat
     printf '%s\n' 'remote RPM missing or corrupt in rpmlist' >>"$log"
     exit 1
 fi
-mkdir -p "$root/.build.packages/RPMS/x86_64"
+results="$root/.build.packages"
+mkdir -p "$results/RPMS/x86_64"
 trap 'exit 1' TERM
 trap 'rm -f "$pidfile"' EXIT
 printf '%s\n' "$$" >"$pidfile"
@@ -67,7 +72,32 @@ while [ -d "$control" ] && [ ! -e "$control/build.$$" ]; do
 done
 [ -d "$control" ]
 printf '%s\n' 'fixture build is complete' >>"$log"
-printf '%s\n' 'fake rpm contents' >"$root/.build.packages/RPMS/x86_64/demo.rpm"
+printf '%s\n' 'fake rpm contents' >"$results/RPMS/x86_64/demo.rpm"
+mkdir "$results/OTHER"
+printf '%s\n' 'guest-generated buildenv, not suitable for upload' >"$results/OTHER/_buildenv"
+if [ "$statistics" = yes ]; then
+    cat >"$results/OTHER/_statistics" <<'EOF'
+TIME_main_build: 7
+TIME_preinstall: guest-ignored
+MAX_mb_used_memory: 42
+MAX_mb_used_on_disk: 17
+IO_requests_read: 11
+IO_requests_write: 13
+IO_sectors_read: 21
+IO_sectors_write: 23
+TIME_total: 999999
+workerid: guest-ignored
+EOF
+else
+    printf '%s\n' 'TIME_main_build: 999999' >"$results/OTHER/_statistics"
+fi
+if grep -Fqx '# fixture-result: unchanged' "$dist"; then
+    : >"$results/same_result_marker"
+elif grep -Fqx '# fixture-result: failed' "$dist"; then
+    exit 1
+elif grep -Fqx '# fixture-result: genbuildreqs' "$dist"; then
+    printf '%s\n' 'fixture-generated-build-requirements' >"$results/OTHER/_generated_buildreqs"
+fi
 if [ -e "$control/hold-pipes" ] && mv "$control/hold-pipes" "$control/holding-pipes.$$" 2>/dev/null; then
     # Simulate a daemon left in the build's process group with inherited pipes.
     sleep 10 &
