@@ -11,13 +11,15 @@ export function LiveBuildLogPage() {
     logOptions(target),
   );
   return (
-    <>
-      <h2>Build Log</h2>
+    <section className="core-page core-live-log">
+      <header className="core-header">
+        <h2>Build Log</h2>
+      </header>
       <LogViewer
         key={`${logUrl(target)}:${dataUpdatedAt}`}
         target={target}
         snapshot={snapshot}
       />
-    </>
+    </section>
   );
 }

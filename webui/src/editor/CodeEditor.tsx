@@ -39,15 +39,47 @@ const replaceSelectedText = EditorView.domEventHandlers({
 const theme = EditorView.theme({
   "&": {
     height: "clamp(15rem, 55vh, 52rem)",
-    border: "1px solid var(--bs-border-color)",
-    backgroundColor: "var(--bs-body-bg)",
+    border: "1px solid var(--core-editor-border, var(--bs-border-color))",
+    backgroundColor: "var(--core-editor-bg, var(--bs-body-bg))",
+    color: "var(--core-editor-fg, inherit)",
   },
   "&.cm-focused": {
     outline: "2px solid var(--focus-color)",
     outlineOffset: "2px",
   },
   ".cm-scroller": { fontFamily: "var(--bs-font-monospace)", lineHeight: "1.5" },
-  ".cm-gutters": { backgroundColor: "#f8f9fa", color: "#495057" },
+  ".cm-content": { caretColor: "var(--core-editor-fg, black)" },
+  ".cm-gutters": {
+    backgroundColor: "var(--core-editor-gutter-bg, #f8f9fa)",
+    color: "var(--core-editor-gutter-fg, #495057)",
+    borderColor: "var(--core-editor-border, #ddd)",
+  },
+  ".cm-panels": {
+    backgroundColor: "var(--core-editor-gutter-bg, #f5f5f5)",
+    color: "var(--core-editor-fg, black)",
+  },
+  ".cm-panels-top, .cm-panels-bottom": {
+    borderColor: "var(--core-editor-border, #ddd)",
+  },
+  ".cm-textfield": {
+    backgroundColor: "var(--core-editor-bg, white)",
+    borderColor: "var(--core-editor-control-border, silver)",
+  },
+  ".cm-button": {
+    backgroundImage:
+      "linear-gradient(var(--core-editor-bg, #eff1f5), var(--core-editor-gutter-bg, #d9d9df))",
+    borderColor: "var(--core-editor-control-border, #888)",
+    "&:active": {
+      backgroundImage:
+        "linear-gradient(var(--core-editor-gutter-bg, #b4b4b4), var(--core-editor-bg, #d0d3d6))",
+    },
+  },
+  ".cm-searchMatch": {
+    backgroundColor: "var(--core-editor-search-match, #ffff0054)",
+  },
+  ".cm-searchMatch.cm-searchMatch-selected": {
+    backgroundColor: "var(--core-editor-search-current, #ff6a0054)",
+  },
   ".cm-line": { paddingInline: "0.75rem" },
 });
 const mode = new Compartment();

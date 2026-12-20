@@ -1,10 +1,13 @@
 import { useSuspenseQuery } from "@tanstack/react-query";
 import { Link, useParams, useSearch } from "@tanstack/react-router";
+import { FilePlus } from "lucide-react";
 import { filesOptions, packageOptions } from "../../api/queries/packages";
+import { useSession } from "../../auth";
 import { BuildResultsBox } from "../../build/BuildResultsBox";
 import { RebuildButton } from "../../build/RebuildButton";
-import { useSession } from "../../auth";
 import { DeleteResourceDialog } from "../../components/DeleteResourceDialog";
+import { buttonVariants } from "../../components/ui/button";
+import { Card, CardContent } from "../../components/ui/card";
 import { DeleteFileButton } from "./DeleteFileButton";
 import { SourceServices } from "./SourceServices";
 
@@ -45,21 +48,21 @@ function SourceFiles({
   return (
     <>
       {rev !== undefined && (
-        <p>
+        <p className="browse-note">
           Showing revision {data.rev ?? rev}.{" "}
-          <Link to={from} params={params} search={{}}>
+          <Link className="core-link" to={from} params={params} search={{}}>
             View latest files
           </Link>
         </p>
       )}
       {data.files.length ? (
         <div
-          className="table-responsive"
+          className="core-scroll"
           tabIndex={0}
           role="region"
           aria-label="Source files"
         >
-          <table className="table">
+          <table className="core-table browse-files">
             <caption className="visually-hidden">
               {data.rev === null
                 ? "Source files"
@@ -68,7 +71,7 @@ function SourceFiles({
             <thead>
               <tr>
                 <th scope="col">File</th>
-                <th scope="col" className="text-end text-nowrap">
+                <th scope="col" className="browse-bytes">
                   Bytes
                 </th>
                 <th scope="col">Modified</th>
@@ -81,6 +84,7 @@ function SourceFiles({
                 <tr key={file.name}>
                   <th scope="row">
                     <Link
+                      className="core-link"
                       to={
                         file.name.toLowerCase() === "new"
                           ? "/projects/$project/packages/$package/files/show/$filename"
@@ -92,15 +96,11 @@ function SourceFiles({
                       {file.name}
                     </Link>
                   </th>
-                  <td className="text-end text-nowrap">
-                    {bytes.format(file.size)}
-                  </td>
+                  <td className="browse-bytes">{bytes.format(file.size)}</td>
                   <td>
                     <SourceTime seconds={file.mtime} />
                   </td>
-                  <td className="font-monospace small text-break">
-                    {file.md5}
-                  </td>
+                  <td className="browse-md5">{file.md5}</td>
                   {rev === undefined && (
                     <td hidden={!canEdit}>
                       <DeleteFileButton
@@ -118,7 +118,9 @@ function SourceFiles({
           </table>
         </div>
       ) : (
-        <p>No files in this revision.</p>
+        <p className="core-muted browse-empty browse-files-empty">
+          No files in this revision.
+        </p>
       )}
     </>
   );
@@ -146,18 +148,29 @@ export function PackageOverviewPage() {
   const canEdit = Boolean(
     session?.user && sourceAccess && edit_sources && rev === undefined,
   );
+  const showActions =
+    session?.user && (canEdit || (rev === undefined && rebuild) || canDelete);
   return (
-    <>
-      {title && <h2>{title}</h2>}
-      {description && <p className="browse-description">{description}</p>}
+    <div className="core-page core-browse">
+      {(title || description) && (
+        <Card className="core-panel browse-intro" size="sm">
+          <CardContent>
+            {title && <h2>{title}</h2>}
+            {description && (
+              <p className="core-muted browse-description">{description}</p>
+            )}
+          </CardContent>
+        </Card>
+      )}
       {sourceAccess && linkinfo && (
         <p
-          className={`alert ${linkinfo.error ? "alert-warning" : "alert-info"}`}
+          className={`browse-source-link browse-note${linkinfo.error ? " browse-note-warning" : ""}`}
         >
           {linkinfo.project && linkinfo.package ? (
             <>
               Linked to{" "}
               <Link
+                className="core-link"
                 to={from}
                 params={{
                   project: linkinfo.project,
@@ -175,13 +188,15 @@ export function PackageOverviewPage() {
           {linkinfo.error && `: ${linkinfo.error}`}
         </p>
       )}
-      <div className="page-actions mb-3">
+      <div className="core-toolbar" hidden={!showActions}>
         {canEdit && (
           <Link
-            className="btn btn-primary"
+            className={buttonVariants({ className: "core-primary-link" })}
+            data-slot="button"
             to="/projects/$project/packages/$package/files/new"
             params={{ project, package: pkg }}
           >
+            <FilePlus aria-hidden="true" />
             Add File
           </Link>
         )}
@@ -201,33 +216,34 @@ export function PackageOverviewPage() {
         />
       </div>
       <div className="browse-overview">
-        <div className="browse-results">
-          <BuildResultsBox project={project} pkg={pkg} />
-        </div>
-        <div>
-          <section>
-            <h2>Source Files</h2>
-            {!sourceAccess ? (
-              <p>Access to this package's source is restricted.</p>
-            ) : current || rev !== undefined ? (
-              <>
-                {current && (
-                  <p>
-                    Current revision: <strong>{current.rev}</strong>
-                    {current.version && ` (version ${current.version})`} by{" "}
-                    {current.user}
-                    {" on "}
-                    <SourceTime seconds={current.time} />
-                  </p>
-                )}
-                <SourceFiles
-                  key={`${project}/${pkg}`}
-                  canEdit={canEdit}
-                  baseRev={current?.rev ?? 0}
-                />
-              </>
-            ) : (
-              <p>This package has no revisions.</p>
+        <div className="browse-stack">
+          <section className="core-panel browse-panel">
+            <div className="browse-panel-head">
+              <h2>Source Files</h2>
+              {!sourceAccess ? (
+                <p className="core-muted">
+                  Access to this package's source is restricted.
+                </p>
+              ) : current ? (
+                <p className="core-muted browse-status">
+                  Current revision: <strong>{current.rev}</strong>
+                  {current.version && ` (version ${current.version})`} by{" "}
+                  {current.user}
+                  {" on "}
+                  <SourceTime seconds={current.time} />
+                </p>
+              ) : rev === undefined ? (
+                <p className="core-muted browse-empty">
+                  This package has no revisions.
+                </p>
+              ) : null}
+            </div>
+            {sourceAccess && (current || rev !== undefined) && (
+              <SourceFiles
+                key={`${project}/${pkg}`}
+                canEdit={canEdit}
+                baseRev={current?.rev ?? 0}
+              />
             )}
           </section>
           {session && sourceAccess && rev === undefined && (
@@ -239,7 +255,10 @@ export function PackageOverviewPage() {
             />
           )}
         </div>
+        <Card className="core-panel browse-results" size="sm">
+          <BuildResultsBox project={project} pkg={pkg} />
+        </Card>
       </div>
-    </>
+    </div>
   );
 }

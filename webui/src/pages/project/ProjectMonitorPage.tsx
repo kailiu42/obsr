@@ -12,6 +12,8 @@ import { sourcePackageName } from "../../build/sourcePackage";
 import { buildCodes, buildStatuses } from "../../build/status";
 import { useResultsStream } from "../../build/useResultsStream";
 import { VirtualTable } from "../../components/VirtualTable";
+import { Button } from "../../components/ui/button";
+import { Input } from "../../components/ui/input";
 
 const from = "/project/monitor/$project";
 type Row = Schema["ResultRow"];
@@ -29,7 +31,7 @@ function Filter({
 }) {
   const id = useId();
   return (
-    <div>
+    <div className="build-filter-field">
       <label htmlFor={id}>{label}</label>
       <select
         id={id}
@@ -86,6 +88,7 @@ export function ProjectMonitorPage() {
         header: "Package",
         cell: (row: Row) => (
           <Link
+            className="core-link"
             to="/package/show/$project/$package"
             params={{ project, package: sourcePackageName(row.package) }}
           >
@@ -96,7 +99,7 @@ export function ProjectMonitorPage() {
       ...visible.map(({ target, column }) => ({
         header: `${target.repository} / ${target.arch} (${target.state})`,
         cell: (row: Row) => (
-          <span className="d-inline-flex align-items-center gap-2">
+          <span className="monitor-target-cell">
             <BuildLogBadge
               project={project}
               row={row}
@@ -105,6 +108,7 @@ export function ProjectMonitorPage() {
             />
             {row.codes[column] != null && (
               <Link
+                className="core-link"
                 to="/package/binaries/$project/$package/$repository/$arch"
                 params={{
                   project,
@@ -144,25 +148,15 @@ export function ProjectMonitorPage() {
   }, [rows]);
 
   return (
-    <section>
+    <section className="core-page core-monitor">
       <ResultsHeading title="Project Monitor" results={stream} />
-      <details className="build-status-key">
-        <summary>Build status key</summary>
-        <dl>
-          {buildCodes.map((code) => (
-            <div key={code}>
-              <dt>
-                <BuildStatusBadge code={code} />
-              </dt>
-              <dd>{buildStatuses[code].description}</dd>
-            </div>
-          ))}
-        </dl>
-      </details>
-      <search className="monitor-filters" aria-label="Build results">
-        <div>
+      <search
+        className="core-toolbar core-panel monitor-filter-bar"
+        aria-label="Build results"
+      >
+        <div className="build-filter-field">
           <label htmlFor={id}>Package name</label>
-          <input
+          <Input
             type="search"
             id={id}
             value={pkg ?? ""}
@@ -190,27 +184,49 @@ export function ProjectMonitorPage() {
           options={[...new Set(targets.map((target) => target.arch))]}
           onChange={(v) => filter("arch", v)}
         />
-        <button
+        <Button
           type="button"
-          className="btn btn-outline-secondary"
+          variant="outline"
+          className="build-action-outline"
           onClick={() =>
             void navigate({ search: {}, replace: true, resetScroll: false })
           }
         >
           Clear filters
-        </button>
+        </Button>
       </search>
-      <p role="status">
-        {filtered.length
-          ? `${filtered.length} of ${rows.length} packages`
-          : !targets.length
-            ? "No build targets configured."
-            : !rows.length
-              ? "No packages to display."
-              : "No packages match these filters."}
-      </p>
+      <div className="monitor-context">
+        <p className="core-muted" role="status">
+          {filtered.length
+            ? `${filtered.length} of ${rows.length} packages`
+            : !targets.length
+              ? "No build targets configured."
+              : !rows.length
+                ? "No packages to display."
+                : "No packages match these filters."}
+        </p>
+        <details className="monitor-key">
+          <summary>Build status key</summary>
+          <dl className="core-panel">
+            {buildCodes.map((code) => (
+              <div key={code}>
+                <dt>
+                  <BuildStatusBadge code={code} />
+                </dt>
+                <dd>{buildStatuses[code].description}</dd>
+              </div>
+            ))}
+          </dl>
+        </details>
+      </div>
       {filtered.length > 0 && (
-        <VirtualTable label="Build results" data={filtered} columns={columns} />
+        <div className="core-panel monitor-matrix">
+          <VirtualTable
+            label="Build results"
+            data={filtered}
+            columns={columns}
+          />
+        </div>
       )}
     </section>
   );

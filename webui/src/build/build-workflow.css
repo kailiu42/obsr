@@ -1,0 +1,445 @@
+.build-status-tone {
+  background-color: var(--build-tone-bg, var(--muted));
+  color: var(--build-tone-text, var(--muted-text));
+}
+
+.build-status-tone:is([data-tone="success"], [data-code="published"]) {
+  --build-tone-bg: var(--status-success);
+  --build-tone-text: var(--status-success-text);
+}
+
+.build-status-tone[data-tone="active"] {
+  --build-tone-bg: var(--status-active);
+  --build-tone-text: var(--status-active-text);
+}
+
+.build-status-tone[data-tone="failure"] {
+  --build-tone-bg: var(--status-failure);
+  --build-tone-text: var(--status-failure-text);
+}
+
+.build-status-tone[data-tone="warning"] {
+  --build-tone-bg: var(--status-warning);
+  --build-tone-text: var(--status-warning-text);
+}
+
+.build-status-chip {
+  block-size: auto;
+  min-block-size: 1.5rem;
+  max-inline-size: 100%;
+  padding-block: 0.125rem;
+  border-radius: calc(var(--radius) * 0.6);
+  font-variant-numeric: tabular-nums;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  transition: none;
+}
+
+.build-status-link .build-status-chip {
+  text-decoration: underline;
+  text-underline-offset: 0.17em;
+}
+
+.build-status-link:hover .build-status-chip {
+  text-decoration-thickness: 2px;
+}
+
+.core-monitor .build-results-heading,
+.core-build-results .build-results-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.build-results-heading h2,
+.build-refresh-state,
+.core-build-results :is(dl, dd, p),
+.core-monitor .monitor-context p {
+  margin: 0;
+}
+
+.build-results-heading + .build-refresh-state:not(:empty) {
+  margin-block-start: 0.5rem;
+}
+
+.core-build-results {
+  display: grid;
+  gap: 0.75rem;
+  min-inline-size: 0;
+}
+
+.core-build-results .build-targets {
+  padding: 0;
+  overflow: visible;
+}
+
+.core-build-results .build-targets > p,
+.core-build-results .build-target {
+  padding: 0.625rem 0.875rem;
+}
+
+.core-build-results .build-target + .build-target {
+  border-block-start: 1px solid var(--border);
+}
+
+.core-build-results .build-target {
+  display: grid;
+  gap: 0.375rem;
+  overflow-wrap: anywhere;
+}
+
+.core-build-results .build-target-state {
+  display: block;
+  margin-block-start: 0.25rem;
+}
+
+.core-build-results .build-target dd {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem 0.625rem;
+}
+
+.core-build-results .build-target a {
+  display: inline-flex;
+  align-items: center;
+  min-block-size: var(--target-size);
+}
+
+.core-monitor .monitor-filter-bar {
+  align-items: end;
+  padding: 0.875rem;
+}
+
+.build-filter-field {
+  display: grid;
+  gap: 0.25rem;
+  min-inline-size: 0;
+}
+
+.build-filter-field label {
+  font-size: 0.875rem;
+  font-weight: 600;
+}
+
+.build-filter-field :is(select, [data-slot="input"]) {
+  inline-size: 100%;
+  min-inline-size: 0;
+  min-block-size: max(2.25rem, var(--target-size));
+  border: 1px solid var(--focus);
+  border-radius: calc(var(--radius) * 0.8);
+  background: var(--background);
+  color: var(--foreground);
+}
+
+.build-filter-field select {
+  padding: 0.25rem 0.5rem;
+}
+
+.build-filter-field select:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.core-monitor .build-filter-field {
+  flex: 1 1 9rem;
+}
+
+.core-monitor .monitor-filter-bar > button {
+  min-block-size: max(2.25rem, var(--target-size));
+}
+
+.core-monitor .monitor-key > summary {
+  inline-size: fit-content;
+  min-block-size: var(--target-size);
+  align-content: center;
+  color: var(--foreground);
+  text-decoration: underline;
+  text-underline-offset: 0.17em;
+  cursor: pointer;
+}
+
+.core-monitor .monitor-key dl {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 19rem), 1fr));
+  gap: 0.75rem 1rem;
+  margin: 0.25rem 0 0;
+  padding: 0.875rem;
+}
+
+.core-monitor .monitor-key dd {
+  margin: 0.125rem 0 0;
+  color: var(--muted-text);
+}
+
+.core-monitor .monitor-matrix {
+  min-inline-size: 0;
+  padding: 0;
+  overflow: visible;
+}
+
+.core-monitor .virtual-table:focus-visible,
+.core-live-log :is(.log-viewport, .log-highlight-toggle input):focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.core-monitor .virtual-table tr:not([aria-hidden]) > :is(th, td) {
+  border-color: var(--border);
+}
+
+.core-monitor .virtual-table thead th {
+  background: var(--muted);
+}
+
+.core-monitor .virtual-table tbody th {
+  background: var(--card);
+}
+
+.core-monitor .virtual-table tbody tr:is(:hover, :focus-within) > :is(th, td) {
+  background: var(--accent);
+}
+
+.core-monitor .virtual-table th:first-child {
+  overflow-wrap: anywhere;
+}
+
+.core-monitor .monitor-target-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.625rem;
+}
+
+.build-rebuild-trigger,
+.core-rebuild-dialog [data-slot="button"],
+.core-build-results [data-slot="button"],
+.core-monitor [data-slot="button"],
+.core-live-log [data-slot="button"],
+.core-source-services [data-slot="button"] {
+  min-block-size: var(--target-size);
+}
+
+.build-action-outline {
+  border-color: var(--focus);
+}
+
+.build-action-outline[aria-disabled="true"] {
+  border-style: dashed;
+  color: var(--muted-text);
+  cursor: not-allowed;
+}
+
+.build-rebuild-feedback {
+  color: var(--status-success-text);
+}
+
+.core-rebuild-dialog {
+  transition: none;
+}
+
+.core-rebuild-dialog h2 {
+  font-size: 1.25rem;
+}
+
+.core-rebuild-dialog form,
+.core-rebuild-dialog fieldset,
+.core-rebuild-dialog .rebuild-query-error {
+  display: grid;
+  gap: 0.875rem;
+}
+
+.core-rebuild-dialog fieldset {
+  min-inline-size: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.core-rebuild-dialog fieldset:disabled select {
+  opacity: 0.65;
+}
+
+.core-rebuild-dialog :is(form, .rebuild-query-error) > p {
+  margin: 0;
+}
+
+.core-rebuild-dialog .rebuild-query-error > button {
+  justify-self: start;
+}
+
+.core-live-log .log-viewer {
+  display: grid;
+  gap: 0.625rem;
+  min-inline-size: 0;
+}
+
+.core-live-log .log-target {
+  gap: 0.25rem 1rem;
+}
+
+.core-live-log :is(p, dl, dd) {
+  margin: 0;
+}
+
+.core-live-log .log-target > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.125rem 0.375rem;
+  overflow-wrap: anywhere;
+}
+
+.core-live-log .log-target dt {
+  color: var(--muted-text);
+}
+
+.core-live-log :is(.log-error-actions, .log-highlight-toggle, .log-file-link) {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.375rem;
+}
+
+.core-live-log :is(.log-highlight-toggle, .log-file-link) {
+  min-block-size: var(--target-size);
+}
+
+.core-live-log .log-highlight-toggle {
+  cursor: pointer;
+}
+
+.core-live-log .log-highlight-toggle input {
+  margin: 0;
+}
+
+.core-live-log .log-file-link svg {
+  inline-size: 1rem;
+  block-size: 1rem;
+}
+
+.core-live-log .log-status {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 0.875rem;
+  padding: 0.5rem 0.75rem;
+  border-radius: var(--radius);
+  overflow-wrap: anywhere;
+}
+
+.core-live-log .log-stream-error {
+  flex-basis: 100%;
+}
+
+.core-live-log .log-viewport {
+  block-size: clamp(15rem, 55vh, 50rem);
+  overflow: auto;
+  overflow-anchor: none;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--background);
+  color: var(--foreground);
+  font-family: var(--font-mono);
+  font-size: 0.875rem;
+  white-space: pre;
+  --log-phase-text: light-dark(oklch(0.41 0.145 305), oklch(0.85 0.12 305));
+  --log-processing-text: light-dark(
+    oklch(0.39 0.075 185),
+    oklch(0.86 0.105 178)
+  );
+}
+
+.core-live-log .log-lines {
+  position: relative;
+}
+
+.core-live-log .log-line {
+  position: absolute;
+  inset: 0 auto auto 0;
+  padding-inline: 0.75rem;
+  inline-size: max-content;
+}
+
+.core-live-log .log-line[data-error-selected] {
+  min-inline-size: 100%;
+  border-inline-start: 3px solid var(--status-failure-text);
+  padding-inline-start: calc(0.75rem - 3px);
+  background: var(--status-failure);
+}
+
+.core-live-log :is(.log-token-timestamp, .log-token-ansi-gray) {
+  color: var(--muted-text);
+}
+
+.core-live-log :is(.log-token-phase, .log-token-ansi-magenta) {
+  color: var(--log-phase-text);
+}
+
+.core-live-log :is(.log-token-processing, .log-token-ansi-cyan) {
+  color: var(--log-processing-text);
+}
+
+.core-live-log :is(.log-token-artifact, .log-token-ansi-green) {
+  color: var(--status-success-text);
+}
+
+.core-live-log :is(.log-token-command, .log-token-ansi-blue) {
+  color: var(--status-active-text);
+}
+
+.core-live-log :is(.log-token-warning, .log-token-ansi-yellow) {
+  color: var(--status-warning-text);
+}
+
+.core-live-log :is(.log-token-error, .log-token-ansi-red) {
+  color: var(--status-failure-text);
+}
+
+.core-live-log :is(.log-token-error, .log-token-warning, .log-token-bold) {
+  font-weight: 700;
+}
+
+.core-source-services {
+  margin-block-start: 1rem;
+}
+
+.core-source-services .source-service-panel {
+  gap: 0.75rem;
+  padding: 0.875rem;
+  overflow: visible;
+  overflow-wrap: anywhere;
+}
+
+.core-source-services :is(h2, p, ol) {
+  margin: 0;
+}
+
+.core-source-services [role="status"] > p + p {
+  margin-block-start: 0.5rem;
+}
+
+.core-source-services .service-current-state {
+  display: flex;
+  gap: 0.375rem;
+  align-items: center;
+}
+
+.core-source-services .source-service-steps h3 {
+  margin: 0 0 0.25rem;
+  font-size: 0.9375rem;
+}
+
+.core-source-services .source-service-steps ol {
+  padding-inline-start: 1.25rem;
+}
+
+.core-source-services .service-actions {
+  padding-block-start: 0.625rem;
+  border-block-start: 1px solid var(--border);
+}
+
+@media (forced-colors: active) {
+  .core-live-log .log-line[data-error-selected] {
+    border-inline-start-color: Highlight;
+  }
+}

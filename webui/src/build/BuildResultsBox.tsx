@@ -1,5 +1,6 @@
 import { Link } from "@tanstack/react-router";
 import type { Schema } from "../api/client";
+import { Card } from "../components/ui/card";
 import { BuildLogBadge, BuildStatusBadge } from "./BuildStatusBadge";
 import { ResultsHeading } from "./ResultsHeading";
 import { buildCodes, getBuildStatus, isBuildCode } from "./status";
@@ -23,7 +24,7 @@ function TargetSummary({
     links.push(
       <Link
         key={code}
-        className="build-result-link"
+        className="core-link build-status-link"
         to="/project/monitor/$project"
         params={{ project }}
         search={{ repository, arch, status: code }}
@@ -34,7 +35,7 @@ function TargetSummary({
       </Link>,
     );
   }
-  return links.length ? links : <>No results</>;
+  return links.length ? links : <span className="core-muted">No results</span>;
 }
 
 export function BuildResultsBox({
@@ -49,51 +50,56 @@ export function BuildResultsBox({
   const row = "rows" in results ? results.rows[0] : undefined;
   const { targets } = results;
   return (
-    <section className="build-results">
+    <section className="core-build-results">
       <ResultsHeading title="Build Results" results={stream} />
-      {targets.length === 0 ? (
-        <p>No build targets configured.</p>
-      ) : (
-        <dl>
-          {targets.map((target, column) => (
-            <div
-              className="build-result-row"
-              key={`${target.repository}/${target.arch}`}
-            >
-              <dt>
-                {target.repository} / {target.arch}
-                <span className="repository-state">{target.state}</span>
-              </dt>
-              <dd>
-                {"counts" in target ? (
-                  <TargetSummary project={project} target={target} />
-                ) : (
-                  <BuildLogBadge
-                    project={project}
-                    row={row}
-                    target={target}
-                    column={column}
-                  />
-                )}
-                {pkg !== undefined && (
-                  <Link
-                    to="/package/binaries/$project/$package/$repository/$arch"
-                    params={{
-                      project,
-                      package: pkg,
-                      repository: target.repository,
-                      arch: target.arch,
-                    }}
-                    aria-label={`Binaries: ${target.repository} ${target.arch}`}
-                  >
-                    Binaries
-                  </Link>
-                )}
-              </dd>
-            </div>
-          ))}
-        </dl>
-      )}
+      <Card className="core-panel build-targets" size="sm">
+        {targets.length === 0 ? (
+          <p className="core-muted">No build targets configured.</p>
+        ) : (
+          <dl>
+            {targets.map((target, column) => (
+              <div
+                className="build-target"
+                key={`${target.repository}/${target.arch}`}
+              >
+                <dt>
+                  {target.repository} / {target.arch}
+                  <span className="build-target-state">
+                    <BuildStatusBadge code={target.state} />
+                  </span>
+                </dt>
+                <dd>
+                  {"counts" in target ? (
+                    <TargetSummary project={project} target={target} />
+                  ) : (
+                    <BuildLogBadge
+                      project={project}
+                      row={row}
+                      target={target}
+                      column={column}
+                    />
+                  )}
+                  {pkg !== undefined && (
+                    <Link
+                      className="core-link"
+                      to="/package/binaries/$project/$package/$repository/$arch"
+                      params={{
+                        project,
+                        package: pkg,
+                        repository: target.repository,
+                        arch: target.arch,
+                      }}
+                      aria-label={`Binaries: ${target.repository} ${target.arch}`}
+                    >
+                      Binaries
+                    </Link>
+                  )}
+                </dd>
+              </div>
+            ))}
+          </dl>
+        )}
+      </Card>
     </section>
   );
 }

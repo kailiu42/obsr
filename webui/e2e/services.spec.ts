@@ -287,6 +287,47 @@ test("refreshes after a stale merge without replaying the write", async ({
   ]);
 });
 
+test("blocks both writes until the accepted merge revision is visible", async ({
+  page,
+}) => {
+  const finishMerge = gate();
+  let status = succeeded;
+  await page.route(services, (route) => route.fulfill({ json: status }));
+  await page.route(`${services}/merge`, async (route) => {
+    await finishMerge.ready;
+    return route.fulfill({ json: { revision: 3 } });
+  });
+
+  await page.goto(overview);
+  const run = page.getByRole("button", { name: "Run Services" });
+  const merge = page.getByRole("button", { name: "Merge Results" });
+  const refresh = page.getByRole("button", { name: "Refresh Status" });
+  const priorRun = page.getByText("Succeeded", { exact: true });
+  try {
+    await expect(priorRun).toBeVisible();
+    await merge.click();
+    await expect(run).toBeDisabled();
+    await expect(merge).toBeDisabled();
+    await expect(refresh).toBeDisabled();
+  } finally {
+    finishMerge.open();
+  }
+
+  await expect(
+    page.getByText(/Merged results into source revision 3/),
+  ).toBeVisible();
+  await expect(refresh).toBeEnabled();
+  await expect(priorRun).toHaveCount(0);
+  await expect(run).toBeDisabled();
+  await expect(merge).toBeDisabled();
+
+  status = { ...idle, revision: 3 };
+  await refresh.click();
+  await expect(page.getByText("Idle", { exact: true })).toBeVisible();
+  await expect(run).toBeEnabled();
+  await expect(merge).toHaveCount(0);
+});
+
 test("hides previous service status and actions when a reconnect is denied", async ({
   page,
 }) => {

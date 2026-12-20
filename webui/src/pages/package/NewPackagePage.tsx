@@ -1,39 +1,16 @@
 import { useSuspenseQuery } from "@tanstack/react-query";
-import { Link, useNavigate, useParams } from "@tanstack/react-router";
-import { useId } from "react";
+import { useNavigate, useParams } from "@tanstack/react-router";
 import { problemMessage } from "../../api/problemMessage";
 import { useCreatePackage } from "../../api/queries/create";
 import { projectOptions } from "../../api/queries/projects";
 import { useSession } from "../../auth";
+import { Input } from "../../components/ui/input";
+import { CreationDialog, CreationMetadataFields } from "../CreationDialog";
 
 // The server also allows the reserved OBS metadata package names.
 const packageLabel = String.raw`[A-Za-z0-9][A-Za-z0-9_.+\-]*`;
 const packageNamePattern = `(?!0$)(?:${packageLabel}|_project|_pattern|_(?:product|patchinfo)(?::${packageLabel})?)`;
-
-export function CreationMetadataFields() {
-  const id = useId();
-  return (
-    <>
-      <div className="mb-3">
-        <label className="form-label" htmlFor={`${id}-title`}>
-          Title
-        </label>
-        <input className="form-control" id={`${id}-title`} name="title" />
-      </div>
-      <div className="mb-3">
-        <label className="form-label" htmlFor={`${id}-description`}>
-          Description
-        </label>
-        <textarea
-          className="form-control"
-          id={`${id}-description`}
-          name="description"
-          rows={3}
-        />
-      </div>
-    </>
-  );
-}
+const formId = "new-package";
 
 export function NewPackagePage() {
   const { project } = useParams({ from: "/package/new/$project" });
@@ -46,21 +23,37 @@ function PackageCreation({ project }: { project: string }) {
   const create = useCreatePackage(project);
   const busy = create.isPending || create.isSuccess;
   const navigate = useNavigate();
+  const canCreate = Boolean(
+    session.data?.user && data.permissions.create_package,
+  );
 
   return (
-    <>
-      <h2>Create Package</h2>
+    <CreationDialog
+      title="Create Package"
+      description={`Add a package to ${project}.`}
+      busy={busy}
+      formId={canCreate ? formId : undefined}
+      onDismiss={() =>
+        void navigate({
+          to: "/project/show/$project",
+          params: { project },
+          replace: true,
+          state: { focusAfterCreation: "package" },
+        })
+      }
+    >
       {create.error && (
-        <div className="alert alert-danger" role="alert">
+        <div className="core-error create-error" role="alert">
           {problemMessage(create.error)}
         </div>
       )}
       {session.isPending ? (
         <p role="status">Checking permissions…</p>
-      ) : !session.data?.user || !data.permissions.create_package ? (
+      ) : !canCreate ? (
         <p>You don’t have permission to create a package in this project.</p>
       ) : (
         <form
+          id={formId}
           method="post"
           onSubmit={(event) => {
             event.preventDefault();
@@ -82,14 +75,11 @@ function PackageCreation({ project }: { project: string }) {
             );
           }}
         >
-          <fieldset disabled={busy}>
-            <legend className="visually-hidden">Package details</legend>
-            <div className="mb-3">
-              <label className="form-label" htmlFor="new-package-name">
-                Package name
-              </label>
-              <input
-                className="form-control"
+          <fieldset className="create-fields" disabled={busy}>
+            <legend className="tw:sr-only">Package details</legend>
+            <div className="create-field">
+              <label htmlFor="new-package-name">Package name</label>
+              <Input
                 id="new-package-name"
                 name="name"
                 required
@@ -98,26 +88,14 @@ function PackageCreation({ project }: { project: string }) {
                 spellCheck={false}
                 aria-describedby="package-name-help"
               />
-              <div className="form-text" id="package-name-help">
+              <div className="core-muted" id="package-name-help">
                 Required. Use a package name without spaces or slashes.
               </div>
             </div>
-            <CreationMetadataFields />
-            <div className="page-actions">
-              <button type="submit" className="btn btn-primary">
-                {busy ? "Creating…" : "Create Package"}
-              </button>
-              <Link
-                className="btn btn-outline-secondary"
-                to="/project/show/$project"
-                params={{ project }}
-              >
-                Cancel
-              </Link>
-            </div>
+            <CreationMetadataFields formId={formId} />
           </fieldset>
         </form>
       )}
-    </>
+    </CreationDialog>
   );
 }

@@ -1,4 +1,6 @@
 import { useId } from "react";
+import { Textarea } from "../../components/ui/textarea";
+import "./source-pages.css";
 
 type Props = {
   disabled?: boolean;
@@ -9,12 +11,9 @@ type Props = {
 export function CommitMessageField({ disabled, value, onChange }: Props) {
   const id = useId();
   return (
-    <>
-      <label className="form-label" htmlFor={id}>
-        Commit message
-      </label>
-      <textarea
-        className="form-control"
+    <div className="source-field">
+      <label htmlFor={id}>Commit message</label>
+      <Textarea
         id={id}
         name="comment"
         rows={3}
@@ -29,6 +28,6 @@ export function CommitMessageField({ disabled, value, onChange }: Props) {
           onChange(field.value);
         }}
       />
-    </>
+    </div>
   );
 }

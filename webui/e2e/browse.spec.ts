@@ -1,6 +1,76 @@
 import type { Schema } from "../src/api/client";
 import { checkA11y, expect, test } from "./support/mockApi";
 
+test("opens project creation by keyboard and restores the visibility override and trigger on Escape", async ({
+  page,
+}) => {
+  await page.goto("/project?all=1");
+  const create = page.getByRole("link", {
+    name: "Create Project",
+    exact: true,
+  });
+  await create.press("Enter");
+  await expect(page).toHaveURL("/project/new");
+  const dialog = page.getByRole("dialog", { name: "Create Project" });
+  const name = dialog.getByRole("textbox", { name: "Project name" });
+  await expect(name).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
+  await expect(
+    dialog.getByRole("button", { name: "Create Project", exact: true }),
+  ).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(page).toHaveURL("/project?all=1");
+  await expect(dialog).toBeHidden();
+  await expect(
+    page.getByRole("checkbox", { name: "Show all projects" }),
+  ).toBeChecked();
+  await expect(create).toBeFocused();
+});
+
+for (const { path, title, field } of [
+  {
+    path: "/project/new?namespace=Factory",
+    title: "Create Subproject",
+    field: "Project name",
+  },
+  {
+    path: "/package/new/Factory",
+    title: "Create Package",
+    field: "Package name",
+  },
+]) {
+  test(`Cancel on direct ${title.toLowerCase()} entry returns focus to the parent action`, async ({
+    page,
+    writes,
+  }) => {
+    writes.seedFactory();
+    await page.goto(path);
+    const dialog = page.getByRole("dialog", { name: title });
+    await expect(dialog.getByRole("textbox", { name: field })).toBeFocused();
+    await dialog.getByRole("button", { name: "Cancel" }).press("Enter");
+    await expect(page).toHaveURL("/project/show/Factory");
+    await expect(dialog).toBeHidden();
+    await expect(
+      page.getByRole("link", { name: title, exact: true }),
+    ).toBeFocused();
+  });
+}
+
+test("Escape from a direct creation route without permission focuses the package list", async ({
+  page,
+  writes,
+}) => {
+  writes.seedFactory(false);
+  await page.goto("/package/new/Factory");
+  const dialog = page.getByRole("dialog", { name: "Create Package" });
+  await expect(dialog.getByRole("button", { name: "Cancel" })).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(page).toHaveURL("/project/show/Factory");
+  await expect(
+    page.getByRole("heading", { name: "Packages", exact: true }),
+  ).toBeFocused();
+});
+
 test("searches public projects, browses packages and reopens a historical revision", async ({
   page,
 }) => {

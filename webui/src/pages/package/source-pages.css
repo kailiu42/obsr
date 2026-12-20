@@ -1,0 +1,176 @@
+.source-preview,
+.source-form:not([hidden]),
+.source-fields,
+.source-progress,
+.source-alert,
+.source-field {
+  display: grid;
+  min-inline-size: 0;
+  gap: 1rem;
+}
+
+.source-page .source-filename {
+  text-wrap: wrap;
+}
+
+.source-page .source-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+}
+
+.source-back svg {
+  inline-size: 1rem;
+  block-size: 1rem;
+}
+
+.source-preview,
+.source-form,
+.source-progress {
+  padding: 1rem;
+}
+
+.source-preview [data-slot="badge"] {
+  max-inline-size: 100%;
+  min-block-size: 1.25rem;
+  block-size: auto;
+  white-space: normal;
+}
+
+.source-progress progress {
+  inline-size: 100%;
+}
+
+.source-preview p,
+.source-field p,
+.source-progress p,
+.source-alert p {
+  margin: 0;
+}
+
+.source-alert {
+  justify-items: start;
+  overflow-wrap: anywhere;
+  padding: 0.75rem 1rem;
+  border-radius: var(--radius);
+}
+
+.source-alert.core-error {
+  background: var(--status-failure);
+}
+
+.source-warning {
+  color: var(--status-warning-text);
+  background: var(--status-warning);
+}
+
+.source-form,
+.source-progress {
+  inline-size: 100%;
+  max-inline-size: 44rem;
+}
+
+.source-fields {
+  min-inline-size: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.source-field {
+  gap: 0.375rem;
+}
+
+.source-field label {
+  color: var(--foreground);
+  font-weight: 600;
+}
+
+.source-field p {
+  font-size: 0.875rem;
+}
+
+.source-field :is([data-slot="input"], [data-slot="textarea"]) {
+  border-color: var(--focus);
+}
+
+.source-field [data-slot="input"] {
+  min-block-size: 2.75rem;
+}
+
+.source-field [type="file"]::file-selector-button {
+  margin-inline-end: 0.625rem;
+  padding-inline: 0.5rem;
+  border-radius: calc(var(--radius) * 0.6);
+  color: var(--secondary-foreground);
+  background: var(--secondary);
+  cursor: pointer;
+}
+
+.source-field [data-slot="textarea"] {
+  field-sizing: fixed;
+  resize: vertical;
+}
+
+.source-progress progress {
+  block-size: 0.75rem;
+  accent-color: var(--primary);
+}
+
+.source-page ol.source-revisions {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.source-revisions li {
+  display: grid;
+  gap: 0.375rem;
+  padding: 0.875rem 1rem;
+  overflow-wrap: anywhere;
+}
+
+.source-revisions li + li {
+  border-block-start: 1px solid var(--border);
+}
+
+.source-revisions .core-link {
+  font-weight: 600;
+}
+
+.source-revisions time {
+  margin-inline-start: auto;
+}
+
+.source-revisions .source-revision-comment {
+  max-inline-size: 76ch;
+  margin: 0;
+  white-space: pre-wrap;
+}
+
+.source-revisions code {
+  color: inherit;
+  font-family: var(--font-mono);
+}
+
+/* Supply the source viewer palette only; Meta keeps CodeMirror's fallbacks. */
+.core-editor .source-editor {
+  color-scheme: inherit;
+  --core-editor-bg: var(--background);
+  --core-editor-fg: var(--foreground);
+  --core-editor-border: var(--border);
+  --core-editor-control-border: var(--focus);
+  --core-editor-gutter-bg: var(--muted);
+  --core-editor-gutter-fg: var(--muted-text);
+}
+
+.dark .core-editor .source-editor {
+  --core-editor-syntax-keyword: #d7b3f5;
+  --core-editor-syntax-name: #a6d4ff;
+  --core-editor-syntax-string: #98dec4;
+  --core-editor-syntax-literal: #f5c28e;
+  --core-editor-syntax-comment: #b5bfb8;
+  --core-editor-syntax-invalid: #ffa9a3;
+  --core-editor-search-match: #497c8052;
+  --core-editor-search-current: #7b587869;
+}

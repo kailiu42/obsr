@@ -1,5 +1,6 @@
 import { useSuspenseQuery } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
+import { ArrowLeft, RotateCcw, Upload } from "lucide-react";
 import { type FormEvent, useId, useState } from "react";
 import { problemMessage } from "../../api/problemMessage";
 import { packageOptions } from "../../api/queries/packages";
@@ -10,6 +11,8 @@ import {
   useCommitSources,
 } from "../../api/queries/sources";
 import { useSession, useSessionExpired } from "../../auth";
+import { Button, buttonVariants } from "../../components/ui/button";
+import { Input } from "../../components/ui/input";
 import { CommitMessageField } from "./CommitMessageField";
 
 const from = "/projects/$project/packages/$package/files/new";
@@ -120,51 +123,67 @@ function UploadForm({ params, head, canEdit }: Props) {
   }
 
   return (
-    <>
-      <h2>Add Files</h2>
+    <div className="core-page source-page">
+      <header className="core-header">
+        <h2>Add Files</h2>
+        {!canEdit && (
+          <Link
+            className="core-link source-back"
+            to={overview}
+            params={params}
+            search={{}}
+          >
+            <ArrowLeft aria-hidden="true" />
+            Back to package
+          </Link>
+        )}
+      </header>
       {!canEdit && (
-        <p>You do not have permission to change this package’s sources.</p>
+        <p className="core-muted">
+          You do not have permission to change this package’s sources.
+        </p>
       )}
       {commit.error && (
         <div
-          className={`alert alert-${stale ? "warning" : "danger"}`}
+          className={`source-alert ${stale ? "source-warning" : "core-error"}`}
           role="alert"
         >
-          <p className={stale && canEdit ? undefined : "mb-0"}>
-            {problemMessage(commit.error)}
-          </p>
+          <p>{problemMessage(commit.error)}</p>
           {stale && canEdit && (
             <>
               <p>
                 Reload to retry against the latest revision. Your files and
                 commit message will be kept.
               </p>
-              <button
+              <Button
                 type="button"
-                className="btn btn-secondary"
+                variant="outline"
                 disabled={busy}
                 onClick={() => void reload()}
               >
+                <RotateCcw aria-hidden="true" />
                 Reload latest
-              </button>
+              </Button>
             </>
           )}
         </div>
       )}
       {reloadError && (
-        <p className="alert alert-danger" role="alert">
+        <p className="core-error" role="alert">
           {reloadError}
         </p>
       )}
-      <form method="post" hidden={!canEdit} onSubmit={submit}>
-        <fieldset disabled={busy || !canEdit}>
-          <legend className="visually-hidden">Source file changes</legend>
-          <div className="mb-3">
-            <label className="form-label" htmlFor={`${id}-files`}>
-              Files
-            </label>
-            <input
-              className="form-control"
+      <form
+        className="core-panel source-form"
+        method="post"
+        hidden={!canEdit}
+        onSubmit={submit}
+      >
+        <fieldset className="source-fields" disabled={busy || !canEdit}>
+          <legend className="tw:sr-only">Source file changes</legend>
+          <div className="source-field">
+            <label htmlFor={`${id}-files`}>Files</label>
+            <Input
               type="file"
               name="files"
               id={`${id}-files`}
@@ -175,12 +194,9 @@ function UploadForm({ params, head, canEdit }: Props) {
               }}
             />
           </div>
-          <div className="mb-3">
-            <label className="form-label" htmlFor={`${id}-filename`}>
-              Filename
-            </label>
-            <input
-              className="form-control"
+          <div className="source-field">
+            <label htmlFor={`${id}-filename`}>Filename</label>
+            <Input
               id={`${id}-filename`}
               name="filename"
               aria-describedby={`${id}-filename-hint`}
@@ -193,34 +209,30 @@ function UploadForm({ params, head, canEdit }: Props) {
                 setFormError("");
               }}
             />
-            <div id={`${id}-filename-hint`} className="form-text">
+            <p id={`${id}-filename-hint`} className="core-muted">
               To create an empty file, enter its filename without selecting
               files.
-            </div>
+            </p>
           </div>
-          <div className="mb-3">
-            <CommitMessageField value={comment} onChange={setComment} />
-          </div>
+          <CommitMessageField value={comment} onChange={setComment} />
           {formError && (
-            <p className="alert alert-danger" role="alert">
+            <p className="core-error" role="alert">
               {formError}
             </p>
           )}
-          <div className="page-actions">
-            <button type="submit" className="btn btn-primary" disabled={stale}>
+          <div className="core-toolbar">
+            <Button type="submit" disabled={stale}>
+              <Upload aria-hidden="true" />
               Commit files
-            </button>
+            </Button>
             {busy ? (
-              <button
-                type="button"
-                className="btn btn-outline-secondary"
-                disabled
-              >
+              <Button type="button" variant="outline" disabled>
                 Cancel
-              </button>
+              </Button>
             ) : (
               <Link
-                className="btn btn-outline-secondary"
+                className={buttonVariants({ variant: "outline" })}
+                data-slot="button"
                 to={overview}
                 params={params}
                 search={{}}
@@ -232,26 +244,16 @@ function UploadForm({ params, head, canEdit }: Props) {
         </fieldset>
       </form>
       {commit.isPending && (
-        <div className="mt-3">
-          <progress
-            className="w-100"
-            aria-label="Files uploaded"
-            value={uploaded}
-            max={total}
-          />
-          <p role="status">
+        <div className="core-panel source-progress">
+          <progress aria-label="Files uploaded" value={uploaded} max={total} />
+          <p className="core-muted" role="status">
             {uploaded < total
               ? `Uploaded ${uploaded} of ${total} files`
               : "Committing files…"}
           </p>
         </div>
       )}
-      {!canEdit && (
-        <Link to={overview} params={params} search={{}}>
-          Back to package
-        </Link>
-      )}
-    </>
+    </div>
   );
 }
 
