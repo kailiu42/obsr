@@ -215,14 +215,10 @@ async fn broken_source_link_takes_precedence_for_initial_log_requests() {
             "remote error: package 'app:debug' has no logfile",
         );
 
-    // The source API authorizes the link target when it is written.
+    // A source write validates the link in the resulting tree.
+    let target_meta = format!("{TARGET}/_meta");
     source
-        .call(
-            Method::PUT,
-            "/source/Core/target/_meta",
-            Some(ADMIN),
-            "<package/>",
-        )
+        .call(Method::PUT, &target_meta, Some(ADMIN), "<package/>")
         .await
         .assert_ok();
     for (path, body) in [
@@ -271,6 +267,11 @@ async fn broken_source_link_takes_precedence_for_initial_log_requests() {
         assert_source_diagnostic(&response, ERROR);
     }
 
+    // Author the diagnostic while the link can resolve, then break it again.
+    source
+        .call(Method::PUT, &target_meta, Some(ADMIN), "<package/>")
+        .await
+        .assert_ok();
     source
         .call(
             Method::PUT,
@@ -280,6 +281,10 @@ async fn broken_source_link_takes_precedence_for_initial_log_requests() {
         )
         .await
         .assert_backend_wire_xml(StatusCode::OK);
+    source
+        .call(Method::DELETE, TARGET, Some(ADMIN), "")
+        .await
+        .assert_ok();
     fixture.reads.set_live(1, 0, b"live log");
     assert_source_diagnostic(&fixture.get("?nostream").await, DIAGNOSTIC);
     assert_eq!(
