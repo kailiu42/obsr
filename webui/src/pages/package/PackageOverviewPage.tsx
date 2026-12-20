@@ -216,6 +216,9 @@ export function PackageOverviewPage() {
         />
       </div>
       <div className="browse-overview">
+        <Card className="core-panel browse-results" size="sm">
+          <BuildResultsBox project={project} pkg={pkg} />
+        </Card>
         <div className="browse-stack">
           <section className="core-panel browse-panel">
             <div className="browse-panel-head">
@@ -255,9 +258,6 @@ export function PackageOverviewPage() {
             />
           )}
         </div>
-        <Card className="core-panel browse-results" size="sm">
-          <BuildResultsBox project={project} pkg={pkg} />
-        </Card>
       </div>
     </div>
   );

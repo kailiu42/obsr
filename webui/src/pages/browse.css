@@ -79,6 +79,10 @@
   .core-browse .browse-overview {
     grid-template-columns: minmax(0, 2fr) minmax(18rem, 1fr);
   }
+
+  .core-browse .browse-results {
+    grid-area: 1 / 2;
+  }
 }
 
 .core-browse .browse-stack {
