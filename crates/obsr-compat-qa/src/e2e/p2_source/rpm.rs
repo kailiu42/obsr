@@ -31,6 +31,8 @@ const ARCHIVE: &[u8] =
 const CHAIN_SPEC: &str = include_str!("../../../scenarios/p2-source/data/services/chain.spec");
 const CHAIN_PLAN: &str = include_str!("../../../e2e/fixtures/p2-source/service.xml");
 const MARKER_SPEC: &str = include_str!("../../../e2e/fixtures/p2-source/obsr-e2e-p2-marker.spec");
+const FIXTURE_CHECKSUM: &str = "a6592db98fa8c93071258cdb3ffd1e48d7752c557ae93f8e454400f064595a87";
+const WRONG_CHECKSUM: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 const BAD_CHECKSUM: &str = r#"
   <service name="extract_file">
     <param name="archive">verify-input.tar</param>
@@ -302,16 +304,28 @@ impl Run {
             snapshots.push(snapshot);
         }
 
+        let failed_rev = 6;
+        self.p2_failed_publication(
+            &names.source,
+            &format!("{scope}-source"),
+            &work.join("retained"),
+            failed_rev,
+            &marker1,
+            evidence,
+        )
+        .await?;
+
         let marker2 = marker(NEXT);
+        let next_rev = failed_rev + 1;
         self.p2_put(
             &format!("{source_path}/_service"),
             true,
             CHAIN_PLAN.replace("@VERSION@", NEXT),
         )
         .await?;
-        self.p2_wait_service(&source_path, 6, "succeeded", evidence)
+        self.p2_wait_service(&source_path, next_rev, "succeeded", evidence)
             .await?;
-        let next = self.p2_service_snapshot(&source_path, 6).await?;
+        let next = self.p2_service_snapshot(&source_path, next_rev).await?;
         validate_service(&next, service_spec, NEXT, work).await?;
         evidence.snapshot("service-next-generation", &next)?;
         self.p2_build(&names.source, None, evidence).await?;
@@ -402,6 +416,77 @@ impl Run {
         .await
         .context("verifying aggregate re-sign and installing the aggregated RPM")?;
         evidence.record("manual-release-and-aggregate-installed")
+    }
+
+    async fn p2_failed_publication(
+        &mut self,
+        project: &str,
+        key_dir: &str,
+        work: &Path,
+        revision: u64,
+        first_marker: &[u8],
+        evidence: &mut Evidence,
+    ) -> Result<()> {
+        let name = marker_rpm(&self.p2_get(&build(project)).await?, FIRST)?
+            .context("first-generation marker RPM missing before checksum failure")?;
+        let url = publish::repository_url(&self.p2_get("/configuration").await?, project)?;
+        let before = public_rpm_snapshot(&self.client, &url, &name).await?;
+        let path = source(project);
+        let plan = CHAIN_PLAN.replace("@VERSION@", FIRST);
+        let wrong_plan = plan.replace(FIXTURE_CHECKSUM, WRONG_CHECKSUM);
+        ensure!(
+            wrong_plan != plan,
+            "missing pinned checksum in the service plan"
+        );
+        self.p2_put(&format!("{path}/_service"), true, wrong_plan)
+            .await?;
+        self.p2_wait_service(&path, revision, "failed", evidence)
+            .await?;
+
+        let raw = self.p2_get(&format!("{path}?rev={revision}")).await?;
+        let directory = Document::parse(&raw)?;
+        let root = directory.root_element();
+        ensure!(
+            root.has_tag_name("directory")
+                && root.attribute("rev").and_then(|rev| rev.parse().ok()) == Some(revision),
+            "did not read the exact failed source revision {revision}"
+        );
+        ensure!(
+            !root.children().any(|entry| {
+                entry.has_tag_name("entry")
+                    && entry
+                        .attribute("name")
+                        .is_some_and(|name| name.starts_with("_service:"))
+            }),
+            "failed revision {revision} listed partial service outputs"
+        );
+        // The download ran before the bad checksum was checked; even that
+        // output must be unavailable through the failed expanded revision.
+        for endpoint in [
+            format!("{path}?rev={revision}&expand=1"),
+            format!("{path}/{DOWNLOADED}?rev={revision}&expand=1"),
+        ] {
+            let response = self
+                .request(Method::GET, &endpoint)
+                .timeout(REQUEST)
+                .send()
+                .await?;
+            ensure!(
+                response.status() == StatusCode::BAD_REQUEST,
+                "{endpoint}: {}",
+                response.status()
+            );
+            assert_source_failure(&response.text().await?)?;
+        }
+
+        // Fetch from the pinned public URLs, not the build API: its current
+        // source revision and status can legitimately change on failure.
+        let after = public_rpm_snapshot(&self.client, &url, &name).await?;
+        before.unchanged(&after, "failed service publication")?;
+        self.p2_verify_repo(project, key_dir, work, &after, first_marker, FIRST)
+            .await
+            .context("verifying and installing the retained first-generation marker RPM")?;
+        evidence.snapshot("failed-service-preserved-publication-installed", &after)
     }
 
     async fn p2_services(
@@ -716,35 +801,12 @@ impl Run {
         let rpm = self.p2_bytes(&format!("{build}/{name}")).await?;
         let config = self.p2_get("/configuration").await?;
         let url = publish::repository_url(&config, project)?;
-        let published = checked_bytes(
-            self.client
-                .get(format!("{url}/noarch/{name}"))
-                .timeout(REQUEST)
-                .send()
-                .await?,
-            "published marker RPM",
-        )
-        .await?;
+        let mut snapshot = public_rpm_snapshot(&self.client, &url, &name).await?;
         ensure!(
-            rpm == published,
+            rpm == snapshot.0["hello.rpm"],
             "published marker RPM differs from the build artifact"
         );
-        let mut snapshot = Snapshot::default();
         snapshot.put("binary-list", xml.into_bytes());
-        snapshot.put("hello.rpm", rpm);
-        snapshot.put("repository.url", url.as_bytes());
-        for name in REPOMD {
-            let bytes = checked_bytes(
-                self.client
-                    .get(format!("{url}/repodata/{name}"))
-                    .timeout(REQUEST)
-                    .send()
-                    .await?,
-                name,
-            )
-            .await?;
-            snapshot.put(name, bytes);
-        }
         Ok(snapshot)
     }
 
@@ -1300,6 +1362,34 @@ async fn checked_bytes(response: Response, label: &str) -> Result<Vec<u8>> {
     Ok(bytes.to_vec())
 }
 
+async fn public_rpm_snapshot(client: &reqwest::Client, url: &str, name: &str) -> Result<Snapshot> {
+    let mut snapshot = Snapshot::default();
+    let rpm = checked_bytes(
+        client
+            .get(format!("{url}/noarch/{name}"))
+            .timeout(REQUEST)
+            .send()
+            .await?,
+        "published marker RPM",
+    )
+    .await?;
+    snapshot.put("hello.rpm", rpm);
+    snapshot.put("repository.url", url.as_bytes());
+    for name in REPOMD {
+        let bytes = checked_bytes(
+            client
+                .get(format!("{url}/repodata/{name}"))
+                .timeout(REQUEST)
+                .send()
+                .await?,
+            name,
+        )
+        .await?;
+        snapshot.put(name, bytes);
+    }
+    Ok(snapshot)
+}
+
 async fn send_token(request: RequestBuilder) -> Result<Response> {
     request
         .timeout(TRANSFER)
@@ -1398,7 +1488,73 @@ fn scoped_tokens<'a, 'input>(
 
 #[cfg(test)]
 mod tests {
-    use super::{Snapshot, matching_job};
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    use axum::Router;
+    use axum::extract::{Request, State};
+    use axum::http::StatusCode;
+    use axum::response::{IntoResponse, Response};
+    use axum::routing::any;
+    use tokio::net::TcpListener;
+
+    use super::{Snapshot, matching_job, public_rpm_snapshot};
+
+    #[tokio::test]
+    async fn failed_publication_rejects_deletion_and_replacement() -> anyhow::Result<()> {
+        type Files = Arc<Mutex<BTreeMap<&'static str, &'static str>>>;
+
+        async fn artifact(State(files): State<Files>, request: Request) -> Response {
+            let files = files.lock().expect("publication fixture lock");
+            match files.get(request.uri().path()) {
+                Some(&bytes) => bytes.into_response(),
+                None => StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+
+        let name = "obsr-e2e-p2-marker-2.0-1.noarch.rpm";
+        let rpm_path = "/noarch/obsr-e2e-p2-marker-2.0-1.noarch.rpm";
+        let signature_path = "/repodata/repomd.xml.asc";
+        let files = Arc::new(Mutex::new(BTreeMap::from([
+            (rpm_path, "first RPM"),
+            ("/repodata/repomd.xml", "first repository index"),
+            (signature_path, "first index signature"),
+            ("/repodata/repomd.xml.key", "project key"),
+        ])));
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let app = Router::new()
+            .route("/{*path}", any(artifact))
+            .with_state(Arc::clone(&files));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let client = reqwest::Client::builder().no_proxy().build()?;
+        let before = public_rpm_snapshot(&client, &url, name).await?;
+
+        files
+            .lock()
+            .expect("publication fixture lock")
+            .remove(signature_path);
+        let deleted = public_rpm_snapshot(&client, &url, name).await;
+        assert!(
+            deleted.is_err_and(|error| error.to_string().contains("repomd.xml.asc: 404")),
+            "removing the detached signature must make the old publication unobtainable"
+        );
+
+        {
+            let mut files = files.lock().expect("publication fixture lock");
+            files.insert(signature_path, "first index signature");
+            files.insert(rpm_path, "different RPM at the original URL");
+        }
+        let after = public_rpm_snapshot(&client, &url, name).await?;
+        assert!(
+            before
+                .unchanged(&after, "failed service")
+                .is_err_and(|error| error.to_string().contains("hello.rpm changed")),
+            "same URLs and signed metadata must not hide replacement of the RPM bytes"
+        );
+        server.abort();
+        Ok(())
+    }
 
     #[test]
     fn missing_added_or_rewritten_artifacts_are_not_noops() {

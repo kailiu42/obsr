@@ -78,6 +78,12 @@ install rootless Podman and preload the digest-pinned local service image named
 by `OBSR_OSC_SOURCE_SERVICES_IMAGE`. Reserve loopback port 3000 for the OBS
 oracle and resolve `build.obsr.localhost` to loopback for the BFF.
 
+The scheduled Compatibility replay also checks the two live source-service
+heartbeats as part of `p1/breaking`. Its unmodified stock kind topology is not
+a substitute for the sandbox above. For scheduled replay, configure the
+workflow's disposable external API target with an actual source-service runner
+and the corresponding admin, Alice, and Bob credentials.
+
 Set those two paths before the default preparation above (`tools`, `images`,
 `up`, `deploy`). The P2 overlay also enables the Web UI and projects a separate
 throwaway Token key into the API. The proxy permits the commit-pinned
@@ -133,6 +139,13 @@ The P2 command has no `--pending` mode. Passing `check-recordings` is not live
 acceptance: a missing sandbox, incomplete upstream/OBSR comparison, or missing
 verified RPM in the destination is a failure to verify. Debian and Arch
 coverage does not replace the RPM acceptance.
+
+The policy step checks that unsupported and SCM service definitions and an
+over-quota execution plan are rejected before the committed source changes.
+These API checks do not attest to job-level isolation. Collect separate
+evidence for denied egress, redirect policy, rejected output, runtime quotas,
+and deadlines from the prepared sandbox. A generic failed service or a
+client-side timeout is not sufficient evidence.
 
 ## Arch: independent build, publication and native verification
 
