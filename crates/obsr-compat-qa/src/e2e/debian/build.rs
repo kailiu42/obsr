@@ -9,7 +9,7 @@ use roxmltree::{Document, Node};
 use tokio::process::Command;
 use tokio::time::{sleep, timeout};
 
-use super::{BASE, PROJECT};
+use super::{BASE, PROJECT, SourceAccess, check_project_meta};
 use crate::{cpio, e2e::Run};
 
 const LIB: &str = "obsr-lib";
@@ -447,13 +447,7 @@ impl Run {
             .await?
             .text()
             .await?;
-        ensure!(
-            !Document::parse(&meta)?
-                .root_element()
-                .children()
-                .any(|node| node.has_tag_name("sourceaccess")),
-            "expected open source access before tightening policy"
-        );
+        check_project_meta(&meta, SourceAccess::Open).context("before tightening source access")?;
         let end = meta
             .rfind("</project>")
             .context("missing project closing tag")?;
@@ -464,6 +458,12 @@ impl Run {
                 .body(meta),
         )
         .await?;
+        let meta = checked_response(self.admin_request(Method::GET, &path))
+            .await?
+            .text()
+            .await?;
+        check_project_meta(&meta, SourceAccess::Restricted)
+            .context("after tightening source access")?;
 
         let mut evidence = String::new();
         let mut providers = BTreeMap::new();
@@ -489,7 +489,22 @@ impl Run {
                         status == StatusCode::NOT_FOUND,
                         "reader saw protected {name}: HTTP {status}"
                     );
-                    checked_response(self.request(Method::GET, &url)).await?;
+                    let expected = fs::read(root.join(package).join(name))
+                        .with_context(|| format!("reading saved v2 artifact {package}/{name}"))?;
+                    let response = self
+                        .request(Method::GET, &url)
+                        .send()
+                        .await
+                        .map_err(reqwest::Error::without_url)
+                        .with_context(|| format!("maintainer GET for {package}/{name}"))?;
+                    check_maintainer_download(
+                        package,
+                        name,
+                        response.status(),
+                        response.bytes(),
+                        &expected,
+                    )
+                    .await?;
                 }
                 writeln!(evidence, "{url} {status}")?;
             }
@@ -917,6 +932,27 @@ fn artifact_names(dir: &Path) -> Result<BTreeSet<String>> {
         .collect()
 }
 
+async fn check_maintainer_download<B: AsRef<[u8]>>(
+    package: &str,
+    name: &str,
+    status: StatusCode,
+    body: impl std::future::Future<Output = Result<B, reqwest::Error>>,
+    expected: &[u8],
+) -> Result<()> {
+    ensure!(
+        status == StatusCode::OK,
+        "maintainer download of protected artifact {package}/{name}: expected HTTP 200, got HTTP {status}"
+    );
+    let actual = body.await.map_err(|_| {
+        anyhow::anyhow!("could not read maintainer download of {package}/{name}: HTTP {status}")
+    })?;
+    ensure!(
+        actual.as_ref() == expected,
+        "maintainer download of protected artifact {package}/{name} differs from saved v2 bytes: HTTP {status}"
+    );
+    Ok(())
+}
+
 fn check_visible_inventory(xml: &str, expected: &BTreeMap<&str, Vec<u8>>) -> Result<()> {
     let doc = Document::parse(xml)?;
     let actual = inventory(&doc)?;
@@ -1052,6 +1088,35 @@ mod tests {
             check_artifact_names(&files, wanted).is_err(),
             "wrong debug generation"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn maintainer_download_requires_http_200_and_exact_original_bytes() -> Result<()> {
+        let name = "obsr-app-dbgsym_2.0-1_amd64.ddeb";
+        let original = b"\xff\0original";
+        check_maintainer_download(
+            APP,
+            name,
+            StatusCode::OK,
+            async { Ok(original.as_slice()) },
+            original,
+        )
+        .await?;
+        for (status, actual) in [
+            (StatusCode::NOT_FOUND, original.as_slice()),
+            (StatusCode::PARTIAL_CONTENT, original.as_slice()),
+            (StatusCode::OK, b"\xfe\0original".as_slice()),
+            (StatusCode::OK, &original[..original.len() - 1]),
+        ] {
+            let error =
+                check_maintainer_download(APP, name, status, async { Ok(actual) }, original)
+                    .await
+                    .expect_err("wrong status or bytes must reject the download");
+            let message = error.to_string();
+            assert!(message.contains(&format!("{APP}/{name}")), "{message}");
+            assert!(message.contains(&format!("HTTP {status}")), "{message}");
+        }
         Ok(())
     }
 

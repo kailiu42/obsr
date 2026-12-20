@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use reqwest::{Method, StatusCode};
+use roxmltree::Document;
 use tokio::process::Command;
 use tokio::time::{sleep, timeout};
 
@@ -51,6 +52,58 @@ fn check_format(config: &str) -> Result<()> {
             actual == Some(expected),
             "expected effective {field}: {expected}, got {actual:?}"
         );
+    }
+    Ok(())
+}
+
+enum SourceAccess {
+    Open,
+    Restricted,
+}
+
+fn check_project_meta(xml: &str, access: SourceAccess) -> Result<()> {
+    let doc = Document::parse(xml).context("invalid Debian project metadata XML")?;
+    let project = doc.root_element();
+    ensure!(
+        project.has_tag_name("project") && project.attribute("name") == Some(PROJECT),
+        "expected metadata for project {PROJECT}"
+    );
+    let people = || {
+        project
+            .children()
+            .filter(|node| node.has_tag_name("person"))
+    };
+    ensure!(
+        !people().any(|node| node.attribute("userid") == Some("bob")),
+        "project {PROJECT} unexpectedly grants bob a role"
+    );
+    for role in ["maintainer", "reader"] {
+        ensure!(
+            people().any(|node| node.attribute("userid") == Some("obsr-e2e")
+                && node.attribute("role") == Some(role)),
+            "project {PROJECT} does not grant obsr-e2e the {role} role"
+        );
+    }
+
+    let mut flags = project
+        .children()
+        .filter(|node| node.has_tag_name("sourceaccess"));
+    match access {
+        SourceAccess::Open => ensure!(
+            flags.next().is_none(),
+            "expected open source access for project {PROJECT}"
+        ),
+        SourceAccess::Restricted => ensure!(
+            flags.next().is_some_and(|flag| {
+                let mut rules = flag.children().filter(|node| node.is_element());
+                rules.next().is_some_and(|rule| {
+                    rule.has_tag_name("disable")
+                        && rule.attribute("repository").is_none()
+                        && rule.attribute("arch").is_none()
+                }) && rules.next().is_none()
+            }) && flags.next().is_none(),
+            "expected project-wide source access disable for {PROJECT}"
+        ),
     }
     Ok(())
 }
@@ -113,6 +166,14 @@ impl Run {
         self.project_meta("prjconf", BASE, "debian/prjconf").await?;
         self.project_meta("prj", PROJECT, "debian/project.xml")
             .await?;
+        let meta = self
+            .admin_request(Method::GET, &format!("/source/{PROJECT}/_meta"))
+            .send()
+            .await?
+            .error_for_status()?
+            .text()
+            .await?;
+        check_project_meta(&meta, SourceAccess::Open).context("Debian project after creation")?;
         self.pin_project_key(PROJECT, "apt").await
     }
 
@@ -262,6 +323,57 @@ impl Run {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const PROJECT_META: &str = include_str!("../../../e2e/fixtures/debian/project.xml");
+
+    #[test]
+    fn project_roles_survive_reordering_and_source_restriction() -> Result<()> {
+        check_project_meta(PROJECT_META, SourceAccess::Open)?;
+        let reordered = PROJECT_META
+            .replace(r#"role="maintainer""#, r#"role="swap""#)
+            .replace(r#"role="reader""#, r#"role="maintainer""#)
+            .replace(r#"role="swap""#, r#"role="reader""#);
+        check_project_meta(&reordered, SourceAccess::Open)?;
+        let restricted = reordered.replace(
+            "</project>",
+            "<sourceaccess><disable/></sourceaccess></project>",
+        );
+        check_project_meta(&restricted, SourceAccess::Restricted)?;
+        assert!(check_project_meta(&restricted, SourceAccess::Open).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn project_meta_rejects_role_drift_and_ineffective_restriction() {
+        for role in ["reader", "maintainer"] {
+            let person = format!(r#"<person userid="obsr-e2e" role="{role}"/>"#);
+            for replacement in [
+                String::new(),
+                person.replace("obsr-e2e", "another-user"),
+                format!("<nested>{person}</nested>"),
+            ] {
+                let invalid = PROJECT_META.replace(&person, &replacement);
+                assert!(check_project_meta(&invalid, SourceAccess::Open).is_err());
+            }
+        }
+        for invalid in [
+            PROJECT_META.replace(
+                "</project>",
+                r#"<person userid="bob" role="reader"/></project>"#,
+            ),
+            PROJECT_META.replace(PROJECT, BASE),
+        ] {
+            assert!(check_project_meta(&invalid, SourceAccess::Open).is_err());
+        }
+        for flag in [
+            "",
+            "<sourceaccess><enable/></sourceaccess>",
+            r#"<sourceaccess><disable repository="other"/></sourceaccess>"#,
+        ] {
+            let invalid = PROJECT_META.replace("</project>", &format!("{flag}</project>"));
+            assert!(check_project_meta(&invalid, SourceAccess::Restricted).is_err());
+        }
+    }
 
     #[test]
     fn inherited_dsc_must_not_mask_an_unnormalized_override() {
