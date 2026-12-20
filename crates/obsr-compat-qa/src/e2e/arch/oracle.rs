@@ -3,7 +3,7 @@ use std::fs;
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use md5::{Digest, Md5};
@@ -24,6 +24,17 @@ const MISSING: &str = "obsr-oracle-missing";
 const SOURCES: &[(&str, &[&str])] = &[
     ("obsr-lib", &["PKGBUILD", "obsr.c", "obsr.h"]),
     ("obsr-app", &["PKGBUILD", "main.c"]),
+];
+const EVIDENCE_LIMIT: usize = 512 * 1024;
+const EVIDENCE_TIMEOUT: Duration = Duration::from_secs(10);
+const EVIDENCE: [(&str, &str); 4] = [
+    ("/x86_64/obsr-lib/_log?nostream=1&last=1", "obsr-lib.log"),
+    (
+        "/x86_64/_jobhistory?package=obsr-lib&limit=10",
+        "obsr-lib.jobhistory.xml",
+    ),
+    ("/_buildconfig", "buildconfig.txt"),
+    ("/x86_64/obsr-lib/_buildinfo", "obsr-lib.buildinfo.xml"),
 ];
 
 pub(in crate::e2e) fn upstream(
@@ -78,25 +89,175 @@ pub(in crate::e2e) async fn upstream_text(run: &Run, path: &str) -> Result<Strin
     )
 }
 
-fn is_published(result: &str) -> Result<bool> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum V1Status {
+    Published,
+    LibraryFailed,
+    Pending,
+}
+
+fn v1_status(result: &str) -> Result<V1Status> {
     let document = Document::parse(result)?;
-    Ok(document.descendants().any(|node| {
+    let Some(target) = document.descendants().find(|node| {
         node.has_tag_name("result")
             && node.attribute("repository") == Some("standard")
             && node.attribute("arch") == Some("x86_64")
-            && node.attribute("code") == Some("published")
-            && node.attribute("dirty") != Some("true")
-            && SOURCES.iter().all(|(name, _)| {
-                node.children().any(|status| {
-                    status.has_tag_name("status")
-                        && status.attribute("package") == Some(*name)
-                        && status.attribute("code") == Some("succeeded")
-                })
-            })
-    }))
+    }) else {
+        return Ok(V1Status::Pending);
+    };
+    let has_status = |package, code| {
+        target.children().any(|status| {
+            status.has_tag_name("status")
+                && status.attribute("package") == Some(package)
+                && status.attribute("code") == Some(code)
+        })
+    };
+    if has_status("obsr-lib", "failed") {
+        Ok(V1Status::LibraryFailed)
+    } else if target.attribute("code") == Some("published")
+        && target.attribute("dirty") != Some("true")
+        && SOURCES
+            .iter()
+            .all(|(name, _)| has_status(name, "succeeded"))
+    {
+        Ok(V1Status::Published)
+    } else {
+        Ok(V1Status::Pending)
+    }
 }
 
-async fn build_sources(run: &Run, fixtures: &Path, work: &Path) -> Result<String> {
+fn scrub_evidence(run: &Run, text: &str) -> String {
+    let mut safe = String::new();
+    for line in text.split_inclusive('\n') {
+        let lower = line.to_ascii_lowercase();
+        if [
+            "authorization:",
+            "cookie:",
+            "http_headers",
+            "upstream.oscrc",
+            "client-secret",
+            "pass =",
+        ]
+        .iter()
+        .any(|marker| lower.contains(marker))
+        {
+            safe.push_str("[redacted credential line]\n");
+        } else {
+            safe.push_str(line);
+        }
+    }
+    run.scrub(&safe).replace(PASSWORD, "[REDACTED]")
+}
+
+async fn evidence_body(request: RequestBuilder) -> Result<String> {
+    let mut response = response(request.timeout(EVIDENCE_TIMEOUT), StatusCode::OK).await?;
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        let remaining = EVIDENCE_LIMIT - body.len();
+        if chunk.len() > remaining {
+            body.extend_from_slice(&chunk[..remaining]);
+            // Exclude the partial line so redaction never sees a split credential.
+            body.truncate(
+                body.iter()
+                    .rposition(|byte| *byte == b'\n')
+                    .map_or(0, |i| i + 1),
+            );
+            body.extend_from_slice(b"[truncated at 512 KiB]\n");
+            break;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8(body)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()))
+}
+
+fn save_evidence(run: &Run, path: &Path, text: &str) -> Result<()> {
+    fs::write(path, scrub_evidence(run, text))
+        .with_context(|| format!("writing {}", path.display()))
+}
+
+fn note_evidence_error(run: &Run, result: Result<()>) {
+    if let Err(error) = result {
+        tracing::warn!("{}", scrub_evidence(run, &format!("{error:#}")));
+    }
+}
+
+async fn collect_evidence(
+    run: &Run,
+    reports: &Path,
+    get: &impl Fn(&str) -> RequestBuilder,
+    collected: &mut [bool; EVIDENCE.len()],
+) {
+    if let Err(error) = fs::create_dir_all(reports) {
+        note_evidence_error(
+            run,
+            Err(error).context("creating upstream evidence directory"),
+        );
+        return;
+    }
+    for ((endpoint, name), complete) in EVIDENCE.into_iter().zip(collected) {
+        if *complete {
+            continue;
+        }
+        let path = format!("/build/{PROJECT}/standard{endpoint}");
+        let result = evidence_body(get(&path))
+            .await
+            .and_then(|text| save_evidence(run, &reports.join(name), &text));
+        *complete = result.is_ok();
+        if let Err(error) = result {
+            note_evidence_error(
+                run,
+                save_evidence(
+                    run,
+                    &reports.join(format!("{name}.unavailable.txt")),
+                    &format!("{error:#}\n"),
+                ),
+            );
+        }
+    }
+}
+
+async fn wait_for_v1(
+    run: &Run,
+    reports: &Path,
+    get: impl Fn(&str) -> RequestBuilder,
+) -> Result<()> {
+    let path = format!("/build/{PROJECT}/_result?repository=standard&arch=x86_64");
+    let deadline = Instant::now() + run.build_timeout;
+    let mut first_failure = false;
+    let mut collected = [false; EVIDENCE.len()];
+    loop {
+        let result = response(get(&path).timeout(EVIDENCE_TIMEOUT), StatusCode::OK)
+            .await?
+            .text()
+            .await?;
+        let status = v1_status(&result)?;
+        if status == V1Status::LibraryFailed && !first_failure {
+            first_failure = true;
+            let first = reports.join("v1-first-failure");
+            collect_evidence(run, &first, &get, &mut collected).await;
+            note_evidence_error(run, save_evidence(run, &first.join("result.xml"), &result));
+        }
+        let final_result = reports.join("v1-result.upstream.xml");
+        if status == V1Status::Published {
+            return save_evidence(run, &final_result, &result);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            note_evidence_error(run, save_evidence(run, &final_result, &result));
+            if collected.contains(&false) {
+                collect_evidence(run, &reports.join("v1-timeout"), &get, &mut collected).await;
+            }
+            anyhow::bail!(
+                "pinned upstream did not publish v1: {}",
+                scrub_evidence(run, &result)
+            );
+        }
+        tokio::time::sleep(run.poll.min(remaining)).await;
+    }
+}
+
+async fn build_sources(run: &Run, fixtures: &Path, work: &Path, reports: &Path) -> Result<()> {
     for &(name, files) in SOURCES {
         let checkout = checkout_fixture(run, PROJECT, name, work).await?;
         for file in files {
@@ -114,19 +275,10 @@ async fn build_sources(run: &Run, fixtures: &Path, work: &Path) -> Result<String
         .await?;
     }
 
-    let path = format!("/build/{PROJECT}/_result?repository=standard&arch=x86_64");
-    let deadline = Instant::now() + run.build_timeout;
-    loop {
-        let result = upstream_text(run, &path).await?;
-        if is_published(&result)? {
-            return Ok(result);
-        }
-        ensure!(
-            Instant::now() < deadline,
-            "pinned upstream did not publish v1: {result}"
-        );
-        tokio::time::sleep(run.poll).await;
-    }
+    wait_for_v1(run, reports, |path| {
+        upstream(run, "alice", Method::GET, path)
+    })
+    .await
 }
 
 pub(in crate::e2e) async fn provision_projects(
@@ -728,8 +880,7 @@ impl Run {
         let fixtures = self.root.join("e2e/fixtures/arch");
         let work = self.private.join("arch-oracle");
         let reports = self.artifacts.join("arch-oracle");
-        let result = build_sources(self, &fixtures, &work).await?;
-        fs::write(reports.join("v1-result.upstream.xml"), self.scrub(&result))?;
+        build_sources(self, &fixtures, &work, &reports).await?;
         // Building on the oracle can outlast the OBSR token lifetime.
         self.refresh().await?;
         let mut diff = Differential::new(self, reports);
@@ -897,11 +1048,138 @@ impl Run {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use roxmltree::Document;
+    use axum::{Router, http::Uri};
+    use tokio::net::TcpListener;
 
-    use super::buildinfo;
+    use super::*;
+
+    fn result_xml(library: &str, app: &str) -> String {
+        format!(
+            r#"<resultlist><result repository="standard" arch="x86_64" code="published">
+              <status package="obsr-lib" code="{library}"/>
+              <status package="obsr-app" code="{app}"/>
+            </result></resultlist>"#,
+        )
+    }
+
+    fn replay_run(directory: &Path, timeout: Duration) -> Result<Run> {
+        let url = reqwest::Url::parse("http://127.0.0.1")?;
+        Ok(Run {
+            root: directory.into(),
+            private: directory.into(),
+            artifacts: directory.into(),
+            cache: directory.into(),
+            api: String::new(),
+            download_url: url.clone(),
+            token_url: url,
+            ca: None,
+            engine: String::new(),
+            osc: PathBuf::new(),
+            python_osc: PathBuf::new(),
+            client: crate::e2e::obs::client(None)?,
+            token: "obsr-evidence-token".into(),
+            admin_token: String::new(),
+            secret: "obsr-evidence-secret".into(),
+            refresh_at: Instant::now(),
+            step: "arch.oracle",
+            poll: Duration::ZERO,
+            build_timeout: timeout,
+        })
+    }
+
+    #[tokio::test]
+    async fn v1_waits_for_both_packages_when_app_is_temporarily_unresolvable() -> Result<()> {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let app = Router::new().fallback(move |uri: Uri| {
+            let poll = polls.fetch_add(1, Ordering::Relaxed);
+            async move {
+                assert!(uri.path().ends_with("/_result"));
+                if poll == 0 {
+                    result_xml("succeeded", "unresolvable")
+                } else {
+                    result_xml("succeeded", "succeeded")
+                }
+            }
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let dir = tempfile::tempdir()?;
+        let run = replay_run(dir.path(), Duration::from_secs(2))?;
+        let result = wait_for_v1(&run, dir.path(), |path| {
+            run.client.get(format!("http://{addr}{path}"))
+        })
+        .await;
+        server.abort();
+        result?;
+        let published = fs::read_to_string(dir.path().join("v1-result.upstream.xml"))?;
+        assert_eq!(published, result_xml("succeeded", "succeeded"));
+        assert!(!dir.path().join("v1-first-failure").exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn timed_out_failed_library_keeps_scrubbed_first_snapshot_and_retries_missing_reads()
+    -> Result<()> {
+        let config_reads = Arc::new(AtomicUsize::new(0));
+        let app = Router::new().fallback(move |uri: Uri| {
+            let config_read = uri.path().ends_with("/_buildconfig").then(|| config_reads.fetch_add(1, Ordering::Relaxed));
+            async move {
+                let ok = StatusCode::OK;
+                let path = uri.path();
+                if path.ends_with("/_result") {
+                    (ok, result_xml("failed", "unresolvable"))
+                } else if path.ends_with("/_log") {
+                    (ok, format!("install failed\nAuthorization: Basic encoded-credential\nvalue: {PASSWORD} obsr-evidence-token obsr-evidence-secret\n{}", "x".repeat(EVIDENCE_LIMIT)))
+                } else if config_read == Some(0) {
+                    (StatusCode::NOT_FOUND, "private response must not be saved".to_owned())
+                } else {
+                    (ok, format!("content for {path}"))
+                }
+            }
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let dir = tempfile::tempdir()?;
+        let run = replay_run(dir.path(), Duration::ZERO)?;
+        let result = wait_for_v1(&run, dir.path(), |path| {
+            run.client.get(format!("http://{addr}{path}"))
+        })
+        .await;
+        server.abort();
+        let error = result.expect_err("published repository must not hide a failed library");
+        assert!(error.to_string().contains("did not publish v1"));
+        let first = dir.path().join("v1-first-failure");
+        assert_eq!(
+            fs::read_to_string(first.join("result.xml"))?,
+            result_xml("failed", "unresolvable")
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("v1-result.upstream.xml"))?,
+            result_xml("failed", "unresolvable")
+        );
+        let log = fs::read_to_string(first.join("obsr-lib.log"))?;
+        assert!(log.starts_with("install failed\n"));
+        assert!(log.ends_with("[truncated at 512 KiB]\n"));
+        for secret in [PASSWORD, &run.token, &run.secret, "encoded-credential"] {
+            assert!(!log.contains(secret));
+        }
+        let unavailable = fs::read_to_string(first.join("buildconfig.txt.unavailable.txt"))?;
+        assert!(unavailable.contains("404"));
+        assert!(!unavailable.contains("private response"));
+        assert!(first.join("obsr-lib.buildinfo.xml").exists());
+        assert!(first.join("obsr-lib.jobhistory.xml").exists());
+        let final_evidence = dir.path().join("v1-timeout");
+        assert!(
+            fs::read_to_string(final_evidence.join("buildconfig.txt"))?.ends_with("/_buildconfig")
+        );
+        assert!(!final_evidence.join("obsr-lib.log").exists());
+        Ok(())
+    }
 
     #[test]
     fn buildinfo_only_normalizes_verified_local_checksums() -> anyhow::Result<()> {

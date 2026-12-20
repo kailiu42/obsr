@@ -10,6 +10,14 @@ The frontend uses the upstream Procfile commands via Bundler and the image's
 Ruby, so the pinned Ruby-specific binstub shebangs do not prevent startup
 when the upstream image updates Ruby.
 
+For Arch, the backend and worker use a read-only overlay of the pinned
+`build-pkg-arch` with
+[obs-build's bootstrap fix](https://github.com/openSUSE/obs-build/commit/b78c4169042a4a9bf398ec3df63ae9dca8077794).
+The initial local `pacman -U` installs the seed before the `alpm` account
+exists. The overlay handles that bootstrap step without changing the OBS
+checkout, the Arch seed, or the project configuration. `images.json`
+records the overlay's `obs_build_arch_sha256`.
+
 Use a disposable development machine or CI runner with Bash, Git, GNU
 `timeout`, curl, jq, a local Docker Engine, and Docker Compose v2.24.4 or later
 (`!override` and `!reset` support). Use a non-root account with permission to

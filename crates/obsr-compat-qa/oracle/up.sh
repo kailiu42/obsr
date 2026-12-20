@@ -39,6 +39,17 @@ sed -E 's/^((web|clock|search): )(bin\/)/\1bundle exec ruby \3/;
     s/^(delayed: bundle exec )(script\/)/\1ruby \2/' \
     "$checkout/src/api/Procfile" > "$oracle_dir/Procfile.oracle"
 
+# Backport obs-build b78c4169042a4a9bf398ec3df63ae9dca8077794 for the
+# Arch chroot's local pacman -U bootstrap, before the alpm user exists.
+# The repo server distributes build code to workers, so both see the overlay.
+arch_build="$checkout/src/backend/build/build-pkg-arch"
+sed 's|sed -i "s/\^CheckSpace/#CheckSpace/g" pacman.conf|sed -i -e "s/^CheckSpace/#CheckSpace/g" -e "s/^DownloadUser/#DownloadUser/" pacman.conf|' \
+    "$arch_build" > "$oracle_dir/build-pkg-arch"
+if cmp -s "$arch_build" "$oracle_dir/build-pkg-arch"; then
+    echo "Arch bootstrap backport no longer matches the pinned obs-build." >&2
+    exit 1
+fi
+
 cat > "$override" <<EOF
 services:
   frontend:
@@ -80,8 +91,11 @@ services:
     logging: { driver: "none" }
     volumes:
       - "$oracle_scripts/../scenarios/p2-source/data/services:/service-input:ro"
+      - "$oracle_dir/build-pkg-arch:/obs/src/backend/build/build-pkg-arch:ro"
   worker:
     logging: { driver: "none" }
+    volumes:
+      - "$oracle_dir/build-pkg-arch:/obs/src/backend/build/build-pkg-arch:ro"
 EOF
 
 # Reject providers that parse the override but leave upstream's public ports in place.
@@ -197,6 +211,8 @@ for service in db cache backend worker frontend; do
     ')
     image_args+=(--arg "$service" "$digest")
 done
+arch_build_sha=$(sha256sum "$oracle_dir/build-pkg-arch")
+image_args+=(--arg obs_build_arch_sha256 "${arch_build_sha%% *}")
 if [[ ${OBSR_COMPAT_P2_SOURCE:-0} == 1 ]]; then
     packages=$("${compose[@]}" exec -T backend rpm -q \
         obs-service-{download_files,verify_file,recompress,set_version,extract_file})
