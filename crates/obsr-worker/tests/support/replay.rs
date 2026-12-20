@@ -6,11 +6,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use obsr_proto::worker::v1::{AssignJob, BinaryInput};
+use obsr_proto::worker::v1::{AssignJob, BinaryInput, ResultFile};
 use sha2::{Digest as _, Sha256};
 
 use super::storage::{LockedBinary, ReplayInputs};
-use super::{Worker, assignment, lower_hex, source_revision};
+use super::{Published, Worker, assignment, hex_md5, hex_sha256, lower_hex, source_revision};
 
 const DSC: &str = "obsr-replay-dsc_1.0.dsc";
 const DSC_TAR: &str = "obsr-replay-dsc_1.0.tar.xz";
@@ -100,6 +100,8 @@ impl Scenario {
     pub(crate) fn expected_results(self) -> &'static [&'static str] {
         match self {
             Self::Dsc => &[
+                "_buildenv",
+                "_statistics",
                 "logfile",
                 "meta",
                 DSC,
@@ -109,6 +111,8 @@ impl Scenario {
                 "obsr-replay-dsc_1.0_amd64.changes",
             ],
             Self::Control => &[
+                "_buildenv",
+                "_statistics",
                 "logfile",
                 "meta",
                 "obsr-replay-control_1.0.dsc",
@@ -118,6 +122,8 @@ impl Scenario {
                 "obsr-replay-control_1.0_amd64.changes",
             ],
             Self::Arch => &[
+                "_buildenv",
+                "_statistics",
                 "logfile",
                 "makepkg.conf",
                 "meta",
@@ -185,6 +191,27 @@ impl Scenario {
             }
         }
     }
+}
+
+pub(crate) fn uploaded_xml<'a>(
+    worker: &Worker,
+    commit: &'a Published,
+    name: &str,
+) -> (String, &'a ResultFile) {
+    let file = commit
+        .request
+        .files
+        .iter()
+        .find(|file| file.name == name)
+        .unwrap_or_else(|| panic!("missing manifest entry for {name}"));
+    let bytes = worker.storage.staged(commit.request.job_id, name);
+    assert_eq!(file.size, bytes.len() as u64, "{name} length");
+    assert_eq!(file.sha256, hex_sha256(&bytes), "{name} SHA-256");
+    assert_eq!(file.md5, hex_md5(&bytes), "{name} MD5");
+    (
+        String::from_utf8(bytes).expect("uploaded metadata is UTF-8"),
+        file,
+    )
 }
 
 fn replay_package_directory() -> PathBuf {

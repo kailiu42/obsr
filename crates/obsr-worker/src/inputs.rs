@@ -9,7 +9,10 @@ use std::{
 
 use md5::{Digest as _, Md5};
 use obsr_buildrecipe::recipe::RecipeType;
-use obsr_model::{types::FileName, xml::buildinfo::BuildDependency};
+use obsr_model::{
+    types::{FileName, Producer},
+    xml::buildinfo::BuildDependency,
+};
 use obsr_proto::{
     capability::CapabilityToken,
     worker::v1::{BinaryInput, JobOutcome, ResolveInputsResponse, SourceInput},
@@ -79,7 +82,7 @@ pub(crate) async fn prepare(
     plan: &BuildPlan<'_>,
     resolved: &ResolveInputsResponse,
     cap: &watch::Receiver<CapabilityToken>,
-) -> Result<BTreeMap<String, PathBuf>, InputError> {
+) -> Result<PreparedInputs, InputError> {
     let sources = Source::check_manifest(plan, &resolved.sources)?;
     let binaries = binaries(plan, resolved)?;
     let root = if root.is_absolute() {
@@ -103,8 +106,12 @@ pub(crate) async fn prepare(
     }
 
     let packages = root.join(PACKAGES);
-    let mut paths = BTreeMap::new();
-    for (index, binary) in binaries.into_iter().enumerate() {
+    let mut inputs = PreparedInputs {
+        packages: BTreeMap::new(),
+        dependencies: Vec::with_capacity(binaries.len()),
+    };
+    for (index, binary) in binaries {
+        let ResolvedBinary { file, dependency } = binary;
         // Different dependencies can have the same package basename. Preserve
         // the basename and its format suffix without letting one replace the other.
         let index = index.to_string();
@@ -112,22 +119,24 @@ pub(crate) async fn prepare(
         fs::create_dir(&staged)?;
         runtime
             .cache
-            .materialize(
-                &runtime.plane,
-                cap,
-                &binary,
-                &staged.join(binary.filename()),
-            )
+            .materialize(&runtime.plane, cap, &file, &staged.join(file.filename()))
             .await?;
-        paths.insert(
-            binary.name().to_owned(),
-            packages.join(index).join(binary.filename()),
+        inputs.packages.insert(
+            file.name().to_owned(),
+            packages.join(index).join(file.filename()),
         );
+        inputs.dependencies.push(dependency);
     }
 
     fs::rename(staged_sources, root.join(SOURCES))?;
     fs::rename(staged_packages, packages)?;
-    Ok(paths)
+    Ok(inputs)
+}
+
+/// Verified inputs and their publishable dependency provenance in build order.
+pub(crate) struct PreparedInputs {
+    pub(crate) packages: BTreeMap<String, PathBuf>,
+    pub(crate) dependencies: Vec<BuildDependency>,
 }
 
 /// Gives archives that obs-build exposes their own inodes before it can link them into the build.
@@ -232,13 +241,18 @@ impl<'a> Source<'a> {
     }
 }
 
+struct ResolvedBinary<'a> {
+    file: BinaryFile<'a>,
+    dependency: BuildDependency,
+}
+
 fn binaries<'a>(
     plan: &BuildPlan<'_>,
     resolved: &'a ResolveInputsResponse,
-) -> Result<Vec<BinaryFile<'a>>, InputError> {
+) -> Result<Vec<(usize, ResolvedBinary<'a>)>, InputError> {
     let info = plan.info;
     let mut expected = HashMap::with_capacity(info.build_dependencies.len());
-    for dependency in &info.build_dependencies {
+    for (index, dependency) in info.build_dependencies.iter().enumerate() {
         if dependency
             .repoarch
             .as_ref()
@@ -253,13 +267,13 @@ fn binaries<'a>(
             .as_deref()
             .filter(|name| !name.is_empty())
             .ok_or(InputError::Manifest("build dependency lacks a name"))?;
-        if expected.insert(name, dependency).is_some() {
+        if expected.insert(name, (index, dependency)).is_some() {
             return Err(InputError::Manifest("duplicate build dependency name"));
         }
     }
     let mut binaries = Vec::with_capacity(resolved.binaries.len());
     for binary in &resolved.binaries {
-        let dep = expected
+        let (index, dep) = expected
             .remove(binary.name.as_str())
             .ok_or(InputError::Manifest(
                 "unexpected or duplicate resolved binary",
@@ -283,14 +297,53 @@ fn binaries<'a>(
         if binary.size == 0 {
             return Err(InputError::Manifest("resolved binary is empty"));
         }
-        binaries.push(BinaryFile::try_from(binary)?);
+        binaries.push((
+            index,
+            ResolvedBinary {
+                file: BinaryFile::try_from(binary)?,
+                dependency: dependency_provenance(dep, binary)?,
+            },
+        ));
     }
     if !expected.is_empty() {
         return Err(InputError::Manifest(
             "resolved inputs are missing a build dependency",
         ));
     }
+    binaries.sort_unstable_by_key(|(index, _)| *index);
     Ok(binaries)
+}
+
+fn dependency_provenance(
+    dep: &BuildDependency,
+    binary: &BinaryInput,
+) -> Result<BuildDependency, InputError> {
+    let invalid = |_| InputError::Manifest("invalid resolved binary provenance");
+    let mut published = BuildDependency::default();
+    published.name = dep.name.clone();
+    published.preinstall = dep.preinstall;
+    published.vminstall = dep.vminstall;
+    published.cbpreinstall = dep.cbpreinstall;
+    published.cbinstall = dep.cbinstall;
+    published.runscripts = dep.runscripts;
+    published.notmeta = dep.notmeta;
+    published.noinstall = dep.noinstall;
+    published.installonly = dep.installonly;
+    published.sysroot = dep.sysroot;
+    published.epoch = dep.epoch.clone();
+    published.version = dep.version.clone();
+    published.release = dep.release.clone();
+    published.arch = dep.arch.clone();
+    published.hdrmd5 = dep.hdrmd5.clone();
+    published.project = Some(binary.project.parse().map_err(invalid)?);
+    published.repository = Some(binary.repository.parse().map_err(invalid)?);
+    published.repoarch = Some(binary.arch.parse().map_err(invalid)?);
+    published.binary = Some(binary.filename.parse().map_err(invalid)?);
+    published.package = match binary.package.parse().map_err(invalid)? {
+        Producer::Package(package) => Some(package),
+        Producer::Volatile => None,
+    };
+    Ok(published)
 }
 
 fn check_binary_pins(
@@ -515,16 +568,55 @@ mod tests {
         dependency.hdrmd5 = Some(ALPHA_MD5.try_into().expect("pinned header digest"));
         info.build_dependencies.push(dependency);
         let resolved = BinaryInput {
+            project: "Base".to_owned(),
+            repository: "standard".to_owned(),
             arch: "x86_64".to_owned(),
+            package: "example-source".to_owned(),
             name: "example".to_owned(),
             filename: filename.to_owned(),
             hdrmd5: ALPHA_MD5.to_owned(),
             sha256: ALPHA_SHA256.to_owned(),
             size: 5,
             url: "https://storage.example/opaque".to_owned(),
-            ..BinaryInput::default()
         };
         (info, resolved)
+    }
+
+    #[test]
+    fn publishes_dependency_provenance_in_build_order_for_repository_uploads() {
+        let (mut info, first) = binary_fixture("demo.spec", "Type: spec", "example.rpm");
+        info.build_dependencies[0].preinstall = Some(true);
+        let mut second_dep = info.build_dependencies[0].clone();
+        second_dep.name = Some("second".to_owned());
+        second_dep.preinstall = None;
+        info.build_dependencies.push(second_dep);
+        let manifest = ResolveInputsResponse {
+            sources: Vec::new(),
+            binaries: vec![
+                BinaryInput {
+                    package: Producer::VOLATILE.to_owned(),
+                    name: "second".to_owned(),
+                    filename: "second.rpm".to_owned(),
+                    ..first.clone()
+                },
+                first,
+            ],
+        };
+        let actual = binaries(&plan(&info), &manifest).expect("valid resolved inputs");
+        let (_, first) = &actual[0];
+        let (_, second) = &actual[1];
+        assert_eq!(first.dependency.name.as_deref(), Some("example"));
+        assert_eq!(first.dependency.preinstall, Some(true));
+        assert_eq!(second.dependency.name.as_deref(), Some("second"));
+        assert_eq!(second.dependency.package, None);
+        assert_eq!(
+            second.dependency.project.as_ref().map(|p| p.as_str()),
+            Some("Base")
+        );
+        assert_eq!(
+            second.dependency.hdrmd5.as_ref().map(|md5| md5.as_str()),
+            Some(ALPHA_MD5)
+        );
     }
 
     #[test]
