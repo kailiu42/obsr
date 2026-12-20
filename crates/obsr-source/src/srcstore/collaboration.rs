@@ -1,6 +1,6 @@
 //! Preview, prepare and atomically register a source copy or branch.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
@@ -26,10 +26,10 @@ use obsr_model::xml::Link;
 use obsr_model::xml::link::{LinkPatch, LinkPatches, MissingOk, NamedPatch};
 use obsr_storage_client::server::auth::ServiceCaller;
 use obsr_storage_client::server::response::ApiError;
-use obsr_storage_client::v1::ServiceTarget;
 use obsr_storage_client::v1::collaboration::{
-    GuardedMutation, Mutation, MutationPreview, MutationResult, PreparedMutation, RenderedMetadata,
-    SourceMutation, SourcePackage,
+    CommandFailure, GuardedMutation, Mutation, MutationDiscovery, MutationPreview, MutationResult,
+    MutationTarget, Observed, PreparedMutation, ReadObservation, RenderedMetadata, SourceMutation,
+    SourcePackage,
 };
 use serde::de::DeserializeOwned;
 use sqlx::{PgConnection, PgPool, PgTransaction};
@@ -60,7 +60,21 @@ pub(super) async fn command(
     Ok(match action.as_str() {
         "preview" => {
             let request = decode(body)?;
-            Json(preview_mutation(&state, &request).await?).into_response()
+            let mut discovery = Discovery {
+                capture: true,
+                ..Discovery::default()
+            };
+            let outcome = Draft::read(&state, &request, &mut discovery)
+                .await
+                .and_then(|draft| draft.preview(&request));
+            Json(MutationDiscovery {
+                failed_target: outcome.is_err().then_some(discovery.target).flatten(),
+                preview: Observed {
+                    read: discovery.read,
+                    outcome: outcome.map_err(command_failure),
+                },
+            })
+            .into_response()
         }
         "prepare" | "apply" => {
             let GuardedMutation {
@@ -74,14 +88,22 @@ pub(super) async fn command(
                     "incorrect source collaboration phase",
                 ));
             }
-            let staged = stage_mutation(&state, request, &preview).await?;
             if let Some((approved, xml)) = apply {
+                // Preparation on apply is a recheck, not another authorization phase.
+                let staged = stage_mutation(&state, request, &preview)
+                    .await
+                    .map_err(|_| conflict())?;
                 let mut tx = state.db().pool().begin().await.map_err(database_error)?;
                 let revision = staged.register(&mut tx, &approved, xml).await?;
                 tx.commit().await.map_err(database_error)?;
                 Json(revision).into_response()
             } else {
-                Json(staged.authorization()).into_response()
+                let mut read = Vec::new();
+                let outcome = stage_observed(&state, request, &preview, &mut read)
+                    .await
+                    .map(|staged| staged.prepared.fingerprint)
+                    .map_err(command_failure);
+                Json(Observed { read, outcome }).into_response()
             }
         }
         _ => {
@@ -101,7 +123,9 @@ pub async fn preview_mutation(
     state: &SrcstoreState,
     request: &SourceMutation,
 ) -> Result<MutationPreview, ApiError> {
-    Draft::read(state, request).await?.preview(request)
+    Draft::read(state, request, &mut Discovery::default())
+        .await?
+        .preview(request)
 }
 
 /// Stages source blobs on the destination shard without publishing any target state.
@@ -117,22 +141,25 @@ pub async fn stage_mutation(
     request: SourceMutation,
     approved_preview: &Sha256,
 ) -> Result<StagedMutation, ApiError> {
-    let draft = Draft::read(state, &request).await.map_err(|error| {
-        let (status, body) = error.into_parts();
-        if matches!(
-            status,
-            StatusCode::NOT_FOUND | StatusCode::BAD_REQUEST | StatusCode::CONFLICT
-        ) {
-            conflict()
-        } else {
-            ApiError::new(status, body.error, body.message)
-        }
-    })?;
+    stage_observed(state, request, approved_preview, &mut Vec::new()).await
+}
+
+async fn stage_observed(
+    state: &SrcstoreState,
+    request: SourceMutation,
+    approved_preview: &Sha256,
+    read: &mut Vec<ReadObservation>,
+) -> Result<StagedMutation, ApiError> {
+    let draft = Draft::read(state, &request, &mut Discovery::default())
+        .await
+        .map_err(|_| conflict())?;
     let current = draft.preview(&request)?;
     if &current.fingerprint != approved_preview || state.shard().id.0 != current.target_shard {
         return Err(conflict());
     }
-    let prepared = draft.prepare(state, &request, approved_preview).await?;
+    let prepared = draft
+        .prepare(state, &request, approved_preview, read)
+        .await?;
     Ok(StagedMutation {
         state: state.clone(),
         request,
@@ -165,15 +192,12 @@ impl StagedMutation {
     #[must_use]
     pub fn authorization(&self) -> PreparedMutation {
         let commit = &self.prepared.commit;
+        let mut read = Vec::new();
+        commit.scan().read_observations(&mut read);
+        commit.expansion_guards().read_observations(&mut read);
         PreparedMutation {
             fingerprint: self.prepared.fingerprint.clone(),
-            read: commit
-                .scan()
-                .authorization()
-                .iter()
-                .chain(&commit.expansion_guards().access)
-                .cloned()
-                .collect(),
+            read,
         }
     }
 
@@ -426,8 +450,102 @@ struct Draft {
     content: Lookup,
     requested: Option<Lookup>,
     baseline: Option<Lookup>,
+    baseline_raw: Option<Lookup>,
     extra: Option<Lookup>,
     link: LinkChange,
+}
+
+#[derive(Default)]
+struct Discovery {
+    capture: bool,
+    read: Vec<ReadObservation>,
+    target: Option<MutationTarget>,
+}
+
+impl Discovery {
+    fn target(&mut self, target: &Destination, source: &SourcePackage, meta: Option<&Metadata>) {
+        if !self.capture {
+            return;
+        }
+        let dependency = self.read.iter().find(|input| {
+            input.project == source.project && input.package.as_ref() == Some(&source.package)
+        });
+        self.target = Some(MutationTarget {
+            source: source.clone(),
+            source_project_id: dependency.and_then(|row| row.project_id),
+            source_package_id: dependency.and_then(|row| row.package_id),
+            target: target.name.clone(),
+            project_id: target.project_id(),
+            package_id: target.package_id(),
+            head: target.head(),
+            upload: target.upload.clone(),
+            update_project_meta: matches!(meta, Some(Metadata::Branch(plan)) if plan.project_meta.is_some()),
+            new_project_noaccess: matches!(meta, Some(Metadata::Branch(plan)) if plan.creates_protected_project()),
+            fingerprint: target.fingerprint(),
+        });
+    }
+
+    async fn snapshot(
+        &mut self,
+        state: &SrcstoreState,
+        name: &SourcePackage,
+        selection: Selection,
+        view: View,
+        linkrev: Option<&str>,
+    ) -> Result<Lookup, ApiError> {
+        let mut guards = Guards::default();
+        let snapshot = snapshot::read_guarded(
+            state,
+            &name.project,
+            &name.package,
+            selection,
+            view,
+            linkrev,
+            &mut guards,
+        )
+        .await;
+        if self.capture {
+            guards.read_observations(&mut self.read);
+        }
+        Ok(Lookup {
+            snapshot: snapshot?,
+            guards,
+        })
+    }
+
+    fn bind_source(&mut self, from: usize) {
+        let Some(target) = &mut self.target else {
+            return;
+        };
+        if let Some(input) = self.read[from..]
+            .iter()
+            .find(|input| input.package_id.is_some())
+        {
+            target.source.project.clone_from(&input.project);
+            target
+                .source
+                .package
+                .clone_from(input.package.as_ref().expect("identified package"));
+            target.source_project_id = input.project_id;
+            target.source_package_id = input.package_id;
+        } else if let Some(input) = self.read[from..]
+            .iter()
+            .find(|input| input.project == target.source.project && input.package.is_none())
+        {
+            target.source_project_id = input.project_id;
+        }
+    }
+
+    async fn observe_failed_copy_source(&mut self, conn: &mut PgConnection, name: &SourcePackage) {
+        if !self.capture {
+            return;
+        }
+        let mut guards = Guards::default();
+        let _ = snapshot::lookup_package(conn, &name.project, &name.package, &mut guards).await;
+        let from = self.read.len();
+        guards.read_observations(&mut self.read);
+        self.bind_source(from);
+    }
 }
 
 enum LinkChange {
@@ -441,14 +559,26 @@ enum LinkChange {
 }
 
 impl Draft {
-    async fn read(state: &SrcstoreState, request: &SourceMutation) -> Result<Self, ApiError> {
+    async fn read(
+        state: &SrcstoreState,
+        request: &SourceMutation,
+        discovery: &mut Discovery,
+    ) -> Result<Self, ApiError> {
         let mut tx = state.db().pool().begin().await.map_err(database_error)?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *tx)
+            .await
+            .map_err(database_error)?;
         let (target, meta, logical, source_hint, mut selection, linkrev, view, link, overlay) =
             match &request.operation {
                 Mutation::Copy(opts) => {
                     writable(&opts.target)?;
                     let target = Destination::load(&mut tx, &opts.target).await?;
+                    discovery.target(&target, &opts.source, None);
                     if target.project.is_none() {
+                        discovery
+                            .observe_failed_copy_source(&mut tx, &opts.source)
+                            .await;
                         return Err(not_found(
                             "project_not_found",
                             "copy target project does not exist",
@@ -459,6 +589,9 @@ impl Draft {
                         && !opts.expand
                         && !opts.keeplink
                     {
+                        discovery
+                            .observe_failed_copy_source(&mut tx, &opts.source)
+                            .await;
                         return Err(bad(
                             "missing_revision",
                             "same-package copy requires a revision or link expansion",
@@ -486,8 +619,33 @@ impl Draft {
                     )
                 }
                 Mutation::Branch(opts) => {
-                    let plan = branch::select(&mut tx, opts, &request.user).await?;
-                    writable(&plan.target)?;
+                    let mut resolution = branch::Discovery::default();
+                    let plan = if discovery.capture {
+                        branch::select_observed(
+                            &mut tx,
+                            opts,
+                            &request.user,
+                            &mut discovery.read,
+                            &mut resolution,
+                        )
+                        .await
+                    } else {
+                        branch::select(&mut tx, opts, &request.user).await
+                    };
+                    let plan = match plan {
+                        Ok(plan) => plan,
+                        Err(error) => {
+                            if let Some(name) = &resolution.target {
+                                let target = Destination::load(&mut tx, name).await?;
+                                discovery.target(
+                                    &target,
+                                    resolution.source.as_ref().unwrap_or(&opts.source),
+                                    None,
+                                );
+                            }
+                            return Err(error);
+                        }
+                    };
                     let target = Destination::load(&mut tx, &plan.target).await?;
                     let link = LinkChange::Branch {
                         missingok: plan.missingok,
@@ -499,11 +657,20 @@ impl Draft {
                     } else {
                         None
                     };
+                    let logical = plan.source.clone();
+                    let source_hint = plan.real_source.clone();
+                    let meta = Metadata::Branch(Box::new(plan));
+                    discovery.target(
+                        &target,
+                        source_hint.as_ref().unwrap_or(&logical),
+                        Some(&meta),
+                    );
+                    writable(&target.name)?;
                     (
                         target,
-                        Some(Metadata::Branch(Box::new(plan.clone()))),
-                        plan.source,
-                        plan.real_source,
+                        Some(meta),
+                        logical,
+                        source_hint,
                         selector(opts.rev.as_ref(), Selection::Latest)?,
                         opts.linkrev.as_ref().map(|rev| rev.as_str()),
                         View::Expanded,
@@ -518,28 +685,19 @@ impl Draft {
         if let Mutation::Branch(options) = &request.operation
             && options.rev.is_some()
         {
-            let pinned = snapshot::read(
-                state,
-                &options.source.project,
-                &options.source.package,
-                selection,
-                View::Raw,
-                None,
-            )
-            .await?;
+            let pinned = discovery
+                .snapshot(state, &options.source, selection, View::Raw, None)
+                .await?;
             let original = pinned.snapshot.as_ref().ok_or_else(source_missing)?;
             selection = Selection::Tree(original.srcmd5.clone());
             requested = Some(pinned);
         }
-        let content = snapshot::read(
-            state,
-            &logical.project,
-            &logical.package,
-            selection,
-            view,
-            linkrev,
-        )
-        .await?;
+        let source_observations = discovery.read.len();
+        let content = discovery
+            .snapshot(state, &logical, selection, view, linkrev)
+            .await;
+        discovery.bind_source(source_observations);
+        let content = content?;
         let source = content.snapshot.as_ref().map_or_else(
             || logical.clone(),
             |tree| SourcePackage {
@@ -573,33 +731,35 @@ impl Draft {
                 "same-package copy requires an older revision or link expansion",
             ));
         }
+        let mut baseline_raw = None;
         let baseline = if matches!(link, LinkChange::Keep)
             && let Some(head) = &target.head
         {
-            let raw = snapshot::read(
-                state,
-                &target.name.project,
-                &target.name.package,
-                Selection::Tree(head.srcmd5.clone()),
-                View::Raw,
-                None,
-            )
-            .await?;
+            let raw = discovery
+                .snapshot(
+                    state,
+                    &target.name,
+                    Selection::Tree(head.srcmd5.clone()),
+                    View::Raw,
+                    None,
+                )
+                .await?;
             if raw
                 .snapshot
                 .as_ref()
                 .is_some_and(|tree| tree.entries.iter().any(is_link))
             {
+                baseline_raw = Some(raw);
                 Some(
-                    snapshot::read(
-                        state,
-                        &target.name.project,
-                        &target.name.package,
-                        Selection::Tree(head.srcmd5.clone()),
-                        View::LinkTarget,
-                        None,
-                    )
-                    .await?,
+                    discovery
+                        .snapshot(
+                            state,
+                            &target.name,
+                            Selection::Tree(head.srcmd5.clone()),
+                            View::LinkTarget,
+                            None,
+                        )
+                        .await?,
                 )
             } else {
                 Some(raw)
@@ -608,15 +768,9 @@ impl Draft {
             None
         };
         let extra = if let Some(overlay) = overlay {
-            let tree = snapshot::read(
-                state,
-                &overlay.project,
-                &overlay.package,
-                Selection::Latest,
-                View::Expanded,
-                None,
-            )
-            .await?;
+            let tree = discovery
+                .snapshot(state, &overlay, Selection::Latest, View::Expanded, None)
+                .await?;
             if tree.snapshot.is_none() {
                 return Err(source_missing());
             }
@@ -637,6 +791,7 @@ impl Draft {
             content,
             requested,
             baseline,
+            baseline_raw,
             extra,
             link,
         })
@@ -646,40 +801,18 @@ impl Draft {
         std::iter::once(&self.content.guards)
             .chain(self.requested.iter().map(|lookup| &lookup.guards))
             .chain(self.baseline.iter().map(|lookup| &lookup.guards))
+            .chain(self.baseline_raw.iter().map(|lookup| &lookup.guards))
             .chain(self.extra.iter().map(|lookup| &lookup.guards))
     }
 
     fn preview(&self, request: &SourceMutation) -> Result<MutationPreview, ApiError> {
-        let mut read: Vec<_> = self
-            .guards()
-            .flat_map(|guards| guards.access.iter().cloned())
-            .collect();
-        if let Metadata::Branch(plan) = &self.meta {
-            for observed in &plan.projects {
-                if observed.row.is_some() && observed.name != self.target.name.project {
-                    read.push(ServiceTarget {
-                        project: observed.name.clone(),
-                        package: None,
-                    });
-                }
-            }
-            for observed in &plan.packages {
-                if observed.row.is_some() && observed.name != self.target.name {
-                    read.push(ServiceTarget {
-                        project: observed.name.project.clone(),
-                        package: Some(observed.name.package.clone()),
-                    });
-                }
-            }
-        }
-        let mut seen = HashSet::new();
-        read.retain(|item| seen.insert((item.project.clone(), item.package.clone())));
         let guards = self
             .guards()
             .map(Guards::fingerprint)
             .collect::<Result<Vec<_>, _>>()?;
         let target = self.target.fingerprint();
         let metadata = self.meta.fingerprint();
+        let project = self.content.guards.project_identity(&self.source.project);
         Ok(MutationPreview {
             fingerprint: hash(format_args!(
                 "{target}{metadata}{guards:?}{:?}{request:?}",
@@ -688,16 +821,21 @@ impl Draft {
             metadata,
             target_shard: self.target.shard,
             source: self.source.clone(),
-            source_project_id: self.content.snapshot.as_ref().map(|tree| tree.project_id),
+            source_project_id: project.map(|row| row.id),
             source_package_id: self.content.snapshot.as_ref().map(|tree| tree.package_id),
-            source_shard: self.content.snapshot.as_ref().map(|tree| tree.shard),
+            source_shard: self
+                .content
+                .snapshot
+                .as_ref()
+                .map(|tree| tree.shard)
+                .or_else(|| project.map(|row| row.src_shard_id)),
             target: self.target.name.clone(),
             project_id: self.target.project_id(),
             package_id: self.target.package_id(),
             head: self.target.head(),
             upload: self.target.upload.clone(),
             update_project_meta: matches!(&self.meta, Metadata::Branch(plan) if plan.project_meta.is_some()),
-            read,
+            new_project_noaccess: matches!(&self.meta, Metadata::Branch(plan) if plan.creates_protected_project()),
         })
     }
 
@@ -706,6 +844,7 @@ impl Draft {
         state: &SrcstoreState,
         request: &SourceMutation,
         preview: &Sha256,
+        read: &mut Vec<ReadObservation>,
     ) -> Result<Prepared, ApiError> {
         if let Mutation::Branch(options) = &request.operation {
             if self.target.project.is_some() && options.noaccess {
@@ -813,6 +952,7 @@ impl Draft {
             self.target.package_id(),
             self.target.head(),
             entries,
+            read,
         )
         .await?;
         let fingerprint = hash(format_args!(
@@ -839,17 +979,11 @@ impl Draft {
         else {
             return Ok(None);
         };
-        let head = self.target.head.as_ref().ok_or_else(conflict)?;
-        let raw = snapshot::read(
-            state,
-            &self.target.name.project,
-            &self.target.name.package,
-            Selection::Tree(head.srcmd5.clone()),
-            View::Raw,
-            None,
-        )
-        .await?;
-        let raw = raw.snapshot.as_ref().ok_or_else(conflict)?;
+        let raw = self
+            .baseline_raw
+            .as_ref()
+            .and_then(|lookup| lookup.snapshot.as_ref())
+            .ok_or_else(conflict)?;
         let entry = raw
             .entries
             .iter()
@@ -924,15 +1058,23 @@ impl Draft {
                 .insert(self.target.name.project.clone());
         }
         self.meta.lock_inputs(&mut lock);
-        if !Scan::lock_inputs(
+        let locked = Scan::lock_inputs(
             tx,
             self.target.project_id(),
             self.target.package_id(),
             lock,
             [prepared.commit.scan()],
         )
-        .await?
-        {
+        .await
+        .map_err(|error| {
+            let (status, body) = error.into_parts();
+            if status == StatusCode::NOT_FOUND {
+                conflict()
+            } else {
+                ApiError::new(status, body.error, body.message)
+            }
+        })?;
+        if !locked {
             return Err(conflict());
         }
         let target = Destination::load(tx, &self.target.name).await?;
@@ -946,7 +1088,9 @@ impl Draft {
                 return Err(conflict());
             }
         }
-        let meta = Metadata::load(tx, request, &target, &self.source).await?;
+        let meta = Metadata::load(tx, request, &target, &self.source)
+            .await
+            .map_err(|_| conflict())?;
         if meta.fingerprint() != xml.fingerprint {
             return Err(conflict());
         }
@@ -1178,4 +1322,12 @@ pub(super) fn conflict() -> ApiError {
         "stale_revision",
         "source collaboration inputs changed",
     )
+}
+
+pub(super) fn command_failure(error: ApiError) -> CommandFailure {
+    let (status, body) = error.into_parts();
+    CommandFailure {
+        status: status.as_u16(),
+        body,
+    }
 }

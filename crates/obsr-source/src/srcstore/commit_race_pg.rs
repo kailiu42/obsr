@@ -15,6 +15,61 @@ use crate::commitinfo_pg::Fixture;
 const OPTIMISTIC: usize = 1;
 const FINAL: usize = 3;
 
+#[tokio::test]
+async fn approved_staged_predecessor_is_not_published_after_locked_dependency_drift() {
+    let fixture = Fixture::start().await;
+    let project = fixture.project("CommitRace", None).await;
+    let target = TestPackage::new(&fixture, &project, "input").await;
+    let source = TestPackage::new(&fixture, &project, "source").await;
+    target.commit(Vec::new()).await;
+    let (rev, head) = source.commit(Vec::new()).await;
+    let link = source.upload("_link", br#"<link package="input"/>"#).await;
+    let staged = source.stage(vec![link.clone()]).await;
+    let requested = source.upload("requested", b"replacement").await;
+    let mut change = source.change(CommitFiles::Full(vec![requested]));
+    let draft = source.approved_draft(&mut change).await;
+
+    let winner = target.upload("content", b"new dependency tree").await;
+    target.commit(vec![winner]).await;
+    let before = source.write_counts().await;
+    assert_error(
+        source.apply(&change, draft, OPTIMISTIC).await,
+        StatusCode::CONFLICT,
+        "stale_revision",
+    )
+    .await;
+    source.assert_head(rev.get(), &head).await;
+    source.assert_upload(&staged, &[&link]).await;
+    assert_eq!(source.write_counts().await, before);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn approved_upload_discard_checks_locked_upload_before_clearing_it() {
+    let fixture = Fixture::start().await;
+    let project = fixture.project("CommitRace", None).await;
+    let pkg = TestPackage::new(&fixture, &project, "pkg").await;
+    let (rev, head) = pkg.commit(Vec::new()).await;
+    let initial = pkg.upload("initial", b"old staged tree").await;
+    pkg.stage(vec![initial]).await;
+    let mut discard = pkg.change(CommitFiles::DeleteUpload);
+    let draft = pkg.approved_draft(&mut discard).await;
+
+    let winner = pkg.upload("winner", b"new staged tree").await;
+    let upload = pkg.stage(vec![winner.clone()]).await;
+    let before = pkg.write_counts().await;
+    assert_error(
+        pkg.apply(&discard, draft, FINAL).await,
+        StatusCode::CONFLICT,
+        "stale_revision",
+    )
+    .await;
+    pkg.assert_head(rev.get(), &head).await;
+    pkg.assert_upload(&upload, &[&winner]).await;
+    assert_eq!(pkg.write_counts().await, before);
+    fixture.close().await;
+}
+
 // Pause writer A after drafting, commit writer B through the router, then resume A.
 // Holding two drafts lets both apply modes see exactly the same pre-B inputs.
 
@@ -654,6 +709,30 @@ impl<'a> TestPackage<'a> {
     }
 
     async fn draft(&self, change: &Commit<'_>) -> Draft {
+        self.draft_with(change, &mut Approval::default()).await
+    }
+
+    async fn approved_draft(&self, change: &mut Commit<'_>) -> Draft {
+        change.authorization = Authorization::Preview;
+        let mut approval = Approval::default();
+        let preview = self.draft_with(change, &mut approval).await;
+        let fingerprint = change
+            .fingerprint(self.project.id, self.package.id, &preview, &approval)
+            .expect("fingerprint approved candidates");
+        change.authorization = Authorization::Checked(fingerprint.clone());
+        let mut approval = Approval::default();
+        let mut draft = self.draft_with(change, &mut approval).await;
+        assert_eq!(
+            change
+                .fingerprint(self.project.id, self.package.id, &draft, &approval)
+                .unwrap(),
+            fingerprint
+        );
+        draft.approval = Some(approval);
+        draft
+    }
+
+    async fn draft_with(&self, change: &Commit<'_>, approval: &mut Approval) -> Draft {
         let listed: &[CommitEntry] = match &change.request.files {
             CommitFiles::Full(entries)
             | CommitFiles::MergeServices { put: entries, .. }
@@ -663,13 +742,32 @@ impl<'a> TestPackage<'a> {
             }
         };
         match change
-            .draft(self.project.id, self.package.id, listed, self.conn().await)
+            .draft(
+                self.project.id,
+                self.package.id,
+                listed,
+                self.conn().await,
+                approval,
+            )
             .await
             .expect("draft must start from a valid head")
         {
             Ok(draft) => draft,
             Err(response) => panic!("expected writer A to reach apply, got {response:?}"),
         }
+    }
+
+    async fn write_counts(&self) -> (i64, i64, i64, i64, i64) {
+        sqlx::query_as(
+            "SELECT (SELECT count(*) FROM source_revisions WHERE package_id = $1),
+                    (SELECT count(*) FROM source_service_runs WHERE package_id = $1),
+                    (SELECT count(*) FROM source_trees WHERE package_id = $1),
+                    (SELECT count(*) FROM meta_revisions), (SELECT count(*) FROM events)",
+        )
+        .bind(self.package.id)
+        .fetch_one(&mut *self.conn().await)
+        .await
+        .expect("read write counts")
     }
 
     async fn apply(

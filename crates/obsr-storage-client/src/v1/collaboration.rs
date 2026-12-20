@@ -5,13 +5,73 @@ use obsr_model::types::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::ServiceTarget;
+use super::ErrorBody;
 
 /// A source identity, never a build flavor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourcePackage {
     pub project: ProjectName,
     pub package: PackageName,
+}
+
+/// A stable lookup, including precedence misses, and the versions selected from it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadObservation {
+    pub project: ProjectName,
+    pub package: Option<PackageName>,
+    pub project_id: Option<i64>,
+    pub package_id: Option<i64>,
+    pub shard: Option<i64>,
+    pub selections: Vec<ReadSelection>,
+    /// Binds authorization-relevant metadata without returning it in the protocol.
+    pub metadata: Sha256,
+}
+
+/// The version requested and the exact revision or upload found by that selection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadSelection {
+    pub selector: String,
+    pub rev: Option<Rev>,
+    pub srcmd5: Option<SrcMd5>,
+    pub upload: Option<SrcMd5>,
+}
+
+/// A source-dependent failure to release only after the accompanying read gate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandFailure {
+    pub status: u16,
+    pub body: ErrorBody,
+}
+
+/// A discovery phase, not an authorization decision.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Observed<T> {
+    pub read: Vec<ReadObservation>,
+    pub outcome: Result<T, CommandFailure>,
+}
+
+/// The target gate for a mutation whose discovery could not finish.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MutationTarget {
+    pub source: SourcePackage,
+    pub source_project_id: Option<i64>,
+    pub source_package_id: Option<i64>,
+    pub target: SourcePackage,
+    pub project_id: Option<i64>,
+    pub package_id: Option<i64>,
+    pub head: Option<Rev>,
+    pub upload: Option<SrcMd5>,
+    pub update_project_meta: bool,
+    pub new_project_noaccess: bool,
+    /// Binds the target's metadata and write conditions even on failure.
+    pub fingerprint: Sha256,
+}
+
+/// Read dependencies and, if known, the target of an unsuccessful discovery.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MutationDiscovery {
+    pub preview: Observed<MutationPreview>,
+    pub failed_target: Option<MutationTarget>,
 }
 
 /// Options for target-side copy.
@@ -36,6 +96,9 @@ pub struct BranchOptions {
     pub ignoredevel: bool,
     pub force: bool,
     pub noaccess: bool,
+    /// Instance policy for creating projects; never changes an existing project.
+    #[serde(default)]
+    pub protect_new_project: bool,
     pub missingok: bool,
     pub newinstance: bool,
     pub add_repositories: bool,
@@ -107,14 +170,15 @@ pub struct MutationPreview {
     pub head: Option<Rev>,
     pub upload: Option<SrcMd5>,
     pub update_project_meta: bool,
-    pub read: Vec<ServiceTarget>,
+    /// Whether this operation will create a project with access disabled.
+    pub new_project_noaccess: bool,
 }
 
 /// A staged, invisible mutation with its source service prerequisites.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PreparedMutation {
     pub fingerprint: Sha256,
-    pub read: Vec<ServiceTarget>,
+    pub read: Vec<ReadObservation>,
 }
 
 /// Audit fields and real names of a published source revision.
@@ -141,7 +205,7 @@ pub struct GuardedMutation {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiffPreview {
     pub fingerprint: Sha256,
-    pub read: Vec<ServiceTarget>,
+    pub read: Vec<ReadObservation>,
 }
 
 /// Initial diff discovery or rendering of the previously authorized versions.

@@ -1,5 +1,6 @@
 //! The source shard's service and worker endpoints for `obsr.storage.v1`.
 
+mod authorization;
 mod branch;
 pub mod collaboration;
 mod commit;

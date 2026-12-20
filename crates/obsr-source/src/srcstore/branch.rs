@@ -19,7 +19,7 @@ use obsr_model::types::{
 };
 use obsr_model::xml::attribute::Attribute;
 use obsr_storage_client::server::response::ApiError;
-use obsr_storage_client::v1::collaboration::{BranchOptions, SourcePackage};
+use obsr_storage_client::v1::collaboration::{BranchOptions, ReadObservation, SourcePackage};
 use sha2::{Digest, Sha256 as Hasher};
 use sqlx::PgTransaction;
 
@@ -76,6 +76,18 @@ pub struct BranchPlan {
 }
 
 impl BranchPlan {
+    pub(super) fn creates_protected_project(&self) -> bool {
+        self.projects
+            .iter()
+            .any(|project| project.name == self.target.project && project.row.is_none())
+            && self.project_meta.as_ref().is_some_and(|meta| {
+                meta.children
+                    .flags
+                    .iter()
+                    .any(|flag| flag.kind == FlagKind::Access && flag.state == FlagState::Disable)
+            })
+    }
+
     /// Fingerprints the selection and metadata for agreement within one server build.
     #[must_use]
     pub fn digest(&self) -> Sha256 {
@@ -112,8 +124,44 @@ pub async fn select(
     options: &BranchOptions,
     login: &Login,
 ) -> Result<BranchPlan, ApiError> {
-    check_package_name(options.source.package.as_str())?;
     let mut catalog = Catalog::new(tx);
+    let mut plan = select_inner(&mut catalog, options, login).await?;
+    plan.projects = catalog.projects;
+    plan.packages = catalog.packages;
+    Ok(plan)
+}
+
+/// Keeps the read path and any derived target when branch selection fails.
+#[derive(Default)]
+pub(super) struct Discovery {
+    pub(super) source: Option<SourcePackage>,
+    pub(super) target: Option<SourcePackage>,
+}
+
+pub(super) async fn select_observed(
+    tx: &mut PgTransaction<'_>,
+    options: &BranchOptions,
+    login: &Login,
+    read: &mut Vec<ReadObservation>,
+    discovery: &mut Discovery,
+) -> Result<BranchPlan, ApiError> {
+    let mut catalog = Catalog::new(tx);
+    let outcome = select_inner(&mut catalog, options, login).await;
+    catalog.read_observations(read);
+    *discovery = catalog.discovery;
+    outcome.map(|mut plan| {
+        plan.projects = catalog.projects;
+        plan.packages = catalog.packages;
+        plan
+    })
+}
+
+async fn select_inner(
+    catalog: &mut Catalog<'_, '_>,
+    options: &BranchOptions,
+    login: &Login,
+) -> Result<BranchPlan, ApiError> {
+    check_package_name(options.source.package.as_str())?;
     let requested = catalog.project(&options.source.project).await?;
     catalog.require_standard(requested)?;
     let selected = catalog.source(requested, options).await?;
@@ -122,6 +170,12 @@ pub async fn select(
         .and_then(|index| catalog.packages[index].meta.as_ref());
 
     let target = target_name(options, login, &selected, package_meta)?;
+    catalog.discovery.source = Some(selected.real.map_or_else(
+        || selected.logical.clone(),
+        |index| catalog.packages[index].name.clone(),
+    ));
+    catalog.discovery.target = Some(target.clone());
+    catalog.target_boundary = Some((catalog.projects.len(), catalog.packages.len()));
     let target_project = catalog.project(&target.project).await?;
     let target_exists = catalog.projects[target_project].row.is_some();
     if target_exists {
@@ -198,8 +252,8 @@ pub async fn select(
         missingok: selected.missingok,
         project_meta,
         package_meta,
-        projects: catalog.projects,
-        packages: catalog.packages,
+        projects: Vec::new(),
+        packages: Vec::new(),
     })
 }
 
@@ -219,6 +273,8 @@ struct Catalog<'tx, 'db> {
     project_ids: HashMap<ProjectName, usize>,
     package_ids: Vec<HashMap<PackageName, usize>>,
     read_updates: HashSet<usize>,
+    discovery: Discovery,
+    target_boundary: Option<(usize, usize)>,
 }
 
 impl<'tx, 'db> Catalog<'tx, 'db> {
@@ -230,7 +286,44 @@ impl<'tx, 'db> Catalog<'tx, 'db> {
             project_ids: HashMap::new(),
             package_ids: Vec::new(),
             read_updates: HashSet::new(),
+            discovery: Discovery::default(),
+            target_boundary: None,
         }
+    }
+
+    fn read_observations(&self, read: &mut Vec<ReadObservation>) {
+        use super::collaboration::hash;
+
+        // The target is authorized separately. Retain it here only if it was also
+        // consulted as part of source selection.
+        let (projects, packages) = self
+            .target_boundary
+            .unwrap_or((self.projects.len(), self.packages.len()));
+        read.extend(
+            self.projects[..projects]
+                .iter()
+                .map(|project| ReadObservation {
+                    project: project.name.clone(),
+                    package: None,
+                    project_id: project.row.as_ref().map(|row| row.id),
+                    package_id: None,
+                    shard: project.row.as_ref().map(|row| row.src_shard_id),
+                    selections: Vec::new(),
+                    metadata: hash(format_args!("{project:?}")),
+                }),
+        );
+        read.extend(self.packages[..packages].iter().map(|package| {
+            let project = &self.projects[self.project_ids[&package.name.project]];
+            ReadObservation {
+                project: package.name.project.clone(),
+                package: Some(package.name.package.clone()),
+                project_id: project.row.as_ref().map(|row| row.id),
+                package_id: package.row.as_ref().map(|row| row.id),
+                shard: project.row.as_ref().map(|row| row.src_shard_id),
+                selections: Vec::new(),
+                metadata: hash(format_args!("{project:?}{package:?}")),
+            }
+        }));
     }
 
     async fn project(&mut self, name: &ProjectName) -> Result<usize, ApiError> {
@@ -241,24 +334,23 @@ impl<'tx, 'db> Catalog<'tx, 'db> {
             .get_by_name(self.tx, name)
             .await
             .map_err(database_error)?;
-        let meta = match &row {
-            Some(project) => Some(
-                PgProjects
-                    .load_meta(self.tx, project.id)
-                    .await
-                    .map_err(database_error)?,
-            ),
-            None => None,
-        };
         let index = self.projects.len();
         self.project_ids.insert(name.clone(), index);
         self.package_ids.push(HashMap::new());
         self.projects.push(ObservedProject {
             name: name.clone(),
             row,
-            meta,
+            meta: None,
             update_project: None,
         });
+        if let Some(id) = self.projects[index].row.as_ref().map(|row| row.id) {
+            self.projects[index].meta = Some(
+                PgProjects
+                    .load_meta(self.tx, id)
+                    .await
+                    .map_err(database_error)?,
+            );
+        }
         Ok(index)
     }
 
@@ -277,15 +369,6 @@ impl<'tx, 'db> Catalog<'tx, 'db> {
                 .map_err(database_error)?,
             None => None,
         };
-        let meta = match &row {
-            Some(package) => Some(
-                PgPackages
-                    .load_meta(self.tx, package.id)
-                    .await
-                    .map_err(database_error)?,
-            ),
-            None => None,
-        };
         let index = self.packages.len();
         self.package_ids[project].insert(name.clone(), index);
         self.packages.push(ObservedPackage {
@@ -294,8 +377,16 @@ impl<'tx, 'db> Catalog<'tx, 'db> {
                 package: name.clone(),
             },
             row,
-            meta,
+            meta: None,
         });
+        if let Some(id) = self.packages[index].row.as_ref().map(|row| row.id) {
+            self.packages[index].meta = Some(
+                PgPackages
+                    .load_meta(self.tx, id)
+                    .await
+                    .map_err(database_error)?,
+            );
+        }
         Ok(index)
     }
 
@@ -634,7 +725,7 @@ fn new_project_meta(
         login: login.clone(),
         role: LocalRole::Maintainer,
     });
-    if options.noaccess {
+    if options.noaccess || options.protect_new_project {
         meta.children.flags.push(FlagSpec {
             kind: FlagKind::Access,
             state: FlagState::Disable,
@@ -1183,6 +1274,7 @@ mod tests {
             ignoredevel: false,
             force: false,
             noaccess: false,
+            protect_new_project: false,
             missingok: false,
             newinstance: false,
             add_repositories: false,

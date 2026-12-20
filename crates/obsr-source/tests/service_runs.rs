@@ -94,6 +94,7 @@ async fn ordinary_commit_fences_both_new_and_autocommitted_links() {
     let CommitPreview::Ready {
         authorization,
         fingerprint,
+        ..
     } = f.preview_commit(pkg, &first).await
     else {
         panic!("complete autocommit pair");

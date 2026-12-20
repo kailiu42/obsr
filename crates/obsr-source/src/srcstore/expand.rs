@@ -10,7 +10,7 @@ use obsr_model::types::{Md5, PackageName, ProjectName, SrcMd5};
 use obsr_model::xml::Link;
 use obsr_storage_client::server::auth::ServiceCaller;
 use obsr_storage_client::server::response::ApiError;
-use obsr_storage_client::v1::{ExpandRequest, ExpandResponse};
+use obsr_storage_client::v1::{ExpandRequest, ExpandResponse, LinkHop};
 
 use super::SrcstoreState;
 use super::routes::invalid_path;
@@ -78,6 +78,60 @@ pub(super) async fn expand_tree(
         .map(|(response, _)| response)
 }
 
+pub(super) async fn expand_observed(
+    state: &SrcstoreState,
+    project: &ProjectName,
+    package: &PackageName,
+    digest: &SrcMd5,
+    guards: &mut Guards,
+) -> Result<(ExpandResponse, Vec<TreeEntry>), ApiError> {
+    let node = resolve::root(state, project, package, digest).await?;
+    let mut resolved = resolve::snapshot_chain(state, node, None, guards).await?;
+    disable_draft_cache(&mut resolved);
+    finish(state, digest.clone(), resolved).await
+}
+
+pub(super) struct ObservedDraft {
+    pub(super) hops: Vec<LinkHop>,
+    pub(super) expanded: Option<(SrcMd5, Vec<TreeEntry>)>,
+}
+
+pub(super) async fn observe_draft(
+    state: &SrcstoreState,
+    project: &ProjectName,
+    package: &PackageName,
+    entries: &[TreeEntry],
+    guards: &mut Guards,
+    materialize: bool,
+) -> Result<ObservedDraft, ApiError> {
+    let digest = crate::manifest::tree_digest(entries);
+    // Do not cache the candidate in the package while authorization or apply
+    // may still fail. The caller registers the resulting tree in its write transaction.
+    let mut resolved =
+        resolve::draft_chain(state, project, package, None, &digest, entries, guards).await?;
+    if materialize {
+        disable_draft_cache(&mut resolved);
+        let (result, files) = finish(state, digest, resolved).await?;
+        Ok(ObservedDraft {
+            hops: result.hops,
+            expanded: result.verifymd5.map(|_| (result.xsrcmd5, files)),
+        })
+    } else {
+        Ok(ObservedDraft {
+            hops: resolved.hops,
+            expanded: None,
+        })
+    }
+}
+
+fn disable_draft_cache(resolved: &mut resolve::Resolution) {
+    if let resolve::Outcome::Ready(chain) = &mut resolved.outcome {
+        for link in &mut chain.links {
+            link.local.id = None;
+        }
+    }
+}
+
 /// Computes the exact pre-service linked tree before the draft revision is inserted.
 pub(super) async fn expand_service_draft(
     state: &SrcstoreState,
@@ -109,12 +163,11 @@ pub(super) async fn expand_unregistered_draft(
     package: &PackageName,
     srcmd5: &SrcMd5,
     entries: &[TreeEntry],
-) -> Result<(ExpandResponse, Vec<TreeEntry>, Guards), ApiError> {
-    let mut guards = Guards::default();
+    guards: &mut Guards,
+) -> Result<(ExpandResponse, Vec<TreeEntry>), ApiError> {
     let resolved =
-        resolve::draft_chain(state, project, package, None, srcmd5, entries, &mut guards).await?;
-    let (response, entries) = finish(state, srcmd5.clone(), resolved).await?;
-    Ok((response, entries, guards))
+        resolve::draft_chain(state, project, package, None, srcmd5, entries, guards).await?;
+    finish(state, srcmd5.clone(), resolved).await
 }
 
 /// Reads a bounded service or link definition and verifies its stored content.

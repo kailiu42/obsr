@@ -485,7 +485,7 @@ async fn walk(
             };
             // A missing exact tree may be registered later without moving the
             // target head. Resolve it before computing cacheable work.
-            match load_branch_base(state, target_node.id, base).await? {
+            match load_branch_base(state, target_node.id, base, guards).await? {
                 Ok(entries) => Some(entries),
                 Err(error) => return Ok(Outcome::LinkError(error)),
             }
@@ -522,11 +522,13 @@ async fn load_branch_base(
     state: &SrcstoreState,
     target_id: Option<i64>,
     base: &SrcMd5,
+    guards: &mut Guards,
 ) -> Result<Result<Vec<TreeEntry>, String>, ApiError> {
     if base == &tree_digest(&[]) {
         return Ok(Ok(Vec::new()));
     }
     if let Some(target_id) = target_id {
+        guards.exact_tree(target_id, base);
         let mut conn = state.db().pool().acquire().await.map_err(database_error)?;
         if let Some(entries) = PgSources
             .get_tree(&mut conn, target_id, base)
@@ -538,11 +540,12 @@ async fn load_branch_base(
             }
             return Ok(Ok(entries));
         }
+        guards.missing_tree(target_id, base);
     }
     Ok(Err(format!("baserev {base} does not exist")))
 }
 
-async fn root(
+pub(super) async fn root(
     state: &SrcstoreState,
     project: &ProjectName,
     package: &PackageName,
@@ -688,6 +691,7 @@ pub(in crate::srcstore) async fn selected_node(
             return if input.revision.is_some() {
                 Err(corrupt_tree("revision points to a missing tree"))
             } else {
+                guards.missing_tree(id, &srcmd5);
                 Ok(None)
             };
         };
