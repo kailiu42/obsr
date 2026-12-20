@@ -10,8 +10,8 @@ use axum::{
 use obsr_backend::source::{
     CommitOptions, ServiceAccess, SourceErrorKind, SourceFuture, SourceServiceError,
     collaboration::{
-        BranchOptions, BranchResult, CollaborationAccess, CopyOptions, DiffOptions,
-        MutationPreview, ReadObservation, SourceDiff, SourcePackage,
+        BranchOptions, BranchResult, CollaborationAccess, CollaborationCandidate, CopyOptions,
+        DiffOptions, MutationPreview, ReadObservation, SourceDiff, SourcePackage,
     },
 };
 use obsr_db::source::{
@@ -34,7 +34,7 @@ use crate::{
     auth::Principal,
     authz::{Denial, LockMode, Subject},
     error::ApiError,
-    routes::files::revision::committed_response,
+    routes::files::{revision::committed_response, special},
     source::{
         invalid,
         services::{self, Access},
@@ -514,6 +514,17 @@ impl CollaborationAccess for MutationAccess<'_> {
             protection.target = Some(target);
             protection.check()
         })
+    }
+
+    fn check_candidate<'a>(
+        &'a self,
+        candidate: &'a CollaborationCandidate<'_>,
+    ) -> SourceFuture<'a, ()> {
+        Box::pin(special::authorize_collaboration_candidate(
+            self.state,
+            self.subject,
+            candidate,
+        ))
     }
 }
 
