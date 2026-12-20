@@ -1,5 +1,5 @@
-<directory name="chain" rev="2" vrev="2" srcmd5="0fdf7973c71e19c5d9cbb38a3b5f89ff">
-  <serviceinfo code="succeeded" xsrcmd5="c31f2b0b28d4c10e240e51ad91a0ce2b"/>
-  <entry name="_service" md5="8f62d2d5f9d2c2d3a2564924889c13eb" size="959" mtime="1797302818"/>
-  <entry name="chain.spec" md5="c1b3d8b6a2d854519d7ea51f4a7e1608" size="202" mtime="1797302678"/>
+<directory name="chain" rev="2" vrev="2" srcmd5="f32a5b627517b96f19cb92d34aa221c3">
+  <serviceinfo code="succeeded" xsrcmd5="cbdbb50e59559c7bdeedc27e88ff9e8a"/>
+  <entry name="_service" md5="8f62d2d5f9d2c2d3a2564924889c13eb" size="959" mtime="1797771231"/>
+  <entry name="chain.spec" md5="b1d16fdc9de54cdd1cf1c2175838d2da" size="327" mtime="1797771231"/>
 </directory>

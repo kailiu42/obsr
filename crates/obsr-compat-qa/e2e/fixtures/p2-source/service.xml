@@ -1,0 +1,21 @@
+<services>
+  <service name="download_files"/>
+  <service name="verify_file">
+    <param name="file">_service:download_files:service-input.tar</param>
+    <param name="verifier">sha256</param>
+    <param name="checksum">a6592db98fa8c93071258cdb3ffd1e48d7752c557ae93f8e454400f064595a87</param>
+  </service>
+  <service name="recompress">
+    <param name="file">_service:download_files:service-input.tar</param>
+    <param name="compression">gz</param>
+    <param name="keep">enable</param>
+  </service>
+  <service name="extract_file">
+    <param name="archive">_service:recompress:download_files:service-input.tar.gz</param>
+    <param name="files">q0/payload.txt</param>
+  </service>
+  <service name="set_version">
+    <param name="file">obsr-e2e-p2-marker.spec</param>
+    <param name="version">@VERSION@</param>
+  </service>
+</services>

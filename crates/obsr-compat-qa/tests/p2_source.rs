@@ -20,11 +20,11 @@ fn check(root: &Path, suite: &str, diagnostic: Option<&str>) -> Result<()> {
         .args(["check-recordings", "--recordings", ".", "--suite", suite])
         .output()?;
     let report = String::from_utf8(output.stdout)?;
+    let stderr = String::from_utf8(output.stderr)?;
     ensure!(
         output.status.success() == diagnostic.is_none()
-            && diagnostic.is_none_or(|text| report.contains(text)),
-        "expected {diagnostic:?}: {report}\n{}",
-        String::from_utf8_lossy(&output.stderr)
+            && diagnostic.is_none_or(|text| report.contains(text) || stderr.contains(text)),
+        "expected {diagnostic:?}: {report}\n{stderr}"
     );
     Ok(())
 }
@@ -42,6 +42,34 @@ fn copy_recording(suite: &str) -> Result<tempfile::TempDir> {
     }
     check(temp.path(), suite, None)?;
     Ok(temp)
+}
+
+#[test]
+fn worker_status_requires_both_source_service_heartbeats() -> Result<()> {
+    let suite = "p1/breaking";
+    let temp = copy_recording(suite)?;
+    let copy = temp.path().join(suite);
+    let path = copy.join("manifest.json");
+    let pristine = fs::read(&path)?;
+    let file = copy.join("011-workers.body.xml");
+    let body = fs::read_to_string(&file)?;
+    let document = roxmltree::Document::parse(&body)?;
+    for daemon in ["service", "servicedispatch"] {
+        let mut updated = body.clone();
+        let node = document
+            .descendants()
+            .find(|node| node.has_tag_name("daemon") && node.attribute("type") == Some(daemon))
+            .with_context(|| format!("missing fixture heartbeat {daemon}"))?;
+        updated.replace_range(node.range(), "");
+        let mut manifest: Value = serde_json::from_slice(&pristine)?;
+        let step = &mut manifest["steps"][10];
+        step["size"] = json!(updated.len());
+        step["md5"] = json!(checksum::lowercase_hex(&Md5::digest(updated.as_bytes())));
+        fs::write(&file, updated)?;
+        fs::write(&path, serde_json::to_vec(&manifest)?)?;
+        check(temp.path(), suite, Some("recording does not satisfy until"))?;
+    }
+    Ok(())
 }
 
 #[test]

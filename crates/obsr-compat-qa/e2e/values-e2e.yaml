@@ -6,6 +6,12 @@ api:
         obsr-ci: obsr-e2e
 
 webui:
+  # env.sh enables the build host's Web UI for the opt-in P2 deployment.
+  enabled: false
+
+# P2 takes the prepared sandbox and transfer/proxy configuration from a
+# separate values file. Do not attest to node or network isolation here.
+serviceRunner:
   enabled: false
 
 dispatcher:

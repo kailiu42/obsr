@@ -43,7 +43,7 @@ impl Run {
         Ok(())
     }
 
-    fn osc_command(&self) -> Command {
+    pub(super) fn osc_command(&self) -> Command {
         let mut cmd = Command::new(&self.osc);
         cmd.arg("--config")
             .arg(self.private.join("obsr.oscrc"))
@@ -52,7 +52,7 @@ impl Run {
         cmd
     }
 
-    fn python_command(&self) -> Command {
+    pub(super) fn python_command(&self) -> Command {
         let mut cmd = Command::new(&self.python_osc);
         cmd.arg("--config").arg(self.private.join("python.oscrc"));
         cmd

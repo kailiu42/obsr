@@ -6,6 +6,7 @@ mod debian;
 mod exec;
 mod obs;
 mod osc;
+mod p2_source;
 mod pending;
 mod publish;
 mod report;
@@ -68,12 +69,20 @@ enum Scenario {
     Rpm,
     Arch,
     Debian,
+    #[value(skip)]
+    P2Source,
 }
 
 #[derive(clap::Args)]
 pub(crate) struct Args {
     #[arg(long, value_enum, default_value = "rpm")]
     scenario: Scenario,
+    /// Run the source-service, CLI, BFF and release acceptance suite on disposable kind.
+    #[arg(long)]
+    p2_source: bool,
+    /// Override the public HTTPS archive URL used by the RPM source fixture.
+    #[arg(long, requires = "p2_source")]
+    p2_source_url: Option<String>,
     #[arg(long)]
     api: String,
     /// Public repository root to set on the disposable instance.
@@ -115,6 +124,7 @@ struct Run {
     engine: String,
     osc: PathBuf,
     python_osc: PathBuf,
+    p2_source_url: Option<Url>,
     client: Client,
     token: String,
     admin_token: String,
@@ -123,6 +133,26 @@ struct Run {
     step: &'static str,
     poll: Duration,
     build_timeout: Duration,
+}
+
+fn source_archive(p2_source: bool, requested: Option<&str>) -> Result<Option<Url>> {
+    if !p2_source {
+        return Ok(None);
+    }
+    let fixture = include_str!("../../scenarios/p2-source/data/services/chain.spec");
+    let url = requested
+        .or_else(|| {
+            fixture
+                .lines()
+                .find_map(|line| line.strip_prefix("Source0: "))
+        })
+        .context("P2 Source0 fixture URL is absent")?;
+    let url = http::credential_url(url)?;
+    ensure!(
+        url.scheme() == "https",
+        "P2 source fixture requires a plain HTTPS URL"
+    );
+    Ok(Some(url))
 }
 
 // Preserve PATH lookup for bare names, but resolve relative binaries before chdir.
@@ -148,13 +178,22 @@ pub(crate) async fn execute(
 
 async fn run(args: Args, root: PathBuf, artifacts: PathBuf) -> Result<ExitCode> {
     let root = root.canonicalize()?;
-    let pending = match args.scenario {
+    let scenario = if args.p2_source {
+        ensure!(
+            matches!(args.scenario, Scenario::Rpm),
+            "--p2-source is an RPM acceptance scenario"
+        );
+        Scenario::P2Source
+    } else {
+        args.scenario
+    };
+    let pending = match scenario {
         Scenario::Rpm => pending::load(
             &args
                 .pending
                 .unwrap_or_else(|| root.join("e2e/pending.toml")),
         )?,
-        scenario @ (Scenario::Arch | Scenario::Debian) => {
+        scenario @ (Scenario::Arch | Scenario::Debian | Scenario::P2Source) => {
             ensure!(
                 args.pending.is_none(),
                 "--pending is forbidden for {scenario:?}"
@@ -166,13 +205,14 @@ async fn run(args: Args, root: PathBuf, artifacts: PathBuf) -> Result<ExitCode> 
     let api = http::credential_url(&args.api)?;
     let download_url = http::credential_url(&args.download_url)?;
     let token_url = http::credential_url(&args.token_url)?;
-    if !matches!(args.scenario, Scenario::Rpm) {
+    let p2_source_url = source_archive(args.p2_source, args.p2_source_url.as_deref())?;
+    if !matches!(scenario, Scenario::Rpm) {
         ensure!(
             [&api, &download_url, &token_url]
                 .iter()
                 .all(|url| url.scheme() == "https"),
             "{:?} requires HTTPS for all endpoints",
-            args.scenario
+            scenario
         );
     }
     let ca = args.ca.map(fs::canonicalize).transpose()?;
@@ -200,6 +240,7 @@ async fn run(args: Args, root: PathBuf, artifacts: PathBuf) -> Result<ExitCode> 
         engine: args.engine,
         osc: program(args.osc)?,
         python_osc: program(args.python_osc)?,
+        p2_source_url,
         client,
         token: String::new(),
         admin_token: String::new(),
@@ -210,7 +251,7 @@ async fn run(args: Args, root: PathBuf, artifacts: PathBuf) -> Result<ExitCode> 
         build_timeout: Duration::from_secs(args.build_timeout_secs),
         cache: std::path::absolute(args.cache)?,
     };
-    run.execute(args.scenario, &pending).await
+    run.execute(scenario, &pending).await
 }
 
 #[cfg(test)]
@@ -233,6 +274,7 @@ mod tests {
             engine: String::new(),
             osc: PathBuf::new(),
             python_osc: PathBuf::new(),
+            p2_source_url: None,
             client: Client::new(),
             token: "token-value".into(),
             admin_token: "admin-token-value".into(),

@@ -154,6 +154,7 @@ name = "configured-target-first-source"
 identity = "alice"
 request = { method = "GET", path = "/source/home:alice:q0-token-release-target/observed/payload" }
 expect = { status = 200, body_md5 = "fd990b2d963d2c066c3aa7069686bde7" }
+headers = ["x-opensuse-errorcode"]
 body = { kind = "bytes" }
 
 [[steps]]
@@ -179,6 +180,7 @@ name = "unconfigured-target-received-source"
 identity = "alice"
 request = { method = "GET", path = "/source/home:alice:q0-token-release-unconfigured/observed/payload" }
 expect = { status = 200, body_md5 = "2ae10ed141f3221bab05eb2ad3bc7f38" }
+headers = ["x-opensuse-errorcode"]
 body = { kind = "bytes" }
 
 [[steps]]
@@ -187,6 +189,7 @@ name = "unselected-configured-target-unchanged"
 identity = "alice"
 request = { method = "GET", path = "/source/home:alice:q0-token-release-target/observed/payload" }
 expect = { status = 200, body_md5 = "fd990b2d963d2c066c3aa7069686bde7" }
+headers = ["x-opensuse-errorcode"]
 body = { kind = "bytes" }
 
 [[steps]]
@@ -204,6 +207,7 @@ name = "configured-target-received-second-source"
 identity = "alice"
 request = { method = "GET", path = "/source/home:alice:q0-token-release-target/observed/payload" }
 expect = { status = 200, body_md5 = "2ae10ed141f3221bab05eb2ad3bc7f38" }
+headers = ["x-opensuse-errorcode"]
 body = { kind = "bytes" }
 
 [[teardown]]

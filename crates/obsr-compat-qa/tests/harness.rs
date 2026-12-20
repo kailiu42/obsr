@@ -850,6 +850,39 @@ body = { kind = "xml" }
 "#;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn diff_runs_and_cleans_up_the_right_side_after_left_setup_failure() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let basic = Endpoint::new(false);
+    let bearer = Endpoint::new(true);
+    let basic_url = spawn(&basic).await?;
+    let bearer_url = spawn(&bearer).await?;
+    make_config(root, &basic_url, &bearer_url)?;
+    fs::write(
+        root.join("scenarios/smoke/example.toml"),
+        SUITE
+            .replace(
+                r#"method = "PUT", path = "/setup""#,
+                r#"method = "GET", path = "/auth""#,
+            )
+            .replacen("status = 204", "status = 200", 1),
+    )?;
+
+    let output = cli(
+        root,
+        &[
+            "diff", "--left", "bearer", "--right", "basic", "--suite", "smoke",
+        ],
+        2,
+    )?;
+    let output = String::from_utf8(output.stdout)?;
+    assert!(output.contains("left target execution"), "{output}");
+    assert_eq!(bearer.teardowns.load(Ordering::Relaxed), 1);
+    assert_eq!(basic.teardowns.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn login_rewrites_preserve_shared_prose_in_replay_and_diff() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();

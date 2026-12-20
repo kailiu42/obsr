@@ -90,7 +90,6 @@ services:
   backend:
     logging: { driver: "none" }
     volumes:
-      - "$oracle_scripts/../scenarios/p2-source/data/services:/service-input:ro"
       - "$oracle_dir/build-pkg-arch:/obs/src/backend/build/build-pkg-arch:ro"
   worker:
     logging: { driver: "none" }
