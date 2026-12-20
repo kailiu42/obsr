@@ -11,6 +11,7 @@ import select
 import stat
 import struct
 import sys
+import tempfile
 import time
 
 
@@ -73,15 +74,20 @@ def commit_events(events):
     )
 
 
-def start_inotify(directory_fd, staging_fd):
+def start_inotify(directory_fd, staging_fd, startup_step):
     libc = ctypes.CDLL(None, use_errno=True)
     libc.inotify_init1.argtypes = (ctypes.c_int,)
     libc.inotify_init1.restype = ctypes.c_int
     libc.inotify_add_watch.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32)
     libc.inotify_add_watch.restype = ctypes.c_int
-    fd = libc.inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
-    if fd < 0:
-        raise OSError(ctypes.get_errno(), "inotify_init1")
+
+    def init():
+        fd = libc.inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
+        if fd < 0:
+            raise OSError(ctypes.get_errno(), "inotify_init1")
+        return fd
+
+    fd = startup_step("initialize inotify", "queue", init)
 
     def add(directory, mask):
         # Watch the pinned directory, not a second resolution of the caller's path.
@@ -91,9 +97,10 @@ def start_inotify(directory_fd, staging_fd):
         return wd
 
     try:
-        destination = add(directory_fd, WATCH_MASK)
-        source = destination if staging_fd is None else add(
-            staging_fd, IN_MOVED_FROM | IN_DELETE_SELF | IN_MOVE_SELF | IN_ONLYDIR
+        destination = startup_step("register inotify", "target", add, directory_fd, WATCH_MASK)
+        source = destination if staging_fd is None else startup_step(
+            "register inotify", "staging", add, staging_fd,
+            IN_MOVED_FROM | IN_DELETE_SELF | IN_MOVE_SELF | IN_ONLYDIR,
         )
     except OSError:
         os.close(fd)
@@ -160,7 +167,7 @@ class Snapshot:
 
 
 class Watcher:
-    def __init__(self, directory, side, output, timeout):
+    def __init__(self, directory, side, output, timeout, writer_identities=None):
         self.directory = Path(directory).absolute()
         self.output = Path(output).absolute()
         self.expected = (SOLV, MARKER) if side == "obsr" else (SOLV,)
@@ -168,6 +175,9 @@ class Watcher:
         # volume root's .tmp, relative to build/<repository>/<arch>.
         self.staging = self.directory.parents[2] / ".tmp" if side == "obsr" else self.directory
         self.timeout = timeout
+        self.writer_identities = writer_identities
+        self.mount = {}
+        self.startup_at = None
         self.dir_fd = self.staging_fd = self.inotify_fd = None
         self.dest_wd = self.source_wd = None
         self.identity = self.source_identity = None
@@ -189,25 +199,78 @@ class Watcher:
             if fd is not None:
                 os.close(fd)
 
-    def start(self):
-        self.dir_fd = os.open(self.directory, DIRECTORY_FLAGS)
-        self.identity = directory_identity(self.dir_fd)
-        if self.staging != self.directory:
-            self.staging_fd = os.open(self.staging, DIRECTORY_FLAGS)
-            self.source_identity = directory_identity(self.staging_fd)
-        self.inotify_fd, self.dest_wd, self.source_wd = start_inotify(
-            self.dir_fd, self.staging_fd
+    def startup_step(self, operation, role, action, *args, **kwargs):
+        self.startup_at = {"operation": operation, "role": role}
+        result = action(*args, **kwargs)
+        self.startup_at = None
+        return result
+
+    def verify_mount(self, role, fd, identity, expected, mount_id):
+        info = os.fstat(fd)
+        readonly = bool(os.fstatvfs(fd).f_flag & os.ST_RDONLY)
+        self.mount[role] = {
+            **identity, "readonly": readonly, "uid": info.st_uid, "gid": info.st_gid,
+            "mode": oct(stat.S_IMODE(info.st_mode)), "writer_identity": expected,
+        }
+        if f"{identity['dev']}:{identity['ino']}" != expected:
+            raise WatchError(f"{role} device/inode differs from the writer's directory")
+        if not readonly or identity["mnt_id"] != mount_id:
+            raise WatchError(f"{role} is not on the read-only PVC mount")
+
+    def verify_obsr_mount(self):
+        root_expected, target_expected, staging_expected = self.writer_identities
+        fd = self.startup_step(
+            "open directory", "pvc", os.open, self.directory.parents[2],
+            DIRECTORY_FLAGS | os.O_NOFOLLOW,
         )
+        try:
+            root = self.startup_step("identify directory", "pvc", directory_identity, fd)
+            for role, handle, identity, expected in (
+                ("pvc", fd, root, root_expected),
+                ("target", self.dir_fd, self.identity, target_expected),
+                ("staging", self.staging_fd, self.source_identity, staging_expected),
+            ):
+                self.startup_step(
+                    "verify read-only mount", role, self.verify_mount,
+                    role, handle, identity, expected, root["mnt_id"],
+                )
+        finally:
+            os.close(fd)
+
+    def prepare_report(self):
         self.output.mkdir(parents=True, exist_ok=True)
-        self.empty_full()
-        if self.open_snapshot(self.last, SOLV, optional=True):
-            self.last[SOLV].save(self.output / "baseline.solv")
-        if self.open_snapshot(self.last, MARKER, optional=True):
-            self.last[MARKER].read_marker()
-        self.empty_full()
-        self.validate_snapshots(self.last)
-        self.checkpoint(self.deadline())
-        return {"directory": self.identity, "baseline": self.describe(self.last)}
+        with tempfile.TemporaryFile(dir=self.output):
+            pass
+
+    def start(self):
+        startup = self.startup_step
+        flags = DIRECTORY_FLAGS | os.O_NOFOLLOW
+        self.dir_fd = startup("open directory", "target", os.open, self.directory, flags)
+        self.identity = startup("identify directory", "target", directory_identity, self.dir_fd)
+        if self.staging != self.directory:
+            self.staging_fd = startup("open directory", "staging", os.open, self.staging, flags)
+            self.source_identity = startup(
+                "identify directory", "staging", directory_identity, self.staging_fd
+            )
+        if self.writer_identities is not None:
+            self.verify_obsr_mount()
+        self.inotify_fd, self.dest_wd, self.source_wd = start_inotify(
+            self.dir_fd, self.staging_fd, startup
+        )
+        startup("prepare report", "report", self.prepare_report)
+        startup("read baseline", FULL, self.empty_full)
+        if startup("open baseline", SOLV, self.open_snapshot, self.last, SOLV, optional=True):
+            startup("save baseline", "report", self.last[SOLV].save, self.output / "baseline.solv")
+        if startup("open baseline", MARKER, self.open_snapshot, self.last, MARKER, optional=True):
+            startup("read baseline", MARKER, self.last[MARKER].read_marker)
+        startup("read baseline", FULL, self.empty_full)
+        startup("validate baseline", "target", self.validate_snapshots, self.last)
+        startup("check events", "queue", self.checkpoint, self.deadline())
+        return {
+            "directory": self.identity, "staging_directory": self.source_identity,
+            "mount": self.mount, "observer": {"uid": os.geteuid(), "gid": os.getegid()},
+            "baseline": self.describe(self.last),
+        }
 
     def empty_full(self):
         try:
@@ -449,17 +512,9 @@ def emit(ok, command, **details):
     print(json.dumps({"ok": ok, "command": command, "time": clock(), **details}), flush=True)
 
 
-def main(args):
-    watcher = None
+def observe(watcher):
     command = "startup"
     try:
-        if len(args) != 4 or args[1] not in ("upstream", "obsr"):
-            raise WatchError("usage: arch-watch.py DIRECTORY (upstream|obsr) OUTPUT TIMEOUT_SECONDS")
-        directory, side, output, timeout = args
-        timeout = float(timeout)
-        if not math.isfinite(timeout) or timeout <= 0:
-            raise WatchError("TIMEOUT_SECONDS must be finite and positive")
-        watcher = Watcher(directory, side, output, timeout)
         emit(True, command, **watcher.start())
         commands = {
             "begin": watcher.begin,
@@ -478,12 +533,35 @@ def main(args):
         command = "eof"
         raise WatchError("stdin closed before stop")
     except (OSError, ValueError, WatchError) as error:
-        evidence = watcher.failure() if watcher is not None else {"events": []}
-        emit(False, command, error=str(error), **evidence)
+        evidence = watcher.failure()
+        message = str(error)
+        if (at := watcher.startup_at) is not None:
+            message = f"{at['operation']} ({at['role']}): {message}"
+            evidence.update(
+                startup=at, errno=getattr(error, "errno", None), mount=watcher.mount,
+                observer={"uid": os.geteuid(), "gid": os.getegid()},
+            )
+        emit(False, command, error=message, **evidence)
         return 1
     finally:
-        if watcher is not None:
-            watcher.close()
+        watcher.close()
+
+
+def main(args):
+    try:
+        if len(args) < 2 or (len(args), args[1]) not in ((4, "upstream"), (7, "obsr")):
+            raise WatchError(
+                "usage: arch-watch.py DIRECTORY (upstream|obsr) OUTPUT TIMEOUT_SECONDS"
+                " [PVC_DEV:INO TARGET_DEV:INO STAGING_DEV:INO (required for obsr)]"
+            )
+        directory, side, output, timeout, *identities = args
+        timeout = float(timeout)
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise WatchError("TIMEOUT_SECONDS must be finite and positive")
+    except (ValueError, WatchError) as error:
+        emit(False, "startup", error=str(error), events=[])
+        return 1
+    return observe(Watcher(directory, side, output, timeout, identities or None))
 
 
 if __name__ == "__main__":

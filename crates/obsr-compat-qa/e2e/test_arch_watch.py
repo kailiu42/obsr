@@ -1,3 +1,4 @@
+import errno
 import hashlib
 import json
 from pathlib import Path
@@ -28,10 +29,24 @@ class ArchWatcherTest(unittest.TestCase):
         self.output = root / "output"
         self.side = "upstream"
 
-    def start(self, side="upstream", timeout=1):
+    def start(self, side="upstream", timeout=1, identities=None):
         self.side = side
+        if side == "obsr" and identities is None:
+            # Exercise the event protocol on a real local filesystem without
+            # requiring Docker; mount admission tests use the production CLI.
+            argv = [sys.executable, "-c", """
+import runpy
+import sys
+
+script, target, output, deadline = sys.argv[1:]
+watch = runpy.run_path(script)
+sys.exit(watch["observe"](watch["Watcher"](target, "obsr", output, float(deadline))))
+""", str(SCRIPT), str(self.arch), str(self.output), str(timeout)]
+        else:
+            argv = [sys.executable, str(SCRIPT), str(self.arch), side, str(self.output),
+                    str(timeout), *(identities or ())]
         self.child = subprocess.Popen(
-            [sys.executable, str(SCRIPT), str(self.arch), side, str(self.output), str(timeout)],
+            argv,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
             umask=0o077,
         )
@@ -178,6 +193,41 @@ class ArchWatcherTest(unittest.TestCase):
         full.mkdir()
         (full / "stale.pkg.tar.zst").write_bytes(b"old package")
         self.failed(self.start(), "nonempty baseline :full")
+
+    def test_missing_staging_is_distinct_from_report_failure(self):
+        self.staging.rmdir()
+        reply = self.start("obsr")
+        self.failed(reply, "open directory (staging)")
+        self.assertEqual(reply["errno"], errno.ENOENT)
+        self.assertFalse(self.output.exists())
+
+    def test_output_failure_is_attributed_to_report(self):
+        self.output.touch()
+        reply = self.start()
+        self.failed(reply, "prepare report (report)")
+        self.assertEqual(reply["errno"], errno.EEXIST)
+        self.assertIsNotNone(reply["directory"])
+
+    def writer_identities(self):
+        paths = self.arch.parents[2], self.arch, self.staging
+        stats = [path.stat() for path in paths]
+        return [f"{info.st_dev}:{info.st_ino}" for info in stats]
+
+    def test_obsr_rejects_wrong_volume_before_reading_baseline(self):
+        expected = self.writer_identities()
+        wrong_root = self.arch.parents[2].with_name("other-volume")
+        wrong_root.mkdir()
+        info = wrong_root.stat()
+        expected[0] = f"{info.st_dev}:{info.st_ino}"
+        reply = self.start("obsr", identities=expected)
+        self.failed(reply, "pvc device/inode differs from the writer")
+        self.assertFalse(self.output.exists())
+
+    def test_obsr_rejects_writable_mount_even_with_matching_identity(self):
+        reply = self.start("obsr", identities=self.writer_identities())
+        self.failed(reply, "pvc is not on the read-only PVC mount")
+        self.assertFalse(reply["mount"]["pvc"]["readonly"])
+        self.assertFalse(self.output.exists())
 
     def test_out_of_window_rename_is_not_attributed_to_next_step(self):
         self.assertTrue(self.start()["ok"])

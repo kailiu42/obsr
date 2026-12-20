@@ -20,6 +20,7 @@ use super::seed::{BUILD_PATH, LockedPackage};
 use crate::e2e::{Run, exec};
 
 const WATCH_SECONDS: u64 = 30;
+const PVC_ROOT: &str = "/pvc";
 
 #[derive(Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
 struct Identity {
@@ -101,16 +102,56 @@ fn compare(
 }
 
 #[derive(Debug, Deserialize)]
-struct Volume {
+struct UpstreamVolume {
     container: String,
     directory: PathBuf,
 }
 
 #[derive(Debug, Deserialize)]
+struct ObsrVolume {
+    volume: String,
+    subpath: String,
+    repository: u64,
+    root_identity: String,
+    target_identity: String,
+    staging_identity: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct Volumes {
     image: String,
-    upstream: Volume,
-    obsr: Volume,
+    upstream: UpstreamVolume,
+    obsr: ObsrVolume,
+}
+
+impl Volumes {
+    fn parse(discovery: &str) -> Result<Self> {
+        fn mount_name_byte(byte: u8) -> bool {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-')
+        }
+
+        let volumes: Self =
+            serde_json::from_str(discovery).context("invalid snapshot discovery")?;
+        // Keep discovery values literal in Docker's comma-separated mount options.
+        let name = volumes.obsr.volume.as_bytes();
+        ensure!(
+            name.first().is_some_and(u8::is_ascii_alphanumeric)
+                && name.iter().copied().all(mount_name_byte),
+            "invalid OBSR discovery volume name"
+        );
+        ensure!(
+            volumes.obsr.subpath.split('/').all(|component| {
+                !matches!(component, "" | "." | "..") && component.bytes().all(mount_name_byte)
+            }),
+            "invalid OBSR discovery volume subpath"
+        );
+        Ok(volumes)
+    }
+}
+
+enum WatchVolume<'a> {
+    Upstream(&'a UpstreamVolume),
+    Obsr(&'a ObsrVolume),
 }
 
 fn bind(command: &mut Command, source: &Path, target: &str) {
@@ -135,8 +176,7 @@ struct Watch {
 impl Watch {
     async fn start(
         run: &Run,
-        side: Side,
-        volume: &Volume,
+        volume: WatchVolume<'_>,
         image: &str,
         reports: PathBuf,
     ) -> Result<Self> {
@@ -152,11 +192,35 @@ impl Watch {
             "--network=none",
             "--read-only",
             "--cap-drop=ALL",
-            "--cap-add=SYS_PTRACE",
-            "--cap-add=DAC_OVERRIDE",
-            "--pid",
-            &format!("container:{}", volume.container),
         ]);
+        let (side, directory) = match volume {
+            WatchVolume::Upstream(volume) => {
+                command.args([
+                    "--cap-add=SYS_PTRACE",
+                    "--cap-add=DAC_OVERRIDE",
+                    "--pid",
+                    &format!("container:{}", volume.container),
+                ]);
+                (
+                    Side::Upstream,
+                    Path::new("/proc/1/root").join(volume.directory.strip_prefix("/")?),
+                )
+            }
+            WatchVolume::Obsr(volume) => {
+                command.args([
+                    "--cap-add=DAC_OVERRIDE",
+                    "--mount",
+                    &format!(
+                        "type=volume,source={},target={PVC_ROOT},volume-subpath={},readonly,volume-nocopy",
+                        volume.volume, volume.subpath
+                    ),
+                ]);
+                (
+                    Side::Obsr,
+                    PathBuf::from(format!("{PVC_ROOT}/build/{}/x86_64", volume.repository)),
+                )
+            }
+        };
         bind(
             &mut command,
             &run.root.join("e2e/arch-watch.py"),
@@ -171,8 +235,15 @@ impl Watch {
             "-B",
             "/watch.py",
         ]);
-        command.arg(Path::new("/proc/1/root").join(volume.directory.strip_prefix("/")?));
+        command.arg(directory);
         command.args([side.label(), "/report", &WATCH_SECONDS.to_string()]);
+        if let WatchVolume::Obsr(volume) = volume {
+            command.args([
+                &volume.root_identity,
+                &volume.target_identity,
+                &volume.staging_identity,
+            ]);
+        }
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -360,20 +431,24 @@ pub(super) async fn replay(
                 .arg(&run.engine),
         )
         .await?;
-    let volumes: Volumes = serde_json::from_str(&discovery)?;
+    let volumes = Volumes::parse(&discovery)?;
     let image = volumes.image.as_str();
     let mut upstream = Watch::start(
         run,
-        Side::Upstream,
-        &volumes.upstream,
+        WatchVolume::Upstream(&volumes.upstream),
         image,
         reports.join("upstream"),
     )
     .await
     .context("OBS volume observer")?;
-    let mut candidate = Watch::start(run, Side::Obsr, &volumes.obsr, image, reports.join("obsr"))
-        .await
-        .context("OBSR volume observer")?;
+    let mut candidate = Watch::start(
+        run,
+        WatchVolume::Obsr(&volumes.obsr),
+        image,
+        reports.join("obsr"),
+    )
+    .await
+    .context("OBSR volume observer")?;
     upstream.check_empty(run, image).await?;
     candidate.check_empty(run, image).await?;
 
@@ -404,6 +479,61 @@ pub(super) async fn replay(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn discovery(obsr: Value) -> String {
+        json!({
+            "image": "sha256:fixture",
+            "upstream": {"container": "backend", "directory": "/srv/obs/build"},
+            "obsr": obsr,
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn legacy_obsr_discovery_without_volume_proof_is_rejected() {
+        let legacy = discovery(json!({
+            "container": "kind-worker",
+            "directory": "/var/local/obsr/build/42/x86_64",
+        }));
+        assert!(
+            Volumes::parse(&legacy).is_err(),
+            "accepted OBSR discovery without volume proof"
+        );
+    }
+
+    #[test]
+    fn obsr_discovery_rejects_mount_option_injection_and_escaping_subpaths() -> Result<()> {
+        let proof = |volume: &str, subpath: &str| {
+            discovery(json!({
+                "volume": volume,
+                "subpath": subpath,
+                "repository": 42,
+                "root_identity": "1:10",
+                "target_identity": "1:11",
+                "staging_identity": "1:12",
+            }))
+        };
+        let name = "kind.vol-1_2";
+        let nested = "local-path/pvc-1";
+        Volumes::parse(&proof(name, nested))?;
+        for (volume, subpath) in [
+            ("", nested),
+            ("/var/lib/docker", nested),
+            ("kind,source=other", nested),
+            (name, ""),
+            (name, "/local-path/pvc-1"),
+            (name, "."),
+            (name, "local-path/../other-pvc"),
+            (name, "local-path//pvc-1"),
+            (name, "local-path/pvc-1,volume-subpath=other-pvc"),
+        ] {
+            assert!(
+                Volumes::parse(&proof(volume, subpath)).is_err(),
+                "accepted unsafe volume {volume:?} or subpath {subpath:?}"
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn membership_is_checked_against_the_locked_prefix() -> Result<()> {
