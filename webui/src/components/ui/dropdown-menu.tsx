@@ -36,7 +36,7 @@ function DropdownMenuContent({
     <MenuPrimitive.Portal>
       <MenuPrimitive.Positioner
         data-slot="dropdown-menu-positioner"
-        className="tw:isolate tw:z-50 tw:outline-none"
+        className="tw:isolate tw:z-(--layer-menu) tw:outline-none"
         align={align}
         alignOffset={alignOffset}
         side={side}

@@ -82,7 +82,7 @@ function SelectContent({
         align={align}
         alignOffset={alignOffset}
         alignItemWithTrigger={alignItemWithTrigger}
-        className="tw:isolate tw:z-50"
+        className="tw:isolate tw:z-(--layer-menu)"
       >
         <SelectPrimitive.Popup
           data-slot="select-content"

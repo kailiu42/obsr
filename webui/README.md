@@ -77,8 +77,10 @@ pnpm exec playwright install --with-deps chromium
 pnpm test:e2e
 ```
 
-Vitest uses MSW. Playwright starts a production preview on port 4173 with
-`security-headers.json` and intercepts API calls; neither requires an IdP.
+Vitest uses MSW. Mock Playwright tests serve the production build on port 4173
+with `security-headers.json`. They intercept API calls and do not require an
+IdP. The portal tests build into `dist-e2e` and use a separate preview on port
+4174, so the examples are not part of the production build.
 Playwright emulates `prefers-reduced-motion: reduce` so axe scans settled styles.
 For animation tests, override it with `test.use({ reducedMotion: "no-preference" })`.
 Run `pnpm licenses:notice` after building to generate the image notices.
