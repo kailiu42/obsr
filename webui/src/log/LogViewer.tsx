@@ -1,10 +1,21 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
+import {
+  ChevronDown,
+  ChevronUp,
+  Download,
+  ExternalLink,
+  Pause,
+  Play,
+} from "lucide-react";
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { Schema } from "../api/client";
 import { logUrl, type LogTarget } from "../api/queries/logs";
+import { getBuildStatus } from "../build/status";
+import { Button } from "../components/ui/button";
 import { logLine, maxLogErrors, type LogBuffer } from "./logBuffer";
 import { highlightLogLine } from "./logHighlight";
 import { useLiveLog } from "./useLiveLog";
+import "../build/build-workflow.css";
 
 const lineHeight = 22;
 type ErrorSelection = { generation: LogBuffer["generation"]; line: number };
@@ -108,39 +119,46 @@ export function LogViewer({
       : job.code
         ? `Build ${job.code}`
         : "Build status unavailable";
-
   return (
-    <div className="live-build-log">
-      <div className="page-actions">
-        <span>
-          <strong>Repository:</strong> {target.repository}
-        </span>
-        <span>
-          <strong>Architecture:</strong> {target.arch}
-        </span>
+    <div className="log-viewer">
+      <dl className="core-toolbar log-target">
+        <div>
+          <dt>Repository:</dt>
+          <dd>{target.repository}</dd>
+        </div>
+        <div>
+          <dt>Architecture:</dt>
+          <dd>{target.arch}</dd>
+        </div>
         {job.worker && (
-          <span>
-            <strong>Worker:</strong> {job.worker}
-          </span>
+          <div>
+            <dt>Worker:</dt>
+            <dd>{job.worker}</dd>
+          </div>
         )}
-      </div>
+      </dl>
       {mode !== "none" && (
-        <div className="page-actions log-actions">
+        <div className="core-toolbar log-actions">
           {updating && (
-            <button
+            <Button
               type="button"
-              className="btn btn-sm btn-secondary"
+              variant="secondary"
+              size="sm"
               onClick={() => {
                 if (!following) setSelection(null);
                 setFollowing(!following);
               }}
             >
+              {following ? (
+                <Pause aria-hidden="true" />
+              ) : (
+                <Play aria-hidden="true" />
+              )}
               {following ? "Pause" : "Follow"}
-            </button>
+            </Button>
           )}
           <label className="log-highlight-toggle">
             <input
-              className="form-check-input m-0"
               type="checkbox"
               checked={highlight}
               onChange={(event) => setHighlight(event.currentTarget.checked)}
@@ -152,41 +170,60 @@ export function LogViewer({
             role="group"
             aria-label="Jump to a build error"
           >
-            <button
+            <Button
               type="button"
-              className={`btn btn-sm btn-outline-secondary${previousError === undefined ? " disabled" : ""}`}
-              aria-disabled={previousError === undefined}
+              variant="outline"
+              className="build-action-outline"
+              size="sm"
+              disabled={previousError === undefined}
+              focusableWhenDisabled
               onClick={() => jumpToError(previousError)}
             >
+              <ChevronUp aria-hidden="true" />
               Previous error
-            </button>
-            <button
+            </Button>
+            <Button
               type="button"
-              className={`btn btn-sm btn-outline-secondary${nextError === undefined ? " disabled" : ""}`}
-              aria-disabled={nextError === undefined}
+              variant="outline"
+              className="build-action-outline"
+              size="sm"
+              disabled={nextError === undefined}
+              focusableWhenDisabled
               onClick={() => jumpToError(nextError)}
             >
+              <ChevronDown aria-hidden="true" />
               Next error
-            </button>
+            </Button>
           </div>
-          <a href={download} target="_blank" rel="noreferrer">
+          <a
+            className="core-link log-file-link"
+            href={download}
+            target="_blank"
+            rel="noreferrer"
+          >
+            <ExternalLink aria-hidden="true" />
             Raw log
           </a>
           <a
+            className="core-link log-file-link"
             href={download}
             download={`${target.package}-${target.repository}-${target.arch}.log`}
           >
+            <Download aria-hidden="true" />
             Download full log
           </a>
         </div>
       )}
       {buffer.truncated && (
-        <p>Earlier output is hidden. Download the full log to see it.</p>
+        <p className="core-muted">
+          Earlier output is hidden. Download the full log to see it.
+        </p>
       )}
       <div
-        className="log-status"
+        className="log-status build-status-tone"
         role="status"
         data-code={job.code ?? undefined}
+        data-tone={getBuildStatus(job.code ?? "").tone}
       >
         <strong>{status}</strong>
         {job.details && <span>{job.details}</span>}
@@ -198,10 +235,10 @@ export function LogViewer({
         )}
         {mode === "polling" && <span>Polling every 2 seconds</span>}
         {mode === "catching-up" && <span>Reading archived output</span>}
-        {error && <span>{error}</span>}
+        {error && <span className="log-stream-error">{error}</span>}
       </div>
       {mode === "none" ? (
-        <p>No build log is available for this target.</p>
+        <p className="core-muted">No build log is available for this target.</p>
       ) : (
         <div
           className="log-viewport"

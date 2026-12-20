@@ -1,4 +1,6 @@
+import { RefreshCw } from "lucide-react";
 import { useId } from "react";
+import { Button } from "../components/ui/button";
 import type { useResultsStream } from "./useResultsStream";
 
 export function ResultsHeading({
@@ -11,27 +13,39 @@ export function ResultsHeading({
     "refresh" | "isRefreshing" | "refreshFailed"
   >;
 }) {
-  const pending = useId();
+  const feedback = useId();
   return (
-    <div className="build-results-heading page-actions mb-2">
-      <h2 className="mb-0">{title}</h2>
-      <button
-        type="button"
-        className={`btn btn-sm btn-outline-secondary${isRefreshing ? " disabled" : ""}`}
-        aria-disabled={isRefreshing}
-        aria-describedby={isRefreshing ? pending : undefined}
-        onClick={() => {
-          if (!isRefreshing) refresh();
-        }}
+    <div>
+      <header className="core-header build-results-heading">
+        <h2>{title}</h2>
+        <Button
+          type="button"
+          variant="outline"
+          className="build-action-outline"
+          size="sm"
+          disabled={isRefreshing}
+          focusableWhenDisabled
+          aria-describedby={
+            isRefreshing || refreshFailed ? feedback : undefined
+          }
+          onClick={() => {
+            if (!isRefreshing) refresh();
+          }}
+        >
+          <RefreshCw aria-hidden="true" />
+          Refresh
+        </Button>
+      </header>
+      <p
+        id={feedback}
+        role="status"
+        className={`build-refresh-state ${!isRefreshing && refreshFailed ? "core-error" : "core-muted"}`}
       >
-        Refresh
-      </button>
-      {isRefreshing && <span id={pending}>Refreshing…</span>}
-      <span role="status">
-        {!isRefreshing &&
-          refreshFailed &&
-          "Could not refresh build results. Select Refresh to try again."}
-      </span>
+        {isRefreshing
+          ? "Refreshing…"
+          : refreshFailed &&
+            "Could not refresh build results. Select Refresh to try again."}
+      </p>
     </div>
   );
 }

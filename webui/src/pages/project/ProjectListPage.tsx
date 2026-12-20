@@ -1,10 +1,14 @@
 import { useInfiniteQuery } from "@tanstack/react-query";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
-import { useEffect, useMemo, useState } from "react";
+import { FolderPlus, Search } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { Schema } from "../../api/client";
 import { projectsOptions } from "../../api/queries/projects";
 import { useSession } from "../../auth";
+import { Button, buttonVariants } from "../../components/ui/button";
+import { Input } from "../../components/ui/input";
 import { VirtualTable } from "../../components/VirtualTable";
+import { useCreationReturnFocus } from "../CreationDialog";
 import { PageHeading } from "../PageHeading";
 import {
   parseProjectListAll,
@@ -19,7 +23,11 @@ const columns = [
   {
     header: "Project",
     cell: ({ name }: ProjectItem) => (
-      <Link to="/project/show/$project" params={{ project: name }}>
+      <Link
+        className="core-link"
+        to="/project/show/$project"
+        params={{ project: name }}
+      >
         {name}
       </Link>
     ),
@@ -36,6 +44,8 @@ export function ProjectListPage() {
   const [q, setQuery] = useState("");
   const [preferredAll, setPreferredAll] = useState(readProjectListPreference);
   const all = explicitAll ?? preferredAll;
+  const root = useRef<HTMLDivElement>(null);
+  useCreationReturnFocus(root, "list");
   useEffect(() => {
     if (search.trim() === q) return;
     const timer = setTimeout(() => setQuery(search.trim()), 250);
@@ -52,85 +62,100 @@ export function ProjectListPage() {
   if (projects.isError && !projects.data) throw projects.error;
 
   return (
-    <>
-      <PageHeading title="Public Projects" />
-      {session?.user && (
-        <div className="page-actions mb-3">
-          <Link className="btn btn-primary" to="/project/new">
+    <div className="core-page core-browse" ref={root}>
+      <header className="core-header">
+        <PageHeading title="Public Projects" />
+        {session?.user && (
+          <Link
+            className={buttonVariants({ className: "core-primary-link" })}
+            data-slot="button"
+            data-create-trigger="project"
+            to="/project/new"
+            state={{ creationProjectListAll: searchParams.all }}
+          >
+            <FolderPlus aria-hidden="true" />
             Create Project
           </Link>
-        </div>
-      )}
-      <search>
-        <form
-          className="page-actions mb-3"
-          onSubmit={(event) => {
-            event.preventDefault();
-            setQuery(search.trim());
-          }}
-        >
-          <label htmlFor="project-search">Search projects</label>
-          <input
-            id="project-search"
-            type="search"
-            className="form-control browse-filter"
-            value={search}
-            onChange={(event) => setSearch(event.target.value)}
-          />
-          <button className="btn btn-primary" type="submit">
-            Search
-          </button>
-          <div className="form-check">
-            <input
-              className="form-check-input"
-              id="show-all"
-              type="checkbox"
-              checked={all}
-              onChange={(event) => {
-                const checked = event.target.checked;
-                setQuery(search.trim());
-                setPreferredAll(checked);
-                writeProjectListPreference(checked);
-                if (explicitAll !== undefined) {
-                  void navigate({
-                    search: (previous) => ({ ...previous, all: checked }),
-                    replace: true,
-                    resetScroll: false,
-                  });
-                }
-              }}
+        )}
+      </header>
+      <div className="core-panel browse-panel">
+        <search className="browse-panel-head">
+          <form
+            className="core-toolbar"
+            onSubmit={(event) => {
+              event.preventDefault();
+              setQuery(search.trim());
+            }}
+          >
+            <label htmlFor="project-search">Search projects</label>
+            <Input
+              id="project-search"
+              type="search"
+              className="browse-filter"
+              value={search}
+              onChange={(event) => setSearch(event.target.value)}
+              data-create-return
             />
-            <label className="form-check-label" htmlFor="show-all">
+            <Button type="submit" variant="outline">
+              <Search aria-hidden="true" />
+              Search
+            </Button>
+            <label className="browse-visibility">
+              <input
+                type="checkbox"
+                checked={all}
+                onChange={(event) => {
+                  const checked = event.target.checked;
+                  setQuery(search.trim());
+                  setPreferredAll(checked);
+                  writeProjectListPreference(checked);
+                  if (explicitAll !== undefined) {
+                    void navigate({
+                      search: (previous) => ({ ...previous, all: checked }),
+                      replace: true,
+                      resetScroll: false,
+                    });
+                  }
+                }}
+              />
               Show all projects
             </label>
+          </form>
+          <p role="status" className="core-muted browse-status">
+            {projects.isPending ? (
+              "Loading projects…"
+            ) : rows.length ? (
+              `${rows.length} ${rows.length === 1 ? "project" : "projects"} loaded`
+            ) : (
+              <span className="browse-empty">
+                {q ? "No matching projects." : "No public projects."}
+              </span>
+            )}
+          </p>
+        </search>
+        {rows.length > 0 && (
+          <VirtualTable label="Public Projects" data={rows} columns={columns} />
+        )}
+        {(projects.isFetchNextPageError || projects.hasNextPage) && (
+          <div className="core-toolbar browse-pager">
+            {projects.isFetchNextPageError && (
+              <p role="alert" className="core-error">
+                Could not load more projects. Try again.
+              </p>
+            )}
+            {projects.hasNextPage && (
+              <Button
+                variant="outline"
+                type="button"
+                disabled={projects.isFetching}
+                onClick={() => void projects.fetchNextPage()}
+              >
+                {projects.isFetchingNextPage ? "Loading…" : "Load more"}
+              </Button>
+            )}
           </div>
-        </form>
-      </search>
-      <p role="status">
-        {projects.isPending
-          ? "Loading projects…"
-          : rows.length
-            ? `${rows.length} ${rows.length === 1 ? "project" : "projects"} loaded`
-            : q
-              ? "No matching projects."
-              : "No public projects."}
-      </p>
-      {rows.length > 0 && (
-        <VirtualTable label="Public Projects" data={rows} columns={columns} />
-      )}
-      {projects.isFetchNextPageError && (
-        <p role="alert">Could not load more projects. Try again.</p>
-      )}
-      {projects.hasNextPage && (
-        <button
-          className="btn btn-secondary mt-3"
-          type="button"
-          disabled={projects.isFetching}
-          onClick={() => void projects.fetchNextPage()}
-        >
-          {projects.isFetchingNextPage ? "Loading…" : "Load more"}
-        </button>
-      )}
-    </>
+        )}
+      </div>
+    </div>
   );
 }

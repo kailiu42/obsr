@@ -154,6 +154,11 @@ test("creates a project and package, checks in source changes and rebuilds the p
   const rebuild = page.getByRole("button", { name: "Trigger Rebuild" });
   await rebuild.click();
   const dialog = page.getByRole("dialog", { name: "Trigger Rebuild" });
+  await expect(dialog.getByLabel("Repository")).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+  await expect(rebuild).toBeFocused();
+  await rebuild.press("Enter");
   await dialog.getByLabel("Repository").selectOption(repository);
   await dialog.getByLabel("Architecture").selectOption("x86_64");
   await checkA11y(page);

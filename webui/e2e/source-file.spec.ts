@@ -1,3 +1,4 @@
+import type { Locator } from "@playwright/test";
 import { expectHighlight } from "./support/editor";
 import { expect, test } from "./support/mockApi";
 import { files } from "../src/test/fixtures/p1";
@@ -53,6 +54,88 @@ test("creates an empty file named new and opens it for editing", async ({
   await expect(
     page.getByRole("textbox", { name: "new", exact: true }),
   ).toHaveText("");
+});
+
+function editorContrast(editor: Locator) {
+  return editor.evaluate((content) => {
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 1;
+    const context = canvas.getContext("2d", { willReadFrequently: true })!;
+    function luminance(color: string) {
+      context.fillStyle = color;
+      context.fillRect(0, 0, 1, 1);
+      const rgba = context.getImageData(0, 0, 1, 1).data;
+      function linearize(byte: number) {
+        const channel = byte / 255;
+        return channel <= 0.04045
+          ? channel / 12.92
+          : ((channel + 0.055) / 1.055) ** 2.4;
+      }
+      return (
+        0.2126 * linearize(rgba[0]!) +
+        0.7152 * linearize(rgba[1]!) +
+        0.0722 * linearize(rgba[2]!)
+      );
+    }
+    function ratio(foreground: string, background: string) {
+      const a = luminance(foreground);
+      const b = luminance(background);
+      return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+    }
+    const frame = content.closest(".cm-editor")!;
+    const gutter = getComputedStyle(frame.querySelector(".cm-gutters")!);
+    const background = getComputedStyle(frame).backgroundColor;
+    const token = getComputedStyle(
+      content.querySelector(".tok-heading")!,
+    ).color;
+    return {
+      background,
+      token,
+      minimum: Math.min(
+        ratio(getComputedStyle(content).color, background),
+        ratio(token, background),
+        ratio(gutter.color, gutter.backgroundColor),
+      ),
+    };
+  });
+}
+
+test("a live theme change keeps editor contrast, draft, selection and undo", async ({
+  page,
+  writes,
+}) => {
+  writes.seedFactory();
+  await page.emulateMedia({ colorScheme: "light" });
+  await page.goto(file);
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+
+  const editor = page.getByRole("textbox", { name: "hello.spec" });
+  const comment = page.getByLabel("Commit message");
+  await comment.fill("Keep the draft");
+  await editor.press("End");
+  await page.keyboard.insertText(" draft");
+  await expect(editor).toHaveText("Name: hello draft");
+  await editor.press("Home");
+  await editor.press("Shift+ArrowRight");
+  const light = await editorContrast(editor);
+  expect(light.minimum).toBeGreaterThanOrEqual(4.5);
+
+  await page.emulateMedia({ colorScheme: "dark" });
+  await expect(page.locator("html")).toHaveClass(/\bdark\b/);
+  await expect(editor).toBeFocused();
+  await expect(editor).toHaveText("Name: hello draft");
+  await expect(comment).toHaveValue("Keep the draft");
+  const dark = await editorContrast(editor);
+  expect(dark.background).not.toBe(light.background);
+  expect(dark.token).not.toBe(light.token);
+  expect(dark.minimum).toBeGreaterThanOrEqual(4.5);
+
+  await page.keyboard.insertText("n");
+  await expect(editor).toHaveText("name: hello draft");
+  await editor.press("ControlOrMeta+z");
+  await expect(editor).toHaveText("Name: hello draft");
+  await editor.press("ControlOrMeta+z");
+  await expect(editor).toHaveText("Name: hello");
 });
 
 for (const reason of ["oversized", "invalid UTF-8"]) {

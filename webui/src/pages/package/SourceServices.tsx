@@ -1,16 +1,24 @@
+import { GitMerge, Play, RefreshCw } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type { Schema } from "../../api/client";
 import { ProblemError } from "../../api/problem";
 import { useServiceAction } from "../../api/queries/services";
+import { Badge } from "../../components/ui/badge";
+import { Button } from "../../components/ui/button";
+import { Card } from "../../components/ui/card";
 import { useServiceStream } from "./useServiceStream";
+import "../../build/build-workflow.css";
 
-const stateLabels: Record<Schema["SourceServiceState"], string> = {
-  idle: "Idle",
-  queued: "Queued",
-  running: "Running",
-  failed: "Failed",
-  succeeded: "Succeeded",
-};
+const serviceStates = {
+  idle: { label: "Idle", tone: "muted" },
+  queued: { label: "Queued", tone: "active" },
+  running: { label: "Running", tone: "active" },
+  failed: { label: "Failed", tone: "failure" },
+  succeeded: { label: "Succeeded", tone: "success" },
+} satisfies Record<
+  Schema["SourceServiceState"],
+  { label: string; tone: string }
+>;
 
 type ObservedRun = Pick<Schema["SourceServiceStatus"], "revision" | "runId">;
 type Feedback =
@@ -90,6 +98,7 @@ export function SourceServices({
   const beforeMerge =
     mergedRevision !== null && revision != null && revision < mergedRevision;
   const shownRun = waiting || beforeMerge ? undefined : snapshot;
+  const state = shownRun && serviceStates[shownRun.state];
   const canRun = login !== null && snapshot?.canRun === true;
   const canMerge = login !== null && snapshot?.canMerge === true;
   const writesBlocked =
@@ -125,135 +134,152 @@ export function SourceServices({
   }
 
   return (
-    <section className="mt-4 border-top pt-3">
-      <h2>Source Services</h2>
-      <div role="status">
-        {accessLost ? (
-          <p className="mb-2">Source service access is no longer available.</p>
-        ) : (
-          <>
-            {waiting && (
-              <p className="mb-2">Run accepted. Waiting for the new run.</p>
-            )}
-            {shownRun && (
-              <p className="mb-2">
-                Status: <strong>{stateLabels[shownRun.state]}</strong>
-              </p>
-            )}
-            {shownRun?.state === "failed" && (
-              <p className="text-danger mb-2">
-                {failureMessage(shownRun.error)}
-              </p>
-            )}
-            {shownRun?.state === "succeeded" && (
-              <p className="mb-2">Results have not been merged.</p>
-            )}
-            {mergedRevision !== null && (
-              <p className="mb-2">
-                Merged results into source revision{" "}
-                <strong>{mergedRevision}</strong>.
-              </p>
-            )}
-            {feedback?.kind === "error" && (
-              <p className="text-danger mb-2">{feedback.message}</p>
-            )}
-            {Boolean(error) && (
-              <p className="text-danger mb-2">
-                Could not load the latest service status. Use Refresh Status to
-                try again.
-              </p>
-            )}
-          </>
-        )}
-      </div>
-      {!accessLost && (
-        <>
-          {!snapshot && !error && !waiting && <p>Loading service status…</p>}
-          {snapshot && !beforeMerge && (
-            <p className="mb-2">
-              Source revision: {revision ?? "None"}
-              {shownRun?.runId != null && <>; Run ID: {shownRun.runId}</>}
+    <section className="core-source-services">
+      <Card className="core-panel source-service-panel" size="sm">
+        <header className="core-header">
+          <h2>Source Services</h2>
+        </header>
+        <div role="status">
+          {accessLost ? (
+            <p className="core-error">
+              Source service access is no longer available.
             </p>
-          )}
-          {shownRun && shownRun.steps.length > 0 && (
+          ) : (
             <>
-              <h3 className="h6 mb-1">Service Steps</h3>
-              <ol className="mb-2">
-                {shownRun.steps.map((step, index) => (
-                  <li key={index}>
-                    {step.name}{" "}
-                    <span className="small text-body-secondary">
-                      ({step.mode ?? "Default"})
-                    </span>
-                  </li>
-                ))}
-              </ol>
+              {waiting && <p>Run accepted. Waiting for the new run.</p>}
+              {state && (
+                <p className="service-current-state">
+                  Status:{" "}
+                  <Badge
+                    className="build-status-chip build-status-tone"
+                    data-tone={state.tone}
+                  >
+                    {state.label}
+                  </Badge>
+                </p>
+              )}
+              {shownRun?.state === "failed" && (
+                <p className="core-error">{failureMessage(shownRun.error)}</p>
+              )}
+              {shownRun?.state === "succeeded" && (
+                <p>Results have not been merged.</p>
+              )}
+              {mergedRevision !== null && (
+                <p>
+                  Merged results into source revision{" "}
+                  <strong>{mergedRevision}</strong>.
+                </p>
+              )}
+              {feedback?.kind === "error" && (
+                <p className="core-error">{feedback.message}</p>
+              )}
+              {Boolean(error) && (
+                <p className="core-error">
+                  Could not load the latest service status. Use Refresh Status
+                  to try again.
+                </p>
+              )}
             </>
           )}
-          {shownRun && (
-            <p className="small text-body-secondary mb-2">
-              {login === null ? (
-                "Sign in to run services or merge results if you have access."
-              ) : (
-                <>
-                  {!canRun &&
-                    "Running services is unavailable for this package. "}
-                  {canMerge
-                    ? revision == null || !mark
-                      ? "Refresh Status to load the revision and result before merging."
-                      : "Merge Results writes a new source revision."
-                    : shownRun.state === "succeeded"
-                      ? "Merging results is unavailable for this package."
-                      : "Only a successful run can be merged."}
-                </>
+        </div>
+        {!accessLost && (
+          <>
+            {!snapshot && !error && !waiting && (
+              <p className="core-muted">Loading service status…</p>
+            )}
+            {snapshot && !beforeMerge && (
+              <p className="core-muted">
+                Source revision: {revision ?? "None"}
+                {shownRun?.runId != null && <>; Run ID: {shownRun.runId}</>}
+              </p>
+            )}
+            {shownRun && shownRun.steps.length > 0 && (
+              <div className="source-service-steps">
+                <h3>Service Steps</h3>
+                <ol>
+                  {shownRun.steps.map((step, index) => (
+                    <li key={index}>
+                      {step.name}{" "}
+                      <span className="core-muted">
+                        ({step.mode ?? "Default"})
+                      </span>
+                    </li>
+                  ))}
+                </ol>
+              </div>
+            )}
+            {shownRun && (
+              <p className="core-muted">
+                {login === null ? (
+                  "Sign in to run services or merge results if you have access."
+                ) : (
+                  <>
+                    {!canRun &&
+                      "Running services is unavailable for this package. "}
+                    {canMerge
+                      ? revision == null || !mark
+                        ? "Refresh Status to load the revision and result before merging."
+                        : "Merge Results writes a new source revision."
+                      : shownRun.state === "succeeded"
+                        ? "Merging results is unavailable for this package."
+                        : "Only a successful run can be merged."}
+                  </>
+                )}
+              </p>
+            )}
+            {liveUnavailable && (
+              <p className="core-muted">
+                Live updates are unavailable. Use Refresh Status to check now.
+              </p>
+            )}
+            <div className="core-toolbar service-actions">
+              {canRun && (
+                <Button
+                  type="button"
+                  variant={canMerge ? "outline" : "default"}
+                  className={canMerge ? "build-action-outline" : undefined}
+                  size="sm"
+                  disabled={writesBlocked}
+                  onClick={() => void submit({ kind: "run" })}
+                >
+                  <Play aria-hidden="true" />
+                  Run Services
+                </Button>
               )}
-            </p>
-          )}
-          {liveUnavailable && (
-            <p className="small text-body-secondary mb-2">
-              Live updates are unavailable. Use Refresh Status to check now.
-            </p>
-          )}
-          <div className="d-flex flex-wrap gap-2">
-            {canRun && (
-              <button
+              {canMerge && !waiting && (
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={writesBlocked || revision == null || !mark}
+                  onClick={() => {
+                    if (revision != null && mark) {
+                      void submit({
+                        kind: "merge",
+                        expectedRev: revision,
+                        expectedMark: mark,
+                      });
+                    }
+                  }}
+                >
+                  <GitMerge aria-hidden="true" />
+                  Merge Results
+                </Button>
+              )}
+              <Button
                 type="button"
-                className="btn btn-sm btn-outline-primary"
-                disabled={writesBlocked}
-                onClick={() => void submit({ kind: "run" })}
+                variant="outline"
+                className="build-action-outline"
+                size="sm"
+                disabled={busy || isFetching}
+                onClick={() => void refresh()}
               >
-                Run Services
-              </button>
-            )}
-            {canMerge && !waiting && (
-              <button
-                type="button"
-                className="btn btn-sm btn-outline-primary"
-                disabled={writesBlocked || revision == null || !mark}
-                onClick={() => {
-                  if (revision != null && mark) {
-                    void submit({
-                      kind: "merge",
-                      expectedRev: revision,
-                      expectedMark: mark,
-                    });
-                  }
-                }}
-              >
-                Merge Results
-              </button>
-            )}
-            <button
-              type="button"
-              className="btn btn-sm btn-outline-secondary"
-              disabled={busy || isFetching}
-              onClick={() => void refresh()}
-            >
-              Refresh Status
-            </button>
-          </div>
-        </>
-      )}
+                <RefreshCw aria-hidden="true" />
+                Refresh Status
+              </Button>
+            </div>
+          </>
+        )}
+      </Card>
     </section>
   );
 }

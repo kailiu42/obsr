@@ -1,5 +1,5 @@
 import { QueryClientProvider, useQuery } from "@tanstack/react-query";
-import { render, screen, within } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import type { ReactNode } from "react";
@@ -29,7 +29,9 @@ async function openRebuild(pkg?: string, results?: ReactNode) {
   const dialog = within(
     await screen.findByRole("dialog", { name: rebuildName }),
   );
-  await dialog.findByLabelText("Architecture");
+  await waitFor(() =>
+    expect(dialog.getByRole("button", { name: rebuildName })).toBeEnabled(),
+  );
   return { user, dialog, revokePermission: () => rerender(view(false)) };
 }
 

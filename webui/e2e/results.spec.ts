@@ -294,7 +294,9 @@ test("keeps future codes visible and filterable and renders null cells without l
   const count = page.getByRole("link", {
     name: `1 ${code}: standard x86_64`,
   });
-  await expect(count.locator(".build-state-neutral")).toHaveText(`1 ${code}`);
+  const countChip = count.locator(".build-status-chip");
+  await expect(countChip).toHaveText(`1 ${code}`);
+  await expect(countChip).toHaveAttribute("data-tone", "neutral");
   await count.click();
   await expect(page).toHaveURL(new RegExp(`[?&]status=${code}`));
   await expect(page.getByText("1 of 2 packages")).toBeVisible();
@@ -306,7 +308,9 @@ test("keeps future codes visible and filterable and renders null cells without l
   const badge = hello.getByRole("link", {
     name: `${code}: hello standard x86_64 build log`,
   });
-  await expect(badge.locator(".build-state-neutral")).toHaveText(code);
+  const badgeChip = badge.locator(".build-status-chip");
+  await expect(badgeChip).toHaveText(code);
+  await expect(badgeChip).toHaveAttribute("data-tone", "neutral");
   await expect(badge).toHaveAttribute("href", log);
 
   await page.getByRole("button", { name: "Clear filters" }).click();
@@ -315,6 +319,38 @@ test("keeps future codes visible and filterable and renders null cells without l
   await expect(emptyCell.getByRole("link")).toHaveCount(0);
   await status.selectOption(code);
   await expect(page.getByText("1 of 2 packages")).toBeVisible();
+});
+
+test("the narrow result matrix scrolls from the keyboard and exposes the warning status key", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 360, height: 800 });
+  await page.route("**/results?*", (route) =>
+    route.fulfill({ json: { ...matrix, rows: matrix.rows.slice(0, 1) } }),
+  );
+  await page.goto(monitor);
+  const results = page.getByRole("region", {
+    name: "Build results",
+    exact: true,
+  });
+  await expect(results).toHaveAttribute("tabindex", "0");
+  await results.press("ArrowRight");
+  await expect
+    .poll(() => results.evaluate((element) => element.scrollLeft))
+    .toBeGreaterThan(0);
+
+  await page.getByText("Build status key", { exact: true }).press("Enter");
+  const warning = page
+    .getByRole("group")
+    .filter({ hasText: "Build status key" })
+    .getByText("unresolvable", { exact: true });
+  await expect(warning).toBeVisible();
+  await expect(warning).toHaveAttribute("data-tone", "warning");
+  await expect(
+    page.getByText(
+      "The build cannot start because required packages are missing or ambiguous.",
+    ),
+  ).toBeVisible();
 });
 
 test("opens generated packages from the monitor without stripping their names", async ({

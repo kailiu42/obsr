@@ -1,18 +1,18 @@
 /* Token classes emitted by @lezer/highlight's classHighlighter. */
 .tok-heading,
 .tok-keyword {
-  color: #643494;
+  color: var(--core-editor-syntax-keyword, #643494);
 }
 
 .tok-typeName,
 .tok-variableName,
 .tok-variableName2 {
-  color: #165485;
+  color: var(--core-editor-syntax-name, #165485);
 }
 
 .tok-string,
 .tok-string2 {
-  color: #006b4f;
+  color: var(--core-editor-syntax-string, #006b4f);
 }
 
 .tok-propertyName,
@@ -20,14 +20,14 @@
 .tok-atom,
 .tok-bool,
 .tok-number {
-  color: #8a4100;
+  color: var(--core-editor-syntax-literal, #8a4100);
 }
 
 .tok-comment,
 .tok-meta {
-  color: #56616c;
+  color: var(--core-editor-syntax-comment, #56616c);
 }
 
 .tok-invalid {
-  color: #a1262a;
+  color: var(--core-editor-syntax-invalid, #a1262a);
 }

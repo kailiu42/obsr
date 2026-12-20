@@ -1,0 +1,240 @@
+.core-browse .browse-panel-head {
+  display: grid;
+  gap: 0.75rem;
+  padding: 1rem;
+}
+
+.core-browse .browse-panel-head h2,
+.core-browse .browse-panel-head p,
+.core-browse .browse-intro p,
+.core-browse .browse-empty {
+  margin: 0;
+}
+
+.core-browse .browse-intro {
+  border-inline-start: 3px solid var(--primary);
+}
+
+.core-browse .browse-intro h2 {
+  margin: 0;
+}
+
+.core-browse .browse-description {
+  max-inline-size: 76ch;
+  white-space: pre-wrap;
+}
+
+.core-browse .browse-lock {
+  border-color: transparent;
+  background: var(--status-warning);
+  color: var(--status-warning-text);
+}
+
+.core-browse .browse-panel-head label,
+.create-dialog label {
+  font-weight: 550;
+}
+
+.core-browse .browse-filter {
+  flex: 1 1 14rem;
+  min-inline-size: 0;
+  max-inline-size: 32rem;
+}
+
+.core-browse .browse-visibility {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  min-block-size: var(--target-size);
+  cursor: pointer;
+}
+
+.core-browse .browse-visibility input {
+  inline-size: 1rem;
+  block-size: 1rem;
+  accent-color: var(--primary);
+}
+
+.core-browse .browse-status {
+  font-size: 0.875rem;
+}
+
+.core-browse .core-toolbar[hidden] {
+  display: none;
+}
+
+.core-browse .browse-pager {
+  padding: 0.75rem 1rem;
+  border-block-start: 1px solid var(--border);
+}
+
+.core-browse .browse-overview {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1rem;
+  align-items: start;
+}
+
+@media (min-width: 62rem) {
+  .core-browse .browse-overview {
+    grid-template-columns: minmax(0, 2fr) minmax(18rem, 1fr);
+  }
+}
+
+.core-browse .browse-stack {
+  display: grid;
+  min-inline-size: 0;
+  gap: 1rem;
+}
+
+.core-browse .browse-results {
+  overflow: visible;
+  padding: 1rem;
+}
+
+.core-browse .browse-results .build-results {
+  margin: 0;
+}
+
+.core-browse .browse-results h2 {
+  margin-block-start: 0;
+}
+
+.core-browse .browse-panel .virtual-table {
+  border-block-start: 1px solid var(--border);
+}
+
+.core-browse .virtual-table thead th {
+  background: var(--muted);
+}
+
+.core-browse .virtual-table tbody th {
+  background: var(--card);
+}
+
+.core-browse .virtual-table tbody tr:is(:hover, :focus-within) > :is(th, td) {
+  background: var(--muted);
+}
+
+.core-browse .browse-files {
+  min-inline-size: 34rem;
+}
+
+.core-browse .browse-files .browse-bytes {
+  text-align: end;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.core-browse .browse-files .browse-md5 {
+  font-family: var(--font-mono);
+  font-size: 0.8125rem;
+}
+
+.core-browse .browse-note,
+.core-browse .browse-files-empty {
+  padding: 0.75rem 1rem;
+  margin: 0;
+  border-block-start: 1px solid var(--border);
+}
+
+.core-browse .browse-note {
+  background: var(--status-active);
+  color: var(--status-active-text);
+}
+
+.core-browse .browse-note-warning {
+  background: var(--status-warning);
+  color: var(--status-warning-text);
+}
+
+.core-browse .browse-note a.core-link {
+  color: inherit;
+}
+
+.core-browse .browse-source-link {
+  border: 0;
+  border-radius: var(--radius);
+}
+
+.core-browse span.browse-empty {
+  display: inline-block;
+}
+
+.core-dialog.create-dialog {
+  max-inline-size: 38rem;
+  scrollbar-gutter: stable;
+}
+
+.create-dialog h1 {
+  font-size: 1.375rem;
+}
+
+.create-dialog-body,
+.create-fields,
+.create-field {
+  display: grid;
+  min-inline-size: 0;
+}
+
+.create-dialog-body,
+.create-fields {
+  gap: 0.875rem;
+}
+
+.create-dialog :is(.create-fields, .create-repositories) {
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.create-field {
+  gap: 0.3rem;
+}
+
+.create-dialog p {
+  margin: 0;
+}
+
+.create-dialog .create-error {
+  padding: 0.75rem;
+  border-radius: var(--radius);
+  background: var(--status-failure);
+}
+
+.create-dialog fieldset.create-repositories {
+  min-inline-size: 0;
+  padding-block-start: 0.75rem;
+  border-block-start: 1px solid var(--border);
+}
+
+.create-dialog .create-repositories > legend {
+  float: none;
+  margin-block-end: 0.25rem;
+  font-size: 1rem;
+  font-weight: 650;
+}
+
+.create-dialog .create-repositories > p {
+  margin-block-end: 0.75rem;
+}
+
+.create-dialog .create-repositories .form-control {
+  border-color: var(--input);
+  background: var(--background);
+  color: var(--foreground);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .core-browse .browse-intro,
+  .core-browse .browse-empty {
+    animation: browse-appear 160ms ease-out;
+  }
+}
+
+@keyframes browse-appear {
+  from {
+    opacity: 0;
+    transform: translateY(0.25rem);
+  }
+}

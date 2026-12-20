@@ -1,5 +1,6 @@
 import { useQuery, useSuspenseQuery } from "@tanstack/react-query";
 import { Link, useParams, useSearch } from "@tanstack/react-router";
+import { ArrowLeft, Download, Pencil, RotateCcw } from "lucide-react";
 import { type FormEvent, useEffect, useRef, useState } from "react";
 import { queryClient, type Schema } from "../api/client";
 import { invalidatePermissions, problemMessage } from "../api/problemMessage";
@@ -13,6 +14,8 @@ import {
   useCommitSources,
 } from "../api/queries/sources";
 import { useSession, useSessionExpired } from "../auth";
+import { Badge } from "../components/ui/badge";
+import { Button, buttonVariants } from "../components/ui/button";
 import { CommitMessageField } from "../pages/package/CommitMessageField";
 import { CodeEditor, type EditorHandle } from "./CodeEditor";
 import { sourceFileLanguage } from "./languages";
@@ -169,90 +172,103 @@ function FileViewer({
   }
 
   return (
-    <>
-      <h2 className="text-break">{filename}</h2>
+    <div className="core-page source-page">
+      <header className="core-header">
+        <h2 className="source-filename">{filename}</h2>
+        <div className="core-toolbar">
+          <Link
+            className="core-link source-back"
+            to={overview}
+            params={params}
+            search={{ rev: historical ? selectedRev : undefined }}
+          >
+            <ArrowLeft aria-hidden="true" />
+            Back to package
+          </Link>
+          {canRead && file && (
+            <a
+              className={buttonVariants({ variant: "outline" })}
+              data-slot="button"
+              href={sourceDownloadHref(project, pkg, filename, rev)}
+              download={filename}
+            >
+              <Download aria-hidden="true" />
+              Download
+            </a>
+          )}
+          {writable && !draft && separator && typeof text === "string" && (
+            <Button
+              type="button"
+              onClick={() => {
+                commit.reset();
+                setDraft({ rev, text, separator });
+              }}
+            >
+              <Pencil aria-hidden="true" />
+              Edit
+            </Button>
+          )}
+        </div>
+      </header>
       {commit.error && (
         <div
-          className={`alert alert-${stale ? "warning" : "danger"}`}
+          className={`source-alert ${stale ? "source-warning" : "core-error"}`}
           role="alert"
         >
-          <p className={stale && writable ? undefined : "mb-0"}>
-            {problemMessage(commit.error)}
-          </p>
+          <p>{problemMessage(commit.error)}</p>
           {stale && writable && (
-            <button
+            <Button
               type="button"
-              className="btn btn-secondary"
+              variant="outline"
               disabled={busy}
               onClick={() => void reload()}
             >
+              <RotateCcw aria-hidden="true" />
               Reload latest
-            </button>
+            </Button>
           )}
         </div>
       )}
       {reloadError && (
-        <p className="alert alert-danger" role="alert">
+        <p className="core-error" role="alert">
           {reloadError}
         </p>
       )}
-      <div className="page-actions mb-3">
-        <Link
-          to={overview}
-          params={params}
-          search={{ rev: historical ? selectedRev : undefined }}
-        >
-          Back to package
-        </Link>
-        {canRead && file && (
-          <a
-            className="btn btn-outline-secondary"
-            href={sourceDownloadHref(project, pkg, filename, rev)}
-            download={filename}
-          >
-            Download
-          </a>
-        )}
-        {writable && !draft && separator && typeof text === "string" && (
-          <button
-            className="btn btn-primary"
-            type="button"
-            onClick={() => {
-              commit.reset();
-              setDraft({ rev, text, separator });
-            }}
-          >
-            Edit
-          </button>
-        )}
-      </div>
       {!canRead ? (
-        <p>Access to this package’s source is restricted.</p>
+        <p className="core-muted">
+          Access to this package’s source is restricted.
+        </p>
       ) : rev <= 0 ? (
-        <p>
+        <p className="core-muted">
           {historical
             ? "Select a numbered revision to open this file."
             : "This package has no committed files."}
         </p>
       ) : listing.isError && !listing.data ? (
-        <p role="alert">{problemMessage(listing.error)}</p>
+        <p className="core-error" role="alert">
+          {problemMessage(listing.error)}
+        </p>
       ) : listing.isPending ? (
-        <p>Loading file information…</p>
+        <p className="core-muted" role="status">
+          Loading file information…
+        </p>
       ) : !file ? (
-        <p>This file is not in revision {rev}.</p>
+        <p className="core-muted">This file is not in revision {rev}.</p>
       ) : (
-        <>
+        <div className="core-panel core-editor source-preview">
           <p role="status">
-            {commit.isSuccess
-              ? "Changes saved"
-              : draft && writable
-                ? `Editing revision ${draft.rev}`
-                : historical
-                  ? `Historical revision ${rev} (read-only)`
-                  : "Read-only"}
+            <Badge variant="secondary">
+              {commit.isSuccess
+                ? "Changes saved"
+                : draft && writable
+                  ? `Editing revision ${draft.rev}`
+                  : historical
+                    ? `Historical revision ${rev} (read-only)`
+                    : "Read-only"}
+            </Badge>
           </p>
           {separator === null && (
-            <p>
+            <p className="core-muted">
               This file has mixed line endings. Download it to edit without
               changing untouched lines.
             </p>
@@ -267,50 +283,48 @@ function FileViewer({
               editable={draft !== null && writable && !busy}
             />
           ) : !canPreview || source.data === null ? (
-            <p>
+            <p className="core-muted">
               This file cannot be opened in the editor. Download it to view its
               contents.
             </p>
           ) : source.isError ? (
-            <p role="alert">{problemMessage(source.error)}</p>
+            <p className="core-error" role="alert">
+              {problemMessage(source.error)}
+            </p>
           ) : (
-            <p>Loading file contents…</p>
+            <p className="core-muted" role="status">
+              Loading file contents…
+            </p>
           )}
-        </>
+        </div>
       )}
       {draft && (
-        <form method="post" className="mt-3" onSubmit={save}>
+        <form method="post" className="core-panel source-form" onSubmit={save}>
           {writable && (
-            <div className="mb-3">
-              <CommitMessageField
-                disabled={busy}
-                value={comment}
-                onChange={setComment}
-              />
-            </div>
+            <CommitMessageField
+              disabled={busy}
+              value={comment}
+              onChange={setComment}
+            />
           )}
-          <div className="page-actions">
+          <div className="core-toolbar">
             {writable && (
-              <button
-                type="submit"
-                className="btn btn-primary"
-                disabled={busy || stale}
-              >
+              <Button type="submit" disabled={busy || stale}>
                 {commit.isPending ? "Saving…" : "Save"}
-              </button>
+              </Button>
             )}
-            <button
+            <Button
               type="button"
-              className="btn btn-outline-secondary"
+              variant="outline"
               disabled={busy}
               onClick={cancel}
             >
               Cancel
-            </button>
+            </Button>
           </div>
         </form>
       )}
-    </>
+    </div>
   );
 }
 

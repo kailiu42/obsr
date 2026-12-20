@@ -94,7 +94,8 @@ test("follows streamed batches, pauses on scroll, resumes by event ID and report
   }
 
   await page.goto(logPage);
-  const log = page.getByRole("log");
+  const log = page.getByRole("log", { name: "Build output" });
+  await expect(log).toHaveAttribute("aria-live", "off");
   const distanceToEnd = () =>
     log.evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop);
   await expect(log).toContainText("Compiling file 199");
@@ -347,6 +348,7 @@ test("highlights virtual rows and jumps among retained errors without following 
   await previousError.click();
   await expect(selected).toContainText("earlier retained diagnostic");
   await expect(previousError).toBeDisabled();
+  await expect(previousError).toBeFocused();
   await expect.poll(distanceFromCenter).toBeLessThan(2);
   expect(await rows.count()).toBeLessThanOrEqual(rowLimit);
 

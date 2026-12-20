@@ -42,9 +42,6 @@
   @import "legacy-pages";
   @import "tabs";
   @import "virtual-table";
-  @import "browse";
-  @import "build-results";
-  @import "live-build-log";
 
   :where(a[href], button):focus-visible,
   .btn:focus-visible {

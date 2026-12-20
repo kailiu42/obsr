@@ -1,0 +1,236 @@
+/* Scope the new page surfaces while non-migrated routes still use .legacy-ui. */
+.core-page,
+.core-dialog {
+  color: var(--foreground);
+  overflow-wrap: anywhere;
+}
+
+.core-page {
+  display: grid;
+  min-inline-size: 0;
+  gap: 1.25rem;
+}
+
+.core-page h1,
+.core-page h2,
+.core-page h3,
+.core-dialog h1,
+.core-dialog h2 {
+  font-family: var(--font-heading);
+  font-weight: 650;
+  line-height: 1.2;
+  text-wrap: balance;
+}
+
+.core-page h1 {
+  font-size: clamp(1.625rem, 1.3rem + 1.2vw, 2.25rem);
+  letter-spacing: -0.035em;
+}
+
+.core-page h2 {
+  font-size: 1.25rem;
+  letter-spacing: -0.02em;
+}
+
+.core-page h3 {
+  font-size: 1rem;
+}
+
+:is(.core-header, .core-toolbar) {
+  display: flex;
+  min-inline-size: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem;
+}
+
+.core-header {
+  justify-content: space-between;
+}
+
+.core-header > :is(h1, h2, h3),
+.core-toolbar > p {
+  margin-block: 0;
+}
+
+.core-page .core-panel {
+  min-inline-size: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--card);
+  color: var(--card-foreground);
+}
+
+.core-page .core-scroll {
+  max-inline-size: 100%;
+  overflow: auto;
+}
+
+.core-page .core-table {
+  inline-size: 100%;
+  margin-block-end: 0;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 0.875rem;
+}
+
+.core-table :is(th, td) {
+  padding: 0.625rem 0.75rem;
+  text-align: start;
+  vertical-align: middle;
+}
+
+.core-table thead th {
+  background: var(--muted);
+  font-weight: 600;
+}
+
+.core-table tbody tr + tr > * {
+  border-block-start: 1px solid var(--border);
+}
+
+:is(.core-page, .core-dialog) .core-muted {
+  color: var(--muted-text);
+}
+
+:is(.core-page, .core-dialog) .core-error {
+  color: var(--status-failure-text);
+}
+
+.core-page a.core-link {
+  color: var(--status-success-text);
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+}
+
+.core-page a.core-link:hover {
+  color: var(--foreground);
+}
+
+/* Bootstrap's unlayered button reset still surrounds migrated routes. */
+.core-page button[data-slot="button"] {
+  border-radius: calc(var(--radius) * 0.8);
+  font-size: 0.875rem;
+}
+
+.core-page a[data-slot="button"] {
+  color: var(--foreground);
+  text-decoration: none;
+}
+
+.core-page a[data-slot="button"].core-primary-link {
+  color: var(--primary-foreground);
+}
+
+:is(.core-page, .core-dialog) :focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.core-dialog {
+  overscroll-behavior: contain;
+}
+
+.core-dashboard {
+  gap: clamp(1.5rem, 4vw, 2.75rem);
+}
+
+.core-dashboard-intro {
+  padding: clamp(1.25rem, 4vw, 2.75rem);
+  border: 1px solid var(--border);
+  border-inline-start: 4px solid var(--primary);
+  border-radius: var(--radius);
+  background: var(--card);
+}
+
+.core-dashboard-intro h1 {
+  font-size: clamp(2rem, 1.25rem + 3vw, 3.25rem);
+  letter-spacing: -0.055em;
+}
+
+.core-dashboard-intro p {
+  max-inline-size: 55ch;
+  margin-block-end: 1.25rem;
+}
+
+.core-dashboard-mark {
+  display: grid;
+  inline-size: 2.5rem;
+  aspect-ratio: 1;
+  place-items: center;
+  margin-block-end: 1rem;
+  border-radius: var(--radius);
+  background: var(--status-success);
+  color: var(--status-success-text);
+}
+
+.core-dashboard-mark svg,
+.core-dashboard-card svg {
+  inline-size: 1.125rem;
+  block-size: 1.125rem;
+}
+
+.core-dashboard-projects {
+  margin-block-end: 0.75rem;
+}
+
+.core-dashboard-count {
+  padding: 0.25rem 0.625rem;
+  border-radius: 999px;
+  background: var(--muted);
+  color: var(--muted-text);
+  font-size: 0.8125rem;
+}
+
+.core-dashboard .core-dashboard-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
+  gap: 0.75rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.core-dashboard-card {
+  position: relative;
+  block-size: 100%;
+}
+
+.core-dashboard-card a {
+  position: relative;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 0.75rem;
+  block-size: 100%;
+  padding-inline: 1rem;
+  color: var(--card-foreground);
+  text-decoration: none;
+}
+
+.core-dashboard-card a:hover strong {
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+}
+
+.core-dashboard-card a > svg:first-child {
+  color: var(--status-success-text);
+}
+
+.core-dashboard-card a > svg:last-child {
+  color: var(--muted-text);
+}
+
+.core-dashboard-card a .core-muted {
+  display: block;
+  margin-block-start: 0.15rem;
+  font-size: 0.8125rem;
+}
+
+.core-dashboard-light {
+  background: radial-gradient(var(--status-success), transparent 66%);
+}
+
+.core-dashboard-empty {
+  padding: 1rem;
+}

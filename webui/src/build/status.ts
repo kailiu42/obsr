@@ -1,16 +1,7 @@
 import type { Schema } from "../api/client";
 
 type BuildCode = Schema["PackageCode"];
-type Tone =
-  | "success"
-  | "danger"
-  | "blocked"
-  | "info"
-  | "building"
-  | "warning"
-  | "muted"
-  | "unknown"
-  | "neutral";
+type Tone = "success" | "failure" | "active" | "warning" | "muted" | "neutral";
 
 type BuildStatus = { tone: Tone; description: string };
 const unrecognized: BuildStatus = {
@@ -26,44 +17,44 @@ export const buildStatuses = {
       "The package built successfully and can be used to build other packages.",
   },
   failed: {
-    tone: "danger",
+    tone: "failure",
     description:
       "The build failed. Dependent packages can still use previous builds, if available.",
   },
   unresolvable: {
-    tone: "danger",
+    tone: "warning",
     description:
       "The build cannot start because required packages are missing or ambiguous.",
   },
   broken: {
-    tone: "danger",
+    tone: "failure",
     description:
       "The build description is missing, source processing failed, or there is a merge conflict.",
   },
   blocked: {
-    tone: "blocked",
+    tone: "warning",
     description:
       "Waiting for other packages in this or another project to finish building.",
   },
   dispatching: {
-    tone: "info",
+    tone: "active",
     description: "The package is being copied to a build host.",
   },
   scheduled: {
-    tone: "info",
+    tone: "active",
     description: "The build is scheduled but has not started yet.",
   },
   building: {
-    tone: "building",
+    tone: "active",
     description: "The package is currently being built.",
   },
   finished: {
-    tone: "warning",
+    tone: "active",
     description:
       "The build and signing have finished. The scheduler has not processed the result yet.",
   },
   signing: {
-    tone: "warning",
+    tone: "active",
     description: "The package built successfully and is awaiting signature.",
   },
   disabled: {
@@ -81,11 +72,11 @@ export const buildStatuses = {
     description: "The package is frozen.",
   },
   deleting: {
-    tone: "info",
+    tone: "active",
     description: "The package is being deleted.",
   },
   unknown: {
-    tone: "unknown",
+    tone: "muted",
     description: "The scheduler has not evaluated this package yet.",
   },
 } satisfies Record<BuildCode, BuildStatus>;
