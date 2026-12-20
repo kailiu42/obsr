@@ -12,6 +12,7 @@ use obsr_db::source::prjconf::{PgProjectConfigs, ProjectConfigRepository, Projec
 use obsr_db::source::revisions::{
     PgSources, PseudoEntry, RevisionSelector, SourceRepository, SourceRevision, TreeEntry,
 };
+use obsr_db::source::services::{RunSelector, RunState};
 use obsr_model::types::{FileName, Md5, PackageName, ProjectName, Rev, RevSpec, SrcMd5, VRev};
 use obsr_model::xml::directory::{
     DirectoryEntry, DirectoryItem, DirectoryRevision, DirectorySource, LinkInfo, ServiceInfo,
@@ -20,7 +21,7 @@ use obsr_model::xml::revision::Revision;
 use obsr_model::xml::{self, Directory, Link, RevisionList};
 use obsr_source::manifest::{EMPTY_SRCMD5, tree_digest};
 use obsr_storage_client::v1::{
-    ContentRange as WireContentRange, ExpandRequest, ExpandServiceState,
+    CommitLink, ContentRange as WireContentRange, ExpandRequest, ExpandServiceState,
 };
 use obsr_storage_client::{ClientError, StorageClient};
 use reqwest::{Response, StatusCode, header};
@@ -181,7 +182,10 @@ pub(super) async fn list_files(
 
 pub(super) enum CommittedView {
     Legacy,
-    Pinned(i64),
+    Pinned {
+        package_id: i64,
+        link: Option<CommitLink>,
+    },
 }
 
 pub(super) async fn committed_listing(
@@ -202,30 +206,39 @@ pub(super) async fn committed_listing(
         tree.upload = true;
         tree.rev = Some(wire_rev("upload"));
     }
-    if let CommittedView::Pinned(package_id) = view {
+    if let CommittedView::Pinned {
+        package_id,
+        link: expansion,
+    } = view
+    {
         if tree.package_id != package_id {
             return Err(SourceServiceError::unknown_revision());
         }
-        // The approved write is over; following links here could observe new,
-        // unauthorized targets. Return only the immutable tree just published.
+        // Do not follow links after committing: the receipt refers to the
+        // expansion saved alongside the exact tree that was authorized.
         let link = if contains_link(&tree.files) {
             let declaration = read_link(storage, project, package, &tree.files).await?;
             let mut info = link_info(project, package, declaration);
             info.lsrcmd5 = Some(tree.digest.clone());
+            if let Some(expansion) = expansion {
+                info.srcmd5 = Some(DirectorySource::Digest(expansion.srcmd5));
+                info.xsrcmd5 = Some(expansion.xsrcmd5);
+            }
             Some(info)
         } else {
             None
         };
+        let service = match (
+            revision,
+            services::marker(&tree.files, PseudoEntry::Service),
+        ) {
+            (Some(revision), Some(mark)) => {
+                Some(committed_service_info(db, package_id, revision, digest, mark).await?)
+            }
+            _ => None,
+        };
         return tree
-            .listing(
-                storage,
-                project,
-                package,
-                ViewInfo {
-                    link,
-                    service: None,
-                },
-            )
+            .listing(storage, project, package, ViewInfo { link, service })
             .await;
     }
     let (tree, info) = resolve(
@@ -239,6 +252,37 @@ pub(super) async fn committed_listing(
     )
     .await?;
     tree.listing(storage, project, package, info).await
+}
+
+async fn committed_service_info(
+    db: &Db,
+    package_id: i64,
+    revision: Rev,
+    digest: &SrcMd5,
+    mark: &Md5,
+) -> Result<ServiceInfo, SourceServiceError> {
+    let mut conn = db.pool().acquire().await?;
+    let run =
+        obsr_db::source::services::get(&mut conn, RunSelector::Revision(package_id, revision))
+            .await?
+            .filter(|run| run.srcmd5 == *digest && run.mark.0 == *mark)
+            .ok_or_else(|| {
+                SourceServiceError::internal("committed source service run is missing")
+            })?;
+    let digest = SrcMd5::from(run.mark.0);
+    Ok(match run.state {
+        RunState::Pending | RunState::Running => ServiceInfo {
+            code: Some("running".to_owned()),
+            ..ServiceInfo::default()
+        },
+        RunState::Succeeded => succeeded_service_info(Some(digest), None, None),
+        RunState::Failed => ServiceInfo {
+            code: Some("failed".to_owned()),
+            xsrcmd5: Some(digest),
+            error: Some(services::failure(run.error.as_deref()).summary),
+            ..ServiceInfo::default()
+        },
+    })
 }
 
 pub(super) async fn history(

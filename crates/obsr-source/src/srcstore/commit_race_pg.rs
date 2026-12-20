@@ -837,7 +837,10 @@ impl<'a> TestPackage<'a> {
         rev: u64,
         expected: &[&CommitEntry],
     ) -> SourceRevision {
-        let Some(CommitResponse::Committed { revision, srcmd5 }) = response else {
+        let Some(CommitResponse::Committed {
+            revision, srcmd5, ..
+        }) = response
+        else {
             panic!("expected a successful numbered commit, got {response:?}");
         };
         assert_eq!(revision, Some(Rev::new(rev)), "commit response revision");

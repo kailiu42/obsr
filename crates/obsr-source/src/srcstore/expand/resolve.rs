@@ -338,8 +338,29 @@ async fn walk(
     guards: &mut Guards,
 ) -> Result<Outcome, ApiError> {
     let mut pinned = if purpose == Purpose::Published {
+        let pinned_expansion = node.entries.iter().any(|entry| {
+            matches!(
+                entry,
+                TreeEntry::Pseudo {
+                    kind: PseudoEntry::Link,
+                    ..
+                }
+            )
+        });
         let pinned = node.unpin(state, guards).await?;
-        if let Some(service) = node.resolve_service(state, guards).await? {
+        // An exact pre-service expansion is independent of the root's own
+        // run. Selecting the unexpanded revision still waits for that run.
+        let pre_service = pinned_expansion
+            && node.entries.iter().any(|entry| {
+                matches!(
+                    entry,
+                    TreeEntry::Pseudo {
+                        kind: PseudoEntry::Service,
+                        ..
+                    }
+                )
+            });
+        if !pre_service && let Some(service) = node.resolve_service(state, guards).await? {
             if service.state != ExpandServiceState::Succeeded {
                 return Ok(Outcome::ServiceBlocked(service));
             }
@@ -469,13 +490,12 @@ async fn walk(
             baserev: baserev.clone(),
             missingok,
         });
-        if purpose == Purpose::Published
-            && let Some(service) = service
-        {
-            if service.state != ExpandServiceState::Succeeded {
+        if let Some(service) = service {
+            let published = service.state == ExpandServiceState::Succeeded;
+            if purpose == Purpose::Published && !published {
                 return Ok(Outcome::ServiceBlocked(service));
             }
-            if trace.service.is_none() {
+            if trace.service.is_none() && (purpose == Purpose::Published || !published) {
                 trace.service = Some(service);
             }
         }

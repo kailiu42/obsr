@@ -300,7 +300,10 @@ impl Fixture {
             .commit_with_plan(package, &proposed, &fingerprint)
             .await
             .json(StatusCode::OK);
-        let PackageCommitResponse::Committed { revision, srcmd5 } = response else {
+        let PackageCommitResponse::Committed {
+            revision, srcmd5, ..
+        } = response
+        else {
             panic!("expected a numbered commit, got {response:?}");
         };
         assert_eq!(revision, Some(rev), "one expected revision was returned");

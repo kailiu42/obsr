@@ -1303,7 +1303,8 @@ async fn package_json_limits_apply_to_requests_and_success_responses() {
         fixture.commit(&request).await.expect("JSON at the limit"),
         PackageCommitResponse::Committed {
             revision: Some(Rev::new(4)),
-            srcmd5: MD5.parse().expect("source digest")
+            srcmd5: MD5.parse().expect("source digest"),
+            link: None,
         }
     );
 

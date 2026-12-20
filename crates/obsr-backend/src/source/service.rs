@@ -87,12 +87,15 @@ impl BackendSourceService {
         let (response, pinned) = self
             .submit_commit(project, package, &request, gates)
             .await?;
-        let view = pinned.map_or(
-            listing::CommittedView::Legacy,
-            listing::CommittedView::Pinned,
-        );
         match response {
-            CommitResponse::Committed { revision, srcmd5 } => {
+            CommitResponse::Committed {
+                revision,
+                srcmd5,
+                link,
+            } => {
+                let view = pinned.map_or(listing::CommittedView::Legacy, |package_id| {
+                    listing::CommittedView::Pinned { package_id, link }
+                });
                 listing::committed_listing(
                     &self.db,
                     &self.storage,
@@ -761,6 +764,7 @@ impl SourceService for BackendSourceService {
             let CommitResponse::Committed {
                 revision: Some(revision),
                 srcmd5,
+                ..
             } = self
                 .storage
                 .commit_package(project, package, &request)

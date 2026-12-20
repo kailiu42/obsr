@@ -71,6 +71,7 @@ async fn commit_preview_binds_each_control_and_the_request_before_either_revisio
     let CommitResponse::Committed {
         revision: None,
         srcmd5: staged,
+        ..
     } = commit(&app, &request).await
     else {
         panic!("upload must be registered without a numbered revision");
@@ -184,6 +185,7 @@ async fn validation_does_not_trust_files_present_only_in_the_upload_tree() {
     let CommitResponse::Committed {
         revision: None,
         srcmd5,
+        ..
     } = commit(&app, &request).await
     else {
         panic!("stage the file without changing the committed head");
@@ -348,7 +350,8 @@ async fn commitfilelist_negotiates_and_serializes_revisions_and_outbox() {
         commit(&app, &staging).await,
         CommitResponse::Committed {
             revision: Some(Rev::new(8)),
-            srcmd5
+            srcmd5,
+            link: None,
         },
     );
     staging.files = CommitFiles::DeleteUpload;
