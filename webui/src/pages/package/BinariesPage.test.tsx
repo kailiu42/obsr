@@ -52,10 +52,12 @@ test("switching targets never displays the late result from another architecture
     expect(
       await screen.findByRole("rowheader", { name: arm.filename }),
     ).toBeVisible();
+    expect(screen.getByText("aarch64", { exact: true })).toBeVisible();
     await act(async () => {
       release();
       await lateResponse;
     });
+    expect(screen.getByText("aarch64", { exact: true })).toBeVisible();
     expect(screen.getByRole("rowheader", { name: arm.filename })).toBeVisible();
     expect(
       screen.queryByRole("rowheader", { name: x86.filename }),

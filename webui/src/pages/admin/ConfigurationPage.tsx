@@ -1,11 +1,18 @@
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useId, useRef, useState } from "react";
 import type { Schema } from "../../api/client";
+import { ProblemError } from "../../api/problem";
 import {
   configurationOptions,
   configurationPath,
   useSaveConfiguration,
 } from "../../api/queries/instance";
+import { Badge } from "../../components/ui/badge";
+import { Button } from "../../components/ui/button";
+import { Card, CardContent } from "../../components/ui/card";
+import { Checkbox } from "../../components/ui/checkbox";
+import { Input } from "../../components/ui/input";
+import { Textarea } from "../../components/ui/textarea";
 import {
   adminAccessDenied,
   AdminPage,
@@ -32,11 +39,25 @@ function ConfigurationSettings() {
   const errorSummary = useRef<HTMLParagraphElement>(null);
   const [unchanged, setUnchanged] = useState(false);
   const original = configuration.data;
+  const writeDenied =
+    save.error instanceof ProblemError &&
+    save.error.code !== "csrf_failed" &&
+    adminAccessDenied(save.error);
 
   useEffect(() => {
     if (save.error) errorSummary.current?.focus();
   }, [save.error]);
 
+  if (writeDenied) {
+    return (
+      <p
+        className="tw:m-0! tw:text-sm tw:text-status-failed-foreground"
+        role="alert"
+      >
+        {adminProblemMessage(save.error)}
+      </p>
+    );
+  }
   if (
     configuration.isError &&
     (!original || adminAccessDenied(configuration.error))
@@ -49,22 +70,66 @@ function ConfigurationSettings() {
       />
     );
   }
-  if (!original) return <p role="status">Loading site configuration…</p>;
+  if (!original) {
+    return (
+      <p className="tw:m-0! tw:text-sm tw:text-muted-foreground" role="status">
+        Loading site configuration…
+      </p>
+    );
+  }
 
   const busy = save.isPending || configuration.isFetching;
   const canSave = !busy && !configuration.isRefetchError;
+  const clearFeedback = () => {
+    if (save.isError || save.isSuccess) save.reset();
+    if (unchanged) setUnchanged(false);
+  };
+
   return (
-    <>
-      <p>
-        Changes apply to this instance. Clear an optional setting to unset it.
-      </p>
+    <div className="tw:grid tw:max-w-4xl tw:gap-7">
+      <Card size="sm" className="tw:bg-muted/40">
+        <CardContent>
+          <section
+            aria-labelledby="identity-policy"
+            className="tw:grid tw:gap-4 tw:sm:grid-cols-[minmax(0,1fr)_auto]"
+          >
+            <div className="tw:grid tw:content-start tw:gap-2">
+              <div className="tw:flex tw:flex-wrap tw:items-center tw:gap-2">
+                <h2
+                  className="tw:m-0! tw:text-base! tw:font-semibold!"
+                  id="identity-policy"
+                >
+                  Account policy
+                </h2>
+                <Badge variant="outline">Read only</Badge>
+              </div>
+              <p className="tw:m-0! tw:text-sm tw:text-muted-foreground">
+                Registration and password changes are managed by the OIDC
+                identity provider, not by OBSR.
+              </p>
+            </div>
+            <dl className="tw:m-0! tw:flex tw:flex-wrap tw:gap-x-6 tw:gap-y-2 tw:text-sm">
+              <div>
+                <dt className="tw:font-medium! tw:text-muted-foreground">
+                  Registration
+                </dt>
+                <dd className="tw:m-0!">{original.registration}</dd>
+              </div>
+              <div>
+                <dt className="tw:font-medium! tw:text-muted-foreground">
+                  Password changes
+                </dt>
+                <dd className="tw:m-0!">{original.change_password}</dd>
+              </div>
+            </dl>
+          </section>
+        </CardContent>
+      </Card>
       <form
         action={configurationPath}
+        aria-labelledby="instance-settings"
+        className="tw:grid tw:gap-5"
         method="post"
-        onChange={() => {
-          if (save.isError || save.isSuccess) save.reset();
-          if (unchanged) setUnchanged(false);
-        }}
         onSubmit={(event) => {
           event.preventDefault();
           if (!canSave) return;
@@ -81,9 +146,21 @@ function ConfigurationSettings() {
           save.mutate(patch);
         }}
       >
+        <header className="tw:grid tw:gap-1">
+          <h2
+            className="tw:m-0! tw:text-lg! tw:font-semibold!"
+            id="instance-settings"
+          >
+            Instance settings
+          </h2>
+          <p className="tw:m-0! tw:text-sm tw:text-muted-foreground">
+            Changes apply to this instance. Clear an optional setting to unset
+            it.
+          </p>
+        </header>
         {save.error && (
           <p
-            className="alert alert-danger"
+            className="tw:m-0! tw:rounded-lg tw:border tw:border-destructive/30 tw:bg-destructive/5 tw:p-4 tw:text-sm tw:text-status-failed-foreground"
             role="alert"
             tabIndex={-1}
             ref={errorSummary}
@@ -98,21 +175,35 @@ function ConfigurationSettings() {
             retry={() => void configuration.refetch()}
           />
         )}
-        <div key={configuration.dataUpdatedAt}>
+        <div key={configuration.dataUpdatedAt} className="tw:grid tw:gap-5">
           {configurationGroups.map(({ title, fields }) => (
-            <fieldset className="mb-4" disabled={!canSave} key={title}>
-              <legend className="h4 border-bottom pb-2">{title}</legend>
-              {fields.map((field) => (
-                <Setting key={field.name} field={field} original={original} />
-              ))}
+            <fieldset
+              className="tw:min-w-0 tw:rounded-lg tw:border! tw:border-solid! tw:border-border! tw:bg-card tw:px-4! tw:pb-4! tw:sm:px-5!"
+              disabled={!canSave}
+              key={title}
+            >
+              <legend className="tw:float-none! tw:mb-2! tw:w-auto! tw:px-2 tw:text-base! tw:font-semibold!">
+                {title}
+              </legend>
+              <div className="tw:grid tw:max-w-xl tw:gap-4">
+                {fields.map((field) => (
+                  <Setting
+                    key={field.name}
+                    field={field}
+                    original={original}
+                    disabled={!canSave}
+                    onEdit={clearFeedback}
+                  />
+                ))}
+              </div>
             </fieldset>
           ))}
         </div>
-        <div className="page-actions align-items-center">
-          <button className="btn btn-primary" type="submit" disabled={!canSave}>
+        <div className="tw:flex tw:flex-wrap tw:items-center tw:gap-3">
+          <Button type="submit" disabled={!canSave}>
             {save.isPending ? "Saving…" : "Save changes"}
-          </button>
-          <span role="status">
+          </Button>
+          <span role="status" className="tw:text-sm tw:text-muted-foreground">
             {save.isSuccess
               ? "Changes saved."
               : unchanged
@@ -121,45 +212,40 @@ function ConfigurationSettings() {
           </span>
         </div>
       </form>
-      <section className="mt-4" aria-labelledby="identity-policy">
-        <h2 className="h4" id="identity-policy">
-          Account policy
-        </h2>
-        <p>
-          Registration and password changes are managed by the OIDC identity
-          provider, not by OBSR.
-        </p>
-        <dl>
-          <dt>Registration</dt>
-          <dd>{original.registration}</dd>
-          <dt>Password changes</dt>
-          <dd>{original.change_password}</dd>
-        </dl>
-      </section>
-    </>
+    </div>
   );
 }
 
 function Setting({
   field,
   original,
+  disabled,
+  onEdit,
 }: {
   field: ConfigurationField;
   original: Schema["InstanceConfiguration"];
+  disabled: boolean;
+  onEdit: () => void;
 }) {
   const id = useId();
   const { name, label, kind } = field;
   if (kind === "checkbox") {
+    const labelId = `${id}-label`;
     return (
-      <div className="form-check mb-2">
-        <input
-          className="form-check-input"
-          type="checkbox"
+      <div className="tw:flex tw:min-h-8 tw:items-center tw:gap-2.5">
+        <Checkbox
           id={id}
           name={name}
+          aria-labelledby={labelId}
           defaultChecked={original[name]}
+          disabled={disabled}
+          onCheckedChange={onEdit}
         />
-        <label className="form-check-label" htmlFor={id}>
+        <label
+          className="tw:cursor-pointer tw:py-1 tw:text-sm tw:font-medium"
+          htmlFor={id}
+          id={labelId}
+        >
           {label}
         </label>
       </div>
@@ -169,28 +255,31 @@ function Setting({
   const help = "help" in field ? field.help : undefined;
   const helpId = `${id}-help`;
   const props = {
-    className: "form-control",
     id,
     name,
     "aria-describedby": help ? helpId : undefined,
+    onChange: onEdit,
   };
   return (
-    <div className="mb-3">
-      <label className="form-label" htmlFor={id}>
+    <div className="tw:grid tw:gap-1.5">
+      <label className="tw:text-sm tw:font-medium" htmlFor={id}>
         {label}
         {"nullable" in field && field.nullable && (
-          <span className="text-body-secondary"> (optional)</span>
+          <span className="tw:font-normal tw:text-muted-foreground">
+            {" "}
+            (optional)
+          </span>
         )}
       </label>
       {kind === "schedulers" ? (
-        <textarea
+        <Textarea
           {...props}
-          rows={4}
+          className="tw:min-h-20 tw:font-mono"
           defaultValue={original[name].join("\n")}
           spellCheck={false}
         />
       ) : kind === "number" ? (
-        <input
+        <Input
           {...props}
           type="number"
           min={-2_147_483_648}
@@ -199,12 +288,12 @@ function Setting({
           defaultValue={original[name] ?? ""}
         />
       ) : kind === "textarea" ? (
-        <textarea {...props} rows={3} defaultValue={original[name] ?? ""} />
+        <Textarea {...props} defaultValue={original[name] ?? ""} />
       ) : (
-        <input {...props} type="text" defaultValue={original[name] ?? ""} />
+        <Input {...props} type="text" defaultValue={original[name] ?? ""} />
       )}
       {help && (
-        <div className="form-text" id={helpId}>
+        <div className="tw:text-xs tw:text-muted-foreground" id={helpId}>
           {help}
         </div>
       )}

@@ -4,6 +4,8 @@ import { queryClient, sessionOptions } from "../../api/client";
 import { ProblemError } from "../../api/problem";
 import { problemMessage } from "../../api/problemMessage";
 import { useSessionExpired } from "../../auth";
+import { Button } from "../../components/ui/button";
+import { Card, CardContent } from "../../components/ui/card";
 import { PageHeading } from "../PageHeading";
 
 export function AdminPage({
@@ -21,12 +23,16 @@ export function AdminPage({
   const user = session.data?.user;
 
   return (
-    <>
-      <PageHeading title={title} />
+    <div className="tw:grid tw:min-w-0 tw:gap-5 tw:text-foreground">
+      <header className="tw:[&>h1]:m-0! tw:[&>h1]:text-2xl! tw:[&>h1]:font-semibold! tw:[&>h1]:tracking-tight">
+        <PageHeading title={title} />
+      </header>
       {expired ? (
-        <p role="status">Sign in as a site administrator to continue.</p>
+        <AdminAccessStatus>
+          Sign in as a site administrator to continue.
+        </AdminAccessStatus>
       ) : !session.isFetchedAfterMount ? (
-        <p role="status">Checking administrator access…</p>
+        <AdminAccessStatus>Checking administrator access…</AdminAccessStatus>
       ) : session.isError ? (
         <AdminReadError
           message="Could not check administrator access."
@@ -36,13 +42,21 @@ export function AdminPage({
       ) : user?.is_admin === true ? (
         children
       ) : (
-        <p role="status">
+        <AdminAccessStatus>
           {user
             ? "Only site administrators can access this page."
             : "Sign in as a site administrator to continue."}
-        </p>
+        </AdminAccessStatus>
       )}
-    </>
+    </div>
+  );
+}
+
+function AdminAccessStatus({ children }: { children: ReactNode }) {
+  return (
+    <Card size="sm" className="tw:max-w-xl">
+      <CardContent role="status">{children}</CardContent>
+    </Card>
   );
 }
 
@@ -74,16 +88,13 @@ export function AdminReadError({
   retry: () => void;
 }) {
   return (
-    <div className="alert alert-danger">
-      <p role="alert">{message}</p>
-      <button
-        className="btn btn-outline-secondary"
-        type="button"
-        disabled={busy}
-        onClick={retry}
-      >
+    <div className="tw:grid tw:justify-items-start tw:gap-3 tw:rounded-lg tw:border tw:border-destructive/30 tw:bg-destructive/5 tw:p-4 tw:text-sm">
+      <p className="tw:m-0! tw:text-status-failed-foreground" role="alert">
+        {message}
+      </p>
+      <Button variant="outline" type="button" disabled={busy} onClick={retry}>
         {busy ? "Loading…" : "Try again"}
-      </button>
+      </Button>
     </div>
   );
 }

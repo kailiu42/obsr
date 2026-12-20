@@ -34,7 +34,11 @@ test("opens a build target from the package overview and saves the original RPM"
   });
   await binaries.press("Enter");
   await expect(page).toHaveURL(`${binariesRoute}/x86_64`);
-  const table = page.getByRole("table", { name: "Build artifacts" });
+  await expect(page.getByText("Repository", { exact: true })).toBeVisible();
+  await expect(page.getByText("Architecture", { exact: true })).toBeVisible();
+  const table = page
+    .getByRole("region", { name: "Build artifacts" })
+    .getByRole("table", { name: "Build artifacts" });
   await expect(
     table.getByRole("rowheader", { name: rpm.filename }),
   ).toBeVisible();
@@ -199,12 +203,27 @@ test("lists a flavor's artifacts without saving forbidden or missing files", asy
   );
   await page.goto(url);
   const table = page.getByRole("table", { name: "Build artifacts" });
-  const error = page.getByRole("alert");
-  await expect(table.getByRole("rowheader", { name: denied })).toBeVisible();
-  await table.getByRole("button", { name: `Download ${denied}` }).click();
-  await expect(error).toContainText("You do not have permission to download");
-  await table.getByRole("button", { name: `Download ${missing}` }).click();
-  await expect(error).toContainText("This binary is no longer available");
+  const fileRow = (filename: string) =>
+    table.getByRole("row").filter({
+      has: page.getByRole("rowheader", { name: filename, exact: true }),
+    });
+  const deniedRow = fileRow(denied);
+  const missingRow = fileRow(missing);
+  const deniedDownload = deniedRow.getByRole("button", {
+    name: `Download ${denied}`,
+  });
+  await deniedDownload.click();
+  const denial = "You do not have permission to download this file.";
+  await expect(deniedRow.getByRole("status")).toContainText(denial);
+  await expect(deniedDownload).toHaveAccessibleDescription(
+    `${denied}: Could not download. ${denial}`,
+  );
+  await expect(missingRow.getByRole("status")).toBeEmpty();
+  await missingRow.getByRole("button", { name: `Download ${missing}` }).click();
+  await expect(missingRow.getByRole("status")).toContainText(
+    "This file is no longer available",
+  );
+  await expect(deniedRow.getByRole("status")).toContainText(denial);
   await expect(page).toHaveURL(url);
   await expect(table).toBeVisible();
   expect(downloads).toEqual([]);

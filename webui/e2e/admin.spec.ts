@@ -1,77 +1,12 @@
 import { AxeBuilder } from "@axe-core/playwright";
 import { expect, type Page, test } from "@playwright/test";
-import type { Schema, Session } from "../src/api/client";
+import type { Session } from "../src/api/client";
 import { anonymous, authenticated } from "../src/test/fixtures";
+import { admin, configuration, workers } from "./support/adminFixtures";
 
 const sessionPath = "/ui-api/v1/session";
 const configurationPath = "/ui-api/v1/configuration";
 const workersPath = "/ui-api/v1/workerstatus";
-const admin: Session = {
-  ...authenticated,
-  user: { ...authenticated.user, is_admin: true },
-};
-const configuration = {
-  name: "obs",
-  title: "Example OBS",
-  description: "Example build service",
-  admin_email: "admin@example.test",
-  anonymous: true,
-  allow_user_to_create_home_project: false,
-  cleanup_after_days: 30,
-  cleanup_empty_projects: false,
-  default_access_disabled: false,
-  disable_publish_for_branches: false,
-  disallow_group_creation: true,
-  download_on_demand: true,
-  enforce_project_keys: false,
-  gravatar: false,
-  hide_private_options: false,
-  registration: "deny",
-  change_password: "off",
-  schedulers: ["x86_64"],
-} satisfies Schema["InstanceConfiguration"];
-const workers = {
-  workers: { online: 3, building: 2, available: 2, down: 1, dead: 1, away: 0 },
-  building_job_count: 4,
-  waiting: [{ arch: "x86_64", jobs: 4 }],
-  blocked: [{ arch: "aarch64", jobs: 2 }],
-  schedulers: [
-    {
-      arch: "x86_64",
-      partition: "home",
-      start_time: 1_790_000_000,
-      state: "running",
-      queue: { high: 0, medium: 7, low: 8, next: null },
-    },
-  ],
-  building_jobs: [
-    ...["_product:demo", "_patchinfo:42"].map((name, index) => ({
-      worker_id: `generated-${index}`,
-      host_arch: "x86_64",
-      arch: "x86_64",
-      start_time: 1_790_000_000,
-      target: { project: "Factory", repository: "standard", package: name },
-    })),
-    {
-      worker_id: "builder-1",
-      host_arch: "x86_64",
-      arch: "x86_64",
-      start_time: 1_790_000_001,
-      target: {
-        project: "Factory",
-        repository: "standard",
-        package: "widgets:debug",
-      },
-    },
-    {
-      worker_id: "builder-2",
-      host_arch: "aarch64",
-      arch: "aarch64",
-      start_time: 1_790_000_002,
-      target: null,
-    },
-  ],
-} satisfies Schema["WorkerOverview"];
 
 function mockSession(page: Page, session: Session) {
   return page.route(sessionPath, (route) => route.fulfill({ json: session }));
@@ -220,9 +155,17 @@ test("configuration preserves a rejected draft and adopts the server response af
 
   const title = page.getByRole("textbox", { name: "Site title" });
   const save = page.getByRole("button", { name: "Save changes" });
+  const policy = page.getByRole("region", { name: "Account policy" });
   await expect(
-    page.getByText(/managed by the OIDC identity provider/),
+    policy.getByText(/managed by the OIDC identity provider/),
   ).toBeVisible();
+  await expect(policy.getByText("Read only", { exact: true })).toBeVisible();
+  await expect(policy.getByRole("definition")).toHaveText(["deny", "off"]);
+  await expect(
+    page
+      .getByRole("form", { name: "Instance settings" })
+      .getByLabel(/^(Registration|Password changes)$/),
+  ).toHaveCount(0);
   await title.fill("Rejected title");
   await save.press("Enter");
 
@@ -245,7 +188,7 @@ test("configuration preserves a rejected draft and adopts the server response af
   expect(await page.evaluate(() => window.cspViolations)).toEqual([]);
 });
 
-test("worker monitor refreshes an architecture snapshot without exposing masked targets", async ({
+test("worker monitor compares architectures and refreshes without exposing masked targets", async ({
   page,
 }) => {
   await mockSession(page, admin);
@@ -253,7 +196,11 @@ test("worker monitor refreshes an architecture snapshot without exposing masked 
   await page.route(workersPath, (route) =>
     route.fulfill({
       json: refreshed
-        ? { ...workers, waiting: [{ arch: "x86_64", jobs: 12 }] }
+        ? {
+            ...workers,
+            workers: { ...workers.workers, online: 13, available: 12 },
+            waiting: [{ arch: "x86_64", jobs: 12 }],
+          }
         : workers,
     }),
   );
@@ -265,10 +212,25 @@ test("worker monitor refreshes an architecture snapshot without exposing masked 
   ).toBeVisible();
   const queues = page.getByRole("table", { name: "Jobs by architecture" });
   const waiting = queues.getByRole("row", { name: /x86_64/ });
+  const blocked = queues.getByRole("row", { name: /aarch64/ });
   await expect(waiting.getByRole("cell")).toHaveText(["4", "0"]);
+  await expect(blocked.getByRole("cell")).toHaveText(["0", "2"]);
+  const fillRatio = (cell: string) =>
+    queues
+      .getByRole("cell", { name: cell, exact: true })
+      .locator('[aria-hidden="true"] > div')
+      .evaluate(
+        (fill) =>
+          fill.getBoundingClientRect().width /
+          (fill.parentElement?.getBoundingClientRect().width ?? 0),
+      );
+  await expect.poll(() => fillRatio("4")).toBe(1);
+  await expect.poll(() => fillRatio("2")).toBe(0.5);
+  const refresh = page.getByRole("button", { name: "Refresh", exact: true });
+  await refresh.press("Tab");
   await expect(
-    queues.getByRole("row", { name: /aarch64/ }).getByRole("cell"),
-  ).toHaveText(["0", "2"]);
+    page.getByRole("region", { name: "Jobs by architecture" }),
+  ).toBeFocused();
   const scheduler = page.getByRole("table", {
     name: "Scheduler queues by architecture",
   });
@@ -277,6 +239,12 @@ test("worker monitor refreshes an architecture snapshot without exposing masked 
   );
   await expect(
     scheduler.getByRole("cell", { name: "7", exact: true }),
+  ).toBeVisible();
+  await expect(
+    scheduler.getByRole("cell", { name: "0", exact: true }),
+  ).toBeVisible();
+  await expect(
+    scheduler.getByRole("cell", { name: "Not reported", exact: true }),
   ).toBeVisible();
   const current = page.getByRole("table", { name: "Current build jobs" });
   await expect(
@@ -288,13 +256,38 @@ test("worker monitor refreshes an architecture snapshot without exposing masked 
     ).toHaveAttribute("href", `/package/show/Factory/${name}`);
   }
   const masked = current.getByRole("row", { name: /builder-2/ });
-  await expect(masked.getByRole("cell", { name: "Restricted" })).toBeVisible();
+  await expect(masked.getByRole("cell").last()).toHaveText("Restricted");
   await expect(masked.getByRole("link")).toHaveCount(0);
+  await expect(
+    page.getByRole("status").filter({ hasText: /Last updated:/ }),
+  ).toBeVisible();
   await expectAccessibleMain(page);
 
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  const counts = page
+    .getByRole("region", { name: "Worker counts" })
+    .getByRole("listitem");
+  await expect(counts).toHaveText([
+    /^Online\s*3$/,
+    /^Building\s*2$/,
+    /^Available\s*2$/,
+    /^Down\s*1$/,
+    /^Dead\s*1$/,
+    /^Away\s*0$/,
+  ]);
   refreshed = true;
-  await page
-    .getByRole("button", { name: "Refresh", exact: true })
-    .press("Enter");
+  await refresh.press("Enter");
   await expect(waiting.getByRole("cell")).toHaveText(["12", "0"]);
+  await expect(counts).toHaveText([
+    /^Online\s*13$/,
+    /^Building\s*2$/,
+    /^Available\s*12$/,
+    /^Down\s*1$/,
+    /^Dead\s*1$/,
+    /^Away\s*0$/,
+  ]);
+  await expect.poll(() => fillRatio("12")).toBe(1);
+  await expect
+    .poll(async () => Math.abs((await fillRatio("2")) - 1 / 6))
+    .toBeLessThan(0.005);
 });

@@ -95,17 +95,19 @@ for (const resource of resources) {
     await expect(page).toHaveURL(resource.overview);
     const action = `Delete ${resource.kind}`;
     const trigger = page.getByRole("button", { name: action, exact: true });
-    const modal = page.getByRole("dialog", { name: `${action}?` });
+    const modal = page.getByRole("alertdialog", { name: `${action}?` });
     const cancel = modal.getByRole("button", { name: "Cancel" });
     const confirm = modal.getByRole("button", { name: action, exact: true });
     const confirmation = modal.getByLabel(`Type ${name} to confirm`);
-    const comment = modal.getByLabel("Comment (optional)");
+    const comment = modal.getByRole("textbox", { name: "Reason (optional)" });
 
     await trigger.press("Enter");
     await expect(cancel).toBeFocused();
     await expect(confirm).toBeDisabled();
     await confirmation.fill(`${name} `);
     await expect(confirm).toBeDisabled();
+    await confirmation.press("Enter");
+    expect(deletes).toEqual([]);
     await confirmation.fill(name);
     await comment.fill("Discard this draft");
     await checkA11y(page);
@@ -127,10 +129,14 @@ for (const resource of resources) {
     await comment.fill("Retire & archive");
     try {
       await confirm.click();
-      await expect(
-        modal.getByRole("button", { name: "Deleting…" }),
-      ).toBeDisabled();
+      await expect(modal.getByRole("status")).toHaveText(
+        `Deleting ${resource.kind}…`,
+      );
+      await expect(confirm).toBeDisabled();
       await expect(cancel).toBeDisabled();
+      await page.keyboard.press("Escape");
+      await expect(modal).toBeVisible();
+      await expect.poll(() => deletes.length).toBe(2);
       await expect(page).toHaveURL(resource.overview);
     } finally {
       completeDelete();
@@ -280,7 +286,7 @@ test("withdraws package deletion if permission is revoked while the dialog is op
     exact: true,
   });
   await trigger.click();
-  const modal = page.getByRole("dialog", { name: "Delete package?" });
+  const modal = page.getByRole("alertdialog", { name: "Delete package?" });
   await modal.getByLabel(`Type ${pkg.name} to confirm`).fill(pkg.name);
   const deletion = modal.getByRole("button", { name: "Delete package" });
   await deletion.click();

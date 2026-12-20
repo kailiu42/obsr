@@ -31,7 +31,7 @@ const armFiles = [file(source.metadata.filename, "arm source", 1700100000)];
 const archFiles = [
   file("app-1-1-x86_64.pkg.tar.zst", "zstd\x28", 1700200000),
   file("app-1-1-x86_64.pkg.tar.zst.sig", "signature\xff", 1700200100),
-];
+] as const;
 
 test.use({ locale: "en-US", timezoneId: "UTC" });
 
@@ -39,7 +39,7 @@ function listPath(target: string) {
   return `${api}/${target}/binaries`;
 }
 
-async function serve(page: Page, target: string, files: Artifact[]) {
+async function serve(page: Page, target: string, files: readonly Artifact[]) {
   const path = listPath(target);
   const json: Schema["BuildBinary"][] = files.map((item) => item.metadata);
   await page.route(path, (route) => route.fulfill({ json }));
@@ -67,7 +67,16 @@ async function returnToOverview(page: Page) {
     .click();
 }
 
-async function checkFiles(page: Page, files: Artifact[]) {
+function artifactRow(page: Page, filename: string) {
+  return page
+    .getByRole("table", { name: "Build artifacts" })
+    .getByRole("row")
+    .filter({
+      has: page.getByRole("rowheader", { name: filename, exact: true }),
+    });
+}
+
+async function checkFiles(page: Page, files: readonly Artifact[]) {
   const table = page.getByRole("table", { name: "Build artifacts" });
   await expect(table.getByRole("rowheader")).toHaveCount(files.length);
   await expect(table.getByRole("button")).toHaveCount(files.length);
@@ -75,8 +84,7 @@ async function checkFiles(page: Page, files: Artifact[]) {
     metadata: { filename, size, mtime },
     body,
   } of files) {
-    const header = page.getByRole("rowheader", { name: filename, exact: true });
-    const row = table.getByRole("row").filter({ has: header });
+    const row = artifactRow(page, filename);
     await expect(row).toBeVisible();
     await expect(row.getByRole("rowheader")).toHaveText(filename);
     const date = new Date(mtime * 1000);
@@ -215,36 +223,85 @@ test("revoked downloads report the affected file instead of saving a problem res
       "Permission denied",
       "You do not have permission to download",
     ],
-    [
-      debug,
-      404,
-      "not_found",
-      "Not found",
-      "This binary is no longer available",
-    ],
-    [
-      source,
-      404,
-      "not_found",
-      "Not found",
-      "This binary is no longer available",
-    ],
+    [debug, 404, "not_found", "Not found", "This file is no longer available"],
+    [source, 404, "not_found", "Not found", "This file is no longer available"],
   ] as const) {
     const { filename } = artifact.metadata;
     const path = `${listPath(debian)}/${filename}`;
     await page.route(path, (route) => problem(route, status, code, title));
     const response = page.waitForResponse(path);
-    await page
+    const row = artifactRow(page, filename);
+    await row
       .getByRole("button", { name: `Download ${filename}`, exact: true })
       .click();
     expect((await response).status()).toBe(status);
-    const alert = page.getByRole("alert");
-    await expect(alert).toContainText(
-      `Could not download ${filename}. ${message}`,
+    await expect(row.getByRole("status")).toContainText(
+      `${filename}: Could not download. ${message}`,
     );
     await expect(
       page.getByText(/download (complete|successful)|successfully downloaded/i),
     ).toHaveCount(0);
   }
   expect(downloads).toEqual([]);
+});
+
+test("a failed signature request stays with the signature and can be retried", async ({
+  page,
+}) => {
+  await serve(page, arch, archFiles);
+  const [pkg, signature] = archFiles;
+  const { filename } = signature.metadata;
+  const path = `${listPath(arch)}/${filename}`;
+  let release!: () => void;
+  const blocked = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let fail = true;
+  await page.route(path, async (route) => {
+    await blocked;
+    if (fail) {
+      await route.fulfill({ status: 503, body: "Service unavailable" });
+    } else {
+      await route.fulfill({
+        body: signature.body,
+        contentType: "application/octet-stream",
+      });
+    }
+  });
+  const downloads: string[] = [];
+  page.on("download", (download) =>
+    downloads.push(download.suggestedFilename()),
+  );
+
+  await page.goto(overview);
+  await openTarget(page, arch);
+  const row = artifactRow(page, filename);
+  const button = row.getByRole("button", {
+    name: `Download ${filename}`,
+    exact: true,
+  });
+  try {
+    await button.press("Enter");
+    await expect(row.getByRole("status")).toContainText("Downloading");
+    await expect(button).toBeFocused();
+    await expect(button).toBeDisabled();
+    await expect(
+      artifactRow(page, pkg.metadata.filename).getByRole("button"),
+    ).toBeEnabled();
+  } finally {
+    release();
+  }
+  await expect(row.getByRole("status")).toContainText(
+    "The service is temporarily unavailable. Try again later.",
+  );
+  expect(downloads).toEqual([]);
+
+  fail = false;
+  const [download] = await Promise.all([
+    page.waitForEvent("download"),
+    button.press("Enter"),
+  ]);
+  expect(download.suggestedFilename()).toBe(filename);
+  expect(await readFile(await download.path())).toEqual(signature.body);
+  await expect(row.getByRole("status")).toBeEmpty();
 });
