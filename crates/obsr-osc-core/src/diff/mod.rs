@@ -4,7 +4,7 @@ mod matcher;
 mod remote;
 mod unified;
 
-pub use remote::{DiffSource, ServerDiff};
+pub use remote::{DiffSource, ServerDiff, ServerDiffFormat};
 pub use unified::unified_diff;
 
 use std::io::Write as _;

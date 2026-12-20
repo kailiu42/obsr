@@ -2,6 +2,8 @@
 
 pub mod attribute;
 pub mod build;
+pub mod collaboration;
+pub(crate) mod commit;
 pub mod person;
 pub mod search;
 pub mod service;

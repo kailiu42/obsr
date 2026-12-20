@@ -6,7 +6,7 @@ use anyhow::{Result, anyhow};
 use clap::Args as ClapArgs;
 use obsr_osc_core::auth::DeviceFlowUi;
 use obsr_osc_core::config::Host;
-use obsr_osc_core::diff::{DiffSource, ServerDiff};
+use obsr_osc_core::diff::{DiffSource, ServerDiff, ServerDiffFormat};
 use obsr_osc_core::remote::Remote;
 use obsr_osc_core::store::StoreKind;
 use obsr_osc_core::wc::diff::Unversioned;
@@ -42,6 +42,14 @@ impl Args {
             return None;
         }
         self.paths.first().map(Path::new)
+    }
+
+    fn server_format(&self) -> ServerDiffFormat {
+        if self.plain {
+            ServerDiffFormat::Plain
+        } else {
+            ServerDiffFormat::Unified
+        }
     }
 }
 
@@ -112,9 +120,11 @@ pub(crate) async fn run(
                             ..source
                         },
                         expand: !args.unexpand,
-                        unified: !args.plain,
+                        format: args.server_format(),
                         missing_ok: args.missing_ok,
                         meta: args.meta,
+                        file_limit: Some(0),
+                        tar_limit: Some(0),
                         files: &server_files,
                     })
                     .await?
@@ -202,9 +212,11 @@ async fn run_link(
                 revision: link.lsrcmd5.as_ref().map(AsRef::as_ref),
             },
             expand: true,
-            unified: !args.plain,
+            format: args.server_format(),
             missing_ok: args.missing_ok,
             meta: false,
+            file_limit: Some(0),
+            tar_limit: Some(0),
             files: &[],
         })
         .await?;

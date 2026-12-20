@@ -109,6 +109,20 @@ impl Context {
         self.for_working_copy(path)
     }
 
+    /// Resolve a transfer target by full API base or alias, never by origin alone.
+    pub fn configured_target(&self, selector: &str) -> Result<&Host> {
+        let host = self.config.trusted_host(selector)?.ok_or_else(|| {
+            anyhow!(
+                "target apiurl {selector:?} has no configured oscrc host; add an [{selector}] section to oscrc"
+            )
+        })?;
+        if host.apiurl == self.active().apiurl {
+            Ok(self.active())
+        } else {
+            Ok(host)
+        }
+    }
+
     pub fn is_persistent(&self, url: &Url) -> bool {
         self.config.is_persistent(url)
     }

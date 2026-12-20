@@ -9,6 +9,7 @@ use obsr_model::xml::WireValue;
 use obsr_model::xml::directory::DirectoryItem;
 use obsr_osc_core::remote::Remote;
 use obsr_osc_core::remote::build::{LogTarget, validate_binary_name};
+use obsr_osc_core::remote::source::base_package;
 use obsr_osc_core::util::fnmatch;
 use tokio::fs;
 
@@ -94,6 +95,7 @@ pub(crate) async fn run(context: &Context, args: Args) -> Result<()> {
         if args.flavors.is_empty() {
             return download.package(&remote, package).await;
         }
+        let package = base_package(package);
         for flavor in resolve_flavors(&remote, &project, package, args.flavors).await? {
             if flavor.is_empty() {
                 download.package(&remote, package).await?;

@@ -13,6 +13,15 @@ use serde::Deserialize;
 use super::Remote;
 use crate::api::{ApiClient, ApiError, QueryValue, RequestBody};
 
+/// Resolve an ordinary build flavor to its source package, preserving generated package names.
+#[must_use]
+pub fn base_package(name: &str) -> &str {
+    match name.split_once(':') {
+        Some((base, _)) if !matches!(base, "_product" | "_patchinfo") => base,
+        _ => name,
+    }
+}
+
 /// Selection of a source tree.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FilesQuery<'a> {

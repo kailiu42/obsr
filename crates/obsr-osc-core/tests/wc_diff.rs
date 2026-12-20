@@ -202,7 +202,7 @@ fn diff_binary_modified() {
 mod remote {
     use obsr_osc_core::api::ApiClient;
     use obsr_osc_core::config::{Config, GeneralOptions};
-    use obsr_osc_core::diff::{DiffSource, ServerDiff};
+    use obsr_osc_core::diff::{DiffSource, ServerDiff, ServerDiffFormat};
     use obsr_osc_core::remote::Remote;
     use obsr_osc_core::testing::{ScriptedServer, ScriptedStep};
 
@@ -406,9 +406,11 @@ mod remote {
                     ..old
                 },
                 expand: false,
-                unified: false,
+                format: ServerDiffFormat::Plain,
                 missing_ok: true,
                 meta: true,
+                file_limit: Some(0),
+                tar_limit: Some(0),
                 files: &["two", "one"],
             })
             .await;
