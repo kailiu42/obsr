@@ -131,7 +131,7 @@ export function ProjectOverviewPage() {
       <div className="core-toolbar" hidden={!showActions}>
         {signedIn && create_package && (
           <Link
-            className={buttonVariants({ className: "core-primary-link" })}
+            className={buttonVariants()}
             data-slot="button"
             data-create-trigger="package"
             to="/package/new/$project"

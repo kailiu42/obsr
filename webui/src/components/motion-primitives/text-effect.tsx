@@ -8,7 +8,7 @@ import {
 } from "motion/react";
 import { memo, type CSSProperties, type JSX } from "react";
 import { cn } from "@/lib/utils";
-import { usePrefersReducedMotion } from "./use-prefers-reduced-motion";
+import { useRevealMotion } from "./use-prefers-reduced-motion";
 
 export type PresetType = "blur" | "fade-in-blur" | "scale" | "fade" | "slide";
 export type PerType = "word" | "char" | "line";
@@ -152,7 +152,8 @@ function MotionTextEffect({
   containerTransition,
   segmentTransition,
   style,
-}: TextEffectProps) {
+  animateInitial,
+}: TextEffectProps & { animateInitial: boolean }) {
   const MotionTag = motion[as as keyof typeof motion] as typeof motion.p;
   const baseContainer = variants?.container ?? containerVariants;
   const baseItem = variants?.item ?? presetVariants[preset];
@@ -178,7 +179,7 @@ function MotionTextEffect({
   };
 
   return (
-    <AnimatePresence mode="popLayout">
+    <AnimatePresence initial={animateInitial} mode="popLayout">
       {trigger && (
         <MotionTag
           initial="hidden"
@@ -210,8 +211,10 @@ function MotionTextEffect({
 }
 
 export function TextEffect(props: TextEffectProps) {
-  const reducedMotion = usePrefersReducedMotion();
-  if (!reducedMotion) return <MotionTextEffect {...props} />;
+  const { reducedMotion, animateInitial } = useRevealMotion(props.trigger);
+  if (!reducedMotion) {
+    return <MotionTextEffect {...props} animateInitial={animateInitial} />;
+  }
 
   const {
     as: Tag = "p",

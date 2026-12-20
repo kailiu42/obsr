@@ -112,7 +112,7 @@ export function VirtualTable<T>({
       tabIndex={scrollable ? 0 : undefined}
     >
       <table ref={ref} aria-rowcount={data.length + 1}>
-        <caption className="visually-hidden" id={caption}>
+        <caption className="tw:sr-only" id={caption}>
           {label}
         </caption>
         <thead>

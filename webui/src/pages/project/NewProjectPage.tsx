@@ -130,12 +130,10 @@ function ProjectCreation({ namespace }: { namespace?: string }) {
             <fieldset className="create-repositories">
               <legend>Repositories</legend>
               <p>Optional. Add repositories to configure build targets.</p>
-              <div className="legacy-ui">
-                <RepositoriesEditor
-                  repositories={repositories}
-                  onChange={setRepositories}
-                />
-              </div>
+              <RepositoriesEditor
+                repositories={repositories}
+                onChange={setRepositories}
+              />
             </fieldset>
           </fieldset>
         </form>

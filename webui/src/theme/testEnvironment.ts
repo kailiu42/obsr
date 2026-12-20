@@ -13,7 +13,6 @@ export function installThemeTestEnvironment(
   const previousTheme = window.obsrTheme;
   const root = document.documentElement;
   const wasDark = root.classList.contains("dark");
-  const previousBootstrapTheme = root.dataset.bsTheme;
   const existingMeta = document.querySelector<HTMLMetaElement>(
     'meta[name="color-scheme"]',
   );
@@ -41,7 +40,5 @@ export function installThemeTestEnvironment(
     if (previousColorScheme === undefined) colorScheme.remove();
     else colorScheme.content = previousColorScheme;
     root.classList.toggle("dark", wasDark);
-    if (previousBootstrapTheme === undefined) delete root.dataset.bsTheme;
-    else root.dataset.bsTheme = previousBootstrapTheme;
   };
 }

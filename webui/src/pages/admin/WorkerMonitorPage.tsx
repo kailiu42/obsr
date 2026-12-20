@@ -56,7 +56,7 @@ function WorkerMonitor() {
   const error = status.error ?? status.data?.denied;
   const stale = snapshot != null && error != null;
   return (
-    <div className="tw:grid tw:min-w-0 tw:gap-6 tw:[&_h2]:mb-2! tw:[&_h2]:text-lg! tw:[&_h2]:font-semibold!">
+    <div className="tw:grid tw:min-w-0 tw:grid-cols-1 tw:gap-6 tw:[&_h2]:mb-2! tw:[&_h2]:text-lg! tw:[&_h2]:font-semibold!">
       <div className="tw:flex tw:flex-wrap tw:items-center tw:gap-x-3 tw:gap-y-2">
         <Button
           variant="outline"
@@ -108,8 +108,8 @@ function WorkerMonitor() {
               className="tw:mt-4! tw:mb-0! tw:grid tw:list-none tw:grid-cols-2 tw:gap-3 tw:p-0! tw:sm:grid-cols-3 tw:xl:grid-cols-6"
             >
               {workerCounts.map(([key, label]) => (
-                <li key={key}>
-                  <Card size="sm" className="tw:relative tw:h-full">
+                <li key={key} className="tw:flex">
+                  <Card size="sm" className="tw:relative tw:w-full">
                     <Spotlight
                       size={140}
                       className="tw:from-primary/12 tw:via-primary/6 tw:to-transparent tw:dark:from-primary/16 tw:dark:via-primary/8 tw:dark:to-transparent"
@@ -164,7 +164,7 @@ function MonitorTable({
   const captionId = useId();
   return (
     <div
-      className="tw:overflow-x-auto tw:rounded-lg tw:border tw:border-border tw:bg-card tw:text-card-foreground tw:focus-visible:outline-2 tw:focus-visible:outline-offset-2 tw:focus-visible:outline-ring"
+      className="tw:relative tw:overflow-x-auto tw:rounded-lg tw:border tw:border-border tw:bg-card tw:text-card-foreground tw:focus-visible:outline-2 tw:focus-visible:outline-offset-2 tw:focus-visible:outline-focus"
       role="region"
       aria-labelledby={captionId}
       tabIndex={0}

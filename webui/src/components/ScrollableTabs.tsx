@@ -26,15 +26,11 @@ export function withTabs(Page: RouteComponent): RouteComponent {
     return (
       <>
         <PageHeading title={name ?? project} />
-        <nav
-          className="resource-tabs nav nav-tabs"
-          aria-label={pkg ? "Package" : "Project"}
-        >
+        <nav className="resource-tabs" aria-label={pkg ? "Package" : "Project"}>
           {pkg
             ? packageTabs.map(([to, label]) => (
                 <Link
                   key={to}
-                  className="nav-link"
                   to={to}
                   params={{ project, package: pkg }}
                   activeOptions={{ includeSearch: false }}
@@ -45,7 +41,6 @@ export function withTabs(Page: RouteComponent): RouteComponent {
             : projectTabs.map(([to, label]) => (
                 <Link
                   key={to}
-                  className="nav-link"
                   to={to}
                   params={{ project }}
                   activeOptions={{ includeSearch: false }}

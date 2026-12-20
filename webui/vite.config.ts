@@ -39,7 +39,6 @@ export default defineConfig(({ mode }) => ({
       },
     },
   },
-  css: { preprocessorOptions: { scss: { quietDeps: true } } },
   test: {
     environment: "jsdom",
     setupFiles: "./src/test/setup.ts",

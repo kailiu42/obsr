@@ -32,11 +32,7 @@ export function HomePage() {
           Build and distribute software packages across Linux distributions.
           Start with a project to find its packages, build results, and logs.
         </p>
-        <Link
-          to="/project"
-          data-slot="button"
-          className={`${buttonVariants()} core-primary-link`}
-        >
+        <Link to="/project" data-slot="button" className={buttonVariants()}>
           Browse Projects{" "}
           <ArrowRight aria-hidden="true" data-icon="inline-end" />
         </Link>

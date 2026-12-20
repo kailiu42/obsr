@@ -177,6 +177,8 @@ test("renders a not-found page when an unknown URL is opened directly", async ({
   await expect(
     page.getByRole("heading", { name: "Page Not Found" }),
   ).toBeVisible();
+  await page.getByRole("link", { name: "Return Home" }).press("Enter");
+  await expect(page).toHaveURL("/");
 });
 
 test("renders under the preview CSP and has no serious or critical axe violations", async ({

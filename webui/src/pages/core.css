@@ -1,4 +1,3 @@
-/* Scope the new page surfaces while non-migrated routes still use .legacy-ui. */
 .core-page,
 .core-dialog {
   color: var(--foreground);
@@ -8,23 +7,26 @@
 .core-page {
   display: grid;
   min-inline-size: 0;
-  gap: 1.25rem;
+  gap: clamp(1rem, 2.5vw, 1.5rem);
 }
 
-.core-page h1,
-.core-page h2,
-.core-page h3,
-.core-dialog h1,
-.core-dialog h2 {
+.shell-container > h1,
+.core-page :is(h1, h2, h3),
+.core-dialog :is(h1, h2) {
   font-family: var(--font-heading);
   font-weight: 650;
   line-height: 1.2;
   text-wrap: balance;
 }
 
+.shell-container > h1,
 .core-page h1 {
   font-size: clamp(1.625rem, 1.3rem + 1.2vw, 2.25rem);
   letter-spacing: -0.035em;
+}
+
+.shell-container > h1 {
+  margin: 0;
 }
 
 .core-page h2 {
@@ -36,7 +38,7 @@
   font-size: 1rem;
 }
 
-:is(.core-header, .core-toolbar) {
+:is(.core-header, .core-toolbar):not([hidden]) {
   display: flex;
   min-inline-size: 0;
   flex-wrap: wrap;
@@ -54,6 +56,7 @@
 }
 
 .core-page .core-panel {
+  box-sizing: border-box;
   min-inline-size: 0;
   border: 1px solid var(--border);
   border-radius: var(--radius);
@@ -61,32 +64,103 @@
   color: var(--card-foreground);
 }
 
-.core-page .core-scroll {
+.core-scroll,
+.virtual-table {
   max-inline-size: 100%;
   overflow: auto;
 }
 
-.core-page .core-table {
+.core-scroll {
+  position: relative;
+  scroll-padding-inline: 0.5rem;
+}
+
+.core-table,
+.virtual-table table {
   inline-size: 100%;
-  margin-block-end: 0;
   border-collapse: separate;
   border-spacing: 0;
+  font-variant-numeric: tabular-nums;
   font-size: 0.875rem;
 }
 
-.core-table :is(th, td) {
-  padding: 0.625rem 0.75rem;
+.core-table :is(th, td),
+.virtual-table tr:not([aria-hidden]) > :is(th, td) {
   text-align: start;
   vertical-align: middle;
 }
 
-.core-table thead th {
+.core-table :is(th, td) {
+  padding: 0.625rem 0.75rem;
+}
+
+:is(.core-table, .virtual-table) thead th {
   background: var(--muted);
   font-weight: 600;
 }
 
 .core-table tbody tr + tr > * {
   border-block-start: 1px solid var(--border);
+}
+
+.virtual-table {
+  container-type: inline-size;
+  scroll-padding-inline-start: min(20rem, 42%);
+}
+
+.virtual-table tr:not([aria-hidden]) > :is(th, td) {
+  padding: 0.25rem 0.625rem;
+  border-block-end: 1px solid var(--border);
+}
+
+.virtual-table thead {
+  position: sticky;
+  /* The table is virtualized against the window but scrolls horizontally here. */
+  inset-block-start: max(
+    0px,
+    calc(var(--top-navigation-size) + var(--table-offset, 0px))
+  );
+  z-index: 2;
+}
+
+.virtual-table thead th {
+  block-size: 2.5rem;
+}
+
+.virtual-table th:first-child {
+  position: sticky;
+  inset-inline-start: 0;
+  z-index: 1;
+  inline-size: min(20rem, 42cqi);
+  border-inline-end: 1px solid var(--border);
+  overflow-wrap: anywhere;
+}
+
+.virtual-table thead th:not(:first-child) {
+  min-inline-size: 9rem;
+}
+
+:is(.core-table, .virtual-table) tbody th {
+  font-weight: 500;
+}
+
+.virtual-table tbody th {
+  background: var(--card);
+}
+
+:is(.core-table, .virtual-table)
+  tbody
+  tr:not([aria-hidden]):is(:hover, :focus-within)
+  > :is(th, td) {
+  background: var(--accent);
+}
+
+.virtual-table a {
+  display: inline-block;
+  min-block-size: var(--target-size);
+  align-content: center;
+  scroll-margin-block-start: 3rem;
+  scroll-margin-inline: 0.25rem;
 }
 
 :is(.core-page, .core-dialog) .core-muted {
@@ -105,30 +179,17 @@
 
 .core-page a.core-link:hover {
   color: var(--foreground);
+  text-decoration-thickness: 2px;
 }
 
-/* Bootstrap's unlayered button reset still surrounds migrated routes. */
-.core-page button[data-slot="button"] {
-  border-radius: calc(var(--radius) * 0.8);
-  font-size: 0.875rem;
-}
-
-.core-page a[data-slot="button"] {
-  color: var(--foreground);
-  text-decoration: none;
-}
-
-.core-page a[data-slot="button"].core-primary-link {
-  color: var(--primary-foreground);
-}
-
-:is(.core-page, .core-dialog) :focus-visible {
-  outline: 2px solid var(--focus);
-  outline-offset: 2px;
+:is(.core-page, .core-dialog) :where([data-slot="button"]) {
+  min-block-size: var(--target-size);
+  min-inline-size: var(--target-size);
 }
 
 .core-dialog {
   overscroll-behavior: contain;
+  scroll-padding-block: 0.75rem;
 }
 
 .core-dashboard {
@@ -144,13 +205,14 @@
 }
 
 .core-dashboard-intro h1 {
+  margin: 0;
   font-size: clamp(2rem, 1.25rem + 3vw, 3.25rem);
   letter-spacing: -0.055em;
 }
 
 .core-dashboard-intro p {
   max-inline-size: 55ch;
-  margin-block-end: 1.25rem;
+  margin-block: 0.625rem 1.25rem;
 }
 
 .core-dashboard-mark {
@@ -193,6 +255,7 @@
 
 .core-dashboard-card {
   position: relative;
+  box-sizing: border-box;
   block-size: 100%;
 }
 
@@ -208,7 +271,11 @@
   text-decoration: none;
 }
 
-.core-dashboard-card a:hover strong {
+.core-dashboard-card a:focus-visible {
+  outline-offset: -3px;
+}
+
+.core-dashboard-card a:is(:hover, :focus-visible) strong {
   text-decoration: underline;
   text-underline-offset: 0.2em;
 }
@@ -232,5 +299,6 @@
 }
 
 .core-dashboard-empty {
+  margin: 0;
   padding: 1rem;
 }

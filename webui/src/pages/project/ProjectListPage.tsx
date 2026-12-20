@@ -67,7 +67,7 @@ export function ProjectListPage() {
         <PageHeading title="Public Projects" />
         {session?.user && (
           <Link
-            className={buttonVariants({ className: "core-primary-link" })}
+            className={buttonVariants()}
             data-slot="button"
             data-create-trigger="project"
             to="/project/new"

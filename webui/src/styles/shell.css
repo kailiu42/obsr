@@ -1,5 +1,5 @@
 :root {
-  /* Keep public portals below Bootstrap's modal backdrop (1050). */
+  /* Keep navigation and public portals below modal portals. */
   --layer-navigation: 1020;
   --layer-skip-link: 1021;
   --layer-menu: 1030;
@@ -11,12 +11,14 @@
   --bottom-navigation-size: calc(3.5rem + var(--shell-safe-area-bottom));
   --target-size: 2rem;
   --focus-color: var(--focus);
-  scroll-padding-block: var(--top-navigation-size) var(--bottom-navigation-size);
+  scroll-padding-block: calc(var(--top-navigation-size) + 0.375rem)
+    calc(var(--bottom-navigation-size) + 0.375rem);
 }
 
 body {
   margin: 0;
   font-family: var(--font-sans);
+  line-height: 1.5;
   background: var(--background);
   color: var(--foreground);
 }
@@ -38,8 +40,16 @@ body {
     / minmax(0, 1fr);
 }
 
-.app-shell :where(a[href], button):focus-visible,
-#content:focus-visible {
+:where(.app-shell, .core-dialog)
+  :where(
+    a[href],
+    button,
+    input,
+    select,
+    textarea,
+    summary,
+    [tabindex]
+  ):focus-visible {
   outline: 2px solid var(--focus-color);
   outline-offset: 2px;
 }
@@ -88,7 +98,7 @@ body {
     max(0.75rem, env(safe-area-inset-right, 0px));
 }
 
-.shell-top button,
+.shell-top :where(a[href], button),
 .shell-bottom button {
   min-block-size: var(--target-size);
   min-inline-size: var(--target-size);
@@ -133,6 +143,7 @@ body {
 }
 
 .shell-login-unavailable {
+  color: var(--muted-text);
   font-size: 0.8125rem;
 }
 
@@ -156,6 +167,7 @@ body {
   box-sizing: border-box;
   max-block-size: calc(100dvh - var(--top-navigation-size));
   overflow: auto;
+  scroll-padding-block: 0.5rem;
   padding: 0.75rem;
 }
 
@@ -227,7 +239,8 @@ body {
   align-items: center;
   min-block-size: var(--bottom-navigation-size);
   padding-block-end: var(--shell-safe-area-bottom);
-  padding-inline: max(0.75rem, env(safe-area-inset-left, 0px));
+  padding-inline: max(0.75rem, env(safe-area-inset-left, 0px))
+    max(0.75rem, env(safe-area-inset-right, 0px));
   background: var(--sidebar);
   color: var(--sidebar-foreground);
   border-block-start: 1px solid var(--sidebar-border);
@@ -259,7 +272,7 @@ body {
 #content {
   flex: 1;
   overflow-wrap: anywhere;
-  padding-block: 1rem 2.5rem;
+  padding-block: clamp(1rem, 2.5vw, 1.75rem) 2.5rem;
 }
 
 .shell-container {
@@ -283,6 +296,52 @@ body {
 .shell-breadcrumbs [aria-current="page"] {
   color: var(--foreground);
   font-weight: 650;
+}
+
+.resource-tabs {
+  display: flex;
+  gap: 0.25rem;
+  overflow-x: auto;
+  overscroll-behavior-inline: contain;
+  margin-block: 1rem 1.5rem;
+  border-block-end: 1px solid var(--border);
+}
+
+.resource-tabs > a {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  min-block-size: var(--target-size);
+  padding: 0.375rem 0.75rem;
+  border-block-end: 2px solid transparent;
+  border-radius: var(--radius) var(--radius) 0 0;
+  color: var(--muted-text);
+  font-size: 0.875rem;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.resource-tabs > a:hover {
+  background: var(--accent);
+  color: var(--accent-foreground);
+}
+
+.resource-tabs > a[aria-current="page"] {
+  border-block-end-color: var(--status-success-text);
+  color: var(--foreground);
+  font-weight: 650;
+}
+
+.resource-tabs > a:focus-visible {
+  outline-offset: -3px;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .resource-tabs > a {
+    transition:
+      background-color 150ms ease-out,
+      color 150ms ease-out;
+  }
 }
 
 .shell-flash {
@@ -383,6 +442,10 @@ body {
 }
 
 @media (forced-colors: active) {
+  .resource-tabs > a[aria-current="page"] {
+    border-block-end-color: Highlight;
+  }
+
   .shell-places a[aria-current="page"] {
     outline: 1px solid Highlight;
     outline-offset: -1px;
