@@ -124,11 +124,14 @@ pacman-key --gpgdir "$pacman_home" --init
 pacman-key --gpgdir "$pacman_home" --add project.asc
 pacman-key --gpgdir "$pacman_home" --lsign-key "$fingerprint"
 
+image_local=/var/lib/pacman/local
+
 new_client() {
     local dir=$scratch/$1 server=$2
     mkdir -p "$dir/db/sync" "$dir/cache"
-    # Keep the image's installed dependencies, but never share sync or package caches.
-    ln -s /var/lib/pacman/local "$dir/db/local"
+    # Extracting package metadata can replace a symlink in the local DB path.
+    # Copy the version marker and installed dependencies into a private database.
+    cp -a -- "$image_local" "$dir/db/local"
     cat > "$dir/pacman.conf" <<EOF
 [options]
 Architecture = x86_64
@@ -144,11 +147,35 @@ Server = $server
 EOF
 }
 
+describe_local_db() {
+    local path=$1 marker=$1/ALPM_DB_VERSION
+    stat -c '%N (%F, device %d, inode %i)' -- "$path"
+    if [[ -L $path ]]; then
+        stat -Lc 'Target: %F, device %d, inode %i' -- "$path"
+    fi
+    if [[ -r $marker ]]; then
+        printf '%s bytes (hex): ' "$marker"
+        od -An -tx1 -- "$marker"
+        sha256sum -- "$marker"
+    else
+        printf '%s is missing or unreadable\n' "$marker"
+    fi
+} >&2
+
 client() {
-    local name=$1
+    local name=$1 status
     shift
     printf 'pacman (%s) %s\n' "$name" "$*" >&2
-    pacman --config "$scratch/$name/pacman.conf" --noconfirm "$@"
+    if pacman --config "$scratch/$name/pacman.conf" --noconfirm "$@"; then
+        return 0
+    else
+        status=$?
+    fi
+    if [[ $1 == -Q* ]]; then
+        describe_local_db "$scratch/$name/db/local"
+        describe_local_db "$image_local"
+    fi
+    return "$status"
 }
 
 expect_failure() {
@@ -166,16 +193,23 @@ expect_failure() {
 }
 
 assert_uninstalled() {
-    local installed name
-    installed=$(pacman -Qq)
+    local profile=$1 installed name
+    if [[ $profile == image ]]; then
+        if ! installed=$(pacman -Qq); then
+            describe_local_db "$image_local"
+            die "cannot query the image's local package database"
+        fi
+    else
+        installed=$(client "$profile" -Qq) || die "cannot query $profile's local package database"
+    fi
     for name in obsr-lib obsr-data obsr-app; do
         if grep -Fxq "$name" <<< "$installed"; then
-            die "$name was installed during a rejection case or present in the base image"
+            die "$name is unexpectedly installed in $profile"
         fi
     done
 }
 
-assert_uninstalled
+assert_uninstalled image
 new_client live "$url"
 
 if [[ $phase == v2 ]]; then
@@ -212,7 +246,7 @@ if [[ $phase == v2 ]]; then
         esac
     done < "$scratch/stale-members"
     expect_failure "v1 sync database against v2" "$stale_reason" client live -S obsr-app
-    assert_uninstalled
+    assert_uninstalled live
     # A failed transaction can leave some downloads behind. Force both the
     # next index sync and the package fetch to use only current server bytes.
     rm -rf -- "$scratch/live/cache"
@@ -382,7 +416,7 @@ if [[ $phase == v1 ]]; then
             esac
             expect_failure "$name detached verification" "$reason" verify_signature "$object" "$signature"
             expect_failure "$name with pacman" "$native_reason" client "$name" "${command[@]}"
-            assert_uninstalled
+            assert_uninstalled "$name"
         done
     done
 
@@ -393,7 +427,7 @@ if [[ $phase == v1 ]]; then
     gpg --homedir "$replacement" --batch --armor --export > "$scratch/replacement.asc"
     expect_failure "replacement publication key" '^unexpected primary fingerprint: ' \
         check_key "$scratch/replacement.asc"
-    assert_uninstalled
+    assert_uninstalled live
 fi
 
 client live -Syy
@@ -410,7 +444,7 @@ if [[ $phase == withdrawn ]]; then
     expect_failure "withdrawn app file listing" "package '(.*/)?obsr-app' was not found" \
         client live -Fl obsr-app
     expect_failure "withdrawn app install" 'target not found: obsr-app' client live -S obsr-app
-    assert_uninstalled
+    assert_uninstalled live
     client live -S obsr-lib obsr-data
 else
     # Install only the application explicitly so its architecture-specific

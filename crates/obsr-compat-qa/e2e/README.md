@@ -102,6 +102,38 @@ replacement key or an install from the saved v1 database against v2 must
 fail for the expected reason. After `unpublish`, the app and signature must
 return 404 and the resynced indexes must still allow installing the split pair.
 
+### Replay the native pacman client
+
+While the v1 publication is still available over HTTPS, use a writable
+directory `pacman_work` containing `ca.pem` (the HTTPS CA), `project.asc`
+(from authenticated `_pubkey`) and `expected.tsv` (the v1 build manifest).
+Set `url` to the v1 repository URL and `fingerprint` to the authenticated
+`_keyinfo` fingerprint. Run from the repository root:
+
+```bash
+qa=crates/obsr-compat-qa/e2e
+image=$(awk -F '"' '/^arch = / {print $2}' "$qa/images.toml")
+docker run --rm --network host \
+  --mount "type=bind,source=$PWD/$qa/container/verify-pacman.sh,target=/verify.sh,readonly" \
+  --mount "type=bind,source=$(realpath "$pacman_work"),target=/work" \
+  --workdir /work "$image" bash /verify.sh v1 "$url" "$fingerprint"
+```
+
+If the repository hostname needs a loopback mapping, pass the same
+`--add-host` mapping as the Kind run. Use packages containing `.MTREE` to
+reproduce the local database regression: the old client symlinked `db/local`
+to the image database, and libalpm's extraction of `mtree` could replace the
+link with a directory missing `ALPM_DB_VERSION`. Compare `stat` on both
+paths and the bytes and SHA-256 of each marker before and after `-S`. A
+successful install is not enough: a fresh `-Q` must return the full installed
+versions and `-Qlq` must match the signed `.files` index. Query failures log
+the local directory and marker state to stderr before cleanup. Each client
+profile starts with its own copy of the image's local database; after a
+rejected transaction, the script checks that same profile for installed
+packages.
+
+### Arch acceptance
+
 Run `cargo test --locked -p obsr-compat-qa --bin obsr-compat-qa e2e` and
 `cargo test --locked -p obsr-compat-qa --test e2e_arch --test e2e_mock`
 for the offline gates. For live acceptance, dispatch
