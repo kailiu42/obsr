@@ -315,9 +315,11 @@ test("keeps a denied retirement in place and withdraws controls after refreshing
   );
   await expect(submit).toBeDisabled();
   await retire.getByRole("button", { name: "Cancel" }).click();
-  await expect(page.getByText(own.fingerprint)).toBeVisible();
+  await expect(retire).toBeHidden();
+  const main = page.getByRole("main");
+  await expect(main.getByText(own.fingerprint, { exact: true })).toBeVisible();
   await expect(
-    page.getByRole("button", { name: /replace|extend|delete signing key/i }),
+    main.getByRole("button", { name: /replace|extend|delete signing key/i }),
   ).toHaveCount(0);
   await expect(page).toHaveURL(keyPage);
 });
