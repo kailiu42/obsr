@@ -10,6 +10,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tarfile
 from pathlib import Path
 
@@ -93,7 +94,7 @@ def check_signatures(directory):
     require(clear.read_bytes() in (raw, raw + b"\n"), "signed Release views differ")
 
 
-def release(directory, side):
+def release(directory, side, *, report_description=False):
     record = fields((directory / "Release").read_text().rstrip("\n"))
     for tag, algorithm in (("md5sum", "md5"), ("sha1", "sha1"), ("sha256", "sha256")):
         rows = checksum_rows(record.pop(tag))
@@ -119,7 +120,15 @@ def release(directory, side):
         f"unexpected Release architectures: {arches!r}",
     )
     if side == "upstream":
-        require(record.pop("description") == "Debian rebuild and publication", "unexpected project title")
+        description = record.get("description")
+        if report_description:
+            print(f"Upstream signed Release Description: {json.dumps(description)}", file=sys.stderr)
+        # The pinned OBS publisher appends the repository name to the project title.
+        require(
+            description == "Debian rebuild and publication (standard)",
+            "unexpected upstream Release Description",
+        )
+        del record["description"]
     return record
 
 
@@ -258,7 +267,7 @@ def main():
     directory = args.directory
     if args.command == "list":
         check_signatures(directory)
-    release_fields = release(directory, args.side)
+    release_fields = release(directory, args.side, report_description=args.command == "list")
     packages = package_rows(directory)
     sources = source_rows(directory, args.side)
     if args.command == "list":

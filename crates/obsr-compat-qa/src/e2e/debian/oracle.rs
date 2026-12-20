@@ -20,6 +20,7 @@ use crate::{checksum, cpio, rewrite::Rewrites, xml};
 
 const TARGET: &str = "standard/x86_64";
 const MISSING: &str = "obsr-oracle-missing";
+const ORACLE_DIR: &str = "debian-oracle";
 const PACKAGES: &[(&str, &str)] = &[
     ("obsr-support", "obsr-support_1.0.dsc"),
     ("obsr-lib", "obsr-lib_1.0.dsc"),
@@ -442,10 +443,34 @@ async fn indexes(run: &Run, side: Side, fixtures: &Path, directory: &Path) -> Re
         fs::write(directory.join(file), downloaded)?;
     }
     match side {
-        Side::Upstream => fs::write(
-            directory.join("project.asc"),
-            upstream_text(run, &format!("/source/{PROJECT}/_pubkey")).await?,
-        )?,
+        Side::Upstream => {
+            let meta = upstream_text(run, &format!("/source/{PROJECT}/_meta")).await?;
+            let doc = Document::parse(&meta).context("parse upstream Debian project metadata")?;
+            let project = doc.root_element();
+            let title = project
+                .children()
+                .find(|node| node.has_tag_name("title"))
+                .and_then(|node| node.text());
+            let repositories: Vec<_> = project
+                .children()
+                .filter(|node| node.has_tag_name("repository"))
+                .filter_map(|node| node.attribute("name"))
+                .collect();
+            fs::write(
+                run.artifacts
+                    .join(ORACLE_DIR)
+                    .join("project-meta.upstream.json"),
+                serde_json::to_vec_pretty(&serde_json::json!({
+                    "project": project.attribute("name"),
+                    "title": title,
+                    "repositories": repositories,
+                }))?,
+            )?;
+            fs::write(
+                directory.join("project.asc"),
+                upstream_text(run, &format!("/source/{PROJECT}/_pubkey")).await?,
+            )?;
+        }
         Side::Obsr => {
             fs::copy(
                 run.private.join("apt/project.asc"),
@@ -491,8 +516,8 @@ impl Run {
             "Debian oracle needs verified base packages"
         );
         let fixtures = self.root.join("e2e/fixtures/debian");
-        let work = self.private.join("debian-oracle");
-        let reports = self.artifacts.join("debian-oracle");
+        let work = self.private.join(ORACLE_DIR);
+        let reports = self.artifacts.join(ORACLE_DIR);
         prepare(self, &work, &reports).await?;
         provision_projects(self, &fixtures, BASE, PROJECT, &seed).await?;
         submit(self, &work, PACKAGES[0].0).await?;
