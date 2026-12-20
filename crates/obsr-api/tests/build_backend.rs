@@ -423,9 +423,19 @@ async fn cpio_downloads_filter_indexed_members_and_preserve_repository_selectors
     let name = "hello-1-1-x86_64.pkg.tar.zst";
     let signature = "hello-1-1-x86_64.pkg.tar.zst.sig";
     let debug = "hello-dbgsym_1_amd64.ddeb";
+    let buildenv = "_buildenv";
+    let statistics = "_statistics";
     let full = "hello.pkg.tar.zst";
     let package = b"package\0\xff".as_slice();
     let signed = b"signature\0\x80".as_slice();
+    let buildenv_xml = br#"<buildenv>
+  <package name="gcc" version="14.2.1" release="1" arch="x86_64"/>
+</buildenv>"#
+        .as_slice();
+    let statistics_xml = br"<buildstatistics>
+  <times><total>12</total><build>9</build></times>
+</buildstatistics>"
+        .as_slice();
     let world = b"world rpm".as_slice();
     index(
         api.db(),
@@ -435,6 +445,8 @@ async fn cpio_downloads_filter_indexed_members_and_preserve_repository_selectors
             binary(name, Some("hello"), package, JOB)?,
             binary(signature, None, signed, JOB)?,
             binary(debug, Some("hello-dbgsym"), b"private debug", JOB)?,
+            binary(buildenv, None, buildenv_xml, JOB)?,
+            binary(statistics, None, statistics_xml, JOB)?,
         ],
         &[(full, name), ("hello-dbgsym.ddeb", debug)],
     )
@@ -454,8 +466,16 @@ async fn cpio_downloads_filter_indexed_members_and_preserve_repository_selectors
         (".errors", b"missing: not available\n".as_slice()),
     ];
     let repository_members = [(full, package), ("world.rpm", world)];
-    let package_members = [(name, package), (signature, signed)];
-    for (route, binaries, modules, members) in [
+    let package_members = [
+        (buildenv, buildenv_xml),
+        (statistics, statistics_xml),
+        (name, package),
+        (signature, signed),
+    ];
+    let requested_package_members = [(name, package), (signature, signed)];
+    let ordinary_only = [(name, package)];
+    let metadata_only = [(statistics, statistics_xml)];
+    let shard_archives = [
         (
             SHARD_REPOSITORY,
             &["world", "hello", "world", "missing"][..],
@@ -472,15 +492,28 @@ async fn cpio_downloads_filter_indexed_members_and_preserve_repository_selectors
             SHARD_PACKAGE,
             &[name, signature, name][..],
             &[][..],
+            requested_package_members.as_slice(),
+        ),
+        (
+            SHARD_PACKAGE,
+            &[buildenv, statistics, name, signature][..],
+            &[][..],
             package_members.as_slice(),
         ),
         (
             SHARD_PACKAGE,
-            &[name, signature][..],
+            &[name][..],
             &[][..],
-            package_members.as_slice(),
+            ordinary_only.as_slice(),
         ),
-    ] {
+        (
+            SHARD_PACKAGE,
+            &[statistics][..],
+            &[][..],
+            metadata_only.as_slice(),
+        ),
+    ];
+    for &(route, binaries, modules, members) in &shard_archives {
         let binaries = binaries.to_vec();
         let modules = modules.to_vec();
         Mock::given(method("GET"))
@@ -538,9 +571,17 @@ async fn cpio_downloads_filter_indexed_members_and_preserve_repository_selectors
             format!(
                 "{PACKAGE}?view=cpio&binary={name}&binary={debug}&binary={signature}&binary={name}&module=m"
             ),
-            package_members.as_slice(),
+            requested_package_members.as_slice(),
         ),
         (format!("{PACKAGE}?view=cpio"), package_members.as_slice()),
+        (
+            format!("{PACKAGE}?view=cpio&binary={name}"),
+            ordinary_only.as_slice(),
+        ),
+        (
+            format!("{PACKAGE}?view=cpio&binary={statistics}"),
+            metadata_only.as_slice(),
+        ),
         (
             format!("{REPOSITORY}?view=cpio&binary=hello-dbgsym"),
             &[][..],
@@ -571,7 +612,7 @@ async fn cpio_downloads_filter_indexed_members_and_preserve_repository_selectors
         .context("recorded repository shard requests")?;
     assert_eq!(
         calls.len(),
-        4 + package_members.len() + repository_members.len(),
+        shard_archives.len() + package_members.len() + repository_members.len(),
         "neither hidden files nor empty selections reach the shard"
     );
     api.close().await;

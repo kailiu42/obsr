@@ -848,7 +848,11 @@ async fn large_repository_cpio_batches_all_and_source_filtered_selections() {
 #[tokio::test]
 async fn package_lists_downloads_and_archives_share_source_access_filtering() {
     const DEBIAN: &str = "/build/Core/standard/x86_64/app:debian";
+    const PARTIAL_DEBIAN: &str = "/build/Core/standard/x86_64/app:debian-partial";
     const ORPHAN: &str = "/build/Core/standard/x86_64/app:orphan";
+    const DEB: (&str, &[u8]) = ("app_1-1_amd64.deb", b"Debian package");
+    const BUILDENV: (&str, &[u8]) = ("_buildenv", b"<buildenv><arch>x86_64</arch></buildenv>");
+    const STATISTICS: (&str, &[u8]) = ("_statistics", b"<statistics><time>12</time></statistics>");
     const DDEB_BYTES: &[u8] = b"debug file without an accompanying dsc";
     const SIGNATURE: &str = "app-1-1-x86_64.pkg.tar.zst.sig";
     let (api, fake) = fixture().await;
@@ -859,18 +863,19 @@ async fn package_lists_downloads_and_archives_share_source_access_filtering() {
     let mut public = PUBLIC_FILES.to_vec();
     public.sort_unstable_by_key(|&(name, _)| name);
     let public_debian: &[(&str, &[u8])] = &[
-        ("app_1-1_amd64.deb", b"Debian package"),
-        ("app.appdata.xml", b"<component/>"),
         ("_modulemd.yaml", b"module metadata"),
+        ("app.appdata.xml", b"<component/>"),
+        DEB,
     ];
-    let debian: Vec<_> = public_debian
-        .iter()
-        .copied()
-        .chain([
-            DEBIAN_SOURCE,
-            ("manifest.txt", b"not in the Debian allowlist"),
-        ])
-        .collect();
+    let hidden_debian: &[(&str, &[u8])] = &[
+        BUILDENV,
+        STATISTICS,
+        DEBIAN_SOURCE,
+        ("manifest.txt", b"not in the Debian allowlist"),
+    ];
+    let mut debian: Vec<_> = public_debian.iter().chain(hidden_debian).copied().collect();
+    debian.sort_unstable_by_key(|&(name, _)| name);
+    let partial_debian = [BUILDENV, DEBIAN_SOURCE, DEB];
     let artifacts = |files: &[(&'static str, &'static [u8])]| -> Vec<_> {
         files
             .iter()
@@ -884,6 +889,7 @@ async fn package_lists_downloads_and_archives_share_source_access_filtering() {
         &[
             (FLAVOR, &artifacts(&all)),
             ("app:debian", &artifacts(&debian)),
+            ("app:debian-partial", &artifacts(&partial_debian)),
             ("app:orphan", &[Artifact::new(DDEB, DDEB_BYTES)]),
         ],
     )
@@ -950,22 +956,52 @@ async fn package_lists_downloads_and_archives_share_source_access_filtering() {
     assert_downloads(&api, ORPHAN, ALICE, &[(DDEB, DDEB_BYTES)]).await;
 
     assert_inventory(&api, DEBIAN, BOB, public_debian).await;
+    assert_archive(&api, DEBIAN, BOB, "", public_debian).await;
+    let metadata_selectors = format!("&binary={}&binary={}", BUILDENV.0, STATISTICS.0);
+    assert_archive(&api, DEBIAN, BOB, &metadata_selectors, &[]).await;
+    assert_archive(
+        &api,
+        DEBIAN,
+        BOB,
+        &format!("&binary={}{metadata_selectors}", DEB.0),
+        &[DEB],
+    )
+    .await;
+    for &(name, _) in hidden_debian {
+        api.call(Method::GET, &format!("{DEBIAN}/{name}"), Some(BOB), "")
+            .await
+            .assert_backend_error(
+                StatusCode::NOT_FOUND,
+                &format!("{name}: No such file or directory"),
+            );
+    }
+
     assert_inventory(&api, DEBIAN, ALICE, &debian).await;
-    assert_downloads(&api, DEBIAN, ALICE, &[DEBIAN_SOURCE]).await;
-    let mut public_debian = public_debian.to_vec();
-    public_debian.sort_unstable_by_key(|&(name, _)| name);
-    assert_archive(&api, DEBIAN, BOB, "", &public_debian).await;
+    assert_downloads(&api, DEBIAN, ALICE, &[DEBIAN_SOURCE, BUILDENV, STATISTICS]).await;
+    assert_archive(&api, DEBIAN, ALICE, "", &debian).await;
+
+    assert_inventory(&api, PARTIAL_DEBIAN, ALICE, &partial_debian).await;
+    assert_archive(&api, PARTIAL_DEBIAN, ALICE, "", &partial_debian).await;
+    let (missing, _) = STATISTICS;
     api.call(
         Method::GET,
-        &format!("{DEBIAN}/manifest.txt"),
-        Some(BOB),
+        &format!("{PARTIAL_DEBIAN}/{missing}"),
+        Some(ALICE),
         "",
     )
     .await
     .assert_backend_error(
         StatusCode::NOT_FOUND,
-        "manifest.txt: No such file or directory",
+        &format!("{missing}: No such file or directory"),
     );
+    assert_archive(
+        &api,
+        PARTIAL_DEBIAN,
+        ALICE,
+        &format!("&binary={missing}"),
+        &[],
+    )
+    .await;
     api.close().await;
 }
 
