@@ -1287,6 +1287,73 @@ async fn debian_buildinfo_golden_for_job_get_and_both_post_bodies() -> Result<()
 }
 
 #[tokio::test]
+async fn debian_repository_upload_reports_published_source_subpackages() -> Result<()> {
+    let f = Fixture::start_inline(
+        r#"
+projects:
+  BuildRoot:
+    config: "Type: dsc"
+    binaries:
+      single: { source: single, arch: all }
+      split-tools: { source: split, arch: all }
+      split-core: { source: split, arch: all }
+      unpublished: { source: repository, arch: all }
+"#,
+    )
+    .await?;
+    let cases = [
+        (
+            "single",
+            "",
+            r#"<buildinfo project="BuildRoot" repository="standard">
+  <arch>x86_64</arch><debuginfo>0</debuginfo>
+  <subpack>single</subpack>
+  <path project="BuildRoot" repository="standard"/>
+</buildinfo>"#,
+        ),
+        (
+            "split",
+            "",
+            r#"<buildinfo project="BuildRoot" repository="standard">
+  <arch>x86_64</arch><debuginfo>0</debuginfo>
+  <subpack>split-core</subpack><subpack>split-tools</subpack>
+  <path project="BuildRoot" repository="standard"/>
+</buildinfo>"#,
+        ),
+        (
+            "unpublished",
+            "",
+            r#"<buildinfo project="BuildRoot" repository="standard">
+  <arch>x86_64</arch><debuginfo>0</debuginfo>
+  <path project="BuildRoot" repository="standard"/>
+</buildinfo>"#,
+        ),
+        (
+            "split",
+            "Build-Depends: missing-foreign\n",
+            r#"<buildinfo project="BuildRoot" repository="standard">
+  <arch>x86_64</arch><error>unresolvable: nothing provides missing-foreign</error>
+  <debuginfo>0</debuginfo>
+</buildinfo>"#,
+        ),
+    ];
+    for (source, dependency_field, golden) in cases {
+        let dsc =
+            format!("Format: 3.0 (quilt)\nSource: {source}\nVersion: 1.0-1\n{dependency_field}");
+        let archive = newc(&[("uploaded.dsc", dsc.as_bytes())]);
+        for body in [dsc.into_bytes(), archive] {
+            let info = f
+                .checker
+                .buildinfo(post(Subject::RepositoryFlavor(String::new()), body))
+                .await?;
+            assert_golden(&info, golden)?;
+        }
+    }
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn arch_repository_upload_has_no_split_package_owner() -> Result<()> {
     let f = Fixture::start_inline(
         r#"
