@@ -228,6 +228,7 @@ impl PackageWc {
                     filelist.upload(name, path).await?;
                     Ok(())
                 },
+                async || Ok(()),
             )
             .await?;
 

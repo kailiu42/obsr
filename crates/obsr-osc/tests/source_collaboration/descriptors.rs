@@ -7,6 +7,7 @@ use super::osc;
 const SOURCE: &str = "<package name=\"pkg\" project=\"Up\"><title>Upstream &amp; tools</title><description>Tools for OBS</description><url>https://example.org</url></package>";
 const TARGET: &str = r#"<package name="pkg" project="Down"/>"#;
 const EMPTY: &str = r#"<directory name="pkg"/>"#;
+const STANDARD_REPO: &str = r#"<project><repository name="standard"/></project>"#;
 const OK: &str = r#"<status code="ok"/>"#;
 
 fn get(path: &str, xml: &str) -> ScriptedStep {
@@ -45,10 +46,12 @@ async fn link_current_uses_expanded_revision_and_requires_force_to_overwrite() {
         get("/source/Up/pkg?expand=1&rev=latest", expanded),
         get("/source/Down/pkg/_meta", TARGET),
         get("/source/Down/pkg?rev=latest", existing),
+        get("/source/Down/pkg?rev=upload", existing),
         get("/source/Up/pkg/_meta", SOURCE),
         get("/source/Up/pkg?expand=1&rev=latest", expanded),
         get("/source/Down/pkg/_meta", TARGET),
         get("/source/Down/pkg?rev=latest", existing),
+        get("/source/Down/pkg?rev=upload", existing),
         put(
             "/source/Down/pkg/_link",
             r#"<link project="Up" package="pkg" rev="0123456789abcdef0123456789abcdef" vrev="11.3" cicount="copy"><patches/></link>"#,
@@ -61,6 +64,24 @@ async fn link_current_uses_expanded_revision_and_requires_force_to_overwrite() {
     success(&output);
     assert_eq!(output.stderr, b"forced overwrite of existing _link file\n");
     server.verify().expect("only the forced command writes");
+}
+
+#[tokio::test]
+async fn link_force_does_not_overwrite_a_staged_link() {
+    let head = r#"<directory name="pkg" rev="3" srcmd5="0123456789abcdef0123456789abcdef"><entry name="_link"/></directory>"#;
+    let upload = r#"<directory name="pkg" rev="upload" srcmd5="0123456789abcdef0123456789abcdef"><entry name="_link"/></directory>"#;
+    let server = ScriptedServer::start([
+        get("/source/Up/pkg/_meta", SOURCE),
+        get("/source/Down/pkg/_meta", TARGET),
+        get("/source/Down/pkg?rev=latest", head),
+        get("/source/Down/pkg?rev=upload", upload),
+    ])
+    .await;
+    let output = run(&server, &["linkpac", "--force", "Up/pkg", "Down"]).await;
+    failure(&output, "staged upload");
+    server
+        .verify()
+        .expect("force must not overwrite the staged link even when it matches HEAD");
 }
 
 #[tokio::test]
@@ -85,6 +106,7 @@ async fn link_localizes_an_inherited_target_without_importing_source_authorizati
             </package>"#,
         ),
         get("/source/Down/pkg?rev=latest", EMPTY),
+        get("/source/Down/pkg?rev=upload", EMPTY),
         put(
             "/source/Down/pkg/_link",
             r#"<link project="Up" package="pkg" cicount="local"><patches/></link>"#,
@@ -108,6 +130,7 @@ async fn link_to_missing_package_does_not_try_to_expand_current() {
         ScriptedStep::new("GET", "/source/Up/pkg/_meta", 404, ""),
         get("/source/Down/pkg/_meta", TARGET),
         get("/source/Down/pkg?rev=latest", EMPTY),
+        get("/source/Down/pkg?rev=upload", EMPTY),
         put(
             "/source/Down/pkg/_link",
             r#"<link project="Up" package="pkg" cicount="copy" missingok="true"><patches/></link>"#,
@@ -123,6 +146,7 @@ async fn link_to_missing_package_does_not_try_to_expand_current() {
 
 #[tokio::test]
 async fn link_reports_a_descriptor_race_after_metadata_creation() {
+    let existing = r#"<directory name="pkg" rev="1" srcmd5="0123456789abcdef0123456789abcdef"><entry name="_link"/></directory>"#;
     let server = ScriptedServer::start([
         get("/source/Up/pkg/_meta", SOURCE),
         ScriptedStep::new("GET", "/source/Down/pkg/_meta", 404, ""),
@@ -133,10 +157,8 @@ async fn link_reports_a_descriptor_race_after_metadata_creation() {
                 <description>Tools for OBS</description><url>https://example.org</url>
             </package>"#,
         ),
-        get(
-            "/source/Down/pkg?rev=latest",
-            r#"<directory><entry name="_link"/></directory>"#,
-        ),
+        get("/source/Down/pkg?rev=latest", existing),
+        get("/source/Down/pkg?rev=upload", existing),
     ])
     .await;
     let output = run(&server, &["linkpac", "Up/pkg", "Down"]).await;
@@ -152,7 +174,6 @@ async fn link_does_not_write_over_target_metadata_that_changed_during_preflight(
     let server = ScriptedServer::start([
         get("/source/Up/pkg/_meta", SOURCE),
         get("/source/Down/pkg/_meta", TARGET),
-        get("/source/Down/pkg?rev=latest", EMPTY),
         get(
             "/source/Down/pkg/_meta",
             r#"<package name="pkg" project="Down"><sourceaccess><disable/></sourceaccess></package>"#,
@@ -184,6 +205,7 @@ async fn aggregate_checks_explicit_repository_maps_and_preserves_producer_and_no
         ),
         get("/source/Down/pkg/_meta", TARGET),
         get("/source/Down/pkg?rev=latest", EMPTY),
+        get("/source/Down/pkg?rev=upload", EMPTY),
         put(
             "/source/Down/pkg/_aggregate",
             r#"<aggregatelist><aggregate project="Up"><package>pkg:Tools</package>
@@ -245,16 +267,11 @@ async fn aggregate_selects_only_the_base_producer_for_plain_and_empty_flavor_ope
     let steps = || {
         [
             get("/source/Up/pkg/_meta", SOURCE),
-            get(
-                "/source/Up/_meta",
-                r#"<project><repository name="standard"/></project>"#,
-            ),
-            get(
-                "/source/Down/_meta",
-                r#"<project><repository name="standard"/></project>"#,
-            ),
+            get("/source/Up/_meta", STANDARD_REPO),
+            get("/source/Down/_meta", STANDARD_REPO),
             get("/source/Down/pkg/_meta", TARGET),
             get("/source/Down/pkg?rev=latest", EMPTY),
+            get("/source/Down/pkg?rev=upload", EMPTY),
             put(
                 "/source/Down/pkg/_aggregate",
                 r#"<aggregatelist><aggregate project="Up"><package>pkg</package></aggregate></aggregatelist>"#,
@@ -273,21 +290,15 @@ async fn aggregate_selects_only_the_base_producer_for_plain_and_empty_flavor_ope
 
 #[tokio::test]
 async fn aggregate_never_overwrites_an_existing_descriptor() {
+    let existing = r#"<directory><entry name="_aggregate"/></directory>"#;
     let server = ScriptedServer::start([
         get("/source/Up/pkg/_meta", SOURCE),
-        get(
-            "/source/Up/_meta",
-            r#"<project><repository name="standard"/></project>"#,
-        ),
-        get(
-            "/source/Down/_meta",
-            r#"<project><repository name="standard"/></project>"#,
-        ),
+        get("/source/Up/_meta", STANDARD_REPO),
+        get("/source/Down/_meta", STANDARD_REPO),
         get("/source/Down/pkg/_meta", TARGET),
-        get(
-            "/source/Down/pkg?rev=latest",
-            r#"<directory><entry name="_aggregate"/></directory>"#,
-        ),
+        get("/source/Down/pkg/_meta", TARGET),
+        get("/source/Down/pkg?rev=latest", existing),
+        get("/source/Down/pkg?rev=upload", existing),
     ])
     .await;
     let output = run(
@@ -299,4 +310,61 @@ async fn aggregate_never_overwrites_an_existing_descriptor() {
     server
         .verify()
         .expect("refuse before editing existing metadata");
+}
+
+#[tokio::test]
+async fn aggregate_does_not_edit_metadata_when_an_aggregate_is_staged() {
+    let head = r#"<directory name="pkg" rev="3" srcmd5="0123456789abcdef0123456789abcdef"><entry name="pkg.spec"/></directory>"#;
+    let upload = r#"<directory name="pkg" rev="3" srcmd5="abcdef0123456789abcdef0123456789"><entry name="pkg.spec"/><entry name="_aggregate"/></directory>"#;
+    let server = ScriptedServer::start([
+        get("/source/Up/pkg/_meta", SOURCE),
+        get("/source/Up/_meta", STANDARD_REPO),
+        get("/source/Down/_meta", STANDARD_REPO),
+        get("/source/Down/pkg/_meta", TARGET),
+        get("/source/Down/pkg/_meta", TARGET),
+        get("/source/Down/pkg?rev=latest", head),
+        get("/source/Down/pkg?rev=upload", upload),
+    ])
+    .await;
+    let output = run(
+        &server,
+        &["aggregatepac", "--disable-publish", "Up/pkg", "Down"],
+    )
+    .await;
+    failure(&output, "staged upload");
+    server
+        .verify()
+        .expect("the stage check must refuse before editing package metadata");
+}
+
+#[tokio::test]
+async fn aggregate_rechecks_for_a_stage_after_writing_metadata() {
+    let head = r#"<directory name="pkg" rev="3" srcmd5="0123456789abcdef0123456789abcdef"><entry name="pkg.spec"/></directory>"#;
+    let upload = r#"<directory name="pkg" rev="upload" srcmd5="abcdef0123456789abcdef0123456789"><entry name="pkg.spec"/><entry name="other.spec"/></directory>"#;
+    let server = ScriptedServer::start([
+        get("/source/Up/pkg/_meta", SOURCE),
+        get("/source/Up/_meta", STANDARD_REPO),
+        get("/source/Down/_meta", STANDARD_REPO),
+        get("/source/Down/pkg/_meta", TARGET),
+        get("/source/Down/pkg/_meta", TARGET),
+        get("/source/Down/pkg?rev=latest", head),
+        get("/source/Down/pkg?rev=upload", head),
+        put(
+            "/source/Down/pkg/_meta",
+            r#"<package name="pkg" project="Down"><publish><disable/></publish></package>"#,
+        ),
+        get("/source/Down/pkg?rev=latest", head),
+        get("/source/Down/pkg?rev=upload", upload),
+    ])
+    .await;
+    let output = run(
+        &server,
+        &["aggregatepac", "--disable-publish", "Up/pkg", "Down"],
+    )
+    .await;
+    failure(&output, "staged upload");
+    failure(&output, "after updating target package metadata");
+    server
+        .verify()
+        .expect("only metadata was written; the concurrent stage is preserved");
 }

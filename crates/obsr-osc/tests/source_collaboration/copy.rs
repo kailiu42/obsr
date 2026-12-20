@@ -9,6 +9,10 @@ use super::osc;
 const PIN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const HELLO_MD5: &str = "5d41402abc4b2a76b9719d911017c592";
 const WORLD_MD5: &str = "7d793037a0760186574b0282f2f435e7";
+const EMPTY_TARGET: &str = r#"<directory rev="0" srcmd5="d41d8cd98f00b204e9800998ecf8427e"/>"#;
+const TARGET_HEAD: &str = r#"<directory rev="12" srcmd5="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"><entry name="world" md5="7d793037a0760186574b0282f2f435e7"/></directory>"#;
+const TARGET_LATEST: &str = "/source/Dst/out?rev=latest";
+const TARGET_UPLOAD: &str = "/source/Dst/out?rev=upload";
 const OK: &str = r#"<directory rev="2"/>"#;
 const ONE_BLOB: &str = r#"<directory error="missing"><entry name="hello"/></directory>"#;
 const FILELIST: &str = "/source/Dst/out?cmd=commitfilelist&comment=copy";
@@ -178,12 +182,16 @@ async fn cross_instance_uses_target_credentials_pins_downloads_and_filters_only_
         ScriptedStep::new("PUT", "/source/Dst/out/_meta", 200, "")
             .with_body(TARGET_META, true)
             .with_header("authorization", TARGET_AUTH),
+        get(TARGET_LATEST, EMPTY_TARGET).with_header("authorization", TARGET_AUTH),
+        get(TARGET_UPLOAD, EMPTY_TARGET).with_header("authorization", TARGET_AUTH),
         filelist(
             &entries,
             r#"<directory error="missing"><entry name="hello"/><entry name="hello"/></directory>"#,
         )
         .with_header("authorization", TARGET_AUTH),
         put_blob("hello", "hello", 200).with_header("authorization", TARGET_AUTH),
+        get(TARGET_LATEST, EMPTY_TARGET).with_header("authorization", TARGET_AUTH),
+        get(TARGET_UPLOAD, EMPTY_TARGET).with_header("authorization", TARGET_AUTH),
         filelist(&entries, OK).with_header("authorization", TARGET_AUTH),
     ])
     .await;
@@ -254,6 +262,84 @@ async fn copy_stops_if_another_writer_creates_the_target_during_metadata_preflig
 }
 
 #[tokio::test]
+async fn client_copy_never_submits_a_manifest_over_an_existing_upload() {
+    let entries = entry("hello", HELLO_MD5);
+    let server = ScriptedServer::start([
+        get("/source/Src/pkg?rev=latest", listing(&entries)),
+        get("/source/Dst/out/_meta", "<package/>"),
+        get(TARGET_LATEST, TARGET_HEAD),
+        get(
+            TARGET_UPLOAD,
+            r#"<directory rev="upload" srcmd5="upload"/>"#,
+        ),
+    ])
+    .await;
+    let (_dir, mut cmd) = osc(&server.uri());
+    let output = cmd
+        .args(["copypac", "-c", "-m", "copy", "Src", "pkg", "Dst", "out"])
+        .output()
+        .await
+        .expect("invoke osc");
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("checking target sources before submitting file list:")
+            && error.contains("upload"),
+        "{error}"
+    );
+    assert!(error.contains(&format!("source revision {PIN}")), "{error}");
+    server
+        .verify()
+        .expect("never send a manifest over staged sources");
+}
+
+#[tokio::test]
+async fn client_copy_never_finalizes_if_target_head_advances_or_an_upload_appears() {
+    // A new revision with the same files must still be treated as a change.
+    let advanced_head = TARGET_HEAD.replace(r#"rev="12""#, r#"rev="13""#);
+    let entries = entry("hello", HELLO_MD5);
+    let staged = format!(r#"<directory rev="upload" srcmd5="upload">{entries}</directory>"#);
+    for (head, upload, reason) in [
+        (
+            advanced_head.as_str(),
+            advanced_head.as_str(),
+            "target HEAD changed",
+        ),
+        (TARGET_HEAD, staged.as_str(), "upload"),
+    ] {
+        let server = ScriptedServer::start([
+            get("/source/Src/pkg?rev=latest", listing(&entries)),
+            get("/source/Dst/out/_meta", "<package/>"),
+            get(TARGET_LATEST, TARGET_HEAD),
+            get(TARGET_UPLOAD, TARGET_HEAD),
+            filelist(&entries, ONE_BLOB),
+            get(&format!("/source/Src/pkg/hello?rev={PIN}"), "hello"),
+            put_blob("hello", "hello", 200),
+            get(TARGET_LATEST, head),
+            get(TARGET_UPLOAD, upload),
+        ])
+        .await;
+        let (_dir, mut cmd) = osc(&server.uri());
+        let output = cmd
+            .args(["copypac", "-c", "-m", "copy", "Src", "pkg", "Dst", "out"])
+            .output()
+            .await
+            .expect("invoke osc");
+        assert!(!output.status.success());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            error.contains("rechecking target sources before finalizing file list:"),
+            "{error}"
+        );
+        assert!(error.contains(reason), "{error}");
+        assert!(error.contains(&format!("source revision {PIN}")), "{error}");
+        server
+            .verify()
+            .expect("never send the final manifest after the target changes");
+    }
+}
+
+#[tokio::test]
 async fn explicit_retry_asks_target_for_remaining_blobs_and_stops_on_first_success() {
     let entries = format!("{}{}", entry("hello", HELLO_MD5), entry("world", WORLD_MD5));
     let receipt =
@@ -261,6 +347,8 @@ async fn explicit_retry_asks_target_for_remaining_blobs_and_stops_on_first_succe
     let server = ScriptedServer::start([
         get("/source/Src/pkg?rev=latest", listing(&entries)),
         get("/source/Dst/out/_meta", "<package/>"),
+        get(TARGET_LATEST, TARGET_HEAD),
+        get(TARGET_UPLOAD, TARGET_HEAD),
         filelist(&entries, receipt),
         get(&format!("/source/Src/pkg/hello?rev={PIN}"), "hello"),
         put_blob("hello", "hello", 200),
@@ -268,15 +356,21 @@ async fn explicit_retry_asks_target_for_remaining_blobs_and_stops_on_first_succe
         put_blob("world", "world", 503),
         get(&format!("/source/Src/pkg?rev={PIN}"), listing(&entries)),
         get("/source/Dst/out/_meta", "<package/>"),
+        get(TARGET_LATEST, TARGET_HEAD),
+        get(TARGET_UPLOAD, TARGET_HEAD),
         filelist(
             &entries,
             r#"<directory error="missing"><entry name="world"/></directory>"#,
         ),
         get(&format!("/source/Src/pkg/world?rev={PIN}"), "world"),
         put_blob("world", "world", 200),
+        get(TARGET_LATEST, TARGET_HEAD),
+        get(TARGET_UPLOAD, TARGET_HEAD),
         filelist(&entries, OK),
         get(&format!("/source/Src/pkg?rev={PIN}"), listing(&entries)),
         get("/source/Dst/out/_meta", "<package/>"),
+        get(TARGET_LATEST, TARGET_HEAD),
+        get(TARGET_UPLOAD, TARGET_HEAD),
         filelist(&entries, OK),
     ])
     .await;
@@ -309,15 +403,21 @@ async fn rejections_neither_upload_unlisted_files_nor_retry_a_failed_final_manif
     let server = ScriptedServer::start([
         get("/source/Src/pkg?rev=latest", listing(&entries)),
         get("/source/Dst/out/_meta", "<package/>"),
+        get(TARGET_LATEST, TARGET_HEAD),
+        get(TARGET_UPLOAD, TARGET_HEAD),
         filelist(
             &entries,
             r#"<directory error="missing"><entry name="hello"/><entry name="not-listed"/></directory>"#,
         ),
         get("/source/Src/pkg?rev=latest", listing(&entries)),
         get("/source/Dst/out/_meta", "<package/>"),
+        get(TARGET_LATEST, TARGET_HEAD),
+        get(TARGET_UPLOAD, TARGET_HEAD),
         filelist(&entries, ONE_BLOB),
         get(&format!("/source/Src/pkg/hello?rev={PIN}"), "hello"),
         put_blob("hello", "hello", 200),
+        get(TARGET_LATEST, TARGET_HEAD),
+        get(TARGET_UPLOAD, TARGET_HEAD),
         filelist(&entries, ONE_BLOB),
     ])
     .await;
@@ -346,6 +446,8 @@ async fn refuses_to_upload_a_blob_that_does_not_match_the_pinned_manifest() {
     let server = ScriptedServer::start([
         get("/source/Src/pkg?rev=latest", listing(&entries)),
         get("/source/Dst/out/_meta", "<package/>"),
+        get(TARGET_LATEST, TARGET_HEAD),
+        get(TARGET_UPLOAD, TARGET_HEAD),
         filelist(&entries, ONE_BLOB),
         get(&format!("/source/Src/pkg/hello?rev={PIN}"), "world"),
     ])
