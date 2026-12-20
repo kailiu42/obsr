@@ -10,7 +10,7 @@ use obsr_model::types::{Md5, PackageName, ProjectName, SrcMd5};
 use obsr_model::xml::Link;
 use obsr_storage_client::server::auth::ServiceCaller;
 use obsr_storage_client::server::response::ApiError;
-use obsr_storage_client::v1::{ExpandRequest, ExpandResponse, LinkHop};
+use obsr_storage_client::v1::{CommitLink, ExpandRequest, ExpandResponse, LinkHop};
 
 use super::SrcstoreState;
 use super::routes::invalid_path;
@@ -93,7 +93,44 @@ pub(super) async fn expand_observed(
 
 pub(super) struct ObservedDraft {
     pub(super) hops: Vec<LinkHop>,
-    pub(super) expanded: Option<(SrcMd5, Vec<TreeEntry>)>,
+    pub(super) expansion: Option<PendingDraftExpansion>,
+}
+
+pub(super) enum DraftView {
+    Observe,
+    Receipt,
+    ServiceInput,
+}
+
+pub(super) struct DraftExpansion {
+    pub(super) link: CommitLink,
+    pub(super) files: Vec<TreeEntry>,
+    pub(super) replayable: bool,
+}
+
+pub(super) struct PendingDraftExpansion {
+    chain: resolve::Chain,
+    replayable: bool,
+}
+
+impl PendingDraftExpansion {
+    pub(super) async fn materialize(
+        self,
+        state: &SrcstoreState,
+    ) -> Result<Option<DraftExpansion>, ApiError> {
+        // Keep existing target link caches for a replayable pin; the outer
+        // draft has no package ID and is registered in the commit transaction.
+        let (xsrcmd5, _, files) = materialize(state, self.chain).await?;
+        Ok(files.ok().map(|files| DraftExpansion {
+            link: CommitLink {
+                srcmd5: digest_marker(&files, PseudoEntry::Link)
+                    .expect("a materialized draft link has a /LINK marker"),
+                xsrcmd5,
+            },
+            files,
+            replayable: self.replayable,
+        }))
+    }
 }
 
 pub(super) async fn observe_draft(
@@ -102,26 +139,32 @@ pub(super) async fn observe_draft(
     package: &PackageName,
     entries: &[TreeEntry],
     guards: &mut Guards,
-    materialize: bool,
+    view: DraftView,
 ) -> Result<ObservedDraft, ApiError> {
     let digest = crate::manifest::tree_digest(entries);
-    // Do not cache the candidate in the package while authorization or apply
-    // may still fail. The caller registers the resulting tree in its write transaction.
     let mut resolved =
         resolve::draft_chain(state, project, package, None, &digest, entries, guards).await?;
-    if materialize {
+    let replayable = resolved.service.is_none();
+    let materialize = match view {
+        DraftView::Observe => false,
+        DraftView::Receipt => replayable,
+        DraftView::ServiceInput => true,
+    };
+    if materialize && !replayable {
+        // Unlike a receipt, a service input may use an unpublished target.
+        // Do not publish intermediate expansions of such an input.
         disable_draft_cache(&mut resolved);
-        let (result, files) = finish(state, digest, resolved).await?;
-        Ok(ObservedDraft {
-            hops: result.hops,
-            expanded: result.verifymd5.map(|_| (result.xsrcmd5, files)),
-        })
-    } else {
-        Ok(ObservedDraft {
-            hops: resolved.hops,
-            expanded: None,
-        })
     }
+    let expansion = match resolved.outcome {
+        resolve::Outcome::Ready(chain) if materialize => {
+            Some(PendingDraftExpansion { chain, replayable })
+        }
+        _ => None,
+    };
+    Ok(ObservedDraft {
+        hops: resolved.hops,
+        expansion,
+    })
 }
 
 fn disable_draft_cache(resolved: &mut resolve::Resolution) {

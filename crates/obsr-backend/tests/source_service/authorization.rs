@@ -6,7 +6,8 @@ use obsr_backend::source::{
     CommitAccess, CommitCandidate, CommitCandidateKind, CommitControl, ServiceAccess, SourceFuture,
 };
 use obsr_db::source::projects::ProjectLinkSpec;
-use obsr_db::source::revisions::{PgSources, SourceRepository};
+use obsr_db::source::revisions::{PgSources, PseudoEntry, SourceRepository, TreeEntry};
+use obsr_db::source::services::{self as service_runs, RunSelector, RunState};
 use obsr_model::types::Sha256;
 use tokio::sync::Notify;
 use tokio::time::timeout;
@@ -23,6 +24,12 @@ const LINK: &[u8] = br#"<link project="Bridge" package="input"/>"#;
 const AGGREGATE: &[u8] = br#"<aggregatelist resign="true"><aggregate project="Upstream">
     <package>input</package><repository source="base" target="consumer"/>
     <nosources/></aggregate></aggregatelist>"#;
+const ACTIVE_PLAN: &[u8] = br#"<services>
+    <service name="set_version"><param name="version">1</param></service>
+</services>"#;
+const UPDATED_PLAN: &[u8] = br#"<services>
+    <service name="set_version"><param name="version">2</param></service>
+</services>"#;
 
 #[tokio::test]
 async fn commit_checks_exact_control_blobs_for_direct_put_and_delete() -> anyhow::Result<()> {
@@ -377,6 +384,210 @@ async fn commit_missing_and_repository_staging_do_not_approve_or_publish() -> an
         .commit_filelist_authorized(&f.project, &f.package, filelist, &Policy::default())
         .await?;
     assert_eq!(f.state().await?.revisions, 1);
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn commit_filelist_receipt_pins_expanded_link_when_target_head_moves() -> anyhow::Result<()> {
+    assert_pinned_link_receipt(None).await
+}
+
+#[tokio::test]
+async fn commit_filelist_receipt_expands_link_by_digest_while_local_service_is_pending()
+-> anyhow::Result<()> {
+    assert_pinned_link_receipt(Some(ACTIVE_PLAN)).await
+}
+
+async fn assert_pinned_link_receipt(plan: Option<&'static [u8]>) -> anyhow::Result<()> {
+    const LOCAL: &[u8] = b"local source";
+
+    let f = Fixture::new().await?;
+    let upstream = "Bridge".parse()?;
+    let input = "input".parse()?;
+    f.add_package(&upstream, &input, &ProjectMetaSpec::default())
+        .await?;
+    let base = "base.txt".parse()?;
+    let options = commit(&f.user);
+    let target = f
+        .service
+        .upload_file(
+            &upstream,
+            &input,
+            upload(&base, UploadTarget::Commit, options),
+            body([FILE]),
+        )
+        .await?
+        .directory
+        .expect("upstream commit receipt");
+    let target_srcmd5 = Some(DirectorySource::Digest(digest(&target).clone()));
+
+    let policy = Policy::default();
+    let files = [("_link", LINK), ("local.txt", LOCAL)];
+    let mut entries = Vec::with_capacity(files.len() + usize::from(plan.is_some()));
+    for (name, bytes) in files
+        .into_iter()
+        .chain(plan.map(|bytes| ("_service", bytes)))
+    {
+        let name = name.parse()?;
+        let blob = f
+            .service
+            .upload_file_authorized(
+                &f.project,
+                &f.package,
+                upload(&name, UploadTarget::Repository, options),
+                body([bytes]),
+                &policy,
+            )
+            .await?
+            .blob;
+        entries.push(CommitEntry {
+            name,
+            md5: blob.md5,
+            hash: Some(format!("sha256:{}", blob.sha256)),
+        });
+    }
+    let receipt = f
+        .service
+        .commit_filelist_authorized(
+            &f.project,
+            &f.package,
+            FileListCommit {
+                entries,
+                validate: true,
+                target: CommitTarget::Revision,
+                commit: options,
+            },
+            &policy,
+        )
+        .await?;
+    assert_eq!(receipt.rev, Some(revision("1")));
+    let info = linkinfo(&receipt);
+    assert_eq!(info.srcmd5, target_srcmd5);
+    assert_eq!(info.lsrcmd5.as_ref(), Some(digest(&receipt)));
+    let expanded = info.xsrcmd5.as_ref().expect("commit expansion digest");
+    assert_ne!(expanded, digest(&receipt));
+
+    f.service
+        .upload_file(
+            &upstream,
+            &input,
+            upload(&base, UploadTarget::Commit, options),
+            body([b"new upstream content"]),
+        )
+        .await?;
+    // osc uses the receipt digest to read the expanded commit, without asking
+    // the server to expand the floating link again.
+    let pinned = ReadOptions {
+        rev: Some(expanded.as_str().parse()?),
+        ..ReadOptions::default()
+    };
+    let directory = f
+        .service
+        .list_files(&f.project, &f.package, &pinned)
+        .await?;
+    assert_eq!(digest(&directory), expanded);
+    assert_eq!(linkinfo(&directory).srcmd5, target_srcmd5);
+    let files: Vec<_> = directory
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            DirectoryItem::Entry(entry) => entry.name.as_deref(),
+            _ => None,
+        })
+        .collect();
+    let expected: &[&str] = if plan.is_some() {
+        &["_service", "base.txt", "local.txt"]
+    } else {
+        &["base.txt", "local.txt"]
+    };
+    assert_eq!(files, expected);
+    for (name, expected) in [(&base, FILE), (&"local.txt".parse()?, LOCAL)] {
+        let opened = f
+            .service
+            .open_file(&f.project, &f.package, name, &pinned, None)
+            .await?;
+        assert_eq!(collect(opened.body).await.as_slice(), expected);
+    }
+    let floating = f
+        .service
+        .list_files(
+            &f.project,
+            &f.package,
+            &ReadOptions {
+                expand: true,
+                ..ReadOptions::default()
+            },
+        )
+        .await;
+    if plan.is_some() {
+        assert_eq!(
+            floating
+                .expect_err("floating expansion must still wait for the local service")
+                .code,
+            "source_service_running"
+        );
+    } else {
+        assert_ne!(digest(&floating?), expanded);
+    }
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn commit_receipt_reports_running_service_mark_for_committed_revision() -> anyhow::Result<()>
+{
+    let f = Fixture::new().await?;
+    let policy = Policy::default();
+    let name = "_service".parse()?;
+    for (rev, plan) in [(1, ACTIVE_PLAN), (2, UPDATED_PLAN)] {
+        let receipt = f
+            .service
+            .upload_file_authorized(
+                &f.project,
+                &f.package,
+                upload(&name, UploadTarget::Commit, commit(&f.user)),
+                body([plan]),
+                &policy,
+            )
+            .await?
+            .directory
+            .expect("service commit receipt");
+        let (run, tree) = {
+            let mut conn = f.db.db().pool().acquire().await?;
+            let run = service_runs::get(
+                &mut conn,
+                RunSelector::Revision(f.package_id, Rev::new(rev)),
+            )
+            .await?
+            .expect("service run for the committed revision");
+            let tree = PgSources
+                .get_tree(&mut conn, f.package_id, digest(&receipt))
+                .await?
+                .expect("committed service tree");
+            (run, tree)
+        };
+        assert_eq!(run.state, RunState::Pending);
+        assert_eq!(receipt.rev, Some(revision(&rev.to_string())));
+        assert_eq!(digest(&receipt), &run.srcmd5);
+        let mark = tree.iter().find_map(|entry| match entry {
+            TreeEntry::Pseudo {
+                kind: PseudoEntry::Service,
+                md5,
+            } => Some(md5),
+            _ => None,
+        });
+        assert_eq!(mark, Some(&run.mark.0), "service mark for revision {rev}");
+        let info = receipt
+            .items
+            .iter()
+            .find_map(|item| match item {
+                DirectoryItem::ServiceInfo(info) => Some(info),
+                _ => None,
+            })
+            .expect("service state in the commit receipt");
+        assert_eq!(info.code.as_deref(), Some("running"));
+    }
     f.close().await;
     Ok(())
 }

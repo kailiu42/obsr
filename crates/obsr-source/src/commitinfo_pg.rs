@@ -377,7 +377,10 @@ impl Fixture {
                 &[StatusCode::OK],
             )
             .await;
-        let PackageCommitResponse::Committed { revision, srcmd5 } = response else {
+        let PackageCommitResponse::Committed {
+            revision, srcmd5, ..
+        } = response
+        else {
             panic!("{uri}: expected committed tree, got {response:?}");
         };
         (revision, srcmd5)

@@ -26,14 +26,17 @@ use obsr_model::types::{
 use obsr_storage_client::server::auth::ServiceCaller;
 use obsr_storage_client::server::response::ApiError;
 use obsr_storage_client::v1::{
-    CommitCandidate, CommitCandidateKind, CommitEntry, CommitFiles, CommitPreview, CommitTarget,
-    ExpandRequest, OBSR_SERVICE_PLAN, PackageCommitRequest as CommitRequest,
+    CommitCandidate, CommitCandidateKind, CommitEntry, CommitFiles, CommitLink, CommitPreview,
+    CommitTarget, ExpandRequest, OBSR_SERVICE_PLAN, PackageCommitRequest as CommitRequest,
     PackageCommitResponse as CommitResponse, ServiceTarget,
 };
 use sha2::Sha256;
 use sqlx::{PgConnection, PgTransaction};
 
-use super::expand::{self, expand_service_draft, expand_tree, expand_unregistered_draft};
+use super::expand::{
+    self, DraftExpansion, DraftView, PendingDraftExpansion, expand_service_draft, expand_tree,
+    expand_unregistered_draft,
+};
 use super::multibuild;
 use super::plan::{self, LockInputs, Scan};
 use super::routes::{PackagePath, blob_path, invalid_path, lower_hex, store_error};
@@ -160,6 +163,7 @@ struct Seed {
     info: CommitInfo,
     has_link: bool,
     service: Option<Arc<ServiceSeed>>,
+    expanded: Option<DraftExpansion>,
 }
 
 struct ServiceSeed {
@@ -179,7 +183,6 @@ struct LinkedInput {
     mark: ServiceMark,
     digest: SrcMd5,
     expanded: Option<SrcMd5>,
-    files: Option<Vec<TreeEntry>>,
 }
 
 struct Snapshot {
@@ -206,6 +209,7 @@ struct Draft {
 struct Approval {
     guards: snapshot::Guards,
     candidates: Vec<CommitCandidate>,
+    expansions: Vec<(CommitCandidateKind, PendingDraftExpansion)>,
     authorization: Vec<ServiceTarget>,
     service_observations: Vec<ReadObservation>,
     validation_used_expansion: bool,
@@ -682,7 +686,7 @@ impl Commit<'_> {
                         self.observe_candidate(
                             &entries,
                             CommitCandidateKind::Revision,
-                            false,
+                            DraftView::Observe,
                             approval,
                         )
                         .await?;
@@ -723,8 +727,13 @@ impl Commit<'_> {
             let mut entries = compose_entries(&self.request.files, base, puts)?;
             entries.sort_unstable_by(|a, b| a.name().cmp(b.name()));
             multibuild::validate_tree(self.state, self.package, &entries).await?;
-            self.observe_candidate(&entries, CommitCandidateKind::Upload, false, approval)
-                .await?;
+            self.observe_candidate(
+                &entries,
+                CommitCandidateKind::Upload,
+                self.receipt_view(),
+                approval,
+            )
+            .await?;
             (entries, None)
         } else {
             (puts, None)
@@ -790,19 +799,21 @@ impl Commit<'_> {
                     entries,
                 );
                 let digest = tree_digest(entries);
-                let (expanded, files) = self
-                    .observe_candidate(entries, kind, true, approval)
-                    .await?
-                    .map_or((None, None), |(digest, files)| (Some(digest), Some(files)));
+                self.observe_candidate(entries, kind, DraftView::ServiceInput, approval)
+                    .await?;
                 Some(LinkedInput {
                     previous,
                     mark,
                     digest,
-                    expanded,
-                    files,
+                    expanded: None,
                 })
             } else {
-                self.observe_candidate(entries, kind, false, approval)
+                let view = if kind == CommitCandidateKind::Staged {
+                    DraftView::Observe
+                } else {
+                    self.receipt_view()
+                };
+                self.observe_candidate(entries, kind, view, approval)
                     .await?;
                 None
             }
@@ -833,7 +844,6 @@ impl Commit<'_> {
                 mark,
                 digest,
                 expanded,
-                files: None,
             })
         } else {
             None
@@ -846,26 +856,37 @@ impl Commit<'_> {
         }))
     }
 
+    fn receipt_view(&self) -> DraftView {
+        if matches!(self.authorization, Authorization::Checked(_)) {
+            DraftView::Receipt
+        } else {
+            DraftView::Observe
+        }
+    }
+
     async fn observe_candidate(
         &self,
         entries: &[TreeEntry],
         kind: CommitCandidateKind,
-        materialize: bool,
+        view: DraftView,
         approval: &mut Approval,
-    ) -> Result<Option<(SrcMd5, Vec<TreeEntry>)>, ApiError> {
-        let (hops, expanded) = if has_link(entries) {
+    ) -> Result<(), ApiError> {
+        let hops = if has_link(entries) {
             let observed = expand::observe_draft(
                 self.state,
                 self.project,
                 self.package,
                 entries,
                 &mut approval.guards,
-                materialize,
+                view,
             )
             .await?;
-            (observed.hops, observed.expanded)
+            if let Some(expansion) = observed.expansion {
+                approval.expansions.push((kind, expansion));
+            }
+            observed.hops
         } else {
-            (Vec::new(), None)
+            Vec::new()
         };
         approval.candidates.push(
             authorization::candidate(
@@ -879,7 +900,7 @@ impl Commit<'_> {
             )
             .await?,
         );
-        Ok(expanded)
+        Ok(())
     }
 
     async fn snapshot(
@@ -946,6 +967,35 @@ impl Commit<'_> {
             && let Some(digest) = draft.digest()
         {
             draft.expansion = Some(self.floor_expansion(digest).await);
+        }
+        let mut expanded_upload = None;
+        if let Some(approval) = &mut draft.approval {
+            // Use the approved chain as observed, without another lookup. The
+            // guards below still fence changes during the filesystem work.
+            for (kind, pending) in std::mem::take(&mut approval.expansions) {
+                let expanded = pending
+                    .materialize(self.state)
+                    .await
+                    .map_err(|err| self.checked_error(err))?;
+                match kind {
+                    CommitCandidateKind::Staged => {
+                        let (seed, _) = draft
+                            .prepared
+                            .as_mut()
+                            .and_then(|prepared| prepared.staged.as_mut())
+                            .expect("a staged link expansion has a staged candidate");
+                        seed.expanded = expanded;
+                    }
+                    CommitCandidateKind::Revision => {
+                        let prepared = draft
+                            .prepared
+                            .as_mut()
+                            .expect("a revision link expansion has a revision candidate");
+                        prepared.current.expanded = expanded;
+                    }
+                    CommitCandidateKind::Upload => expanded_upload = expanded,
+                }
+            }
         }
         let mut tx = self
             .state
@@ -1143,7 +1193,7 @@ impl Commit<'_> {
         let Draft {
             entries, prepared, ..
         } = draft;
-        let (revision, srcmd5) = match prepared {
+        let (revision, srcmd5, link) = match prepared {
             None => {
                 let srcmd5 = tree_digest(&entries);
                 PgSources
@@ -1154,7 +1204,9 @@ impl Commit<'_> {
                     .set_upload(&mut tx, package_id, &srcmd5)
                     .await
                     .map_err(source_error)?;
-                (None, srcmd5)
+                let link =
+                    register_expansion(&mut tx, package_id, expanded_upload.as_ref()).await?;
+                (None, srcmd5, link)
             }
             Some(plan) => {
                 // Only commitfilelist autocommits the old staged revision; direct PUT/DELETE
@@ -1168,10 +1220,11 @@ impl Commit<'_> {
                             (entries, staged, floor.take()),
                             Some("autocommit update revision"),
                         )
-                        .await?,
+                        .await?
+                        .0,
                     );
                 }
-                let revision = self
+                let (revision, link) = self
                     .insert(
                         &mut tx,
                         package_id,
@@ -1180,11 +1233,15 @@ impl Commit<'_> {
                         self.request.comment.as_deref(),
                     )
                     .await?;
-                (Some(revision.rev), revision.srcmd5)
+                (Some(revision.rev), revision.srcmd5, link)
             }
         };
         tx.commit().await.map_err(database_error)?;
-        Ok(Some(CommitResponse::Committed { revision, srcmd5 }))
+        Ok(Some(CommitResponse::Committed {
+            revision,
+            srcmd5,
+            link,
+        }))
     }
 
     // Use only this transaction: lock waiters may occupy the entire pool, and
@@ -1322,6 +1379,7 @@ impl Commit<'_> {
                 info: commitinfo::probe(self.state, self.package, &staged, &config).await?,
                 has_link: has_link(&staged),
                 service: None,
+                expanded: None,
             })
         } else {
             None
@@ -1338,6 +1396,7 @@ impl Commit<'_> {
             info: commitinfo::probe(self.state, self.package, &entries, &config).await?,
             has_link: has_link(&entries),
             service: None,
+            expanded: None,
         };
         Ok((entries, Prepared { staged, current }))
     }
@@ -1482,18 +1541,17 @@ impl Commit<'_> {
         head: Option<&SourceRevision>,
         (mut entries, seed, floor): (Vec<TreeEntry>, Seed, Option<VRev>),
         comment: Option<&str>,
-    ) -> Result<SourceRevision, ApiError> {
-        let Seed { info, service, .. } = seed;
+    ) -> Result<(SourceRevision, Option<CommitLink>), ApiError> {
+        let Seed {
+            info,
+            service,
+            expanded,
+            ..
+        } = seed;
         let active = service.as_deref().filter(|service| service.active);
         let previous = head.map(|head| head.rev);
         let (srcmd5, mark) = if let Some(linked) = active.and_then(|seed| seed.linked.as_ref()) {
             // The same marked manifest was used to expand the draft's frozen input.
-            if let Some((digest, entries)) = linked.expanded.as_ref().zip(linked.files.as_deref()) {
-                PgSources
-                    .put_tree(tx, package_id, digest, entries)
-                    .await
-                    .map_err(source_error)?;
-            }
             (linked.digest.clone(), Some(linked.mark.clone()))
         } else if active.is_some() {
             let mark = mark_service_tree(
@@ -1511,6 +1569,7 @@ impl Commit<'_> {
             .put_tree(tx, package_id, &srcmd5, &entries)
             .await
             .map_err(source_error)?;
+        let link = register_expansion(tx, package_id, expanded.as_ref()).await?;
 
         let version = info.version.as_deref();
         let vrev = if let Some(version) = version {
@@ -1551,7 +1610,11 @@ impl Commit<'_> {
             .await
             .map_err(source_error)?;
         if let Some((service, mark)) = active.zip(mark.as_ref()) {
-            write_service_input(tx, package_id, previous, service, mark).await?;
+            let linked = expanded
+                .as_ref()
+                .map(|draft| &draft.link.xsrcmd5)
+                .or_else(|| service.linked.as_ref()?.expanded.as_ref());
+            write_service_input(tx, package_id, previous, linked, mark).await?;
             services::enqueue(
                 tx,
                 NewRun {
@@ -1585,7 +1648,7 @@ impl Commit<'_> {
         )
         .await
         .map_err(database_error)?;
-        Ok(revision)
+        Ok((revision, link))
     }
 
     async fn check_service_guard(
@@ -1751,7 +1814,6 @@ pub(super) async fn prepare_collaboration(
             mark,
             digest,
             expanded: expanded_key,
-            files: None,
         })
     } else {
         None
@@ -1774,6 +1836,7 @@ pub(super) async fn prepare_collaboration(
             info,
             has_link,
             service: Some(Arc::new(service)),
+            expanded: None,
         },
     })
 }
@@ -1826,6 +1889,7 @@ pub(super) async fn register_collaboration(
             request.comment.as_deref(),
         )
         .await
+        .map(|(revision, _)| revision)
 }
 
 impl Seed {
@@ -1844,11 +1908,26 @@ impl ServiceSeed {
     }
 }
 
+async fn register_expansion(
+    tx: &mut PgTransaction<'_>,
+    package_id: i64,
+    expanded: Option<&DraftExpansion>,
+) -> Result<Option<CommitLink>, ApiError> {
+    let Some(expanded) = expanded else {
+        return Ok(None);
+    };
+    PgSources
+        .put_tree(tx, package_id, &expanded.link.xsrcmd5, &expanded.files)
+        .await
+        .map_err(source_error)?;
+    Ok(expanded.replayable.then(|| expanded.link.clone()))
+}
+
 async fn write_service_input(
     tx: &mut PgTransaction<'_>,
     package_id: i64,
     previous: Option<Rev>,
-    service: &ServiceSeed,
+    linked: Option<&SrcMd5>,
     mark: &ServiceMark,
 ) -> Result<(), ApiError> {
     let mut candidate = previous;
@@ -1876,14 +1955,10 @@ async fn write_service_input(
             RunState::Failed => break None,
         }
     };
-    let linked = service
-        .linked
-        .as_ref()
-        .and_then(|linked| linked.expanded.as_ref())
-        .map(|digest| TreeEntry::Pseudo {
-            kind: PseudoEntry::LxService,
-            md5: digest.as_str().try_into().expect("link expansion uses MD5"),
-        });
+    let linked = linked.map(|digest| TreeEntry::Pseudo {
+        kind: PseudoEntry::LxService,
+        md5: digest.as_str().try_into().expect("link expansion uses MD5"),
+    });
     if old.is_some() || linked.is_some() {
         let input: Vec<_> = [old, linked].into_iter().flatten().collect();
         PgSources
@@ -2154,6 +2229,7 @@ mod tests {
             },
             has_link,
             service: None,
+            expanded: None,
         }
     }
 

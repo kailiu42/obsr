@@ -544,6 +544,9 @@ pub enum PackageCommitResponse {
         revision: Option<Rev>,
         /// Digest of the registered source tree.
         srcmd5: SrcMd5,
+        /// Successful link expansion pinned alongside an authorized commit.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        link: Option<CommitLink>,
     },
     /// The caller must supply files before retrying the commit.
     Missing {
@@ -552,6 +555,15 @@ pub enum PackageCommitResponse {
     },
     /// The upload revision was discarded.
     UploadDeleted,
+}
+
+/// Digests of the authorized link target and the registered expansion.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitLink {
+    /// Digest of the effective target tree (`/LINK`).
+    pub srcmd5: SrcMd5,
+    /// Digest of the expanded committed tree.
+    pub xsrcmd5: SrcMd5,
 }
 
 /// Request to expand a package's source link, if present.

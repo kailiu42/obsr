@@ -16,10 +16,13 @@ use obsr_db::source::services::{self, ProjectVersion, QUEUE, RunSelector, RunSta
 use obsr_model::events::{EventPayload, SourceChangedV1, SourceServiceChangedV1};
 use obsr_model::service::ServiceMode;
 use obsr_model::types::{Rev, SrcMd5};
+use obsr_source::manifest::link_digest;
 use obsr_storage_client::v1::services::{
     ServiceFailure, ServiceFinishOutcome, ServiceFinishRequest, ServiceOutputFile,
 };
-use obsr_storage_client::v1::{CommitEntry, CommitFiles, CommitTarget, PackageCommitResponse};
+use obsr_storage_client::v1::{
+    CommitEntry, CommitFiles, CommitPreview, CommitTarget, PackageCommitResponse,
+};
 
 use harness::{Fixture, LEASE, OTHER_RUNNER_TOKEN, RUNNER, RUNNER_TOKEN, attempt_path, blob_path};
 use harness::{check_claim, json_body, request, send};
@@ -44,8 +47,6 @@ const GENERATED: &str = "_service:set_version:generated.txt";
 
 #[tokio::test]
 async fn ordinary_commit_fences_both_new_and_autocommitted_links() {
-    use obsr_storage_client::v1::CommitPreview;
-
     let f = Fixture::start().await;
     let pkg = &f.package;
     let base = f.create_project("Upstream").await;
@@ -123,6 +124,63 @@ async fn ordinary_commit_fences_both_new_and_autocommitted_links() {
 }
 
 #[tokio::test]
+async fn authorized_upload_pins_nested_links_and_stages_their_blobs() {
+    let f = Fixture::start().await;
+    let base = f.create_package(&f.project, "base").await;
+    let middle = f.create_package(&f.project, "middle").await;
+    let input = f.put(&base, "base.txt", SOURCE).await;
+    let digest = input.md5.clone();
+    let base_before = f
+        .checked_in(&base, CommitFiles::Full(vec![input]), Rev::new(1))
+        .await;
+    let middle_link = f.put(&middle, "_link", br#"<link package="base"/>"#).await;
+    let middle_raw = f
+        .checked_in(&middle, CommitFiles::Full(vec![middle_link]), Rev::new(1))
+        .await;
+    let upload_link = f
+        .put(&f.package, "_link", br#"<link package="middle"/>"#)
+        .await;
+    let request = request(CommitFiles::Full(vec![upload_link]), CommitTarget::Upload);
+    let CommitPreview::Ready { fingerprint, .. } = f.preview_commit(&f.package, &request).await
+    else {
+        panic!("the nested upload link is ready for authorization");
+    };
+    let response = f
+        .commit_with_plan(&f.package, &request, &fingerprint)
+        .await
+        .json(StatusCode::OK);
+    let PackageCommitResponse::Committed {
+        revision: None,
+        srcmd5,
+        link: Some(link),
+    } = response
+    else {
+        panic!("the link upload must return a pin without advancing HEAD: {response:?}");
+    };
+    assert_eq!(f.upload_tree(&f.package).await, Some(srcmd5.clone()));
+    assert_eq!(link.srcmd5, link_digest(&base_before, &middle_raw));
+    assert_eq!(link.xsrcmd5, link_digest(&link.srcmd5, &srcmd5));
+
+    let new_input = f.put(&base, "base.txt", b"new base\n").await;
+    f.checked_in(&base, CommitFiles::Full(vec![new_input]), Rev::new(2))
+        .await;
+    let replayed = f.expand(&f.package, link.xsrcmd5.clone()).await;
+    assert_eq!(replayed.xsrcmd5, link.xsrcmd5);
+    assert!(replayed.verifymd5.is_some(), "{replayed:?}");
+    let blob = f
+        .send(
+            Method::GET,
+            &blob_path(&f.package, &format!("{digest}/base.txt")),
+            SERVICE_TOKEN,
+            Body::empty(),
+        )
+        .await;
+    blob.expect(StatusCode::OK);
+    assert_eq!(blob.body.as_ref(), SOURCE);
+    f.close().await;
+}
+
+#[tokio::test]
 async fn upload_negotiation_and_rejection_do_not_publish_runs_but_autocommit_does() {
     let f = Fixture::start().await;
     let pkg = &f.package;
@@ -157,6 +215,7 @@ async fn upload_negotiation_and_rejection_do_not_publish_runs_but_autocommit_doe
     let PackageCommitResponse::Committed {
         revision: None,
         srcmd5: upload,
+        ..
     } = staged
     else {
         panic!("staging must not advance HEAD: {staged:?}");
@@ -1098,7 +1157,10 @@ async fn rerun(f: &Fixture, previous: Rev) -> SrcMd5 {
     );
     request.expected_rev = Some(previous);
     let result = f.commit(&f.package, &request).await.json(StatusCode::OK);
-    let PackageCommitResponse::Committed { revision, srcmd5 } = result else {
+    let PackageCommitResponse::Committed {
+        revision, srcmd5, ..
+    } = result
+    else {
         panic!("rerun should commit exactly one marked revision: {result:?}");
     };
     assert_eq!(revision, Some(Rev::new(previous.get() + 1)));
