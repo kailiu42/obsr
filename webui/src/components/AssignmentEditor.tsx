@@ -1,11 +1,19 @@
 import type { UseMutationResult, UseQueryResult } from "@tanstack/react-query";
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import {
+  type ReactNode,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { ProblemError } from "../api/problem";
 import { problemMessage } from "../api/problemMessage";
 import type {
   AssignmentSnapshot,
   AssignmentWrite,
 } from "../api/queries/assignments";
+import { useSession } from "../auth";
+import { Button } from "./ui/button";
 
 type Props<T> = {
   title: "Flags" | "Roles";
@@ -27,46 +35,81 @@ export function AssignmentEditor<T>({
   refreshPermissions,
   children,
 }: Props<T>) {
+  const session = useSession();
   const [draft, setDraft] = useState<AssignmentWrite<T> | null>(null);
   const [reloading, setReloading] = useState(false);
   const [reloadFailed, setReloadFailed] = useState(false);
   const panel = useRef<HTMLFieldSetElement>(null);
   const editButton = useRef<HTMLButtonElement>(null);
+  const reloadButton = useRef<HTMLButtonElement>(null);
+  const editStatus = useRef<HTMLSpanElement>(null);
   const errorSummary = useRef<HTMLDivElement>(null);
   const wasEditing = useRef(false);
+  const restoreReloadFocus = useRef(false);
   const editing = draft !== null;
   const busy = save.isPending || reloading;
   const status = save.error instanceof ProblemError ? save.error.status : null;
-  const needsReload = status === 412 || status === 428;
+  const preconditionFailed = status === 412 || status === 428;
   const snapshot = source.data;
-  const canEdit = mayEdit && Boolean(snapshot?.etag);
+  const mayWrite = mayEdit && !session.isError && Boolean(session.data?.user);
+  const canEdit = mayWrite && !source.error && Boolean(snapshot?.etag);
+  const needsReload =
+    preconditionFailed ||
+    reloadFailed ||
+    Boolean(mayWrite && snapshot && !canEdit);
   const label = title.toLowerCase();
 
   useEffect(() => {
-    if (editing) panel.current?.focus();
-    else if (wasEditing.current) editButton.current?.focus();
+    if (editing && !wasEditing.current) panel.current?.focus();
+    else if (!editing && wasEditing.current && !restoreReloadFocus.current)
+      (
+        reloadButton.current ??
+        editButton.current ??
+        editStatus.current
+      )?.focus();
     wasEditing.current = editing;
   }, [editing]);
+
+  useLayoutEffect(() => {
+    if (
+      restoreReloadFocus.current &&
+      !reloading &&
+      (!needsReload || reloadFailed)
+    ) {
+      restoreReloadFocus.current = false;
+      (
+        reloadButton.current ??
+        editButton.current ??
+        editStatus.current
+      )?.focus();
+    }
+  }, [reloading, needsReload, reloadFailed]);
 
   useEffect(() => {
     if (save.error) errorSummary.current?.focus();
   }, [save.error]);
 
   function cancel() {
-    if (!needsReload) save.reset();
-    setReloadFailed(false);
+    if (!preconditionFailed) save.reset();
     setDraft(null);
   }
 
   async function reload() {
+    restoreReloadFocus.current = true;
     setReloading(true);
     setReloadFailed(false);
-    const [latest, permissionsLoaded] = await Promise.all([
+    const [latest, permissionsLoaded, latestSession] = await Promise.all([
       source.refetch(),
       refreshPermissions(),
+      session.refetch(),
     ]);
     setReloading(false);
-    if (latest.isSuccess && permissionsLoaded && latest.data.etag) {
+    if (
+      latest.isSuccess &&
+      latest.data.etag &&
+      permissionsLoaded &&
+      latestSession.isSuccess
+    ) {
       save.reset();
       setDraft(null);
     } else {
@@ -76,71 +119,87 @@ export function AssignmentEditor<T>({
 
   if (!snapshot)
     return source.isPending ? (
-      <p>Loading {label}…</p>
+      <p className="tw:m-0 tw:text-sm tw:text-muted-foreground">
+        Loading {label}…
+      </p>
     ) : (
-      <div className="alert alert-danger" role="alert">
-        <p>{problemMessage(source.error)}</p>
-        <button
+      <div
+        className="tw:space-y-3 tw:rounded-lg tw:border tw:border-destructive/35 tw:bg-destructive/5 tw:p-4 tw:text-sm"
+        role="alert"
+      >
+        <p className="tw:m-0">{problemMessage(source.error)}</p>
+        <Button
           type="button"
-          className="btn btn-secondary"
+          variant="outline"
           disabled={source.isFetching}
           onClick={() => void source.refetch()}
         >
           Retry loading {label}
-        </button>
+        </Button>
       </div>
     );
 
   return (
-    <>
-      {(needsReload || (mayEdit && !snapshot.etag)) && (
+    <div className="tw:grid tw:min-w-0 tw:gap-4">
+      {(needsReload || reloading) && (
         <div
-          className="alert alert-warning"
+          className="tw:space-y-3 tw:rounded-lg tw:border tw:border-border tw:bg-muted tw:p-4 tw:text-sm tw:focus-visible:outline-2 tw:focus-visible:outline-offset-2 tw:focus-visible:outline-focus"
           role="alert"
           tabIndex={-1}
           ref={errorSummary}
         >
-          <p>
+          <p className="tw:m-0">
             {status === 412
               ? `Save conflict: someone changed the metadata. Reload the latest ${label} before saving.`
               : `The ${label} version is unavailable. Reload the latest version before saving.`}
             {editing && " Reloading will discard your edits."}
           </p>
-          {reloadFailed && <p>Could not load a new version. Try again.</p>}
-          <button
+          {reloadFailed && (
+            <p className="tw:m-0">
+              Could not reload the latest {label} and permissions. Try again.
+            </p>
+          )}
+          <Button
             type="button"
-            className="btn btn-secondary"
+            variant="outline"
+            ref={reloadButton}
             disabled={busy}
             onClick={() => void reload()}
           >
-            Reload latest {label}
-          </button>
+            {reloading ? "Reloading…" : `Reload latest ${label}`}
+          </Button>
         </div>
       )}
-      {save.error && !needsReload && (
+      {save.error && !preconditionFailed && (
         <div
-          className="alert alert-danger"
+          className="tw:rounded-lg tw:border tw:border-destructive/35 tw:bg-destructive/5 tw:p-4 tw:text-sm tw:focus-visible:outline-2 tw:focus-visible:outline-offset-2 tw:focus-visible:outline-focus"
           role="alert"
           tabIndex={-1}
-          ref={mayEdit && !snapshot.etag ? undefined : errorSummary}
+          ref={needsReload || reloading ? undefined : errorSummary}
         >
           {problemMessage(save.error)}
         </div>
       )}
-      <div className="page-actions mb-3">
-        <span className="me-auto" role="status">
-          {save.isSuccess
-            ? `${title} saved`
-            : !canEdit
-              ? `${title} are read-only`
-              : editing
-                ? `Editing ${label}`
-                : null}
+      <div className="tw:flex tw:flex-wrap tw:items-center tw:gap-3">
+        <span
+          className="tw:text-sm tw:text-muted-foreground tw:empty:sr-only tw:focus-visible:outline-2 tw:focus-visible:outline-offset-2 tw:focus-visible:outline-focus"
+          role="status"
+          ref={editStatus}
+          tabIndex={-1}
+        >
+          {save.isPending
+            ? `Saving ${label}…`
+            : save.isSuccess
+              ? `${title} saved`
+              : !canEdit
+                ? `${title} are read-only`
+                : editing
+                  ? `Editing ${label}`
+                  : null}
         </span>
-        {!editing && canEdit && !needsReload && (
-          <button
+        {!editing && canEdit && !needsReload && !busy && (
+          <Button
             type="button"
-            className="btn btn-primary"
             ref={editButton}
             onClick={() => {
               if (!snapshot.etag) return;
@@ -149,13 +208,18 @@ export function AssignmentEditor<T>({
             }}
           >
             Edit {label}
-          </button>
+          </Button>
         )}
       </div>
       {draft ? (
         <>
-          <fieldset disabled={!canEdit || busy} tabIndex={-1} ref={panel}>
-            <legend className="visually-hidden">Edit {label}</legend>
+          <fieldset
+            className="tw:m-0 tw:grid tw:min-w-0 tw:gap-4 tw:border-0 tw:p-0 tw:focus-visible:outline-2 tw:focus-visible:outline-offset-4 tw:focus-visible:outline-focus"
+            disabled={!mayWrite || busy}
+            tabIndex={-1}
+            ref={panel}
+          >
+            <legend className="tw:sr-only">Edit {label}</legend>
             {children(draft.body, (change) =>
               setDraft(
                 (current) =>
@@ -163,32 +227,31 @@ export function AssignmentEditor<T>({
               ),
             )}
           </fieldset>
-          <div className="page-actions">
-            {canEdit && (
-              <button
+          <div className="tw:flex tw:flex-wrap tw:gap-2">
+            {mayWrite && (
+              <Button
                 type="button"
-                className="btn btn-primary"
-                disabled={busy || needsReload}
+                disabled={!canEdit || busy || needsReload}
                 onClick={() =>
                   save.mutate(draft, { onSuccess: () => setDraft(null) })
                 }
               >
                 {save.isPending ? "Saving…" : `Save ${label}`}
-              </button>
+              </Button>
             )}
-            <button
+            <Button
               type="button"
-              className="btn btn-outline-secondary"
+              variant="outline"
               disabled={busy}
               onClick={cancel}
             >
               Cancel {label} edits
-            </button>
+            </Button>
           </div>
         </>
       ) : (
         children(snapshot.body)
       )}
-    </>
+    </div>
   );
 }

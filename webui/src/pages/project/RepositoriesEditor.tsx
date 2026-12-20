@@ -3,6 +3,8 @@ import { useId, useRef } from "react";
 import type { Schema } from "../../api/client";
 import { problemMessage } from "../../api/problemMessage";
 import { architecturesOptions } from "../../api/queries/create";
+import { Button } from "../../components/ui/button";
+import { Input } from "../../components/ui/input";
 
 type PathDraft = Schema["RepositoryPathInput"] & { id: number };
 export type RepositoryDraft = Omit<Schema["RepositoryInput"], "paths"> & {
@@ -48,18 +50,28 @@ export function RepositoriesEditor({ repositories, onChange }: Props) {
     <>
       {repositories.length > 0 && (
         <>
-          {catalog.isPending && <p role="status">Loading architectures…</p>}
+          {catalog.isPending && (
+            <p
+              className="tw:m-0 tw:text-sm tw:text-muted-foreground"
+              role="status"
+            >
+              Loading architectures…
+            </p>
+          )}
           {catalog.isError && (
-            <div className="alert alert-warning" role="alert">
-              <p>{problemMessage(catalog.error)}</p>
-              <button
+            <div
+              className="tw:box-border tw:w-full tw:space-y-3 tw:rounded-lg tw:border tw:border-border tw:bg-muted tw:p-4 tw:text-sm"
+              role="alert"
+            >
+              <p className="tw:m-0">{problemMessage(catalog.error)}</p>
+              <Button
                 type="button"
-                className="btn btn-outline-secondary"
+                variant="outline"
                 disabled={catalog.isFetching}
                 onClick={() => void catalog.refetch()}
               >
                 Retry loading architectures
-              </button>
+              </Button>
             </div>
           )}
         </>
@@ -81,9 +93,9 @@ export function RepositoriesEditor({ repositories, onChange }: Props) {
           })}
         />
       ))}
-      <button
+      <Button
         type="button"
-        className="btn btn-outline-primary"
+        variant="outline"
         onClick={() =>
           onChange([
             ...repositories,
@@ -92,7 +104,7 @@ export function RepositoriesEditor({ repositories, onChange }: Props) {
         }
       >
         Add repository
-      </button>
+      </Button>
     </>
   );
 }
@@ -136,17 +148,17 @@ function RepositoryFields({
   }
 
   return (
-    <fieldset className="border rounded p-3 mb-3">
-      <legend className="float-none w-auto px-2 h6">
+    <fieldset className="tw:m-0 tw:box-border tw:grid tw:w-full tw:min-w-0 tw:justify-items-start tw:gap-5 tw:rounded-lg tw:border tw:border-border tw:bg-card tw:p-4">
+      <legend className="tw:w-auto tw:px-2 tw:text-sm tw:font-semibold">
         Repository {index + 1}
       </legend>
-      <div className="mb-3">
-        <label className="form-label" htmlFor={`${field}-name`}>
+      <div className="tw:grid tw:w-full tw:max-w-lg tw:gap-1.5">
+        <label className="tw:text-sm tw:font-medium" htmlFor={`${field}-name`}>
           Repository name
           {existing && " (read-only)"}
         </label>
-        <input
-          className="form-control"
+        <Input
+          className="tw:bg-background tw:font-mono tw:read-only:bg-muted tw:disabled:opacity-50"
           id={`${field}-name`}
           name="repository_name"
           value={name}
@@ -158,54 +170,76 @@ function RepositoryFields({
           onChange={(event) => onChange({ ...draft, name: event.target.value })}
         />
       </div>
-      <fieldset className="mb-3">
-        <legend className="h6">Architectures</legend>
-        {catalog?.length === 0 && <p>No architectures are listed.</p>}
-        <div className="d-flex flex-wrap gap-3">
+      <fieldset className="tw:m-0 tw:min-w-0 tw:border-0 tw:p-0">
+        <legend className="tw:mb-1.5 tw:text-sm tw:font-semibold">
+          Architectures
+        </legend>
+        {catalog?.length === 0 && (
+          <p className="tw:m-0 tw:text-sm tw:text-muted-foreground">
+            No architectures are listed.
+          </p>
+        )}
+        <div className="tw:flex tw:flex-wrap tw:gap-x-4 tw:gap-y-2 tw:[&_input]:m-0 tw:[&_input]:size-4 tw:[&_input]:shrink-0 tw:[&_input]:accent-primary tw:[&_input]:focus-visible:outline-2 tw:[&_input]:focus-visible:outline-offset-2 tw:[&_input]:focus-visible:outline-focus tw:[&_label]:inline-flex tw:[&_label]:min-h-7 tw:[&_label]:flex-wrap tw:[&_label]:items-center tw:[&_label]:gap-1.5 tw:[&_label]:text-sm">
           {catalog?.map(({ name, available }) => (
-            <label className="form-check mb-0" key={name}>
+            <label key={name}>
               <input
-                className="form-check-input"
                 type="checkbox"
                 name="architecture"
                 value={name}
                 checked={archs.includes(name)}
                 onChange={(event) => toggleArch(name, event.target.checked)}
               />
-              {name}
-              {!available && " (unavailable for scheduling)"}
+              <span className="tw:font-mono">{name}</span>
+              {!available && (
+                <span className="tw:text-muted-foreground">
+                  {" (unavailable for scheduling)"}
+                </span>
+              )}
             </label>
           ))}
           {unlisted.map((name) => (
-            <label className="form-check mb-0" key={name}>
+            <label key={name}>
               <input
-                className="form-check-input"
                 type="checkbox"
                 name="architecture"
                 value={name}
                 checked
                 onChange={() => toggleArch(name, false)}
               />
-              {name}
-              {catalog && " (not in catalog)"}
+              <span className="tw:font-mono">{name}</span>
+              {catalog && (
+                <span className="tw:text-muted-foreground">
+                  {" (not in catalog)"}
+                </span>
+              )}
             </label>
           ))}
         </div>
       </fieldset>
-      <fieldset className="mb-3">
-        <legend className="h6">Dependency paths</legend>
+      <fieldset className="tw:m-0 tw:grid tw:w-full tw:min-w-0 tw:justify-items-start tw:gap-3 tw:border-0 tw:p-0">
+        <legend className="tw:mb-2 tw:text-sm tw:font-semibold">
+          Dependency paths
+        </legend>
         {paths.map((path, i) => {
           const pathId = `${field}-path-${path.id}`;
           return (
-            <fieldset className="mb-3" key={path.id}>
-              <legend className="h6">Path {i + 1}</legend>
-              <div className="row g-2 mb-2">
-                <div className="col-sm">
-                  <label className="form-label" htmlFor={`${pathId}-project`}>
+            <fieldset
+              className="tw:m-0 tw:box-border tw:w-full tw:min-w-0 tw:space-y-3 tw:rounded-md tw:border tw:border-border tw:p-3"
+              key={path.id}
+            >
+              <legend className="tw:w-auto tw:px-2 tw:text-sm tw:font-medium">
+                Path {i + 1}
+              </legend>
+              <div className="tw:grid tw:gap-3 tw:sm:grid-cols-2">
+                <div className="tw:grid tw:min-w-0 tw:gap-1.5">
+                  <label
+                    className="tw:text-sm tw:font-medium"
+                    htmlFor={`${pathId}-project`}
+                  >
                     Path project
                   </label>
-                  <input
-                    className="form-control"
+                  <Input
+                    className="tw:bg-background tw:font-mono"
                     id={`${pathId}-project`}
                     name="path_project"
                     value={path.project}
@@ -217,15 +251,15 @@ function RepositoryFields({
                     }
                   />
                 </div>
-                <div className="col-sm">
+                <div className="tw:grid tw:min-w-0 tw:gap-1.5">
                   <label
-                    className="form-label"
+                    className="tw:text-sm tw:font-medium"
                     htmlFor={`${pathId}-repository`}
                   >
                     Path repository
                   </label>
-                  <input
-                    className="form-control"
+                  <Input
+                    className="tw:bg-background tw:font-mono"
                     id={`${pathId}-repository`}
                     name="path_repository"
                     value={path.repository}
@@ -239,9 +273,10 @@ function RepositoryFields({
                   />
                 </div>
               </div>
-              <button
+              <Button
                 type="button"
-                className="btn btn-outline-secondary btn-sm"
+                variant="outline"
+                size="sm"
                 onClick={() =>
                   onChange({
                     ...draft,
@@ -250,25 +285,22 @@ function RepositoryFields({
                 }
               >
                 Remove path
-              </button>
+              </Button>
             </fieldset>
           );
         })}
-        <button
+        <Button
           type="button"
-          className="btn btn-outline-secondary btn-sm"
+          variant="outline"
+          size="sm"
           onClick={() => onChange({ ...draft, paths: [...paths, newPath()] })}
         >
           Add path
-        </button>
+        </Button>
       </fieldset>
-      <button
-        type="button"
-        className="btn btn-outline-danger btn-sm"
-        onClick={onRemove}
-      >
+      <Button type="button" variant="destructive" size="sm" onClick={onRemove}>
         Remove repository
-      </button>
+      </Button>
     </fieldset>
   );
 }

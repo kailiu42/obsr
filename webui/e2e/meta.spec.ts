@@ -98,12 +98,21 @@ for (const [path, name, content, tokens] of [
     await expect(editor).toHaveText(content, { useInnerText: true });
     await expect(editor).toHaveAttribute("aria-readonly", "true");
     await expectHighlight(editor, ...tokens);
-    await page.getByRole("button", { name: "Edit" }).click();
+    const edit = page.getByRole("button", { name: "Edit" });
+    await edit.press("Enter");
     await expect(editor).toBeEditable();
     await expectHighlight(editor, ...tokens);
     await editor.hover();
     await checkA11y(page);
-    await page.getByRole("button", { name: "Cancel" }).hover();
+    const cancel = page.getByRole("button", { name: "Cancel" });
+    await cancel.hover();
     await checkA11y(page);
+    await editor.press("ControlOrMeta+a");
+    await page.keyboard.insertText("Unsaved draft");
+    await expect(editor).toHaveText("Unsaved draft");
+    await cancel.press("Enter");
+    await expect(edit).toBeFocused();
+    await expect(editor).toHaveAttribute("aria-readonly", "true");
+    await expect(editor).toHaveText(content, { useInnerText: true });
   });
 }

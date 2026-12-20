@@ -67,6 +67,7 @@ type Props = {
   language?: Language | LanguageSupport;
   editable: boolean;
   validationError?: string;
+  documentTheme?: boolean;
 };
 
 export function CodeEditor({
@@ -76,6 +77,7 @@ export function CodeEditor({
   language,
   editable,
   validationError,
+  documentTheme,
 }: Props) {
   const host = useRef<HTMLDivElement>(null);
   const view = useRef<EditorView | null>(null);
@@ -133,5 +135,11 @@ export function CodeEditor({
     if (editable) editor.focus();
   }, [initialContent, language, label, editable, validationError]);
 
-  return <div className="source-editor" ref={host} />;
+  return (
+    <div
+      className="source-editor"
+      data-document-editor={documentTheme ? "" : undefined}
+      ref={host}
+    />
+  );
 }

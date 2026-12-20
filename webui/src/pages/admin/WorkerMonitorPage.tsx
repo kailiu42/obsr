@@ -4,6 +4,18 @@ import { useId, type ReactNode } from "react";
 import type { Schema } from "../../api/client";
 import { workerStatusOptions } from "../../api/queries/instance";
 import { sourcePackageName } from "../../build/sourcePackage";
+import { SlidingNumber } from "../../components/motion-primitives/sliding-number";
+import { Spotlight } from "../../components/motion-primitives/spotlight";
+import { Badge } from "../../components/ui/badge";
+import { Button } from "../../components/ui/button";
+import { Card, CardContent } from "../../components/ui/card";
+import {
+  TableBody,
+  TableCaption,
+  TableCell,
+  TableHead,
+  TableHeader,
+} from "../../components/ui/table";
 import { adminAccessDenied, AdminPage, adminProblemMessage } from "./AdminPage";
 
 type Snapshot = Schema["WorkerOverview"];
@@ -20,6 +32,15 @@ const workerCounts = [
   ["dead", "Dead"],
   ["away", "Away"],
 ] as const;
+const schedulerQueues = [
+  ["high", "High", "tw:bg-chart-5"],
+  ["medium", "Medium", "tw:bg-chart-4"],
+  ["low", "Low", "tw:bg-chart-2"],
+  ["next", "Next", "tw:bg-chart-1"],
+] as const;
+const quietText = "tw:m-0! tw:text-sm tw:text-muted-foreground";
+const tableRow = "tw:border-b tw:border-border";
+const identifier = "tw:font-mono tw:text-xs";
 
 export function WorkerMonitorPage() {
   return (
@@ -32,62 +53,96 @@ export function WorkerMonitorPage() {
 function WorkerMonitor() {
   const status = useQuery(workerStatusOptions());
   const snapshot = adminAccessDenied(status.error) ? undefined : status.data;
+  const stale = snapshot != null && status.isError;
   return (
-    <>
-      <div className="page-actions align-items-center mb-3">
-        <button
-          className="btn btn-secondary"
+    <div className="tw:grid tw:min-w-0 tw:gap-6 tw:[&_h2]:mb-2! tw:[&_h2]:text-lg! tw:[&_h2]:font-semibold!">
+      <div className="tw:flex tw:flex-wrap tw:items-center tw:gap-x-3 tw:gap-y-2">
+        <Button
+          variant="outline"
           type="button"
           onClick={() => void status.refetch()}
           disabled={status.isFetching}
         >
           Refresh
-        </button>
-        <span role="status">
-          {status.isFetching ? (
-            snapshot ? (
-              "Refreshing worker status…"
-            ) : (
-              "Loading worker status…"
-            )
-          ) : snapshot ? (
-            <>
+        </Button>
+        <div
+          role="status"
+          className="tw:flex tw:flex-wrap tw:gap-x-3 tw:text-sm tw:text-muted-foreground"
+        >
+          {snapshot && (
+            <span>
               Last updated: <Timestamp milliseconds={status.dataUpdatedAt} />
-            </>
-          ) : null}
-        </span>
+            </span>
+          )}
+          {status.isFetching && (
+            <span>
+              {snapshot
+                ? "Refreshing worker status…"
+                : "Loading worker status…"}
+            </span>
+          )}
+        </div>
       </div>
       {status.error && (
-        <p className="alert alert-danger" role="alert">
-          {snapshot
-            ? "Could not refresh worker status. Showing the last snapshot."
+        <p
+          className="tw:m-0! tw:rounded-lg tw:border tw:border-destructive/30 tw:bg-destructive/5 tw:p-4 tw:text-sm tw:text-status-failed-foreground"
+          role="alert"
+        >
+          {stale
+            ? "Could not refresh worker status. Showing a stale snapshot."
             : "Could not load worker status."}{" "}
           {adminProblemMessage(status.error)}
         </p>
       )}
       {snapshot && (
         <>
-          <h2>Worker counts</h2>
-          <dl className="row row-cols-2 row-cols-sm-3 row-cols-xl-6">
-            {workerCounts.map(([key, label]) => (
-              <div className="col" key={key}>
-                <dt>{label}</dt>
-                <dd>{number.format(snapshot.workers[key])}</dd>
-              </div>
-            ))}
-          </dl>
-          <p>
-            A worker with spare slots can count as both building and available.
-          </p>
-          <h2>Job queues</h2>
-          <JobQueues waiting={snapshot.waiting} blocked={snapshot.blocked} />
-          <h2>Schedulers</h2>
-          <Schedulers schedulers={snapshot.schedulers} />
-          <h2>Current jobs ({number.format(snapshot.building_job_count)})</h2>
-          <Jobs jobs={snapshot.building_jobs} />
+          <section aria-labelledby="worker-counts">
+            <h2 id="worker-counts">Worker counts</h2>
+            <p className={quietText}>
+              A worker with spare slots can count as both building and
+              available.
+            </p>
+            <ul
+              role="list"
+              className="tw:mt-4! tw:mb-0! tw:grid tw:list-none tw:grid-cols-2 tw:gap-3 tw:p-0! tw:sm:grid-cols-3 tw:xl:grid-cols-6"
+            >
+              {workerCounts.map(([key, label]) => (
+                <li key={key}>
+                  <Card size="sm" className="tw:relative tw:h-full">
+                    <Spotlight
+                      size={140}
+                      className="tw:from-primary/12 tw:via-primary/6 tw:to-transparent tw:dark:from-primary/16 tw:dark:via-primary/8 tw:dark:to-transparent"
+                    />
+                    <CardContent className="tw:relative tw:grid tw:gap-2">
+                      <span className="tw:text-sm tw:font-medium tw:text-muted-foreground">
+                        {label}
+                      </span>
+                      <span className="tw:text-3xl tw:leading-none tw:font-semibold">
+                        <SlidingNumber value={snapshot.workers[key]} />
+                      </span>
+                    </CardContent>
+                  </Card>
+                </li>
+              ))}
+            </ul>
+          </section>
+          <section aria-labelledby="job-queues">
+            <h2 id="job-queues">Job queues</h2>
+            <JobQueues waiting={snapshot.waiting} blocked={snapshot.blocked} />
+          </section>
+          <section aria-labelledby="schedulers">
+            <h2 id="schedulers">Schedulers</h2>
+            <Schedulers schedulers={snapshot.schedulers} />
+          </section>
+          <section aria-labelledby="current-jobs">
+            <h2 id="current-jobs">
+              Current jobs ({number.format(snapshot.building_job_count)})
+            </h2>
+            <Jobs jobs={snapshot.building_jobs} />
+          </section>
         </>
       )}
-    </>
+    </div>
   );
 }
 
@@ -108,27 +163,61 @@ function MonitorTable({
   const captionId = useId();
   return (
     <div
-      className="table-responsive mb-3"
+      className="tw:overflow-x-auto tw:rounded-lg tw:border tw:border-border tw:bg-card tw:text-card-foreground tw:focus-visible:outline-2 tw:focus-visible:outline-offset-2 tw:focus-visible:outline-ring"
       role="region"
       aria-labelledby={captionId}
       tabIndex={0}
     >
-      <table className="table">
-        <caption className="visually-hidden" id={captionId}>
+      <table className="tw:w-full tw:border-collapse tw:text-sm">
+        <TableCaption className="tw:sr-only" id={captionId}>
           {caption}
-        </caption>
-        <thead>
+        </TableCaption>
+        <TableHeader className="tw:bg-muted/50">
           <tr>
             {columns.map((column) => (
-              <th scope="col" key={column}>
+              <TableHead className="tw:px-3" scope="col" key={column}>
                 {column}
-              </th>
+              </TableHead>
             ))}
           </tr>
-        </thead>
-        <tbody>{children}</tbody>
+        </TableHeader>
+        <TableBody>{children}</TableBody>
       </table>
     </div>
+  );
+}
+
+function QueueCell({
+  count,
+  max,
+  color,
+}: {
+  count: number | null | undefined;
+  max: number;
+  color: string;
+}) {
+  return (
+    <TableCell className="tw:px-3 tw:tabular-nums">
+      {count == null ? (
+        <>
+          <span aria-hidden="true">—</span>
+          <span className="tw:sr-only">Not reported</span>
+        </>
+      ) : (
+        <>
+          {number.format(count)}
+          <div
+            aria-hidden="true"
+            className="tw:mt-1 tw:h-1.5 tw:w-20 tw:overflow-hidden tw:rounded-full tw:bg-muted"
+          >
+            <div
+              className={`tw:h-full tw:rounded-full ${color}`}
+              style={{ width: `${(count / max) * 100}%` }}
+            />
+          </div>
+        </>
+      )}
+    </TableCell>
   );
 }
 
@@ -144,7 +233,13 @@ function JobQueues({
     if (row) row.blocked = jobs;
     else arches.set(arch, { waiting: 0, blocked: jobs });
   }
-  if (!arches.size) return <p>No waiting or blocked jobs.</p>;
+  if (!arches.size)
+    return <p className={quietText}>No waiting or blocked jobs.</p>;
+
+  let max = 1;
+  for (const counts of arches.values()) {
+    max = Math.max(max, counts.waiting, counts.blocked);
+  }
 
   return (
     <MonitorTable
@@ -153,11 +248,13 @@ function JobQueues({
     >
       {[...arches]
         .sort(([a], [b]) => a.localeCompare(b))
-        .map(([arch, row]) => (
-          <tr key={arch}>
-            <th scope="row">{arch}</th>
-            <td>{number.format(row.waiting)}</td>
-            <td>{number.format(row.blocked)}</td>
+        .map(([arch, counts]) => (
+          <tr className={tableRow} key={arch}>
+            <TableHead scope="row" className={`tw:px-3 ${identifier}`}>
+              {arch}
+            </TableHead>
+            <QueueCell count={counts.waiting} max={max} color="tw:bg-chart-2" />
+            <QueueCell count={counts.blocked} max={max} color="tw:bg-chart-5" />
           </tr>
         ))}
     </MonitorTable>
@@ -165,7 +262,16 @@ function JobQueues({
 }
 
 function Schedulers({ schedulers }: Pick<Snapshot, "schedulers">) {
-  if (!schedulers.length) return <p>No scheduler status reported.</p>;
+  if (!schedulers.length) {
+    return <p className={quietText}>No scheduler status reported.</p>;
+  }
+  let max = 1;
+  for (const { queue } of schedulers) {
+    for (const [name] of schedulerQueues) {
+      max = Math.max(max, queue?.[name] ?? 0);
+    }
+  }
+
   return (
     <MonitorTable
       caption="Scheduler queues by architecture"
@@ -174,30 +280,33 @@ function Schedulers({ schedulers }: Pick<Snapshot, "schedulers">) {
         "Partition",
         "State",
         "Started",
-        "High",
-        "Medium",
-        "Low",
-        "Next",
+        ...schedulerQueues.map(([, label]) => label),
       ]}
     >
       {schedulers.map(({ arch, partition, state, start_time, queue }) => (
-        <tr key={`${arch}/${partition ?? ""}`}>
-          <th scope="row">{arch}</th>
-          <td>{partition ?? "—"}</td>
-          <td>{state}</td>
-          <td>
+        <tr className={tableRow} key={`${arch}/${partition ?? ""}`}>
+          <TableHead scope="row" className={`tw:px-3 ${identifier}`}>
+            {arch}
+          </TableHead>
+          <TableCell className={identifier}>{partition ?? "—"}</TableCell>
+          <TableCell>
+            <Badge variant="secondary">{state}</Badge>
+          </TableCell>
+          <TableCell>
             {start_time == null ? (
               "—"
             ) : (
               <Timestamp milliseconds={start_time * 1000} />
             )}
-          </td>
-          {(["high", "medium", "low", "next"] as const).map((name) => {
-            const count = queue?.[name];
-            return (
-              <td key={name}>{count == null ? "—" : number.format(count)}</td>
-            );
-          })}
+          </TableCell>
+          {schedulerQueues.map(([name, , color]) => (
+            <QueueCell
+              key={name}
+              count={queue?.[name]}
+              max={max}
+              color={color}
+            />
+          ))}
         </tr>
       ))}
     </MonitorTable>
@@ -205,7 +314,9 @@ function Schedulers({ schedulers }: Pick<Snapshot, "schedulers">) {
 }
 
 function Jobs({ jobs }: { jobs: Snapshot["building_jobs"] }) {
-  if (!jobs.length) return <p>No jobs are currently building.</p>;
+  if (!jobs.length) {
+    return <p className={quietText}>No jobs are currently building.</p>;
+  }
   return (
     <MonitorTable
       caption="Current build jobs"
@@ -219,17 +330,20 @@ function Jobs({ jobs }: { jobs: Snapshot["building_jobs"] }) {
       ]}
     >
       {jobs.map(({ worker_id, host_arch, arch, start_time, target }, index) => (
-        <tr key={index}>
-          <th scope="row">{worker_id}</th>
-          <td>{host_arch}</td>
-          <td>{arch}</td>
-          <td>
+        <tr className={tableRow} key={index}>
+          <TableHead scope="row" className={`tw:px-3 ${identifier}`}>
+            {worker_id}
+          </TableHead>
+          <TableCell className={identifier}>{host_arch}</TableCell>
+          <TableCell className={identifier}>{arch}</TableCell>
+          <TableCell>
             <Timestamp milliseconds={start_time * 1000} />
-          </td>
+          </TableCell>
           {target ? (
             <>
-              <td>
+              <TableCell className={identifier}>
                 <Link
+                  className="tw:text-foreground! tw:underline tw:underline-offset-4"
                   to="/package/show/$project/$package"
                   params={{
                     project: target.project,
@@ -239,11 +353,13 @@ function Jobs({ jobs }: { jobs: Snapshot["building_jobs"] }) {
                 >
                   {target.project} / {target.package}
                 </Link>
-              </td>
-              <td>{target.repository}</td>
+              </TableCell>
+              <TableCell className={identifier}>{target.repository}</TableCell>
             </>
           ) : (
-            <td colSpan={2}>Restricted</td>
+            <TableCell colSpan={2}>
+              <Badge variant="outline">Restricted</Badge>
+            </TableCell>
           )}
         </tr>
       ))}

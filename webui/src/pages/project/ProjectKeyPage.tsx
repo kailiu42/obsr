@@ -1,66 +1,132 @@
 import { useQuery } from "@tanstack/react-query";
 import { useParams } from "@tanstack/react-router";
 import { useId, useRef, useState, type FormEvent } from "react";
-import Modal from "react-bootstrap/Modal";
-import type { Schema } from "../../api/client";
+import {
+  queryClient,
+  sessionExpiredOptions,
+  sessionOptions,
+  type Schema,
+} from "../../api/client";
 import { downloadBlob } from "../../api/download";
 import { problemMessage } from "../../api/problemMessage";
 import { projectKeyOptions, useChangeProjectKey } from "../../api/queries/keys";
 import { useSession, useSessionExpired } from "../../auth";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "../../components/ui/alert-dialog";
+import { Button } from "../../components/ui/button";
+import {
+  Card,
+  CardContent,
+  CardFooter,
+  CardHeader,
+  CardTitle,
+} from "../../components/ui/card";
+import { Input } from "../../components/ui/input";
 
-type KeyAction = keyof Schema["KeyPermissions"];
+type KeyOperation = keyof Schema["KeyPermissions"];
+type PublicKey = Schema["PublicProjectKey"];
+type KeyResponse = Schema["ProjectKeyResponse"];
+type KeyAction = KeyOperation | "replace";
+type KeyIdentity = Pick<PublicKey, "source" | "source_project" | "fingerprint">;
+type Confirmation = {
+  action: KeyAction;
+  key: KeyIdentity | null;
+  login: string;
+  open: boolean;
+  stale: boolean;
+};
 
-const replaceLabel = "Replace signing key";
+const actions = ["create", "replace", "extend", "delete"] as const;
 const confirmation = {
   create: {
+    operation: "create",
     label: "Generate signing key",
     description:
-      "Generating a new signing key will replace any existing key owned by this project. Anyone verifying newly signed builds will need the new public key.",
+      "Create a key for this project. Anyone verifying future builds will need the new public key.",
+  },
+  replace: {
+    operation: "create",
+    label: "Replace signing key",
+    description:
+      "This will replace the signing key owned by this project. Anyone verifying future builds will need the new public key.",
   },
   extend: {
+    operation: "extend",
     label: "Extend signing key",
-    description: "Extend the expiration of the project’s own signing key.",
+    description:
+      "Change when this project’s signing key expires without replacing it.",
   },
   delete: {
+    operation: "delete",
     label: "Delete signing key",
     description:
-      "This retires the project’s own key. Future builds will use an inherited key if one is available.",
+      "This retires the project’s own key. Future builds will use a fallback key if one is available.",
   },
-} satisfies Record<KeyAction, { label: string; description: string }>;
+} as const satisfies Record<
+  KeyAction,
+  { operation: KeyOperation; label: string; description: string }
+>;
 
-const success = {
+const success: Record<KeyAction, string> = {
   create: "Signing key generated.",
+  replace: "Signing key replaced.",
   extend: "Signing key extended.",
   delete: "Signing key deleted.",
-} satisfies Record<KeyAction, string>;
+};
 
 const expirationFormat = new Intl.DateTimeFormat(undefined, {
   dateStyle: "medium",
   timeStyle: "short",
 });
 
-function KeyDetails({ publicKey }: { publicKey: Schema["PublicProjectKey"] }) {
+function matchesConfirmation(
+  dialog: Confirmation,
+  data: KeyResponse | undefined,
+  login: string | undefined,
+) {
+  const key = data?.key;
+  const confirmed = dialog.key;
+  return (
+    login === dialog.login &&
+    data?.permissions[confirmation[dialog.action].operation] === true &&
+    key?.source === confirmed?.source &&
+    key?.source_project === confirmed?.source_project &&
+    key?.fingerprint === confirmed?.fingerprint
+  );
+}
+
+function KeyDetails({ publicKey }: { publicKey: PublicKey }) {
   const { source, source_project, fingerprint, algorithm, expires_at } =
     publicKey;
   const expiration = expires_at === null ? null : new Date(expires_at * 1000);
   return (
-    <dl className="row mb-3">
-      <dt className="col-sm-3 col-lg-2">Source</dt>
-      <dd className="col-sm-9 col-lg-10 text-break">
+    <dl className="tw:m-0 tw:grid tw:gap-x-6 tw:gap-y-1 tw:sm:grid-cols-[8rem_minmax(0,1fr)] tw:sm:gap-y-3 tw:[&>dd]:m-0 tw:[&>dd:not(:last-child)]:mb-2 tw:sm:[&>dd:not(:last-child)]:mb-0 tw:[&>dt]:font-medium tw:[&>dt]:text-muted-foreground">
+      <dt>Source</dt>
+      <dd className="tw:[overflow-wrap:anywhere]">
         {source === "project"
           ? "This project’s own key"
           : source === "ancestor"
             ? `Inherited from ${source_project}`
             : "Global fallback key"}
       </dd>
-      <dt className="col-sm-3 col-lg-2">Fingerprint</dt>
-      <dd className="col-sm-9 col-lg-10">
-        <code className="text-body text-break">{fingerprint}</code>
+      <dt>Fingerprint</dt>
+      <dd>
+        <code className="tw:font-mono tw:text-inherit tw:[overflow-wrap:anywhere]">
+          {fingerprint}
+        </code>
       </dd>
-      <dt className="col-sm-3 col-lg-2">Algorithm</dt>
-      <dd className="col-sm-9 col-lg-10">{algorithm}</dd>
-      <dt className="col-sm-3 col-lg-2">Expires</dt>
-      <dd className="col-sm-9 col-lg-10">
+      <dt>Algorithm</dt>
+      <dd>{algorithm}</dd>
+      <dt>Expires</dt>
+      <dd>
         {expiration ? (
           <time dateTime={expiration.toISOString()}>
             {expirationFormat.format(expiration)}
@@ -83,181 +149,306 @@ function ProjectKey({ project }: { project: string }) {
   const session = useSession();
   const expired = useSessionExpired();
   const change = useChangeProjectKey(project);
-  const [dialog, setDialog] = useState<{
-    action: KeyAction;
-    fingerprint: string | null;
-  } | null>(null);
+  const [dialog, setDialog] = useState<Confirmation | null>(null);
+  const [checking, setChecking] = useState(false);
+  const [completed, setCompleted] = useState<KeyAction | null>(null);
   const id = useId();
+  const heading = useRef<HTMLHeadingElement>(null);
+  const invoker = useRef<HTMLButtonElement>(null);
   const cancel = useRef<HTMLButtonElement>(null);
   const duration = useRef<HTMLInputElement>(null);
+  const submission = useRef<{ updating: boolean } | null>(null);
   const publicKey = source.data?.key;
-  const ownKey = publicKey?.source === "project" ? publicKey : null;
-  const fingerprint = ownKey?.fingerprint ?? null;
+  const hasOwnKey = publicKey?.source === "project";
+  const login =
+    !expired && !session.isError ? session.data?.user?.login : undefined;
   const permissions =
-    session.data?.user && !expired && !source.isError
-      ? source.data?.permissions
-      : undefined;
+    login && source.isSuccess ? source.data.permissions : undefined;
   const refreshing = source.fetchStatus !== "idle";
-  const writesBlocked = refreshing || change.isPending;
+  const writesBlocked = refreshing || checking || change.isPending;
+  const dialogMatches =
+    dialog !== null && matchesConfirmation(dialog, source.data, login);
+  if (
+    dialog?.open &&
+    !dialog.stale &&
+    !writesBlocked &&
+    source.isSuccess &&
+    !dialogMatches
+  ) {
+    setDialog({ ...dialog, stale: true });
+  }
   const canConfirm =
     !writesBlocked &&
-    dialog !== null &&
-    permissions?.[dialog.action] &&
-    fingerprint === dialog.fingerprint;
-  const dialogLabel =
-    dialog?.action === "create" && dialog.fingerprint !== null
-      ? replaceLabel
-      : dialog && confirmation[dialog.action].label;
-  const error = change.error && problemMessage(change.error);
+    source.isSuccess &&
+    dialog?.open &&
+    !dialog.stale &&
+    dialogMatches;
+  const showManagement =
+    permissions?.create ||
+    (hasOwnKey && (permissions?.extend || permissions?.delete));
+  const dialogError = change.error
+    ? problemMessage(change.error)
+    : source.isError
+      ? `Could not check the current signing key. ${problemMessage(source.error)}`
+      : dialog?.stale
+        ? "The signing key or your permissions have changed. Cancel and review the current key before trying again."
+        : null;
 
-  function open(action: KeyAction) {
-    if (writesBlocked || !permissions?.[action]) return;
+  function open(action: KeyAction, button: HTMLButtonElement) {
+    if (
+      writesBlocked ||
+      !login ||
+      !source.isSuccess ||
+      !permissions?.[confirmation[action].operation]
+    )
+      return;
+    const key = source.data.key;
     change.reset();
-    setDialog({ action, fingerprint });
+    setCompleted(null);
+    invoker.current = button;
+    setDialog({
+      action,
+      key: key && {
+        source: key.source,
+        source_project: key.source_project,
+        fingerprint: key.fingerprint,
+      },
+      login,
+      open: true,
+      stale: false,
+    });
   }
 
-  function submit(event: FormEvent<HTMLFormElement>) {
+  function close() {
+    submission.current = null;
+    setChecking(false);
+    setDialog((current) => current && { ...current, open: false });
+  }
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!dialog || !canConfirm) return;
-    const { action } = dialog;
+    if (!dialog || !canConfirm || submission.current) return;
+    const { operation } = confirmation[dialog.action];
     const days = duration.current?.valueAsNumber;
+    const attempt = { updating: false };
+    submission.current = attempt;
+    setChecking(true);
+    change.reset();
+
+    // The write API does not take an expected fingerprint. Check again before
+    // sending a write, and do not apply an old confirmation to a different key.
+    const latest = await source.refetch();
+    if (submission.current !== attempt || !heading.current) return;
+    setChecking(false);
+    if (!latest.isSuccess || latest.fetchStatus !== "idle") {
+      submission.current = null;
+      return;
+    }
+    const currentSession = queryClient.getQueryState(sessionOptions.queryKey);
+    const currentLogin =
+      currentSession?.status === "success" &&
+      !queryClient.getQueryData(sessionExpiredOptions.queryKey)
+        ? currentSession.data?.user?.login
+        : undefined;
+    if (!matchesConfirmation(dialog, latest.data, currentLogin)) {
+      submission.current = null;
+      setDialog({ ...dialog, stale: true });
+      return;
+    }
+
+    attempt.updating = true;
     change.mutate(
-      action === "extend"
-        ? days === undefined || Number.isNaN(days)
-          ? { action }
-          : { action, days }
-        : { action },
-      { onSuccess: () => setDialog(null) },
+      operation === "extend" && days !== undefined && !Number.isNaN(days)
+        ? { action: operation, days }
+        : { action: operation },
+      {
+        onSuccess() {
+          close();
+          setCompleted(dialog.action);
+        },
+        onSettled() {
+          submission.current = null;
+        },
+      },
     );
   }
 
   return (
-    <>
-      <h2 className="h4 mb-3">Signing Key</h2>
-      <div
-        role="status"
-        className={change.isSuccess ? "alert alert-success" : "visually-hidden"}
-      >
-        {change.isSuccess && success[change.variables.action]}
-      </div>
-      {!dialog && error && (
-        <p role="alert" className="alert alert-danger">
-          {error}
+    <div className="tw:flex tw:min-w-0 tw:max-w-3xl tw:flex-col tw:gap-5 tw:text-foreground">
+      <header className="tw:space-y-1">
+        <h2
+          className="tw:m-0 tw:text-xl tw:font-semibold"
+          ref={heading}
+          tabIndex={-1}
+        >
+          Signing Key
+        </h2>
+        <p className="tw:m-0 tw:text-sm tw:text-muted-foreground">
+          View the public key used to verify builds from this project.
         </p>
-      )}
-      {source.isPending ? (
-        <p>Loading signing key…</p>
-      ) : source.isError ? (
-        <>
-          <p role="alert" className="alert alert-danger">
-            Could not load the signing key. {problemMessage(source.error)}
-          </p>
-          <button
-            type="button"
-            className="btn btn-outline-secondary"
-            disabled={source.isFetching}
-            onClick={() => void source.refetch()}
-          >
-            Retry loading signing key
-          </button>
-        </>
-      ) : (
-        <>
-          {publicKey ? (
+      </header>
+      <p
+        role="status"
+        className={
+          completed
+            ? "tw:m-0 tw:rounded-md tw:border tw:border-border tw:bg-muted tw:px-3 tw:py-2 tw:text-sm"
+            : "tw:sr-only"
+        }
+      >
+        {completed && success[completed]}
+      </p>
+      <Card>
+        <CardHeader>
+          <CardTitle>
+            <h3 className="tw:m-0 tw:text-base tw:font-semibold">Public key</h3>
+          </CardTitle>
+        </CardHeader>
+        <CardContent>
+          {source.isPending ? (
+            <p className="tw:m-0 tw:text-muted-foreground">
+              Loading signing key…
+            </p>
+          ) : source.isError ? (
+            <>
+              <p
+                role="alert"
+                className="tw:m-0 tw:text-status-failed-foreground"
+              >
+                Could not load the signing key. {problemMessage(source.error)}
+              </p>
+              <Button
+                className="tw:self-start"
+                type="button"
+                variant="outline"
+                disabled={refreshing}
+                onClick={() => void source.refetch()}
+              >
+                Retry loading signing key
+              </Button>
+            </>
+          ) : publicKey ? (
             <KeyDetails publicKey={publicKey} />
           ) : (
-            <p>No signing key is available for this project.</p>
+            <p className="tw:m-0 tw:text-muted-foreground">
+              No signing key is available for this project.
+            </p>
           )}
-          {permissions && refreshing && !dialog && (
-            <p>Refreshing signing key and permissions…</p>
-          )}
-          <div className="d-flex flex-wrap gap-2">
-            {publicKey && (
-              <button
-                type="button"
-                className="btn btn-outline-primary"
-                disabled={change.isPending}
-                onClick={() =>
-                  downloadBlob(
-                    new Blob([publicKey.armored], {
-                      type: "application/pgp-keys",
-                    }),
-                    `${project.replaceAll(":", "-")}.asc`,
-                  )
-                }
-              >
-                Download public key (.asc)
-              </button>
-            )}
-            {permissions?.create && (
-              <button
-                type="button"
-                className={`btn ${ownKey ? "btn-outline-danger" : "btn-primary"}`}
-                disabled={writesBlocked}
-                onClick={() => open("create")}
-              >
-                {ownKey ? replaceLabel : confirmation.create.label}
-              </button>
-            )}
-            {permissions?.extend && ownKey && (
-              <button
-                type="button"
-                className="btn btn-outline-secondary"
-                disabled={writesBlocked}
-                onClick={() => open("extend")}
-              >
-                {confirmation.extend.label}
-              </button>
-            )}
-            {permissions?.delete && ownKey && (
-              <button
-                type="button"
-                className="btn btn-outline-danger"
-                disabled={writesBlocked}
-                onClick={() => open("delete")}
-              >
-                {confirmation.delete.label}
-              </button>
-            )}
+        </CardContent>
+        {source.isSuccess && publicKey && (
+          <CardFooter className="tw:border-t tw:border-border">
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() =>
+                downloadBlob(
+                  new Blob([publicKey.armored], {
+                    type: "application/pgp-keys",
+                  }),
+                  `${project.replaceAll(":", "-")}.asc`,
+                )
+              }
+            >
+              Download public key (.asc)
+            </Button>
+          </CardFooter>
+        )}
+      </Card>
+      {showManagement && (
+        <section className="tw:space-y-3">
+          <h3 className="tw:m-0 tw:text-base tw:font-semibold">
+            Manage project key
+          </h3>
+          <div className="tw:flex tw:flex-wrap tw:gap-2">
+            {actions.map((action) => {
+              const { label, operation } = confirmation[action];
+              if (
+                !permissions?.[operation] ||
+                (action === "create" ? hasOwnKey : !hasOwnKey)
+              )
+                return null;
+              return (
+                <Button
+                  key={action}
+                  type="button"
+                  variant={
+                    action === "create"
+                      ? "default"
+                      : action === "extend"
+                        ? "outline"
+                        : "destructive"
+                  }
+                  disabled={writesBlocked}
+                  aria-haspopup="dialog"
+                  onClick={(event) => open(action, event.currentTarget)}
+                >
+                  {label}
+                </Button>
+              );
+            })}
           </div>
-        </>
+          {refreshing && !dialog?.open && (
+            <p className="tw:m-0 tw:text-sm tw:text-muted-foreground">
+              Refreshing signing key and permissions…
+            </p>
+          )}
+        </section>
       )}
-      {dialog && (
-        <Modal
-          show
-          animation={false}
-          backdrop="static"
-          keyboard={!change.isPending}
-          onHide={() => {
-            if (!change.isPending) setDialog(null);
-          }}
-          onShow={() =>
-            (dialog.action === "extend" ? duration : cancel).current?.focus()
+      <AlertDialog
+        open={dialog?.open ?? false}
+        onOpenChange={(open, details) => {
+          if (open) return;
+          if (submission.current?.updating) {
+            details.cancel();
+          } else {
+            close();
           }
-          aria-labelledby={`${id}-title`}
-          aria-describedby={`${id}-description`}
-        >
-          <form method="post" onSubmit={submit}>
-            <Modal.Header>
-              <Modal.Title as="h2" id={`${id}-title`}>
-                {dialogLabel}
-              </Modal.Title>
-            </Modal.Header>
-            <Modal.Body>
-              <p id={`${id}-description`}>
-                {confirmation[dialog.action].description}
-              </p>
+        }}
+      >
+        {dialog && (
+          <AlertDialogContent
+            className="tw:overscroll-contain"
+            initialFocus={cancel}
+            finalFocus={() =>
+              invoker.current?.isConnected && !invoker.current.disabled
+                ? invoker.current
+                : heading.current
+            }
+          >
+            <form method="post" onSubmit={submit} className="tw:grid tw:gap-4">
+              <AlertDialogHeader className="tw:place-items-start tw:text-left">
+                <AlertDialogTitle>
+                  {confirmation[dialog.action].label}
+                </AlertDialogTitle>
+                <AlertDialogDescription>
+                  {confirmation[dialog.action].description}
+                </AlertDialogDescription>
+              </AlertDialogHeader>
+              {dialog.action !== "create" && dialog.key && (
+                <p className="tw:m-0 tw:text-sm">
+                  <span className="tw:block tw:text-muted-foreground">
+                    Fingerprint
+                  </span>
+                  <code className="tw:font-mono tw:text-inherit tw:[overflow-wrap:anywhere]">
+                    {dialog.key.fingerprint}
+                  </code>
+                </p>
+              )}
               {dialog.action === "extend" && (
-                <>
-                  <label className="form-label" htmlFor={`${id}-days`}>
+                <div className="tw:grid tw:gap-1.5">
+                  <label
+                    className="tw:text-sm tw:font-medium"
+                    htmlFor={`${id}-days`}
+                  >
                     Days to extend (optional)
                   </label>
-                  <p className="form-text mt-0" id={`${id}-days-help`}>
+                  <p
+                    className="tw:m-0 tw:text-sm tw:text-muted-foreground"
+                    id={`${id}-days-help`}
+                  >
                     Enter a whole number from 0 to 99,999. Leave blank or enter
                     0 to use the signer’s default.
                   </p>
-                  <input
-                    className="form-control"
+                  <Input
                     id={`${id}-days`}
                     name="days"
                     type="number"
@@ -268,42 +459,53 @@ function ProjectKey({ project }: { project: string }) {
                     aria-describedby={`${id}-days-help`}
                     disabled={!canConfirm}
                   />
-                </>
+                </div>
               )}
-              {error ? (
-                <p role="alert" className="alert alert-danger mt-3 mb-0">
-                  {error}
-                </p>
-              ) : refreshing && !change.isPending ? (
-                <p className="mb-0">Refreshing signing key and permissions…</p>
-              ) : !canConfirm && !change.isPending ? (
-                <p role="alert" className="alert alert-warning mb-0">
-                  The signing key or your permissions have changed. Cancel and
-                  review the current key before trying again.
-                </p>
-              ) : null}
-            </Modal.Body>
-            <Modal.Footer>
-              <button
-                type="button"
-                className="btn btn-outline-secondary"
-                ref={cancel}
-                disabled={change.isPending}
-                onClick={() => setDialog(null)}
+              <p
+                role="status"
+                className={
+                  writesBlocked
+                    ? "tw:m-0 tw:text-sm tw:text-muted-foreground"
+                    : "tw:sr-only"
+                }
               >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                className={`btn ${dialog.action === "extend" ? "btn-primary" : "btn-danger"}`}
-                disabled={!canConfirm}
-              >
-                {change.isPending ? "Updating signing key…" : dialogLabel}
-              </button>
-            </Modal.Footer>
-          </form>
-        </Modal>
-      )}
-    </>
+                {change.isPending
+                  ? "Updating signing key…"
+                  : (refreshing || checking) &&
+                    "Checking the signing key and permissions…"}
+              </p>
+              {dialogError && (
+                <p
+                  role="alert"
+                  className="tw:m-0 tw:text-sm tw:text-status-failed-foreground"
+                >
+                  {dialogError}
+                </p>
+              )}
+              <AlertDialogFooter className="tw:flex-col tw:sm:flex-row">
+                <AlertDialogCancel
+                  type="button"
+                  ref={cancel}
+                  disabled={change.isPending}
+                >
+                  Cancel
+                </AlertDialogCancel>
+                <AlertDialogAction
+                  type="submit"
+                  variant={
+                    dialog.action === "replace" || dialog.action === "delete"
+                      ? "destructive"
+                      : "default"
+                  }
+                  disabled={!canConfirm}
+                >
+                  {confirmation[dialog.action].label}
+                </AlertDialogAction>
+              </AlertDialogFooter>
+            </form>
+          </AlertDialogContent>
+        )}
+      </AlertDialog>
+    </div>
   );
 }

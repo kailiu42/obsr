@@ -26,8 +26,8 @@
   padding-block: 2.5rem;
 }
 
-// The editor's existing token colors are tuned for its light canvas.
-.source-editor {
+// Source-file highlighting still uses a light canvas in either theme.
+.source-editor:not([data-document-editor]) {
   color-scheme: light;
   --bs-body-bg: #fff;
   color: #212529;

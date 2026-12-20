@@ -5,8 +5,17 @@ import type { Schema } from "../api/client";
 import { rolesOptions, useReplaceRoles } from "../api/queries/assignments";
 import { packageOptions } from "../api/queries/packages";
 import { projectOptions } from "../api/queries/projects";
-import { useSession } from "../auth";
 import { AssignmentEditor } from "../components/AssignmentEditor";
+import { Button } from "../components/ui/button";
+import { Input } from "../components/ui/input";
+import {
+  TableBody,
+  TableCaption,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "../components/ui/table";
 
 type Bindings = Schema["RoleBindings"];
 type Role = Schema["EditableRole"];
@@ -66,12 +75,13 @@ function Roles({
 }) {
   const source = useSuspenseQuery(rolesOptions(project, pkg));
   const save = useReplaceRoles(project, pkg);
-  const session = useSession();
   const headingId = useId();
   return (
-    <>
-      <h2 id={headingId}>Users &amp; Roles</h2>
-      <p>
+    <section className="tw:grid tw:min-w-0 tw:gap-3 tw:text-foreground">
+      <h2 id={headingId} className="tw:m-0 tw:text-lg tw:font-semibold">
+        Users &amp; Roles
+      </h2>
+      <p className="tw:m-0 tw:max-w-prose tw:text-sm tw:text-muted-foreground">
         These roles are assigned directly to this {pkg ? "package" : "project"}.
         Assigning a group a role does not change its membership.
       </p>
@@ -79,7 +89,7 @@ function Roles({
         title="Roles"
         source={source}
         save={save}
-        mayEdit={Boolean(!session.isError && session.data?.user && mayEdit)}
+        mayEdit={mayEdit}
         refreshPermissions={refreshPermissions}
       >
         {(bindings, update) => (
@@ -93,7 +103,7 @@ function Roles({
           </>
         )}
       </AssignmentEditor>
-    </>
+    </section>
   );
 }
 
@@ -107,25 +117,39 @@ function BindingsTable({
   update?: UpdateBindings;
 }) {
   if (!bindings.users.length && !bindings.groups.length)
-    return <p>No direct roles are assigned.</p>;
+    return (
+      <p className="tw:m-0 tw:rounded-lg tw:border tw:border-border tw:bg-muted tw:p-4 tw:text-sm tw:text-muted-foreground">
+        No direct roles are assigned.
+      </p>
+    );
   return (
     <div
-      className="table-responsive"
+      className="tw:max-w-full tw:overflow-x-auto tw:rounded-lg tw:border tw:border-border tw:bg-card tw:focus-visible:outline-2 tw:focus-visible:outline-offset-2 tw:focus-visible:outline-focus"
       role="region"
       aria-labelledby={headingId}
       tabIndex={0}
     >
-      <table className="table align-middle">
-        <caption className="visually-hidden">Direct role bindings</caption>
-        <thead>
-          <tr>
-            <th scope="col">Type</th>
-            <th scope="col">User or group</th>
-            <th scope="col">Role</th>
-            {update && <th scope="col">Action</th>}
-          </tr>
-        </thead>
-        <tbody>
+      <table className="tw:w-full tw:border-collapse tw:text-sm">
+        <TableCaption className="tw:sr-only">Direct role bindings</TableCaption>
+        <TableHeader className="tw:bg-muted">
+          <TableRow>
+            <TableHead scope="col" className="tw:px-3">
+              Type
+            </TableHead>
+            <TableHead scope="col" className="tw:px-3">
+              User or group
+            </TableHead>
+            <TableHead scope="col" className="tw:px-3">
+              Role
+            </TableHead>
+            {update && (
+              <TableHead scope="col" className="tw:px-3">
+                Action
+              </TableHead>
+            )}
+          </TableRow>
+        </TableHeader>
+        <TableBody>
           {bindings.users.map(({ login, role }, index) => (
             <BindingRow
               key={`user:${role}:${login}`}
@@ -158,7 +182,7 @@ function BindingsTable({
               }
             />
           ))}
-        </tbody>
+        </TableBody>
       </table>
     </div>
   );
@@ -176,23 +200,29 @@ function BindingRow({
   remove?: () => void;
 }) {
   return (
-    <tr>
-      <td>{kind}</td>
-      <th scope="row">{principal}</th>
-      <td>{roles[role]}</td>
+    <TableRow>
+      <TableCell className="tw:px-3 tw:text-muted-foreground">{kind}</TableCell>
+      <TableHead
+        scope="row"
+        className="tw:px-3 tw:font-mono tw:whitespace-normal tw:wrap-anywhere"
+      >
+        {principal}
+      </TableHead>
+      <TableCell className="tw:px-3">{roles[role]}</TableCell>
       {remove && (
-        <td>
-          <button
+        <TableCell className="tw:px-3">
+          <Button
             type="button"
-            className="btn btn-sm btn-outline-danger"
+            variant="destructive"
+            size="sm"
             onClick={remove}
             aria-label={`Remove ${roles[role]} from ${kind.toLowerCase()} ${principal}`}
           >
             Remove
-          </button>
-        </td>
+          </Button>
+        </TableCell>
       )}
-    </tr>
+    </TableRow>
   );
 }
 
@@ -215,7 +245,6 @@ function AddBinding({
     <form
       aria-labelledby={`${id}-legend`}
       method="post"
-      className="mb-3"
       onSubmit={(event) => {
         event.preventDefault();
         const principal = name.trim();
@@ -246,19 +275,21 @@ function AddBinding({
         nameInput.current?.focus();
       }}
     >
-      <fieldset>
-        <legend id={`${id}-legend`} className="h5">
+      <fieldset className="tw:m-0 tw:min-w-0 tw:rounded-lg tw:border tw:border-border tw:bg-card tw:p-4">
+        <legend
+          id={`${id}-legend`}
+          className="tw:w-auto tw:px-2 tw:text-sm tw:font-semibold"
+        >
           Add a direct role
         </legend>
-        <div className="row g-3 align-items-end">
-          <div className="col-sm-auto">
-            <label className="form-label" htmlFor={`${id}-kind`}>
+        <div className="tw:flex tw:flex-wrap tw:items-end tw:gap-3 tw:[&_select]:h-9 tw:[&_select]:w-full tw:[&_select]:rounded-md tw:[&_select]:border tw:[&_select]:border-input tw:[&_select]:bg-background tw:[&_select]:px-2 tw:[&_select]:text-sm tw:[&_select]:text-foreground tw:[&_select]:focus-visible:outline-2 tw:[&_select]:focus-visible:outline-offset-1 tw:[&_select]:focus-visible:outline-focus tw:[&_select]:disabled:opacity-50">
+          <div className="tw:grid tw:w-full tw:gap-1.5 tw:sm:w-auto">
+            <label className="tw:text-sm tw:font-medium" htmlFor={`${id}-kind`}>
               Assign to
             </label>
             <select
               id={`${id}-kind`}
               name="kind"
-              className="form-select"
               value={kind}
               onChange={(event) => {
                 setKind(event.target.value as PrincipalKind);
@@ -270,14 +301,14 @@ function AddBinding({
               <option>Group</option>
             </select>
           </div>
-          <div className="col-sm-auto">
-            <label className="form-label" htmlFor={`${id}-name`}>
+          <div className="tw:grid tw:w-full tw:min-w-0 tw:gap-1.5 tw:sm:w-auto">
+            <label className="tw:text-sm tw:font-medium" htmlFor={`${id}-name`}>
               {nameLabel} (required)
             </label>
-            <input
+            <Input
               id={`${id}-name`}
               name="principal"
-              className="form-control"
+              className="tw:bg-background tw:font-mono"
               ref={nameInput}
               required
               autoCapitalize="none"
@@ -292,14 +323,13 @@ function AddBinding({
               }}
             />
           </div>
-          <div className="col-sm-auto">
-            <label className="form-label" htmlFor={`${id}-role`}>
+          <div className="tw:grid tw:w-full tw:gap-1.5 tw:sm:w-auto">
+            <label className="tw:text-sm tw:font-medium" htmlFor={`${id}-role`}>
               Role
             </label>
             <select
               id={`${id}-role`}
               name="role"
-              className="form-select"
               value={role}
               onChange={(event) => {
                 setRole(event.target.value as Role);
@@ -313,14 +343,16 @@ function AddBinding({
               ))}
             </select>
           </div>
-          <div className="col-sm-auto">
-            <button type="submit" className="btn btn-outline-primary">
-              Add role
-            </button>
-          </div>
+          <Button type="submit" variant="outline">
+            Add role
+          </Button>
         </div>
         {error && (
-          <p className="text-danger mt-2 mb-0" id={`${id}-error`} role="alert">
+          <p
+            className="tw:mt-2 tw:mb-0 tw:text-sm tw:text-status-failed-foreground"
+            id={`${id}-error`}
+            role="alert"
+          >
             {error}
           </p>
         )}

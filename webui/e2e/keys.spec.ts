@@ -77,10 +77,13 @@ test("generates, downloads, extends, replaces and retires a project's signing ke
   const deleteKey = page.getByRole("button", { name: "Delete signing key" });
   await expect(downloadKey).toHaveCount(0);
   await generateKey.click();
-  const generate = page.getByRole("dialog", { name: "Generate signing key" });
+  const generate = page.getByRole("alertdialog", {
+    name: "Generate signing key",
+  });
   await expect(generate).toHaveAccessibleDescription(
-    /will replace any existing key owned by this project/i,
+    /create a key for this project/i,
   );
+  await expect(generate.getByRole("button", { name: "Cancel" })).toBeFocused();
   expect(writes).toEqual([]);
   await generate.getByRole("button", { name: "Generate signing key" }).click();
   await expect(page.getByText("This project’s own key")).toBeVisible();
@@ -99,11 +102,11 @@ test("generates, downloads, extends, replaces and retires a project's signing ke
   expect(await readFile(await download.path())).toEqual(Buffer.from(armored));
 
   await extendKey.click();
-  const extend = page.getByRole("dialog", { name: "Extend signing key" });
+  const extend = page.getByRole("alertdialog", { name: "Extend signing key" });
   const days = extend.getByRole("spinbutton", {
     name: "Days to extend (optional)",
   });
-  await expect(days).toBeFocused();
+  await expect(extend.getByRole("button", { name: "Cancel" })).toBeFocused();
   await days.fill("100000");
   await extend.getByRole("button", { name: "Extend signing key" }).click();
   await expect(days).toBeFocused();
@@ -117,7 +120,9 @@ test("generates, downloads, extends, replaces and retires a project's signing ke
   );
 
   await replaceKey.click();
-  const replace = page.getByRole("dialog", { name: "Replace signing key" });
+  const replace = page.getByRole("alertdialog", {
+    name: "Replace signing key",
+  });
   await expect(replace.getByRole("button", { name: "Cancel" })).toBeFocused();
   await checkA11y(page);
   await page.keyboard.press("Escape");
@@ -132,7 +137,7 @@ test("generates, downloads, extends, replaces and retires a project's signing ke
   await expect(page.getByText(replacement)).toBeVisible();
 
   await deleteKey.click();
-  const retire = page.getByRole("dialog", { name: "Delete signing key" });
+  const retire = page.getByRole("alertdialog", { name: "Delete signing key" });
   await expect(retire.getByRole("button", { name: "Cancel" })).toBeFocused();
   expect(writes).toEqual([
     { action: "create" },
@@ -194,14 +199,62 @@ test("blocks generation from a cached response while checking for an existing ke
 
   await expect(page.getByText(own.fingerprint)).toBeVisible();
   await page.getByRole("button", { name: "Replace signing key" }).click();
-  const replace = page.getByRole("dialog", { name: "Replace signing key" });
+  const replace = page.getByRole("alertdialog", {
+    name: "Replace signing key",
+  });
   await expect(replace).toHaveAccessibleDescription(
-    /will replace any existing key owned by this project/i,
+    /will replace the signing key owned by this project/i,
   );
   expect(writes).toEqual([]);
   await replace.getByRole("button", { name: "Replace signing key" }).click();
   await expect(page.getByText(replacement)).toBeVisible();
   expect(writes).toEqual([{ action: "create" }]);
+});
+
+test("requires a fresh delete confirmation when the key changes on the server", async ({
+  page,
+}) => {
+  let key = own;
+  const deletes: string[] = [];
+  await page.route(apiPath, (route) => {
+    if (route.request().method() === "GET") {
+      return route.fulfill({
+        json: {
+          key: deletes.length ? null : key,
+          permissions: { create: true, extend: true, delete: true },
+        } satisfies Schema["ProjectKeyResponse"],
+      });
+    }
+    expect(route.request().method()).toBe("DELETE");
+    deletes.push(key.fingerprint);
+    return route.fulfill({ status: 204 });
+  });
+
+  await page.goto(keyPage);
+  const trigger = page
+    .getByRole("main")
+    .getByRole("button", { name: "Delete signing key", exact: true });
+  const dialog = page.getByRole("alertdialog", { name: "Delete signing key" });
+  const submit = dialog.getByRole("button", { name: "Delete signing key" });
+  await trigger.click();
+  await expect(dialog.getByText(own.fingerprint)).toBeVisible();
+  key = { ...own, fingerprint: replacement };
+  await submit.click();
+  await expect(dialog.getByRole("alert")).toContainText("have changed");
+  await expect(submit).toBeDisabled();
+  expect(deletes).toEqual([]);
+
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await expect(dialog).toBeHidden();
+  await expect(trigger).toBeFocused();
+  await trigger.press("Enter");
+  await expect(dialog.getByText(replacement)).toBeVisible();
+  await submit.click();
+  await expect(dialog).toBeHidden();
+  await expect(
+    page.getByRole("heading", { name: "Signing Key", exact: true }),
+  ).toBeFocused();
+  expect(deletes).toEqual([replacement]);
 });
 
 test("shows the global fallback key without write controls when signed out", async ({
@@ -254,7 +307,7 @@ test("keeps a denied retirement in place and withdraws controls after refreshing
   });
   await page.goto(keyPage);
   await page.getByRole("button", { name: "Delete signing key" }).click();
-  const retire = page.getByRole("dialog", { name: "Delete signing key" });
+  const retire = page.getByRole("alertdialog", { name: "Delete signing key" });
   const submit = retire.getByRole("button", { name: "Delete signing key" });
   await submit.click();
   await expect(retire.getByRole("alert")).toContainText(

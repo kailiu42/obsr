@@ -103,6 +103,54 @@ test("clears only the changed nullable settings and preserves false and an empty
   ]);
 });
 
+test("blocks more edits after a saved configuration cannot be re-read, until retry succeeds", async () => {
+  signIn();
+  let saved = false;
+  let readUnavailable = true;
+  server.use(
+    http.get(configurationPath, () => {
+      if (!saved) return HttpResponse.json(configuration);
+      if (!readUnavailable) {
+        return HttpResponse.json({
+          ...configuration,
+          title: "Canonical title",
+        });
+      }
+      return problemResponse({
+        type: "about:blank",
+        title: "Unavailable",
+        code: "service_unavailable",
+        status: 503,
+      });
+    }),
+    http.put(configurationPath, () => {
+      saved = true;
+      return new HttpResponse(null, { status: 204 });
+    }),
+  );
+
+  const user = open();
+  const title = await screen.findByRole("textbox", { name: "Site title" });
+  const save = screen.getByRole("button", { name: "Save changes" });
+  await user.clear(title);
+  await user.type(title, "Submitted title");
+  await user.click(save);
+
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Could not load the latest configuration.",
+  );
+  expect(title).toHaveValue("Submitted title");
+  expect(title).toBeDisabled();
+  expect(save).toBeDisabled();
+
+  readUnavailable = false;
+  await user.click(screen.getByRole("button", { name: "Try again" }));
+  const latestTitle = await screen.findByDisplayValue("Canonical title");
+  expect(latestTitle).toBeEnabled();
+  expect(save).toBeEnabled();
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+});
+
 test("removes the configuration form when a denied update reveals that admin access was revoked", async () => {
   let isAdmin = true;
   signIn(() => isAdmin);
@@ -125,7 +173,9 @@ test("removes the configuration form when a denied update reveals that admin acc
   await user.click(screen.getByRole("button", { name: "Save changes" }));
 
   expect(
-    await screen.findByText("Only site administrators can access this page."),
+    await screen.findByText("Only site administrators can access this page.", {
+      selector: '[role="status"]',
+    }),
   ).toBeVisible();
   expect(
     screen.queryByRole("textbox", { name: "Site title" }),

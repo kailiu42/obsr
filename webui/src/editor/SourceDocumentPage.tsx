@@ -1,6 +1,6 @@
 import { useSuspenseQuery } from "@tanstack/react-query";
 import { useParams } from "@tanstack/react-router";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ProblemError } from "../api/problem";
 import {
   documentOptions,
@@ -9,6 +9,7 @@ import {
 } from "../api/queries/meta";
 import { packageOptions } from "../api/queries/packages";
 import { projectOptions } from "../api/queries/projects";
+import { Button } from "../components/ui/button";
 import { CodeEditor, type EditorHandle } from "./CodeEditor";
 import { projectConfig, xmlSource } from "./languages";
 
@@ -23,6 +24,9 @@ function SourceDocumentPage({ project, pkg, kind, canEdit }: Props) {
   const source = useSuspenseQuery(documentOptions(project, pkg, kind));
   const save = useSaveDocument(project, pkg, kind);
   const editor = useRef<EditorHandle>(null);
+  const editButton = useRef<HTMLButtonElement>(null);
+  const status = useRef<HTMLSpanElement>(null);
+  const wasEditing = useRef(false);
   // Keep the content and ETag together: a background refresh must not change
   // which version this draft is editing.
   const [base, setBase] = useState<SourceDocument | null>(null);
@@ -39,6 +43,13 @@ function SourceDocumentPage({ project, pkg, kind, canEdit }: Props) {
       : pkg
         ? "Package metadata"
         : "Project metadata";
+  const editing = base !== null;
+
+  useEffect(() => {
+    if (!editing && wasEditing.current)
+      (editButton.current ?? status.current)?.focus();
+    wasEditing.current = editing;
+  }, [editing]);
 
   function cancel() {
     save.reset();
@@ -51,89 +62,106 @@ function SourceDocumentPage({ project, pkg, kind, canEdit }: Props) {
   }
 
   return (
-    <>
+    <section className="tw:grid tw:min-w-0 tw:gap-4 tw:text-foreground">
+      <h2 className="tw:m-0 tw:text-lg tw:font-semibold">{label}</h2>
       {conflict ? (
-        <div className="alert alert-warning" role="alert">
-          <p>
-            Save conflict: someone changed this document. Reloading will discard
-            your edits. Copy any changes you want to keep first.
-          </p>
-          {source.isRefetchError && (
-            <p>Could not load the latest version. Your edits are still here.</p>
-          )}
-          <button
+        <div className="tw:space-y-3 tw:rounded-lg tw:border tw:border-border tw:bg-muted tw:p-4 tw:text-sm">
+          <div role="alert">
+            <p className="tw:m-0">
+              Save conflict: someone changed this document. Reloading will
+              discard your edits. Copy any changes you want to keep first.
+            </p>
+            {source.isRefetchError && (
+              <p className="tw:mt-2 tw:mb-0">
+                Could not load the latest version. Your edits are still here.
+              </p>
+            )}
+          </div>
+          <Button
             type="button"
-            className="btn btn-secondary"
+            variant="outline"
             disabled={busy}
             onClick={reload}
           >
-            Reload latest
-          </button>
+            {source.isFetching ? "Reloading…" : "Reload latest"}
+          </Button>
         </div>
       ) : save.error ? (
-        <div className="alert alert-danger" role="alert">
+        <div
+          className="tw:rounded-lg tw:border tw:border-destructive/35 tw:bg-destructive/5 tw:p-4 tw:text-sm"
+          role="alert"
+        >
           {validationError ?? `Could not save changes: ${save.error.message}`}
         </div>
       ) : null}
-      <div className="page-actions mb-3">
-        <span className="me-auto" role="status">
-          {save.isSuccess
-            ? "Changes saved"
-            : base && canEdit
-              ? "Editing"
-              : "Read-only"}
-        </span>
-        {base ? (
-          <>
-            {canEdit && (
-              <button
+      <div className="tw:min-w-0 tw:rounded-lg tw:border tw:border-border tw:bg-card">
+        <div className="tw:flex tw:min-h-14 tw:flex-wrap tw:items-center tw:justify-between tw:gap-2 tw:px-3 tw:py-2">
+          <span
+            className="tw:text-sm tw:text-muted-foreground tw:focus-visible:outline-2 tw:focus-visible:outline-offset-2 tw:focus-visible:outline-focus"
+            role="status"
+            ref={status}
+            tabIndex={-1}
+          >
+            {save.isPending
+              ? "Saving changes…"
+              : save.isSuccess
+                ? "Changes saved"
+                : editing && canEdit
+                  ? "Editing"
+                  : "Read-only"}
+          </span>
+          <div className="tw:flex tw:flex-wrap tw:gap-2">
+            {base ? (
+              <>
+                {canEdit && (
+                  <Button
+                    type="button"
+                    disabled={busy || conflict}
+                    onClick={() =>
+                      save.mutate(
+                        { content: editor.current!.read(), etag: base.etag },
+                        { onSuccess: () => setBase(null) },
+                      )
+                    }
+                  >
+                    {save.isPending ? "Saving…" : "Save"}
+                  </Button>
+                )}
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={busy}
+                  onClick={cancel}
+                >
+                  Cancel
+                </Button>
+              </>
+            ) : canEdit ? (
+              <Button
                 type="button"
-                className="btn btn-primary"
-                disabled={busy || conflict}
-                onClick={() =>
-                  save.mutate(
-                    { content: editor.current!.read(), etag: base.etag },
-                    { onSuccess: () => setBase(null) },
-                  )
-                }
+                ref={editButton}
+                onClick={() => {
+                  save.reset();
+                  setBase(source.data);
+                }}
               >
-                {save.isPending ? "Saving…" : "Save"}
-              </button>
-            )}
-            <button
-              type="button"
-              className="btn btn-outline-secondary"
-              disabled={busy}
-              onClick={cancel}
-            >
-              Cancel
-            </button>
-          </>
-        ) : (
-          canEdit && (
-            <button
-              type="button"
-              className="btn btn-primary"
-              onClick={() => {
-                save.reset();
-                setBase(source.data);
-              }}
-            >
-              Edit
-            </button>
-          )
-        )}
+                Edit
+              </Button>
+            ) : null}
+          </div>
+        </div>
+        <CodeEditor
+          key={editing ? "draft" : "viewer"}
+          ref={editor}
+          label={label}
+          language={kind === "meta" ? xmlSource : projectConfig}
+          initialContent={(base ?? source.data).content}
+          editable={canEdit && editing && !busy}
+          validationError={validationError}
+          documentTheme
+        />
       </div>
-      <CodeEditor
-        key={base ? "draft" : "viewer"}
-        ref={editor}
-        label={label}
-        language={kind === "meta" ? xmlSource : projectConfig}
-        initialContent={(base ?? source.data).content}
-        editable={canEdit && base !== null && !busy}
-        validationError={validationError}
-      />
-    </>
+    </section>
   );
 }
 

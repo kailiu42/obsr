@@ -97,6 +97,13 @@ test("updates target flags without rewriting broader rules", async ({
   const matrix = page.getByRole("table", {
     name: "Project build flag overrides by target",
   });
+  await expect(matrix.getByRole("columnheader")).toHaveText([
+    "Build target",
+    "Build",
+    "Publish",
+    "Use for build",
+    "Debuginfo",
+  ]);
   const target = matrix.getByRole("row", { name: /standard \/ x86_64/ });
   await expect(
     target.getByRole("cell", { name: "Disabled", exact: true }),
@@ -107,9 +114,13 @@ test("updates target flags without rewriting broader rules", async ({
     exact: true,
   });
   const publish = matrix.getByLabel("Publish for standard / x86_64");
+  const useForBuild = matrix.getByLabel("Use for build for standard / x86_64");
+  const debuginfo = matrix.getByLabel("Debuginfo for standard / x86_64");
   await expect(build).toHaveValue("disable");
   await build.selectOption("inherit");
   await publish.selectOption("disable");
+  await useForBuild.selectOption("disable");
+  await debuginfo.selectOption("enable");
   await checkA11y(page);
   await page.getByRole("button", { name: "Save flags" }).click();
 
@@ -127,6 +138,18 @@ test("updates target flags without rewriting broader rules", async ({
           {
             kind: "publish",
             state: "disable",
+            repository: "standard",
+            arch: "x86_64",
+          },
+          {
+            kind: "useforbuild",
+            state: "disable",
+            repository: "standard",
+            arch: "x86_64",
+          },
+          {
+            kind: "debuginfo",
+            state: "enable",
             repository: "standard",
             arch: "x86_64",
           },
@@ -353,6 +376,8 @@ test("blocks a stale role replacement until the maintainer reloads", async ({
   await expect(page.getByRole("rowheader", { name: "my-draft" })).toHaveCount(
     0,
   );
+  expect(state.writes).toHaveLength(1);
+  await expect(page.getByRole("button", { name: "Edit roles" })).toBeFocused();
   await page.getByRole("button", { name: "Edit roles" }).click();
   await page.getByLabel(/User login/).fill("new-reader");
   await page.getByLabel("Role", { exact: true }).selectOption("reader");
@@ -368,24 +393,46 @@ test("blocks a stale role replacement until the maintainer reloads", async ({
   });
 });
 
+test("shows package roles read-only until reloaded with a strong version", async ({
+  page,
+}) => {
+  let etag = 'W/"projection-1"';
+  await page.route(packageRolesPath, (route) =>
+    route.fulfill({ json: initialRoles, headers: { ETag: etag } }),
+  );
+  await page.goto("/package/roles/Factory/hello");
+  await expect(
+    page.getByRole("rowheader", { name: "release-team" }),
+  ).toBeVisible();
+  const edit = page.getByRole("button", { name: "Edit roles" });
+  await expect(edit).toHaveCount(0);
+  etag = '"projection-1"';
+  await page
+    .getByRole("button", { name: "Reload latest roles" })
+    .press("Enter");
+  await expect(edit).toBeFocused();
+  await expect(page.getByRole("button", { name: "Save roles" })).toHaveCount(0);
+});
+
 test("requires a fresh flags version after a 428, even if the draft is cancelled", async ({
   page,
 }) => {
-  await mockFlags(page, [targetRule]);
-  await page.route(flagsPath, (route) =>
-    route.request().method() === "PUT"
-      ? route.fulfill({
-          status: 428,
-          contentType: "application/problem+json",
-          json: {
-            status: 428,
-            type: "about:blank",
-            title: "Precondition required",
-            code: "precondition_required",
-          },
-        })
-      : route.fallback(),
-  );
+  const state = await mockFlags(page, [targetRule]);
+  let attempts = 0;
+  await page.route(flagsPath, (route) => {
+    if (route.request().method() !== "PUT") return route.fallback();
+    attempts += 1;
+    return route.fulfill({
+      status: 428,
+      contentType: "application/problem+json",
+      json: {
+        status: 428,
+        type: "about:blank",
+        title: "Precondition required",
+        code: "precondition_required",
+      },
+    });
+  });
   await page.goto("/repositories/Factory");
   await page.getByRole("button", { name: "Edit flags" }).click();
   const build = page.getByLabel("Build for standard / x86_64", { exact: true });
@@ -399,8 +446,29 @@ test("requires a fresh flags version after a 428, even if the draft is cancelled
   await expect(page.getByRole("button", { name: "Save flags" })).toBeDisabled();
   await page.getByRole("button", { name: "Cancel flags edits" }).click();
   await expect(page.getByRole("button", { name: "Edit flags" })).toHaveCount(0);
-  await warning.getByRole("button", { name: "Reload latest flags" }).click();
-  await expect(page.getByRole("button", { name: "Edit flags" })).toBeVisible();
+  const reload = warning.getByRole("button", { name: "Reload latest flags" });
+  await expect(reload).toBeFocused();
+
+  state.replace({ flags: [] });
+  await page.route(projectPath, (route) =>
+    route.fulfill({
+      json: {
+        ...project,
+        permissions: { ...project.permissions, edit_meta: false },
+      },
+    }),
+  );
+  await reload.press("Enter");
+  await expect(warning).toHaveCount(0);
+  await expect(page.getByText("Flags are read-only")).toBeFocused();
+  await expect(page.getByRole("button", { name: "Edit flags" })).toHaveCount(0);
+  await expect(
+    page
+      .getByRole("row", { name: /^standard \/ x86_64/ })
+      .getByRole("cell")
+      .first(),
+  ).toHaveText("Inherit (enabled)");
+  expect(attempts).toBe(1);
 });
 
 test("displays flags and roles read-only for viewers without write access", async ({
