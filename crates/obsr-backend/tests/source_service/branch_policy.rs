@@ -25,6 +25,16 @@ impl CollaborationAccess for ProtectedByDefault {
             Ok(())
         })
     }
+
+    fn check_candidate<'a>(
+        &'a self,
+        candidate: &'a CollaborationCandidate<'_>,
+    ) -> SourceFuture<'a, ()> {
+        Box::pin(async move {
+            assert_absent_aggregate(candidate);
+            Ok(())
+        })
+    }
 }
 
 #[tokio::test]
@@ -125,6 +135,16 @@ impl CollaborationAccess for CreateProjectAtApproval<'_> {
                 .project(&preview.target.project, &ProjectMetaSpec::default())
                 .await
                 .expect("concurrent writer creates the target project");
+            Ok(())
+        })
+    }
+
+    fn check_candidate<'a>(
+        &'a self,
+        candidate: &'a CollaborationCandidate<'_>,
+    ) -> SourceFuture<'a, ()> {
+        Box::pin(async move {
+            assert_absent_aggregate(candidate);
             Ok(())
         })
     }

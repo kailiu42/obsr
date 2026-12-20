@@ -2,19 +2,22 @@
 
 use obsr_db::pool::Db;
 use obsr_db::source::packages::{PackageRepository, PgPackages};
-use obsr_db::source::projects::{PgProjects, ProjectRepository};
+use obsr_db::source::projects::{PgProjects, ProjectMetaSpec, ProjectRepository};
 use obsr_db::storage::{PgStorageShards, ShardKind, StorageShardRepository};
-use obsr_model::types::{LinkRev, PackageName, ProjectName, Rev, RevSpec, Sha256, SrcMd5};
+use obsr_model::types::{
+    LinkRev, MultibuildName, PackageName, ProjectName, Rev, RevSpec, Sha256, SrcMd5,
+};
 use obsr_model::xml::revision::Revision;
 use obsr_storage_client::server::response::ApiError;
 use obsr_storage_client::v1::collaboration::{
-    self as wire, DiffRequest, DiffResponse, GuardedMutation, Mutation, MutationResult,
-    RenderedMetadata, SourceMutation,
+    self as wire, AggregateCandidate, DiffRequest, DiffResponse, GuardedMutation, Mutation,
+    MutationResult, RenderedMetadata, SourceMutation,
 };
 use obsr_storage_client::{ClientError, ShardId, StorageClient};
 
 use super::{
-    CommitOptions, MetaRenderer, ServiceAccess, SourceErrorKind, SourceFuture, SourceServiceError,
+    CommitControlInfo, CommitOptions, CommitRepositoryMap, MetaRenderer, ServiceAccess,
+    SourceErrorKind, SourceFuture, SourceServiceError,
 };
 
 /// Names of a base source package, not of a build flavor.
@@ -176,6 +179,88 @@ pub struct MutationPreview {
     pub new_project_noaccess: bool,
 }
 
+/// The effective aggregate and destination configuration of one prepared copy or branch.
+#[derive(Debug)]
+pub struct CollaborationCandidate<'a> {
+    preview: &'a MutationPreview,
+    project_meta: &'a ProjectMetaSpec,
+    aggregate: &'a AggregateCandidate,
+    observations: Vec<ReadObservation>,
+}
+
+impl CollaborationCandidate<'_> {
+    /// Returns the actual write target (not a virtual package inherited by project link).
+    pub fn target(&self) -> &SourcePackage {
+        &self.preview.target
+    }
+
+    /// Returns the target project incarnation, or `None` if it will be created.
+    pub fn project_id(&self) -> Option<i64> {
+        self.preview.project_id
+    }
+
+    /// Returns the target package incarnation, or `None` if it will be created.
+    pub fn package_id(&self) -> Option<i64> {
+        self.preview.package_id
+    }
+
+    /// Returns the resulting metadata, including repositories to be added by the mutation.
+    pub fn project_meta(&self) -> &ProjectMetaSpec {
+        self.project_meta
+    }
+
+    /// Returns the immutable manifest identity, or `None` if the effective tree has no manifest.
+    pub fn aggregate(&self) -> Option<CommitControlInfo<'_>> {
+        match self.aggregate {
+            AggregateCandidate::Absent => None,
+            AggregateCandidate::Present { blob, .. } => Some(CommitControlInfo {
+                sha256: &blob.sha256,
+                size: blob.size,
+            }),
+        }
+    }
+
+    /// Borrows the verified manifest bytes selected at preparation, without re-resolving names.
+    ///
+    /// # Errors
+    /// Returns not found if this candidate has no manifest with the supplied digest.
+    pub fn read_aggregate(&self, sha256: &Sha256) -> Result<&[u8], SourceServiceError> {
+        if let AggregateCandidate::Present { blob, bytes, .. } = self.aggregate
+            && &blob.sha256 == sha256
+        {
+            return Ok(bytes);
+        }
+        Err(SourceServiceError::new(
+            SourceErrorKind::NotFound,
+            "candidate_blob_not_found",
+            "aggregate digest is not part of this collaboration candidate",
+        ))
+    }
+
+    /// Returns the selected binary input names, preserving flavors and resolving default projects.
+    pub fn inputs(&self) -> impl Iterator<Item = (&ProjectName, &MultibuildName)> {
+        let inputs = match self.aggregate {
+            AggregateCandidate::Absent => &[][..],
+            AggregateCandidate::Present { inputs, .. } => inputs,
+        };
+        inputs.iter().map(|input| (&input.project, &input.package))
+    }
+
+    /// Returns mapped repositories and named endpoint presence under the final configuration.
+    pub fn repositories(&self) -> impl Iterator<Item = CommitRepositoryMap<'_>> {
+        let repositories = match self.aggregate {
+            AggregateCandidate::Absent => &[][..],
+            AggregateCandidate::Present { repositories, .. } => repositories,
+        };
+        repositories.iter().map(CommitRepositoryMap::from)
+    }
+
+    /// Returns the stable project/package identities, versions, and misses observed in preparation.
+    pub fn observations(&self) -> impl Iterator<Item = &ReadObservation> {
+        self.observations.iter()
+    }
+}
+
 /// The caller checks the actual source and write conditions rather than only the request names.
 pub trait CollaborationAccess: ServiceAccess {
     /// Instance policy for newly created branch projects, independent of client `noaccess`.
@@ -188,6 +273,15 @@ pub trait CollaborationAccess: ServiceAccess {
     /// Check write permissions, locks, and whether the resulting target would weaken the
     /// source's protection. A virtual package does not count as an existing write target.
     fn check_target<'a>(&'a self, target: &'a MutationPreview) -> SourceFuture<'a, ()>;
+
+    /// Authorizes the effective aggregate (including its absence) before atomic apply.
+    ///
+    /// Use the observed identities, the exact manifest, and the final repository configuration
+    /// for binary-read policy. Do not re-expand the source or create the target to inspect it.
+    fn check_candidate<'a>(
+        &'a self,
+        candidate: &'a CollaborationCandidate<'_>,
+    ) -> SourceFuture<'a, ()>;
 }
 
 /// The actual source and target together with the committed source revision.
@@ -275,29 +369,27 @@ pub(super) async fn mutate(
             return Err(SourceServiceError::from(ClientError::from(failure)));
         }
     };
-    access
-        .check_target(&MutationPreview {
-            source: preview.source.clone().into(),
-            source_project_id: preview.source_project_id,
-            source_package_id: preview.source_package_id,
-            target: preview.target.clone().into(),
-            project_id: preview.project_id,
-            package_id: preview.package_id,
-            head: preview.head,
-            upload: preview.upload.clone(),
-            update_project_meta: preview.update_project_meta,
-            new_project_noaccess: preview.new_project_noaccess,
-        })
-        .await?;
+    let target = MutationPreview {
+        source: preview.source.clone().into(),
+        source_project_id: preview.source_project_id,
+        source_package_id: preview.source_package_id,
+        target: preview.target.clone().into(),
+        project_id: preview.project_id,
+        package_id: preview.package_id,
+        head: preview.head,
+        upload: preview.upload.clone(),
+        update_project_meta: preview.update_project_meta,
+        new_project_noaccess: preview.new_project_noaccess,
+    };
+    access.check_target(&target).await?;
     let metadata =
         obsr_source::srcstore::collaboration::metadata_plan(db.pool(), &request, &preview)
             .await
             .map_err(in_process_error)?;
+    let project_meta_digest = metadata.project_meta_digest();
     let xml = RenderedMetadata {
-        fingerprint: metadata.fingerprint,
         project: metadata
-            .project
-            .as_ref()
+            .project_update()
             .map(|spec| renderer.project(&preview.target.project, spec))
             .transpose()?,
         package: metadata
@@ -305,6 +397,7 @@ pub(super) async fn mutate(
             .as_ref()
             .map(|spec| renderer.package(&preview.target.project, &preview.target.package, spec))
             .transpose()?,
+        fingerprint: metadata.fingerprint,
     };
     let shard = ShardId(preview.target_shard);
     let mut phase = GuardedMutation {
@@ -328,7 +421,7 @@ pub(super) async fn mutate(
     }
     authorize(&read, access, Some(&preview)).await?;
     let approved = match outcome {
-        Ok(fingerprint) => fingerprint,
+        Ok(approved) => approved,
         Err(failure) => {
             if !read.is_empty() {
                 let current = storage
@@ -344,7 +437,18 @@ pub(super) async fn mutate(
             return Err(SourceServiceError::from(ClientError::from(failure)));
         }
     };
-    phase.apply = Some((approved, xml));
+    if approved.project_meta != project_meta_digest || !approved.candidate.verified() {
+        return Err(stale());
+    }
+    access
+        .check_candidate(&CollaborationCandidate {
+            preview: &target,
+            project_meta: &metadata.final_project,
+            aggregate: &approved.candidate,
+            observations: read.into_iter().map(ReadObservation::from).collect(),
+        })
+        .await?;
+    phase.apply = Some((approved.fingerprint, xml));
     let MutationResult {
         source,
         target,

@@ -11,7 +11,7 @@ use md5::{Digest as _, Md5};
 use obsr_db::events::{self, NewEvent};
 use obsr_db::source::packages::{PackageRepository, PgPackages};
 use obsr_db::source::prjconf::{PgProjectConfigs, ProjectConfigRepository};
-use obsr_db::source::projects::{PgProjects, ProjectRepository};
+use obsr_db::source::projects::{PgProjects, ProjectMetaSpec, ProjectRepository};
 use obsr_db::source::revisions::{
     NewRevision, PgSources, PseudoEntry, RevisionSelector, SourceError, SourceRepository,
     SourceRevision, TreeEntry,
@@ -25,6 +25,9 @@ use obsr_model::types::{
 };
 use obsr_storage_client::server::auth::ServiceCaller;
 use obsr_storage_client::server::response::ApiError;
+use obsr_storage_client::v1::collaboration::{
+    AggregateCandidate, MutationPreview, ReadObservation, SourceMutation, SourcePackage,
+};
 use obsr_storage_client::v1::{
     CommitCandidate, CommitCandidateKind, CommitEntry, CommitFiles, CommitLink, CommitPreview,
     CommitTarget, ExpandRequest, OBSR_SERVICE_PLAN, PackageCommitRequest as CommitRequest,
@@ -45,8 +48,6 @@ use super::{SrcstoreState, authorization, snapshot};
 use crate::commitinfo::{self, CommitInfo};
 use crate::manifest::{mark_service_tree, tree_digest};
 use crate::revision::next_vrev;
-use obsr_storage_client::v1::collaboration::ReadObservation;
-use obsr_storage_client::v1::collaboration::{SourceMutation, SourcePackage};
 
 #[cfg(test)]
 #[path = "commit_race_pg.rs"]
@@ -1717,6 +1718,7 @@ pub(super) struct CollaborationCommit {
     entries: Vec<TreeEntry>,
     expanded: Option<(SrcMd5, Vec<TreeEntry>)>,
     expansion_guards: super::snapshot::Guards,
+    aggregate_membership: authorization::AggregateMembership,
     seed: Seed,
 }
 
@@ -1734,29 +1736,34 @@ impl CollaborationCommit {
         let scan = self.scan().fingerprint(self.package_id, None)?;
         let inputs = self.expansion_guards.fingerprint()?;
         Ok(super::collaboration::hash(format_args!(
-            "{}{scan}{inputs}{:?}",
-            self.initial_digest, self.config_rev
+            "{}{scan}{inputs}{:?}{:?}",
+            self.initial_digest, self.config_rev, self.aggregate_membership
         )))
     }
 
     pub(super) fn expansion_guards(&self) -> &super::snapshot::Guards {
         &self.expansion_guards
     }
+
+    pub(super) async fn is_current(&self, conn: &mut PgConnection) -> Result<bool, ApiError> {
+        Ok(self.scan().is_current(conn).await?
+            && self.aggregate_membership.is_current(conn).await?)
+    }
 }
 
 pub(super) async fn prepare_collaboration(
     state: &SrcstoreState,
-    target: &SourcePackage,
-    project_id: Option<i64>,
-    package_id: Option<i64>,
-    previous: Option<Rev>,
+    preview: &MutationPreview,
+    project_meta: &ProjectMetaSpec,
     mut entries: Vec<TreeEntry>,
-    read: &mut Vec<obsr_storage_client::v1::collaboration::ReadObservation>,
-) -> Result<CollaborationCommit, ApiError> {
+    read: &mut Vec<ReadObservation>,
+) -> Result<(CollaborationCommit, AggregateCandidate), ApiError> {
+    let target = &preview.target;
+    let previous = preview.head;
     entries.sort_unstable_by(|a, b| a.name().cmp(b.name()));
     let initial_digest = tree_digest(&entries);
     let mut conn = state.db().pool().acquire().await.map_err(database_error)?;
-    let config = if let Some(id) = project_id {
+    let config = if let Some(id) = preview.project_id {
         PgProjectConfigs
             .get(&mut conn, id, None)
             .await
@@ -1785,60 +1792,79 @@ pub(super) async fn prepare_collaboration(
     let has_link = has_link(&entries);
     let info = commitinfo::probe(state, &target.package, &entries, &config).await?;
     let mut expanded = None;
-    let linked = if has_link && active {
-        let mark = mark_service_tree(
-            &target.project,
-            &target.package,
-            time::OffsetDateTime::now_utc().unix_timestamp(),
-            previous,
-            &mut entries,
-        );
-        let digest = tree_digest(&entries);
-        let result = expand_unregistered_draft(
-            state,
-            &target.project,
-            &target.package,
-            &digest,
-            &entries,
-            &mut expansion_guards,
-        )
-        .await;
+    let linked = if has_link {
+        let marked = active.then(|| {
+            let mark = mark_service_tree(
+                &target.project,
+                &target.package,
+                time::OffsetDateTime::now_utc().unix_timestamp(),
+                previous,
+                &mut entries,
+            );
+            (mark, tree_digest(&entries))
+        });
+        let digest = marked
+            .as_ref()
+            .map_or(&initial_digest, |(_, digest)| digest);
+        let result =
+            expand_unregistered_draft(state, preview, digest, &entries, &mut expansion_guards)
+                .await;
         expansion_guards.read_observations(read);
         let (result, files) = result?;
-        let expanded_key = result.verifymd5.map(|_| result.xsrcmd5);
-        if let Some(key) = &expanded_key {
-            expanded = Some((key.clone(), files));
+        if result.verifymd5.is_none() {
+            if result.service.is_some() && result.error.is_none() {
+                return Err(snapshot::source_service_unavailable());
+            }
+            return Err(snapshot::snapshot_link_error());
         }
-        Some(LinkedInput {
+        expanded = Some((result.xsrcmd5, files));
+        marked.map(|(mark, digest)| LinkedInput {
             previous,
             mark,
             digest,
-            expanded: expanded_key,
+            expanded: expanded.as_ref().map(|(key, _)| key.clone()),
         })
     } else {
         None
     };
+    let aggregate = authorization::collaboration_candidate(
+        state,
+        target,
+        project_meta,
+        expanded.as_ref().map_or(&entries, |(_, files)| files),
+        &mut expansion_guards,
+    )
+    .await;
+    expansion_guards.read_observations(read);
+    let (candidate, aggregate_membership) = aggregate?;
+    if linked.is_none() {
+        expanded = None;
+    }
     let service = ServiceSeed {
         scan,
         active,
         controls: plan::controls(&entries).map(|entry| entry.cloned()),
         linked,
     };
-    Ok(CollaborationCommit {
-        initial_digest,
-        project_id,
-        package_id,
-        config_rev,
-        entries,
-        expanded,
-        expansion_guards,
-        seed: Seed {
-            info,
-            has_link,
-            service: Some(Arc::new(service)),
-            expanded: None,
+    Ok((
+        CollaborationCommit {
+            initial_digest,
+            project_id: preview.project_id,
+            package_id: preview.package_id,
+            config_rev,
+            entries,
+            expanded,
+            expansion_guards,
+            aggregate_membership,
+            seed: Seed {
+                info,
+                has_link,
+                service: Some(Arc::new(service)),
+                expanded: None,
+            },
         },
-    })
+        candidate,
+    ))
 }
 
 pub(super) async fn register_collaboration(

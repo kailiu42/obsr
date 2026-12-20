@@ -385,7 +385,7 @@ pub trait SourceService: Send + Sync {
         actor: &'a Login,
         access: &'a dyn release::ReleaseAccess,
     ) -> SourceFuture<'a, release::ReleaseResult>;
-    /// Copies a pinned source tree into the target package after authorizing both sides.
+    /// Copies a pinned source tree after authorizing both sides and the effective aggregate.
     fn copy_sources<'a>(
         &'a self,
         request: collaboration::CopyOptions,
@@ -393,7 +393,7 @@ pub trait SourceService: Send + Sync {
         renderer: &'a dyn MetaRenderer,
         access: &'a dyn collaboration::CollaborationAccess,
     ) -> SourceFuture<'a, Revision>;
-    /// Creates or updates an independent branch and returns its real source and target names.
+    /// Creates or updates an independent branch after authorizing the effective aggregate.
     fn branch_sources<'a>(
         &'a self,
         request: collaboration::BranchOptions,

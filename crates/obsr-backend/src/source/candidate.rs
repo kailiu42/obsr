@@ -97,6 +97,18 @@ pub struct CommitRepositoryMap<'a> {
     pub target_exists: Option<bool>,
 }
 
+impl<'a> From<&'a wire::CommitRepositoryMap> for CommitRepositoryMap<'a> {
+    fn from(repo: &'a wire::CommitRepositoryMap) -> Self {
+        Self {
+            project: &repo.project,
+            source: repo.source.as_ref(),
+            target: repo.target.as_ref(),
+            source_exists: repo.source_exists,
+            target_exists: repo.target_exists,
+        }
+    }
+}
+
 /// Access to one candidate's immutable controls and actual references during authorization.
 #[derive(Debug)]
 pub struct CommitCandidate<'a> {
@@ -200,12 +212,6 @@ impl CommitCandidate<'_> {
         self.proposed
             .repositories
             .iter()
-            .map(|repo| CommitRepositoryMap {
-                project: &repo.project,
-                source: repo.source.as_ref(),
-                target: repo.target.as_ref(),
-                source_exists: repo.source_exists,
-                target_exists: repo.target_exists,
-            })
+            .map(CommitRepositoryMap::from)
     }
 }

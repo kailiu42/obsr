@@ -10,6 +10,7 @@ use obsr_model::types::{Md5, PackageName, ProjectName, SrcMd5};
 use obsr_model::xml::Link;
 use obsr_storage_client::server::auth::ServiceCaller;
 use obsr_storage_client::server::response::ApiError;
+use obsr_storage_client::v1::collaboration::MutationPreview;
 use obsr_storage_client::v1::{CommitLink, ExpandRequest, ExpandResponse, LinkHop};
 
 use super::SrcstoreState;
@@ -199,17 +200,15 @@ pub(super) async fn expand_service_draft(
         .map(|(response, _)| response)
 }
 
-/// Expands a prospective linked tree before the destination package has a row.
+/// Expands the destination tree without treating a predecessor as the prospective package.
 pub(super) async fn expand_unregistered_draft(
     state: &SrcstoreState,
-    project: &ProjectName,
-    package: &PackageName,
+    preview: &MutationPreview,
     srcmd5: &SrcMd5,
     entries: &[TreeEntry],
     guards: &mut Guards,
 ) -> Result<(ExpandResponse, Vec<TreeEntry>), ApiError> {
-    let resolved =
-        resolve::draft_chain(state, project, package, None, srcmd5, entries, guards).await?;
+    let resolved = resolve::collaboration_chain(state, preview, srcmd5, entries, guards).await?;
     finish(state, srcmd5.clone(), resolved).await
 }
 

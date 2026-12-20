@@ -44,6 +44,14 @@ const ENCODE_NAME: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'_')
     .remove(b'~');
 
+pub(crate) fn matches_sha256(digest: &[u8], expected: &Sha256) -> bool {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    digest
+        .iter()
+        .flat_map(|&byte| [HEX[usize::from(byte >> 4)], HEX[usize::from(byte & 0x0f)]])
+        .eq(expected.as_str().bytes())
+}
+
 /// Encode all but RFC 3986 unreserved bytes, including literal percent signs.
 #[must_use]
 pub fn encode_binary_name(name: &FileName) -> String {
