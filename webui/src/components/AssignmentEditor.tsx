@@ -23,7 +23,7 @@ type Props<T> = {
   >;
   save: UseMutationResult<AssignmentSnapshot<T>, Error, AssignmentWrite<T>>;
   mayEdit: boolean;
-  refreshPermissions: () => Promise<boolean>;
+  refreshPermissions: () => Promise<boolean | undefined>;
   children: (body: T, update?: (change: (body: T) => T) => void) => ReactNode;
 };
 
@@ -45,7 +45,7 @@ export function AssignmentEditor<T>({
   const editStatus = useRef<HTMLSpanElement>(null);
   const errorSummary = useRef<HTMLDivElement>(null);
   const wasEditing = useRef(false);
-  const restoreReloadFocus = useRef(false);
+  const reloadFocus = useRef<"edit" | "status" | "retry" | null>(null);
   const editing = draft !== null;
   const busy = save.isPending || reloading;
   const status = save.error instanceof ProblemError ? save.error.status : null;
@@ -61,29 +61,35 @@ export function AssignmentEditor<T>({
 
   useEffect(() => {
     if (editing && !wasEditing.current) panel.current?.focus();
-    else if (!editing && wasEditing.current && !restoreReloadFocus.current)
+    else if (
+      !editing &&
+      wasEditing.current &&
+      !reloading &&
+      !reloadFocus.current
+    )
       (
         reloadButton.current ??
         editButton.current ??
         editStatus.current
       )?.focus();
     wasEditing.current = editing;
-  }, [editing]);
+  }, [editing, reloading]);
 
   useLayoutEffect(() => {
-    if (
-      restoreReloadFocus.current &&
-      !reloading &&
-      (!needsReload || reloadFailed)
-    ) {
-      restoreReloadFocus.current = false;
-      (
-        reloadButton.current ??
-        editButton.current ??
-        editStatus.current
-      )?.focus();
-    }
-  }, [reloading, needsReload, reloadFailed]);
+    const destination = reloadFocus.current;
+    if (reloading || !destination) return;
+    const target =
+      destination === "retry"
+        ? reloadButton.current
+        : needsReload || editing || canEdit !== (destination === "edit")
+          ? null
+          : destination === "edit"
+            ? editButton.current
+            : editStatus.current;
+    if (!target) return;
+    reloadFocus.current = null;
+    target.focus();
+  }, [reloading, needsReload, editing, canEdit]);
 
   useEffect(() => {
     if (save.error) errorSummary.current?.focus();
@@ -95,26 +101,28 @@ export function AssignmentEditor<T>({
   }
 
   async function reload() {
-    restoreReloadFocus.current = true;
     setReloading(true);
     setReloadFailed(false);
-    const [latest, permissionsLoaded, latestSession] = await Promise.all([
+    const [latest, editAllowed, latestSession] = await Promise.all([
       source.refetch(),
       refreshPermissions(),
       session.refetch(),
     ]);
-    setReloading(false);
     if (
       latest.isSuccess &&
       latest.data.etag &&
-      permissionsLoaded &&
+      editAllowed !== undefined &&
       latestSession.isSuccess
     ) {
       save.reset();
       setDraft(null);
+      reloadFocus.current =
+        editAllowed && latestSession.data.user ? "edit" : "status";
     } else {
       setReloadFailed(true);
+      reloadFocus.current = "retry";
     }
+    setReloading(false);
   }
 
   if (!snapshot)
