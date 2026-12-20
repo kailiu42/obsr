@@ -10,7 +10,9 @@ use obsr_proto::worker::v1::{AssignJob, BinaryInput, ResultFile};
 use sha2::{Digest as _, Sha256};
 
 use super::storage::{LockedBinary, ReplayInputs};
-use super::{Published, Worker, assignment, hex_md5, hex_sha256, lower_hex, source_revision};
+use super::{
+    BuildRunner, Published, Worker, assignment, hex_md5, hex_sha256, lower_hex, source_revision,
+};
 
 const DSC: &str = "obsr-replay-dsc_1.0.dsc";
 const DSC_TAR: &str = "obsr-replay-dsc_1.0.tar.xz";
@@ -33,6 +35,20 @@ const ARCH_SOURCES: &[(&str, &[u8])] = &[
     ),
     ("arch-message.txt", ARCH_MESSAGE),
 ];
+const APK_RECIPE: &str = "_service:replay:APKBUILD";
+const APK_SOURCES: &[(&str, &[u8])] = &[
+    (
+        APK_RECIPE,
+        include_bytes!("../fixtures/multiformat/APKBUILD"),
+    ),
+    (
+        "apk-message.txt",
+        include_bytes!("../fixtures/multiformat/apk-message.txt"),
+    ),
+];
+const APK_CONFIG: &str = include_str!("../fixtures/multiformat/alpine.conf");
+const APK_MAIN: &str = "obsr-replay-apk-1.0-r1.apk";
+const APK_EXTRA: &str = "obsr-replay-apk-extra-1.0-r1.apk";
 const BUILDINFO: &str = include_str!("../fixtures/multiformat/buildinfo.xml");
 // obs-build a1d70618b41ab5bc2f31985ae20d9af106060745
 const BUILD_SHA256: &str = "e07a4cf8a421a50a64d964c26d130c36fd9ee8ac772b064c3fffd57531009fc2";
@@ -46,6 +62,7 @@ pub(crate) enum Scenario {
     Dsc,
     Control,
     Arch,
+    Apk,
 }
 
 impl Scenario {
@@ -73,6 +90,13 @@ impl Scenario {
                 "arch-packages.lock",
                 read_fixture("arch.conf"),
             ),
+            Self::Apk => (
+                APK_SOURCES,
+                APK_RECIPE,
+                "obsr-replay-apk",
+                "alpine-packages.lock",
+                APK_CONFIG.into(),
+            ),
         };
         if matches!(self, Self::Dsc) {
             // Leave source production to obs-build's hard links in this replay.
@@ -81,18 +105,14 @@ impl Scenario {
         let project = match self {
             Self::Dsc | Self::Control => "Replay:Debian12",
             Self::Arch => "Replay:Arch",
+            Self::Apk => "Replay:Alpine322",
         };
         let (binaries, dependencies) = locked_binaries(&package_dir, &read_fixture(lock), project);
-        let buildinfo = BUILDINFO
-            .replace("@PACKAGE@", package)
-            .replace("@REVISION@", &source_revision(sources))
-            .replace("@RECIPE@", recipe)
-            .replace("@CONFIG@", &config)
-            .replace("@DEPENDENCIES@", &dependencies);
+        let buildinfo = replay_buildinfo(package, recipe, sources, &config, &dependencies);
         let assignment = assignment(job, lease, 22 * 60, buildinfo);
         let inputs = ReplayInputs { sources, binaries };
         (
-            Worker::launch(1, 25 * 60, "chroot", Some(inputs)).await,
+            Worker::launch(1, 25 * 60, "chroot", BuildRunner::ObsBuild, Some(inputs)).await,
             assignment,
         )
     }
@@ -130,12 +150,20 @@ impl Scenario {
                 "obsr-replay-extra-1.0-1-any.pkg.tar.zst",
                 "obsr-replay-main-1.0-1-any.pkg.tar.zst",
             ],
+            Self::Apk => &[
+                "_buildenv",
+                "_statistics",
+                "logfile",
+                "meta",
+                APK_MAIN,
+                APK_EXTRA,
+            ],
         }
     }
 
-    pub(crate) fn check_packages(self, worker: &Worker, job: u64) {
+    pub(crate) fn check_packages(self, worker: &Worker, commit: &Published) {
         let output = tempfile::tempdir().expect("create package inspection directory");
-        let stored = |name: &str| worker.storage.staged(job, name);
+        let stored = |name: &str| verified_upload(worker, commit, name).0;
         let materialize = |name: &str| {
             let path = output.path().join(name);
             fs::write(&path, stored(name)).expect("save uploaded artifact for inspection");
@@ -189,8 +217,58 @@ impl Scenario {
                         .any(|line| line == "depend = obsr-replay-main=1.0-1")
                 );
             }
+            Self::Apk => {
+                check_apk(
+                    &materialize(APK_MAIN),
+                    "obsr-replay-apk",
+                    "OBSR Alpine replay primary package",
+                    "message.txt",
+                    b"Alpine replay primary payload.\n",
+                    None,
+                );
+                check_apk(
+                    &materialize(APK_EXTRA),
+                    "obsr-replay-apk-extra",
+                    "OBSR Alpine replay split package",
+                    "extra.txt",
+                    b"Alpine replay split payload.\n",
+                    Some("obsr-replay-apk=1.0-r1"),
+                );
+            }
         }
     }
+}
+
+pub(crate) async fn apk_cancel_fixture() -> Worker {
+    let inputs = ReplayInputs {
+        sources: APK_SOURCES,
+        binaries: Vec::new(),
+    };
+    Worker::launch(1, 120, "chroot", BuildRunner::Fixture, Some(inputs)).await
+}
+
+pub(crate) fn apk_cancel_assignment(job: u64, lease: u64) -> AssignJob {
+    assignment(
+        job,
+        lease,
+        90,
+        replay_buildinfo("obsr-replay-apk", APK_RECIPE, APK_SOURCES, APK_CONFIG, ""),
+    )
+}
+
+fn replay_buildinfo(
+    package: &str,
+    recipe: &str,
+    sources: &[(&str, &[u8])],
+    config: &str,
+    dependencies: &str,
+) -> String {
+    BUILDINFO
+        .replace("@PACKAGE@", package)
+        .replace("@REVISION@", &source_revision(sources))
+        .replace("@RECIPE@", recipe)
+        .replace("@CONFIG@", config)
+        .replace("@DEPENDENCIES@", dependencies)
 }
 
 pub(crate) fn uploaded_xml<'a>(
@@ -198,6 +276,18 @@ pub(crate) fn uploaded_xml<'a>(
     commit: &'a Published,
     name: &str,
 ) -> (String, &'a ResultFile) {
+    let (bytes, file) = verified_upload(worker, commit, name);
+    (
+        String::from_utf8(bytes).expect("uploaded metadata is UTF-8"),
+        file,
+    )
+}
+
+pub(crate) fn verified_upload<'a>(
+    worker: &Worker,
+    commit: &'a Published,
+    name: &str,
+) -> (Vec<u8>, &'a ResultFile) {
     let file = commit
         .request
         .files
@@ -208,10 +298,7 @@ pub(crate) fn uploaded_xml<'a>(
     assert_eq!(file.size, bytes.len() as u64, "{name} length");
     assert_eq!(file.sha256, hex_sha256(&bytes), "{name} SHA-256");
     assert_eq!(file.md5, hex_md5(&bytes), "{name} MD5");
-    (
-        String::from_utf8(bytes).expect("uploaded metadata is UTF-8"),
-        file,
-    )
+    (bytes, file)
 }
 
 fn replay_package_directory() -> PathBuf {
@@ -326,6 +413,19 @@ fn locked_binaries(directory: &Path, lock: &str, project: &str) -> (Vec<LockedBi
             record.name, record.package, record.filename
         )
         .expect("write dependency");
+        if let Some(stem) = record.filename.strip_suffix(".apk") {
+            let (version, release) = stem
+                .strip_prefix(record.name.as_str())
+                .and_then(|version_release| version_release.strip_prefix('-'))
+                .and_then(|version_release| version_release.rsplit_once('-'))
+                .filter(|(version, release)| !version.is_empty() && release.starts_with('r'))
+                .unwrap_or_else(|| panic!("missing version and release in {}", record.filename));
+            write!(
+                &mut dependencies,
+                r#" version="{version}" release="{release}""#
+            )
+            .expect("write APK dependency version");
+        }
         if flags != "-" {
             for flag in flags.split(',') {
                 assert!(
@@ -410,6 +510,66 @@ fn check_arch(path: &Path, package: &str, filename: &str) {
         tar_member(path, &format!("usr/share/{package}/{filename}")),
         ARCH_MESSAGE
     );
+}
+
+fn check_apk(
+    path: &Path,
+    package: &str,
+    description: &str,
+    filename: &str,
+    payload: &[u8],
+    dependency: Option<&str>,
+) {
+    let pkginfo = text(apk_member(path, ".PKGINFO"));
+    for (key, expected) in [
+        ("pkgname", package),
+        ("pkgver", "1.0-r1"),
+        ("arch", "noarch"),
+        ("pkgdesc", description),
+        ("origin", "obsr-replay-apk"),
+        ("license", "MIT"),
+    ] {
+        assert_eq!(
+            apk_field(&pkginfo, key).next(),
+            Some(expected),
+            "{key} in {}",
+            path.display()
+        );
+    }
+    assert!(
+        apk_field(&pkginfo, "depend").eq(dependency),
+        "unexpected dependencies in {}:\n{pkginfo}",
+        path.display()
+    );
+    assert_eq!(
+        apk_member(path, &format!("usr/share/obsr-replay-apk/{filename}")),
+        payload,
+        "payload in {}",
+        path.display()
+    );
+}
+
+fn apk_field<'a>(pkginfo: &'a str, key: &'a str) -> impl Iterator<Item = &'a str> {
+    pkginfo.lines().filter_map(move |line| {
+        let (field, value) = line.split_once(" = ")?;
+        (field == key).then_some(value)
+    })
+}
+
+fn apk_member(path: &Path, member: &str) -> Vec<u8> {
+    // An APK v2 concatenates gzip members for its signature, control and data.
+    checked(
+        Command::new("tar")
+            .args([
+                "--extract",
+                "--gzip",
+                "--ignore-zeros",
+                "--to-stdout",
+                "--file",
+            ])
+            .arg(path)
+            .args(["--", member]),
+    )
 }
 
 fn tar_member(archive: &Path, member: &str) -> Vec<u8> {

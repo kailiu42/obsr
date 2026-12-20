@@ -80,6 +80,9 @@ fn validate_job(hostarch: &str, info: &BuildInfo) -> Result<()> {
 }
 
 /// The recipe filename as materialized in `.build-srcdir`.
+///
+/// Keep service prefixes in the source path: obs-build strips them after
+/// copying the source tree, before invoking the recipe's build phase.
 fn recipe(info: &BuildInfo) -> Result<(&str, RecipeType)> {
     let name = info
         .file
@@ -145,12 +148,40 @@ fn check_format(kind: RecipeType, config: &BuildConfig) -> Result<RecipeType> {
     if let Some(error) = &config.parse_error {
         bail!("invalid project configuration: {error}");
     }
+    if kind == RecipeType::Apk {
+        ensure!(
+            config.recipe_type == "apk",
+            "project Type conflicts with APKBUILD"
+        );
+        ensure!(
+            config.binarytype == "apk",
+            "project Binarytype conflicts with APKBUILD"
+        );
+        // Repotype is a list, but a later assignment replaces the whole list.
+        ensure!(
+            matches!(config.repotype.as_slice(), [repo] if repo.as_slice() == b"apk"),
+            "APKBUILD requires explicit Repotype: apk without other repository types"
+        );
+        ensure!(
+            matches!(effective_engine(kind, config), None | Some(b"build")),
+            "APKBUILD requires the native obs-build engine"
+        );
+        return Ok(kind);
+    }
+    ensure!(
+        !config.repotype.iter().any(|repo| {
+            let name = repo.as_slice();
+            name == b"apk" || name.starts_with(b"apk:")
+        }),
+        "project Repotype conflicts with build recipe"
+    );
     let debbuild = kind == RecipeType::Spec && effective_engine(kind, config) == Some(b"debbuild");
     let dependencies = if debbuild { RecipeType::Dsc } else { kind };
     let matches = match config.recipe_type.as_slice() {
         b"UNDEFINED" => true,
         b"dsc" | b"deb" => dependencies == RecipeType::Dsc,
         b"arch" => kind == RecipeType::Arch,
+        b"apk" => false,
         _ => !matches!(kind, RecipeType::Dsc | RecipeType::Arch),
     };
     ensure!(matches, "project Type conflicts with build recipe");
@@ -158,6 +189,7 @@ fn check_format(kind: RecipeType, config: &BuildConfig) -> Result<RecipeType> {
         b"UNDEFINED" => true,
         b"deb" => dependencies == RecipeType::Dsc,
         b"arch" => dependencies == RecipeType::Arch,
+        b"apk" => false,
         _ => !matches!(dependencies, RecipeType::Dsc | RecipeType::Arch),
     };
     ensure!(matches, "project Binarytype conflicts with build recipe");
@@ -413,14 +445,24 @@ fn effective_engine(kind: RecipeType, config: &BuildConfig) -> Option<&[u8]> {
     let flag: &[u8] = match kind {
         RecipeType::Spec => b"buildengine.spec",
         RecipeType::Dsc => b"buildengine.dsc",
+        RecipeType::Apk => b"buildengine.apk",
         _ => return None,
     };
-    config
+    let engine = config
         .buildengine
         .as_ref()
         .map(|engine| engine.as_slice())
-        .filter(|engine| !matches!(*engine, b"" | b"0" | b"UNDEFINED"))
-        .or_else(|| config.buildflag(flag).map(FlagValue::as_bytes))
+        .filter(|&engine| {
+            // Preserve legacy engine selection for the existing formats.
+            // For APK, obs-build treats a nonempty "0" as an explicit engine.
+            !matches!(engine, b"" | b"UNDEFINED") && (kind == RecipeType::Apk || engine != b"0")
+        })
+        .or_else(|| config.buildflag(flag).map(FlagValue::as_bytes));
+    if kind == RecipeType::Apk {
+        engine.filter(|&value| !matches!(value, b"" | b"UNDEFINED"))
+    } else {
+        engine
+    }
 }
 
 #[derive(Debug, Default)]
@@ -543,7 +585,8 @@ mod tests {
             if vm_type == VmType::Chroot {
                 info.arch = Some("x86_64".parse().unwrap());
                 info.file = Some("_service:source:APKBUILD".into());
-                info.config = Some("BuildFlags: setvcs:0\n".into());
+                info.config =
+                    Some("Preinstall: apk-tools\nRepotype: apk\nBuildFlags: setvcs:0\n".into());
             }
             let recipe: &[u8] = if vm_type == VmType::Chroot {
                 b"pkgname=sample"
@@ -644,6 +687,88 @@ mod tests {
             info.file = Some(name.into());
             info.config = Some(config.into());
             assert!(BuildPlan::new(&info).is_err());
+        }
+    }
+
+    #[test]
+    fn accepts_native_apk_and_uses_the_expanded_format() {
+        let mut info = job();
+        info.file = Some("_service:scm:APKBUILD".into());
+        let root = Path::new("/jobs/1");
+        for config in [
+            "Type: apk\nBinarytype: apk\nRepotype: apk\nBuildEngine: build",
+            "Binarytype: apk\nPreinstall: apk-tools\nRepotype: apk",
+            "Type: apk\nRepotype: apk\nBuildFlags: buildengine.apk:build",
+            "Repotype: rpm-md\n\
+             %ifarch i586\nType: apk\nRepotype: apk\n\
+             %else\nType: spec\nRepotype: rpm-md\n%endif",
+            "Type: apk\nRepotype: apk\nBuildFlags: buildengine.apk:mock\nBuildEngine: build",
+        ] {
+            info.config = Some(config.into());
+            let plan = BuildPlan::new(&info).unwrap_or_else(|err| panic!("{config:?}: {err}"));
+            assert_eq!(plan.dependencies, RecipeType::Apk);
+            let invocation = render(
+                &settings(VmType::Chroot),
+                root,
+                &plan,
+                b"pkgname=sample\npkgver=1.2.3\npkgrel=4\n",
+            )
+            .expect("render native APK build");
+            assert_eq!(
+                invocation.argv.last().unwrap(),
+                "/jobs/1/.build-srcdir/_service:scm:APKBUILD"
+            );
+            assert!(
+                invocation
+                    .argv
+                    .windows(2)
+                    .any(|pair| pair[0] == "--arch" && pair[1] == "i586")
+            );
+            assert!(!invocation.exposes_binary_archives);
+        }
+    }
+
+    #[test]
+    fn rejects_apk_format_conflicts_in_both_directions() {
+        let mut info = job();
+        info.file = Some("APKBUILD".into());
+        for (config, directive) in [
+            ("Binarytype: apk\nRepotype: apk", "Type"),
+            ("Type: spec\nBinarytype: apk\nRepotype: apk", "Type"),
+            ("Type: apk\nBinarytype: rpm\nRepotype: apk", "Binarytype"),
+            ("Type: apk", "Repotype"),
+            ("Type: apk\nRepotype: rpm-md", "Repotype"),
+            ("Type: apk\nRepotype: apk rpm-md", "Repotype"),
+            ("Type: apk\nRepotype: apk\nRepotype:", "Repotype"),
+            ("Type: apk\nRepotype: apk\nBuildEngine: mock", "engine"),
+            (
+                "Type: apk\nRepotype: apk\nBuildEngine: UNDEFINED\n\
+                 BuildFlags: buildengine.apk:debootstrap",
+                "engine",
+            ),
+            ("Type: apk\nRepotype: apk\nBuildEngine: 0", "engine"),
+        ] {
+            info.config = Some(config.into());
+            let error = BuildPlan::new(&info).expect_err(config);
+            assert!(error.to_string().contains(directive), "{config}: {error}");
+        }
+        for (recipe, config, directive) in [
+            ("sample.spec", "Type: apk\nBinarytype: rpm", "Type"),
+            ("sample.spec", "Type: spec\nBinarytype: apk", "Binarytype"),
+            ("sample.spec", "Preinstall: apk-tools", "Type"),
+            ("sample.spec", "Type: spec\nRepotype: apk", "Repotype"),
+            (
+                "sample.spec",
+                "Type: spec\nRepotype: rpm-md apk",
+                "Repotype",
+            ),
+            ("sample.dsc", "Type: dsc\nRepotype: apk", "Repotype"),
+            ("PKGBUILD", "Type: arch\nRepotype: apk", "Repotype"),
+        ] {
+            info.file = Some(recipe.into());
+            info.config = Some(config.into());
+            let error = BuildPlan::new(&info).expect_err(config);
+            assert!(error.to_string().contains(directive), "{config}: {error}");
         }
     }
 

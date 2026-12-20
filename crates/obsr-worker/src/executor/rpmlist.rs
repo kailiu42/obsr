@@ -125,4 +125,46 @@ mod tests {
         let missing = render(&info, &packages).unwrap_err();
         assert_eq!(missing.to_string(), "missing package: product");
     }
+
+    #[test]
+    fn apk_paths_and_install_flags_keep_buildinfo_order() {
+        let mut busybox = BuildDependency::default();
+        busybox.name = Some("busybox".into());
+        busybox.preinstall = Some(true);
+        busybox.vminstall = Some(true);
+        busybox.runscripts = Some(true);
+        let mut apk_tools = BuildDependency::default();
+        apk_tools.name = Some("apk-tools".into());
+        apk_tools.preinstall = Some(true);
+        apk_tools.vminstall = Some(true);
+        let mut abuild = BuildDependency::default();
+        abuild.name = Some("abuild".into());
+        let mut info = BuildInfo::default();
+        info.build_dependencies = vec![busybox, apk_tools, abuild];
+        let packages = BTreeMap::from([
+            (
+                "abuild".into(),
+                "/jobs/0/.pkgs/2/abuild-3.15.0-r1.apk".into(),
+            ),
+            (
+                "apk-tools".into(),
+                "/jobs/0/.pkgs/1/apk-tools-2.14.9-r2.apk".into(),
+            ),
+            (
+                "busybox".into(),
+                "/jobs/0/.pkgs/0/busybox-1.37.0-r19.apk".into(),
+            ),
+        ]);
+        assert_eq!(
+            render(&info, &packages).expect("ordered APK rpmlist"),
+            "busybox /jobs/0/.pkgs/0/busybox-1.37.0-r19.apk\n\
+             apk-tools /jobs/0/.pkgs/1/apk-tools-2.14.9-r2.apk\n\
+             abuild /jobs/0/.pkgs/2/abuild-3.15.0-r1.apk\n\
+             preinstall: busybox apk-tools\n\
+             vminstall: busybox apk-tools\n\
+             runscripts: busybox\n\
+             noinstall: \n\
+             installonly: \n"
+        );
+    }
 }

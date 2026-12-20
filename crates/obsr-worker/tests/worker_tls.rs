@@ -13,7 +13,8 @@ use obsr_model::xml::{self, BuildInfo};
 use obsr_proto::worker::v1::session_request::Message as FromWorker;
 use obsr_proto::worker::v1::session_response::Message as ToWorker;
 use obsr_proto::worker::v1::{
-    CancelMode, Drain, JobFinished, JobOutcome, ResumeJob, SlotState, Sysrq, UpgradeRequired,
+    AssignJob, CancelMode, Drain, JobFinished, JobOutcome, ResumeJob, SlotState, Sysrq,
+    UpgradeRequired,
 };
 use serde::Deserialize;
 use tokio::sync::oneshot;
@@ -204,6 +205,12 @@ async fn real_obs_build_arch_split() {
     real_obs_build(Scenario::Arch).await;
 }
 
+#[tokio::test]
+#[ignore = "requires pinned obs-build and locked root packages in a disposable x86_64 container"]
+async fn real_obs_build_alpine_split() {
+    real_obs_build(Scenario::Apk).await;
+}
+
 async fn real_obs_build(scenario: Scenario) {
     let job = 1;
     let (mut worker, job_assignment) = scenario.launch(job, LEASE).await;
@@ -224,9 +231,15 @@ async fn real_obs_build(scenario: Scenario) {
     );
     let names = scenario.expected_results();
     worker.gateway.check_publication(job, 1, |calls| {
-        manifest(calls[0], JobOutcome::Succeeded, names);
-        if matches!(scenario, Scenario::Dsc | Scenario::Control) {
-            let (document, file) = replay::uploaded_xml(&worker, calls[0], "_buildenv");
+        let commit = calls[0];
+        manifest(commit, JobOutcome::Succeeded, names);
+        let buildtype = match scenario {
+            Scenario::Dsc | Scenario::Control => Some("dsc"),
+            Scenario::Arch => None,
+            Scenario::Apk => Some("apk"),
+        };
+        if let Some(buildtype) = buildtype {
+            let (document, file) = replay::uploaded_xml(&worker, commit, "_buildenv");
             let env = buildenv(&document, &dispatched);
             assert_eq!(env.build_dependencies, dispatched.build_dependencies);
             let package = env.package.as_ref().expect("replay package identity");
@@ -241,10 +254,10 @@ async fn real_obs_build(scenario: Scenario) {
                 env.config.as_ref().expect("replay project config").len(),
                 env.build_dependencies.len(),
             );
-            let (document, file) = replay::uploaded_xml(&worker, calls[0], "_statistics");
+            let (document, file) = replay::uploaded_xml(&worker, commit, "_statistics");
             let stats = observation.statistics(&document, job);
             assert_eq!(Some(stats.info.file.as_str()), dispatched.file.as_deref());
-            assert_eq!(stats.info.buildtype, "dsc");
+            assert_eq!(stats.info.buildtype, buildtype);
             println!(
                 "{package} _statistics: {} bytes, SHA-256 {}, recipe={}, hostarch={}, workerid={}, jobid={}, starttime={}, endtime={}, total={}s",
                 file.size,
@@ -258,9 +271,39 @@ async fn real_obs_build(scenario: Scenario) {
                 stats.times.total.time.value,
             );
         }
+        if matches!(scenario, Scenario::Apk) {
+            let (bytes, _) = replay::verified_upload(&worker, commit, "logfile");
+            let log = String::from_utf8_lossy(&bytes);
+            assert!(
+                log.contains("OBSR Alpine replay checked the local source"),
+                "APKBUILD check output missing from staged log"
+            );
+            for secret in [
+                "fixture-access-",
+                "obsrcap.fixture-",
+                "initial-test-secret",
+                "PRIVATE KEY-----",
+                "https://127.0.0.1:",
+                "not-for-builds",
+            ] {
+                assert!(!log.contains(secret), "staged build log exposed {secret}");
+            }
+
+            let (bytes, _) = replay::verified_upload(&worker, commit, "meta");
+            let meta = str::from_utf8(&bytes).expect("uploaded Alpine meta is UTF-8");
+            let digest = dispatched
+                .verifymd5
+                .as_ref()
+                .expect("dispatched source digest");
+            assert_eq!(
+                meta.lines().next().expect("Alpine meta source line"),
+                format!("{}  obsr-replay-apk", digest.as_str()),
+                "Alpine meta source entry"
+            );
+        }
+        scenario.check_packages(&worker, commit);
     });
     assert_eq!(worker.storage.staged_names(job), names);
-    scenario.check_packages(&worker, job);
     worker.terminate();
     assert!(worker.exited().await.success(), "{}", worker.output());
 }
@@ -438,7 +481,19 @@ async fn result_metadata_is_worker_owned_and_follows_final_outcome() {
 /// W4: every cancellation mode has its own publication contract.
 #[tokio::test]
 async fn cancel_modes_limit_which_results_can_be_published() {
-    let mut worker = Worker::start(1, 120).await;
+    check_cancel_modes(Worker::start(1, 120).await, assign).await;
+}
+
+#[tokio::test]
+async fn alpine_cancel_modes_never_publish_partial_apks() {
+    check_cancel_modes(
+        replay::apk_cancel_fixture().await,
+        replay::apk_cancel_assignment,
+    )
+    .await;
+}
+
+async fn check_cancel_modes(mut worker: Worker, assignment: impl Fn(u64, u64) -> AssignJob) {
     let mut session = ready(&mut worker, 1).await;
     for (job, mode, result, names) in [
         (
@@ -455,7 +510,12 @@ async fn cancel_modes_limit_which_results_can_be_published() {
         ),
         (3, CancelMode::Discard, JobOutcome::Badhost, &[][..]),
     ] {
-        let build = begin(&worker, &mut session, job).await;
+        session
+            .send(ToWorker::AssignJob(assignment(job, LEASE)))
+            .await;
+        let started = session.started(job).await;
+        assert_eq!(started.attempt, 1);
+        let build = worker.wait_build(started.slot).await;
         session.send(ToWorker::CancelJob(cancel(job, mode))).await;
         let finished = session.finished(job).await;
         if mode == CancelMode::Discard {
@@ -466,11 +526,11 @@ async fn cancel_modes_limit_which_results_can_be_published() {
             worker
                 .gateway
                 .check_publication(job, 1, |calls| manifest(calls[0], result, names));
-            assert_eq!(worker.storage.staged_names(job), names);
             let log = worker.storage.staged(job, "logfile");
             let log = String::from_utf8_lossy(&log);
             assert!(log.contains(LOG_START) && !log.contains(LOG_END), "{log}");
         }
+        assert_eq!(worker.storage.staged_names(job), names);
         build.wait_for_kill().await;
     }
 }

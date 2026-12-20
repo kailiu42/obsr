@@ -1,0 +1,31 @@
+pkgname=obsr-replay-apk
+pkgver=1.0
+pkgrel=1
+pkgdesc="OBSR Alpine replay primary package"
+url="https://example.invalid/obsr-replay"
+arch="noarch"
+license="MIT"
+subpackages="$pkgname-extra:extra:noarch"
+source="apk-message.txt"
+builddir="$srcdir"
+
+check() {
+    test "$(wc -l < "$startdir/apk-message.txt")" -eq 2
+    printf '%s\n' 'OBSR Alpine replay checked the local source'
+}
+
+package() {
+    install -d "$pkgdir/usr/share/$pkgname"
+    sed -n '1p' "$startdir/apk-message.txt" > "$pkgdir/usr/share/$pkgname/message.txt"
+    sed -n '2p' "$startdir/apk-message.txt" > "$pkgdir/usr/share/$pkgname/extra.txt"
+}
+
+extra() {
+    pkgdesc="OBSR Alpine replay split package"
+    depends="$pkgname=$pkgver-r$pkgrel"
+    amove "usr/share/$pkgname/extra.txt"
+}
+
+sha512sums="
+52397ac45fc129d9ee063e9a38d1085999e6fd89846a71394b4ed653ad745ca6bf6ef97b88cd3cc80d04a0d0381f78591d8f662f83a040f550e03a9d06135a8c  apk-message.txt
+"
