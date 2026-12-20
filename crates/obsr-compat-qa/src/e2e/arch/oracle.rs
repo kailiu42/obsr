@@ -5,7 +5,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use md5::{Digest, Md5};
 use reqwest::{Method, RequestBuilder, StatusCode, header};
 use roxmltree::Document;
@@ -27,6 +27,7 @@ const SOURCES: &[(&str, &[&str])] = &[
 ];
 const EVIDENCE_LIMIT: usize = 512 * 1024;
 const EVIDENCE_TIMEOUT: Duration = Duration::from_secs(10);
+const PROJECT_ERROR_LIMIT: usize = 8 * 1024;
 const EVIDENCE: [(&str, &str); 4] = [
     ("/x86_64/obsr-lib/_log?nostream=1&last=1", "obsr-lib.log"),
     (
@@ -309,6 +310,74 @@ pub(in crate::e2e) async fn provision_projects(
     Ok(())
 }
 
+fn upstream_project_meta(mut meta: String) -> Result<String> {
+    let document = Document::parse(&meta)?;
+    let mut replacements = Vec::new();
+    let mut has_maintainer = false;
+    for person in document
+        .root_element()
+        .children()
+        .filter(|node| node.has_tag_name("person"))
+    {
+        let Some(userid) = person.attribute_node("userid") else {
+            continue;
+        };
+        if userid.value() != "obsr-e2e" {
+            continue;
+        }
+        match person.attribute("role") {
+            Some("maintainer") => has_maintainer = true,
+            Some("reader") => (),
+            _ => continue,
+        }
+        replacements.push(userid.range_value());
+    }
+    ensure!(has_maintainer, "project meta has no test maintainer");
+    for range in replacements.into_iter().rev() {
+        meta.replace_range(range, "alice");
+    }
+    Ok(meta)
+}
+
+async fn project_error_detail(run: &Run, mut response: reqwest::Response) -> Option<String> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if chunk.len() > PROJECT_ERROR_LIMIT - body.len() {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let document = Document::parse(str::from_utf8(&body).ok()?).ok()?;
+    let status = document.root_element();
+    if !status.has_tag_name("status") {
+        return None;
+    }
+    let code = status.attribute("code")?;
+    let summary = status
+        .children()
+        .find(|node| node.has_tag_name("summary"))
+        .and_then(|node| node.text())
+        .unwrap_or_default();
+    let safe = scrub_evidence(run, &format!("{code}: {summary}"));
+    Some(safe.chars().take(512).collect())
+}
+
+async fn put_project_meta(run: &Run, path: &str, request: RequestBuilder) -> Result<()> {
+    let response = request
+        .timeout(EVIDENCE_TIMEOUT)
+        .send()
+        .await
+        .with_context(|| format!("provisioning upstream {path}"))?;
+    let status = response.status();
+    if status.is_success() {
+        return Ok(());
+    }
+    if let Some(detail) = project_error_detail(run, response).await {
+        bail!("provisioning upstream {path}: HTTP {status}: {detail:?}");
+    }
+    bail!("provisioning upstream {path}: HTTP {status}");
+}
+
 pub(super) async fn setup_projects(
     run: &Run,
     fixtures: &Path,
@@ -327,19 +396,14 @@ pub(super) async fn setup_projects(
         );
     }
     for (project, file) in [(base_project, "base.xml"), (project, "project.xml")] {
-        let meta = fs::read_to_string(fixtures.join(file))?;
-        let maintainer = r#"userid="obsr-e2e" role="maintainer""#;
-        ensure!(meta.contains(maintainer), "{file} has no test maintainer");
-        write_upstream(
-            run,
-            "Admin",
-            Method::PUT,
-            &format!("/source/{project}/_meta"),
-            "application/xml",
-            meta.replace(maintainer, r#"userid="alice" role="maintainer""#)
-                .into_bytes(),
-        )
-        .await?;
+        let file = fixtures.join(file);
+        let meta = upstream_project_meta(fs::read_to_string(&file)?)
+            .with_context(|| format!("mapping upstream identities in {}", file.display()))?;
+        let path = format!("/source/{project}/_meta");
+        let request = upstream(run, "Admin", Method::PUT, &path)
+            .header(header::CONTENT_TYPE, "application/xml")
+            .body(meta);
+        put_project_meta(run, &path, request).await?;
     }
     write_upstream(
         run,
@@ -1088,6 +1152,122 @@ mod tests {
             poll: Duration::ZERO,
             build_timeout: timeout,
         })
+    }
+
+    #[test]
+    fn upstream_meta_preserves_roles_and_repository_paths_for_real_fixtures() -> Result<()> {
+        for (fixture, reader) in [
+            (
+                include_str!("../../../e2e/fixtures/debian/project.xml"),
+                true,
+            ),
+            (include_str!("../../../e2e/fixtures/debian/base.xml"), false),
+            (
+                include_str!("../../../e2e/fixtures/arch/project.xml"),
+                false,
+            ),
+            (include_str!("../../../e2e/fixtures/arch/base.xml"), false),
+        ] {
+            let mapped = upstream_project_meta(fixture.into())?;
+            let doc = Document::parse(&mapped)?;
+            let people: Vec<_> = doc
+                .root_element()
+                .children()
+                .filter(|node| node.has_tag_name("person"))
+                .map(|node| (node.attribute("userid"), node.attribute("role")))
+                .collect();
+            let roles = [
+                (Some("alice"), Some("maintainer")),
+                (Some("alice"), Some("reader")),
+            ];
+            assert_eq!(people, roles[..if reader { 2 } else { 1 }]);
+            assert_eq!(
+                mapped.replace("userid=\"alice\"", "userid=\"obsr-e2e\""),
+                fixture
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn upstream_meta_maps_only_the_fixture_users_direct_roles() -> Result<()> {
+        let fixture = r#"<project name="obsr-e2e:test">
+            <person role='maintainer' userid = 'obsr-e2e'/>
+            <person userid='obsr-e2e' role='downloader'/>
+            <person userid='another-user' role='reader'/>
+            <group groupid='obsr-e2e' role='maintainer'/>
+            <description><![CDATA[<person role='maintainer' userid='obsr-e2e'/>]]></description>
+            <extension><person userid='obsr-e2e' role='reader'/></extension>
+        </project>"#;
+        assert_eq!(
+            upstream_project_meta(fixture.into())?,
+            fixture.replace("userid = 'obsr-e2e'", "userid = 'alice'")
+        );
+        let no_maintainer = r#"<project name="test">
+            <person role="maintainer" userid="another-user"/>
+            <person role="reader" userid="obsr-e2e"/>
+        </project>"#;
+        assert!(
+            upstream_project_meta(no_maintainer.into())
+                .expect_err("the fixture reader is not a substitute for the maintainer")
+                .to_string()
+                .contains("no test maintainer")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn project_put_reports_only_bounded_scrubbed_obs_status() -> Result<()> {
+        let app = Router::new().fallback(|uri: Uri| async move {
+            let body = match uri.path() {
+                "/obs" => format!(
+                    "<status code=\"not_found\"><summary>User {PASSWORD} obsr-evidence-token \
+                    obsr-evidence-secret not found\nAuthorization: Basic encoded-credential</summary>\
+                    <details>private details</details></status>"
+                ),
+                "/large" => format!(
+                    "<status code=\"private-code\"><summary>{}</summary></status>",
+                    "x".repeat(PROJECT_ERROR_LIMIT)
+                ),
+                _ => "<html>private error page</html>".into(),
+            };
+            (StatusCode::NOT_FOUND, body)
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let dir = tempfile::tempdir()?;
+        let run = replay_run(dir.path(), Duration::from_secs(2))?;
+        for path in ["/obs", "/large", "/html"] {
+            let error =
+                put_project_meta(&run, path, run.client.put(format!("http://{addr}{path}")))
+                    .await
+                    .expect_err("failed project PUT must fail setup")
+                    .to_string();
+            let prefix = format!("provisioning upstream {path}: HTTP 404 Not Found");
+            if path == "/obs" {
+                assert!(error.starts_with(&prefix));
+                assert!(
+                    error.contains("not_found: User [REDACTED] [redacted] [redacted] not found")
+                );
+                for value in [
+                    PASSWORD,
+                    &run.token,
+                    &run.secret,
+                    "encoded-credential",
+                    "private details",
+                ] {
+                    assert!(
+                        !error.contains(value),
+                        "leaked upstream evidence in {error}"
+                    );
+                }
+            } else {
+                assert_eq!(error, prefix);
+            }
+        }
+        server.abort();
+        Ok(())
     }
 
     #[tokio::test]
