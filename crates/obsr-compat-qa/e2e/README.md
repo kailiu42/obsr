@@ -100,10 +100,15 @@ Docker host with a local Docker daemon and access to the QA-owned Kind
 cluster, its local-path volume, and the independently started Compose
 oracle. Do not use a shared cluster or allow concurrent writers to the
 base repository. The observation containers use the oracle backend image
-and a separate, network-disabled container in each writer's PID namespace
-to open the actual volume files. The harness uses Docker/Kubernetes
-operator access only for this isolated setup and observation; it does not
-add production APIs or grant its test identities new privileges.
+and have no network access. The OBS observer uses the oracle writer's PID
+namespace. The OBSR observer does not share a PID namespace or use
+`SYS_PTRACE`: Docker mounts only the owned repostore PVC subdirectory,
+read-only with copying disabled. Use a Docker engine with `volume-subpath`
+support. The observer checks the PVC root, target and `.tmp` device/inode
+against the writer and requires all three to be on the same read-only mount.
+An unrecognized layout or mount fails before any PUT. The harness uses
+Docker/Kubernetes operator access only for isolated setup and observation;
+it does not change PVC permissions or grant new privileges to test identities.
 
 The Arch harness first tries two locked packages, then resets both bases
 and imports the full lock. Both phases use the same sequence of individual
@@ -117,7 +122,10 @@ The OBSR observer records `:full.gen` without assuming it increments by
 one. Report directories `report/arch-oracle/seed-{pilot,full}/` contain the
 PUT and observer timelines, snapshot bytes and ordered readbacks. A
 missing event or first mismatch fails the seed step and prevents buildinfo
-comparison. The three buildinfo comparisons save both the complete raw
+comparison. For startup failures, `timeline.jsonl` distinguishes directory
+access, mount verification, inotify registration, baseline reads and report
+writes, and records the operation, path role and errno where available.
+The three buildinfo comparisons save both the complete raw
 XML (`*.xml`) and the outputs used for comparison (`*.txt`).
 
 In `report/arch-oracle/`, `v1-result.upstream.xml` records the published or timed-out

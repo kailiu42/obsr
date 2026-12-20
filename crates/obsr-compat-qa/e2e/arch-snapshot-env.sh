@@ -134,6 +134,27 @@ pv_inode=$("$engine" exec "$node_container" stat -c '%d:%i' -- "$node_root") ||
     die 'cannot inspect the local-path PV on the Kind node'
 [[ $pod_inode == "$pv_inode" ]] || die 'Kind node PV path does not match the repostore data mount'
 
+# Resolve the PVC relative to the deepest covering Docker mount, not to a
+# daemon-host path. A bind mount or the entire node volume is not a substitute.
+canonical_root=$("$engine" exec "$node_container" realpath -e -- "$node_root") ||
+    die 'cannot resolve the Kind PVC path'
+[[ $canonical_root == "$node_root" ]] || die 'Kind PVC path is not canonical'
+volume_mount=$("$engine" container inspect "$node_container" |
+    jq -er --arg path "$node_root" '
+        select(length == 1) | .[0].Mounts as $mounts
+        | select(all($mounts[]; .Destination | startswith($path + "/") | not))
+        | [$mounts[] | select(.Destination as $dest |
+            $path == $dest or ($path | startswith($dest + "/")))]
+        | max_by(.Destination | length) | .Destination as $dest
+        | select(.Type == "volume" and .Driver == "local" and $dest != $path)
+        | $path[($dest | length) + 1:] as $subpath
+        | select(.Name | test("^[A-Za-z0-9][A-Za-z0-9_.-]*$"))
+        | select($subpath | split("/") |
+            all(test("^[A-Za-z0-9_.-]+$") and . != "." and . != ".."))
+        | [.Name, $subpath] | @tsv
+    ') || die 'Kind PVC is not a strict subdirectory of a Docker local volume'
+IFS=$'\t' read -r volume subpath <<<"$volume_mount"
+
 # Create only missing directories below the existing roots, and never follow
 # a symlink under either root. Keep existing directories and their contents intact.
 # shellcheck disable=SC2016
@@ -164,9 +185,25 @@ obsr_inode=$(repo_exec sh -ec "$prepare" sh "$pod_root" build "$repository" x86_
 node_inode=$("$engine" exec "$node_container" stat -c '%d:%i' -- "$obsr_path") ||
     die 'cannot inspect the OBSR observation directory on the Kind node'
 [[ $obsr_inode == "$node_inode" ]] || die 'Kind node observation directory does not match repostore'
+staging_inode=$(repo_exec sh -ec '
+    [ -d "$1/.tmp" ] && [ ! -L "$1/.tmp" ] && exec stat -c "%d:%i" -- "$1/.tmp"
+' sh "$pod_root") || die 'cannot inspect the repostore staging directory'
+node_staging_inode=$("$engine" exec "$node_container" stat -c '%d:%i' -- "$node_root/.tmp") ||
+    die 'cannot inspect the staging directory on the Kind node'
+[[ $staging_inode == "$node_staging_inode" ]] || die 'Kind node staging directory does not match repostore'
+
+# Keep only filesystem identity and mode evidence; do not log host paths or credentials.
+writer_identity=$(repo_exec id) || die 'cannot inspect repostore service identity'
+writer_modes=$(repo_exec stat -c '%u:%g %a' -- "$pod_root" \
+    "$pod_root/build/$repository/x86_64" "$pod_root/.tmp") ||
+    die 'cannot inspect repostore directory permissions'
+printf 'arch-snapshot-env: writer %s; PVC, target, staging uid:gid mode:\n%s\n' \
+    "$writer_identity" "$writer_modes" >&2
 
 jq -cn --arg upstream "$upstream" --arg upstream_path "$upstream_path" --arg image "$oracle_image" \
-    --arg obsr "$node_container" --arg obsr_path "$obsr_path" '
+    --arg volume "$volume" --arg subpath "$subpath" --argjson repository "$repository" \
+    --arg root "$pod_inode" --arg target "$obsr_inode" --arg staging "$staging_inode" '
     {image: $image, upstream: {container: $upstream, directory: $upstream_path},
-     obsr: {container: $obsr, directory: $obsr_path}}
+     obsr: {volume: $volume, subpath: $subpath, repository: $repository,
+            root_identity: $root, target_identity: $target, staging_identity: $staging}}
 '
