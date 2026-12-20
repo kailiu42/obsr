@@ -516,7 +516,7 @@ async fn management_is_owner_scoped_and_plaintext_is_returned_only_on_issue() {
 }
 
 #[tokio::test]
-async fn rejects_ambiguous_credentials_and_unsupported_operations_without_admission() {
+async fn rejects_ambiguous_credentials_and_wrong_operations_without_admission() {
     let f = Fixture::start().await;
     let router = &f.router;
     let token = f.issue(BOUND).await;
@@ -628,19 +628,66 @@ async fn rejects_ambiguous_credentials_and_unsupported_operations_without_admiss
         .await
         .assert_status(StatusCode::METHOD_NOT_ALLOWED);
 
+    f.assert_unused(&token).await;
+    f.assert_unused(&unbound).await;
+    f.close().await;
+}
+
+#[tokio::test]
+async fn rejects_release_selectors_for_signed_or_non_release_requests() {
+    let f = Fixture::start().await;
+    let router = &f.router;
     let release = f
         .issue("?operation=release&project=Example&package=pkg")
         .await;
+    let rebuild = f.issue(BOUND).await;
+    let runservice = f.issue(BOUND_SERVICE).await;
+    let body = b"signed release request";
+    let signature = release.signature(body);
+    for selector in [
+        "targetproject=Example",
+        "targetrepository=standard",
+        "rev=1",
+        "setrelease=1",
+    ] {
+        let path = format!("{WEBHOOK}?id={}&{selector}", release.id);
+        let response = invoke(router, &path, &[(SIGNATURE, &signature)], body).await;
+        assert_redacted(&response, &release.value);
+        assert_redacted(&response, &signature);
+        trigger_error(&response, StatusCode::FORBIDDEN, "invalid_token");
+        for (token, route) in [
+            (&rebuild, "/trigger/rebuild"),
+            (&runservice, SERVICE_TRIGGER),
+        ] {
+            let response = token.trigger(router, &format!("{route}?{selector}")).await;
+            trigger_error(&response, StatusCode::BAD_REQUEST, "invalid_parameter");
+        }
+    }
+
+    SourceApi::call_on(
+        router,
+        Method::PUT,
+        "/source/Example/pkg/payload",
+        Some(ADMIN),
+        "release source\n",
+    )
+    .await
+    .assert_status(StatusCode::OK);
     for path in ["/trigger", "/trigger/release"] {
         trigger_error(
             &release.trigger(router, path).await,
-            StatusCode::BAD_REQUEST,
-            "unsupported",
+            StatusCode::NOT_FOUND,
+            "no_release_target_found",
         );
     }
-    f.assert_unused(&release).await;
-    f.assert_unused(&token).await;
-    f.assert_unused(&unbound).await;
+    trigger_error(
+        &release.signed(router, WEBHOOK, SIGNATURE, body).await,
+        StatusCode::NOT_FOUND,
+        "no_release_target_found",
+    );
+    for token in [&release, &rebuild, &runservice] {
+        f.assert_unused(token).await;
+    }
     f.close().await;
 }
 

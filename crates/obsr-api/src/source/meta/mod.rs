@@ -23,7 +23,7 @@ use obsr_backend::source::{MetaUpdate, SourceErrorKind, SourceServiceError};
 use obsr_db::{
     advisory,
     source::{
-        meta::{FlagSpec, PersonSpec, RepositoryPathKind, RepositorySpec},
+        meta::{FlagSpec, PersonSpec, ProjectMetaChildren, RepositoryPathKind, RepositorySpec},
         packages::PackageMetaSpec,
         projects::ProjectMetaSpec,
     },
@@ -435,14 +435,14 @@ pub(crate) async fn replace_project_repositories(
             expected,
             comment: None,
         },
-        |spec| amend_repositories(&mut spec.children.repositories, repositories),
+        |spec| amend_repositories(&mut spec.children, repositories),
     )
     .await?;
     Ok(())
 }
 
-fn amend_repositories(current: &mut Vec<RepositorySpec>, mut repositories: Vec<RepositorySpec>) {
-    let mut previous: HashMap<_, _> = std::mem::take(current)
+fn amend_repositories(children: &mut ProjectMetaChildren, mut repositories: Vec<RepositorySpec>) {
+    let mut previous: HashMap<_, _> = std::mem::take(&mut children.repositories)
         .into_iter()
         .map(|repo| {
             (
@@ -463,7 +463,10 @@ fn amend_repositories(current: &mut Vec<RepositorySpec>, mut repositories: Vec<R
             );
         }
     }
-    *current = repositories;
+    for removed in previous.keys() {
+        children.release_targets.remove(removed);
+    }
+    children.repositories = repositories;
 }
 
 async fn put_package(

@@ -6,9 +6,12 @@ use obsr_db::source::{
 use obsr_model::{
     types::{
         Arch, BlockMode, FlagKind, FlagState, GroupTitle, LinkedBuildMode, LocalRole, Login,
-        PackageName, ProjectKind, ProjectName, RebuildMode, RepoName,
+        PackageName, ProjectKind, ProjectName, Prp, RebuildMode, RepoName,
     },
-    xml::{self, project::VRevMode},
+    xml::{
+        self,
+        project::{ReleaseTrigger, VRevMode},
+    },
 };
 use serde::Serialize;
 
@@ -119,6 +122,14 @@ struct Repository<'a> {
 enum RepositoryElement<'a> {
     Path(RepositoryRef<'a>),
     HostSystem(RepositoryRef<'a>),
+    ReleaseTarget {
+        #[serde(rename = "@project")]
+        project: &'a ProjectName,
+        #[serde(rename = "@repository")]
+        repository: &'a RepoName,
+        #[serde(rename = "@trigger")]
+        trigger: ReleaseTrigger,
+    },
     Arch(&'a Arch),
 }
 
@@ -155,11 +166,13 @@ pub(crate) fn project(name: &ProjectName, spec: &ProjectMetaSpec) -> Result<Stri
 
     let mut repositories: Vec<_> = meta.repositories.iter().collect();
     repositories.sort_unstable_by(|left, right| right.name.cmp(&left.name));
-    children.extend(
-        repositories
-            .into_iter()
-            .map(|repo| Element::Repository(repo.into())),
-    );
+    children.extend(repositories.into_iter().map(|repo| {
+        let targets = meta
+            .release_targets
+            .get(&repo.name)
+            .map_or(&[][..], Vec::as_slice);
+        Element::Repository(Repository::new(repo, targets))
+    }));
 
     xml::to_string(&Project {
         name,
@@ -263,9 +276,10 @@ fn assignments<'a>(
     }
 }
 
-impl<'a> From<&'a RepositorySpec> for Repository<'a> {
-    fn from(spec: &'a RepositorySpec) -> Self {
-        let mut children = Vec::with_capacity(spec.paths.len() + spec.architectures.len());
+impl<'a> Repository<'a> {
+    fn new(spec: &'a RepositorySpec, targets: &'a [Prp]) -> Self {
+        let mut children =
+            Vec::with_capacity(spec.paths.len() + targets.len() + spec.architectures.len());
         // Upstream calls Path "standard", which sorts ahead of "hostsystem" in DESC order.
         for kind in [RepositoryPathKind::Path, RepositoryPathKind::HostSystem] {
             children.extend(
@@ -284,6 +298,15 @@ impl<'a> From<&'a RepositorySpec> for Repository<'a> {
                     }),
             );
         }
+        children.extend(
+            targets
+                .iter()
+                .map(|target| RepositoryElement::ReleaseTarget {
+                    project: target.project(),
+                    repository: target.repository(),
+                    trigger: ReleaseTrigger::Manual,
+                }),
+        );
         children.extend(spec.architectures.iter().map(RepositoryElement::Arch));
         Self {
             name: &spec.name,

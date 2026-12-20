@@ -5,7 +5,7 @@ use std::{pin::pin, time::Duration};
 
 use axum::{
     body::Body,
-    http::{Method, StatusCode, header},
+    http::{Method, Request, StatusCode, header},
 };
 use obsr_db::source::{
     Visibility,
@@ -13,8 +13,11 @@ use obsr_db::source::{
     projects::{PgProjects, ProjectRepository},
 };
 use obsr_model::xml::{
-    self, Directory, PackageMeta, ProjectMeta, RevisionList, directory::DirectoryItem,
+    self, Directory, PackageMeta, ProjectMeta, RevisionList,
+    directory::DirectoryItem,
+    project::{ProjectChild, ReleaseTrigger, RepositoryChild},
 };
+use serde_json::Value;
 use support::{ADMIN, ALICE, BOB, SourceApi, TestResponse, XML_BODY_LIMIT};
 use tokio::time::timeout;
 
@@ -1202,7 +1205,6 @@ async fn metadata_is_validated_before_writes_and_rendered_in_obs_order() {
     }
     for element in [
         r#"<download arch="x86_64" url="https://example.test" repotype="rpmmd"/>"#,
-        r#"<releasetarget project="Base" repository="standard"/>"#,
         r#"<base project="Base" repository="standard"/>"#,
         "<crosshostarch>x86_64</crosshostarch>",
     ] {
@@ -1250,5 +1252,284 @@ async fn metadata_is_validated_before_writes_and_rendered_in_obs_order() {
     api.call(Method::GET, "/source/Core?expand=1", Some(BOB), "")
         .await
         .assert_error(StatusCode::BAD_REQUEST, "unsupported");
+    api.close().await;
+}
+
+fn assert_release_targets(response: &TestResponse, expected: &[(&str, &str, &str)]) {
+    response.assert_api_xml(StatusCode::OK, "project.rng");
+    let meta: ProjectMeta = xml::from_str_strict(response.text()).expect("project meta");
+    let mut actual = Vec::new();
+    for child in &meta.children {
+        if let ProjectChild::Repository(repo) = child {
+            for child in &repo.children {
+                if let RepositoryChild::ReleaseTarget(target) = child {
+                    assert_eq!(target.trigger, Some(ReleaseTrigger::Manual));
+                    actual.push((
+                        repo.name.as_str(),
+                        target.project.as_str(),
+                        target.repository.as_str(),
+                    ));
+                }
+            }
+        }
+    }
+    assert_eq!(actual, expected);
+}
+
+#[tokio::test]
+async fn manual_release_targets_round_trip_and_follow_repository_replacements() {
+    const BASE_META: &str = "/source/Base/_meta";
+    const UI_META: &str = "/ui-api/v1/projects/Core/meta";
+    const UI_REPOS: &str = "/ui-api/v1/projects/Core/repositories";
+    const FOREIGN: &str =
+        r#"<releasetarget project="Base" repository="standard" trigger="manual"/>"#;
+    const LOCAL: &str = r#"<releasetarget project="Core" repository="local" trigger="manual"/>"#;
+
+    let api = SourceApi::start().await;
+    let cookie = api.session(ALICE).await;
+    api.call(
+        Method::PUT,
+        BASE_META,
+        Some(ADMIN),
+        r#"<project><repository name="standard"/><repository name="retired"/></project>"#,
+    )
+    .await
+    .assert_ok();
+    let payload = |first, second| {
+        format!(
+            r#"<project><person userid="alice" role="maintainer"/>
+              <person userid="admin" role="maintainer"/>
+              <repository name="standard">{first}{second}<arch>x86_64</arch></repository>
+              <repository name="local"/>
+              <repository name="retired">
+                <releasetarget project="Base" repository="retired" trigger="manual"/>
+              </repository>
+            </project>"#
+        )
+    };
+    api.call(
+        Method::PUT,
+        PROJECT_META,
+        Some(ADMIN),
+        payload(FOREIGN, LOCAL),
+    )
+    .await
+    .assert_ok();
+    assert_release_targets(
+        &api.call(Method::GET, PROJECT_META, Some(BOB), "").await,
+        &[
+            ("standard", "Base", "standard"),
+            ("standard", "Core", "local"),
+            ("retired", "Base", "retired"),
+        ],
+    );
+
+    let browser_get = |path: &str| {
+        Request::get(path)
+            .header(header::COOKIE, &cookie)
+            .body(Body::empty())
+            .expect("browser request")
+    };
+    let session = api.send(browser_get("/ui-api/v1/session")).await;
+    session.assert_status(StatusCode::OK);
+    let session: Value = serde_json::from_str(session.text()).expect("browser session");
+    let csrf = session["csrf_token"].as_str().expect("CSRF token");
+    let original = api.send(browser_get(UI_META)).await;
+    original.assert_status(StatusCode::OK);
+    let old_tag = &original.headers[header::ETAG];
+
+    api.call(
+        Method::PUT,
+        PROJECT_META,
+        Some(ALICE),
+        payload(LOCAL, FOREIGN),
+    )
+    .await
+    .assert_ok();
+    let reordered = api.send(browser_get(UI_META)).await;
+    reordered.assert_status(StatusCode::OK);
+    let new_tag = &reordered.headers[header::ETAG];
+    assert_ne!(new_tag, old_tag, "target order must affect the ETag");
+
+    let replace = |tag: &axum::http::HeaderValue| {
+        Request::put(UI_REPOS)
+            .header(header::COOKIE, &cookie)
+            .header(header::IF_MATCH, tag)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-csrf-token", csrf)
+            .body(Body::from(
+                r#"{"repositories":[
+                    {"name":"standard","archs":["x86_64"],"paths":[]},
+                    {"name":"local","archs":["x86_64"],"paths":[]}
+                ]}"#,
+            ))
+            .expect("conditional repository replacement")
+    };
+    api.send(replace(old_tag))
+        .await
+        .assert_status(StatusCode::PRECONDITION_FAILED);
+    api.send(replace(new_tag))
+        .await
+        .assert_status(StatusCode::OK);
+    assert_release_targets(
+        &api.call(Method::GET, PROJECT_META, Some(BOB), "").await,
+        &[
+            ("standard", "Core", "local"),
+            ("standard", "Base", "standard"),
+        ],
+    );
+    // The old destination can be dropped now that its source repository is gone.
+    api.call(
+        Method::PUT,
+        BASE_META,
+        Some(ADMIN),
+        r#"<project><person userid="admin" role="maintainer"/><repository name="standard"/></project>"#,
+    )
+    .await
+    .assert_ok();
+
+    api.call(
+        Method::PUT,
+        PROJECT_META,
+        Some(ALICE),
+        r#"<project><person userid="alice" role="maintainer"/><repository name="standard"/><repository name="local"/></project>"#,
+    )
+    .await
+    .assert_ok();
+    assert_release_targets(
+        &api.call(Method::GET, PROJECT_META, Some(BOB), "").await,
+        &[],
+    );
+    api.call(Method::PUT, BASE_META, Some(ADMIN), EMPTY_PROJECT)
+        .await
+        .assert_ok();
+    api.close().await;
+}
+
+#[tokio::test]
+async fn project_metadata_rejects_invalid_manual_release_targets() {
+    let api = SourceApi::start().await;
+    api.call(Method::GET, "/source", Some(ALICE), "")
+        .await
+        .assert_status(StatusCode::OK);
+    for (path, body) in [
+        (
+            PROJECT_META,
+            r#"<project><person userid="alice" role="maintainer"/><repository name="local"/></project>"#,
+        ),
+        (
+            "/source/Base/_meta",
+            r#"<project><repository name="local"/></project>"#,
+        ),
+        (
+            "/source/Hidden/_meta",
+            r#"<project><access><disable/></access><repository name="local"/></project>"#,
+        ),
+        (
+            "/source/Maintenance/_meta",
+            r#"<project kind="maintenance_release"><repository name="local"/></project>"#,
+        ),
+    ] {
+        api.call(Method::PUT, path, Some(ADMIN), body)
+            .await
+            .assert_ok();
+    }
+    let original = api.call(Method::GET, PROJECT_META, Some(ALICE), "").await;
+    original.assert_status(StatusCode::OK);
+    let manual = |project, repository| {
+        format!(
+            r#"<releasetarget project="{project}" repository="{repository}" trigger="manual"/>"#
+        )
+    };
+    let valid = manual("Base", "local");
+    for (kind, targets, status, code) in [
+        (
+            "",
+            r#"<releasetarget project="Base" repository="local"/>"#.to_owned(),
+            StatusCode::BAD_REQUEST,
+            "unsupported",
+        ),
+        (
+            "",
+            r#"<releasetarget project="Base" repository="local" trigger="maintenance"/>"#
+                .to_owned(),
+            StatusCode::BAD_REQUEST,
+            "unsupported",
+        ),
+        (
+            "",
+            r#"<releasetarget project="Base" repository="local" trigger="obsgendiff"/>"#.to_owned(),
+            StatusCode::BAD_REQUEST,
+            "unsupported",
+        ),
+        (
+            "",
+            r#"<releasetarget project="Base" repository="local" trigger="other"/>"#.to_owned(),
+            StatusCode::BAD_REQUEST,
+            "validation_failed",
+        ),
+        (
+            r#" kind="maintenance_incident""#,
+            valid.clone(),
+            StatusCode::BAD_REQUEST,
+            "validation_failed",
+        ),
+        (
+            "",
+            manual("Maintenance", "local"),
+            StatusCode::BAD_REQUEST,
+            "validation_failed",
+        ),
+        (
+            "",
+            manual("Core", "standard"),
+            StatusCode::BAD_REQUEST,
+            "validation_failed",
+        ),
+        (
+            "",
+            format!("{valid}{valid}"),
+            StatusCode::BAD_REQUEST,
+            "validation_failed",
+        ),
+        (
+            "",
+            manual("Core", "local"),
+            StatusCode::NOT_FOUND,
+            "repository_access_failure",
+        ),
+        (
+            "",
+            manual("Base", "missing"),
+            StatusCode::NOT_FOUND,
+            "repository_access_failure",
+        ),
+        (
+            "",
+            manual("Missing", "local"),
+            StatusCode::NOT_FOUND,
+            "repository_access_failure",
+        ),
+        (
+            "",
+            manual("Hidden", "local"),
+            StatusCode::NOT_FOUND,
+            "repository_access_failure",
+        ),
+    ] {
+        api.call(
+            Method::PUT,
+            PROJECT_META,
+            Some(ALICE),
+            format!(
+                r#"<project{kind}><repository name="standard">{targets}</repository></project>"#
+            ),
+        )
+        .await
+        .assert_error(status, code);
+    }
+    let current = api.call(Method::GET, PROJECT_META, Some(ALICE), "").await;
+    current.assert_status(StatusCode::OK);
+    assert_eq!(current.text(), original.text());
     api.close().await;
 }
