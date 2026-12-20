@@ -22,8 +22,11 @@ use obsr_db::build::{
     resolve_target,
 };
 use obsr_model::{
-    types::{Attempt, FileName, JobId, MultibuildName, Producer, Prp, Prpa},
-    xml::{self, BinaryList, WireValue},
+    types::{Attempt, FileName, JobId, LocalRole, MultibuildName, Producer, Prp, Prpa},
+    xml::{
+        self, BinaryList, ProjectMeta, WireValue,
+        project::{FlagRule, FlagSet, ProjectChild},
+    },
 };
 use support::{ADMIN, ALICE, BOB, SourceApi, TestResponse};
 use time::OffsetDateTime;
@@ -963,6 +966,109 @@ async fn package_lists_downloads_and_archives_share_source_access_filtering() {
         StatusCode::NOT_FOUND,
         "manifest.txt: No such file or directory",
     );
+    api.close().await;
+}
+
+#[tokio::test]
+async fn project_reader_can_download_restricted_debian_source_as_maintainer() {
+    const META: &str = "/source/Debian/_meta";
+    const PACKAGE: &str = "/build/Debian/standard/x86_64/app";
+    const DEB: (&str, &[u8]) = ("app_1-1_amd64.deb", b"Debian package");
+    let (api, fake) = fixture().await;
+    api.call(Method::GET, "/source", Some(ALICE), "")
+        .await
+        .assert_api_xml(StatusCode::OK, "directory.xsd");
+    api.call(
+        Method::PUT,
+        META,
+        Some(ADMIN),
+        r#"<project>
+            <title>Debian builds</title>
+            <description>Project-level source access</description>
+            <person userid="alice" role="maintainer"/>
+            <person userid="alice" role="reader"/>
+            <repository name="standard"><arch>x86_64</arch></repository>
+        </project>"#,
+    )
+    .await
+    .assert_ok();
+    api.call(
+        Method::PUT,
+        "/source/Debian/app/_meta",
+        Some(ADMIN),
+        "<package/>",
+    )
+    .await
+    .assert_ok();
+
+    let (source, _) = DEBIAN_SOURCE;
+    let artifacts = [DEBIAN_SOURCE, (DDEB, b"Debian debug package"), DEB]
+        .map(|(name, bytes)| Artifact::new(name, bytes));
+    seed_catalog(
+        &api,
+        &fake,
+        "Debian/standard/x86_64",
+        &[("app", &artifacts)],
+    )
+    .await;
+    assert_downloads(&api, PACKAGE, BOB, &[DEBIAN_SOURCE, DEB]).await;
+
+    let response = api.call(Method::GET, META, Some(ADMIN), "").await;
+    response.assert_api_xml(StatusCode::OK, "project.rng");
+    let mut meta: ProjectMeta = xml::from_str(response.text()).expect("project metadata");
+    meta.children.insert(
+        0,
+        ProjectChild::SourceAccess(FlagSet {
+            rules: vec![FlagRule::Disable(Default::default())],
+        }),
+    );
+    let restricted = xml::to_string(&meta).expect("disable project source access");
+    api.call(Method::PUT, META, Some(ADMIN), restricted)
+        .await
+        .assert_ok();
+
+    let source_path = format!("{PACKAGE}/{source}");
+    api.call(Method::GET, &source_path, Some(BOB), "")
+        .await
+        .assert_backend_error(
+            StatusCode::NOT_FOUND,
+            &format!("{source}: No such file or directory"),
+        );
+    assert_downloads(&api, PACKAGE, ALICE, &[DEBIAN_SOURCE]).await;
+    api.call(
+        Method::GET,
+        &format!("{PACKAGE}/missing.dsc"),
+        Some(ALICE),
+        "",
+    )
+    .await
+    .assert_status(StatusCode::NOT_FOUND);
+
+    assert_inventory(&api, PACKAGE, BOB, &[DEB]).await;
+    assert_archive(&api, PACKAGE, BOB, "", &[DEB]).await;
+    assert_archive(
+        &api,
+        PACKAGE,
+        BOB,
+        &format!("&binary={source}&binary={DDEB}&binary={}", DEB.0),
+        &[DEB],
+    )
+    .await;
+    assert_downloads(&api, PACKAGE, BOB, &[DEB]).await;
+
+    meta.children.retain(
+        |child| !matches!(child, ProjectChild::Person(person) if person.role == LocalRole::Reader),
+    );
+    let maintainer_only = xml::to_string(&meta).expect("revoke project reader role");
+    api.call(Method::PUT, META, Some(ADMIN), maintainer_only)
+        .await
+        .assert_ok();
+    api.call(Method::GET, &source_path, Some(ALICE), "")
+        .await
+        .assert_backend_error(
+            StatusCode::NOT_FOUND,
+            &format!("{source}: No such file or directory"),
+        );
     api.close().await;
 }
 
