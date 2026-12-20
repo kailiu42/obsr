@@ -52,6 +52,33 @@ fn assert_success(output: &Output) {
     );
 }
 
+fn resume_after_upload_failure<'a>(output: &'a Output, name: &str) -> &'a str {
+    assert!(!output.status.success(), "{output:?}");
+    let error = std::str::from_utf8(&output.stderr).expect("osc stderr is UTF-8");
+    assert!(
+        error.contains(&format!("uploading '{name}' to target")),
+        "{error}"
+    );
+    assert!(error.contains(&format!("source revision {PIN}")), "{error}");
+    error
+        .split_once("--resume '")
+        .and_then(|(_, arg)| arg.split_once('\''))
+        .map(|(token, _)| token)
+        .unwrap_or_else(|| panic!("upload failure did not include a resume token: {error}"))
+}
+
+fn first_put_failure(source_listing: &str, entries: &str) -> [ScriptedStep; 7] {
+    [
+        get(source_listing, listing(entries)),
+        get("/source/Dst/out/_meta", "<package/>"),
+        get(TARGET_LATEST, TARGET_HEAD),
+        get(TARGET_UPLOAD, TARGET_HEAD),
+        filelist(entries, ONE_BLOB),
+        get(&format!("/source/Src/pkg/hello?rev={PIN}"), "hello"),
+        put_blob("hello", "hello", 503),
+    ]
+}
+
 #[tokio::test]
 async fn server_side_copy_goes_to_target_and_keep_link_implies_expansion() {
     let server = ScriptedServer::start([ScriptedStep::new(
@@ -340,7 +367,7 @@ async fn client_copy_never_finalizes_if_target_head_advances_or_an_upload_appear
 }
 
 #[tokio::test]
-async fn explicit_retry_asks_target_for_remaining_blobs_and_stops_on_first_success() {
+async fn explicit_retry_asks_target_for_remaining_blobs() {
     let entries = format!("{}{}", entry("hello", HELLO_MD5), entry("world", WORLD_MD5));
     let receipt =
         r#"<directory error="missing"><entry name="hello"/><entry name="world"/></directory>"#;
@@ -367,34 +394,185 @@ async fn explicit_retry_asks_target_for_remaining_blobs_and_stops_on_first_succe
         get(TARGET_LATEST, TARGET_HEAD),
         get(TARGET_UPLOAD, TARGET_HEAD),
         filelist(&entries, OK),
-        get(&format!("/source/Src/pkg?rev={PIN}"), listing(&entries)),
-        get("/source/Dst/out/_meta", "<package/>"),
-        get(TARGET_LATEST, TARGET_HEAD),
-        get(TARGET_UPLOAD, TARGET_HEAD),
-        filelist(&entries, OK),
     ])
     .await;
     let args = ["copypac", "-c", "-m", "copy", "Src", "pkg", "Dst", "out"];
-    let (dir, mut cmd) = osc(&server.uri());
+    let (_dir, mut cmd) = osc(&server.uri());
     let failed = cmd.args(args).output().await.expect("invoke osc");
-    assert!(!failed.status.success());
-    let error = String::from_utf8_lossy(&failed.stderr);
-    assert!(error.contains("uploading 'world' to target"), "{error}");
-    assert!(error.contains(PIN), "{error}");
-    for _ in 0..2 {
-        let (_other_dir, mut retry) = osc(&server.uri());
-        retry.env("OSC_CONFIG", dir.path().join("oscrc"));
-        let output = retry
-            .args(args)
-            .args(["-r", PIN])
-            .output()
-            .await
-            .expect("explicitly retry the same revision");
-        assert_success(&output);
-    }
+    let token = resume_after_upload_failure(&failed, "world");
+    let (_dir, mut retry) = osc(&server.uri());
+    let output = retry
+        .args(args)
+        .args(["--resume", token])
+        .output()
+        .await
+        .expect("resume the interrupted copy");
+    assert_success(&output);
     server
         .verify()
         .expect("retry negotiates only remaining blobs");
+}
+
+#[tokio::test]
+async fn resume_stops_on_first_manifest_success_after_an_ambiguous_put_failure() {
+    let entries = entry("hello", HELLO_MD5);
+    let server = ScriptedServer::start(
+        first_put_failure("/source/Src/pkg?rev=9&expand=1&linkrev=base", &entries)
+            .into_iter()
+            .chain([
+                get(&format!("/source/Src/pkg?rev={PIN}"), listing(&entries)),
+                get("/source/Dst/out/_meta", "<package/>"),
+                get(TARGET_LATEST, TARGET_HEAD),
+                get(TARGET_UPLOAD, TARGET_HEAD),
+                // The target received the blob despite the failed PUT response.
+                filelist(&entries, r#"<directory rev="13"/>"#),
+            ]),
+    )
+    .await;
+    let args = [
+        "copypac",
+        "-c",
+        "-e",
+        "--linkrev",
+        "base",
+        "-m",
+        "copy",
+        "Src",
+        "pkg",
+        "Dst",
+        "out",
+    ];
+    let (_dir, mut cmd) = osc(&server.uri());
+    let failed = cmd
+        .args(args)
+        .args(["-r", "9"])
+        .output()
+        .await
+        .expect("invoke osc");
+    let token = resume_after_upload_failure(&failed, "hello");
+    let (_dir, mut retry) = osc(&server.uri());
+    let output = retry
+        .args(args)
+        .args(["--resume", token])
+        .output()
+        .await
+        .expect("resume the interrupted copy");
+    assert_success(&output);
+    server
+        .verify()
+        .expect("use the pinned expanded tree and stop on the first successful manifest");
+}
+
+#[tokio::test]
+async fn resume_refuses_to_submit_a_manifest_after_target_head_changes() {
+    let entries = entry("hello", HELLO_MD5);
+    let advanced_head = format!(
+        r#"<directory rev="13" srcmd5="cccccccccccccccccccccccccccccccc">{}</directory>"#,
+        entry("other.spec", WORLD_MD5)
+    );
+    let server = ScriptedServer::start(
+        first_put_failure("/source/Src/pkg?rev=latest", &entries)
+            .into_iter()
+            .chain([
+                get(&format!("/source/Src/pkg?rev={PIN}"), listing(&entries)),
+                get("/source/Dst/out/_meta", "<package/>"),
+                get(TARGET_LATEST, &advanced_head),
+                get(TARGET_UPLOAD, &advanced_head),
+            ]),
+    )
+    .await;
+    let args = ["copypac", "-c", "-m", "copy", "Src", "pkg", "Dst", "out"];
+    let (_dir, mut cmd) = osc(&server.uri());
+    let failed = cmd.args(args).output().await.expect("invoke osc");
+    let token = resume_after_upload_failure(&failed, "hello");
+    let (_dir, mut retry) = osc(&server.uri());
+    let output = retry
+        .args(args)
+        .args(["--resume", token])
+        .output()
+        .await
+        .expect("resume against the advanced target");
+    assert!(!output.status.success(), "{output:?}");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("target HEAD changed"), "{error}");
+    server
+        .verify()
+        .expect("the retry must not POST a file list over the new HEAD");
+}
+
+#[tokio::test]
+async fn resume_rejects_a_different_target_package_or_api_without_requests() {
+    let entries = entry("hello", HELLO_MD5);
+    let original = ScriptedServer::start(first_put_failure(
+        "/source/Src/pkg?rev=latest&expand=1",
+        &entries,
+    ))
+    .await;
+    let other = ScriptedServer::start([]).await;
+    let api = original.uri();
+    let other_path = format!("{api}/alternate");
+    let other_origin = other.uri();
+    let args = ["copypac", "-c", "-e", "-m", "copy", "Src", "pkg", "Dst"];
+    let (_dir, mut cmd) = osc(&api);
+    let failed = cmd
+        .args(args)
+        .arg("out")
+        .output()
+        .await
+        .expect("invoke osc");
+    let token = resume_after_upload_failure(&failed, "hello");
+
+    for (package, new_api) in [
+        ("elsewhere", None),
+        ("out", Some(other_path.as_str())),
+        ("out", Some(other_origin.as_str())),
+    ] {
+        let (dir, mut retry) = osc(&api);
+        retry.args(args).arg(package);
+        if let Some(new_api) = new_api {
+            let mut config = OpenOptions::new()
+                .append(true)
+                .open(dir.path().join("oscrc"))
+                .expect("open test oscrc");
+            writeln!(config, "[{new_api}]\nallow_http=1\noidc_token_store=file")
+                .expect("configure alternate target API");
+            retry.args(["-t", new_api]);
+        }
+        let output = retry
+            .args(["--resume", token])
+            .output()
+            .await
+            .expect("resume with a different target");
+        assert!(!output.status.success(), "{output:?}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            error.contains("source or target does not match the interrupted copy"),
+            "target {new_api:?} Dst/{package}: {error}"
+        );
+    }
+    original
+        .verify()
+        .expect("resume must not contact the source");
+    other.verify().expect("resume must not contact another API");
+}
+
+#[tokio::test]
+async fn malformed_resume_token_is_rejected_without_writes() {
+    let server = ScriptedServer::start([]).await;
+    let (_dir, mut cmd) = osc(&server.uri());
+    let output = cmd
+        .args([
+            "copypac", "-c", "-m", "copy", "Src", "pkg", "Dst", "out", "--resume", "{",
+        ])
+        .output()
+        .await
+        .expect("invoke osc with malformed --resume");
+    assert!(!output.status.success(), "{output:?}");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("invalid --resume value"), "{error}");
+    server
+        .verify()
+        .expect("malformed tokens must not contact the API");
 }
 
 #[tokio::test]

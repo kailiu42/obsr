@@ -20,6 +20,9 @@ pub(crate) struct CopyArgs {
     /// Copy the specified revision.
     #[arg(short, long, value_name = "REV")]
     revision: Option<RevSpec>,
+    /// Resume a failed client-side transfer using its printed checkpoint.
+    #[arg(long, value_name = "CHECKPOINT", conflicts_with = "revision")]
+    resume: Option<String>,
     /// Select the link target revision when expanding the source.
     #[arg(long = "linkrev", visible_alias = "link-revision", value_name = "REV")]
     link_revision: Option<LinkRev>,
@@ -93,7 +96,7 @@ pub(crate) async fn run(context: &Context, args: CopyArgs) -> Result<()> {
                 .map(|remote| remote.with_ui(target_terminal.as_ref().map(|ui| ui as _)))
         })
         .transpose()?;
-    let target_user = if (cross_instance || args.client_side_copy)
+    let target_user = if (cross_instance || args.client_side_copy || args.resume.is_some())
         && let Some(auth) = target_client
             .as_ref()
             .unwrap_or(&source_client)
@@ -111,6 +114,7 @@ pub(crate) async fn run(context: &Context, args: CopyArgs) -> Result<()> {
         target,
         CopyOptions {
             revision: args.revision.as_ref(),
+            resume: args.resume.as_deref(),
             link_revision: args.link_revision.as_ref(),
             expand: args.expand,
             keep_link: args.keep_link,
