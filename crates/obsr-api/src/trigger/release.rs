@@ -1,6 +1,9 @@
 //! Admission and transaction-local authorization for manual package releases.
 
-use std::{collections::BTreeSet, fmt::Display};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Display,
+};
 
 use axum::http::StatusCode;
 use obsr_backend::source::{
@@ -13,9 +16,10 @@ use obsr_db::{
     source::{
         attributes::{PgAttributes, Scope},
         packages::{PackageRepository, PgPackages},
+        projects::{PgProjects, ProjectError, ProjectRepository},
     },
 };
-use obsr_model::types::{Login, PackageName, ProjectName};
+use obsr_model::types::{Login, PackageName, ProjectName, Prp, RepoName};
 use sqlx::{PgConnection, PgTransaction};
 
 use crate::{
@@ -30,7 +34,10 @@ use super::admission::{admission_denial, target_missing, unknown_package};
 pub(super) struct Prepared {
     pub(super) options: ReleaseOptions,
     preview: ReleasePreview,
+    routes: ReleaseRoutes,
 }
+
+type ReleaseRoutes = BTreeMap<RepoName, Vec<Prp>>;
 
 impl Prepared {
     pub(super) async fn new(
@@ -38,7 +45,7 @@ impl Prepared {
         token: &TriggerToken,
         options: ReleaseOptions,
     ) -> Result<Self, ApiError> {
-        let (owner, ids) = {
+        let (owner, ids, routes) = {
             let mut conn = state.pool.acquire().await.map_err(ApiError::internal)?;
             let owner = Subject::for_owner(&mut conn, token.owner_id)
                 .await
@@ -56,7 +63,10 @@ impl Prepared {
             if token.package_id.is_some_and(|binding| binding != ids.1) {
                 return Err(target_missing());
             }
-            (owner, ids)
+            let routes = selected_routes(&mut conn, ids.0, &options)
+                .await
+                .map_err(api_error)?;
+            (owner, ids, routes)
         };
         let preview = state
             .sources
@@ -70,7 +80,11 @@ impl Prepared {
         if ids != (preview.source_project_id, preview.source_package_id) {
             return Err(api_error(stale()));
         }
-        Ok(Self { options, preview })
+        Ok(Self {
+            options,
+            preview,
+            routes,
+        })
     }
 
     pub(super) async fn admit(
@@ -78,14 +92,24 @@ impl Prepared {
         tx: &mut PgTransaction<'_>,
         owner: &Subject,
     ) -> Result<(), ApiError> {
+        self.check_routes(tx).await.map_err(api_error)?;
         authorize(tx, owner, &self.preview).await.map_err(api_error)
+    }
+
+    async fn check_routes(&self, conn: &mut PgConnection) -> Result<(), SourceServiceError> {
+        if selected_routes(conn, self.preview.source_project_id, &self.options).await?
+            != self.routes
+        {
+            return Err(stale());
+        }
+        Ok(())
     }
 
     pub(super) async fn run(&self, state: &AppState, owner: &Subject) -> Result<(), ApiError> {
         let access = Access {
             discovery: services::Access::new(state, owner),
             owner_id: owner.user_id().ok_or_else(super::invalid)?,
-            expected: &self.preview,
+            prepared: self,
         };
         state
             .sources
@@ -114,7 +138,7 @@ impl Prepared {
 struct Access<'a> {
     discovery: services::Access<'a>,
     owner_id: i64,
-    expected: &'a ReleasePreview,
+    prepared: &'a Prepared,
 }
 
 impl ServiceAccess for Access<'_> {
@@ -135,9 +159,10 @@ impl ReleaseAccess for Access<'_> {
         preview: &'a ReleasePreview,
     ) -> SourceFuture<'a, ()> {
         Box::pin(async move {
-            if !same_preview(self.expected, preview) {
+            if !same_preview(&self.prepared.preview, preview) {
                 return Err(stale());
             }
+            self.prepared.check_routes(tx).await?;
             let owner = Subject::for_owner(tx, self.owner_id)
                 .await
                 .map_err(policy_error)?;
@@ -147,6 +172,46 @@ impl ReleaseAccess for Access<'_> {
             authorize(tx, &owner, preview).await
         })
     }
+}
+
+async fn selected_routes(
+    conn: &mut PgConnection,
+    project_id: i64,
+    options: &ReleaseOptions,
+) -> Result<ReleaseRoutes, SourceServiceError> {
+    // The backend preview lists inputs and destinations separately. Keep
+    // their association, or swapping two edges can leave both lists unchanged.
+    let mut routes = PgProjects
+        .load_meta(conn, project_id)
+        .await
+        .map_err(|error| match error {
+            ProjectError::NotFound => stale(),
+            error => internal(error),
+        })?
+        .children
+        .release_targets;
+    routes.retain(|repository, destinations| {
+        if options
+            .repository
+            .as_ref()
+            .is_some_and(|selected| selected != repository)
+        {
+            return false;
+        }
+        destinations.retain(|target| {
+            options
+                .target_project
+                .as_ref()
+                .is_none_or(|project| project == target.project())
+                && options
+                    .target_repository
+                    .as_ref()
+                    .is_none_or(|repository| repository == target.repository())
+        });
+        destinations.sort_unstable();
+        !destinations.is_empty()
+    });
+    Ok(routes)
 }
 
 async fn authorize_source(
