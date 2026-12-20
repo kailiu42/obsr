@@ -1222,6 +1222,9 @@ async fn cross_volume_copy_never_registers_a_corrupt_or_short_source() {
         .storage
         .preview_source_mutation(fixture.shard, &request)
         .await
+        .expect("discover the remote source revision")
+        .preview
+        .outcome
         .expect("freeze the remote source revision");
     let mut guarded = GuardedMutation {
         request,
@@ -1241,6 +1244,8 @@ async fn cross_volume_copy_never_registers_a_corrupt_or_short_source() {
                 .storage
                 .prepare_source_mutation(fixture.shard, &guarded)
                 .await
+                .expect("receive the observed staging outcome")
+                .outcome
                 .is_err(),
             "staging must fail on digest or length mismatch",
         );
@@ -1265,9 +1270,11 @@ async fn cross_volume_copy_never_registers_a_corrupt_or_short_source() {
         .storage
         .prepare_source_mutation(fixture.shard, &guarded)
         .await
+        .expect("receive the observed staging outcome")
+        .outcome
         .expect("stage the verified cross-volume copy");
     guarded.apply = Some((
-        prepared.fingerprint,
+        prepared,
         RenderedMetadata {
             fingerprint: preview.metadata,
             project: None,

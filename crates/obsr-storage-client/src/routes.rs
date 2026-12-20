@@ -19,7 +19,7 @@ pub const SOURCE_PUT_PATH: &str = "/v1/src/{project}/{package}/{name}";
 pub const SOURCE_READ_PATH: &str = "/v1/src/{project}/{package}/{md5}/{name}";
 /// Service-side source commit and upload revision operations.
 pub const SOURCE_COMMIT_PATH: &str = "/v1/package/{project}/{package}/commit";
-/// Preview the proposed numbered commit and any automatic predecessor.
+/// Preview the proposed upload or numbered commit, including any automatic predecessor.
 pub const SOURCE_COMMIT_PREVIEW_PATH: &str = "/v1/package/{project}/{package}/commit-preview";
 /// Resolve inherited project services before authorizing a source command.
 pub const SOURCE_SERVICES_PATH: &str = "/v1/package/{project}/{package}/services";

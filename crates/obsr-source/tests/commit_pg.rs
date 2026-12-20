@@ -14,20 +14,143 @@ use obsr_db::source::revisions::{PgSources, SourceRepository, TreeEntry};
 use obsr_db::storage::{NewStorageShard, ShardDefault, ShardKind};
 use obsr_db::testing::TestDb;
 use obsr_filestore::{Volume, VolumeIdentity, VolumeOptions};
-use obsr_model::types::Rev;
+use obsr_model::types::{FileName, Rev};
 use obsr_proto::capability::CapabilityKeyring;
 use obsr_source::placement::PgShardCatalog;
 use obsr_source::srcstore::{SrcstoreState, router};
 use obsr_storage_client::v1::{
-    CommitEntry, CommitFiles, CommitTarget, ErrorBody, PackageCommitRequest as CommitRequest,
+    CommitCandidateKind, CommitEntry, CommitFiles, CommitPreview, CommitTarget, ErrorBody,
+    OBSR_SERVICE_PLAN, PackageCommitRequest as CommitRequest,
     PackageCommitResponse as CommitResponse,
 };
 use obsr_storage_client::{BlobInfo, ShardCatalog, ShardId};
 use tower::ServiceExt as _;
 
 const COMMIT: &str = "/v1/package/Demo/pkg/commit";
+const PREVIEW: &str = "/v1/package/Demo/pkg/commit-preview";
 const BLOB: &str = "/v1/src/Demo/pkg/hello.txt";
 const HELLO: &[u8] = b"hello world";
+
+#[tokio::test]
+async fn commit_preview_binds_each_control_and_the_request_before_either_revision() {
+    let fixture = TestDb::start().await;
+    let volume = tempfile::tempdir().expect("source volume root");
+    let (app, package) = app(fixture.db(), volume.path()).await;
+    let name: FileName = "_multibuild".parse().expect("control filename");
+    let mut entries = Vec::new();
+    let mut blobs = Vec::new();
+    for contents in [
+        "<multibuild><flavor>staged</flavor></multibuild>",
+        "<multibuild><flavor>current</flavor></multibuild>",
+    ] {
+        let (status, bytes) = send(
+            &app,
+            "PUT",
+            "/v1/src/Demo/pkg/_multibuild",
+            Body::from(contents),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let blob: BlobInfo = serde_json::from_slice(&bytes).expect("uploaded control");
+        entries.push(CommitEntry {
+            name: name.clone(),
+            md5: blob.md5.clone(),
+            hash: None,
+        });
+        blobs.push(blob);
+    }
+    let mut request = CommitRequest {
+        files: CommitFiles::Full(vec![entries.remove(0)]),
+        target: CommitTarget::Upload,
+        validate: false,
+        user: "tester".parse().expect("login"),
+        comment: Some("approved request".into()),
+        request_id: None,
+        expected_rev: None,
+    };
+    let CommitResponse::Committed {
+        revision: None,
+        srcmd5: staged,
+    } = commit(&app, &request).await
+    else {
+        panic!("upload must be registered without a numbered revision");
+    };
+    request.target = CommitTarget::Revision;
+    request.files = CommitFiles::Full(entries);
+    let (status, bytes) = send(
+        &app,
+        "POST",
+        PREVIEW,
+        Body::from(serde_json::to_vec(&request).expect("preview request")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let CommitPreview::Ready {
+        candidates,
+        fingerprint,
+        ..
+    } = serde_json::from_slice(&bytes).expect("commit preview")
+    else {
+        panic!("both candidates have their bytes");
+    };
+    assert_eq!(
+        candidates.iter().map(|tree| tree.kind).collect::<Vec<_>>(),
+        [CommitCandidateKind::Staged, CommitCandidateKind::Revision],
+    );
+    for (candidate, blob) in candidates.into_iter().zip(blobs) {
+        assert_eq!(candidate.multibuild, Some(blob));
+        assert_eq!(candidate.link, None);
+        assert_eq!(candidate.aggregate, None);
+    }
+    let changed = CommitRequest {
+        request_id: Some(42),
+        ..request.clone()
+    };
+    let body = |req: &CommitRequest| Body::from(serde_json::to_vec(req).expect("commit request"));
+    let (status, _) = send_with_plan(
+        &app,
+        "POST",
+        COMMIT,
+        body(&changed),
+        Some(fingerprint.as_str()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    {
+        let mut conn = fixture.db().pool().acquire().await.expect("read state");
+        assert_eq!(
+            PgSources.get_upload(&mut conn, package).await.unwrap(),
+            Some(staged)
+        );
+        assert!(
+            PgSources
+                .history(&mut conn, package)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+    let (status, bytes) = send_with_plan(
+        &app,
+        "POST",
+        COMMIT,
+        body(&request),
+        Some(fingerprint.as_str()),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let committed: CommitResponse = serde_json::from_slice(&bytes).expect("commit result");
+    assert!(matches!(
+        committed,
+        CommitResponse::Committed { revision: Some(rev), .. } if rev == Rev::new(2)
+    ));
+    fixture.close().await;
+}
 
 #[tokio::test]
 async fn validation_does_not_trust_files_present_only_in_the_upload_tree() {
@@ -448,27 +571,37 @@ async fn post(app: &Router, request: &CommitRequest) -> (StatusCode, Bytes) {
 }
 
 async fn send(app: &Router, method: &str, path: &str, body: Body) -> (StatusCode, Bytes) {
+    send_with_plan(app, method, path, body, None).await
+}
+
+async fn send_with_plan(
+    app: &Router,
+    method: &str,
+    path: &str,
+    body: Body,
+    plan: Option<&str>,
+) -> (StatusCode, Bytes) {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(
+            "authorization",
+            format!("Bearer {}", support::SERVICE_TOKEN),
+        )
+        .header(
+            "content-type",
+            if method == "POST" {
+                "application/json"
+            } else {
+                "application/octet-stream"
+            },
+        );
+    if let Some(plan) = plan {
+        request = request.header(OBSR_SERVICE_PLAN, plan);
+    }
     let response = app
         .clone()
-        .oneshot(
-            Request::builder()
-                .method(method)
-                .uri(path)
-                .header(
-                    "authorization",
-                    format!("Bearer {}", support::SERVICE_TOKEN),
-                )
-                .header(
-                    "content-type",
-                    if method == "POST" {
-                        "application/json"
-                    } else {
-                        "application/octet-stream"
-                    },
-                )
-                .body(body)
-                .expect("test request"),
-        )
+        .oneshot(request.body(body).expect("test request"))
         .await
         .expect("serve test request");
     let status = response.status();

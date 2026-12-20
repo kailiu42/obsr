@@ -3,7 +3,7 @@ use std::fmt;
 use std::io;
 use std::time::Duration;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures_util::TryStream;
 use obsr_model::types::{
     Attempt, FileName, JobId, Md5, MultibuildName, PackageName, ProjectName, Prp, Prpa, Sha256,
@@ -14,6 +14,7 @@ use reqwest::header;
 use reqwest::{Body, Method, RequestBuilder, Response, StatusCode};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use sha2::{Digest as _, Sha256 as Sha256Hasher};
 use thiserror::Error;
 use url::Url;
 
@@ -37,6 +38,8 @@ pub use runner::RunnerClient;
 
 // Error documents, shard descriptions, and blob upload metadata have a smaller limit.
 const MAX_RESPONSE_JSON_BYTES: usize = 8 * 1024;
+// Matches the largest control source storage expands (`_link`).
+const MAX_COMMIT_CONTROL_BYTES: usize = 64 * 1024 * 1024;
 // A single architecture directory can contain hundreds of thousands of RPMs.
 const MAX_PUBLISHED_LIST_BYTES: usize = 64 * 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -86,6 +89,17 @@ pub enum ClientError {
 impl From<reqwest::Error> for ClientError {
     fn from(error: reqwest::Error) -> Self {
         Self::Transport(error.without_url())
+    }
+}
+
+impl ClientError {
+    /// Restores a command failure returned inside a successful authorization preview.
+    pub fn from_command_failure(status: u16, body: ErrorBody) -> Self {
+        Self::Http(HttpError {
+            status: StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            body: Some(body),
+            content_range: None,
+        })
     }
 }
 
@@ -262,7 +276,7 @@ impl StorageClient {
             .await
     }
 
-    /// Resolves authorization targets for an ordinary numbered commit before mutation.
+    /// Resolves authorization targets and candidate trees before an ordinary source write.
     ///
     /// # Errors
     /// Returns a routing, transport, status or metadata error.
@@ -301,6 +315,45 @@ impl StorageClient {
             Some(fingerprint),
         )
         .await
+    }
+
+    /// Reads and verifies a control object from a commit candidate, without consulting HEAD.
+    ///
+    /// Returns `None` if the downloaded bytes do not match the candidate's strong digest
+    /// and size. The caller supplies the address from its candidate preview.
+    ///
+    /// # Errors
+    /// Returns a routing, transport or status error, or rejects oversized controls.
+    pub async fn read_commit_blob(
+        &self,
+        project: &ProjectName,
+        package: &PackageName,
+        name: &FileName,
+        blob: &BlobInfo,
+    ) -> Result<Option<Bytes>, ClientError> {
+        let length = usize::try_from(blob.size)
+            .ok()
+            .filter(|&size| size <= MAX_COMMIT_CONTROL_BYTES)
+            .ok_or(ClientError::MetadataTooLarge)?;
+        let mut response = self
+            .get_source_blob(project, package, &blob.md5, name, None)
+            .await?;
+        let mut bytes = BytesMut::new();
+        let mut hash = Sha256Hasher::new();
+        while let Some(chunk) = response.chunk().await? {
+            if chunk.len() > length - bytes.len() {
+                return Ok(None);
+            }
+            hash.update(&chunk);
+            bytes.extend_from_slice(&chunk);
+        }
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let matches_digest = hash
+            .finalize()
+            .iter()
+            .flat_map(|&byte| [HEX[usize::from(byte >> 4)], HEX[usize::from(byte & 0x0f)]])
+            .eq(blob.sha256.as_str().bytes());
+        Ok((bytes.len() == length && matches_digest).then(|| bytes.freeze()))
     }
 
     /// Discovers the service plan snapshot and ordered resources requiring authorization.

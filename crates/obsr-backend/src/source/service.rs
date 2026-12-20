@@ -13,18 +13,19 @@ use obsr_model::types::{FileName, Login, PackageName, ProjectName, Rev};
 use obsr_model::xml::directory::{DirectoryEntry, DirectoryItem};
 use obsr_model::xml::revision::Revision;
 use obsr_model::xml::{Directory, RevisionList, services as service_xml};
-use obsr_storage_client::StorageClient;
 use obsr_storage_client::v1::collaboration::Mutation;
 use obsr_storage_client::v1::{
     CommitEntry as WireEntry, CommitFiles, CommitPreview, CommitTarget as WireTarget,
-    PackageCommitRequest as CommitRequest, PackageCommitResponse as CommitResponse,
+    PackageCommitRequest as CommitRequest, PackageCommitResponse as CommitResponse, ServiceTarget,
 };
+use obsr_storage_client::{ClientError, StorageClient};
 
 use super::{
-    BlobInfo, BlobRead, ByteRange, CommitOptions, CommitTarget, DeleteOptions, FileDownload,
-    FileListCommit, FileUpload, MetaRenderer, MetaUpdate, ReadOptions, ServiceAccess,
-    SourceErrorKind, SourceFuture, SourceService, SourceServiceError, SourceStream, UploadFile,
-    UploadTarget, build_error, collaboration, deletion, listing, metadata, release, services,
+    BlobInfo, BlobRead, ByteRange, CommitAccess, CommitCandidate, CommitOptions, CommitTarget,
+    DeleteOptions, FileDownload, FileListCommit, FileUpload, MetaRenderer, MetaUpdate, ReadOptions,
+    ServiceAccess, SourceErrorKind, SourceFuture, SourceService, SourceServiceError, SourceStream,
+    UploadFile, UploadTarget, build_error, collaboration, deletion, listing, metadata, release,
+    services,
 };
 use crate::backend::service_storage_client;
 
@@ -34,6 +35,21 @@ pub struct BackendSourceService {
     db: Db,
     storage: StorageClient,
     service_wakeups: services::WaitBus,
+}
+
+#[derive(Clone, Copy)]
+struct CommitGates<'a> {
+    services: Option<&'a dyn ServiceAccess>,
+    policy: Option<&'a dyn CommitAccess>,
+}
+
+impl<'a> From<Option<&'a dyn ServiceAccess>> for CommitGates<'a> {
+    fn from(access: Option<&'a dyn ServiceAccess>) -> Self {
+        Self {
+            services: access,
+            policy: access.and_then(ServiceAccess::commit_policy),
+        }
+    }
 }
 
 impl BackendSourceService {
@@ -67,33 +83,14 @@ impl BackendSourceService {
         request: CommitRequest,
         access: Option<&dyn ServiceAccess>,
     ) -> Result<Directory, SourceServiceError> {
-        let response = match access {
-            Some(access) if request.target == WireTarget::Revision => {
-                match self
-                    .storage
-                    .preview_commit(project, package, &request)
-                    .await
-                    .map_err(services::command_error)?
-                {
-                    CommitPreview::Ready {
-                        authorization,
-                        fingerprint,
-                    } => {
-                        services::authorize(&authorization, access).await?;
-                        self.storage
-                            .commit_authorized(project, package, &request, &fingerprint)
-                            .await
-                            .map_err(services::command_error)?
-                    }
-                    CommitPreview::Missing { entries } => CommitResponse::Missing { entries },
-                }
-            }
-            _ => self
-                .storage
-                .commit_package(project, package, &request)
-                .await
-                .map_err(services::command_error)?,
-        };
+        let gates = CommitGates::from(access);
+        let (response, pinned) = self
+            .submit_commit(project, package, &request, gates)
+            .await?;
+        let view = pinned.map_or(
+            listing::CommittedView::Legacy,
+            listing::CommittedView::Pinned,
+        );
         match response {
             CommitResponse::Committed { revision, srcmd5 } => {
                 listing::committed_listing(
@@ -103,6 +100,7 @@ impl BackendSourceService {
                     package,
                     revision,
                     &srcmd5,
+                    view,
                 )
                 .await
             }
@@ -125,6 +123,83 @@ impl BackendSourceService {
             CommitResponse::UploadDeleted => Err(SourceServiceError::internal(
                 "storage cleared an upload in response to a commit",
             )),
+        }
+    }
+
+    async fn submit_commit(
+        &self,
+        project: &ProjectName,
+        package: &PackageName,
+        request: &CommitRequest,
+        gates: CommitGates<'_>,
+    ) -> Result<(CommitResponse, Option<i64>), SourceServiceError> {
+        if gates.services.is_none() && !matches!(request.files, CommitFiles::DeleteUpload) {
+            return self
+                .storage
+                .commit_package(project, package, request)
+                .await
+                .map(|response| (response, None))
+                .map_err(services::command_error);
+        }
+        match self
+            .storage
+            .preview_commit(project, package, request)
+            .await
+            .map_err(services::command_error)?
+        {
+            CommitPreview::Missing {
+                entries,
+                observations,
+            } => {
+                gates
+                    .authorize_dependencies(project, package, &[], observations)
+                    .await?;
+                Ok((CommitResponse::Missing { entries }, None))
+            }
+            CommitPreview::Blocked {
+                authorization,
+                observations,
+                http_status,
+                error,
+            } => {
+                gates
+                    .authorize_dependencies(project, package, &authorization, observations)
+                    .await?;
+                Err(services::command_error(ClientError::from_command_failure(
+                    http_status,
+                    error,
+                )))
+            }
+            CommitPreview::Ready {
+                package_id,
+                authorization,
+                observations,
+                candidates,
+                fingerprint,
+            } => {
+                gates
+                    .authorize_dependencies(project, package, &authorization, observations)
+                    .await?;
+                if let Some(policy) = gates.policy {
+                    for proposed in &candidates {
+                        policy
+                            .validate_candidate(&CommitCandidate {
+                                storage: &self.storage,
+                                project,
+                                package,
+                                package_id,
+                                proposed,
+                            })
+                            .await?;
+                    }
+                }
+                let response = self
+                    .storage
+                    .commit_authorized(project, package, request, &fingerprint)
+                    .await
+                    .map_err(services::command_error)?;
+                Ok((response, gates.policy.map(|_| package_id)))
+            }
         }
     }
 
@@ -166,7 +241,7 @@ impl BackendSourceService {
             put: vec![WireEntry {
                 name: request.name.clone(),
                 md5: blob.md5.clone(),
-                hash: None,
+                hash: Some(format!("sha256:{}", blob.sha256)),
             }],
             delete: Vec::new(),
         };
@@ -247,6 +322,66 @@ impl BackendSourceService {
             access,
         )
         .await
+    }
+
+    async fn delete_upload_with_access(
+        &self,
+        project: &ProjectName,
+        package: &PackageName,
+        options: CommitOptions<'_>,
+        access: Option<&dyn ServiceAccess>,
+    ) -> Result<(), SourceServiceError> {
+        options.deferred.check()?;
+        let request = commit_request(CommitFiles::DeleteUpload, CommitTarget::Revision, options);
+        let gates = CommitGates::from(access);
+        if access.is_some() && gates.policy.is_none() {
+            return Err(SourceServiceError::new(
+                SourceErrorKind::Forbidden,
+                "source_access_no_permission",
+                "discarding an observed upload requires a commit policy",
+            ));
+        }
+        match self
+            .submit_commit(project, package, &request, gates)
+            .await?
+            .0
+        {
+            CommitResponse::UploadDeleted => Ok(()),
+            _ => Err(SourceServiceError::internal(
+                "unexpected deleteuploadrev response",
+            )),
+        }
+    }
+}
+
+impl CommitGates<'_> {
+    async fn authorize_dependencies(
+        &self,
+        project: &ProjectName,
+        package: &PackageName,
+        services: &[ServiceTarget],
+        observations: Vec<obsr_storage_client::v1::collaboration::ReadObservation>,
+    ) -> Result<(), SourceServiceError> {
+        let Some(access) = self.services else {
+            return Ok(());
+        };
+        services::authorize(services, access).await?;
+        for observation in observations {
+            if let Some(strict) = self.policy {
+                strict.check_dependency(&observation.into()).await?;
+            } else if (observation.project != *project
+                || observation
+                    .package
+                    .as_ref()
+                    .is_some_and(|name| name != package))
+                && !services.iter().any(|known| {
+                    known.project == observation.project && known.package == observation.package
+                })
+            {
+                access.check_observed(&observation.into()).await?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -777,21 +912,17 @@ impl SourceService for BackendSourceService {
         package: &'a PackageName,
         options: CommitOptions<'a>,
     ) -> SourceFuture<'a, ()> {
-        Box::pin(async move {
-            options.deferred.check()?;
-            let request =
-                commit_request(CommitFiles::DeleteUpload, CommitTarget::Revision, options);
-            match self
-                .storage
-                .commit_package(project, package, &request)
-                .await?
-            {
-                CommitResponse::UploadDeleted => Ok(()),
-                _ => Err(SourceServiceError::internal(
-                    "unexpected deleteuploadrev response",
-                )),
-            }
-        })
+        Box::pin(self.delete_upload_with_access(project, package, options, None))
+    }
+
+    fn delete_upload_authorized<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        package: &'a PackageName,
+        options: CommitOptions<'a>,
+        access: &'a dyn ServiceAccess,
+    ) -> SourceFuture<'a, ()> {
+        Box::pin(self.delete_upload_with_access(project, package, options, Some(access)))
     }
 }
 

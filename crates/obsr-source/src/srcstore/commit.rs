@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
+use std::io;
 use std::sync::Arc;
 
 use axum::Json;
@@ -25,21 +26,23 @@ use obsr_model::types::{
 use obsr_storage_client::server::auth::ServiceCaller;
 use obsr_storage_client::server::response::ApiError;
 use obsr_storage_client::v1::{
-    CommitEntry, CommitFiles, CommitPreview, CommitTarget, ExpandRequest, OBSR_SERVICE_PLAN,
-    PackageCommitRequest as CommitRequest, PackageCommitResponse as CommitResponse,
+    CommitCandidate, CommitCandidateKind, CommitEntry, CommitFiles, CommitPreview, CommitTarget,
+    ExpandRequest, OBSR_SERVICE_PLAN, PackageCommitRequest as CommitRequest,
+    PackageCommitResponse as CommitResponse, ServiceTarget,
 };
 use sha2::Sha256;
 use sqlx::{PgConnection, PgTransaction};
 
-use super::SrcstoreState;
-use super::expand::{expand_service_draft, expand_tree, expand_unregistered_draft};
+use super::expand::{self, expand_service_draft, expand_tree, expand_unregistered_draft};
 use super::multibuild;
-use super::plan::{self, Scan};
+use super::plan::{self, LockInputs, Scan};
 use super::routes::{PackagePath, blob_path, invalid_path, lower_hex, store_error};
 use super::state::{database_error, not_found};
+use super::{SrcstoreState, authorization, snapshot};
 use crate::commitinfo::{self, CommitInfo};
 use crate::manifest::{mark_service_tree, tree_digest};
 use crate::revision::next_vrev;
+use obsr_storage_client::v1::collaboration::ReadObservation;
 use obsr_storage_client::v1::collaboration::{SourceMutation, SourcePackage};
 
 #[cfg(test)]
@@ -101,21 +104,42 @@ pub(super) async fn preview(
     let listed = change.validate()?;
     let mut conn = state.db().pool().acquire().await.map_err(database_error)?;
     let (project_id, package_id) = change.target(&mut conn).await?;
-    match change.draft(project_id, package_id, listed, conn).await? {
-        Err(CommitResponse::Missing { entries }) => Ok(Json(CommitPreview::Missing { entries })),
-        Err(_) => unreachable!("draft only negotiates missing files"),
-        Ok(draft) => {
-            let prepared = draft.prepared.as_ref().expect("numbered commit");
-            let authorization = prepared
-                .services()
-                .flat_map(|service| service.scan.authorization().iter().cloned())
-                .collect();
-            Ok(Json(CommitPreview::Ready {
-                authorization,
-                fingerprint: draft.fingerprint(package_id, prepared)?,
-            }))
+    let mut approval = Approval::default();
+    let result = change
+        .draft(project_id, package_id, listed, conn, &mut approval)
+        .await;
+    Ok(Json(match result {
+        Ok(Err(CommitResponse::Missing { entries })) => CommitPreview::Missing {
+            entries,
+            observations: if approval.validation_used_expansion {
+                approval.take_observations()
+            } else {
+                Vec::new()
+            },
+        },
+        Ok(Err(_)) => unreachable!("draft only negotiates missing files"),
+        Ok(Ok(draft)) => {
+            let fingerprint = change.fingerprint(project_id, package_id, &draft, &approval)?;
+            let observations = approval.take_observations();
+            CommitPreview::Ready {
+                package_id,
+                authorization: approval.authorization,
+                observations,
+                candidates: approval.candidates,
+                fingerprint,
+            }
         }
-    }
+        Err(error) => {
+            let (status, error) = error.into_parts();
+            let observations = approval.take_observations();
+            CommitPreview::Blocked {
+                authorization: approval.authorization,
+                observations,
+                http_status: status.as_u16(),
+                error,
+            }
+        }
+    }))
 }
 
 enum Authorization {
@@ -155,12 +179,14 @@ struct LinkedInput {
     mark: ServiceMark,
     digest: SrcMd5,
     expanded: Option<SrcMd5>,
+    files: Option<Vec<TreeEntry>>,
 }
 
 struct Snapshot {
     old: Vec<TreeEntry>,
     staged: Vec<TreeEntry>,
     config: Option<String>,
+    config_rev: Option<Rev>,
 }
 
 struct Draft {
@@ -172,6 +198,45 @@ struct Draft {
     prepared: Option<Prepared>,
     expansion: Option<Expansion>,
     guard: Option<Arc<ServiceSeed>>,
+    config_rev: Option<Rev>,
+    approval: Option<Approval>,
+}
+
+#[derive(Default)]
+struct Approval {
+    guards: snapshot::Guards,
+    candidates: Vec<CommitCandidate>,
+    authorization: Vec<ServiceTarget>,
+    service_observations: Vec<ReadObservation>,
+    validation_used_expansion: bool,
+}
+
+impl Approval {
+    fn take_observations(&mut self) -> Vec<ReadObservation> {
+        let mut observations = Vec::new();
+        self.guards.read_observations(&mut observations);
+        observations.append(&mut self.service_observations);
+        observations
+    }
+
+    fn note_services(&mut self, scan: &Scan) {
+        for target in scan.authorization() {
+            if !self.authorization.contains(target) {
+                self.authorization.push(target.clone());
+            }
+        }
+        scan.read_observations(&mut self.service_observations);
+    }
+
+    fn locks(&self) -> LockInputs {
+        LockInputs {
+            project_ids: self.guards.project_ids().collect(),
+            package_ids: self.guards.package_ids().collect(),
+            missing_projects: self.guards.missing_projects().cloned().collect(),
+            // Fence root metadata (even for a single-project commit) and missing package rows.
+            exclusive_project: true,
+        }
+    }
 }
 
 // A broken link was still attempted: its replacement is allowed without a floor.
@@ -236,34 +301,6 @@ fn verdict(
 }
 
 impl Draft {
-    // Bind each candidate independently, even when both use the same service
-    // controls. Exclude the timestamp-derived mark, which is assigned at commit.
-    fn fingerprint(&self, package_id: i64, prepared: &Prepared) -> Result<Fingerprint, ApiError> {
-        let mut hash = Sha256::new();
-        hash.update(
-            serde_json::to_vec(&(package_id, &self.head, &self.upload)).map_err(database_error)?,
-        );
-        let candidates = prepared
-            .staged
-            .as_ref()
-            .map(|(seed, entries)| (seed, entries))
-            .into_iter()
-            .chain([(&prepared.current, &self.entries)]);
-        for (seed, entries) in candidates {
-            let service = seed.service.as_ref().expect("numbered revision has a scan");
-            hash.update(service.scan.fingerprint(Some(package_id), None)?.as_str());
-            for entry in entries {
-                if let TreeEntry::File { name, sha256, .. } = entry {
-                    hash.update((name.as_str().len() as u64).to_be_bytes());
-                    hash.update(name.as_str());
-                    hash.update(sha256.as_str());
-                }
-            }
-            hash.update(0u64.to_be_bytes());
-        }
-        Ok(lower_hex(&hash.finalize()).try_into().expect("SHA-256 hex"))
-    }
-
     fn rev(&self) -> Option<Rev> {
         self.head.as_ref().map(|(rev, _)| *rev)
     }
@@ -282,17 +319,90 @@ fn has_link(tree: &[TreeEntry]) -> bool {
 }
 
 impl Commit<'_> {
+    fn fingerprint(
+        &self,
+        project_id: i64,
+        package_id: i64,
+        draft: &Draft,
+        approval: &Approval,
+    ) -> Result<Fingerprint, ApiError> {
+        struct DigestWriter<'a>(&'a mut Sha256);
+        impl io::Write for DigestWriter<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.update(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut hash = Sha256::new();
+        serde_json::to_writer(
+            DigestWriter(&mut hash),
+            &(
+                self.project,
+                self.package,
+                &self.request,
+                project_id,
+                package_id,
+                &draft.head,
+                &draft.upload,
+                draft.config_rev,
+                draft
+                    .expansion
+                    .as_ref()
+                    .and_then(|expansion| expansion.floor.as_ref()),
+                &approval.candidates,
+            ),
+        )
+        .map_err(database_error)?;
+        hash.update(approval.guards.fingerprint()?.as_str());
+        if let Some(prepared) = &draft.prepared {
+            for service in prepared.services() {
+                hash.update(service.scan.fingerprint(Some(package_id), None)?.as_str());
+            }
+        }
+        let staged = draft
+            .prepared
+            .as_ref()
+            .and_then(|prepared| prepared.staged.as_ref());
+        for entries in staged
+            .into_iter()
+            .map(|(_, entries)| entries)
+            .chain([&draft.entries])
+        {
+            for entry in entries {
+                // The service mark is assigned at apply and is not a candidate file.
+                if let TreeEntry::File {
+                    name,
+                    md5,
+                    sha256,
+                    size,
+                } = entry
+                {
+                    hash.update((name.as_str().len() as u64).to_be_bytes());
+                    hash.update(name.as_str());
+                    hash.update(md5.as_str());
+                    hash.update(sha256.as_str());
+                    hash.update(size.to_be_bytes());
+                }
+            }
+            hash.update(0u64.to_be_bytes());
+        }
+        Ok(lower_hex(&hash.finalize()).try_into().expect("SHA-256 hex"))
+    }
+
     fn validate(&self) -> Result<&[CommitEntry], ApiError> {
         if !matches!(self.authorization, Authorization::Local)
-            && (self.request.target != CommitTarget::Revision
-                || !matches!(
-                    self.request.files,
-                    CommitFiles::Full(_) | CommitFiles::Delta { .. } | CommitFiles::Upload
-                ))
+            && matches!(
+                self.request.files,
+                CommitFiles::RerunServices { .. } | CommitFiles::MergeServices { .. }
+            )
         {
             return Err(bad_request(
                 "invalid_commit",
-                "expected an ordinary numbered commit",
+                "expected an ordinary source commit",
             ));
         }
         let (listed, removed) = match &self.request.files {
@@ -347,19 +457,53 @@ impl Commit<'_> {
         let listed = self.validate()?;
         let pool = self.state.db().pool();
         let mut conn = pool.acquire().await.map_err(database_error)?;
-        let (project_id, package_id) = self.target(&mut conn).await?;
+        let (project_id, package_id) = self
+            .target(&mut conn)
+            .await
+            .map_err(|err| self.checked_error(err))?;
         // Retry against the same package identity, even if its name is reused.
         let mut attempt = 1;
         loop {
-            let draft = match self.draft(project_id, package_id, listed, conn).await? {
+            let mut approval = Approval::default();
+            let mut draft = match self
+                .draft(project_id, package_id, listed, conn, &mut approval)
+                .await
+                .map_err(|err| self.checked_error(err))?
+            {
                 Ok(draft) => draft,
+                Err(_) if matches!(self.authorization, Authorization::Checked(_)) => {
+                    return Err(stale_service_plan());
+                }
                 Err(missing) => return Ok(missing),
             };
+            if let Authorization::Checked(expected) = &self.authorization {
+                if self.fingerprint(project_id, package_id, &draft, &approval)? != *expected {
+                    return Err(stale_service_plan());
+                }
+                draft.approval = Some(approval);
+                return self
+                    .apply(project_id, package_id, draft, attempt)
+                    .await?
+                    .ok_or_else(stale_service_plan);
+            }
             if let Some(response) = self.apply(project_id, package_id, draft, attempt).await? {
                 return Ok(response);
             }
             attempt += 1;
             conn = pool.acquire().await.map_err(database_error)?;
+        }
+    }
+
+    fn checked_error(&self, error: ApiError) -> ApiError {
+        if matches!(self.authorization, Authorization::Checked(_)) {
+            let (status, body) = error.into_parts();
+            if status.is_client_error() && status != StatusCode::MISDIRECTED_REQUEST {
+                stale_service_plan()
+            } else {
+                ApiError::new(status, body.error, body.message)
+            }
+        } else {
+            error
         }
     }
 
@@ -369,12 +513,26 @@ impl Commit<'_> {
         package_id: i64,
         listed: &[CommitEntry],
         mut conn: sqlx::pool::PoolConnection<sqlx::Postgres>,
+        approval: &mut Approval,
     ) -> Result<Result<Draft, CommitResponse>, ApiError> {
         // Read and hash blobs without holding a package row lock or a pool connection.
         // The previous tree is also used to validate an already-present file without a SHA.
         let revision = self.request.target == CommitTarget::Revision
             && !matches!(self.request.files, CommitFiles::DeleteUpload);
-        let (head, upload) = if listed.is_empty() && !revision {
+        let authorized = !matches!(self.authorization, Authorization::Local);
+        if authorized {
+            let id = snapshot::lookup_package_exact(
+                &mut conn,
+                self.project,
+                self.package,
+                &mut approval.guards,
+            )
+            .await?;
+            if id != Some(package_id) {
+                return Err(stale_service_plan());
+            }
+        }
+        let (head, upload) = if listed.is_empty() && !revision && !authorized {
             (None, None)
         } else {
             let head = PgSources
@@ -383,7 +541,7 @@ impl Commit<'_> {
                 .map_err(source_error)?;
             // withvalidate trusts checked-in sources (including an expanded link), not the
             // upload tree. Otherwise the upload tree can supply already-registered digests.
-            let upload = if self.request.validate && !revision {
+            let upload = if self.request.validate && !revision && !authorized {
                 None
             } else {
                 PgSources
@@ -393,6 +551,19 @@ impl Commit<'_> {
             };
             (head, upload)
         };
+        if authorized {
+            let input = snapshot::RevisionInput {
+                srcmd5: Some(upload.clone().unwrap_or_else(|| {
+                    head.as_ref()
+                        .map_or_else(|| tree_digest(&[]), |row| row.srcmd5.clone())
+                })),
+                revision: head.clone(),
+                upload: upload.clone(),
+            };
+            approval
+                .guards
+                .revision(package_id, &snapshot::Selection::Upload, &input);
+        }
         let head = head.map(|rev| (rev.rev, rev.srcmd5));
         if matches!(
             self.request.files,
@@ -417,7 +588,13 @@ impl Commit<'_> {
         let link = head_digest.filter(|_| has_link(&snapshot.old));
         let validating = self.request.validate && !listed.is_empty();
         let mut expansion = if let Some(digest) = link.filter(|_| validating) {
-            Some(self.expanded_entries(package_id, digest).await?)
+            Some(if authorized {
+                approval.validation_used_expansion = true;
+                self.observed_expansion(digest, &mut approval.guards, true)
+                    .await?
+            } else {
+                self.expanded_entries(package_id, digest).await?
+            })
         } else {
             None
         };
@@ -446,20 +623,28 @@ impl Commit<'_> {
         if !missing.is_empty() {
             return Ok(Err(CommitResponse::Missing { entries: missing }));
         }
-        if !revision {
+        if revision || authorized {
+            self.check_expected(head.as_ref().map(|(rev, _)| *rev))?;
+        }
+        if !revision && !authorized {
             multibuild::validate_tree(self.state, self.package, &puts).await?;
         }
 
         let mut guard = None;
+        let config_rev = snapshot.config_rev;
         let (entries, prepared) = if revision {
-            self.check_expected(head.as_ref().map(|(rev, _)| *rev))?;
             if self.isolates_upload() && upload.is_some() {
                 return Err(upload_pending());
             }
             if matches!(self.request.files, CommitFiles::MergeServices { .. }) {
                 guard = Some(
-                    self.service_seed(package_id, &mut snapshot.old, ServicePreparation::Guard)
-                        .await?,
+                    self.service_seed(
+                        package_id,
+                        &mut snapshot.old,
+                        ServicePreparation::Guard,
+                        None,
+                    )
+                    .await?,
                 );
             }
             let (mut entries, mut prepared) = self.prepare(snapshot, upload.as_ref(), puts).await?;
@@ -479,6 +664,7 @@ impl Commit<'_> {
                         package_id,
                         staged_entries,
                         ServicePreparation::Revision(previous),
+                        authorized.then_some((&mut *approval, CommitCandidateKind::Staged)),
                     )
                     .await?,
                 );
@@ -488,14 +674,27 @@ impl Commit<'_> {
                 .staged
                 .as_ref()
                 .and_then(|(staged, _)| staged.service.as_ref())
-                .filter(|staged| staged.reusable_for(&entries))
-            {
-                Some(staged) => Some(Arc::clone(staged)),
+                .filter(|staged| {
+                    (!authorized || !has_link(&entries)) && staged.reusable_for(&entries)
+                }) {
+                Some(staged) => {
+                    if authorized {
+                        self.observe_candidate(
+                            &entries,
+                            CommitCandidateKind::Revision,
+                            false,
+                            approval,
+                        )
+                        .await?;
+                    }
+                    Some(Arc::clone(staged))
+                }
                 None => Some(
                     self.service_seed(
                         package_id,
                         &mut entries,
                         ServicePreparation::Revision(current_previous),
+                        authorized.then_some((&mut *approval, CommitCandidateKind::Revision)),
                     )
                     .await?,
                 ),
@@ -507,9 +706,26 @@ impl Commit<'_> {
                 && !prepared.first().has_link
                 && expansion.is_none()
             {
-                expansion = Some(self.floor_expansion(digest).await);
+                expansion = Some(if authorized {
+                    self.observed_expansion(digest, &mut approval.guards, false)
+                        .await?
+                } else {
+                    self.floor_expansion(digest).await
+                });
             }
             (entries, Some(prepared))
+        } else if authorized && !matches!(self.request.files, CommitFiles::DeleteUpload) {
+            let base = if upload.is_some() {
+                snapshot.staged
+            } else {
+                snapshot.old
+            };
+            let mut entries = compose_entries(&self.request.files, base, puts)?;
+            entries.sort_unstable_by(|a, b| a.name().cmp(b.name()));
+            multibuild::validate_tree(self.state, self.package, &entries).await?;
+            self.observe_candidate(&entries, CommitCandidateKind::Upload, false, approval)
+                .await?;
+            (entries, None)
         } else {
             (puts, None)
         };
@@ -522,6 +738,8 @@ impl Commit<'_> {
             expansion,
             head_bound: validating || !matches!(self.request.files, CommitFiles::Full(_)),
             guard,
+            config_rev,
+            approval: None,
         }))
     }
 
@@ -530,6 +748,7 @@ impl Commit<'_> {
         package_id: i64,
         entries: &mut Vec<TreeEntry>,
         preparation: ServicePreparation,
+        approval: Option<(&mut Approval, CommitCandidateKind)>,
     ) -> Result<Arc<ServiceSeed>, ApiError> {
         let mut conn = self
             .state
@@ -538,15 +757,58 @@ impl Commit<'_> {
             .acquire()
             .await
             .map_err(database_error)?;
-        let scan =
-            Scan::package(self.state, &mut conn, self.project, self.package, entries).await?;
+        let mut scan = Scan::default();
+        let result = scan
+            .observe_package(self.state, &mut conn, self.project, self.package, entries)
+            .await;
+        let mut approval = approval;
+        if let Some((approval, _)) = &mut approval {
+            // A failing scan may already have read a protected input.
+            if matches!(self.authorization, Authorization::Preview) {
+                approval.note_services(&scan);
+            }
+            approval
+                .guards
+                .observe_authorization(&mut conn, scan.authorization())
+                .await?;
+        }
+        result?;
         drop(conn);
         let active = matches!(preparation, ServicePreparation::Revision(_))
             && scan.selects_server_steps(self.state)?;
-        let linked = if let ServicePreparation::Revision(previous) = preparation
+        let linked = if let Some((approval, kind)) = approval {
+            if let ServicePreparation::Revision(previous) = preparation
+                && active
+                && has_link(entries)
+                && matches!(self.authorization, Authorization::Checked(_))
+            {
+                let mark = mark_service_tree(
+                    self.project,
+                    self.package,
+                    time::OffsetDateTime::now_utc().unix_timestamp(),
+                    previous,
+                    entries,
+                );
+                let digest = tree_digest(entries);
+                let (expanded, files) = self
+                    .observe_candidate(entries, kind, true, approval)
+                    .await?
+                    .map_or((None, None), |(digest, files)| (Some(digest), Some(files)));
+                Some(LinkedInput {
+                    previous,
+                    mark,
+                    digest,
+                    expanded,
+                    files,
+                })
+            } else {
+                self.observe_candidate(entries, kind, false, approval)
+                    .await?;
+                None
+            }
+        } else if let ServicePreparation::Revision(previous) = preparation
             && active
             && has_link(entries)
-            && !matches!(self.authorization, Authorization::Preview)
         {
             let mark = mark_service_tree(
                 self.project,
@@ -571,6 +833,7 @@ impl Commit<'_> {
                 mark,
                 digest,
                 expanded,
+                files: None,
             })
         } else {
             None
@@ -583,6 +846,42 @@ impl Commit<'_> {
         }))
     }
 
+    async fn observe_candidate(
+        &self,
+        entries: &[TreeEntry],
+        kind: CommitCandidateKind,
+        materialize: bool,
+        approval: &mut Approval,
+    ) -> Result<Option<(SrcMd5, Vec<TreeEntry>)>, ApiError> {
+        let (hops, expanded) = if has_link(entries) {
+            let observed = expand::observe_draft(
+                self.state,
+                self.project,
+                self.package,
+                entries,
+                &mut approval.guards,
+                materialize,
+            )
+            .await?;
+            (observed.hops, observed.expanded)
+        } else {
+            (Vec::new(), None)
+        };
+        approval.candidates.push(
+            authorization::candidate(
+                self.state,
+                self.project,
+                self.package,
+                kind,
+                entries,
+                hops,
+                &mut approval.guards,
+            )
+            .await?,
+        );
+        Ok(expanded)
+    }
+
     async fn snapshot(
         &self,
         conn: &mut PgConnection,
@@ -591,6 +890,14 @@ impl Commit<'_> {
         head: Option<&SrcMd5>,
         upload: Option<&SrcMd5>,
     ) -> Result<Snapshot, ApiError> {
+        if matches!(self.request.files, CommitFiles::DeleteUpload) {
+            return Ok(Snapshot {
+                old: Vec::new(),
+                staged: Vec::new(),
+                config: None,
+                config_rev: None,
+            });
+        }
         let revision = self.request.target == CommitTarget::Revision
             && !matches!(self.request.files, CommitFiles::DeleteUpload);
         let old = if revision || self.request.validate || upload.is_none() {
@@ -604,14 +911,17 @@ impl Commit<'_> {
                 .get(conn, project_id, None)
                 .await
                 .map_err(database_error)?
-                .map(|config| config.content)
         } else {
             None
         };
+        let (config_rev, config) = config.map_or((None, None), |config| {
+            (Some(config.rev), Some(config.content))
+        });
         Ok(Snapshot {
             old,
             staged,
             config,
+            config_rev,
         })
     }
 
@@ -625,7 +935,12 @@ impl Commit<'_> {
     ) -> Result<Option<CommitResponse>, ApiError> {
         // On the last round a racing upload can change which tree is committed
         // first, even with the same link head. Reserve its floor before locking.
-        if attempt == FINAL_ROUND
+        let checked = matches!(self.authorization, Authorization::Checked(_));
+        if checked && draft.approval.is_none() {
+            return Err(stale_service_plan());
+        }
+        if !checked
+            && attempt == FINAL_ROUND
             && draft.head_is_link
             && draft.expansion.is_none()
             && let Some(digest) = draft.digest()
@@ -639,7 +954,36 @@ impl Commit<'_> {
             .begin()
             .await
             .map_err(database_error)?;
-        if let Some(prepared) = &draft.prepared
+        if let Some(approval) = &draft.approval {
+            let scans = draft
+                .prepared
+                .iter()
+                .flat_map(Prepared::services)
+                .map(|seed| &seed.scan);
+            if !Scan::lock_inputs(
+                &mut tx,
+                Some(project_id),
+                Some(package_id),
+                approval.locks(),
+                scans,
+            )
+            .await
+            .map_err(|err| self.checked_error(err))?
+                || !approval.guards.is_current(&mut tx).await?
+            {
+                return Err(stale_service_plan());
+            }
+            if draft.prepared.is_some()
+                && PgProjectConfigs
+                    .get(&mut tx, project_id, None)
+                    .await
+                    .map_err(database_error)?
+                    .map(|config| config.rev)
+                    != draft.config_rev
+            {
+                return Err(stale_service_plan());
+            }
+        } else if let Some(prepared) = &draft.prepared
             && !Scan::lock_projects(
                 &mut tx,
                 project_id,
@@ -656,8 +1000,19 @@ impl Commit<'_> {
         let mut head = PgSources
             .lock_for_commit(&mut tx, package_id)
             .await
-            .map_err(source_error)?;
+            .map_err(|err| self.checked_error(source_error(err)))?;
         let locked_head = head.as_ref().map(|rev| rev.rev);
+        let upload = PgSources
+            .get_upload(&mut tx, package_id)
+            .await
+            .map_err(source_error)?;
+        let digest = head.as_ref().map(|rev| &rev.srcmd5);
+        if checked
+            && (draft.head.as_ref().map(|(rev, digest)| (*rev, digest)) != locked_head.zip(digest)
+                || draft.upload != upload)
+        {
+            return Err(stale_service_plan());
+        }
         self.check_expected(locked_head)?;
         if matches!(self.request.files, CommitFiles::DeleteUpload) {
             PgSources
@@ -667,16 +1022,11 @@ impl Commit<'_> {
             tx.commit().await.map_err(database_error)?;
             return Ok(Some(CommitResponse::UploadDeleted));
         }
-        let upload = PgSources
-            .get_upload(&mut tx, package_id)
-            .await
-            .map_err(source_error)?;
         // An upload staged after drafting is a conflict, not a reason to rebase.
         if self.isolates_upload() && upload.is_some() {
             tx.rollback().await.map_err(database_error)?;
             return Err(upload_pending());
         }
-        let digest = head.as_ref().map(|rev| &rev.srcmd5);
         let mut floor = None;
         if let Some(prepared) = &draft.prepared {
             for service in prepared
@@ -688,30 +1038,27 @@ impl Commit<'_> {
                 }))
             {
                 if !service.scan.is_current(&mut tx).await? {
+                    if checked {
+                        return Err(stale_service_plan());
+                    }
                     return retry_service_plan(tx, attempt).await;
                 }
             }
             if let Some(guard) = &draft.guard {
                 self.check_service_guard(&mut tx, package_id, head.as_ref(), guard)
                     .await?;
-            } else if let Authorization::Checked(expected) = &self.authorization {
-                if draft.head.as_ref().map(|(rev, digest)| (*rev, digest))
-                    != locked_head.zip(digest)
-                    || draft.upload != upload
-                    || draft.fingerprint(package_id, prepared)? != *expected
-                {
-                    return Err(stale_service_plan());
-                }
-            } else if prepared.services().any(|seed| {
-                seed.active
-                    && seed.scan.authorization().iter().any(|target| {
-                        target.project != *self.project
-                            || target
-                                .package
-                                .as_ref()
-                                .is_some_and(|name| name != self.package)
-                    })
-            }) {
+            } else if !checked
+                && prepared.services().any(|seed| {
+                    seed.active
+                        && seed.scan.authorization().iter().any(|target| {
+                            target.project != *self.project
+                                || target
+                                    .package
+                                    .as_ref()
+                                    .is_some_and(|name| name != self.package)
+                        })
+                })
+            {
                 return Err(ApiError::new(
                     StatusCode::FORBIDDEN,
                     "service_authorization_required",
@@ -731,6 +1078,7 @@ impl Commit<'_> {
                 locked_is_link,
             ) {
                 Verdict::Write { floor: resolved } => floor = resolved,
+                Verdict::Stale(_) if checked => return Err(stale_service_plan()),
                 Verdict::Stale(reason) if attempt < FINAL_ROUND => {
                     tracing::debug!(attempt, reason, "retrying source commit");
                     tx.rollback().await.map_err(database_error)?;
@@ -769,6 +1117,9 @@ impl Commit<'_> {
                     .as_ref()
                     .is_some_and(|(staged, _)| !staged.matches_previous(locked_head))
             {
+                if checked {
+                    return Err(stale_service_plan());
+                }
                 return retry_service_plan(tx, attempt).await;
             }
         } else {
@@ -781,7 +1132,7 @@ impl Commit<'_> {
             let base = upload
                 .as_ref()
                 .or_else(|| head.as_ref().map(|rev| &rev.srcmd5));
-            if matches!(self.request.files, CommitFiles::Delta { .. }) {
+            if !checked && matches!(self.request.files, CommitFiles::Delta { .. }) {
                 draft.entries = compose_entries(
                     &self.request.files,
                     read_tree(&mut tx, package_id, base).await?,
@@ -957,6 +1308,7 @@ impl Commit<'_> {
             old,
             staged,
             config,
+            ..
         } = snapshot;
         let config = Arc::new(commitinfo::config(config).await?);
         // Only the first predecessor in an autocommit pair has a persisted
@@ -1009,6 +1361,24 @@ impl Commit<'_> {
                 .and_then(|r| r.vrev),
             entries: Vec::new(),
         }
+    }
+
+    async fn observed_expansion(
+        &self,
+        digest: &SrcMd5,
+        guards: &mut snapshot::Guards,
+        keep_entries: bool,
+    ) -> Result<Expansion, ApiError> {
+        let (response, mut entries) =
+            expand::expand_observed(self.state, self.project, self.package, digest, guards).await?;
+        if keep_entries {
+            entries.retain(|entry| matches!(entry, TreeEntry::File { .. }));
+            entries.sort_unstable_by(|a, b| a.name().cmp(b.name()));
+        }
+        Ok(Expansion {
+            floor: response.verifymd5.and(response.vrev),
+            entries: if keep_entries { entries } else { Vec::new() },
+        })
     }
 
     async fn expanded_entries(
@@ -1118,6 +1488,12 @@ impl Commit<'_> {
         let previous = head.map(|head| head.rev);
         let (srcmd5, mark) = if let Some(linked) = active.and_then(|seed| seed.linked.as_ref()) {
             // The same marked manifest was used to expand the draft's frozen input.
+            if let Some((digest, entries)) = linked.expanded.as_ref().zip(linked.files.as_deref()) {
+                PgSources
+                    .put_tree(tx, package_id, digest, entries)
+                    .await
+                    .map_err(source_error)?;
+            }
             (linked.digest.clone(), Some(linked.mark.clone()))
         } else if active.is_some() {
             let mark = mark_service_tree(
@@ -1312,6 +1688,7 @@ pub(super) async fn prepare_collaboration(
     package_id: Option<i64>,
     previous: Option<Rev>,
     mut entries: Vec<TreeEntry>,
+    read: &mut Vec<obsr_storage_client::v1::collaboration::ReadObservation>,
 ) -> Result<CollaborationCommit, ApiError> {
     entries.sort_unstable_by(|a, b| a.name().cmp(b.name()));
     let initial_digest = tree_digest(&entries);
@@ -1324,7 +1701,18 @@ pub(super) async fn prepare_collaboration(
     } else {
         None
     };
-    let scan = Scan::package(state, &mut conn, &target.project, &target.package, &entries).await?;
+    let mut scan = Scan::default();
+    let scan_result = scan
+        .observe_package(state, &mut conn, &target.project, &target.package, &entries)
+        .await;
+    scan.read_observations(read);
+    let mut expansion_guards = super::snapshot::Guards::default();
+    let authorization = expansion_guards
+        .observe_authorization(&mut conn, scan.authorization())
+        .await;
+    expansion_guards.read_observations(read);
+    authorization?;
+    scan_result?;
     drop(conn);
     let (config_rev, config) = config.map_or((None, None), |config| {
         (Some(config.rev), Some(config.content))
@@ -1334,7 +1722,6 @@ pub(super) async fn prepare_collaboration(
     let has_link = has_link(&entries);
     let info = commitinfo::probe(state, &target.package, &entries, &config).await?;
     let mut expanded = None;
-    let mut expansion_guards = super::snapshot::Guards::default();
     let linked = if has_link && active {
         let mark = mark_service_tree(
             &target.project,
@@ -1344,10 +1731,17 @@ pub(super) async fn prepare_collaboration(
             &mut entries,
         );
         let digest = tree_digest(&entries);
-        let (result, files, guards) =
-            expand_unregistered_draft(state, &target.project, &target.package, &digest, &entries)
-                .await?;
-        expansion_guards = guards;
+        let result = expand_unregistered_draft(
+            state,
+            &target.project,
+            &target.package,
+            &digest,
+            &entries,
+            &mut expansion_guards,
+        )
+        .await;
+        expansion_guards.read_observations(read);
+        let (result, files) = result?;
         let expanded_key = result.verifymd5.map(|_| result.xsrcmd5);
         if let Some(key) = &expanded_key {
             expanded = Some((key.clone(), files));
@@ -1357,14 +1751,11 @@ pub(super) async fn prepare_collaboration(
             mark,
             digest,
             expanded: expanded_key,
+            files: None,
         })
     } else {
         None
     };
-    let mut conn = state.db().pool().acquire().await.map_err(database_error)?;
-    expansion_guards
-        .observe_authorization(&mut conn, scan.authorization())
-        .await?;
     let service = ServiceSeed {
         scan,
         active,
@@ -1709,6 +2100,7 @@ mod tests {
                 package.id,
                 &[],
                 pool.acquire().await.expect("draft connection"),
+                &mut Approval::default(),
             )
             .await
             .expect("prepare an authorized rerun")
@@ -1785,6 +2177,8 @@ mod tests {
                 current: seed(false),
             }),
             guard: None,
+            config_rev: None,
+            approval: None,
         };
         let advanced = Rev::new(2);
         let no_floor = Verdict::Write { floor: None };

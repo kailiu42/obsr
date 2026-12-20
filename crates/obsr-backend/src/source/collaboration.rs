@@ -4,18 +4,17 @@ use obsr_db::pool::Db;
 use obsr_db::source::packages::{PackageRepository, PgPackages};
 use obsr_db::source::projects::{PgProjects, ProjectRepository};
 use obsr_db::storage::{PgStorageShards, ShardKind, StorageShardRepository};
-use obsr_model::types::{LinkRev, PackageName, ProjectName, Rev, RevSpec, SrcMd5};
+use obsr_model::types::{LinkRev, PackageName, ProjectName, Rev, RevSpec, Sha256, SrcMd5};
 use obsr_model::xml::revision::Revision;
 use obsr_storage_client::server::response::ApiError;
 use obsr_storage_client::v1::collaboration::{
     self as wire, DiffRequest, DiffResponse, GuardedMutation, Mutation, MutationResult,
     RenderedMetadata, SourceMutation,
 };
-use obsr_storage_client::{ShardId, StorageClient};
+use obsr_storage_client::{ClientError, ShardId, StorageClient};
 
 use super::{
     CommitOptions, MetaRenderer, ServiceAccess, SourceErrorKind, SourceFuture, SourceServiceError,
-    services,
 };
 
 /// Names of a base source package, not of a build flavor.
@@ -39,6 +38,51 @@ impl From<wire::SourcePackage> for SourcePackage {
         Self {
             project: value.project,
             package: value.package,
+        }
+    }
+}
+
+/// A lookup made during collaboration, scoped to the observed resource incarnation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadObservation {
+    pub project: ProjectName,
+    pub package: Option<PackageName>,
+    pub project_id: Option<i64>,
+    pub package_id: Option<i64>,
+    pub shard: Option<i64>,
+    pub selections: Vec<ReadSelection>,
+    /// Fingerprint of the metadata and permissions observed during selection.
+    pub metadata: Sha256,
+}
+
+/// A source or metadata selection and its resolved version, if present.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadSelection {
+    pub selector: String,
+    pub rev: Option<Rev>,
+    pub srcmd5: Option<SrcMd5>,
+    pub upload: Option<SrcMd5>,
+}
+
+impl From<wire::ReadObservation> for ReadObservation {
+    fn from(input: wire::ReadObservation) -> Self {
+        Self {
+            project: input.project,
+            package: input.package,
+            project_id: input.project_id,
+            package_id: input.package_id,
+            shard: input.shard,
+            selections: input
+                .selections
+                .into_iter()
+                .map(|input| ReadSelection {
+                    selector: input.selector,
+                    rev: input.rev,
+                    srcmd5: input.srcmd5,
+                    upload: input.upload,
+                })
+                .collect(),
+            metadata: input.metadata,
         }
     }
 }
@@ -71,12 +115,38 @@ options! {
     }
 }
 
-options! {
-    /// Source-side branch options; omitted targets follow OBS home-branch naming.
-    BranchOptions {
-        source: SourcePackage; target_project: Option<ProjectName>, target_package: Option<PackageName>,
-        rev: Option<RevSpec>, linkrev: Option<LinkRev>, ignoredevel: bool, force: bool,
-        noaccess: bool, missingok: bool, newinstance: bool, add_repositories: bool,
+/// Source-side branch options; omitted targets follow OBS home-branch naming.
+#[derive(Debug, Clone)]
+pub struct BranchOptions {
+    pub source: SourcePackage,
+    pub target_project: Option<ProjectName>,
+    pub target_package: Option<PackageName>,
+    pub rev: Option<RevSpec>,
+    pub linkrev: Option<LinkRev>,
+    pub ignoredevel: bool,
+    pub force: bool,
+    pub noaccess: bool,
+    pub missingok: bool,
+    pub newinstance: bool,
+    pub add_repositories: bool,
+}
+
+impl From<BranchOptions> for wire::BranchOptions {
+    fn from(options: BranchOptions) -> Self {
+        Self {
+            source: options.source.into(),
+            target_project: options.target_project,
+            target_package: options.target_package,
+            rev: options.rev,
+            linkrev: options.linkrev,
+            ignoredevel: options.ignoredevel,
+            force: options.force,
+            noaccess: options.noaccess,
+            protect_new_project: false,
+            missingok: options.missingok,
+            newinstance: options.newinstance,
+            add_repositories: options.add_repositories,
+        }
     }
 }
 
@@ -108,6 +178,11 @@ pub struct MutationPreview {
 
 /// The caller checks the actual source and write conditions rather than only the request names.
 pub trait CollaborationAccess: ServiceAccess {
+    /// Instance policy for newly created branch projects, independent of client `noaccess`.
+    fn protect_new_branch_project(&self) -> bool {
+        false
+    }
+
     /// Authorizes creation or modification with the observed project/package identities and head.
     ///
     /// Check write permissions, locks, and whether the resulting target would weaken the
@@ -133,12 +208,15 @@ pub struct SourceDiff {
 pub(super) async fn mutate(
     db: &Db,
     storage: &StorageClient,
-    operation: Mutation,
+    mut operation: Mutation,
     options: CommitOptions<'_>,
     renderer: &dyn MetaRenderer,
     access: &dyn CollaborationAccess,
 ) -> Result<BranchResult, SourceServiceError> {
     options.deferred.check()?;
+    if let Mutation::Branch(branch) = &mut operation {
+        branch.protect_new_project = access.protect_new_branch_project();
+    }
     let request = SourceMutation {
         operation,
         user: options.user.clone(),
@@ -154,12 +232,49 @@ pub(super) async fn mutate(
     // The real package and link chain are checked separately once they are known.
     access.check(&source.project, None).await?;
     check_local_package(db, &source.project, &source.package, access).await?;
-    let shard = shard(db, &source.project, false).await?;
-    let preview = storage
-        .preview_source_mutation(shard, &request)
+    let source_shard = shard(db, &source.project, false).await?;
+    let discovery = storage
+        .preview_source_mutation(source_shard, &request)
         .await
-        .map_err(command_error)?;
-    services::authorize(&preview.read, access).await?;
+        .map_err(SourceServiceError::from)?;
+    let wire::Observed { read, outcome } = discovery.preview;
+    let preview = match outcome {
+        Ok(preview) => {
+            authorize(&read, access, None).await?;
+            preview
+        }
+        Err(failure) => {
+            // Keep the first observations for comparison instead of authorizing a replacement.
+            authorize(&read, access, None).await?;
+            if let Some(target) = &discovery.failed_target {
+                access
+                    .check_target(&MutationPreview {
+                        source: target.source.clone().into(),
+                        source_project_id: target.source_project_id,
+                        source_package_id: target.source_package_id,
+                        target: target.target.clone().into(),
+                        project_id: target.project_id,
+                        package_id: target.package_id,
+                        head: target.head,
+                        upload: target.upload.clone(),
+                        update_project_meta: target.update_project_meta,
+                        new_project_noaccess: target.new_project_noaccess,
+                    })
+                    .await?;
+            }
+            let current = storage
+                .preview_source_mutation(source_shard, &request)
+                .await
+                .map_err(SourceServiceError::from)?;
+            if current.preview.read != read
+                || current.failed_target != discovery.failed_target
+                || !matches!(current.preview.outcome, Err(current) if current == failure)
+            {
+                return Err(stale());
+            }
+            return Err(SourceServiceError::from(ClientError::from(failure)));
+        }
+    };
     access
         .check_target(&MutationPreview {
             source: preview.source.clone().into(),
@@ -171,8 +286,7 @@ pub(super) async fn mutate(
             head: preview.head,
             upload: preview.upload.clone(),
             update_project_meta: preview.update_project_meta,
-            new_project_noaccess: preview.project_id.is_none()
-                && matches!(&request.operation, Mutation::Branch(options) if options.noaccess),
+            new_project_noaccess: preview.new_project_noaccess,
         })
         .await?;
     let metadata =
@@ -198,23 +312,39 @@ pub(super) async fn mutate(
         preview: preview.fingerprint.clone(),
         apply: None,
     };
-    let prepared = storage
+    let wire::Observed { read, outcome } = storage
         .prepare_source_mutation(shard, &phase)
         .await
-        .map_err(command_error)?;
-    for dependency in &prepared.read {
-        if dependency.project == preview.target.project
-            && (dependency.package.is_none()
-                || dependency.package.as_ref() == Some(&preview.target.package))
-        {
-            // The explicit target gate covers writes to these resources.
-            continue;
-        }
-        access
-            .check(&dependency.project, dependency.package.as_ref())
-            .await?;
+        .map_err(SourceServiceError::from)?;
+    let target_drift = read.iter().any(|input| {
+        input.project == preview.target.project
+            && (input.project_id != preview.project_id
+                || (input.package.as_ref() == Some(&preview.target.package)
+                    && input.package_id != preview.package_id))
+    });
+    // Only the exact identities checked by the target gate can reuse it.
+    if target_drift {
+        return Err(stale());
     }
-    phase.apply = Some((prepared.fingerprint, xml));
+    authorize(&read, access, Some(&preview)).await?;
+    let approved = match outcome {
+        Ok(fingerprint) => fingerprint,
+        Err(failure) => {
+            if !read.is_empty() {
+                let current = storage
+                    .prepare_source_mutation(shard, &phase)
+                    .await
+                    .map_err(SourceServiceError::from)?;
+                if current.read != read
+                    || !matches!(current.outcome, Err(current) if current == failure)
+                {
+                    return Err(stale());
+                }
+            }
+            return Err(SourceServiceError::from(ClientError::from(failure)));
+        }
+    };
+    phase.apply = Some((approved, xml));
     let MutationResult {
         source,
         target,
@@ -226,7 +356,7 @@ pub(super) async fn mutate(
     } = storage
         .apply_source_mutation(shard, &phase)
         .await
-        .map_err(command_error)?;
+        .map_err(SourceServiceError::from)?;
     let SourceMutation {
         user,
         comment,
@@ -289,18 +419,18 @@ pub(super) async fn diff(
     let DiffResponse::Preview(preview) = storage
         .diff_sources(new_shard, &request)
         .await
-        .map_err(command_error)?
+        .map_err(SourceServiceError::from)?
     else {
         return Err(SourceServiceError::internal(
             "source diff returned bytes before authorization",
         ));
     };
-    services::authorize(&preview.read, access).await?;
+    authorize(&preview.read, access, None).await?;
     request.approved = Some(preview.fingerprint);
     let DiffResponse::Rendered { body } = storage
         .diff_sources(new_shard, &request)
         .await
-        .map_err(command_error)?
+        .map_err(SourceServiceError::from)?
     else {
         return Err(SourceServiceError::internal(
             "source diff did not return its authorized result",
@@ -350,16 +480,32 @@ async fn shard(
     Err(SourceServiceError::unknown_project(name))
 }
 
-fn command_error(error: obsr_storage_client::ClientError) -> SourceServiceError {
-    let mut error = services::command_error(error);
-    if matches!(
-        error.code.as_str(),
-        "link_error" | "source_service_unavailable" | "bad_link"
-    ) {
-        // Source resolution can report a failure before returning all authorization targets.
-        error.summary = "source expansion is unavailable".to_owned();
+async fn authorize(
+    read: &[wire::ReadObservation],
+    access: &dyn ServiceAccess,
+    covered: Option<&wire::MutationPreview>,
+) -> Result<(), SourceServiceError> {
+    for input in read {
+        if covered.is_some_and(|preview| {
+            input.project == preview.target.project
+                && input
+                    .package
+                    .as_ref()
+                    .is_none_or(|package| package == &preview.target.package)
+        }) {
+            continue;
+        }
+        access.check_observed(&input.clone().into()).await?;
     }
-    error
+    Ok(())
+}
+
+fn stale() -> SourceServiceError {
+    SourceServiceError::new(
+        SourceErrorKind::Conflict,
+        "stale_revision",
+        "source collaboration inputs changed",
+    )
 }
 
 fn in_process_error(error: ApiError) -> SourceServiceError {
@@ -367,9 +513,5 @@ fn in_process_error(error: ApiError) -> SourceServiceError {
     if status.as_u16() == 500 {
         return SourceServiceError::internal("cannot reconstruct collaboration metadata");
     }
-    SourceServiceError::new(
-        SourceErrorKind::Conflict,
-        "stale_revision",
-        "source collaboration inputs changed",
-    )
+    stale()
 }

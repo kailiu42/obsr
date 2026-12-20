@@ -1,21 +1,29 @@
 use obsr_backend::source::collaboration::{
-    BranchOptions, CollaborationAccess, CopyOptions, DiffOptions, MutationPreview, SourcePackage,
+    BranchOptions, CollaborationAccess, CopyOptions, DiffOptions, MutationPreview, ReadObservation,
+    SourcePackage,
 };
 use obsr_backend::source::{ServiceAccess, SourceFuture};
 use obsr_db::auth::users::{OidcIdentity, PgUsers, UserProfile, UserRepository};
+use obsr_db::source::attributes::PgAttributes;
 use obsr_db::source::meta::{PersonSpec, RepositoryPathKind};
+use obsr_db::source::meta_revisions::MetaOwner;
+use obsr_db::source::packages::DevelopmentPackage;
 use obsr_db::source::project_services::NewProjectService;
-use obsr_model::types::LocalRole;
+use obsr_db::source::projects::{PgProjects, ProjectLinkSpec, ProjectRepository};
+use obsr_model::types::{LocalRole, ProjectKind};
+use obsr_model::xml::attribute::{Attribute, Attributes, Definition, Namespace};
 
 use super::projects::{path, project_meta, repository};
 use super::*;
 
+#[path = "branch_policy.rs"]
+mod branch_policy;
+
 const EARLY: &[u8] = b"early content\n";
 const LATE: &[u8] = b"later content\n";
 const SERVICE: &[u8] = br#"<services><service name="set_version" mode="buildtime"/></services>"#;
-const CHANGED_SERVICE: &[u8] = br#"<services>
-  <service name="set_version" mode="buildtime"><param name="version">2</param></service>
-</services>"#;
+const SERVER_DOWNLOAD: &[u8] =
+    br#"<services><service name="download_files" mode="serveronly"/></services>"#;
 
 #[tokio::test]
 async fn copy_pins_requested_source_revision() -> anyhow::Result<()> {
@@ -320,6 +328,317 @@ async fn collaboration_denies_source_and_target_before_writing() -> anyhow::Resu
 }
 
 #[tokio::test]
+async fn copy_authorizes_the_real_source_and_target_before_a_revision_error() -> anyhow::Result<()>
+{
+    let f = Fixture::start().await?;
+    let source = address("Origin", "pkg");
+    let physical = address("Private", "pkg");
+    let target = address("Destination", "copy");
+    f.project(&physical.project, &ProjectMetaSpec::default())
+        .await?;
+    f.link_project(&source.project, &physical.project).await?;
+    f.project(&target.project, &ProjectMetaSpec::default())
+        .await?;
+    f.package(&physical, &PackageMetaSpec::default()).await?;
+    f.put(&physical, "file.txt", EARLY, UploadTarget::Commit)
+        .await?;
+    let physical_id = f.package_id(&physical).await?;
+    let options = CopyOptions {
+        orev: Some("99".parse()?),
+        ..copy(&source, &target)
+    };
+    let snapshot = f.project_snapshot(&target.project).await?;
+    for (gate, kind, code) in [
+        (
+            Gate::DenyObserved(&physical, physical_id, "99"),
+            SourceErrorKind::Forbidden,
+            "source_denied",
+        ),
+        (
+            Gate::DenyTarget,
+            SourceErrorKind::Forbidden,
+            "target_denied",
+        ),
+        (Gate::Allow, SourceErrorKind::NotFound, "revision_not_found"),
+    ] {
+        let error = f
+            .service
+            .copy_sources(options.clone(), commit(&f.user), &Renderer, &gate)
+            .await
+            .expect_err("copy cannot select the requested revision");
+        assert_eq!((error.kind, error.code.as_str()), (kind, code));
+        assert!(!error.summary.contains(physical.project.as_str()));
+        assert!(
+            f.service
+                .list_packages(&target.project, Visibility::Live)
+                .await?
+                .is_empty()
+        );
+        assert_eq!(f.project_snapshot(&target.project).await?, snapshot);
+    }
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn branch_authorizes_intermediate_project_links_before_missingok_rejection()
+-> anyhow::Result<()> {
+    let f = Fixture::start().await?;
+    let source = address("Origin", "pkg");
+    let physical = address("Private", "pkg");
+    let middle = "Intermediate".parse()?;
+    let target = address("Destination", "branch");
+    f.project(&physical.project, &ProjectMetaSpec::default())
+        .await?;
+    f.package(&physical, &PackageMetaSpec::default()).await?;
+    f.link_project(&middle, &physical.project).await?;
+    f.link_project(&source.project, &middle).await?;
+    let options = BranchOptions {
+        missingok: true,
+        ..branch_to(&source, &target)
+    };
+    let denied = f
+        .service
+        .branch_sources(
+            options.clone(),
+            commit(&f.user),
+            &Renderer,
+            &Gate::DenyProject(&middle),
+        )
+        .await
+        .expect_err("a traversed project link must be authorized on failure");
+    assert_eq!(
+        (denied.kind, denied.code.as_str()),
+        (SourceErrorKind::Forbidden, "source_denied")
+    );
+    let error = f
+        .service
+        .branch_sources(options, commit(&f.user), &Renderer, &Gate::Allow)
+        .await
+        .expect_err("missingok cannot branch a package provided by a project link");
+    assert_eq!(
+        (error.kind, error.code.as_str()),
+        (SourceErrorKind::BadRequest, "not_missing")
+    );
+    assert_eq!(
+        f.service
+            .project_meta(&target.project)
+            .await
+            .expect_err("no target was created")
+            .kind,
+        SourceErrorKind::NotFound
+    );
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn branch_authorizes_update_project_before_reporting_unsupported_kind() -> anyhow::Result<()>
+{
+    let f = Fixture::start().await?;
+    let source = address("Origin", "pkg");
+    let target = address("Destination", "branch");
+    let update = "PrivateUpdate".parse()?;
+    f.project(&source.project, &ProjectMetaSpec::default())
+        .await?;
+    f.package(&source, &PackageMetaSpec::default()).await?;
+    f.project(
+        &update,
+        &ProjectMetaSpec {
+            fields: ProjectFields {
+                kind: ProjectKind::Maintenance,
+                ..ProjectFields::default()
+            },
+            ..ProjectMetaSpec::default()
+        },
+    )
+    .await?;
+    let mut tx = f.db.db().pool().begin().await?;
+    let origin = PgProjects
+        .get_by_name(&mut tx, &source.project)
+        .await?
+        .expect("origin project");
+    PgAttributes
+        .put_namespace(
+            &mut tx,
+            &Namespace {
+                name: "OBS".into(),
+                modifiable_by: vec![],
+            },
+        )
+        .await?;
+    PgAttributes
+        .put_definition(
+            &mut tx,
+            &Definition {
+                namespace: "OBS".into(),
+                name: "UpdateProject".into(),
+                description: None,
+                defaults: None,
+                allowed: None,
+                count: None,
+                issue_list: false,
+                modifiable_by: vec![],
+            },
+        )
+        .await?;
+    PgAttributes
+        .replace(
+            &mut tx,
+            MetaOwner::Project(origin.id),
+            &Attributes {
+                attributes: vec![Attribute {
+                    namespace: "OBS".into(),
+                    name: "UpdateProject".into(),
+                    binary: None,
+                    values: vec![update.to_string()],
+                    issues: vec![],
+                }],
+            },
+            &f.user,
+        )
+        .await?;
+    tx.commit().await?;
+    let options = branch_to(&source, &target);
+    for (gate, kind, code) in [
+        (
+            Gate::DenyProject(&update),
+            SourceErrorKind::Forbidden,
+            "source_denied",
+        ),
+        (Gate::Allow, SourceErrorKind::BadRequest, "unsupported"),
+    ] {
+        let error = f
+            .service
+            .branch_sources(options.clone(), commit(&f.user), &Renderer, &gate)
+            .await
+            .expect_err("maintenance update projects cannot be branched");
+        assert_eq!((error.kind, error.code.as_str()), (kind, code));
+        assert!(!error.summary.contains(update.as_str()));
+    }
+    assert_eq!(
+        f.service
+            .project_meta(&target.project)
+            .await
+            .expect_err("no target was created")
+            .kind,
+        SourceErrorKind::NotFound
+    );
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn branch_authorizes_a_devel_redirect_and_its_target_before_failure() -> anyhow::Result<()> {
+    let f = Fixture::start().await?;
+    let source = address("Origin", "pkg");
+    let devel = address("PrivateDevelopment", "pkg");
+    let target = address("Destination", "branch");
+    f.project(&source.project, &ProjectMetaSpec::default())
+        .await?;
+    f.project(
+        &devel.project,
+        &ProjectMetaSpec {
+            fields: ProjectFields {
+                kind: ProjectKind::Maintenance,
+                ..ProjectFields::default()
+            },
+            ..ProjectMetaSpec::default()
+        },
+    )
+    .await?;
+    f.project(&target.project, &ProjectMetaSpec::default())
+        .await?;
+    f.package(&devel, &PackageMetaSpec::default()).await?;
+    f.package(
+        &source,
+        &PackageMetaSpec {
+            fields: PackageFields {
+                devel_package: Some(DevelopmentPackage {
+                    project: devel.project.clone(),
+                    package: devel.package.clone(),
+                }),
+                ..PackageFields::default()
+            },
+            ..PackageMetaSpec::default()
+        },
+    )
+    .await?;
+    let snapshot = f.project_snapshot(&target.project).await?;
+    for (gate, code) in [
+        (Gate::DenyRead(&devel), "source_denied"),
+        (Gate::DenyTarget, "target_denied"),
+        (Gate::Allow, "unsupported"),
+    ] {
+        let error = f
+            .service
+            .branch_sources(
+                branch_to(&source, &target),
+                commit(&f.user),
+                &Renderer,
+                &gate,
+            )
+            .await
+            .expect_err("the development target's project kind prevents branching");
+        assert_eq!(error.code, code);
+        assert!(!error.summary.contains(devel.project.as_str()));
+        assert!(
+            f.service
+                .list_packages(&target.project, Visibility::Live)
+                .await?
+                .is_empty()
+        );
+        assert_eq!(f.project_snapshot(&target.project).await?, snapshot);
+    }
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn collaboration_authorizes_service_dependencies_before_reporting_prepare_error()
+-> anyhow::Result<()> {
+    let f = Fixture::start().await?;
+    let source = address("Origin", "pkg");
+    let target = address("Destination", "copy");
+    let inherited = address("Inherited", "copy");
+    for project in [&source.project, &target.project, &inherited.project] {
+        f.project(project, &ProjectMetaSpec::default()).await?;
+    }
+    f.package(&source, &PackageMetaSpec::default()).await?;
+    f.package(&inherited, &PackageMetaSpec::default()).await?;
+    f.put(&source, "file.txt", EARLY, UploadTarget::Commit)
+        .await?;
+    f.project_service(&inherited.project, SERVER_DOWNLOAD)
+        .await?;
+    f.project_service(
+        &target.project,
+        br#"<services><link project="Inherited"/></services>"#,
+    )
+    .await?;
+    let snapshot = f.project_snapshot(&target.project).await?;
+    for (gate, code) in [
+        (Gate::DenyProject(&inherited.project), "source_denied"),
+        (Gate::Allow, "invalid_service_plan"),
+    ] {
+        let error = f
+            .service
+            .copy_sources(copy(&source, &target), commit(&f.user), &Renderer, &gate)
+            .await
+            .expect_err("the inherited service needs configured download egress");
+        assert_eq!(error.code, code);
+        assert!(
+            f.service
+                .list_packages(&target.project, Visibility::Live)
+                .await?
+                .is_empty()
+        );
+        assert_eq!(f.project_snapshot(&target.project).await?, snapshot);
+    }
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn collaboration_conflicts_on_upload_added_during_target_authorization() -> anyhow::Result<()>
 {
     let f = Fixture::start().await?;
@@ -443,7 +762,7 @@ async fn collaboration_conflicts_on_inherited_service_change_without_partial_met
             .await?
             .and_then(|revision| revision.content)
             .as_deref(),
-        Some(CHANGED_SERVICE)
+        Some(SERVER_DOWNLOAD)
     );
     f.close().await;
     Ok(())
@@ -535,6 +854,147 @@ async fn diff_defaults_to_previous_revision_and_reverses_to_empty() -> anyhow::R
 }
 
 #[tokio::test]
+async fn diff_authorizes_an_independent_old_side_when_the_new_side_is_empty_or_invalid()
+-> anyhow::Result<()> {
+    let f = Fixture::start().await?;
+    let new = address("Origin", "new");
+    let old = address("OldAlias", "pkg");
+    let physical = address("Private", "pkg");
+    f.project(&new.project, &ProjectMetaSpec::default()).await?;
+    f.project(&physical.project, &ProjectMetaSpec::default())
+        .await?;
+    f.link_project(&old.project, &physical.project).await?;
+    f.package(&new, &PackageMetaSpec::default()).await?;
+    f.package(&physical, &PackageMetaSpec::default()).await?;
+    f.put(&physical, "file.txt", EARLY, UploadTarget::Commit)
+        .await?;
+    let physical_id = f.package_id(&physical).await?;
+    for rev in ["0", "99"] {
+        let options = DiffOptions {
+            old_project: Some(old.project.clone()),
+            old_package: Some(old.package.clone()),
+            rev: Some(rev.parse()?),
+            missingok: true,
+            ..diff(&new)
+        };
+        let denied = f
+            .service
+            .diff_sources(
+                options.clone(),
+                &Gate::DenyObserved(&physical, physical_id, "latest"),
+            )
+            .await
+            .expect_err("the physical old side must be authorized before the outcome");
+        assert_eq!(
+            (denied.kind, denied.code.as_str()),
+            (SourceErrorKind::Forbidden, "source_denied")
+        );
+        assert!(!denied.summary.contains(physical.project.as_str()));
+        let allowed = f.service.diff_sources(options, &Gate::Allow).await;
+        if rev == "0" {
+            assert!(allowed?.body.contains("-early content\n"));
+        } else {
+            let error = allowed.expect_err("missingok does not accept a missing selected revision");
+            assert_eq!(
+                (error.kind, error.code.as_str()),
+                (SourceErrorKind::NotFound, "revision_not_found")
+            );
+        }
+    }
+    let missing = address("Origin", "missing");
+    let result = f
+        .service
+        .diff_sources(
+            DiffOptions {
+                old_project: Some(old.project),
+                old_package: Some(old.package),
+                missingok: true,
+                ..diff(&missing)
+            },
+            &Gate::Allow,
+        )
+        .await?;
+    assert!(
+        result
+            .body
+            .contains(r#"<new project="Origin" package="missing" rev="0""#)
+    );
+    assert!(result.body.contains("-early content\n"));
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn diff_authorizes_link_failures_and_fences_render_drift() -> anyhow::Result<()> {
+    let f = Fixture::start().await?;
+    let linked = address("Origin", "linked");
+    let physical = address("Private", "pkg");
+    for name in [&linked, &physical] {
+        f.project(&name.project, &ProjectMetaSpec::default())
+            .await?;
+        f.package(name, &PackageMetaSpec::default()).await?;
+    }
+    f.put(&physical, "file.txt", EARLY, UploadTarget::Commit)
+        .await?;
+    f.put(
+        &linked,
+        "_link",
+        br#"<link project="Private" package="pkg"/>"#,
+        UploadTarget::Commit,
+    )
+    .await?;
+    let physical_id = f.package_id(&physical).await?;
+    let absent = "11111111111111111111111111111111";
+    let missing_link_revision = DiffOptions {
+        orev: Some("0".parse()?),
+        linkrev: Some(absent.parse()?),
+        expand: true,
+        missingok: true,
+        ..diff(&linked)
+    };
+    for (gate, code) in [
+        (
+            Gate::DenyObserved(&physical, physical_id, absent),
+            "source_denied",
+        ),
+        (Gate::Allow, "link_error"),
+    ] {
+        let error = f
+            .service
+            .diff_sources(missing_link_revision.clone(), &gate)
+            .await
+            .expect_err("missingok does not accept a nonexistent link revision");
+        assert_eq!(error.code, code);
+        assert!(!error.summary.contains(physical.project.as_str()));
+    }
+    let error = f
+        .service
+        .diff_sources(
+            DiffOptions {
+                orev: Some("0".parse()?),
+                expand: true,
+                ..diff(&linked)
+            },
+            &Gate::RemoveOnObserved(&f, &physical),
+        )
+        .await
+        .expect_err("the resolved old approval cannot authorize a newly broken link");
+    assert_eq!(
+        (error.kind, error.code.as_str()),
+        (SourceErrorKind::Conflict, "stale_revision")
+    );
+    assert!(!error.summary.contains(physical.project.as_str()));
+    assert!(
+        f.service
+            .list_packages(&physical.project, Visibility::Live)
+            .await?
+            .is_empty()
+    );
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn diff_uses_the_selected_floating_link_base_unless_orev_is_explicit() -> anyhow::Result<()> {
     let f = Fixture::start().await?;
     let upstream = address("Origin", "upstream");
@@ -605,6 +1065,9 @@ async fn diff_uses_the_selected_floating_link_base_unless_orev_is_explicit() -> 
 enum Gate<'a> {
     Allow,
     DenyRead(&'a SourcePackage),
+    DenyProject(&'a ProjectName),
+    DenyObserved(&'a SourcePackage, i64, &'a str),
+    RemoveOnObserved(&'a Fixture, &'a SourcePackage),
     DenyTarget,
     AdvanceSourceOnTargetCheck(&'a Fixture),
     AdvanceLinkTarget(&'a Fixture, &'a SourcePackage),
@@ -620,6 +1083,13 @@ impl ServiceAccess for Gate<'_> {
     ) -> SourceFuture<'a, ()> {
         Box::pin(async move {
             match self {
+                Self::DenyProject(denied) if *denied == project && package.is_none() => {
+                    Err(SourceServiceError::new(
+                        SourceErrorKind::Forbidden,
+                        "source_denied",
+                        "source denied",
+                    ))
+                }
                 Self::DenyRead(denied)
                     if &denied.project == project && Some(&denied.package) == package =>
                 {
@@ -632,7 +1102,47 @@ impl ServiceAccess for Gate<'_> {
                 Self::ChangeServiceOnRead(f, inherited)
                     if *inherited == project && package.is_none() =>
                 {
-                    f.project_service(inherited, CHANGED_SERVICE).await
+                    f.project_service(inherited, SERVER_DOWNLOAD).await
+                }
+                _ => Ok(()),
+            }
+        })
+    }
+
+    fn check_observed<'a>(&'a self, input: &'a ReadObservation) -> SourceFuture<'a, ()> {
+        Box::pin(async move {
+            match self {
+                Self::DenyObserved(denied, id, selector)
+                    if input.project == denied.project
+                        && input.package.as_ref() == Some(&denied.package) =>
+                {
+                    assert_eq!(input.package_id, Some(*id));
+                    assert!(input.project_id.is_some());
+                    assert!(
+                        input
+                            .selections
+                            .iter()
+                            .any(|selected| selected.selector == *selector)
+                    );
+                    Err(SourceServiceError::new(
+                        SourceErrorKind::Forbidden,
+                        "source_denied",
+                        "source denied",
+                    ))
+                }
+                Self::RemoveOnObserved(f, package)
+                    if input.project == package.project
+                        && input.package.as_ref() == Some(&package.package) =>
+                {
+                    assert!(input.package_id.is_some());
+                    f.service
+                        .delete_package(&package.project, &package.package)
+                        .await
+                }
+                _ if input.package_id.is_some()
+                    || input.package.is_none() && input.project_id.is_some() =>
+                {
+                    self.check(&input.project, input.package.as_ref()).await
                 }
                 _ => Ok(()),
             }
@@ -714,6 +1224,31 @@ impl Fixture {
             .create_project(name, meta_update(spec, xml.as_bytes(), &self.user))
             .await?;
         Ok(())
+    }
+
+    async fn link_project(&self, name: &ProjectName, target: &ProjectName) -> anyhow::Result<()> {
+        self.project(
+            name,
+            &ProjectMetaSpec {
+                links: vec![ProjectLinkSpec {
+                    project: target.clone(),
+                    vrevmode: Default::default(),
+                }],
+                ..ProjectMetaSpec::default()
+            },
+        )
+        .await
+    }
+
+    async fn package_id(&self, package: &SourcePackage) -> anyhow::Result<i64> {
+        Ok(self
+            .service
+            .list_packages(&package.project, Visibility::Live)
+            .await?
+            .into_iter()
+            .find(|row| row.name == package.package)
+            .expect("the fixture's physical package exists")
+            .id)
     }
 
     async fn package(&self, name: &SourcePackage, spec: &PackageMetaSpec) -> anyhow::Result<()> {

@@ -7,8 +7,8 @@ use std::str::FromStr;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use obsr_model::service::ServiceMark;
 use obsr_model::types::{
-    BuildOutcome, FileName, LeaseId, Login, Md5, MultibuildName, PackageName, ProjectName, Rev,
-    Sha256, SrcMd5, VRev,
+    BuildOutcome, FileName, LeaseId, Login, Md5, MultibuildName, PackageName, ProjectName,
+    RepoName, Rev, Sha256, SrcMd5, VRev,
 };
 use obsr_proto::dataplane::MAX_RESULT_NAME_BYTES;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
@@ -370,22 +370,86 @@ pub struct ServicePlanPreview {
 /// Authorization snapshot of an ordinary commit, including its staged predecessor.
 pub const OBSR_SERVICE_PLAN: &str = "obsr-service-plan";
 
-/// Preview of the numbered revisions that a package operation would enqueue.
+/// Preview of the exact trees that a package operation would publish.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum CommitPreview {
     /// The caller must check all listed resources before returning the fingerprint.
     Ready {
-        /// Ordered dependencies of staged and requested revisions.
+        /// Stable identity of the package that would receive the trees.
+        package_id: i64,
+        /// Read checks required for inherited source service plans.
         authorization: Vec<ServiceTarget>,
-        /// Binds both file sets and the inherited inputs to one package incarnation.
+        /// Stable observations behind the candidates, including negative lookups.
+        observations: Vec<collaboration::ReadObservation>,
+        /// Write order, with a staged predecessor first when present.
+        candidates: Vec<CommitCandidate>,
+        /// Binds the request, file sets and inputs to one package incarnation.
         fingerprint: Sha256,
+    },
+    /// Preparation failed after consulting observed resources. Authorize them before reporting it.
+    Blocked {
+        /// Read checks required for inherited source service plans.
+        authorization: Vec<ServiceTarget>,
+        /// Observations made before preparation stopped.
+        observations: Vec<collaboration::ReadObservation>,
+        /// HTTP status of the preparation error.
+        http_status: u16,
+        /// Original failure to release once the observations are authorized.
+        error: ErrorBody,
     },
     /// Negotiation is incomplete. No candidate revision can be authorized yet.
     Missing {
         /// Files that must be supplied before trying again.
         entries: Vec<CommitEntry>,
+        /// Read dependencies consulted by validation, if any.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        observations: Vec<collaboration::ReadObservation>,
     },
+}
+
+/// Which tree a commit publishes at a candidate's position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommitCandidateKind {
+    /// Previously staged tree inserted as the first numbered revision.
+    Staged,
+    /// Numbered revision requested by the caller.
+    Revision,
+    /// Tree written only to the upload pointer.
+    Upload,
+}
+
+/// Controls and resolved references for one candidate in write order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitCandidate {
+    /// The tree's role in this operation.
+    pub kind: CommitCandidateKind,
+    /// The exact `_link` blob, if present.
+    pub link: Option<BlobInfo>,
+    /// The exact `_aggregate` blob, if present.
+    pub aggregate: Option<BlobInfo>,
+    /// The exact `_multibuild` blob, if present.
+    pub multibuild: Option<BlobInfo>,
+    /// Actual package link targets followed by source resolution.
+    pub links: Vec<LinkHop>,
+    /// Aggregate repository mappings in document order.
+    pub repositories: Vec<CommitRepositoryMap>,
+}
+
+/// The source and destination of an aggregate repository mapping.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitRepositoryMap {
+    /// Source project named by the aggregate, defaulting to the candidate project.
+    pub project: ProjectName,
+    /// Explicit source repository, if specified.
+    pub source: Option<RepoName>,
+    /// Explicit target repository, if specified.
+    pub target: Option<RepoName>,
+    /// Whether the named source repository exists; absent for a wildcard.
+    pub source_exists: Option<bool>,
+    /// Whether the named target repository exists; absent for a wildcard.
+    pub target_exists: Option<bool>,
 }
 
 /// Request to update a package's source files.

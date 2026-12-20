@@ -18,6 +18,7 @@ use obsr_model::service::{
 use obsr_model::types::{PackageName, ProjectName, Rev, Sha256, SrcMd5};
 use obsr_model::xml::{ProjectServices, Services};
 use obsr_storage_client::server::response::ApiError;
+use obsr_storage_client::v1::collaboration::{ReadObservation, ReadSelection};
 use obsr_storage_client::v1::{ServicePlanPreview, ServiceTarget};
 use sqlx::{PgConnection, PgTransaction};
 
@@ -164,8 +165,22 @@ impl Scan {
         entries: &[TreeEntry],
     ) -> Result<Self, ApiError> {
         let mut scan = Self::default();
+        scan.observe_package(state, conn, project, package, entries)
+            .await?;
+        Ok(scan)
+    }
+
+    /// Keeps the scan's observations when parsing or resolving a service input fails.
+    pub(super) async fn observe_package(
+        &mut self,
+        state: &SrcstoreState,
+        conn: &mut PgConnection,
+        project: &ProjectName,
+        package: &PackageName,
+        entries: &[TreeEntry],
+    ) -> Result<(), ApiError> {
         if matches!(package.as_str(), "_project" | "_pattern" | "_product") {
-            return Ok(scan);
+            return Ok(());
         }
         let mut steps = match find(entries, "_service") {
             Some(entry) => {
@@ -179,8 +194,8 @@ impl Scan {
             }
             None => Vec::new(),
         };
-        scan.package_steps = steps.len();
-        scan.walk(
+        self.package_steps = steps.len();
+        self.walk(
             state,
             conn,
             Visit {
@@ -195,8 +210,8 @@ impl Scan {
             &mut steps,
         )
         .await?;
-        scan.plan = ServicePlan::new(steps).map_err(invalid_plan)?;
-        Ok(scan)
+        self.plan = ServicePlan::new(steps).map_err(invalid_plan)?;
+        Ok(())
     }
 
     pub(super) fn selects_server_steps(&self, state: &SrcstoreState) -> Result<bool, ApiError> {
@@ -211,6 +226,54 @@ impl Scan {
     /// Existing source resources read to resolve this plan, in first-visit order.
     pub(super) fn authorization(&self) -> &[ServiceTarget] {
         &self.hops
+    }
+
+    pub(super) fn read_observations(&self, read: &mut Vec<ReadObservation>) {
+        use super::collaboration::hash;
+        read.extend(self.projects.iter().map(|(name, project)| {
+            let project = project.as_ref();
+            let selections = project
+                .and_then(|row| row.services.as_ref())
+                .map(|input| ReadSelection {
+                    selector: "project_service:latest".to_owned(),
+                    rev: input.rev,
+                    srcmd5: None,
+                    upload: None,
+                })
+                .into_iter()
+                .collect();
+            ReadObservation {
+                project: name.clone(),
+                package: None,
+                project_id: project.map(|row| row.id),
+                package_id: None,
+                shard: project.map(|row| row.shard),
+                selections,
+                metadata: hash(format_args!("{project:?}")),
+            }
+        }));
+        read.extend(self.packages.iter().map(|input| {
+            let revision = input.snapshot.revision.as_ref();
+            let selector = match &input.target {
+                TargetRef::Latest => "latest".to_owned(),
+                TargetRef::Number(rev) => rev.to_string(),
+                TargetRef::Tree(digest) => digest.to_string(),
+            };
+            ReadObservation {
+                project: input.project.clone(),
+                package: Some(input.package.clone()),
+                project_id: input.project_id,
+                package_id: input.snapshot.id,
+                shard: self.projects[&input.project].as_ref().map(|row| row.shard),
+                selections: vec![ReadSelection {
+                    selector,
+                    rev: revision.and_then(|row| row.rev),
+                    srcmd5: revision.map(|row| row.digest.clone()),
+                    upload: None,
+                }],
+                metadata: hash(format_args!("{input:?}")),
+            }
+        }));
     }
 
     async fn walk(
@@ -347,7 +410,10 @@ impl Scan {
                 .get(conn, project.id, None)
                 .await
                 .map_err(database_error)?;
-            let mut links = Vec::new();
+            let input = project.services.insert(ProjectServicesInput {
+                rev: definition.as_ref().map(|definition| definition.rev),
+                links: Vec::new(),
+            });
             if let Some(definition) = &definition
                 && let Some(bytes) = &definition.content
             {
@@ -361,12 +427,10 @@ impl Scan {
                     project_id: project.id,
                     rev: definition.rev,
                 });
-                links.extend(document.links().iter().map(|link| link.project.clone()));
+                input
+                    .links
+                    .extend(document.links().iter().map(|link| link.project.clone()));
             }
-            project.services = Some(ProjectServicesInput {
-                rev: definition.map(|definition| definition.rev),
-                links,
-            });
         }
         Ok(Some(project))
     }

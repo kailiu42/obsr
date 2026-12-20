@@ -1,5 +1,3 @@
-use std::collections::HashSet;
-
 use axum::Json;
 use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
@@ -10,13 +8,14 @@ use obsr_model::types::{Rev, SrcMd5};
 use obsr_storage_client::server::auth::ServiceCaller;
 use obsr_storage_client::server::response::ApiError;
 use obsr_storage_client::v1::collaboration::{
-    DiffOptions, DiffPreview, DiffRequest, DiffResponse, SourcePackage,
+    DiffOptions, DiffPreview, DiffRequest, DiffResponse, ReadObservation, ReadSelection,
+    SourcePackage,
 };
 
 use super::SrcstoreState;
-use super::collaboration::{bad, conflict, hash, is_link, selector};
+use super::collaboration::{bad, command_failure, conflict, hash, is_link, selector};
 use super::diff::{self, DiffEntry, DiffSide, DiffTree};
-use super::snapshot::{self, Guards, Lookup, Selection, View};
+use super::snapshot::{self, Guards, Selection, View};
 use super::state::{database_error, not_found};
 
 pub(super) async fn command(
@@ -30,51 +29,50 @@ pub(super) async fn command(
 }
 
 async fn run(state: &SrcstoreState, request: DiffRequest) -> Result<DiffResponse, ApiError> {
-    let (old, new) = select(state, &request.options).await.map_err(|error| {
-        let (status, body) = error.into_parts();
-        if request.approved.is_some()
-            && matches!(status, StatusCode::NOT_FOUND | StatusCode::CONFLICT)
-        {
-            conflict()
-        } else {
-            ApiError::new(status, body.error, body.message)
-        }
-    })?;
-    let mut targets: Vec<_> = old
-        .guards
-        .access
+    let mut trace = Trace {
+        capture_reads: request.approved.is_none(),
+        ..Trace::default()
+    };
+    let selected = select(state, &request.options, &mut trace).await;
+    if selected.is_err() && !trace.old_started {
+        trace
+            .observe_independent_old_side(state, &request.options)
+            .await;
+    }
+    let selected = selected.map_err(command_failure);
+    let guards = trace
+        .source
         .iter()
-        .chain(&new.guards.access)
-        .cloned()
-        .collect();
-    let mut seen = HashSet::new();
-    targets.retain(|item| seen.insert((item.project.clone(), item.package.clone())));
-    let old_tree = old.tree();
-    let new_tree = new.tree();
+        .map(Guards::fingerprint)
+        .collect::<Result<Vec<_>, _>>()?;
+    let outcome = selected
+        .as_ref()
+        .map(|(old, new)| (old.fingerprint(), new.fingerprint()));
     let fingerprint = hash(format_args!(
-        "{}{}{old_tree:?}{new_tree:?}{:?}",
-        old.guards.fingerprint()?,
-        new.guards.fingerprint()?,
-        request.options,
+        "{guards:?}{:?}{outcome:?}{:?}",
+        trace.metadata, request.options,
     ));
     let Some(approved) = request.approved else {
         return Ok(DiffResponse::Preview(DiffPreview {
             fingerprint,
-            read: targets,
+            read: trace.read,
         }));
     };
     if approved != fingerprint {
         return Err(conflict());
     }
-    let mut conn = state.db().pool().acquire().await.map_err(database_error)?;
-    if !old.guards.is_current(&mut conn).await? || !new.guards.is_current(&mut conn).await? {
-        return Err(conflict());
-    }
-    drop(conn);
+    trace.check_current(state).await?;
+    let (old, new) = selected.map_err(|error| {
+        ApiError::new(
+            StatusCode::from_u16(error.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            error.body.error,
+            error.body.message,
+        )
+    })?;
     let options = request.options;
     let body = diff::render(
-        old_tree,
-        new_tree,
+        old.tree(),
+        new.tree(),
         diff::DiffOptions {
             files: options.files,
             unified: options.unified,
@@ -90,8 +88,85 @@ async fn run(state: &SrcstoreState, request: DiffRequest) -> Result<DiffResponse
             new: &new,
         },
     )
-    .await?;
-    Ok(DiffResponse::Rendered { body })
+    .await;
+    trace.check_current(state).await?;
+    Ok(DiffResponse::Rendered { body: body? })
+}
+
+#[derive(Default)]
+struct Trace {
+    capture_reads: bool,
+    source: Vec<Guards>,
+    metadata: Vec<MetaSelection>,
+    read: Vec<ReadObservation>,
+    old_started: bool,
+}
+
+#[derive(Debug)]
+struct MetaSelection {
+    owner: MetaOwner,
+    selection: Selection,
+    revision_id: Option<i64>,
+}
+
+impl Trace {
+    async fn check_current(&self, state: &SrcstoreState) -> Result<(), ApiError> {
+        let mut conn = state.db().pool().acquire().await.map_err(database_error)?;
+        for guards in &self.source {
+            if !guards.is_current(&mut conn).await? {
+                return Err(conflict());
+            }
+        }
+        for input in &self.metadata {
+            let tree = PgMetaRevisions
+                .get_tree(&mut conn, input.owner, metadata_selector(&input.selection))
+                .await
+                .map_err(|_| conflict())?;
+            if tree.map(|tree| tree.revision.id) != input.revision_id {
+                return Err(conflict());
+            }
+        }
+        Ok(())
+    }
+
+    async fn observe_independent_old_side(&mut self, state: &SrcstoreState, options: &DiffOptions) {
+        if options.link_diff
+            || (options.old_project.is_none()
+                && options.old_package.is_none()
+                && options.orev.is_none())
+        {
+            return;
+        }
+        let old = old_name(options);
+        let Ok(selection) = selector(options.orev.as_ref(), Selection::Latest) else {
+            return;
+        };
+        // An explicitly selected old side can be authorized even when the new side fails.
+        // Its result must not replace the error from the original selection order.
+        if options.meta {
+            let _ = meta_side(state, &old, &selection, options.missingok, self).await;
+        } else {
+            let view = if options.expand {
+                View::Expanded
+            } else {
+                View::Raw
+            };
+            let linkrev = options
+                .olinkrev
+                .as_deref()
+                .filter(|value| *value != "linkrev");
+            let _ = side(
+                state,
+                &old,
+                &selection,
+                view,
+                linkrev,
+                options.missingok,
+                self,
+            )
+            .await;
+        }
+    }
 }
 
 struct SourceBlobs<'a> {
@@ -111,6 +186,7 @@ impl diff::BlobReader for SourceBlobs<'_> {
 }
 
 /// Metadata content is loaded only after the read gate, from the pinned numeric revision.
+#[derive(Debug)]
 struct MetaFiles {
     owner: MetaOwner,
     rev: Rev,
@@ -119,7 +195,6 @@ struct MetaFiles {
 
 struct Side {
     name: SourcePackage,
-    guards: Guards,
     snapshot: Option<snapshot::Snapshot>,
     meta: Option<MetaFiles>,
     rev: String,
@@ -127,6 +202,14 @@ struct Side {
 }
 
 impl Side {
+    fn fingerprint(&self) -> obsr_model::types::Sha256 {
+        let entries = self.snapshot.as_ref().map(|tree| &tree.entries);
+        hash(format_args!(
+            "{:?}{:?}{}{entries:?}{:?}",
+            self.name, self.rev, self.digest, self.meta
+        ))
+    }
+
     fn tree(&self) -> DiffTree {
         let files = if let Some(meta) = &self.meta {
             meta.files
@@ -168,10 +251,9 @@ impl Side {
         }
     }
 
-    fn empty(name: &SourcePackage, guards: Guards) -> Self {
+    fn empty(name: &SourcePackage) -> Self {
         Self {
             name: name.clone(),
-            guards,
             snapshot: None,
             meta: None,
             rev: "0".to_owned(),
@@ -181,14 +263,13 @@ impl Side {
 
     fn loaded(
         name: &SourcePackage,
-        lookup: Lookup,
+        snapshot: Option<snapshot::Snapshot>,
         missing_ok: bool,
         link_target: bool,
     ) -> Result<Self, ApiError> {
-        let Lookup { guards, snapshot } = lookup;
         let Some(tree) = &snapshot else {
             return if missing_ok {
-                Ok(Self::empty(name, guards))
+                Ok(Self::empty(name))
             } else {
                 Err(missing())
             };
@@ -221,7 +302,6 @@ impl Side {
         };
         Ok(Self {
             name,
-            guards,
             digest: tree.xsrcmd5.clone(),
             rev,
             snapshot,
@@ -272,20 +352,28 @@ impl Side {
     }
 }
 
-async fn select(state: &SrcstoreState, options: &DiffOptions) -> Result<(Side, Side), ApiError> {
-    let name = &options.new;
-    let old_name = SourcePackage {
+fn old_name(options: &DiffOptions) -> SourcePackage {
+    SourcePackage {
         project: options
             .old_project
             .as_ref()
-            .unwrap_or(&name.project)
+            .unwrap_or(&options.new.project)
             .clone(),
         package: options
             .old_package
             .as_ref()
-            .unwrap_or(&name.package)
+            .unwrap_or(&options.new.package)
             .clone(),
-    };
+    }
+}
+
+async fn select(
+    state: &SrcstoreState,
+    options: &DiffOptions,
+    trace: &mut Trace,
+) -> Result<(Side, Side), ApiError> {
+    let name = &options.new;
+    let old_name = old_name(options);
     let implicit =
         options.old_project.is_none() && options.old_package.is_none() && options.orev.is_none();
     let new_selection = selector(
@@ -304,11 +392,12 @@ async fn select(state: &SrcstoreState, options: &DiffOptions) -> Result<(Side, S
                 "linkdiff does not compare metadata",
             ));
         }
-        let new = meta_side(state, name, &new_selection, options.missingok).await?;
+        let new = meta_side(state, name, &new_selection, options.missingok, trace).await?;
         if implicit && !is_zero(&new_selection) {
             old_selection = previous(&new)?;
         }
-        let old = meta_side(state, &old_name, &old_selection, options.missingok).await?;
+        trace.old_started = true;
+        let old = meta_side(state, &old_name, &old_selection, options.missingok, trace).await?;
         return Ok((old, new));
     }
     let new_linkrev = options.linkrev.as_ref().map(|rev| rev.as_str());
@@ -321,6 +410,7 @@ async fn select(state: &SrcstoreState, options: &DiffOptions) -> Result<(Side, S
             View::Expanded,
             new_linkrev,
             false,
+            trace,
         )
         .await?;
         let tree = expanded.snapshot.as_ref().ok_or_else(not_link)?;
@@ -332,6 +422,7 @@ async fn select(state: &SrcstoreState, options: &DiffOptions) -> Result<(Side, S
             View::LinkTarget,
             Some(hop.srcmd5.as_str()),
             false,
+            trace,
         )
         .await?;
         base.rev = base.digest.to_string();
@@ -350,12 +441,14 @@ async fn select(state: &SrcstoreState, options: &DiffOptions) -> Result<(Side, S
         view,
         new_linkrev,
         options.missingok,
+        trace,
     )
     .await?;
     if implicit && !is_zero(&new_selection) {
         old_selection = previous(&new)?;
     }
     if let Some(selection) = old_link_base(options, &old_name, &new) {
+        trace.old_started = true;
         let old = side(
             state,
             &old_name,
@@ -363,10 +456,12 @@ async fn select(state: &SrcstoreState, options: &DiffOptions) -> Result<(Side, S
             View::Raw,
             None,
             options.missingok,
+            trace,
         )
         .await?;
         return Ok((old, new));
     }
+    trace.old_started = true;
     let mut old = side(
         state,
         &old_name,
@@ -374,6 +469,7 @@ async fn select(state: &SrcstoreState, options: &DiffOptions) -> Result<(Side, S
         view,
         old_linkrev.filter(|value| *value != "linkrev"),
         options.missingok,
+        trace,
     )
     .await?;
     if (matches!(old_linkrev, Some("linkrev")) || implicit && old_linkrev.is_none())
@@ -395,6 +491,7 @@ async fn select(state: &SrcstoreState, options: &DiffOptions) -> Result<(Side, S
             view,
             Some(new_hop.srcmd5.as_str()),
             options.missingok,
+            trace,
         )
         .await?;
     }
@@ -413,6 +510,7 @@ async fn select(state: &SrcstoreState, options: &DiffOptions) -> Result<(Side, S
                     View::Expanded,
                     old_linkrev.filter(|value| *value != "linkrev"),
                     options.missingok,
+                    trace,
                 )
                 .await?
             }
@@ -424,6 +522,7 @@ async fn select(state: &SrcstoreState, options: &DiffOptions) -> Result<(Side, S
                     View::Expanded,
                     new_linkrev,
                     options.missingok,
+                    trace,
                 )
                 .await?;
                 if let Some(selection) = old_link_base(options, &old_name, &new) {
@@ -434,6 +533,7 @@ async fn select(state: &SrcstoreState, options: &DiffOptions) -> Result<(Side, S
                         View::Raw,
                         None,
                         options.missingok,
+                        trace,
                     )
                     .await?;
                 }
@@ -478,23 +578,29 @@ async fn side(
     view: View,
     linkrev: Option<&str>,
     missing_ok: bool,
+    trace: &mut Trace,
 ) -> Result<Side, ApiError> {
-    if is_zero(selection) {
-        let mut conn = state.db().pool().acquire().await.map_err(database_error)?;
-        let mut guards = Guards::default();
-        snapshot::lookup_package(&mut conn, &name.project, &name.package, &mut guards).await?;
-        return Ok(Side::empty(name, guards));
-    }
-    let lookup = snapshot::read(
+    let mut guards = Guards::default();
+    let zero = is_zero(selection);
+    let snapshot = snapshot::read_guarded(
         state,
         &name.project,
         &name.package,
         selection.clone(),
-        view,
-        linkrev,
+        if zero { View::Raw } else { view },
+        if zero { None } else { linkrev },
+        &mut guards,
     )
-    .await?;
-    let mut side = Side::loaded(name, lookup, missing_ok, view == View::LinkTarget)?;
+    .await;
+    if trace.capture_reads {
+        guards.read_observations(&mut trace.read);
+    }
+    trace.source.push(guards);
+    let snapshot = snapshot?;
+    if zero {
+        return Ok(Side::empty(name));
+    }
+    let mut side = Side::loaded(name, snapshot, missing_ok, view == View::LinkTarget)?;
     if let Selection::Tree(digest) = selection
         && view != View::LinkTarget
     {
@@ -508,34 +614,67 @@ async fn meta_side(
     name: &SourcePackage,
     selection: &Selection,
     missing_ok: bool,
+    trace: &mut Trace,
 ) -> Result<Side, ApiError> {
     let mut conn = state.db().pool().acquire().await.map_err(database_error)?;
     let mut guards = Guards::default();
     let owner = if name.package.as_str() == "_project" {
         snapshot::lookup_project(&mut conn, &name.project, &mut guards)
-            .await?
-            .map(|row| MetaOwner::Project(row.id))
+            .await
+            .map(|row| row.map(|row| MetaOwner::Project(row.id)))
     } else {
         snapshot::lookup_package(&mut conn, &name.project, &name.package, &mut guards)
-            .await?
-            .map(|rows| MetaOwner::Package(rows.package.id))
+            .await
+            .map(|rows| rows.map(|rows| MetaOwner::Package(rows.package.id)))
+    };
+    let mut read = Vec::new();
+    if trace.capture_reads {
+        guards.read_observations(&mut read);
+    }
+    trace.source.push(guards);
+    let owner = match owner {
+        Ok(owner) => owner,
+        Err(error) => {
+            trace.read.extend(read);
+            return Err(error);
+        }
     };
     if is_zero(selection) || (missing_ok && owner.is_none()) {
-        return Ok(Side::empty(name, guards));
+        trace.read.extend(read);
+        return Ok(Side::empty(name));
     }
-    let owner = owner.ok_or_else(missing)?;
-    let selector = match selection {
-        Selection::Latest | Selection::Upload => RevisionSelector::Latest,
-        Selection::Number(rev) => RevisionSelector::Number(*rev),
-        Selection::Tree(digest) => RevisionSelector::SrcMd5(digest),
+    let Some(owner) = owner else {
+        trace.read.extend(read);
+        return Err(missing());
     };
     let tree = PgMetaRevisions
-        .get_tree(&mut conn, owner, selector)
+        .get_tree(&mut conn, owner, metadata_selector(selection))
         .await
-        .map_err(database_error)?;
+        .map_err(database_error);
+    if let Ok(tree) = &tree {
+        let selected = tree.as_ref().map(|tree| &tree.revision);
+        if let Some(input) = read.iter_mut().find(|input| match owner {
+            MetaOwner::Project(id) => input.project_id == Some(id) && input.package.is_none(),
+            MetaOwner::Package(id) => input.package_id == Some(id),
+        }) {
+            input.selections.push(ReadSelection {
+                selector: format!("metadata:{}", selection.label()),
+                rev: selected.map(|row| row.rev),
+                srcmd5: selected.map(|row| row.srcmd5.clone()),
+                upload: None,
+            });
+        }
+        trace.metadata.push(MetaSelection {
+            owner,
+            selection: selection.clone(),
+            revision_id: selected.map(|row| row.id),
+        });
+    }
+    trace.read.extend(read);
+    let tree = tree?;
     let Some(tree) = tree else {
         return if matches!(selection, Selection::Latest | Selection::Upload) {
-            Ok(Side::empty(name, guards))
+            Ok(Side::empty(name))
         } else {
             Err(not_found(
                 "revision_not_found",
@@ -545,7 +684,6 @@ async fn meta_side(
     };
     Ok(Side {
         name: name.clone(),
-        guards,
         snapshot: None,
         meta: Some(MetaFiles {
             owner,
@@ -555,6 +693,14 @@ async fn meta_side(
         rev: tree.revision.rev.to_string(),
         digest: tree.revision.srcmd5,
     })
+}
+
+fn metadata_selector(selection: &Selection) -> RevisionSelector<'_> {
+    match selection {
+        Selection::Latest | Selection::Upload => RevisionSelector::Latest,
+        Selection::Number(rev) => RevisionSelector::Number(*rev),
+        Selection::Tree(digest) => RevisionSelector::SrcMd5(digest),
+    }
 }
 
 fn is_zero(selection: &Selection) -> bool {

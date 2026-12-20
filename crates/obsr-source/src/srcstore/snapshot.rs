@@ -11,6 +11,7 @@ use obsr_db::source::services::{self, RunSelector, RunState, ServiceRun};
 use obsr_model::service::{ServiceMark, ServiceRunId};
 use obsr_model::types::{PackageName, ProjectName, Rev, Sha256, SrcMd5};
 use obsr_storage_client::server::response::ApiError;
+use obsr_storage_client::v1::collaboration::{ReadObservation, ReadSelection};
 use obsr_storage_client::v1::{LinkHop, ServiceTarget};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256 as Hasher};
@@ -120,17 +121,36 @@ pub(super) async fn read(
     view: View,
     linkrev: Option<&str>,
 ) -> Result<Lookup, ApiError> {
-    resolve::validate_linkrev(linkrev)?;
     let mut guards = Guards::default();
+    let snapshot = read_guarded(
+        state,
+        project,
+        package,
+        selection,
+        view,
+        linkrev,
+        &mut guards,
+    )
+    .await?;
+    Ok(Lookup { snapshot, guards })
+}
+
+/// Keeps each lookup available to the authorization caller even if resolution stops early.
+pub(super) async fn read_guarded(
+    state: &SrcstoreState,
+    project: &ProjectName,
+    package: &PackageName,
+    selection: Selection,
+    view: View,
+    linkrev: Option<&str>,
+    guards: &mut Guards,
+) -> Result<Option<Snapshot>, ApiError> {
+    resolve::validate_linkrev(linkrev)?;
     let mut conn = state.db().pool().acquire().await.map_err(database_error)?;
-    let Some(rows) = lookup_package(&mut conn, project, package, &mut guards).await? else {
-        return Ok(Lookup {
-            snapshot: None,
-            guards,
-        });
+    let Some(rows) = lookup_package(&mut conn, project, package, guards).await? else {
+        return Ok(None);
     };
-    let Some(node) =
-        resolve::selected_node(&mut conn, &rows, &selection, &mut guards, false).await?
+    let Some(node) = resolve::selected_node(&mut conn, &rows, &selection, guards, false).await?
     else {
         return Err(ApiError::new(
             StatusCode::NOT_FOUND,
@@ -160,7 +180,7 @@ pub(super) async fn read(
         };
         (node.srcmd5, location, node.entries)
     } else {
-        let resolved = resolve::snapshot_chain(state, node, linkrev, &mut guards).await?;
+        let resolved = resolve::snapshot_chain(state, node, linkrev, guards).await?;
         if let Some((original_rev, original_srcmd5)) = resolved.source {
             rev = original_rev;
             srcmd5 = original_srcmd5;
@@ -242,10 +262,7 @@ pub(super) async fn read(
         hops,
         has_service,
     };
-    Ok(Lookup {
-        snapshot: Some(snapshot),
-        guards,
-    })
+    Ok(Some(snapshot))
 }
 
 fn link_error(error: String) -> ApiError {
@@ -253,8 +270,6 @@ fn link_error(error: String) -> ApiError {
 }
 
 fn snapshot_link_error() -> ApiError {
-    // Preview authorization follows resolution. Do not return diagnostics from
-    // files or package links whose contents have not yet been authorized.
     link_error("source package link could not be expanded".to_owned())
 }
 
@@ -275,6 +290,7 @@ pub(super) struct Guards {
     revisions: Vec<(i64, Selection, RevisionInput)>,
     services: Vec<(i64, ServiceMark, ServiceInput)>,
     exact_trees: Vec<(i64, SrcMd5)>,
+    missing_trees: Vec<(i64, SrcMd5)>,
     pub(super) access: Vec<ServiceTarget>,
 }
 
@@ -286,6 +302,7 @@ pub(super) struct FrozenSource {
     revisions: Vec<(i64, Selection)>,
     services: Vec<(i64, ServiceMark)>,
     exact_trees: Vec<(i64, SrcMd5)>,
+    missing_trees: Vec<(i64, SrcMd5)>,
     access: Vec<ServiceTarget>,
     digest: Sha256,
 }
@@ -322,6 +339,17 @@ impl FrozenSource {
             guards.service(&run);
         }
         guards.exact_trees.clone_from(&self.exact_trees);
+        for (package, digest) in &self.missing_trees {
+            if PgSources
+                .get_tree(conn, *package, digest)
+                .await
+                .map_err(database_error)?
+                .is_some()
+            {
+                return Ok(false);
+            }
+        }
+        guards.missing_trees.clone_from(&self.missing_trees);
         guards.access.clone_from(&self.access);
         Ok(guards.fingerprint()? == self.digest)
     }
@@ -344,13 +372,131 @@ impl Guards {
                 .map(|(id, mark, _)| (id, mark))
                 .collect(),
             exact_trees: self.exact_trees,
+            missing_trees: self.missing_trees,
             access: self.access,
             digest,
         })
     }
 
+    /// Projects the observations without exposing project or package metadata.
+    pub(super) fn read_observations(&self, read: &mut Vec<ReadObservation>) {
+        for target in &self.access {
+            self.push_observation(read, &target.project, target.package.as_ref());
+        }
+        for (project, input) in &self.projects {
+            if input.is_none()
+                || !self
+                    .access
+                    .iter()
+                    .any(|target| target.project == *project && target.package.is_none())
+            {
+                self.push_observation(read, project, None);
+            }
+        }
+        for ((project_id, package), input) in &self.packages {
+            let project = self
+                .projects
+                .iter()
+                .find_map(|(name, input)| {
+                    input
+                        .as_ref()
+                        .filter(|(row, _)| row.id == *project_id)
+                        .map(|_| name)
+                })
+                .expect("package lookup observes its project");
+            if input.is_none()
+                || !self.access.iter().any(|target| {
+                    target.project == *project && target.package.as_ref() == Some(package)
+                })
+            {
+                self.push_observation(read, project, Some(package));
+            }
+        }
+    }
+
+    fn push_observation(
+        &self,
+        read: &mut Vec<ReadObservation>,
+        name: &ProjectName,
+        package: Option<&PackageName>,
+    ) {
+        let project = self.projects.get(name).and_then(Option::as_ref);
+        let package_input = project.zip(package).and_then(|((row, _), name)| {
+            self.packages
+                .get(&(row.id, name.clone()))
+                .and_then(Option::as_ref)
+        });
+        let package_id = package_input.map(|(row, _)| row.id);
+        let mut selections = Vec::new();
+        if let Some(id) = package_id {
+            for (_, selector, input) in self
+                .revisions
+                .iter()
+                .filter(|(package, _, _)| *package == id)
+            {
+                selections.push(ReadSelection {
+                    selector: selector.label(),
+                    rev: input.revision.as_ref().map(|row| row.rev),
+                    srcmd5: input.srcmd5.clone(),
+                    upload: input.upload.clone(),
+                });
+            }
+            for (_, digest) in self
+                .exact_trees
+                .iter()
+                .filter(|(package, _)| *package == id)
+            {
+                let found = !self
+                    .missing_trees
+                    .iter()
+                    .any(|(package, missing)| *package == id && missing == digest);
+                selections.push(ReadSelection {
+                    selector: digest.to_string(),
+                    rev: None,
+                    srcmd5: found.then(|| digest.clone()),
+                    upload: None,
+                });
+            }
+            for (_, mark, input) in self
+                .services
+                .iter()
+                .filter(|(package, _, _)| *package == id)
+            {
+                selections.push(ReadSelection {
+                    selector: format!("service:{}:{:?}", mark.0, input.state),
+                    rev: Some(input.rev),
+                    srcmd5: Some(input.srcmd5.clone()),
+                    upload: None,
+                });
+            }
+        }
+        let input = ReadObservation {
+            project: name.clone(),
+            package: package.cloned(),
+            project_id: project.map(|(row, _)| row.id),
+            package_id,
+            shard: project.map(|(row, _)| row.src_shard_id),
+            selections,
+            metadata: super::collaboration::hash(format_args!("{project:?}{package_input:?}")),
+        };
+        if !read.contains(&input) {
+            read.push(input);
+        }
+    }
+
     pub(in crate::srcstore) fn has_project(&self, name: &ProjectName) -> bool {
-        self.projects.get(name).is_some_and(Option::is_some)
+        self.project_identity(name).is_some()
+    }
+
+    pub(super) fn project_identity(&self, name: &ProjectName) -> Option<&Project> {
+        self.projects
+            .get(name)?
+            .as_ref()
+            .map(|(project, _)| project)
+    }
+
+    pub(super) fn project_meta(&self, name: &ProjectName) -> Option<&ProjectMetaSpec> {
+        self.projects.get(name)?.as_ref().map(|(_, meta)| meta)
     }
 
     pub(in crate::srcstore) fn project_flags(
@@ -441,7 +587,25 @@ impl Guards {
                 return Ok(false);
             }
         }
+        for (package, digest) in &self.missing_trees {
+            if PgSources
+                .get_tree(conn, *package, digest)
+                .await
+                .map_err(database_error)?
+                .is_some()
+            {
+                return Ok(false);
+            }
+        }
         Ok(true)
+    }
+
+    pub(in crate::srcstore) fn missing_tree(&mut self, package: i64, digest: &SrcMd5) {
+        self.missing_trees.push((package, digest.clone()));
+    }
+
+    pub(in crate::srcstore) fn exact_tree(&mut self, package: i64, digest: &SrcMd5) {
+        self.exact_trees.push((package, digest.clone()));
     }
 
     pub(in crate::srcstore) fn service(&mut self, run: &ServiceRun) {
@@ -491,6 +655,17 @@ impl Guards {
         };
         if !self.access.contains(&target) {
             self.access.push(target);
+        }
+    }
+}
+
+impl Selection {
+    pub(super) fn label(&self) -> String {
+        match self {
+            Self::Latest => "latest".to_owned(),
+            Self::Upload => "upload".to_owned(),
+            Self::Number(rev) => rev.to_string(),
+            Self::Tree(digest) => digest.to_string(),
         }
     }
 }
@@ -579,6 +754,27 @@ async fn capture_project(
             .insert(name.clone(), project_input(conn, name).await?);
     }
     Ok(())
+}
+
+/// Observe a physical aggregate input without applying project link inheritance.
+pub(super) async fn lookup_package_exact(
+    conn: &mut PgConnection,
+    project: &ProjectName,
+    package: &PackageName,
+    guards: &mut Guards,
+) -> Result<Option<i64>, ApiError> {
+    let Some(project) = lookup_project(conn, project, guards).await? else {
+        return Ok(None);
+    };
+    let key = (project.id, package.clone());
+    if let std::collections::btree_map::Entry::Vacant(slot) = guards.packages.entry(key.clone()) {
+        slot.insert(package_input(conn, project.id, package).await?);
+    }
+    let package_id = guards.packages[&key].as_ref().map(|(row, _)| row.id);
+    if package_id.is_some() {
+        guards.add_access(&project.name, Some(package));
+    }
+    Ok(package_id)
 }
 
 pub(in crate::srcstore) async fn lookup_package(

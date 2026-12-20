@@ -16,8 +16,8 @@ use obsr_proto::capability::StorageAccess;
 use obsr_proto::dataplane::REPR_DIGEST;
 use obsr_storage_client::BlobInfo;
 use obsr_storage_client::routes::{
-    SHARD_PATH, SOURCE_COMMIT_PATH, SOURCE_EXPAND_PATH, SOURCE_PUT_PATH, SOURCE_READ_PATH,
-    SOURCE_TREE_MTIMES_PATH, WORKER_SOURCE_READ_PATH,
+    SHARD_PATH, SOURCE_COMMIT_PATH, SOURCE_COMMIT_PREVIEW_PATH, SOURCE_EXPAND_PATH,
+    SOURCE_PUT_PATH, SOURCE_READ_PATH, SOURCE_TREE_MTIMES_PATH, WORKER_SOURCE_READ_PATH,
 };
 use obsr_storage_client::server::auth::{AuthError, ServiceCaller, WorkerCaller};
 use obsr_storage_client::server::response::{ApiError, BlobRead, ReadMethod, ReadSelection};
@@ -76,7 +76,7 @@ pub fn router(state: SrcstoreState) -> Router {
             post(commit::commit).layer(DefaultBodyLimit::max(MAX_PACKAGE_JSON_BYTES)),
         )
         .route(
-            obsr_storage_client::routes::SOURCE_COMMIT_PREVIEW_PATH,
+            SOURCE_COMMIT_PREVIEW_PATH,
             post(commit::preview).layer(DefaultBodyLimit::max(MAX_PACKAGE_JSON_BYTES)),
         )
         .route(

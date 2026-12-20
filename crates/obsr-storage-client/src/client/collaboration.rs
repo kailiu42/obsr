@@ -1,10 +1,12 @@
+use obsr_model::types::Sha256;
+
 use super::{
     ClientError, DeserializeOwned, MAX_PACKAGE_JSON_BYTES, Method, Serialize, ShardId, ShardKind,
     StatusCode, StorageClient, decode_json, encode_json, expect_status, header,
 };
 use crate::v1::collaboration::{
-    DiffRequest, DiffResponse, GuardedMutation, MutationPreview, MutationResult, PreparedMutation,
-    SourceMutation,
+    CommandFailure, DiffRequest, DiffResponse, GuardedMutation, MutationDiscovery, MutationResult,
+    Observed, SourceMutation,
 };
 
 const MAX_DIFF_JSON_BYTES: usize = 32 * 1024 * 1024;
@@ -13,12 +15,12 @@ impl StorageClient {
     /// Discovers a mutation on a known shard, including targets that have no project route yet.
     ///
     /// # Errors
-    /// Returns routing, transport, response, or source selection errors.
+    /// Returns protocol or transport errors. Source selection errors carry their observations.
     pub async fn preview_source_mutation(
         &self,
         shard: ShardId,
         request: &SourceMutation,
-    ) -> Result<MutationPreview, ClientError> {
+    ) -> Result<MutationDiscovery, ClientError> {
         self.collaboration(shard, "preview", request, MAX_PACKAGE_JSON_BYTES)
             .await
     }
@@ -26,12 +28,12 @@ impl StorageClient {
     /// Stages a mutation and discovers service inputs without making any revision visible.
     ///
     /// # Errors
-    /// Returns a conflict if the authorized preview is stale.
+    /// Staging errors carry any additional observations that must be authorized.
     pub async fn prepare_source_mutation(
         &self,
         shard: ShardId,
         request: &GuardedMutation,
-    ) -> Result<PreparedMutation, ClientError> {
+    ) -> Result<Observed<Sha256>, ClientError> {
         self.collaboration(shard, "prepare", request, MAX_PACKAGE_JSON_BYTES)
             .await
     }
@@ -81,5 +83,11 @@ impl StorageClient {
         let response = self.check_misdirected(None, response).await?;
         let response = expect_status(response, &[StatusCode::OK]).await?;
         decode_json(response, response_limit).await
+    }
+}
+
+impl From<CommandFailure> for ClientError {
+    fn from(failure: CommandFailure) -> Self {
+        Self::from_command_failure(failure.status, failure.body)
     }
 }

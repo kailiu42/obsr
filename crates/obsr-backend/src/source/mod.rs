@@ -1,6 +1,7 @@
 //! Source operations used by the public API after authorizing the caller.
 
 mod build_error;
+mod candidate;
 pub mod collaboration;
 mod deletion;
 mod error;
@@ -29,6 +30,10 @@ use obsr_model::types::{
 use obsr_model::xml::revision::Revision;
 use obsr_model::xml::{Directory, RevisionList};
 
+pub use candidate::{
+    CommitAccess, CommitCandidate, CommitCandidateKind, CommitControl, CommitControlInfo,
+    CommitLink, CommitRepositoryMap,
+};
 pub use deletion::{DeleteMode, DeleteOptions, MetaRenderer};
 pub use error::{SourceErrorKind, SourceServiceError};
 pub use service::BackendSourceService;
@@ -51,6 +56,32 @@ pub trait ServiceAccess: Sync {
         project: &'a ProjectName,
         package: Option<&'a PackageName>,
     ) -> SourceFuture<'a, ()>;
+
+    /// Enables exact dependency and control validation for ordinary source writes.
+    ///
+    /// `None` keeps the legacy service-authorization policy. New callers that
+    /// must authorize package controls supply a policy explicitly.
+    fn commit_policy(&self) -> Option<&dyn CommitAccess> {
+        None
+    }
+
+    /// Authorizes the exact observed source identity before releasing a collaboration result.
+    /// Callers can override this to check stable IDs instead of resolving names again.
+    fn check_observed<'a>(
+        &'a self,
+        observation: &'a collaboration::ReadObservation,
+    ) -> SourceFuture<'a, ()> {
+        let exists = if observation.package.is_some() {
+            observation.package_id.is_some()
+        } else {
+            observation.project_id.is_some()
+        };
+        if exists {
+            self.check(&observation.project, observation.package.as_ref())
+        } else {
+            Box::pin(async { Ok(()) })
+        }
+    }
 }
 
 /// A single requested interval of a source file.
@@ -578,7 +609,9 @@ pub trait SourceService: Send + Sync {
         request: UploadFile<'a>,
         body: SourceStream,
     ) -> SourceFuture<'a, FileUpload>;
-    /// Uploads a file and authorizes inherited service dependencies before a numbered commit.
+    /// Uploads a file, checking service dependencies and any supplied commit policy.
+    ///
+    /// Repository-only staging does not produce a commit candidate.
     fn upload_file_authorized<'a>(
         &'a self,
         project: &'a ProjectName,
@@ -598,7 +631,7 @@ pub trait SourceService: Send + Sync {
         target: CommitTarget,
         options: CommitOptions<'a>,
     ) -> SourceFuture<'a, Directory>;
-    /// Deletes a file, checking the resulting service dependencies before a numbered commit.
+    /// Deletes a file, checking service dependencies and any supplied commit policy.
     fn delete_file_authorized<'a>(
         &'a self,
         project: &'a ProjectName,
@@ -619,7 +652,8 @@ pub trait SourceService: Send + Sync {
     ) -> SourceFuture<'a, Directory>;
     /// Authorizes dependencies of the submitted file list and any upload committed with it.
     ///
-    /// Missing-file negotiation does not commit either tree.
+    /// A supplied commit policy checks each candidate in write order. Missing-file negotiation
+    /// does not commit either tree.
     fn commit_filelist_authorized<'a>(
         &'a self,
         project: &'a ProjectName,
@@ -636,7 +670,7 @@ pub trait SourceService: Send + Sync {
         package: &'a PackageName,
         options: CommitOptions<'a>,
     ) -> SourceFuture<'a, Directory>;
-    /// Authorizes dependencies of the staged upload tree before committing it.
+    /// Authorizes dependencies and applies any supplied commit policy to the staged tree.
     fn commit_upload_authorized<'a>(
         &'a self,
         project: &'a ProjectName,
@@ -651,4 +685,15 @@ pub trait SourceService: Send + Sync {
         package: &'a PackageName,
         options: CommitOptions<'a>,
     ) -> SourceFuture<'a, ()>;
+
+    /// Discards the exact upload observed by the caller's required commit policy.
+    fn delete_upload_authorized<'a>(
+        &'a self,
+        _project: &'a ProjectName,
+        _package: &'a PackageName,
+        _options: CommitOptions<'a>,
+        _access: &'a dyn ServiceAccess,
+    ) -> SourceFuture<'a, ()> {
+        Box::pin(async { Err(SourceServiceError::unsupported("authorized upload discard")) })
+    }
 }
