@@ -1,8 +1,14 @@
-use axum::http::StatusCode;
-use roxmltree::Node;
+use std::num::NonZeroU32;
+
+use axum::{
+    body::Body,
+    http::{Method, StatusCode},
+};
+use obsr_config::components::OwnerSearchLimits;
+use roxmltree::{Document, Node};
 
 use super::{
-    ADMIN, API_XML, BOB, SourceApi, TestResponse, child, children, collection, define, get,
+    ADMIN, API_XML, BOB, SourceApi, TestResponse, child, children, collection, define, form, get,
     identify, post_form,
     published::{binary, package_id, repository_id, serve, stage},
     put, set_attribute,
@@ -11,6 +17,8 @@ use super::{
 const OWNER: &str = "/search/owner";
 const MISSING: &str = "/search/missing_owner";
 const ROOT_MARKER: (&str, &str) = ("attribute", "SearchOwner:Root");
+const LINKED_BINARY: (&str, &str) = ("binary", "sample-binary");
+const LINKED_ROOT: (&str, &str) = ("project", "Publisher");
 
 async fn define_owner_marker(api: &SourceApi) {
     put(
@@ -54,6 +62,175 @@ fn assert_owner(
         .collect();
     principals.sort_unstable();
     assert_eq!(principals, expected_principals, "{}", response.text());
+}
+
+fn assert_missing_owners(response: &TestResponse, expected: &[(&str, &str, Option<&str>)]) {
+    let document = collection(response, API_XML);
+    let root = document.root_element();
+    assert_eq!(root.attribute("matches"), None);
+    let result: Vec<_> = root
+        .children()
+        .filter(Node::is_element)
+        .map(|node| {
+            assert!(node.has_tag_name("missing_owner"));
+            assert!(!node.has_children());
+            scope(node)
+        })
+        .collect();
+    assert_eq!(result, expected, "{}", response.text());
+}
+
+async fn get_with_search_limits(
+    api: &SourceApi,
+    path: &str,
+    params: &[(&str, &str)],
+    configure: impl FnOnce(&mut OwnerSearchLimits),
+) -> TestResponse {
+    // Keep exactly the same fixture behind the stricter replica.
+    let mut config = api.trigger_config(None);
+    configure(&mut config.api.owner_search);
+    let router = api.replica(&config).router();
+    let uri = format!("{path}?{}", form(params));
+    SourceApi::call_on(&router, Method::GET, &uri, Some(BOB), "").await
+}
+
+async fn assert_budget_exhausted(
+    api: &SourceApi,
+    path: &str,
+    params: &[(&str, &str)],
+    key: &str,
+    configure: impl FnOnce(&mut OwnerSearchLimits),
+) {
+    let response = get_with_search_limits(api, path, params, configure).await;
+    response.assert_error(
+        StatusCode::FORBIDDEN,
+        "search_results_exceed_configured_limit",
+    );
+    let document = Document::parse(response.text()).expect("XML search budget error");
+    let summary = child(document.root_element(), "summary");
+    assert!(
+        summary.text().is_some_and(|text| text.contains(key)),
+        "expected summary to name {key}: {}",
+        response.text()
+    );
+}
+
+#[tokio::test]
+async fn owner_search_rejects_incomplete_role_facts() {
+    let api = SourceApi::start_with(|config| {
+        config.api.owner_search.max_fact_rows = NonZeroU32::new(3).expect("positive fact budget");
+    })
+    .await;
+    identify(&api).await;
+    put(&api, "/source/RoleFacts/_meta", "<project/>").await;
+    // Replace the project metadata after creation to remove the creator's role.
+    put(&api, "/source/RoleFacts/_meta", "<project/>").await;
+    put(
+        &api,
+        "/source/RoleFacts/pkg/_meta",
+        r#"<package><person userid="admin" role="maintainer"/>
+           <person userid="alice" role="maintainer"/>
+           <person userid="bob" role="maintainer"/></package>"#,
+    )
+    .await;
+
+    let params = [
+        ("project", "RoleFacts"),
+        ("package", "pkg"),
+        ("filter", "maintainer"),
+    ];
+    assert_owner(
+        &get(&api, BOB, OWNER, &params).await,
+        ("", "RoleFacts", Some("pkg")),
+        &[
+            ("person", "admin", "maintainer"),
+            ("person", "alice", "maintainer"),
+            ("person", "bob", "maintainer"),
+        ],
+    );
+    assert_budget_exhausted(&api, OWNER, &params, "max_fact_rows", |limits| {
+        limits.max_fact_rows = NonZeroU32::new(2).expect("positive fact budget");
+    })
+    .await;
+    api.close().await;
+}
+
+#[tokio::test]
+async fn missing_owner_search_counts_the_root_and_two_linked_projects() {
+    let api = SourceApi::start_with(|config| {
+        config.api.owner_search.max_projects = NonZeroU32::new(3).expect("positive project budget");
+    })
+    .await;
+    for (project, meta, package) in [
+        ("Deep", "<project/>", "deep"),
+        (
+            "Middle",
+            r#"<project><link project="Deep"/></project>"#,
+            "middle",
+        ),
+        (
+            "Root",
+            r#"<project><link project="Middle"/></project>"#,
+            "root",
+        ),
+    ] {
+        let path = format!("/source/{project}/_meta");
+        put(&api, &path, meta).await;
+        // The implicit creator assignment would otherwise make these packages owned.
+        put(&api, &path, meta).await;
+        put(
+            &api,
+            &format!("/source/{project}/{package}/_meta"),
+            "<package/>",
+        )
+        .await;
+    }
+
+    let params = [("project", "Root"), ("filter", "maintainer")];
+    assert_missing_owners(
+        &get(&api, BOB, MISSING, &params).await,
+        &[
+            ("Root", "Deep", Some("deep")),
+            ("Root", "Middle", Some("middle")),
+            ("Root", "Root", Some("root")),
+        ],
+    );
+    assert_budget_exhausted(&api, MISSING, &params, "max_projects", |limits| {
+        limits.max_projects = NonZeroU32::new(2).expect("positive project budget");
+    })
+    .await;
+    api.close().await;
+}
+
+#[tokio::test]
+async fn missing_owner_search_charges_linked_package_names_even_when_they_suppress_output() {
+    let api = SourceApi::start_with(|config| {
+        config.api.owner_search.max_fact_rows = NonZeroU32::new(3).expect("positive fact budget");
+    })
+    .await;
+    identify(&api).await;
+    let root_meta = r#"<project><link project="Maintained"/></project>"#;
+    for (path, meta) in [
+        ("/source/Maintained/_meta", "<project/>"),
+        (
+            "/source/Maintained/shared/_meta",
+            r#"<package><person userid="alice" role="maintainer"/></package>"#,
+        ),
+        ("/source/NamesRoot/_meta", root_meta),
+        ("/source/NamesRoot/_meta", root_meta),
+        ("/source/NamesRoot/shared/_meta", "<package/>"),
+    ] {
+        put(&api, path, meta).await;
+    }
+
+    // One missing row and two live names are read; the linked maintainer suppresses the result.
+    let params = [("project", "NamesRoot"), ("filter", "maintainer")];
+    assert_missing_owners(&get(&api, BOB, MISSING, &params).await, &[]);
+    assert_budget_exhausted(&api, MISSING, &params, "max_fact_rows", |limits| {
+        limits.max_fact_rows = NonZeroU32::new(2).expect("positive fact budget");
+    })
+    .await;
+    api.close().await;
 }
 
 #[tokio::test]
@@ -241,10 +418,8 @@ async fn owner_search_uses_published_producers_role_policy_and_container_fallbac
     api.close().await;
 }
 
-#[tokio::test]
-async fn binary_owner_search_uses_the_roleless_producer_and_its_project_links() {
-    let api = SourceApi::start().await;
-    identify(&api).await;
+async fn publish_linked_binary(api: &SourceApi, linked_meta: impl Into<Body>) {
+    identify(api).await;
     let producer_meta = r#"<project><link project="Linked"/></project>"#;
     for (path, meta) in [
         (
@@ -258,19 +433,16 @@ async fn binary_owner_search_uses_the_roleless_producer_and_its_project_links() 
             r#"<package><person userid="alice" role="maintainer"/></package>"#,
         ),
         ("/source/Producer/sample/_meta", "<package/>"),
-        (
-            "/source/Linked/sample/_meta",
-            r#"<package><person userid="bob" role="maintainer"/></package>"#,
-        ),
     ] {
-        put(&api, path, meta).await;
+        put(api, path, meta).await;
     }
+    put(api, "/source/Linked/sample/_meta", linked_meta).await;
     // Remove the implicit creator assignment without dropping the project link.
-    put(&api, "/source/Producer/_meta", producer_meta).await;
-    let repository = repository_id(&api, "Publisher").await;
-    let producer = package_id(&api, "Producer", "sample").await;
+    put(api, "/source/Producer/_meta", producer_meta).await;
+    let repository = repository_id(api, "Publisher").await;
+    let producer = package_id(api, "Producer", "sample").await;
     let snapshot = stage(
-        &api,
+        api,
         repository,
         "cross-project",
         &[binary(
@@ -283,25 +455,223 @@ async fn binary_owner_search_uses_the_roleless_producer_and_its_project_links() 
         )],
     )
     .await;
-    serve(&api, snapshot).await;
+    serve(api, snapshot).await;
+}
 
-    let lookup = ("binary", "sample-binary");
-    let root = ("project", "Publisher");
+#[tokio::test]
+async fn binary_owner_search_uses_and_bounds_the_roleless_producers_project_links() {
+    let api = SourceApi::start_with(|config| {
+        config.api.owner_search.max_package_lookups =
+            NonZeroU32::new(2).expect("positive lookup budget");
+    })
+    .await;
+    publish_linked_binary(
+        &api,
+        r#"<package><person userid="bob" role="maintainer"/></package>"#,
+    )
+    .await;
     assert_owner(
         &get(
             &api,
             BOB,
             OWNER,
-            &[lookup, root, ("filter", ""), ("limit", "-1")],
+            &[LINKED_BINARY, LINKED_ROOT, ("filter", ""), ("limit", "-1")],
         )
         .await,
         ("Publisher", "Producer", Some("sample")),
         &[],
     );
+    // Isolate checking the linked package and rechecking its owner scope from development reads.
+    let params = [
+        LINKED_BINARY,
+        LINKED_ROOT,
+        ("filter", "maintainer"),
+        ("devel", "0"),
+    ];
     assert_owner(
-        &get(&api, BOB, OWNER, &[lookup, root, ("filter", "maintainer")]).await,
+        &get(&api, BOB, OWNER, &params).await,
         ("Publisher", "Linked", Some("sample")),
         &[("person", "bob", "maintainer")],
+    );
+    assert_budget_exhausted(&api, OWNER, &params, "max_package_lookups", |limits| {
+        limits.max_package_lookups = NonZeroU32::MIN;
+    })
+    .await;
+    api.close().await;
+}
+
+async fn assert_linked_owner(
+    api: &SourceApi,
+    token: &str,
+    project: &str,
+    package: &str,
+    maintainer: &str,
+) {
+    let params = [LINKED_BINARY, LINKED_ROOT, ("filter", "maintainer")];
+    assert_owner(
+        &get(api, token, OWNER, &params).await,
+        ("Publisher", project, Some(package)),
+        &[("person", maintainer, "maintainer")],
+    );
+}
+
+#[tokio::test]
+async fn binary_owner_search_distinguishes_linked_development_stops_from_aborts() {
+    const STARTER: &str = r#"<person userid="admin" role="maintainer"/>"#;
+    const TERMINAL_META: &str = "/source/LinkedEnd/terminal/_meta";
+    const FALLBACK_PROJECT_META: &str = "/source/LinkedFallback/_meta";
+
+    let api = SourceApi::start().await;
+    publish_linked_binary(&api, format!("<package>{STARTER}</package>")).await;
+    for (path, meta) in [
+        ("/source/LinkedEmpty/_meta", "<project/>"),
+        ("/source/LinkedEnd/_meta", "<project/>"),
+        (FALLBACK_PROJECT_META, "<project/>"),
+        (
+            TERMINAL_META,
+            r#"<package><person userid="alice" role="maintainer"/></package>"#,
+        ),
+        (
+            "/source/LinkedFallback/middle/_meta",
+            r#"<package><person userid="alice" role="maintainer"/></package>"#,
+        ),
+        (
+            "/source/LinkedMiddle/_meta",
+            r#"<project><devel project="LinkedFallback"/></project>"#,
+        ),
+        (
+            "/source/LinkedMiddle/middle/_meta",
+            r#"<package><devel project="LinkedEnd" package="terminal"/>
+               <person userid="bob" role="maintainer"/></package>"#,
+        ),
+    ] {
+        put(&api, path, meta).await;
+    }
+    put(
+        &api,
+        "/source/Linked/sample/_meta",
+        format!(r#"<package><devel project="LinkedMiddle" package="middle"/>{STARTER}</package>"#),
+    )
+    .await;
+    assert_linked_owner(&api, BOB, "LinkedEnd", "terminal", "alice").await;
+
+    put(
+        &api,
+        TERMINAL_META,
+        r#"<package><person userid="alice" role="maintainer"/>
+           <sourceaccess><disable/></sourceaccess></package>"#,
+    )
+    .await;
+    assert_linked_owner(&api, BOB, "LinkedMiddle", "middle", "bob").await;
+    assert_linked_owner(&api, ADMIN, "LinkedEnd", "terminal", "alice").await;
+
+    let hidden = "<project><access><disable/></access></project>";
+    put(&api, "/source/LinkedEnd/_meta", hidden).await;
+    assert_linked_owner(&api, BOB, "LinkedFallback", "middle", "alice").await;
+
+    put(&api, "/source/LinkedEnd/_meta", "<project/>").await;
+    // Preserve the incoming edge to model a retired explicit target.
+    sqlx::query(
+        "UPDATE packages SET deleted_at = now()
+         WHERE name = 'terminal' AND project_id = (SELECT id FROM projects WHERE name = 'LinkedEnd')",
+    )
+    .execute(api.db().pool())
+    .await
+    .expect("retire the explicit development target");
+    assert_linked_owner(&api, BOB, "LinkedFallback", "middle", "alice").await;
+
+    put(&api, FALLBACK_PROJECT_META, hidden).await;
+    assert_linked_owner(&api, BOB, "LinkedMiddle", "middle", "bob").await;
+
+    put(&api, FALLBACK_PROJECT_META, "<project/>").await;
+    put(
+        &api,
+        "/source/LinkedFallback/middle/_meta",
+        r#"<package><person userid="alice" role="maintainer"/>
+           <sourceaccess><disable/></sourceaccess></package>"#,
+    )
+    .await;
+    assert_linked_owner(&api, BOB, "LinkedMiddle", "middle", "bob").await;
+
+    sqlx::query("UPDATE projects SET deleted_at = now() WHERE name = 'LinkedFallback'")
+        .execute(api.db().pool())
+        .await
+        .expect("retire the project-level target without detaching its edge");
+    assert_linked_owner(&api, BOB, "LinkedMiddle", "middle", "bob").await;
+
+    put(
+        &api,
+        "/source/LinkedMiddle/_meta",
+        r#"<project><devel project="LinkedEmpty"/></project>"#,
+    )
+    .await;
+    // A visible fallback with no matching package invalidates the whole walk, not just its last hop.
+    assert_linked_owner(&api, BOB, "Linked", "sample", "admin").await;
+    api.close().await;
+}
+
+#[tokio::test]
+async fn binary_owner_search_aborts_linked_development_cycles_and_hops_beyond_64() {
+    let api = SourceApi::start().await;
+    publish_linked_binary(
+        &api,
+        r#"<package><person userid="admin" role="maintainer"/></package>"#,
+    )
+    .await;
+    sqlx::raw_sql(
+        r"
+        INSERT INTO packages (project_id, name)
+        SELECT p.id, 'walk-' || hop FROM projects p, generate_series(1, 65) AS hops(hop)
+         WHERE p.name = 'Linked';
+        UPDATE packages source SET devel_package_id = target.id
+          FROM projects p, packages target, generate_series(0, 63) AS hops(hop)
+         WHERE p.name = 'Linked' AND source.project_id = p.id AND target.project_id = p.id
+           AND source.name = (CASE WHEN hop = 0 THEN 'sample' ELSE 'walk-' || hop END)
+           AND target.name = 'walk-' || (hop + 1);
+        ",
+    )
+    .execute(api.db().pool())
+    .await
+    .expect("seed a linked chain with 64 edges");
+    for (path, maintainer) in [
+        ("/source/Linked/walk-64/_meta", "alice"),
+        ("/source/Linked/walk-65/_meta", "bob"),
+    ] {
+        put(
+            &api,
+            path,
+            format!(r#"<package><person userid="{maintainer}" role="maintainer"/></package>"#),
+        )
+        .await;
+    }
+    assert_linked_owner(&api, BOB, "Linked", "walk-64", "alice").await;
+
+    put(
+        &api,
+        "/source/Linked/walk-64/_meta",
+        r#"<package><devel project="Linked" package="walk-65"/>
+           <person userid="alice" role="maintainer"/></package>"#,
+    )
+    .await;
+    assert_linked_owner(&api, BOB, "Linked", "sample", "admin").await;
+
+    put(
+        &api,
+        "/source/Linked/walk-2/_meta",
+        r#"<package><devel project="Linked" package="walk-1"/>
+           <person userid="bob" role="maintainer"/></package>"#,
+    )
+    .await;
+    // Two nodes repeat long before a traversal without cycle detection could hit the hop cap.
+    let params = [LINKED_BINARY, LINKED_ROOT, ("filter", "maintainer")];
+    let response = get_with_search_limits(&api, OWNER, &params, |limits| {
+        limits.max_package_lookups = NonZeroU32::new(10).expect("positive lookup budget");
+    })
+    .await;
+    assert_owner(
+        &response,
+        ("Publisher", "Linked", Some("sample")),
+        &[("person", "admin", "maintainer")],
     );
     api.close().await;
 }
@@ -353,16 +723,17 @@ async fn binary_owner_search_uses_only_the_last_readable_development_package() {
 
     let lookup = ("binary", "chain-binary");
     let root = ("project", "ChainOrigin");
-    let origin = ("ChainOrigin", "ChainOrigin", Some("start"));
     let middle = ("ChainOrigin", "ChainMiddle", Some("middle"));
     let terminal = ("ChainOrigin", "ChainEnd", Some("terminal"));
-    assert_owner(
-        &get(&api, BOB, OWNER, &[lookup, root, ("filter", "maintainer")]).await,
-        origin,
-        &[("person", "alice", "maintainer")],
-    );
+    let maintained = [lookup, root, ("filter", "maintainer")];
     let bare = [lookup, root, ("filter", "")];
     assert_owner(&get(&api, BOB, OWNER, &bare).await, terminal, &[]);
+    // A readable but unowned terminal still ends the walk; maintainer lookup falls back to the producer.
+    assert_owner(
+        &get(&api, BOB, OWNER, &maintained).await,
+        ("ChainOrigin", "ChainOrigin", Some("start")),
+        &[("person", "alice", "maintainer")],
+    );
 
     put(
         &api,
@@ -370,6 +741,11 @@ async fn binary_owner_search_uses_only_the_last_readable_development_package() {
         "<package><sourceaccess><disable/></sourceaccess></package>",
     )
     .await;
+    assert_owner(
+        &get(&api, BOB, OWNER, &maintained).await,
+        middle,
+        &[("person", "bob", "maintainer")],
+    );
     assert_owner(&get(&api, BOB, OWNER, &bare).await, middle, &[]);
     assert_owner(&get(&api, ADMIN, OWNER, &bare).await, terminal, &[]);
     api.close().await;
@@ -439,20 +815,7 @@ async fn missing_owner_search_uses_only_visible_marked_projects_and_active_roles
             ],
         ),
     ] {
-        let response = get(&api, token, MISSING, params).await;
-        let document = collection(&response, API_XML);
-        let root = document.root_element();
-        assert_eq!(root.attribute("matches"), None);
-        let result: Vec<_> = root
-            .children()
-            .filter(Node::is_element)
-            .map(|node| {
-                assert!(node.has_tag_name("missing_owner"));
-                assert!(!node.has_children());
-                scope(node)
-            })
-            .collect();
-        assert_eq!(result, expected, "{}", response.text());
+        assert_missing_owners(&get(&api, token, MISSING, params).await, expected);
     }
     api.close().await;
 }

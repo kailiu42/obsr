@@ -10,7 +10,7 @@ use axum::{
 };
 use ipnet::IpNet;
 use obsr_backend::source::SourceService;
-use obsr_config::components::ApiConfig;
+use obsr_config::components::{ApiConfig, OwnerSearchLimits};
 use obsr_db::{
     auth::trigger_tokens::{PgTriggerTokens, TriggerTokenRepository},
     pool::Db,
@@ -98,6 +98,7 @@ pub(crate) struct StateInner {
     pub(crate) trusted_proxies: Vec<IpNet>,
     pub(crate) limits: api_middleware::RateLimits,
     pub(crate) max_body_size: usize,
+    pub(crate) owner_search: OwnerSearchLimits,
 }
 
 impl Deref for AppState {
@@ -171,6 +172,7 @@ impl Api {
                 trusted_proxies: config.api.trusted_proxies.clone(),
                 limits: api_middleware::RateLimits::new(&config.api.rate_limit),
                 max_body_size: config.api.max_body_size.get(),
+                owner_search: config.api.owner_search,
             }),
         }))
     }
