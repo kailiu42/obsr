@@ -16,7 +16,7 @@ import {
   TableHead,
   TableHeader,
 } from "../../components/ui/table";
-import { adminAccessDenied, AdminPage, adminProblemMessage } from "./AdminPage";
+import { AdminPage, adminProblemMessage } from "./AdminPage";
 
 type Snapshot = Schema["WorkerOverview"];
 const number = new Intl.NumberFormat();
@@ -52,8 +52,9 @@ export function WorkerMonitorPage() {
 
 function WorkerMonitor() {
   const status = useQuery(workerStatusOptions());
-  const snapshot = adminAccessDenied(status.error) ? undefined : status.data;
-  const stale = snapshot != null && status.isError;
+  const snapshot = status.data?.snapshot;
+  const error = status.error ?? status.data?.denied;
+  const stale = snapshot != null && error != null;
   return (
     <div className="tw:grid tw:min-w-0 tw:gap-6 tw:[&_h2]:mb-2! tw:[&_h2]:text-lg! tw:[&_h2]:font-semibold!">
       <div className="tw:flex tw:flex-wrap tw:items-center tw:gap-x-3 tw:gap-y-2">
@@ -83,7 +84,7 @@ function WorkerMonitor() {
           )}
         </div>
       </div>
-      {status.error && (
+      {error && (
         <p
           className="tw:m-0! tw:rounded-lg tw:border tw:border-destructive/30 tw:bg-destructive/5 tw:p-4 tw:text-sm tw:text-status-failed-foreground"
           role="alert"
@@ -91,7 +92,7 @@ function WorkerMonitor() {
           {stale
             ? "Could not refresh worker status. Showing a stale snapshot."
             : "Could not load worker status."}{" "}
-          {adminProblemMessage(status.error)}
+          {adminProblemMessage(error)}
         </p>
       )}
       {snapshot && (

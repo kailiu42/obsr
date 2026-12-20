@@ -35,9 +35,18 @@ export function workerStatusOptions() {
     queryKey: keys.workerStatus(),
     async queryFn({ signal }) {
       try {
-        return unwrap(await api.GET(workerStatusPath, { signal }));
+        return {
+          snapshot: unwrap(await api.GET(workerStatusPath, { signal })),
+        };
       } catch (error) {
         invalidatePermissions(error);
+        // Refetch errors retain cached data. Replace the snapshot on denial
+        // so subsequent service failures cannot expose it again.
+        if (
+          error instanceof ProblemError &&
+          (error.status === 401 || error.status === 403)
+        )
+          return { denied: error };
         throw error;
       }
     },
