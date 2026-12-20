@@ -61,11 +61,15 @@ fn header_equals(request: &Request, name: &str, value: &str) -> bool {
 }
 
 fn assert_trigger(request: &Request, query: Option<&str>) {
+    assert_trigger_with_secret(request, query, SECRET);
+}
+
+fn assert_trigger_with_secret(request: &Request, query: Option<&str>, secret: &str) {
     assert!(request.method.as_str() == "POST", "wrong trigger method");
     assert!(request.url.path() == "/trigger", "wrong trigger path");
     assert!(request.url.query() == query, "wrong trigger query");
     assert!(
-        header_equals(request, "authorization", &format!("Token {SECRET}")),
+        header_equals(request, "authorization", &format!("Token {secret}")),
         "wrong trigger credential"
     );
     assert!(
@@ -238,7 +242,7 @@ async fn token_create_omits_unbound_selectors_and_sanitizes_failed_receipts() {
 }
 
 #[tokio::test]
-async fn token_trigger_ignores_oidc_and_preserves_project_wide_rebuild_selection() {
+async fn token_trigger_rejects_project_only_and_ignores_oidc_for_package_rebuild() {
     let server = MockServer::start().await;
     let dir = sandbox(&server);
     let success = format!(r#"<status code="ok"><summary>published {SECRET}</summary></status>"#);
@@ -250,6 +254,12 @@ async fn token_trigger_ignores_oidc_and_preserves_project_wide_rebuild_selection
     )
     .await;
 
+    let project_only = invoke(&dir, "", &["--trigger", SECRET, "P"]).await;
+    assert_eq!(project_only.status.code(), Some(2));
+    assert!(project_only.stdout.is_empty());
+    assert_safe(&project_only);
+    requests(&server, 0).await;
+
     let output = invoke(
         &dir,
         "invalid oidc credential",
@@ -257,6 +267,7 @@ async fn token_trigger_ignores_oidc_and_preserves_project_wide_rebuild_selection
             "--trigger",
             SECRET,
             "P",
+            "pkg",
             "--repo",
             "standard",
             "--arch",
@@ -273,8 +284,61 @@ async fn token_trigger_ignores_oidc_and_preserves_project_wide_rebuild_selection
     let requests = requests(&server, 1).await;
     assert_trigger(
         &requests[0],
-        Some("project=P&repository=standard&architecture=x86_64"),
+        Some("project=P&package=pkg&repository=standard&architecture=x86_64"),
     );
+}
+
+#[tokio::test]
+async fn token_trigger_accepts_hyphen_prefixed_credentials_without_leaking_them() {
+    for (flag, secret) in [
+        ("--trigger", "-synthetic-operation-credential"),
+        ("--trigger", "--synthetic-operation-credential"),
+        ("-t", "--another-synthetic-operation-credential"),
+    ] {
+        let server = MockServer::start().await;
+        let dir = sandbox(&server);
+        let receipt = format!(r#"<status code="ok"><summary>{secret}</summary></status>"#);
+        respond(
+            &server,
+            "POST",
+            "/trigger",
+            ResponseTemplate::new(200).set_body_string(receipt),
+        )
+        .await;
+        let output = invoke(&dir, OIDC, &["--http-full-debug", flag, secret]).await;
+        assert_eq!(output.status.code(), Some(0));
+        assert!(!String::from_utf8_lossy(&output.stdout).contains(secret));
+        assert!(!String::from_utf8_lossy(&output.stderr).contains(secret));
+        assert_safe(&output);
+        let sent = requests(&server, 1).await;
+        assert_trigger_with_secret(&sent[0], None, secret);
+    }
+}
+
+#[tokio::test]
+async fn token_trigger_accepts_operation_hint_without_sending_it() {
+    let server = MockServer::start().await;
+    let dir = sandbox(&server);
+    respond(
+        &server,
+        "POST",
+        "/trigger",
+        ResponseTemplate::new(200).set_body_string(OK),
+    )
+    .await;
+    for operation in ["rebuild", "runservice", "release"] {
+        let output = invoke(
+            &dir,
+            OIDC,
+            &["--trigger", SECRET, "--operation", operation, "P", "pkg"],
+        )
+        .await;
+        assert_eq!(output.status.code(), Some(0), "{operation}");
+        assert_safe(&output);
+    }
+    for request in requests(&server, 3).await {
+        assert_trigger(&request, Some("project=P&package=pkg"));
+    }
 }
 
 #[tokio::test]
@@ -334,13 +398,7 @@ async fn token_trigger_reports_safe_server_denials_without_resending() {
             &["Other/pkg"],
             Some("project=Other&package=pkg"),
         ),
-        (
-            "missing package",
-            400,
-            "missing_parameter",
-            &["P"],
-            Some("project=P"),
-        ),
+        ("missing package", 400, "missing_parameter", &[][..], None),
         (
             "no release targets",
             404,

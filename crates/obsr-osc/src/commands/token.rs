@@ -15,9 +15,9 @@ pub(crate) struct TokenArgs {
     #[arg(short, long, value_name = "ID", conflicts_with = "trigger")]
     delete: Option<String>,
     /// Invoke the operation selected by this token, without using OIDC.
-    #[arg(short, long, value_name = "TOKEN")]
+    #[arg(short, long, value_name = "TOKEN", allow_hyphen_values = true)]
     trigger: Option<String>,
-    /// Operation to authorize: rebuild, runservice, or release.
+    /// Operation to authorize when creating a token. On trigger, the token selects the operation.
     #[arg(short, long, value_name = "OPERATION")]
     operation: Option<Operation>,
     /// Source repository filter for rebuild or release.
@@ -35,8 +35,8 @@ pub(crate) struct TokenArgs {
     /// Pass a release-tag selector to servers that support it.
     #[arg(long, value_name = "TAG")]
     set_release: Option<String>,
-    /// Project for a trigger, or PROJECT/PACKAGE for a bound token or scoped trigger.
-    #[arg(value_name = "PROJECT")]
+    /// Project and package for binding or triggering, as PROJECT PACKAGE or PROJECT/PACKAGE.
+    #[arg(value_name = "PROJECT[/PACKAGE]")]
     project: Option<String>,
     /// Package when passing the project and package as separate arguments.
     #[arg(value_name = "PACKAGE")]
@@ -44,10 +44,12 @@ pub(crate) struct TokenArgs {
 }
 
 pub(crate) async fn run(context: &Context, args: TokenArgs) -> Result<()> {
-    let (project, package) = args.target()?;
+    let target = args.target()?;
     let mut selection = TriggerSelection::default();
-    selection.project = project;
-    selection.package = package;
+    if let Some((project, package)) = target {
+        selection.project = Some(project);
+        selection.package = Some(package);
+    }
     selection.repository = args.repository.as_deref();
     selection.architecture = args.arch.as_deref();
     selection.target_project = args.target_project.as_deref();
@@ -58,9 +60,6 @@ pub(crate) async fn run(context: &Context, args: TokenArgs) -> Result<()> {
     if let Some(secret) = &args.trigger {
         let credential =
             TriggerCredential::new(secret).map_err(|err| wrong_args(err.to_string()))?;
-        if args.operation.is_some() {
-            return Err(wrong_options("--operation is only accepted with --create"));
-        }
         let client = context.client(Some(host))?;
         let remote = Remote::new(&client, &host.apiurl)?;
         remote.trigger_token(credential, selection).await?;
@@ -84,20 +83,15 @@ pub(crate) async fn run(context: &Context, args: TokenArgs) -> Result<()> {
         let operation = args
             .operation
             .ok_or_else(|| wrong_options("--create requires --operation"))?;
-        if project.is_some() && package.is_none() {
-            return Err(wrong_args(
-                "token binding requires both PROJECT and PACKAGE",
-            ));
-        }
         Management::Create {
             operation: operation.into(),
-            binding: project.zip(package),
+            binding: target,
         }
     } else {
         if args.operation.is_some() {
-            return Err(wrong_options("--operation is only accepted with --create"));
+            return Err(wrong_options("--operation requires --create or --trigger"));
         }
-        if project.is_some() {
+        if target.is_some() {
             return Err(wrong_args(
                 "PROJECT and PACKAGE require --create or --trigger",
             ));
@@ -185,21 +179,20 @@ enum Management<'a> {
 }
 
 impl TokenArgs {
-    fn target(&self) -> Result<(Option<&str>, Option<&str>)> {
-        let (project, package) = match (self.project.as_deref(), self.package.as_deref()) {
-            (Some(project), None) => match project.split_once('/') {
-                Some((project, package)) => (Some(project), Some(package)),
-                None => (Some(project), None),
-            },
-            target => target,
+    fn target(&self) -> Result<Option<(&str, &str)>> {
+        let target = match (self.project.as_deref(), self.package.as_deref()) {
+            (None, None) => return Ok(None),
+            (Some(project), Some(package)) => Some((project, package)),
+            (Some(target), None) => target.split_once('/'),
+            (None, Some(_)) => None,
         };
-        if [project, package]
-            .into_iter()
-            .flatten()
-            .any(|part| part.is_empty() || part.contains('/') || matches!(part, "." | ".."))
-        {
-            return Err(wrong_args("expected PROJECT and an optional PACKAGE"));
-        }
-        Ok((project, package))
+        target
+            .filter(|&(project, package)| {
+                [project, package].into_iter().all(|part| {
+                    !part.is_empty() && !part.contains('/') && !matches!(part, "." | "..")
+                })
+            })
+            .map(Some)
+            .ok_or_else(|| wrong_args("expected both PROJECT and PACKAGE"))
     }
 }
