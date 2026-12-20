@@ -120,7 +120,15 @@ missing event or first mismatch fails the seed step and prevents buildinfo
 comparison. The three buildinfo comparisons save both the complete raw
 XML (`*.xml`) and the outputs used for comparison (`*.txt`).
 
-Only the library source changes for v2. Require a new downstream job, changed app
+In `report/arch-oracle/`, `v1-result.upstream.xml` records the published or timed-out
+result. `v1-first-failure/` preserves the first observed library failure
+with the stored log, job history, effective build config and buildinfo.
+Buildinfo reflects the state when queried, not a historical job snapshot.
+At timeout, `v1-timeout/` adds any missing evidence without replacing the
+first snapshot. Evidence responses are bounded and scrubbed; logs mark
+truncation and `.unavailable.txt` files explain failed reads.
+Any unexplained difference fails the run. Only the library source changes for
+v2. Require a new downstream job, changed app
 bytes, and `compiled=1.0 runtime=1.0` followed by `compiled=2.0 runtime=2.0`.
 The client in `images.toml` starts fresh for each phase. It checks detached
 signatures, the embedded package signatures and both signed indexes, then
