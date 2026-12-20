@@ -67,7 +67,19 @@ the input fingerprint and separate timeout and runner failure counts. Recipe
 reports also show per-parse budget peaks and their case IDs. A stale recipe
 difference or a resource limit on a corpus recipe fails the run.
 
-To fill the pinned Arch cache in stages, run from the workspace root:
+The nightly Recipe oracle uses one job to fill the pinned Arch cache. It
+reuses a complete cache for the current corpus inputs or resumes the latest
+saved progress for those inputs. If the fetch hits its 105-minute budget
+(exit 75), the job saves progress, uploads the fetch log, and fails. Rerun
+the job or wait for the next nightly run to resume. Other fetch failures
+also save progress; check the fetch log before rerunning.
+
+Only a successful fetch publishes the complete cache. The `arch` and
+`versions` comparisons require that cache, while the other recipe families
+run independently. Filling the cache does not run the oracle or verify
+compatibility.
+
+To fill the pinned Arch cache locally in stages, run from the workspace root:
 
 ```sh
 cache="$HOME/.cache/obsr/recipe-corpus-cache"
