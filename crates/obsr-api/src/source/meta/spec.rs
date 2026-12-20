@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 
 use axum::http::StatusCode;
 use obsr_db::{
@@ -16,13 +16,13 @@ use obsr_db::{
     },
 };
 use obsr_model::{
-    types::{FlagKind, FlagState, PackageName, ProjectName, Prp},
+    types::{FlagKind, FlagState, PackageName, ProjectKind, ProjectName, Prp},
     xml::{
         PackageMeta, ProjectMeta,
         package::{PackageChild, PackageDevel},
         project::{
-            FlagRule, FlagSet, GroupRole, PersonRole, ProjectChild, Repository, RepositoryChild,
-            VRevMode,
+            FlagRule, FlagSet, GroupRole, PersonRole, ProjectChild, ReleaseTrigger, Repository,
+            RepositoryChild, VRevMode,
         },
     },
 };
@@ -77,7 +77,11 @@ pub(super) fn project(meta: ProjectMeta) -> Result<ProjectMetaSpec, ApiError> {
                 continue;
             }
             ProjectChild::Repository(repo) => {
-                children.repositories.push(repository(repo)?);
+                let (repo, targets) = repository(repo)?;
+                if !targets.is_empty() {
+                    children.release_targets.insert(repo.name.clone(), targets);
+                }
+                children.repositories.push(repo);
                 continue;
             }
             ProjectChild::Lock(set) => (FlagKind::Lock, set),
@@ -223,7 +227,7 @@ fn group_spec(group: GroupRole) -> GroupSpec {
     }
 }
 
-fn repository(repo: Repository) -> Result<RepositorySpec, ApiError> {
+fn repository(repo: Repository) -> Result<(RepositorySpec, Vec<Prp>), ApiError> {
     let mut spec = RepositorySpec {
         name: repo.name,
         rebuild: repo.rebuild,
@@ -232,6 +236,7 @@ fn repository(repo: Repository) -> Result<RepositorySpec, ApiError> {
         paths: Vec::new(),
         architectures: Vec::new(),
     };
+    let mut release_targets = Vec::new();
     for child in repo.children {
         let (kind, target) = match child {
             RepositoryChild::Path(path) => (RepositoryPathKind::Path, path),
@@ -241,7 +246,15 @@ fn repository(repo: Repository) -> Result<RepositorySpec, ApiError> {
                 continue;
             }
             RepositoryChild::Download(_) => return Err(unsupported("download")),
-            RepositoryChild::ReleaseTarget(_) => return Err(unsupported("releasetarget")),
+            RepositoryChild::ReleaseTarget(target) => {
+                if target.trigger != Some(ReleaseTrigger::Manual) {
+                    return Err(unsupported(
+                        "releasetarget without an explicit manual trigger",
+                    ));
+                }
+                release_targets.push(Prp::new(target.project, target.repository));
+                continue;
+            }
             RepositoryChild::Base(_) => return Err(unsupported("base")),
             RepositoryChild::Status(_) => return Err(unsupported("repository status")),
             RepositoryChild::CrossHostArch(_) => return Err(unsupported("crosshostarch")),
@@ -252,7 +265,7 @@ fn repository(repo: Repository) -> Result<RepositorySpec, ApiError> {
             target: Prp::new(target.project, target.repository),
         });
     }
-    Ok(spec)
+    Ok((spec, release_targets))
 }
 
 pub(super) async fn validate_project(
@@ -274,25 +287,65 @@ pub(super) async fn validate_project(
             ));
         }
     }
-    let repositories = &spec.children.repositories;
+    validate_repository_references(state, actor, project, spec).await?;
+    let children = &mut spec.children;
+    validate_assignments(
+        state,
+        &children.people,
+        &mut children.groups,
+        &children.repositories,
+        &children.flags,
+    )
+    .await
+}
+
+async fn validate_repository_references(
+    state: &AppState,
+    actor: &Subject,
+    project: &ProjectName,
+    spec: &ProjectMetaSpec,
+) -> Result<(), ApiError> {
+    let children = &spec.children;
+    if !children.release_targets.is_empty() && spec.fields.kind != ProjectKind::Standard {
+        return Err(validation_failed(
+            "Manual release targets require an ordinary source project",
+        ));
+    }
+
+    let repositories = &children.repositories;
     let mut foreign = HashMap::new();
     for repository in repositories {
-        for path in &repository.paths {
-            let target = &path.target;
+        let releases = children.release_targets.get(&repository.name);
+        let references = repository
+            .paths
+            .iter()
+            .map(|path| (&path.target, false))
+            .chain(releases.into_iter().flatten().map(|target| (target, true)));
+        let mut seen_releases = HashSet::new();
+        for (target, release) in references {
+            if release && !seen_releases.insert(target) {
+                return Err(validation_failed(format!(
+                    "Duplicate release target {target}"
+                )));
+            }
             let target_project = target.project();
             let target_repository = target.repository();
-            let exists = if target_project == project {
+            let kind = if target_project == project {
                 if target_repository == &repository.name {
                     return Err(validation_failed("Repository cannot reference itself"));
                 }
                 // Creation and replacement may introduce a local target in the same request.
-                repositories
+                if !repositories
                     .iter()
                     .any(|repo| &repo.name == target_repository)
+                {
+                    return Err(repository_access_failure(target));
+                }
+                spec.fields.kind
             } else {
-                let names = match foreign.entry(target_project) {
-                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                    std::collections::hash_map::Entry::Vacant(entry) => {
+                let (kind, names) = match foreign.entry(target_project) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => {
                         state
                             .authz
                             .project(actor, target_project)
@@ -312,32 +365,30 @@ pub(super) async fn validate_project(
                                     err.into()
                                 }
                             })?;
-                        entry.insert(
+                        entry.insert((
+                            target_spec.fields.kind,
                             target_spec
                                 .children
                                 .repositories
                                 .into_iter()
                                 .map(|repo| repo.name)
                                 .collect::<HashSet<_>>(),
-                        )
+                        ))
                     }
                 };
-                names.contains(target_repository)
+                if !names.contains(target_repository) {
+                    return Err(repository_access_failure(target));
+                }
+                *kind
             };
-            if !exists {
-                return Err(repository_access_failure(target));
+            if release && kind != ProjectKind::Standard {
+                return Err(validation_failed(
+                    "Manual release targets require an ordinary destination project",
+                ));
             }
         }
     }
-    let children = &mut spec.children;
-    validate_assignments(
-        state,
-        &children.people,
-        &mut children.groups,
-        &children.repositories,
-        &children.flags,
-    )
-    .await
+    Ok(())
 }
 
 pub(super) async fn validate_package(

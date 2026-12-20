@@ -1,5 +1,8 @@
 use axum::http::StatusCode;
-use obsr_backend::{BuildControlQuery, source::CommitOptions};
+use obsr_backend::{
+    BuildControlQuery,
+    source::{CommitOptions, collaboration::SourcePackage, release::ReleaseOptions},
+};
 use obsr_db::{
     auth::trigger_tokens::{
         MessageDigest, PgTriggerTokens, TriggerError, TriggerRequest, TriggerResult, TriggerTarget,
@@ -26,7 +29,7 @@ use crate::{
     ui::events,
 };
 
-use super::{Selection, bad_request, binding, invalid, storage};
+use super::{Selection, bad_request, binding, invalid, release, storage};
 
 enum Selected {
     Rebuild {
@@ -37,6 +40,7 @@ enum Selected {
         project: ProjectName,
         package: PackageName,
     },
+    Release(Box<release::Prepared>),
 }
 
 impl Selected {
@@ -44,6 +48,10 @@ impl Selected {
         match self {
             Self::Rebuild { query, source } => (&query.project, source.as_ref()),
             Self::Runservice { project, package } => (project, Some(package)),
+            Self::Release(prepared) => {
+                let source = &prepared.options.source;
+                (&source.project, Some(&source.package))
+            }
         }
     }
 }
@@ -56,6 +64,10 @@ enum Dispatch {
     Runservice {
         owner: Subject,
         package: Authorized<ModifyPackage>,
+    },
+    Release {
+        owner: Subject,
+        prepared: Box<release::Prepared>,
     },
 }
 
@@ -80,6 +92,7 @@ impl Dispatch {
                 )
                 .await
             }
+            Self::Release { owner, prepared } => prepared.run(state, owner).await,
         }
     }
 }
@@ -91,12 +104,15 @@ pub(crate) async fn invoke(
     digest: Option<MessageDigest>,
     selection: Selection,
 ) -> Result<(), ApiError> {
+    if token.operation != TriggerOperation::Release && selection.has_release_selectors() {
+        return Err(bad_request());
+    }
     let selection = match token.operation {
         TriggerOperation::Rebuild => select_rebuild(state, token.package_id, selection).await?,
         TriggerOperation::Runservice => {
             select_runservice(state, token.package_id, selection).await?
         }
-        TriggerOperation::Release => return Err(unsupported(token.operation.as_str())),
+        TriggerOperation::Release => select_release(state, &token, selection).await?,
     };
     // Metadata writers take the same lock. Take it before opening the admission
     // transaction and keep it across the name-based backend dispatch.
@@ -189,6 +205,74 @@ async fn select_runservice(
     Ok(Selected::Runservice { project, package })
 }
 
+async fn select_release(
+    state: &AppState,
+    token: &TriggerToken,
+    selection: Selection,
+) -> Result<Selected, ApiError> {
+    if selection.setrelease.is_some() {
+        return Err(unsupported("setrelease"));
+    }
+    let repository = selector(selection.repository)?;
+    let target_project = selector(selection.targetproject)?;
+    let target_repository = selector(selection.targetrepository)?;
+    if target_project.is_some() || target_repository.is_some() {
+        for (supplied, name) in [
+            (repository.is_some(), "repository"),
+            (target_project.is_some(), "targetproject"),
+            (target_repository.is_some(), "targetrepository"),
+        ] {
+            if !supplied {
+                return Err(missing_parameter(name));
+            }
+        }
+    }
+    let project = selector(selection.project)?;
+    let (package, flavor) = if let Some(value) = selection.package {
+        // An explicit trailing colon selects only the unflavored build.
+        let unflavored = value.strip_suffix(':');
+        if unflavored.is_some_and(|base| base.contains(':')) {
+            return Err(bad_request());
+        }
+        let name: MultibuildName = unflavored
+            .unwrap_or(&value)
+            .parse()
+            .map_err(|_| bad_request())?;
+        let package = source_package(&name).map_err(|_| bad_request())?;
+        let flavor = if unflavored.is_some() {
+            Some(String::new())
+        } else if name.as_str() == package.as_str() {
+            None
+        } else {
+            name.as_str()
+                .split_once(':')
+                .map(|(_, flavor)| flavor.to_owned())
+        };
+        (Some(package), flavor)
+    } else {
+        (None, None)
+    };
+    let (project, package) = match token.package_id {
+        Some(id) => bound_target(state, id, project.as_ref(), package.as_ref()).await?,
+        None => (
+            project.ok_or_else(|| missing_parameter("project"))?,
+            package.ok_or_else(|| missing_parameter("package"))?,
+        ),
+    };
+    let options = ReleaseOptions {
+        source: SourcePackage { project, package },
+        repository,
+        target_project,
+        target_repository,
+        arch: selector(selection.arch)?,
+        flavor,
+        rev: selector(selection.rev)?,
+        setrelease: None,
+    };
+    let prepared = release::Prepared::new(state, token, options).await?;
+    Ok(Selected::Release(Box::new(prepared)))
+}
+
 async fn bound_target(
     state: &AppState,
     id: i64,
@@ -213,12 +297,15 @@ async fn admit(
     digest: Option<MessageDigest>,
     selection: Selected,
 ) -> Result<(TriggerInvocationId, Dispatch), ApiError> {
-    let missing: fn() -> ApiError =
-        if matches!(&selection, Selected::Runservice { .. }) && token.package_id.is_none() {
-            unknown_package
-        } else {
-            target_missing
-        };
+    let missing: fn() -> ApiError = if matches!(
+        &selection,
+        Selected::Runservice { .. } | Selected::Release(_)
+    ) && token.package_id.is_none()
+    {
+        unknown_package
+    } else {
+        target_missing
+    };
     let (project_name, package_name) = selection.target();
     let project = PgProjects
         .get_by_name(tx, project_name)
@@ -263,40 +350,58 @@ async fn admit(
     let owner = Subject::for_owner(tx, token.owner_id)
         .await
         .map_err(admission_denial)?;
-    let (scope, repositories) =
-        owner
-            .project_in(tx, project)
-            .await
-            .map_err(|denial| match denial {
-                Denial::UnknownProject(_) => missing(),
-                denial => admission_denial(denial),
-            })?;
-    let (authorized_project, package) = if let Some(package) = package {
-        let package = scope
-            .package_in(tx, package)
-            .await
-            .map_err(admission_denial)?
-            .modify(LockMode::Enforce)
-            .map_err(admission_denial)?;
-        (package.target().project_id, Some(package))
-    } else {
-        let project = scope.modify(LockMode::Enforce).map_err(admission_denial)?;
-        (project.target().id, None)
+    let project_denial = |denial| match denial {
+        Denial::UnknownProject(_) => missing(),
+        denial => admission_denial(denial),
     };
     let dispatch = match selection {
         Selected::Rebuild { query, .. } => {
+            let (scope, repositories) = owner
+                .project_in(tx, project)
+                .await
+                .map_err(project_denial)?;
+            let project_id = if let Some(package) = package {
+                authorize_package(tx, scope, package)
+                    .await?
+                    .target()
+                    .project_id
+            } else {
+                scope
+                    .modify(LockMode::Enforce)
+                    .map_err(admission_denial)?
+                    .target()
+                    .id
+            };
             validate_repositories(&query, &repositories)?;
-            Dispatch::Rebuild {
-                project_id: authorized_project,
-                query,
-            }
+            Dispatch::Rebuild { project_id, query }
         }
-        Selected::Runservice { .. } => Dispatch::Runservice {
-            owner,
-            package: package.ok_or_else(missing)?,
-        },
+        Selected::Runservice { .. } => {
+            let (scope, _) = owner
+                .project_in(tx, project)
+                .await
+                .map_err(project_denial)?;
+            let package = authorize_package(tx, scope, package.ok_or_else(missing)?).await?;
+            Dispatch::Runservice { owner, package }
+        }
+        Selected::Release(prepared) => {
+            prepared.admit(tx, &owner).await?;
+            Dispatch::Release { owner, prepared }
+        }
     };
     Ok((id, dispatch))
+}
+
+async fn authorize_package(
+    tx: &mut PgTransaction<'_>,
+    scope: crate::authz::ProjectScope<'_>,
+    package: obsr_db::source::packages::Package,
+) -> Result<Authorized<ModifyPackage>, ApiError> {
+    scope
+        .package_in(tx, package)
+        .await
+        .map_err(admission_denial)?
+        .modify(LockMode::Enforce)
+        .map_err(admission_denial)
 }
 
 fn validate_repositories(
@@ -357,7 +462,7 @@ fn selector<T: TryFrom<String>>(value: Option<String>) -> Result<Option<T>, ApiE
         .transpose()
 }
 
-fn admission_denial(denial: Denial) -> ApiError {
+pub(super) fn admission_denial(denial: Denial) -> ApiError {
     match denial {
         Denial::InactiveUser => invalid(),
         Denial::UnknownProject(_) | Denial::UnknownPackage { .. } => target_missing(),
@@ -365,11 +470,11 @@ fn admission_denial(denial: Denial) -> ApiError {
     }
 }
 
-fn target_missing() -> ApiError {
+pub(super) fn target_missing() -> ApiError {
     storage(TriggerError::Target)
 }
 
-fn unknown_package() -> ApiError {
+pub(super) fn unknown_package() -> ApiError {
     ApiError::new(
         StatusCode::NOT_FOUND,
         "unknown_package",

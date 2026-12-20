@@ -2,6 +2,7 @@
 
 mod admission;
 mod credentials;
+mod release;
 
 use axum::http::StatusCode;
 use obsr_db::{
@@ -56,6 +57,10 @@ pub(crate) struct Selection {
     pub repository: Option<String>,
     #[serde(alias = "architecture")]
     pub arch: Option<String>,
+    pub targetproject: Option<String>,
+    pub targetrepository: Option<String>,
+    pub rev: Option<String>,
+    pub setrelease: Option<String>,
 }
 
 impl Selection {
@@ -64,6 +69,14 @@ impl Selection {
             || self.package.is_some()
             || self.repository.is_some()
             || self.arch.is_some()
+            || self.has_release_selectors()
+    }
+
+    fn has_release_selectors(&self) -> bool {
+        self.targetproject.is_some()
+            || self.targetrepository.is_some()
+            || self.rev.is_some()
+            || self.setrelease.is_some()
     }
 }
 

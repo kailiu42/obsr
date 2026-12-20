@@ -167,6 +167,29 @@ impl Subject {
         })
     }
 
+    /// Loads project policy from a caller-owned snapshot without taking row locks.
+    pub(crate) async fn project_snapshot(
+        &self,
+        conn: &mut PgConnection,
+        name: &ProjectName,
+    ) -> Result<ProjectScope<'_>, Denial> {
+        let target = store::project_on_connection(conn, name)
+            .await
+            .map_err(|_| Denial::Unavailable)?
+            .filter(|target| policy::visible(self, target))
+            .ok_or_else(|| Denial::UnknownProject(name.clone()))?;
+        let mut chain = vec![target];
+        for parent in ancestor_names(name) {
+            if let Some(facts) = store::project_on_connection(conn, &parent)
+                .await
+                .map_err(|_| Denial::Unavailable)?
+            {
+                chain.push(facts);
+            }
+        }
+        Ok(ProjectScope::new(self, chain))
+    }
+
     /// Loads policy and configured repositories for a project already locked in `tx`.
     pub(crate) async fn project_in(
         &self,
