@@ -1,11 +1,10 @@
-use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::routing::post;
 use axum::serve::Listener;
@@ -18,17 +17,16 @@ use rustls::ServerConfig;
 use rustls::pki_types::PrivatePkcs8KeyDer;
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::task::JoinHandle;
 use tokio::{fs, time};
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
-use tokio_util::sync::CancellationToken;
+
+use crate::fixture_server::Server;
 
 pub(super) const ADMIN_ACCOUNT: &str = "system:serviceaccount:obsr:obsr-api";
 pub(super) const SIGNING_ACCOUNT: &str = "system:serviceaccount:obsr:obsr-repostore";
 const ADMIN_TOKEN: &str = "test-admin-token";
 const SIGNING_TOKEN: &str = "test-signing-token";
 const REVIEW_TOKEN: &str = "test-reviewer-token";
-const STOP_TIMEOUT: Duration = Duration::from_secs(20);
 
 // Use real HTTPS TokenReviews with two different service-account identities.
 pub(super) struct TokenReview {
@@ -134,35 +132,6 @@ async fn review(
             "audiences": [audience]
         }
     })))
-}
-
-pub(super) struct Server {
-    shutdown: CancellationToken,
-    task: JoinHandle<Result<()>>,
-}
-
-impl Server {
-    pub(super) fn spawn<Fut>(serve: impl FnOnce(CancellationToken) -> Fut) -> Self
-    where
-        Fut: Future<Output = Result<()>> + Send + 'static,
-    {
-        let shutdown = CancellationToken::new();
-        let task = tokio::spawn(serve(shutdown.clone()));
-        Self { shutdown, task }
-    }
-
-    pub(super) async fn stop(mut self) -> Result<()> {
-        self.shutdown.cancel();
-        time::timeout(STOP_TIMEOUT, &mut self.task)
-            .await
-            .context("stop fixture server")??
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
 }
 
 struct TlsListener {

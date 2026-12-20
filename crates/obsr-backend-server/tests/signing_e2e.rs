@@ -17,18 +17,25 @@ use tonic::Code;
 
 #[path = "signing_e2e/apt.rs"]
 mod apt;
+#[path = "support/build.rs"]
+mod build_fixture;
 #[path = "../src/roles/transfer.rs"]
 mod coordinator;
 #[path = "signing_e2e/fixture.rs"]
 mod fixture;
+#[path = "support/server.rs"]
+mod fixture_server;
+#[path = "support/release_source.rs"]
+mod release_source;
+#[path = "support/signer.rs"]
+mod signer_fixture;
+#[path = "support/storage.rs"]
+mod storage_fixture;
 
 use fixture::{Fixture, PROJECT};
 
 const RPMS: [(&str, &[u8]); 2] = [
-    (
-        "fixture-1.rpm",
-        include_bytes!("../../obsr-repostore/tests/data/fixture-1.rpm"),
-    ),
+    release_source::RPM,
     (
         "fixture-2.rpm",
         include_bytes!("../../obsr-repostore/tests/data/fixture-2.rpm"),
@@ -99,7 +106,7 @@ async fn signs_rpms_and_openpgp_messages_for_external_consumers() -> Result<()> 
     fs::write(root.join("repomd.xml"), REPOMD).await?;
     fs::write(root.join("repomd.xml.asc"), detached).await?;
     fs::write(root.join("cleartext.asc"), cleartext).await?;
-    let signed = fixture.sealed_files(job)?;
+    let signed = fixture.build.sealed_files(job)?;
     try_join!(
         verify_in_container(LEAP, root, &signed, &key.fingerprint),
         verify_in_container(FEDORA, root, &signed, &key.fingerprint),
@@ -112,15 +119,17 @@ async fn signs_rpms_and_openpgp_messages_for_external_consumers() -> Result<()> 
 async fn signer_restart_at_the_same_address_recovers_and_imports_the_deferred_job() -> Result<()> {
     let fixture = Fixture::start().await?;
     let kek = [0x41; 32];
-    let signer = fixture.signer("initial", kek).await?;
+    let (signer, addr) = fixture
+        .signing
+        .start("initial", kek, ([127, 0, 0, 1], 0).into())
+        .await?;
     let key = signer.admin.create_key(PROJECT, None).await?;
-    let addr = signer.addr;
     let client = signer.client.clone();
     signer.stop().await?;
 
     let (name, original) = RPMS[0];
     let job = fixture.queue(&[(name, original)]).await?;
-    let file = fixture.sealed_files(job)?.join(name);
+    let file = fixture.build.sealed_files(job)?.join(name);
     let (signer, recovered) = fixture
         .with_executor(&client, async {
             let state = fixture
@@ -140,7 +149,7 @@ async fn signer_restart_at_the_same_address_recovers_and_imports_the_deferred_jo
                 StatusCode::NOT_FOUND
             );
 
-            let signer = fixture.signer_at("restarted", kek, addr).await?;
+            let (signer, _) = fixture.signing.start("restarted", kek, addr).await?;
             let ready = signer
                 .client
                 .prepare(PROJECT, SignatureType::Binary, None)
@@ -242,7 +251,7 @@ async fn wrong_kek_keeps_sealed_rpms_unchanged_and_leaves_the_claim_unsettled() 
         state.fingerprint, None,
         "the task must not record successful signing"
     );
-    let sealed = fixture.sealed_files(job)?;
+    let sealed = fixture.build.sealed_files(job)?;
     for (name, original) in RPMS {
         let bytes = fs::read(sealed.join(name)).await?;
         assert!(

@@ -21,7 +21,8 @@ use serde_json::json;
 use sha2::{Digest as _, Sha256};
 use tower::ServiceExt as _;
 
-use super::{ARCH, Fixture, PROJECT, hex};
+use super::{ARCH, Fixture, PROJECT};
+use crate::build_fixture::hex;
 
 const NAME: &str = "widget-1-1-x86_64.pkg.tar.gz";
 const PACKAGE: &[u8] =
@@ -31,7 +32,7 @@ async fn checkpoint(f: &Fixture) -> Result<i64> {
     let db = f.db.db();
     let leader = LeaderElector::new(db)
         .acquire(
-            &SchedulerEpoch::election_name(&f.target.arch),
+            &SchedulerEpoch::election_name(&f.build.target.arch),
             "arch-publish",
         )
         .await?
@@ -62,15 +63,15 @@ async fn checkpoint(f: &Fixture) -> Result<i64> {
     });
     policy.sort_all_objects();
     let digest = hex(&Sha256::digest(serde_json::to_vec(&policy)?));
-    let generation = PgBinaries.full_generation(&mut tx, &f.target).await?;
+    let generation = PgBinaries.full_generation(&mut tx, &f.build.target).await?;
     PgPrpaState
         .store_if_changed(
             &mut tx,
             &SchedulerEpoch {
-                arch: f.target.arch.clone(),
+                arch: f.build.target.arch.clone(),
                 epoch: leader.epoch(),
             },
-            &f.target,
+            &f.build.target,
             &PrpaStateUpdate {
                 state: RepoStateCode::Finished,
                 details: None,
@@ -78,7 +79,7 @@ async fn checkpoint(f: &Fixture) -> Result<i64> {
                 packstatus: PackStatusSnapshot {
                     format: 1,
                     packages: BTreeMap::from([(
-                        f.package.clone(),
+                        f.build.package.clone(),
                         PackageStatus {
                             code: PackageCode::Succeeded,
                             details: None,
@@ -117,12 +118,14 @@ async fn arch_downloads_verify_against_the_original_project_key() -> Result<()> 
     let shard = checkpoint(&f).await?;
     let publisher = Publisher::new(
         f.db.db().clone(),
-        PublishArea::open(&f.repo_root())?,
+        PublishArea::open(f.build.root())?,
         signer.client.clone(),
         "/bin/false".into(),
         shard,
     );
-    publisher.publish(f.target.repository_id, None).await?;
+    publisher
+        .publish(f.build.target.repository_id, None)
+        .await?;
     for name in [NAME, "Test_Signing.db", "Test_Signing.files"] {
         let mut bytes = download(&f, name).await?;
         if name == NAME {
