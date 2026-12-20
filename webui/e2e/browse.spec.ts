@@ -1,4 +1,5 @@
 import type { Schema } from "../src/api/client";
+import { files, packages } from "../src/test/fixtures/p1";
 import { checkA11y, expect, test } from "./support/mockApi";
 
 test("opens project creation by keyboard and restores the visibility override and trigger on Escape", async ({
@@ -145,6 +146,54 @@ test("searches public projects, browses packages and reopens a historical revisi
     page.getByRole("table", { name: "Source files at revision 2" }),
   ).toBeVisible();
 });
+
+for (const [path, heading] of [
+  ["/project/show/Factory", "Packages"],
+  ["/package/show/Factory/hello", "Source Files"],
+] as const) {
+  test(`shows build results before the long ${heading} list on narrow screens`, async ({
+    page,
+  }) => {
+    await page.route("/ui-api/v1/projects/Factory/packages", (route) =>
+      route.fulfill({
+        json: {
+          items: Array.from({ length: 200 }, (_, index) => ({
+            ...packages.items[0],
+            name: `pkg-${index}`,
+          })),
+        },
+      }),
+    );
+    await page.route("**/Factory/packages/hello/files?*", (route) =>
+      route.fulfill({
+        json: {
+          ...files,
+          files: Array.from({ length: 64 }, (_, index) => ({
+            ...files.files[0],
+            name: `file-${index}.spec`,
+          })),
+        },
+      }),
+    );
+    await page.setViewportSize({ width: 390, height: 900 });
+    await page.goto(path);
+    const results = page.getByRole("heading", { name: "Build Results" });
+    const list = page.getByRole("heading", { name: heading, exact: true });
+    await expect(results).toBeVisible();
+    await expect(list).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: "Refresh", exact: true }),
+    ).toBeInViewport();
+    expect((await results.boundingBox())!.y).toBeLessThan(
+      (await list.boundingBox())!.y,
+    );
+
+    await page.setViewportSize({ width: 1365, height: 900 });
+    expect((await results.boundingBox())!.x).toBeGreaterThan(
+      (await list.boundingBox())!.x,
+    );
+  });
+}
 
 test("loads another page of projects and resets the list when visibility changes", async ({
   page,

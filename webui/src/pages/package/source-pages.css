@@ -155,6 +155,7 @@
 
 /* Supply the source viewer palette only; Meta keeps CodeMirror's fallbacks. */
 .core-editor .source-editor {
+  min-inline-size: 0;
   color-scheme: inherit;
   --core-editor-bg: var(--background);
   --core-editor-fg: var(--foreground);

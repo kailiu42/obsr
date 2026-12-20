@@ -167,10 +167,10 @@ export function ProjectOverviewPage() {
         />
       </div>
       <div className="browse-overview">
-        <Packages key={project} project={project} />
         <Card className="core-panel browse-results" size="sm">
           <BuildResultsBox project={project} />
         </Card>
+        <Packages key={project} project={project} />
       </div>
     </div>
   );

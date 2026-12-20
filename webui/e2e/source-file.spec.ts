@@ -40,6 +40,44 @@ for (const [filename, content, token] of [
   });
 }
 
+for (const width of [390, 1365]) {
+  test(`contains long source lines inside the editor at ${width}px`, async ({
+    page,
+  }) => {
+    const line = `Name: ${"a".repeat(300)}`;
+    await page.setViewportSize({ width, height: 900 });
+    await page.route(`${api}/files/hello.spec?*`, (route) =>
+      route.fulfill({ body: line, contentType: "application/octet-stream" }),
+    );
+    await page.goto(file);
+    const editor = page.getByRole("textbox", { name: "hello.spec" });
+    const scroller = page.locator(".cm-scroller");
+
+    for (const mode of ["read-only", "editing"]) {
+      await test.step(mode, async () => {
+        if (mode === "editing") {
+          await page.getByRole("button", { name: "Edit", exact: true }).click();
+          await expect(editor).toBeEditable();
+        } else {
+          await expect(editor).toHaveAttribute("aria-readonly", "true");
+        }
+        await expect(editor).toHaveText(line);
+        expect(
+          await page.evaluate(
+            () => document.documentElement.scrollWidth - window.innerWidth,
+          ),
+        ).toBeLessThanOrEqual(0);
+        expect(
+          await scroller.evaluate((element) => {
+            element.scrollLeft = element.scrollWidth;
+            return element.scrollLeft;
+          }),
+        ).toBeGreaterThan(0);
+      });
+    }
+  });
+}
+
 test("creates an empty file named new and opens it for editing", async ({
   page,
   writes,
