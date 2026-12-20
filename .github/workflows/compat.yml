@@ -39,9 +39,7 @@ jobs:
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Install XML validator
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libxml2-utils
+        run: bash .github/scripts/apt-install.sh --install-recommends libxml2-utils
       - run: cargo build -p obsr-compat-qa --locked
       - name: Start the pinned upstream oracle
         timeout-minutes: 40
@@ -108,9 +106,7 @@ jobs:
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Install XML validator
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libxml2-utils
+        run: bash .github/scripts/apt-install.sh --install-recommends libxml2-utils
       - name: Build harness
         run: cargo build -p obsr-compat-qa --locked
       - name: Install pinned kind tools

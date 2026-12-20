@@ -517,18 +517,52 @@ bound (`< MAX_GEN`) is checked on successors, never a guard on `Begin`.
 
 The following reductions preserve the reads of every action:
 
-* Rename the two job IDs by first successful import. Publication uses
-  only membership, subset and cardinality; actor IDs are independent.
-  `Redeliver` ignores the caller. Both publishers otherwise remain
-  distinct, including their local phases after `LockLoss`.
+* Explore both import orders: job ID 2 carries a detached companion,
+  so input IDs, withdrawals and directory provenance are not renamed.
+* Merge states that differ only by exchanging the two publisher IDs.
+  The representative chooses an orientation by lock owner, `Begin`
+  owner, actor records, then newest retained directory owner. The
+  exchange renames actor keys and every publisher owner together and
+  fixes zero. Each publisher event has its exchanged counterpart;
+  global controls ignore the caller and keep their arguments. In
+  particular, both publishers can still act after `LockLoss`: a stale
+  publisher need not hold the lock to attempt a fenced write.
+  Guards, writes, safety and shape commute with this exchange. Rank
+  sums over both publishers and the witness set is renamed as a unit;
+  neither observation depends on particular IDs. This is a state
+  reduction for the induction pass, not a fairness assumption about
+  alternating or interchangeable concrete actions.
 * Keep PG, `current`, and all directories of building actors, even
   superseded ones. `Stage` uses the fresh generation from `Begin`;
   `Meta`, `SignMeta` and `Seal` must see whether GC removed their
   directory. `Switch` can reference only its own sealed generation,
   and `Flip`/`RecoverPub` read PG. No action can reintroduce an omitted
   name: generations increase, and even a delayed `Stage` has reserved
-  its name in the retained footprint. After the build phase, cached
-  inputs, withdrawals, generation and target are dead; only the phase is read.
+  its name in the retained footprint. After the build phase, the
+  representative needs only the actor phase: normal `Flip` reads PG,
+  not the actor's cached target.
+* Derive packages and companions from each directory's provenance.
+  `Stage` checks the actual projected contents against that provenance
+  before recording `sourceOk`; the orphan-companion mutant still fails
+  that check. Keep policy and projection/commit flags for directories
+  that can still switch or serve: `Switch` fences on policy and projection
+  completeness, and PG and `current` must point to committed directories.
+  A superseded, unreferenced build can no longer pass the CAS or become
+  served. Its remaining steps only need its presence, owner, seal and
+  grace; `Seal` copies the provenance without changing it.
+* Compact older live generation names in increasing order. Keep zero
+  and the actual PG row generation unchanged, including the generation
+  used by the rank and by `Begin`. The renaming is injective over the
+  footprint and the monotonicity floor, so lookup, equality, ordering,
+  and fenced-write checks agree. Each new `Begin` still allocates above
+  all live names; a new `Stage` uses the actor's retained reservation.
+  GC's directory argument follows the generation renaming independently
+  of its publisher argument; no other event names a directory directly.
+  `retainedFrameCase` compares enabled events and projected successors
+  for current and superseded builds, including missing directories at
+  `Begin` and both grace values. `publisherReplicaSymmetryTest` compares
+  guards and real writes under replica exchange, including a stale
+  switch, GC, an interrupted flip, policy changes and withdrawals.
 * A discarded directory is never written again except for its timer
   and deletion. `Tick` updates each retained timer independently. A
   `GC` of a discarded directory stutters on the representative;
@@ -612,6 +646,10 @@ The concrete safety pass checks `viewPreserved` at every reachable state:
 Fault accounting is identical on both sides. This gives a matching step
 in both directions for each event label. Fair events change retained
 state, so the same per-event weak fairness and P-L3 predicates apply.
+`Obsolete` is fair: a claimed job that no longer needs signing can settle
+without a signer. It cancels the task if the claim still holds the lease
+and releases the executor either way. `CompleteFail` represents permanent
+errors and is not fair.
 If guards start using absolute attempts, deferral counts or erased history,
 update `liveView` too: a difference in enabledness or projected successors
 will fail `viewPreserved`.
@@ -638,12 +676,16 @@ permitted deferral (39,969,377 generated, 3,882,166 distinct) and 76:19
 for the full budget. Concrete safety including view preservation took
 106:49. The [runner calibration at `e94f62d`](https://github.com/kailiu42/obsr/actions/runs/49127774674)
 completed signing liveness in 38:50 and signing safety in 77:57.
-Only signing safety needs an override: 77:57 × 1.5 rounds up to 120
-minutes, with 110 for TLC.
+Both signing and publication safety use a 120-minute job limit with
+110 minutes for TLC. The publication safety job took 73:30 after
+compaction; 1.5 times that duration rounds up to 120 minutes.
 
 #### TLC measurements
 
-All six TLC jobs passed in the [nightly run at `41a7f8d`](https://github.com/kailiu42/obsr/actions/runs/49136471260).
+Dispatch measurements are from the [run at `41a7f8d`](https://github.com/kailiu42/obsr/actions/runs/49136471260).
+All four publish TLC jobs passed in the [runner calibration at `c3cd4c36`](https://github.com/kailiu42/obsr/actions/runs/49770896058).
+The table lists nightly limits, not the temporary 180 / 170 publication
+safety limit used for that calibration.
 Counts and proof times exclude observation searches. The TLC step includes
 compilation and searches; the job also includes runner setup and teardown.
 
@@ -651,13 +693,34 @@ compilation and searches; the job also includes runner setup and teardown.
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `dispatch/safety` | 248,402 | 186,316 | 7.352 | 00:22 | 00:40 | 60 / 50 |
 | `dispatch/liveness` | 53,220 | 6,320 | 2.438 | 00:12 | 00:40 | 60 / 50 |
-| `publish/safety/sign` | 204,767,899 | 21,326,566 | 2818.857 | 47:25 | 47:46 | 120 / 110 |
-| `publish/safety/pub` | 66,368,676 | 13,713,913 | 1519.295 | 25:40 | 26:01 | 60 / 50 |
-| `publish/liveness/pub` | 515,776 | 85,966 | 2.658 | 00:19 | 00:37 | 60 / 50 |
-| `publish/liveness/sign` | 42,942,185 | 4,161,320 | 1652.495 | 27:49 | 28:15 | 60 / 50 |
+| `publish/safety/sign` | 153,064,438 | 16,585,107 | 3694.355 | 62:20 | 63:04 | 120 / 110 |
+| `publish/safety/pub` | 159,201,823 | 29,676,074 | 4351.625 | 72:59 | 73:30 | 120 / 110 |
+| `publish/liveness/pub` | 681,664 | 113,614 | 3.446 | 00:25 | 01:03 | 60 / 50 |
+| `publish/liveness/sign` | 13,095,594 | 1,294,967 | 508.788 | 08:52 | 09:32 | 60 / 50 |
 
 All safety searches found their witnesses: `handover`, `discarded`,
 `deferredSigned`, `deferredExhausted`, `fenced` and `interruptedFlip`.
+
+These publication safety figures predate replica symmetry. With the
+same compacted model and 110-minute limit, the
+[nightly run at `2939e98e`](https://github.com/kailiu42/obsr/actions/runs/50009135999/job/154154229359)
+timed out at 26,584,050 distinct states with 409,907 still queued, before
+the observation searches. The timeout was not a property violation.
+
+A local comparison used Temurin 21.0.13.1+2, four TLC workers and
+an 8 GiB heap. To isolate representative cost, both runs expanded only
+states with PG generation below 3 and excluded disruptions other
+than `LockLoss` (crashes were still allowed). Replica symmetry reduced
+the completed search from 439,676 generated / 100,845 distinct states
+in 27 seconds to 219,979 / 50,453 in 15 seconds. Both runs found `fenced`
+and `interruptedFlip`. These bounds are only for calibration; nightly
+still checks the full model.
+
+Before compacting the publication state, the [runner calibration at
+`03c20a18`](https://github.com/kailiu42/obsr/actions/runs/49708249492/job/153122317236)
+reached 334,588,677 generated and 64,659,010 distinct states, with
+6,348,773 still queued, before the 170-minute step timeout. The proof
+did not complete and neither observation search ran.
 
 #### Running the passes
 

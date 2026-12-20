@@ -35,8 +35,7 @@ jobs:
       - name: Free disk space and install host dependencies
         run: |
           sudo rm -rf /usr/local/lib/android /opt/ghc /usr/share/dotnet
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cpio rpm python3-rpm libxml2-utils
+          bash .github/scripts/apt-install.sh cpio rpm python3-rpm libxml2-utils
           if [[ '${{ matrix.scenario }}' == arch ]]; then
             sudo apt-get install -y --no-install-recommends gnupg libarchive-tools
           elif [[ '${{ matrix.scenario }}' == debian ]]; then

@@ -31,10 +31,13 @@ use obsr_db::build::transfers::{
 use obsr_db::pool::{Db, DbOptions};
 use obsr_db::publish::{PgPublishedRepos, PublishInputs, PublishedRepoRepository};
 use obsr_db::sign::{NewSigningKey, PgSigningKeys, SigningKeyRepository, WrappedSecret};
-use obsr_db::source::revisions::{NewRevision, PgSources, SourceRepository, TreeEntry};
+use obsr_db::source::packages::{PackageRepository, PgPackages};
+use obsr_db::source::revisions::{
+    NewRevision, PgSources, RevisionSelector, SourceRepository, TreeEntry,
+};
 use obsr_db::testing::TestDb;
 use obsr_model::types::{
-    Attempt, JobId, Producer, Rev, Sha256, SrcMd5, TransferKind, TransferState,
+    Attempt, FileName, JobId, Producer, Rev, Sha256, SrcMd5, TransferKind, TransferState,
 };
 use serde_json::{Value, json};
 use sqlx::{PgPool, PgTransaction};
@@ -190,6 +193,41 @@ impl Fixture {
     fn pool(&self) -> &PgPool {
         self.db.db().pool()
     }
+
+    async fn release_snapshot(&self) -> TransferPlan {
+        let mut plan = self.plan.clone();
+        let mut conn = self
+            .pool()
+            .acquire()
+            .await
+            .expect("read destination snapshot");
+        let package_id = PgPackages
+            .get_by_name(
+                &mut conn,
+                self.destination_project,
+                &"released-app".parse().expect("valid release package name"),
+            )
+            .await
+            .expect("look up live release package")
+            .map(|package| package.id);
+        let head_id = match package_id {
+            Some(package) => PgSources
+                .get_revision(&mut conn, package, RevisionSelector::Latest)
+                .await
+                .expect("look up release package HEAD")
+                .map(|revision| revision.id),
+            None => None,
+        };
+        for destination in &mut plan.targets {
+            destination.package_id = package_id;
+            destination.head_id = head_id;
+            destination.generation = PgBinaries
+                .full_generation(&mut conn, &target(destination.repository_id))
+                .await
+                .expect("read destination :full generation");
+        }
+        plan
+    }
 }
 
 fn target(repository_id: i64) -> Target {
@@ -219,6 +257,11 @@ fn rpm(filename: &str, origin: BinaryOrigin) -> BinaryFile {
 }
 
 async fn seed_revision(tx: &mut PgTransaction<'_>, package: i64, filename: &str) -> i64 {
+    let previous_rev = PgSources
+        .lock_for_commit(tx, package)
+        .await
+        .expect("lock fixture package")
+        .map_or(0, |head| head.rev.get());
     let srcmd5 = SRCMD5.parse().expect("valid source tree digest");
     PgSources
         .put_tree(
@@ -239,7 +282,7 @@ async fn seed_revision(tx: &mut PgTransaction<'_>, package: i64, filename: &str)
             tx,
             package,
             NewRevision {
-                rev: Rev::new(1),
+                rev: Rev::new(previous_rev + 1),
                 vrev: None,
                 srcmd5: &srcmd5,
                 version: Some("1"),
@@ -878,7 +921,8 @@ async fn aborted_target_conflict_allows_one_concurrent_replan() {
     let (first, second) = tokio::join!(commit(pool, &retry_lease), commit(pool, &retry_lease),);
     first.expect("commit replan");
     second.expect("replay concurrent commit");
-    assert_eq!(event_payloads(pool, "artifact.transferred").await.len(), 1);
+    let transferred = event_payloads(pool, "artifact.transferred").await.len();
+    assert_eq!(transferred, 1);
     assert_eq!(event_payloads(pool, "repo.finished").await.len(), 2);
     assert_eq!(
         register(pool, updated)
@@ -887,11 +931,175 @@ async fn aborted_target_conflict_allows_one_concurrent_replan() {
             .id,
         retry.id
     );
+    let stale = register(pool, fixture.plan.clone())
+        .await
+        .expect("register the old snapshot again after abort");
+    assert_ne!(stale.id, lease.id);
+    assert_ne!(stale.id, retry.id);
+    assert_eq!(stale.state, TransferState::Preparing);
+    let stale_lease = PgTransfers
+        .claim(pool, stale.id, "worker", LEASE_SECONDS)
+        .await
+        .expect("claim stale registration");
+    verify(pool, &stale_lease, &receipts(&stale.plan, &stale_lease))
+        .await
+        .expect("verify receipts for the old snapshot");
     assert!(matches!(
-        register(pool, fixture.plan.clone()).await,
+        commit(pool, &stale_lease).await,
         Err(TransferError::Conflict)
     ));
+    assert_eq!(
+        event_payloads(pool, "artifact.transferred").await.len(),
+        transferred,
+        "settling the stale snapshot must not emit a release event"
+    );
     fixture.db.close().await;
+}
+
+#[tokio::test]
+async fn release_after_destination_change_registers_a_new_operation_once() {
+    let fixture = Fixture::start().await;
+    let pool = fixture.pool();
+
+    let initial = register_and_verify(pool, &fixture.plan).await;
+    commit(pool, &initial)
+        .await
+        .expect("commit initial release");
+    let (package, initial_head) = assert_released_once(pool, &fixture.plan, &initial, &[]).await;
+
+    let mut tx = pool.begin().await.expect("begin destination source edit");
+    let edited_head = seed_revision(&mut tx, package, "edited.spec").await;
+    tx.commit().await.expect("commit destination source edit");
+
+    let refreshed = fixture.release_snapshot().await;
+    let (left, right) = tokio::join!(register(pool, refreshed.clone()), register(pool, refreshed));
+    let after_edit = left.expect("register with the edited destination HEAD");
+    let duplicate = right.expect("join the concurrent registration");
+    assert_ne!(after_edit.id, initial.id);
+    assert_eq!(after_edit.state, TransferState::Preparing);
+    assert_eq!(duplicate.id, after_edit.id);
+    let edited = PgTransfers
+        .claim(pool, after_edit.id, "worker", LEASE_SECONDS)
+        .await
+        .expect("claim release after destination edit");
+    verify(pool, &edited, &receipts(&after_edit.plan, &edited))
+        .await
+        .expect("verify release after destination edit");
+    let (first, second) = tokio::join!(commit(pool, &edited), commit(pool, &edited));
+    first.expect("commit release after destination edit");
+    second.expect("replay concurrent commit");
+    let (edited_package, released_head) = assert_released_once(
+        pool,
+        &after_edit.plan,
+        &edited,
+        &[initial_head, edited_head],
+    )
+    .await;
+    assert_eq!(edited_package, package);
+
+    let wiped_target = target(after_edit.plan.targets[0].repository_id);
+    let full_name: FileName = FULL_NAME.parse().expect("valid full name");
+    let mut tx = pool.begin().await.expect("begin destination :full wipe");
+    let generation = PgBinaries
+        .full_generation(&mut tx, &wiped_target)
+        .await
+        .expect("read generation before wipe");
+    PgBinaries
+        .update_full_entries(
+            &mut tx,
+            &wiped_target,
+            &[FullChange::Remove(full_name.clone())],
+            generation,
+        )
+        .await
+        .expect("wipe destination :full selection");
+    assert!(
+        PgBinaries
+            .resolve_full(&mut tx, &wiped_target, &[full_name])
+            .await
+            .expect("read wiped :full")
+            .is_empty(),
+        "the destination selection must be removed before re-release"
+    );
+    tx.commit().await.expect("commit destination :full wipe");
+
+    let after_wipe = fixture.release_snapshot().await;
+    let wiped = register_and_verify(pool, &after_wipe).await;
+    assert_ne!(wiped.id, edited.id);
+    commit(pool, &wiped)
+        .await
+        .expect("commit release after wipe");
+    let (wiped_package, _) = assert_released_once(
+        pool,
+        &after_wipe,
+        &wiped,
+        &[initial_head, edited_head, released_head],
+    )
+    .await;
+    assert_eq!(wiped_package, package);
+
+    let mut tx = pool.begin().await.expect("begin target deletion");
+    PgPackages
+        .soft_delete(&mut tx, package)
+        .await
+        .expect("archive the destination package");
+    tx.commit().await.expect("commit target deletion");
+
+    let after_deletion = fixture.release_snapshot().await;
+    let recreated = register_and_verify(pool, &after_deletion).await;
+    assert_ne!(recreated.id, wiped.id);
+    commit(pool, &recreated)
+        .await
+        .expect("recreate the deleted destination by releasing");
+    let (recreated_package, _) = assert_released_once(pool, &after_deletion, &recreated, &[]).await;
+    assert_ne!(recreated_package, package);
+    assert_eq!(event_payloads(pool, "artifact.transferred").await.len(), 4);
+    fixture.db.close().await;
+}
+
+async fn assert_released_once(
+    pool: &PgPool,
+    plan: &TransferPlan,
+    lease: &Lease,
+    prior_revisions: &[i64],
+) -> (i64, i64) {
+    let replay = register(pool, plan.clone())
+        .await
+        .expect("replay the unchanged release");
+    assert_eq!(
+        (replay.id, replay.state),
+        (lease.id, TransferState::Committed)
+    );
+
+    let results = PgTransfers
+        .results(pool, lease.id)
+        .await
+        .expect("read committed release");
+    let mut conn = pool.acquire().await.expect("inspect released targets");
+    assert_imported(&mut conn, plan, &receipts(plan, lease), &results).await;
+    let CommittedTarget {
+        package_id,
+        revision_id,
+        ..
+    } = *results.first().expect("release must commit a destination");
+    assert!(
+        results
+            .iter()
+            .all(|result| (result.package_id, result.revision_id) == (package_id, revision_id)),
+        "both repositories must share one release revision"
+    );
+    let history = PgSources
+        .history(&mut conn, package_id)
+        .await
+        .expect("read destination history");
+    assert!(
+        history
+            .iter()
+            .map(|revision| revision.id)
+            .eq(prior_revisions.iter().copied().chain([revision_id])),
+        "expected exactly one release after {prior_revisions:?}, got {history:?}"
+    );
+    (package_id, revision_id)
 }
 
 #[tokio::test]

@@ -4,6 +4,7 @@ module publish_test {
   import schedules.* from "./publish"
   import publish_schema.* from "./schema"
   import signing_view.* from "./view"
+  import publish_induction as induction from "./induction"
 
   pure def good(t: Trace): bool = t.legal and safe(t.last)
   pure val publishedOne = signedImport(1).concat(flipAt(1)).append(at("Ack", 1))
@@ -60,6 +61,21 @@ module publish_test {
       and current.lease == signLeaseTicks and current.finishes == 0
       and good(cancelled) and stopped.task == "cancelled" and stopped.finishes == 0
       and not(enabledEvent(cancelled.last, at("Import", 1), TLC)))
+  }
+  run obsoleteDetachedClaimTest = {
+    val claim = event("Claim", 1, 2)
+    val cancel = event("CancelJob", 1, 2)
+    val obsolete = at("Obsolete", 1)
+    val signing = replay(TLC, [claim])
+    val settled = replay(TLC, [claim, cancel, obsolete])
+    val lost = replay(TLC, [claim, cancel, at("Tick", 1), at("Tick", 1), obsolete])
+    val row = settled.last.sign.jobs.get(2)
+    val expired = lost.last.sign.jobs.get(2)
+    assert(good(signing) and not(enabledEvent(signing.last, obsolete, TLC))
+      and good(settled) and row.task == "cancelled" and row.lease == 0
+      and row.finishes == 0 and row.winner == 0 and row.staged == Map()
+      and good(lost) and expired.task == "running" and lost.last.sign.executors.get(1) == signIdle
+      and enabledEvent(lost.last, event("Reap", 1, 2), TLC))
   }
   run signRecoveryTest = {
     val t = replay(TLC, digest(1, 1).concat(seqFor(1, ["WriteBack", "SignCrash", "SignRestart",
@@ -139,9 +155,11 @@ module publish_test {
   }
   run withdrawnSourceLeavesNoCompanionTest = {
     val t = replay(TLC, orphanCompanion.concat(seqFor(2, ["Meta", "SignMeta", "Seal", "Switch", "Flip"])))
+    val original = t.last.pub.snapshots.get(1)
     val dir = t.last.pub.snapshots.get(t.last.pub.current)
     assert(good(t) and dir.committed and dir.withdrawals == Set(2)
-      and dir.packages == Set() and dir.companions == Set())
+      and snapshotPackages(original) == Set(2) and snapshotCompanions(original) == Set(2)
+      and snapshotPackages(dir) == Set() and snapshotCompanions(dir) == Set())
   }
   run unpublishClearsWithdrawalsAndFencesStaleSwitchTest = {
     val t = replay(TLC, withdrawalAck.concat(sealAt(1)).append(at("Unpublish", 2))
@@ -154,6 +172,74 @@ module publish_test {
       .concat(seqFor(2, ["Acquire", "RecoverPub"])))
     assert(good(t) and converged(t.last.pub) and visible(t.last.pub) == 1)
   }
+
+  pure def swappedPublishers(s: PubState): PubState = {
+    def swap(i) = induction::otherReplica(i)
+    { ...s, actors: ids.mapBy(i => s.actors.get(swap(i))),
+      lock: swap(s.lock), beginOwner: swap(s.beginOwner),
+      snapshots: s.snapshots.keys().mapBy(g => {
+        val dir = s.snapshots.get(g)
+        dir.with("owner", swap(dir.owner))
+      }),
+    }
+  }
+
+  pure def replicaCase(t: Trace): bool = {
+    val s = t.last.pub
+    val f = t.last.faults
+    val r = swappedPublishers(s)
+    val rep = induction::representative(s)
+    all {
+      good(t), safePub(r), induction::shape(s), induction::shape(r),
+      rep == induction::representative(r), rep == induction::representative(rep),
+      induction::rankState(s, f) == induction::rankState(r, f),
+      induction::witnessEvents(s).map(e => induction::swapEvent(e)) == induction::witnessEvents(r),
+      induction::isFenced(s, f) == induction::isFenced(r, f),
+      induction::isInterruptedFlip(s) == induction::isInterruptedFlip(r),
+      induction::events(s).map(e => induction::swapEvent(e)) == induction::events(r),
+      induction::events(s).forall(e => {
+        val other = induction::swapEvent(e)
+        val enabledHere = canPub(s, e, TLC)
+        enabledHere == canPub(r, other, TLC) and
+          (if (enabledHere and allowed(f, e.kind, TLC)) {
+            val q = pubNext(s, e, TLC)
+            val u = pubNext(r, other, TLC)
+            val h = spend(f, e.kind)
+            all {
+              swappedPublishers(q) == u,
+              safePub(q) == safePub(u), induction::shape(q) == induction::shape(u),
+              induction::refines(s, f, e, q, h) == induction::refines(r, f, other, u, h),
+              induction::representative(q) == induction::representative(u),
+            }
+          } else true)
+      }),
+    }
+  }
+
+  run publisherReplicaSymmetryTest = {
+    val stale = replay(TLC, sealedOne.append(at("LockLoss", 1)).concat(beginAt(2)).append(at("Tick", 1)))
+    val staleSwitch = at("Switch", 1)
+    val gc = event("GC", 2, 1)
+    val interrupted = replay(TLC, switchedOne.concat(seqFor(1, ["LockLoss", "CrashPub"])))
+    val fenced = replay(TLC, switchedOne.concat(seqFor(1, ["LockLoss", "CrashPub"])).append(at("CrashPub", 2)))
+    val policy = replay(TLC, sealedOne.append(policyChange))
+    val withdrawal = replay(TLC, withdrawalRace)
+    val companion = replay(TLC, orphanCompanion)
+    val one = replay(TLC, signedImport(1).concat(flipAt(1)))
+    val two = replay(TLC, signedImport(2).concat(flipAt(1)))
+    assert(all {
+      [stale, interrupted, fenced, policy, withdrawal, companion, one, two]
+        .foldl(true, (ok, t) => ok and replicaCase(t)),
+      canPub(stale.last.pub, staleSwitch, TLC),
+      pubNext(stale.last.pub, staleSwitch, TLC).pg == 0,
+      canPub(stale.last.pub, gc, TLC),
+      not(pubNext(stale.last.pub, gc, TLC).snapshots.keys().contains(1)),
+      induction::isInterruptedFlip(interrupted.last.pub),
+      induction::isFenced(fenced.last.pub, fenced.last.faults),
+      induction::representative(one.last.pub) != induction::representative(two.last.pub),
+    })
+  }
+
   run pS8WitnessTest = {
     val signs = [signedImport(1), exhausted, [at("CancelJob", 1)],
       seqFor(1, ["Claim", "CancelJob"]).concat(expiry)].foldl([], (ts, x) => ts.append(replay(TLC, x)))

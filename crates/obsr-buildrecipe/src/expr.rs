@@ -238,7 +238,9 @@ impl Parser<'_, '_> {
                 PerlNum::Float(f) => PerlNum::Float(-f),
             }));
         }
-        if self.consume(b"v\"") {
+        // Build/Rpm.pm:117 falls through to a bareword without a closing quote.
+        if self.rest.starts_with(b"v\"") && self.rest[2..].contains(&b'"') {
+            self.rest = &self.rest[2..];
             return self.quoted(b'v', live, depth).map(Value::Ver);
         }
         if self.consume(b"\"") {
@@ -524,7 +526,7 @@ pub(crate) fn macro_token_len(input: &[u8]) -> usize {
 mod tests {
     use bstr::BString;
 
-    use super::ExprError;
+    use super::{ExprError, evaluate};
     use crate::macros::{MacroError, MacroTable};
 
     #[test]
@@ -556,5 +558,16 @@ mod tests {
             macros.expand_line(br#"%{expr:v"ab" == v"cd"}"#),
             Ok(BString::from("0"))
         );
+    }
+
+    #[test]
+    fn unterminated_version_literal_is_a_bareword() {
+        let mut macros = MacroTable::new();
+        assert_eq!(
+            macros.expand_line(br#"%[v"" < v"+v"]"#),
+            Err(MacroError::Expression(ExprError::NotNumber("+")))
+        );
+        assert_eq!(evaluate(br#"1 + v""#), Err(ExprError::NotNumber("+")));
+        assert_eq!(evaluate(br#""x"#), Err(ExprError::Syntax));
     }
 }

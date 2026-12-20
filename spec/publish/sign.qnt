@@ -107,6 +107,24 @@ module signing {
     row.with("status", "finished").with("task", task)
       .with("lease", 0).with("finishes", row.finishes + 1)
 
+  // PgSignTaskQueue::complete fences settlement by lease and attempt.
+  // Settle a cancelled build's task, but never finish the build again.
+  pure def settleClaim(s: SignState, i: int, outcome: str): SignState = {
+    val executor = s.executors.get(i)
+    val j = executor.job
+    val row = s.jobs.get(j)
+    val settled = if (not(liveSignLease(row, executor))) s
+                  else if (row.status != "signing")
+                    writeSignJob(s, j, row.with("task", "cancelled").with("lease", 0))
+                  else {
+                    val committed = if (outcome == "succeeded" and hasCompanions(j))
+                      row.with("winner", executor.attempt)
+                      else row
+                    writeSignJob(s, j, finishSignJob(committed, outcome))
+                  }
+    setExecutor(settled, i, signIdle)
+  }
+
   pure def canSign(s: SignState, e: Event, c: Config): bool = {
     if (e.kind == "Tick") ids.exists(j => s.jobs.get(j).lease > 0)
     else if (e.kind == "BackendUp") not(s.backend)
@@ -136,6 +154,9 @@ module signing {
           not(liveSignLease(row, executor)) or row.lease < signLeaseTicks
         }
       } else if (e.kind == "Prepare") executor.stage == "claimed" and not(hasCompanions(executor.job))
+      // process handles Ok(None) from sign_files by calling steps::fail.
+      else if (e.kind == "Obsolete")
+        executor.stage == "claimed" and s.jobs.get(executor.job).status != "signing"
       else if (e.kind == "Defer") Set("claimed", "prepared", "params").contains(executor.stage)
       else if (e.kind == "SignParams") executor.stage == "prepared" and signerOk(s)
       else if (e.kind == "SignDigest" or e.kind == "BackendError")
@@ -182,7 +203,7 @@ module signing {
       writeSignJob(s, e.j, settled.with("reaped", row.reaped + 1))
     } else if (e.kind == "CancelJob") {
       // PgBuildJobs::cancel cancels pending tasks atomically; a running task
-      // stays leased until Complete, Defer or Reap notices the cancellation.
+      // stays leased until settlement, Defer or Reap notices the cancellation.
       val row = s.jobs.get(e.j)
       val cancelled = row.with("status", "cancelled")
       writeSignJob(s, e.j,
@@ -215,8 +236,11 @@ module signing {
       // OBSR-21 recover removes only this instance's temporary files.
       // It cannot revive the old claim or roll back a finished WriteBack.
       setExecutor(s, e.i, signIdle)
-    } else if (Set("Prepare", "SignParams", "SignDigest", "BackendError",
-                   "WriteBack", "Complete", "CompleteFail", "Defer", "Renew").contains(e.kind)) {
+    } else if (e.kind == "Complete") settleClaim(s, e.i, "succeeded")
+    // CompleteFail models a permanent error, unlike the deterministic Obsolete.
+    else if (e.kind == "CompleteFail" or e.kind == "Obsolete") settleClaim(s, e.i, "failed")
+    else if (Set("Prepare", "SignParams", "SignDigest", "BackendError",
+                 "WriteBack", "Defer", "Renew").contains(e.kind)) {
       val executor = s.executors.get(e.i)
       val j = executor.job
       if (e.kind == "SignParams") {
@@ -266,21 +290,6 @@ module signing {
                         }
           setExecutor(settled.with("deferFenced",
             s.deferFenced and (live or settled.jobs.get(j) == row)), e.i, signIdle)
-        } else if (e.kind == "Complete" or e.kind == "CompleteFail") {
-          // PgSignTaskQueue::complete: the lease and attempt must still match.
-          // Settle a cancelled build's task, but never finish the build again.
-          // CompleteFail abstracts a permanent error before the digest RPC.
-          val outcome = if (e.kind == "Complete") "succeeded" else "failed"
-          val settled = if (not(liveSignLease(row, executor))) s
-                        else if (row.status != "signing")
-                          writeSignJob(s, j, row.with("task", "cancelled").with("lease", 0))
-                        else {
-                          val committed = if (outcome == "succeeded" and hasCompanions(j))
-                            row.with("winner", executor.attempt)
-                            else row
-                          writeSignJob(s, j, finishSignJob(committed, outcome))
-                        }
-          setExecutor(settled, e.i, signIdle)
         } else {
           // PgSignTaskQueue::renew may fail after expiry or reassignment.
           if (liveSignLease(row, executor))

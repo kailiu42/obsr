@@ -136,22 +136,98 @@ module publish_induction {
       } else true
     }),
   }
-  pure def representative(s: PubState): PubState = {
+  pure def footprintView(s: PubState): PubState = {
     val live = s.snapshots.keys().intersect(footprint(s))
     val actorsKept = ids.mapBy(i => {
       val a = s.actors.get(i)
       if (building(a)) a else idlePublisher.with("phase", a.phase)
     })
-    { ...s, actors: actorsKept, snapshots: live.mapBy(g => s.snapshots.get(g)),
+    val directories = live.mapBy(g => {
+      val dir = s.snapshots.get(g)
+      // A superseded builder can still seal or lose this directory, but
+      // cannot stage a projection or commit it under the current CAS.
+      if (g < s.generation and g != s.pg and g != s.current)
+        { ...dir, inputs: Set(), withdrawals: Set(), policy: 0, projected: false }
+      else dir
+    })
+    { ...s, actors: actorsKept, snapshots: directories,
       ghost: s.ghost.with("edges", Set()) }
   }
+
+  // Preserve all equalities and relative order among live names. Keep the
+  // actual PG row generation (including its remaining write budget).
+  pure def olderNames(s: PubState): Set[int] =
+    footprint(s).union(Set(s.ghost.currentFloor)).filter(g => g > 0 and g < s.generation)
+  pure def compactName(older: Set[int], g: int): int =
+    if (older.contains(g)) older.filter(h => h <= g).size() else g
+
+  pure def otherReplica(i: int): int = if (i == 0) 0 else 3 - i
+
+  // Orient the live footprint using only fields preserved by name compaction.
+  // The phase ranks at (pending=true, dirty=false) distinguish publisher
+  // phases. If those and both actor records tie, only directory owners can
+  // distinguish the two orientations.
+  pure def swapNeeded(live: PubState): bool =
+    if (live.lock != 0) live.lock == 2
+    else if (live.beginOwner != 0) live.beginOwner == 2
+    else {
+      val a = live.actors.get(1)
+      val b = live.actors.get(2)
+      val ra = actorRank(a, true, false)
+      val rb = actorRank(b, true, false)
+      if (ra != rb) ra < rb
+      else if (a.generation != b.generation) a.generation < b.generation
+      else if (a.target != b.target) a.target < b.target
+      else {
+        val newest = live.snapshots.keys().fold(0, (last, g) => if (g > last) g else last)
+        if (newest == 0) false else live.snapshots.get(newest).owner == 2
+      }
+    }
+
+  pure def representative(s: PubState): PubState = {
+    val live = footprintView(s)
+    val older = olderNames(live)
+    val swap = swapNeeded(live)
+    def name(g) = compactName(older, g)
+    def replica(i) = if (swap) otherReplica(i) else i
+    val directories = live.snapshots.keys()
+      .map(g => {
+        val dir = live.snapshots.get(g)
+        (name(g), if (swap) dir.with("owner", otherReplica(dir.owner)) else dir)
+      }).setToMap()
+    {
+      ...live,
+      actors: ids.mapBy(i => {
+        val a = live.actors.get(replica(i))
+        { ...a, generation: name(a.generation), target: name(a.target) }
+      }),
+      lock: replica(live.lock), beginOwner: replica(live.beginOwner),
+      snapshots: directories, pg: name(live.pg), current: name(live.current),
+      ghost: live.ghost.with("currentFloor", name(live.ghost.currentFloor)),
+    }
+  }
+
+  // Global controls use a dummy i; j is either a directory name, an input
+  // ID, or a dummy argument, never a publisher ID.
+  pure def swapEvent(e: Event): Event =
+    if (publisherActions.exclude(Set("Redeliver")).contains(e.kind) or e.kind == "GC")
+      e.with("i", otherReplica(e.i))
+    else e
+
+  // Include either import order and every phase of both publishers, even
+  // the replica whose advisory session was disconnected.
+  pure val controls = actors(publisherActions.exclude(Set("Redeliver")))
+    .union(withdrawalEvents)
+    .union(Set(at("Tick", 1), at("Redeliver", 1), policyChange, env(1), env(2)))
+  pure def events(s: PubState): Set[Event] =
+    controls.union(ids.map(i => s.snapshots.keys().map(g => event("GC", i, g))).flatten())
 
   // An omitted directory is not referenced or writable. Its only possible
   // non-stuttering local operation is removal. Exercise the actual guard
   // and deletion for both grace values and all three generation comparisons.
   pure def frameCase(g: int, grace: int): bool = {
     val dir = { owner: 1, inputs: Set(1), withdrawals: Set(), policy: 0,
-      packages: Set(1), companions: Set(), sealed: true, projected: true, committed: false, grace: grace }
+      sealed: true, projected: true, committed: false, grace: grace }
     val s = { ...pubInit, generation: 2, inputs: Set(1), pending: true, snapshots: Map(g -> dir) }
     val gc = event("GC", 1, g)
     val t = age(s)
@@ -165,20 +241,62 @@ module publish_induction {
       } else true,
     }
   }
+
+  // Compare real writes from a current or superseded build with the same
+  // writes from its representative, translating GC's directory argument.
+  pure def retainedFrameCase(phase: str, stale: bool, grace: int): bool = {
+    val g = if (stale) 6 else 8
+    val served = { owner: 2, inputs: Set(1), withdrawals: Set(), policy: 0,
+      sealed: true, projected: true, committed: true, grace: grace }
+    val dir = { owner: 1, inputs: ids, withdrawals: Set(2), policy: 1,
+      sealed: phase == "sealed", projected: stale and phase == "sealed",
+      committed: false, grace: grace }
+    val pointers = Map(2 -> served, 4 -> served)
+    val s = {
+      ...pubInit, actors: Map(1 -> { ...idlePublisher, phase: phase, generation: g },
+        2 -> idlePublisher.with("phase", "needsRecover")),
+      lock: 1, status: "publishing", generation: 8, beginOwner: 1,
+      pg: 4, pgInputs: served.inputs, current: 2, inputs: ids, withdrawals: Set(),
+      policy: 1, pending: true, ghost: pubInit.ghost.with("currentFloor", 2),
+      snapshots: if (phase == "begun") pointers
+                 else pointers.put(g, if (stale) dir else dir.with("withdrawals", Set())),
+    }
+    val t = representative(s)
+    val swap = swapNeeded(footprintView(s))
+    all {
+      safePub(s), shape(s), safePub(t), shape(t),
+      rankState(s, clean) == rankState(t, clean), representative(t) == t,
+      events(s).forall(e => {
+        val byName = if (e.kind == "GC") e.with("j", compactName(olderNames(s), e.j))
+                     else e
+        val translated = if (swap) swapEvent(byName) else byName
+        val allowedHere = canPub(s, e, TLC)
+        allowedHere == canPub(t, translated, TLC) and
+          (if (allowedHere and allowed(clean, e.kind, TLC)) {
+            val q = pubNext(s, e, TLC)
+            val r = pubNext(t, translated, TLC)
+            val h = spend(clean, e.kind)
+            all {
+              safePub(q) == safePub(r), shape(q) == shape(r),
+              refines(s, clean, e, q, h) == refines(t, clean, translated, r, h),
+              representative(q) == representative(r),
+            }
+          } else true)
+      }),
+    }
+  }
+
   action init = all {
     p' = pubInit, f' = clean,
     checked' = (initialRefines and representative(pubInit) == pubInit and
-      1.to(3).forall(g => 0.to(GRACE_TICKS).forall(t => frameCase(g, t)))),
+      1.to(3).forall(g => 0.to(GRACE_TICKS).forall(t => frameCase(g, t))) and
+      Set("begun", "staged", "meta", "signed", "sealed").forall(phase =>
+        Set(false, true).forall(stale =>
+          0.to(GRACE_TICKS).forall(t => retainedFrameCase(phase, stale, t))))),
   }
 
-  // Include either import order and every phase of both publishers, even
-  // the replica whose advisory session was disconnected.
-  pure val controls = actors(publisherActions.exclude(Set("Redeliver")))
-    .union(withdrawalEvents)
-    .union(Set(at("Tick", 1), at("Redeliver", 1), policyChange, env(1), env(2)))
   action step = {
-    nondet e = controls
-      .union(ids.map(i => p.snapshots.keys().map(g => event("GC", i, g))).flatten()).oneOf()
+    nondet e = events(p).oneOf()
     all {
       allowed(f, e.kind, TLC), canPub(p, e, TLC),
       {
@@ -192,6 +310,10 @@ module publish_induction {
     }
   }
   invariant safety = checked and safePub(p) and shape(p) and witnesses(p)
-  observation fenced = f.seen.contains("LockLoss") and f.count == 2 and p.pg != 0
-  observation interruptedFlip = p.pg != p.current and ids.exists(i => p.actors.get(i).phase == "down")
+  pure def isFenced(s: PubState, faults: Faults): bool =
+    faults.seen.contains("LockLoss") and faults.count == 2 and s.pg != 0
+  pure def isInterruptedFlip(s: PubState): bool =
+    s.pg != s.current and ids.exists(i => s.actors.get(i).phase == "down")
+  observation fenced = isFenced(p, f)
+  observation interruptedFlip = isInterruptedFlip(p)
 }

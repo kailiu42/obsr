@@ -188,7 +188,7 @@ jobs:
       - uses: ./.github/actions/setup-quint
       - run: printf '%s/spec/node_modules/.bin\n' "$GITHUB_WORKSPACE" >> "$GITHUB_PATH"
       - name: Install libsolv build dependencies and metadata generator
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake libclang-dev zlib1g-dev liblzma-dev libzstd-dev createrepo-c
+        run: bash .github/scripts/apt-install.sh cmake libclang-dev zlib1g-dev liblzma-dev libzstd-dev createrepo-c
       - name: Run dispatcher integration tests and replay fixed dispatch, signing and publishing traces
         env:
           OBSR_TEST_DATABASE_URL: postgres://postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/obsr?sslmode=disable
