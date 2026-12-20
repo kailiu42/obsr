@@ -7,7 +7,9 @@ use axum::{
 use md5::{Digest, Md5};
 use obsr_db::{
     source::{
-        revisions::{PseudoEntry, TreeEntry},
+        packages::{PackageRepository, PgPackages},
+        projects::{PgProjects, ProjectRepository},
+        revisions::{PgSources, PseudoEntry, SourceRepository, TreeEntry},
         services::{self, Outcome, Receipt, RunSelector, RunState},
     },
     tasks::PgTaskQueue,
@@ -71,6 +73,10 @@ async fn get(api: &SourceApi, path: &str) -> TestResponse {
     api.call(Method::GET, path, Some(ALICE), "").await
 }
 
+async fn post(api: &SourceApi, path: &str) -> TestResponse {
+    api.call(Method::POST, path, Some(ALICE), "").await
+}
+
 async fn assert_file(api: &SourceApi, path: &str, body: &str) {
     let response = get(api, path).await;
     response.assert_status(StatusCode::OK);
@@ -86,6 +92,39 @@ async fn revisions(api: &SourceApi) -> Vec<u64> {
         .iter()
         .map(|entry| entry.rev.get())
         .collect()
+}
+
+async fn assert_no_upload(api: &SourceApi, project: &str, package: &str) {
+    let mut conn = api
+        .db()
+        .pool()
+        .acquire()
+        .await
+        .expect("connect to source DB");
+    let project_id = PgProjects
+        .get_by_name(&mut conn, &project.parse().expect("project name"))
+        .await
+        .expect("read project")
+        .expect("live project")
+        .id;
+    let package_id = PgPackages
+        .get_by_name(
+            &mut conn,
+            project_id,
+            &package.parse().expect("package name"),
+        )
+        .await
+        .expect("read package")
+        .expect("live package")
+        .id;
+    assert!(
+        PgSources
+            .get_upload(&mut conn, package_id)
+            .await
+            .expect("read staged upload")
+            .is_none(),
+        "{project}/{package} must not gain a staged upload after denial"
+    );
 }
 
 fn md5(contents: &str) -> String {
@@ -226,6 +265,186 @@ async fn aggregate_writes_recheck_binary_permission_before_publishing_any_tree()
     .await
     .assert_error(StatusCode::FORBIDDEN, "download_binary_no_permission");
     assert_eq!(revisions(&api).await, [1, 2, 3]);
+    api.close().await;
+}
+
+#[tokio::test]
+async fn collaboration_rejects_aggregate_restore_and_transfer_after_binary_read_revocation() {
+    const DEST: &str = "home:alice:aggregate-destination";
+    const NEW: &str = "home:alice:aggregate-new";
+    const COPY_ORIGIN: &str = "oproject=home:alice:special&opackage=consumer&orev=2";
+    let api = fixture().await;
+    // The extra repository makes a force branch plan a project metadata change.
+    put(
+        &api,
+        &format!("{PROJECT}/_meta"),
+        format!("<project>{STANDARD}{UPSTREAM}</project>"),
+    )
+    .await
+    .assert_ok();
+    origin(&api, UPSTREAM).await;
+    api.call(Method::PUT, PRODUCER, Some(ADMIN), "<package/>")
+        .await
+        .assert_ok();
+    put(&api, &format!("{PACKAGE}/note"), "clean source")
+        .await
+        .assert_backend_wire_xml(StatusCode::OK);
+    put(&api, AGGREGATE, MAPPED)
+        .await
+        .assert_backend_wire_xml(StatusCode::OK);
+    api.call(Method::DELETE, AGGREGATE, Some(ALICE), "")
+        .await
+        .assert_ok();
+    assert_eq!(revisions(&api).await, [1, 2, 3]);
+    assert_file(&api, &format!("{AGGREGATE}?rev=2"), MAPPED).await;
+
+    let destination = format!("/source/{DEST}/existing");
+    let project_meta = format!("/source/{DEST}/_meta");
+    let package_meta = format!("{destination}/_meta");
+    let history = format!("{destination}/_history");
+    put(
+        &api,
+        &project_meta,
+        format!("<project>{STANDARD}</project>"),
+    )
+    .await
+    .assert_ok();
+    put(
+        &api,
+        &package_meta,
+        "<package><title>Keep me</title></package>",
+    )
+    .await
+    .assert_ok();
+    put(&api, &format!("{destination}/note"), "keep destination")
+        .await
+        .assert_backend_wire_xml(StatusCode::OK);
+
+    api.call(
+        Method::PUT,
+        PRODUCER,
+        Some(ADMIN),
+        "<package><binarydownload><disable/></binarydownload></package>",
+    )
+    .await
+    .assert_ok();
+    get(&api, PRODUCER)
+        .await
+        .assert_api_xml(StatusCode::OK, "package.rng");
+
+    let unchanged = [HISTORY, history.as_str(), &project_meta, &package_meta];
+    let mut before = Vec::with_capacity(unchanged.len());
+    for path in unchanged {
+        let response = get(&api, path).await;
+        response.assert_status(StatusCode::OK);
+        before.push(response.body);
+    }
+    let branch = format!("{PACKAGE}?cmd=branch&rev=2&add_repositories=1");
+    for command in [
+        format!("{PACKAGE}?cmd=copy&orev=2"),
+        format!("{destination}?cmd=copy&{COPY_ORIGIN}"),
+        format!("/source/{DEST}/new-copy?cmd=copy&{COPY_ORIGIN}"),
+        format!("{branch}&target_project={DEST}&target_package=existing&force=1"),
+        format!("{branch}&target_project={DEST}&target_package=new-branch"),
+        format!("{branch}&target_project={NEW}&target_package=new-branch"),
+    ] {
+        post(&api, &command).await.assert_error_summary(
+            StatusCode::FORBIDDEN,
+            "download_binary_no_permission",
+            "No permission to download aggregate inputs",
+        );
+    }
+    for (path, expected) in unchanged.into_iter().zip(before) {
+        let after = get(&api, path).await;
+        after.assert_status(StatusCode::OK);
+        assert_eq!(after.body, expected, "{path} changed after denial");
+    }
+    assert_file(&api, &format!("{destination}/note"), "keep destination").await;
+    assert_no_upload(&api, "home:alice:special", "consumer").await;
+    assert_no_upload(&api, DEST, "existing").await;
+    for path in [
+        format!("/source/{DEST}/new-copy/_meta"),
+        format!("/source/{DEST}/new-branch/_meta"),
+        format!("/source/{NEW}/_meta"),
+    ] {
+        api.call(Method::GET, &path, Some(ADMIN), "")
+            .await
+            .assert_status(StatusCode::NOT_FOUND);
+    }
+    api.close().await;
+}
+
+#[tokio::test]
+async fn collaboration_allows_mapped_aggregate_with_inherited_branch_repositories() {
+    const DEST: &str = "home:alice:aggregate-allowed";
+    let api = fixture().await;
+    origin(&api, UPSTREAM).await;
+    api.call(Method::PUT, PRODUCER, Some(ADMIN), "<package/>")
+        .await
+        .assert_ok();
+    put(&api, AGGREGATE, MAPPED)
+        .await
+        .assert_backend_wire_xml(StatusCode::OK);
+
+    let project_meta = format!("/source/{DEST}/_meta");
+    // The explicit mapping to standard is legal only after inheritance.
+    put(
+        &api,
+        &project_meta,
+        format!("<project>{UPSTREAM}</project>"),
+    )
+    .await
+    .assert_ok();
+    post(
+        &api,
+        &format!(
+            "{PACKAGE}?cmd=branch&target_project={DEST}&target_package=branch&add_repositories=1"
+        ),
+    )
+    .await
+    .assert_api_wire_xml(StatusCode::OK);
+    let meta = get(&api, &project_meta).await;
+    meta.assert_api_xml(StatusCode::OK, "project.rng");
+    assert!(
+        meta.text()
+            .contains(r#"<path project="home:alice:special" repository="standard""#),
+        "branch did not inherit the mapped repository: {}",
+        meta.text()
+    );
+    assert_file(
+        &api,
+        &format!("/source/{DEST}/branch/_aggregate?expand=1"),
+        MAPPED,
+    )
+    .await;
+
+    post(
+        &api,
+        &format!("/source/{DEST}/copy?cmd=copy&oproject=home:alice:special&opackage=consumer"),
+    )
+    .await
+    .assert_backend_wire_xml(StatusCode::OK);
+    assert_file(&api, &format!("/source/{DEST}/copy/_aggregate"), MAPPED).await;
+
+    let local = "<aggregatelist><aggregate><package>input</package></aggregate></aggregatelist>";
+    put(&api, &format!("{PROJECT}/input/_meta"), "<package/>")
+        .await
+        .assert_ok();
+    put(&api, AGGREGATE, local)
+        .await
+        .assert_backend_wire_xml(StatusCode::OK);
+    let copy_local =
+        format!("/source/{DEST}/local?cmd=copy&oproject=home:alice:special&opackage=consumer");
+    post(&api, &copy_local)
+        .await
+        .assert_error(StatusCode::FORBIDDEN, "download_binary_no_permission");
+    put(&api, &format!("/source/{DEST}/input/_meta"), "<package/>")
+        .await
+        .assert_ok();
+    post(&api, &copy_local)
+        .await
+        .assert_backend_wire_xml(StatusCode::OK);
+    assert_file(&api, &format!("/source/{DEST}/local/_aggregate"), local).await;
     api.close().await;
 }
 

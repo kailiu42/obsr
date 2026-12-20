@@ -1,9 +1,10 @@
 //! Controls on package source writes, including immutable commit candidates.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use obsr_backend::source::{
     CommitCandidate, CommitControl, SourceErrorKind, SourceServiceError, UploadFile, UploadTarget,
+    collaboration::{CollaborationCandidate, ReadObservation},
 };
 use obsr_db::source::{
     meta::RepositorySpec,
@@ -132,7 +133,7 @@ pub(super) async fn preflight(
     } else {
         let manifest = AggregateList::parse(bytes)?;
         if raw {
-            authorize_aggregate(
+            authorize_live_aggregate(
                 state,
                 &subject.uncached(),
                 &target.project,
@@ -194,7 +195,7 @@ pub(crate) async fn validate_candidate(
         }
         let bytes = candidate.read_control(control, info.sha256).await?;
         let manifest = AggregateList::parse(&bytes)?;
-        authorize_aggregate(
+        authorize_live_aggregate(
             state,
             subject,
             candidate.project(),
@@ -208,7 +209,59 @@ pub(crate) async fn validate_candidate(
     Ok(())
 }
 
-async fn authorize_aggregate(
+pub(crate) async fn authorize_collaboration_candidate(
+    state: &AppState,
+    subject: &Subject,
+    candidate: &CollaborationCandidate<'_>,
+) -> Result<(), SourceServiceError> {
+    let Some(info) = candidate.aggregate() else {
+        return Ok(());
+    };
+    let manifest = AggregateList::parse(candidate.read_aggregate(info.sha256)?)?;
+    let observations = candidate
+        .observations()
+        .map(|read| {
+            (
+                (
+                    &read.project,
+                    read.package.as_ref().map(PackageName::as_str),
+                ),
+                read,
+            )
+        })
+        .collect();
+    let mut producers = HashMap::<_, HashSet<_>>::new();
+    if manifest
+        .aggregate
+        .iter()
+        .any(|entry| entry.packages.is_empty())
+    {
+        for (project, producer) in candidate.inputs() {
+            producers
+                .entry(project)
+                .or_default()
+                .insert(producer_base(producer));
+        }
+    }
+    let prepared = PreparedAggregate {
+        observations,
+        producers,
+    };
+    authorize_aggregate(
+        state,
+        subject,
+        AggregateTarget {
+            name: &candidate.target().project,
+            id: candidate.project_id(),
+            repositories: &candidate.project_meta().children.repositories,
+            prepared: Some(&prepared),
+        },
+        &manifest,
+    )
+    .await
+}
+
+async fn authorize_live_aggregate(
     state: &AppState,
     subject: &Subject,
     destination: &ProjectName,
@@ -216,31 +269,103 @@ async fn authorize_aggregate(
     manifest: &AggregateList,
 ) -> Result<(), SourceServiceError> {
     let target_repos = repositories(state, destination_id).await?;
+    authorize_aggregate(
+        state,
+        subject,
+        AggregateTarget {
+            name: destination,
+            id: Some(destination_id),
+            repositories: &target_repos,
+            prepared: None,
+        },
+        manifest,
+    )
+    .await
+}
+
+struct PreparedAggregate<'a> {
+    observations: HashMap<(&'a ProjectName, Option<&'a str>), &'a ReadObservation>,
+    producers: HashMap<&'a ProjectName, HashSet<&'a str>>,
+}
+
+impl<'a> PreparedAggregate<'a> {
+    fn observed(
+        &self,
+        project: &ProjectName,
+        package: Option<&str>,
+    ) -> Result<&'a ReadObservation, SourceServiceError> {
+        self.observations
+            .get(&(project, package))
+            .copied()
+            .ok_or_else(services::stale_candidate)
+    }
+}
+
+struct AggregateTarget<'a> {
+    name: &'a ProjectName,
+    id: Option<i64>,
+    repositories: &'a [RepositorySpec],
+    prepared: Option<&'a PreparedAggregate<'a>>,
+}
+
+async fn authorize_aggregate(
+    state: &AppState,
+    subject: &Subject,
+    target: AggregateTarget<'_>,
+    manifest: &AggregateList,
+) -> Result<(), SourceServiceError> {
     let mut budget = MAX_RESOLVED_INPUTS;
     for entry in &manifest.aggregate {
-        let name = entry.project.as_ref().unwrap_or(destination);
+        let name = entry.project.as_ref().unwrap_or(target.name);
         let scope = state
             .authz
             .project(subject, name)
             .await
             .map_err(binary_denial)?;
-        if name == destination && scope.id() != destination_id {
+        if let Some(prepared) = target.prepared
+            && prepared.observed(name, None)?.project_id != Some(scope.id())
+        {
             return Err(services::stale_candidate());
         }
         let source_repos;
-        let source_repos = if name == destination {
-            &target_repos
+        let source_repos = if name == target.name {
+            if target.id != Some(scope.id()) {
+                return Err(services::stale_candidate());
+            }
+            target.repositories
         } else {
             source_repos = repositories(state, scope.id()).await?;
             &source_repos
         };
-        let inputs = entry.binary_inputs(source_repos, &target_repos)?;
+        let inputs = entry.binary_inputs(source_repos, target.repositories)?;
         for &(repo, arch) in &inputs {
             scope
                 .download_binaries(Some(repo), Some(arch))
                 .map_err(binary_denial)?;
         }
-        if entry.packages.is_empty() {
+        let project = (name, scope.id());
+        if entry.packages.is_empty()
+            && let Some(prepared) = target.prepared
+        {
+            // Prepared repository-wide inputs already include a fenced package inventory.
+            for producer in prepared.producers.get(name).into_iter().flatten() {
+                let read = prepared.observed(name, Some(producer))?;
+                if let Some(package) = &read.package
+                    && read.package_id.is_some()
+                {
+                    authorize_producer(
+                        state,
+                        subject,
+                        project,
+                        package,
+                        Some(read),
+                        &inputs,
+                        &mut budget,
+                    )
+                    .await?;
+                }
+            }
+        } else if entry.packages.is_empty() {
             let mut cursor = None;
             loop {
                 let page = {
@@ -258,9 +383,9 @@ async fn authorize_aggregate(
                     authorize_producer(
                         state,
                         subject,
-                        name,
-                        scope.id(),
+                        project,
                         package,
+                        None,
                         &inputs,
                         &mut budget,
                     )
@@ -279,12 +404,16 @@ async fn authorize_aggregate(
                     let package = producer
                         .parse()
                         .map_err(|_| invalid_aggregate("Invalid aggregate producer"))?;
+                    let observed = target
+                        .prepared
+                        .map(|prepared| prepared.observed(name, Some(producer)))
+                        .transpose()?;
                     authorize_producer(
                         state,
                         subject,
-                        name,
-                        scope.id(),
+                        project,
                         &package,
+                        observed,
                         &inputs,
                         &mut budget,
                     )
@@ -300,9 +429,10 @@ fn producer_base(producer: &MultibuildName) -> &str {
     // G uses the last colon as the flavor separator, except when the name
     // consists solely of a generated product or patchinfo's source identifier.
     let name = producer.as_str();
-    match name.rsplit_once(':') {
-        Some((base, _)) if !matches!(base, "_product" | "_patchinfo") => base,
-        _ => name,
+    if name.starts_with("_product:") || name.starts_with("_patchinfo:") {
+        name
+    } else {
+        name.rsplit_once(':').map_or(name, |(base, _)| base)
     }
 }
 
@@ -380,9 +510,9 @@ impl Aggregate {
 async fn authorize_producer(
     state: &AppState,
     subject: &Subject,
-    project: &ProjectName,
-    project_id: i64,
+    (project, project_id): (&ProjectName, i64),
     package: &PackageName,
+    observed: Option<&ReadObservation>,
     inputs: &HashSet<(&RepoName, &Arch)>,
     budget: &mut usize,
 ) -> Result<(), SourceServiceError> {
@@ -394,7 +524,11 @@ async fn authorize_producer(
         .package(subject, project, package)
         .await
         .map_err(binary_denial)?;
-    if scope.project().id() != project_id {
+    if scope.project().id() != project_id
+        || observed.is_some_and(|read| {
+            read.project_id != Some(project_id) || read.package_id != Some(scope.id())
+        })
+    {
         return Err(services::stale_candidate());
     }
     scope.source_access().map_err(services::dependency_error)?;
