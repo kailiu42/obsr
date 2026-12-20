@@ -85,20 +85,32 @@ test("shows package breadcrumbs, navigates to the project, and offers only local
 test("keeps account actions on one line and long names inside the viewport", async ({
   page,
 }) => {
-  let realname = "Alice Example";
+  let user = authenticated.user;
   await page.route("/ui-api/v1/session", (route) =>
-    route.fulfill({
-      json: { ...authenticated, user: { ...authenticated.user, realname } },
-    }),
+    route.fulfill({ json: { ...authenticated, user } }),
   );
   const header = page.getByRole("banner");
-  const toggle = header.getByRole("button", { name: "alice" });
   for (const width of [1280, 320]) {
-    if (width === 320) realname = "LongName".repeat(12);
+    if (width === 320) {
+      const login = "longusername".repeat(8);
+      user = {
+        ...user,
+        login,
+        home_project: `home:${login}`,
+        realname: "LongName".repeat(12),
+      };
+    }
     await page.setViewportSize({ width, height: 800 });
     await page.goto("/");
+    const toggle = header.getByRole("button", {
+      name: user.login,
+      exact: true,
+    });
+    await expect(toggle).toBeInViewport({ ratio: 1 });
     await toggle.press("Enter");
-    const name = header.getByText(realname);
+    const menu = page.getByRole("menu");
+    await expect(menu).toBeInViewport({ ratio: 1 });
+    const name = menu.getByText(user.realname, { exact: true });
     await expect(name).toBeVisible();
     expect(
       await name.evaluate((el) => {
@@ -110,16 +122,22 @@ test("keeps account actions on one line and long names inside the viewport", asy
         );
       }),
     ).toBe(true);
-    const home = header.getByRole("link", { name: "Your Home Project" });
+    const home = menu.getByRole("menuitem", { name: "Your Home Project" });
+    await expect(home).toBeVisible();
     expect(
       await home.evaluate((el) => {
         const range = document.createRange();
-        range.selectNodeContents(el.lastChild!);
+        const text = [...el.childNodes].find(
+          (node) => node.textContent?.trim() === "Your Home Project",
+        );
+        if (!text) return 0;
+        range.selectNodeContents(text);
         return range.getClientRects().length;
       }),
     ).toBe(1);
     await page.keyboard.press("Escape");
     await expect(home).toBeHidden();
+    await expect(toggle).toBeFocused();
   }
 });
 
@@ -139,15 +157,15 @@ test("keeps both admin and account menus keyboard accessible at 320px", async ({
   const header = page.getByRole("banner");
   const admin = header.getByRole("button", { name: "Site Admin" });
   await admin.press("Enter");
-  const config = header.getByRole("link", { name: "Site Configuration" });
+  const config = page.getByRole("menuitem", { name: "Site Configuration" });
   await expect(config).toBeInViewport({ ratio: 1 });
-  await config.press("Escape");
+  await page.keyboard.press("Escape");
   await expect(admin).toBeFocused();
   await page.keyboard.press("Tab");
   const account = header.getByRole("button", { name: "alice" });
   await expect(account).toBeFocused();
   await account.press("Enter");
-  await expect(header.getByRole("button", { name: "Log Out" })).toBeInViewport({
+  await expect(page.getByRole("menuitem", { name: "Log Out" })).toBeInViewport({
     ratio: 1,
   });
 });

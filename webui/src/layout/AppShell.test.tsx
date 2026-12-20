@@ -46,8 +46,8 @@ test("offers a signed-in visitor a link to their own home project", async () => 
   );
   renderShell();
   const user = userEvent.setup();
-  await user.click(await screen.findByRole("button", { name: "alice" }));
-  for (const region of ["complementary", "contentinfo", "banner"]) {
+  const account = await screen.findByRole("button", { name: "alice" });
+  for (const region of ["complementary", "contentinfo"]) {
     const homeProject = within(screen.getByRole(region)).getByRole("link", {
       name: "Your Home Project",
     });
@@ -55,6 +55,14 @@ test("offers a signed-in visitor a link to their own home project", async () => 
       "/project/show/home:alice",
     );
   }
+  account.focus();
+  await user.keyboard("{Enter}");
+  const menuLink = await screen.findByRole("menuitem", {
+    name: "Your Home Project",
+  });
+  expect(decodeURIComponent(menuLink.getAttribute("href") ?? "")).toBe(
+    "/project/show/home:alice",
+  );
 });
 
 test("a session-expired response prompts for sign-in without leaving the current route", async () => {
@@ -73,7 +81,7 @@ test("a session-expired response prompts for sign-in without leaving the current
   const user = userEvent.setup();
   const router = renderShell(returnTo);
   await user.click(await screen.findByRole("button", { name: "alice" }));
-  await user.click(await screen.findByRole("button", { name: "Log Out" }));
+  await user.click(await screen.findByRole("menuitem", { name: "Log Out" }));
   await waitFor(() =>
     expect(
       sidebar().queryByRole("link", { name: "Your Home Project" }),

@@ -1,9 +1,11 @@
+import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vitest/config";
 import headers from "./security-headers.json" with { type: "json" };
 
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), tailwindcss()],
+  resolve: { tsconfigPaths: true },
   server: {
     proxy: { "/ui-api": process.env.OBSR_API_URL ?? "http://localhost:8080" },
   },

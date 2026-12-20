@@ -1,6 +1,7 @@
 import { Outlet, useLocation } from "@tanstack/react-router";
 import { useEffect, useRef } from "react";
 import { loginHref, useLogout, useSession, useSessionExpired } from "../auth";
+import { ThemeProvider } from "../theme/ThemeProvider";
 import { BottomNavigation } from "./BottomNavigation";
 import { Breadcrumbs } from "./Breadcrumbs";
 import { Flash } from "./Flash";
@@ -27,37 +28,41 @@ export function AppShell() {
   }, [location.pathname]);
 
   return (
-    <div id="grid">
-      <a className="visually-hidden-focusable skip-link" href="#content">
-        Skip to main content
-      </a>
-      <TopNavigation
-        user={user}
-        login={expired ? undefined : login}
-        loginUnavailable={session.data?.login_url === null && !expired}
-        onLogout={() => logout.mutate()}
-        logoutPending={logout.isPending || logout.isSuccess}
-      />
-      <LeftNavigation login={user?.login} />
-      <div id="content-area">
-        <main id="content" ref={main} tabIndex={-1}>
-          <div className="container-xxl">
-            <Flash
-              expired={expired}
-              login={login}
-              logoutFailure={
-                logout.isError ? (user ? "retry" : "incomplete") : undefined
-              }
-              sessionFailed={session.isError && !session.data}
-              retrySession={() => void session.refetch()}
-            />
-            <Breadcrumbs />
-            <Outlet />
-          </div>
-        </main>
-        <Footer login={user?.login} />
+    <ThemeProvider>
+      <div id="grid" className="app-shell">
+        <a className="shell-skip" href="#content">
+          Skip to main content
+        </a>
+        <TopNavigation
+          user={user}
+          login={expired ? undefined : login}
+          loginUnavailable={session.data?.login_url === null && !expired}
+          onLogout={() => logout.mutate()}
+          logoutPending={logout.isPending || logout.isSuccess}
+        />
+        <LeftNavigation login={user?.login} />
+        <div id="content-area">
+          <main id="content" ref={main} tabIndex={-1}>
+            <div className="shell-container">
+              <Flash
+                expired={expired}
+                login={login}
+                logoutFailure={
+                  logout.isError ? (user ? "retry" : "incomplete") : undefined
+                }
+                sessionFailed={session.isError && !session.data}
+                retrySession={() => void session.refetch()}
+              />
+              <Breadcrumbs />
+              <div className="legacy-ui">
+                <Outlet />
+              </div>
+            </div>
+          </main>
+          <Footer login={user?.login} />
+        </div>
+        <BottomNavigation login={user?.login} />
       </div>
-      <BottomNavigation login={user?.login} />
-    </div>
+    </ThemeProvider>
   );
 }

@@ -1,5 +1,12 @@
 import { Link, useMatches, useParams } from "@tanstack/react-router";
 import { sourcePackageName } from "../build/sourcePackage";
+import {
+  Breadcrumb,
+  BreadcrumbItem,
+  BreadcrumbList,
+  BreadcrumbPage,
+  BreadcrumbSeparator,
+} from "../components/ui/breadcrumb";
 import { places } from "./places";
 
 const sections: Record<string, string> = {
@@ -30,53 +37,65 @@ export function Breadcrumbs() {
   const section = filename ?? (route && sections[route]);
 
   return (
-    <nav id="breadcrumbs" aria-label="Breadcrumb">
-      <ol className="breadcrumb">
-        <li className="breadcrumb-item">
+    <Breadcrumb id="breadcrumbs" aria-label="Breadcrumb">
+      <BreadcrumbList className="shell-breadcrumbs">
+        <BreadcrumbItem>
           <Link to="/" activeOptions={{ exact: true, includeSearch: false }}>
             Home
           </Link>
-        </li>
+        </BreadcrumbItem>
         {(route === places.projects.to ||
           route === "/project/new" ||
           project) && (
-          <li className="breadcrumb-item">
-            <Link
-              to={places.projects.to}
-              activeOptions={{ exact: true, includeSearch: false }}
-            >
-              {places.projects.label}
-            </Link>
-          </li>
+          <>
+            <BreadcrumbSeparator />
+            <BreadcrumbItem>
+              <Link
+                to={places.projects.to}
+                activeOptions={{ exact: true, includeSearch: false }}
+              >
+                {places.projects.label}
+              </Link>
+            </BreadcrumbItem>
+          </>
         )}
         {project && (
-          <li className="breadcrumb-item">
-            <Link
-              to="/project/show/$project"
-              params={{ project }}
-              activeOptions={{ exact: true, includeSearch: false }}
-            >
-              {project}
-            </Link>
-          </li>
+          <>
+            <BreadcrumbSeparator />
+            <BreadcrumbItem>
+              <Link
+                to="/project/show/$project"
+                params={{ project }}
+                activeOptions={{ exact: true, includeSearch: false }}
+              >
+                {project}
+              </Link>
+            </BreadcrumbItem>
+          </>
         )}
         {project && packageName && (
-          <li className="breadcrumb-item">
-            <Link
-              to="/package/show/$project/$package"
-              params={{ project, package: packageName }}
-              activeOptions={{ exact: true, includeSearch: false }}
-            >
-              {packageName}
-            </Link>
-          </li>
+          <>
+            <BreadcrumbSeparator />
+            <BreadcrumbItem>
+              <Link
+                to="/package/show/$project/$package"
+                params={{ project, package: packageName }}
+                activeOptions={{ exact: true, includeSearch: false }}
+              >
+                {packageName}
+              </Link>
+            </BreadcrumbItem>
+          </>
         )}
         {section && (
-          <li className="breadcrumb-item" aria-current="page">
-            {section}
-          </li>
+          <>
+            <BreadcrumbSeparator />
+            <BreadcrumbItem>
+              <BreadcrumbPage>{section}</BreadcrumbPage>
+            </BreadcrumbItem>
+          </>
         )}
-      </ol>
-    </nav>
+      </BreadcrumbList>
+    </Breadcrumb>
   );
 }

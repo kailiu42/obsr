@@ -1,0 +1,185 @@
+@layer theme, base, components, utilities;
+@import "tailwindcss/theme.css" layer(theme) prefix(tw);
+@import "tailwindcss/utilities.css" layer(utilities) prefix(tw);
+@import "tw-animate-css/prefix";
+@import "shadcn/tailwind.css";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme inline {
+  --font-sans: var(--font-sans);
+  --font-heading: var(--font-heading);
+  --font-mono: var(--font-mono);
+  --radius-sm: calc(var(--radius) * 0.6);
+  --radius-md: calc(var(--radius) * 0.8);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) * 1.4);
+  --radius-2xl: calc(var(--radius) * 1.8);
+  --radius-3xl: calc(var(--radius) * 2.2);
+  --radius-4xl: calc(var(--radius) * 2.6);
+
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-text);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-focus: var(--focus);
+  --color-chart-1: var(--chart-1);
+  --color-chart-2: var(--chart-2);
+  --color-chart-3: var(--chart-3);
+  --color-chart-4: var(--chart-4);
+  --color-chart-5: var(--chart-5);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-ring: var(--sidebar-ring);
+
+  --color-status-succeeded: var(--status-success);
+  --color-status-succeeded-foreground: var(--status-success-text);
+  --color-status-published: var(--status-success);
+  --color-status-published-foreground: var(--status-success-text);
+  --color-status-building: var(--status-active);
+  --color-status-building-foreground: var(--status-active-text);
+  --color-status-scheduled: var(--status-active);
+  --color-status-scheduled-foreground: var(--status-active-text);
+  --color-status-dispatching: var(--status-active);
+  --color-status-dispatching-foreground: var(--status-active-text);
+  --color-status-signing: var(--status-active);
+  --color-status-signing-foreground: var(--status-active-text);
+  --color-status-failed: var(--status-failure);
+  --color-status-failed-foreground: var(--status-failure-text);
+  --color-status-broken: var(--status-failure);
+  --color-status-broken-foreground: var(--status-failure-text);
+  --color-status-unresolvable: var(--status-warning);
+  --color-status-unresolvable-foreground: var(--status-warning-text);
+  --color-status-blocked: var(--status-warning);
+  --color-status-blocked-foreground: var(--status-warning-text);
+  --color-status-disabled: var(--muted);
+  --color-status-disabled-foreground: var(--muted-text);
+  --color-status-excluded: var(--muted);
+  --color-status-excluded-foreground: var(--muted-text);
+  --color-status-unknown: var(--muted);
+  --color-status-unknown-foreground: var(--muted-text);
+}
+
+/* RFC-0003: shadcn preset b2BpQABH6 (Base Vega, olive, green, emerald). */
+:root {
+  color-scheme: light dark;
+  --font-sans:
+    "Inter Variable", "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC",
+    system-ui, sans-serif;
+  --font-heading: var(--font-sans);
+  --font-mono: ui-monospace, Consolas, "Liberation Mono", Menlo, monospace;
+  --radius: 0.625rem;
+  --background: oklch(1 0 0);
+  --foreground: oklch(0.153 0.006 107.1);
+  --card: oklch(1 0 0);
+  --card-foreground: oklch(0.153 0.006 107.1);
+  --popover: oklch(1 0 0);
+  --popover-foreground: oklch(0.153 0.006 107.1);
+  --primary: oklch(0.527 0.154 150.069);
+  --primary-foreground: oklch(0.982 0.018 155.826);
+  --secondary: oklch(0.967 0.001 286.375);
+  --secondary-foreground: oklch(0.21 0.006 285.885);
+  --muted: oklch(0.966 0.005 106.5);
+  --muted-foreground: oklch(0.58 0.031 107.3);
+  --accent: oklch(0.966 0.005 106.5);
+  --accent-foreground: oklch(0.228 0.013 107.4);
+  --destructive: oklch(0.577 0.245 27.325);
+  --border: oklch(0.93 0.007 106.5);
+  --input: oklch(0.93 0.007 106.5);
+  --ring: oklch(0.737 0.021 106.9);
+  --chart-1: oklch(0.845 0.143 164.978);
+  --chart-2: oklch(0.696 0.17 162.48);
+  --chart-3: oklch(0.596 0.145 163.225);
+  --chart-4: oklch(0.508 0.118 165.612);
+  --chart-5: oklch(0.432 0.095 166.913);
+  --sidebar: oklch(0.988 0.003 106.5);
+  --sidebar-foreground: oklch(0.153 0.006 107.1);
+  --sidebar-primary: oklch(0.627 0.194 149.214);
+  --sidebar-primary-foreground: oklch(0.982 0.018 155.826);
+  --sidebar-accent: oklch(0.966 0.005 106.5);
+  --sidebar-accent-foreground: oklch(0.228 0.013 107.4);
+  --sidebar-border: oklch(0.93 0.007 106.5);
+  --sidebar-ring: oklch(0.737 0.021 106.9);
+
+  /* Preserve the preset; use stronger colors for small text and focus. */
+  --muted-text: oklch(0.5 0.027 107.3);
+  --focus: oklch(0.54 0.042 107.3);
+  --destructive-foreground: var(--background);
+  --status-success: oklch(0.935 0.047 155);
+  --status-success-text: oklch(0.375 0.098 155);
+  --status-active: oklch(0.94 0.036 223);
+  --status-active-text: oklch(0.375 0.086 230);
+  --status-failure: oklch(0.943 0.034 24);
+  --status-failure-text: oklch(0.405 0.15 25);
+  --status-warning: oklch(0.955 0.054 88);
+  --status-warning-text: oklch(0.4 0.088 65);
+}
+
+:root:has(> head > meta[name="color-scheme"][content="light"]) {
+  color-scheme: light;
+}
+
+:root:has(> head > meta[name="color-scheme"][content="dark"]) {
+  color-scheme: dark;
+}
+
+.dark {
+  --background: oklch(0.153 0.006 107.1);
+  --foreground: oklch(0.988 0.003 106.5);
+  --card: oklch(0.228 0.013 107.4);
+  --card-foreground: oklch(0.988 0.003 106.5);
+  --popover: oklch(0.228 0.013 107.4);
+  --popover-foreground: oklch(0.988 0.003 106.5);
+  --primary: oklch(0.448 0.119 151.328);
+  --primary-foreground: oklch(0.982 0.018 155.826);
+  --secondary: oklch(0.274 0.006 286.033);
+  --secondary-foreground: oklch(0.985 0 0);
+  --muted: oklch(0.286 0.016 107.4);
+  --muted-foreground: oklch(0.737 0.021 106.9);
+  --accent: oklch(0.286 0.016 107.4);
+  --accent-foreground: oklch(0.988 0.003 106.5);
+  --destructive: oklch(0.704 0.191 22.216);
+  --border: oklch(1 0 0 / 10%);
+  --input: oklch(1 0 0 / 15%);
+  --ring: oklch(0.58 0.031 107.3);
+  --sidebar: oklch(0.228 0.013 107.4);
+  --sidebar-foreground: oklch(0.988 0.003 106.5);
+  --sidebar-primary: oklch(0.723 0.219 149.579);
+  --sidebar-primary-foreground: oklch(0.982 0.018 155.826);
+  --sidebar-accent: oklch(0.286 0.016 107.4);
+  --sidebar-accent-foreground: oklch(0.988 0.003 106.5);
+  --sidebar-border: oklch(1 0 0 / 10%);
+  --sidebar-ring: oklch(0.58 0.031 107.3);
+
+  --muted-text: var(--muted-foreground);
+  --focus: var(--muted-foreground);
+  --destructive-foreground: var(--background);
+  --status-success: oklch(0.305 0.065 155);
+  --status-success-text: oklch(0.845 0.12 154);
+  --status-active: oklch(0.31 0.059 228);
+  --status-active-text: oklch(0.855 0.081 221);
+  --status-failure: oklch(0.31 0.083 24);
+  --status-failure-text: oklch(0.84 0.098 24);
+  --status-warning: oklch(0.32 0.067 68);
+  --status-warning-text: oklch(0.875 0.108 86);
+}

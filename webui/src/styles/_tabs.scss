@@ -5,7 +5,7 @@
   .nav-link {
     white-space: nowrap;
     min-block-size: var(--target-size);
-    color: $secondary;
+    color: var(--bs-link-color);
     &:focus-visible {
       outline-offset: -3px;
     }

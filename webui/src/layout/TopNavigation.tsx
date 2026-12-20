@@ -1,12 +1,28 @@
-import { FontAwesomeIcon } from "@fortawesome/react-fontawesome";
-import { createLink, Link } from "@tanstack/react-router";
-import Dropdown from "react-bootstrap/Dropdown";
-import Navbar from "react-bootstrap/Navbar";
+import { Link } from "@tanstack/react-router";
+import {
+  Boxes,
+  ChevronDown,
+  House,
+  LogIn,
+  LogOut,
+  Settings2,
+  Shield,
+  UserRound,
+  Workflow,
+} from "lucide-react";
 import type { Session } from "../api/client";
-import { icons } from "../icons";
+import { Button, buttonVariants } from "../components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuGroup,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "../components/ui/dropdown-menu";
+import { ThemeMenu } from "../theme/ThemeMenu";
 import { homeProjectName, places } from "./places";
-
-const DropdownLink = createLink(Dropdown.Item);
 
 interface TopNavigationProps {
   user?: Session["user"];
@@ -24,63 +40,81 @@ export function TopNavigation({
   logoutPending,
 }: TopNavigationProps) {
   return (
-    <header id="top-navigation-area">
-      <Navbar className="top-navigation navbar-themed-colors" aria-label="Site">
-        <Link className="navbar-brand" to="/">
+    <header id="top-navigation-area" className="shell-header">
+      <nav className="shell-top" aria-label="Site">
+        <Link className="shell-brand" to="/">
+          <span className="shell-brand-mark">
+            <Boxes aria-hidden="true" size={18} />
+          </span>
           OBSR
         </Link>
         {user?.is_admin === true && (
-          <Dropdown className="site-admin me-auto">
-            <Dropdown.Toggle variant="outline-light">
-              Site Admin
-            </Dropdown.Toggle>
-            <Dropdown.Menu variant="dark">
-              <DropdownLink to="/admin/configuration">
+          <DropdownMenu modal={false}>
+            <DropdownMenuTrigger
+              aria-label="Site Admin"
+              render={<Button className="shell-admin" variant="ghost" />}
+            >
+              <Shield aria-hidden="true" />
+              <span>Site Admin</span>
+              <ChevronDown aria-hidden="true" className="shell-chevron" />
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="start" className="shell-menu">
+              <DropdownMenuItem render={<Link to="/admin/configuration" />}>
+                <Settings2 aria-hidden="true" />
                 Site Configuration
-              </DropdownLink>
-              <DropdownLink to="/admin/workers">Worker Monitor</DropdownLink>
-            </Dropdown.Menu>
-          </Dropdown>
+              </DropdownMenuItem>
+              <DropdownMenuItem render={<Link to="/admin/workers" />}>
+                <Workflow aria-hidden="true" />
+                Worker Monitor
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
         )}
+        <span className="shell-top-spacer" />
         {user ? (
-          <Dropdown align="end" className="account-dropdown">
-            <Dropdown.Toggle variant="outline-light" className="account-toggle">
-              <span className="account-avatar" aria-hidden="true">
-                <FontAwesomeIcon icon={icons.user} />
-              </span>
-              <span className="account-login">{user.login}</span>
-            </Dropdown.Toggle>
-            <Dropdown.Menu variant="dark">
-              {user.realname && user.realname !== user.login && (
-                <Dropdown.Header as="div">{user.realname}</Dropdown.Header>
-              )}
-              <DropdownLink
-                to={places.homeProject.to}
-                params={{ project: homeProjectName(user.login) }}
-              >
-                <FontAwesomeIcon icon={places.homeProject.icon} />
-                {places.homeProject.label}
-              </DropdownLink>
-              <Dropdown.Divider />
-              <Dropdown.Item
-                as="button"
-                type="button"
-                onClick={onLogout}
-                disabled={logoutPending}
-              >
-                <FontAwesomeIcon icon={icons.logOut} />
+          <DropdownMenu modal={false}>
+            <DropdownMenuTrigger
+              render={<Button className="shell-account" variant="outline" />}
+            >
+              <UserRound aria-hidden="true" />
+              <span className="shell-account-login">{user.login}</span>
+              <ChevronDown aria-hidden="true" className="shell-chevron" />
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="shell-menu">
+              <DropdownMenuGroup>
+                {user.realname && user.realname !== user.login && (
+                  <DropdownMenuLabel className="shell-account-name">
+                    {user.realname}
+                  </DropdownMenuLabel>
+                )}
+                <DropdownMenuItem
+                  render={
+                    <Link
+                      to={places.homeProject.to}
+                      params={{ project: homeProjectName(user.login) }}
+                    />
+                  }
+                >
+                  <House aria-hidden="true" />
+                  {places.homeProject.label}
+                </DropdownMenuItem>
+              </DropdownMenuGroup>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem onClick={onLogout} disabled={logoutPending}>
+                <LogOut aria-hidden="true" />
                 Log Out
-              </Dropdown.Item>
-            </Dropdown.Menu>
-          </Dropdown>
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
         ) : login ? (
-          <a className="btn btn-outline-light top-login" href={login}>
-            <FontAwesomeIcon icon={icons.logIn} /> Log In
+          <a className={buttonVariants({ variant: "outline" })} href={login}>
+            <LogIn aria-hidden="true" /> Log In
           </a>
         ) : loginUnavailable ? (
-          <span className="login-unavailable">Log in is unavailable</span>
+          <span className="shell-login-unavailable">Log in is unavailable</span>
         ) : null}
-      </Navbar>
+        <ThemeMenu />
+      </nav>
     </header>
   );
 }

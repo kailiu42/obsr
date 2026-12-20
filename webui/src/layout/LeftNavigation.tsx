@@ -1,6 +1,6 @@
-import { FontAwesomeIcon } from "@fortawesome/react-fontawesome";
+import { PanelLeftClose, PanelLeftOpen } from "lucide-react";
 import { useState } from "react";
-import { icons } from "../icons";
+import { Button } from "../components/ui/button";
 import { PlaceLinks } from "./PlaceLinks";
 
 const storageKey = "obsr:sidebar-collapsed";
@@ -15,7 +15,7 @@ function readCollapsed() {
 
 export function LeftNavigation({ login }: { login?: string }) {
   const [collapsed, setCollapsed] = useState(readCollapsed);
-  const toggleLabel = collapsed ? "Expand sidebar" : "Collapse sidebar";
+  const ToggleIcon = collapsed ? PanelLeftOpen : PanelLeftClose;
 
   function toggleSidebar() {
     setCollapsed(!collapsed);
@@ -28,28 +28,29 @@ export function LeftNavigation({ login }: { login?: string }) {
 
   return (
     <aside
-      className={`navbar-themed-colors${collapsed ? " collapsed" : ""}`}
+      className="shell-sidebar"
+      data-collapsed={collapsed}
       id="left-navigation-area"
     >
-      <nav id="left-navigation" aria-label="Places">
-        <p className={`places-title${collapsed ? " visually-hidden" : ""}`}>
-          Places
-        </p>
-        <PlaceLinks login={login} condensed={collapsed} />
-      </nav>
-      <button
-        id="toggle-sidebar-button"
-        className="sidebar-toggle"
-        type="button"
-        aria-expanded={!collapsed}
-        aria-controls="left-navigation"
-        onClick={toggleSidebar}
-      >
-        <FontAwesomeIcon icon={collapsed ? icons.expand : icons.collapse} />
-        <span className={collapsed ? "visually-hidden" : undefined}>
-          {toggleLabel}
-        </span>
-      </button>
+      <div className="shell-sidebar-inner">
+        <div className="shell-sidebar-heading">
+          {!collapsed && <span aria-hidden="true">Places</span>}
+          <Button
+            id="toggle-sidebar-button"
+            variant="ghost"
+            size="icon"
+            aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
+            aria-expanded={!collapsed}
+            aria-controls="left-navigation"
+            onClick={toggleSidebar}
+          >
+            <ToggleIcon aria-hidden="true" />
+          </Button>
+        </div>
+        <nav id="left-navigation" aria-label="Places">
+          <PlaceLinks login={login} condensed={collapsed} />
+        </nav>
+      </div>
     </aside>
   );
 }

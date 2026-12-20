@@ -1,10 +1,15 @@
 import { QueryClientProvider } from "@tanstack/react-query";
 import { RouterProvider } from "@tanstack/react-router";
+import { MotionConfig } from "motion/react";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { queryClient } from "./auth";
+import { ToastProvider } from "./components/ui/toast";
 import { createAppRouter } from "./router";
+import "@fontsource-variable/inter";
+import "./styles/theme.css";
 import "./styles/application.scss";
+import "./styles/shell.css";
 
 window.addEventListener("vite:preloadError", (event) => {
   // Retry once per entry bundle, even if the same missing asset is requested
@@ -26,8 +31,12 @@ if (!root) throw new Error("The OBSR app mount is missing.");
 
 createRoot(root).render(
   <StrictMode>
-    <QueryClientProvider client={queryClient}>
-      <RouterProvider router={createAppRouter()} />
-    </QueryClientProvider>
+    <MotionConfig reducedMotion="user">
+      <QueryClientProvider client={queryClient}>
+        <ToastProvider>
+          <RouterProvider router={createAppRouter()} />
+        </ToastProvider>
+      </QueryClientProvider>
+    </MotionConfig>
   </StrictMode>,
 );
