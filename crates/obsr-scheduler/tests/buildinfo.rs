@@ -1363,6 +1363,7 @@ projects:
       Type: arch
       Required: helper
     binaries:
+      other: { source: repository, arch: any }
       helper: { source: repository, arch: any }
     packages:
       repository:
@@ -1374,7 +1375,7 @@ projects:
 "#,
     )
     .await?;
-    let pkgbuild = b"pkgname=other\npkgver=2\narch=('any')\n";
+    let pkgbuild = b"pkgname=helper\npkgver=2\narch=('any')\n";
     for body in [pkgbuild.to_vec(), newc(&[("PKGBUILD", pkgbuild)])] {
         let info = f
             .checker
@@ -1382,6 +1383,7 @@ projects:
             .await?;
         assert_eq!(info.error, None);
         assert_eq!(info.package, None);
+        assert_post_recipe_fields(&info, &["helper"]);
         assert_eq!(dep(&info, "helper").notmeta, None);
 
         let named = f
@@ -1389,6 +1391,7 @@ projects:
             .buildinfo(post(Subject::Package("repository".into()), body))
             .await?;
         assert_eq!(named.error, None);
+        assert_post_recipe_fields(&named, &[]);
         assert!(
             named.build_dependencies.is_empty(),
             "a named producer cannot require its own split output"
@@ -1476,6 +1479,33 @@ async fn arch_buildinfo_golden_for_job_get_and_both_post_bodies() -> Result<()> 
 </buildinfo>"#,
         ),
     )?;
+
+    let pkgbuild = b"pkgname=app-tools\npkgver=9.0\narch=('any')\ndepends=('helper')\n";
+    let expected = format!(
+        r#"<buildinfo project="ArchRoot" repository="standard">
+  <arch>x86_64</arch><debuginfo>0</debuginfo><subpack>app-tools</subpack>
+  {PUBLIC_ARCH_BDEPS}
+</buildinfo>"#,
+    );
+    for (present, golden) in [
+        (true, expected.clone()),
+        (false, expected.replace("<subpack>app-tools</subpack>", "")),
+    ] {
+        if !present {
+            f.update_solv(project, []).await?;
+        }
+        for upload in [pkgbuild.to_vec(), newc(&[("PKGBUILD", pkgbuild)])] {
+            let info = f
+                .checker
+                .buildinfo(GetBuildInfoRequest {
+                    project: project.into(),
+                    ..post(Subject::RepositoryFlavor(String::new()), upload)
+                })
+                .await?;
+            assert_golden(&info, &golden)?;
+        }
+    }
+    assert_eq!(f.job_count(project).await?, 1);
     f.close().await;
     Ok(())
 }

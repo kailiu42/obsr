@@ -253,8 +253,8 @@ pub(crate) async fn add_build_counter(
 
 /// Strip worker fields and mirror BSRepServer/BuildInfo.pm:212,221-223.
 /// GET keeps the filename and repository subpackages from BuildJob.pm:955,961.
-/// POST prefers parsed subpackages, even when resolution failed. Debian uploads
-/// without a parsed list keep the repository subpackages from a successful solve.
+/// POST prefers parsed subpackages, even when resolution failed. Arch and Debian
+/// uploads without a parsed list keep the repository subpackages from the solve.
 pub(crate) fn fixup(info: &mut BuildInfo, uploaded: Option<&PreparedRecipe>) {
     info.job = None;
     info.needed = None;
@@ -268,7 +268,8 @@ pub(crate) fn fixup(info: &mut BuildInfo, uploaded: Option<&PreparedRecipe>) {
     info.config = None;
     info.specfile.clone_from(&info.file);
     if let Some(recipe) = uploaded
-        && (recipe.kind != RecipeType::Dsc || !recipe.info.subpacks.is_empty())
+        && (!matches!(recipe.kind, RecipeType::Arch | RecipeType::Dsc)
+            || !recipe.info.subpacks.is_empty())
     {
         info.subpackages = recipe
             .info

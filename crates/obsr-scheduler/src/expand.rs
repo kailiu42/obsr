@@ -555,7 +555,7 @@ pub(crate) fn expand_buildinfo(
             info.error = Some(error);
         } else {
             match solve_buildinfo(input, &options, recipe, &mut info) {
-                Ok(previous_subpacks) => {
+                Ok(subpackages) => {
                     match JobInfo::set_recipe_fields(
                         &mut info,
                         &input.config,
@@ -563,7 +563,7 @@ pub(crate) fn expand_buildinfo(
                         recipe,
                         options.view(),
                     ) {
-                        Ok(()) => info.subpackages = previous_subpacks,
+                        Ok(()) => info.subpackages = subpackages,
                         Err(error) => info.error = Some(error),
                     }
                 }
@@ -685,12 +685,24 @@ fn solve_buildinfo(
         .dependencies(installs, &pending.tracked, &build)
         .map_err(BuildInfoIssue::Unresolvable)?;
     info.paths = JobInfo::paths(input);
-    // Debian uploads report the repository outputs for the parsed source name.
-    if options.upload && !options.internal && recipe.kind != RecipeType::Dsc {
-        Ok(Vec::new())
-    } else {
-        Ok(previous_subpacks.to_vec())
+    if !options.upload || options.internal || recipe.kind == RecipeType::Dsc {
+        return Ok(previous_subpacks.to_vec());
     }
+    if anonymous_arch
+        && recipe.info.subpacks.is_empty()
+        && let Some(name) = &recipe.info.name
+    {
+        // BSRepServer uses pkg2srcname, not the catalog's split-package owner.
+        // These display candidates must not be used for self-dependency filtering.
+        return Ok(hashes
+            .dep2pkg
+            .into_iter()
+            .filter_map(|(binary, id)| {
+                (pool.pkg(id)?.source_name().as_bytes() == name.as_slice()).then_some(binary)
+            })
+            .collect());
+    }
+    Ok(Vec::new())
 }
 
 fn local_binary(package: &RepoPackage) -> Result<BinaryInfo, String> {
