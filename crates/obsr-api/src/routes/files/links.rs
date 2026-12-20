@@ -1,6 +1,6 @@
 use axum::http::StatusCode;
-use obsr_backend::source::{BlobRead, ReadOptions};
-use obsr_model::types::{FileName, Md5, PackageName, ProjectName};
+use obsr_backend::source::{ReadOptions, SourceErrorKind, SourceServiceError};
+use obsr_model::types::{PackageName, ProjectName};
 use obsr_model::xml::{
     Directory, Link,
     directory::{DirectoryItem, DirectorySource, LinkInfo},
@@ -9,13 +9,11 @@ use obsr_model::xml::{
 
 use crate::{
     app::AppState,
-    authz::{Denial, ModifyPackage, Subject},
+    authz::{Denial, Subject},
     error::ApiError,
 };
 
-use super::{
-    PROJECT_PACKAGE, parse_xml, read_error, revision::EMPTY_SRCMD5, validation_failed, xml_input,
-};
+use super::{PROJECT_PACKAGE, read_error, revision::EMPTY_SRCMD5, validation_failed};
 
 const MAX_LINK_DEPTH: usize = 64;
 
@@ -36,7 +34,7 @@ pub(super) enum LinkTarget {
     Missing,
 }
 
-enum TargetAccess {
+pub(super) enum TargetAccess {
     Readable,
     Absent(Denial),
 }
@@ -120,46 +118,12 @@ pub(super) async fn authorize(
     ))
 }
 
-/// Check a stored link's XML and target; return false if the blob is absent.
-pub(crate) async fn authorize_stored_link(
-    state: &AppState,
-    subject: &Subject,
-    target: &ModifyPackage,
-    name: &FileName,
-    md5: &Md5,
-) -> Result<bool, ApiError> {
-    let request = BlobRead {
-        name,
-        md5,
-        max_len: state.max_body_size as u64,
-    };
-    match state
-        .sources
-        .read_blob(&target.project, &target.package, request)
-        .await
-    {
-        Ok(Some(bytes)) => {
-            authorize_link_xml(state, subject, target, &bytes).await?;
-            Ok(true)
-        }
-        // Storage negotiates missing files with osc before accepting the tree.
-        Ok(None) => Ok(false),
-        Err(error) if error.code == "blob_too_large" => {
-            Err(validation_failed("Source link is too large"))
-        }
-        Err(error) => Err(read_error(error)),
-    }
-}
-
-pub(super) async fn authorize_link_xml(
-    state: &AppState,
-    subject: &Subject,
-    source: &ModifyPackage,
-    bytes: &[u8],
-) -> Result<(), ApiError> {
-    let link: Link = parse_xml(xml_input(bytes)?)?;
+pub(super) fn parse_link(bytes: &[u8]) -> Result<Link, SourceServiceError> {
+    let text = str::from_utf8(bytes).map_err(|_| invalid_link("Source XML is not UTF-8"))?;
+    let link: Link =
+        obsr_model::xml::from_str_strict(text).map_err(|_| invalid_link("Invalid source XML"))?;
     if link.project.is_none() && link.package.is_none() && link.rev.is_none() {
-        return Err(validation_failed("Source link has no target description"));
+        return Err(invalid_link("Source link has no target description"));
     }
     let operations = link.patches.iter().flat_map(|patches| &patches.operations);
     if operations
@@ -167,30 +131,42 @@ pub(super) async fn authorize_link_xml(
         .any(|patch| matches!(patch, LinkPatch::Branch))
         && (link.baserev.is_none() || operations.count() != 1)
     {
-        return Err(validation_failed(
+        return Err(invalid_link(
             "A branch link requires a base revision and no other patches",
         ));
     }
-    let target_project = link.project.as_ref().unwrap_or(&source.project);
+    if link
+        .package
+        .as_ref()
+        .is_some_and(|name| PackageName::try_from(name.as_str()).is_err())
+    {
+        return Err(invalid_link("Invalid source link target package"));
+    }
+    Ok(link)
+}
+
+pub(super) fn invalid_link(summary: &'static str) -> SourceServiceError {
+    SourceServiceError::new(SourceErrorKind::BadRequest, "validation_failed", summary)
+}
+
+pub(super) async fn declared_access(
+    state: &AppState,
+    subject: &Subject,
+    (project, package): (&ProjectName, &PackageName),
+    link: &Link,
+) -> Result<TargetAccess, Denial> {
+    let target_project = link.project.as_ref().unwrap_or(project);
     let target = link
         .package
         .as_ref()
-        .map(|name| PackageName::try_from(name.as_str()))
-        .transpose()
-        .map_err(|_| validation_failed("Invalid source link target package"))?;
-    let access = target_access(
+        .map(|name| PackageName::try_from(name.as_str()).expect("validated source link package"));
+    target_access(
         state,
         subject,
         target_project,
-        target.as_ref().unwrap_or(&source.package),
+        target.as_ref().unwrap_or(package),
     )
-    .await?;
-    if let TargetAccess::Absent(denial) = access
-        && link.missingok.is_none()
-    {
-        return Err(denial.into());
-    }
-    Ok(())
+    .await
 }
 
 async fn target_access(
@@ -198,14 +174,14 @@ async fn target_access(
     subject: &Subject,
     project: &ProjectName,
     package: &PackageName,
-) -> Result<TargetAccess, ApiError> {
+) -> Result<TargetAccess, Denial> {
     match state.authz.package(subject, project, package).await {
         Ok(scope) => {
             scope.source_access()?;
             Ok(TargetAccess::Readable)
         }
         Err(denial @ Denial::UnknownPackage { .. }) => Ok(TargetAccess::Absent(denial)),
-        Err(denial) => Err(denial.into()),
+        Err(denial) => Err(denial),
     }
 }
 

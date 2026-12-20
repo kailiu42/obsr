@@ -27,8 +27,8 @@ use crate::{
     authz::{Authorized, LockMode, ModifyPackage, Subject},
     error::ApiError,
     routes::files::{
-        authorize_stored_link, byte_range, check_upload_name, download_response, file_name,
-        open_source_file, read_error, upload_stream, validate_stored_service,
+        byte_range, check_upload_name, download_response, file_name, open_source_file, read_error,
+        upload_stream, validate_stored_service,
     },
     source::{meta::write_lock, services},
     ui::{UiError, problem::Problem},
@@ -142,7 +142,6 @@ async fn upload_source_blob(
     let target = authorized.target();
     let name = file_name(file)?;
     check_upload_name(&name)?;
-    let stream = upload_stream(&state, &subject, target, &name, request).await?;
     let upload = UploadFile {
         name: &name,
         target: UploadTarget::Repository,
@@ -155,6 +154,7 @@ async fn upload_source_blob(
             deferred: Default::default(),
         },
     };
+    let stream = upload_stream(&state, &subject, target, &upload, request).await?;
     let result = state
         .sources
         .upload_file_authorized(
@@ -233,17 +233,9 @@ async fn commit_sources(
     } = edit;
     let base_rev = Rev::new(base_rev);
     let edits = checked_edits(upsert, delete)?;
-    let upserts_link = edits.get("_link").is_some_and(Option::is_some);
     let upserts_service = edits.get("_service").is_some_and(Option::is_some);
     let base = base_tree(&state, target.id, base_rev).await?;
     let entries = apply_edits(base, edits)?;
-    if upserts_link
-        && let Some(link) = entries.iter().find(|entry| entry.name.as_str() == "_link")
-        && !authorize_stored_link(&state, &subject, target, &link.name, &link.md5).await?
-    {
-        // Do not submit a link whose content could show up after authorization.
-        return Err(missing_content([link.name.as_str()]).into());
-    }
     if upserts_service
         && let Some(service) = entries
             .iter()
@@ -270,7 +262,7 @@ async fn commit_sources(
             &target.project,
             &target.package,
             request,
-            &services::Access::new(&state, &subject),
+            &services::Access::for_commit(&state, &subject, target),
         )
         .await
         .map_err(|error| match error.code.as_str() {

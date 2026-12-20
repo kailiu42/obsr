@@ -138,8 +138,16 @@ impl<'subject> ProjectScope<'subject> {
     /// Direct uploads have no package roles or flags to inherit.
     pub(crate) fn can_read_uploaded_sources(&self) -> Result<bool, Denial> {
         let user = self.subject.active_facts()?;
-        Ok(!self.rules().source_protected()
+        Ok(!self.source_protected()
             || user.is_some_and(|user| allows(user, Permission::SourceAccess, &self.chain, None)))
+    }
+
+    pub(crate) fn hidden(&self) -> bool {
+        self.rules().hidden()
+    }
+
+    pub(crate) fn source_protected(&self) -> bool {
+        self.rules().source_protected()
     }
 
     /// Resolves a flag within this project's own rules, then uses its default.
@@ -224,8 +232,7 @@ impl<'subject> PackageScope<'subject> {
     /// Denies inactive subjects and reads of protected sources without access.
     pub fn source_access(&self) -> Result<(), Denial> {
         let user = self.project.subject.active_facts()?;
-        let protected = self.rules().source_protected() || self.project.rules().source_protected();
-        if !protected
+        if !self.source_protected()
             || user.is_some_and(|user| {
                 allows(
                     user,
@@ -238,6 +245,33 @@ impl<'subject> PackageScope<'subject> {
             Ok(())
         } else {
             Err(Denial::SourceAccess)
+        }
+    }
+
+    pub(crate) fn source_protected(&self) -> bool {
+        self.rules().source_protected() || self.project.source_protected()
+    }
+
+    /// Honor project download policy as well as the producer's restrictions.
+    pub(crate) fn download_binaries(
+        &self,
+        repo: Option<&RepoName>,
+        arch: Option<&Arch>,
+    ) -> Result<(), Denial> {
+        self.project.download_binaries(repo, arch)?;
+        if self.rules().effective(FlagKind::BinaryDownload, repo, arch) == FlagState::Enable
+            || self.project.subject.active_facts()?.is_some_and(|user| {
+                allows(
+                    user,
+                    Permission::DownloadBinaries,
+                    &self.project.chain,
+                    Some(&self.package),
+                )
+            })
+        {
+            Ok(())
+        } else {
+            Err(Denial::BinaryDownload)
         }
     }
 

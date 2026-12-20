@@ -2,7 +2,8 @@
 
 use axum::http::StatusCode;
 use obsr_backend::source::{
-    CommitOptions, ServiceAccess, SourceErrorKind, SourceFuture, SourceServiceError,
+    CommitAccess, CommitCandidate, CommitOptions, ServiceAccess, SourceErrorKind, SourceFuture,
+    SourceServiceError, collaboration::ReadObservation,
 };
 use obsr_db::source::{
     revisions::{PgSources, RevisionSelector, SourceRepository},
@@ -20,19 +21,83 @@ use obsr_model::{
 use crate::{
     app::AppState,
     auth::Principal,
-    authz::{Authorized, Denial, ModifyPackage, PackageScope, Subject},
+    authz::{Authorized, Denial, LockMode, ModifyPackage, PackageScope, Subject},
     error::ApiError,
+    routes::files::special,
 };
 
 /// Checks source visibility at each hop discovered by storage.
 pub(crate) struct Access<'a> {
     state: &'a AppState,
-    subject: &'a Subject,
+    subject: Subject,
+    target: Option<&'a ModifyPackage>,
 }
 
 impl<'a> Access<'a> {
-    pub(crate) fn new(state: &'a AppState, subject: &'a Subject) -> Self {
-        Self { state, subject }
+    pub(crate) fn new(state: &'a AppState, subject: &Subject) -> Self {
+        Self {
+            state,
+            subject: subject.uncached(),
+            target: None,
+        }
+    }
+
+    pub(crate) fn for_commit(
+        state: &'a AppState,
+        subject: &Subject,
+        target: &'a ModifyPackage,
+    ) -> Self {
+        Self {
+            target: Some(target),
+            ..Self::new(state, subject)
+        }
+    }
+
+    /// Authorize exactly the observed incarnation and return its protection.
+    pub(crate) async fn observed_protection(
+        &self,
+        observation: &ReadObservation,
+    ) -> Result<(bool, bool), SourceServiceError> {
+        let Some(project_id) = observation.project_id else {
+            // The backend fingerprints negative lookups before returning a result.
+            return Ok((false, false));
+        };
+        if let (Some(package), Some(package_id)) = (&observation.package, observation.package_id) {
+            let scope = self
+                .state
+                .authz
+                .package(&self.subject, &observation.project, package)
+                .await
+                .map_err(|denial| match denial {
+                    Denial::UnknownPackage { .. } => stale_candidate(),
+                    _ => observation_error(denial),
+                })?;
+            if scope.id() != package_id || scope.project().id() != project_id {
+                return Err(stale_candidate());
+            }
+            scope.source_access().map_err(dependency_error)?;
+            return Ok((scope.project().hidden(), scope.source_protected()));
+        }
+        let scope = self
+            .state
+            .authz
+            .project(&self.subject, &observation.project)
+            .await
+            .map_err(observation_error)?;
+        if scope.id() != project_id {
+            return Err(stale_candidate());
+        }
+        if observation.package.is_some() {
+            // A missing package asserts no package capabilities.
+            return Ok((false, false));
+        }
+        if !scope
+            .can_read_uploaded_sources()
+            .map_err(dependency_error)?
+        {
+            return Err(dependency_error(Denial::SourceAccess));
+        }
+        Ok((scope.hidden(), scope.source_protected()))
     }
 }
 
@@ -44,26 +109,104 @@ impl ServiceAccess for Access<'_> {
     ) -> SourceFuture<'a, ()> {
         Box::pin(async move {
             let result = match package {
-                Some(package) => read_package(self.state, self.subject, project, package)
+                Some(package) => read_package(self.state, &self.subject, project, package)
                     .await
                     .map(|_| ()),
-                None => read_project(self.state, self.subject, project).await,
+                None => read_project(self.state, &self.subject, project).await,
             };
-            // Do not confirm the existence, name, or location of hidden dependencies.
-            result.map_err(|denial| match denial {
-                Denial::Unavailable => SourceServiceError::new(
-                    SourceErrorKind::Internal,
-                    "internal_error",
-                    "Could not check inherited source access",
-                ),
-                _ => SourceServiceError::new(
-                    SourceErrorKind::Forbidden,
-                    "source_access_no_permission",
-                    "No permission to access inherited sources",
-                ),
-            })
+            result.map_err(dependency_error)
         })
     }
+
+    fn check_observed<'a>(&'a self, observation: &'a ReadObservation) -> SourceFuture<'a, ()> {
+        Box::pin(async move {
+            self.observed_protection(observation)
+                .await
+                .map(|_| ())
+                .map_err(|error| {
+                    if error.kind == SourceErrorKind::NotFound {
+                        dependency_error(Denial::SourceAccess)
+                    } else {
+                        error
+                    }
+                })
+        })
+    }
+
+    fn commit_policy(&self) -> Option<&dyn CommitAccess> {
+        self.target.map(|_| self as &dyn CommitAccess)
+    }
+}
+
+impl CommitAccess for Access<'_> {
+    fn check_dependency<'a>(&'a self, observation: &'a ReadObservation) -> SourceFuture<'a, ()> {
+        self.check_observed(observation)
+    }
+
+    fn validate_candidate<'a>(
+        &'a self,
+        candidate: &'a CommitCandidate<'_>,
+    ) -> SourceFuture<'a, ()> {
+        Box::pin(async move {
+            let target = self
+                .target
+                .expect("commit policy is bound to a write target");
+            if candidate.package_id() != target.id {
+                return Err(stale_candidate());
+            }
+            let scope = self
+                .state
+                .authz
+                .package(&self.subject, candidate.project(), candidate.package())
+                .await
+                .map_err(|denial| match denial {
+                    Denial::Unavailable => dependency_error(denial),
+                    _ => stale_candidate(),
+                })?;
+            if scope.id() != target.id || scope.project().id() != target.project_id {
+                return Err(stale_candidate());
+            }
+            let _authorized = scope
+                .modify(LockMode::Enforce)
+                .map_err(|_| stale_candidate())?;
+            special::validate_candidate(self.state, &self.subject, target, candidate).await
+        })
+    }
+}
+
+pub(crate) fn stale_candidate() -> SourceServiceError {
+    SourceServiceError::new(
+        SourceErrorKind::Conflict,
+        "stale_revision",
+        "Source revision or authorization target changed",
+    )
+}
+
+pub(crate) fn dependency_error(denial: Denial) -> SourceServiceError {
+    // Do not confirm the existence, name, or location of hidden dependencies.
+    match denial {
+        Denial::Unavailable => SourceServiceError::new(
+            SourceErrorKind::Internal,
+            "internal_error",
+            "Could not check inherited source access",
+        ),
+        _ => SourceServiceError::new(
+            SourceErrorKind::Forbidden,
+            "source_access_no_permission",
+            "No permission to access inherited sources",
+        ),
+    }
+}
+
+fn observation_error(denial: Denial) -> SourceServiceError {
+    if matches!(denial, Denial::UnknownProject(_)) {
+        return SourceServiceError::new(
+            SourceErrorKind::NotFound,
+            "unknown_project",
+            "Source project not found",
+        );
+    }
+    dependency_error(denial)
 }
 
 pub(crate) async fn read_package<'a>(
@@ -225,6 +368,11 @@ pub(crate) fn error(error: SourceServiceError) -> ApiError {
             StatusCode::NOT_FOUND,
             "not_found",
             "no source service defined!",
+        ),
+        SourceErrorKind::BadRequest if error.code == "invalid_service_plan" => ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "validation_failed",
+            "Invalid source service definition",
         ),
         SourceErrorKind::BadRequest
             if matches!(

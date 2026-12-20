@@ -1104,8 +1104,9 @@ async fn commitfilelist_rejects_duplicate_entries_before_reading_links() {
 async fn commitfilelist_cannot_reuse_a_link_blob_whose_target_is_hidden() {
     let api = fixture().await;
     let md5 = seed_hidden_link(&api).await;
+    let hash = sha256(HIDDEN_LINK.as_bytes());
     let filelist = Bytes::from(format!(
-        r#"<directory><entry name="_link" md5="{md5}"/></directory>"#
+        r#"<directory><entry name="_link" md5="{md5}" hash="{hash}"/></directory>"#
     ));
 
     let direct = api
@@ -1122,8 +1123,11 @@ async fn commitfilelist_cannot_reuse_a_link_blob_whose_target_is_hidden() {
                 filelist.clone(),
             )
             .await;
-        response.assert_error(StatusCode::NOT_FOUND, "unknown_project");
-        assert_eq!(response.body, direct.body, "commitfilelist{options}");
+        response.assert_error(StatusCode::FORBIDDEN, "source_access_no_permission");
+        assert!(
+            !response.text().contains("Hidden"),
+            "commitfilelist{options}"
+        );
         assert_no_source_revisions(&api).await;
     }
     api.close().await;

@@ -940,15 +940,15 @@ async fn commands_distinguish_unsupported_unknown_and_conflicting_operations() {
         ),
         (
             Method::POST,
-            "/source/Core/sources?cmd=diff",
+            "/source/Core/sources?cmd=diff&filelimit=-1",
             StatusCode::BAD_REQUEST,
-            "unsupported",
+            "invalid_parameter",
         ),
         (
             Method::POST,
-            "/source/Core/sources?cmd=branch",
+            "/source/Core/sources?cmd=branch&force=yes",
             StatusCode::BAD_REQUEST,
-            "unsupported",
+            "invalid_parameter",
         ),
         (
             Method::POST,

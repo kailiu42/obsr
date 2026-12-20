@@ -41,6 +41,8 @@ use crate::{
     ui::events::results_changed,
 };
 
+mod collaboration;
+
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
         .route("/source", get(list_projects))
@@ -450,13 +452,13 @@ pub(crate) async fn delete_checked(
         let target = authorized.target();
         state
             .sources
-            .delete_package_checked(&target.project, &target.package, options, &DeletionRenderer)
+            .delete_package_checked(&target.project, &target.package, options, &MetadataRenderer)
             .await?;
     } else {
         let authorized = authorize_delete_project(state, &subject, project).await?;
         state
             .sources
-            .delete_project_checked(&authorized.target().name, options, &DeletionRenderer)
+            .delete_project_checked(&authorized.target().name, options, &MetadataRenderer)
             .await?;
     }
     // Rotate the policy cache before letting another writer through the lock.
@@ -465,15 +467,15 @@ pub(crate) async fn delete_checked(
     Ok(())
 }
 
-struct DeletionRenderer;
+struct MetadataRenderer;
 
-impl MetaRenderer for DeletionRenderer {
+impl MetaRenderer for MetadataRenderer {
     fn project(
         &self,
         name: &ProjectName,
         spec: &ProjectMetaSpec,
     ) -> Result<String, SourceServiceError> {
-        meta::render::project(name, spec).map_err(deletion_render_error)
+        meta::render::project(name, spec).map_err(metadata_render_error)
     }
 
     fn package(
@@ -482,15 +484,15 @@ impl MetaRenderer for DeletionRenderer {
         name: &PackageName,
         spec: &PackageMetaSpec,
     ) -> Result<String, SourceServiceError> {
-        meta::render::package(project, name, spec).map_err(deletion_render_error)
+        meta::render::package(project, name, spec).map_err(metadata_render_error)
     }
 }
 
-fn deletion_render_error(error: ApiError) -> SourceServiceError {
+fn metadata_render_error(error: ApiError) -> SourceServiceError {
     SourceServiceError::new(
         SourceErrorKind::Internal,
         error.code(),
-        "Could not render deletion metadata",
+        "Could not render source metadata",
     )
 }
 
@@ -695,6 +697,19 @@ async fn package_command(
             services::wait(&state, &actor, &project, &package).await?;
             Ok(backend_ok())
         }
+        "copy" => collaboration::copy(&state, &actor, project, package, request.uri()).await,
+        "branch" => collaboration::branch(&state, &actor, project, package, request.uri()).await,
+        "diff" | "linkdiff" => {
+            collaboration::diff(
+                &state,
+                &actor,
+                project,
+                package,
+                request.uri(),
+                command == "linkdiff",
+            )
+            .await
+        }
         "updatepatchinfo"
         | "importchannel"
         | "addchannels"
@@ -705,13 +720,9 @@ async fn package_command(
         | "instantiate"
         | "createSpecFileTemplate"
         | "rebuild"
-        | "diff"
-        | "linkdiff"
         | "servicediff"
-        | "copy"
         | "release"
         | "linktobranch"
-        | "branch"
         | "fork"
         | "set_flag"
         | "remove_flag" => Err(unsupported(command)),
