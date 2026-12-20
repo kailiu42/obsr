@@ -120,7 +120,10 @@ pub(super) async fn search(
         }
     };
     drop(conn);
-    let rows = options.page(&rows, matches!(selector, Selector::Binary(_)));
+    let rows = match selector {
+        Selector::User(_) | Selector::Group(_) => &rows,
+        _ => options.page(&rows, matches!(selector, Selector::Binary(_))),
+    };
     xml::response(&Collection {
         owners: if missing { &[] } else { rows },
         missing: if missing { rows } else { &[] },
@@ -674,6 +677,31 @@ async fn container_owners(
     Ok(rows)
 }
 
+struct PrincipalPage {
+    offset: usize,
+    remaining: Option<usize>,
+}
+
+impl PrincipalPage {
+    fn extend<T, U>(
+        &mut self,
+        rows: &mut Vec<U>,
+        mut matches: impl Iterator<Item = T>,
+        build: impl FnMut(T) -> U,
+    ) {
+        self.offset -= matches.by_ref().take(self.offset).count();
+        let start = rows.len();
+        rows.extend(
+            matches
+                .take(self.remaining.unwrap_or(usize::MAX))
+                .map(build),
+        );
+        if let Some(remaining) = &mut self.remaining {
+            *remaining -= rows.len() - start;
+        }
+    }
+}
+
 async fn principal_owners(
     conn: &mut PgConnection,
     viewer: ProjectViewer,
@@ -701,26 +729,41 @@ async fn principal_owners(
         },
     )
     .await?;
+    let mut page = PrincipalPage {
+        offset: options.offset,
+        remaining: match options.limit {
+            Limit::Count(count) => Some(count),
+            Limit::Default | Limit::All | Limit::Deepest => None,
+        },
+    };
+    // An unbounded page keeps every match after the offset. The work budgets
+    // bound fan-out by max_fact_rows * max_projects, not by response bytes.
     let mut rows = Vec::new();
     for root in roots {
+        // Even when the page is full, expanding later roots must enforce the budget.
+        let projects = catalog.expand(conn, root).await?;
+        if page.remaining == Some(0) {
+            continue;
+        }
         let roles = options.roles(catalog.marker(root));
-        for project in catalog.expand(conn, root).await? {
+        for project in projects {
             if let Some(packages) = facts.get(&project) {
-                rows.extend(
-                    packages
-                        .iter()
-                        .filter(|(_, assigned)| roles.iter().any(|role| assigned.contains(role)))
-                        .map(|(package, _)| {
-                            Owner::new(
-                                root.as_str(),
-                                Scope {
-                                    project: project.clone(),
-                                    package: package.clone(),
-                                },
-                                Assignees::new(),
-                            )
-                        }),
-                );
+                let matches = packages
+                    .iter()
+                    .filter(|(_, assigned)| roles.iter().any(|role| assigned.contains(role)));
+                page.extend(&mut rows, matches, |(package, _)| {
+                    Owner::new(
+                        root.as_str(),
+                        Scope {
+                            project: project.clone(),
+                            package: package.clone(),
+                        },
+                        Assignees::new(),
+                    )
+                });
+                if page.remaining == Some(0) {
+                    break;
+                }
             }
         }
     }
@@ -1219,6 +1262,33 @@ struct Collection<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn principal_page_only_builds_matches_in_the_window() {
+        for (offset, remaining, expected) in [
+            (1, Some(2), &[(0, 1), (1, 0)][..]),
+            (2, Some(1), &[(1, 0)][..]),
+            (4, Some(1), &[][..]),
+            (usize::MAX, Some(usize::MAX), &[][..]),
+            (3, None, &[(1, 1)][..]),
+        ] {
+            let mut page = PrincipalPage { offset, remaining };
+            let mut rows = Vec::new();
+            let mut builds = 0;
+            for root in 0..2 {
+                page.extend(&mut rows, 0..2, |package| {
+                    builds += 1;
+                    (root, package)
+                });
+            }
+            assert_eq!(rows, expected, "offset={offset}, limit={remaining:?}");
+            assert_eq!(
+                builds,
+                expected.len(),
+                "offset={offset}, limit={remaining:?}"
+            );
+        }
+    }
 
     #[test]
     fn binary_does_not_use_ownership_from_a_namespace_ancestor() {
