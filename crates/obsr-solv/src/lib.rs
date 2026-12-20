@@ -47,6 +47,6 @@ mod repo;
 
 pub use order::{PackageOrder, orderpackids};
 pub use pool::{DistType, PkgId, PkgRef, Pool, PreparedHashes, PrpNotReady, RepoId, RepoOrder};
-pub use repo::{BinRef, BinaryInfo, SolvError};
+pub use repo::{BinRef, BinaryInfo, SolvError, validate_apk_v2_data};
 
 pub(crate) use obsr_solv_sys::{DependencyId as DepId, Relation};

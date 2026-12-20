@@ -2,6 +2,7 @@
 #include "native.h"
 #include "chksum.h"
 #include "evr.h"
+#include "tarhead.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -308,6 +309,7 @@ obsr_has_suffix(const char *s, const char *suffix)
  * The payload is a different member and is not part of header ingestion. */
 enum {
   APK_TAR_BLOCK = 512,
+  APK_SHA256_BYTES = 32,
   /* Match libsolv's 16 MiB .PKGINFO ceiling, but bound each entire member. */
   APK_HEADER_MEMBER_LIMIT = 16 * 1024 * 1024
 };
@@ -356,18 +358,181 @@ obsr_apk_control_block(const unsigned char *block, uint64_t *remaining, int *end
   return sum == checksum;
 }
 
+static ssize_t
+obsr_apk_read(int fd, unsigned char *buf, size_t size)
+{
+  ssize_t n;
+  do
+    n = read(fd, buf, size);
+  while (n < 0 && errno == EINTR);
+  return n;
+}
+
+static int
+obsr_hex_digit(unsigned char c)
+{
+  if (c >= '0' && c <= '9')
+    return c - '0';
+  if (c >= 'a' && c <= 'f')
+    return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F')
+    return c - 'A' + 10;
+  return -1;
+}
+
+static int
+obsr_apk_datahash(char *control, size_t size, unsigned char *expected)
+{
+  static const char key[] = "datahash";
+  static const char field[] = "datahash = ";
+  struct tarhead tar;
+  char *line = 0;
+  size_t capacity = 0, n, skip, i;
+  int pkginfo = 0, found = 0, status;
+  FILE *fp = size ? fmemopen(control, size, "rb") : 0;
+
+  if (!fp)
+    return 0;
+  /* Resolve the same .PKGINFO entry as the package importer, including PAX. */
+  tarhead_init(&tar, fp);
+  while ((status = tarhead_next(&tar)) > 0)
+    {
+      if (tar.type != 1 || strcmp(tar.path, ".PKGINFO"))
+        {
+          tarhead_skip(&tar);
+          continue;
+        }
+      if (pkginfo)
+        goto invalid;
+      pkginfo = 1;
+      while ((n = tarhead_gets(&tar, &line, &capacity)) > 0)
+        {
+          if (memchr(line, 0, n))
+            goto invalid;
+          if (line[n - 1] == '\n')
+            n--;
+          skip = strspn(line, " \t");
+          if (n - skip < sizeof(key) - 1 || memcmp(line + skip, key, sizeof(key) - 1))
+            continue;
+          if (n - skip > sizeof(key) - 1 && !strchr(" \t\r=", line[skip + sizeof(key) - 1]))
+            continue;
+          if (found || n != sizeof(field) - 1 + 2 * APK_SHA256_BYTES ||
+              memcmp(line, field, sizeof(field) - 1))
+            goto invalid;
+          for (i = 0; i < APK_SHA256_BYTES; i++)
+            {
+              int hi = obsr_hex_digit(line[sizeof(field) - 1 + 2 * i]);
+              int lo = obsr_hex_digit(line[sizeof(field) + 2 * i]);
+              if (hi < 0 || lo < 0)
+                goto invalid;
+              expected[i] = (hi << 4) | lo;
+            }
+          found = 1;
+        }
+      if (tar.eof)
+        goto invalid;
+    }
+  if (status < 0)
+    found = 0;
+  goto done;
+invalid:
+  found = 0;
+done:
+  solv_free(line);
+  tarhead_free(&tar);
+  fclose(fp);
+  return found;
+}
+
 static const char *
-obsr_apk_v2_header_error(int fd)
+obsr_apk_payload_error(int fd, z_stream *stream, unsigned char *input, size_t input_size,
+                       const unsigned char *expected, uint64_t *budget)
+{
+  unsigned char output[32768];
+  uint64_t remaining = *budget;
+  Chksum *digest = solv_chksum_create(REPOKEY_TYPE_SHA256);
+  const char *error = "missing, truncated, or corrupt APK v2 data member";
+  int status, length;
+  const unsigned char *actual;
+  ssize_t n;
+
+  if (!digest)
+    return "cannot initialize APK v2 data checksum";
+  if (inflateReset(stream) != Z_OK)
+    goto done;
+  do
+    {
+      const unsigned char *start;
+      unsigned available;
+      size_t decoded;
+
+      if (!stream->avail_in)
+        {
+          n = obsr_apk_read(fd, input, input_size);
+          if (n < 0)
+            goto done;
+          stream->next_in = input;
+          stream->avail_in = n;
+        }
+      start = stream->next_in;
+      available = stream->avail_in;
+      stream->next_out = output;
+      stream->avail_out = sizeof(output);
+      status = inflate(stream, Z_NO_FLUSH);
+      if (status != Z_OK && status != Z_STREAM_END)
+        goto done;
+      /* APK datahash covers the compressed gzip member, including its header and trailer. */
+      if (available != stream->avail_in)
+        solv_chksum_add(digest, start, available - stream->avail_in);
+      decoded = sizeof(output) - stream->avail_out;
+      if (decoded > remaining)
+        {
+          error = "expanded APK v2 data exceeds validation budget";
+          goto done;
+        }
+      remaining -= decoded;
+    }
+  while (status != Z_STREAM_END);
+  if (remaining == *budget)
+    goto done;
+  if (stream->avail_in || obsr_apk_read(fd, input, 1) != 0)
+    {
+      error = "trailing bytes after APK v2 data member";
+      goto done;
+    }
+  actual = solv_chksum_get(digest, &length);
+  if (!actual || length != APK_SHA256_BYTES || memcmp(actual, expected, APK_SHA256_BYTES))
+    {
+      error = "APK v2 datahash does not match the data member";
+      goto done;
+    }
+  *budget = remaining;
+  error = 0;
+done:
+  solv_chksum_free(digest, 0);
+  return error;
+}
+
+static const char *
+obsr_apk_v2_error(int fd, uint64_t *data_budget)
 {
   unsigned char input[8192], block[APK_TAR_BLOCK];
   z_stream stream = {0};
   uint64_t remaining = 0;
   int member, status, ended = 0;
   ssize_t n;
+  char *control = 0;
+  size_t control_size = 0;
+  FILE *capture = 0;
   const char *error = "malformed APK v2 header";
 
   if (inflateInit2(&stream, MAX_WBITS + 16) != Z_OK)
     return "cannot initialize APK v2 header decompression";
+  if (data_budget && !(capture = open_memstream(&control, &control_size)))
+    {
+      error = "cannot buffer APK v2 control member";
+      goto done;
+    }
   for (member = 0; member < 2; member++)
     {
       stream.next_out = block;
@@ -376,7 +541,7 @@ obsr_apk_v2_header_error(int fd)
         {
           if (!stream.avail_in)
             {
-              n = read(fd, input, sizeof(input));
+              n = obsr_apk_read(fd, input, sizeof(input));
               if (n <= 0)
                 goto done;
               stream.next_in = input;
@@ -395,6 +560,11 @@ obsr_apk_v2_header_error(int fd)
             {
               if (member == 1 && !obsr_apk_control_block(block, &remaining, &ended))
                 goto done;
+              if (member == 1 && capture && fwrite(block, 1, sizeof(block), capture) != sizeof(block))
+                {
+                  error = "cannot buffer APK v2 control member";
+                  goto done;
+                }
               stream.next_out = block;
               stream.avail_out = sizeof(block);
             }
@@ -405,9 +575,42 @@ obsr_apk_v2_header_error(int fd)
       if (member == 0 && inflateReset(&stream) != Z_OK)
         goto done;
     }
-  error = 0;
+  if (capture)
+    {
+      unsigned char expected[APK_SHA256_BYTES];
+      status = fclose(capture);
+      capture = 0;
+      if (status != 0)
+        error = "cannot buffer APK v2 control member";
+      else if (!obsr_apk_datahash(control, control_size, expected))
+        error = "missing or invalid APK v2 .PKGINFO datahash";
+      else
+        error = obsr_apk_payload_error(fd, &stream, input, sizeof(input), expected, data_budget);
+    }
+  else
+    error = 0;
 done:
+  if (capture)
+    fclose(capture);
+  free(control);
   inflateEnd(&stream);
+  return error;
+}
+
+const char *
+obsr_apk_v2_data_error(const char *path, uint64_t *data_budget)
+{
+  struct stat st;
+  const char *error;
+  int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+
+  if (fd < 0)
+    return "cannot open APK v2 file";
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
+    error = "APK v2 input is not a regular file";
+  else
+    error = obsr_apk_v2_error(fd, data_budget);
+  close(fd);
   return error;
 }
 
@@ -426,7 +629,7 @@ obsr_import_apk(Repo *repo, const char *path, int flags)
     pool_error(repo->pool, 0, "%s: invalid APK header", path);
   else if (!memcmp(magic, "ADB", sizeof(magic)))
     pool_error(repo->pool, 0, "%s: APK v3 (ADB) is unsupported; expected APK v2", path);
-  else if ((error = obsr_apk_v2_header_error(fd)) != 0)
+  else if ((error = obsr_apk_v2_error(fd, 0)) != 0)
     pool_error(repo->pool, 0, "%s: %s", path, error);
   else
     {

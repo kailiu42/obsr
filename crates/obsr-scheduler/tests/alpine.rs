@@ -55,7 +55,7 @@ projects:
       Preinstall: busybox
       VMinstall: busybox busybox-binsh
       Runscripts: busybox
-      Support: coreutils
+      Support: coreutils app-tools app-published
       Release: fallback apk:<CI_CNT>.apk.<B_CNT>
     paths: [RpmInputs, AlpineInputs]
     binaries:
@@ -122,7 +122,9 @@ fn alpine_headers() -> Result<Vec<BinaryInfo>> {
         ]
         .map(str::to_owned),
     );
-    headers.extend([libc, runtime]);
+    let mut same_origin = binary("app-tools", APP, HDR);
+    same_origin.release = Some("r0".into());
+    headers.extend([libc, runtime, same_origin]);
     Ok(headers)
 }
 
@@ -140,6 +142,7 @@ fn request(package: &str, upload: Option<Vec<u8>>) -> GetBuildInfoRequest {
 #[derive(Clone, Copy)]
 enum View {
     Public,
+    AnonymousPost,
     Job,
 }
 
@@ -154,7 +157,7 @@ fn assert_dependencies(info: &BuildInfo, view: View, binsh: &str, coreutils: &st
     let bdep = |name, source, version, release, arch, checksum, flags| {
         // The on-disk jobs additionally pin OBSR's catalog producer and filename.
         let pin = match view {
-            View::Public => String::new(),
+            View::Public | View::AnonymousPost => String::new(),
             View::Job => format!(
                 r#" package="{source}" repoarch="{ARCH}" binary="{name}-{version}-{release}.apk""#
             ),
@@ -163,8 +166,14 @@ fn assert_dependencies(info: &BuildInfo, view: View, binsh: &str, coreutils: &st
             r#"<bdep name="{name}" version="{version}" release="{release}" arch="{arch}" hdrmd5="{checksum}" project="{INPUTS}" repository="{REPO}" {flags}{pin}/>"#
         )
     };
+    let uses_app_tools = !matches!(view, View::AnonymousPost);
+    let app_tools = if uses_app_tools {
+        bdep("app-tools", APP, "1", "r0", ARCH, HDR, r#"notmeta="1""#)
+    } else {
+        String::new()
+    };
     let expected: BuildInfo = xml::from_str(&format!(
-        "<buildinfo>{}{}{}{}{}</buildinfo>",
+        "<buildinfo>{}{}{app_tools}{}{}{}</buildinfo>",
         bdep(
             "apk-coreutils-runtime",
             "apk-coreutils-runtime",
@@ -213,18 +222,17 @@ fn assert_dependencies(info: &BuildInfo, view: View, binsh: &str, coreutils: &st
         expected.build_dependencies,
         "resolved Alpine dependencies, install flags, and binary provenance"
     );
+    let expected_order = ["busybox", "busybox-binsh", "apk-libc", "coreutils"]
+        .into_iter()
+        .chain(uses_app_tools.then_some("app-tools"))
+        .chain(["apk-coreutils-runtime"])
+        .collect::<Vec<_>>();
     assert_eq!(
         info.build_dependencies
             .iter()
             .filter_map(|dep| dep.name.as_deref())
             .collect::<Vec<_>>(),
-        [
-            "busybox",
-            "busybox-binsh",
-            "apk-libc",
-            "coreutils",
-            "apk-coreutils-runtime",
-        ],
+        expected_order,
         "bdeps retain preinstall, VM, tracked, then build-only order"
     );
     Ok(())
@@ -254,7 +262,7 @@ async fn job(fixture: &Fixture, reason: &str) -> Result<BuildInfo> {
         "tracked noarch split must enter job metadata"
     );
     assert!(
-        !meta.contains("coreutils"),
+        !meta.contains("coreutils") && !meta.contains("app-tools"),
         "pure Support must stay out of job metadata"
     );
     Ok(info)
@@ -322,6 +330,29 @@ async fn alpine_jobs_and_buildinfo_use_only_apk_and_track_build_dependencies() -
         assert_eq!(info.release, None);
         assert_eq!(info.subpackages, ["app", "app-doc", "app-tools"]);
         assert_dependencies(&info, View::Public, BINSH_HDR, COREUTILS_HDR)?;
+    }
+    // Without parsed splits, POST still displays the legacy origin group.
+    // Only anonymous POST uses that group to exclude binary inputs.
+    let (no_splits, _) = APKBUILD
+        .split_once("subpackages=")
+        .context("fixture splits")?;
+    for (subject, view) in [
+        (Subject::Package(APP.into()), View::Public),
+        (
+            Subject::RepositoryFlavor(String::new()),
+            View::AnonymousPost,
+        ),
+    ] {
+        let info = fixture
+            .checker
+            .buildinfo(GetBuildInfoRequest {
+                subject: Some(subject),
+                ..request(APP, Some(no_splits.as_bytes().to_vec()))
+            })
+            .await?;
+        assert_eq!(info.error, None);
+        assert_eq!(info.subpackages, ["app-published", "app-tools"]);
+        assert_dependencies(&info, view, BINSH_HDR, COREUTILS_HDR)?;
     }
     let errors = [
         ("missing", "nothing provides rpm-only"),
