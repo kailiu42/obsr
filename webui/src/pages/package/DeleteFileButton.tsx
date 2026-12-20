@@ -1,5 +1,4 @@
-import { type FormEvent, useId, useRef, useState } from "react";
-import Modal from "react-bootstrap/Modal";
+import { type FormEvent, type RefObject, useRef, useState } from "react";
 import { problemMessage } from "../../api/problemMessage";
 import {
   isStaleSourceRevision,
@@ -7,6 +6,17 @@ import {
   reloadSourceHead,
   useCommitSources,
 } from "../../api/queries/sources";
+import { Button } from "../../components/ui/button";
+import {
+  Dialog,
+  DialogClose,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  DialogTrigger,
+} from "../../components/ui/dialog";
 import { CommitMessageField } from "./CommitMessageField";
 
 type Props = {
@@ -24,41 +34,70 @@ export function DeleteFileButton({
   baseRev,
   canDelete = true,
 }: Props) {
-  const [draftRev, setDraftRev] = useState<number | null>(null);
+  const [dialog, setDialog] = useState({ open: false, rev: baseRev, key: 0 });
+  const cancelButton = useRef<HTMLButtonElement>(null);
+  const operation = useRef(false);
   if (!isWritableSourceFile(filename)) return null;
 
+  function close() {
+    setDialog((current) => ({ ...current, open: false }));
+  }
+
   return (
-    <>
+    <Dialog
+      open={dialog.open}
+      disablePointerDismissal
+      onOpenChange={(open, details) => {
+        if (operation.current || (open && !canDelete)) {
+          details.cancel();
+        } else if (open) {
+          setDialog((current) => ({
+            open: true,
+            rev: baseRev,
+            key: current.key + 1,
+          }));
+        } else {
+          close();
+        }
+      }}
+    >
       {canDelete && (
-        <button
-          type="button"
-          className="btn btn-sm btn-outline-danger"
-          onClick={() => setDraftRev(baseRev)}
+        <DialogTrigger
           aria-label={`Delete ${filename}`}
+          render={<Button type="button" size="sm" variant="destructive" />}
         >
           Delete
-        </button>
+        </DialogTrigger>
       )}
-      {draftRev !== null && (
-        <DeleteFileDialog
+      <DialogContent
+        className="core-dialog"
+        initialFocus={cancelButton}
+        showCloseButton={false}
+      >
+        <DeleteFileForm
+          key={dialog.key}
           project={project}
           pkg={pkg}
           filename={filename}
-          initialRev={draftRev}
+          initialRev={dialog.rev}
           canDelete={canDelete}
-          close={() => setDraftRev(null)}
+          operation={operation}
+          cancelButton={cancelButton}
+          close={close}
         />
-      )}
-    </>
+      </DialogContent>
+    </Dialog>
   );
 }
 
-function DeleteFileDialog({
+function DeleteFileForm({
   project,
   pkg,
   filename,
   initialRev,
   canDelete,
+  operation,
+  cancelButton,
   close,
 }: {
   project: string;
@@ -66,19 +105,21 @@ function DeleteFileDialog({
   filename: string;
   initialRev: number;
   canDelete: boolean;
+  operation: RefObject<boolean>;
+  cancelButton: RefObject<HTMLButtonElement | null>;
   close: () => void;
 }) {
-  const id = useId();
-  const cancelButton = useRef<HTMLButtonElement>(null);
   const commit = useCommitSources(project, pkg);
   const [draftRev, setDraftRev] = useState(initialRev);
   const [comment, setComment] = useState("");
   const [reloadError, setReloadError] = useState("");
   const [reloading, setReloading] = useState(false);
   const stale = isStaleSourceRevision(commit.error);
-  const busy = commit.isPending || reloading;
+  const busy = commit.isPending || commit.isSuccess || reloading;
 
   async function reload() {
+    if (operation.current || !canDelete) return;
+    operation.current = true;
     setReloadError("");
     setReloading(true);
     try {
@@ -87,13 +128,15 @@ function DeleteFileDialog({
     } catch (error) {
       setReloadError(problemMessage(error));
     } finally {
+      operation.current = false;
       setReloading(false);
     }
   }
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!canDelete || busy || stale) return;
+    if (operation.current || !canDelete || busy || stale) return;
+    operation.current = true;
     commit.mutate(
       {
         base_rev: draftRev,
@@ -101,86 +144,66 @@ function DeleteFileDialog({
         delete: [filename],
         uploads: [],
       },
-      { onSuccess: close },
+      {
+        onSuccess: close,
+        onSettled() {
+          operation.current = false;
+        },
+      },
     );
   }
 
   return (
-    <Modal
-      show
-      onHide={() => {
-        if (!busy) close();
-      }}
-      onShow={() => cancelButton.current?.focus()}
-      backdrop="static"
-      keyboard={!busy}
-      aria-labelledby={`${id}-title`}
-      animation={false}
-    >
-      <form method="post" onSubmit={submit}>
-        <Modal.Header>
-          <Modal.Title as="h2" id={`${id}-title`}>
-            Delete file?
-          </Modal.Title>
-        </Modal.Header>
-        <Modal.Body>
-          <p>
-            This deletes <strong className="text-break">{filename}</strong>{" "}
-            based on revision {draftRev}. It remains available in earlier
-            revisions.
-          </p>
-          {commit.error && (
-            <div
-              className={`alert alert-${stale ? "warning" : "danger"}`}
-              role="alert"
+    <form method="post" onSubmit={submit} className="tw:grid tw:gap-4">
+      <DialogHeader>
+        <DialogTitle render={<h2 />}>Delete file?</DialogTitle>
+        <DialogDescription>
+          This deletes <strong className="tw:font-mono">{filename}</strong>{" "}
+          based on revision {draftRev}. It remains available in earlier
+          revisions.
+        </DialogDescription>
+      </DialogHeader>
+      {commit.error && (
+        <div
+          className={`source-alert ${stale ? "source-warning" : "core-error"}`}
+        >
+          <p role="alert">{problemMessage(commit.error)}</p>
+          {stale && canDelete && (
+            <Button
+              type="button"
+              variant="secondary"
+              disabled={busy}
+              onClick={() => void reload()}
             >
-              <p className={stale && canDelete ? undefined : "mb-0"}>
-                {problemMessage(commit.error)}
-              </p>
-              {stale && canDelete && (
-                <button
-                  type="button"
-                  className="btn btn-secondary"
-                  disabled={busy}
-                  onClick={() => void reload()}
-                >
-                  Reload latest
-                </button>
-              )}
-            </div>
+              Reload latest
+            </Button>
           )}
-          {reloadError && (
-            <p className="alert alert-danger" role="alert">
-              {reloadError}
-            </p>
-          )}
-          <CommitMessageField
-            disabled={busy || !canDelete}
-            value={comment}
-            onChange={setComment}
-          />
-        </Modal.Body>
-        <Modal.Footer>
-          <button
-            type="button"
-            className="btn btn-outline-secondary"
-            ref={cancelButton}
-            disabled={busy}
-            onClick={close}
-          >
-            Cancel
-          </button>
-          {canDelete && (
-            <button
-              type="submit"
-              className="btn btn-danger"
-              disabled={busy || stale}
-            >
-              {commit.isPending ? "Deleting…" : "Delete file"}
-            </button>
-          )}
-        </Modal.Footer>
-      </form>
-    </Modal>
+        </div>
+      )}
+      {reloadError && (
+        <div className="source-alert core-error">
+          <p role="alert">{reloadError}</p>
+        </div>
+      )}
+      <CommitMessageField
+        disabled={busy || !canDelete}
+        value={comment}
+        onChange={setComment}
+      />
+      <DialogFooter className="tw:flex-col tw:sm:flex-row">
+        <DialogClose
+          render={<Button type="button" variant="outline" />}
+          ref={cancelButton}
+          disabled={busy}
+        >
+          Cancel
+        </DialogClose>
+        {canDelete && (
+          <Button type="submit" variant="destructive" disabled={busy || stale}>
+            {commit.isPending || commit.isSuccess ? "Deleting…" : "Delete file"}
+          </Button>
+        )}
+      </DialogFooter>
+    </form>
   );
 }

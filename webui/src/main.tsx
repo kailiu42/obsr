@@ -8,7 +8,6 @@ import { ToastProvider } from "./components/ui/toast";
 import { createAppRouter } from "./router";
 import "@fontsource-variable/inter";
 import "./styles/theme.css";
-import "./styles/application.scss";
 import "./styles/shell.css";
 
 window.addEventListener("vite:preloadError", (event) => {

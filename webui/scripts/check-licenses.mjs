@@ -6,7 +6,6 @@ if (!packages.length) throw new Error("No JS license metadata in the build");
 
 // Vite's JavaScript metadata does not cover stylesheet or font assets.
 const assets = [
-  ["bootstrap"],
   ["tailwindcss"],
   ["tw-animate-css"],
   ["@fontsource-variable/inter"],
@@ -42,12 +41,9 @@ const allowed = new Set([
 ]);
 for (const entry of packages) {
   const { name, identifier, text } = entry;
-  const icons =
-    name === "@fortawesome/free-solid-svg-icons" &&
-    identifier === "(CC-BY-4.0 AND MIT)";
   const font =
     name === "@fontsource-variable/inter" && identifier === "OFL-1.1";
-  if (!allowed.has(identifier) && !icons && !font) {
+  if (!allowed.has(identifier) && !font) {
     throw new Error(`Unapproved license: ${label(entry)} (${identifier})`);
   }
   if (!text?.trim()) throw new Error(`Missing license text: ${label(entry)}`);

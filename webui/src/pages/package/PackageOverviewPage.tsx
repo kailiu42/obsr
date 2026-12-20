@@ -63,7 +63,7 @@ function SourceFiles({
           aria-label="Source files"
         >
           <table className="core-table browse-files">
-            <caption className="visually-hidden">
+            <caption className="tw:sr-only">
               {data.rev === null
                 ? "Source files"
                 : `Source files at revision ${data.rev}`}
@@ -191,7 +191,7 @@ export function PackageOverviewPage() {
       <div className="core-toolbar" hidden={!showActions}>
         {canEdit && (
           <Link
-            className={buttonVariants({ className: "core-primary-link" })}
+            className={buttonVariants()}
             data-slot="button"
             to="/projects/$project/packages/$package/files/new"
             params={{ project, package: pkg }}

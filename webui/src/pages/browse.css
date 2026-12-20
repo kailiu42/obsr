@@ -4,19 +4,12 @@
   padding: 1rem;
 }
 
-.core-browse .browse-panel-head h2,
-.core-browse .browse-panel-head p,
-.core-browse .browse-intro p,
-.core-browse .browse-empty {
+.core-browse :is(.browse-panel-head, .browse-intro) :is(h2, p) {
   margin: 0;
 }
 
 .core-browse .browse-intro {
   border-inline-start: 3px solid var(--primary);
-}
-
-.core-browse .browse-intro h2 {
-  margin: 0;
 }
 
 .core-browse .browse-description {
@@ -52,15 +45,13 @@
 .core-browse .browse-visibility input {
   inline-size: 1rem;
   block-size: 1rem;
+  margin: 0;
   accent-color: var(--primary);
 }
 
-.core-browse .browse-status {
+.core-browse :is(.browse-status, .browse-empty, .browse-files-empty) {
   font-size: 0.875rem;
-}
-
-.core-browse .core-toolbar[hidden] {
-  display: none;
+  color: var(--muted-text);
 }
 
 .core-browse .browse-pager {
@@ -96,28 +87,8 @@
   padding: 1rem;
 }
 
-.core-browse .browse-results .build-results {
-  margin: 0;
-}
-
-.core-browse .browse-results h2 {
-  margin-block-start: 0;
-}
-
 .core-browse .browse-panel .virtual-table {
   border-block-start: 1px solid var(--border);
-}
-
-.core-browse .virtual-table thead th {
-  background: var(--muted);
-}
-
-.core-browse .virtual-table tbody th {
-  background: var(--card);
-}
-
-.core-browse .virtual-table tbody tr:is(:hover, :focus-within) > :is(th, td) {
-  background: var(--muted);
 }
 
 .core-browse .browse-files {
@@ -127,7 +98,6 @@
 .core-browse .browse-files .browse-bytes {
   text-align: end;
   white-space: nowrap;
-  font-variant-numeric: tabular-nums;
 }
 
 .core-browse .browse-files .browse-md5 {
@@ -161,10 +131,6 @@
   border-radius: var(--radius);
 }
 
-.core-browse span.browse-empty {
-  display: inline-block;
-}
-
 .core-dialog.create-dialog {
   max-inline-size: 38rem;
   scrollbar-gutter: stable;
@@ -176,13 +142,15 @@
 
 .create-dialog-body,
 .create-fields,
-.create-field {
+.create-field,
+.create-repositories {
   display: grid;
   min-inline-size: 0;
 }
 
 .create-dialog-body,
-.create-fields {
+.create-fields,
+.create-repositories {
   gap: 0.875rem;
 }
 
@@ -207,38 +175,12 @@
 }
 
 .create-dialog fieldset.create-repositories {
-  min-inline-size: 0;
   padding-block-start: 0.75rem;
   border-block-start: 1px solid var(--border);
 }
 
 .create-dialog .create-repositories > legend {
-  float: none;
   margin-block-end: 0.25rem;
   font-size: 1rem;
   font-weight: 650;
-}
-
-.create-dialog .create-repositories > p {
-  margin-block-end: 0.75rem;
-}
-
-.create-dialog .create-repositories .form-control {
-  border-color: var(--input);
-  background: var(--background);
-  color: var(--foreground);
-}
-
-@media (prefers-reduced-motion: no-preference) {
-  .core-browse .browse-intro,
-  .core-browse .browse-empty {
-    animation: browse-appear 160ms ease-out;
-  }
-}
-
-@keyframes browse-appear {
-  from {
-    opacity: 0;
-    transform: translateY(0.25rem);
-  }
 }

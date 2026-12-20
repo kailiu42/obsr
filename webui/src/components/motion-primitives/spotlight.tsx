@@ -36,40 +36,36 @@ function MotionSpotlight({
     const host = overlay?.parentElement;
     if (!overlay || !host) return;
 
-    const move = (event: PointerEvent, immediate: boolean) => {
+    let hovered = false;
+    const move = (event: PointerEvent) => {
+      if (event.pointerType === "touch") return;
       const rect = overlay.getBoundingClientRect();
       const nextX = event.clientX - rect.left;
       const nextY = event.clientY - rect.top;
-      if (immediate) {
-        mouseX.jump(nextX);
-        mouseY.jump(nextY);
-      } else {
+      if (hovered) {
         mouseX.set(nextX);
         mouseY.set(nextY);
+      } else {
+        mouseX.jump(nextX);
+        mouseY.jump(nextY);
+        hovered = true;
+        setIsHovered(true);
       }
     };
 
     const listeners = new AbortController();
     const { signal } = listeners;
+    host.addEventListener("pointerenter", move, { signal });
+    host.addEventListener("pointermove", move, { signal });
     host.addEventListener(
-      "pointerenter",
-      (event) => {
-        if (event.pointerType === "touch") return;
-        move(event, true);
-        setIsHovered(true);
+      "pointerleave",
+      () => {
+        if (!hovered) return;
+        hovered = false;
+        setIsHovered(false);
       },
       { signal },
     );
-    host.addEventListener(
-      "pointermove",
-      (event) => {
-        if (event.pointerType !== "touch") move(event, false);
-      },
-      { signal },
-    );
-    host.addEventListener("pointerleave", () => setIsHovered(false), {
-      signal,
-    });
 
     return () => listeners.abort();
   }, [mouseX, mouseY]);
@@ -82,7 +78,7 @@ function MotionSpotlight({
     >
       <motion.span
         className={cn(
-          "tw:absolute tw:top-0 tw:left-0 tw:rounded-full tw:bg-radial tw:from-zinc-100 tw:via-zinc-200 tw:to-zinc-400 tw:blur-xl tw:transition-opacity tw:duration-200 tw:dark:from-zinc-50 tw:dark:via-zinc-100 tw:dark:to-zinc-200",
+          "tw:absolute tw:top-0 tw:left-0 tw:rounded-full tw:bg-radial tw:from-zinc-100 tw:via-zinc-200 tw:to-zinc-400 tw:blur-xl tw:motion-safe:transition-opacity tw:motion-safe:duration-200 tw:dark:from-zinc-50 tw:dark:via-zinc-100 tw:dark:to-zinc-200",
           isHovered ? "tw:opacity-100" : "tw:opacity-0",
           className,
         )}

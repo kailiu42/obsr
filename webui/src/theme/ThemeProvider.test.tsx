@@ -29,7 +29,6 @@ function startTheme(systemDark: boolean, stored: string | null = null) {
 function expectScheme(scheme: "light" | "dark", system = false) {
   const root = document.documentElement;
   expect(root.classList.contains("dark")).toBe(scheme === "dark");
-  expect(root).toHaveAttribute("data-bs-theme", scheme);
   expect(document.querySelector('meta[name="color-scheme"]')).toHaveAttribute(
     "content",
     system ? "light dark" : scheme,

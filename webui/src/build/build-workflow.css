@@ -180,30 +180,9 @@
   overflow: visible;
 }
 
-.core-monitor .virtual-table:focus-visible,
 .core-live-log :is(.log-viewport, .log-highlight-toggle input):focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: 2px;
-}
-
-.core-monitor .virtual-table tr:not([aria-hidden]) > :is(th, td) {
-  border-color: var(--border);
-}
-
-.core-monitor .virtual-table thead th {
-  background: var(--muted);
-}
-
-.core-monitor .virtual-table tbody th {
-  background: var(--card);
-}
-
-.core-monitor .virtual-table tbody tr:is(:hover, :focus-within) > :is(th, td) {
-  background: var(--accent);
-}
-
-.core-monitor .virtual-table th:first-child {
-  overflow-wrap: anywhere;
 }
 
 .core-monitor .monitor-target-cell {

@@ -1,10 +1,10 @@
-import { useSyncExternalStore } from "react";
+import { useState, useSyncExternalStore } from "react";
 
 let query: MediaQueryList | undefined;
 
 function mediaQuery() {
   return (query ??= globalThis.matchMedia?.(
-    "(prefers-reduced-motion: reduce)",
+    "(prefers-reduced-motion: no-preference)",
   ));
 }
 
@@ -15,7 +15,7 @@ function subscribe(notify: () => void) {
 }
 
 function getSnapshot() {
-  return mediaQuery()?.matches ?? true;
+  return !mediaQuery()?.matches;
 }
 
 function getServerSnapshot() {
@@ -24,4 +24,18 @@ function getServerSnapshot() {
 
 export function usePrefersReducedMotion() {
   return useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
+}
+
+// A preference change shouldn't replay the entrance of already visible content.
+export function useRevealMotion(visible = true) {
+  const reducedMotion = usePrefersReducedMotion();
+  const shownWithoutMotion = reducedMotion && visible;
+  const [hasShownWithoutMotion, setHasShownWithoutMotion] =
+    useState(shownWithoutMotion);
+
+  if (shownWithoutMotion && !hasShownWithoutMotion) {
+    setHasShownWithoutMotion(true);
+  }
+
+  return { reducedMotion, animateInitial: !hasShownWithoutMotion };
 }

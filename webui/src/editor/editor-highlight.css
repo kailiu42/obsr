@@ -1,18 +1,18 @@
 /* Token classes emitted by @lezer/highlight's classHighlighter. */
 .tok-heading,
 .tok-keyword {
-  color: var(--core-editor-syntax-keyword, #643494);
+  color: light-dark(#643494, #d7b6fc);
 }
 
 .tok-typeName,
 .tok-variableName,
 .tok-variableName2 {
-  color: var(--core-editor-syntax-name, #165485);
+  color: light-dark(#165485, #a9d8fb);
 }
 
 .tok-string,
 .tok-string2 {
-  color: var(--core-editor-syntax-string, #006b4f);
+  color: light-dark(#006b4f, #85dec0);
 }
 
 .tok-propertyName,
@@ -20,77 +20,25 @@
 .tok-atom,
 .tok-bool,
 .tok-number {
-  color: var(--core-editor-syntax-literal, #8a4100);
+  color: light-dark(#8a4100, #ffc291);
 }
 
 .tok-comment,
 .tok-meta {
-  color: var(--core-editor-syntax-comment, #56616c);
+  color: var(--muted-text);
 }
 
 .tok-invalid {
-  color: var(--core-editor-syntax-invalid, #a1262a);
+  color: light-dark(#a1262a, #ffa9a5);
 }
 
-/* Metadata and project configuration only; source-file editing keeps its theme. */
+/* Document editors share their frame with the surrounding panel. */
 :host([data-document-editor]) .cm-editor {
   border-width: 1px 0 0;
-  border-color: var(--border);
   border-radius: 0 0 var(--radius) var(--radius);
-  background-color: var(--background);
-  color: var(--foreground);
-}
-
-:host([data-document-editor]) .cm-editor.cm-focused {
-  outline: 2px solid var(--focus);
 }
 
 :host([data-document-editor]) .cm-scroller {
   border-radius: inherit;
-  font-family: var(--font-mono);
   font-size: 0.875rem;
-}
-
-:host([data-document-editor]) .cm-content {
-  caret-color: var(--foreground);
-}
-
-:host([data-document-editor]) .cm-gutters,
-:host([data-document-editor]) .cm-panels {
-  border-color: var(--border);
-  background-color: var(--muted);
-  color: var(--muted-text);
-}
-
-:host([data-document-editor]) .cm-textfield,
-:host([data-document-editor]) .cm-button {
-  border-color: var(--input);
-  background: var(--background);
-  color: var(--foreground);
-}
-
-:host([data-document-editor]) :is(.tok-heading, .tok-keyword) {
-  color: light-dark(#643494, #d7b6fc);
-}
-
-:host([data-document-editor])
-  :is(.tok-typeName, .tok-variableName, .tok-variableName2) {
-  color: light-dark(#165485, #a9d8fb);
-}
-
-:host([data-document-editor]) :is(.tok-string, .tok-string2) {
-  color: light-dark(#006b4f, #85dec0);
-}
-
-:host([data-document-editor])
-  :is(.tok-propertyName, .tok-macroName, .tok-atom, .tok-bool, .tok-number) {
-  color: light-dark(#8a4100, #ffc291);
-}
-
-:host([data-document-editor]) :is(.tok-comment, .tok-meta) {
-  color: var(--muted-text);
-}
-
-:host([data-document-editor]) .tok-invalid {
-  color: light-dark(#a1262a, #ffa9a5);
 }

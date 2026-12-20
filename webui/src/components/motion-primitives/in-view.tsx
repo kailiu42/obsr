@@ -7,7 +7,7 @@ import {
   type Variant,
 } from "motion/react";
 import { useMemo, useRef, type ElementType, type ReactNode } from "react";
-import { usePrefersReducedMotion } from "./use-prefers-reduced-motion";
+import { useRevealMotion } from "./use-prefers-reduced-motion";
 
 export type InViewProps = {
   children: ReactNode;
@@ -30,18 +30,21 @@ function MotionInView({
   viewOptions,
   as: Tag = "div",
   once,
-}: InViewProps) {
+  animateInitial,
+}: InViewProps & { animateInitial: boolean }) {
   const ref = useRef<HTMLDivElement>(null);
+  const initial = !animateInitial || viewOptions?.initial;
   const isInView = useInView(ref, {
     ...viewOptions,
     once: once ?? viewOptions?.once,
+    initial,
   });
   const MotionTag = useMemo(() => motion.create(Tag), [Tag]);
 
   return (
     <MotionTag
       ref={ref}
-      initial={viewOptions?.initial ? false : "hidden"}
+      initial={initial ? false : "hidden"}
       animate={isInView ? "visible" : "hidden"}
       variants={variants}
       transition={transition}
@@ -52,7 +55,11 @@ function MotionInView({
 }
 
 export function InView(props: InViewProps) {
-  const reducedMotion = usePrefersReducedMotion();
+  const { reducedMotion, animateInitial } = useRevealMotion();
   const { as: Tag = "div", children } = props;
-  return reducedMotion ? <Tag>{children}</Tag> : <MotionInView {...props} />;
+  return reducedMotion ? (
+    <Tag>{children}</Tag>
+  ) : (
+    <MotionInView {...props} animateInitial={animateInitial} />
+  );
 }

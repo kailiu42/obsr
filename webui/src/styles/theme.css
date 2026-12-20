@@ -100,10 +100,9 @@
   --secondary: oklch(0.967 0.001 286.375);
   --secondary-foreground: oklch(0.21 0.006 285.885);
   --muted: oklch(0.966 0.005 106.5);
-  --muted-foreground: oklch(0.58 0.031 107.3);
   --accent: oklch(0.966 0.005 106.5);
   --accent-foreground: oklch(0.228 0.013 107.4);
-  --destructive: oklch(0.577 0.245 27.325);
+  --destructive: oklch(0.52 0.205 27.325);
   --border: oklch(0.93 0.007 106.5);
   --input: oklch(0.93 0.007 106.5);
   --ring: oklch(0.737 0.021 106.9);
@@ -121,9 +120,9 @@
   --sidebar-border: oklch(0.93 0.007 106.5);
   --sidebar-ring: oklch(0.737 0.021 106.9);
 
-  /* Preserve the preset; use stronger colors for small text and focus. */
-  --muted-text: oklch(0.5 0.027 107.3);
-  --focus: oklch(0.54 0.042 107.3);
+  /* Small text and focus indicators must hold up on tinted surfaces too. */
+  --muted-text: oklch(0.475 0.024 107.3);
+  --focus: oklch(0.5 0.082 150);
   --destructive-foreground: var(--background);
   --status-success: oklch(0.935 0.047 155);
   --status-success-text: oklch(0.375 0.098 155);
@@ -155,7 +154,6 @@
   --secondary: oklch(0.274 0.006 286.033);
   --secondary-foreground: oklch(0.985 0 0);
   --muted: oklch(0.286 0.016 107.4);
-  --muted-foreground: oklch(0.737 0.021 106.9);
   --accent: oklch(0.286 0.016 107.4);
   --accent-foreground: oklch(0.988 0.003 106.5);
   --destructive: oklch(0.704 0.191 22.216);
@@ -171,8 +169,8 @@
   --sidebar-border: oklch(1 0 0 / 10%);
   --sidebar-ring: oklch(0.58 0.031 107.3);
 
-  --muted-text: var(--muted-foreground);
-  --focus: var(--muted-foreground);
+  --muted-text: oklch(0.78 0.022 106.9);
+  --focus: oklch(0.81 0.085 151);
   --destructive-foreground: var(--background);
   --status-success: oklch(0.305 0.065 155);
   --status-success-text: oklch(0.845 0.12 154);

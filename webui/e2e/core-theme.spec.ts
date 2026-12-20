@@ -1,7 +1,7 @@
-import { AxeBuilder } from "@axe-core/playwright";
-import type { Page } from "@playwright/test";
-import { log, matrix } from "../src/test/fixtures/p1";
+import { idleServices, log, matrix } from "../src/test/fixtures/p1";
+import { expectHighlight } from "./support/editor";
 import { expect, test } from "./support/mockApi";
+import { auditVisual, pinTheme, visualCases } from "./support/visual";
 
 const source = "/projects/Factory/packages/hello/files/hello.spec";
 const logPage = "/package/live_build_log/Factory/hello/standard/x86_64";
@@ -11,38 +11,128 @@ const code = "Name: hello\nVersion: 1.0\nSummary: A greeting\n";
 const output =
   "Building hello-1.0\nCompiling main.c\nerror: missing dependency\n";
 
-async function scanContrast(page: Page, scope = ".core-page") {
-  const { violations } = await new AxeBuilder({ page })
-    .include(scope)
-    .withRules(["color-contrast"])
-    .analyze();
-  expect(
-    violations.flatMap(({ nodes }) =>
-      nodes.map(({ target, failureSummary }) => ({ target, failureSummary })),
-    ),
-  ).toEqual([]);
-}
+for (const visual of visualCases) {
+  test.describe(visual.name, () => {
+    test.use(visual.options);
+    test.beforeEach(async ({ page }) => {
+      await pinTheme(page, visual.theme);
+    });
 
-for (const theme of ["light", "dark"] as const) {
-  test.describe(theme, () => {
-    test.use({ colorScheme: theme, viewport: { width: 1360, height: 900 } });
+    test("homepage and theme menu", async ({ page }, info) => {
+      await page.goto("/");
+      await expect(
+        page.getByRole("heading", { name: "Welcome to OBSR" }),
+      ).toBeVisible();
+      await expect(
+        page
+          .getByRole("region", { name: "Public Projects" })
+          .getByRole("link", { name: /Factory distribution/ }),
+      ).toBeVisible();
+      await auditVisual(page, info, visual, "homepage");
 
-    test("core pages and build states pass text contrast", async ({
+      await page.getByRole("button", { name: "Theme", exact: true }).click();
+      const menu = page.getByRole("menu");
+      await expect(menu).toBeVisible();
+      await expect(
+        menu.getByRole("menuitemradio", { checked: true }),
+      ).toHaveAccessibleName(visual.theme === "light" ? "Light" : "Dark");
+      await auditVisual(page, info, visual, "theme-menu", { fullPage: false });
+    });
+
+    test("project list", async ({ page }, info) => {
+      await page.goto("/project");
+      await expect(
+        page.getByRole("heading", { name: "Public Projects" }),
+      ).toBeVisible();
+      await expect(
+        page
+          .getByRole("main")
+          .getByRole("link", { name: "Factory", exact: true }),
+      ).toBeVisible();
+      await auditVisual(page, info, visual, "project-list");
+    });
+
+    test("project overview and rebuild confirmation", async ({
       page,
     }, info) => {
-      await page.route(`${buildLog}?*`, (route) =>
-        route.fulfill({
-          json: {
-            ...log,
-            end_offset: output.length,
-            text: output,
-            job: { ...log.job, code: "failed" },
-          },
-        }),
+      await page.goto("/project/show/Factory");
+      await expect(
+        page.getByRole("heading", { name: "Factory distribution" }),
+      ).toBeVisible();
+      await expect(
+        page.getByRole("link", { name: "hello", exact: true }),
+      ).toBeVisible();
+      await expect(
+        page.getByRole("heading", { name: "Build Results", exact: true }),
+      ).toBeVisible();
+      await auditVisual(page, info, visual, "project-overview");
+
+      await page.getByRole("button", { name: "Trigger Rebuild" }).click();
+      const dialog = page.getByRole("dialog", { name: "Trigger Rebuild" });
+      await expect(dialog.getByLabel("Repository")).toBeFocused();
+      await expect(
+        dialog.getByRole("button", { name: "Trigger Rebuild" }),
+      ).toBeEnabled();
+      await auditVisual(page, info, visual, "rebuild-confirmation", {
+        fullPage: false,
+      });
+    });
+
+    test("package overview and source services", async ({ page }, info) => {
+      await page.route(
+        "/ui-api/v1/projects/Factory/packages/hello/services",
+        (route) =>
+          route.fulfill({
+            json: {
+              ...idleServices,
+              runId: 7,
+              mark: "1".repeat(32),
+              state: "succeeded",
+              steps: [{ name: "verify_file", mode: null }],
+              canRun: true,
+              canMerge: true,
+            },
+          }),
       );
+      await page.goto("/package/show/Factory/hello");
+      await expect(
+        page.getByRole("heading", { name: "Hello world" }),
+      ).toBeVisible();
+      await expect(
+        page.getByRole("link", { name: "hello.spec", exact: true }),
+      ).toBeVisible();
+      await expect(
+        page.getByRole("link", {
+          name: "building: hello standard x86_64 build log",
+        }),
+      ).toBeVisible();
+      await expect(
+        page.getByRole("heading", { name: "Source Services" }),
+      ).toBeVisible();
+      await expect(
+        page.getByText("Results have not been merged."),
+      ).toBeVisible();
+      await expect(page.getByText(/verify_file/)).toBeVisible();
+      await expect(
+        page.getByRole("button", { name: "Merge Results" }),
+      ).toBeEnabled();
+      await auditVisual(page, info, visual, "package-overview");
+    });
+
+    test("source edit", async ({ page }, info) => {
       await page.route(`/ui-api/v1${source}?*`, (route) =>
         route.fulfill({ body: code, contentType: "application/octet-stream" }),
       );
+      await page.goto(source);
+      const editor = page.getByRole("textbox", { name: "hello.spec" });
+      await expect(editor).toContainText("Version:");
+      await page.getByRole("button", { name: "Edit", exact: true }).click();
+      await expect(editor).toBeEditable();
+      await expectHighlight(editor, "Name:");
+      await auditVisual(page, info, visual, "source-edit");
+    });
+
+    test("build results", async ({ page }, info) => {
       await page.route(
         (url) =>
           url.pathname === "/ui-api/v1/projects/Factory/results" &&
@@ -62,99 +152,66 @@ for (const theme of ["light", "dark"] as const) {
             },
           }),
       );
-
-      const surfaces = [
-        {
-          name: "dashboard",
-          url: "/",
-          ready: () =>
-            page
-              .getByRole("region", { name: "Public Projects" })
-              .getByRole("link", { name: /Factory/ }),
-        },
-        {
-          name: "projects",
-          url: "/project",
-          ready: () =>
-            page
-              .getByRole("main")
-              .getByRole("link", { name: "Factory", exact: true }),
-        },
-        {
-          name: "project",
-          url: "/project/show/Factory",
-          ready: () => page.getByRole("link", { name: "hello", exact: true }),
-        },
-        {
-          name: "package",
-          url: "/package/show/Factory/hello",
-          ready: () =>
-            page.getByRole("link", { name: "hello.spec", exact: true }),
-        },
-        {
-          name: "editor",
-          url: source,
-          ready: () => page.getByRole("textbox", { name: "hello.spec" }),
-        },
-        {
-          name: "matrix",
-          url: "/project/monitor/Factory",
-          ready: () =>
-            page.getByRole("link", { name: /unresolvable: hello.*build log/ }),
-        },
-        {
-          name: "log",
-          url: logPage,
-          ready: () => page.getByRole("log", { name: "Build output" }),
-        },
-      ];
-
-      for (const { name, url, ready } of surfaces) {
-        await test.step(name, async () => {
-          await page.goto(url);
-          if (theme === "dark")
-            await expect(page.locator("html")).toHaveClass(/\bdark\b/);
-          else await expect(page.locator("html")).not.toHaveClass(/\bdark\b/);
-          await expect(ready().first()).toBeVisible();
-          if (name === "editor") {
-            await expect(ready()).toContainText("Version:");
-            await page
-              .getByRole("button", { name: "Edit", exact: true })
-              .click();
-            await expect(ready()).toBeEditable();
-          }
-          if (name === "log")
-            await expect(ready()).toContainText("missing dependency");
-          await scanContrast(page);
-          if (process.env.OBSR_CORE_SCREENSHOTS) {
-            await page.screenshot({
-              path: info.outputPath(`${name}-${theme}.png`),
-              animations: "disabled",
-            });
-          }
-          if (name === "project") {
-            await page.getByRole("button", { name: "Trigger Rebuild" }).click();
-            await expect(
-              page.getByRole("dialog", { name: "Trigger Rebuild" }),
-            ).toBeVisible();
-            await scanContrast(page, '[role="dialog"]');
-          }
-        });
+      await page.goto("/project/monitor/Factory");
+      const results = page.getByRole("table", { name: "Build results" });
+      for (const status of [
+        "building",
+        "failed",
+        "unresolvable",
+        "succeeded",
+      ]) {
+        await expect(
+          results.getByRole("link", {
+            name: new RegExp(`^${status}: hello .* build log$`),
+          }),
+        ).toBeVisible();
       }
+      await auditVisual(page, info, visual, "build-results");
     });
 
-    for (const { path, name } of [
-      { path: "/project/new", name: "Create Project" },
-      { path: "/package/new/Factory", name: "Create Package" },
-    ]) {
-      test(`${name} dialog passes text contrast`, async ({ page }) => {
+    test("build log", async ({ page }, info) => {
+      await page.route(`${buildLog}?*`, (route) =>
+        route.fulfill({
+          json: {
+            ...log,
+            end_offset: output.length,
+            text: output,
+            job: { ...log.job, code: "failed" },
+          },
+        }),
+      );
+      await page.goto(logPage);
+      await expect(
+        page.getByRole("log", { name: "Build output" }),
+      ).toContainText("missing dependency");
+      await auditVisual(page, info, visual, "build-log");
+    });
+
+    test("not found", async ({ page }, info) => {
+      await page.goto("/does-not-exist");
+      await expect(
+        page.getByRole("heading", { name: "Page Not Found" }),
+      ).toBeVisible();
+      await auditVisual(page, info, visual, "not-found");
+    });
+
+    for (const [path, name, field, surface] of [
+      ["/project/new", "Create Project", "Project name", "create-project"],
+      [
+        "/package/new/Factory",
+        "Create Package",
+        "Package name",
+        "create-package",
+      ],
+    ] as const) {
+      test(`${name} dialog`, async ({ page }, info) => {
         await page.goto(path);
         const dialog = page.getByRole("dialog", { name });
         await expect(dialog).toBeVisible();
         await expect(
-          dialog.getByRole("textbox", { name: / name/i }),
+          dialog.getByRole("textbox", { name: field }),
         ).toBeFocused();
-        await scanContrast(page, '[role="dialog"]');
+        await auditVisual(page, info, visual, surface, { fullPage: false });
       });
     }
   });

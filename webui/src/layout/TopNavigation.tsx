@@ -49,7 +49,7 @@ export function TopNavigation({
           OBSR
         </Link>
         {user?.is_admin === true && (
-          <DropdownMenu modal={false}>
+          <DropdownMenu>
             <DropdownMenuTrigger
               aria-label="Site Admin"
               render={<Button className="shell-admin" variant="ghost" />}
@@ -72,7 +72,7 @@ export function TopNavigation({
         )}
         <span className="shell-top-spacer" />
         {user ? (
-          <DropdownMenu modal={false}>
+          <DropdownMenu>
             <DropdownMenuTrigger
               render={<Button className="shell-account" variant="outline" />}
             >

@@ -89,7 +89,7 @@ test("paints the saved theme before the application module loads", async ({
   }, themeKey);
 
   // The production app and its chunks are under /assets; the classic theme
-  // bootstrap is served separately and can still apply the saved preference.
+  // initializer is served separately and can still apply the saved preference.
   const assets = "**/assets/*.js";
   let releaseApplication!: () => void;
   const application = new Promise<void>((resolve) => {
@@ -272,6 +272,26 @@ test("supports keyboard focus and disables theme menu transitions for reduced mo
   await page.keyboard.press("Escape");
   await expect(menu).toBeHidden();
   await expect(trigger).toBeFocused();
+});
+
+test("loads the production Inter font from the application origin", async ({
+  page,
+}) => {
+  const font = page.waitForResponse(
+    (response) => response.request().resourceType() === "font",
+  );
+  await page.goto("/");
+  const response = await font;
+  expect(response.ok()).toBe(true);
+  const url = new URL(response.url());
+  expect(url.origin).toBe(new URL(page.url()).origin);
+  expect(url.pathname).toMatch(/^\/assets\/inter-.*\.woff2$/);
+  expect(
+    await page.evaluate(async () => {
+      const faces = await document.fonts.load('400 16px "Inter Variable"');
+      return faces.some((face) => face.status === "loaded");
+    }),
+  ).toBe(true);
 });
 
 for (const [width, height] of [

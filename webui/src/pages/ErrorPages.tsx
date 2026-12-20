@@ -1,14 +1,17 @@
 import { Link, useRouter } from "@tanstack/react-router";
 import { ProblemError } from "../api/problem";
 import type { ErrorComponentProps } from "@tanstack/react-router";
+import { Button, buttonVariants } from "../components/ui/button";
 import { PageHeading } from "./PageHeading";
 
 export function NotFoundPage() {
   return (
     <>
       <PageHeading title="Page Not Found" />
-      <p>This page doesn’t exist or may have moved.</p>
-      <Link className="btn btn-secondary" to="/">
+      <p className="tw:text-muted-foreground">
+        This page doesn’t exist or may have moved.
+      </p>
+      <Link className={buttonVariants({ variant: "secondary" })} to="/">
         Return Home
       </Link>
     </>
@@ -23,17 +26,21 @@ export function RouteErrorPage({ error, reset }: ErrorComponentProps) {
       return (
         <>
           <PageHeading title="Access denied" />
-          <p>You do not have access to this resource.</p>
+          <p className="tw:text-muted-foreground">
+            You do not have access to this resource.
+          </p>
         </>
       );
   }
   return (
     <>
       <PageHeading title="Could Not Load This Page" />
-      <p>Try again, or return to the home page.</p>
-      <div className="page-actions">
-        <button
-          className="btn btn-secondary"
+      <p className="tw:text-muted-foreground">
+        Try again, or return to the home page.
+      </p>
+      <div className="tw:flex tw:flex-wrap tw:items-center tw:gap-3">
+        <Button
+          variant="secondary"
           type="button"
           onClick={() => {
             reset();
@@ -41,8 +48,10 @@ export function RouteErrorPage({ error, reset }: ErrorComponentProps) {
           }}
         >
           Try Again
-        </button>
-        <Link to="/">Return Home</Link>
+        </Button>
+        <Link className={buttonVariants({ variant: "outline" })} to="/">
+          Return Home
+        </Link>
       </div>
     </>
   );
@@ -50,18 +59,16 @@ export function RouteErrorPage({ error, reset }: ErrorComponentProps) {
 
 export function RootErrorPage() {
   return (
-    <main className="legacy-ui">
-      <div className="container-xxl root-error">
-        <PageHeading title="Could Not Open OBSR" />
-        <p>Reload the page to try again.</p>
-        <button
-          className="btn btn-secondary"
-          type="button"
-          onClick={() => window.location.reload()}
-        >
-          Reload Page
-        </button>
-      </div>
+    <main className="shell-container tw:py-10">
+      <PageHeading title="Could Not Open OBSR" />
+      <p className="tw:text-muted-foreground">Reload the page to try again.</p>
+      <Button
+        variant="secondary"
+        type="button"
+        onClick={() => window.location.reload()}
+      >
+        Reload Page
+      </Button>
     </main>
   );
 }

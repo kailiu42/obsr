@@ -54,9 +54,7 @@ export function AppShell() {
                 retrySession={() => void session.refetch()}
               />
               <Breadcrumbs />
-              <div className="legacy-ui">
-                <Outlet />
-              </div>
+              <Outlet />
             </div>
           </main>
           <Footer login={user?.login} />

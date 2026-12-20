@@ -39,46 +39,48 @@ const replaceSelectedText = EditorView.domEventHandlers({
 const theme = EditorView.theme({
   "&": {
     height: "clamp(15rem, 55vh, 52rem)",
-    border: "1px solid var(--core-editor-border, var(--bs-border-color))",
-    backgroundColor: "var(--core-editor-bg, var(--bs-body-bg))",
-    color: "var(--core-editor-fg, inherit)",
+    border: "1px solid var(--border)",
+    backgroundColor: "var(--background)",
+    color: "var(--foreground)",
   },
   "&.cm-focused": {
-    outline: "2px solid var(--focus-color)",
+    outline: "2px solid var(--focus)",
     outlineOffset: "2px",
   },
-  ".cm-scroller": { fontFamily: "var(--bs-font-monospace)", lineHeight: "1.5" },
-  ".cm-content": { caretColor: "var(--core-editor-fg, black)" },
+  ".cm-scroller": { fontFamily: "var(--font-mono)", lineHeight: "1.5" },
+  ".cm-content": { caretColor: "var(--foreground)" },
   ".cm-gutters": {
-    backgroundColor: "var(--core-editor-gutter-bg, #f8f9fa)",
-    color: "var(--core-editor-gutter-fg, #495057)",
-    borderColor: "var(--core-editor-border, #ddd)",
+    backgroundColor: "var(--muted)",
+    color: "var(--muted-text)",
+    borderColor: "var(--border)",
   },
   ".cm-panels": {
-    backgroundColor: "var(--core-editor-gutter-bg, #f5f5f5)",
-    color: "var(--core-editor-fg, black)",
+    backgroundColor: "var(--muted)",
+    color: "var(--foreground)",
   },
   ".cm-panels-top, .cm-panels-bottom": {
-    borderColor: "var(--core-editor-border, #ddd)",
+    borderColor: "var(--border)",
   },
   ".cm-textfield": {
-    backgroundColor: "var(--core-editor-bg, white)",
-    borderColor: "var(--core-editor-control-border, silver)",
+    backgroundColor: "var(--background)",
+    borderColor: "var(--focus)",
+    color: "var(--foreground)",
   },
   ".cm-button": {
-    backgroundImage:
-      "linear-gradient(var(--core-editor-bg, #eff1f5), var(--core-editor-gutter-bg, #d9d9df))",
-    borderColor: "var(--core-editor-control-border, #888)",
-    "&:active": {
-      backgroundImage:
-        "linear-gradient(var(--core-editor-gutter-bg, #b4b4b4), var(--core-editor-bg, #d0d3d6))",
-    },
+    background: "var(--background)",
+    borderColor: "var(--focus)",
+    color: "var(--foreground)",
+    "&:hover": { background: "var(--accent)" },
+  },
+  ".cm-textfield:focus-visible, .cm-button:focus-visible": {
+    outline: "2px solid var(--focus)",
+    outlineOffset: "2px",
   },
   ".cm-searchMatch": {
-    backgroundColor: "var(--core-editor-search-match, #ffff0054)",
+    backgroundColor: "light-dark(#fff2ba, #2b463f)",
   },
   ".cm-searchMatch.cm-searchMatch-selected": {
-    backgroundColor: "var(--core-editor-search-current, #ff6a0054)",
+    backgroundColor: "light-dark(#ffd6af, #49394b)",
   },
   ".cm-line": { paddingInline: "0.75rem" },
 });

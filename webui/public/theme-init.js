@@ -23,7 +23,6 @@
       preference === "dark" ||
       (preference === "system" && systemScheme.matches);
     root.classList.toggle("dark", dark);
-    root.dataset.bsTheme = dark ? "dark" : "light";
     colorScheme.content = preference === "system" ? "light dark" : preference;
   }
 

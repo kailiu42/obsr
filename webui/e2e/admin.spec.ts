@@ -192,16 +192,17 @@ test("worker monitor compares architectures and refreshes without exposing maske
   page,
 }) => {
   await mockSession(page, admin);
-  let refreshed = false;
+  let online = workers.workers.online;
   await page.route(workersPath, (route) =>
     route.fulfill({
-      json: refreshed
-        ? {
-            ...workers,
-            workers: { ...workers.workers, online: 13, available: 12 },
-            waiting: [{ arch: "x86_64", jobs: 12 }],
-          }
-        : workers,
+      json:
+        online !== workers.workers.online
+          ? {
+              ...workers,
+              workers: { ...workers.workers, online, available: 12 },
+              waiting: [{ arch: "x86_64", jobs: 12 }],
+            }
+          : workers,
     }),
   );
   await page.goto("/admin/workers");
@@ -275,9 +276,26 @@ test("worker monitor compares architectures and refreshes without exposing maske
     /^Dead\s*1$/,
     /^Away\s*0$/,
   ]);
-  refreshed = true;
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  online = 8;
   await refresh.press("Enter");
   await expect(waiting.getByRole("cell")).toHaveText(["12", "0"]);
+  const animatedDigit = counts
+    .filter({ hasText: "Online" })
+    .locator('[aria-hidden="true"]')
+    .getByText("8", { exact: true });
+  await expect
+    .poll(() =>
+      animatedDigit.evaluate((digit) => {
+        const glyph = digit.getBoundingClientRect();
+        const slot = digit.parentElement!.getBoundingClientRect();
+        return Math.abs(glyph.top - slot.top);
+      }),
+    )
+    .toBeLessThan(1);
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  online = 13;
+  await refresh.press("Enter");
   await expect(counts).toHaveText([
     /^Online\s*13$/,
     /^Building\s*2$/,

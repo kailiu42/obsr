@@ -153,25 +153,6 @@
   font-family: var(--font-mono);
 }
 
-/* Supply the source viewer palette only; Meta keeps CodeMirror's fallbacks. */
-.core-editor .source-editor {
+.source-editor {
   min-inline-size: 0;
-  color-scheme: inherit;
-  --core-editor-bg: var(--background);
-  --core-editor-fg: var(--foreground);
-  --core-editor-border: var(--border);
-  --core-editor-control-border: var(--focus);
-  --core-editor-gutter-bg: var(--muted);
-  --core-editor-gutter-fg: var(--muted-text);
-}
-
-.dark .core-editor .source-editor {
-  --core-editor-syntax-keyword: #d7b3f5;
-  --core-editor-syntax-name: #a6d4ff;
-  --core-editor-syntax-string: #98dec4;
-  --core-editor-syntax-literal: #f5c28e;
-  --core-editor-syntax-comment: #b5bfb8;
-  --core-editor-syntax-invalid: #ffa9a3;
-  --core-editor-search-match: #497c8052;
-  --core-editor-search-current: #7b587869;
 }
