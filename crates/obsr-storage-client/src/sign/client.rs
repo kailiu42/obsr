@@ -8,11 +8,13 @@ use tonic::{Request, Status};
 
 use crate::{ServiceToken, ServiceTokenError};
 
+use super::apk;
 use super::openpgp::{Detached, SigParams};
 use super::proto::sign_service_client::SignServiceClient;
 use super::proto::{
-    CreateKeyRequest, CreateKeyResponse, DeleteKeyRequest, DeleteKeyResponse, ExtendKeyRequest,
-    ExtendKeyResponse, PrepareSignatureRequest, SignDigestRequest, SignatureType,
+    ApkV2Purpose, CreateKeyRequest, CreateKeyResponse, DeleteKeyRequest, DeleteKeyResponse,
+    ExtendKeyRequest, ExtendKeyResponse, PrepareSignatureRequest, SignApkV2DigestRequest,
+    SignDigestRequest, SignatureType,
 };
 
 /// Mount path for the service-account token projected for the signer audience.
@@ -71,6 +73,40 @@ impl SignClient {
             .await?
             .into_inner();
         Detached::from_prepared(kind, response)
+    }
+
+    /// Signs the SHA-256 digest of an original APK v2 compressed control or index member.
+    ///
+    /// The service checks that `key` still belongs to the project's effective signing identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns a gRPC error on refusal or transport failure, or if the signature fails verification.
+    pub async fn sign_apk_v2_digest(
+        &self,
+        project: &str,
+        key: &Detached<SigParams>,
+        purpose: ApkV2Purpose,
+        sha256: [u8; 32],
+    ) -> Result<Vec<u8>, Status> {
+        let request = self
+            .authenticated(SignApkV2DigestRequest {
+                project: project.to_owned(),
+                key_id: key.key_id(),
+                fingerprint: key.fingerprint().to_owned(),
+                purpose: purpose.into(),
+                sha256: sha256.to_vec(),
+            })
+            .await?;
+        let signature = self
+            .rpc
+            .clone()
+            .sign_apk_v2_digest(request)
+            .await?
+            .into_inner()
+            .signature;
+        apk::verify_signature(apk::rsa_key(key.public_key())?, &sha256, &signature)?;
+        Ok(signature)
     }
 
     /// Generates a project signing key, replacing any current key owned by the project.

@@ -6,6 +6,7 @@ package obsr.sign.v1;
 service SignService {
   rpc PrepareSignature(PrepareSignatureRequest) returns (PrepareSignatureResponse);
   rpc SignDigest(SignDigestRequest) returns (SignDigestResponse);
+  rpc SignApkV2Digest(SignApkV2DigestRequest) returns (SignApkV2DigestResponse);
   rpc CreateKey(CreateKeyRequest) returns (CreateKeyResponse);
   rpc ExtendKey(ExtendKeyRequest) returns (ExtendKeyResponse);
   // Retires only the project's own key. The global key cannot be deleted.
@@ -53,6 +54,24 @@ message SignDigestRequest {
 
 message SignDigestResponse {
   bytes signature = 1;  // Raw, unsigned big-endian RSA signature, without MPI framing.
+}
+
+enum ApkV2Purpose {
+  APK_V2_PURPOSE_UNSPECIFIED = 0;
+  APK_V2_PURPOSE_PACKAGE = 1;
+  APK_V2_PURPOSE_INDEX = 2;
+}
+
+message SignApkV2DigestRequest {
+  string project = 1;
+  int64 key_id = 2;  // The prepared key must still be effective for this project.
+  string fingerprint = 3;  // Ungrouped hexadecimal OpenPGP v4 fingerprint.
+  ApkV2Purpose purpose = 4;
+  bytes sha256 = 5;  // SHA-256 of the original compressed APK control or index member.
+}
+
+message SignApkV2DigestResponse {
+  bytes signature = 1;  // RSA PKCS#1 v1.5 SHA-256 signature, exactly the modulus width.
 }
 
 message CreateKeyRequest {

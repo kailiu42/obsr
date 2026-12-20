@@ -2,16 +2,121 @@
 
 use std::io::{self, Read};
 
+use flate2::bufread::GzDecoder;
 use obsr_storage_client::sign::PublicKeyInfo;
+use obsr_storage_client::sign::apk::ApkPublicKey;
 use obsr_storage_client::sign::openpgp::{verify_armored_detached, verify_binary_detached};
-use obsr_storage_client::sign::proto::SignatureType;
+use obsr_storage_client::sign::proto::{ApkV2Purpose, SignatureType};
 use obsr_storage_client::sign::testing::{Fault, TestSigner};
 use pgp::composed::{CleartextSignedMessage, Deserializable as _, DetachedSignature};
 use pgp::crypto::hash::HashAlgorithm;
 use pgp::types::KeyDetails as _;
+use rsa::pkcs8::DecodePublicKey as _;
+use rsa::traits::PublicKeyParts as _;
+use rsa::{Pkcs1v15Sign, RsaPublicKey};
+use sha2::{Digest as _, Sha256};
 use tonic::Code;
 
 const CREATED: u32 = 1_700_000_300;
+
+#[tokio::test]
+async fn apk_v2_signs_the_precomputed_digest_and_exports_a_truncated_signature_member() {
+    let signer = TestSigner::new().await.expect("start test signer");
+    let client = signer.client();
+    let prepared = client
+        .prepare("Example", SignatureType::Binary, Some(CREATED))
+        .await
+        .expect("resolve signing key");
+    let fingerprint = prepared.fingerprint();
+    let key = ApkPublicKey::from_armored(prepared.armored_public_key(), fingerprint)
+        .expect("derive APK signing identity");
+    assert_eq!(key.key_name(), "signer@example.invalid-6553f100.rsa.pub");
+    let pem = key.to_pem().expect("export SPKI PEM");
+    let rsa = RsaPublicKey::from_public_key_pem(&pem).expect("parse SPKI PEM independently");
+    let digest = Sha256::digest(b"compressed member").into();
+    let signature = client
+        .sign_apk_v2_digest("Example", &prepared, ApkV2Purpose::Package, digest)
+        .await
+        .expect("sign package digest");
+    assert_eq!(signature.len(), rsa.size());
+    rsa.verify(
+        Pkcs1v15Sign::new::<rsa::sha2::Sha256>(),
+        &digest,
+        &signature,
+    )
+    .expect("verify the original digest with the exported key");
+    key.verify(&digest, &signature)
+        .expect("verify raw signature");
+    assert!(key.verify(&[0; 32], &signature).is_err());
+    assert!(key.verify(&digest, &signature[1..]).is_err());
+    assert!(ApkPublicKey::from_armored(prepared.armored_public_key(), "0000").is_err());
+
+    let index_signature = client
+        .sign_apk_v2_digest("Example", &prepared, ApkV2Purpose::Index, digest)
+        .await
+        .expect("sign index digest");
+    let mut member = key.signature_member(&signature).expect("encode APK member");
+    assert_eq!(
+        member,
+        key.signature_member(&index_signature)
+            .expect("encode retry"),
+    );
+    member.extend_from_slice(b"next member");
+    let mut gzip = GzDecoder::new(member.as_slice());
+    let mut uncompressed = Vec::new();
+    gzip.read_to_end(&mut uncompressed)
+        .expect("decode one member");
+    assert_eq!(gzip.into_inner(), b"next member");
+    assert_eq!(uncompressed.len(), 1024, "no tar end-of-archive blocks");
+    assert_eq!(&uncompressed[257..265], b"ustar\x0000");
+    assert!(
+        uncompressed[512 + signature.len()..]
+            .iter()
+            .all(|&b| b == 0)
+    );
+    let mut tar = tar::Archive::new(uncompressed.as_slice());
+    let mut entries = tar.entries().expect("parse tar member");
+    let mut entry = entries.next().expect("one entry").expect("valid entry");
+    assert_eq!(
+        entry.path_bytes().as_ref(),
+        b".SIGN.RSA256.signer@example.invalid-6553f100.rsa.pub",
+    );
+    assert!(entry.header().entry_type().is_file());
+    let mut actual_signature = Vec::new();
+    entry
+        .read_to_end(&mut actual_signature)
+        .expect("read signature");
+    assert_eq!(actual_signature, signature);
+}
+
+#[tokio::test]
+async fn apk_v2_rejects_unsigned_purpose_stale_keys_and_unverifiable_signer_responses() {
+    let signer = TestSigner::new().await.expect("start test signer");
+    let client = signer.client();
+    let prepared = client
+        .prepare("Example", SignatureType::Binary, None)
+        .await
+        .expect("resolve signing key");
+    let digest = [1; 32];
+    let unspecified = client
+        .sign_apk_v2_digest("Example", &prepared, ApkV2Purpose::Unspecified, digest)
+        .await
+        .expect_err("reject unspecified purpose");
+    assert_eq!(unspecified.code(), Code::InvalidArgument);
+
+    for (fault, code) in [
+        (Fault::MissingKey, Code::FailedPrecondition),
+        (Fault::BackendError, Code::Internal),
+        (Fault::BadSignature, Code::DataLoss),
+    ] {
+        signer.set_fault(fault);
+        let error = client
+            .sign_apk_v2_digest("Example", &prepared, ApkV2Purpose::Package, digest)
+            .await
+            .expect_err("reject unsafe signing result");
+        assert_eq!(error.code(), code, "fault {fault:?}");
+    }
+}
 
 struct Chunks<'data> {
     data: &'data [u8],

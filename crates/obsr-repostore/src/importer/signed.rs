@@ -7,11 +7,13 @@ use obsr_db::build::binaries::BinaryFile;
 use obsr_db::build::jobs::{BuildImport, ResultFile};
 use obsr_db::build::{BuildError, describe_target};
 use obsr_db::sign::{
-    PgSigningKeys, PublicSigningKey, SignedFile, SignedFormat, SigningKeyRepository as _,
+    PgSigningKeys, PublicSigningKey, SignedFile, SignedFormat, SignedOutputs,
+    SigningKeyRepository as _,
 };
 use obsr_filestore::layout::RepoLayout;
 use obsr_filestore::{ObjectReader, Volume, VolumePath};
 use obsr_proto::dataplane::validate_result_name;
+use obsr_storage_client::sign::apk::ApkPublicKey;
 use obsr_storage_client::sign::openpgp::verify_binary_detached;
 use sha2::{Digest as _, Sha256};
 use sqlx::PgTransaction;
@@ -19,8 +21,11 @@ use time::OffsetDateTime;
 use tonic::Code;
 
 use crate::headers::{binary_suffix, lower_hex};
+use crate::signing::apk::{self, Apk};
 
-use super::extract::{InvalidResult, basename, binary, catalogued, checked_file, stage_file};
+use super::extract::{
+    InvalidResult, basename, binary, catalogued, checked_file, sealed_file, stage_file,
+};
 use super::journal::read_prefix;
 
 // A single RSA OpenPGP packet takes far less space; never buffer an unbounded sidecar.
@@ -58,10 +63,16 @@ pub(super) async fn stage(
             BuildError::InvalidSignedOutputs(reason) => InvalidResult(reason).into(),
             error => anyhow::Error::new(error),
         })?;
-    if outputs.format == SignedFormat::Apk {
-        // The DB contract requires an exact same-name replacement. Until APK
-        // v2 verification exists, neither the replacement nor the original is trusted.
-        return Err(InvalidResult("APK v2 replacement verification is not supported").into());
+    // The DB validates all APK and Arch mappings, but RPM and Debian inputs
+    // have no per-package winning output and are not covered by that check.
+    if outputs.format == SignedFormat::Apk
+        && originals.keys().any(|name| {
+            matches!(binary_suffix(name), Some((_, "rpm" | "deb")))
+                || name.ends_with(".ddeb")
+                || name.ends_with(".dsc")
+        })
+    {
+        return Err(InvalidResult("mixed package formats in the worker manifest").into());
     }
 
     let target = describe_target(tx, &import.target)
@@ -83,6 +94,10 @@ pub(super) async fn stage(
         .ok_or(InvalidResult(
             "winning signature does not use the active project key",
         ))?;
+
+    if outputs.format == SignedFormat::Apk {
+        return stage_apk(volume, view, import, originals, outputs, &key).await;
+    }
 
     let key = Arc::new(key);
     let mut files = Vec::with_capacity(originals.len() + outputs.files.len());
@@ -144,6 +159,104 @@ pub(super) async fn stage(
         )?);
     }
     Ok(files)
+}
+
+async fn stage_apk(
+    volume: &Volume,
+    view: &VolumePath,
+    import: &BuildImport,
+    originals: &BTreeMap<&str, &ResultFile>,
+    outputs: &SignedOutputs,
+    key: &PublicSigningKey,
+) -> Result<Vec<BinaryFile>> {
+    let key = Arc::new(
+        ApkPublicKey::from_armored(&key.public_key, &key.fingerprint)
+            .map_err(|_| InvalidResult("invalid active project key for APK"))?,
+    );
+    let mut files = Vec::with_capacity(outputs.files.len());
+    for signed in &outputs.files {
+        let name = basename(&signed.name);
+        let original = originals
+            .get(name)
+            .ok_or(InvalidResult("missing signed source"))?;
+        if !catalogued(name) {
+            return Err(InvalidResult("invalid signed output name").into());
+        }
+        let source_path = sealed_file(import.job, &original.name)?;
+        let source = volume
+            .open_object(&source_path)
+            .await
+            .map_err(checked_file)?;
+        if source.len() != original.size {
+            return Err(InvalidResult("signed source size differs from worker manifest").into());
+        }
+
+        // The original never enters the package view. Stage only the exact
+        // winning replacement, then verify the inode the view will publish.
+        let input = RepoLayout::signed_file(
+            import.job.id,
+            import.job.attempt,
+            outputs.sign_attempt,
+            &signed.name,
+        )
+        .map_err(checked_file)?;
+        let dest = view.join(name).map_err(checked_file)?;
+        volume
+            .link_replace(&input, &dest)
+            .await
+            .map_err(checked_file)?;
+        let winner = volume.open_object(&dest).await.map_err(checked_file)?;
+        if winner.len() != signed.size {
+            return Err(InvalidResult("signed APK size differs from winning manifest").into());
+        }
+        let mtime = winner.mtime().into();
+        let source_sha256 = original.sha256.clone();
+        let winner_sha256 = signed.sha256.clone();
+        let key = Arc::clone(&key);
+        let winner_sha256 = tokio::task::spawn_blocking(move || {
+            let original = inspect_apk(source, "invalid sealed APK")?;
+            if source_sha256.as_str() != lower_hex(&original.sha256) {
+                return Err(
+                    InvalidResult("signed source digest differs from worker manifest").into(),
+                );
+            }
+            let winner = inspect_apk(winner, "invalid winning APK")?;
+            if winner_sha256.as_str() != lower_hex(&winner.sha256) {
+                return Err(
+                    InvalidResult("signed APK digest differs from winning manifest").into(),
+                );
+            }
+            if !winner.same_payload(&original) {
+                return Err(InvalidResult("signed APK changed its control or data member").into());
+            }
+            winner
+                .verify(&key)
+                .map_err(|_| InvalidResult("invalid winning APK signature"))?;
+            Ok::<_, anyhow::Error>(winner_sha256)
+        })
+        .await??;
+        files.push(binary(import.job, name, winner_sha256, signed.size, mtime)?);
+    }
+    Ok(files)
+}
+
+fn inspect_apk(object: ObjectReader, reason: &'static str) -> Result<Apk> {
+    let size = object.len();
+    // Also expose one byte beyond the recorded bound so a length change
+    // cannot turn a trailing byte into an apparent EOF.
+    let apk =
+        apk::inspect(object.into_file().take(size.saturating_add(1))).map_err(
+            |error| match error.kind() {
+                io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => {
+                    anyhow::Error::new(error).context(InvalidResult(reason))
+                }
+                _ => anyhow::Error::new(error),
+            },
+        )?;
+    if apk.size != size {
+        return Err(InvalidResult("APK length differs from its recorded size").into());
+    }
+    Ok(apk)
 }
 
 async fn read_signature(object: ObjectReader, signed: &SignedFile) -> Result<Vec<u8>> {

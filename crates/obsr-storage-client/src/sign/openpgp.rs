@@ -52,6 +52,7 @@ struct Key {
     fingerprint: String,
     created: u32,
     public: SignedPublicKey,
+    armored: String,
 }
 
 /// Validated parameters returned by the signer, ready to digest content.
@@ -110,6 +111,12 @@ impl<S> Detached<S> {
 }
 
 impl Detached<SigParams> {
+    /// Borrows the original ASCII-armored public certificate from the signer.
+    #[must_use]
+    pub fn armored_public_key(&self) -> &str {
+        &self.key.armored
+    }
+
     pub(super) fn from_prepared(
         kind: proto::SignatureType,
         response: proto::PrepareSignatureResponse,
@@ -155,6 +162,7 @@ impl Detached<SigParams> {
                 fingerprint: response.fingerprint,
                 created: response.created,
                 public,
+                armored: response.public_key,
             }),
             state: SigParams(config),
         })

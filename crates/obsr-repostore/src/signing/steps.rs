@@ -8,12 +8,13 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use futures_util::TryStreamExt as _;
+use obsr_buildrecipe::prjconf;
 use obsr_db::build::jobs::{BuildJobRepository as _, BuildJobState, PgBuildJobs};
 use obsr_db::dispatch::DispatchQueue as _;
 use obsr_db::lease::Claim;
 use obsr_db::sign::{
     PgSignTaskQueue, SignCompletion, SignDeferral, SignDeferred, SignOutcome, SignTask,
-    SignTaskError,
+    SignTaskError, SignedFormat,
 };
 use obsr_filestore::layout::RepoLayout;
 use obsr_filestore::{ObjectInfo, ObjectWriter, StoreError, Volume, VolumePath};
@@ -37,13 +38,15 @@ use crate::{Repostore, RepostoreHandle};
 use super::breaker::Observation;
 pub use super::outputs::{WrittenOutputs, complete_with_outputs, write_arch_outputs};
 use super::rpm::{self, RpmFile};
-use super::select::{self, Artifact};
+use super::select::{self, Artifact, Batch};
 
+#[cfg(any(test, feature = "mbt"))]
+pub use super::outputs::write_apk_outputs;
 const LEASE: Duration = Duration::from_secs(60);
 const REAP_LIMIT: u32 = 100;
 const FUTURE_TOLERANCE: u32 = 5 * 60;
 // Batch the payload transfer so a large RPM doesn't require two blocking tasks per 4 KiB.
-const COPY_CHUNK_BYTES: usize = 256 * 1024;
+pub(super) const COPY_CHUNK_BYTES: usize = 256 * 1024;
 
 /// How a signing failure affects the claim and its retry budget.
 #[derive(Debug, thiserror::Error)]
@@ -271,9 +274,9 @@ pub async fn load(
     let Some(inputs) = inputs else {
         return Ok(None);
     };
-    if !matches!(select::batch(&inputs.files)?, select::Batch::Embedded) {
+    if !matches!(inputs.batch, Batch::Embedded) {
         return Err(StepError::permanent(
-            "Arch packages require detached signing outputs",
+            "non-RPM packages require private signing outputs",
         ));
     }
     load_rpm(
@@ -300,6 +303,7 @@ pub(super) async fn load_rpm(
         project,
         build_time,
         files,
+        ..
     } = inputs;
     let key = prepare_observed(client, &project, None, observation).await?;
     Ok(Task {
@@ -334,6 +338,7 @@ pub(super) struct SealedInputs {
     pub(super) project: ProjectName,
     pub(super) build_time: Option<u64>,
     pub(super) files: Vec<CommitFile>,
+    pub(super) batch: Batch,
 }
 
 // The caller holds the attempt's read lock while observing the job and its seal.
@@ -379,10 +384,40 @@ pub(super) async fn sealed_inputs(
             "invalid filename in the sealed manifest",
         ));
     }
+    let batch = select::batch(&manifest.files)?;
+    // The Worker controls the result names, not the scheduler's pinned build
+    // config. A repository publication checkpoint can lag the first build.
+    let apk_batch = matches!(
+        batch,
+        Batch::Private {
+            format: SignedFormat::Apk,
+            ..
+        }
+    );
+    let config = build_info
+        .config
+        .as_ref()
+        .map(|text| prjconf::read_config(inputs.target.arch.as_str().as_bytes(), text.as_bytes()));
+    let explicit_apk = config.as_ref().is_some_and(|config| {
+        config.parse_error.is_none()
+            && config.recipe_type.as_slice() == b"apk"
+            && config.binarytype.as_slice() == b"apk"
+            && matches!(config.repotype.as_slice(), [value] if value.as_slice() == b"apk")
+    });
+    match (apk_batch, explicit_apk) {
+        (true, false) => {
+            return Err(StepError::permanent(
+                "APK signing requires explicit Repotype: apk in the scheduled build config",
+            ));
+        }
+        (false, true) => return Err(StepError::permanent("an APK job must submit APK packages")),
+        _ => {}
+    }
     Ok(Some(SealedInputs {
         project: inputs.prpa.project().clone(),
         build_time: build_info.buildtime,
         files: manifest.files,
+        batch,
     }))
 }
 

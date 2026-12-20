@@ -26,6 +26,9 @@ pub(crate) async fn sign_transfer(
         match select::signing_input(file.filename.as_str())? {
             Artifact::Rpm => rpm_count += 1,
             Artifact::Arch => arch_count += 1,
+            // A transfer does not carry the scheduled APK build config or the
+            // APK winning-output contract. Never pass an embedded signature through.
+            Artifact::Apk => return Err(TransferError::InvalidInput.into()),
             _ => {}
         }
     }

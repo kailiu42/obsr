@@ -14,10 +14,11 @@ use obsr_db::{
     testing::TestDb,
 };
 use obsr_signer::{GlobalKeyMode, Signer, SignerSetupError};
+use obsr_storage_client::sign::apk::ApkPublicKey;
 use obsr_storage_client::sign::proto::{
-    CreateKeyRequest, CreateKeyResponse, DeleteKeyRequest, DeleteKeyResponse, ExtendKeyRequest,
-    HashAlgorithm, PrepareSignatureRequest, PrepareSignatureResponse, SignDigestRequest,
-    SignatureType, sign_service_server::SignService,
+    ApkV2Purpose, CreateKeyRequest, CreateKeyResponse, DeleteKeyRequest, DeleteKeyResponse,
+    ExtendKeyRequest, HashAlgorithm, PrepareSignatureRequest, PrepareSignatureResponse,
+    SignApkV2DigestRequest, SignDigestRequest, SignatureType, sign_service_server::SignService,
 };
 use pgp::{
     composed::{KeyType, SecretKeyParamsBuilder},
@@ -120,6 +121,91 @@ async fn project_signatures_inherit_extend_and_fail_closed_after_rotation() {
             .len(),
         4096 / 8
     );
+    let apk = apk_request(CHILD, sign.key_id, &sign.fingerprint);
+    let public = ApkPublicKey::from_armored(&inherited.public_key, &sign.fingerprint)
+        .expect("inherited certificate can sign APK v2");
+    for purpose in [ApkV2Purpose::Package, ApkV2Purpose::Index] {
+        let signature = sign_apk(
+            &signer,
+            SignApkV2DigestRequest {
+                purpose: purpose.into(),
+                ..apk.clone()
+            },
+        )
+        .await
+        .expect("inherited APK v2 signature");
+        public
+            .verify(&[3; 32], &signature)
+            .expect("verify the fixed-width signature against the original digest");
+    }
+    assert_eq!(
+        sign_apk(&wrong_kek, apk.clone())
+            .await
+            .expect_err("APK signing must unwrap keys with the configured KEK")
+            .code(),
+        Code::Internal
+    );
+    for (project, code) in [
+        ("", Code::InvalidArgument),
+        ("Signing:Missing", Code::NotFound),
+        (UNKEYED, Code::FailedPrecondition),
+    ] {
+        assert_eq!(
+            sign_apk(
+                &signer,
+                SignApkV2DigestRequest {
+                    project: project.into(),
+                    ..apk.clone()
+                },
+            )
+            .await
+            .expect_err("a request must name an existing project covered by the key")
+            .code(),
+            code,
+            "project {project:?}"
+        );
+    }
+    assert_eq!(
+        sign_apk(
+            &signer,
+            SignApkV2DigestRequest {
+                fingerprint: "0".repeat(40),
+                ..apk.clone()
+            },
+        )
+        .await
+        .expect_err("a matching key ID does not authorize a different fingerprint")
+        .code(),
+        Code::FailedPrecondition
+    );
+    for purpose in [ApkV2Purpose::Unspecified.into(), i32::MAX] {
+        assert_eq!(
+            sign_apk(
+                &signer,
+                SignApkV2DigestRequest {
+                    purpose,
+                    ..apk.clone()
+                },
+            )
+            .await
+            .expect_err("unsupported APK purpose")
+            .code(),
+            Code::InvalidArgument
+        );
+    }
+    assert_eq!(
+        sign_apk(
+            &signer,
+            SignApkV2DigestRequest {
+                sha256: vec![3; 31],
+                ..apk.clone()
+            },
+        )
+        .await
+        .expect_err("APK digests must be 32 bytes")
+        .code(),
+        Code::InvalidArgument
+    );
     assert_eq!(
         wrong_kek
             .sign_digest(Request::new(sign.clone()))
@@ -165,6 +251,13 @@ async fn project_signatures_inherit_extend_and_fail_closed_after_rotation() {
     let replacement = create(&signer, PROJECT, None).await;
     assert_ne!(replacement.fingerprint, sign.fingerprint);
     assert_eq!(
+        sign_apk(&signer, apk)
+            .await
+            .expect_err("rotation invalidates previously prepared APK requests")
+            .code(),
+        Code::FailedPrecondition
+    );
+    assert_eq!(
         signer
             .sign_digest(Request::new(sign))
             .await
@@ -204,6 +297,27 @@ async fn project_signatures_inherit_extend_and_fail_closed_after_rotation() {
         !wrong_kek.is_ready().await,
         "global key requires the other KEK"
     );
+    let global_apk = apk_request(UNKEYED, global.id, &global.fingerprint);
+    let signature = sign_apk(&signer, global_apk.clone())
+        .await
+        .expect("sign using the global fallback and warm the cache");
+    ApkPublicKey::from_armored(&global.public_key, &global.fingerprint)
+        .expect("global APK key")
+        .verify(&[3; 32], &signature)
+        .expect("verify the signature under the global key");
+    assert_eq!(
+        sign_apk(
+            &signer,
+            SignApkV2DigestRequest {
+                project: CHILD.into(),
+                ..global_apk.clone()
+            },
+        )
+        .await
+        .expect_err("global key cannot override a more specific active key")
+        .code(),
+        Code::FailedPrecondition
+    );
 
     let mut tx = db.pool().begin().await.expect("expire global key");
     PgSigningKeys
@@ -216,6 +330,13 @@ async fn project_signatures_inherit_extend_and_fail_closed_after_rotation() {
         .await
         .expect("set a past expiry");
     tx.commit().await.expect("commit expiration");
+    assert_eq!(
+        sign_apk(&signer, global_apk)
+            .await
+            .expect_err("an expired APK key cannot sign even with a warm cache")
+            .code(),
+        Code::FailedPrecondition
+    );
     assert_eq!(
         prepare(&signer, UNKEYED, None)
             .await
@@ -252,13 +373,25 @@ async fn deleting_a_project_key_falls_back_on_every_replica_and_is_idempotent() 
         .await
         .expect("install global key");
     let parent = create(&a, PROJECT, None).await;
+    let inherited_apk = apk_request(CHILD, parent.key_id, &parent.fingerprint);
+    sign_apk(&b, inherited_apk.clone())
+        .await
+        .expect("replica signs for the child with the parent key");
     let child = create(&a, CHILD, None).await;
+    assert_eq!(
+        sign_apk(&b, inherited_apk)
+            .await
+            .expect_err("a child key supersedes the still-active parent key")
+            .code(),
+        Code::FailedPrecondition
+    );
     let old_request = SignDigestRequest {
         key_id: child.key_id,
         fingerprint: child.fingerprint,
         hash: HashAlgorithm::Sha256.into(),
         digest: vec![7; 32],
     };
+    let old_apk = apk_request(CHILD, old_request.key_id, &old_request.fingerprint);
     for (name, signer) in replicas {
         let signature = signer
             .sign_digest(Request::new(old_request.clone()))
@@ -295,6 +428,14 @@ async fn deleting_a_project_key_falls_back_on_every_replica_and_is_idempotent() 
     }
     for (name, signer) in replicas {
         assert_eq!(
+            sign_apk(signer, old_apk.clone())
+                .await
+                .expect_err("retired APK key cannot sign even with a warm cache")
+                .code(),
+            Code::FailedPrecondition,
+            "replica {name}: old APK request"
+        );
+        assert_eq!(
             signer
                 .sign_digest(Request::new(old_request.clone()))
                 .await
@@ -311,6 +452,14 @@ async fn deleting_a_project_key_falls_back_on_every_replica_and_is_idempotent() 
             "replica {name}: parent key"
         );
         assert_eq!(inherited.fingerprint, parent.fingerprint, "replica {name}");
+        let inherited_apk = apk_request(CHILD, inherited.key_id, &inherited.fingerprint);
+        let signature = sign_apk(signer, inherited_apk)
+            .await
+            .expect("APK signing falls back to the newly effective key");
+        ApkPublicKey::from_armored(&inherited.public_key, &inherited.fingerprint)
+            .expect("parent APK key")
+            .verify(&[3; 32], &signature)
+            .expect("verify the signature with the new effective key");
         let signature = signer
             .sign_digest(Request::new(SignDigestRequest {
                 key_id: inherited.key_id,
@@ -344,6 +493,17 @@ async fn deleting_a_project_key_falls_back_on_every_replica_and_is_idempotent() 
         .expect("delete reports the retired parent key");
     assert_eq!(retired_parent.key_id, parent.key_id);
     for (name, signer) in replicas {
+        assert_eq!(
+            sign_apk(
+                signer,
+                apk_request(CHILD, parent.key_id, &parent.fingerprint)
+            )
+            .await
+            .expect_err("APK signing rejects the cached, retired parent key")
+            .code(),
+            Code::FailedPrecondition,
+            "replica {name}: retired parent APK key"
+        );
         let inherited = prepare(signer, CHILD, None)
             .await
             .expect("resolve global key after deleting parent key");
@@ -384,7 +544,7 @@ async fn deleting_a_project_key_falls_back_on_every_replica_and_is_idempotent() 
 #[tokio::test]
 async fn imports_plain_and_passphrase_protected_global_keys_from_files() {
     const CREATED: u32 = 1_700_000_000;
-    const USER_ID: &str = "Imported key <signer@example.test>";
+    const USER_ID: &str = "Imported key without an email address";
     const PASSPHRASE: &str = "fixture passphrase ";
     let mut rng = StdRng::seed_from_u64(1_600_000_000);
     let mut fixture = SecretKeyParamsBuilder::default()
@@ -401,6 +561,7 @@ async fn imports_plain_and_passphrase_protected_global_keys_from_files() {
     let fingerprint = hex::encode_upper(fixture.fingerprint().as_bytes());
 
     let test = TestDb::start().await;
+    seed_projects(test.db()).await;
     let dir = tempfile::tempdir().expect("temporary signer config");
     let signer = load_signer(test.db(), dir.path(), "import", &[3; 32]);
     let plain_path = dir.path().join("plain.asc");
@@ -466,11 +627,18 @@ async fn imports_plain_and_passphrase_protected_global_keys_from_files() {
         .expect("decrypt and install passphrase-protected key");
     assert_ne!(encrypted.id, plain.id);
     assert_eq!(encrypted.fingerprint, fingerprint);
+    assert_eq!(
+        sign_apk(&signer, apk_request(PROJECT, plain.id, &fingerprint))
+            .await
+            .expect_err("matching fingerprint cannot authorize a retired record ID")
+            .code(),
+        Code::FailedPrecondition
+    );
     let digest = [7; 32];
     let signature = signer
         .sign_digest(Request::new(SignDigestRequest {
             key_id: encrypted.id,
-            fingerprint,
+            fingerprint: fingerprint.clone(),
             hash: HashAlgorithm::Sha256.into(),
             digest: digest.to_vec(),
         }))
@@ -487,6 +655,13 @@ async fn imports_plain_and_passphrase_protected_global_keys_from_files() {
             &SignatureBytes::Mpis(vec![Mpi::from_slice(&signature)]),
         )
         .expect("verify signature under the original OpenPGP key");
+    assert_eq!(
+        sign_apk(&signer, apk_request(PROJECT, encrypted.id, &fingerprint))
+            .await
+            .expect_err("an OpenPGP-valid UID without an email cannot name an APK signature")
+            .code(),
+        Code::DataLoss
+    );
 }
 
 fn settings(dir: &Path, name: &str, kek: &[u8]) -> SignerConfig {
@@ -586,6 +761,23 @@ async fn delete(signer: &Signer, project: &str) -> Result<DeleteKeyResponse, Sta
         }))
         .await
         .map(tonic::Response::into_inner)
+}
+
+fn apk_request(project: &str, key_id: i64, fingerprint: &str) -> SignApkV2DigestRequest {
+    SignApkV2DigestRequest {
+        project: project.into(),
+        key_id,
+        fingerprint: fingerprint.into(),
+        purpose: ApkV2Purpose::Package.into(),
+        sha256: vec![3; 32],
+    }
+}
+
+async fn sign_apk(signer: &Signer, request: SignApkV2DigestRequest) -> Result<Vec<u8>, Status> {
+    signer
+        .sign_apk_v2_digest(Request::new(request))
+        .await
+        .map(|response| response.into_inner().signature)
 }
 
 async fn prepare(

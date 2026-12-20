@@ -1,11 +1,17 @@
 use pgp::composed::{Deserializable as _, SignedPublicKey};
 use pgp::crypto::hash::HashAlgorithm;
-use pgp::packet::{SignatureConfig, SignatureType as PgpSignatureType, Subpacket, SubpacketData};
-use pgp::types::{ExpirationDuration, KeyDetails as _, Password, Tag, Timestamp};
+use pgp::packet::{
+    SignatureConfig, SignatureType as PgpSignatureType, Subpacket, SubpacketData, UserId,
+};
+use pgp::types::{
+    ExpirationDuration, KeyDetails as _, PacketHeaderVersion, Password, SignedUser, Tag, Timestamp,
+};
 use tonic::Code;
 
 use super::{SignatureType, TEST_TOKEN, TestSigner};
 use crate::sign::PublicKeyInfo;
+use crate::sign::apk::ApkPublicKey;
+use crate::sign::proto::ApkV2Purpose;
 
 #[tokio::test]
 async fn projected_credentials_are_reread_between_requests() {
@@ -15,11 +21,15 @@ async fn projected_credentials_are_reread_between_requests() {
         .prepare("Example", SignatureType::Binary, None)
         .await
         .expect("authorize prepare with the current projection");
-    let digest = prepared.digest(b"package header").expect("digest header");
-
     tokio::fs::write(signer._token.path(), "wrong-test-token")
         .await
         .expect("rotate projected token");
+    let apk_error = client
+        .sign_apk_v2_digest("Example", &prepared, ApkV2Purpose::Package, [0; 32])
+        .await
+        .expect_err("APK signing also rejects stale credentials");
+    assert_eq!(apk_error.code(), Code::Unauthenticated);
+    let digest = prepared.digest(b"package header").expect("digest header");
     let error = digest.sign(&client).await.expect_err("reject stale bearer");
     assert_eq!(error.code(), Code::Unauthenticated);
 
@@ -30,6 +40,51 @@ async fn projected_credentials_are_reread_between_requests() {
         .prepare("Example", SignatureType::Binary, None)
         .await
         .expect("recover without rebuilding the gRPC client");
+}
+
+#[tokio::test]
+async fn apk_key_rejects_multiple_self_certified_mailboxes() {
+    let signer = TestSigner::new().await.expect("start test signer");
+    let (mut public, _) =
+        SignedPublicKey::from_string(signer.public_key()).expect("parse fixture certificate");
+    let fingerprint = public.fingerprint();
+    let uid = UserId::from_str(PacketHeaderVersion::New, "Other <other@example.test>")
+        .expect("create a second UID");
+    let mut config = SignatureConfig::v4(
+        PgpSignatureType::CertPositive,
+        public.algorithm(),
+        HashAlgorithm::Sha256,
+    );
+    config.hashed_subpackets = [
+        SubpacketData::SignatureCreationTime(public.created_at()),
+        SubpacketData::IssuerFingerprint(fingerprint.clone()),
+    ]
+    .into_iter()
+    .map(|data| Subpacket::regular(data).expect("build test subpacket"))
+    .collect();
+    let certification = config
+        .sign_certification(
+            &signer.fixture.signer.primary_key,
+            &public.primary_key,
+            &Password::empty(),
+            Tag::UserId,
+            &uid,
+        )
+        .expect("self-certify the second UID");
+
+    public
+        .details
+        .users
+        .push(SignedUser::new(uid, vec![certification]));
+    let armored = public
+        .to_armored_string(Default::default())
+        .expect("armor certificate with two certified UIDs");
+    assert_eq!(
+        ApkPublicKey::from_armored(&armored, &fingerprint.to_string())
+            .expect_err("do not choose between certified user IDs")
+            .code(),
+        Code::DataLoss,
+    );
 }
 
 #[tokio::test]

@@ -1,3 +1,5 @@
+#[path = "signing/apk.rs"]
+mod apk;
 #[path = "signing/import.rs"]
 pub(super) mod import;
 
@@ -55,12 +57,21 @@ async fn commit_with_buildtime(
     artifacts: &[(&str, &'static [u8])],
     buildtime: u64,
 ) -> Result<JobLease> {
+    commit_with_buildinfo(
+        fixture,
+        artifacts,
+        &format!("<buildinfo><buildtime>{buildtime}</buildtime></buildinfo>"),
+    )
+    .await
+}
+
+async fn commit_with_buildinfo(
+    fixture: &Fixture,
+    artifacts: &[(&str, &'static [u8])],
+    buildinfo: &str,
+) -> Result<JobLease> {
     let lease = fixture
-        .schedule_job(
-            &format!("{VERIFY}  {PACKAGE}\n"),
-            true,
-            &format!("<buildinfo><buildtime>{buildtime}</buildtime></buildinfo>"),
-        )
+        .schedule_job(&format!("{VERIFY}  {PACKAGE}\n"), true, buildinfo)
         .await?;
     let mut files = fixture.stage(lease, artifacts).await;
     files.extend(
@@ -784,7 +795,19 @@ async fn permanent_artifact_errors_finish_with_readable_build_diagnostics() -> R
             &[("package.apk", ARCH_BYTES)],
             false,
             Fault::None,
-            "signing is not supported for result package.apk",
+            "APK signing requires explicit Repotype: apk",
+        ),
+        (
+            &[("package.apk", ARCH_BYTES), (RPM_NAME, RPM_1)],
+            false,
+            Fault::None,
+            "mixed package formats",
+        ),
+        (
+            &[("package.apk", ARCH_BYTES), ("package.apk.sig", b"forged")],
+            false,
+            Fault::None,
+            "reserved package sidecar",
         ),
         (
             &[(RPM_NAME, &b"invalid RPM"[..])],
