@@ -59,7 +59,7 @@ until = [
     { selector = "/directory/@rev", equals = "2" },
     { selector = "/directory/serviceinfo/@code", equals = "succeeded" },
 ]
-timeout = 20
+timeout = 120
 interval = 1
 
 [[steps]]
@@ -136,7 +136,7 @@ until = [
     { selector = "/directory/@rev", equals = "3" },
     { selector = "/directory/serviceinfo/@code", equals = "succeeded" },
 ]
-timeout = 20
+timeout = 120
 interval = 1
 
 [[steps]]
@@ -168,7 +168,7 @@ until = [
     { selector = "/directory/@rev", equals = "4" },
     { selector = "/directory/serviceinfo/@code", equals = "succeeded" },
 ]
-timeout = 20
+timeout = 120
 interval = 1
 
 [[steps]]

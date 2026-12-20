@@ -57,7 +57,7 @@ identity = "bob"
 request = { method = "GET", path = "/source/home:alice:q0-services/chain?rev=2" }
 expect = { status = 200, schema = "directory.xsd", oracle_schema = "compat/oracle-service-directory.rng" }
 until = [{ selector = "/directory/@rev", equals = "2" }, { selector = "/directory/serviceinfo/@code", equals = "succeeded" }]
-timeout = 25
+timeout = 300
 interval = 1
 body = { kind = "xml", mask = ["/directory/entry/@mtime"], unordered = ["/directory"] }
 capture = { tree_first_mark = "/directory/serviceinfo/@xsrcmd5" }
@@ -149,7 +149,7 @@ identity = "bob"
 request = { method = "GET", path = "/source/home:alice:q0-services/chain?rev=3" }
 expect = { status = 200, schema = "directory.xsd", oracle_schema = "compat/oracle-service-directory.rng" }
 until = [{ selector = "/directory/@rev", equals = "3" }, { selector = "/directory/serviceinfo/@code", equals = "succeeded" }]
-timeout = 25
+timeout = 300
 interval = 1
 body = { kind = "xml", mask = ["/directory/entry/@mtime"], unordered = ["/directory"] }
 capture = { tree_rerun_mark = "/directory/serviceinfo/@xsrcmd5" }

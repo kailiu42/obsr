@@ -95,6 +95,8 @@ until = [
     { selector = "//daemon[@type='publisher']/@state", equals = "running" },
     { selector = "//daemon[@type='signer']/@state", equals = "running" },
     { selector = "//daemon[@type='dispatcher']/@state", equals = "running" },
+    { selector = "//partition/daemon[@type='service']/@state", equals = "running" },
+    { selector = "//partition/daemon[@type='servicedispatch']/@state", equals = "running" },
 ]
 
 [[steps]]

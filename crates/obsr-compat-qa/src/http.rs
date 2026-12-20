@@ -256,11 +256,7 @@ impl Target {
         operation: &token::Step,
         session: &mut Session<'_>,
     ) -> Result<Response> {
-        session.check_oracle()?;
-        ensure!(
-            is_loopback(&self.base_url),
-            "live token steps require a loopback oracle target"
-        );
+        session.check_disposable_target(is_loopback(&self.base_url))?;
         let url = self.request_url(&step.request.path)?;
         if matches!(operation, token::Step::Cleanup) {
             return self.cleanup_tokens(step, session, url).await;

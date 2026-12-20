@@ -32,4 +32,3 @@ PACKAGES
     rpmkeys --checksig obs-service-*.rpm python313-packaging-*.rpm
     rpm -Uvh obs-service-*.rpm python313-packaging-*.rpm
 '
-"${compose[@]}" exec -d backend python3 -m http.server 8765 --directory /service-input

@@ -436,10 +436,12 @@ mod tests {
     }
 
     #[test]
-    fn workerstatus_allows_only_registered_missing_daemons() {
+    fn workerstatus_requires_source_service_daemons() {
         const CATALOG: &str = include_str!("../known-differences.toml");
         const ORACLE: &[u8] =
             include_bytes!("../recordings/upstream/p1/breaking/011-workers.body.xml");
+        const DISPATCH: &str = r#"<daemon type="servicedispatch" state="running" starttime="1"/>"#;
+        const SERVICE: &str = r#"<daemon type="service" state="running" starttime="1"/>"#;
         const PUBLISHER: &str = r#"<daemon type="publisher" state="running" starttime="1"/>"#;
 
         let scenario: crate::scenario::Scenario =
@@ -452,16 +454,43 @@ mod tests {
         let mut left = response(200, "application/xml");
         left.body = Some(ORACLE.to_vec());
 
-        for (case, i586_state, publisher, expected) in [
+        for (case, dispatch, service, i586_state, publisher, expected) in [
             (
-                "only the two source service daemons are missing",
+                "both source service daemons are present",
+                DISPATCH,
+                SERVICE,
                 "running",
                 PUBLISHER,
-                Status::ExpectedDiff,
+                Status::Pass,
             ),
-            ("publisher is also missing", "running", "", Status::Diff),
+            (
+                "source service dispatcher is missing",
+                "",
+                SERVICE,
+                "running",
+                PUBLISHER,
+                Status::Diff,
+            ),
+            (
+                "source service runner is missing",
+                DISPATCH,
+                "",
+                "running",
+                PUBLISHER,
+                Status::Diff,
+            ),
+            (
+                "publisher is missing",
+                DISPATCH,
+                SERVICE,
+                "running",
+                "",
+                Status::Diff,
+            ),
             (
                 "i586 scheduler is still booting",
+                DISPATCH,
+                SERVICE,
                 "booting",
                 PUBLISHER,
                 Status::Diff,
@@ -481,6 +510,8 @@ mod tests {
   <buildavg arch="x86_64" buildavg="1200"/>
   <partition>
     <daemon type="srcserver" state="running" starttime="1"/>
+    {dispatch}
+    {service}
     <daemon type="scheduler" arch="i586" state="{i586_state}" starttime="1">
       <queue high="0" med="0" low="0" next="0"/>
     </daemon>

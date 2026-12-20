@@ -123,6 +123,15 @@ in the session, outside captures, schema files, reports and logs. Teardown
 revokes leftover tokens by exact description. Discard the instance after
 an interrupted run.
 
+For live OBS/OBSR comparison, use the disposable targets and commands in
+[P2 source acceptance](e2e/README.md#p2-source-differential-and-rpm-acceptance).
+The `p1/breaking` worker probe also requires fresh `service` and
+`servicedispatch` heartbeats: a kind deployment without a source-service
+runner cannot pass that probe. The token fixture checks the approved OBSR
+masking and rejection semantics separately. The API-only Release fixture
+has no builds; OBSR must report `release_source_not_built` and leave the
+destination unchanged. Verify an actual transfer with `e2e run --p2-source`.
+
 The service-tree scenarios verify each side's file bytes and revision
 references before comparing logical runs. The original checksums remain in
 the recordings. `tests/fixtures/p2-source/tree-vectors.toml` fixes the clock

@@ -4,7 +4,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use tokio::time::timeout;
 
-use super::{Run, Scenario, arch, debian, pending::Pending, report::Report};
+use super::{Run, Scenario, arch, debian, p2_source, pending::Pending, report::Report};
 
 // Only block consumers of a failed check. In particular, missing build APIs
 // must not prevent either client from exercising the source API.
@@ -42,6 +42,10 @@ fn step_timeout(id: &str, build_timeout: Duration) -> Duration {
         | "debian.support" | "debian.dsc" => build_timeout
             .saturating_mul(2)
             .saturating_add(Duration::from_secs(120)),
+        "p2.rpm" => build_timeout
+            .saturating_mul(4)
+            .saturating_add(Duration::from_secs(5400)),
+        "p2.clients" => Duration::from_secs(1800),
         "base.upload" | "debian.seed" => Duration::from_secs(1800),
         "arch.seed" => Duration::from_secs(7200),
         "arch.oracle" | "debian.oracle" => build_timeout.saturating_add(Duration::from_secs(900)),
@@ -64,6 +68,7 @@ impl Run {
             Scenario::Rpm => STEPS,
             Scenario::Arch => arch::STEPS,
             Scenario::Debian => debian::STEPS,
+            Scenario::P2Source => p2_source::STEPS,
         };
         for &(id, deps) in steps {
             self.step = id;
@@ -97,6 +102,7 @@ impl Run {
                     self.diagnose(debian::PROJECT, &["obsr-support", "obsr-lib", "obsr-app"])
                         .await?
                 }
+                Scenario::P2Source => {}
             }
             return Ok(ExitCode::FAILURE);
         }
@@ -111,6 +117,23 @@ impl Run {
         match self.step {
             "auth.token" => Ok(()),
             "osc.whois" => self.whois().await,
+            "p2.bff" => {
+                self.login_admin().await?;
+                self.p2_bff().await
+            }
+            "p2.clients" => {
+                self.login_admin().await?;
+                self.p2_clients().await
+            }
+            "p2.base-project" => {
+                self.login_admin().await?;
+                self.reset_projects(&["obsr-e2e:base"]).await?;
+                self.base_project().await
+            }
+            "p2.rpm" => {
+                self.login_admin().await?;
+                self.p2_rpm().await
+            }
             "debian.projects" => self.debian_projects().await,
             "debian.seed" => self.debian_seed().await,
             "debian.dsc" => self.debian_dsc().await,

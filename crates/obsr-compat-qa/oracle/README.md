@@ -57,9 +57,9 @@ ignored target directory. Registry images follow the upstream Compose tags;
 locally built frontend it records the content-addressed image ID instead of
 a registry digest.
 
-For `p2-source` set `OBSR_COMPAT_P2_SOURCE=1` before startup. The backend
-serves the fixed archive on the private Compose network. `services.sh`
-installs the missing service RPMs into that container only, checking the
+For `p2-source` set `OBSR_COMPAT_P2_SOURCE=1` before startup. The service
+chain downloads the same commit-pinned HTTPS archive as OBSR. `services.sh`
+installs the missing service RPMs into the backend container only, checking the
 locked SHA-256 values and RPM signatures. The cache is
 `target/compat-oracle/rpms/`; if a repository retires a package, supply the
 matching archive there or review a new lock and recordings together.

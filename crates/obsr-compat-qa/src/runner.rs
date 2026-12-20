@@ -168,26 +168,31 @@ impl<'root> Harness<'root> {
         let right_rewrites = right_target.rewrites();
         let mut report = self.report();
         for scenario in &scenarios {
-            let Some(left) = live(
+            let left_start = report.steps.len();
+            let left = live(
                 &mut report,
                 &mut left_target,
                 scenario,
                 left_name == "upstream",
                 &self.validator,
             )
-            .await
-            else {
-                continue;
-            };
-            let Some(right) = live(
+            .await;
+            for step in &mut report.steps[left_start..] {
+                step.details.insert(0, "left target execution".to_owned());
+            }
+            let right_start = report.steps.len();
+            let right = live(
                 &mut report,
                 &mut right_target,
                 scenario,
                 right_name == "upstream",
                 &self.validator,
             )
-            .await
-            else {
+            .await;
+            for step in &mut report.steps[right_start..] {
+                step.details.insert(0, "right target execution".to_owned());
+            }
+            let (Some(left), Some(right)) = (left, right) else {
                 continue;
             };
             self.compare_scenario(
@@ -357,6 +362,26 @@ impl<'root> Harness<'root> {
                     .normalize(result, index, step, lhs)
                     .context("normalize left response")?;
                 valid_left = result.status == Status::Pass;
+                if valid_left && left.oracle && !right.oracle {
+                    if let Some((status, code)) = token::candidate_error(scenario, step) {
+                        self.check_candidate_token_error(step, rhs, status, code)?;
+                        result.status = Status::ExpectedDiff;
+                        result.details.push(format!(
+                            "OBSR-219: candidate must return HTTP {status} {code}"
+                        ));
+                        return Ok(());
+                    }
+                    if token::masking_difference(step, lhs, rhs) {
+                        self.inspect(result, step, rhs, false)?;
+                        if result.status == Status::Pass {
+                            result.status = Status::ExpectedDiff;
+                            result.details.push(
+                                "OBSR-219 4A: candidate masks the operation token".to_owned(),
+                            );
+                        }
+                        return Ok(());
+                    }
+                }
                 let allowed = !right.oracle
                     && self
                         .known
@@ -396,6 +421,35 @@ impl<'root> Harness<'root> {
                 .warnings
                 .push(format!("{} passed: remove pending", scenario.id));
         }
+    }
+
+    fn check_candidate_token_error(
+        &self,
+        step: &Step,
+        response: &Response,
+        status: u16,
+        code: &str,
+    ) -> Result<()> {
+        token::validate_recording(step, response)?;
+        let body = response.body.as_deref().context("missing error body")?;
+        ensure!(
+            response.status == status
+                && response.media_type.as_deref() == Some("application/xml")
+                && response
+                    .headers
+                    .get(token::ERROR_CODE)
+                    .is_some_and(|values| values == &[code])
+                && xml::capture(body, "/status/@code")? == code,
+            "expected candidate HTTP {status} and XML error code {code}"
+        );
+        ensure!(
+            matches!(
+                self.validator.validate(Some("status.rng"), body)?,
+                Validation::Valid
+            ),
+            "candidate error failed status schema validation"
+        );
+        Ok(())
     }
 
     fn inspect(
@@ -713,4 +767,55 @@ async fn request(
         variables.insert(key.clone(), value);
     }
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use md5::Digest;
+
+    use super::*;
+
+    #[test]
+    fn release_source_only_difference_requires_the_exact_candidate_failure() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let harness = Harness::new(root, Validator::load(root)?)?;
+        let scenarios = scenario::load(root, "p2-source/token-release")?;
+        let scenario = &scenarios[0];
+        let step = scenario
+            .steps
+            .iter()
+            .find(|step| step.name == "release-to-configured-manual-target")
+            .context("missing source-only release probe")?;
+        let (expected, reason) = token::candidate_error(scenario, step)
+            .context("missing independent candidate release assertion")?;
+        for (status, code, header, passes) in [
+            (
+                409,
+                "release_source_not_built",
+                "release_source_not_built",
+                true,
+            ),
+            (200, "ok", "ok", false),
+            (409, "release_source_not_built", "invalid_token", false),
+            (403, "invalid_token", "invalid_token", false),
+        ] {
+            let body = format!("<status code=\"{code}\"/>").into_bytes();
+            let response = Response {
+                status,
+                media_type: Some("application/xml".into()),
+                headers: BTreeMap::from([(token::ERROR_CODE.to_owned(), vec![header.to_owned()])]),
+                size: body.len() as u64,
+                md5: crate::checksum::lowercase_hex(&md5::Md5::digest(&body)),
+                body: Some(body),
+            };
+            assert_eq!(
+                harness
+                    .check_candidate_token_error(step, &response, expected, reason)
+                    .is_ok(),
+                passes,
+                "HTTP {status}, code {code}, header {header}"
+            );
+        }
+        Ok(())
+    }
 }

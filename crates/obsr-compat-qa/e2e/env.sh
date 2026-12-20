@@ -41,6 +41,9 @@ tools() (
 
 images() {
     "$kind_script" build-images smoke admin backend api publisher worker
+    if [[ -n ${OBSR_E2E_P2_RUNNER_VALUES:-} ]]; then
+        "$kind_script" build-images smoke webui
+    fi
 }
 
 up() {
@@ -52,7 +55,21 @@ up() {
     fi
     mkdir -p "$work/private"
     printf 'no-cluster\n' >"$work/private/cluster-owner"
-    "$kind_script" up || result=$?
+    if [[ -n ${OBSR_E2E_P2_KIND_CONFIG:-} ]]; then
+        # Preserve kind's managed state and ownership checks, but allow a
+        # separately prepared topology to provide dedicated runtime nodes.
+        mkdir -p "$state"
+        printf '%s\n' "$engine" >"$state/provider"
+        (
+            # shellcheck source=/dev/null
+            source "$repo/deploy/kind/versions.env"
+            kind create cluster --name obsr-dev --image "$KIND_NODE_IMAGE" \
+                --config "$OBSR_E2E_P2_KIND_CONFIG" --kubeconfig "$state/kubeconfig" --wait 180s
+        ) || result=$?
+    fi
+    if (( result == 0 )); then
+        "$kind_script" up || result=$?
+    fi
     id=$("$engine" inspect --format '{{.Id}}' obsr-dev-control-plane 2>/dev/null || true)
     [[ -z $id ]] || printf '%s\n' "$id" >"$work/private/cluster-owner"
     (( result == 0 )) || return "$result"
@@ -90,23 +107,76 @@ kind_login() {
     source "$here/../scripts/kind-login.sh"
     case $2 in
         admin-login) login admin "$OBSR_ADMIN_PASSWORD" "$state" "$login_domain" "$scratch" ;;
+        writer-login) login alice "$OBSR_ALICE_PASSWORD" "$state" "$login_domain" "$scratch" ;;
         reader-login) login bob "$OBSR_BOB_PASSWORD" "$state" "$login_domain" "$scratch" ;;
     esac
+}
+
+p2_source_url() {
+    sed -n 's/^Source0: //p' "$here/../scenarios/p2-source/data/services/chain.spec"
+}
+
+p2_trigger_key() {
+    local name=obsr-e2e-trigger-key existing
+    existing=$(kubectl -n obsr get secret "$name" --ignore-not-found -o name)
+    if [[ -z $existing ]]; then
+        openssl rand -base64 32 |
+            kubectl -n obsr create secret generic "$name" --from-file=key=/dev/stdin >/dev/null
+    fi
 }
 
 deploy() {
     owned_cluster || { printf '%s\n' 'Not an e2e-owned cluster.' >&2; return 1; }
     export KUBECONFIG=$state/kubeconfig
-    "$kind_script" load-image obsr-admin:smoke obsr-backend:smoke obsr-api:smoke obsr-publisher:smoke obsr-worker:smoke
+    local -a p2_args=()
+    local -a local_images=(obsr-admin:smoke obsr-backend:smoke obsr-api:smoke obsr-publisher:smoke)
+    local p2_url registry='' image
+    if [[ -n ${OBSR_E2E_P2_RUNNER_VALUES:-} ]]; then
+        # This overlay is supplied by the owner of the verified sandbox. Stock
+        # kind cannot attest to a dedicated, isolated source-service runtime.
+        p2_url=${OBSR_E2E_P2_SOURCE_URL:-$(p2_source_url)}
+        if [[ ! $p2_url =~ ^(https://[a-zA-Z0-9.-]+(:[0-9]+)?)(/[^?\#]*)?/service-input\.tar$ ]]; then
+            printf '%s\n' 'P2 fixture URL must be HTTPS and end in /service-input.tar.' >&2
+            return 1
+        fi
+        p2_args=(-f "$OBSR_E2E_P2_RUNNER_VALUES"
+            --set webui.enabled=true --set-string webui.image.tag=smoke
+            --set serviceRunner.enabled=true --set serviceRunner.proxy.enabled=true
+            --set-string 'serviceRunner.proxy.allowedOrigins[0]=https://raw.githubusercontent.com')
+        if [[ ${BASH_REMATCH[1]} != https://raw.githubusercontent.com ]]; then
+            p2_args+=(--set-string "serviceRunner.proxy.allowedOrigins[1]=${BASH_REMATCH[1]}")
+        fi
+        p2_args+=(--set-string api.config.trigger_tokens.active_kid=e2e
+            --set-string 'api.config.trigger_tokens.keys[0].kid=e2e'
+            --set-string 'api.config.trigger_tokens.keys[0].key_file=/etc/obsr/secrets/e2e-trigger/key')
+        p2_trigger_key
+        # The controller image must use a fully qualified registry and a
+        # digest. Preload the locally built API/backend images at the same
+        # registry prefix so live QA still uses the checkout for these roles.
+        registry=${OBSR_E2E_P2_IMAGE_REGISTRY:-ghcr.io/kailiu42}
+        local_images+=(obsr-webui:smoke)
+        for image in "${!local_images[@]}"; do
+            "$engine" tag "${local_images[image]}" "$registry/${local_images[image]}"
+            local_images[image]=$registry/${local_images[image]}
+        done
+    fi
+    "$kind_script" load-image "${local_images[@]}" obsr-worker:smoke
     "$kind_script" deploy -f "$repo/deploy/kind/values-storage.yaml" \
         -f "$repo/deploy/kind/values-build.yaml" -f "$here/values-e2e.yaml" \
-        --set-string global.image.registry= \
+        "${p2_args[@]}" \
+        --set-string "global.image.registry=$registry" \
         --set-string migrations.image.tag=smoke --set-string api.image.tag=smoke \
         --set-string dispatcher.image.tag=smoke --set-string scheduler.image.tag=smoke \
         --set-string signer.image.tag=smoke --set-string publisher.image.tag=smoke \
         --set-string srcstore.image.tag=smoke --set-string repostore.image.tag=smoke \
         --set-string "srcstore.shards[0].externalOrigin=https://storage.$domain:8443" \
         --set-string "repostore.shards[0].externalOrigin=https://storage.$domain:8443"
+    if [[ -n ${OBSR_E2E_P2_RUNNER_VALUES:-} ]]; then
+        # The chart has no trigger-key volume setting. Project the independent
+        # key only into the disposable API deployment, readable by its fsGroup.
+        kubectl -n obsr patch deployment obsr-api --type strategic --patch \
+            '{"spec":{"template":{"spec":{"containers":[{"name":"api","volumeMounts":[{"name":"e2e-trigger","mountPath":"/etc/obsr/secrets/e2e-trigger","readOnly":true}]}],"volumes":[{"name":"e2e-trigger","secret":{"secretName":"obsr-e2e-trigger-key","defaultMode":288}}]}}}}' >/dev/null
+    fi
     "$kind_script" deploy-worker --set-string global.image.registry= --set-string worker.image.tag=smoke
     kubectl -n obsr rollout status statefulset --timeout=300s
     kubectl -n obsr rollout status deployment --timeout=300s
@@ -138,8 +208,9 @@ collect() {
 }
 
 case ${1:-} in
-    admin-login|reader-login) kind_login "$2" "$1" ;;
+    admin-login|writer-login|reader-login) kind_login "$2" "$1" ;;
     tools|images|up|deploy) "$1" ;;
+    p2-source-url) p2_source_url ;;
     collect) shift; collect "$@" ;;
     down)
         if owned_cluster; then
@@ -149,5 +220,5 @@ case ${1:-} in
             printf '%s\n' 'No e2e-owned cluster to remove.' >&2
         fi
         ;;
-    *) printf 'Usage: %s {tools|images|up|deploy|collect [DIR]|down}\n' "$0" >&2; exit 2 ;;
+    *) printf 'Usage: %s {tools|images|up|deploy|p2-source-url|collect [DIR]|down}\n' "$0" >&2; exit 2 ;;
 esac

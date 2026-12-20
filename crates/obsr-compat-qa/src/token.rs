@@ -31,6 +31,7 @@ const CODES: &[&str] = &[
     "not_enabled_token",
     "not_found",
     "permission_denied",
+    "release_source_not_built",
     "service_failed",
     "service_not_found",
     "token_type_mismatch",
@@ -70,12 +71,15 @@ pub(crate) enum ListState {
 }
 
 impl ListState {
-    fn evidence(self) -> &'static str {
-        match self {
-            Self::Fresh => "<token-list state=\"fresh\" credential=\"plaintext\"/>",
-            Self::Triggered => "<token-list state=\"triggered\" credential=\"plaintext\"/>",
-            Self::Disabled => "<token-list state=\"disabled\" credential=\"plaintext\"/>",
-            Self::Absent => "<token-list state=\"absent\"/>",
+    fn evidence(self, oracle: bool) -> &'static str {
+        match (self, oracle) {
+            (Self::Fresh, true) => "<token-list state=\"fresh\" credential=\"plaintext\"/>",
+            (Self::Triggered, true) => "<token-list state=\"triggered\" credential=\"plaintext\"/>",
+            (Self::Disabled, true) => "<token-list state=\"disabled\" credential=\"plaintext\"/>",
+            (Self::Fresh, false) => "<token-list state=\"fresh\" credential=\"masked\"/>",
+            (Self::Triggered, false) => "<token-list state=\"triggered\" credential=\"masked\"/>",
+            (Self::Disabled, false) => "<token-list state=\"disabled\" credential=\"masked\"/>",
+            (Self::Absent, _) => "<token-list state=\"absent\"/>",
         }
     }
 }
@@ -113,10 +117,14 @@ impl<'a> Session<'a> {
         }
     }
 
-    pub(crate) fn check_oracle(&self) -> Result<()> {
+    pub(crate) fn check_disposable_target(&self, loopback: bool) -> Result<()> {
         ensure!(
-            self.oracle && env::var(ORACLE_OPT_IN).as_deref() == Ok("1"),
-            "token steps require the isolated oracle with logging disabled ({ORACLE_OPT_IN}=1)"
+            env::var(ORACLE_OPT_IN).as_deref() == Ok("1"),
+            "token steps require isolated targets with logging disabled ({ORACLE_OPT_IN}=1)"
+        );
+        ensure!(
+            !self.oracle || loopback,
+            "upstream token steps require a loopback oracle target"
         );
         Ok(())
     }
@@ -176,7 +184,12 @@ impl<'a> Session<'a> {
             && wire.status == 200
         {
             self.assert_list(&wire, *state)?;
-            return Ok(evidence(200, wire.media, None, state.evidence().as_bytes()));
+            return Ok(evidence(
+                200,
+                wire.media,
+                None,
+                state.evidence(self.oracle).as_bytes(),
+            ));
         }
         let creating = matches!(operation, Step::Create) && wire.status == 200;
         let schema = if creating {
@@ -231,6 +244,12 @@ impl<'a> Session<'a> {
             .and_then(|v| v.parse::<usize>().ok());
         let mut ids = BTreeSet::new();
         for entry in root.children().filter(Node::is_element) {
+            if !self.oracle {
+                ensure!(
+                    entry.attribute("string") == Some("********"),
+                    "candidate token directory did not mask the credential"
+                );
+            }
             ensure!(
                 ids.insert(token_id(entry.attribute("id"))?),
                 "token directory contains duplicate IDs"
@@ -256,7 +275,10 @@ impl<'a> Session<'a> {
             .validate_sensitive("status.rng", &wire.body)
             .and_then(|()| parse(&wire.body))
             .and_then(|doc| wire.status_code(doc.root_element()))
-            .is_ok_and(|code| matches!((wire.status, code), (200, "ok") | (404, "not_found")))
+            .is_ok_and(|code| {
+                matches!((wire.status, code), (200, "ok") | (404, "not_found"))
+                    || (!self.oracle && (wire.status, code) == (403, "invalid_token"))
+            })
     }
 
     pub(crate) fn cleanup_ids(&self, wire: Wire) -> Result<BTreeSet<u64>> {
@@ -282,10 +304,12 @@ impl<'a> Session<'a> {
             entries.next().is_none() && token_id(entry.attribute("id"))? == credential.id,
             "token directory did not uniquely identify the created token"
         );
-        ensure!(
-            entry.attribute("string") == Some(credential.secret.as_str()),
-            "oracle list did not return the created credential"
-        );
+        if self.oracle {
+            ensure!(
+                entry.attribute("string") == Some(credential.secret.as_str()),
+                "oracle list did not return the created credential"
+            );
+        }
         ensure!(
             entry.attribute("kind") == Some(credential.kind),
             "token kind did not match create request"
@@ -405,7 +429,7 @@ fn create_values<'a>(status: Node<'a, '_>) -> Result<(u64, &'a str)> {
         (16..=255).contains(&secret.len())
             && secret
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/')),
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'-' | b'_')),
         "invalid created token credential"
     );
     Ok((id.context("creation response omitted token ID")?, secret))
@@ -474,7 +498,8 @@ pub(crate) fn validate_recording(step: &scenario::Step, response: &Response) -> 
     let expected = if let Step::List { state } = operation
         && response.status == 200
     {
-        evidence(200, media, None, state.evidence().as_bytes())
+        let oracle = response.body.as_deref() == Some(state.evidence(true).as_bytes());
+        evidence(200, media, None, state.evidence(oracle).as_bytes())
     } else {
         let doc = parse(body)?;
         let root = doc.root_element();
@@ -496,6 +521,57 @@ pub(crate) fn validate_recording(step: &scenario::Step, response: &Response) -> 
         "token evidence contains data outside its assertions"
     );
     Ok(())
+}
+
+/// The masking difference is permissible only after both wire responses passed their own checks.
+pub(crate) fn masking_difference(step: &scenario::Step, left: &Response, right: &Response) -> bool {
+    let Some(Step::List { state }) = step.token else {
+        return false;
+    };
+    state != ListState::Absent
+        && left.status == 200
+        && right.status == 200
+        && left.media_type == right.media_type
+        && left.body.as_deref() == Some(state.evidence(true).as_bytes())
+        && right.body.as_deref() == Some(state.evidence(false).as_bytes())
+}
+
+/// RFC v1 4A/5A observations for the API-only token fixtures.
+///
+/// The release fixture deliberately has no build outputs; `e2e run --p2-source` checks
+/// successful release separately. Do not accept empty success or an unexpected 4xx.
+pub(crate) fn candidate_error(
+    scenario: &Scenario,
+    step: &scenario::Step,
+) -> Option<(u16, &'static str)> {
+    match (scenario.id.as_str(), step.name.as_str()) {
+        (
+            "p2-source/token-lifecycle",
+            "wrong-type-dedicated-route"
+            | "different-project-parameter-ignored"
+            | "revoked-token-rejected",
+        ) => Some((403, "invalid_token")),
+        ("p2-source/token-release", "missing-release-package-empty-success") => {
+            Some((400, "missing_parameter"))
+        }
+        (
+            "p2-source/token-release",
+            "matching-manual-repository-empty-success"
+            | "release-to-configured-manual-target"
+            | "explicit-configured-target",
+        ) => Some((409, "release_source_not_built")),
+        ("p2-source/token-release", "explicit-unconfigured-target") => {
+            Some((404, "no_release_target_found"))
+        }
+        (
+            "p2-source/token-release",
+            "configured-target-first-source"
+            | "unconfigured-target-received-source"
+            | "unselected-configured-target-unchanged"
+            | "configured-target-received-second-source",
+        ) => Some((404, "unknown_package")),
+        _ => None,
+    }
 }
 
 /// Recognizes protected routes even when their names are percent-encoded.
@@ -704,14 +780,42 @@ mod tests {
         )?;
         assert_eq!(
             listed.body.as_deref(),
-            Some(ListState::Fresh.evidence().as_bytes())
+            Some(ListState::Fresh.evidence(true).as_bytes())
         );
         assert_eq!(
             listed.md5,
-            lowercase_hex(&Md5::digest(ListState::Fresh.evidence()))
+            lowercase_hex(&Md5::digest(ListState::Fresh.evidence(true)))
         );
         assert!(!serde_json::to_string(&listed)?.contains(SECRET));
         assert_eq!(session.created_id(), Some(17));
+        Ok(())
+    }
+
+    #[test]
+    fn candidate_list_asserts_the_mask_without_disclosing_plaintext_on_failure() -> Result<()> {
+        let validator = validator()?;
+        let url = Url::parse("http://localhost/person/alice/token")?;
+        let mut candidate = Session::new(Some(SCOPE), false, &validator);
+        create(&mut candidate)?;
+        let operation = Step::List {
+            state: ListState::Fresh,
+        };
+        let rejected = candidate
+            .assert_response(&operation, &url, xml(list(""))?)
+            .err()
+            .context("candidate accepted plaintext list")?;
+        assert!(!format!("{rejected:#}").contains(SECRET));
+
+        let accepted = candidate.assert_response(
+            &operation,
+            &url,
+            xml(list("").replace(SECRET, "********"))?,
+        )?;
+        assert_eq!(
+            accepted.body.as_deref(),
+            Some(ListState::Fresh.evidence(false).as_bytes())
+        );
+        assert!(!serde_json::to_string(&accepted)?.contains(SECRET));
         Ok(())
     }
 
