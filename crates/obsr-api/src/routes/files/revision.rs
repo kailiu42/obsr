@@ -148,9 +148,9 @@ fn named_revision(rev: &str, srcmd5: &str) -> Result<Response, ApiError> {
     xml::backend_response(&WireRevision::named(rev, srcmd5))
 }
 
-pub(super) fn merge_response(revision: &Revision) -> Result<Response, ApiError> {
+pub(in crate::routes) fn committed_response(revision: &Revision) -> Result<Response, ApiError> {
     let mut wire = WireRevision::history(revision);
-    // Merge is a write receipt, so it includes even an empty comment or request ID.
+    // Write receipts include even an empty comment or request ID.
     wire.comment = Some(revision.comment.as_deref().unwrap_or_default());
     wire.request_id = Some(revision.request_id);
     xml::backend_response_with(&wire, expand_empty_text_fields)

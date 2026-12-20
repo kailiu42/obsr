@@ -81,6 +81,14 @@ impl Subject {
         }
     }
 
+    /// Keep the request's identity but read policy facts from PostgreSQL.
+    pub(crate) fn uncached(&self) -> Self {
+        Self {
+            facts: self.facts.clone(),
+            generation: None,
+        }
+    }
+
     /// Resolves a source-readable package on the caller's connection without using cached facts.
     pub(crate) async fn readable_package(
         &self,

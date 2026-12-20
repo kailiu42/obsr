@@ -666,12 +666,16 @@ async fn expands_links_for_reads_and_rechecks_target_access_before_reads_and_com
         json!([]),
     );
     let reuse = api.send(reuse).await;
-    for reply in [&expanded, &upload, &reuse] {
+    for reply in [&expanded, &upload] {
         assert_eq!(
             problem(reply, StatusCode::NOT_FOUND)["code"],
             "unknown_project"
         );
     }
+    assert_eq!(
+        problem(&reuse, StatusCode::FORBIDDEN)["code"],
+        "source_access_no_permission"
+    );
     let history = success(
         &get(&api, &format!("{PENDING}/revisions"), Some(&alice)).await,
         StatusCode::OK,
