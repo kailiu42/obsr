@@ -3,6 +3,7 @@
 mod build;
 pub(super) mod oracle;
 mod seed;
+mod snapshot;
 
 use std::fs;
 use std::time::Duration;
@@ -39,7 +40,6 @@ impl Run {
         // The child inherits the base configuration along its sole repository path.
         self.project_meta("prj", PROJECT, "arch/project.xml")
             .await?;
-        self.pin_project_key(PROJECT, "pacman").await?;
         self.exec(
             Command::new("sha256sum")
                 .current_dir(self.root.join("e2e/fixtures/arch"))

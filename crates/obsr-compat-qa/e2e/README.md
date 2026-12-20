@@ -67,10 +67,14 @@ and retains that directory for 14 days.
 
 Use the same clean runner and preparation through `env.sh deploy` above.
 Also install GnuPG, `libarchive-tools`, `jq` and Docker Compose with
-`!override` and `!reset` support. Reserve loopback port 3000 for the
-[upstream oracle](../oracle/up.sh). Replace the RPM invocation with:
+`!override` and `!reset` support. Building OBSR's standalone snapshot decoder
+needs CMake, libclang, and development headers for zlib, liblzma, and zstd.
+Build it in the same target directory and profile as the harness; the harness
+calls `examples/arch-solv` next to its executable. Reserve loopback port 3000
+for the [upstream oracle](../oracle/up.sh). Replace the RPM invocation with:
 
 ```bash
+cargo build --locked -p obsr-solv --example arch-solv
 trap 'bash "$qa/../oracle/down.sh"; bash "$qa/env.sh" collect; bash "$qa/env.sh" down' EXIT
 bash "$qa/../oracle/up.sh"
 target/debug/obsr-compat-qa --report-dir "$work/report" e2e run --scenario arch \
@@ -91,9 +95,32 @@ authenticated `_keyinfo` fingerprint must match `_pubkey` before any build.
 The download server's `.key` is never a trust root.
 
 The v1 run compares the same inputs on the pinned upstream OBS stack and
-OBSR using Python osc 1.28.0 and HTTP. Inspect `report/arch-oracle/` for
-both observations. Any unexplained difference fails the run. Only the
-library source changes for v2. Require a new downstream job, changed app
+OBSR using Python osc 1.28.0 and HTTP. Arch requires a disposable Linux
+Docker host with a local Docker daemon and access to the QA-owned Kind
+cluster, its local-path volume, and the independently started Compose
+oracle. Do not use a shared cluster or allow concurrent writers to the
+base repository. The observation containers use the oracle backend image
+and a separate, network-disabled container in each writer's PID namespace
+to open the actual volume files. The harness uses Docker/Kubernetes
+operator access only for this isolated setup and observation; it does not
+add production APIs or grant its test identities new privileges.
+
+The Arch harness first tries two locked packages, then resets both bases
+and imports the full lock. Both phases use the same sequence of individual
+package PUTs. Only the first PUT carries `wipe=1`; no next package is sent
+until both observers report one `:full.solv` rename and independent
+decoders agree on the cumulative members and original `requires` order.
+For the known writers in the isolated repositories, both ends of the
+rename are watched so Linux cannot merge adjacent same-name destination
+events. Only destination events count as publications.
+The OBSR observer records `:full.gen` without assuming it increments by
+one. Report directories `report/arch-oracle/seed-{pilot,full}/` contain the
+PUT and observer timelines, snapshot bytes and ordered readbacks. A
+missing event or first mismatch fails the seed step and prevents buildinfo
+comparison. The three buildinfo comparisons save both the complete raw
+XML (`*.xml`) and the outputs used for comparison (`*.txt`).
+
+Only the library source changes for v2. Require a new downstream job, changed app
 bytes, and `compiled=1.0 runtime=1.0` followed by `compiled=2.0 runtime=2.0`.
 The client in `images.toml` starts fresh for each phase. It checks detached
 signatures, the embedded package signatures and both signed indexes, then

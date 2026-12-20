@@ -42,7 +42,8 @@ fn step_timeout(id: &str, build_timeout: Duration) -> Duration {
         | "debian.support" | "debian.dsc" => build_timeout
             .saturating_mul(2)
             .saturating_add(Duration::from_secs(120)),
-        "base.upload" | "arch.seed" | "debian.seed" => Duration::from_secs(1800),
+        "base.upload" | "debian.seed" => Duration::from_secs(1800),
+        "arch.seed" => Duration::from_secs(7200),
         "arch.oracle" | "debian.oracle" => build_timeout.saturating_add(Duration::from_secs(900)),
         "debian.install-v1" | "debian.install-v2" | "debian.restrict" => Duration::from_secs(2100),
         "arch.install-v1" | "arch.install-v2" | "arch.withdraw" => Duration::from_secs(1200),

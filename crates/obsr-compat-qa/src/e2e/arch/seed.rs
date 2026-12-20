@@ -1,23 +1,20 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
-use reqwest::{Client, Method, redirect};
+use reqwest::{Client, redirect};
 use tokio::process::Command;
-use tokio::time::{Instant, sleep, timeout_at};
 
+use super::{BASE, PROJECT, oracle, snapshot};
 use crate::e2e::{Run, exec};
 
 const SNAPSHOT: &str = "https://archive.archlinux.org/repos/2026/12/01/";
 // Check expiry as of the snapshot, not the day this archival replay is run.
 const SNAPSHOT_END: &str = "1796169600";
-const BUILD_PATH: &str = "/build/obsr-e2e:archbase/standard/x86_64/_repository";
-const MAX_BATCH_BYTES: u64 = 64 * 1024 * 1024;
-const CPIO_END_RESERVE: u64 = 1024;
-const READY_TIMEOUT: Duration = Duration::from_secs(300);
+pub(super) const BUILD_PATH: &str = "/build/obsr-e2e:archbase/standard/x86_64/_repository";
 
 #[derive(Debug)]
 struct LockedBlob<'a> {
@@ -88,19 +85,17 @@ impl<'a> LockedBlob<'a> {
 }
 
 #[derive(Debug)]
-struct LockedPackage<'a> {
+pub(super) struct LockedPackage<'a> {
     path: &'a str,
-    filename: &'a str,
+    pub(super) filename: &'a str,
     package: LockedBlob<'a>,
     signature: LockedBlob<'a>,
     signer: &'a str,
 }
 
 impl LockedPackage<'_> {
-    fn cpio_size(&self) -> u64 {
-        // SVR4 newc aligns the 110-byte header plus name and payload separately.
-        (110 + self.filename.len() as u64 + 1).next_multiple_of(4)
-            + self.package.size.next_multiple_of(4)
+    pub(super) fn sha256(&self) -> &str {
+        self.package.sha256
     }
 }
 
@@ -181,12 +176,6 @@ fn parse_row(line: &str) -> Result<(&str, LockedPackage<'_>)> {
         signature: LockedBlob::parse(sig_size, sig_digest)?,
         signer,
     };
-    // Also bound the integer arithmetic in cpio_size for malformed locks.
-    ensure!(
-        package.package.size < MAX_BATCH_BYTES
-            && package.cpio_size() <= MAX_BATCH_BYTES - CPIO_END_RESERVE,
-        "Arch package is too large for an upload batch: {filename}"
-    );
     Ok((name, package))
 }
 
@@ -286,83 +275,8 @@ async fn cache_package(
     Ok(package)
 }
 
-fn next_batch(packages: &[LockedPackage<'_>]) -> usize {
-    let mut remaining = MAX_BATCH_BYTES - CPIO_END_RESERVE;
-    packages
-        .iter()
-        .take_while(|entry| {
-            if let Some(left) = remaining.checked_sub(entry.cpio_size()) {
-                remaining = left;
-                true
-            } else {
-                false
-            }
-        })
-        .count()
-}
-
-fn missing_packages<'a>(xml: &str, packages: &[LockedPackage<'a>]) -> Result<Vec<&'a str>> {
-    let document = roxmltree::Document::parse(xml).context("parsing Arch base repository list")?;
-    let root = document.root_element();
-    ensure!(
-        root.has_tag_name("binarylist"),
-        "expected Arch base repository binarylist"
-    );
-    let mut present = HashMap::new();
-    for binary in root.children().filter(|node| node.has_tag_name("binary")) {
-        let name = binary
-            .attribute("filename")
-            .context("binary without filename")?;
-        let size = binary
-            .attribute("size")
-            .and_then(|value| value.parse().ok());
-        ensure!(
-            present.insert(name, size).is_none(),
-            "duplicate binary in Arch base: {name}"
-        );
-    }
-    Ok(packages
-        .iter()
-        .filter(|entry| present.get(entry.filename) != Some(&Some(entry.package.size)))
-        .map(|entry| entry.filename)
-        .collect())
-}
-
 impl Run {
-    async fn upload_arch_batch(
-        &self,
-        cache: &Path,
-        entries: &[LockedPackage<'_>],
-        index: usize,
-    ) -> Result<()> {
-        let archive = tempfile::NamedTempFile::new_in(&self.private)?;
-        let mut names = tempfile::NamedTempFile::new_in(&self.private)?;
-        for entry in entries {
-            writeln!(names, "{}", entry.filename)?;
-        }
-        self.exec(
-            Command::new("sh")
-                .arg("-c")
-                .arg("cpio -o -H newc < \"$1\" > \"$2\"")
-                .arg("sh")
-                .arg(names.path())
-                .arg(archive.path())
-                .current_dir(cache),
-        )
-        .await?;
-        let path = format!("{BUILD_PATH}/seed-{index}.cpio");
-        let status = self
-            .admin_request(Method::PUT, &path)
-            .header("Content-Type", "application/x-cpio")
-            .body(fs::read(archive.path())?)
-            .send()
-            .await?
-            .status();
-        ensure!(status.is_success(), "PUT {path}: {status}");
-        Ok(())
-    }
-
-    /// Imports the verified build root, returning the exact inputs for upstream replay.
+    /// Replays the same verified seed into both build roots, observing every snapshot.
     pub(in crate::e2e) async fn arch_seed(&mut self) -> Result<Vec<PathBuf>> {
         let fixture = self.root.join("e2e/fixtures/arch");
         let lock_path = fixture.join("lock.tsv");
@@ -378,49 +292,37 @@ impl Run {
             .redirect(redirect::Policy::none())
             .timeout(Duration::from_secs(120))
             .build()?;
+        let pilot = packages.get(..2).context("need two locked Arch packages")?;
         let mut verified = Vec::with_capacity(packages.len());
-        for entry in &packages {
+        for entry in pilot {
             let path = cache_package(self, entry, &mirrors, &cache, home.path())
                 .await
                 .with_context(|| format!("verifying Arch Archive input {}", entry.filename))?;
             verified.push(path);
         }
 
-        // Downloads and cache verification can outlive the project setup token.
-        self.login_admin().await?;
-        let mut remaining = packages.as_slice();
-        for index in 1.. {
-            if remaining.is_empty() {
-                break;
-            }
-            let (entries, rest) = remaining.split_at(next_batch(remaining));
-            self.upload_arch_batch(&cache, entries, index).await?;
-            remaining = rest;
-        }
+        let reports = self.artifacts.join("arch-oracle");
+        oracle::prepare(self, &self.private.join("arch-oracle"), &reports).await?;
+        oracle::setup_projects(self, &fixture, BASE, PROJECT).await?;
+        snapshot::replay(self, pilot, &verified, &reports.join("seed-pilot")).await?;
 
-        let deadline = Instant::now() + READY_TIMEOUT;
-        let mut missing = packages
-            .iter()
-            .map(|entry| entry.filename)
-            .collect::<Vec<_>>();
-        timeout_at(deadline, async {
-            loop {
-                self.refresh().await?;
-                let list = self.get(BUILD_PATH).await?;
-                missing = missing_packages(&list, &packages)?;
-                if missing.is_empty() {
-                    return Ok::<_, anyhow::Error>(());
-                }
-                sleep(self.poll).await;
-            }
-        })
-        .await
-        .with_context(|| {
-            format!(
-                "Arch base repository missing locked packages: {}",
-                missing.join(", ")
-            )
-        })??;
+        // The production-sized replay starts from independently recreated repositories.
+        for entry in &packages[pilot.len()..] {
+            let path = cache_package(self, entry, &mirrors, &cache, home.path())
+                .await
+                .with_context(|| format!("verifying Arch Archive input {}", entry.filename))?;
+            verified.push(path);
+        }
+        self.arch_projects()
+            .await
+            .context("recreating OBSR projects after the seed pilot")?;
+        oracle::setup_projects(self, &fixture, BASE, PROJECT)
+            .await
+            .context("recreating OBS projects after the seed pilot")?;
+        snapshot::replay(self, &packages, &verified, &reports.join("seed-full")).await?;
+        // The pilot project is gone; pin the key only for the project that builds.
+        self.login_admin().await?;
+        self.pin_project_key(PROJECT, "pacman").await?;
         Ok(verified)
     }
 }
@@ -432,7 +334,6 @@ mod tests {
     const SHA: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
     const SIGNER: &str = "0123456789ABCDEF0123456789ABCDEF01234567";
     const PACKAGE: &str = "zlib-1:1.4-1-x86_64.pkg.tar.zst";
-    const ANY: &str = "filesystem-2025.10.12-1-any.pkg.tar.zst";
 
     fn row(path: &str, size: u64) -> String {
         format!("core/os/x86_64/{path}\t{size}\t{SHA}\t3\t{SHA}\t{SIGNER}")
@@ -481,50 +382,6 @@ mod tests {
         check_signer(&status, SIGNER)?;
         assert!(check_signer(&status, subkey).is_err());
         assert!(check_signer(&format!("{status}[GNUPG:] REVKEYSIG ..."), SIGNER).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn batches_leave_room_for_headers_and_trailer() -> Result<()> {
-        let size = (MAX_BATCH_BYTES - CPIO_END_RESERVE) / 2;
-        let lock = format!("{}\n{}", row(PACKAGE, size), row(ANY, size));
-        assert_eq!(next_batch(&parse_lock(&lock)?), 1);
-        assert!(parse_lock(&row(PACKAGE, MAX_BATCH_BYTES)).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn archive_lock_can_batch_every_input_including_gcc() -> Result<()> {
-        let lock = include_str!("../../../e2e/fixtures/arch/lock.tsv");
-        let packages = parse_lock(lock)?;
-        let compiler = packages
-            .iter()
-            .find(|entry| {
-                entry.filename.starts_with("gcc-") && !entry.filename.starts_with("gcc-libs-")
-            })
-            .context("build root must contain the actual compiler, not just its runtime")?;
-        assert!(compiler.package.size > 16 * 1024 * 1024);
-        let mut remaining = packages.as_slice();
-        while !remaining.is_empty() {
-            let size = next_batch(remaining);
-            assert_ne!(size, 0, "no batch can contain {}", remaining[0].filename);
-            remaining = &remaining[size..];
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn readiness_requires_all_packages_at_the_locked_size() -> Result<()> {
-        let lock = format!("{}\n{}", row(PACKAGE, 3), row(ANY, 3));
-        let packages = parse_lock(&lock)?;
-        let present = format!("<binary filename=\"{PACKAGE}\" size=\"3\"/>");
-        let xml = format!(
-            "<binarylist>{present}<binary filename=\"{ANY}.sig\" size=\"3\"/><binary filename=\"{ANY}\" size=\"2\"/></binarylist>"
-        );
-        assert_eq!(missing_packages(&xml, &packages)?, [ANY]);
-        let xml =
-            format!("<binarylist>{present}<binary filename=\"{ANY}\" size=\"3\"/></binarylist>");
-        assert!(missing_packages(&xml, &packages)?.is_empty());
         Ok(())
     }
 }
