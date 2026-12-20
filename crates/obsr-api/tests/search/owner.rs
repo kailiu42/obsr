@@ -64,6 +64,22 @@ fn assert_owner(
     assert_eq!(principals, expected_principals, "{}", response.text());
 }
 
+fn assert_principal_owners(response: &TestResponse, expected: &[(&str, &str, Option<&str>)]) {
+    let document = collection(response, API_XML);
+    let root = document.root_element();
+    assert_eq!(root.attribute("matches"), None);
+    let result: Vec<_> = root
+        .children()
+        .filter(Node::is_element)
+        .map(|node| {
+            assert!(node.has_tag_name("owner"));
+            assert!(!node.has_children());
+            scope(node)
+        })
+        .collect();
+    assert_eq!(result, expected, "{}", response.text());
+}
+
 fn assert_missing_owners(response: &TestResponse, expected: &[(&str, &str, Option<&str>)]) {
     let document = collection(response, API_XML);
     let root = document.root_element();
@@ -152,6 +168,92 @@ async fn owner_search_rejects_incomplete_role_facts() {
         limits.max_fact_rows = NonZeroU32::new(2).expect("positive fact budget");
     })
     .await;
+    api.close().await;
+}
+
+#[tokio::test]
+async fn principal_owner_search_pages_shared_links_and_enforces_budgets() {
+    let api = SourceApi::start_with(|config| {
+        // A and B each visit S; each principal has one role on p and two on q.
+        config.api.owner_search.max_projects = NonZeroU32::new(4).expect("positive project budget");
+        config.api.owner_search.max_fact_rows = NonZeroU32::new(3).expect("positive fact budget");
+    })
+    .await;
+    identify(&api).await;
+    define_owner_marker(&api).await;
+    let linked_root = r#"<project><link project="S"/></project>"#;
+    for (path, meta) in [
+        ("/source/S/_meta", "<project/>"),
+        ("/source/B/_meta", linked_root),
+        ("/source/A/_meta", linked_root),
+        (
+            "/source/S/q/_meta",
+            r#"<package><person userid="alice" role="maintainer"/>
+               <person userid="alice" role="bugowner"/>
+               <group groupid="release_team" role="maintainer"/>
+               <group groupid="release_team" role="bugowner"/></package>"#,
+        ),
+        (
+            "/source/S/p/_meta",
+            r#"<package><person userid="alice" role="maintainer"/>
+               <group groupid="release_team" role="maintainer"/></package>"#,
+        ),
+    ] {
+        put(&api, path, meta).await;
+    }
+    set_attribute(&api, "/source/B", "SearchOwner", "Root", "").await;
+    set_attribute(
+        &api,
+        "/source/A",
+        "SearchOwner",
+        "Root",
+        "<value>BugownerOnly</value>",
+    )
+    .await;
+
+    let all = [
+        ("A", "S", Some("p")),
+        ("A", "S", Some("q")),
+        ("B", "S", Some("p")),
+        ("B", "S", Some("q")),
+    ];
+    let both_roles = ("filter", "maintainer,bugowner");
+    for principal in [("user", "alice"), ("group", "release_team")] {
+        for (offset, limit, expected) in [
+            ("0", "4", &all[..]),
+            ("1", "2", &all[1..3]),
+            ("2", "1", &all[2..3]),
+            ("5", "1", &[]),
+            ("1", "0", &all[1..]),
+            ("1", "-1", &all[1..]),
+        ] {
+            let params = [
+                ROOT_MARKER,
+                principal,
+                both_roles,
+                ("offset", offset),
+                ("limit", limit),
+            ];
+            assert_principal_owners(&get(&api, BOB, OWNER, &params).await, expected);
+        }
+        let no_limit = [ROOT_MARKER, principal, both_roles, ("offset", "1")];
+        assert_principal_owners(&get(&api, BOB, OWNER, &no_limit).await, &all[1..]);
+
+        // A/p fails A's default role filter and must not consume the offset.
+        let filtered = [ROOT_MARKER, principal, ("offset", "1"), ("limit", "1")];
+        assert_owner(&get(&api, BOB, OWNER, &filtered).await, all[2], &[]);
+
+        let first = [ROOT_MARKER, principal, both_roles, ("limit", "1")];
+        assert_owner(&get(&api, BOB, OWNER, &first).await, all[0], &[]);
+        assert_budget_exhausted(&api, OWNER, &first, "max_projects", |limits| {
+            limits.max_projects = NonZeroU32::new(3).expect("positive project budget");
+        })
+        .await;
+        assert_budget_exhausted(&api, OWNER, &first, "max_fact_rows", |limits| {
+            limits.max_fact_rows = NonZeroU32::new(2).expect("positive fact budget");
+        })
+        .await;
+    }
     api.close().await;
 }
 
