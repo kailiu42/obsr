@@ -168,14 +168,20 @@ def build_artifacts(directory):
     artifacts = {}
     for line in (directory / "build.tsv").read_text().splitlines():
         package, name = line.split("\t")
-        require(name not in artifacts, f"duplicate build artifact {name}")
-        artifacts[name] = (directory / "build" / filename(name), package)
+        require(package in PACKAGES, f"unexpected build package {package!r}")
+        require(
+            re.fullmatch(r"[A-Za-z0-9+_~-][A-Za-z0-9.+_~-]*", name),
+            f"unsafe build filename {name!r}",
+        )
+        key = (package, name)
+        require(key not in artifacts, f"{package}: duplicate build artifact {name}")
+        artifacts[key] = directory / "build" / package / name
     return artifacts
 
 
 def check_build(path, package, artifacts):
-    built, owner = artifacts[path.name]
-    require(owner == package, f"{path.name}: wrong build origin")
+    built = artifacts.get((package, path.name))
+    require(built is not None, f"{package}: missing build artifact {path.name}")
     require(filecmp.cmp(path, built, shallow=False), f"{path.name}: published bytes differ from the build")
 
 
