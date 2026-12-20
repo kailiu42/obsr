@@ -38,8 +38,8 @@ jobs:
     timeout-minutes: 120
     strategy:
       fail-fast: false
-      # Two jobs with two download workers each keep Factory concurrency at four.
-      max-parallel: 2
+      # Four parallel shards with one download worker each keep Factory concurrency at four.
+      max-parallel: 4
       matrix:
         shard: [1, 2, 3, 4, 5, 6, 7, 8]
     env:
@@ -66,7 +66,7 @@ jobs:
       - name: Compare Factory and Rawhide specs with Build.pm
         run: |
           crates/obsr-buildrecipe/oracle/corpus-diff.sh --kind spec \
-            --shard "${{ matrix.shard }}/${{ strategy.job-total }}" --jobs 2 \
+            --shard "${{ matrix.shard }}/${{ strategy.job-total }}" --jobs 1 \
             --out target/spec-oracle
       # A comparison failure does not invalidate already verified source files.
       - name: Save verified Factory files
