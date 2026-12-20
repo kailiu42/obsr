@@ -159,12 +159,12 @@ fn buildinfo(
 }
 
 struct Artifact {
-    package: &'static str,
     size: usize,
     md5: [u8; 16],
 }
 
-type Artifacts = BTreeMap<String, Artifact>;
+type PackageArtifacts = BTreeMap<String, Artifact>;
+type Artifacts = BTreeMap<&'static str, PackageArtifacts>;
 
 fn matches_artifact(body: &[u8], artifact: &Artifact) -> Result<()> {
     ensure!(
@@ -174,16 +174,88 @@ fn matches_artifact(body: &[u8], artifact: &Artifact) -> Result<()> {
     Ok(())
 }
 
+fn package_files<'a>(artifacts: &'a Artifacts, package: &str) -> Result<&'a PackageArtifacts> {
+    artifacts
+        .get(package)
+        .with_context(|| format!("missing build inventory for {package}"))
+}
+
 fn deb<'a>(artifacts: &'a Artifacts, package: &str) -> Result<(&'a str, &'a Artifact)> {
     let prefix = format!("{package}_");
-    let mut files = artifacts.iter().filter(|(name, artifact)| {
-        artifact.package == package && name.starts_with(&prefix) && name.ends_with(".deb")
-    });
+    let mut files = package_files(artifacts, package)?
+        .iter()
+        .filter(|(name, _)| name.starts_with(&prefix) && name.ends_with(".deb"));
     let (name, artifact) = files
         .next()
         .with_context(|| format!("missing {package} .deb"))?;
     ensure!(files.next().is_none(), "multiple {package} binary builds");
     Ok((name, artifact))
+}
+
+fn listing_files(listing: &str, package: &str) -> Result<BTreeMap<String, usize>> {
+    let document = Document::parse(listing)?;
+    let root = document.root_element();
+    ensure!(root.has_tag_name("binarylist"), "not a binary listing");
+    let mut files = BTreeMap::new();
+    for node in root.children().filter(|node| node.is_element()) {
+        ensure!(
+            node.has_tag_name("binary"),
+            "unexpected build listing entry"
+        );
+        let name = node
+            .attribute("filename")
+            .context("missing binary filename")?;
+        ensure!(safe_filename(name), "unsafe build filename {name:?}");
+        let size = node
+            .attribute("size")
+            .context("missing download size")?
+            .parse()?;
+        ensure!(
+            files.insert(name.to_owned(), size).is_none(),
+            "duplicate build file {package}/{name}"
+        );
+    }
+    Ok(files)
+}
+
+async fn snapshot_package<T: AsRef<[u8]>>(
+    downloads: &Path,
+    package: &str,
+    listing: &str,
+    mut fetch: impl AsyncFnMut(&str) -> Result<T>,
+) -> Result<PackageArtifacts> {
+    let files = listing_files(listing, package)?;
+    let directory = downloads.join(package);
+    fs::create_dir(&directory)?;
+    let mut artifacts = PackageArtifacts::new();
+    for (name, size) in files {
+        let data = fetch(&name).await?;
+        let data = data.as_ref();
+        ensure!(
+            data.len() == size,
+            "{package}/{name}: size differs from build listing"
+        );
+        fs::write(directory.join(&name), data)?;
+        artifacts.insert(
+            name,
+            Artifact {
+                size,
+                md5: Md5::digest(data).into(),
+            },
+        );
+    }
+    Ok(artifacts)
+}
+
+fn write_build_manifest(directory: &Path, artifacts: &Artifacts) -> Result<()> {
+    let mut manifest = String::new();
+    for (package, files) in artifacts {
+        for name in files.keys() {
+            writeln!(manifest, "{package}\t{name}")?;
+        }
+    }
+    fs::write(directory.join("build.tsv"), manifest)?;
+    Ok(())
 }
 
 async fn snapshot(run: &Run, side: Side, build: &str, directory: &Path) -> Result<Artifacts> {
@@ -196,71 +268,30 @@ async fn snapshot(run: &Run, side: Side, build: &str, directory: &Path) -> Resul
             .await?
             .text()
             .await?;
-        let document = Document::parse(&listing)?;
-        ensure!(
-            document.root_element().has_tag_name("binarylist"),
-            "not a binary listing"
-        );
-        for node in document
-            .root_element()
-            .children()
-            .filter(|node| node.is_element())
-        {
-            ensure!(
-                node.has_tag_name("binary"),
-                "unexpected build listing entry"
-            );
-            let name = node
-                .attribute("filename")
-                .context("missing binary filename")?;
-            ensure!(safe_filename(name), "unsafe build filename {name:?}");
-            let size = node
-                .attribute("size")
-                .context("missing download size")?
-                .parse()?;
-            let data = response(
+        let files = snapshot_package(&downloads, package, &listing, async |name| {
+            Ok(response(
                 side.request(run, Method::GET, &format!("{path}/{name}")),
                 StatusCode::OK,
             )
             .await?
             .bytes()
-            .await?;
-            ensure!(
-                data.len() == size,
-                "{name}: size differs from build listing"
-            );
-            fs::write(downloads.join(name), &data)?;
-            let entry = Artifact {
-                package,
-                size,
-                md5: Md5::digest(&data).into(),
-            };
-            ensure!(
-                artifacts.insert(name.to_owned(), entry).is_none(),
-                "duplicate build file {name}"
-            );
-        }
-        deb(&artifacts, package)?;
+            .await?)
+        })
+        .await?;
         ensure!(
-            artifacts
-                .iter()
-                .any(|(name, artifact)| { artifact.package == package && name.ends_with(".dsc") }),
+            files.keys().any(|name| name.ends_with(".dsc")),
             "missing {package} source build"
         );
+        artifacts.insert(package, files);
+        deb(&artifacts, package)?;
     }
     ensure!(
-        artifacts.iter().any(|(name, artifact)| {
-            artifact.package == "obsr-app"
-                && name.starts_with("obsr-app-dbgsym_")
-                && name.ends_with(".ddeb")
-        }),
+        package_files(&artifacts, "obsr-app")?
+            .keys()
+            .any(|name| name.starts_with("obsr-app-dbgsym_") && name.ends_with(".ddeb")),
         "missing app debug build"
     );
-    let mut manifest = String::new();
-    for (name, artifact) in &artifacts {
-        writeln!(manifest, "{}\t{name}", artifact.package)?;
-    }
-    fs::write(directory.join("build.tsv"), manifest)?;
+    write_build_manifest(directory, &artifacts)?;
     Ok(artifacts)
 }
 
@@ -271,7 +302,10 @@ async fn headers(
 ) -> Result<BTreeMap<&'static str, String>> {
     let mut headers = BTreeMap::new();
     for package in ["obsr-lib", "obsr-support"] {
-        let file = directory.join("build").join(deb(artifacts, package)?.0);
+        let file = directory
+            .join("build")
+            .join(package)
+            .join(deb(artifacts, package)?.0);
         let members = run.exec(Command::new("ar").arg("t").arg(&file)).await?;
         let mut members = members.lines();
         ensure!(members.next() == Some("debian-binary"), "not a Debian ar");
@@ -298,41 +332,14 @@ async fn headers(
 }
 
 fn build_list(body: &[u8], artifacts: &Artifacts, package: &str) -> Result<String> {
-    let document = Document::parse(str::from_utf8(body)?)?;
-    let mut names = BTreeSet::new();
-    for binary in document
-        .root_element()
-        .children()
-        .filter(|node| node.is_element())
-    {
-        ensure!(
-            binary.has_tag_name("binary"),
-            "unexpected package list entry"
-        );
-        let name = binary
-            .attribute("filename")
-            .context("missing listed filename")?;
-        let artifact = artifacts
-            .get(name)
-            .with_context(|| format!("unexpected {name}"))?;
-        ensure!(
-            artifact.package == package
-                && binary
-                    .attribute("size")
-                    .context("missing size")?
-                    .parse::<usize>()?
-                    == artifact.size
-                && names.insert(name),
-            "bad listing for {name}"
-        );
-    }
+    let listed = listing_files(str::from_utf8(body)?, package)?;
+    let files = package_files(artifacts, package)?;
     ensure!(
-        names
-            .into_iter()
-            .eq(artifacts.iter().filter_map(|(name, artifact)| {
-                (artifact.package == package).then_some(name.as_str())
-            })),
-        "package binary inventory changed"
+        listed
+            .iter()
+            .map(|(name, size)| (name, *size))
+            .eq(files.iter().map(|(name, artifact)| (name, artifact.size))),
+        "{package}: package binary inventory changed"
     );
     // Independent builds have distinct byte lengths. Bind the observed lengths
     // to their bytes before comparing the inventory and other attributes.
@@ -356,24 +363,21 @@ fn package_archive(
     package: &str,
     selected: Option<&str>,
 ) -> Result<String> {
+    let files = package_files(artifacts, package)?;
     let mut names = Vec::new();
     cpio::for_each_member(body, |name, bytes| {
-        let artifact = artifacts
+        let artifact = files
             .get(name)
-            .with_context(|| format!("unexpected cpio member {name}"))?;
-        ensure!(artifact.package == package, "unexpected package {name}");
+            .with_context(|| format!("unexpected cpio member {package}/{name}"))?;
         matches_artifact(bytes, artifact)?;
         names.push(name);
         Ok(())
     })?;
     ensure!(
-        names
-            .iter()
-            .copied()
-            .eq(artifacts.iter().filter_map(|(name, artifact)| {
-                (artifact.package == package && selected.is_none_or(|selected| selected == name))
-                    .then_some(name.as_str())
-            })),
+        names.iter().copied().eq(files
+            .keys()
+            .map(String::as_str)
+            .filter(|name| selected.is_none_or(|selected| selected == *name))),
         "cpio did not return the package files in filename order"
     );
     Ok(names.join("\n"))
@@ -806,6 +810,134 @@ impl Run {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn archive(members: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for (name, data) in members.iter().copied().chain([("TRAILER!!!", &[][..])]) {
+            bytes.extend_from_slice(b"070701");
+            for field in [
+                0,
+                0o100644,
+                0,
+                0,
+                1,
+                0,
+                data.len(),
+                0,
+                0,
+                0,
+                0,
+                name.len() + 1,
+                0,
+            ] {
+                bytes.extend_from_slice(format!("{field:08x}").as_bytes());
+            }
+            bytes.extend_from_slice(name.as_bytes());
+            bytes.push(0);
+            bytes.resize(bytes.len().next_multiple_of(4), 0);
+            bytes.extend_from_slice(data);
+            bytes.resize(bytes.len().next_multiple_of(4), 0);
+        }
+        bytes
+    }
+
+    #[tokio::test]
+    async fn package_snapshots_keep_shared_names_and_validate_each_archive() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let downloads = directory.path().join("build");
+        fs::create_dir(&downloads)?;
+        let mut artifacts = Artifacts::new();
+        let mut listings = BTreeMap::new();
+        for (package, env) in [("obsr-app", b"app"), ("obsr-lib", b"lib")] {
+            let deb = format!("{package}_1.deb");
+            let listing = format!(
+                r#"<binarylist><binary filename="{deb}" size="3" mtime="1"/><binary filename="_buildenv" size="3" mtime="1"/></binarylist>"#
+            );
+            let files = snapshot_package(&downloads, package, &listing, async |name| {
+                Ok(if name == "_buildenv" { env } else { b"deb" })
+            })
+            .await?;
+            artifacts.insert(package, files);
+            listings.insert(package, listing);
+            assert_eq!(fs::read(downloads.join(package).join("_buildenv"))?, env);
+            assert_eq!(
+                package_archive(
+                    &archive(&[("_buildenv", env), (&deb, b"deb")]),
+                    &artifacts,
+                    package,
+                    None,
+                )?,
+                format!("_buildenv\n{deb}")
+            );
+        }
+        write_build_manifest(directory.path(), &artifacts)?;
+        assert_eq!(
+            fs::read_to_string(directory.path().join("build.tsv"))?,
+            "obsr-app\t_buildenv\nobsr-app\tobsr-app_1.deb\nobsr-lib\t_buildenv\nobsr-lib\tobsr-lib_1.deb\n"
+        );
+        for (package, listing) in &listings {
+            build_list(listing.as_bytes(), &artifacts, package)?;
+        }
+        let lib_listing = listings["obsr-lib"].as_bytes();
+        assert!(build_list(lib_listing, &artifacts, "obsr-app").is_err());
+        let missing =
+            br#"<binarylist><binary filename="_buildenv" size="3" mtime="1"/></binarylist>"#;
+        assert!(build_list(missing, &artifacts, "obsr-app").is_err());
+
+        let selected = Some("_buildenv");
+        let app_archive = archive(&[("_buildenv", b"app")]);
+        assert_eq!(
+            package_archive(&app_archive, &artifacts, "obsr-app", selected)?,
+            "_buildenv"
+        );
+        assert!(package_archive(&app_archive, &artifacts, "obsr-lib", selected).is_err());
+        assert!(package_archive(&app_archive, &artifacts, "obsr-app", None).is_err());
+        for (members, filter) in [
+            (
+                [("obsr-app_1.deb", &b"deb"[..]), ("_buildenv", &b"app"[..])],
+                None,
+            ),
+            (
+                [("_buildenv", &b"app"[..]), ("obsr-app_1.deb", &b"deb"[..])],
+                selected,
+            ),
+            (
+                [("_buildenv", &b"app"[..]), ("obsr-lib_1.deb", &b"deb"[..])],
+                None,
+            ),
+        ] {
+            assert!(package_archive(&archive(&members), &artifacts, "obsr-app", filter).is_err());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn invalid_package_listing_fails_before_downloading() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let package = "obsr-app";
+        let output = directory.path().join(package);
+        fs::create_dir(&output)?;
+        fs::write(output.join("_buildenv"), b"original")?;
+        for (name, expected) in [
+            ("_buildenv", "duplicate build file obsr-app/_buildenv"),
+            ("../obsr-lib", "unsafe build filename"),
+        ] {
+            let listing = format!(
+                r#"<binarylist><binary filename="_buildenv" size="3"/><binary filename="{name}" size="3"/></binarylist>"#
+            );
+            let result = snapshot_package(
+                directory.path(),
+                package,
+                &listing,
+                async |_| -> Result<&[u8]> { panic!("invalid listing must not download files") },
+            )
+            .await;
+            let error = result.err().context("accepted invalid package listing")?;
+            assert!(error.to_string().contains(expected), "{error}");
+            assert_eq!(fs::read(output.join("_buildenv"))?, b"original");
+        }
+        Ok(())
+    }
 
     #[test]
     fn upstream_debian_publication_uses_flat_repository_paths() {
