@@ -28,7 +28,7 @@ use obsr_db::{
         resolve_target,
     },
     dispatch::DispatchQueue,
-    leader::LeaderElector,
+    leader::{LeaderElector, Leadership},
     source::{
         packages::{PackageRepository, PgPackages},
         projects::{PgProjects, ProjectRepository},
@@ -36,11 +36,11 @@ use obsr_db::{
     },
 };
 use obsr_model::{
-    types::{BuildOutcome, MultibuildName, Producer, Prpa, RevSpec},
+    types::{BuildOutcome, MultibuildName, Producer, Prp, Prpa, RevSpec},
     xml::{self, Directory, directory::DirectorySource},
 };
 use sha2::Sha256;
-use sqlx::PgPool;
+use sqlx::{PgPool, PgTransaction};
 use support::{ADMIN, ALICE, SourceApi, TestResponse, TriggerRing};
 use time::OffsetDateTime;
 use tokio::time::timeout;
@@ -60,7 +60,6 @@ fn digest_hex(bytes: &[u8]) -> String {
 
 const MAINTAINER: &str = r#"<person userid="alice" role="maintainer"/>"#;
 const SOURCE: &str = "/source/Release/pkg";
-const SOURCE_BINARY: &str = "/build/Release/standard/x86_64/pkg:debug/rpmlint.log";
 const ALICE_TOKENS: &str = "/person/alice/token";
 const BUILD_FLAVOR: &str = "pkg:debug";
 const RELEASED_FLAVOR: &str = "released:debug";
@@ -75,6 +74,7 @@ struct Fixture {
     api: SourceApi,
     router: Router,
     repo: TestRepoShard,
+    leader: Leadership,
     stable: Target,
     updates: Target,
 }
@@ -138,24 +138,14 @@ impl Fixture {
                 .assert_status(StatusCode::OK);
         }
         let mut tx = api.db().pool().begin().await?;
-        let project = PgProjects
-            .get_by_name(&mut tx, &"Release".parse()?)
-            .await?
-            .context("source project")?;
-        let mut meta = PgProjects.load_meta(&mut tx, project.id).await?;
         let stable: Prpa = "Stable/output/x86_64".parse()?;
         let updates: Prpa = "Updates/updates/x86_64".parse()?;
-        // Seed configured edges below the wire layer. The alternate repository
-        // also has an edge but deliberately has no matching build.
-        meta.children.release_targets = [
-            (
-                "standard".parse()?,
-                vec![stable.prp().clone(), updates.prp().clone()],
-            ),
-            ("alternate".parse()?, vec![stable.prp().clone()]),
-        ]
-        .into();
-        PgProjects.replace_meta(&mut tx, project.id, &meta).await?;
+        Self::set_release_targets(
+            &mut tx,
+            vec![stable.prp().clone(), updates.prp().clone()],
+            vec![stable.prp().clone()],
+        )
+        .await?;
         let stable = resolve_target(&mut tx, &stable)
             .await?
             .context("stable destination")?;
@@ -163,13 +153,37 @@ impl Fixture {
             .await?
             .context("updates destination")?;
         tx.commit().await?;
+        let leader = LeaderElector::new(api.db())
+            .acquire(&SchedulerEpoch::election_name(&stable.arch), "release-test")
+            .await?
+            .context("acquire release test scheduling leadership")?;
         Ok(Self {
             api,
             router,
             repo,
+            leader,
             stable,
             updates,
         })
+    }
+
+    async fn set_release_targets(
+        tx: &mut PgTransaction<'_>,
+        standard: Vec<Prp>,
+        alternate: Vec<Prp>,
+    ) -> Result<()> {
+        let project = PgProjects
+            .get_by_name(tx, &"Release".parse()?)
+            .await?
+            .context("source project")?;
+        let mut meta = PgProjects.load_meta(tx, project.id).await?;
+        meta.children.release_targets = [
+            ("standard".parse()?, standard),
+            ("alternate".parse()?, alternate),
+        ]
+        .into();
+        PgProjects.replace_meta(tx, project.id, &meta).await?;
+        Ok(())
     }
 
     fn pool(&self) -> &PgPool {
@@ -214,7 +228,7 @@ impl Fixture {
         .await
     }
 
-    async fn build(&self) -> Result<()> {
+    async fn build(&self, repository: &str, binary: &'static [u8]) -> Result<()> {
         let expanded = SourceApi::call_on(
             &self.router,
             Method::GET,
@@ -229,12 +243,8 @@ impl Fixture {
             anyhow::bail!("expected the effective source checksum");
         };
         let db = self.api.db();
-        let prpa: Prpa = "Release/standard/x86_64".parse()?;
+        let prpa: Prpa = format!("Release/{repository}/x86_64").parse()?;
         let producer: MultibuildName = BUILD_FLAVOR.parse()?;
-        let leader = LeaderElector::new(db)
-            .acquire(&SchedulerEpoch::election_name(prpa.arch()), "release-test")
-            .await?
-            .context("acquire release test scheduling leadership")?;
         let mut tx = self.pool().begin().await?;
         let package = PgProjects
             .get_by_name(&mut tx, prpa.project())
@@ -259,7 +269,7 @@ impl Fixture {
                 &mut tx,
                 &SchedulerEpoch {
                     arch: prpa.arch().clone(),
-                    epoch: leader.epoch(),
+                    epoch: self.leader.epoch(),
                 },
                 NewBuildJob {
                     target: &target,
@@ -302,8 +312,8 @@ impl Fixture {
         let file = BinaryFile {
             filename: "rpmlint.log".parse()?,
             kind: BinaryKind::Other,
-            sha256: digest_hex(&Sha256::digest(BINARY_BYTES)).parse()?,
-            size: BINARY_BYTES.len().try_into()?,
+            sha256: digest_hex(&Sha256::digest(binary)).parse()?,
+            size: binary.len().try_into()?,
             mtime: OffsetDateTime::UNIX_EPOCH,
             origin: BinaryOrigin::Job {
                 id: job,
@@ -311,11 +321,11 @@ impl Fixture {
             },
         };
         self.repo
-            .put_binary(&prpa, &producer, &file.filename, BINARY_BYTES);
+            .put_binary(&prpa, &producer, &file.filename, binary);
         let result = ResultFile {
             name: file.filename.to_string(),
             size: file.size,
-            md5: digest_hex(&Md5::digest(BINARY_BYTES)).parse()?,
+            md5: digest_hex(&Md5::digest(binary)).parse()?,
             sha256: file.sha256.clone(),
         };
         let mut tx = self.pool().begin().await?;
@@ -348,12 +358,19 @@ impl Fixture {
             .mark_imported_with_files(&mut tx, import.job, files)
             .await?;
         tx.commit().await?;
+        self.assert_source_binary(repository, binary).await
+    }
+
+    async fn assert_source_binary(&self, repository: &str, expected: &[u8]) -> Result<()> {
         let bytes = real_builds::bytes(
             &self.router,
-            Request::get(SOURCE_BINARY).header(header::AUTHORIZATION, format!("Bearer {ALICE}")),
+            Request::get(format!(
+                "/build/Release/{repository}/x86_64/{BUILD_FLAVOR}/rpmlint.log"
+            ))
+            .header(header::AUTHORIZATION, format!("Bearer {ALICE}")),
         )
         .await?;
-        assert_eq!(bytes.as_ref(), BINARY_BYTES);
+        assert_eq!(bytes.as_ref(), expected, "{repository} build artifact");
         Ok(())
     }
 
@@ -454,7 +471,7 @@ impl Fixture {
     }
 
     async fn close(self) {
-        drop((self.router, self.repo));
+        drop((self.router, self.repo, self.leader));
         self.api.close().await;
     }
 }
@@ -523,7 +540,7 @@ async fn release_rejects_unmatched_selectors_and_missing_or_stale_builds() -> Re
     ] {
         fixture.invoke(&token, uri).await.assert_error(status, code);
     }
-    fixture.build().await?;
+    fixture.build("standard", BINARY_BYTES).await?;
     fixture
         .invoke(
             &token,
@@ -559,7 +576,7 @@ async fn release_checks_every_destination_and_rechecks_revocation_at_admission()
     const LIMIT: &str = "/source/Updates/_attribute/OBS:LimitReleaseSourceProject";
 
     let fixture = Fixture::start().await?;
-    fixture.build().await?;
+    fixture.build("standard", BINARY_BYTES).await?;
     let token = fixture.issue("&project=Release&package=pkg").await;
 
     fixture
@@ -675,7 +692,7 @@ async fn release_checks_every_destination_and_rechecks_revocation_at_admission()
 #[tokio::test]
 async fn release_selects_the_requested_repository_and_fences_a_changed_generation() -> Result<()> {
     let fixture = Fixture::start().await?;
-    fixture.build().await?;
+    fixture.build("standard", BINARY_BYTES).await?;
     let token = fixture.issue("&project=Release&package=pkg").await;
     fixture.updates_roles("").await;
 
@@ -702,6 +719,50 @@ async fn release_selects_the_requested_repository_and_fences_a_changed_generatio
         .assert_error(StatusCode::CONFLICT, "release_stale");
     assert_eq!(fixture.audit(&token).await?, ["failed", "failed"]);
     fixture.assert_no_release().await?;
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn release_fences_swapped_source_destinations_at_admission() -> Result<()> {
+    const ALTERNATE_BINARY_BYTES: &[u8] = b"alternate build artifact\n";
+    const RELEASE_BOTH: &str = "/trigger/release?package=pkg:debug";
+
+    let fixture = Fixture::start().await?;
+    let stable: Prp = "Stable/output".parse()?;
+    let updates: Prp = "Updates/updates".parse()?;
+    let mut tx = fixture.pool().begin().await?;
+    Fixture::set_release_targets(&mut tx, vec![stable.clone()], vec![updates.clone()]).await?;
+    tx.commit().await?;
+    for (repository, binary) in [
+        ("standard", BINARY_BYTES),
+        ("alternate", ALTERNATE_BINARY_BYTES),
+    ] {
+        fixture.build(repository, binary).await?;
+    }
+    let token = fixture.issue("&project=Release&package=pkg").await;
+    fixture
+        .after_preview(&token, RELEASE_BOTH, async {
+            // Only the edges change: both source and destination sets stay the same.
+            // Use the metadata repository directly because the gate holds the API lock.
+            let mut tx = fixture.pool().begin().await?;
+            Fixture::set_release_targets(&mut tx, vec![updates], vec![stable]).await?;
+            tx.commit().await?;
+            Ok(())
+        })
+        .await?
+        .assert_error(StatusCode::CONFLICT, "release_stale");
+    assert!(
+        fixture.audit(&token).await?.is_empty(),
+        "a stale release was admitted"
+    );
+    fixture.assert_no_release().await?;
+    fixture
+        .assert_source_binary("standard", BINARY_BYTES)
+        .await?;
+    fixture
+        .assert_source_binary("alternate", ALTERNATE_BINARY_BYTES)
+        .await?;
     fixture.close().await;
     Ok(())
 }
