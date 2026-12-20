@@ -96,6 +96,7 @@ impl FileList<'_, '_> {
         manifest: &BTreeMap<&str, T>,
         rounds: UploadRounds,
         mut upload: impl AsyncFnMut(&str, &T) -> Result<(), E>,
+        mut before_submit: impl AsyncFnMut() -> Result<(), E>,
     ) -> Result<Reply, E>
     where
         E: From<FileListError>,
@@ -123,6 +124,7 @@ impl FileList<'_, '_> {
             for (name, entry) in missing {
                 upload(name, entry).await?;
             }
+            before_submit().await?;
             reply = self
                 .submit(body, false)
                 .await

@@ -390,11 +390,6 @@ impl Remote<'_> {
             local.is_none_or(|(_, metadata)| kind.edits_meta(metadata) || disable_publish);
         let mut updated_metadata = false;
         if needs_metadata {
-            // A virtual package may expose its origin's descriptor. It is not a file
-            // in the package this command will materialize.
-            if local.is_some() {
-                self.check_descriptor(target, kind, false).await?;
-            }
             let mut metadata = match local {
                 Some((bytes, _)) => {
                     let text = xml_text(bytes).map_err(at("decode target metadata"))?;
@@ -414,6 +409,11 @@ impl Remote<'_> {
                     "target package metadata changed while preparing {target}; retry the command"
                 )));
             }
+            // A virtual package may expose its origin's files, not the files
+            // of the package this command will materialize.
+            if local.is_some() {
+                self.check_descriptor(target, kind, false).await?;
+            }
             self.meta_put(
                 target.metadata(),
                 MetaWrite::default(),
@@ -424,8 +424,8 @@ impl Remote<'_> {
             updated_metadata = true;
         }
 
-        // The source PUT does not implement HTTP preconditions. Check the raw
-        // target listing as close to the write as possible, without expanding it.
+        // An ordinary PUT can commit staged files along with the descriptor.
+        // There is no HTTP precondition, so recheck even after a metadata write.
         let found = self
             .check_descriptor(target, kind, updated_metadata)
             .await?;
@@ -456,7 +456,7 @@ impl Remote<'_> {
         metadata_written: bool,
     ) -> Result<DescriptorWrite, DescriptorError> {
         let directory = self
-            .descriptor_directory(target, FilesQuery::default())
+            .unstaged_target(target)
             .await
             .map_err(at(if metadata_written {
                 "read target source directory after updating target package metadata"
@@ -516,7 +516,7 @@ impl Remote<'_> {
         }
     }
 
-    async fn descriptor_directory(
+    pub(super) async fn descriptor_directory(
         &self,
         package: PackageRef<'_>,
         query: FilesQuery<'_>,

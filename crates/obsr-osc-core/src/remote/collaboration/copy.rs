@@ -15,6 +15,7 @@ use tempfile::NamedTempFile;
 use thiserror::Error;
 
 use super::descriptors::{PackageRef, copy_package_meta};
+use super::target;
 use crate::api::{ApiClient, ApiError, QueryValue, RequestBody};
 use crate::remote::Remote;
 use crate::remote::commit::{self, DirectoryDocument, FileList, FileListError, UploadRounds};
@@ -261,6 +262,12 @@ pub async fn copy_package(
         ensure_target_metadata(source_remote, target_remote, source, target).await?;
         let manifest =
             commit::manifest(files.iter().map(|(&name, md5)| (name, md5.as_str(), None)));
+        let target_head = target_remote
+            .unstaged_target(target)
+            .await
+            .map_err(|error| {
+                CopyError::at("checking target sources before submitting file list", error)
+            })?;
         let reply = filelist
             .submit(&manifest, false)
             .await
@@ -279,6 +286,22 @@ pub async fn copy_package(
                         .map_err(|error| {
                             CopyError::at(format!("uploading '{name}' to target"), error)
                         })
+                },
+                async || {
+                    let stage = "rechecking target sources before finalizing file list";
+                    let observed = target_remote
+                        .unstaged_target(target)
+                        .await
+                        .map_err(|error| CopyError::at(stage, error))?;
+                    if !target::same_revision(&target_head, &observed) {
+                        return Err(CopyError::at(
+                            stage,
+                            Failure::Invalid(
+                                "target HEAD changed; review the target before retrying".into(),
+                            ),
+                        ));
+                    }
+                    Ok(())
                 },
             )
             .await?;
