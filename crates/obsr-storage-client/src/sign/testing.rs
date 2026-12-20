@@ -9,6 +9,7 @@ use pgp::types::{
     KeyDetails as _, KeyVersion, Password, SignatureBytes, SigningKey as _, Timestamp,
 };
 use rand::{SeedableRng, rngs::StdRng};
+use rsa::traits::PublicKeyParts as _;
 use tempfile::NamedTempFile;
 use tokio::net::TcpListener;
 use tokio::sync::OnceCell;
@@ -18,12 +19,13 @@ use tonic::transport::Server;
 use tonic::{Code, Request, Response, Status};
 
 use super::SignClient;
+use super::apk;
 use super::proto::sign_service_server::{SignService, SignServiceServer};
 use super::proto::{
-    CreateKeyRequest, CreateKeyResponse, DeleteKeyRequest, DeleteKeyResponse, ExtendKeyRequest,
-    ExtendKeyResponse, HashAlgorithm as WireHash, PrepareSignatureRequest,
-    PrepareSignatureResponse, PublicKeyAlgorithm, SignDigestRequest, SignDigestResponse,
-    SignatureType,
+    ApkV2Purpose, CreateKeyRequest, CreateKeyResponse, DeleteKeyRequest, DeleteKeyResponse,
+    ExtendKeyRequest, ExtendKeyResponse, HashAlgorithm as WireHash, PrepareSignatureRequest,
+    PrepareSignatureResponse, PublicKeyAlgorithm, SignApkV2DigestRequest, SignApkV2DigestResponse,
+    SignDigestRequest, SignDigestResponse, SignatureType,
 };
 
 const TEST_KEY_ID: i64 = 1;
@@ -36,15 +38,15 @@ pub enum Fault {
     /// The signer operates normally.
     #[default]
     None,
-    /// Both signing RPCs return `UNAVAILABLE`.
+    /// Signing RPCs return `UNAVAILABLE`.
     Unavailable,
-    /// Both signing RPCs return the supplied gRPC status code.
+    /// Signing RPCs return the supplied gRPC status code.
     Status(Code),
-    /// `SignDigest` fails before producing a signature.
+    /// Digest signing fails before producing a signature.
     BackendError,
     /// Preparing a text signature fails; binary signing still works.
     CleartextBackendError,
-    /// `SignDigest` returns a valid signature for a different digest.
+    /// Digest signing returns a valid signature for a different digest.
     BadSignature,
     /// No usable key resolves on `PrepareSignature`.
     MissingKey,
@@ -162,6 +164,7 @@ impl Drop for TestSigner {
 struct Fixture {
     signer: SignedSecretKey,
     params: PrepareSignatureResponse,
+    signature_width: usize,
 }
 
 impl std::fmt::Debug for Fixture {
@@ -203,6 +206,7 @@ impl Fixture {
             .map_err(|_| Status::internal("could not armor test signing key"))?;
         Ok(Self {
             signer,
+            signature_width: apk::rsa_key(&public)?.size(),
             params: PrepareSignatureResponse {
                 key_id,
                 fingerprint,
@@ -243,6 +247,47 @@ impl TestService {
             Fault::Status(code) => Err(Status::new(code, "injected signing RPC failure")),
             fault => Ok(fault),
         }
+    }
+
+    async fn sign_sha256(
+        &self,
+        mut digest: Vec<u8>,
+        fault: Fault,
+        fixed_width: bool,
+    ) -> Result<Vec<u8>, Status> {
+        if fault == Fault::BackendError {
+            return Err(Status::internal("injected signing backend failure"));
+        }
+        if fault == Fault::BadSignature {
+            digest[0] ^= 1;
+        }
+        let fixture = Arc::clone(&self.fixture);
+        let signature = task::spawn_blocking(move || {
+            fixture
+                .signer
+                .primary_key
+                .sign(&Password::empty(), HashAlgorithm::Sha256, &digest)
+        })
+        .await
+        .map_err(|_| Status::internal("test RSA signing task failed"))?
+        .map_err(|_| Status::internal("test RSA signing failed"))?;
+        let SignatureBytes::Mpis(mpis) = signature else {
+            return Err(Status::internal("expected a test RSA signature MPI"));
+        };
+        let [mpi] = mpis.as_slice() else {
+            return Err(Status::internal("expected one test RSA signature MPI"));
+        };
+        let raw = mpi.as_ref();
+        if !fixed_width {
+            return Ok(raw.to_vec());
+        }
+        // OpenPGP MPIs can omit leading zero bytes; APK expects the full RSA modulus width.
+        let width = self.fixture.signature_width;
+        let offset = width - raw.len();
+        let mut signature = Vec::with_capacity(width);
+        signature.resize(offset, 0);
+        signature.extend_from_slice(raw);
+        Ok(signature)
     }
 }
 
@@ -290,7 +335,7 @@ impl SignService for TestService {
         request: Request<SignDigestRequest>,
     ) -> Result<Response<SignDigestResponse>, Status> {
         let fault = self.check_signing(&request)?;
-        let mut input = request.into_inner();
+        let input = request.into_inner();
         if input.key_id != self.fixture.params.key_id
             || input.fingerprint != self.fixture.params.fingerprint
             || fault == Fault::MissingKey
@@ -302,31 +347,35 @@ impl SignService for TestService {
                 "test signer requires a SHA-256 digest",
             ));
         }
-        if fault == Fault::BackendError {
-            return Err(Status::internal("injected signing backend failure"));
-        }
-        if fault == Fault::BadSignature {
-            input.digest[0] ^= 1;
-        }
-        let fixture = Arc::clone(&self.fixture);
-        let signature = task::spawn_blocking(move || {
-            fixture.signer.primary_key.sign(
-                &Password::empty(),
-                HashAlgorithm::Sha256,
-                &input.digest,
-            )
-        })
-        .await
-        .map_err(|_| Status::internal("test RSA signing task failed"))?
-        .map_err(|_| Status::internal("test RSA signing failed"))?;
-        let SignatureBytes::Mpis(mpis) = signature else {
-            return Err(Status::internal("expected a test RSA signature MPI"));
-        };
-        let [mpi] = mpis.as_slice() else {
-            return Err(Status::internal("expected one test RSA signature MPI"));
-        };
         Ok(Response::new(SignDigestResponse {
-            signature: mpi.as_ref().to_vec(),
+            signature: self.sign_sha256(input.digest, fault, false).await?,
+        }))
+    }
+
+    async fn sign_apk_v2_digest(
+        &self,
+        request: Request<SignApkV2DigestRequest>,
+    ) -> Result<Response<SignApkV2DigestResponse>, Status> {
+        let fault = self.check_signing(&request)?;
+        let input = request.into_inner();
+        if input.project.is_empty()
+            || !matches!(input.purpose(), ApkV2Purpose::Package | ApkV2Purpose::Index)
+            || input.sha256.len() != 32
+        {
+            return Err(Status::invalid_argument(
+                "test APK signer requires a project, purpose, and SHA-256 digest",
+            ));
+        }
+        if input.key_id != self.fixture.params.key_id
+            || !input
+                .fingerprint
+                .eq_ignore_ascii_case(&self.fixture.params.fingerprint)
+            || fault == Fault::MissingKey
+        {
+            return Err(Status::failed_precondition("test APK signing key changed"));
+        }
+        Ok(Response::new(SignApkV2DigestResponse {
+            signature: self.sign_sha256(input.sha256, fault, true).await?,
         }))
     }
 

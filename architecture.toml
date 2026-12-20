@@ -87,6 +87,7 @@ allowed-dependencies = [
 [crates.obsr-repostore]
 domain = "obsr-backend-core"
 allowed-dependencies = [
+    "obsr-buildrecipe",
     "obsr-model",
     "obsr-config",
     "obsr-db",

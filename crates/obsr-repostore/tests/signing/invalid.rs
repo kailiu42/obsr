@@ -4,6 +4,7 @@ use obsr_db::sign::{SignOutcome, SignedFile, SignedFormat, SignedOutputs};
 
 use super::*;
 use crate::tests::FULL_NAME;
+use crate::tests::signing::apk::APK;
 
 #[derive(Debug, Clone, Copy)]
 enum Tamper {
@@ -210,50 +211,62 @@ async fn unsigned_arch_and_worker_sidecars_cannot_bypass_import_verification() -
 }
 
 #[tokio::test]
-async fn matching_apk_replacement_contract_remains_fail_closed_without_a_verifier() -> Result<()> {
-    const NAME: &str = "packages/demo-1-r0.apk";
-    const REPLACEMENT: &[u8] = b"signed APK v2 content";
+async fn untrusted_apk_replacements_leave_the_previous_view_intact() -> Result<()> {
+    const NAME: &str = "packages/alpine-keys-2.5-r0.apk";
     let fixture = Fixture::start().await?;
-    let lease = commit(&fixture, &[(NAME, b"original unsigned APK content")]).await?;
+    fixture.commit_rpm(RPM_1, LOG).await?;
+    assert!(importer::import_one(&fixture.store.state).await?);
+    let generation = fixture.generation().await?;
+    let signer = TestSigner::new().await?;
+    install_key(&fixture, &signer).await?;
+    let identity = signer
+        .client()
+        .prepare(PROJECT, SignatureType::Binary, None)
+        .await?;
     let queue = PgSignTaskQueue::new(fixture.db());
-    let claim = claim_one(&fixture, &queue).await?;
-    let job = lease.job;
-    let target = RepoLayout::signed_file(job.id, job.attempt, claim.attempt.number(), NAME)?;
-    let mut writer = fixture.store.state.volume.writer().await?;
-    writer.write_chunk(REPLACEMENT).await?;
-    writer.commit_replace(&target).await?;
-
-    let replacement = file(NAME, REPLACEMENT);
-    let outputs = SignedOutputs {
-        version: 1,
-        format: SignedFormat::Apk,
-        sign_attempt: claim.attempt.number(),
-        files: vec![SignedFile {
-            source_name: NAME.into(),
-            source_sha256: file(NAME, b"original unsigned APK content").sha256,
-            name: NAME.into(),
-            sha256: replacement.sha256,
-            size: replacement.size,
-        }],
-    };
-    assert_eq!(
-        queue
-            .complete(
-                &claim,
-                SignOutcome::SucceededWithOutputs {
-                    key_fingerprint: "1111111111111111111111111111111111111111",
-                    outputs: &outputs,
-                },
-            )
-            .await?,
-        SignCompletion::Succeeded,
-    );
-    rejects(
-        &fixture,
-        lease,
-        "APK v2 replacement verification is not supported",
-    )
-    .await?;
+    for (data, diagnostic) in [
+        (APK, "invalid winning APK signature"),
+        (b"not an APK".as_slice(), "invalid winning APK"),
+    ] {
+        let lease = commit(&fixture, &[(NAME, APK)]).await?;
+        let claim = claim_one(&fixture, &queue).await?;
+        let job = lease.job;
+        let target = RepoLayout::signed_file(job.id, job.attempt, claim.attempt.number(), NAME)?;
+        let mut writer = fixture.store.state.volume.writer().await?;
+        writer.write_chunk(data).await?;
+        writer.commit_replace(&target).await?;
+        let replacement = file(NAME, data);
+        let outputs = SignedOutputs {
+            version: 1,
+            format: SignedFormat::Apk,
+            sign_attempt: claim.attempt.number(),
+            files: vec![SignedFile {
+                source_name: NAME.into(),
+                source_sha256: file(NAME, APK).sha256,
+                name: NAME.into(),
+                sha256: replacement.sha256,
+                size: replacement.size,
+            }],
+        };
+        assert_eq!(
+            queue
+                .complete(
+                    &claim,
+                    SignOutcome::SucceededWithOutputs {
+                        key_fingerprint: identity.fingerprint(),
+                        outputs: &outputs,
+                    },
+                )
+                .await?,
+            SignCompletion::Succeeded,
+        );
+        rejects(&fixture, lease, diagnostic).await?;
+        assert_eq!(fixture.generation().await?, generation);
+        let response = fixture
+            .download(&format!("{REPO_URL}/_repository/{FULL_NAME}"))
+            .await;
+        assert_eq!(bytes(response).await, RPM_1);
+    }
     fixture.close().await;
     Ok(())
 }

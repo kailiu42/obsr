@@ -11,17 +11,19 @@ use obsr_db::{
     source::projects::{PgProjects, ProjectError, ProjectRepository},
 };
 use obsr_model::types::ProjectName;
+use obsr_storage_client::sign::apk::ApkPublicKey;
 use obsr_storage_client::sign::proto::{
-    CreateKeyRequest, CreateKeyResponse, DeleteKeyRequest, DeleteKeyResponse, ExtendKeyRequest,
-    ExtendKeyResponse, HashAlgorithm, PrepareSignatureRequest, PrepareSignatureResponse,
-    PublicKeyAlgorithm, RetiredKey, SignDigestRequest, SignDigestResponse, SignatureType,
+    ApkV2Purpose, CreateKeyRequest, CreateKeyResponse, DeleteKeyRequest, DeleteKeyResponse,
+    ExtendKeyRequest, ExtendKeyResponse, HashAlgorithm, PrepareSignatureRequest,
+    PrepareSignatureResponse, PublicKeyAlgorithm, RetiredKey, SignApkV2DigestRequest,
+    SignApkV2DigestResponse, SignDigestRequest, SignDigestResponse, SignatureType,
     sign_service_server::{SignService, SignServiceServer},
 };
 use obsr_storage_client::{ServiceTokenError, server::token_review::TokenReviewSetupError};
 use time::OffsetDateTime;
 use tokio::{net::TcpListener, time::timeout};
 use tokio_stream::wrappers::TcpListenerStream;
-use tonic::{Request, Response, Status, transport::Server};
+use tonic::{Code, Request, Response, Status, transport::Server};
 use zeroize::Zeroizing;
 
 use crate::SignerAuthLayer;
@@ -286,6 +288,59 @@ impl Signer {
         tx.commit().await.map_err(database_failure)?;
         Ok(public)
     }
+
+    async fn sign_apk_digest(&self, request: &SignApkV2DigestRequest) -> Result<Vec<u8>, Status> {
+        if !matches!(
+            ApkV2Purpose::try_from(request.purpose),
+            Ok(ApkV2Purpose::Package | ApkV2Purpose::Index)
+        ) {
+            return Err(Status::invalid_argument(
+                "expected an APK v2 package or index purpose",
+            ));
+        }
+        let digest: [u8; SHA256_BYTES] = request
+            .sha256
+            .as_slice()
+            .try_into()
+            .map_err(|_| Status::invalid_argument("expected a SHA-256 digest"))?;
+        let project = ProjectName::try_from(request.project.as_str())
+            .map_err(|_| Status::invalid_argument("invalid project name"))?;
+        let changed =
+            || Status::failed_precondition("active APK v2 signing key changed or expired");
+        let public = {
+            // A project deleted between the two reads must not appear to inherit a key.
+            let mut tx = self
+                .db
+                .pool()
+                .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                .await
+                .map_err(database_failure)?;
+            project_id(&mut tx, &project).await?;
+            let public = PgSigningKeys
+                .resolve(&mut tx, &project)
+                .await
+                .map_err(repository_failure)?
+                .ok_or_else(changed)?;
+            tx.commit().await.map_err(database_failure)?;
+            public
+        };
+        // The authoritative lookup excludes retired keys and must run even with a warm cache.
+        if public.id != request.key_id
+            || !public
+                .fingerprint
+                .eq_ignore_ascii_case(&request.fingerprint)
+            || public
+                .expires_at
+                .is_some_and(|expires| expires <= OffsetDateTime::now_utc())
+        {
+            return Err(changed());
+        }
+        ApkPublicKey::from_armored(&public.public_key, &public.fingerprint)?;
+        let unlocked = self.private_keys.unlocked(&self.db, &public).await?;
+        self.private_keys
+            .run(move |backend| backend.sign_digest(&unlocked, &digest))
+            .await
+    }
 }
 
 #[tonic::async_trait]
@@ -387,6 +442,23 @@ impl SignService for Signer {
             .run(move |backend| backend.sign_digest(&unlocked, &request.digest))
             .await?;
         Ok(Response::new(SignDigestResponse { signature }))
+    }
+
+    async fn sign_apk_v2_digest(
+        &self,
+        request: Request<SignApkV2DigestRequest>,
+    ) -> Result<Response<SignApkV2DigestResponse>, Status> {
+        let request = request.into_inner();
+        let result = self.sign_apk_digest(&request).await;
+        tracing::info!(
+            project = ?request.project,
+            key_id = request.key_id,
+            fingerprint = ?request.fingerprint,
+            purpose = ?ApkV2Purpose::try_from(request.purpose),
+            result = ?result.as_ref().map_or_else(Status::code, |_| Code::Ok),
+            "APK v2 digest signing"
+        );
+        result.map(|signature| Response::new(SignApkV2DigestResponse { signature }))
     }
 
     async fn create_key(

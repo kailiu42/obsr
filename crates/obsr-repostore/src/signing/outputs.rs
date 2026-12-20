@@ -1,8 +1,9 @@
 //! Verified package files written outside the Worker manifest.
 
 use std::fs::File;
-use std::io::{self, Read, Take};
+use std::io::{self, Read, SeekFrom, Take};
 
+use futures_util::TryStreamExt as _;
 use obsr_db::lease::Claim;
 use obsr_db::sign::{
     PgSignTaskQueue, SignCompletion, SignOutcome, SignTask, SignTaskError, SignedFile,
@@ -11,18 +12,27 @@ use obsr_db::sign::{
 use obsr_filestore::layout::RepoLayout;
 use obsr_filestore::{ObjectInfo, Volume, VolumePath};
 use obsr_model::types::Sha256 as ContentHash;
+use obsr_storage_client::sign::apk::ApkPublicKey;
 use obsr_storage_client::sign::openpgp::{Detached, SigParams, verify_binary_detached_with_key};
-use obsr_storage_client::sign::{SignClient, proto::SignatureType};
+use obsr_storage_client::sign::{
+    SignClient,
+    proto::{ApkV2Purpose, SignatureType},
+};
 use obsr_storage_client::v1::CommitFile;
 use sha2::{Digest as _, Sha256};
+use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
+use tokio_util::io::ReaderStream;
 use tonic::Status;
 
 use crate::Repostore;
 use crate::headers::lower_hex;
 
+use super::apk;
 use super::breaker::Observation;
 use super::select::{self, ARCH_SIGNATURE_SUFFIX, Artifact, Batch};
-use super::steps::{SealedInputs, StepError, prepare_observed, sealed_error, sealed_inputs};
+use super::steps::{
+    COPY_CHUNK_BYTES, SealedInputs, StepError, prepare_observed, sealed_error, sealed_inputs,
+};
 
 /// A complete, verified set durably written by one signing attempt.
 #[derive(Debug)]
@@ -89,6 +99,30 @@ pub async fn write_arch_outputs(
     claimed: &Claim<SignTask>,
     client: &SignClient,
 ) -> Result<Option<WrittenOutputs>, StepError> {
+    write_private_outputs(store, claimed, client, SignedFormat::Arch).await
+}
+
+/// Writes same-name APK replacements under the model run's signing attempt.
+///
+/// # Errors
+///
+/// Returns an error if the claim, scheduled format, or sealed inputs are invalid,
+/// or if signing or verification fails.
+#[cfg(any(test, feature = "mbt"))]
+pub async fn write_apk_outputs(
+    store: &Repostore,
+    claimed: &Claim<SignTask>,
+    client: &SignClient,
+) -> Result<Option<WrittenOutputs>, StepError> {
+    write_private_outputs(store, claimed, client, SignedFormat::Apk).await
+}
+
+async fn write_private_outputs(
+    store: &Repostore,
+    claimed: &Claim<SignTask>,
+    client: &SignClient,
+    expected: SignedFormat,
+) -> Result<Option<WrittenOutputs>, StepError> {
     let job = claimed.item;
     let state = &store.state;
     // The importer and attempt sweep take the same lock exclusively before removing the seal.
@@ -97,17 +131,22 @@ pub async fn write_arch_outputs(
     let Some(inputs) = sealed_inputs(store, claimed).await? else {
         return Ok(None);
     };
-    let Batch::Arch { count } = select::batch(&inputs.files)? else {
+    let Batch::Private { format, count } = inputs.batch else {
         return Err(StepError::permanent(
-            "sealed result has no Arch packages to sign",
+            "sealed result has no private signing outputs",
         ));
     };
-    write_loaded_arch_outputs(
+    if format != expected {
+        return Err(StepError::permanent(
+            "unexpected package format for private signing",
+        ));
+    }
+    write_loaded_outputs(
         &state.volume,
         claimed,
         client,
         inputs,
-        count,
+        (format, count),
         &mut Observation::Inconclusive,
         || false,
     )
@@ -115,24 +154,39 @@ pub async fn write_arch_outputs(
 }
 
 // Runs with the attempt read lock held so cleanup cannot remove or race a private write.
-pub(super) async fn write_loaded_arch_outputs(
+pub(super) async fn write_loaded_outputs(
     volume: &Volume,
     claimed: &Claim<SignTask>,
     client: &SignClient,
     inputs: SealedInputs,
-    count: usize,
+    (format, count): (SignedFormat, usize),
     observation: &mut Observation,
     stopped: impl Fn() -> bool,
 ) -> Result<Option<WrittenOutputs>, StepError> {
     if stopped() {
         return Ok(None);
     }
-    let requested = inputs
-        .build_time
-        .map(u32::try_from)
-        .transpose()
-        .map_err(|_| StepError::permanent("invalid Arch signing timestamp"))?;
+    let requested = match format {
+        SignedFormat::Arch => inputs
+            .build_time
+            .map(u32::try_from)
+            .transpose()
+            .map_err(|_| StepError::permanent("invalid Arch signing timestamp"))?,
+        SignedFormat::Apk => None,
+    };
     let key = prepare_observed(client, &inputs.project, requested, observation).await?;
+    let apk_key = match format {
+        SignedFormat::Apk => Some(
+            ApkPublicKey::from_armored(key.armored_public_key(), key.fingerprint())
+                .map_err(|_| StepError::permanent("project key is not valid for APK v2 signing"))?,
+        ),
+        SignedFormat::Arch => None,
+    };
+    let artifact = if apk_key.is_some() {
+        Artifact::Apk
+    } else {
+        Artifact::Arch
+    };
     let mut outputs = OutputSet {
         claimed,
         volume,
@@ -141,14 +195,16 @@ pub(super) async fn write_loaded_arch_outputs(
     for source in inputs
         .files
         .into_iter()
-        .filter(|file| select::classify(&file.name) == Artifact::Arch)
+        .filter(|file| select::classify(&file.name) == artifact)
     {
         // A partial private set is never eligible for import.
         if stopped() {
             return Ok(None);
         }
         let started = std::time::Instant::now();
-        let result = write_arch_file(&mut outputs, source, key.clone(), client).await;
+        let result = outputs
+            .write_file(source, &inputs.project, &key, apk_key.as_ref(), client)
+            .await;
         metrics::histogram!("obsr_repostore_sign_file_seconds")
             .record(started.elapsed().as_secs_f64());
         result?;
@@ -165,7 +221,7 @@ pub(super) async fn write_loaded_arch_outputs(
             "signing key changed during the task"
         )));
     }
-    Ok(Some(outputs.finish(key.fingerprint().to_owned())))
+    Ok(Some(outputs.finish(format, key.fingerprint().to_owned())))
 }
 
 struct OutputSet<'task> {
@@ -175,49 +231,128 @@ struct OutputSet<'task> {
 }
 
 impl OutputSet<'_> {
-    fn finish(self, fingerprint: String) -> WrittenOutputs {
+    fn finish(self, format: SignedFormat, fingerprint: String) -> WrittenOutputs {
         WrittenOutputs {
             task_id: self.claimed.id,
             task: self.claimed.item,
             fingerprint,
             manifest: SignedOutputs {
                 version: 1,
-                format: SignedFormat::Arch,
+                format,
                 sign_attempt: self.claimed.attempt.number(),
                 files: self.files,
             },
         }
     }
+
+    async fn write_file(
+        &mut self,
+        source: CommitFile,
+        project: &obsr_model::types::ProjectName,
+        key: &Detached<SigParams>,
+        apk_key: Option<&ApkPublicKey>,
+        client: &SignClient,
+    ) -> Result<(), StepError> {
+        let job = self.claimed.item;
+        let source_path = RepoLayout::job_file(job.job_id, job.job_attempt, &source.name)
+            .map_err(|error| sealed_error(error, &source.name))?;
+        let input = Source::new(source_path, source.size, &source.sha256);
+        let name = if apk_key.is_some() {
+            source.name.clone()
+        } else {
+            format!("{}{ARCH_SIGNATURE_SUFFIX}", source.name)
+        };
+        let destination = RepoLayout::signed_file(
+            job.job_id,
+            job.job_attempt,
+            self.claimed.attempt.number(),
+            &name,
+        )?;
+        let info = if let Some(apk_key) = apk_key {
+            write_apk(
+                self.volume,
+                &destination,
+                input,
+                project,
+                key,
+                apk_key,
+                client,
+            )
+            .await?
+        } else {
+            write_arch_signature(self.volume, &destination, input, key.clone(), client).await?
+        };
+        self.files.push(SignedFile {
+            source_name: source.name,
+            source_sha256: source.sha256,
+            name,
+            size: info.size,
+            sha256: lower_hex(&info.sha256)
+                .try_into()
+                .expect("encoded SHA-256 is valid"),
+        });
+        Ok(())
+    }
 }
 
-async fn write_arch_file(
-    outputs: &mut OutputSet<'_>,
-    source: CommitFile,
-    key: Detached<SigParams>,
+async fn write_apk(
+    volume: &Volume,
+    destination: &VolumePath,
+    input: Source,
+    project: &obsr_model::types::ProjectName,
+    key: &Detached<SigParams>,
+    apk_key: &ApkPublicKey,
     client: &SignClient,
-) -> Result<(), StepError> {
-    let job = outputs.claimed.item;
-    let source_path = RepoLayout::job_file(job.job_id, job.job_attempt, &source.name)
-        .map_err(|error| sealed_error(error, &source.name))?;
-    let input = Source::new(source_path, source.size, &source.sha256);
-    let name = format!("{}{ARCH_SIGNATURE_SUFFIX}", source.name);
-    let destination = RepoLayout::signed_file(
-        job.job_id,
-        job.job_attempt,
-        outputs.claimed.attempt.number(),
-        &name,
-    )?;
-    let info = write_arch_signature(outputs.volume, &destination, input, key, client).await?;
-    outputs.files.push(SignedFile {
-        source_name: source.name,
-        source_sha256: source.sha256,
-        name,
-        size: info.size,
-        sha256: lower_hex(&info.sha256)
-            .try_into()
-            .expect("encoded SHA-256 is valid"),
-    });
-    Ok(())
+) -> Result<ObjectInfo, StepError> {
+    let mut file = input.open(volume).await?;
+    let (source, file) = tokio::task::spawn_blocking(move || {
+        let apk = apk::inspect(&mut file).map_err(|error| match error.kind() {
+            io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => {
+                StepError::permanent(format!("invalid APK v2: {error}"))
+            }
+            _ => StepError::retry(error),
+        })?;
+        if apk.size != input.size || !checksum_matches(&apk.sha256, &input.sha256) {
+            return Err(input.mismatch());
+        }
+        Ok((apk, file))
+    })
+    .await
+    .map_err(StepError::retry)??;
+
+    let signature = client
+        .sign_apk_v2_digest(
+            project.as_str(),
+            key,
+            ApkV2Purpose::Package,
+            source.control_sha256,
+        )
+        .await?;
+    let member = apk_key.signature_member(&signature)?;
+    let mut file = tokio::fs::File::from_std(file);
+    file.seek(SeekFrom::Start(source.control_offset))
+        .await
+        .map_err(StepError::retry)?;
+    let payload = file.take(source.size - source.control_offset);
+    let mut stream = ReaderStream::with_capacity(payload, COPY_CHUNK_BYTES);
+    let mut writer = volume.writer().await?;
+    writer.write_bytes(member.into()).await?;
+    while let Some(chunk) = stream.try_next().await.map_err(StepError::retry)? {
+        writer.write_bytes(chunk).await?;
+    }
+    let apk_key = apk_key.clone();
+    let sha256 = writer.info().sha256;
+    writer
+        .commit_new_verified(destination, move |staged| {
+            let signed = apk::inspect(staged).map_err(StepError::retry)?;
+            if signed.sha256 != sha256 || !signed.same_payload(&source) {
+                return Err(StepError::retry(anyhow::anyhow!(
+                    "APK changed during signing"
+                )));
+            }
+            signed.verify(&apk_key).map_err(StepError::from)
+        })
+        .await
 }
 
 pub(super) async fn write_arch_signature(

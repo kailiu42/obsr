@@ -70,7 +70,8 @@ impl AuthPolicy for Policies {
     fn verifier(&self, path: &str) -> Result<&dyn ServiceTokenVerifier, Status> {
         match path {
             "/obsr.sign.v1.SignService/PrepareSignature"
-            | "/obsr.sign.v1.SignService/SignDigest" => Ok(self.signing.as_ref()),
+            | "/obsr.sign.v1.SignService/SignDigest"
+            | "/obsr.sign.v1.SignService/SignApkV2Digest" => Ok(self.signing.as_ref()),
             "/obsr.sign.v1.SignService/CreateKey"
             | "/obsr.sign.v1.SignService/ExtendKey"
             | "/obsr.sign.v1.SignService/DeleteKey" => self
@@ -144,13 +145,17 @@ mod tests {
             signing: Box::new(Allow("signer")),
             administration: Some(Box::new(Allow("admin"))),
         }));
-        for method in ["PrepareSignature", "SignDigest"] {
+        for method in ["PrepareSignature", "SignDigest", "SignApkV2Digest"] {
             assert_eq!(rpc(&policy, method, &["Bearer signer"]).await, Code::Ok);
             assert_eq!(
                 rpc(&policy, method, &["Bearer admin"]).await,
                 Code::PermissionDenied
             );
         }
+        assert_eq!(
+            rpc(&policy, "SignApkV2Digest", &["Bearer worker"]).await,
+            Code::PermissionDenied
+        );
         for method in ["CreateKey", "ExtendKey", "DeleteKey"] {
             assert_eq!(rpc(&policy, method, &["Bearer admin"]).await, Code::Ok);
             assert_eq!(
@@ -173,10 +178,9 @@ mod tests {
             &["Bearer obsrcap.worker"],
             &["Bearer signer", "Bearer signer"],
         ] {
-            assert_eq!(
-                rpc(&policy, "SignDigest", headers).await,
-                Code::Unauthenticated
-            );
+            for method in ["SignDigest", "SignApkV2Digest"] {
+                assert_eq!(rpc(&policy, method, headers).await, Code::Unauthenticated);
+            }
         }
         assert_eq!(
             rpc(&policy, "SignDigest", &["Bearer review-down"]).await,

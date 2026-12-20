@@ -20,27 +20,8 @@ pub(in crate::tests) async fn signed(
     signer: &TestSigner,
     artifacts: &[(&str, &'static [u8])],
 ) -> Result<(JobLease, Claim<SignTask>)> {
+    install_key(fixture, signer).await?;
     let client = signer.client();
-    let params = client.prepare(PROJECT, SignatureType::Binary, None).await?;
-    let mut tx = fixture.db().pool().begin().await?;
-    PgSigningKeys
-        .create_or_replace(
-            &mut tx,
-            None,
-            &NewSigningKey {
-                fingerprint: params.fingerprint(),
-                algorithm: "RSA",
-                key_size: 2048,
-                user_id: "OBSR test signing key <signer@example.invalid>",
-                public_key: signer.public_key(),
-                ssl_certificate: None,
-                expires_at: None,
-            },
-            &WrappedSecret::new("fixture".into(), vec![1]),
-        )
-        .await?;
-    tx.commit().await?;
-
     let lease = commit(fixture, artifacts).await?;
     let queue = PgSignTaskQueue::new(fixture.db());
     let abandoned = claim_one(fixture, &queue).await?;
@@ -64,6 +45,30 @@ pub(in crate::tests) async fn signed(
     )
     .await?;
     Ok((lease, winner))
+}
+
+pub(super) async fn install_key(fixture: &Fixture, signer: &TestSigner) -> Result<()> {
+    let client = signer.client();
+    let params = client.prepare(PROJECT, SignatureType::Binary, None).await?;
+    let mut tx = fixture.db().pool().begin().await?;
+    PgSigningKeys
+        .create_or_replace(
+            &mut tx,
+            None,
+            &NewSigningKey {
+                fingerprint: params.fingerprint(),
+                algorithm: "RSA",
+                key_size: 2048,
+                user_id: "OBSR test signing key <signer@example.invalid>",
+                public_key: signer.public_key(),
+                ssl_certificate: None,
+                expires_at: None,
+            },
+            &WrappedSecret::new("fixture".into(), vec![1]),
+        )
+        .await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 #[tokio::test]

@@ -1,5 +1,6 @@
 //! Durable signing claims for a repository shard and attempt-scoped outputs.
 
+pub(crate) mod apk;
 mod breaker;
 mod outputs;
 mod rpm;
@@ -29,7 +30,7 @@ use uuid::Uuid;
 use crate::Repostore;
 
 use self::breaker::{Observation, SignerBreaker, Transition};
-use self::outputs::{WrittenOutputs, write_loaded_arch_outputs};
+use self::outputs::{WrittenOutputs, write_loaded_outputs};
 use self::select::{Artifact, Batch};
 use self::steps::{Preparation, StepError, Task};
 pub(crate) use self::transfer::sign_transfer;
@@ -304,9 +305,11 @@ async fn process(
         Ok(Some(Completed::Embedded(fingerprint))) => steps::complete(queue, claim, &fingerprint)
             .await
             .map(ClaimResult::Settled),
-        Ok(Some(Completed::Arch(written))) => steps::complete_with_outputs(queue, claim, &written)
-            .await
-            .map(ClaimResult::Settled),
+        Ok(Some(Completed::Private(written))) => {
+            steps::complete_with_outputs(queue, claim, &written)
+                .await
+                .map(ClaimResult::Settled)
+        }
         Ok(None) if shutdown.is_cancelled() => release(queue, claim, SignDeferral::Shutdown).await,
         Ok(None) => steps::fail(queue, claim, "build attempt no longer needs signing")
             .await
@@ -358,7 +361,7 @@ async fn release(
 
 enum Completed {
     Embedded(String),
-    Arch(WrittenOutputs),
+    Private(WrittenOutputs),
 }
 
 // A batch is eligible for settlement only after every signature is durable.
@@ -380,18 +383,18 @@ async fn sign_files(
     let Some(inputs) = steps::sealed_inputs(store, claim).await? else {
         return Ok(None);
     };
-    if let Batch::Arch { count } = select::batch(&inputs.files)? {
-        return write_loaded_arch_outputs(
+    if let Batch::Private { format, count } = inputs.batch {
+        return write_loaded_outputs(
             &store.state.volume,
             claim,
             client,
             inputs,
-            count,
+            (format, count),
             observation,
             stopped,
         )
         .await
-        .map(|written| written.map(Completed::Arch));
+        .map(|written| written.map(Completed::Private));
     }
     // Embedded RPM signing takes the attempt lock exclusively for each inode swap.
     drop(guard);

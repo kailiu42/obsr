@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 
+use obsr_db::sign::SignedFormat;
 use obsr_proto::dataplane::validate_result_name;
 use obsr_storage_client::v1::CommitFile;
 
@@ -11,6 +12,7 @@ use super::steps::{StepError, unsupported};
 pub(super) enum Artifact {
     Rpm,
     Arch,
+    Apk,
     Debian,
     Unsupported,
     Unsigned,
@@ -25,7 +27,7 @@ impl Artifact {
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Batch {
     Embedded,
-    Arch { count: usize },
+    Private { format: SignedFormat, count: usize },
 }
 
 pub(super) const ARCH_SIGNATURE_SUFFIX: &str = ".sig";
@@ -33,7 +35,7 @@ pub(super) const ARCH_SIGNATURE_SUFFIX: &str = ".sig";
 pub(super) fn batch(files: &[CommitFile]) -> Result<Batch, StepError> {
     let mut names = HashSet::with_capacity(files.len());
     let mut package_format = None;
-    let mut arch_count = 0;
+    let mut count = 0;
     for file in files {
         let path = &file.name;
         let name = basename(path);
@@ -52,14 +54,18 @@ pub(super) fn batch(files: &[CommitFile]) -> Result<Batch, StepError> {
             )));
         }
         package_format = Some(format);
-        if format == Artifact::Arch {
-            arch_count += 1;
-        }
+        count += 1;
     }
-    Ok(if arch_count == 0 {
-        Batch::Embedded
-    } else {
-        Batch::Arch { count: arch_count }
+    Ok(match package_format {
+        Some(Artifact::Arch) => Batch::Private {
+            format: SignedFormat::Arch,
+            count,
+        },
+        Some(Artifact::Apk) => Batch::Private {
+            format: SignedFormat::Apk,
+            count,
+        },
+        _ => Batch::Embedded,
     })
 }
 
@@ -91,7 +97,7 @@ pub(super) fn classify(path: &str) -> Artifact {
         Some((_, "rpm")) => return Artifact::Rpm,
         Some((_, "deb")) => return Artifact::Debian,
         None if name.ends_with(".ddeb") || name.ends_with(".dsc") => return Artifact::Debian,
-        Some((_, "apk")) => return Artifact::Unsupported,
+        Some((_, "apk")) => return Artifact::Apk,
         Some((_, suffix)) if is_arch_package(suffix) => return Artifact::Arch,
         _ => {}
     }
@@ -145,7 +151,7 @@ mod tests {
             rpm_suffix in prop::sample::select(vec![".rpm", ".src.rpm", ".nosrc.rpm"]),
             sidecar in prop::sample::select(vec![
                 ".drpm", ".iso", ".sha256", ".sha512", ".pkg.tar.bz2", ".AppImage", ".appx",
-                ".apk", ".helminfo", ".rsasign", "_slsa_provenance.json", ".kiwitree_tosign"
+                ".helminfo", ".rsasign", "_slsa_provenance.json", ".kiwitree_tosign"
             ]),
         ) {
             prop_assert_eq!(classify(&format!("{package}{rpm_suffix}")), Artifact::Rpm);
@@ -161,7 +167,8 @@ mod tests {
             assert_eq!(artifact, Artifact::Arch);
             assert!(!artifact.rpm_dispatchable());
         }
-        assert!(!classify("package.apk").rpm_dispatchable());
+        assert_eq!(classify("package.apk"), Artifact::Apk);
+        assert!(!Artifact::Apk.rpm_dispatchable());
         assert_eq!(classify("package.deb"), Artifact::Debian);
         assert!(classify("package.deb").rpm_dispatchable());
     }

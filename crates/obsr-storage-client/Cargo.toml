@@ -20,10 +20,12 @@ buildinfo = [
 grpc-server = ["server", "dep:tower", "tonic/server"]
 server = ["dep:axum"]
 sign = [
+    "dep:flate2",
     "dep:pgp",
     "dep:prost",
     "dep:protox",
     "dep:rsa",
+    "dep:tar",
     "dep:tonic",
     "dep:tonic-prost",
     "dep:tonic-prost-build",
@@ -42,6 +44,7 @@ sign-testing = [
 axum = { workspace = true, optional = true }
 base64.workspace = true
 bytes.workspace = true
+flate2 = { workspace = true, optional = true }
 futures-util.workspace = true
 md-5.workspace = true
 obsr-model.workspace = true
@@ -52,10 +55,11 @@ prost = { workspace = true, optional = true }
 rand = { workspace = true, optional = true }
 reqwest = { workspace = true, features = ["stream"] }
 rpm = { workspace = true, optional = true }
-rsa = { workspace = true, optional = true }
+rsa = { workspace = true, features = ["pem", "sha2"], optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tar = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "sync"] }

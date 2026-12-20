@@ -21,7 +21,9 @@ use obsr_db::build::{SchedulerEpoch, Target, resolve_target};
 use obsr_db::dispatch::DispatchQueue;
 use obsr_db::leader::{LeaderElector, Leadership};
 use obsr_db::pool::Db;
-use obsr_db::sign::{NewSigningKey, PgSigningKeys, SigningKeyRepository as _, WrappedSecret};
+use obsr_db::sign::{
+    NewSigningKey, PgSigningKeys, SignedFormat, SigningKeyRepository as _, WrappedSecret,
+};
 use obsr_db::source::meta::{ProjectMetaChildren, RepositorySpec};
 use obsr_db::source::packages::{PackageRepository, PgPackages};
 use obsr_db::source::projects::{PgProjects, ProjectMetaSpec, ProjectRepository};
@@ -57,11 +59,20 @@ static RPMS: [PackageFile; 2] = [
     ("second.rpm", include_bytes!("../data/fixture-2.rpm")),
 ];
 const ARCH_PACKAGE: &str = "widget-1-1-x86_64.pkg.tar.gz";
-pub(super) const SIDECAR: &str = "widget-1-1-x86_64.pkg.tar.gz.sig";
+const SIDECAR: &str = "widget-1-1-x86_64.pkg.tar.gz.sig";
 const ARCH_PACKAGES: [PackageFile; 1] = [(
     ARCH_PACKAGE,
     include_bytes!("../data/widget-1-1-x86_64.pkg.tar.gz"),
 )];
+const APK_PACKAGE: &str = "alpine-keys-2.5-r0.apk";
+const APKS: [PackageFile; 1] = [(
+    APK_PACKAGE,
+    include_bytes!("../data/alpine-keys-2.5-r0.apk"),
+)];
+const APK_BUILDINFO: &str = concat!(
+    "<buildinfo><buildtime>1700000011</buildtime>",
+    "<config>Type: apk\nBinarytype: apk\nRepotype: apk\n</config></buildinfo>",
+);
 
 struct InternalService;
 
@@ -87,8 +98,20 @@ pub(super) struct Job {
 }
 
 impl Job {
-    pub fn has_companion(&self) -> bool {
-        self.files[0].0 == ARCH_PACKAGE
+    pub fn format(&self) -> Option<SignedFormat> {
+        match self.files[0].0 {
+            ARCH_PACKAGE => Some(SignedFormat::Arch),
+            APK_PACKAGE => Some(SignedFormat::Apk),
+            _ => None,
+        }
+    }
+
+    pub fn output_name(&self) -> &'static str {
+        match self.format() {
+            Some(SignedFormat::Arch) => SIDECAR,
+            Some(SignedFormat::Apk) => APK_PACKAGE,
+            None => unreachable!("RPM tasks do not have private signing outputs"),
+        }
     }
 
     pub fn attempts(&self, root: &Path) -> Result<BTreeMap<i32, bool>> {
@@ -112,7 +135,7 @@ impl Job {
             for file in fs::read_dir(entry.path())? {
                 let file = file?;
                 ensure!(
-                    file.file_name() == SIDECAR && file.file_type()?.is_file(),
+                    file.file_name() == self.output_name() && file.file_type()?.is_file(),
                     "unexpected signed output: {file:?}"
                 );
                 written = true;
@@ -122,9 +145,13 @@ impl Job {
         Ok(outputs)
     }
 
-    pub fn sidecar(&self, root: &Path, attempt: i32) -> Result<std::path::PathBuf> {
-        let file =
-            RepoLayout::signed_file(self.attempt.id, self.attempt.attempt, attempt, SIDECAR)?;
+    pub fn output_path(&self, root: &Path, attempt: i32) -> Result<std::path::PathBuf> {
+        let file = RepoLayout::signed_file(
+            self.attempt.id,
+            self.attempt.attempt,
+            attempt,
+            self.output_name(),
+        )?;
         Ok(root.join(file.as_str()))
     }
 }
@@ -140,7 +167,7 @@ pub(super) struct Fixture {
 }
 
 impl Fixture {
-    pub async fn start() -> Result<Self> {
+    pub async fn start(private_format: SignedFormat) -> Result<Self> {
         let pg = TestDb::start().await;
         let db = pg.db();
         let mut tx = db.pool().begin().await?;
@@ -214,7 +241,14 @@ impl Fixture {
         };
         let jobs = [
             seed("alpha", &RPMS).await?,
-            seed("beta", &ARCH_PACKAGES).await?,
+            seed(
+                "beta",
+                match private_format {
+                    SignedFormat::Arch => &ARCH_PACKAGES,
+                    SignedFormat::Apk => &APKS,
+                },
+            )
+            .await?,
         ];
         Ok(Self {
             jobs,
@@ -294,11 +328,11 @@ impl Fixture {
             inodes[index] = fs::metadata(files.join(name))?.ino();
         }
         let mut companions = BTreeMap::new();
-        if job.has_companion() {
+        if job.format().is_some() {
             for (attempt, written) in job.attempts(self.dir.path())? {
                 if written {
                     let previous = companions.insert(
-                        fs::metadata(job.sidecar(self.dir.path(), attempt)?)?.ino(),
+                        fs::metadata(job.output_path(self.dir.path(), attempt)?)?.ino(),
                         attempt,
                     );
                     ensure!(previous.is_none(), "attempts shared a signature inode");
@@ -309,38 +343,49 @@ impl Fixture {
         lock.rollback().await?;
         for (index, &(name, _)) in job.files.iter().enumerate() {
             let path = view.join(name);
-            if path.try_exists()? {
+            if job.format() != Some(SignedFormat::Apk) && path.try_exists()? {
                 ensure!(
                     fs::metadata(path)?.ino() == inodes[index],
                     "not linked: {name}"
                 );
             }
         }
-        let path = view.join(SIDECAR);
-        if path.try_exists()? {
+        if let Some(format) = job.format()
+            && let path = view.join(job.output_name())
+            && path.try_exists()?
+        {
             let attempt = *companions
-                .get(&fs::symlink_metadata(path)?.ino())
+                .get(&fs::symlink_metadata(&path)?.ino())
                 .context("import did not link a private output")?;
             let mut conn = self.pg.db().pool().acquire().await?;
             let entries = PgBinaries
                 .list_package(&mut conn, target, &job.package.clone().into())
                 .await?;
-            let [package, signature] = entries.as_slice() else {
-                anyhow::bail!("expected package and sidecar: {entries:?}");
-            };
-            ensure!(
-                package.file.filename.as_str() == ARCH_PACKAGE
-                    && matches!(package.file.kind, BinaryKind::Package(_))
-            );
-            ensure!(
-                signature.file.filename.as_str() == SIDECAR
-                    && matches!(signature.file.kind, BinaryKind::Other)
-            );
-            let full = PgBinaries.list_full(&mut conn, target).await?;
-            ensure!(
-                full.iter()
-                    .all(|entry| entry.binary.file.filename.as_str() != SIDECAR)
-            );
+            match (format, entries.as_slice()) {
+                (SignedFormat::Arch, [package, signature]) => {
+                    ensure!(
+                        package.file.filename.as_str() == ARCH_PACKAGE
+                            && matches!(package.file.kind, BinaryKind::Package(_))
+                    );
+                    ensure!(
+                        signature.file.filename.as_str() == SIDECAR
+                            && matches!(signature.file.kind, BinaryKind::Other)
+                    );
+                    let full = PgBinaries.list_full(&mut conn, target).await?;
+                    ensure!(
+                        full.iter()
+                            .all(|entry| entry.binary.file.filename.as_str() != SIDECAR)
+                    );
+                }
+                (SignedFormat::Apk, [package]) => {
+                    ensure!(
+                        package.file.filename.as_str() == APK_PACKAGE
+                            && matches!(package.file.kind, BinaryKind::Package(_))
+                    );
+                    ensure!(!inodes.contains(&fs::symlink_metadata(path)?.ino()));
+                }
+                _ => anyhow::bail!("unexpected winning outputs: {entries:?}"),
+            }
             self.jobs[j - 1].linked_attempt = attempt;
         }
         Ok(())
@@ -428,7 +473,11 @@ async fn commit(
                 versrel: "1-1",
                 bcnt: 1,
                 reason: None,
-                buildinfo: "<buildinfo><buildtime>1700000011</buildtime></buildinfo>",
+                buildinfo: if packages[0].0 == APK_PACKAGE {
+                    APK_BUILDINFO
+                } else {
+                    "<buildinfo><buildtime>1700000011</buildtime></buildinfo>"
+                },
                 constraints: None,
                 sign: true,
                 dispatch_score: 0.0,

@@ -1,5 +1,6 @@
 //! Client and shared protocol for the internal `obsr.sign.v1` gRPC service.
 
+pub mod apk;
 mod client;
 mod keyinfo;
 pub mod openpgp;
