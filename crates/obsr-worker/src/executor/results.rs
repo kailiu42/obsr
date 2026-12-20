@@ -172,7 +172,7 @@ impl Layout {
                 staged.add_named_dir(dir, c"SDEBS", Origin::Other)?;
             }
             Self::Arch => staged.add_named_dir(dir, c"ARCHPKGS", Origin::Packages)?,
-            Self::Apk => staged.add_named_dir(dir, c"APKS", Origin::Packages)?,
+            Self::Apk => staged.add_apks(dir)?,
         }
         Ok(())
     }
@@ -204,7 +204,12 @@ fn collect_files(
             vm_stats: None,
         });
     };
-    if result.outcome == JobOutcome::Succeeded && !counter_sync && regular(&dir, MARKER)? {
+    // obs-build's APK recipe does not generate an unchanged marker.
+    if result.outcome == JobOutcome::Succeeded
+        && !counter_sync
+        && !matches!(layout, Layout::Apk)
+        && regular(&dir, MARKER)?
+    {
         result.outcome = JobOutcome::Unchanged;
     }
 
@@ -225,10 +230,20 @@ fn collect_files(
     }
     match result.outcome {
         JobOutcome::Succeeded => {
-            staged.add_files(&dir, Origin::Topdir)?;
-            layout.collect(&dir, &mut staged)?;
-            if let Some(other) = &other {
-                staged.add_files(other, Origin::Other)?;
+            if matches!(layout, Layout::Apk) {
+                // Keep the metadata checks, but do not stage arbitrary files
+                // from the topdir or OTHER (e.g. abuild keys or indexes).
+                for metadata_dir in std::iter::once(&dir).chain(other.as_ref()) {
+                    regular(metadata_dir, BUILDENV)?;
+                    regular(metadata_dir, STATISTICS)?;
+                }
+                layout.collect(&dir, &mut staged)?;
+            } else {
+                staged.add_files(&dir, Origin::Topdir)?;
+                layout.collect(&dir, &mut staged)?;
+                if let Some(other) = &other {
+                    staged.add_files(other, Origin::Other)?;
+                }
             }
             ensure!(
                 staged.primary,
@@ -464,6 +479,9 @@ impl Stage {
             _ => bail!("unsafe hardlink on build result {name}"),
         }
         ensure!(regular(&self.dir, basename)?, "unsafe staged result {name}");
+        if primary && matches!(self.layout, Layout::Apk) {
+            check_apk_magic(&self.dir, basename)?;
+        }
         self.primary |= primary;
         self.files.insert(name.to_owned(), self.path.join(name));
         Ok(())
@@ -514,6 +532,24 @@ impl Stage {
     fn add_named_dir(&mut self, dir: &OwnedFd, name: &CStr, origin: Origin<'_>) -> Result<()> {
         if let Some(dir) = child_dir(dir, name)? {
             self.add_files(&dir, origin)?;
+        }
+        Ok(())
+    }
+
+    fn add_apks(&mut self, topdir: &OwnedFd) -> Result<()> {
+        let Some(dir) = child_dir(topdir, c"APKS")? else {
+            return Ok(());
+        };
+        // The single flat APKS directory supplies every package basename.
+        // Files in nested directories, the topdir, or OTHER cannot shadow it.
+        for entry in Dir::read_from(&dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name.to_bytes().ends_with(b".apk")
+                && let Some(meta) = metadata(&dir, name)?
+            {
+                self.add(&dir, name, &meta, Origin::Packages)?;
+            }
         }
         Ok(())
     }
@@ -589,6 +625,22 @@ impl Stage {
     }
 }
 
+fn check_apk_magic(dir: &OwnedFd, name: &CStr) -> Result<()> {
+    // APK v2 starts with a gzip member (DEFLATE). APK v3 uses ADB magic
+    // instead. Check the format marker only; don't parse or rewrite members.
+    const APK_V2_MAGIC: [u8; 3] = [0x1f, 0x8b, 0x08];
+    let mut prefix = [0; APK_V2_MAGIC.len()];
+    let fd = openat2(dir, name, FILE_FLAGS, Mode::empty(), CONFINED)?;
+    match File::from(fd).read_exact(&mut prefix) {
+        Ok(()) if prefix == APK_V2_MAGIC => Ok(()),
+        Ok(()) => bail!("invalid APK v2 magic for {name:?}"),
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+            bail!("truncated APK v2 magic for {name:?}")
+        }
+        Err(error) => Err(error).with_context(|| format!("reading APK header for {name:?}")),
+    }
+}
+
 fn same_source(expected: &Stat, actual: &Stat) -> bool {
     actual.st_nlink == 2
         && actual.st_dev == expected.st_dev
@@ -623,6 +675,8 @@ mod tests {
 
     const ARCHIVE: &str = "demo_1.orig.tar.gz";
     const DSC: &[u8] = b"Files:\n 900150983cd24fb0d6963f7d28e17f72 3 demo_1.orig.tar.gz\n";
+    const APK: &[u8] = b"\x1f\x8b\x08\x00apk v2 fixture";
+    const APK_SUBPACKAGE: &[u8] = b"\x1f\x8b\x08\x00apk v2 subpackage fixture";
 
     fn write_result(topdir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
         let path = topdir.join(name);
@@ -784,12 +838,6 @@ mod tests {
                 ][..],
                 "APKS/test.apk",
             ),
-            (
-                "APKBUILD",
-                None,
-                &["APKS/test.apk"][..],
-                "ARCHPKGS/test.pkg.tar.zst",
-            ),
         ] {
             let root = tempfile::tempdir()?;
             let mount = vm::build_root(root.path(), VmType::Chroot);
@@ -814,6 +862,96 @@ mod tests {
                 .next()
                 .context("ignored artifact basename")?;
             assert!(!result.files.contains_key(ignored));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn apk_upload_keeps_flat_packages_and_controlled_metadata_only() -> Result<()> {
+        let slot = tempfile::tempdir()?;
+        let topdir = vm::build_root(slot.path(), VmType::Chroot).join(RESULT_DIR);
+        for (path, bytes) in [
+            ("APKS/demo.apk", APK),
+            ("APKS/demo-doc.apk", APK_SUBPACKAGE),
+            ("APKS/nested/demo.apk", b"not the flat package"),
+            ("demo.apk", b"not the flat package"),
+            ("OTHER/demo.apk", b"not the flat package"),
+            ("APKS/APKINDEX.tar.gz", b"repository index"),
+            ("OTHER/APKINDEX.tar.gz", b"repository index"),
+            ("demo.rsa", b"private key"),
+            ("APKS/demo.rsa.pub", b"public key"),
+            ("OTHER/demo.rsa.pub", b"public key"),
+            ("ARCHPKGS/foreign.pkg.tar.zst", b"not an APK"),
+            ("_buildenv", b"not the worker build environment"),
+            ("OTHER/_statistics", b"not the worker statistics"),
+            ("logfile", b"not the worker log"),
+            ("OTHER/meta", b"not worker metadata"),
+            ("same_result_marker", b"not an APK result marker"),
+        ] {
+            write_result(&topdir, path, bytes)?;
+        }
+        let kind = RecipeType::from_recipe_name(b"_service:src:APKBUILD").context("APKBUILD")?;
+        let result = collect_success(slot.path(), Layout::for_recipe(kind, None)).await?;
+        assert_eq!(result.outcome, JobOutcome::Succeeded);
+        assert_eq!(
+            result.files.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["_buildenv", "_statistics", "demo-doc.apk", "demo.apk"]
+        );
+        assert_eq!(fs::read(&result.files["demo.apk"])?, APK);
+        assert_eq!(fs::read(&result.files["demo-doc.apk"])?, APK_SUBPACKAGE);
+        assert!(fs::read_to_string(&result.files["_buildenv"])?.contains("<buildinfo"));
+        assert!(fs::read_to_string(&result.files["_statistics"])?.contains("<buildstatistics>"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn apk_upload_rejects_invalid_packages_even_with_a_valid_primary() -> Result<()> {
+        for bytes in [
+            b"".as_slice(),
+            b"\x1f\x8b",
+            b"\x1f\x8b\x07",
+            b"not an APK",
+            b"ADB.",
+            b"ADBd",
+            b"ADBc",
+        ] {
+            let slot = tempfile::tempdir()?;
+            let topdir = vm::build_root(slot.path(), VmType::Chroot).join(RESULT_DIR);
+            write_result(&topdir, "APKS/demo.apk", APK)?;
+            write_result(&topdir, "APKS/invalid.apk", bytes)?;
+            let result = collect_success(slot.path(), Layout::Apk).await?;
+            assert_eq!(result.outcome, JobOutcome::Failed, "{bytes:?}");
+            assert!(result.files.is_empty(), "{bytes:?}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn apk_upload_rejects_linked_package_paths_and_non_regular_apks() -> Result<()> {
+        for case in [
+            "APKS symlink",
+            "APK symlink",
+            "APK hardlink",
+            "APK directory",
+        ] {
+            let slot = tempfile::tempdir()?;
+            let topdir = vm::build_root(slot.path(), VmType::Chroot).join(RESULT_DIR);
+            if case == "APKS symlink" {
+                write_result(&topdir, "packages/demo.apk", APK)?;
+                symlink("packages", topdir.join("APKS"))?;
+            } else {
+                write_result(&topdir, "APKS/demo.apk", APK)?;
+                let invalid = topdir.join("APKS/invalid.apk");
+                match case {
+                    "APK symlink" => symlink("demo.apk", invalid)?,
+                    "APK hardlink" => fs::hard_link(topdir.join("APKS/demo.apk"), invalid)?,
+                    "APK directory" => fs::create_dir(invalid)?,
+                    _ => unreachable!(),
+                }
+            }
+            let result = collect_success(slot.path(), Layout::Apk).await?;
+            assert_eq!(result.outcome, JobOutcome::Failed, "{case}");
+            assert!(result.files.is_empty(), "{case}");
         }
         Ok(())
     }
@@ -875,6 +1013,10 @@ mod tests {
             (Layout::Arch, "ARCHPKGS/test.deb", b"wrong format"),
             (Layout::Arch, "ARCHPKGS/test.pkg.tar.zst", b""),
             (Layout::Arch, "OTHER/_statistics", b"not a package"),
+            (Layout::Apk, "test.apk", APK),
+            (Layout::Apk, "OTHER/test.apk", APK),
+            (Layout::Apk, "APKS/nested/test.apk", APK),
+            (Layout::Apk, "APKS/APKINDEX.tar.gz", b"repository index"),
         ] {
             let root = tempfile::tempdir()?;
             let mount = vm::build_root(root.path(), VmType::Chroot);
@@ -1053,6 +1195,26 @@ mod tests {
         let dir = open(root.path(), DIR_FLAGS, Mode::empty())?;
         file.set_len(GENERATED_MAX_BYTES + 1)?;
         assert!(generated_requirements(&dir, None).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn apk_upload_preserves_the_generated_requirements_outcome() -> Result<()> {
+        let slot = tempfile::tempdir()?;
+        let topdir = vm::build_root(slot.path(), VmType::Chroot).join(RESULT_DIR);
+        write_result(&topdir, "APKS/demo.apk", APK)?;
+        write_result(&topdir, "OTHER/_generated_buildreqs", b"demo-dev\n")?;
+        write_result(&topdir, "OTHER/APKINDEX.tar.gz", b"repository index")?;
+        let result = collect_success(slot.path(), Layout::Apk).await?;
+        assert_eq!(result.outcome, JobOutcome::Genbuildreqs);
+        assert_eq!(
+            result.files.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["_generated_buildreqs"]
+        );
+        assert_eq!(
+            fs::read(&result.files["_generated_buildreqs"])?,
+            b"demo-dev\n"
+        );
         Ok(())
     }
 

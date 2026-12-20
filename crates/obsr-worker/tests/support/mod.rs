@@ -46,22 +46,27 @@ pub(crate) struct Worker {
     idp: Idp,
 }
 
+enum BuildRunner {
+    Fixture,
+    ObsBuild,
+}
+
 impl Worker {
     pub(crate) async fn start(slots: u32, token_ttl: u64) -> Self {
         Self::with_sandbox(slots, token_ttl, "chroot").await
     }
 
     pub(crate) async fn with_sandbox(slots: u32, token_ttl: u64, sandbox: &str) -> Self {
-        Self::launch(slots, token_ttl, sandbox, None).await
+        Self::launch(slots, token_ttl, sandbox, BuildRunner::Fixture, None).await
     }
 
     async fn launch(
         slots: u32,
         token_ttl: u64,
         sandbox: &str,
+        runner: BuildRunner,
         replay: Option<ReplayInputs>,
     ) -> Self {
-        let real = replay.is_some();
         let pki = Pki::new();
         let storage = StoreServer::start(&pki, replay).await;
         let idp = Idp::start(&pki, token_ttl).await;
@@ -72,15 +77,16 @@ impl Worker {
         let key = root.path().join("client.key");
         let secret = root.path().join("secret");
         let config = root.path().join("worker.yaml");
-        let (build, build_timeout, idle_timeout) = if real {
-            (PathBuf::from("/usr/bin/build"), "20m", "5m")
-        } else {
-            let build = root.path().join("fake-obs-build");
-            fs::create_dir(root.path().join("control")).expect("create build controls");
-            fs::write(&build, FIXTURE).expect("write fake build executable");
-            fs::set_permissions(&build, fs::Permissions::from_mode(0o700))
-                .expect("make fixture executable");
-            (build, "30s", "25s")
+        let (build, build_timeout, idle_timeout) = match runner {
+            BuildRunner::ObsBuild => (PathBuf::from("/usr/bin/build"), "20m", "5m"),
+            BuildRunner::Fixture => {
+                let build = root.path().join("fake-obs-build");
+                fs::create_dir(root.path().join("control")).expect("create build controls");
+                fs::write(&build, FIXTURE).expect("write fake build executable");
+                fs::set_permissions(&build, fs::Permissions::from_mode(0o700))
+                    .expect("make fixture executable");
+                (build, "30s", "25s")
+            }
         };
         let roots = root.path().join("roots");
         let cache = root.path().join("cache");

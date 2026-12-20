@@ -436,9 +436,12 @@ fn check_filename(name: &str) -> Result<(), DataPlaneError> {
 #[cfg(test)]
 mod tests {
     use obsr_model::xml::BuildInfo;
+    use obsr_storage_client::worker::{TrustedOrigins, WorkerDataPlane};
 
     use super::*;
+    use crate::{cache::BinaryCache, config::Cache};
 
+    const APK_CONFIG: &str = "Type: apk\nBinarytype: apk\nRepotype: apk\nSupport: abuild";
     const ALPHA_MD5: &str = "2c1743a391305fbf367df8e4f069f9f9";
     const OMEGA_MD5: &str = "c6d6bd7ebf806f43c76acc3681703b81";
     const SOURCE_LIST_MD5: &str = "2627ed8fae70e0381083903ae7c2256b";
@@ -544,6 +547,32 @@ mod tests {
             ))
         ));
         assert!(Source::check_manifest(&plan(&info), &[control, archive]).is_ok());
+    }
+
+    #[test]
+    fn verifies_apk_service_sources_under_their_original_names() {
+        let mut info = source_info("_service:tar_scm:APKBUILD");
+        info.config = Some(APK_CONFIG.into());
+        let entries = [
+            source("_service:tar_scm:demo-1.2.tar.gz", OMEGA_MD5, OMEGA_SHA256),
+            source("_service:tar_scm:APKBUILD", ALPHA_MD5, ALPHA_SHA256),
+        ];
+        let listing = format!(
+            "{}  _service:tar_scm:APKBUILD\n{}  _service:tar_scm:demo-1.2.tar.gz\n",
+            ALPHA_MD5, OMEGA_MD5
+        );
+        let digest = u128::from_be_bytes(Md5::digest(listing).into());
+        info.verifymd5 = Some(format!("{digest:032x}").try_into().unwrap());
+        let plan = plan(&info);
+        assert!(Source::check_manifest(&plan, &entries).is_ok());
+        let [archive, mut recipe] = entries;
+        recipe.name = "APKBUILD".into();
+        assert!(matches!(
+            Source::check_manifest(&plan, &[archive, recipe]),
+            Err(InputError::Manifest(
+                "build recipe is missing from the source manifest"
+            ))
+        ));
     }
 
     #[tokio::test]
@@ -761,6 +790,145 @@ mod tests {
     }
 
     #[test]
+    fn apk_inputs_preserve_version_and_require_repository_arch_and_header_pin() {
+        let (mut info, mut abuild) = binary_fixture("APKBUILD", APK_CONFIG, "abuild-3.15.0-r1.apk");
+        info.arch = Some("i586".parse().unwrap());
+        abuild.name = "abuild".into();
+        abuild.package = "abuild".into();
+        abuild.arch = "i586".into();
+        let dep = &mut info.build_dependencies[0];
+        dep.name = Some(abuild.name.clone());
+        dep.version = Some("3.15.0".into());
+        dep.release = Some("r1".into());
+        dep.arch = Some("noarch".parse().unwrap());
+        let mut busybox_dep = dep.clone();
+        busybox_dep.name = Some("busybox".into());
+        busybox_dep.arch = Some("x86".parse().unwrap());
+        busybox_dep.preinstall = Some(true);
+        busybox_dep.version = Some("1.37.0".into());
+        busybox_dep.release = Some("r19".into());
+        info.build_dependencies.insert(0, busybox_dep);
+
+        let mut manifest = ResolveInputsResponse {
+            binaries: vec![
+                abuild.clone(),
+                BinaryInput {
+                    name: "busybox".into(),
+                    package: "busybox".into(),
+                    filename: "busybox-1.37.0-r19.apk".into(),
+                    ..abuild
+                },
+            ],
+            ..Default::default()
+        };
+        let plan = plan(&info);
+        let actual = binaries(&plan, &manifest).expect("resolved APK inputs, including Support");
+        let [(first_index, busybox), (second_index, abuild)] = actual.as_slice() else {
+            panic!("expected both APK dependencies");
+        };
+        assert_eq!((*first_index, *second_index), (0, 1));
+        for (binary, (name, version, release, arch)) in [busybox, abuild].into_iter().zip([
+            ("busybox", "1.37.0", "r19", "x86"),
+            ("abuild", "3.15.0", "r1", "noarch"),
+        ]) {
+            let dep = &binary.dependency;
+            assert_eq!(dep.name.as_deref(), Some(name));
+            assert_eq!(dep.version.as_deref(), Some(version));
+            assert_eq!(dep.release.as_deref(), Some(release));
+            assert_eq!(dep.arch.as_ref().map(|arch| arch.as_str()), Some(arch));
+            assert_eq!(
+                dep.repoarch.as_ref().map(|arch| arch.as_str()),
+                Some("i586")
+            );
+            assert_eq!(dep.hdrmd5.as_ref().map(|pin| pin.as_str()), Some(ALPHA_MD5));
+        }
+        for header_arch in ["x86", "noarch"] {
+            manifest.binaries[0].arch = header_arch.into();
+            assert!(matches!(
+                binaries(&plan, &manifest),
+                Err(InputError::Manifest(
+                    "resolved binary repository architecture differs from buildinfo"
+                ))
+            ));
+        }
+        manifest.binaries[0].arch = "i586".into();
+        manifest.binaries[0].hdrmd5 = OMEGA_MD5.into();
+        assert!(matches!(
+            binaries(&plan, &manifest),
+            Err(InputError::Manifest(
+                "resolved binary header MD5 differs from buildinfo"
+            ))
+        ));
+        manifest.binaries.remove(0);
+        assert!(matches!(
+            binaries(&plan, &manifest),
+            Err(InputError::Manifest(
+                "resolved inputs are missing a build dependency"
+            ))
+        ));
+    }
+
+    #[tokio::test]
+    async fn apk_inputs_reuse_verified_cache_bytes_and_reject_a_corrupt_entry() {
+        let dir = tempfile::tempdir().expect("cache and sibling slot directories");
+        let cache_dir = dir.path().join("cache");
+        for sha in [ALPHA_SHA256, OMEGA_SHA256] {
+            let bucket = cache_dir.join(&sha[..2]);
+            fs::create_dir_all(&bucket).expect("create cache shard");
+            let path = bucket.join(sha);
+            fs::write(&path, b"alpha").expect("seed bytes matching only the first key");
+            fs::set_permissions(path, Permissions::from_mode(0o444)).expect("protect cache entry");
+        }
+        let cache = BinaryCache::open(&Cache {
+            dir: cache_dir.clone(),
+            size: 10,
+        })
+        .await
+        .expect("open cache");
+        let first = tempfile::tempdir_in(dir.path()).expect("first slot");
+        let second = tempfile::tempdir_in(dir.path()).expect("second slot");
+        let plane = WorkerDataPlane::builder(
+            TrustedOrigins::new(["https://trusted.example"]).expect("trusted origin"),
+        )
+        .build()
+        .expect("cache misses reject the fixture URL before networking");
+        let (_, cap) = watch::channel(
+            CapabilityToken::try_from("obsrcap.v1.test-token".to_owned()).expect("capability"),
+        );
+        let (info, resolved) = binary_fixture("APKBUILD", APK_CONFIG, "example-1.2-r0.apk");
+        let plan = plan(&info);
+        let mut manifest = ResolveInputsResponse {
+            binaries: vec![resolved],
+            ..Default::default()
+        };
+        let valid = binaries(&plan, &manifest).expect("valid APK input");
+        let file = &valid[0].1.file;
+        let first_dest = first.path().join(file.filename());
+        let second_dest = second.path().join(file.filename());
+        let (one, two) = tokio::join!(
+            cache.materialize(&plane, &cap, file, &first_dest),
+            cache.materialize(&plane, &cap, file, &second_dest),
+        );
+        one.expect("first slot reuses verified APK bytes");
+        two.expect("second slot reuses verified APK bytes");
+        for path in [first_dest, second_dest] {
+            assert_eq!(fs::read(path).expect("materialized APK bytes"), b"alpha");
+        }
+        manifest.binaries[0].sha256 = OMEGA_SHA256.into();
+        let corrupt = binaries(&plan, &manifest).expect("well-formed APK input");
+        let dest = second.path().join("corrupt.apk");
+        assert!(matches!(
+            cache
+                .materialize(&plane, &cap, &corrupt[0].1.file, &dest)
+                .await,
+            Err(DataPlaneError::UntrustedUrl)
+        ));
+        assert!(!dest.exists(), "the corrupt APK cannot reach the executor");
+        let corrupt_cache_path = cache_dir.join(&OMEGA_SHA256[..2]).join(OMEGA_SHA256);
+        assert!(!corrupt_cache_path.exists(), "evicted the corrupt entry");
+    }
+
+    #[test]
     fn validates_the_dependency_suffix_for_the_effective_recipe() {
         for (recipe, config, filenames, wrong) in [
             (
@@ -798,7 +966,12 @@ mod tests {
                 ],
                 "example.pkg.tar.zst.sig",
             ),
-            ("APKBUILD", "Type: apk", &["example.apk"], "example.deb"),
+            (
+                "APKBUILD",
+                APK_CONFIG,
+                &["example-1.2.3-r0.apk", "example-dbg-1.2.3-r0.apk"],
+                "example-1.2.3-r0.apk.sig",
+            ),
         ] {
             let (info, resolved) = binary_fixture(recipe, config, wrong);
             let plan = plan(&info);

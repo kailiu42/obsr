@@ -20,7 +20,7 @@ while [ "$#" -gt 0 ]; do
         --statistics) statistics=yes ;;
         --kill) kill_build=yes ;;
         --sysrq) sysrq=$2; shift ;;
-        */demo.spec) recipe=$1 ;;
+        */demo.spec|*/_service:replay:APKBUILD) recipe=$1 ;;
     esac
     shift
 done
@@ -48,18 +48,28 @@ if [ "${OBSR_TEST_OUTSIDE_ENV+x}" ]; then
     printf '%s\n' 'worker environment leaked into build' >>"$log"
     exit 1
 fi
-if [ -z "$recipe" ] || [ "$(cat "$recipe")" != 'Name: demo' ]; then
-    printf '%s\n' 'downloaded recipe missing or corrupt' >>"$log"
-    exit 1
-fi
-
-read -r name archive <"$rpmlist"
-if [ "$name" != toolchain ] || [ "${archive##*/}" != toolchain.rpm ] || [ "$(cat "$archive")" != 'fixture build dependency' ]; then
-    printf '%s\n' 'remote RPM missing or corrupt in rpmlist' >>"$log"
-    exit 1
-fi
 results="$root/.build.packages"
-mkdir -p "$results/RPMS/x86_64"
+case "$recipe" in
+    */_service:replay:APKBUILD)
+        grep -Fqx 'pkgname=obsr-replay-apk' "$recipe"
+        test -s "${recipe%/*}/apk-message.txt"
+        mkdir -p "$results/APKS"
+        printf '%s\n' 'an unpublished partial APK' >"$results/APKS/obsr-replay-apk-1.0-r1.apk"
+        ;;
+    *)
+        if [ -z "$recipe" ] || [ "$(cat "$recipe")" != 'Name: demo' ]; then
+            printf '%s\n' 'downloaded recipe missing or corrupt' >>"$log"
+            exit 1
+        fi
+
+        read -r name archive <"$rpmlist"
+        if [ "$name" != toolchain ] || [ "${archive##*/}" != toolchain.rpm ] || [ "$(cat "$archive")" != 'fixture build dependency' ]; then
+            printf '%s\n' 'remote RPM missing or corrupt in rpmlist' >>"$log"
+            exit 1
+        fi
+        mkdir -p "$results/RPMS/x86_64"
+        ;;
+esac
 trap 'exit 1' TERM
 trap 'rm -f "$pidfile"' EXIT
 printf '%s\n' "$$" >"$pidfile"
@@ -72,6 +82,9 @@ while [ -d "$control" ] && [ ! -e "$control/build.$$" ]; do
 done
 [ -d "$control" ]
 printf '%s\n' 'fixture build is complete' >>"$log"
+case "$recipe" in
+    */_service:replay:APKBUILD) exit 1 ;; # This replay only exercises cancellation.
+esac
 printf '%s\n' 'fake rpm contents' >"$results/RPMS/x86_64/demo.rpm"
 mkdir "$results/OTHER"
 printf '%s\n' 'guest-generated buildenv, not suitable for upload' >"$results/OTHER/_buildenv"
