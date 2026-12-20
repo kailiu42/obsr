@@ -614,9 +614,10 @@ fn solve_buildinfo(
     }
     load_repositories(input, &mut pool).map_err(BuildInfoIssue::Unavailable)?;
     let repository = input.target.prp().to_string();
-    let (hashes, source) = if options.upload && format == RepositoryFormat::Apk {
-        // An APKBUILD upload takes the origin from the recipe, not regular
-        // scheduling's OBS producer identity (which can include a flavor).
+    let apk_upload = options.upload && format == RepositoryFormat::Apk;
+    let named_apk_upload = apk_upload && !options.repository_upload;
+    let (hashes, source) = if apk_upload && options.repository_upload {
+        // An anonymous upload has no OBS producer, so match by header origin.
         (
             pool.prepare_hashes(&repository, &Default::default()),
             recipe_source_name(options.name, recipe),
@@ -698,6 +699,17 @@ fn solve_buildinfo(
         .dependencies(installs, &pending.tracked, &build)
         .map_err(BuildInfoIssue::Unresolvable)?;
     info.paths = JobInfo::paths(input);
+    if named_apk_upload {
+        if !options.internal && !recipe.info.subpacks.is_empty() {
+            return Ok(Vec::new()); // Public fixup displays the parsed names.
+        }
+        // POST's origin-based display fallback is independent of self-dependency filtering.
+        return Ok(pool
+            .prepare_hashes(&repository, &Default::default())
+            .subpacks
+            .remove(recipe_source_name(options.name, recipe))
+            .unwrap_or_default());
+    }
     if !options.upload
         || options.internal
         || matches!(recipe.kind, RecipeType::Dsc | RecipeType::Apk)

@@ -75,3 +75,23 @@ pub use types::{
     Dependencies, DependencyId, DependencyKind, DependencyParts, DistType, Error, PackageId,
     PackageInput, REPO_COOKIE, Relation, RepoId, RepoMetadata,
 };
+
+/// Verifies an APK v2 file's data member and consumes its expanded bytes from the budget.
+///
+/// # Errors
+/// Returns an error for unreadable or malformed files, checksum mismatches, and exhausted budgets.
+pub fn validate_apk_v2_data(path: &std::path::Path, budget: &mut u64) -> Result<(), Error> {
+    let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
+    // SAFETY: The path and writable budget remain live for this synchronous call.
+    let message = unsafe { ffi::obsr_apk_v2_data_error(path.as_ptr(), budget) };
+    // SAFETY: Native code returns null or a NUL-terminated static error string.
+    let message = unsafe { raw::nullable_c_str(message) };
+    match message {
+        None => Ok(()),
+        Some(message) => Err(Error::Native {
+            operation: "validate APK v2 data",
+            code: -1,
+            message: message.to_string_lossy().into_owned(),
+        }),
+    }
+}

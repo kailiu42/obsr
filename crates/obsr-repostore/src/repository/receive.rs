@@ -34,6 +34,9 @@ pub(super) fn upload_name(raw: &str) -> Result<FileName, ApiError> {
 /// The longest basename accepted as a volume path component.
 pub(super) const MAX_BASENAME_BYTES: usize = 255;
 
+// Limit decompression work across the request, independently of the on-disk upload limit.
+const APK_EXPANDED_DATA_BUDGET: u64 = 32 * (1 << 30);
+
 fn invalid_name() -> ApiError {
     ApiError::new(
         StatusCode::BAD_REQUEST,
@@ -77,6 +80,22 @@ pub(super) async fn receive(
                 format!("cannot parse package header: {}", filename.as_str()),
             )
         })?;
+        let mut data_budget = APK_EXPANDED_DATA_BUDGET;
+        for file in &files {
+            let name = file.filename.as_str();
+            if name.ends_with(".apk") {
+                obsr_solv::validate_apk_v2_data(&dir.join(name), &mut data_budget).map_err(
+                    |error| {
+                        tracing::debug!(?error, "repository upload data rejected");
+                        ApiError::new(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_package_data",
+                            format!("cannot validate package data: {name}"),
+                        )
+                    },
+                )?;
+            }
+        }
         Ok(files)
     })
     .await

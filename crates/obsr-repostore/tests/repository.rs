@@ -119,6 +119,60 @@ async fn alpine_upload_indexes_v2_artifact_and_rejects_non_packages() -> anyhow:
 }
 
 #[tokio::test]
+async fn damaged_alpine_payloads_leave_raw_and_cpio_upload_catalog_unchanged() -> anyhow::Result<()>
+{
+    const NAME: &str = "busybox-binsh-1.37.0-r24.apk";
+    // The fixture's two header members occupy bytes 0..1286. Its data gzip header
+    // has no header CRC, so changing MTIME preserves gzip integrity but breaks datahash.
+    const DATA_START: usize = 1286;
+    let fixture = Fixture::start().await?;
+    let generation = upload(&fixture, ARCHIVE, cpio(&[(NAME, ALPINE_BINSH)])).await?;
+    let mut wrong_datahash = ALPINE_BINSH.to_vec();
+    wrong_datahash[DATA_START + 4] ^= 1;
+    let mut bad_crc = ALPINE_BINSH.to_vec();
+    bad_crc[ALPINE_BINSH.len() - 8] ^= 1;
+    let mut trailing = ALPINE_BINSH.to_vec();
+    trailing.push(0);
+    let mut extra_member = ALPINE_BINSH.to_vec();
+    extra_member.extend_from_slice(&ALPINE_BINSH[DATA_START..]);
+
+    for (damage, apk) in [
+        ("missing data", &ALPINE_BINSH[..DATA_START]),
+        ("wrong datahash", &wrong_datahash),
+        ("corrupt gzip CRC", &bad_crc),
+        ("truncated gzip", &ALPINE_BINSH[..ALPINE_BINSH.len() - 1]),
+        ("trailing bytes", &trailing),
+        ("extra data member", &extra_member),
+    ] {
+        let archive = cpio(&[(NAME, apk), (ISO, ISO_BYTES)]);
+        for (upload_name, body) in [(NAME, apk), (ARCHIVE, archive.as_slice())] {
+            let response = put(&fixture, upload_name, body.to_vec()).await;
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "{damage} in {upload_name}"
+            );
+            let body: ErrorBody = serde_json::from_slice(&bytes(response).await)?;
+            assert_eq!(
+                body.error, "invalid_package_data",
+                "{damage} in {upload_name}"
+            );
+            assert_eq!(
+                fixture.generation().await?,
+                generation,
+                "{damage} in {upload_name}"
+            );
+            assert_download(&fixture, NAME, ALPINE_BINSH).await;
+            assert_download_missing(&fixture, ISO).await;
+        }
+    }
+    assert_uploads(&fixture, &[(NAME, ALPINE_BINSH)]).await?;
+    assert_scans(&fixture, 1).await?;
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn uploads_download_by_original_name_not_by_canonical_name() -> anyhow::Result<()> {
     const FIRST: &str = "obsr-repostore-fixture-1-1.noarch.rpm";
     const SECOND: &str = "obsr-repostore-fixture-2-1.noarch.rpm";
@@ -799,7 +853,7 @@ async fn assert_uploads(fixture: &Fixture, expected: &[(&str, &[u8])]) -> anyhow
         assert_eq!(*package, Producer::Volatile, "{name}");
         assert_eq!(stored.origin, BinaryOrigin::Upload, "{name}");
         assert_eq!(stored.sha256, file(name, data).sha256, "{name}");
-        if name.ends_with(".rpm") {
+        if name.ends_with(".rpm") || name.ends_with(".apk") {
             assert!(matches!(stored.kind, BinaryKind::Package(_)), "{name}");
         } else {
             assert_eq!(stored.kind, BinaryKind::Other, "{name}");

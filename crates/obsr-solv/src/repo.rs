@@ -81,6 +81,16 @@ pub enum SolvError {
     Write(#[source] std::io::Error),
 }
 
+/// Verifies an APK v2 file's data member and consumes its expanded bytes from the budget.
+///
+/// This checks the control manifest's SHA-256 and gzip integrity, not signature authenticity.
+///
+/// # Errors
+/// Returns an error for unreadable or malformed files, checksum mismatches, and exhausted budgets.
+pub fn validate_apk_v2_data(path: &Path, budget: &mut u64) -> Result<(), SolvError> {
+    Ok(obsr_solv_sys::validate_apk_v2_data(path, budget)?)
+}
+
 pub(super) const BIN_COOKIE: &str = "buildservice repo 1.1";
 
 pub(super) fn location_dist(location: &str) -> Result<Option<DistType>, SolvError> {
