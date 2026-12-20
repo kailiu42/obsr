@@ -18,9 +18,16 @@ function AlertDialogTrigger({ ...props }: AlertDialogPrimitive.Trigger.Props) {
   );
 }
 
-function AlertDialogPortal({ ...props }: AlertDialogPrimitive.Portal.Props) {
+function AlertDialogPortal({
+  className,
+  ...props
+}: AlertDialogPrimitive.Portal.Props) {
   return (
-    <AlertDialogPrimitive.Portal data-slot="alert-dialog-portal" {...props} />
+    <AlertDialogPrimitive.Portal
+      data-slot="alert-dialog-portal"
+      className={mergeClassName("tw:relative tw:z-(--layer-modal)", className)}
+      {...props}
+    />
   );
 }
 
@@ -32,7 +39,7 @@ function AlertDialogOverlay({
     <AlertDialogPrimitive.Backdrop
       data-slot="alert-dialog-overlay"
       className={mergeClassName(
-        "tw:fixed tw:inset-0 tw:isolate tw:z-50 tw:bg-black/10 tw:supports-backdrop-filter:backdrop-blur-xs tw:transition-opacity tw:duration-100 tw:motion-reduce:transition-none tw:motion-safe:data-starting-style:opacity-0 tw:motion-safe:data-ending-style:opacity-0",
+        "tw:fixed tw:inset-0 tw:z-0 tw:bg-black/10 tw:supports-backdrop-filter:backdrop-blur-xs tw:transition-opacity tw:duration-100 tw:motion-reduce:transition-none tw:motion-safe:data-starting-style:opacity-0 tw:motion-safe:data-ending-style:opacity-0",
         className,
       )}
       {...props}
@@ -49,12 +56,12 @@ function AlertDialogContent({
 }) {
   return (
     <AlertDialogPortal>
-      <AlertDialogOverlay />
+      <AlertDialogOverlay forceRender />
       <AlertDialogPrimitive.Popup
         data-slot="alert-dialog-content"
         data-size={size}
         className={mergeClassName(
-          "tw:group/alert-dialog-content tw:fixed tw:top-1/2 tw:left-1/2 tw:z-50 tw:grid tw:box-border tw:max-h-[calc(100dvh-2rem)] tw:w-[calc(100%-2rem)] tw:overflow-y-auto tw:-translate-x-1/2 tw:-translate-y-1/2 tw:gap-6 tw:rounded-xl tw:bg-popover tw:p-6 tw:text-popover-foreground tw:ring-1 tw:ring-foreground/10 tw:outline-none tw:data-[size=default]:max-w-xs tw:data-[size=sm]:max-w-xs tw:data-[size=default]:sm:max-w-lg tw:transition-[opacity,scale] tw:duration-100 tw:motion-reduce:transition-none tw:motion-safe:data-starting-style:opacity-0 tw:motion-safe:data-ending-style:opacity-0 tw:motion-safe:data-starting-style:scale-95 tw:motion-safe:data-ending-style:scale-95",
+          "tw:group/alert-dialog-content tw:fixed tw:top-1/2 tw:left-1/2 tw:z-1 tw:grid tw:box-border tw:max-h-[calc(100dvh-2rem)] tw:w-[calc(100%-2rem)] tw:overflow-y-auto tw:overscroll-contain tw:-translate-x-1/2 tw:-translate-y-1/2 tw:gap-6 tw:rounded-xl tw:bg-popover tw:p-6 tw:text-popover-foreground tw:ring-1 tw:ring-foreground/10 tw:outline-none tw:data-[size=default]:max-w-xs tw:data-[size=sm]:max-w-xs tw:data-[size=default]:sm:max-w-lg tw:transition-[opacity,scale] tw:duration-100 tw:motion-reduce:transition-none tw:motion-safe:data-starting-style:opacity-0 tw:motion-safe:data-ending-style:opacity-0 tw:motion-safe:data-starting-style:scale-95 tw:motion-safe:data-ending-style:scale-95",
           className,
         )}
         {...props}

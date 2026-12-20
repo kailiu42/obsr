@@ -6,6 +6,7 @@ export default [
   {
     ignores: [
       "dist/**",
+      "dist-e2e/**",
       "playwright-report/**",
       "test-results/**",
       "src/api/schema.gen.ts",

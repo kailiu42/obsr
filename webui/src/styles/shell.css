@@ -1,6 +1,14 @@
 :root {
+  /* Keep public portals below Bootstrap's modal backdrop (1050). */
+  --layer-navigation: 1020;
+  --layer-skip-link: 1021;
+  --layer-menu: 1030;
+  --layer-toast: 1035;
+  /* Each modal portal owns its backdrop, popup, and nested portals. */
+  --layer-modal: 1040;
+  --shell-safe-area-bottom: env(safe-area-inset-bottom, 0px);
   --top-navigation-size: calc(3.625rem + env(safe-area-inset-top, 0px));
-  --bottom-navigation-size: calc(3.5rem + env(safe-area-inset-bottom, 0px));
+  --bottom-navigation-size: calc(3.5rem + var(--shell-safe-area-bottom));
   --target-size: 2rem;
   --focus-color: var(--focus);
   scroll-padding-block: var(--top-navigation-size) var(--bottom-navigation-size);
@@ -42,7 +50,7 @@ body {
 
 .shell-skip {
   position: fixed;
-  z-index: 1021;
+  z-index: var(--layer-skip-link);
   inset-block-start: calc(env(safe-area-inset-top, 0px) + 0.5rem);
   inset-inline-start: calc(env(safe-area-inset-left, 0px) + 0.5rem);
   border-radius: var(--radius);
@@ -64,7 +72,7 @@ body {
   grid-area: header;
   position: sticky;
   inset-block-start: 0;
-  z-index: 1020;
+  z-index: var(--layer-navigation);
   background: var(--background);
   border-block-end: 1px solid var(--border);
 }
@@ -132,10 +140,6 @@ body {
   font-family: var(--font-sans);
   inline-size: max-content;
   max-inline-size: min(20rem, var(--available-width, 92vw));
-}
-
-[data-slot="dropdown-menu-positioner"] {
-  z-index: 1030;
 }
 
 .shell-menu .shell-account-name {
@@ -217,12 +221,12 @@ body {
   grid-area: bottom;
   position: sticky;
   inset-block-end: 0;
-  z-index: 1020;
+  z-index: var(--layer-navigation);
   box-sizing: border-box;
   display: flex;
   align-items: center;
   min-block-size: var(--bottom-navigation-size);
-  padding-block-end: env(safe-area-inset-bottom, 0px);
+  padding-block-end: var(--shell-safe-area-bottom);
   padding-inline: max(0.75rem, env(safe-area-inset-left, 0px));
   background: var(--sidebar);
   color: var(--sidebar-foreground);

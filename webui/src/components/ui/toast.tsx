@@ -45,7 +45,7 @@ function ToastProvider({ children, ...props }: Toast.Provider.Props) {
       <Toast.Portal>
         <Toast.Viewport
           data-slot="toast-viewport"
-          className="tw:pointer-events-none tw:fixed tw:inset-x-4 tw:bottom-4 tw:z-50 tw:flex tw:flex-col-reverse tw:items-end tw:gap-2 tw:focus-visible:outline-2 tw:focus-visible:outline-focus tw:sm:start-auto tw:sm:w-88"
+          className="tw:pointer-events-none tw:fixed tw:inset-x-4 tw:bottom-[calc(1rem+var(--bottom-navigation-size))] tw:z-(--layer-toast) tw:flex tw:flex-col-reverse tw:items-end tw:gap-2 tw:focus-visible:outline-2 tw:focus-visible:outline-focus tw:sm:start-auto tw:sm:w-88"
         >
           <ToastList />
         </Toast.Viewport>

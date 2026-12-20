@@ -151,6 +151,66 @@ for (const resource of resources) {
   });
 }
 
+for (const { width, height, mobile } of [
+  { width: 390, height: 844, mobile: true },
+  { width: 1280, height: 800, mobile: false },
+]) {
+  test(`cancels the legacy delete modal and recovers shell navigation at ${width}px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width, height });
+    await page.route(
+      (url) => url.pathname === packageApi,
+      (route) => {
+        expect(route.request().method()).toBe("GET");
+        return route.fulfill({
+          json: { ...pkg, permissions: { ...pkg.permissions, delete: true } },
+        });
+      },
+    );
+    await page.goto(packagePath);
+    const trigger = page.getByRole("button", { name: "Delete package" });
+    await trigger.press("Enter");
+    const modal = page.getByRole("dialog", { name: "Delete package?" });
+    const cancel = modal.getByRole("button", { name: "Cancel" });
+    await expect(cancel).toBeFocused();
+
+    const shellTargets = [page.locator("#top-navigation-area .shell-brand")];
+    if (mobile) {
+      shellTargets.push(page.locator("#bottom-navigation-area button"));
+    }
+    for (const target of shellTargets) {
+      await expect(target).toBeInViewport({ ratio: 1 });
+      await expect
+        .poll(() =>
+          target.evaluate((el) => {
+            const { x, y, width, height } = el.getBoundingClientRect();
+            return Boolean(
+              document
+                .elementFromPoint(x + width / 2, y + height / 2)
+                ?.closest(".modal"),
+            );
+          }),
+        )
+        .toBe(true);
+    }
+    await cancel.click();
+    await expect(modal).toBeHidden();
+    await expect(trigger).toBeFocused();
+    await expect(page).toHaveURL(packagePath);
+
+    const places = page.getByRole("navigation", {
+      name: "Places",
+      exact: true,
+    });
+    if (mobile) {
+      await places.getByRole("button", { name: "Places", exact: true }).click();
+    }
+    await places.getByRole("link", { name: "Projects", exact: true }).click();
+    await expect(page).toHaveURL("/project");
+  });
+}
+
 for (const { label, session, permission } of [
   { label: "anonymous visitors", session: anonymous, permission: true },
   {
