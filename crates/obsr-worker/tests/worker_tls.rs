@@ -211,6 +211,77 @@ async fn real_obs_build_alpine_split() {
     real_obs_build(Scenario::Apk).await;
 }
 
+fn check_alpine_log(channel: &str, bytes: &[u8]) {
+    assert!(!bytes.is_empty(), "Alpine {channel} build log is empty");
+    for marker in [
+        "fixture-access-",
+        "obsrcap.fixture-",
+        "initial-test-secret",
+        "PRIVATE KEY-----",
+        "https://127.0.0.1:",
+        "not-for-builds",
+    ] {
+        assert!(
+            !bytes
+                .windows(marker.len())
+                .any(|window| window == marker.as_bytes()),
+            "Alpine {channel} build log contains a sensitive marker ({} bytes)",
+            bytes.len()
+        );
+    }
+}
+
+#[test]
+fn alpine_replay_log_checks_report_only_the_channel_and_length() {
+    fn rejected(channel: &str, log: &[u8], expected: &str) {
+        let panic = std::panic::catch_unwind(|| check_alpine_log(channel, log))
+            .expect_err("Alpine log check accepted an invalid fixture");
+        let message = panic
+            .downcast_ref::<String>()
+            .expect("Alpine log check should report a diagnostic");
+        assert!(
+            message == expected,
+            "Alpine log diagnostic was not redacted"
+        );
+    }
+
+    rejected("live", b"", "Alpine live build log is empty");
+    for channel in ["live", "staged"] {
+        check_alpine_log(channel, b"checking local source\n");
+        for fixture in [
+            b"fixture-access-REDACTION_SENTINEL".as_slice(),
+            b"obsrcap.fixture-REDACTION_SENTINEL",
+            b"initial-test-secret REDACTION_SENTINEL",
+            b"PRIVATE KEY-----\nREDACTION_SENTINEL",
+            b"https://127.0.0.1:4321/REDACTION_SENTINEL",
+            b"not-for-builds REDACTION_SENTINEL",
+        ] {
+            rejected(
+                channel,
+                fixture,
+                &format!(
+                    "Alpine {channel} build log contains a sensitive marker ({} bytes)",
+                    fixture.len()
+                ),
+            );
+        }
+    }
+
+    let chunks = [
+        b"line\nPRIVATE ".as_slice(),
+        b"KEY-----\nREDACTION_SENTINEL",
+    ];
+    let received = chunks.concat();
+    rejected(
+        "live",
+        &received,
+        &format!(
+            "Alpine live build log contains a sensitive marker ({} bytes)",
+            received.len()
+        ),
+    );
+}
+
 async fn real_obs_build(scenario: Scenario) {
     let job = 1;
     let (mut worker, job_assignment) = scenario.launch(job, LEASE).await;
@@ -223,12 +294,26 @@ async fn real_obs_build(scenario: Scenario) {
     session.send(ToWorker::AssignJob(job_assignment)).await;
     assert_eq!(session.started(job).await.attempt, 1);
     let finished = session.finished_within(job, replay::DEADLINE).await;
-    assert!(
-        finished.outcome() == JobOutcome::Succeeded && finished.committed,
-        "{finished:?}\n{}\nbuild log:\n{}",
-        worker.output(),
-        String::from_utf8_lossy(&worker.gateway.live_log(job))
-    );
+    let alpine = matches!(scenario, Scenario::Apk);
+    let succeeded = finished.outcome() == JobOutcome::Succeeded && finished.committed;
+    if alpine {
+        assert!(
+            succeeded,
+            "Alpine build did not succeed and commit: outcome={:?}, committed={}",
+            finished.outcome(),
+            finished.committed
+        );
+        // Read before check_publication takes the journal lock. The live log
+        // is best-effort and need not match the staged log.
+        check_alpine_log("live", &worker.gateway.live_log(job));
+    } else {
+        assert!(
+            succeeded,
+            "{finished:?}\n{}\nbuild log:\n{}",
+            worker.output(),
+            String::from_utf8_lossy(&worker.gateway.live_log(job))
+        );
+    }
     let names = scenario.expected_results();
     worker.gateway.check_publication(job, 1, |calls| {
         let commit = calls[0];
@@ -271,24 +356,14 @@ async fn real_obs_build(scenario: Scenario) {
                 stats.times.total.time.value,
             );
         }
-        if matches!(scenario, Scenario::Apk) {
+        if alpine {
             let (bytes, _) = replay::verified_upload(&worker, commit, "logfile");
+            check_alpine_log("staged", &bytes);
             let log = String::from_utf8_lossy(&bytes);
             assert!(
                 log.contains("OBSR Alpine replay checked the local source"),
                 "APKBUILD check output missing from staged log"
             );
-            for secret in [
-                "fixture-access-",
-                "obsrcap.fixture-",
-                "initial-test-secret",
-                "PRIVATE KEY-----",
-                "https://127.0.0.1:",
-                "not-for-builds",
-            ] {
-                assert!(!log.contains(secret), "staged build log exposed {secret}");
-            }
-
             let (bytes, _) = replay::verified_upload(&worker, commit, "meta");
             let meta = str::from_utf8(&bytes).expect("uploaded Alpine meta is UTF-8");
             let digest = dispatched
@@ -305,7 +380,15 @@ async fn real_obs_build(scenario: Scenario) {
     });
     assert_eq!(worker.storage.staged_names(job), names);
     worker.terminate();
-    assert!(worker.exited().await.success(), "{}", worker.output());
+    let status = worker.exited().await;
+    if alpine {
+        assert!(
+            status.success(),
+            "Alpine replay worker exited with {status}"
+        );
+    } else {
+        assert!(status.success(), "{}", worker.output());
+    }
 }
 
 /// W3: accepted staging manifest precedes JobFinished; the log is live.
