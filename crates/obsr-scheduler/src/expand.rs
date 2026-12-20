@@ -685,8 +685,8 @@ fn solve_buildinfo(
         .dependencies(installs, &pending.tracked, &build)
         .map_err(BuildInfoIssue::Unresolvable)?;
     info.paths = JobInfo::paths(input);
-    // Public uploads use the parsed recipe instead of the repository binaries.
-    if options.upload && !options.internal {
+    // Debian uploads report the repository outputs for the parsed source name.
+    if options.upload && !options.internal && recipe.kind != RecipeType::Dsc {
         Ok(Vec::new())
     } else {
         Ok(previous_subpacks.to_vec())
