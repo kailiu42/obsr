@@ -44,6 +44,19 @@ pub use policy::{LockMode, PackageScope, ProjectScope};
 
 const SETTINGS_TTL: Duration = Duration::from_secs(30);
 
+/// Result of looking up a live package under the subject's source-read policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PackageRead {
+    /// The project does not exist or is not visible to the subject.
+    Hidden,
+    /// No live package with this name was found in the visible project.
+    Absent,
+    /// The package exists in a visible project, but its sources are protected from the subject.
+    Denied,
+    /// The subject can read the sources of the package with this ID.
+    Readable(i64),
+}
+
 /// Request-scoped identity whose privileges have been loaded by the authorization layer.
 #[derive(Clone)]
 pub struct Subject {
@@ -75,23 +88,40 @@ impl Subject {
         project: &ProjectName,
         name: &PackageName,
     ) -> Result<Option<i64>, ApiError> {
+        Ok(match self.package_read(conn, project, name).await? {
+            PackageRead::Readable(id) => Some(id),
+            PackageRead::Hidden | PackageRead::Absent | PackageRead::Denied => None,
+        })
+    }
+
+    /// Classifies a package lookup using uncached policy facts on the caller's connection.
+    ///
+    /// # Errors
+    ///
+    /// Returns lookup errors and policy denials other than protected-source access.
+    pub(crate) async fn package_read(
+        &self,
+        conn: &mut PgConnection,
+        project: &ProjectName,
+        name: &PackageName,
+    ) -> Result<PackageRead, ApiError> {
         let Some(target) = store::project_on_connection(conn, project).await? else {
-            return Ok(None);
+            return Ok(PackageRead::Hidden);
         };
         if !policy::visible(self, &target) {
-            return Ok(None);
+            return Ok(PackageRead::Hidden);
         }
         let Some(package) = PgPackages
             .get_by_name(conn, target.id, name)
             .await
             .map_err(ApiError::internal)?
         else {
-            return Ok(None);
+            return Ok(PackageRead::Absent);
         };
         let id = package.id;
         let facts = match store::load_package(conn, package).await {
             Ok(facts) => facts,
-            Err(PackageError::NotFound) => return Ok(None),
+            Err(PackageError::NotFound) => return Ok(PackageRead::Absent),
             Err(error) => return Err(ApiError::internal(error)),
         };
         let mut chain = vec![target];
@@ -101,8 +131,8 @@ impl Subject {
             }
         }
         match PackageScope::new(self, chain, facts).source_access() {
-            Ok(()) => Ok(Some(id)),
-            Err(Denial::SourceAccess) => Ok(None),
+            Ok(()) => Ok(PackageRead::Readable(id)),
+            Err(Denial::SourceAccess) => Ok(PackageRead::Denied),
             Err(error) => Err(error.into()),
         }
     }

@@ -55,25 +55,30 @@ pub struct SourceApi {
 
 impl SourceApi {
     pub async fn start() -> Self {
-        Self::configured(None, |api, _| api).await
+        Self::start_with(|_| {}).await
+    }
+
+    /// Starts a source API after applying test-specific settings.
+    pub async fn start_with(configure: impl FnOnce(&mut ApiConfig)) -> Self {
+        Self::initialize(None, configure, |api, _| api).await
     }
 
     /// Starts a source API with a custom request body limit.
     pub async fn start_with_body_limit(body_limit: NonZeroUsize) -> Self {
-        Self::configured_with_body_limit(None, Some(body_limit), |api, _| api).await
+        Self::start_with(|config| config.api.max_body_size = body_limit).await
     }
 
     pub async fn configured(
         repo_url: Option<&str>,
         configure: impl FnOnce(Api, &Db) -> Api,
     ) -> Self {
-        Self::configured_with_body_limit(repo_url, None, configure).await
+        Self::initialize(repo_url, |_| {}, configure).await
     }
 
-    async fn configured_with_body_limit(
+    async fn initialize(
         repo_url: Option<&str>,
-        body_limit: Option<NonZeroUsize>,
-        configure: impl FnOnce(Api, &Db) -> Api,
+        configure_settings: impl FnOnce(&mut ApiConfig),
+        configure_api: impl FnOnce(Api, &Db) -> Api,
     ) -> Self {
         let db = TestDb::start().await;
         if let Some(url) = repo_url {
@@ -95,10 +100,8 @@ impl SourceApi {
         }
         let store = TestSourceStore::start(db.db()).await;
         let (idp, mut config) = Self::identity().await;
-        if let Some(body_limit) = body_limit {
-            config.api.max_body_size = body_limit;
-        }
-        let router = configure(source_replica(&config, db.db(), &store), db.db()).router();
+        configure_settings(&mut config);
+        let router = configure_api(source_replica(&config, db.db(), &store), db.db()).router();
         Self {
             router,
             idp,

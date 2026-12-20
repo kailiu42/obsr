@@ -1,3 +1,5 @@
+mod budget;
+
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     str::FromStr,
@@ -11,23 +13,23 @@ use obsr_db::{
     },
     search::owner::{
         BinaryOwnerRead, Development, MAX_OWNER_PAGE_SIZE, OwnerContainer, OwnerFact, OwnerOptions,
-        OwnerPackage, OwnerPrincipal, OwnerTarget, PageRequest, PgOwners,
+        OwnerPackage, OwnerPage, OwnerPrincipal, OwnerTarget, PageRequest, PgOwners,
     },
     source::{
-        Visibility,
         attributes::{AttributeError, PgAttributes},
         packages::{PackageError, PackageRepository, PgPackages},
-        projects::{PgProjects, ProjectError, ProjectRepository, ProjectViewer},
+        projects::{PageLimit, PgProjects, ProjectError, ProjectRepository, ProjectViewer},
     },
 };
 use obsr_model::types::{GroupTitle, LocalRole, Login, PackageName, ProjectName};
 use serde::{Serialize, Serializer};
 use sqlx::{Connection, PgConnection};
 
+use self::budget::OwnerBudget;
 use super::params::Params;
 use crate::{
     app::AppState,
-    authz::{Denial, Subject},
+    authz::{Denial, PackageRead, Subject},
     error::ApiError,
     source::{invalid, project_viewer},
     xml,
@@ -58,6 +60,7 @@ pub(super) async fn search(
         viewer,
         attribute,
         params.get("attribute").is_some(),
+        OwnerBudget::new(state.owner_search),
     )
     .await?;
     let roots = catalog.roots(project.as_ref(), attribute)?;
@@ -299,6 +302,7 @@ struct Catalog {
     visible: BTreeMap<ProjectName, i64>,
     markers: BTreeMap<ProjectName, Marker>,
     links: HashMap<ProjectName, Vec<ProjectName>>,
+    budget: OwnerBudget,
 }
 
 impl Catalog {
@@ -307,6 +311,7 @@ impl Catalog {
         viewer: ProjectViewer,
         attribute: &str,
         explicit: bool,
+        budget: OwnerBudget,
     ) -> Result<Self, ApiError> {
         let (namespace, name) = attribute
             .split_once(':')
@@ -376,6 +381,7 @@ impl Catalog {
             visible,
             markers,
             links: HashMap::new(),
+            budget,
         })
     }
 
@@ -420,11 +426,17 @@ impl Catalog {
             if !seen.insert(name.clone()) {
                 continue;
             }
+            self.budget.charge_project()?;
             let linked = match self.links.entry(name.clone()) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
                     entry.insert(match PgProjects.load_meta(conn, id).await {
-                        Ok(meta) => meta.links.into_iter().map(|link| link.project).collect(),
+                        Ok(meta) => meta
+                            .links
+                            .into_iter()
+                            .map(|link| link.project)
+                            .filter(|project| self.visible.contains_key(project))
+                            .collect(),
                         Err(ProjectError::NotFound) => Vec::new(),
                         Err(error) => return Err(ApiError::internal(error)),
                     })
@@ -454,11 +466,12 @@ impl Catalog {
     }
 
     async fn has_package(
-        &self,
+        &mut self,
         conn: &mut PgConnection,
         project: &ProjectName,
         package: &PackageName,
     ) -> Result<bool, ApiError> {
+        self.budget.charge_lookup()?;
         Ok(PgPackages
             .get_by_name(conn, self.visible[project], package)
             .await
@@ -514,18 +527,30 @@ struct FactPages {
 }
 
 impl FactPages {
-    fn request(&self) -> Result<PageRequest, ApiError> {
-        PageRequest::new(MAX_OWNER_PAGE_SIZE, self.offset).map_err(ApiError::internal)
+    fn request(&self, budget: &OwnerBudget) -> Result<PageRequest, ApiError> {
+        // Ask for one excess fact so an exact fit can still succeed.
+        let limit = budget
+            .fact_rows_left()
+            .saturating_add(1)
+            .min(MAX_OWNER_PAGE_SIZE);
+        PageRequest::new(limit, self.offset).map_err(ApiError::internal)
     }
 
-    fn advance(&mut self, limited: bool) -> Result<bool, ApiError> {
-        if limited {
+    fn accept<T>(
+        &mut self,
+        budget: &mut OwnerBudget,
+        page: &OwnerPage<T>,
+    ) -> Result<bool, ApiError> {
+        budget.charge_facts(page.items.len())?;
+        if page.limited {
+            // A continuing page can only be as large as MAX_OWNER_PAGE_SIZE:
+            // any smaller request asks for more rows than the remaining budget.
             self.offset = self
                 .offset
                 .checked_add(MAX_OWNER_PAGE_SIZE)
                 .ok_or_else(|| ApiError::internal("owner fact offset exceeds storage range"))?;
         }
-        Ok(limited)
+        Ok(page.limited)
     }
 }
 
@@ -535,6 +560,7 @@ async fn visit_owners(
     target: OwnerTarget<'_>,
     roles: &[LocalRole],
     development: Development,
+    budget: &mut OwnerBudget,
     mut visit: impl FnMut(OwnerFact),
 ) -> Result<(), ApiError> {
     let mut pages = FactPages::default();
@@ -547,13 +573,14 @@ async fn visit_owners(
                 OwnerOptions {
                     roles,
                     development,
-                    page: pages.request()?,
+                    page: pages.request(budget)?,
                 },
             )
             .await
             .map_err(ApiError::internal)?;
+        let more = pages.accept(budget, &page)?;
         page.items.into_iter().for_each(&mut visit);
-        if !pages.advance(page.limited)? {
+        if !more {
             return Ok(());
         }
     }
@@ -605,19 +632,27 @@ async fn container_owners(
         let roles = options.roles(catalog.marker(project));
         let mut deepest = 0;
         let mut selected = BTreeMap::<Scope, Assignees>::new();
-        visit_owners(conn, viewer, target, roles, development, |fact| {
-            let (_, fact) = split_fact(fact);
-            if fact.depth > deepest {
-                deepest = fact.depth;
-                selected.clear();
-            }
-            if fact.depth == deepest {
-                selected
-                    .entry(fact.scope)
-                    .or_default()
-                    .insert(fact.assignment);
-            }
-        })
+        visit_owners(
+            conn,
+            viewer,
+            target,
+            roles,
+            development,
+            &mut catalog.budget,
+            |fact| {
+                let (_, fact) = split_fact(fact);
+                if fact.depth > deepest {
+                    deepest = fact.depth;
+                    selected.clear();
+                }
+                if fact.depth == deepest {
+                    selected
+                        .entry(fact.scope)
+                        .or_default()
+                        .insert(fact.assignment);
+                }
+            },
+        )
         .await?;
         for (scope, assignees) in selected {
             scopes.entry(scope).or_default().extend(assignees);
@@ -655,6 +690,7 @@ async fn principal_owners(
         target,
         options.roles.as_deref().unwrap_or(DEFAULT_ROLES),
         Development::Ignore,
+        &mut catalog.budget,
         |fact| {
             facts
                 .entry(fact.scope.project)
@@ -709,23 +745,43 @@ async fn missing_owners(
             let mut pages = FactPages::default();
             loop {
                 let page = PgOwners
-                    .missing_owners(conn, viewer, Some(project), roles, pages.request()?)
+                    .missing_owners(
+                        conn,
+                        viewer,
+                        Some(project),
+                        roles,
+                        pages.request(&catalog.budget)?,
+                    )
                     .await
                     .map_err(ApiError::internal)?;
+                let more = pages.accept(&mut catalog.budget, &page)?;
                 missing.extend(page.items.into_iter().filter_map(|item| item.package));
-                if !pages.advance(page.limited)? {
+                if !more {
                     break;
                 }
             }
             if projects.len() > 1 {
-                for package in PgPackages
-                    .list(conn, catalog.visible[project], Visibility::Live)
-                    .await
-                    .map_err(ApiError::internal)?
-                {
-                    if !missing.contains(&package.name) {
-                        maintained.insert(package.name);
-                    }
+                let mut after = None;
+                loop {
+                    let limit = catalog
+                        .budget
+                        .fact_rows_left()
+                        .clamp(1, u32::from(PageLimit::MAX));
+                    let limit = PageLimit::new(limit as u16).expect("clamped to a valid page size");
+                    let page = PgPackages
+                        .list_live_names_page(conn, catalog.visible[project], after.as_ref(), limit)
+                        .await
+                        .map_err(ApiError::internal)?;
+                    catalog
+                        .budget
+                        .charge_facts(page.items.len() + usize::from(page.next_after.is_some()))?;
+                    maintained.extend(
+                        page.items
+                            .into_iter()
+                            .filter(|name| !missing.contains(name)),
+                    );
+                    let Some(cursor) = page.next_after else { break };
+                    after = Some(cursor);
                 }
             }
             for package in missing
@@ -783,11 +839,12 @@ async fn binary_owners(
                         binary,
                         Some(&project),
                         development,
-                        candidate_pages.request()?,
+                        candidate_pages.request(&catalog.budget)?,
                     )
                     .await
                     .map_err(ApiError::internal)?;
-                let facts = binary_role_pages(&mut read, roles).await?;
+                let more = candidate_pages.accept(&mut catalog.budget, read.candidates())?;
+                let facts = binary_role_pages(&mut read, roles, &mut catalog.budget).await?;
                 let page = read.finish().await.map_err(ApiError::internal)?;
                 for candidate in page.items {
                     let producer = candidate.producer;
@@ -834,7 +891,7 @@ async fn binary_owners(
                         }
                     }
                 }
-                if !candidate_pages.advance(page.limited)? {
+                if !more {
                     break;
                 }
             }
@@ -853,6 +910,7 @@ type BinaryFacts = HashMap<i64, BTreeMap<Scope, Assignees>>;
 async fn binary_role_pages(
     read: &mut BinaryOwnerRead<'_>,
     roles: &[LocalRole],
+    budget: &mut OwnerBudget,
 ) -> Result<BinaryFacts, ApiError> {
     let mut facts = BinaryFacts::new();
     if roles.is_empty() || read.candidates().items.is_empty() {
@@ -861,9 +919,10 @@ async fn binary_role_pages(
     let mut pages = FactPages::default();
     loop {
         let page = read
-            .roles(roles, pages.request()?)
+            .roles(roles, pages.request(budget)?)
             .await
             .map_err(ApiError::internal)?;
+        let more = pages.accept(budget, &page)?;
         for fact in page.items {
             facts
                 .entry(fact.package_id)
@@ -872,7 +931,7 @@ async fn binary_role_pages(
                 .or_default()
                 .insert(Assignment::new(fact.role, fact.principal));
         }
-        if !pages.advance(page.limited)? {
+        if !more {
             return Ok(facts);
         }
     }
@@ -923,6 +982,7 @@ async fn linked_owner(
         .skip(1)
     {
         let package = &producer.package;
+        catalog.budget.charge_lookup()?;
         let Some(id) = subject.readable_package(conn, &project, package).await? else {
             continue;
         };
@@ -936,10 +996,24 @@ async fn linked_owner(
         };
         let mut found = None;
         if let Some((project, package, id)) = terminal {
-            found = linked_scope(conn, subject, (&project, &package, id), policy.roles).await?;
+            found = linked_scope(
+                conn,
+                subject,
+                (&project, &package, id),
+                policy.roles,
+                &mut catalog.budget,
+            )
+            .await?;
         }
         if found.is_none() {
-            found = linked_scope(conn, subject, (&project, package, id), policy.roles).await?;
+            found = linked_scope(
+                conn,
+                subject,
+                (&project, package, id),
+                policy.roles,
+                &mut catalog.budget,
+            )
+            .await?;
         }
         if found.is_some() {
             owner = found;
@@ -956,6 +1030,7 @@ async fn linked_scope(
     subject: &Subject,
     package: (&ProjectName, &PackageName, i64),
     roles: &[LocalRole],
+    budget: &mut OwnerBudget,
 ) -> Result<Option<(Scope, Assignees)>, ApiError> {
     let (project, name, id) = package;
     let mut scopes = BTreeMap::<Scope, Assignees>::new();
@@ -968,6 +1043,7 @@ async fn linked_scope(
         },
         roles,
         Development::Ignore,
+        budget,
         |fact| {
             let (_, fact) = split_fact(fact);
             scopes
@@ -978,8 +1054,11 @@ async fn linked_scope(
     )
     .await?;
     let owner = immediate_scope(project, name, &scopes);
-    if owner.is_some() && subject.readable_package(conn, project, name).await? != Some(id) {
-        return Ok(None);
+    if owner.is_some() {
+        budget.charge_lookup()?;
+        if subject.readable_package(conn, project, name).await? != Some(id) {
+            return Ok(None);
+        }
     }
     Ok(owner)
 }
@@ -987,59 +1066,68 @@ async fn linked_scope(
 async fn linked_development(
     conn: &mut PgConnection,
     subject: &Subject,
-    catalog: &Catalog,
+    catalog: &mut Catalog,
     project: &ProjectName,
     package: &PackageName,
     id: i64,
 ) -> Result<Option<(ProjectName, PackageName, i64)>, ApiError> {
-    // Linked packages are not publication candidates. Walk them independently
-    // under source-read authorization, with the same hop budget as PgOwners.
+    // Match the publication path: an invisible explicit target acts like no
+    // edge. Unlike OBS's visibility check, source-read denial stops the walk.
     const MAX_HOPS: usize = 64;
     let mut seen = HashSet::from([id]);
     let (mut project, mut package, mut id) = (project.clone(), package.clone(), id);
     for depth in 0..=MAX_HOPS {
-        let target = match PgPackages.load_meta(conn, id).await {
-            Ok(meta) => meta
-                .fields
-                .devel_package
-                .map(|target| (target.project, target.package)),
+        catalog.budget.charge_lookup()?;
+        let explicit = match PgPackages.load_meta(conn, id).await {
+            Ok(meta) => meta.fields.devel_package,
             Err(PackageError::NotFound) => return Ok(None),
             Err(error) => return Err(ApiError::internal(error)),
         };
-        let target = match target {
-            Some(target) => Some(target),
+        let next = if let Some(target) = explicit {
+            catalog.budget.charge_lookup()?;
+            match subject
+                .package_read(conn, &target.project, &target.package)
+                .await?
+            {
+                PackageRead::Readable(id) => Some((target.project, Some(target.package), id)),
+                PackageRead::Denied => break,
+                PackageRead::Hidden | PackageRead::Absent => None,
+            }
+        } else {
+            None
+        };
+        let (next_project, next_package, next_id) = match next {
+            Some(next) => next,
             None => {
                 let Some(&project_id) = catalog.visible.get(&project) else {
                     return Ok(None);
                 };
-                match PgProjects.load_meta(conn, project_id).await {
-                    Ok(meta) => meta
-                        .fields
-                        .devel_project
-                        .map(|project| (project, package.clone())),
+                catalog.budget.charge_lookup()?;
+                let target = match PgProjects.load_meta(conn, project_id).await {
+                    Ok(meta) => meta.fields.devel_project,
                     Err(ProjectError::NotFound) => return Ok(None),
                     Err(error) => return Err(ApiError::internal(error)),
+                };
+                let Some(target) = target else {
+                    break;
+                };
+                catalog.budget.charge_lookup()?;
+                match subject.package_read(conn, &target, &package).await? {
+                    PackageRead::Readable(id) => (target, None, id),
+                    PackageRead::Absent => return Ok(None),
+                    PackageRead::Hidden | PackageRead::Denied => break,
                 }
             }
         };
-        let Some((next_project, next_package)) = target else {
-            return Ok((depth > 0).then_some((project, package, id)));
-        };
-        if depth == MAX_HOPS {
-            break;
+        if depth == MAX_HOPS || !seen.insert(next_id) {
+            return Ok(None);
         }
-        let Some(next_id) = subject
-            .readable_package(conn, &next_project, &next_package)
-            .await?
-        else {
-            break;
-        };
-        if !seen.insert(next_id) {
-            break;
+        (project, id) = (next_project, next_id);
+        if let Some(name) = next_package {
+            package = name;
         }
-        (project, package, id) = (next_project, next_package, next_id);
     }
-    Ok(None)
+    Ok((seen.len() > 1).then_some((project, package, id)))
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
