@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
+use std::io::Write as _;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -16,6 +17,7 @@ const LIB: &str = "obsr-lib";
 const APP: &str = "obsr-app";
 const SUPPORT: &str = "obsr-support";
 const PACKAGES: [&str; 3] = [LIB, APP, SUPPORT];
+const BUILD_METADATA: [&str; 2] = ["_buildenv", "_statistics"];
 const REPO: &str = "standard";
 const ARCH: &str = "x86_64";
 
@@ -160,9 +162,8 @@ impl Run {
         )?;
 
         let mut buildinfo = BTreeMap::new();
-        let mut manifest = String::new();
+        let mut manifest = BuildManifest::default();
         let mut provider_versions = BTreeMap::new();
-        let mut names = BTreeSet::new();
         for wanted in expected {
             let package = wanted.package;
             let history = &jobs[package];
@@ -188,7 +189,6 @@ impl Run {
             let out = dir.join("artifacts").join(package);
             fs::create_dir_all(&out)?;
             for (&name, &size) in &files {
-                ensure!(names.insert(name.to_owned()), "duplicate artifact {name}");
                 let bytes = checked_response(self.request(Method::GET, &format!("{path}/{name}")))
                     .await?
                     .bytes()
@@ -209,15 +209,9 @@ impl Run {
                 )
                 .await?;
             let hashes = build_hashes(&sums)?;
-            ensure!(
-                hashes.keys().copied().eq(files.keys().copied()),
-                "sha256sum did not cover the {package} build inventory"
-            );
+            manifest.add_package(package, &files, &hashes)?;
             let dsc = fs::read_to_string(out.join(artifacts.dsc))?;
             check_source_group(&dsc, &artifacts, &files, &hashes, package)?;
-            for (name, digest) in hashes {
-                writeln!(manifest, "{digest}\t{name}")?;
-            }
             provider_versions.insert(package, artifacts.version.to_owned());
         }
         let app = Document::parse(&buildinfo[APP])?;
@@ -239,18 +233,15 @@ impl Run {
 
         if generation != Phase::First {
             let v1 = fs::read_to_string(first.join("expected.tsv"))?;
-            let rebuilt = app_digest(&v1)? != app_digest(&manifest)?;
+            let rebuilt = app_digest(&v1)? != app_digest(&manifest.expected)?;
             ensure!(
                 rebuilt == (generation == Phase::Library),
                 "unexpected app byte identity after the {phase} update"
             );
         }
-        fs::write(dir.join("expected.tsv"), &manifest)?;
-        fs::write(
-            self.artifacts.join(format!("debian-{phase}-build.tsv")),
-            &manifest,
-        )?;
-        fs::write(self.private.join("apt/expected.tsv"), manifest)?;
+        fs::write(dir.join("expected.tsv"), &manifest.expected)?;
+        manifest.write_evidence(&self.artifacts.join(format!("debian-{phase}-build.tsv")))?;
+        fs::write(self.private.join("apt/expected.tsv"), manifest.expected)?;
         Ok(())
     }
 
@@ -764,7 +755,10 @@ fn inventory<'a>(doc: &'a Document<'_>) -> Result<BTreeMap<&'a str, u64>> {
         let name = node
             .attribute("filename")
             .context("missing artifact name")?;
-        ensure!(safe_name(name), "invalid build artifact name {name:?}");
+        ensure!(
+            safe_name(name) || BUILD_METADATA.contains(&name),
+            "invalid build artifact name {name:?}"
+        );
         let size = node
             .attribute("size")
             .context("missing artifact size")?
@@ -818,6 +812,12 @@ fn check_artifact_names<'a>(
             "missing real debug artifact {debug}"
         );
     }
+    for metadata in BUILD_METADATA {
+        ensure!(
+            listing.contains_key(metadata),
+            "missing {package} build metadata {metadata}"
+        );
+    }
     let mut changes = false;
     for &file in listing.keys() {
         let auxiliary = file.strip_prefix(&stem).is_some_and(|suffix| {
@@ -833,7 +833,10 @@ fn check_artifact_names<'a>(
         });
         changes |= auxiliary && file.ends_with(".changes");
         ensure!(
-            [dsc, tarball, binary].contains(&file) || file == debug || auxiliary,
+            [dsc, tarball, binary].contains(&file)
+                || file == debug
+                || auxiliary
+                || BUILD_METADATA.contains(&file),
             "unexpected {package} build artifact {file}"
         );
     }
@@ -856,6 +859,47 @@ fn build_hashes(output: &str) -> Result<BTreeMap<&str, &str>> {
         );
     }
     Ok(hashes)
+}
+
+#[derive(Default)]
+struct BuildManifest {
+    names: BTreeSet<String>,
+    expected: String,
+    metadata: String,
+}
+
+impl BuildManifest {
+    fn add_package(
+        &mut self,
+        package: &str,
+        files: &BTreeMap<&str, u64>,
+        hashes: &BTreeMap<&str, &str>,
+    ) -> Result<()> {
+        ensure!(
+            hashes.keys().eq(files.keys()),
+            "sha256sum did not cover the {package} build inventory"
+        );
+        for (&name, &digest) in hashes {
+            if BUILD_METADATA.contains(&name) {
+                // These names repeat across packages and are never published to APT.
+                writeln!(self.metadata, "{digest}\t{package}/{name}")?;
+            } else {
+                ensure!(
+                    self.names.insert(name.to_owned()),
+                    "duplicate artifact {name}"
+                );
+                writeln!(self.expected, "{digest}\t{name}")?;
+            }
+        }
+        Ok(())
+    }
+
+    fn write_evidence(&self, path: &Path) -> Result<()> {
+        let mut file = fs::File::create(path)?;
+        file.write_all(self.expected.as_bytes())?;
+        file.write_all(self.metadata.as_bytes())?;
+        Ok(())
+    }
 }
 
 fn check_source_group(
@@ -988,6 +1032,129 @@ fn check_visible_archive(archive: &[u8], expected: &BTreeMap<&str, Vec<u8>>) -> 
 mod tests {
     use super::*;
 
+    const APP_FILES: [&str; 7] = [
+        "obsr-app_1.0-1_amd64.deb",
+        "obsr-app_1.0-1.dsc",
+        "obsr-app_1.0-1.tar.xz",
+        "obsr-app_1.0-1_amd64.changes",
+        "obsr-app-dbgsym_1.0-1_amd64.ddeb",
+        "_buildenv",
+        "_statistics",
+    ];
+    const LIB_FILES: [&str; 6] = [
+        "obsr-lib_1.0-1_amd64.deb",
+        "obsr-lib_1.0-1.dsc",
+        "obsr-lib_1.0-1.tar.xz",
+        "obsr-lib_1.0-1_amd64.changes",
+        "_buildenv",
+        "_statistics",
+    ];
+
+    fn binarylist(names: impl IntoIterator<Item = &'static str>) -> Result<String> {
+        let mut xml = String::from("<binarylist>");
+        for name in names {
+            write!(xml, r#"<binary filename="{name}" size="8" mtime="1"/>"#)?;
+        }
+        xml.push_str("</binarylist>");
+        Ok(xml)
+    }
+
+    fn first_job(package: &'static str) -> WantedJob<'static> {
+        WantedJob {
+            package,
+            source: "same",
+            version: "1.0",
+            after: 0,
+        }
+    }
+
+    #[test]
+    fn package_metadata_stays_in_build_evidence_but_not_in_apt_manifest() -> Result<()> {
+        let mut manifest = BuildManifest::default();
+        let app_hash = "a".repeat(64);
+        let lib_hash = "b".repeat(64);
+        for (package, names, digest) in [
+            (APP, APP_FILES.as_slice(), &app_hash),
+            (LIB, LIB_FILES.as_slice(), &lib_hash),
+        ] {
+            let xml = binarylist(names.iter().copied())?;
+            let doc = Document::parse(&xml)?;
+            let files = inventory(&doc)?;
+            check_artifact_names(&files, first_job(package))?;
+            let mut sums = String::new();
+            for name in names {
+                writeln!(sums, "{digest}  {name}")?;
+            }
+            let mut hashes = build_hashes(&sums)?;
+            let statistics = hashes
+                .remove("_statistics")
+                .context("missing fixture hash")?;
+            let error = manifest
+                .add_package(package, &files, &hashes)
+                .expect_err("metadata must be covered by the downloaded hashes");
+            assert!(error.to_string().contains("did not cover"), "{error}");
+            hashes.insert("_statistics", statistics);
+            manifest.add_package(package, &files, &hashes)?;
+        }
+
+        let apt: BTreeMap<_, _> = manifest
+            .expected
+            .lines()
+            .map(|line| line.split_once('\t').context("missing manifest separator"))
+            .map(|row| row.map(|(digest, name)| (name, digest)))
+            .collect::<Result<_>>()?;
+        assert_eq!(
+            apt.keys().copied().collect::<BTreeSet<_>>(),
+            APP_FILES[..5]
+                .iter()
+                .chain(&LIB_FILES[..4])
+                .copied()
+                .collect()
+        );
+        assert_eq!(app_digest(&manifest.expected)?, app_hash);
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("debian-v1-build.tsv");
+        manifest.write_evidence(&path)?;
+        let evidence = fs::read_to_string(path)?;
+        assert_eq!(
+            evidence.strip_prefix(&manifest.expected),
+            Some(
+                format!(
+                    "{app_hash}\t{APP}/_buildenv\n{app_hash}\t{APP}/_statistics\n{lib_hash}\t{LIB}/_buildenv\n{lib_hash}\t{LIB}/_statistics\n"
+                )
+                .as_str()
+            )
+        );
+        let repeated = "obsr-app_1.0-1_amd64.deb";
+        let error = manifest
+            .add_package(
+                LIB,
+                &BTreeMap::from([(repeated, 8)]),
+                &BTreeMap::from([(repeated, lib_hash.as_str())]),
+            )
+            .expect_err("ordinary artifacts must still be unique across packages");
+        assert_eq!(error.to_string(), format!("duplicate artifact {repeated}"));
+        Ok(())
+    }
+
+    #[test]
+    fn binarylist_rejects_metadata_duplicates_and_unrecognized_names() -> Result<()> {
+        for (name, expected) in [
+            ("_buildenv", "duplicate build artifact"),
+            ("_statistics", "duplicate build artifact"),
+            ("_other", "invalid build artifact name"),
+            ("_buildenv.bak", "invalid build artifact name"),
+            ("../_statistics", "invalid build artifact name"),
+        ] {
+            let xml = binarylist(APP_FILES.into_iter().chain([name]))?;
+            let doc = Document::parse(&xml)?;
+            let error = inventory(&doc).expect_err("invalid binarylist must be rejected");
+            assert!(error.to_string().contains(expected), "{name}: {error}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn old_app_job_cannot_satisfy_library_upgrade_with_unchanged_sources() -> Result<()> {
         let expected = WantedJob {
@@ -1067,61 +1234,64 @@ mod tests {
     }
 
     #[test]
-    fn real_debug_output_is_required_before_testing_restricted_reads() -> Result<()> {
-        let wanted = WantedJob {
-            package: APP,
-            source: "same",
-            version: "1.0",
-            after: 0,
-        };
-        let mut files = BTreeMap::from([
-            ("obsr-app_1.0-1_amd64.deb", 5),
-            ("obsr-app_1.0-1.dsc", 12),
-            ("obsr-app_1.0-1.tar.xz", 16),
-            ("obsr-app_1.0-1_amd64.changes", 8),
-            ("obsr-app-dbgsym_1.0-1_amd64.ddeb", 8),
-        ]);
-        check_artifact_names(&files, wanted)?;
-        files.remove("obsr-app-dbgsym_1.0-1_amd64.ddeb");
-        files.insert("obsr-app-dbgsym_1.0-2_amd64.ddeb", 8);
-        assert!(
-            check_artifact_names(&files, wanted).is_err(),
-            "wrong debug generation"
+    fn all_metadata_and_regular_outputs_are_required_for_a_successful_app_build() -> Result<()> {
+        let wanted = first_job(APP);
+        let xml = binarylist(APP_FILES)?;
+        let doc = Document::parse(&xml)?;
+        check_artifact_names(&inventory(&doc)?, wanted)?;
+        for missing in APP_FILES {
+            let xml = binarylist(APP_FILES.into_iter().filter(|&name| name != missing))?;
+            let doc = Document::parse(&xml)?;
+            assert!(
+                check_artifact_names(&inventory(&doc)?, wanted).is_err(),
+                "accepted missing {missing}"
+            );
+        }
+        let wrong_debug = xml.replace(
+            "obsr-app-dbgsym_1.0-1_amd64.ddeb",
+            "obsr-app-dbgsym_1.0-2_amd64.ddeb",
         );
+        let doc = Document::parse(&wrong_debug)?;
+        assert!(check_artifact_names(&inventory(&doc)?, wanted).is_err());
         Ok(())
     }
 
     #[tokio::test]
     async fn maintainer_download_requires_http_200_and_exact_original_bytes() -> Result<()> {
-        let name = "obsr-app-dbgsym_2.0-1_amd64.ddeb";
         let original = b"\xff\0original";
-        check_maintainer_download(
-            APP,
-            name,
-            StatusCode::OK,
-            async { Ok(original.as_slice()) },
-            original,
-        )
-        .await?;
-        for (status, actual) in [
-            (StatusCode::NOT_FOUND, original.as_slice()),
-            (StatusCode::PARTIAL_CONTENT, original.as_slice()),
-            (StatusCode::OK, b"\xfe\0original".as_slice()),
-            (StatusCode::OK, &original[..original.len() - 1]),
+        for name in [
+            "obsr-app-dbgsym_2.0-1_amd64.ddeb",
+            "_buildenv",
+            "_statistics",
         ] {
-            let error =
-                check_maintainer_download(APP, name, status, async { Ok(actual) }, original)
-                    .await
-                    .expect_err("wrong status or bytes must reject the download");
-            let message = error.to_string();
-            assert!(message.contains(&format!("{APP}/{name}")), "{message}");
-            assert!(message.contains(&format!("HTTP {status}")), "{message}");
+            check_maintainer_download(
+                APP,
+                name,
+                StatusCode::OK,
+                async { Ok(original.as_slice()) },
+                original,
+            )
+            .await?;
+            for (status, actual) in [
+                (StatusCode::NOT_FOUND, original.as_slice()),
+                (StatusCode::PARTIAL_CONTENT, original.as_slice()),
+                (StatusCode::OK, b"\xfe\0original".as_slice()),
+                (StatusCode::OK, &original[..original.len() - 1]),
+            ] {
+                let error =
+                    check_maintainer_download(APP, name, status, async { Ok(actual) }, original)
+                        .await
+                        .expect_err("wrong status or bytes must reject the download");
+                let message = error.to_string();
+                assert!(message.contains(&format!("{APP}/{name}")), "{message}");
+                assert!(message.contains(&format!("HTTP {status}")), "{message}");
+            }
         }
         Ok(())
     }
 
     #[test]
-    fn reader_inventory_rejects_leaked_source_even_with_the_expected_binary() -> Result<()> {
+    fn reader_inventory_rejects_protected_artifacts_even_with_the_expected_binary() -> Result<()> {
         let expected = BTreeMap::from([("obsr-app_1.0_amd64.deb", vec![0; 8])]);
         let visible = r#"<binary filename="obsr-app_1.0_amd64.deb" size="8"/>"#;
         check_visible_inventory(&format!("<binarylist>{visible}</binarylist>"), &expected)?;
@@ -1129,6 +1299,8 @@ mod tests {
             "obsr-app_1.0.tar.xz",
             "obsr-app_1.0.dsc",
             "obsr-app-dbgsym_1.0_amd64.ddeb",
+            "_buildenv",
+            "_statistics",
         ] {
             let leaked = format!(
                 r#"<binarylist>{visible}<binary filename="{hidden}" size="11"/></binarylist>"#
@@ -1142,7 +1314,7 @@ mod tests {
     }
 
     #[test]
-    fn reader_cpio_rejects_debug_and_checks_remaining_payload() -> Result<()> {
+    fn reader_cpio_rejects_protected_artifacts_and_checks_remaining_payload() -> Result<()> {
         fn archive(members: &[(&str, &[u8])]) -> Vec<u8> {
             let mut archive = Vec::new();
             for &(name, payload) in members.iter().chain(&[("TRAILER!!!", b"".as_slice())]) {
@@ -1175,11 +1347,13 @@ mod tests {
         let expected = BTreeMap::from([(name, b"debian".to_vec())]);
         check_visible_archive(&archive(&[(name, b"debian")]), &expected)?;
         assert!(check_visible_archive(&archive(&[(name, b"broken")]), &expected).is_err());
-        let leaked = archive(&[
-            (name, b"debian"),
-            ("obsr-app-dbgsym_1.0_amd64.ddeb", b"debug"),
-        ]);
-        assert!(check_visible_archive(&leaked, &expected).is_err());
+        for hidden in ["obsr-app-dbgsym_1.0_amd64.ddeb", "_buildenv", "_statistics"] {
+            let leaked = archive(&[(name, b"debian"), (hidden, b"protected")]);
+            assert!(
+                check_visible_archive(&leaked, &expected).is_err(),
+                "leaked {hidden}"
+            );
+        }
         Ok(())
     }
 }
