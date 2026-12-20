@@ -6,6 +6,7 @@ use anyhow::{Context as _, Result};
 use obsr_osc_core::api::ApiError;
 use obsr_osc_core::remote::Remote;
 use obsr_osc_core::remote::build::RebuildQuery;
+use obsr_osc_core::remote::source::base_package;
 use obsr_osc_core::wc::WcError;
 
 use super::results::{normalize_project, resolve_flavors};
@@ -105,6 +106,7 @@ pub(crate) async fn run(ctx: &Context, args: Args) -> Result<()> {
     } else {
         let package = package
             .filter(|package| !package.is_empty())
+            .map(base_package)
             .ok_or_else(|| wrong_options("-M/--multibuild-package requires a package"))?;
         let flavors = resolve_flavors(&remote, &project, package, args.flavors).await?;
         for flavor in flavors {

@@ -10,9 +10,9 @@ use std::time::Duration;
 use bytes::Bytes;
 use md5::{Digest, Md5};
 use obsr_model::service::ServiceSelection;
-use obsr_model::types::{FileName, PackageName};
+use obsr_model::types::PackageName;
 use obsr_model::xml::directory::{
-    DirectoryEntry, DirectoryItem, DirectoryRevision, DirectorySource, LinkInfo, ServiceInfo,
+    DirectoryItem, DirectoryRevision, DirectorySource, LinkInfo, ServiceInfo,
 };
 use obsr_model::xml::{self, Directory};
 use reqwest::{Method, StatusCode};
@@ -25,6 +25,9 @@ use super::{
 use crate::api::{ApiError, QueryValue, RequestBody};
 use crate::config::GeneralOptions;
 use crate::remote::Remote;
+use crate::remote::commit::{
+    self, FileList, FileListError, Reply, UploadRounds, entries, entry_name,
+};
 use crate::store::{Metadata, ProjectPackages, Store};
 
 /// Commit selection and request metadata. An empty file selection means all files.
@@ -173,11 +176,10 @@ impl PackageWc {
         let stage = Stage::new(&self.store)?;
         changes.stage_changed(&self.store, &stage)?;
         let mut body = changes.body();
+        let filelist = names.filelist(remote, &link, options);
         output("Transmitting file data ");
-        let mut response = names
-            .send_filelist(remote, &link, options, &body, true)
-            .await?;
-        if response.directory.error.is_some() {
+        let mut response = filelist.submit(&body, true).await?;
+        if response.directory.error.as_deref() == Some("missing") {
             let mut hashed = false;
             for entry in entries(&response.directory).filter(|entry| entry.hash.is_some()) {
                 let name = entry_name(entry)?;
@@ -203,51 +205,31 @@ impl PackageWc {
             }
             if hashed {
                 body = changes.body();
-                response = names
-                    .send_filelist(remote, &link, options, &body, false)
-                    .await?;
+                response = filelist.submit(&body, false).await?;
             }
         }
 
-        let mut missing = response.missing()?;
-        for _ in 0..3 {
-            if missing.is_empty() {
-                break;
-            }
-            for name in missing {
-                let entry = changes.entries.get(name).ok_or_else(|| {
-                    WcError::Invalid(format!("server requested unlisted file '{name}'"))
-                })?;
-                let path = stage.path(name);
-                if !path.try_exists()?
-                    && stage.copy(name, &self.store.sources_get_path(name)?)? != entry.md5
-                {
-                    return Err(WcError::Invalid(format!(
-                        "cached file '{name}' does not match the commit checksum"
-                    )));
-                }
-                output(".");
-                remote
-                    .send(
-                        Method::PUT,
-                        &names.file(name),
-                        &[("rev", QueryValue::Text("repository"))],
-                        RequestBody::File(path),
-                    )
-                    .await?;
-            }
-            response = names
-                .send_filelist(remote, &link, options, &body, false)
-                .await?;
-            missing = response.missing()?;
-        }
-        if response.directory.error.is_some() {
-            return Err(WcError::Invalid(format!(
-                "server does not accept filelist:\n{}\nmissing:\n{}",
-                String::from_utf8_lossy(&body),
-                String::from_utf8_lossy(&response.raw),
-            )));
-        }
+        let mut response = filelist
+            .complete(
+                response,
+                &body,
+                &changes.entries,
+                UploadRounds::CheckIn,
+                async |name, entry| {
+                    let path = stage.path(name);
+                    if !path.try_exists()?
+                        && stage.copy(name, &self.store.sources_get_path(name)?)? != entry.md5
+                    {
+                        return Err(WcError::Invalid(format!(
+                            "cached file '{name}' does not match the commit checksum"
+                        )));
+                    }
+                    output(".");
+                    filelist.upload(name, path).await?;
+                    Ok(())
+                },
+            )
+            .await?;
 
         let critical = options.critical.map(CommitCritical::enter);
         let committed_revision = revision_text(response.directory.rev.as_ref()).to_owned();
@@ -651,6 +633,7 @@ impl Source {
             RequestBody::Empty,
         )
         .await
+        .map_err(WcError::from)
     }
 
     async fn poll_services(
@@ -709,18 +692,12 @@ impl Source {
         Ok(Some(listing))
     }
 
-    async fn send_filelist(
-        &self,
-        remote: &Remote<'_>,
-        link: &Link,
-        options: CommitOptions<'_>,
-        body: &Bytes,
-        validate: bool,
-    ) -> Result<Reply, WcError> {
-        let mut query = Vec::with_capacity(7);
-        if link.expanded {
-            query.push(("keeplink", QueryValue::Bool(true)));
-        }
+    fn filelist<'a, 'client>(
+        &'a self,
+        remote: &'a Remote<'client>,
+        link: &'a Link,
+        options: CommitOptions<'a>,
+    ) -> FileList<'a, 'client> {
         let linkrev = if link.expanded {
             link.pulled.as_deref().or(if link.control || link.frozen {
                 link.base.as_deref()
@@ -730,61 +707,31 @@ impl Source {
         } else {
             None
         };
-        if let Some(rev) = linkrev {
-            query.push(("linkrev", QueryValue::Text(rev)));
-        }
-        if link.repair || (link.expanded && link.pulled.is_some()) {
-            query.push(("repairlink", QueryValue::Bool(true)));
-        }
-        if validate {
-            query.push(("withvalidate", QueryValue::Bool(true)));
-        }
-        query.push(("cmd", QueryValue::Text("commitfilelist")));
-        if let Some(user) = options.user {
-            query.push(("user", QueryValue::Text(user)));
-        }
-        query.push(("comment", QueryValue::Text(options.message)));
-        Reply::receive(
+        FileList {
             remote,
-            Method::POST,
-            &self.path(),
-            &query,
-            RequestBody::Bytes(body.clone()),
-        )
-        .await
+            project: &self.project,
+            package: &self.package,
+            user: options.user,
+            comment: options.message,
+            keep_link: link.expanded,
+            link_revision: linkrev,
+            repair_link: link.repair || (link.expanded && link.pulled.is_some()),
+        }
     }
 }
 
-struct Reply {
-    directory: Directory,
-    raw: Bytes,
-}
-
-impl Reply {
-    async fn receive(
-        remote: &Remote<'_>,
-        method: Method,
-        path: &[&str],
-        query: &[(&str, QueryValue<'_>)],
-        body: RequestBody,
-    ) -> Result<Self, WcError> {
-        let raw = remote
-            .send(method, path, query, body)
-            .await?
-            .bytes()
-            .await
-            .map_err(ApiError::from)?;
-        let directory = xml::from_str(xml_text(&raw)?)?;
-        Ok(Self { directory, raw })
-    }
-
-    fn missing(&self) -> Result<Vec<&str>, WcError> {
-        match self.directory.error.as_deref() {
-            None => Ok(Vec::new()),
-            Some("missing") => entries(&self.directory).map(entry_name).collect(),
-            Some(error) => Err(WcError::Invalid(format!(
-                "commit_get_missing_files: unexpected 'error' attr: '{error}'"
-            ))),
+impl From<FileListError> for WcError {
+    fn from(error: FileListError) -> Self {
+        match error {
+            FileListError::FinalRequest(error) => Self::Api(error),
+            FileListError::StillMissing {
+                manifest, reply, ..
+            } => Self::Invalid(format!(
+                "server does not accept filelist:\n{}\nmissing:\n{}",
+                String::from_utf8_lossy(&manifest),
+                String::from_utf8_lossy(&reply),
+            )),
+            error => Self::Invalid(error.to_string()),
         }
     }
 }
@@ -916,22 +863,6 @@ fn revision_text(revision: Option<&DirectoryRevision>) -> &str {
         Some(DirectoryRevision::Pattern) => "pattern",
         _ => "None",
     }
-}
-
-fn entries(listing: &Directory) -> impl Iterator<Item = &DirectoryEntry> {
-    listing.items.iter().filter_map(|item| match item {
-        DirectoryItem::Entry(entry) => Some(entry),
-        _ => None,
-    })
-}
-
-fn entry_name(entry: &DirectoryEntry) -> Result<&str, WcError> {
-    let name = entry
-        .name
-        .as_deref()
-        .ok_or_else(|| WcError::Invalid("missing 'name' attribute in directory entry".into()))?;
-    FileName::try_from(name).map_err(|error| WcError::Invalid(error.to_string()))?;
-    Ok(name)
 }
 
 fn link_info(listing: &Directory) -> Option<&LinkInfo> {
@@ -1101,23 +1032,11 @@ impl<'a> Changes<'a> {
     }
 
     fn body(&self) -> Bytes {
-        if self.entries.is_empty() {
-            return Bytes::from_static(b"<directory />");
-        }
-        let mut xml = String::from("<directory>");
-        for (&name, entry) in &self.entries {
-            xml.push_str("<entry name=\"");
-            xml.push_str(&quick_xml::escape::escape(name));
-            xml.push_str("\" md5=\"");
-            xml.push_str(&entry.md5);
-            if let Some(hash) = &entry.hash {
-                xml.push_str("\" hash=\"sha256:");
-                xml.push_str(hash);
-            }
-            xml.push_str("\" />");
-        }
-        xml.push_str("</directory>");
-        Bytes::from(xml)
+        commit::manifest(
+            self.entries
+                .iter()
+                .map(|(&name, entry)| (name, entry.md5.as_str(), entry.hash.as_deref())),
+        )
     }
 
     fn finish(

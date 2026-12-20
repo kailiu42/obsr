@@ -6,6 +6,7 @@ pub(crate) mod buildinfo;
 pub(crate) mod buildlog;
 pub(crate) mod cat;
 pub(crate) mod checkout;
+pub(crate) mod collaboration;
 pub(crate) mod commit;
 pub(crate) mod diff;
 pub(crate) mod getbinaries;
@@ -47,6 +48,14 @@ pub(crate) async fn run(cli: Cli, context: &Context) -> Result<()> {
         Command::Remove(args) => remove::run(context, args).await,
         Command::Diff(args) => diff::run(context, args, false, cli.no_pager).await,
         Command::LinkDiff(args) => diff::run(context, args, true, cli.no_pager).await,
+        Command::Rdiff(args) => collaboration::rdiff::run(context, args, cli.no_pager).await,
+        Command::Copypac(args) => collaboration::copy::run(context, args).await,
+        Command::Linkpac(args) => collaboration::descriptors::link(context, args).await,
+        Command::Branch(args) => collaboration::branch::run(context, args).await,
+        Command::BranchCheckout(args) => {
+            collaboration::branch::run(context, args.with_checkout()).await
+        }
+        Command::Aggregatepac(args) => collaboration::descriptors::aggregate(context, args).await,
         Command::List(args) => list::run(context, args, list::Alias::List).await,
         Command::LongList(args) => list::run(context, args, list::Alias::Ll).await,
         Command::ExpandedList(args) => list::run(context, args, list::Alias::ExpandedLong).await,

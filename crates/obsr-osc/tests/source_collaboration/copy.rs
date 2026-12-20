@@ -1,0 +1,368 @@
+use std::fs::OpenOptions;
+use std::io::Write as _;
+use std::process::Output;
+
+use obsr_osc_core::testing::{ScriptedServer, ScriptedStep};
+
+use super::osc;
+
+const PIN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const HELLO_MD5: &str = "5d41402abc4b2a76b9719d911017c592";
+const WORLD_MD5: &str = "7d793037a0760186574b0282f2f435e7";
+const OK: &str = r#"<directory rev="2"/>"#;
+const ONE_BLOB: &str = r#"<directory error="missing"><entry name="hello"/></directory>"#;
+const FILELIST: &str = "/source/Dst/out?cmd=commitfilelist&comment=copy";
+
+fn get(path: &str, body: impl AsRef<[u8]>) -> ScriptedStep {
+    ScriptedStep::new("GET", path, 200, body)
+}
+
+fn filelist(entries: &str, reply: &str) -> ScriptedStep {
+    ScriptedStep::new("POST", FILELIST, 200, reply)
+        .with_body(format!("<directory>{entries}</directory>"), true)
+}
+
+fn listing(entries: &str) -> String {
+    format!(r#"<directory rev="9" srcmd5="{PIN}">{entries}</directory>"#)
+}
+
+fn entry(name: &str, digest: &str) -> String {
+    format!(r#"<entry name="{name}" md5="{digest}"/>"#)
+}
+
+fn put_blob(name: &str, body: &str, status: u16) -> ScriptedStep {
+    ScriptedStep::new(
+        "PUT",
+        &format!("/source/Dst/out/{name}?rev=repository"),
+        status,
+        "",
+    )
+    .with_body(body, false)
+}
+
+fn assert_success(output: &Output) {
+    assert!(
+        output.status.success(),
+        "osc failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[tokio::test]
+async fn server_side_copy_goes_to_target_and_keep_link_implies_expansion() {
+    let server = ScriptedServer::start([ScriptedStep::new(
+        "POST",
+        "/source/Dst/out?cmd=copy&oproject=Src&opackage=pkg&orev=7&olinkrev=base&expand=1&keeplink=1&comment=copy",
+        200,
+        "<revision rev=\"2\"/>",
+    )])
+    .await;
+    let (_dir, mut cmd) = osc(&server.uri());
+    let output = cmd
+        .args([
+            "copypac",
+            "-K",
+            "-r",
+            "7",
+            "--linkrev=base",
+            "-m",
+            "copy",
+            "Src/pkg:flavor",
+            "Dst/out:another",
+        ])
+        .output()
+        .await
+        .expect("invoke osc");
+    assert_success(&output);
+    assert_eq!(output.stdout, b"<revision rev=\"2\"/>\n");
+    server.verify().expect("copy must use only the target POST");
+}
+
+#[tokio::test]
+async fn server_side_copy_rejects_a_non_revision_receipt() {
+    let server = ScriptedServer::start([ScriptedStep::new(
+        "POST",
+        "/source/Dst/pkg?cmd=copy&oproject=Src&opackage=pkg&comment=copy",
+        200,
+        r#"<status code="failed"><summary>Copy not completed</summary></status>"#,
+    )])
+    .await;
+    let (_dir, mut cmd) = osc(&server.uri());
+    let output = cmd
+        .args(["copypac", "-m", "copy", "Src", "pkg", "Dst"])
+        .output()
+        .await
+        .expect("invoke osc");
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("reading server-side copy receipt"),
+        "{error}"
+    );
+    server.verify().expect("do not retry the server copy");
+}
+
+#[tokio::test]
+async fn same_package_requires_expansion_or_an_explicit_immutable_revision() {
+    let server = ScriptedServer::start([ScriptedStep::new(
+        "POST",
+        "/source/Src/pkg?cmd=copy&oproject=Src&opackage=pkg&orev=1&comment=copy",
+        200,
+        "<revision rev=\"2\"/>",
+    )])
+    .await;
+    let (_dir, mut cmd) = osc(&server.uri());
+    let output = cmd
+        .args(["copypac", "-r", "latest", "Src", "pkg:flavor", "Src"])
+        .output()
+        .await
+        .expect("invoke osc");
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("source and target are the same"));
+    let (_dir, mut cmd) = osc(&server.uri());
+    let output = cmd
+        .args(["copypac", "-r", "1", "-m", "copy", "Src", "pkg", "Src"])
+        .output()
+        .await
+        .expect("invoke osc");
+    assert_success(&output);
+    server
+        .verify()
+        .expect("only the explicitly selected revision may be sent");
+}
+
+#[tokio::test]
+async fn cross_instance_uses_target_credentials_pins_downloads_and_filters_only_generated_files() {
+    // An unverified fixture JWT with a distinct login claim, used only for the
+    // source. Its claim must not be sent as the target's informational user.
+    const SOURCE_TOKEN: &str = "test.eyJwcmVmZXJyZWRfdXNlcm5hbWUiOiJzb3VyY2UifQ.placeholder";
+    let source_auth = format!("Bearer {SOURCE_TOKEN}");
+    const TARGET_AUTH: &str = concat!("Bearer", " ", "fixture-target-identity");
+    const SOURCE_META: &str = r#"
+        <package name="pkg" project="Src">
+          <title>Package title</title>
+          <description>Package description</description>
+          <person userid="alice" role="maintainer"/>
+          <group groupid="private" role="maintainer"/>
+          <access><disable/></access>
+        </package>"#;
+    const TARGET_META: &str = r#"
+        <package name="out" project="Dst">
+          <title>Package title</title>
+          <description>Package description</description>
+        </package>"#;
+    const INHERITED_META: &str = r#"<package name="out" project="Linked"/>"#;
+    let entries = format!(
+        "{}{}{}",
+        entry("_multibuild", WORLD_MD5),
+        entry("_service", WORLD_MD5),
+        entry("hello", HELLO_MD5)
+    );
+    let source = ScriptedServer::start([
+        get(
+            "/source/Src/pkg?rev=9&expand=1",
+            listing(&format!(
+                "{entries}{}",
+                entry("_service:x:generated", WORLD_MD5)
+            )),
+        )
+        .with_header("authorization", &source_auth),
+        get("/source/Src/pkg/_meta", SOURCE_META).with_header("authorization", &source_auth),
+        get(&format!("/source/Src/pkg/hello?rev={PIN}"), "hello")
+            .with_header("authorization", &source_auth),
+    ])
+    .await;
+    let target = ScriptedServer::start([
+        get("/source/Dst/out/_meta", INHERITED_META).with_header("authorization", TARGET_AUTH),
+        get("/source/Dst/out/_meta", INHERITED_META).with_header("authorization", TARGET_AUTH),
+        ScriptedStep::new("PUT", "/source/Dst/out/_meta", 200, "")
+            .with_body(TARGET_META, true)
+            .with_header("authorization", TARGET_AUTH),
+        filelist(
+            &entries,
+            r#"<directory error="missing"><entry name="hello"/><entry name="hello"/></directory>"#,
+        )
+        .with_header("authorization", TARGET_AUTH),
+        put_blob("hello", "hello", 200).with_header("authorization", TARGET_AUTH),
+        filelist(&entries, OK).with_header("authorization", TARGET_AUTH),
+    ])
+    .await;
+    let (dir, mut cmd) = osc(&source.uri());
+    let config = OpenOptions::new()
+        .append(true)
+        .open(dir.path().join("oscrc"))
+        .expect("open test oscrc");
+    writeln!(
+        &config,
+        "[{}]\naliases=destination\nallow_http=1\noidc_token_store=file\nhttp_headers=Authorization: {TARGET_AUTH}",
+        target.uri()
+    )
+    .expect("add target identity");
+    let output = cmd
+        .env("OSC_ACCESS_TOKEN", SOURCE_TOKEN)
+        .args([
+            "copypac",
+            "-t",
+            "destination",
+            "-m",
+            "copy",
+            "-r",
+            "9",
+            "Src",
+            "pkg",
+            "Dst",
+            "out",
+        ])
+        .output()
+        .await
+        .expect("invoke osc");
+    assert_success(&output);
+    assert_eq!(output.stdout, b"Done.\n");
+    source.verify().expect("pinned source requests only");
+    target
+        .verify()
+        .expect("isolated target requests and metadata");
+}
+
+#[tokio::test]
+async fn copy_stops_if_another_writer_creates_the_target_during_metadata_preflight() {
+    let entries = entry("hello", HELLO_MD5);
+    let server = ScriptedServer::start([
+        get("/source/Src/pkg?rev=latest", listing(&entries)),
+        ScriptedStep::new("GET", "/source/Dst/out/_meta", 404, ""),
+        get(
+            "/source/Src/pkg/_meta",
+            r#"<package name="pkg" project="Src"/>"#,
+        ),
+        get(
+            "/source/Dst/out/_meta",
+            r#"<package name="out" project="Dst"><title>Created concurrently</title></package>"#,
+        ),
+    ])
+    .await;
+    let (_dir, mut cmd) = osc(&server.uri());
+    let output = cmd
+        .args(["copypac", "-c", "-m", "copy", "Src", "pkg", "Dst", "out"])
+        .output()
+        .await
+        .expect("invoke osc");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("target metadata changed"));
+    server
+        .verify()
+        .expect("never write to the concurrent target");
+}
+
+#[tokio::test]
+async fn explicit_retry_asks_target_for_remaining_blobs_and_stops_on_first_success() {
+    let entries = format!("{}{}", entry("hello", HELLO_MD5), entry("world", WORLD_MD5));
+    let receipt =
+        r#"<directory error="missing"><entry name="hello"/><entry name="world"/></directory>"#;
+    let server = ScriptedServer::start([
+        get("/source/Src/pkg?rev=latest", listing(&entries)),
+        get("/source/Dst/out/_meta", "<package/>"),
+        filelist(&entries, receipt),
+        get(&format!("/source/Src/pkg/hello?rev={PIN}"), "hello"),
+        put_blob("hello", "hello", 200),
+        get(&format!("/source/Src/pkg/world?rev={PIN}"), "world"),
+        put_blob("world", "world", 503),
+        get(&format!("/source/Src/pkg?rev={PIN}"), listing(&entries)),
+        get("/source/Dst/out/_meta", "<package/>"),
+        filelist(
+            &entries,
+            r#"<directory error="missing"><entry name="world"/></directory>"#,
+        ),
+        get(&format!("/source/Src/pkg/world?rev={PIN}"), "world"),
+        put_blob("world", "world", 200),
+        filelist(&entries, OK),
+        get(&format!("/source/Src/pkg?rev={PIN}"), listing(&entries)),
+        get("/source/Dst/out/_meta", "<package/>"),
+        filelist(&entries, OK),
+    ])
+    .await;
+    let args = ["copypac", "-c", "-m", "copy", "Src", "pkg", "Dst", "out"];
+    let (dir, mut cmd) = osc(&server.uri());
+    let failed = cmd.args(args).output().await.expect("invoke osc");
+    assert!(!failed.status.success());
+    let error = String::from_utf8_lossy(&failed.stderr);
+    assert!(error.contains("uploading 'world' to target"), "{error}");
+    assert!(error.contains(PIN), "{error}");
+    for _ in 0..2 {
+        let (_other_dir, mut retry) = osc(&server.uri());
+        retry.env("OSC_CONFIG", dir.path().join("oscrc"));
+        let output = retry
+            .args(args)
+            .args(["-r", PIN])
+            .output()
+            .await
+            .expect("explicitly retry the same revision");
+        assert_success(&output);
+    }
+    server
+        .verify()
+        .expect("retry negotiates only remaining blobs");
+}
+
+#[tokio::test]
+async fn rejections_neither_upload_unlisted_files_nor_retry_a_failed_final_manifest() {
+    let entries = entry("hello", HELLO_MD5);
+    let server = ScriptedServer::start([
+        get("/source/Src/pkg?rev=latest", listing(&entries)),
+        get("/source/Dst/out/_meta", "<package/>"),
+        filelist(
+            &entries,
+            r#"<directory error="missing"><entry name="hello"/><entry name="not-listed"/></directory>"#,
+        ),
+        get("/source/Src/pkg?rev=latest", listing(&entries)),
+        get("/source/Dst/out/_meta", "<package/>"),
+        filelist(&entries, ONE_BLOB),
+        get(&format!("/source/Src/pkg/hello?rev={PIN}"), "hello"),
+        put_blob("hello", "hello", 200),
+        filelist(&entries, ONE_BLOB),
+    ])
+    .await;
+    for expected in [
+        "unlisted file 'not-listed'",
+        "still reports missing files after upload: hello",
+    ] {
+        let (_dir, mut cmd) = osc(&server.uri());
+        let output = cmd
+            .args(["copypac", "-c", "-m", "copy", "Src", "pkg", "Dst", "out"])
+            .output()
+            .await
+            .expect("invoke osc");
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{stderr}");
+    }
+    server
+        .verify()
+        .expect("no speculative blob or manifest retries");
+}
+
+#[tokio::test]
+async fn refuses_to_upload_a_blob_that_does_not_match_the_pinned_manifest() {
+    let entries = entry("hello", HELLO_MD5);
+    let server = ScriptedServer::start([
+        get("/source/Src/pkg?rev=latest", listing(&entries)),
+        get("/source/Dst/out/_meta", "<package/>"),
+        filelist(&entries, ONE_BLOB),
+        get(&format!("/source/Src/pkg/hello?rev={PIN}"), "world"),
+    ])
+    .await;
+    let (_dir, mut cmd) = osc(&server.uri());
+    let output = cmd
+        .args(["copypac", "-c", "-m", "copy", "Src", "pkg", "Dst", "out"])
+        .output()
+        .await
+        .expect("invoke osc");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("verifying source file 'hello': MD5 mismatch"),
+        "{stderr}"
+    );
+    server
+        .verify()
+        .expect("bad bytes must never be sent to the target");
+}

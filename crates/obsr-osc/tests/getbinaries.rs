@@ -134,6 +134,81 @@ async fn quiet_explicit_source_can_be_downloaded_from_a_matching_flavor() {
 }
 
 #[tokio::test]
+async fn flavor_globs_use_the_manifest_but_explicit_base_selection_is_independent() {
+    for (manifest, base_requested, explicit_base) in [
+        (
+            r#"<multibuild buildemptyflavor="false"><flavor>debug</flavor><flavor>debug</flavor></multibuild>"#,
+            false,
+            false,
+        ),
+        (
+            r#"<multibuild buildemptyflavor="true"><package>debug</package></multibuild>"#,
+            true,
+            false,
+        ),
+        (
+            r#"<multibuild buildemptyflavor="false"><flavor>debug</flavor></multibuild>"#,
+            true,
+            true,
+        ),
+    ] {
+        let mut steps = vec![get("/source/P/pkg/_multibuild?expand=1", manifest)];
+        if base_requested {
+            steps.push(get("/build/P/repo/x86_64/pkg", "<binarylist/>"));
+        }
+        steps.push(get("/build/P/repo/x86_64/pkg:debug", "<binarylist/>"));
+        let server = ScriptedServer::start(steps).await;
+        let dir = tempfile::tempdir().expect("create CLI sandbox");
+        let mut args = vec![
+            "P",
+            "pkg:debug",
+            "repo",
+            "x86_64",
+            "-q",
+            "-d",
+            "out",
+            "-M",
+            "*",
+        ];
+        if explicit_base {
+            args.extend(["-M", ""]);
+        }
+        let output = invoke(&server, &dir, &args).await;
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{manifest}: {:?}",
+            output.stderr
+        );
+    }
+}
+
+#[tokio::test]
+async fn invalid_flavor_manifest_does_not_request_artifacts() {
+    for manifest in [
+        r#"<multibuild><flavor>debug</flavor><package>other</package></multibuild>"#,
+        r#"<multibuild buildemptyflavor="maybe"><flavor>debug</flavor></multibuild>"#,
+    ] {
+        let server =
+            ScriptedServer::start([get("/source/P/pkg/_multibuild?expand=1", manifest)]).await;
+        let dir = tempfile::tempdir().expect("create CLI sandbox");
+        let output = invoke(
+            &server,
+            &dir,
+            &["P", "pkg", "repo", "x86_64", "-d", "out", "-M", "*"],
+        )
+        .await;
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{manifest}: {:?}",
+            output.stderr
+        );
+        assert!(String::from_utf8_lossy(&output.stderr).contains("_multibuild"));
+    }
+}
+
+#[tokio::test]
 async fn project_download_resolves_flavors_from_the_build_target() {
     let server = ScriptedServer::start([
         get(

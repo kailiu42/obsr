@@ -80,6 +80,19 @@ pub(crate) enum Command {
     /// Compare with a linked package.
     #[command(name = "ldiff", visible_alias = "linkdiff")]
     LinkDiff(commands::diff::Args),
+    /// Compare package source revisions on the server.
+    Rdiff(commands::collaboration::rdiff::RdiffArgs),
+    /// Copy the sources of a package.
+    Copypac(commands::collaboration::copy::CopyArgs),
+    /// Link a package to another package's sources.
+    Linkpac(commands::collaboration::descriptors::LinkArgs),
+    /// Branch a package for independent development.
+    Branch(commands::collaboration::branch::BranchArgs),
+    /// Branch a package and check it out.
+    #[command(name = "branchco", visible_aliases = ["bco", "getpac"])]
+    BranchCheckout(commands::collaboration::branch::BranchArgs),
+    /// Aggregate binaries built by another package.
+    Aggregatepac(commands::collaboration::descriptors::AggregateArgs),
     /// Commit changes to the server.
     #[command(visible_aliases = ["ci", "checkin"])]
     Commit(commands::commit::Args),

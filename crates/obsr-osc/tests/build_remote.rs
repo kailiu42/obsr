@@ -75,6 +75,26 @@ fn assert_output(output: &Output, code: i32, stdout: &[u8], stderr: &[u8]) {
 }
 
 #[tokio::test]
+async fn rebuild_glob_never_triggers_a_disabled_base_build() {
+    let server = ScriptedServer::start([
+        get(
+            "/source/P/pkg/_multibuild?expand=1",
+            r#"<multibuild buildemptyflavor="false"><flavor>debug</flavor><flavor>debug</flavor></multibuild>"#,
+        ),
+        ScriptedStep::new(
+            "POST",
+            "/build/P?cmd=rebuild&package=pkg%3Adebug",
+            200,
+            "<status code=\"ok\"><summary>Ok</summary></status>",
+        ),
+    ])
+    .await;
+    let dir = setup(&server, "");
+    let output = invoke(&server, &dir, &["rebuild", "P", "pkg:debug", "-M", "*"]).await;
+    assert_output(&output, 0, b"ok\n", b"");
+}
+
+#[tokio::test]
 async fn upstream_prjresults() {
     let server = ScriptedServer::start([get("/build/testproject/_result", CLEAN)]).await;
     let dir = setup(&server, "");
@@ -272,7 +292,7 @@ async fn results_flavor_xml_retains_status_order_and_reformats_filtered_xml() {
     let server = ScriptedServer::start([
         get(
             "/source/P/pkg/_multibuild?expand=1",
-            b"<multibuild><flavor>one</flavor><package>only</package><flavor>two</flavor></multibuild>",
+            b"<multibuild><flavor>one</flavor><flavor>only</flavor><flavor>two</flavor></multibuild>",
         ),
         get(
             "/build/P/_result?package=pkg&multibuild=1&locallink=1",
@@ -409,7 +429,7 @@ async fn rebuild_infers_package_and_rebuilds_sorted_flavors_with_filters() {
     let server = ScriptedServer::start([
         get(
             "/source/P/pkg/_multibuild?expand=1",
-            b"<multibuild><package>zip</package><flavor>doc</flavor></multibuild>",
+            b"<multibuild><package>zip</package><package>doc</package></multibuild>",
         ),
         ScriptedStep::new(
             "POST",

@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::{Reader, XmlVersion};
+use reqwest::header::{HeaderName, HeaderValue};
 use url::Url;
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
@@ -14,6 +15,7 @@ pub struct ScriptedStep {
     method: String,
     target: Url,
     body: Vec<u8>,
+    headers: Vec<(HeaderName, HeaderValue)>,
     xml_body: bool,
     optional: bool,
     response: ResponseTemplate,
@@ -34,6 +36,7 @@ impl ScriptedStep {
             method: method.into(),
             target: Url::parse(&format!("http://localhost{target}")).expect("scripted request URL"),
             body: Vec::new(),
+            headers: Vec::new(),
             xml_body: false,
             optional: false,
             response: ResponseTemplate::new(status)
@@ -45,6 +48,19 @@ impl ScriptedStep {
     pub fn with_body(mut self, body: impl AsRef<[u8]>, xml: bool) -> Self {
         self.body = body.as_ref().to_vec();
         self.xml_body = xml;
+        self
+    }
+
+    /// Require a particular request header value without exposing it in diagnostics.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the header name or value is invalid.
+    pub fn with_header(mut self, name: &str, value: &str) -> Self {
+        let name = HeaderName::from_bytes(name.as_bytes()).expect("scripted request header name");
+        let mut value = HeaderValue::from_str(value).expect("scripted request header value");
+        value.set_sensitive(true);
+        self.headers.push((name, value));
         self
     }
 
@@ -67,16 +83,24 @@ impl ScriptedStep {
             && request.url.path() == self.target.path()
             && (request.url.query() == self.target.query()
                 || query_pairs(&request.url) == query_pairs(&self.target))
+            && self
+                .headers
+                .iter()
+                .all(|(name, value)| request.headers.get(name) == Some(value))
             && (request.body == self.body
                 || (self.xml_body && xml_equal(&request.body, &self.body)))
     }
 
     fn description(&self) -> String {
         format!(
-            "{} {} {:?}",
+            "{} {} {:?} with headers {:?}",
             self.method,
             &self.target[url::Position::BeforePath..],
             String::from_utf8_lossy(&self.body),
+            self.headers
+                .iter()
+                .map(|(name, _)| name)
+                .collect::<Vec<_>>(),
         )
     }
 }

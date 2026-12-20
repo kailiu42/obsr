@@ -135,13 +135,20 @@ pub(crate) async fn run(
         args.status_filter.as_deref()
     };
     let mut output = io::stdout();
+    let package = package.as_deref().map(|package| {
+        if args.flavors.is_empty() {
+            package
+        } else {
+            obsr_osc_core::remote::source::base_package(package)
+        }
+    });
 
     if package.is_none() && !args.xml {
         let page = remote.results(&project, &ResultsQuery::default()).await?;
         return project::print(&mut output, &page.results, &args, code, ctx.general().quiet);
     }
 
-    let flavors = match &package {
+    let flavors = match package {
         Some(package) => {
             resolve_flavors(
                 &remote,
@@ -159,7 +166,7 @@ pub(crate) async fn run(
     let mut printed = false;
     loop {
         let mut query = ResultsQuery::default();
-        query.package = package.as_deref();
+        query.package = package;
         query.old_state = old_state.as_ref().map(obsr_model::types::Md5::as_str);
         query.multibuild = multibuild;
         query.last_build = package.is_some() && args.last_build;
@@ -261,8 +268,7 @@ pub(super) async fn resolve_flavors(
     mut patterns: Vec<String>,
 ) -> Result<Vec<String>> {
     if patterns.iter().any(|pattern| pattern.contains('*')) {
-        let mut available = remote.multibuild_flavors(project, package).await?;
-        available.push(String::new());
+        let available = remote.multibuild_flavors(project, package).await?;
         let mut selected = Vec::new();
         for pattern in patterns {
             if pattern.contains('*') {
@@ -281,6 +287,7 @@ pub(super) async fn resolve_flavors(
         return Ok(selected);
     }
     patterns.sort_unstable();
+    patterns.dedup();
     Ok(patterns)
 }
 

@@ -236,7 +236,7 @@ fn separator(general: &GeneralOptions) -> &str {
     }
 }
 
-fn project_root(project: &str, general: &GeneralOptions) -> Result<PathBuf> {
+pub(super) fn project_root(project: &str, general: &GeneralOptions) -> Result<PathBuf> {
     let path = PathBuf::from(project.replace(':', separator(general)));
     if !general.checkout_rooted || path.is_absolute() {
         return Ok(path);

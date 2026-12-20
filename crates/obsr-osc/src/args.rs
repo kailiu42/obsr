@@ -295,10 +295,6 @@ pub(crate) fn pop_project_package_repository_arch_from_args<'a>(
 /// # Errors
 ///
 /// Returns a syntax error or an error resolving a name from the working copy.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by deferred source-to-target commands")
-)]
 pub(crate) fn pop_project_package_targetproject_targetpackage_from_args<'a>(
     args: &mut &'a [String],
     source: ProjectPackageOptions<'a>,

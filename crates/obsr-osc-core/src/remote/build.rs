@@ -4,11 +4,13 @@ use std::io::{self, Write as _};
 use std::path::Path;
 
 use bytes::Bytes;
+use obsr_model::types::MultibuildName;
 use obsr_model::xml::{self, ApiStatus, BinaryList, Directory, ResultList};
 use reqwest::{Method, Response, StatusCode};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::Remote;
+use super::source::base_package;
 use crate::api::{ApiClient, ApiError, QueryValue, RequestBody};
 
 /// Filters shared by the package and project result endpoints.
@@ -125,8 +127,11 @@ struct LogEntry {
     size: i64,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Deserialize, Serialize)]
+#[serde(rename = "multibuild")]
 struct Multibuild {
+    #[serde(rename = "@buildemptyflavor", skip_serializing_if = "Option::is_none")]
+    build_empty: Option<String>,
     #[serde(rename = "flavor", default)]
     flavors: Vec<String>,
     #[serde(rename = "package", default)]
@@ -392,16 +397,20 @@ impl Remote<'_> {
         })
     }
 
-    /// Resolve the on-server multibuild configuration to its declared flavor names.
+    /// Read distinct build flavors from the base package's expanded source manifest.
+    ///
+    /// An empty string denotes the base build, enabled by default or with
+    /// `buildemptyflavor="true"`.
     ///
     /// # Errors
     ///
-    /// Returns request or XML decoding errors, except absent configuration (HTTP 404).
+    /// Returns request or manifest validation errors, except absent configuration (HTTP 404).
     pub async fn multibuild_flavors(
         &self,
         project: &str,
         package: &str,
     ) -> Result<Vec<String>, ApiError> {
+        let package = base_package(package);
         let response = self
             .send(
                 Method::GET,
@@ -415,18 +424,41 @@ impl Remote<'_> {
             Err(ApiError::Http {
                 code: StatusCode::NOT_FOUND,
                 ..
-            }) => return Ok(Vec::new()),
+            }) => return Ok(vec![String::new()]),
             Err(error) => return Err(error),
         };
         let bytes = response.bytes().await?;
         if bytes.is_empty() {
-            return Ok(Vec::new());
+            return Ok(vec![String::new()]);
         }
         let text = std::str::from_utf8(&bytes)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        let config: Multibuild = xml::from_str(text)?;
-        let mut flavors = config.flavors;
-        flavors.extend(config.legacy_flavors);
+        let config: Multibuild = xml::from_str_strict(text)?;
+        let invalid = |message| io::Error::new(io::ErrorKind::InvalidData, message);
+        let build_empty = match config.build_empty.as_deref() {
+            None | Some("true" | "1") => true,
+            Some("false" | "0") => false,
+            Some(_) => return Err(invalid("_multibuild buildemptyflavor must be a boolean").into()),
+        };
+        if !config.flavors.is_empty() && !config.legacy_flavors.is_empty() {
+            return Err(
+                invalid("_multibuild cannot contain both flavor and package elements").into(),
+            );
+        }
+        let mut flavors = if config.flavors.is_empty() {
+            config.legacy_flavors
+        } else {
+            config.flavors
+        };
+        for flavor in &flavors {
+            MultibuildName::try_from(format!("{package}:{flavor}"))
+                .map_err(|_| invalid("invalid _multibuild flavor name"))?;
+        }
+        flavors.sort_unstable();
+        flavors.dedup();
+        if build_empty {
+            flavors.push(String::new());
+        }
         Ok(flavors)
     }
 
