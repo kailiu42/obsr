@@ -253,7 +253,7 @@ pub(crate) async fn add_build_counter(
 
 /// Strip worker fields and mirror BSRepServer/BuildInfo.pm:212,221-223.
 /// GET keeps the filename and repository subpackages from BuildJob.pm:955,961.
-/// POST prefers parsed subpackages, even when resolution failed. Arch and Debian
+/// POST prefers parsed subpackages, even when resolution failed. Arch, Debian, and APK
 /// uploads without a parsed list keep the repository subpackages from the solve.
 pub(crate) fn fixup(info: &mut BuildInfo, uploaded: Option<&PreparedRecipe>) {
     info.job = None;
@@ -268,8 +268,10 @@ pub(crate) fn fixup(info: &mut BuildInfo, uploaded: Option<&PreparedRecipe>) {
     info.config = None;
     info.specfile.clone_from(&info.file);
     if let Some(recipe) = uploaded
-        && (!matches!(recipe.kind, RecipeType::Arch | RecipeType::Dsc)
-            || !recipe.info.subpacks.is_empty())
+        && (!matches!(
+            recipe.kind,
+            RecipeType::Arch | RecipeType::Dsc | RecipeType::Apk
+        ) || !recipe.info.subpacks.is_empty())
     {
         info.subpackages = recipe
             .info
@@ -510,12 +512,13 @@ mod tests {
         let config = read_config(
             b"x86_64",
             b"Type: spec\nRelease: fallback dsc:old arch:<CI_CNT>-<B_CNT> dsc:<CI_CNT>+<B_CNT> \
-              spec:<CI_CNT>.obs.<B_CNT> dsc-extra:wrong",
+              spec:<CI_CNT>.obs.<B_CNT> apk:<CI_CNT>.r<B_CNT> dsc-extra:wrong",
         );
         for (recipe, expected) in [
             (RecipeType::Spec, "7.3.obs.12"),
             (RecipeType::Dsc, "7.3+12"),
             (RecipeType::Arch, "7.3-12"),
+            (RecipeType::Apk, "7.3.r12"),
         ] {
             assert_eq!(release(&config, recipe, "7.3", 12).as_deref(), Ok(expected));
         }

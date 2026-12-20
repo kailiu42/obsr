@@ -99,6 +99,9 @@ impl<'info> Dependency<'info> {
             .as_deref()
             .filter(|name| !name.is_empty())
             .ok_or_else(|| Status::internal("build dependency lacks a name"))?;
+        if format == RepositoryFormat::Apk && info.hdrmd5.is_none() {
+            return Err(Status::internal("APK build dependency lacks a header pin"));
+        }
         let origin = match (&info.project, &info.repository) {
             (Some(project), Some(repo)) => Some(Prp::new(project.clone(), repo.clone())),
             (None, None) => None,
@@ -242,6 +245,11 @@ async fn resolve_binaries(
             }
             let (repo, candidate) =
                 fallback.ok_or_else(|| Status::not_found("build dependency is not indexed"))?;
+            if format == RepositoryFormat::Apk {
+                return Err(Status::failed_precondition(
+                    "pinned APK build dependency has changed",
+                ));
+            }
             binary_input(dep.name, repo, candidate)
         })
         .collect()

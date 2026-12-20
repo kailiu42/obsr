@@ -52,10 +52,17 @@ pub(super) fn full_name(name: &str, suffix: &str) -> Result<FileName, NameError>
     format!("{name}.{suffix}").try_into()
 }
 
+/// Keep Alpine winners separate from the legacy formats during format changes.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum SelectionKind {
+    Legacy,
+    Apk,
+}
+
 pub(super) fn select(
     mode: PackageOrder,
     candidates: Vec<Candidate<'_>>,
-) -> BTreeMap<&str, Candidate<'_>> {
+) -> BTreeMap<(&str, SelectionKind), Candidate<'_>> {
     let mut packages = BTreeMap::<_, Vec<_>>::new();
     for candidate in candidates {
         packages
@@ -64,12 +71,17 @@ pub(super) fn select(
             .push(candidate);
     }
     let order = orderpackids(mode, packages.keys().copied());
-    let mut winners = BTreeMap::<&str, Candidate<'_>>::new();
+    let mut winners = BTreeMap::new();
     for package in order {
         if let Some(candidates) = packages.remove(package) {
             for candidate in candidates {
                 use std::collections::btree_map::Entry;
-                match winners.entry(&candidate.header.name) {
+                let kind = if candidate.suffix == "apk" {
+                    SelectionKind::Apk
+                } else {
+                    SelectionKind::Legacy
+                };
+                match winners.entry((candidate.header.name.as_str(), kind)) {
                     Entry::Vacant(entry) => {
                         entry.insert(candidate);
                     }
@@ -161,11 +173,11 @@ mod tests {
         let b = Candidate::new(&deb, &b, 2).expect("eligible DEB");
         for candidates in [[a, b], [b, a]] {
             let standard = select(PackageOrder::Standard, candidates.into());
-            assert_eq!(standard["tool"].id, 1);
-            assert_eq!(standard["tool"].suffix, "rpm");
+            assert_eq!(standard[&("tool", SelectionKind::Legacy)].id, 1);
+            assert_eq!(standard[&("tool", SelectionKind::Legacy)].suffix, "rpm");
             let maintenance = select(PackageOrder::MaintenanceRelease, candidates.into());
-            assert_eq!(maintenance["tool"].id, 2);
-            assert_eq!(maintenance["tool"].suffix, "deb");
+            assert_eq!(maintenance[&("tool", SelectionKind::Legacy)].id, 2);
+            assert_eq!(maintenance[&("tool", SelectionKind::Legacy)].suffix, "deb");
         }
     }
 
@@ -179,9 +191,9 @@ mod tests {
         let uploaded = Candidate::new(&uploaded, &Producer::Volatile, 2).expect("eligible upload");
         for mode in [PackageOrder::Standard, PackageOrder::MaintenanceRelease] {
             let mixed = select(mode, vec![uploaded, built]);
-            assert_eq!(mixed["tool"].id, 1);
+            assert_eq!(mixed[&("tool", SelectionKind::Legacy)].id, 1);
             let uploads = select(mode, vec![uploaded]);
-            assert_eq!(uploads["tool"].id, 2);
+            assert_eq!(uploads[&("tool", SelectionKind::Legacy)].id, 2);
         }
     }
 
@@ -213,7 +225,7 @@ mod tests {
         reversed.reverse();
         for candidates in [candidates, reversed] {
             let winners = select(PackageOrder::Standard, candidates);
-            assert_eq!(winners["tool"].id, 7);
+            assert_eq!(winners[&("tool", SelectionKind::Legacy)].id, 7);
         }
     }
 
@@ -227,7 +239,7 @@ mod tests {
         let candidates = [(&left, 1), (&right, 2)]
             .map(|(file, id)| Candidate::new(file, &producer, id).expect("eligible DEB"));
         assert_eq!(
-            select(PackageOrder::Standard, candidates.into())["tool"].id,
+            select(PackageOrder::Standard, candidates.into())[&("tool", SelectionKind::Legacy)].id,
             2
         );
     }
@@ -251,8 +263,29 @@ mod tests {
                 let id = i64::try_from(index).expect("bounded test candidate index") + 1;
                 Candidate::new(file, &producer, id).expect("eligible DEB")
             }).collect();
-            prop_assert_eq!(select(PackageOrder::Standard, candidates)["tool"].id, 1);
+            prop_assert_eq!(select(PackageOrder::Standard, candidates)[&("tool", SelectionKind::Legacy)].id, 1);
         }
+    }
+
+    #[test]
+    fn alpine_winner_is_independent_and_uses_the_rpm_volatile_comparator() {
+        let producer = "a-tool".parse().expect("valid producer");
+        let rpm = binary("tool-999.rpm", 0, "999", "1", "x86_64");
+        let prerelease = binary("tool-1.0_rc1-r0.apk", 0, "1.0_rc1", "r0", "x86_64");
+        let stable = binary("tool-1.0-r0.apk", 0, "1.0", "r0", "noarch");
+        let winners = select(
+            PackageOrder::Standard,
+            [
+                Candidate::new(&rpm, &producer, 1).expect("eligible RPM"),
+                Candidate::new(&prerelease, &Producer::Volatile, 2).expect("eligible APK"),
+                Candidate::new(&stable, &Producer::Volatile, 3).expect("eligible APK"),
+            ]
+            .into(),
+        );
+        assert_eq!(winners[&("tool", SelectionKind::Legacy)].id, 1);
+        // APK version semantics rank _rc1 before the final release; volatile_cmp
+        // still deliberately uses RPM's ordering for candidates of one producer.
+        assert_eq!(winners[&("tool", SelectionKind::Apk)].id, 2);
     }
 
     #[test]

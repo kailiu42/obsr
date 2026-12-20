@@ -609,17 +609,21 @@ impl Pool {
         self.scheduling_maps(prp, notready, false)
     }
 
-    /// Build maps for a trusted `:full` catalog. Arch split packages use the
-    /// OBS owner, which is unavailable to the generic BSSolv header mapping.
+    /// Build maps for a trusted `:full` catalog. Arch and local APK split packages
+    /// use the OBS owner, which is unavailable to the generic BSSolv header mapping.
     pub fn prepare_full_hashes(&self, prp: &str, notready: &PrpNotReady) -> PreparedHashes {
-        self.scheduling_maps(prp, notready, self.dist == DistType::Arch)
+        self.scheduling_maps(
+            prp,
+            notready,
+            matches!(self.dist, DistType::Arch | DistType::Apk),
+        )
     }
 
     fn scheduling_maps(
         &self,
         prp: &str,
         notready: &PrpNotReady,
-        arch_owners: bool,
+        catalog_owners: bool,
     ) -> PreparedHashes {
         let mut result = PreparedHashes::default();
         if !self.prepared {
@@ -643,7 +647,7 @@ impl Pool {
                 }
                 let pkg = self.native.package(id).expect("enumerated live package");
                 let binary = pkg.name();
-                let producer = if arch_owners {
+                let producer = if catalog_owners && (local || self.dist == DistType::Arch) {
                     pkg.obs_producer()
                 } else {
                     None
@@ -662,10 +666,9 @@ impl Pool {
                 } else if waiting.is_some_and(|waiting| waiting.contains(bare)) {
                     result.notready.insert(bare.to_owned());
                 }
-                // For Arch, only a catalog owner in this target can identify a
-                // previous subpackage. Uploads and a remote producer with the
-                // same name must not be excluded from the build requirements.
-                if arch_owners {
+                // Only a catalog owner in this target can identify a previous
+                // subpackage. Do not exclude uploads or remote owners' packages.
+                if catalog_owners {
                     if local && let Some(producer) = producer {
                         result
                             .subpacks
@@ -701,7 +704,7 @@ impl Pool {
             let bare = source.strip_prefix("container:").unwrap_or(source);
             result.subpacks.insert(bare.to_owned(), binaries);
         }
-        if arch_owners {
+        if catalog_owners {
             for binaries in result.subpacks.values_mut() {
                 binaries.sort_unstable();
             }
@@ -739,7 +742,7 @@ impl Pool {
 
     pub(crate) fn parse_dep(&mut self, text: &str) -> DepId {
         let text = text.split('\0').next().unwrap_or_default();
-        depparse::parse(&mut self.native, text, self.dist == DistType::Rpm)
+        depparse::parse(&mut self.native, text, self.dist)
             .expect("NUL-free dependency with in-pool operands")
     }
 

@@ -27,6 +27,7 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, Lines};
 
 const STARTER: &str = "Starter";
 const CHILD: &str = "Signing:Child";
+const ALPINE: &str = "Signing:Alpine";
 const FINGERPRINT: &str = "0123456789abcdef0123456789abcdef01234567";
 const PUBLICATION_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -520,7 +521,7 @@ async fn replace_key(
 }
 
 #[tokio::test]
-async fn arch_requires_a_valid_nearest_key_but_debian_never_signs_packages() -> Result<()> {
+async fn arch_and_apk_require_valid_nearest_keys_but_debian_never_signs_packages() -> Result<()> {
     let mut f = Fixture::start_inline(
         r#"
 projects:
@@ -535,6 +536,18 @@ projects:
             Version: 1-1
   Signing:
     config: "Type: arch"
+  Signing:Alpine:
+    config: |
+      Type: apk
+      Repotype: apk
+    packages:
+      app:
+        files:
+          APKBUILD: |
+            pkgname=app
+            pkgver=1
+            pkgrel=0
+            arch="all"
   Signing:Child:
     config: "Type: arch"
     packages:
@@ -549,31 +562,41 @@ projects:
     )
     .await?;
     let parent = f.target("Signing").project_id;
-    for prepare in [false, true] {
-        if prepare {
+    for (state, expiry) in [
+        ("missing", None),
+        ("expired", Some(OffsetDateTime::UNIX_EPOCH)),
+    ] {
+        if expiry.is_some() {
             replace_key(&f, None, None).await?;
-            replace_key(&f, Some(parent), Some(OffsetDateTime::UNIX_EPOCH)).await?;
+            replace_key(&f, Some(parent), expiry).await?;
         }
-        let blocked = f.check(CHILD).await?;
-        assert_eq!(blocked.state.state, RepoStateCode::Blocked);
-        assert_eq!(
-            blocked
+        for project in [CHILD, ALPINE] {
+            let blocked = f.check(project).await?;
+            assert_eq!(
+                blocked.state.state,
+                RepoStateCode::Blocked,
+                "{project} with {state} key"
+            );
+            let app = blocked
                 .state
                 .packstatus
                 .packages
                 .get("app")
-                .context("Arch package status")?
-                .code,
-            PackageCode::Blocked
-        );
-        assert_eq!(f.job_count(CHILD).await?, 0);
+                .with_context(|| format!("{project} package status"))?;
+            assert_eq!(
+                app.code,
+                PackageCode::Blocked,
+                "{project} with {state} key: {app:?}"
+            );
+            assert_eq!(blocked.created, 0, "{project} with {state} key");
+            assert_eq!(f.job_count(project).await?, 0, "{project} with {state} key");
+        }
         assert!(f.events("repo.finished").await?.is_empty());
     }
 
-    replace_key(&f, Some(parent), None).await?;
-    assert_eq!(f.check(CHILD).await?.created, 1);
-    assert_eq!(f.check("Debian").await?.created, 1);
-    for (project, expected) in [(CHILD, true), ("Debian", false)] {
+    let key = replace_key(&f, Some(parent), None).await?;
+    for (project, expected) in [(CHILD, true), (ALPINE, true), ("Debian", false)] {
+        assert_eq!(f.check(project).await?.created, 1, "{project}");
         let sign =
             sqlx::query_scalar::<_, bool>("SELECT sign FROM build_jobs WHERE repository_id = $1")
                 .bind(f.target(project).target.repository_id)
@@ -581,7 +604,77 @@ projects:
                 .await?;
         assert_eq!(sign, expected, "{project} package signing requirement");
     }
+    // An unchanged outcome tests the checkpoint without introducing any APK
+    // results before the separate signing and publisher implementations.
+    f.import(f.claim(ALPINE, "app").await?, BuildOutcome::Unchanged)
+        .await?;
+    assert_apk_checkpoint_changes(&mut f, key).await?;
     f.close().await;
+    Ok(())
+}
+
+async fn assert_apk_checkpoint_changes(f: &mut Fixture, key: i64) -> Result<()> {
+    let original = f.check(ALPINE).await?;
+    let original = clean_finished(&original)?;
+    let policy = &original["publication_policy"];
+    assert_eq!(
+        policy["format"],
+        json!({"binary": "apk", "recipe": "apk", "repository": "apk"})
+    );
+    assert_eq!(architecture(original)["repotype"], json!([b"apk"]));
+    assert_eq!(policy["key"]["id"], key);
+    assert_eq!(policy["key"]["fingerprint"], FINGERPRINT);
+    assert_eq!(policy["key"]["valid"], true);
+    let generation = original["published_generation"]
+        .as_i64()
+        .context("APK published generation")?;
+    let original_digest = original["policy_digest"]
+        .as_str()
+        .context("APK policy digest")?;
+    assert_eq!(f.events("repo.finished").await?.len(), 1);
+
+    let project = f.target(ALPINE).project_id;
+    let mut tx = f.pool().begin().await?;
+    add_publish_flag(&mut tx, project).await?;
+    tx.commit().await?;
+    let configured = f.check(ALPINE).await?;
+    let configured = clean_finished(&configured)?;
+    assert_eq!(
+        architecture(configured)["publishflags"],
+        json!([b"createempty"])
+    );
+    assert_eq!(configured["published_generation"], generation);
+    let configured_digest = configured["policy_digest"]
+        .as_str()
+        .context("updated APK policy digest")?;
+    assert_ne!(configured_digest, original_digest);
+    assert_eq!(f.events("repo.finished").await?.len(), 2);
+
+    expire_key(f, key).await?;
+    let expired = f.check(ALPINE).await?;
+    let expired = clean_finished(&expired)?;
+    assert_eq!(expired["publication_policy"]["key"]["id"], key);
+    assert_eq!(expired["publication_policy"]["key"]["valid"], false);
+    assert_eq!(expired["published_generation"], generation);
+    let expired_digest = expired["policy_digest"]
+        .as_str()
+        .context("expired APK policy digest")?;
+    assert_ne!(expired_digest, configured_digest);
+    assert_eq!(f.events("repo.finished").await?.len(), 3);
+
+    let repeated = f.check(ALPINE).await?;
+    assert_eq!(clean_finished(&repeated)?["policy_digest"], expired_digest);
+    assert_eq!(f.events("repo.finished").await?.len(), 3);
+    assert_eq!(f.job_count(ALPINE).await?, 1);
+    Ok(())
+}
+
+async fn expire_key(f: &Fixture, key: i64) -> Result<()> {
+    let mut tx = f.pool().begin().await?;
+    PgSigningKeys
+        .extend(&mut tx, key, "fixture", Some(OffsetDateTime::UNIX_EPOCH))
+        .await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -614,16 +707,7 @@ projects:
         checkpoint(&check)?["publication_policy"]["key"]["id"],
         rotated
     );
-    let mut tx = f.pool().begin().await?;
-    PgSigningKeys
-        .extend(
-            &mut tx,
-            rotated,
-            "fixture",
-            Some(OffsetDateTime::UNIX_EPOCH),
-        )
-        .await?;
-    tx.commit().await?;
+    expire_key(&f, rotated).await?;
     let check = f.check(CHILD).await?;
     assert_eq!(
         checkpoint(&check)?["publication_policy"]["key"]["valid"],

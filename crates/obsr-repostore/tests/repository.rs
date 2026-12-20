@@ -17,6 +17,10 @@ const META_BYTES: &[u8] = b"fixture metadata\n";
 const ISO_BYTES: &[u8] = b"fixture image";
 const ARCHIVE: &str = "batch.cpio";
 const NEWC_REGULAR_MODE: usize = 0o100644;
+const ALPINE_BINSH: &[u8] =
+    include_bytes!("../../obsr-solv/difftest/corpus/busybox-binsh-1.37.0-r24.apk");
+const ALPINE_BUSYBOX: &[u8] =
+    include_bytes!("../../obsr-solv/difftest/corpus/busybox-1.37.0-r24.apk");
 
 #[tokio::test]
 async fn put_rpm_selects_publishes_and_requests_a_scan() -> anyhow::Result<()> {
@@ -53,6 +57,63 @@ async fn put_rpm_selects_publishes_and_requests_a_scan() -> anyhow::Result<()> {
     );
     assert_scans(&fixture, 1).await?;
     assert_eq!(fixture.generation().await?, generation);
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn alpine_upload_indexes_v2_artifact_and_rejects_non_packages() -> anyhow::Result<()> {
+    let fixture = Fixture::start().await?;
+    let filename = "busybox-binsh-1.37.0-r24.apk";
+    upload(&fixture, "busybox-1.37.0-r24.apk", ALPINE_BUSYBOX).await?;
+    let generation = upload(&fixture, filename, ALPINE_BINSH).await?;
+    let mut conn = fixture.db().pool().acquire().await?;
+    let entries = PgBinaries.list_full(&mut conn, &fixture.target).await?;
+    assert_eq!(entries.len(), 2);
+    let entry = &entries[0];
+    assert_eq!(entry.name.as_str(), "busybox-binsh.apk");
+    assert_eq!(entry.binary.file.filename.as_str(), filename);
+    assert_eq!(entry.binary.package, Producer::Volatile);
+    assert_eq!(entry.binary.file.origin, BinaryOrigin::Upload);
+    assert_eq!(
+        entry.binary.file.sha256.as_str(),
+        "8ec24d6982d3c74bc27c45acb0fc89e402da5afcab51bb92afc6f2d2a30f5197"
+    );
+    drop(conn);
+    for data in [b"ADB.".as_slice(), &ALPINE_BINSH[..12]] {
+        let response = put(&fixture, "malformed.apk", data).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(fixture.generation().await?, generation);
+    }
+    let packages = |solv: &[u8]| -> anyhow::Result<BTreeMap<String, obsr_solv::BinaryInfo>> {
+        let mut pool = Pool::new();
+        pool.set_disttype(obsr_solv::DistType::Apk);
+        let repo = pool.repo_from_solv("alpine", solv)?;
+        pool.packages(repo)
+            .map(|id| {
+                let package = pool.pkg(id).context("indexed Alpine provider")?;
+                assert_eq!(package.obs_producer(), None, "uploads have no OBS producer");
+                Ok((package.name().to_owned(), package.data()))
+            })
+            .collect()
+    };
+    let url = format!("{REPO_URL}/_full.solv");
+    let incremental = packages(&bytes(fixture.download(&url).await).await)?;
+    assert_eq!(incremental["busybox"].arch, "x86_64");
+    assert_eq!(incremental["busybox-binsh"].arch, "noarch");
+    assert_eq!(
+        incremental["busybox-binsh"].source.as_deref(),
+        Some("busybox")
+    );
+    let path = RepoLayout::full_solv(fixture.target.repository_id, &fixture.target.arch)?;
+    fixture.store.state.volume.remove_file(&path).await?;
+    let response = fixture.download(&url).await;
+    assert_eq!(
+        response.headers()[OBSR_FULL_GENERATION],
+        generation.to_string()
+    );
+    assert_eq!(incremental, packages(&bytes(response).await)?);
+    assert_download(&fixture, filename, ALPINE_BINSH).await;
     fixture.close().await;
     Ok(())
 }

@@ -152,6 +152,60 @@ fn composed_config_adapts_the_debian_alias_without_touching_macro_bodies() {
 }
 
 #[test]
+fn alpine_buildconfig_uses_the_overlay_repository_type_and_inherits_arch_settings() {
+    let base = include_str!("upstream/configs/alpine.conf");
+    let initial = read_config(b"x86_64", base.as_bytes());
+    assert_eq!(initial.parse_error, None);
+    assert_eq!(
+        effective_format(&initial),
+        Err("APK format requires explicit Repotype: apk".into())
+    );
+
+    let path = [
+        ConfigLayer {
+            project: "Alpine:Staging",
+            repository: "staging",
+            config: "%if \"%{_repository}\" == \"staging\" && %{_is_this_project}\n\
+                     Repotype: apk\n%endif\n",
+        },
+        ConfigLayer {
+            project: "Alpine",
+            repository: "base",
+            config: base,
+        },
+    ];
+    let context = BuildConfigContext {
+        project: path[0].project,
+        repository: path[0].repository,
+        instance_name: "",
+        vendor_project: "Alpine",
+        download_url: None,
+    };
+    let arches = [b"i686".as_slice(), b"aarch64".as_slice()];
+    let merged = merged_config(
+        context.project,
+        path.iter()
+            .rev()
+            .map(|layer| (layer.project, layer.repository, layer.config)),
+    )
+    .expect("Alpine base and overlay layers");
+    for text in [merged, concat_configs_for_arches(&context, &path, arches)] {
+        for (arch, repo_arch) in arches.into_iter().zip(["x86", "aarch64"]) {
+            let config = read_config(arch, text.as_bytes());
+            assert_eq!(config.parse_error, None);
+            assert_eq!(effective_format(&config), Ok(RepositoryFormat::Apk));
+            assert_eq!(config.required, [BString::from("build-base")]);
+            assert_eq!(
+                config.repourl,
+                [BString::from(format!(
+                    "https://dl-cdn.alpinelinux.org/alpine/latest-stable/main/{repo_arch}/"
+                ))]
+            );
+        }
+    }
+}
+
+#[test]
 fn one_build_config_canonicalizes_a_macro_alias_on_another_architecture() {
     let path = [ConfigLayer {
         project: "Distro",

@@ -19,7 +19,7 @@ use sqlx::PgTransaction;
 use crate::RepostoreState;
 use crate::headers::SUFFIXES;
 pub(crate) use flags::base_package;
-use select::Candidate;
+use select::{Candidate, SelectionKind};
 
 /// Previously committed generation and exactly the selections changed by this import.
 pub(crate) struct Delta {
@@ -212,7 +212,7 @@ async fn choose<'a>(
     target: &Target,
     mut candidates: Vec<Candidate<'a>>,
     new_packages: &BTreeSet<&str>,
-) -> Result<BTreeMap<&'a str, Candidate<'a>>> {
+) -> Result<BTreeMap<(&'a str, SelectionKind), Candidate<'a>>> {
     let mut order = PackageOrder::Standard;
     if candidates
         .iter()

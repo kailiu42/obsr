@@ -25,11 +25,13 @@ repository metadata. The scheduler accepts these combinations:
 | `spec` | `rpm` | `rpm-md` | `*.spec` |
 | `dsc` | `deb` | `debian` | `*.dsc` or `debian.control` |
 | `arch` | `arch` | `arch` | `PKGBUILD` |
+| `apk` | `apk` | `apk` | `APKBUILD` |
 
 OBSR also accepts `Type: deb` as an alias for `Type: dsc`. The original
 `_config` is preserved; `_buildconfig` and queued jobs use `dsc`. If `Type`
-is omitted, `Preinstall` can select the format via `rpm`, `debianutils` or
-`pacman`. An omitted `Repotype` follows `Binarytype`. Scheduling support
+is omitted, `Preinstall` can select the format via `rpm`, `debianutils`,
+`pacman` or `apk-tools`. An omitted `Repotype` follows `Binarytype` except
+for APK, which requires `Repotype: apk` explicitly. Scheduling support
 does not enable publishing or bypass mandatory Arch package signing.
 
 ## Compatibility tests

@@ -393,6 +393,7 @@ pub(crate) fn recipe_format(kind: RecipeType) -> Option<RepositoryFormat> {
         RecipeType::Spec => Some(RepositoryFormat::Rpm),
         RecipeType::Dsc => Some(RepositoryFormat::Debian),
         RecipeType::Arch => Some(RepositoryFormat::Arch),
+        RecipeType::Apk => Some(RepositoryFormat::Apk),
         _ => None,
     }
 }
@@ -402,6 +403,7 @@ fn recipe_type(format: RepositoryFormat) -> RecipeType {
         RepositoryFormat::Rpm => RecipeType::Spec,
         RepositoryFormat::Debian => RecipeType::Dsc,
         RepositoryFormat::Arch => RecipeType::Arch,
+        RepositoryFormat::Apk => RecipeType::Apk,
     }
 }
 
@@ -1832,7 +1834,7 @@ mod tests {
     }
 
     #[test]
-    fn debian_falls_back_to_control_after_ambiguous_descriptors() -> Result<()> {
+    fn native_recipes_include_service_aliases_and_debian_control_fallback() -> Result<()> {
         let tree = [
             file("pkg-one.dsc"),
             file("pkg-two.dsc"),
@@ -1841,11 +1843,14 @@ mod tests {
             file("_service:generated:debian.control"),
             file("_service:generated:PKGBUILD"),
             file("PKGBUILD"),
+            file("_service:generated:APKBUILD"),
+            file("APKBUILD"),
         ];
         let repository = "standard".parse()?;
         for (kind, expected) in [
             (RecipeType::Dsc, "_service:generated:debian.control"),
             (RecipeType::Arch, "_service:generated:PKGBUILD"),
+            (RecipeType::Apk, "_service:generated:APKBUILD"),
         ] {
             assert_eq!(
                 select_recipe_file(b"pkg", &repository, kind, &tree, false).map(TreeEntry::name),
@@ -1867,12 +1872,14 @@ mod tests {
         assert!(config.current.preinstall.is_empty());
         assert_eq!(config.others[&arm].preinstall, [BString::from("arm-tool")]);
 
-        let mixed = "Type: dsc\n%ifarch aarch64\nType: arch\n%endif\n";
-        for requested in [&x86, &arm] {
-            assert!(matches!(
-                validate_architectures(requested, &architectures, mixed.into(), &project),
-                Err(SetupError::MixedFormats { .. })
-            ));
+        for format in ["Type: arch\n", "Type: apk\nRepotype: apk\n"] {
+            let mixed = format!("Type: dsc\n%ifarch aarch64\n{format}%endif\n");
+            for requested in [&x86, &arm] {
+                assert!(matches!(
+                    validate_architectures(requested, &architectures, mixed.clone(), &project),
+                    Err(SetupError::MixedFormats { .. })
+                ));
+            }
         }
         let bad = "Type: dsc\n%ifarch aarch64\nBinarytype: rpm\n%endif\n";
         assert!(matches!(

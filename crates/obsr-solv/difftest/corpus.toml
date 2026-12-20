@@ -86,3 +86,24 @@ sha256 = "359890bc7c4dc5fee7a85192de60a471c987e4664767288578beca60a44db2c8"
 [[repository.packages]]
 url = "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/bash-5.2.37-r0.apk"
 sha256 = "8218982214f1b51f520d282b0c81d654846e974ce009e758acc6187bd64fe228"
+
+[[repository]]
+name = "alpine-3.22-apk-v2-headers"
+dist = "apk"
+arch = "x86_64"
+prjconf = "alpine"
+solv_sha256 = "8eabc36b8e84c8d1607cc39b70829ea883dd252cfe3e2d75c3d22b05968428ba"
+queries = ["busybox = ~1.37", "busybox = ~1.36", "cmd:sh", "cmd:cat >= 9.7"]
+expand_queries = ["busybox=~1.37", "busybox=~1.36", "busybox-binsh", "cmd:cat>=9.7"]
+
+[[repository.packages]]
+url = "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/busybox-1.37.0-r24.apk"
+sha256 = "1c3138a1842c863c899d5d5a4b49aef813eae37ebbe94649f3382cde0fdd86c1"
+
+[[repository.packages]]
+url = "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/busybox-binsh-1.37.0-r24.apk"
+sha256 = "8ec24d6982d3c74bc27c45acb0fc89e402da5afcab51bb92afc6f2d2a30f5197"
+
+[[repository.packages]]
+url = "https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/coreutils-9.7-r1.apk"
+sha256 = "f560dcf395e376abbfaf8fccd913d7260100975818c6cb9094832c13c75321c8"

@@ -1,7 +1,9 @@
 //! Project config parsing and composition.
 
 use bstr::BString;
-use obsr_buildrecipe::prjconf::{BuildConfig, combine_configs, read_config};
+use obsr_buildrecipe::prjconf::{
+    BuildConfig, RepositoryFormat, combine_configs, effective_format, read_config,
+};
 use proptest::prelude::*;
 
 use crate::strategies::{
@@ -110,5 +112,30 @@ proptest! {
         for input in &inputs {
             let _ = read(input);
         }
+    }
+
+    /// An APK Repotype list must contain only APK entries, even with options.
+    #[test]
+    fn inferred_apk_requires_only_apk_repository_entries(
+        repositories in prop::collection::vec(
+            (
+                prop::sample::select(&["apk", "arch", "debian", "rpm-md-legacy", "unknown"][..]),
+                any::<bool>(),
+            ),
+            0..=3,
+        ),
+    ) {
+        let mut text = String::from("Preinstall: apk-tools\nRepotype:");
+        for &(name, has_options) in &repositories {
+            text.push(' ');
+            text.push_str(name);
+            if has_options {
+                text.push_str(":other:option");
+            }
+        }
+        let result = effective_format(&read(text.as_bytes()));
+        let expected =
+            !repositories.is_empty() && repositories.iter().all(|&(name, _)| name == "apk");
+        prop_assert_eq!(result.ok(), expected.then_some(RepositoryFormat::Apk), "{}", text);
     }
 }

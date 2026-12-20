@@ -27,11 +27,47 @@ fn preinstall_inference_sets_the_missing_repository_format() {
 }
 
 #[test]
+fn apk_requires_explicit_repository_type_without_changing_recipe_inference() {
+    for text in [
+        "Type: apk\nRepotype: apk",
+        "Binarytype: apk\nPreinstall: apk-tools\nRepotype: apk",
+        "Preinstall: apk-tools\nRepotype: apk",
+        "Type: apk\nBinarytype: apk\nRepotype: apk",
+    ] {
+        let config = read_config(b"x86_64", text.as_bytes());
+        let format = effective_format(&config).expect("the complete APK format is supported");
+        assert_eq!(
+            (
+                format.recipe(),
+                format.binary(),
+                format.repository(),
+                format.binary_suffixes(),
+            ),
+            ("apk", "apk", "apk", &[".apk"][..]),
+            "{text}"
+        );
+    }
+}
+
+#[test]
 fn validates_each_effective_format_directive_without_coercing_values() {
     for (text, expected) in [
+        ("Type: apk", "APK format requires explicit Repotype: apk"),
         (
-            "Type: apk\nBinarytype: apk\nRepotype: apk",
-            "unsupported Type: \"apk\"",
+            "Preinstall: apk-tools\nRepotype: apk\nRepotype:",
+            "APK format requires explicit Repotype: apk",
+        ),
+        (
+            "Type: apk\nBinarytype: rpm\nRepotype: apk",
+            "conflicting Binarytype: \"rpm\" (expected \"apk\")",
+        ),
+        (
+            "Type: apk\nRepotype: apk arch",
+            "conflicting Repotype: \"arch\" (expected \"apk\")",
+        ),
+        (
+            "Type: spec\nRepotype: apk",
+            "conflicting Repotype: \"apk\" (expected \"rpm-md\")",
         ),
         ("", "unsupported Type: \"UNDEFINED\""),
         (

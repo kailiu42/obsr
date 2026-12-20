@@ -89,6 +89,16 @@ async fn resolves_only_the_configured_format_and_pinned_producer() -> anyhow::Re
     resolve_fixture("<config>Preinstall: pacman</config>", "pkg.tar.zst", false).await
 }
 
+#[tokio::test]
+async fn resolves_exact_apk_inputs_or_rejects_a_stale_pin() -> anyhow::Result<()> {
+    resolve_fixture(
+        "<config>Preinstall: apk-tools\nRepotype: apk</config>",
+        "apk",
+        false,
+    )
+    .await
+}
+
 async fn resolve_fixture(
     config: &str,
     suffix: &str,
@@ -207,17 +217,35 @@ async fn resolve_fixture(
     };
     assert_eq!(assigned.job_id, u64::try_from(job_id.get())?);
     let token = Some(assigned.capability_token.as_str());
-    let resolved = client
-        .resolve_inputs(rpc_request(
+    let request = || {
+        rpc_request(
             ResolveInputsRequest {
                 job_id: assigned.job_id,
                 attempt: assigned.attempt,
             },
             WORKER_BEARER,
             token,
-        )?)
-        .await?
-        .into_inner();
+        )
+    };
+    let (stale_pin, stale_sha) = if suffix == "apk" {
+        let error = client
+            .resolve_inputs(request()?)
+            .await
+            .expect_err("stale APK pin");
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        index(
+            db.db(),
+            &near,
+            "z-current",
+            &[file("stale", "stale-current.apk", PIN, PIN_SHA)?],
+            true,
+        )
+        .await?;
+        (PIN, PIN_SHA)
+    } else {
+        (CURRENT, CURRENT_SHA)
+    };
+    let resolved = client.resolve_inputs(request()?).await?.into_inner();
     assert_eq!(
         resolved.sources,
         [SourceInput {
@@ -257,7 +285,7 @@ async fn resolve_fixture(
             stale.hdrmd5.as_str(),
             stale.sha256.as_str()
         ),
-        ("stale", CURRENT, CURRENT_SHA)
+        ("stale", stale_pin, stale_sha)
     );
     assert_eq!(
         stale.url,

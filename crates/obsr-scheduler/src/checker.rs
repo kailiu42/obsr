@@ -794,8 +794,8 @@ impl Checker {
             }
             let live_key = ResolvedKey::read(&mut tx, &target.project).await?;
             let signing = policy::package_signing(expanded.format, live_key.as_ref());
-            if signing == PackageSigning::MissingKey {
-                block_unsigned_arch_jobs(&mut result);
+            if let PackageSigning::MissingKey(details) = signing {
+                block_unsigned_jobs(&mut result, details);
                 (false, String::new())
             } else {
                 (
@@ -1105,14 +1105,14 @@ impl Checker {
     }
 }
 
-fn block_unsigned_arch_jobs(result: &mut CheckResult) {
+fn block_unsigned_jobs(result: &mut CheckResult, details: &str) {
     let mut scheduled = false;
     for decision in result.decisions.values_mut() {
         match decision {
             Decision::Build(_) => {
                 *decision = Decision::Status(PackageStatus {
                     code: PackageCode::Blocked,
-                    details: Some("Arch package signing requires an active, unexpired key".into()),
+                    details: Some(details.into()),
                 });
             }
             Decision::Status(status) => scheduled |= status.code == PackageCode::Scheduled,

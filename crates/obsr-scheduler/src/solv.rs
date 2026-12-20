@@ -24,6 +24,7 @@ pub(crate) fn pool_for(format: RepositoryFormat) -> Pool {
         RepositoryFormat::Rpm => DistType::Rpm,
         RepositoryFormat::Debian => DistType::Deb,
         RepositoryFormat::Arch => DistType::Arch,
+        RepositoryFormat::Apk => DistType::Apk,
     });
     pool
 }
@@ -53,6 +54,9 @@ pub trait SolvProvider: Send + Sync {
 }
 
 /// Storage-client provider backed by a private, disposable local cache.
+///
+/// Only unfiltered generations are cached here. Both solve paths load them
+/// into the target's format-specific pool, which filters the binary candidates.
 pub(crate) struct CachedSolv {
     storage: StorageClient,
     directory: PathBuf,

@@ -6,13 +6,12 @@ mod common;
 
 use std::{
     collections::BTreeSet,
-    io::Write as _,
     sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
 };
 
 use anyhow::{Context, Result};
-use common::{ARCH, Fixture, NEW_SOURCE, OLD_SOURCE, REPO};
+use common::{ARCH, Fixture, NEW_SOURCE, OLD_SOURCE, REPO, newc};
 use obsr_db::sign::{NewSigningKey, PgSigningKeys, SigningKeyRepository, WrappedSecret};
 use obsr_db::source::{
     packages::{PackageRepository as _, PgPackages},
@@ -1697,34 +1696,4 @@ fn assert_post_recipe_fields(info: &BuildInfo, subpackages: &[&str]) {
     assert_eq!(info.versrel, None);
     assert_eq!(info.bcnt, None);
     assert_eq!(info.release, None);
-}
-
-fn newc(files: &[(&str, &[u8])]) -> Vec<u8> {
-    let mut archive = Vec::new();
-    for (ino, &(name, contents)) in files.iter().chain(&[("TRAILER!!!", &[][..])]).enumerate() {
-        archive.extend_from_slice(b"070701");
-        for field in [
-            ino + 1,
-            0o100644,
-            0,
-            0,
-            1,
-            0,
-            contents.len(),
-            0,
-            0,
-            0,
-            0,
-            name.len() + 1,
-            0,
-        ] {
-            write!(archive, "{field:08x}").expect("write cpio header in memory");
-        }
-        archive.extend_from_slice(name.as_bytes());
-        archive.push(0);
-        archive.resize(archive.len().next_multiple_of(4), 0);
-        archive.extend_from_slice(contents);
-        archive.resize(archive.len().next_multiple_of(4), 0);
-    }
-    archive
 }

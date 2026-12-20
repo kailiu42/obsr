@@ -1,20 +1,22 @@
 use obsr_solv_sys::{DependencyId as DepId, Error, Pool, Relation};
 
-pub(crate) fn parse(pool: &mut Pool, text: &str, rpm: bool) -> Result<DepId, Error> {
-    if rpm && text.starts_with('(') {
+use crate::DistType;
+
+pub(crate) fn parse(pool: &mut Pool, text: &str, dist: DistType) -> Result<DepId, Error> {
+    if dist == DistType::Rpm && text.starts_with('(') {
         if let Some(id) = pool.parse_rich_dependency(text)? {
             return Ok(id);
         }
         return bad_dependency(pool, text);
     }
     if !text.contains('|') {
-        return atom(pool, text, rpm);
+        return atom(pool, text, dist);
     }
     // XS evaluates the right operand before evaluating each left operand.
     let mut parts = text.rsplit('|');
-    let mut right = atom(pool, parts.next().unwrap_or_default(), rpm)?;
+    let mut right = atom(pool, parts.next().unwrap_or_default(), dist)?;
     for left in parts {
-        let left = atom(pool, left, rpm)?;
+        let left = atom(pool, left, dist)?;
         right = pool.relation(left, right, Relation::Or)?;
     }
     Ok(right)
@@ -26,10 +28,14 @@ pub(crate) fn bad_dependency(pool: &mut Pool, text: &str) -> Result<DepId, Error
     pool.relation(error, input, Relation::Error)
 }
 
-fn atom(pool: &mut Pool, text: &str, rpm: bool) -> Result<DepId, Error> {
+fn atom(pool: &mut Pool, text: &str, dist: DistType) -> Result<DepId, Error> {
     let text = text.trim_start_matches([' ', '\t']);
     let end = text
-        .find(|ch: char| matches!(ch, ' ' | '\t') || (!rpm && matches!(ch, '<' | '=' | '>')))
+        .find(|ch| {
+            matches!(ch, ' ' | '\t')
+                || (dist != DistType::Rpm && matches!(ch, '<' | '=' | '>'))
+                || (dist == DistType::Apk && ch == '~')
+        })
         .unwrap_or(text.len());
     let (name, rest) = text.split_at(end);
     let id = if let Some(name) = name.strip_suffix(":any").filter(|name| !name.is_empty()) {
@@ -42,11 +48,17 @@ fn atom(pool: &mut Pool, text: &str, rpm: bool) -> Result<DepId, Error> {
     let end = rest
         .find(|ch| !matches!(ch, '<' | '=' | '>'))
         .unwrap_or(rest.len());
-    if end == 0 {
+    let (op, version) = rest.split_at(end);
+    // libsolv encodes APK fuzzy operators as equality plus a '~'-prefixed EVR.
+    let fuzzy = dist == DistType::Apk && version.starts_with('~');
+    if op.is_empty() && !fuzzy {
         return Ok(id);
     }
-    let (op, version) = rest.split_at(end);
-    let op = match (op.contains('<'), op.contains('='), op.contains('>')) {
+    let op = match (
+        op.contains('<'),
+        op.contains('=') || fuzzy,
+        op.contains('>'),
+    ) {
         (true, false, false) => Relation::Less,
         (false, true, false) => Relation::Equal,
         (false, false, true) => Relation::Greater,
@@ -61,6 +73,9 @@ fn atom(pool: &mut Pool, text: &str, rpm: bool) -> Result<DepId, Error> {
         .split([' ', '\t'])
         .next()
         .unwrap_or_default();
+    if dist == DistType::Apk && version == "~" {
+        return bad_dependency(pool, text);
+    }
     let version = pool.intern(version)?;
     pool.relation(id, version, op)
 }
