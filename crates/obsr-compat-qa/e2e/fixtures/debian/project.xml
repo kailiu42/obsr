@@ -2,6 +2,7 @@
   <title>Debian rebuild and publication</title>
   <description>Disposable flat APT repository.</description>
   <person userid="obsr-e2e" role="maintainer"/>
+  <person userid="obsr-e2e" role="reader"/>
   <repository name="standard">
     <path project="obsr-e2e:debianbase" repository="standard"/>
     <arch>x86_64</arch>
