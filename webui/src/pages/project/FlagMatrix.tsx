@@ -24,7 +24,7 @@ type Props = {
   project: string;
   repositories: Schema["ProjectRepository"][];
   mayEdit: boolean;
-  refreshPermissions: () => Promise<boolean>;
+  refreshPermissions: () => Promise<boolean | undefined>;
 };
 
 export function FlagMatrix({

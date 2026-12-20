@@ -258,7 +258,13 @@ function ProjectRepositories({ project }: { project: string }) {
         project={project}
         repositories={repositories}
         mayEdit={!source.isRefetchError && permissions.edit_meta}
-        refreshPermissions={async () => (await source.refetch()).isSuccess}
+        refreshPermissions={async () => {
+          const latest = await source.refetch();
+          return latest.isSuccess
+            ? latest.data.permissions.edit_meta &&
+                latest.data.repositories.some(({ archs }) => archs.length > 0)
+            : undefined;
+        }}
       />
     </div>
   );

@@ -45,7 +45,10 @@ function ProjectRoles({ project }: { project: string }) {
     <Roles
       project={project}
       mayEdit={!detail.isRefetchError && detail.data.permissions.edit_meta}
-      refreshPermissions={async () => (await detail.refetch()).isSuccess}
+      refreshPermissions={async () => {
+        const latest = await detail.refetch();
+        return latest.isSuccess ? latest.data.permissions.edit_meta : undefined;
+      }}
     />
   );
 }
@@ -57,7 +60,10 @@ function PackageRoles({ project, pkg }: { project: string; pkg: string }) {
       project={project}
       pkg={pkg}
       mayEdit={!detail.isRefetchError && detail.data.permissions.edit_meta}
-      refreshPermissions={async () => (await detail.refetch()).isSuccess}
+      refreshPermissions={async () => {
+        const latest = await detail.refetch();
+        return latest.isSuccess ? latest.data.permissions.edit_meta : undefined;
+      }}
     />
   );
 }
@@ -71,7 +77,7 @@ function Roles({
   project: string;
   pkg?: string;
   mayEdit: boolean;
-  refreshPermissions: () => Promise<boolean>;
+  refreshPermissions: () => Promise<boolean | undefined>;
 }) {
   const source = useSuspenseQuery(rolesOptions(project, pkg));
   const save = useReplaceRoles(project, pkg);

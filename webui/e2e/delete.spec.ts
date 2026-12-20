@@ -161,7 +161,7 @@ for (const { width, height, mobile } of [
   { width: 390, height: 844, mobile: true },
   { width: 1280, height: 800, mobile: false },
 ]) {
-  test(`cancels the legacy delete modal and recovers shell navigation at ${width}px`, async ({
+  test(`cancels the delete confirmation and recovers shell navigation at ${width}px`, async ({
     page,
   }) => {
     await page.setViewportSize({ width, height });
@@ -177,7 +177,7 @@ for (const { width, height, mobile } of [
     await page.goto(packagePath);
     const trigger = page.getByRole("button", { name: "Delete package" });
     await trigger.press("Enter");
-    const modal = page.getByRole("dialog", { name: "Delete package?" });
+    const modal = page.getByRole("alertdialog", { name: "Delete package?" });
     const cancel = modal.getByRole("button", { name: "Cancel" });
     await expect(cancel).toBeFocused();
 
@@ -194,7 +194,7 @@ for (const { width, height, mobile } of [
             return Boolean(
               document
                 .elementFromPoint(x + width / 2, y + height / 2)
-                ?.closest(".modal"),
+                ?.closest('[data-slot="alert-dialog-portal"]'),
             );
           }),
         )
