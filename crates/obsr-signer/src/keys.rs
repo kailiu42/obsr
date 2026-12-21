@@ -251,7 +251,7 @@ pub(crate) fn rsa_bits(key: &impl KeyDetails) -> Result<usize, CryptoError> {
     let PublicParams::RSA(params) = key.public_params() else {
         return Err(CryptoError::OpenPgp);
     };
-    let bits = params.key.n().bits();
+    let bits = params.key.n().bit_width_vartime() as usize;
     if key.version() != KeyVersion::V4
         || !matches!(
             key.algorithm(),

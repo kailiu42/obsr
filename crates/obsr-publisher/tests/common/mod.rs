@@ -6,6 +6,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use obsr_db::advisory;
 use obsr_db::build::binaries::{
     BinaryFile, BinaryKind, BinaryOrigin, BinaryPackage, BinaryRepository as _, PgBinaries,
@@ -33,7 +34,10 @@ use obsr_model::types::{
 };
 use obsr_storage_client::sign::{proto::SignatureType, testing::TestSigner};
 use pgp::composed::{Deserializable as _, DetachedSignature, SignedPublicKey};
-use rpm::{PackageMetadata, RpmFormat, SignatureHeaderBuilder};
+use rpm::{
+    Header, HeaderEntry, IndexData, IndexSignatureTag as Tag, PackageMetadata, RpmFormat,
+    SignatureHeaderBuilder,
+};
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
 use tempfile::TempDir;
@@ -428,12 +432,27 @@ printf '<repomd>%s</repomd>\n' "$tree" >repodata/repomd.xml
             .sign(&client)
             .await?
             .to_binary()?;
-        metadata.signature = SignatureHeaderBuilder::from_existing(&metadata.signature)?
+        let unsigned = SignatureHeaderBuilder::from_existing(&metadata.signature)?
             .format(RpmFormat::V4)
             .clear_signatures()
-            .add_openpgp_signature(packet)
             .calculate_digests(header)
             .build()?;
+        let signature_tags = [
+            HeaderEntry::new(
+                Tag::RPMSIGTAG_OPENPGP.into(),
+                IndexData::StringArray(vec![STANDARD.encode(&packet)]),
+            ),
+            HeaderEntry::new(Tag::RPMSIGTAG_RSA.into(), IndexData::Bin(packet)),
+        ];
+        metadata.signature = Header::from_entries(
+            unsigned
+                .get_all_entries()?
+                .into_iter()
+                .filter(|(tag, _)| *tag != u32::from(Tag::HEADER_SIGNATURES))
+                .map(|(tag, data)| HeaderEntry::new(tag, data))
+                .chain(signature_tags),
+            Tag::HEADER_SIGNATURES,
+        );
         let offsets = metadata.get_package_segment_offsets();
         let mut signed = Vec::with_capacity(offsets.payload as usize + input.len());
         metadata.write(&mut signed)?;

@@ -222,6 +222,11 @@ impl<'a> PublicPackets<'a> {
                 }
             }
         };
+        // Classify malformed public subkeys by their underlying errors, as with other packets.
+        let packet = packet.map_err(|error| match error {
+            PgpError::InvalidPublicSubkey { source } => *source,
+            other => other,
+        });
         match packet {
             Ok(Packet::PublicKey(_)) if tag == Tag::PublicKey => Ok(None),
             Ok(Packet::Marker(_) | Packet::Padding(_))
@@ -444,8 +449,8 @@ fn convert_rsa(public: &RsaPublicParams, mpis: RsaMpis<'_>) -> Result<RsaKeyPair
     let exponent = secret_integer(d);
     let dp = crt_exponent(&exponent, q);
     let dq = crt_exponent(&exponent, p);
-    let n = public.key.n().to_bytes_be();
-    let e = public.key.e().to_bytes_be();
+    let n = public.key.n().to_be_bytes_trimmed_vartime();
+    let e = public.key.e().to_be_bytes_trimmed_vartime();
     RsaKeyPair::from_components(&KeyPairComponents {
         public_key: RsaPublicKeyComponents { n, e },
         d,
@@ -474,13 +479,12 @@ fn secret_integer(big_endian: &[u8]) -> Zeroizing<BigUint> {
 #[cfg(test)]
 mod tests {
     use aws_lc_rs::encoding::{AsDer, Pkcs8V1Der};
-    use pgp::composed::{SignedKeyDetails, SignedSecretKey, SignedSecretSubKey};
-    use pgp::packet::{SecretKey, SecretSubkey, SignatureConfig, SignatureType, Subpacket, UserId};
+    use pgp::composed::{SignedKeyDetails, SignedSecretSubKey};
+    use pgp::packet::{SignatureConfig, SignatureType, Subpacket, UserId};
     use pgp::types::{
         Mpi, PacketHeaderVersion, Password, PlainSecretParams, S2kParams, SecretParams,
         SignatureBytes, VerifyingKey,
     };
-    use rsa::pkcs8::DecodePrivateKey;
 
     use super::*;
     use crate::envelope::EnvelopeBackend;
@@ -490,7 +494,16 @@ mod tests {
     const USER: &str = "Importer <import@example.test>";
     const PASSWORD: &str = "import passphrase ";
 
-    fn fixture() -> SignedSecretKey {
+    #[expect(
+        clippy::disallowed_types,
+        reason = "constructs a transferable OpenPGP secret key only for import fixtures"
+    )]
+    fn fixture() -> pgp::composed::SignedSecretKey {
+        use pgp::composed::SignedSecretKey;
+        use pgp::packet::{SecretKey, SecretSubkey};
+        use rsa::PrivateKey;
+        use rsa::pkcs8::DecodePrivateKey;
+
         let created = Timestamp::from_secs(1_700_000_000);
         let signer = RsaSigningKey::generate(created).expect("generate AWS-LC key");
         let public = signer.public();
@@ -511,7 +524,7 @@ mod tests {
 
         // This conversion is only used to produce a transferable fixture in memory.
         let der: Pkcs8V1Der<'_> = signer.pair().as_der().expect("export AWS-LC key");
-        let rsa = rsa::RsaPrivateKey::from_pkcs8_der(der.as_ref()).expect("decode fixture key");
+        let rsa = PrivateKey::from_pkcs8_der(der.as_ref()).expect("decode fixture key");
         let private = SecretParams::Plain(PlainSecretParams::RSA(rsa.into()));
         let primary = SecretKey::new(public.clone(), private.clone()).expect("build fixture key");
         let subkey = PublicSubkey::new(
@@ -535,11 +548,10 @@ mod tests {
     }
 
     fn replace_primary_secret(
-        fixture: &SignedSecretKey,
+        public: &PublicKey,
         plain: &[u8],
         protected: &[u8],
     ) -> Zeroizing<Vec<u8>> {
-        let public = fixture.primary_key.public_key();
         let mut suffix = plain;
         let original = PacketHeader::try_from_reader(&mut suffix).expect("read fixture packet");
         let len = original
@@ -562,11 +574,7 @@ mod tests {
         result
     }
 
-    fn protect_old_cfb(
-        fixture: &SignedSecretKey,
-        plain: &[u8],
-        legacy: bool,
-    ) -> Zeroizing<Vec<u8>> {
+    fn protect_old_cfb(public: &PublicKey, plain: &[u8], legacy: bool) -> Zeroizing<Vec<u8>> {
         let (_, unprotected) = parse_key(plain).expect("find clear secret fields");
         let symmetric = SymmetricKeyAlgorithm::AES128;
         let iv = [7; 16];
@@ -594,15 +602,16 @@ mod tests {
         symmetric
             .encrypt_with_iv_regular(key.as_ref(), &iv, &mut protected[start..])
             .expect("protect fixture secret MPIs");
-        replace_primary_secret(fixture, plain, &protected)
+        replace_primary_secret(public, plain, &protected)
     }
 
     #[test]
     fn imports_and_signs_with_each_v4_secret_key_protection() {
         let mut fixture = fixture();
         let plain = Zeroizing::new(fixture.to_bytes().expect("serialize unencrypted key"));
-        let legacy = protect_old_cfb(&fixture, &plain, true);
-        let malleable = protect_old_cfb(&fixture, &plain, false);
+        let public = fixture.primary_key.public_key();
+        let legacy = protect_old_cfb(public, &plain, true);
+        let malleable = protect_old_cfb(public, &plain, false);
         let password = Password::from(PASSWORD);
         let s2k = StringToKey::IteratedAndSalted {
             hash_alg: HashAlgorithm::Sha256,
@@ -687,7 +696,7 @@ mod tests {
         let mut bad_factors = vec![0, 0, 1, 1, 0, 1, 1, 0, 2, 3, 0, 1, 1];
         let sum = checksum::calculate_simple(&bad_factors[1..]).to_be_bytes();
         bad_factors.extend_from_slice(&sum);
-        let bad = replace_primary_secret(&fixture, &plain, &bad_factors);
+        let bad = replace_primary_secret(fixture.primary_key.public_key(), &plain, &bad_factors);
         assert!(matches!(
             import(&backend, &bad, None),
             Err(CryptoError::InvalidImport("invalid key encoding"))

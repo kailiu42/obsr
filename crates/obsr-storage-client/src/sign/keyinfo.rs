@@ -75,7 +75,7 @@ impl PublicKeyInfo {
 
         Ok(Self {
             algo: "RSA".to_owned(),
-            keysize: params.key.n().bits(),
+            keysize: params.key.n().bit_width_vartime() as usize,
             keyid: key.legacy_key_id().to_string().to_ascii_uppercase(),
             fingerprint: grouped,
             userid: userid.to_owned(),

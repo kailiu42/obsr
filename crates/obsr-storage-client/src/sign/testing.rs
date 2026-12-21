@@ -3,7 +3,7 @@
 use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex};
 
-use pgp::composed::{KeyType, SecretKeyParamsBuilder, SignedSecretKey};
+use pgp::composed::{KeyType, SecretKeyParamsBuilder};
 use pgp::crypto::hash::HashAlgorithm;
 use pgp::types::{
     KeyDetails as _, KeyVersion, Password, SignatureBytes, SigningKey as _, Timestamp,
@@ -162,7 +162,11 @@ impl Drop for TestSigner {
 }
 
 struct Fixture {
-    signer: SignedSecretKey,
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the loopback signer uses a test-only OpenPGP private key"
+    )]
+    signer: pgp::composed::SignedSecretKey,
     params: PrepareSignatureResponse,
     signature_width: usize,
 }
@@ -191,7 +195,7 @@ impl Fixture {
             .created_at(Timestamp::from_secs(1_700_000_000))
             .build()
             .map_err(|_| Status::internal("invalid test key parameters"))?
-            .generate(StdRng::seed_from_u64(seed))
+            .generate(&mut StdRng::seed_from_u64(seed))
             .map_err(|_| Status::internal("could not generate test signing key"))?;
         let public = signer.to_public_key();
         let v4_key_id = public

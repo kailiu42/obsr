@@ -12,6 +12,7 @@ use pgp::types::{
     Fingerprint, KeyDetails, KeyId, KeyVersion, Mpi, Password, PublicParams, RsaPublicParams,
     SignatureBytes, Timestamp,
 };
+use rsa::BoxedUint;
 use rsa::traits::PublicKeyParts;
 
 use crate::backend::CryptoError;
@@ -39,8 +40,14 @@ impl RsaSigningKey {
             return Err(CryptoError::KeyMismatch);
         };
         let material = pair.public_key();
-        if params.key.n().to_bytes_be() != material.modulus().big_endian_without_leading_zero()
-            || params.key.e().to_bytes_be() != material.exponent().big_endian_without_leading_zero()
+        if params.key.n().as_ref()
+            != &BoxedUint::from_be_slice_vartime(
+                material.modulus().big_endian_without_leading_zero(),
+            )
+            || params.key.e()
+                != &BoxedUint::from_be_slice_vartime(
+                    material.exponent().big_endian_without_leading_zero(),
+                )
         {
             return Err(CryptoError::KeyMismatch);
         }
@@ -68,10 +75,9 @@ impl RsaSigningKey {
 
 fn public_packet(pair: &RsaKeyPair, created: Timestamp) -> Result<PublicKey, CryptoError> {
     let public = pair.public_key();
-    let rsa = rsa::RsaPublicKey::new_with_max_size(
-        rsa::BigUint::from_bytes_be(public.modulus().big_endian_without_leading_zero()),
-        rsa::BigUint::from_bytes_be(public.exponent().big_endian_without_leading_zero()),
-        8192,
+    let rsa = rsa::PublicKey::new(
+        BoxedUint::from_be_slice_vartime(public.modulus().big_endian_without_leading_zero()),
+        BoxedUint::from_be_slice_vartime(public.exponent().big_endian_without_leading_zero()),
     )
     .map_err(|_| CryptoError::Crypto)?;
     PublicKey::new(
