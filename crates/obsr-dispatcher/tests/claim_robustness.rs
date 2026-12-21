@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use common::{DEADLINE, Fixture, assign, assigned, failed_result, heartbeat, reply, resume};
 use obsr_config::components::DispatcherSettings;
-use obsr_db::build::jobs::{BuildJobRepository, BuildJobState, DispatchInputs, PgBuildJobs};
+use obsr_db::build::jobs::{
+    BuildJobRepository, BuildJobState, CancelMode, DispatchInputs, PgBuildJobs,
+};
 use obsr_db::build::workers::{PgWorkers, WorkerAvailability, WorkerRepository};
 use obsr_db::pool::{Db, DbOptions};
 use obsr_dispatcher::Clock;
@@ -86,6 +88,87 @@ async fn assert_unclaimed(fixture: &Fixture, id: JobId) {
     let inputs = dispatch_inputs(fixture, id).await;
     assert_eq!(inputs.state, BuildJobState::Scheduled);
     assert_eq!(inputs.job.attempt.get(), 0);
+}
+
+#[tokio::test]
+async fn existing_credit_claims_a_job_after_its_row_unlocks() {
+    let fixture = Fixture::start().await;
+    let id = fixture.enqueue("locked").await;
+    let replica = fixture.replica(None).await;
+    let mut worker = replica.worker("waiting-for-lock", 1).await;
+    let hooks = lane_hooks(&replica.gateway);
+    let job = fixture.location(id).await.job;
+    let mut locker = fixture
+        .db()
+        .pool()
+        .begin()
+        .await
+        .expect("start independent locking transaction");
+    PgBuildJobs
+        .cancel(&mut locker, &fixture.jobs.epoch, job, CancelMode::Discard)
+        .await
+        .expect("lock and update the job without committing");
+
+    let deadline = Instant::now() + DEADLINE;
+    ready(&worker, 1).await;
+    tokio::time::timeout_at(deadline, hooks.wait_for_batches(1))
+        .await
+        .expect("lane completed its first batch while the job was locked");
+    let scans = hooks.scan_counts();
+    assert!(
+        scans.0 > 0 && scans.1 > 0,
+        "expected a scan and a claimability check, got {scans:?}"
+    );
+    assert_unclaimed(&fixture, id).await;
+    locker
+        .rollback()
+        .await
+        .expect("unlock without a queue notification");
+
+    let assignment = tokio::time::timeout_at(deadline, assigned(&mut worker))
+        .await
+        .expect("outstanding Ready credit should dispatch the unlocked job");
+    assert_eq!(assignment.job_id, id.get().cast_unsigned());
+    assert_eq!(assignment.attempt, 1);
+
+    drop((worker, replica));
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn a_persistent_miss_stops_rescanning_without_a_new_wake() {
+    let fixture = Fixture::start().await;
+    let id = fixture.enqueue("still-locked").await;
+    let replica = fixture.replica(None).await;
+    let worker = replica.worker("bounded-rescans", 1).await;
+    let hooks = lane_hooks(&replica.gateway);
+    let job = fixture.location(id).await.job;
+    let mut locker = fixture
+        .db()
+        .pool()
+        .begin()
+        .await
+        .expect("start independent locking transaction");
+    PgBuildJobs
+        .cancel(&mut locker, &fixture.jobs.epoch, job, CancelMode::Discard)
+        .await
+        .expect("keep the row locked throughout the retry window");
+
+    ready(&worker, 1).await;
+    timeout(DEADLINE, hooks.wait_for_batches(6))
+        .await
+        .expect("initial scan and five rescans completed");
+    assert!(
+        timeout(Duration::from_secs(1), hooks.wait_for_requests(7))
+            .await
+            .is_err(),
+        "a miss must not regenerate its own rescan budget"
+    );
+    assert_unclaimed(&fixture, id).await;
+    locker.rollback().await.expect("unlock the unclaimed job");
+
+    drop((worker, replica));
+    fixture.close().await;
 }
 
 #[tokio::test]

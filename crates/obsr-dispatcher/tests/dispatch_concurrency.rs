@@ -8,12 +8,37 @@ use std::time::Duration;
 
 use common::{DEADLINE, Fixture, assigned, commit};
 use obsr_db::build::jobs::BuildJobState;
+use obsr_dispatcher::testing::{FakeWorker, lane_hooks};
 use obsr_model::types::JobId;
 use obsr_proto::worker::v1::session_request::Message;
-use obsr_proto::worker::v1::{CommitResultStatus, JobFinished, JobOutcome, JobStarted, Ready};
+use obsr_proto::worker::v1::session_response::Message as Reply;
+use obsr_proto::worker::v1::{
+    AssignJob, CommitResultStatus, JobFinished, JobOutcome, JobStarted, Ready,
+};
 use tokio::sync::Barrier;
 use tokio::task::JoinSet;
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout};
+
+async fn receive_claim(
+    worker: &mut FakeWorker,
+    index: usize,
+    slot: usize,
+) -> Result<AssignJob, String> {
+    let start = Instant::now();
+    // Don't print arbitrary reply payloads (AssignJob contains a capability).
+    let failure = match timeout(DEADLINE, worker.recv()).await {
+        Ok(Ok(Some(Reply::AssignJob(claim)))) => return Ok(claim),
+        Err(_) => "timed out",
+        Ok(Err(_)) => "session returned an error",
+        Ok(Ok(None)) => "session closed",
+        Ok(Ok(Some(_))) => "unexpected control message",
+    };
+    Err(format!(
+        "replica {} worker concurrent-{index} slot {slot}: {failure} after {:?}",
+        index % 2,
+        start.elapsed()
+    ))
+}
 
 #[tokio::test]
 async fn concurrent_replicas_claim_each_job_once_and_respect_pending_credit() {
@@ -37,8 +62,8 @@ async fn concurrent_replicas_claim_each_job_once_and_respect_pending_credit() {
                 .send(Message::Ready(Ready { free_slots: 2 }))
                 .await
                 .expect("advertise two free slots");
-            let first = assigned(&mut worker).await;
-            let second = assigned(&mut worker).await;
+            let first = receive_claim(&mut worker, index, 0).await?;
+            let second = receive_claim(&mut worker, index, 1).await?;
 
             // An unacknowledged assignment already consumes a reported free slot.
             worker
@@ -51,14 +76,40 @@ async fn concurrent_replicas_claim_each_job_once_and_respect_pending_credit() {
                     .is_err(),
                 "replica assigned more than two jobs before the worker acknowledged either"
             );
-            (worker, [first, second])
+            Ok::<_, String>((worker, [first, second]))
         });
     }
 
     let mut lease_ids = HashSet::new();
     let mut workers = Vec::new();
     while let Some(joined) = claims.join_next().await {
-        let (worker, assignments) = joined.expect("worker claimed its jobs");
+        let (worker, assignments) = match joined.expect("worker task completed") {
+            Ok(result) => result,
+            Err(failure) => {
+                for (index, replica) in [&a, &b].into_iter().enumerate() {
+                    let hooks = lane_hooks(&replica.gateway);
+                    eprintln!(
+                        "replica {index}: (requests, batches) = {:?}, (scans, checks) = {:?}",
+                        hooks.batch_counts(),
+                        hooks.scan_counts()
+                    );
+                }
+                let snapshot = async {
+                    for &id in &scheduled {
+                        let location = fixture.location(JobId::new(id.cast_signed())).await;
+                        eprintln!(
+                            "job {id}: {:?}, attempt {}",
+                            location.state,
+                            location.job.attempt.get()
+                        );
+                    }
+                };
+                if timeout(DEADLINE, snapshot).await.is_err() {
+                    eprintln!("timed out reading remaining job state");
+                }
+                panic!("{failure}");
+            }
+        };
         for assignment in &assignments {
             assert!(
                 scheduled.remove(&assignment.job_id),

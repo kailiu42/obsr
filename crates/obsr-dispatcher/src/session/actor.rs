@@ -26,7 +26,7 @@ use tonic::{Status, Streaming};
 use uuid::Uuid;
 
 use crate::auth::Identity;
-use crate::dispatch::{ClaimResult, SessionClaims};
+use crate::dispatch::{ClaimResult, Scan, SessionClaims};
 use crate::lease::resume::Action;
 use crate::lease::{self, Event, Phase};
 use crate::wakeup::{self, Hint};
@@ -300,7 +300,7 @@ impl Actor<'_> {
                 self.claims.db_succeeded();
                 // Pause withdraws queued requests, but a scan already underway
                 // can still commit. Only Drain forbids delivering that claim.
-                if let Some(claim) = result {
+                if let Scan::Assigned(claim) = result {
                     if self.drained {
                         self.release(claim.item.lease).await?;
                     } else {
@@ -349,9 +349,12 @@ impl Actor<'_> {
                 }
             }
             let retry_at = self.claims.retry_at();
-            if self.credits > 0 && self.can_claim() {
+            let rescan_at = if retry_at.is_none() && self.credits > 0 && self.can_claim() {
                 self.claims.schedule(self.gateway);
-            }
+                self.claims.rescan_at()
+            } else {
+                None
+            };
             tokio::select! {
                 () = timer::sleep_until(self.claim_until), if before_cutoff => {
                     before_cutoff = false;
@@ -361,6 +364,7 @@ impl Actor<'_> {
                 () = timer::sleep_until(retry_at.unwrap_or(self.claim_until)), if retry_at.is_some() => {
                     self.claims.retry_ready();
                 }
+                () = timer::sleep_until(rescan_at.unwrap_or(self.claim_until)), if rescan_at.is_some() => {}
                 _ = registration.tick() => refresh = true,
                 () = &mut poll, if self.credits > 0 && self.can_claim() => {
                     self.claims.wake();
