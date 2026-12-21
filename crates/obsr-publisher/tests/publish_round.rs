@@ -1,3 +1,5 @@
+#[path = "publish_round/apk.rs"]
+mod apk;
 #[path = "publish_round/arch.rs"]
 mod arch;
 pub mod common;

@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::Read as _;
+use std::io::{BufReader, Read as _};
 use std::path::{Component, Path};
 
 use anyhow::{Context, Result, ensure};
@@ -21,6 +21,7 @@ use sha2::{Digest as _, Sha256 as Hasher};
 use sqlx::PgConnection;
 use tokio::task;
 
+use crate::metadata::apk;
 use crate::select::manifest::{
     Group, Manifest, MissingFileProvenance, Provenance, prove_groups, published_format,
 };
@@ -256,16 +257,15 @@ impl Facts {
                         )?);
                     }
                 }
-                PublishedFormat::Arch => {
+                PublishedFormat::Arch | PublishedFormat::Apk => {
                     arch_packages.insert(group.primary.target.as_str(), (group, provenance));
                 }
-                PublishedFormat::Apk => anyhow::bail!("unsupported snapshot format for search"),
             }
         }
-        let metadata = if format == PublishedFormat::Arch {
-            arch(sealed, &manifest, arch_packages, &mut binaries)?
-        } else {
-            metadata(sealed, &manifest)?
+        let metadata = match format {
+            PublishedFormat::Arch => arch(sealed, &manifest, arch_packages, &mut binaries)?,
+            PublishedFormat::Apk => alpine(sealed, &manifest, arch_packages, &mut binaries)?,
+            _ => metadata(sealed, &manifest)?,
         };
         Ok(Self { binaries, metadata })
     }
@@ -470,6 +470,79 @@ fn without_epoch(versrel: &str) -> &str {
         .split_once(':')
         .filter(|(epoch, _)| !epoch.is_empty() && epoch.bytes().all(|b| b.is_ascii_digit()))
         .map_or(versrel, |(_, rest)| rest)
+}
+
+fn alpine(
+    sealed: &SealedSnapshot,
+    manifest: &Manifest,
+    mut packages: HashMap<&str, (&Group, Provenance)>,
+    binaries: &mut Vec<Binary>,
+) -> Result<Vec<Metadata>> {
+    let directories: BTreeSet<_> = manifest
+        .inputs
+        .keys()
+        .map(PublishedPath::apk_directory)
+        .collect::<Result<_, _>>()?;
+    let repository = manifest
+        .repository
+        .as_ref()
+        .context("missing repository name in APK manifest")?;
+    let tree = sealed.tree_path();
+    let mut refs = Vec::with_capacity(directories.len());
+    for directory in directories {
+        let index_path = format!("{directory}/{}", apk::INDEX_NAME);
+        let input = BufReader::new(regular_file(&tree.join(&index_path))?);
+        let index = apk::read_signed_index(input)?;
+        for record in index.split("\n\n").filter(|record| !record.is_empty()) {
+            let mut name = None;
+            let mut version = None;
+            let mut arch = None;
+            for line in record.lines() {
+                let field = if let Some(value) = line.strip_prefix("P:") {
+                    Some((&mut name, value))
+                } else if let Some(value) = line.strip_prefix("V:") {
+                    Some((&mut version, value))
+                } else {
+                    line.strip_prefix("A:").map(|value| (&mut arch, value))
+                };
+                if let Some((field, value)) = field {
+                    ensure!(field.replace(value).is_none(), "duplicate APK index field");
+                }
+            }
+            let name = name.context("missing APK index package name")?;
+            let full_version = version.context("missing APK index version")?;
+            ensure!(arch == Some(directory), "unexpected APK index architecture");
+            if PublishedFormat::Apk.is_debug_package(name) {
+                continue;
+            }
+            let path = format!("{directory}/{name}-{full_version}.apk");
+            let (_, origin) = packages
+                .remove(path.as_str())
+                .with_context(|| format!("APK index package not in sealed manifest: {path}"))?;
+            let versrel = without_epoch(full_version);
+            binaries.push(Binary::new(
+                &path,
+                name,
+                directory,
+                split_release(versrel),
+                versrel,
+                origin,
+            )?);
+        }
+        append_metadata(
+            &mut refs,
+            MetadataKind::Repoinfo,
+            &index_path,
+            repository.as_str(),
+            manifest,
+            Some(directory),
+        )?;
+    }
+    ensure!(
+        packages.is_empty(),
+        "installable package missing from APK index"
+    );
+    Ok(refs)
 }
 
 fn split_release(versrel: &str) -> &str {
@@ -678,7 +751,7 @@ fn append_metadata(
     path: &str,
     name: &str,
     manifest: &Manifest,
-    pacman_directory: Option<&str>,
+    index_directory: Option<&str>,
 ) -> Result<()> {
     ensure!(!name.is_empty(), "empty metadata record name in {path}");
     let mut add = |arch: Option<&str>, path_repository_id| {
@@ -691,16 +764,21 @@ fn append_metadata(
         });
     };
     let path_for = |arch: &Arch| manifest.paths.get(arch).copied();
-    if let Some(directory) = pacman_directory {
-        let mut matches = manifest.inputs.keys().filter(|arch| {
-            PublishedPath::pacman_directory(arch).is_ok_and(|name| name == directory)
-        });
+    if let Some(directory) = index_directory {
+        let directory_for = match published_format(manifest.format) {
+            PublishedFormat::Apk => PublishedPath::apk_directory,
+            _ => PublishedPath::pacman_directory,
+        };
+        let mut matches = manifest
+            .inputs
+            .keys()
+            .filter(|arch| directory_for(arch).is_ok_and(|name| name == directory));
         let build = matches
             .next()
-            .context("pacman index outside manifest architectures")?;
+            .context("index outside manifest architectures")?;
         ensure!(
             matches.all(|arch| path_for(arch) == path_for(build)),
-            "pacman index has incompatible architecture path identities"
+            "index has incompatible architecture path identities"
         );
         add(Some(directory), path_for(build));
     } else {

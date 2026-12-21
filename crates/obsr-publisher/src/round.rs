@@ -235,6 +235,9 @@ impl Snapshot<MetaReady> {
             SigningTargets::Release => sign::release(signer, &project, &tree)
                 .await
                 .context("signing Release")?,
+            SigningTargets::Apk(key, paths) => sign::apk(signer, &project, key, paths)
+                .await
+                .context("signing APK indexes")?,
         };
         if let Some(expected) = expected {
             ensure!(

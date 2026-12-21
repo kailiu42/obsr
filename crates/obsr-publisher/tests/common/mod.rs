@@ -78,8 +78,8 @@ pub async fn publication_checkpoint(
         .resolve(&mut conn, &project.name)
         .await?
         .context("fixture signing key")?;
-    let architectures: BTreeMap<_, _> = [ARM, X86]
-        .into_iter()
+    let architectures: BTreeMap<_, _> = f
+        .architectures()
         .map(|arch| {
             (
                 arch,
@@ -187,12 +187,21 @@ pub struct Fixture {
     pub area: PublishArea,
     project_id: i64,
     leaders: BTreeMap<&'static str, Leadership>,
-    _volume: Volume,
+    volume: Volume,
     dir: TempDir,
 }
 
 impl Fixture {
     pub async fn start() -> Result<Self> {
+        Self::start_with_arches(&[X86, ARM]).await
+    }
+
+    pub async fn start_with_arches(arches: &[&'static str]) -> Result<Self> {
+        let first = arches.first().context("fixture needs an architecture")?;
+        let architectures = arches
+            .iter()
+            .map(|arch| arch.parse())
+            .collect::<Result<Vec<_>, _>>()?;
         let pg = TestDb::start().await;
         let db = pg.db();
         let mut tx = db.pool().begin().await?;
@@ -226,7 +235,7 @@ impl Fixture {
                             block: None,
                             linked_build: None,
                             paths: vec![],
-                            architectures: vec![X86.parse()?, ARM.parse()?],
+                            architectures,
                         }],
                         ..Default::default()
                     },
@@ -240,7 +249,7 @@ impl Fixture {
             .id;
         let id = resolve_target(
             &mut tx,
-            &Prpa::new(PROJECT.parse()?, REPO.parse()?, X86.parse()?),
+            &Prpa::new(PROJECT.parse()?, REPO.parse()?, first.parse()?),
         )
         .await?
         .context("configured repository")?
@@ -251,7 +260,7 @@ impl Fixture {
         tx.commit().await?;
 
         let mut leaders = BTreeMap::new();
-        for arch in [X86, ARM] {
+        for &arch in arches {
             let name = SchedulerEpoch::election_name(&arch.parse()?);
             let leader = LeaderElector::new(db)
                 .acquire(&name, "publisher-test")
@@ -302,9 +311,17 @@ printf '<repomd>%s</repomd>\n' "$tree" >repodata/repomd.xml
             area,
             project_id: project.id,
             leaders,
-            _volume: volume,
+            volume,
             dir,
         })
+    }
+
+    pub fn architectures(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.leaders.keys().copied()
+    }
+
+    pub fn volume(&self) -> &Volume {
+        &self.volume
     }
 
     pub fn db(&self) -> &Db {
