@@ -11,7 +11,7 @@ use pgp::types::{KeyDetails as _, KeyVersion, PublicParams};
 use rsa::pkcs8::{EncodePublicKey as _, LineEnding};
 use rsa::sha2::Sha256;
 use rsa::traits::PublicKeyParts as _;
-use rsa::{Pkcs1v15Sign, RsaPublicKey};
+use rsa::{Pkcs1v15Sign, PublicKey as RsaPublicKey};
 use tar::{EntryType, Header};
 use tonic::Status;
 

@@ -68,10 +68,10 @@ md-5 = "0.11"
 metrics = "0.25"
 metrics-exporter-prometheus = { version = "0.19", default-features = false }
 moka = { version = "0.12", features = ["future"] }
-# Match rPGP's integer implementation for offline OpenPGP-to-PKCS#8 conversion.
-num-bigint-dig = { version = "0.8.6", default-features = false, features = ["zeroize"] }
+# Offline OpenPGP import calculates CRT exponents before passing the key to AWS-LC.
+num-bigint-dig = { version = "0.9.1", default-features = false, features = ["zeroize"] }
 percent-encoding = "2"
-pgp = { version = "0.22.1", default-features = false }
+pgp = { version = "0.23.0", default-features = false }
 pretty_assertions = "1"
 proptest = "1.12"
 proptest-state-machine = "0.9"
@@ -80,8 +80,8 @@ protox = "0.10.0"
 qrcode = { version = "0.15", default-features = false, features = ["std"] }
 quick-xml = { version = "0.42", features = ["serialize", "overlapped-lists"] }
 quint-connect = "0.1.2"
-# Match rPGP's RNG traits for the in-process signing fixture.
-rand = "0.8.8"
+# Used by signing test fixtures, not by the production signer.
+rand = "0.10.5"
 rcgen = "0.14"
 redis = { version = "~1.8.4", default-features = false, features = ["tokio-rustls-comp", "connection-manager", "streams"] }
 regex = "1.13"
@@ -91,8 +91,8 @@ roxmltree = "0.21"
 # On upgrade, re-audit storage-client's RPM header bounds and repostore's canary.
 rpm = { version = "0.30.2", default-features = false }
 rpm-version = "0.5.2"
-# Public parameters in rPGP 0.22 use the rsa 0.9 types.
-rsa = { version = "0.9.10", default-features = false }
+# rPGP's RSA public parameters and signature verification use these types.
+rsa = { version = "0.10.0", default-features = false }
 rustix = { version = "1", features = ["process", "fs", "system", "mount"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 ruzstd = "0.9.1"
@@ -143,6 +143,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(obsr_kani_dee
 
 [workspace.lints.clippy]
 dbg_macro = "warn"
+disallowed_types = "deny"
 todo = "warn"
 unwrap_used = "warn"
 

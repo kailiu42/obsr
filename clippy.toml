@@ -1,1 +1,7 @@
 allow-unwrap-in-tests = true
+disallowed-types = [
+    { path = "rsa::PrivateKey", reason = "Production private RSA operations use AWS-LC" },
+    { path = "pgp::composed::SignedSecretKey", reason = "Production private RSA operations use AWS-LC" },
+    { path = "pgp::packet::SecretKey", reason = "Production private RSA operations use AWS-LC" },
+    { path = "pgp::packet::SecretSubkey", reason = "Production private RSA operations use AWS-LC" },
+]

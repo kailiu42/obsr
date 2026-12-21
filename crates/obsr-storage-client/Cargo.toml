@@ -55,7 +55,7 @@ prost = { workspace = true, optional = true }
 rand = { workspace = true, optional = true }
 reqwest = { workspace = true, features = ["stream"] }
 rpm = { workspace = true, optional = true }
-rsa = { workspace = true, features = ["pem", "sha2"], optional = true }
+rsa = { workspace = true, features = ["encoding", "pkcs1v15"], optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
