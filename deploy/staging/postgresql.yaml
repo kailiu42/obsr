@@ -1,0 +1,174 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: obsr-postgresql-bootstrap
+  namespace: obsr-staging
+data:
+  10-obsr.sh: |
+    #!/usr/bin/env bash
+    set -euo pipefail
+
+    export OBSR_DB_PASSWORD
+    OBSR_DB_PASSWORD=$(cat /run/secrets/obsr-database/password)
+    if [[ -z "$OBSR_DB_PASSWORD" ]]; then
+      echo "obsr-database/password must not be empty" >&2
+      exit 1
+    fi
+
+    # The image runs this against its socket-only setup server as postgres.
+    # Use psql's SQL-literal quoting and keep the expanded statement out of logs.
+    if ! psql -X -w -v ON_ERROR_STOP=1 --username=postgres --dbname=obsr \
+        >/dev/null 2>&1 <<'SQL'
+    SET log_statement = 'none';
+    SET log_min_error_statement = 'panic';
+    \getenv password OBSR_DB_PASSWORD
+    BEGIN;
+    CREATE ROLE obsr LOGIN PASSWORD :'password';
+    ALTER DATABASE obsr OWNER TO obsr;
+    COMMIT;
+    SQL
+    then
+      echo "PostgreSQL bootstrap of the obsr role and database ownership failed" >&2
+      exit 1
+    fi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: obsr-postgresql
+  namespace: obsr-staging
+spec:
+  selector:
+    app.kubernetes.io/name: obsr-postgresql
+  ports:
+    - name: postgresql
+      port: 5432
+      targetPort: postgresql
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: obsr-postgresql-headless
+  namespace: obsr-staging
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: obsr-postgresql
+  ports:
+    - name: postgresql
+      port: 5432
+      targetPort: postgresql
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: obsr-postgresql
+  namespace: obsr-staging
+spec:
+  serviceName: obsr-postgresql-headless
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: obsr-postgresql
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: obsr-postgresql
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 90
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: postgresql
+          image: docker.io/library/postgres:18.7@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
+          env:
+            - name: POSTGRES_USER
+              value: postgres
+            - name: POSTGRES_DB
+              value: obsr
+            - name: POSTGRES_PASSWORD_FILE
+              value: /run/secrets/obsr-postgresql-admin/password
+            - name: POSTGRES_INITDB_ARGS
+              value: --auth=scram-sha-256
+            - name: POSTGRES_HOST_AUTH_METHOD
+              value: scram-sha-256
+          ports:
+            - name: postgresql
+              containerPort: 5432
+          startupProbe:
+            tcpSocket:
+              port: postgresql
+            periodSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -ec
+                - |
+                  PGPASSWORD="$(cat /run/secrets/obsr-database/password)"
+                  test -n "$PGPASSWORD"
+                  export PGPASSWORD
+                  test "$(psql -X -w -h 127.0.0.1 -U obsr -d obsr -At \
+                    -c 'SELECT pg_get_userbyid(datdba) = current_user FROM pg_database WHERE datname = current_database()')" = t
+            periodSeconds: 5
+            timeoutSeconds: 3
+          resources:
+            requests:
+              cpu: "1"
+              memory: 2Gi
+            limits:
+              cpu: 1500m
+              memory: 4Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            # The image creates /var/lib/postgresql/18/docker as UID 999.
+            - name: data
+              mountPath: /var/lib/postgresql
+            - name: bootstrap
+              mountPath: /docker-entrypoint-initdb.d
+              readOnly: true
+            - name: admin-password
+              mountPath: /run/secrets/obsr-postgresql-admin
+              readOnly: true
+            - name: app-password
+              mountPath: /run/secrets/obsr-database
+              readOnly: true
+      volumes:
+        - name: bootstrap
+          configMap:
+            name: obsr-postgresql-bootstrap
+            defaultMode: 0555
+        - name: admin-password
+          secret:
+            secretName: obsr-postgresql-admin
+            defaultMode: 0440
+            items:
+              - key: password
+                path: password
+        - name: app-password
+          secret:
+            secretName: obsr-database
+            defaultMode: 0440
+            items:
+              - key: password
+                path: password
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: longhorn-1r-del
+        resources:
+          requests:
+            storage: 30Gi

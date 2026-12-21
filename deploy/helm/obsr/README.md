@@ -3,9 +3,11 @@
 This chart supplies the deployment conventions for OBSR and runs the
 OBS-compatible API, browser UI, source and repository storage shards,
 dispatcher, signer, repository publisher, and build workers.
-Kubernetes 1.34 or newer and Helm 3.18 or newer are required. For a local
-cluster see the [kind guide](../../kind/); for production see the
-[RKE2 example](docs/rke2.md).
+Kubernetes 1.33 or newer and Helm 3.18 or newer are required. The optional
+service runner still requires Kubernetes 1.34 or newer. See the
+[kind guide](../../kind/) for local use, the [Staging guide](../../staging/)
+for the restricted `obsr-staging` release, or the [RKE2 example](docs/rke2.md)
+for production.
 
 ## Values and component conventions
 
@@ -395,8 +397,8 @@ and `/ui-api/` on the `build` host to the API Service. These are the
 the Web UI Service; the more specific `/ui-api/` still goes to the API.
 Add other entries to `routing.routes` and enable each owning component to
 render its routes.
-A route's `host` names one of `api`, `build`, `worker`, `storage`, or
-`download`. Hostnames default to `<host>.<global.domain>` and can be
+A route's `host` names one of `api`, `build`, `worker`, `storage`, `download`,
+`srcstore`, or `repostore`. Hostnames default to `<host>.<global.domain>` and can be
 changed in `routing.hosts`. Under `routing.layout: single`, the `build`
 host uses the API hostname. List the XML API path prefixes explicitly;
 the default `uiApi` route already handles `/ui-api/` separately:

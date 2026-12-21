@@ -1,0 +1,25 @@
+[Unit]
+Description=OBSR build worker (%i)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+User=root
+StateDirectory=obsr-worker-%i
+CacheDirectory=obsr-worker-%i
+ExecStartPre=/usr/bin/obsr-worker config validate --config /etc/obsr/worker-%i.yaml
+ExecStart=/usr/bin/obsr-worker run --config /etc/obsr/worker-%i.yaml
+Restart=on-failure
+RestartSec=5s
+# Signal the daemon first so it can drain, then reap any remaining children.
+KillMode=mixed
+TimeoutStopSec=12min
+LimitCORE=0
+# Optional cgroup v2 budgets; size for all slots in this instance.
+# CPUQuota=200%
+# MemoryMax=4G
+# IOWeight=100
+
+[Install]
+WantedBy=multi-user.target

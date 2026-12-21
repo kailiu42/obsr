@@ -787,7 +787,7 @@
         "resources": { "type": "object" }
       }
     },
-    "hostKey": { "enum": ["api", "build", "worker", "storage", "download"] },
+    "hostKey": { "enum": ["api", "build", "worker", "storage", "download", "srcstore", "repostore"] },
     "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
     "appPort": { "$ref": "#/$defs/port", "not": { "enum": [9464, 9465] } },
     "parentRefs": {

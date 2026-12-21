@@ -96,6 +96,8 @@ fn selects_only_affected_jobs() -> Result<()> {
         ),
         ("deploy/kind/run.sh", "", "helm"),
         ("deploy/helm/chart.yaml", "", "helm"),
+        ("deploy/staging/postgresql.yaml", "", "helm"),
+        ("deploy/staging/valkey.yaml", "", "helm"),
         ("webui/security-headers.json", "webui", ""),
         ("architecture.toml", "", "kani fuzz"),
         (".github/actions/setup-kani/action.yml", "", "kani"),

@@ -1,0 +1,150 @@
+# Use release obsr in namespace obsr-staging. See ../../staging/README.md for
+# the site-specific image and OIDC overlay, and Secret provisioning.
+global:
+  domain: obsr-stag.jcsmt.com
+
+rbac:
+  create: false
+networkPolicy:
+  enabled: false
+worker:
+  enabled: false
+serviceRunner:
+  enabled: false
+
+database:
+  url: postgresql://obsr@obsr-postgresql.obsr-staging.svc/obsr
+  existingSecret: obsr-database
+  config:
+    database:
+      max_connections: 4
+redis:
+  url: valkey://obsr-valkey.obsr-staging.svc:6379/0
+  existingSecret: obsr-redis
+oidc:
+  existingSecret: obsr-oidc
+
+routing:
+  mode: gateway
+  layout: split
+  hosts:
+    build: obsr-stag.jcsmt.com
+    worker: grpc.obsr-stag.jcsmt.com
+  gateway:
+    parentRefs:
+      - name: infra-obsr-staging-gateway
+        namespace: infra-services
+    grpcParentRefs:
+      - name: infra-obsr-staging-gateway
+        namespace: infra-services
+  routes:
+    source-storage:
+      component: srcstore
+      kind: http
+      host: srcstore
+    repo-storage:
+      component: repostore
+      kind: http
+      host: repostore
+
+migrations:
+  enabled: true
+  resources:
+    requests: {cpu: 100m, memory: 64Mi}
+    limits: {cpu: 250m, memory: 256Mi}
+
+api:
+  enabled: true
+  introspection:
+    existingSecret: obsr-oidc-introspection
+  session:
+    existingSecret: obsr-api-session
+  config:
+    oidc:
+      # Override both API and dispatcher with the operator-provisioned issuer.
+      issuer: https://id.example.invalid/realms/obsr-staging
+      web_client:
+        client_id: obsr-staging-webui
+        scopes: [openid, profile, email]
+      introspection:
+        client_id: obsr-staging-introspection
+  resources:
+    requests: {cpu: 250m, memory: 256Mi}
+    limits: {cpu: 500m, memory: 512Mi}
+webui:
+  enabled: true
+  replicas: 1
+  resources:
+    requests: {cpu: 50m, memory: 64Mi}
+    limits: {cpu: 200m, memory: 256Mi}
+
+srcstore:
+  enabled: true
+  serviceAuth:
+    allowedServiceAccounts: [system:serviceaccount:obsr-staging:obsr-api]
+  capabilityKeys:
+    - kid: staging-1
+      existingSecret: obsr-capability-public
+      publicKeyKey: public.pem
+  shards:
+    - name: main
+      default: true
+      persistence:
+        storageClassName: longhorn-1r-del
+        size: 35Gi
+      resources:
+        requests: {cpu: 250m, memory: 256Mi}
+        limits: {cpu: 500m, memory: 768Mi}
+repostore:
+  enabled: true
+  capabilityKeys:
+    - kid: staging-1
+      existingSecret: obsr-capability-public
+      publicKeyKey: public.pem
+  shards:
+    - name: main
+      default: true
+      persistence:
+        storageClassName: longhorn-1r-del
+        size: 60Gi
+      resources:
+        requests: {cpu: 250m, memory: 256Mi}
+        limits: {cpu: 500m, memory: 768Mi}
+
+scheduler:
+  enabled: true
+  arches: [x86_64, aarch64]
+  resources:
+    requests: {cpu: 250m, memory: 512Mi}
+    limits: {cpu: 450m, memory: 1Gi}
+dispatcher:
+  enabled: true
+  config:
+    oidc:
+      issuer: https://id.example.invalid/realms/obsr-staging
+  capability:
+    signingKid: staging-1
+    existingSecret: obsr-capability-private
+    verificationKeys:
+      - kid: staging-1
+        existingSecret: obsr-capability-public
+        publicKeyKey: public.pem
+  resources:
+    requests: {cpu: 250m, memory: 256Mi}
+    limits: {cpu: 500m, memory: 768Mi}
+signer:
+  enabled: true
+  replicas: 1
+  kek:
+    existingSecret: obsr-signer-kek
+  globalKey:
+    enabled: true
+    userId: 'OBSR Staging <signing@obsr-stag.jcsmt.com>'
+  resources:
+    requests: {cpu: 150m, memory: 128Mi}
+    limits: {cpu: 500m, memory: 512Mi}
+publisher:
+  enabled: true
+  resources:
+    requests: {cpu: 250m, memory: 256Mi}
+    limits: {cpu: 500m, memory: 1Gi}

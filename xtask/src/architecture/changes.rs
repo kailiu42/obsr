@@ -116,6 +116,7 @@ pub(super) fn select<'a>(
             || affected(&image_deps["obsr-admin"])
             || path.starts_with("deploy/helm/")
             || path.starts_with("deploy/kind/")
+            || path.starts_with("deploy/staging/")
             || path
                 .strip_prefix("deploy/container/")
                 .is_some_and(|file| !file.contains('/') && file.ends_with(".sh"))

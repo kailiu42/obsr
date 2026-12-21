@@ -252,6 +252,13 @@ dev_values=(--values "$chart_dir/../../kind/values-dev.yaml")
 dev_storage_values=("${dev_values[@]}" --values "$chart_dir/../../kind/values-storage.yaml")
 image_digest=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 
+kubeconform() {
+  local version=$1
+  shift
+  "$tools_dir/bin/kubeconform" -strict -summary -kubernetes-version "$version" \
+    -schema-location "$gateway_schemas" -schema-location "$kubernetes_schemas" "$@"
+}
+
 render_case() {
   local version=$1 render_dir=$2 name=$3
   shift 3
@@ -306,6 +313,54 @@ PY
   "$OBSR_ADMIN_BIN" config validate --component "$component" --file "$config_file" \
     --no-env --skip-secret-files
 }
+
+staging_values=(--values "$chart_dir/values-staging.yaml")
+staging_dir="$chart_dir/../../staging"
+staging_databases=("$staging_dir/postgresql.yaml" "$staging_dir/valkey.yaml")
+
+expect_version_error() {
+  local version=$1 release=$2 namespace=$3 expected=$4
+  shift 4
+  if "$helm" template "$release" "$chart_dir" --namespace "$namespace" --kube-version "$version" \
+      "$@" > "$schema_error" 2>&1 ||
+      ! grep -Eq "$expected" "$schema_error"; then
+    printf 'Expected Helm to reject %s on Kubernetes %s: %s\n' "$release" "$version" "$expected" >&2
+    cat "$schema_error" >&2
+    exit 1
+  fi
+}
+
+expect_version_error 1.32.0 obsr obsr-staging '^Error: .*requires kubeVersion: >=1\.33\.0-0' \
+  "${staging_values[@]}"
+# Use the same complete fixture that must render successfully on 1.34 below.
+expect_version_error 1.33.0 check obsr '^Error: .*: serviceRunner requires Kubernetes 1\.34 or newer$' \
+  "${service_runner_values[@]}"
+
+for version in 1.33.0 1.34.0 1.37.0; do
+  printf '\n==> Helm Staging (Kubernetes %s)\n' "$version"
+  staging_render="$tmp_dir/staging-$version.yaml"
+  "$helm" lint --strict "$chart_dir" --namespace obsr-staging --kube-version "$version" "${staging_values[@]}"
+  "$helm" template obsr "$chart_dir" --namespace obsr-staging --kube-version "$version" \
+    "${staging_values[@]}" > "$staging_render"
+  kubeconform "$version" "$staging_render"
+  kubeconform "$version" "${staging_databases[@]}"
+  staging_checks=()
+  if [[ "$version" == 1.33.0 ]]; then
+    staging_checks+=(--negative)
+  fi
+  python3 "$chart_dir/tests/staging_contract.py" "${staging_checks[@]}" "$staging_render" "${staging_databases[@]}"
+
+  if [[ -n ${OBSR_ADMIN_BIN:-} ]]; then
+    validate_config "$staging_render" admin obsr-migrate-config
+    validate_config "$staging_render" api obsr-api-config
+    validate_config "$staging_render" dispatcher obsr-dispatcher-config
+    validate_config "$staging_render" srcstore obsr-srcstore-main-config
+    validate_config "$staging_render" repostore obsr-repostore-main-config
+    validate_config "$staging_render" publisher obsr-publisher-main-config
+    validate_config "$staging_render" scheduler obsr-scheduler-aarch64-config
+    validate_config "$staging_render" signer obsr-signer-config
+  fi
+done
 
 for mode in plain tls; do
   printf '\n==> Helm Redis consumer (%s)\n' "$mode"
@@ -371,8 +426,7 @@ for version in 1.34.0 1.37.0; do
   fi
 
   printf '\n==> kubeconform (Kubernetes %s)\n' "$version"
-  "$tools_dir/bin/kubeconform" -strict -summary -kubernetes-version "$version" \
-    -schema-location "$gateway_schemas" -schema-location "$kubernetes_schemas" "$render_dir"
+  kubeconform "$version" "$render_dir"
 done
 
 if [[ -z ${OBSR_ADMIN_BIN:-} ]]; then
