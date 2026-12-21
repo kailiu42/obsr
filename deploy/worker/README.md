@@ -16,6 +16,9 @@ fronting storage must support **8 MiB PATCH request bodies** and
 **long-running GET requests**. The WorkerGateway needs long-lived gRPC
 streams over HTTP/2.
 
+## Single worker
+
+The legacy `obsr-worker.service` continues to use `/etc/obsr/worker.yaml`.
 Install the binary and configuration, adjusting the binary's source
 location to match your build or package:
 
@@ -29,7 +32,7 @@ sudo install -o root -g root -m 0600 /secure/path/client-secret \
 sudoedit /etc/obsr/worker.yaml
 ```
 
-Set a unique `worker.id` on each host and select the `worker.pool` registered
+Set a unique `worker.id` for each worker and select the `worker.pool` registered
 with the gateway. Keep secrets in separate files, never inline or in
 environment variables. If a TLS endpoint uses a private CA, set its
 `ca_file`. For client TLS, set the gateway's `cert_file` and `key_file` and/or
@@ -52,8 +55,165 @@ for the full settings, and `systemctl stop obsr-worker` to drain. If you
 increase the shutdown limits, set `TimeoutStopSec` in a systemd drop-in to
 allow twice `worker.shutdown_grace` plus `build.kill_grace` and time for
 final cleanup. If the gateway requires an upgrade, install the requested
-worker version; the old version exits after draining. Keep only one
-worker service on each build host.
+worker version; the old version exits after draining.
+
+## Staging and production workers on one host
+
+Use `obsr-worker@.service` when running workers for different pools on the
+same host. The instance name selects `/etc/obsr/worker-<instance>.yaml`;
+each unit validates and runs that file. Give each instance a distinct
+`worker.id`, a pool configured at the gateway, and an OIDC client authorized
+for that pool. Do not set a shared `OBSR_WORKER_ID` override.
+
+The examples run the `staging` and `prod` KVM instances side by side.
+Replace the example IDs, pools, issuers and client IDs with the provisioned
+values. Replace the production `example.invalid` URLs with the production
+gateway, issuer and storage origins. Allow only the storage origins for
+each environment: srcstore serves source inputs; repostore serves binary
+inputs and accepts result uploads. Keep the origin lists free of paths.
+
+`worker-staging.yaml`:
+
+```yaml
+worker:
+  id: stag-builder-01-primary
+  pool: staging-primary
+  slots: 1
+  jobs: 2
+  threads: 1
+gateway:
+  url: https://grpc.obsr-stag.jcsmt.com:443
+oidc:
+  issuer: https://id.example.invalid/realms/obsr-staging
+  client_id: obsr-worker-staging-primary
+  client_secret_file: /etc/obsr/secrets/staging/client-secret
+storage:
+  trusted_origins:
+    - https://srcstore.obsr-stag.jcsmt.com
+    - https://repostore.obsr-stag.jcsmt.com
+build:
+  obs_build: /usr/bin/build
+  root_dir: /var/lib/obsr-worker-staging/roots
+  vm_type: kvm
+  vm:
+    memory: 2048
+    disk: 16384
+    swap: 1024
+    filesystem: ext4
+cache:
+  dir: /var/cache/obsr-worker-staging
+  size: 10737418240
+telemetry:
+  listen: 127.0.0.1:9464
+```
+
+`worker-prod.yaml`:
+
+```yaml
+worker:
+  id: prod-builder-01
+  pool: prod-builders
+  slots: 1
+  jobs: 2
+  threads: 1
+gateway:
+  url: https://grpc.prod.example.invalid:443
+oidc:
+  issuer: https://id.example.invalid/realms/obsr-prod
+  client_id: obsr-worker-prod
+  client_secret_file: /etc/obsr/secrets/prod/client-secret
+storage:
+  trusted_origins:
+    - https://srcstore.prod.example.invalid
+    - https://repostore.prod.example.invalid
+build:
+  obs_build: /usr/bin/build
+  root_dir: /var/lib/obsr-worker-prod/roots
+  vm_type: kvm
+  vm:
+    memory: 2048
+    disk: 16384
+    swap: 1024
+    filesystem: ext4
+cache:
+  dir: /var/cache/obsr-worker-prod
+  size: 10737418240
+telemetry:
+  listen: 127.0.0.1:9465
+```
+
+Install the shared binary at `/usr/bin/obsr-worker` as above, then install
+the configurations and credentials:
+
+```sh
+sudo install -d -m 0755 /etc/obsr
+sudo install -o root -g root -m 0644 worker-staging.yaml worker-prod.yaml /etc/obsr/
+sudo install -d -o root -g root -m 0700 /etc/obsr/secrets/staging /etc/obsr/secrets/prod
+sudo install -o root -g root -m 0600 /secure/path/staging-client-secret \
+  /etc/obsr/secrets/staging/client-secret
+sudo install -o root -g root -m 0600 /secure/path/prod-client-secret \
+  /etc/obsr/secrets/prod/client-secret
+sudo /usr/bin/obsr-worker config validate --config /etc/obsr/worker-staging.yaml
+sudo /usr/bin/obsr-worker config validate --config /etc/obsr/worker-prod.yaml
+```
+
+Validation is local: it does not connect to the gateway or obtain an OIDC
+token. If using mTLS, put each instance's private keys and combined identity
+PEM in its own secret directory, owned by root with mode `0600`.
+
+If the legacy unit is installed and conflicts (for example, it listens on
+`9464`), drain and disable it before starting the instances:
+
+```sh
+sudo systemctl disable --now obsr-worker.service
+```
+
+Install the template, then start and check each instance separately. After
+each start, allow time to establish the gateway session before checking
+`/readyz`. The private `/metrics` endpoint uses the same loopback port.
+
+```sh
+sudo install -m 0644 deploy/worker/obsr-worker@.service /etc/systemd/system/obsr-worker@.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now obsr-worker@staging.service
+curl -fsS http://127.0.0.1:9464/readyz
+sudo systemctl enable --now obsr-worker@prod.service
+curl -fsS http://127.0.0.1:9465/readyz
+sudo journalctl -u obsr-worker@staging.service -u obsr-worker@prod.service
+```
+
+Stop one instance to drain only that worker; the other should stay ready:
+
+```sh
+sudo systemctl stop obsr-worker@staging.service
+curl -fsS http://127.0.0.1:9465/readyz
+sudo systemctl start obsr-worker@staging.service
+```
+
+Use the same procedure with the names and ports swapped to drain `prod`.
+
+### Host resources
+
+Keep each instance's `build.root_dir` and `cache.dir` separate from each
+other and from all other instances. The examples use the template's
+instance-specific state and cache directories. KVM creates `.vm-disk` and
+`.vm-swap` under each numbered slot directory in `build.root_dir` (for
+example, `/var/lib/obsr-worker-staging/roots/0/.vm-disk` and
+`/var/lib/obsr-worker-prod/roots/0/.vm-disk`). No VM image paths
+need to be configured separately. Both instances share `/dev/kvm`.
+
+`worker.slots` is per instance; the example permits two concurrent builds
+on the host. Budget CPU, memory and disk for the sum of all instances'
+slots (including guest memory, disk and swap per slot), caches and host
+overhead. To control CPU, memory and I/O on a cgroup v2 host, use
+`sudo systemctl edit obsr-worker@staging.service` (or the other instance) and
+set `CPUQuota`, `MemoryMax` or `IOWeight` in a `[Service]` drop-in. The
+template has commented examples; no budgets are enabled by default.
+
+Separate units and directories are not a security boundary: both services
+run as root. They also share `/usr/bin/obsr-worker` and its installed
+version. Coordinate upgrades across both instances; each uses the new
+binary on its next start.
 
 For Kubernetes, see [the chart's worker settings](../helm/obsr/README.md#build-workers).
 
