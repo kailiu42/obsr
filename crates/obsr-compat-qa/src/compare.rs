@@ -438,6 +438,7 @@ mod tests {
     #[test]
     fn workerstatus_requires_source_service_daemons() {
         const CATALOG: &str = include_str!("../known-differences.toml");
+        const STOCK_KIND: &str = include_str!("../known-differences-stock-kind.toml");
         const ORACLE: &[u8] =
             include_bytes!("../recordings/upstream/p1/breaking/011-workers.body.xml");
         const DISPATCH: &str = r#"<daemon type="servicedispatch" state="running" starttime="1"/>"#;
@@ -454,13 +455,14 @@ mod tests {
         let mut left = response(200, "application/xml");
         left.body = Some(ORACLE.to_vec());
 
-        for (case, dispatch, service, i586_state, publisher, expected) in [
+        for (case, dispatch, service, i586_state, publisher, expected, stock_expected) in [
             (
                 "both source service daemons are present",
                 DISPATCH,
                 SERVICE,
                 "running",
                 PUBLISHER,
+                Status::Pass,
                 Status::Pass,
             ),
             (
@@ -470,6 +472,7 @@ mod tests {
                 "running",
                 PUBLISHER,
                 Status::Diff,
+                Status::ExpectedDiff,
             ),
             (
                 "source service runner is missing",
@@ -477,6 +480,25 @@ mod tests {
                 "",
                 "running",
                 PUBLISHER,
+                Status::Diff,
+                Status::ExpectedDiff,
+            ),
+            (
+                "both source-service daemons are absent",
+                "",
+                "",
+                "running",
+                PUBLISHER,
+                Status::Diff,
+                Status::ExpectedDiff,
+            ),
+            (
+                "present source-service runner is not running",
+                DISPATCH,
+                r#"<daemon type="service" state="dead" starttime="1"/>"#,
+                "running",
+                PUBLISHER,
+                Status::Diff,
                 Status::Diff,
             ),
             (
@@ -486,6 +508,7 @@ mod tests {
                 "running",
                 "",
                 Status::Diff,
+                Status::Diff,
             ),
             (
                 "i586 scheduler is still booting",
@@ -493,6 +516,7 @@ mod tests {
                 SERVICE,
                 "booting",
                 PUBLISHER,
+                Status::Diff,
                 Status::Diff,
             ),
         ] {
@@ -531,6 +555,11 @@ mod tests {
                 compare_status(step, &left, &right, CATALOG),
                 expected,
                 "{case}"
+            );
+            assert_eq!(
+                compare_status(step, &left, &right, &format!("{CATALOG}\n{STOCK_KIND}")),
+                stock_expected,
+                "stock kind: {case}"
             );
         }
     }

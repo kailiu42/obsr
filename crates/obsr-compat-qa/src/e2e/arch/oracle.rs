@@ -1143,6 +1143,7 @@ mod tests {
             engine: String::new(),
             osc: PathBuf::new(),
             python_osc: PathBuf::new(),
+            p2_source_url: None,
             client: crate::e2e::obs::client(None)?,
             token: "obsr-evidence-token".into(),
             admin_token: String::new(),

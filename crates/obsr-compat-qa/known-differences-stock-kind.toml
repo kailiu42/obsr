@@ -1,0 +1,17 @@
+# Loaded only by the loopback stock-kind replay profile. Runner-enabled
+# targets must report both live heartbeats.
+[[differences]]
+scenario = "p1/breaking"
+step = "workers"
+kind = "missing-element"
+selector = "//partition/daemon[@type='servicedispatch']"
+reason = "The stock Compatibility kind profile has no source-service runner"
+ref = "OBSR-264 1A"
+
+[[differences]]
+scenario = "p1/breaking"
+step = "workers"
+kind = "missing-element"
+selector = "//partition/daemon[@type='service']"
+reason = "The stock Compatibility kind profile has no source-service runner"
+ref = "OBSR-264 1A"
