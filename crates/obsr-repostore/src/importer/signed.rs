@@ -13,7 +13,7 @@ use obsr_db::sign::{
 use obsr_filestore::layout::RepoLayout;
 use obsr_filestore::{ObjectReader, Volume, VolumePath};
 use obsr_proto::dataplane::validate_result_name;
-use obsr_storage_client::sign::apk::ApkPublicKey;
+use obsr_storage_client::sign::apk::{self, Apk, ApkPublicKey};
 use obsr_storage_client::sign::openpgp::verify_binary_detached;
 use sha2::{Digest as _, Sha256};
 use sqlx::PgTransaction;
@@ -21,7 +21,6 @@ use time::OffsetDateTime;
 use tonic::Code;
 
 use crate::headers::{binary_suffix, lower_hex};
-use crate::signing::apk::{self, Apk};
 
 use super::extract::{
     InvalidResult, basename, binary, catalogued, checked_file, sealed_file, stage_file,

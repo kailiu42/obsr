@@ -28,6 +28,11 @@ const APT_FILES: &[&str] = &[
     "src/package_1.orig.tar.gz.asc",
     "src/package_1-1.debian.tar.xz",
 ];
+const APK_FILES: &[&str] = &[
+    "x86/APKINDEX.tar.gz",
+    "x86/signer@example.invalid-665e90ed.rsa.pub",
+    "x86/package-1-r0.apk",
+];
 
 fn snapshot(fixture: &Fixture, id: i64) -> anyhow::Result<PathBuf> {
     let repo = fixture.dir.path().join("published").join(id.to_string());
@@ -210,9 +215,6 @@ async fn published_indexes_are_json_for_services_and_safe_html_for_visitors() ->
     for tail in [
         "x86_64/project.db",
         "x86_64/package-1-1-any.pkg.tar.zst.sig",
-        "aarch64/APKINDEX.tar.gz",
-        "aarch64/project.rsa.pub",
-        "aarch64/package-1-r0.apk",
     ] {
         let path = tree.join(tail);
         fs::create_dir_all(path.parent().context("tree entry parent")?)?;
@@ -251,10 +253,10 @@ async fn published_indexes_are_json_for_services_and_safe_html_for_visitors() ->
     Ok(())
 }
 
-async fn assert_apt_downloads(fixture: &Fixture, tree: &std::path::Path) -> anyhow::Result<()> {
-    for &tail in APT_FILES {
+async fn assert_format_downloads(fixture: &Fixture, tree: &std::path::Path) -> anyhow::Result<()> {
+    for &tail in APT_FILES.iter().chain(APK_FILES) {
         let entry = tree.join(tail);
-        fs::create_dir_all(entry.parent().context("APT entry parent")?)?;
+        fs::create_dir_all(entry.parent().context("published entry parent")?)?;
         // The HTTP routes serve opaque bytes; distinct payloads catch wrong-file responses.
         fs::write(entry, tail)?;
         for root in [PUBLIC, INTERNAL] {
@@ -335,7 +337,7 @@ async fn published_downloads_enforce_auth_visibility_placement_and_confinement()
             );
         }
     }
-    assert_apt_downloads(&fixture, &tree).await?;
+    assert_format_downloads(&fixture, &tree).await?;
     let in_release = format!("{PUBLIC}/InRelease");
     let before_hiding = anonymous(&fixture, &in_release).await;
     let etag = before_hiding.headers()[header::ETAG].to_str()?;
@@ -371,7 +373,7 @@ async fn published_downloads_enforce_auth_visibility_placement_and_confinement()
             );
         }
     }
-    for &tail in APT_FILES {
+    for &tail in APT_FILES.iter().chain(APK_FILES) {
         let path = format!("{PUBLIC}/{tail}");
         assert_eq!(
             anonymous(&fixture, &path).await.status(),

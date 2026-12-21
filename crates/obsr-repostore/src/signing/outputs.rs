@@ -12,7 +12,7 @@ use obsr_db::sign::{
 use obsr_filestore::layout::RepoLayout;
 use obsr_filestore::{ObjectInfo, Volume, VolumePath};
 use obsr_model::types::Sha256 as ContentHash;
-use obsr_storage_client::sign::apk::ApkPublicKey;
+use obsr_storage_client::sign::apk::{self, ApkPublicKey};
 use obsr_storage_client::sign::openpgp::{Detached, SigParams, verify_binary_detached_with_key};
 use obsr_storage_client::sign::{
     SignClient,
@@ -27,7 +27,6 @@ use tonic::Status;
 use crate::Repostore;
 use crate::headers::lower_hex;
 
-use super::apk;
 use super::breaker::Observation;
 use super::select::{self, ARCH_SIGNATURE_SUFFIX, Artifact, Batch};
 use super::steps::{

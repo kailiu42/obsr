@@ -72,6 +72,21 @@ impl PublishedPath {
             .ok_or(StoreError::InvalidPath)
     }
 
+    /// Directory shared by Alpine packages and APK indexes.
+    ///
+    /// # Errors
+    ///
+    /// Rejects names outside the published artifact directory allowlist.
+    pub fn apk_directory(arch: &Arch) -> Result<&str, StoreError> {
+        let name = match arch.as_str() {
+            "i586" => "x86",
+            name => name,
+        };
+        artifact_directory(PublishedFormat::Apk, name)
+            .then_some(name)
+            .ok_or(StoreError::InvalidPath)
+    }
+
     /// Identifies artifacts eligible for this format without choosing a destination.
     ///
     /// Eligibility is lexical, not proof that the payload, accompanying signature
@@ -154,10 +169,7 @@ impl PublishedPath {
                 })
                 .filter(|arch| *arch != "src"),
             PublishedFormat::Arch => Some(Self::pacman_directory(arch)?),
-            PublishedFormat::Apk => Some(match arch.as_str() {
-                "i586" => "x86",
-                arch => arch,
-            }),
+            PublishedFormat::Apk => Some(Self::apk_directory(arch)?),
         }
         .filter(|arch| artifact_directory(format, arch))
         .ok_or(StoreError::InvalidPath)?;

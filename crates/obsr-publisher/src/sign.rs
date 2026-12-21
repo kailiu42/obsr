@@ -1,20 +1,23 @@
-//! Detached OpenPGP signature and matching repository key (P5).
+//! Repository index signatures and matching public keys.
 
-use std::fs::File;
-use std::io::Write as _;
+use std::fs::{self as sync_fs, File};
+use std::io::{self, BufReader, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use obsr_model::types::ProjectName;
 use obsr_storage_client::sign::{
     SignClient,
+    apk::{ApkPublicKey, read_index_signature},
     openpgp::{verify_armored_detached, verify_binary_detached_with_key},
-    proto::SignatureType,
+    proto::{ApkV2Purpose, SignatureType},
 };
+use sha2::{Digest as _, Sha256};
 use tokio::{fs, sync::Semaphore, task};
 
 // Decoder work must not occupy signer slots, or vice versa.
-static ARCH_SIGNERS: Semaphore = Semaphore::const_new(4);
+static INDEX_SIGNERS: Semaphore = Semaphore::const_new(4);
 
 pub(crate) struct Identity {
     pub(crate) key_id: i64,
@@ -28,7 +31,7 @@ pub(crate) async fn arch(
     indexes: Vec<PathBuf>,
 ) -> Result<Identity> {
     let prepared = {
-        let _permit = ARCH_SIGNERS.acquire().await?;
+        let _permit = INDEX_SIGNERS.acquire().await?;
         signer
             .prepare(project.as_str(), SignatureType::Binary, None)
             .await?
@@ -42,7 +45,7 @@ pub(crate) async fn arch(
         })
         .await??;
         let signature = {
-            let _permit = ARCH_SIGNERS.acquire().await?;
+            let _permit = INDEX_SIGNERS.acquire().await?;
             digest.sign(signer).await?
         };
         task::spawn_blocking(move || -> Result<()> {
@@ -72,6 +75,75 @@ pub(crate) async fn arch(
         key_id: prepared.key_id(),
         fingerprint: prepared.fingerprint().to_owned(),
     })
+}
+
+pub(crate) async fn apk(
+    signer: &SignClient,
+    project: &ProjectName,
+    key: ApkPublicKey,
+    indexes: Vec<PathBuf>,
+) -> Result<Identity> {
+    let prepared = {
+        let _permit = INDEX_SIGNERS.acquire().await?;
+        signer
+            .prepare(project.as_str(), SignatureType::Binary, None)
+            .await?
+    };
+    let key = Arc::new((key.to_pem()?, key));
+    for source in indexes {
+        let (source, digest) = task::spawn_blocking(move || -> Result<_> {
+            let digest = apk_digest(File::open(&source)?)?;
+            Ok((source, digest))
+        })
+        .await??;
+        let signature = {
+            let _permit = INDEX_SIGNERS.acquire().await?;
+            signer
+                .sign_apk_v2_digest(project.as_str(), &prepared, ApkV2Purpose::Index, digest)
+                .await?
+        };
+        let key = Arc::clone(&key);
+        task::spawn_blocking(move || {
+            let (pem, key) = &*key;
+            install_apk_index(&source, key, pem, &signature)
+        })
+        .await??;
+    }
+    Ok(Identity {
+        key_id: prepared.key_id(),
+        fingerprint: prepared.fingerprint().to_owned(),
+    })
+}
+
+fn apk_digest(mut source: impl io::Read) -> io::Result<[u8; 32]> {
+    let mut digest = Sha256::new();
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        let len = source.read(&mut buffer)?;
+        if len == 0 {
+            break;
+        }
+        digest.update(&buffer[..len]);
+    }
+    Ok(digest.finalize().into())
+}
+
+fn install_apk_index(source: &Path, key: &ApkPublicKey, pem: &str, signature: &[u8]) -> Result<()> {
+    let signed = source.with_added_extension("signed");
+    {
+        let mut output = File::create_new(&signed)?;
+        output.write_all(&key.signature_member(signature)?)?;
+        io::copy(&mut File::open(source)?, &mut output)?;
+    }
+    // Authenticate the exact assembled bytes and the embedded name against
+    // the same captured key that authenticated every package in the index.
+    let mut input = BufReader::new(File::open(&signed)?);
+    let signature = read_index_signature(&mut input, key)?;
+    key.verify(&apk_digest(input)?, &signature)?;
+    sync_fs::rename(signed, source)?;
+    let directory = source.parent().context("APK index has no directory")?;
+    File::create_new(directory.join(key.key_name()))?.write_all(pem.as_bytes())?;
+    Ok(())
 }
 
 pub(crate) async fn release(

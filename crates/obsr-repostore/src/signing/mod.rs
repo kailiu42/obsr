@@ -1,6 +1,5 @@
 //! Durable signing claims for a repository shard and attempt-scoped outputs.
 
-pub(crate) mod apk;
 mod breaker;
 mod outputs;
 mod rpm;

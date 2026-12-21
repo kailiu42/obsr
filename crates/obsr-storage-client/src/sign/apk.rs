@@ -1,4 +1,6 @@
-//! APK v2 signing filenames, public-key export, and RSA256 signature members.
+//! APK v2 package inspection, signing identities, and RSA256 signature members.
+
+mod inspect;
 
 use std::io::{self, Write};
 
@@ -14,6 +16,8 @@ use tar::{EntryType, Header};
 use tonic::Status;
 
 use super::openpgp::user_certification;
+
+pub use inspect::{Apk, inspect, inspect_for_index, read_index_signature, skip_index_signature};
 
 const SIGNATURE_PREFIX: &str = ".SIGN.RSA256.";
 const USTAR_NAME_BYTES: usize = 100;

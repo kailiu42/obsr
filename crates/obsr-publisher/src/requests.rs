@@ -4,7 +4,7 @@ use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use obsr_config::components::PublisherSettings;
 use obsr_db::advisory;
 use obsr_db::build;
@@ -320,7 +320,6 @@ impl Publisher {
         let generation = match demand {
             Demand::Publish => Some(PgPublishedRepos.begin(&mut tx, id).await?),
             Demand::Covered => None,
-            Demand::Deferred(format) => bail!("no repository metadata generator for {format:?}"),
         };
         tx.commit().await?;
         Ok(generation)

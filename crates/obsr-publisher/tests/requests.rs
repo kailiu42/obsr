@@ -316,16 +316,22 @@ async fn sweep_retries_policy_only_demand_and_ack_rejects_an_uncovered_policy() 
             .is_empty()
     );
 
-    checkpoint_policy(&f, ["apk", "apk", "apk"], false).await?;
+    checkpoint_policy(&f, ["spec", "rpm", "apk"], false).await?;
     let fence = Some(current.generation);
-    assert!(!covered(&f.publisher, f.id, fence).await?);
+    assert!(!matches!(
+        covered(&f.publisher, f.id, fence).await,
+        Ok(true)
+    ));
+    let error = f
+        .publisher
+        .publish(f.id, fence)
+        .await
+        .expect_err("an incompatible format triple must not fall back to rpm-md");
     assert!(
-        f.publisher.publish(f.id, fence).await.is_err(),
-        "an APK policy must not fall back to rpm-md"
+        format!("{error:#}").contains("incompatible publication format"),
+        "{error:#}"
     );
-    let failed = f.status().await?;
-    assert_eq!(failed.policy_digest, current.policy_digest);
-    assert_eq!(failed.current_snapshot, current.current_snapshot);
+    assert_eq!(f.status().await?, current);
     assert_eq!(f.current()?, current_tree);
     f.close().await;
     Ok(())

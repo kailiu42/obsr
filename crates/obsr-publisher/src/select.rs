@@ -25,11 +25,12 @@ use obsr_model::types::{
     Arch, Attempt, FileName, FlagKind, FlagState, JobId, MultibuildName, PackageCode, PackageName,
     Producer, Prp, Prpa, Sha256,
 };
+use obsr_storage_client::sign::apk::ApkPublicKey;
 use regex::RegexSet;
 use sqlx::{PgConnection, PgTransaction};
 use tokio::task;
 
-use crate::metadata::{Generator, Metadata};
+use crate::metadata::{Metadata, apk};
 use crate::policy::{PolicyKey, PublicationPolicy, RepoFormat};
 use crate::round::RoundInvalidated;
 
@@ -183,7 +184,6 @@ async fn path_repository_id(conn: &mut PgConnection, id: i64, arch: &Arch) -> Re
 pub(crate) enum Demand {
     Covered,
     Publish,
-    Deferred(RepoFormat),
 }
 
 pub(crate) async fn needed(
@@ -208,15 +208,8 @@ pub(crate) async fn needed(
     if !checkpoints.needed(id, &repo.architectures, inputs, published_policy_digest)? {
         return Ok(Demand::Covered);
     }
-    let format = checkpoints
-        .policy
-        .context("missing completion policy")?
-        .format();
-    Ok(if Generator::for_format(format).is_some() {
-        Demand::Publish
-    } else {
-        Demand::Deferred(format)
-    })
+    checkpoints.policy.context("missing completion policy")?;
+    Ok(Demand::Publish)
 }
 
 pub(super) struct LinkedSelection {
@@ -422,9 +415,7 @@ async fn capture_selection(
     // A withdrawal may shrink the sealed tree even while the requested format
     // is unavailable. The new checkpoint fences the round, but cannot supply
     // any files or advance the published generations or policy digest.
-    let withdrawal_only = force_withdrawal
-        || vote.is_none()
-        || Generator::for_format(voted_policy.format()).is_none();
+    let withdrawal_only = force_withdrawal || vote.is_none();
     // Unavailable newer inputs must not hold an older withdrawal hostage.
     // Keep using live permissions, but don't adopt the new policy's
     // selection rules when the underlying publication is not being advanced.
@@ -453,8 +444,8 @@ async fn capture_selection(
     let mut manifest = if withdrawal_only {
         let (_, old) = previous.as_mut().context("missing withdrawal snapshot")?;
         ensure!(
-            Generator::for_format(old.format).is_some() && withdrawals.iter().any(|w| !w.applied),
-            "withdrawal requires a supported sealed snapshot and pending withdrawals"
+            withdrawals.iter().any(|w| !w.applied),
+            "withdrawal requires pending withdrawals"
         );
         let mut manifest = Manifest::new(
             old.format,
@@ -750,7 +741,7 @@ async fn capture_selection(
         &mut tx,
         &repo,
         format,
-        versioned || signed_transfer,
+        versioned || signed_transfer || format == PublishedFormat::Apk,
         (versioned && !withdrawal_only).then_some(policy),
     )
     .await?;
@@ -770,6 +761,7 @@ async fn capture_selection(
         download_url: config.download_url,
         previous_tree,
         arch_packages: BTreeMap::new(),
+        apk: None,
         debian: (format == PublishedFormat::Debian).then(|| crate::debian::Inputs {
             architectures: repo.architectures.clone(),
             groups: Vec::new(),
@@ -817,9 +809,8 @@ async fn signing_keys(
         .transpose()?
         .cloned();
     let requires_verification = match format {
-        PublishedFormat::RpmMd | PublishedFormat::Arch => true,
+        PublishedFormat::RpmMd | PublishedFormat::Arch | PublishedFormat::Apk => true,
         PublishedFormat::Debian => policy.is_none(),
-        PublishedFormat::Apk => false,
     };
     let verification_key = if requires_verification {
         let active = PgSigningKeys
@@ -1199,6 +1190,21 @@ impl Selection {
             .signing_key
             .as_ref()
             .map(|key| key.fingerprint.as_str());
+        if format == PublishedFormat::Apk {
+            let key = ApkPublicKey::from_armored(
+                self.verification_key
+                    .as_deref()
+                    .context("missing APK public key")?,
+                fingerprint.context("missing APK signing key")?,
+            )?;
+            let mut inputs = apk::Inputs::new();
+            for arch in self.manifest.inputs.keys() {
+                inputs
+                    .entry(PublishedPath::apk_directory(arch)?.to_owned())
+                    .or_default();
+            }
+            self.metadata.apk = Some((inputs, key));
+        }
         let previous = || {
             self.previous
                 .as_ref()
@@ -1286,6 +1292,29 @@ impl Selection {
                     .transfer
                     .as_ref()
                     .and_then(|receipt| receipt.signature.as_ref());
+                if let Some((inputs, _)) = &mut self.metadata.apk {
+                    ensure!(
+                        transfer_signature.is_none_or(|s| {
+                            fingerprint.is_some_and(|fp| s.fingerprint.eq_ignore_ascii_case(fp))
+                        }),
+                        "transfer receipt signing key differs from the APK publication key"
+                    );
+                    if first_destination {
+                        let mut sha256 = [0; 32];
+                        hex::decode_to_slice(group.primary.sha256.as_str(), &mut sha256)?;
+                        inputs
+                            .get_mut(PublishedPath::apk_directory(&group.arch)?)
+                            .context("APK package outside captured architectures")?
+                            .push(apk::Package {
+                                path: group.primary.target.as_str().into(),
+                                size: group.primary.size,
+                                sha256,
+                            });
+                    } else {
+                        group.primary.verify(package, &mut buffer)?;
+                    }
+                    continue;
+                }
                 if self.manifest.policy_digest.is_some() || transfer_signature.is_some() {
                     let key = self
                         .verification_key

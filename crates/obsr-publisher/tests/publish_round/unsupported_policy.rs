@@ -19,13 +19,14 @@ use roxmltree::Document;
 use serde_json::json;
 use sha2::Digest as _;
 
+use crate::apk::{UPSTREAM_APK, UPSTREAM_NAME};
 use crate::common::{
     ARM, FIRST, Fixture, PACKAGE, SECOND, X86, publication_checkpoint, verify_metadata, verify_rpm,
 };
 
 const RPM_MD: [&str; 3] = ["spec", "rpm", "rpm-md"];
 const APK: [&str; 3] = ["apk", "apk", "apk"];
-const APK_BYTES: &[u8] = b"unsupported artifact";
+const INCOMPATIBLE: [&str; 3] = ["spec", "rpm", "apk"];
 const FLAVOR: &str = "obsr-repostore-fixture:flavor";
 
 pub(super) async fn update_checkpoint(
@@ -57,9 +58,9 @@ pub(super) async fn set_policy(
     publishing: &[&str],
 ) -> Result<Sha256> {
     let (mut check, mut digest) = publication_checkpoint(f, format).await?;
-    if publishing != [X86, ARM] {
+    if f.architectures().any(|arch| !publishing.contains(&arch)) {
         let policy = &mut check["publication_policy"];
-        for arch in [X86, ARM] {
+        for arch in f.architectures() {
             policy["architectures"][arch]["publish"] = json!(publishing.contains(&arch));
         }
         policy.sort_all_objects();
@@ -77,31 +78,27 @@ pub(super) async fn set_policy(
     Ok(digest)
 }
 
-async fn assert_policy_refused(f: &Fixture, fence: Option<i64>) {
-    f.publisher
+async fn assert_policy_refused(f: &Fixture, fence: Option<i64>, reason: &str) {
+    let error = f
+        .publisher
         .publish(f.id, fence)
         .await
-        .expect_err("unsupported publication demand must not be acknowledged");
+        .expect_err("incompatible publication demand must not be acknowledged");
+    assert!(format!("{error:#}").contains(reason), "{error:#}");
 }
 
 #[tokio::test]
-async fn unsupported_checkpoints_cannot_publish_an_empty_rpm_repo_or_replace_the_last_snapshot()
+async fn incompatible_checkpoints_cannot_publish_an_empty_rpm_repo_or_replace_the_last_snapshot()
 -> Result<()> {
     let f = Fixture::start().await?;
     for arch in [X86, ARM] {
-        f.replace(
-            arch,
-            1,
-            &[("app-1-r0.apk", APK_BYTES)],
-            RepoStateCode::Finished,
-        )
-        .await?;
+        f.replace(arch, 1, &[], RepoStateCode::Finished).await?;
     }
-    set_policy(&f, APK, &[X86, ARM]).await?;
-    assert_policy_refused(&f, None).await;
+    set_policy(&f, INCOMPATIBLE, &[X86, ARM]).await?;
+    assert_policy_refused(&f, None, "incompatible publication format").await;
     assert!(
         f.row().await?.is_none(),
-        "unsupported demand must not Begin"
+        "incompatible demand must not Begin"
     );
     assert!(!f.root().join("current").is_symlink());
     assert!(f.snapshots().await?.is_empty());
@@ -119,8 +116,8 @@ async fn unsupported_checkpoints_cannot_publish_an_empty_rpm_repo_or_replace_the
     for arch in [X86, ARM] {
         f.replace(arch, 3, &[], RepoStateCode::Finished).await?;
     }
-    set_policy(&f, APK, &[X86, ARM]).await?;
-    assert_policy_refused(&f, Some(good.generation)).await;
+    set_policy(&f, INCOMPATIBLE, &[X86, ARM]).await?;
+    assert_policy_refused(&f, Some(good.generation), "incompatible publication format").await;
     assert_eq!(f.status().await?, good);
     assert_eq!(f.current()?, previous);
     assert_eq!(fs::read(previous.join("tree/noarch").join(SECOND))?, rpm);
@@ -150,8 +147,19 @@ async fn disabled_arch_with_historical_apk_policy_does_not_block_same_generation
     assert_eq!(before.policy_digest.as_ref(), Some(&digest));
     assert_eq!(fs::read(previous.join("tree/noarch").join(SECOND))?, rpm2);
 
-    set_policy(&f, APK, &[X86, ARM]).await?;
-    assert_policy_refused(&f, Some(before.generation)).await;
+    let (apk, _) = publication_checkpoint(&f, APK).await?;
+    update_checkpoint(&f, ARM, |state| {
+        let checkpoint = state.lastcheck.as_mut().expect("fixture checkpoint");
+        checkpoint["publication_policy"] = apk["publication_policy"].clone();
+        checkpoint["policy_digest"] = apk["policy_digest"].clone();
+    })
+    .await?;
+    assert_policy_refused(
+        &f,
+        Some(before.generation),
+        "architectures disagree on publication policy",
+    )
+    .await;
     assert_eq!(f.status().await?, before);
     assert_eq!(f.current()?, previous);
 
@@ -314,7 +322,7 @@ async fn package_withdrawal_settles_while_a_new_rpm_is_missing_provenance() -> R
 }
 
 #[tokio::test]
-async fn withdrawals_switch_only_sealed_rpms_without_acknowledging_completed_apk() -> Result<()> {
+async fn withdrawals_switch_only_sealed_rpms_without_acknowledging_unproven_apk() -> Result<()> {
     const FLAVOR_RPM: &str = "obsr-repostore-fixture-flavor-1-1.noarch.rpm";
     let f = Fixture::start().await?;
     f.import_signed(X86, 1).await?;
@@ -358,24 +366,30 @@ async fn withdrawals_switch_only_sealed_rpms_without_acknowledging_completed_apk
         .replace_packages(
             X86,
             3,
-            &[
-                (PACKAGE, &[("app-1-r0.apk", APK_BYTES)]),
-                (FLAVOR, &[("flavor-1-r0.apk", APK_BYTES)]),
-            ],
+            &[(PACKAGE, &[]), (FLAVOR, &[])],
             RepoStateCode::Finished,
         )
         .await?;
     f.replace(
         ARM,
         3,
-        &[("app-1-r0.apk", APK_BYTES)],
+        &[(UPSTREAM_NAME, UPSTREAM_APK)],
         RepoStateCode::Finished,
     )
     .await?;
     set_policy(&f, APK, &[X86, ARM]).await?;
-    assert_policy_refused(&f, Some(before.generation)).await;
-    assert_eq!(f.status().await?, before);
-    assert_eq!(f.current()?, previous);
+    // Leave the competing architecture's APK without an import receipt so
+    // neither package nor architecture withdrawal can satisfy the newer demand.
+    let deleted = sqlx::query(
+        "DELETE FROM binary_provenance p USING binaries b
+         WHERE p.binary_id = b.id AND b.repository_id = $1 AND b.arch = $2 AND b.filename = $3",
+    )
+    .bind(f.id)
+    .bind(ARM)
+    .bind(UPSTREAM_NAME)
+    .execute(f.db().pool())
+    .await?;
+    assert_eq!(deleted.rows_affected(), 1, "remove the APK receipt");
 
     let package: MultibuildName = PACKAGE.parse()?;
     for (settled, scope) in [Some(&package), None].into_iter().enumerate() {
@@ -395,7 +409,10 @@ async fn withdrawals_switch_only_sealed_rpms_without_acknowledging_completed_apk
 
         // The withdrawal switches the served RPM snapshot, but the APK
         // demand is still not covered by that switch.
-        assert_policy_refused(&f, Some(before.generation)).await;
+        f.publisher
+            .publish(f.id, Some(before.generation))
+            .await
+            .expect_err("a sealed RPM withdrawal does not cover the unproven APK");
         let after = f.status().await?;
         assert_eq!(after.state, PublishState::Published);
         assert!(after.generation > before.generation);
@@ -429,15 +446,11 @@ async fn withdrawals_switch_only_sealed_rpms_without_acknowledging_completed_apk
             .collect();
         assert_eq!(searchable.into_iter().collect::<BTreeSet<_>>(), expected);
 
-        let fence = Some(after.generation);
         #[cfg(feature = "testing")]
         assert!(
-            !matches!(covered(&f.publisher, f.id, fence).await, Ok(true)),
+            !covered(&f.publisher, f.id, Some(after.generation)).await?,
             "settling the withdrawal must not cover the APK demand"
         );
-        assert_policy_refused(&f, fence).await;
-        assert_eq!(f.status().await?, after);
-        assert_eq!(f.current()?, current);
         before = after;
         previous = current;
     }
@@ -493,27 +506,22 @@ async fn retry_withdraws_a_signed_rpm_after_the_only_checkpoint_becomes_broken()
         .replace_packages(
             X86,
             3,
-            &[
-                (PACKAGE, &[("app-1-r0.apk", APK_BYTES)]),
-                (FLAVOR, &[("flavor-1-r0.apk", APK_BYTES)]),
-            ],
+            &[(PACKAGE, &[(UPSTREAM_NAME, UPSTREAM_APK)]), (FLAVOR, &[])],
             RepoStateCode::Finished,
         )
         .await?;
     let digest_b = set_policy(&f, APK, &[X86]).await?;
     assert_ne!(digest_a, digest_b);
     let fence = Some(before.generation);
-    let error = publisher
+    publisher
         .publish(f.id, fence)
         .await
-        .expect_err("the Finished APK demand must not be acknowledged");
-    assert!(
-        error
-            .to_string()
-            .contains("no repository metadata generator for Apk"),
-        "expected unsupported APK demand, got {error:#}"
-    );
-    assert_eq!(f.status().await?, before);
+        .expect_err("an APK not signed by the project key must not replace the RPM tree");
+    let failed = f.status().await?;
+    assert_eq!(failed.state, PublishState::Failed);
+    assert_eq!(failed.inputs, before.inputs);
+    assert_eq!(failed.policy_digest, before.policy_digest);
+    assert_eq!(failed.current_snapshot, before.current_snapshot);
     assert_eq!(f.current()?, previous);
 
     // The scheduler leaves Finished without emitting another event or restoring A.

@@ -4,9 +4,10 @@ use std::collections::HashSet;
 use std::io::{self, BufRead, BufReader, Read};
 
 use flate2::bufread::GzDecoder;
-use obsr_storage_client::sign::apk::ApkPublicKey;
 use sha2::{Digest, Sha256};
 use tonic::Status;
+
+use super::ApkPublicKey;
 
 const BLOCK: usize = 512;
 const MAX_SIGNATURE: u64 = 64 * 1024;
@@ -16,13 +17,20 @@ const MAX_TAR_TAIL: usize = 64 * 1024 / BLOCK;
 // apk-tools requires paths and link targets shorter than PATH_MAX - 10.
 const MAX_PATH: usize = 4096 - 11;
 
+/// A structurally validated APK v2 package, before authenticating its signature.
 #[derive(Debug)]
-pub(crate) struct Apk {
-    pub(crate) size: u64,
-    pub(crate) sha256: [u8; 32],
-    pub(crate) control_offset: u64,
-    pub(crate) control_sha256: [u8; 32],
-    pub(crate) data_sha256: [u8; 32],
+#[non_exhaustive]
+pub struct Apk {
+    /// Total compressed package size in bytes.
+    pub size: u64,
+    /// SHA-256 digest of the original package bytes, including the signature member.
+    pub sha256: [u8; 32],
+    /// Byte offset of the compressed control member.
+    pub control_offset: u64,
+    /// SHA-256 digest of the original compressed control member.
+    pub control_sha256: [u8; 32],
+    /// SHA-256 digest of the original compressed data member, matched against `.PKGINFO`.
+    pub data_sha256: [u8; 32],
     signature: Option<Signature>,
 }
 
@@ -33,8 +41,13 @@ struct Signature {
 }
 
 impl Apk {
-    /// Authenticate a final APK; a structurally sound Worker signature is not trusted.
-    pub(crate) fn verify(&self, key: &ApkPublicKey) -> Result<(), Status> {
+    /// Authenticates the package using the expected RSA256 signing key.
+    ///
+    /// # Errors
+    ///
+    /// Returns `FailedPrecondition` without exactly one signature for this key,
+    /// or `DataLoss` if that signature does not verify.
+    pub fn verify(&self, key: &ApkPublicKey) -> Result<(), Status> {
         let signature = self
             .signature
             .as_ref()
@@ -48,34 +61,59 @@ impl Apk {
     }
 
     /// Compare the original compressed control and data members, not their decoded content.
-    pub(crate) fn same_payload(&self, other: &Self) -> bool {
+    #[must_use]
+    pub fn same_payload(&self, other: &Self) -> bool {
         self.control_sha256 == other.control_sha256 && self.data_sha256 == other.data_sha256
     }
 }
 
-/// Validate a v2 package without extracting it, hashing exactly the bytes of each gzip member.
+/// Validates a v2 package without extracting it and hashes its original compressed bytes.
 ///
 /// # Errors
 ///
 /// Format failures are `InvalidData` or `UnexpectedEof`; source I/O errors are unchanged.
-pub(crate) fn inspect<R: Read>(reader: R) -> io::Result<Apk> {
-    let mut input = Compressed {
+pub fn inspect(reader: impl Read) -> io::Result<Apk> {
+    inspect_package(reader, |_| {}, |_| {})
+}
+
+/// Validates a v2 package for indexing and returns the original `.PKGINFO` bytes.
+///
+/// `on_control` receives each byte of the original compressed control gzip member
+/// once, in order, including the gzip header and trailer. It does not receive
+/// signature or data member bytes and may be called before a later validation error.
+/// The returned `.PKGINFO` is limited to 1 MiB.
+///
+/// # Errors
+///
+/// Format failures are `InvalidData` or `UnexpectedEof`; source I/O errors are unchanged.
+pub fn inspect_for_index(
+    reader: impl Read,
+    on_control: impl FnMut(&[u8]),
+) -> io::Result<(Apk, Vec<u8>)> {
+    let mut pkginfo = Vec::new();
+    let apk = inspect_package(reader, on_control, |bytes| pkginfo = bytes)?;
+    Ok((apk, pkginfo))
+}
+
+fn inspect_package(
+    reader: impl Read,
+    on_control: impl FnMut(&[u8]),
+    mut on_pkginfo: impl FnMut(Vec<u8>),
+) -> io::Result<Apk> {
+    let mut input = PackageBytes {
         reader: BufReader::new(reader),
         total: Sha256::new(),
         member: Sha256::new(),
-        hash_member: false,
         size: 0,
-        remaining: 0,
-        source_error: None,
+        section: Section::Signature,
+        on_control,
     };
     let mut signature = None;
-    let count = input.decode(Section::Signature, |entry, tar| {
+    let count = decode(&mut input, Section::Signature, |entry, tar| {
         let Some(algorithm) = signature_algorithm(entry.path) else {
             return Err(invalid("invalid APK signature entry name"));
         };
-        if !entry.regular() || entry.size == 0 || entry.size > MAX_SIGNATURE {
-            return Err(invalid("invalid APK signature entry"));
-        }
+        validate_signature_entry(&entry)?;
         if entry.first && algorithm == b"RSA256" {
             signature = Some(Signature {
                 name: entry.path.to_vec(),
@@ -96,7 +134,8 @@ pub(crate) fn inspect<R: Read>(reader: R) -> io::Result<Apk> {
 
     let mut expected_data = None;
     let mut control_paths = HashSet::<Box<[u8]>>::new();
-    input.decode(Section::Control, |entry, tar| {
+    input.section = Section::Control;
+    decode(&mut input, Section::Control, |entry, tar| {
         if !entry.regular()
             || !entry.path.starts_with(b".")
             || entry.path.contains(&b'/')
@@ -110,7 +149,9 @@ pub(crate) fn inspect<R: Read>(reader: R) -> io::Result<Apk> {
             return Err(invalid("duplicate APK control entry"));
         }
         if entry.path == b".PKGINFO" {
-            expected_data = Some(data_hash(&tar.read_body(entry.size, MAX_PKGINFO)?)?);
+            let pkginfo = tar.read_body(entry.size, MAX_PKGINFO)?;
+            expected_data = Some(data_hash(&pkginfo)?);
+            on_pkginfo(pkginfo);
         } else {
             tar.skip_body(entry.size)?;
         }
@@ -119,7 +160,8 @@ pub(crate) fn inspect<R: Read>(reader: R) -> io::Result<Apk> {
     let control_sha256 = input.member.finalize_reset().into();
     let expected_data = expected_data.ok_or_else(|| invalid("missing APK .PKGINFO"))?;
 
-    input.decode(Section::Data, |entry, tar| {
+    input.section = Section::Data;
+    decode(&mut input, Section::Data, |entry, tar| {
         if is_reserved(entry.path) {
             return Err(invalid("APK control or signature entry in data member"));
         }
@@ -143,6 +185,64 @@ pub(crate) fn inspect<R: Read>(reader: R) -> io::Result<Apk> {
         data_sha256,
         signature,
     })
+}
+
+/// Reads the single RSA256 signature from an APK v2 index's first gzip member.
+///
+/// Checks the entry name against `key` and leaves the following compressed index
+/// body unread. The caller must verify the returned signature against that body.
+///
+/// # Errors
+///
+/// Returns an error for a malformed or oversized signature member, a missing or
+/// unexpected signature entry, or a read failure.
+pub fn read_index_signature(reader: &mut impl BufRead, key: &ApkPublicKey) -> io::Result<Vec<u8>> {
+    let mut signature = Vec::new();
+    index_signature(reader, Some((key.signature_name(), &mut signature)))?;
+    Ok(signature)
+}
+
+/// Skips one bounded RSA256 signature member, leaving the compressed index body unread.
+///
+/// This checks structure only. It does not authenticate the index or its signing identity.
+///
+/// # Errors
+///
+/// Returns an error for a malformed or oversized signature member, a missing or
+/// non-RSA256 signature entry, or a read failure.
+pub fn skip_index_signature(reader: &mut impl BufRead) -> io::Result<()> {
+    index_signature(reader, None)
+}
+
+fn index_signature(
+    reader: &mut impl BufRead,
+    mut capture: Option<(&str, &mut Vec<u8>)>,
+) -> io::Result<()> {
+    let count = decode(reader, Section::Signature, |entry, tar| {
+        if !entry.first || signature_algorithm(entry.path) != Some(b"RSA256") {
+            return Err(invalid("expected one APK index RSA256 signature entry"));
+        }
+        validate_signature_entry(&entry)?;
+        if let Some((name, signature)) = capture.as_mut() {
+            if entry.path != name.as_bytes() {
+                return Err(invalid("unexpected APK index RSA256 signature name"));
+            }
+            tar.read_body_into(entry.size, MAX_SIGNATURE, signature)
+        } else {
+            tar.skip_body(entry.size)
+        }
+    })?;
+    if count == 0 {
+        return Err(invalid("missing APK index RSA256 signature entry"));
+    }
+    Ok(())
+}
+
+fn validate_signature_entry(entry: &Entry<'_>) -> io::Result<()> {
+    if !entry.regular() || entry.size == 0 || entry.size > MAX_SIGNATURE {
+        return Err(invalid("invalid APK signature entry"));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -170,55 +270,93 @@ impl Section {
     }
 }
 
-struct Compressed<R> {
+struct PackageBytes<R, F> {
     reader: BufReader<R>,
     total: Sha256,
     member: Sha256,
-    hash_member: bool,
     size: u64,
+    section: Section,
+    on_control: F,
+}
+
+impl<R: Read, F: FnMut(&[u8])> Read for PackageBytes<R, F> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        read_buffered(self, out)
+    }
+}
+
+impl<R: Read, F: FnMut(&[u8])> BufRead for PackageBytes<R, F> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        self.reader.fill_buf()
+    }
+
+    fn consume(&mut self, size: usize) {
+        // Observe only bytes consumed by this decoder, not read-ahead into the next member.
+        let bytes = &self.reader.buffer()[..size];
+        self.total.update(bytes);
+        if self.section != Section::Signature {
+            self.member.update(bytes);
+        }
+        if self.section == Section::Control && !bytes.is_empty() {
+            (self.on_control)(bytes);
+        }
+        self.reader.consume(size);
+        self.size += size as u64;
+    }
+}
+
+struct Compressed<R> {
+    reader: R,
     remaining: u64,
     source_error: Option<io::Error>,
 }
 
-impl<R: Read> Compressed<R> {
-    fn decode(
-        &mut self,
-        section: Section,
-        visit: impl FnMut(Entry<'_>, &mut Tar<GzDecoder<&mut Self>>) -> io::Result<()>,
-    ) -> io::Result<usize> {
-        // Give incompressible streams room for DEFLATE framing while also bounding
-        // work before the decoder produces any output (e.g. empty DEFLATE blocks).
-        self.remaining = section.limit() + section.limit() / 16;
-        self.hash_member = section != Section::Signature;
-        let result = Tar::new(GzDecoder::new(&mut *self), section.limit()).entries(section, visit);
-        result.map_err(|error| {
-            self.source_error.take().unwrap_or_else(|| {
-                // flate2 reports malformed headers, DEFLATE and gzip trailers as
-                // InvalidInput. Keep physical InvalidInput errors distinct too.
-                if error.kind() == io::ErrorKind::InvalidInput {
-                    io::Error::new(io::ErrorKind::InvalidData, error)
-                } else {
-                    error
-                }
-            })
+type MemberTar<'a, R> = Tar<GzDecoder<&'a mut Compressed<R>>>;
+
+fn decode<R: BufRead>(
+    reader: R,
+    section: Section,
+    visit: impl FnMut(Entry<'_>, &mut MemberTar<'_, R>) -> io::Result<()>,
+) -> io::Result<usize> {
+    let limit = section.limit();
+    let mut compressed = Compressed {
+        reader,
+        // Leave room for DEFLATE framing, but bound work before any output as well.
+        remaining: limit + limit / 16,
+        source_error: None,
+    };
+    let result = Tar::new(GzDecoder::new(&mut compressed), limit).entries(section, visit);
+    result.map_err(|error| {
+        compressed.source_error.unwrap_or_else(|| {
+            // flate2 reports malformed gzip as InvalidInput. Keep physical
+            // InvalidInput errors distinct.
+            if error.kind() == io::ErrorKind::InvalidInput {
+                io::Error::new(io::ErrorKind::InvalidData, error)
+            } else {
+                error
+            }
         })
-    }
+    })
 }
 
-impl<R: Read> Read for Compressed<R> {
+fn read_buffered(reader: &mut impl BufRead, out: &mut [u8]) -> io::Result<usize> {
+    if out.is_empty() {
+        return Ok(0);
+    }
+    let buf = reader.fill_buf()?;
+    let size = buf.len().min(out.len());
+    out[..size].copy_from_slice(&buf[..size]);
+    reader.consume(size);
+    Ok(size)
+}
+
+impl<R: BufRead> Read for Compressed<R> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        if out.is_empty() {
-            return Ok(0);
-        }
-        let buf = self.fill_buf()?;
-        let size = buf.len().min(out.len());
-        out[..size].copy_from_slice(&buf[..size]);
-        self.consume(size);
-        Ok(size)
+        read_buffered(self, out)
     }
 }
 
-impl<R: Read> BufRead for Compressed<R> {
+impl<R: BufRead> BufRead for Compressed<R> {
     fn fill_buf(&mut self) -> io::Result<&[u8]> {
         if self.remaining == 0 {
             return Err(invalid("compressed APK member exceeds size limit"));
@@ -235,14 +373,7 @@ impl<R: Read> BufRead for Compressed<R> {
     }
 
     fn consume(&mut self, size: usize) {
-        // Hash only input consumed by this decoder, not read-ahead into the next gzip member.
-        let bytes = &self.reader.buffer()[..size];
-        self.total.update(bytes);
-        if self.hash_member {
-            self.member.update(bytes);
-        }
         self.reader.consume(size);
-        self.size += size as u64;
         self.remaining -= size as u64;
     }
 }
@@ -643,8 +774,16 @@ fn data_hash(pkginfo: &[u8]) -> io::Result<[u8; 32]> {
                 return Err(invalid("duplicate APK datahash"));
             }
             let mut hash = [0; 32];
-            hex::decode_to_slice(&line[separator + 3..], &mut hash)
-                .map_err(|_| invalid("invalid APK datahash"))?;
+            let encoded = &line[separator + 3..];
+            let bad_hash = || invalid("invalid APK datahash");
+            if encoded.len() != 2 * hash.len() {
+                return Err(bad_hash());
+            }
+            for (byte, &[high, low]) in hash.iter_mut().zip(encoded.as_chunks::<2>().0) {
+                let high = char::from(high).to_digit(16).ok_or_else(bad_hash)?;
+                let low = char::from(low).to_digit(16).ok_or_else(bad_hash)?;
+                *byte = ((high << 4) | low) as u8;
+            }
             digest = Some(hash);
         }
     }
@@ -657,12 +796,21 @@ fn invalid(message: &'static str) -> io::Error {
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
     use std::io::Write;
 
     use flate2::Compression;
     use flate2::write::GzEncoder;
 
     use super::*;
+
+    fn hex(bytes: &[u8]) -> String {
+        let mut encoded = String::with_capacity(2 * bytes.len());
+        for byte in bytes {
+            write!(encoded, "{byte:02x}").unwrap();
+        }
+        encoded
+    }
 
     fn gzip(tar: &[u8]) -> Vec<u8> {
         let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
@@ -721,7 +869,7 @@ mod tests {
             <[u8; 32]>::from(digest.finalize())
         };
         data.seek(SeekFrom::Start(0))?;
-        let info = format!("pkgname = large\ndatahash = {}\n", hex::encode(digest));
+        let info = format!("pkgname = large\ndatahash = {}\n", hex(&digest));
         let prefix = archive(&signature(), &file(".PKGINFO", info.as_bytes()), &[]);
         let input = prefix.as_slice().chain(data);
         let apk = inspect(input)?;
@@ -748,7 +896,7 @@ mod tests {
     fn pkginfo(data_member: &[u8]) -> String {
         format!(
             "# Generated by test\npkgname = test\npkgver = 1.0-r0\ndatahash = {}\n",
-            hex::encode(Sha256::digest(data_member))
+            hex(&Sha256::digest(data_member))
         )
     }
 
@@ -778,17 +926,17 @@ mod tests {
 
     #[test]
     fn reads_an_alpine_repository_apk() {
-        let bytes = include_bytes!("../../tests/data/alpine-keys-2.5-r0.apk");
+        let bytes = include_bytes!("../../../../obsr-repostore/tests/data/alpine-keys-2.5-r0.apk");
         let apk = inspect(bytes.as_slice()).unwrap();
         assert_eq!(apk.size, bytes.len() as u64);
         assert_eq!(apk.sha256, <[u8; 32]>::from(Sha256::digest(bytes)));
         assert_eq!(apk.control_offset, 721);
         assert_eq!(
-            hex::encode(apk.control_sha256),
+            hex(&apk.control_sha256),
             "7ec00f6261bc6f8ee02e40ddd849cfaf2a86fb813d26fb288c61f0205046ad91"
         );
         assert_eq!(
-            hex::encode(apk.data_sha256),
+            hex(&apk.data_sha256),
             "c72f1654a3503e252d02681b55c7074c6620310333523d8830ec3edb199e5327"
         );
     }
@@ -819,6 +967,73 @@ mod tests {
         let mut recompressed = bytes;
         recompressed[apk.control_offset as usize + 4] = 1;
         assert!(!apk.same_payload(&inspect(recompressed.as_slice()).unwrap()));
+    }
+
+    #[test]
+    fn indexes_only_original_control_bytes_and_keeps_pkginfo_verbatim() {
+        struct Chunked<'a>(&'a [u8]);
+
+        impl Read for Chunked<'_> {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                let len = out.len().min(7);
+                self.0.read(&mut out[..len])
+            }
+        }
+
+        let data = gzip(&end_tar(file("usr/bin/test", b"test")));
+        let metadata = pkginfo(&data);
+        let mut control_tar = file(".trigger", b"script");
+        control_tar.extend_from_slice(&file(".PKGINFO", metadata.as_bytes()));
+        let mut control_member = gzip(&control_tar);
+        control_member[4..8].copy_from_slice(&42_u32.to_le_bytes());
+        let package = [&gzip(&signature())[..], &control_member, &data].concat();
+
+        for chunked in [false, true] {
+            let mut seen = Vec::new();
+            let (apk, info) = if chunked {
+                inspect_for_index(Chunked(&package), |bytes| seen.extend_from_slice(bytes))
+            } else {
+                inspect_for_index(package.as_slice(), |bytes| seen.extend_from_slice(bytes))
+            }
+            .unwrap();
+            assert_eq!(seen, control_member);
+            assert_eq!(info, metadata.as_bytes());
+            assert!(apk.same_payload(&inspect(package.as_slice()).unwrap()));
+        }
+    }
+
+    #[test]
+    fn reads_exactly_one_expected_index_signature_member() {
+        let name = ".SIGN.RSA256.expected.rsa.pub";
+        let raw_signature = b"signature bytes".as_slice();
+        let member = file(name, raw_signature);
+        let body = gzip(&end_tar(file("APKINDEX", b"index contents")));
+        let bytes = [&gzip(&member)[..], &body].concat();
+
+        let mut input = BufReader::new(bytes.as_slice());
+        let mut captured = Vec::new();
+        index_signature(&mut input, Some((name, &mut captured))).unwrap();
+        assert_eq!(captured.as_slice(), raw_signature);
+        assert_eq!(input.fill_buf().unwrap(), body.as_slice());
+
+        let mut input = bytes.as_slice();
+        skip_index_signature(&mut input).unwrap();
+        assert_eq!(input, body.as_slice());
+
+        let wrong_name = ".SIGN.RSA256.other.rsa.pub";
+        let error =
+            index_signature(&mut bytes.as_slice(), Some((wrong_name, &mut captured))).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+
+        for invalid in [
+            gzip(&[]),
+            gzip(&[&member[..], &member].concat()),
+            gzip(&signature()),
+            gzip(&file(name, &vec![1; MAX_SIGNATURE as usize + 1])),
+        ] {
+            let error = skip_index_signature(&mut invalid.as_slice()).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        }
     }
 
     #[test]
