@@ -145,7 +145,7 @@ function DialogDescription({
     <DialogPrimitive.Description
       data-slot="dialog-description"
       className={mergeClassName(
-        "tw:m-0 tw:text-sm tw:text-muted-foreground tw:*:[a]:underline tw:*:[a]:underline-offset-3 tw:*:[a]:hover:text-foreground",
+        "tw:m-0 tw:text-sm tw:text-muted-foreground",
         className,
       )}
       {...props}

@@ -1,10 +1,16 @@
-import type { Page } from "@playwright/test";
+import type { Locator, Page } from "@playwright/test";
 import type { Schema } from "../src/api/client";
-import { project } from "../src/test/fixtures/p1";
+import { authenticated } from "../src/test/fixtures";
+import { matrix, project } from "../src/test/fixtures/p1";
 import { admin, configuration, workers } from "./support/adminFixtures";
 import { expectHighlight } from "./support/editor";
 import { expect, test } from "./support/mockApi";
-import { auditVisual, pinTheme, visualCases } from "./support/visual";
+import {
+  auditVisual,
+  computedColors,
+  pinTheme,
+  visualCases,
+} from "./support/visual";
 
 const projectApi = "/ui-api/v1/projects/Factory";
 const packageApi = `${projectApi}/packages/hello`;
@@ -13,6 +19,14 @@ const artifacts = [
   { filename: "hello-1.0-1.x86_64.rpm", size: 13984, mtime: 1790000000 },
   { filename: "hello-1.0-1.x86_64.rpm.sig", size: 566, mtime: 1790000000 },
 ] as const satisfies readonly Schema["BuildBinary"][];
+
+const configurationTabs = [
+  ["Site identity", "configuration-identity", "Site title"],
+  ["Access & projects", "configuration-access", "Allow anonymous access"],
+  ["Build & cleanup", "configuration-build", "Cleanup after (days)"],
+  ["Services & network", "configuration-services", "Download URL"],
+  ["Account policy", "configuration-account", "Read only"],
+] as const;
 
 async function mockManagement(page: Page) {
   await page.route("/ui-api/v1/session", (route) =>
@@ -86,6 +100,20 @@ async function mockManagement(page: Page) {
   );
 }
 
+async function expectBodyLink(
+  link: Locator,
+  elsewhere: Locator,
+  color: string,
+) {
+  await expect(link).toHaveCSS("color", color);
+  await expect(link).toHaveCSS("text-decoration-line", "none");
+  await link.hover();
+  await expect(link).toHaveCSS("color", color);
+  await expect(link).toHaveCSS("text-decoration-line", "underline");
+  await elsewhere.hover();
+  await expect(link).toHaveCSS("text-decoration-line", "none");
+}
+
 for (const visual of visualCases) {
   test.describe(visual.name, () => {
     test.use(visual.options);
@@ -93,6 +121,87 @@ for (const visual of visualCases) {
       await pinTheme(page, visual.theme);
       await mockManagement(page);
     });
+
+    if (visual.options.viewport.width === 1280) {
+      test("body links underline only on hover without restyling navigation or build badges", async ({
+        page,
+      }) => {
+        await page.goto("/project/show/Factory");
+        const root = page.locator("html");
+        await expect(root).toHaveCSS("color-scheme", visual.theme);
+        const { linkColor, foreground, active, activeText, muted } =
+          await computedColors(page, {
+            linkColor: "--link-foreground",
+            foreground: "--foreground",
+            active: "--status-active",
+            activeText: "--status-active-text",
+            muted: "--muted-text",
+          });
+        const brand = page
+          .getByRole("navigation", { name: "Site" })
+          .getByRole("link", { name: "OBSR", exact: true });
+        await expect(brand).toHaveCSS("color", foreground);
+        await expect(brand).toHaveCSS("text-decoration-line", "none");
+        await expectBodyLink(
+          page.getByRole("link", { name: "hello", exact: true }),
+          brand,
+          linkColor,
+        );
+        await expect(brand).toHaveCSS("text-decoration-line", "none");
+
+        await page.route(`${projectApi}/results?*`, (route) =>
+          route.fulfill({
+            json: {
+              ...matrix,
+              rows: [
+                {
+                  ...matrix.rows[0]!,
+                  codes: ["building", null, "succeeded", "succeeded"],
+                },
+              ],
+            },
+          }),
+        );
+        await page.goto("/project/monitor/Factory");
+        const results = page.getByRole("table", { name: "Build results" });
+        await expectBodyLink(
+          results.getByRole("link", {
+            name: "Binaries: hello standard x86_64",
+            exact: true,
+          }),
+          brand,
+          linkColor,
+        );
+        const log = results.getByRole("link", {
+          name: "building: hello standard x86_64 build log",
+          exact: true,
+        });
+        const badge = log.getByText("building", { exact: true });
+        await expect(log).toHaveCSS("text-decoration-line", "none");
+        await expect(badge).toHaveCSS("color", activeText);
+        await expect(badge).toHaveCSS("background-color", active);
+        await log.hover();
+        await expect(log).toHaveCSS("text-decoration-line", "none");
+        await expect(badge).toHaveCSS("text-decoration-line", "none");
+        await expect(badge).toHaveCSS("color", activeText);
+        await expect(badge).toHaveCSS("border-top-color", activeText);
+        const unavailable = results.getByRole("cell").filter({
+          hasText: "No result",
+        });
+        await expect(unavailable.getByRole("link")).toHaveCount(0);
+        const noResult = unavailable.getByText("No result", { exact: true });
+        await noResult.hover();
+        await expect(noResult).toHaveCSS("color", muted);
+        await expect(noResult).toHaveCSS("text-decoration-line", "none");
+
+        await page.goto("/admin/workers");
+        await expectBodyLink(
+          page.getByRole("link", { name: "Factory / widgets:debug" }),
+          brand,
+          linkColor,
+        );
+      });
+    }
 
     for (const [path, label, name, tokens] of [
       [
@@ -197,21 +306,39 @@ for (const visual of visualCases) {
       });
     });
 
-    test("site configuration and admin menu", async ({ page }, info) => {
-      await page.goto("/admin/configuration");
-      await expect(
-        page.getByRole("textbox", { name: "Site title" }),
-      ).toHaveValue(configuration.title);
-      await auditVisual(page, info, visual, "site-configuration");
-
-      await page.getByRole("button", { name: "Site Admin" }).press("Enter");
-      await expect(
-        page.getByRole("menuitem", { name: "Worker Monitor", exact: true }),
-      ).toBeVisible();
-      await auditVisual(page, info, visual, "site-admin-menu", {
-        fullPage: false,
+    for (const [name, surface, content] of configurationTabs) {
+      test(`site configuration: ${name}`, async ({ page }, info) => {
+        await page.goto("/admin/configuration");
+        const tab = page.getByRole("tab", { name, exact: true });
+        await tab.click();
+        await expect(tab).toHaveAttribute("aria-selected", "true");
+        const panel = page.getByRole("tabpanel", { name, exact: true });
+        await expect(panel.getByText(content)).toBeVisible();
+        await auditVisual(page, info, visual, surface);
       });
-    });
+    }
+
+    for (const [trigger, surface, link] of [
+      ["Site Admin", "site-admin-menu", "Worker Monitor"],
+      [authenticated.user.login, "user-menu", "Your Home Project"],
+    ] as const) {
+      test(`expanded ${surface}`, async ({ page }, info) => {
+        await page.goto("/admin/configuration");
+        await expect(
+          page.getByRole("textbox", { name: "Site title" }),
+        ).toHaveValue(configuration.title);
+        await page
+          .getByRole("banner")
+          .getByRole("button", { name: trigger, exact: true })
+          .press("Enter");
+        await expect(
+          page
+            .getByRole("menu")
+            .getByRole("menuitem", { name: link, exact: true }),
+        ).toBeVisible();
+        await auditVisual(page, info, visual, surface, { fullPage: false });
+      });
+    }
 
     test("worker monitor", async ({ page }, info) => {
       await page.goto("/admin/workers");

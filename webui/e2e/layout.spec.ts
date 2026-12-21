@@ -1,7 +1,9 @@
 import { AxeBuilder } from "@axe-core/playwright";
 import { expect, test } from "@playwright/test";
 import { anonymous, authenticated } from "../src/test/fixtures";
+import { admin } from "./support/adminFixtures";
 import { mockProjects } from "./support/mockApi";
+import { computedColors, pinTheme } from "./support/visual";
 
 declare global {
   interface Window {
@@ -169,6 +171,66 @@ test("keeps both admin and account menus keyboard accessible at 320px", async ({
     ratio: 1,
   });
 });
+
+for (const theme of ["light", "dark"] as const) {
+  test(`uses menu colors without underlining any menu links in ${theme} mode`, async ({
+    page,
+  }) => {
+    await pinTheme(page, theme);
+    await page.route("/ui-api/v1/session", (route) =>
+      route.fulfill({ json: admin }),
+    );
+    await page.goto("/");
+    const root = page.locator("html");
+    await expect(root).toHaveCSS("color-scheme", theme);
+    const { normal, highlighted, highlightBackground } = await computedColors(
+      page,
+      {
+        normal: "--popover-foreground",
+        highlighted: "--accent-foreground",
+        highlightBackground: "--accent",
+      },
+    );
+    const header = page.getByRole("banner");
+    for (const [triggerName, linkNames, otherItem] of [
+      [
+        "Site Admin",
+        ["Site Configuration", "Worker Monitor"],
+        "Worker Monitor",
+      ],
+      [authenticated.user.login, ["Your Home Project"], "Log Out"],
+    ] as const) {
+      const trigger = header.getByRole("button", {
+        name: triggerName,
+        exact: true,
+      });
+      await trigger.click();
+      const menu = page.getByRole("menu");
+      await expect(menu.locator("a[href]")).toHaveCount(linkNames.length);
+      for (const name of linkNames) {
+        const link = menu.getByRole("menuitem", { name, exact: true });
+        // Move the highlight to another item so the link is neither hovered
+        // nor the keyboard active item when checking its resting colors.
+        await menu
+          .getByRole("menuitem", {
+            name: name === otherItem ? linkNames[0] : otherItem,
+            exact: true,
+          })
+          .hover();
+        await expect(link).toHaveCSS("text-decoration-line", "none");
+        await expect(link).toHaveCSS("color", normal);
+        await expect(link).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+
+        await link.hover();
+        await expect(link).toHaveCSS("text-decoration-line", "none");
+        await expect(link).toHaveCSS("color", highlighted);
+        await expect(link).toHaveCSS("background-color", highlightBackground);
+      }
+      await page.keyboard.press("Escape");
+      await expect(menu).toBeHidden();
+    }
+  });
+}
 
 test("renders a not-found page when an unknown URL is opened directly", async ({
   page,

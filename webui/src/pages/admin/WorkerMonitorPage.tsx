@@ -344,7 +344,7 @@ function Jobs({ jobs }: { jobs: Snapshot["building_jobs"] }) {
             <>
               <TableCell className={identifier}>
                 <Link
-                  className="tw:text-foreground! tw:underline tw:underline-offset-4"
+                  className="body-link"
                   to="/package/show/$project/$package"
                   params={{
                     project: target.project,

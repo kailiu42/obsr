@@ -142,7 +142,7 @@ function AlertDialogDescription({
     <AlertDialogPrimitive.Description
       data-slot="alert-dialog-description"
       className={mergeClassName(
-        "tw:m-0 tw:text-sm tw:text-balance tw:text-muted-foreground tw:md:text-pretty tw:*:[a]:underline tw:*:[a]:underline-offset-3 tw:*:[a]:hover:text-foreground",
+        "tw:m-0 tw:text-sm tw:text-balance tw:text-muted-foreground tw:md:text-pretty",
         className,
       )}
       {...props}

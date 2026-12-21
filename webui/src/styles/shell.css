@@ -40,6 +40,7 @@ body {
     / minmax(0, 1fr);
 }
 
+:where(.body-link):focus-visible,
 :where(.app-shell, .core-dialog)
   :where(
     a[href],
@@ -52,6 +53,18 @@ body {
   ):focus-visible {
   outline: 2px solid var(--focus-color);
   outline-offset: 2px;
+}
+
+.body-link {
+  color: var(--link-foreground);
+  text-decoration: none;
+  text-underline-offset: 0.2em;
+}
+
+@media (hover: hover) {
+  .body-link:hover {
+    text-decoration-line: underline;
+  }
 }
 
 #content:focus-visible {
@@ -67,6 +80,7 @@ body {
   padding: 0.5rem 0.75rem;
   background: var(--primary);
   color: var(--primary-foreground);
+  text-decoration: none;
 }
 
 .shell-skip:not(:focus) {
@@ -114,6 +128,10 @@ body {
   text-decoration: none;
   font-weight: 750;
   letter-spacing: -0.04em;
+}
+
+.shell-brand:hover {
+  color: var(--link-foreground);
 }
 
 .shell-brand-mark {
@@ -213,8 +231,6 @@ body {
 
 .shell-places a[aria-current="page"] {
   font-weight: 650;
-  text-decoration: underline;
-  text-underline-offset: 0.2em;
 }
 
 .shell-place-highlight {
@@ -290,7 +306,11 @@ body {
 
 .shell-breadcrumbs a {
   color: inherit;
-  text-underline-offset: 0.18em;
+  text-decoration: none;
+}
+
+.shell-breadcrumbs a:hover {
+  color: var(--foreground);
 }
 
 .shell-breadcrumbs [aria-current="page"] {
@@ -367,19 +387,24 @@ body {
   margin-block-start: 0.125rem;
 }
 
-.shell-flash :is(a, button) {
+.shell-flash .body-link {
   color: inherit;
-  text-decoration: underline;
-  text-underline-offset: 0.15em;
   font-weight: 650;
 }
 
 .shell-flash button {
-  background: none;
-  border: 0;
-  padding: 0;
+  background: transparent;
+  color: inherit;
+  border: 1px solid currentColor;
+  border-radius: calc(var(--radius) * 0.6);
+  padding-inline: 0.375rem;
   font: inherit;
+  font-weight: 650;
   cursor: pointer;
+}
+
+.shell-flash button:hover {
+  background: color-mix(in oklab, currentColor 10%, transparent);
 }
 
 .shell-footer-links {
@@ -400,8 +425,12 @@ body {
   display: inline-flex;
   align-items: center;
   min-block-size: var(--target-size);
-  color: inherit;
-  text-underline-offset: 0.15em;
+  color: var(--muted-text);
+  text-decoration: none;
+}
+
+.shell-footer-links a:hover {
+  color: var(--foreground);
 }
 
 @media (max-width: 26rem) {

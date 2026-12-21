@@ -18,8 +18,8 @@ const badgeVariants = cva(
         outline:
           "tw:border-border tw:text-foreground tw:[a]:hover:bg-muted tw:[a]:hover:text-muted-foreground",
         ghost:
-          "tw:hover:bg-muted tw:hover:text-muted-foreground tw:dark:hover:bg-muted/50",
-        link: "tw:text-primary tw:underline-offset-4 tw:hover:underline",
+          "tw:[a]:hover:bg-muted tw:[a]:hover:text-muted-foreground tw:dark:[a]:hover:bg-muted/50",
+        link: "tw:text-link-foreground tw:[a]:hover:bg-accent tw:[a]:hover:text-accent-foreground",
       },
     },
     defaultVariants: {

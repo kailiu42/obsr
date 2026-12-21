@@ -23,11 +23,19 @@ export type ConfigurationField = { label: string } & (
 );
 
 export const configurationGroups: readonly {
-  title: string;
+  id:
+    | "site-identity"
+    | "access-projects"
+    | "build-cleanup"
+    | "services-network"
+    | "account-policy";
+  label: string;
+  title?: string;
   fields: readonly ConfigurationField[];
 }[] = [
   {
-    title: "Site identity",
+    id: "site-identity",
+    label: "Site identity",
     fields: [
       { name: "name", label: "Instance name", kind: "text" },
       { name: "title", label: "Site title", kind: "text" },
@@ -55,6 +63,8 @@ export const configurationGroups: readonly {
     ],
   },
   {
+    id: "access-projects",
+    label: "Access & projects",
     title: "Access and project policy",
     fields: [
       { name: "anonymous", label: "Allow anonymous access", kind: "checkbox" },
@@ -93,6 +103,8 @@ export const configurationGroups: readonly {
     ],
   },
   {
+    id: "build-cleanup",
+    label: "Build & cleanup",
     title: "Builds and cleanup",
     fields: [
       {
@@ -125,6 +137,8 @@ export const configurationGroups: readonly {
     ],
   },
   {
+    id: "services-network",
+    label: "Services & network",
     title: "Services and network",
     fields: [
       { name: "obs_url", label: "OBS URL", kind: "text", nullable: true },
@@ -166,6 +180,11 @@ export const configurationGroups: readonly {
         nullable: true,
       },
     ],
+  },
+  {
+    id: "account-policy",
+    label: "Account policy",
+    fields: [],
   },
 ];
 

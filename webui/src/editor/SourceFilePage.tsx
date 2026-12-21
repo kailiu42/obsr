@@ -177,7 +177,7 @@ function FileViewer({
         <h2 className="source-filename">{filename}</h2>
         <div className="core-toolbar">
           <Link
-            className="core-link source-back"
+            className="body-link source-back"
             to={overview}
             params={params}
             search={{ rev: historical ? selectedRev : undefined }}

@@ -35,13 +35,13 @@
   transition: none;
 }
 
-.build-status-link .build-status-chip {
-  text-decoration: underline;
-  text-underline-offset: 0.17em;
+.build-status-link {
+  color: inherit;
+  text-decoration: none;
 }
 
 .build-status-link:hover .build-status-chip {
-  text-decoration-thickness: 2px;
+  border-color: currentColor;
 }
 
 .core-monitor .build-results-heading,
@@ -156,9 +156,11 @@
   min-block-size: var(--target-size);
   align-content: center;
   color: var(--foreground);
-  text-decoration: underline;
-  text-underline-offset: 0.17em;
   cursor: pointer;
+}
+
+.core-monitor .monitor-key > summary:hover {
+  color: var(--link-foreground);
 }
 
 .core-monitor .monitor-key dl {

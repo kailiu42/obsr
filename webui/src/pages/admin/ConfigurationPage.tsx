@@ -12,6 +12,12 @@ import { Button } from "../../components/ui/button";
 import { Card, CardContent } from "../../components/ui/card";
 import { Checkbox } from "../../components/ui/checkbox";
 import { Input } from "../../components/ui/input";
+import {
+  Tabs,
+  TabsContent,
+  TabsList,
+  TabsTrigger,
+} from "../../components/ui/tabs";
 import { Textarea } from "../../components/ui/textarea";
 import {
   adminAccessDenied,
@@ -25,6 +31,26 @@ import {
   configurationPatch,
 } from "./configurationFields";
 
+type ConfigurationGroupId = (typeof configurationGroups)[number]["id"];
+
+type InvalidSetting = {
+  control: HTMLInputElement | HTMLTextAreaElement;
+  group: string;
+  name: ConfigurationField["name"];
+  label: string;
+  reason: string;
+};
+
+function revealTab(scroller: HTMLDivElement | null, tab?: HTMLElement) {
+  if (!scroller || !tab) return;
+  const viewport = scroller.getBoundingClientRect();
+  const { left, right } = tab.getBoundingClientRect();
+  if (left < viewport.left)
+    scroller.scrollLeft += Math.floor(left - viewport.left);
+  else if (right > viewport.right)
+    scroller.scrollLeft += Math.ceil(right - viewport.right);
+}
+
 export function ConfigurationPage() {
   return (
     <AdminPage title="Site Configuration">
@@ -37,6 +63,14 @@ function ConfigurationSettings() {
   const configuration = useQuery(configurationOptions());
   const save = useSaveConfiguration();
   const errorSummary = useRef<HTMLParagraphElement>(null);
+  const tabScroller = useRef<HTMLDivElement>(null);
+  const tabRefs = useRef<Partial<Record<ConfigurationGroupId, HTMLElement>>>(
+    {},
+  );
+  const [groupId, selectGroup] =
+    useState<ConfigurationGroupId>("site-identity");
+  const [invalid, setInvalid] = useState<InvalidSetting | null>(null);
+  const invalidSummaryId = useId();
   const [unchanged, setUnchanged] = useState(false);
   const original = configuration.data;
   const writeDenied =
@@ -47,6 +81,14 @@ function ConfigurationSettings() {
   useEffect(() => {
     if (save.error) errorSummary.current?.focus();
   }, [save.error]);
+
+  useEffect(() => {
+    revealTab(tabScroller.current, tabRefs.current[groupId]);
+  }, [groupId]);
+
+  useEffect(() => {
+    invalid?.control.focus();
+  }, [invalid]);
 
   if (writeDenied) {
     return (
@@ -80,139 +122,262 @@ function ConfigurationSettings() {
 
   const busy = save.isPending || configuration.isFetching;
   const canSave = !busy && !configuration.isRefetchError;
-  const clearFeedback = () => {
+  const edit = save.variables;
+  const dirtyGroups =
+    save.error instanceof ProblemError && edit
+      ? configurationGroups.filter(({ fields }) =>
+          fields.some(({ name }) => Object.hasOwn(edit, name)),
+        )
+      : [];
+  const clearFeedback = (name: ConfigurationField["name"]) => {
     if (save.isError || save.isSuccess) save.reset();
     if (unchanged) setUnchanged(false);
+    if (invalid?.name === name) setInvalid(null);
   };
 
   return (
-    <div className="tw:grid tw:max-w-4xl tw:gap-7">
-      <Card size="sm" className="tw:bg-muted/40">
-        <CardContent>
-          <section
-            aria-labelledby="identity-policy"
-            className="tw:grid tw:gap-4 tw:sm:grid-cols-[minmax(0,1fr)_auto]"
-          >
-            <div className="tw:grid tw:content-start tw:gap-2">
-              <div className="tw:flex tw:flex-wrap tw:items-center tw:gap-2">
-                <h2
-                  className="tw:m-0! tw:text-base! tw:font-semibold!"
-                  id="identity-policy"
-                >
-                  Account policy
-                </h2>
-                <Badge variant="outline">Read only</Badge>
-              </div>
-              <p className="tw:m-0! tw:text-sm tw:text-muted-foreground">
-                Registration and password changes are managed by the OIDC
-                identity provider, not by OBSR.
-              </p>
-            </div>
-            <dl className="tw:m-0! tw:flex tw:flex-wrap tw:gap-x-6 tw:gap-y-2 tw:text-sm">
-              <div>
-                <dt className="tw:font-medium! tw:text-muted-foreground">
-                  Registration
-                </dt>
-                <dd className="tw:m-0!">{original.registration}</dd>
-              </div>
-              <div>
-                <dt className="tw:font-medium! tw:text-muted-foreground">
-                  Password changes
-                </dt>
-                <dd className="tw:m-0!">{original.change_password}</dd>
-              </div>
-            </dl>
-          </section>
-        </CardContent>
-      </Card>
-      <form
-        action={configurationPath}
-        aria-labelledby="instance-settings"
-        className="tw:grid tw:gap-5"
-        method="post"
-        onSubmit={(event) => {
-          event.preventDefault();
-          if (!canSave) return;
-          const patch = configurationPatch(
-            original,
-            new FormData(event.currentTarget),
-          );
-          if (Object.keys(patch).length === 0) {
-            save.reset();
-            setUnchanged(true);
-            return;
+    <form
+      action={configurationPath}
+      aria-labelledby="instance-settings"
+      className="tw:grid tw:min-w-0 tw:max-w-4xl tw:gap-5"
+      method="post"
+      onInvalidCapture={(event) => {
+        // Native validation still blocks submission; we focus the field after
+        // opening its panel instead of letting the browser focus a hidden input.
+        event.preventDefault();
+        const control = event.target;
+        if (
+          !(
+            control instanceof HTMLInputElement ||
+            control instanceof HTMLTextAreaElement
+          ) ||
+          control !==
+            event.currentTarget.querySelector(
+              "input[name]:invalid, textarea[name]:invalid",
+            )
+        )
+          return;
+        for (const group of configurationGroups) {
+          const field = group.fields.find(({ name }) => name === control.name);
+          if (field) {
+            clearFeedback(field.name);
+            selectGroup(group.id);
+            setInvalid({
+              control,
+              group: group.label,
+              name: field.name,
+              label: field.label,
+              reason: control.validationMessage,
+            });
+            break;
           }
-          setUnchanged(false);
-          save.mutate(patch);
-        }}
-      >
-        <header className="tw:grid tw:gap-1">
-          <h2
-            className="tw:m-0! tw:text-lg! tw:font-semibold!"
-            id="instance-settings"
-          >
-            Instance settings
-          </h2>
-          <p className="tw:m-0! tw:text-sm tw:text-muted-foreground">
-            Changes apply to this instance. Clear an optional setting to unset
-            it.
-          </p>
-        </header>
-        {save.error && (
+        }
+      }}
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (!canSave) return;
+        setInvalid(null);
+        const patch = configurationPatch(
+          original,
+          new FormData(event.currentTarget),
+        );
+        if (Object.keys(patch).length === 0) {
+          save.reset();
+          setUnchanged(true);
+          return;
+        }
+        setUnchanged(false);
+        save.mutate(patch);
+      }}
+    >
+      <header className="tw:grid tw:gap-1">
+        <h2
+          className="tw:m-0! tw:text-lg! tw:font-semibold!"
+          id="instance-settings"
+        >
+          Instance settings
+        </h2>
+        <p className="tw:m-0! tw:text-sm tw:text-muted-foreground">
+          Changes apply to this instance. Clear an optional setting to unset it.
+        </p>
+      </header>
+      {invalid && (
+        <p
+          className="tw:m-0! tw:rounded-lg tw:border tw:border-destructive/30 tw:bg-destructive/5 tw:p-4 tw:text-sm tw:text-status-failed-foreground"
+          id={invalidSummaryId}
+          role="alert"
+        >
+          <strong>Review this setting:</strong> {invalid.group}: {invalid.label}
+          . {invalid.reason}
+        </p>
+      )}
+      {save.error && (
+        <div className="tw:grid tw:gap-3 tw:rounded-lg tw:border tw:border-destructive/30 tw:bg-destructive/5 tw:p-4 tw:text-sm">
           <p
-            className="tw:m-0! tw:rounded-lg tw:border tw:border-destructive/30 tw:bg-destructive/5 tw:p-4 tw:text-sm tw:text-status-failed-foreground"
+            className="tw:m-0! tw:text-status-failed-foreground tw:focus-visible:outline-2 tw:focus-visible:outline-offset-2 tw:focus-visible:outline-focus"
             role="alert"
             tabIndex={-1}
             ref={errorSummary}
           >
-            Could not save configuration. {adminProblemMessage(save.error)}
+            <strong>Configuration was not saved.</strong>{" "}
+            {adminProblemMessage(save.error)}
           </p>
-        )}
-        {configuration.isRefetchError && (
-          <AdminReadError
-            message="Could not load the latest configuration. Try again before making more changes."
-            busy={configuration.isFetching}
-            retry={() => void configuration.refetch()}
-          />
-        )}
-        <div key={configuration.dataUpdatedAt} className="tw:grid tw:gap-5">
-          {configurationGroups.map(({ title, fields }) => (
-            <fieldset
-              className="tw:min-w-0 tw:rounded-lg tw:border! tw:border-solid! tw:border-border! tw:bg-card tw:px-4! tw:pb-4! tw:sm:px-5!"
-              disabled={!canSave}
-              key={title}
-            >
-              <legend className="tw:float-none! tw:mb-2! tw:w-auto! tw:px-2 tw:text-base! tw:font-semibold!">
-                {title}
-              </legend>
-              <div className="tw:grid tw:max-w-xl tw:gap-4">
-                {fields.map((field) => (
-                  <Setting
-                    key={field.name}
-                    field={field}
-                    original={original}
-                    disabled={!canSave}
-                    onEdit={clearFeedback}
-                  />
-                ))}
-              </div>
-            </fieldset>
-          ))}
+          {dirtyGroups.length > 0 && (
+            <div className="tw:flex tw:flex-wrap tw:gap-2">
+              {dirtyGroups.map(({ id, label }) => (
+                <Button
+                  key={id}
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    selectGroup(id);
+                    tabRefs.current[id]?.focus();
+                  }}
+                >
+                  Review {label}
+                </Button>
+              ))}
+            </div>
+          )}
         </div>
-        <div className="tw:flex tw:flex-wrap tw:items-center tw:gap-3">
-          <Button type="submit" disabled={!canSave}>
-            {save.isPending ? "Saving…" : "Save changes"}
-          </Button>
-          <span role="status" className="tw:text-sm tw:text-muted-foreground">
-            {save.isSuccess
-              ? "Changes saved."
-              : unchanged
-                ? "No changes to save."
-                : null}
-          </span>
+      )}
+      {configuration.isRefetchError && (
+        <AdminReadError
+          message="Could not load the latest configuration. Try again before making more changes."
+          busy={configuration.isFetching}
+          retry={() => void configuration.refetch()}
+        />
+      )}
+      <Tabs
+        className="tw:min-w-0 tw:gap-5"
+        value={groupId}
+        onValueChange={selectGroup}
+      >
+        <div
+          className="tw:min-w-0 tw:overflow-x-auto tw:scroll-px-1 tw:border-b tw:border-border tw:p-1"
+          ref={tabScroller}
+        >
+          <TabsList aria-label="Configuration sections" variant="line">
+            {configurationGroups.map(({ id, label }) => (
+              <TabsTrigger
+                key={id}
+                type="button"
+                value={id}
+                onFocus={(event) =>
+                  revealTab(tabScroller.current, event.currentTarget)
+                }
+                ref={(tab) => {
+                  if (tab) tabRefs.current[id] = tab;
+                  else delete tabRefs.current[id];
+                }}
+              >
+                {label}
+              </TabsTrigger>
+            ))}
+          </TabsList>
         </div>
-      </form>
-    </div>
+        {configurationGroups.map(({ id, label, title, fields }) => (
+          <TabsContent
+            className="tw:min-w-0 tw:focus-visible:outline-2 tw:focus-visible:outline-offset-4 tw:focus-visible:outline-focus"
+            key={id}
+            keepMounted
+            value={id}
+          >
+            {id === "account-policy" ? (
+              <AccountPolicy label={label} original={original} />
+            ) : (
+              <fieldset
+                className="tw:min-w-0 tw:rounded-lg tw:border! tw:border-solid! tw:border-border! tw:bg-card tw:px-4! tw:pb-4! tw:sm:px-5!"
+                disabled={!canSave}
+                key={configuration.dataUpdatedAt}
+              >
+                <legend className="tw:float-none! tw:mb-2! tw:w-auto! tw:px-2 tw:text-base! tw:font-semibold!">
+                  {title ?? label}
+                </legend>
+                <div className="tw:grid tw:max-w-xl tw:gap-4">
+                  {fields.map((field) => (
+                    <Setting
+                      key={field.name}
+                      field={field}
+                      original={original}
+                      disabled={!canSave}
+                      errorId={
+                        invalid?.name === field.name
+                          ? invalidSummaryId
+                          : undefined
+                      }
+                      onEdit={clearFeedback}
+                    />
+                  ))}
+                </div>
+              </fieldset>
+            )}
+          </TabsContent>
+        ))}
+      </Tabs>
+      <div className="tw:flex tw:flex-wrap tw:items-center tw:gap-3">
+        <Button type="submit" disabled={!canSave}>
+          {save.isPending ? "Saving…" : "Save changes"}
+        </Button>
+        <span role="status" className="tw:text-sm tw:text-muted-foreground">
+          {save.isSuccess
+            ? "Changes saved."
+            : unchanged
+              ? "No changes to save."
+              : null}
+        </span>
+      </div>
+    </form>
+  );
+}
+
+function AccountPolicy({
+  label,
+  original,
+}: {
+  label: string;
+  original: Schema["InstanceConfiguration"];
+}) {
+  return (
+    <Card size="sm" className="tw:bg-muted/40">
+      <CardContent>
+        <section
+          aria-labelledby="identity-policy"
+          className="tw:grid tw:gap-4 tw:sm:grid-cols-[minmax(0,1fr)_auto]"
+        >
+          <div className="tw:grid tw:content-start tw:gap-2">
+            <div className="tw:flex tw:flex-wrap tw:items-center tw:gap-2">
+              <h2
+                className="tw:m-0! tw:text-base! tw:font-semibold!"
+                id="identity-policy"
+              >
+                {label}
+              </h2>
+              <Badge variant="outline">Read only</Badge>
+            </div>
+            <p className="tw:m-0! tw:text-sm tw:text-muted-foreground">
+              Registration and password changes are managed by the OIDC identity
+              provider, not by OBSR.
+            </p>
+          </div>
+          <dl className="tw:m-0! tw:flex tw:flex-wrap tw:gap-x-6 tw:gap-y-2 tw:text-sm">
+            <div>
+              <dt className="tw:font-medium! tw:text-muted-foreground">
+                Registration
+              </dt>
+              <dd className="tw:m-0!">{original.registration}</dd>
+            </div>
+            <div>
+              <dt className="tw:font-medium! tw:text-muted-foreground">
+                Password changes
+              </dt>
+              <dd className="tw:m-0!">{original.change_password}</dd>
+            </div>
+          </dl>
+        </section>
+      </CardContent>
+    </Card>
   );
 }
 
@@ -220,12 +385,14 @@ function Setting({
   field,
   original,
   disabled,
+  errorId,
   onEdit,
 }: {
   field: ConfigurationField;
   original: Schema["InstanceConfiguration"];
   disabled: boolean;
-  onEdit: () => void;
+  errorId: string | undefined;
+  onEdit: (name: ConfigurationField["name"]) => void;
 }) {
   const id = useId();
   const { name, label, kind } = field;
@@ -239,7 +406,7 @@ function Setting({
           aria-labelledby={labelId}
           defaultChecked={original[name]}
           disabled={disabled}
-          onCheckedChange={onEdit}
+          onCheckedChange={() => onEdit(name)}
         />
         <label
           className="tw:cursor-pointer tw:py-1 tw:text-sm tw:font-medium"
@@ -257,8 +424,13 @@ function Setting({
   const props = {
     id,
     name,
-    "aria-describedby": help ? helpId : undefined,
-    onChange: onEdit,
+    "aria-describedby": help
+      ? errorId
+        ? `${helpId} ${errorId}`
+        : helpId
+      : errorId,
+    "aria-invalid": errorId ? true : undefined,
+    onChange: () => onEdit(name),
   };
   return (
     <div className="tw:grid tw:gap-1.5">

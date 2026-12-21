@@ -122,8 +122,9 @@
   color: var(--status-warning-text);
 }
 
-.core-browse .browse-note a.core-link {
+.core-browse .browse-note .body-link {
   color: inherit;
+  font-weight: 650;
 }
 
 .core-browse .browse-source-link {

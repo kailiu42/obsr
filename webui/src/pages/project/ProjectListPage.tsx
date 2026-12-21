@@ -24,7 +24,7 @@ const columns = [
     header: "Project",
     cell: ({ name }: ProjectItem) => (
       <Link
-        className="core-link"
+        className="body-link"
         to="/project/show/$project"
         params={{ project: name }}
       >

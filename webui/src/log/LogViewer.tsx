@@ -196,7 +196,7 @@ export function LogViewer({
             </Button>
           </div>
           <a
-            className="core-link log-file-link"
+            className="body-link log-file-link"
             href={download}
             target="_blank"
             rel="noreferrer"
@@ -205,7 +205,7 @@ export function LogViewer({
             Raw log
           </a>
           <a
-            className="core-link log-file-link"
+            className="body-link log-file-link"
             href={download}
             download={`${target.package}-${target.repository}-${target.arch}.log`}
           >

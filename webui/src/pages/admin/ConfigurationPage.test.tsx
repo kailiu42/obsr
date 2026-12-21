@@ -1,6 +1,6 @@
 import { QueryClientProvider } from "@tanstack/react-query";
 import { createMemoryHistory, RouterProvider } from "@tanstack/react-router";
-import { render, screen } from "@testing-library/react";
+import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { expect, test } from "vitest";
@@ -81,18 +81,25 @@ test("clears only the changed nullable settings and preserves false and an empty
   await user.clear(
     await screen.findByRole("textbox", { name: /Administrator email/ }),
   );
-  await user.clear(
-    screen.getByRole("spinbutton", { name: "Cleanup after (days)" }),
-  );
+  await user.click(screen.getByRole("tab", { name: "Access & projects" }));
   await user.click(
     screen.getByRole("checkbox", { name: "Allow anonymous access" }),
+  );
+  await user.click(screen.getByRole("tab", { name: "Build & cleanup" }));
+  await user.clear(
+    screen.getByRole("spinbutton", { name: "Cleanup after (days)" }),
   );
   await user.clear(
     screen.getByRole("textbox", { name: "Enabled scheduler architectures" }),
   );
+  await user.click(screen.getByRole("tab", { name: "Account policy" }));
   await user.click(screen.getByRole("button", { name: "Save changes" }));
 
   expect(await screen.findByText("Changes saved.")).toBeVisible();
+  expect(screen.getByRole("tab", { name: "Account policy" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
   expect(updates).toEqual([
     {
       admin_email: null,
@@ -101,6 +108,124 @@ test("clears only the changed nullable settings and preserves false and an empty
       schedulers: [],
     },
   ]);
+});
+
+test("shows account policy as read-only and restores unsaved edits when returning to a tab", async () => {
+  signIn();
+  server.use(
+    http.get(configurationPath, () => HttpResponse.json(configuration)),
+  );
+
+  const user = open();
+  const identity = await screen.findByRole("tab", { name: "Site identity" });
+  expect(identity).toHaveAttribute("aria-selected", "true");
+  const title = screen.getByRole("textbox", { name: "Site title" });
+  await user.type(title, " updated");
+
+  await user.click(screen.getByRole("tab", { name: "Account policy" }));
+  const policy = screen.getByRole("tabpanel", { name: "Account policy" });
+  expect(
+    within(policy).getByText(/managed by the OIDC identity provider/),
+  ).toBeVisible();
+  expect(within(policy).getByText("deny")).toBeVisible();
+  expect(within(policy).getByText("off")).toBeVisible();
+  expect(within(policy).queryByRole("textbox")).not.toBeInTheDocument();
+  expect(
+    screen.queryByRole("textbox", { name: "Site title" }),
+  ).not.toBeInTheDocument();
+
+  await user.click(identity);
+  expect(screen.getByRole("textbox", { name: "Site title" })).toHaveValue(
+    "Example OBS updated",
+  );
+});
+
+test("reveals, describes, and focuses an invalid setting in another tab without saving", async () => {
+  signIn();
+  const updates: unknown[] = [];
+  server.use(
+    http.get(configurationPath, () => HttpResponse.json(configuration)),
+    http.put(configurationPath, async ({ request }) => {
+      updates.push(await request.json());
+      return new HttpResponse(null, { status: 204 });
+    }),
+  );
+
+  const user = open();
+  await user.click(await screen.findByRole("tab", { name: "Build & cleanup" }));
+  const days = screen.getByRole<HTMLInputElement>("spinbutton", {
+    name: "Cleanup after (days)",
+  });
+  await user.clear(days);
+  await user.type(days, "2147483648");
+  await user.click(screen.getByRole("tab", { name: "Site identity" }));
+  await user.click(screen.getByRole("button", { name: "Save changes" }));
+
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    `Build & cleanup: Cleanup after (days). ${days.validationMessage}`,
+  );
+  expect(days).toBeVisible();
+  expect(days).toHaveFocus();
+  expect(days).toHaveAccessibleDescription(
+    /Leave blank to disable age-based cleanup/,
+  );
+  expect(days).toHaveAccessibleDescription(/Review this setting/);
+
+  await user.clear(days);
+  await user.type(days, "31");
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "Save changes" }));
+  expect(await screen.findByText("Changes saved.")).toBeVisible();
+  expect(updates).toEqual([{ cleanup_after_days: 31 }]);
+});
+
+test("focuses the save error and offers review only for groups with submitted changes", async () => {
+  signIn();
+  server.use(
+    http.get(configurationPath, () => HttpResponse.json(configuration)),
+    http.put(configurationPath, () =>
+      problemResponse({
+        type: "about:blank",
+        title: "Invalid configuration",
+        detail: "Review the cleanup settings.",
+        code: "invalid_configuration",
+        status: 422,
+      }),
+    ),
+  );
+
+  const user = open();
+  await user.type(
+    await screen.findByRole("textbox", { name: "Site title" }),
+    " updated",
+  );
+  const services = screen.getByRole("tab", { name: "Services & network" });
+  await user.click(services);
+  await user.click(
+    screen.getByRole("checkbox", { name: "Enable download on demand" }),
+  );
+  await user.click(screen.getByRole("button", { name: "Save changes" }));
+
+  const error = await screen.findByRole("alert");
+  expect(error).toHaveTextContent("Configuration was not saved.");
+  expect(error).toHaveFocus();
+  expect(
+    screen.queryByRole("button", { name: "Review Build & cleanup" }),
+  ).not.toBeInTheDocument();
+  await user.click(
+    screen.getByRole("button", { name: "Review Site identity" }),
+  );
+  expect(screen.getByRole("tab", { name: "Site identity" })).toHaveFocus();
+  expect(screen.getByRole("textbox", { name: "Site title" })).toHaveValue(
+    "Example OBS updated",
+  );
+  await user.click(
+    screen.getByRole("button", { name: "Review Services & network" }),
+  );
+  expect(services).toHaveFocus();
+  expect(
+    screen.getByRole("checkbox", { name: "Enable download on demand" }),
+  ).not.toBeChecked();
 });
 
 test("blocks more edits after a saved configuration cannot be re-read, until retry succeeds", async () => {

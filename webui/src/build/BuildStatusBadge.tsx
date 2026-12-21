@@ -37,7 +37,7 @@ export function BuildLogBadge({ project, row, target, column }: BuildLogProps) {
   const details = row.details[column];
   return (
     <Link
-      className="core-link build-status-link"
+      className="build-status-link"
       to="/package/live_build_log/$project/$package/$repository/$arch"
       params={{ project, package: row.package, repository, arch }}
       aria-label={`${code}: ${row.package} ${repository} ${arch} build log`}
