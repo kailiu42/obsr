@@ -29,6 +29,7 @@ name = "borrow-or-share"
 allow = ["MIT-0"]
 
 [[licenses.exceptions]]
+# obsr-source still needs libbz2-rs-sys via bzip2, directly and through zip.
 name = "libbz2-rs-sys"
 allow = ["bzip2-1.0.6"]
 
