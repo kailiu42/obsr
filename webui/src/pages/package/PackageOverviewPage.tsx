@@ -50,7 +50,7 @@ function SourceFiles({
       {rev !== undefined && (
         <p className="browse-note">
           Showing revision {data.rev ?? rev}.{" "}
-          <Link className="core-link" to={from} params={params} search={{}}>
+          <Link className="body-link" to={from} params={params} search={{}}>
             View latest files
           </Link>
         </p>
@@ -84,7 +84,7 @@ function SourceFiles({
                 <tr key={file.name}>
                   <th scope="row">
                     <Link
-                      className="core-link"
+                      className="body-link"
                       to={
                         file.name.toLowerCase() === "new"
                           ? "/projects/$project/packages/$package/files/show/$filename"
@@ -170,7 +170,7 @@ export function PackageOverviewPage() {
             <>
               Linked to{" "}
               <Link
-                className="core-link"
+                className="body-link"
                 to={from}
                 params={{
                   project: linkinfo.project,

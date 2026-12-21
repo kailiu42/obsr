@@ -40,7 +40,7 @@ function Packages({ project }: { project: string }) {
         header: "Package",
         cell: ({ name }: PackageItem) => (
           <Link
-            className="core-link"
+            className="body-link"
             to="/package/show/$project/$package"
             params={{ project, package: name }}
           >

@@ -223,7 +223,7 @@ function ProjectRepositories({ project }: { project: string }) {
                           {paths.map((path) => (
                             <li key={`${path.project}/${path.repository}`}>
                               <Link
-                                className="tw:font-mono tw:text-foreground tw:underline tw:decoration-muted-foreground tw:underline-offset-2"
+                                className="body-link tw:font-mono"
                                 to="/repositories/$project"
                                 params={{ project: path.project }}
                               >

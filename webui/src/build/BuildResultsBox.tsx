@@ -24,7 +24,7 @@ function TargetSummary({
     links.push(
       <Link
         key={code}
-        className="core-link build-status-link"
+        className="build-status-link"
         to="/project/monitor/$project"
         params={{ project }}
         search={{ repository, arch, status: code }}
@@ -81,7 +81,7 @@ export function BuildResultsBox({
                   )}
                   {pkg !== undefined && (
                     <Link
-                      className="core-link"
+                      className="body-link"
                       to="/package/binaries/$project/$package/$repository/$arch"
                       params={{
                         project,

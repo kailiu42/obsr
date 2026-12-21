@@ -128,7 +128,7 @@ function UploadForm({ params, head, canEdit }: Props) {
         <h2>Add Files</h2>
         {!canEdit && (
           <Link
-            className="core-link source-back"
+            className="body-link source-back"
             to={overview}
             params={params}
             search={{}}

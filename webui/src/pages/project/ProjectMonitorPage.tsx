@@ -88,7 +88,7 @@ export function ProjectMonitorPage() {
         header: "Package",
         cell: (row: Row) => (
           <Link
-            className="core-link"
+            className="body-link"
             to="/package/show/$project/$package"
             params={{ project, package: sourcePackageName(row.package) }}
           >
@@ -108,7 +108,7 @@ export function ProjectMonitorPage() {
             />
             {row.codes[column] != null && (
               <Link
-                className="core-link"
+                className="body-link"
                 to="/package/binaries/$project/$package/$repository/$arch"
                 params={{
                   project,

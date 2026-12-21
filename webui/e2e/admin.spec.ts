@@ -1,6 +1,6 @@
 import { AxeBuilder } from "@axe-core/playwright";
 import { expect, type Page, test } from "@playwright/test";
-import type { Session } from "../src/api/client";
+import type { Schema, Session } from "../src/api/client";
 import { anonymous, authenticated } from "../src/test/fixtures";
 import { admin, configuration, workers } from "./support/adminFixtures";
 
@@ -111,7 +111,7 @@ test("entering an admin page rechecks a previously authorized session before fet
   expect(fetchedConfiguration).toBe(false);
 });
 
-test("configuration preserves a rejected draft and adopts the server response after a 204", async ({
+test("configuration keeps edits across tabs and retries a failed refresh after saving", async ({
   page,
 }) => {
   await page.addInitScript(() => {
@@ -122,11 +122,29 @@ test("configuration preserves a rejected draft and adopts the server response af
     });
   });
   await mockSession(page, admin);
-  let stored = configuration;
+  let stored: Schema["InstanceConfiguration"] = configuration;
+  let failNextRead = false;
+  const methods: string[] = [];
   const updates: unknown[] = [];
   await page.route(configurationPath, (route) => {
     const request = route.request();
-    if (request.method() === "GET") return route.fulfill({ json: stored });
+    methods.push(request.method());
+    if (request.method() === "GET") {
+      if (failNextRead) {
+        failNextRead = false;
+        return route.fulfill({
+          status: 503,
+          contentType: "application/problem+json",
+          json: {
+            type: "about:blank",
+            title: "Unavailable",
+            code: "unavailable",
+            status: 503,
+          },
+        });
+      }
+      return route.fulfill({ json: stored });
+    }
 
     updates.push({
       body: request.postDataJSON(),
@@ -145,7 +163,8 @@ test("configuration preserves a rejected draft and adopts the server response af
         },
       });
     }
-    stored = { ...stored, title: "Canonical title" };
+    stored = { ...stored, title: "Canonical title", anonymous: false };
+    failNextRead = true;
     return route.fulfill({ status: 204 });
   });
   const response = await page.goto("/admin/configuration");
@@ -155,37 +174,187 @@ test("configuration preserves a rejected draft and adopts the server response af
 
   const title = page.getByRole("textbox", { name: "Site title" });
   const save = page.getByRole("button", { name: "Save changes" });
-  const policy = page.getByRole("region", { name: "Account policy" });
-  await expect(
-    policy.getByText(/managed by the OIDC identity provider/),
-  ).toBeVisible();
-  await expect(policy.getByText("Read only", { exact: true })).toBeVisible();
-  await expect(policy.getByRole("definition")).toHaveText(["deny", "off"]);
-  await expect(
-    page
-      .getByRole("form", { name: "Instance settings" })
-      .getByLabel(/^(Registration|Password changes)$/),
-  ).toHaveCount(0);
+  const identity = page.getByRole("tab", { name: "Site identity" });
+  const access = page.getByRole("tab", { name: "Access & projects" });
+  const anonymousAccess = page.getByRole("checkbox", {
+    name: "Allow anonymous access",
+  });
+  await expect(identity).toHaveAttribute("aria-selected", "true");
   await title.fill("Rejected title");
+  await access.click();
+  await expect(title).toBeHidden();
+  await expect(anonymousAccess).toBeChecked();
+  await anonymousAccess.click();
+  await identity.click();
+  await expect(title).toHaveValue("Rejected title");
   await save.press("Enter");
 
-  const error = page
-    .getByRole("alert")
-    .filter({ hasText: "Could not save configuration" });
+  const error = page.getByRole("alert").filter({
+    hasText: "Configuration was not saved.",
+  });
   await expect(error).toContainText("Use a different site title.");
   await expect(error).toBeFocused();
+  await expect(page.getByRole("button", { name: /^Review / })).toHaveText([
+    "Review Site identity",
+    "Review Access & projects",
+  ]);
+  await page.getByRole("button", { name: "Review Access & projects" }).click();
+  await expect(access).toHaveAttribute("aria-selected", "true");
+  await expect(anonymousAccess).not.toBeChecked();
+  await identity.click();
   await expect(title).toHaveValue("Rejected title");
   await expectAccessibleMain(page);
 
   await title.fill("Updated");
   await save.press("Enter");
+  await expect(
+    page.getByRole("alert").filter({
+      hasText: "Could not load the latest configuration",
+    }),
+  ).toBeVisible();
+  await expect(save).toBeDisabled();
+  await expect(save).toHaveCSS("text-decoration-line", "none");
+  await expect(title).toHaveValue("Updated");
+  await page.getByRole("button", { name: "Try again" }).click();
   await expect(title).toHaveValue("Canonical title");
   await expect(page.getByText("Changes saved.")).toBeVisible();
+  await expect(save).toBeEnabled();
+  expect(methods).toEqual(["GET", "PUT", "PUT", "GET", "GET"]);
   expect(updates).toEqual([
-    { body: { title: "Rejected title" }, token: authenticated.csrf_token },
-    { body: { title: "Updated" }, token: authenticated.csrf_token },
+    {
+      body: { title: "Rejected title", anonymous: false },
+      token: authenticated.csrf_token,
+    },
+    {
+      body: { title: "Updated", anonymous: false },
+      token: authenticated.csrf_token,
+    },
   ]);
   expect(await page.evaluate(() => window.cspViolations)).toEqual([]);
+});
+
+test("configuration tabs are keyboard reachable at 320px and account policy is read-only", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 320, height: 800 });
+  await mockSession(page, admin);
+  await page.route(configurationPath, (route) =>
+    route.fulfill({ json: configuration }),
+  );
+  await page.goto("/admin/configuration");
+
+  const tablist = page.getByRole("tablist");
+  const names = [
+    "Site identity",
+    "Access & projects",
+    "Build & cleanup",
+    "Services & network",
+    "Account policy",
+  ] as const;
+  await expect(tablist.getByRole("tab")).toHaveText([...names]);
+  await tablist.getByRole("tab", { name: names[0] }).focus();
+  for (const name of names.slice(1)) {
+    await page.keyboard.press("ArrowRight");
+    const tab = tablist.getByRole("tab", { name, exact: true });
+    await expect(tab).toBeFocused();
+    await expect(tab).toBeInViewport({ ratio: 1 });
+    await page.keyboard.press("Enter");
+    await expect(tab).toHaveAttribute("aria-selected", "true");
+    await expect(
+      page.getByRole("tabpanel", { name, exact: true }),
+    ).toBeVisible();
+    await expect(page.getByRole("tabpanel")).toHaveCount(1);
+  }
+  const policy = page.getByRole("tabpanel", { name: "Account policy" });
+  await expect(
+    policy.getByText(/managed by the OIDC identity provider/),
+  ).toBeVisible();
+  await expect(policy.getByText("Read only", { exact: true })).toBeVisible();
+  await expect(policy.getByRole("definition")).toHaveText(["deny", "off"]);
+  await expect(policy.locator("input, select, textarea")).toHaveCount(0);
+  expect(
+    await page.evaluate(() => {
+      const root = document.documentElement;
+      return root.scrollWidth - root.clientWidth;
+    }),
+  ).toBeLessThanOrEqual(0);
+});
+
+test("saving from another tab opens and focuses an invalid cleanup setting without a PUT", async ({
+  page,
+}) => {
+  await mockSession(page, admin);
+  const updates: unknown[] = [];
+  await page.route(configurationPath, (route) => {
+    if (route.request().method() === "GET") {
+      return route.fulfill({ json: configuration });
+    }
+    updates.push(route.request().postDataJSON());
+    return route.fulfill({ status: 204 });
+  });
+  await page.goto("/admin/configuration");
+  const identity = page.getByRole("tab", { name: "Site identity" });
+  const build = page.getByRole("tab", { name: "Build & cleanup" });
+  const cleanup = page.getByRole("spinbutton", {
+    name: "Cleanup after (days)",
+  });
+  const title = page.getByRole("textbox", { name: "Site title" });
+  const save = page.getByRole("button", { name: "Save changes" });
+  await build.click();
+  await cleanup.fill("30.5");
+  await identity.click();
+  await expect(cleanup).toBeHidden();
+  await title.fill("Updated title");
+  await save.press("Enter");
+
+  const error = page.getByRole("alert").filter({
+    hasText: "Review this setting",
+  });
+  await expect(error).toContainText("Build & cleanup");
+  await expect(error).toContainText("Cleanup after (days)");
+  await expect(build).toHaveAttribute("aria-selected", "true");
+  await expect(cleanup).toBeFocused();
+  await expect(cleanup).toHaveValue("30.5");
+  const validationMessage = await cleanup.evaluate(
+    (input) => (input as HTMLInputElement).validationMessage,
+  );
+  expect(validationMessage).not.toBe("");
+  await expect(error).toContainText(validationMessage);
+  expect(updates).toEqual([]);
+
+  await cleanup.fill("31");
+  await identity.click();
+  await expect(title).toHaveValue("Updated title");
+  await save.press("Enter");
+  await expect(page.getByText("Changes saved.")).toBeVisible();
+  expect(updates).toEqual([{ title: "Updated title", cleanup_after_days: 31 }]);
+});
+
+test("a configuration write denied by the server hides the privileged form", async ({
+  page,
+}) => {
+  await mockSession(page, admin);
+  await page.route(configurationPath, (route) =>
+    route.request().method() === "GET"
+      ? route.fulfill({ json: configuration })
+      : route.fulfill({
+          status: 403,
+          contentType: "application/problem+json",
+          json: {
+            type: "about:blank",
+            title: "Administrator access required",
+            code: "admin_required",
+            status: 403,
+          },
+        }),
+  );
+  await page.goto("/admin/configuration");
+  await page.getByRole("textbox", { name: "Site title" }).fill("Denied");
+  await page.getByRole("button", { name: "Save changes" }).press("Enter");
+  await expect(page.getByRole("alert")).toHaveText(
+    "Only site administrators can access this page.",
+  );
+  await expect(page.getByRole("tablist")).toBeHidden();
 });
 
 test("worker monitor compares architectures and refreshes without exposing masked targets", async ({

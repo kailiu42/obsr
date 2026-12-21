@@ -31,7 +31,7 @@ function Revisions({
                 <li key={rev}>
                   <div className="core-toolbar">
                     <Link
-                      className="core-link"
+                      className="body-link"
                       to="/package/show/$project/$package"
                       params={params}
                       search={{ rev }}

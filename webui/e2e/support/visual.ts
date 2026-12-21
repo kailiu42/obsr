@@ -28,6 +28,26 @@ export async function pinTheme(page: Page, theme: VisualCase["theme"]) {
   }, theme);
 }
 
+export function computedColors<Key extends string>(
+  page: Page,
+  tokens: Record<Key, string>,
+): Promise<Record<Key, string>> {
+  // Raw custom properties retain minifier syntax; resolve them the same
+  // way that getComputedStyle resolves colors on the real controls.
+  return page.evaluate((properties) => {
+    const sample = document.createElement("span");
+    document.body.append(sample);
+    const style = getComputedStyle(sample);
+    const colors: Record<string, string> = {};
+    for (const key in properties) {
+      sample.style.color = `var(${properties[key]})`;
+      colors[key] = style.color;
+    }
+    sample.remove();
+    return colors;
+  }, tokens) as Promise<Record<Key, string>>;
+}
+
 export async function auditVisual(
   page: Page,
   info: TestInfo,

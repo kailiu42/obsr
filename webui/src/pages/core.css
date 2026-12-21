@@ -171,17 +171,6 @@
   color: var(--status-failure-text);
 }
 
-.core-page a.core-link {
-  color: var(--status-success-text);
-  text-decoration: underline;
-  text-underline-offset: 0.2em;
-}
-
-.core-page a.core-link:hover {
-  color: var(--foreground);
-  text-decoration-thickness: 2px;
-}
-
 :is(.core-page, .core-dialog) :where([data-slot="button"]) {
   min-block-size: var(--target-size);
   min-inline-size: var(--target-size);
@@ -276,8 +265,7 @@
 }
 
 .core-dashboard-card a:is(:hover, :focus-visible) strong {
-  text-decoration: underline;
-  text-underline-offset: 0.2em;
+  color: var(--link-foreground);
 }
 
 .core-dashboard-card a > svg:first-child {

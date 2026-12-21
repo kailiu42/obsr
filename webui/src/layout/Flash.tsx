@@ -25,7 +25,10 @@ export function Flash({
           Your session has expired.{" "}
           {login ? (
             <>
-              <a href={login}>Log In</a> to continue.
+              <a className="body-link" href={login}>
+                Log In
+              </a>{" "}
+              to continue.
             </>
           ) : (
             "Reload the page to check whether you can log in again."
