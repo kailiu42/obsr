@@ -125,10 +125,13 @@ an interrupted run.
 
 For live OBS/OBSR comparison, use the disposable targets and commands in
 [P2 source acceptance](e2e/README.md#p2-source-differential-and-rpm-acceptance).
-The `p1/breaking` worker probe also requires fresh `service` and
-`servicedispatch` heartbeats: a kind deployment without a source-service
-runner cannot pass that probe. The token fixture checks the approved OBSR
-masking and rejection semantics separately. The API-only Release fixture
+The `p1/breaking` worker probe requires fresh `service` and
+`servicedispatch` heartbeats for Runner-enabled targets. The scheduled stock
+kind script uses the loopback-only `obsr-stock-kind` replay profile; it accepts
+only the absence of these two daemons, not invalid states or missing other
+heartbeats. Replay or diff against a Runner-enabled deployment with
+`--target obsr-kind` or `--right obsr-kind`. The token fixture checks the
+approved OBSR masking and rejection semantics separately. The API-only Release fixture
 has no builds; OBSR must report `release_source_not_built` and leave the
 destination unchanged. Verify an actual transfer with `e2e run --p2-source`.
 

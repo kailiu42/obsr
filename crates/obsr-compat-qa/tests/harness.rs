@@ -152,6 +152,22 @@ async fn serve(
             .into_response()
     };
     match resource.as_str() {
+        "status/workerstatus" => {
+            let body = include_str!("../recordings/upstream/p1/breaking/011-workers.body.xml");
+            if endpoint.bearer {
+                let without_runner = body
+                    .lines()
+                    .filter(|line| {
+                        !line.contains("type=\"service\"")
+                            && !line.contains("type=\"servicedispatch\"")
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                xml(&without_runner)
+            } else {
+                xml(body)
+            }
+        }
         "dirty" => xml(r#"<result dirty="true"/>"#),
         "poll" if endpoint.setups.fetch_add(1, Ordering::Relaxed) < 2 => {
             xml(r#"<result dirty="true"/>"#)
@@ -340,6 +356,75 @@ fn assert_no_credentials(text: &[u8]) {
             "credentials or private header in output: {secret}"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_loopback_stock_kind_replay_accepts_absent_runner_heartbeats() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let oracle = spawn(&Endpoint::new(false)).await?;
+    let candidate = spawn(&Endpoint::new(true)).await?;
+    make_config(root, &oracle, &candidate)?;
+    let worker_step = include_str!("../scenarios/p1/breaking.toml")
+        .split("[[steps]]")
+        .find(|block| block.contains("name = \"workers\""))
+        .context("missing workers scenario step")?
+        .replace("identity = \"admin\"", "identity = \"member\"");
+    fs::create_dir(root.join("scenarios/p1"))?;
+    fs::write(
+        root.join("scenarios/p1/breaking.toml"),
+        format!("id = \"p1/breaking\"\n[[steps]]\n{worker_step}\ntimeout = 1\n"),
+    )?;
+    fs::write(
+        root.join("known-differences-stock-kind.toml"),
+        include_str!("../known-differences-stock-kind.toml"),
+    )?;
+    let target_file = root.join("targets/obsr-kind.toml");
+    fs::copy(root.join("targets/bearer.toml"), &target_file)?;
+    cli(
+        root,
+        &[
+            "record",
+            "--target",
+            "basic",
+            "--suite",
+            "p1",
+            "--out",
+            "recordings",
+        ],
+        0,
+    )?;
+    let replay = |target, code| {
+        cli(
+            root,
+            &[
+                "replay",
+                "--target",
+                target,
+                "--suite",
+                "p1",
+                "--recordings",
+                "recordings",
+            ],
+            code,
+        )
+    };
+    let allowed = String::from_utf8(replay("obsr-stock-kind", 0)?.stdout)?;
+    assert!(
+        allowed.contains("expected-diff") && allowed.contains("servicedispatch"),
+        "{allowed}"
+    );
+    let strict = String::from_utf8(replay("obsr-kind", 2)?.stdout)?;
+    assert!(strict.contains("polling timed out"), "{strict}");
+
+    let config = fs::read_to_string(&target_file)?.replacen(&candidate, "https://example.test", 1);
+    fs::write(target_file, config)?;
+    let rejected = String::from_utf8(replay("obsr-stock-kind", 2)?.stderr)?;
+    assert!(
+        rejected.contains("requires a loopback port forward"),
+        "{rejected}"
+    );
+    Ok(())
 }
 
 const PROBE: &str = r#"

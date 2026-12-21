@@ -60,6 +60,7 @@ struct AllowanceConfig {
 enum Kind {
     #[default]
     Xml,
+    MissingElement,
     Status,
     MediaType,
     Header,
@@ -85,6 +86,7 @@ struct Allowance {
 #[derive(Debug)]
 enum Change {
     Xml(String),
+    MissingElement(String),
     Status { left: u16, right: u16 },
     MediaType { left: String, right: String },
     Header(String),
@@ -178,6 +180,14 @@ impl Known {
 
     pub(crate) fn breaking(&self) -> &[Breaking] {
         &self.breaking
+    }
+
+    pub(crate) fn enable_stock_kind(&mut self, root: &Path) -> Result<()> {
+        let path = root.join("known-differences-stock-kind.toml");
+        let source =
+            fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+        self.differences.extend(Self::parse(&source)?.differences);
+        Ok(())
     }
 
     pub(crate) fn lint_breaking(&self, scenarios: &[Scenario]) -> Result<()> {
@@ -291,10 +301,14 @@ impl TryFrom<AllowanceConfig> for Allowance {
             "known differences require scenario, step, reason and ref"
         );
         let change = match (kind, selector, header, left, right) {
-            (Kind::Xml, Some(selector), None, None, None) => {
+            (kind @ (Kind::Xml | Kind::MissingElement), Some(selector), None, None, None) => {
                 xml::validate_selector(&selector)
                     .with_context(|| format!("invalid XML selector for {scenario}/{step}"))?;
-                Change::Xml(selector)
+                if matches!(kind, Kind::MissingElement) {
+                    Change::MissingElement(selector)
+                } else {
+                    Change::Xml(selector)
+                }
             }
             (Kind::Status, None, None, Some(Value::Status(left)), Some(Value::Status(right))) => {
                 StatusCode::from_u16(left)
@@ -329,7 +343,7 @@ impl TryFrom<AllowanceConfig> for Allowance {
             (kind, ..) => bail!(
                 "known difference {scenario}/{step} of kind {kind:?} requires {}",
                 match kind {
-                    Kind::Xml => "only a selector",
+                    Kind::Xml | Kind::MissingElement => "only a selector",
                     Kind::Status => "only integer left and right values",
                     Kind::MediaType => "only string left and right values",
                     Kind::Header => "only a header name",
@@ -378,6 +392,16 @@ impl Change {
                     difference,
                 },
             ) => left.matches(selector, difference)? || right.matches(selector, difference)?,
+            (
+                Self::MissingElement(selector),
+                Observed::Xml {
+                    left, difference, ..
+                },
+            ) => {
+                difference.kind == "missing-element"
+                    && difference.after.is_none()
+                    && left.matches(selector, difference)?
+            }
             _ => false,
         })
     }
@@ -387,6 +411,7 @@ impl fmt::Display for Change {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Xml(selector) => f.write_str(selector),
+            Self::MissingElement(selector) => write!(f, "missing {selector}"),
             Self::Status { left, right } => write!(f, "HTTP status {left} -> {right}"),
             Self::MediaType { left, right } => write!(f, "media type {left:?} -> {right:?}"),
             Self::Header(header) => write!(f, "response header {header}"),

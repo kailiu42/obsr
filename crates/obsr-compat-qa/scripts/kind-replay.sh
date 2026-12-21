@@ -111,4 +111,4 @@ for token in "$OBSR_COMPAT_OBSR_TOKEN" "$OBSR_COMPAT_OBSR_ALICE_TOKEN" "$OBSR_CO
             --header @- "$OBSR_COMPAT_OBSR_URL/source" -o /dev/null
 done
 target/debug/obsr-compat-qa --report-dir target/compat/obsr-report replay \
-    --target obsr-kind --suite smoke --suite p1 --suite p2 --recordings "$qa/recordings/upstream"
+    --target obsr-stock-kind --suite smoke --suite p1 --suite p2 --recordings "$qa/recordings/upstream"

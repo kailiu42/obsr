@@ -105,6 +105,8 @@ pub(crate) struct Until {
     pub(crate) selector: String,
     pub(crate) equals: Option<String>,
     absent: Option<bool>,
+    #[serde(default)]
+    pub(crate) runner_only: bool,
 }
 
 /// Polling budget and the conditions a response must satisfy.
@@ -418,11 +420,24 @@ fn validate_poll(step: &Step, method: &Method) -> Result<()> {
     if method == Method::HEAD {
         ensure!(
             matches!(poll.until, [condition] if condition.selector == "/response/@status"
+                && !condition.runner_only
                 && condition.equals.as_deref().is_some_and(|s| s.parse::<StatusCode>().is_ok())),
             "HEAD polling requires one /response/@status equality"
         );
     }
     for condition in poll.until {
+        ensure!(
+            !condition.runner_only
+                || matches!(
+                    (step.request.path.as_str(), condition.selector.as_str()),
+                    (
+                        "/status/workerstatus",
+                        "//partition/daemon[@type='service']/@state"
+                            | "//partition/daemon[@type='servicedispatch']/@state"
+                    )
+                ),
+            "runner_only is limited to source-service workerstatus conditions"
+        );
         ensure!(
             matches!(
                 (condition.absent, &condition.equals),

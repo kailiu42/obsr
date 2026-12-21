@@ -110,6 +110,7 @@ pub(crate) struct Target {
     base_url: Url,
     identities: BTreeMap<String, Identity>,
     client: Client,
+    stock_kind: bool,
 }
 
 /// Raw response metadata and, when under the recording limit, its payload.
@@ -191,7 +192,21 @@ impl Target {
             base_url,
             identities,
             client,
+            stock_kind: false,
         })
+    }
+
+    pub(crate) fn enable_stock_kind(&mut self) -> Result<()> {
+        ensure!(
+            is_loopback(&self.base_url),
+            "obsr-stock-kind replay requires a loopback port forward"
+        );
+        self.stock_kind = true;
+        Ok(())
+    }
+
+    pub(crate) fn is_stock_kind(&self) -> bool {
+        self.stock_kind
     }
 
     /// Returns the public base URL and known logins keyed by scenario identity.

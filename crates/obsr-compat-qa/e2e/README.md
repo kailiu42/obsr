@@ -78,11 +78,10 @@ install rootless Podman and preload the digest-pinned local service image named
 by `OBSR_OSC_SOURCE_SERVICES_IMAGE`. Reserve loopback port 3000 for the OBS
 oracle and resolve `build.obsr.localhost` to loopback for the BFF.
 
-The scheduled Compatibility replay also checks the two live source-service
-heartbeats as part of `p1/breaking`. Its unmodified stock kind topology is not
-a substitute for the sandbox above. For scheduled replay, configure the
-workflow's disposable external API target with an actual source-service runner
-and the corresponding admin, Alice, and Bob credentials.
+The scheduled Compatibility job's stock kind replay accepts missing
+`service` and `servicedispatch` heartbeats. The Runner-enabled replay and
+differential below still require both to be running. Stock kind is not
+evidence of source-service sandbox behavior.
 
 Set those two paths before the default preparation above (`tools`, `images`,
 `up`, `deploy`). The P2 overlay also enables the Web UI and projects a separate
