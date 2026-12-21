@@ -287,6 +287,14 @@ impl LaneHooks {
         )
     }
 
+    /// Returns the counts of queued requests and completed batches, respectively.
+    pub fn batch_counts(&self) -> (usize, usize) {
+        (
+            self.requests.load(Ordering::Acquire),
+            self.batches.load(Ordering::Acquire),
+        )
+    }
+
     async fn wait_for(&self, counter: &AtomicUsize, count: usize) {
         while counter.load(Ordering::Acquire) < count {
             self.changed.notified().await;
