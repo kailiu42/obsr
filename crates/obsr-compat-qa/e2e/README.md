@@ -322,7 +322,8 @@ neither offline tests nor a merged PR release the Alpine gate.
 Start a disposable x86_64 Kind instance using the Arch setup above, start the
 reference with `OBSR_COMPAT_ALPINE=1 crates/obsr-compat-qa/oracle/up.sh`,
 and run `e2e run --scenario alpine` with a separate report directory. Install
-GnuPG, `ssh-keygen`, OpenSSL, Python 3 and GNU `cpio` on the host. Pass `--ca`
+GnuPG, `ssh-keygen`, OpenSSL, Python 3, GNU `cpio` and `bsdtar`
+(`libarchive-tools` on Ubuntu) on the host. Pass `--ca`
 and use HTTPS for all OBSR endpoints. This scenario does not accept `--pending`.
 
 The Alpine client and trust roots are pinned in `images.toml`. The administrator
@@ -351,6 +352,7 @@ cargo test --locked -p obsr-compat-qa --bin obsr-compat-qa e2e
 cargo test --locked -p obsr-compat-qa --test e2e_alpine --test e2e_arch --test e2e_debian --test e2e_mock
 bash -n crates/obsr-compat-qa/e2e/container/verify-apk.sh
 python3 -B crates/obsr-compat-qa/e2e/container/test_verify_apk.py
+python3 -B -m unittest discover -s crates/obsr-compat-qa/e2e/fixtures/alpine/oracle
 ```
 
 Set `OBSR_QA_ALPINE_IMAGE` to the `alpine` image from `images.toml` when running

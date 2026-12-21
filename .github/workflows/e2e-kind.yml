@@ -42,7 +42,7 @@ jobs:
           elif [[ '${{ matrix.scenario }}' == debian ]]; then
             sudo apt-get install -y --no-install-recommends binutils gnupg dpkg-dev xz-utils
           elif [[ '${{ matrix.scenario }}' == alpine ]]; then
-            sudo apt-get install -y --no-install-recommends gnupg openssh-client openssl
+            sudo apt-get install -y --no-install-recommends gnupg libarchive-tools openssh-client openssl
           fi
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -79,6 +79,7 @@ jobs:
         run: |
           bash -n "$COMPAT_ROOT/e2e/container/verify-apk.sh"
           python3 -B "$COMPAT_ROOT/e2e/container/test_verify_apk.py"
+          python3 -B -m unittest discover -s "$COMPAT_ROOT/e2e/fixtures/alpine/oracle"
       - name: Build admin image
         uses: ./.github/actions/build-image
         with:

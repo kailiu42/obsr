@@ -7,6 +7,7 @@ from pathlib import Path
 import runpy
 import subprocess
 import sys
+import tarfile
 import tempfile
 
 
@@ -20,7 +21,8 @@ VERSION = "1.0-r1"
 
 
 def signature(body, side):
-    files = tar(body, continuation=True)
+    header = tarfile.TarInfo.frombuf(body[:tarfile.BLOCKSIZE], "ascii", "strict")
+    files = tar(body, {header.name}, continuation=True)
     prefix = ".SIGN.RSA." if side == "upstream" else ".SIGN.RSA256."
     require(len(files) == 1, f"expected exactly one {side} signature")
     name, data = next(iter(files.items()))
@@ -62,8 +64,9 @@ def compare(side, directory, raw_report):
     upstream = side == "upstream"
     # OBS's bs_mkapkrepo emits the index tar as a continuation; OBSR emits
     # ordinary tar terminators. Neither changes the list seen by apk.
-    files = tar(contents, continuation=upstream)
-    require(set(files) <= {"APKINDEX", "DESCRIPTION"} and files.get("APKINDEX") is not None,
+    files = tar(contents, {"APKINDEX", "DESCRIPTION"}, continuation=upstream)
+    require(set(files) <= {"APKINDEX", "DESCRIPTION"} and files.get("APKINDEX") is not None
+            and all(data is not None for data in files.values()),
             "unexpected index members")
     raw = files["APKINDEX"].decode("utf-8")
     raw_report.write_text(raw)
