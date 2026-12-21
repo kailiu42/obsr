@@ -13,13 +13,18 @@ use obsr_db::build::workers::WorkerHello;
 use obsr_db::lease::Claim;
 use obsr_model::types::Arch;
 use tokio::sync::{mpsc, oneshot};
-use tokio::time::{self, Instant};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::{Gateway, lease, matching};
 
 const DB_BACKOFF_BASE_MS: u64 = 1_000;
 const DB_BACKOFF_LIMIT_MS: u64 = 30_000;
+// Cover brief cross-replica contention without polling indefinitely for workers
+// that cannot match any of the scheduled jobs.
+const MAX_RESCANS: u32 = 5;
+const RESCAN_BASE_MS: u64 = 25;
+const RESCAN_LIMIT_MS: u64 = 400;
 
 /// Routes claims to the single local coordinator for their build architecture.
 #[derive(Clone, Debug, Default)]
@@ -47,11 +52,18 @@ struct Request {
 
 /// Whether the lane attempted database work for this request.
 pub(crate) enum ClaimResult {
-    Completed(Result<Option<Claim<BuildAssignment>>, BuildError>),
+    Completed(Result<Scan, BuildError>),
     /// A preceding request in the batch failed. Retry through session backoff.
     Deferred,
     /// Withdrawn or otherwise skipped before scanning; no backoff needed.
     Skipped,
+}
+
+pub(crate) enum Scan {
+    Assigned(Claim<BuildAssignment>),
+    Empty,
+    /// Rows are scheduled, but may be locked or ineligible for this worker.
+    CandidatesRemain,
 }
 
 struct Answer {
@@ -171,44 +183,30 @@ async fn run_lane(
                 () = shutdown.cancelled() => return,
                 () = request.reply.closed() => continue,
                 result = async {
-                    let mut retry = 0;
-                    loop {
+                    #[cfg(feature = "testing")]
+                    test_hooks.record_scan();
+                    let mut claims = queue.claim_matching(
+                        &request.selector,
+                        1,
+                        settings.lease_duration.as_std(),
+                        &request.profile.worker_id,
+                        &mut request.cursor,
+                        |candidate| matcher.matches(candidate),
+                    ).await?;
+                    if let Some(claim) = claims.pop() {
                         #[cfg(feature = "testing")]
-                        test_hooks.record_scan();
-                        let mut claims = queue.claim_matching(
-                            &request.selector,
-                            1,
-                            settings.lease_duration.as_std(),
-                            &request.profile.worker_id,
-                            &mut request.cursor,
-                            |candidate| matcher.matches(candidate),
-                        ).await?;
-                        if let Some(claim) = claims.pop() {
-                            #[cfg(feature = "testing")]
-                            test_hooks.after_claim().await;
-                            break Ok(Some(claim));
-                        }
-                        if retry == 0 {
-                            // A worker-specific miss or SKIP LOCKED does not
-                            // establish that the next worker will find nothing.
-                            #[cfg(feature = "testing")]
-                            test_hooks.record_has_claimable();
-                            if !queue.has_claimable(&request.selector.arch).await? {
-                                exhausted = true;
-                                break Ok(None);
-                            }
-                        }
-                        if retry == 2 {
-                            break Ok(None);
-                        }
-                        // Give contended rows a chance to unlock outside the transaction.
-                        let jitter = uuid::Uuid::new_v4().as_bytes()[0];
-                        let delay = lease::backoff(25, 50, retry, jitter);
-                        retry += 1;
-                        time::sleep(Duration::from_millis(delay)).await;
-                        if Instant::now() >= request.claim_until {
-                            break Ok(None);
-                        }
+                        test_hooks.after_claim().await;
+                        return Ok(Scan::Assigned(claim));
+                    }
+                    // A worker-specific miss or SKIP LOCKED does not
+                    // establish that the next worker will find nothing.
+                    #[cfg(feature = "testing")]
+                    test_hooks.record_has_claimable();
+                    if queue.has_claimable(&request.selector.arch).await? {
+                        Ok(Scan::CandidatesRemain)
+                    } else {
+                        exhausted = true;
+                        Ok(Scan::Empty)
                     }
                 } => result,
             };
@@ -270,6 +268,9 @@ pub(crate) struct SessionClaims {
     in_flight: Option<InFlight>,
     claim_until: Instant,
     db_backoff: DbBackoff,
+    rescan_needed: bool,
+    rescans: u32,
+    rescan_at: Option<Instant>,
 }
 
 impl SessionClaims {
@@ -306,6 +307,9 @@ impl SessionClaims {
             in_flight: None,
             claim_until,
             db_backoff: DbBackoff::default(),
+            rescan_needed: false,
+            rescans: 0,
+            rescan_at: None,
         }
     }
 
@@ -320,7 +324,14 @@ impl SessionClaims {
     }
 
     pub(crate) fn wake(&mut self) {
+        self.reset_rescans();
         self.wake = true;
+    }
+
+    fn reset_rescans(&mut self) {
+        self.rescan_needed = false;
+        self.rescans = 0;
+        self.rescan_at = None;
     }
 
     /// Withdraw only queued work. Keep the receiver so `claim_completed`
@@ -328,6 +339,7 @@ impl SessionClaims {
     pub(crate) fn pause(&mut self) {
         self.order.stop();
         self.wake = false;
+        self.reset_rescans();
         if let Some(in_flight) = &self.in_flight {
             in_flight.withdrawn.cancel();
         }
@@ -335,7 +347,7 @@ impl SessionClaims {
 
     pub(crate) fn defer(&mut self) {
         self.db_backoff.defer();
-        self.wake();
+        self.wake = true;
     }
 
     pub(crate) fn db_succeeded(&mut self) {
@@ -351,6 +363,33 @@ impl SessionClaims {
         self.db_backoff.retry_at = None;
     }
 
+    pub(crate) fn rescan_at(&self) -> Option<Instant> {
+        self.rescan_at
+    }
+
+    fn next_arch(&mut self) -> Option<usize> {
+        if let Some(index) = self.order.next() {
+            return Some(index);
+        }
+        if !std::mem::take(&mut self.wake) {
+            // Finish the whole architecture sweep before retrying. Other
+            // workers can use the lane while this session waits.
+            if std::mem::take(&mut self.rescan_needed) && self.rescans < MAX_RESCANS {
+                let jitter = uuid::Uuid::new_v4().as_bytes()[0];
+                let delay = lease::backoff(RESCAN_BASE_MS, RESCAN_LIMIT_MS, self.rescans, jitter);
+                self.rescans += 1;
+                self.rescan_at = Some(Instant::now() + Duration::from_millis(delay));
+            }
+            if self.rescan_at.is_none_or(|at| Instant::now() < at) {
+                return None;
+            }
+        }
+        self.rescan_at = None;
+        self.rescan_needed = false;
+        self.order.start();
+        self.order.next()
+    }
+
     pub(crate) fn schedule(&mut self, gateway: &Gateway) {
         if self.in_flight.is_some()
             || self.retry_at().is_some()
@@ -359,15 +398,9 @@ impl SessionClaims {
         {
             return;
         }
-        let arch = self.order.next().or_else(|| {
-            if std::mem::take(&mut self.wake) {
-                self.order.start();
-                self.order.next()
-            } else {
-                None
-            }
-        });
-        let Some(index) = arch else { return };
+        let Some(index) = self.next_arch() else {
+            return;
+        };
         let slot = &mut self.slots[index];
         let (reply, receive) = oneshot::channel();
         let withdrawn = CancellationToken::new();
@@ -398,6 +431,7 @@ impl SessionClaims {
         };
         let result = (&mut in_flight.reply).await;
         let slot = &mut self.slots[in_flight.arch];
+        let withdrawn = in_flight.withdrawn.is_cancelled();
         self.in_flight = None;
         let Ok(answer) = result else {
             return ClaimResult::Skipped;
@@ -406,9 +440,13 @@ impl SessionClaims {
         // A request skipped by the lane keeps its place in the idle order.
         if let ClaimResult::Completed(result) = &answer.result {
             slot.idle_since = Instant::now();
-            if result.as_ref().is_ok_and(Option::is_some) {
-                self.order.stop();
-                self.wake();
+            match result {
+                Ok(Scan::Assigned(_)) => {
+                    self.order.stop();
+                    self.wake();
+                }
+                Ok(Scan::CandidatesRemain) if !withdrawn => self.rescan_needed = true,
+                _ => {}
             }
         }
         answer.result
