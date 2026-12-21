@@ -277,7 +277,7 @@ Use the Arch setup and oracle commands above on a fresh runner, replacing
 `--scenario arch` with `--scenario debian`. Use a separate report directory
 for each run. Install `dpkg-dev`, GnuPG, `xz-utils` and GNU `cpio` on the
 host. HTTPS and `--ca` are mandatory. `--pending` is not supported.
-The three workflow jobs run independently; a failed job does not cancel
+The workflow jobs run independently; a failed job does not cancel
 the others.
 
 `fixtures/debian/recipes/prepare.sh OUTPUT_ROOT` creates deterministic
@@ -316,6 +316,53 @@ and commit, and retain `e2e-kind-debian-*` with its image and input hashes,
 project fingerprint, per-step client logs, job evidence and OBS/osc
 differences. Retain the RPM and Arch results too. Report any failure;
 neither offline tests nor a merged PR release the Alpine gate.
+
+## Alpine 3.22: APK v2 build, upgrade and trust
+
+Start a disposable x86_64 Kind instance using the Arch setup above, start the
+reference with `OBSR_COMPAT_ALPINE=1 crates/obsr-compat-qa/oracle/up.sh`,
+and run `e2e run --scenario alpine` with a separate report directory. Install
+GnuPG, `ssh-keygen`, OpenSSL, Python 3 and GNU `cpio` on the host. Pass `--ca`
+and use HTTPS for all OBSR endpoints. This scenario does not accept `--pending`.
+
+The Alpine client and trust roots are pinned in `images.toml`. The administrator
+imports only the 61 signed, SHA-256-pinned Alpine 3.22 x86_64 build-root packages
+from `fixtures/alpine/packages.lock`. Cache hits still undergo native signature
+verification. The ordinary maintainer creates the project key, commits the
+library and its consumer, then updates only the library. Check the unchanged
+consumer `srcmd5`, the new successful job and its dependency versions, the
+main/split APKs and their signed SHA-256 values. Missing `Repotype: apk` must
+not generate either an APK index or rpm-md.
+
+The isolated client trusts only the RSA public key derived from authenticated
+`_keyinfo` and `_pubkey`; a PEM served by the download host is checked, not
+imported as a trust anchor. The client runs `apk update`, `apk verify`, `apk add`
+and `apk upgrade`, checks installed payloads and executable output, and tests
+clean v2 installation and withdrawal. Negative checks use local copies so
+representation, signature and digest failures cannot be mistaken for network
+failures. The OBS reference uses v2 RSA/SHA-1 where OBSR uses RSA256 (OBSR-220
+decision 4A); this is an intentional signing difference, not an exception to
+the native trust checks. Python `osc` is not used as an APKBUILD executor.
+
+Offline checks from the repository root:
+
+```bash
+cargo test --locked -p obsr-compat-qa --bin obsr-compat-qa e2e
+cargo test --locked -p obsr-compat-qa --test e2e_alpine --test e2e_arch --test e2e_debian --test e2e_mock
+bash -n crates/obsr-compat-qa/e2e/container/verify-apk.sh
+python3 -B crates/obsr-compat-qa/e2e/container/test_verify_apk.py
+```
+
+Set `OBSR_QA_ALPINE_IMAGE` to the `alpine` image from `images.toml` when running
+the Python test to also apply the native client assertions to fixture packages
+over loopback TLS. This requires Docker and a host C compiler.
+
+For live acceptance, dispatch `gh workflow run e2e-kind.yml --ref main` after
+merge. Retain the run URL and commit, all four matrix reports, image/input
+hashes, fingerprint, commands, versions, job histories, client output and
+OBS/osc differences. A merged test or green offline run does not qualify as
+Alpine acceptance. A failure in any of Alpine, Debian, Arch or RPM (including
+zypper and dnf) blocks release.
 
 ## Interpret the RPM run
 

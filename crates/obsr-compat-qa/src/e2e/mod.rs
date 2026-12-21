@@ -1,5 +1,6 @@
 //! Black-box package lifecycle checks against a disposable kind deployment.
 
+mod alpine;
 mod arch;
 mod base;
 mod debian;
@@ -69,6 +70,7 @@ enum Scenario {
     Rpm,
     Arch,
     Debian,
+    Alpine,
     #[value(skip)]
     P2Source,
 }
@@ -193,7 +195,7 @@ async fn run(args: Args, root: PathBuf, artifacts: PathBuf) -> Result<ExitCode> 
                 .pending
                 .unwrap_or_else(|| root.join("e2e/pending.toml")),
         )?,
-        scenario @ (Scenario::Arch | Scenario::Debian | Scenario::P2Source) => {
+        scenario @ (Scenario::Arch | Scenario::Debian | Scenario::Alpine | Scenario::P2Source) => {
             ensure!(
                 args.pending.is_none(),
                 "--pending is forbidden for {scenario:?}"

@@ -1,0 +1,9 @@
+<project name="obsr-e2e:alpine">
+  <title>Alpine rebuild and publication</title>
+  <description>Disposable APK repository.</description>
+  <person userid="obsr-e2e" role="maintainer"/>
+  <repository name="standard">
+    <path project="obsr-e2e:alpinebase" repository="standard"/>
+    <arch>x86_64</arch>
+  </repository>
+</project>

@@ -1,0 +1,35 @@
+pkgname=obsr-lib
+pkgver=1.0
+pkgrel=1
+pkgdesc="Shared library and header for the OBSR Alpine lifecycle probe"
+url="https://github.com/kailiu42/obsr"
+arch="x86_64"
+license="MIT"
+options="!check !tracedeps"
+subpackages="obsr-data:data:noarch"
+source="obsr.c obsr.h"
+builddir="$srcdir"
+
+build() {
+    sed "s/@OBSR_VERSION@/$pkgver/" "$startdir/obsr.h" > obsr.h
+    "${CC:-cc}" $CPPFLAGS $CFLAGS -I. -fPIC -shared $LDFLAGS \
+        -Wl,-soname,libobsr.so.1 -o libobsr.so.1 "$startdir/obsr.c"
+}
+
+package() {
+    install -Dm755 libobsr.so.1 "$pkgdir/usr/lib/libobsr.so.1"
+    install -Dm644 obsr.h "$pkgdir/usr/include/obsr.h"
+    install -dm755 "$pkgdir/usr/share/obsr"
+    printf '%s\n' "$pkgver" > "$pkgdir/usr/share/obsr/data"
+}
+
+data() {
+    pkgdesc="Architecture-independent data from the OBSR Alpine split package"
+    depends="$pkgname=$pkgver-r$pkgrel"
+    amove usr/share/obsr/data
+}
+
+sha512sums="
+364b528a34721fa9e62a57a5afa15efa768947a03dca6c10ce457f520ccbf296715b6a941720221eaa68a26eba84b65dfa345156386d9ab70c664040a325c8f4  obsr.c
+a23169b37803720778699d0ad5f21be033878ddcb32dd18929418048f0f907eee79ed0ce8d2b647530fec2e98bff218be527b7c54edb4de82f74b4345de3e2d8  obsr.h
+"

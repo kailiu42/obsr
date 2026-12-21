@@ -25,7 +25,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [rpm, arch, debian]
+        scenario: [rpm, arch, debian, alpine]
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ matrix.scenario == 'rpm' && 150 || 210 }}
     steps:
@@ -41,6 +41,8 @@ jobs:
               cmake libclang-dev zlib1g-dev liblzma-dev libzstd-dev
           elif [[ '${{ matrix.scenario }}' == debian ]]; then
             sudo apt-get install -y --no-install-recommends binutils gnupg dpkg-dev xz-utils
+          elif [[ '${{ matrix.scenario }}' == alpine ]]; then
+            sudo apt-get install -y --no-install-recommends gnupg openssh-client openssl
           fi
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -72,6 +74,11 @@ jobs:
         run: |
           python3 -B -m unittest discover -s "$COMPAT_ROOT/e2e/container" -p test_verify_apt.py
           python3 -B -m unittest discover -s "$COMPAT_ROOT/e2e/fixtures/debian/oracle"
+      - name: Check Alpine APK assertions
+        if: matrix.scenario == 'alpine'
+        run: |
+          bash -n "$COMPAT_ROOT/e2e/container/verify-apk.sh"
+          python3 -B "$COMPAT_ROOT/e2e/container/test_verify_apk.py"
       - name: Build admin image
         uses: ./.github/actions/build-image
         with:
@@ -115,6 +122,8 @@ jobs:
       - name: Start the pinned upstream OBS oracle
         if: matrix.scenario != 'rpm'
         timeout-minutes: 40
+        env:
+          OBSR_COMPAT_ALPINE: ${{ matrix.scenario == 'alpine' && '1' || '0' }}
         run: '"$COMPAT_ROOT/oracle/up.sh"'
       - name: Run end-to-end flow
         run: |
@@ -140,6 +149,13 @@ jobs:
         if: always()
         timeout-minutes: 5
         run: bash "$COMPAT_ROOT/e2e/env.sh" collect
+      - name: Collect Alpine oracle provenance
+        if: always() && matrix.scenario == 'alpine'
+        run: |
+          if [[ -f target/compat-oracle/images.json ]]; then
+            mkdir -p target/compat/e2e/report
+            cp target/compat-oracle/images.json target/compat/e2e/report/alpine-oracle-images.json
+          fi
       - name: Upload report and diagnostics
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

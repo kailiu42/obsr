@@ -39,15 +39,39 @@ sed -E 's/^((web|clock|search): )(bin\/)/\1bundle exec ruby \3/;
     s/^(delayed: bundle exec )(script\/)/\1ruby \2/' \
     "$checkout/src/api/Procfile" > "$oracle_dir/Procfile.oracle"
 
-# Backport obs-build b78c4169042a4a9bf398ec3df63ae9dca8077794 for the
-# Arch chroot's local pacman -U bootstrap, before the alpm user exists.
-# The repo server distributes build code to workers, so both see the overlay.
-arch_build="$checkout/src/backend/build/build-pkg-arch"
-sed 's|sed -i "s/\^CheckSpace/#CheckSpace/g" pacman.conf|sed -i -e "s/^CheckSpace/#CheckSpace/g" -e "s/^DownloadUser/#DownloadUser/" pacman.conf|' \
-    "$arch_build" > "$oracle_dir/build-pkg-arch"
-if cmp -s "$arch_build" "$oracle_dir/build-pkg-arch"; then
-    echo "Arch bootstrap backport no longer matches the pinned obs-build." >&2
-    exit 1
+# The development stack uses /obs/src/backend/build from the checkout.
+if [[ ${OBSR_COMPAT_ALPINE:-0} == 1 ]]; then
+    # The OBS gitlink predates APK support. Use unmodified upstream obs-build
+    # from the existing recipe/worker reference instead, only for Alpine.
+    read -r _ obs_build_ref < "$repo_root/crates/obsr-buildrecipe/oracle/OBS_BUILD_REF"
+    obs_build="$oracle_dir/obs-build-alpine"
+    if [[ ! -d "$obs_build/.git" ]]; then
+        git init --quiet "$obs_build"
+    fi
+    if [[ "$(git -C "$obs_build" rev-parse --verify HEAD 2>/dev/null)" != "$obs_build_ref" ]]; then
+        git -C "$obs_build" fetch --quiet --depth 1 https://github.com/openSUSE/obs-build.git "$obs_build_ref"
+        git -C "$obs_build" checkout --quiet --detach FETCH_HEAD
+    fi
+    if [[ "$(git -C "$obs_build" rev-parse HEAD)" != "$obs_build_ref" ||
+        -n "$(git -C "$obs_build" status --porcelain --ignored)" ]]; then
+        echo "The Alpine obs-build checkout must match its pin without local overlays." >&2
+        exit 1
+    fi
+    build_overlay="$obs_build:/obs/src/backend/build:ro"
+    build_provenance=(--arg obs_build_alpine_ref "$obs_build_ref")
+else
+    # Backport obs-build b78c4169042a4a9bf398ec3df63ae9dca8077794 for the
+    # Arch chroot's local pacman -U bootstrap, before the alpm user exists.
+    arch_build="$checkout/src/backend/build/build-pkg-arch"
+    sed 's|sed -i "s/\^CheckSpace/#CheckSpace/g" pacman.conf|sed -i -e "s/^CheckSpace/#CheckSpace/g" -e "s/^DownloadUser/#DownloadUser/" pacman.conf|' \
+        "$arch_build" > "$oracle_dir/build-pkg-arch"
+    if cmp -s "$arch_build" "$oracle_dir/build-pkg-arch"; then
+        echo "Arch bootstrap backport no longer matches the pinned obs-build." >&2
+        exit 1
+    fi
+    build_overlay="$oracle_dir/build-pkg-arch:/obs/src/backend/build/build-pkg-arch:ro"
+    arch_build_sha=$(sha256sum "$oracle_dir/build-pkg-arch")
+    build_provenance=(--arg obs_build_arch_sha256 "${arch_build_sha%% *}")
 fi
 
 cat > "$override" <<EOF
@@ -90,11 +114,11 @@ services:
   backend:
     logging: { driver: "none" }
     volumes:
-      - "$oracle_dir/build-pkg-arch:/obs/src/backend/build/build-pkg-arch:ro"
+      - "$build_overlay"
   worker:
     logging: { driver: "none" }
     volumes:
-      - "$oracle_dir/build-pkg-arch:/obs/src/backend/build/build-pkg-arch:ro"
+      - "$build_overlay"
 EOF
 
 # Reject providers that parse the override but leave upstream's public ports in place.
@@ -210,8 +234,7 @@ for service in db cache backend worker frontend; do
     ')
     image_args+=(--arg "$service" "$digest")
 done
-arch_build_sha=$(sha256sum "$oracle_dir/build-pkg-arch")
-image_args+=(--arg obs_build_arch_sha256 "${arch_build_sha%% *}")
+image_args+=("${build_provenance[@]}")
 if [[ ${OBSR_COMPAT_P2_SOURCE:-0} == 1 ]]; then
     packages=$("${compose[@]}" exec -T backend rpm -q \
         obs-service-{download_files,verify_file,recompress,set_version,extract_file})

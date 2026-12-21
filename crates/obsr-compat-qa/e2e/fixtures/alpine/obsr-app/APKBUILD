@@ -1,0 +1,35 @@
+pkgname=obsr-app
+pkgver=1.0
+pkgrel=1
+pkgdesc="Dynamically linked consumer for the OBSR Alpine lifecycle probe"
+url="https://github.com/kailiu42/obsr"
+arch="x86_64"
+license="MIT"
+options="!tracedeps"
+depends="obsr-lib obsr-data"
+source="main.c"
+builddir="$srcdir"
+
+# OBS installs build dependencies before abuild sources the recipe. The static
+# version above stays unchanged for scheduling; abuild packages the actual
+# dependency generation, including when it re-sources APKBUILD in fakeroot.
+if [ -r /usr/share/obsr/data ]; then
+    read -r pkgver < /usr/share/obsr/data
+fi
+
+build() {
+    "${CC:-cc}" $CPPFLAGS $CFLAGS $LDFLAGS -o obsr-app "$startdir/main.c" \
+        -l:libobsr.so.1
+}
+
+check() {
+    test "$(./obsr-app)" = "built=$pkgver runtime=$pkgver"
+}
+
+package() {
+    install -Dm755 obsr-app "$pkgdir/usr/bin/obsr-app"
+}
+
+sha512sums="
+0ff44a08f0945c19e62c5a535c95dfc2253ce47734637f438c3c950ef934d0179c46b4b5c265c05547eabebea02a3e2349e706f3ddd2f89ac54f61cfd2456b04  main.c
+"
