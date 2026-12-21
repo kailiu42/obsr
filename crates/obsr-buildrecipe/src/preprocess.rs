@@ -208,7 +208,7 @@ pub enum PreprocessError {
 }
 
 impl PreprocessError {
-    fn byte_payload(&self) -> Option<(&'static str, &[u8])> {
+    pub(crate) fn byte_payload(&self) -> Option<(&'static str, &[u8])> {
         match self {
             Self::Macro(error) => macro_warning_payload(error),
             Self::Expression(error) => expr_warning_payload(error),

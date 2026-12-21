@@ -478,6 +478,27 @@ fn misplaced_from_scratch_and_preprocess_errors_are_distinguished() {
 }
 
 #[test]
+fn ternary_diagnostic_preserves_the_source_location_and_expression_bytes() {
+    for (input, expected) in [
+        (
+            b"#!!line child-\xff.conf:7\n%[a?%a\x80".as_slice(),
+            b"line child-\xff.conf:8: syntax error while parsing ternary in a?%a\x80".as_slice(),
+        ),
+        (
+            "#!!line café.conf:7\n%[a?%acafé".as_bytes(),
+            "line café.conf:8: syntax error while parsing ternary in a?%acafé".as_bytes(),
+        ),
+    ] {
+        let config = read_config(b"x86_64", input);
+        assert_eq!(
+            config.parse_error.as_ref().map(|error| error.as_slice()),
+            Some(expected),
+            "{input:?}"
+        );
+    }
+}
+
+#[test]
 fn empty_map_lines_do_not_prevent_from_scratch_during_parsing() {
     let config = read_config(
         b"x86_64",

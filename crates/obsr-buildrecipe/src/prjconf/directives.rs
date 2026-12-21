@@ -83,7 +83,7 @@ fn read_directives(result: &mut BuildConfig, config: &[u8]) {
 }
 
 fn config_diagnostic(diagnostic: &Diagnostic) -> BString {
-    // Diagnostic Display is human-facing; keep original bytes for the file name here.
+    // Preserve the original bytes in file names and error payloads.
     let file = diagnostic
         .file
         .as_deref()
@@ -103,7 +103,12 @@ fn config_diagnostic(diagnostic: &Diagnostic) -> BString {
     if !message.is_empty() {
         message.extend_from_slice(b": ");
     }
-    message.extend_from_slice(diagnostic.error.to_string().as_bytes());
+    if let Some((prefix, payload)) = diagnostic.error.byte_payload() {
+        message.extend_from_slice(prefix.as_bytes());
+        message.extend_from_slice(payload);
+    } else {
+        message.extend_from_slice(diagnostic.error.to_string().as_bytes());
+    }
     message.into()
 }
 
