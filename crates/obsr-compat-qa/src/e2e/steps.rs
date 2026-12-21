@@ -4,7 +4,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use tokio::time::timeout;
 
-use super::{Run, Scenario, arch, debian, p2_source, pending::Pending, report::Report};
+use super::{Run, Scenario, alpine, arch, debian, p2_source, pending::Pending, report::Report};
 
 // Only block consumers of a failed check. In particular, missing build APIs
 // must not prevent either client from exercising the source API.
@@ -39,18 +39,21 @@ fn step_timeout(id: &str, build_timeout: Duration) -> Duration {
         // Let the inner deadline report the last package status first.
         "build.wait" => build_timeout.saturating_add(Duration::from_secs(60)),
         "arch.build-v1" | "arch.build-v2" | "debian.build-v1" | "debian.build-v2"
-        | "debian.support" | "debian.dsc" => build_timeout
+        | "alpine.build-v1" | "alpine.build-v2" | "debian.support" | "debian.dsc" => build_timeout
             .saturating_mul(2)
             .saturating_add(Duration::from_secs(120)),
         "p2.rpm" => build_timeout
             .saturating_mul(4)
             .saturating_add(Duration::from_secs(5400)),
         "p2.clients" => Duration::from_secs(1800),
-        "base.upload" | "debian.seed" => Duration::from_secs(1800),
+        "base.upload" | "debian.seed" | "alpine.seed" => Duration::from_secs(1800),
         "arch.seed" => Duration::from_secs(7200),
-        "arch.oracle" | "debian.oracle" => build_timeout.saturating_add(Duration::from_secs(900)),
+        "arch.oracle" | "debian.oracle" | "alpine.oracle" => {
+            build_timeout.saturating_add(Duration::from_secs(900))
+        }
         "debian.install-v1" | "debian.install-v2" | "debian.restrict" => Duration::from_secs(2100),
-        "arch.install-v1" | "arch.install-v2" | "arch.withdraw" => Duration::from_secs(1200),
+        "arch.install-v1" | "arch.install-v2" | "arch.withdraw" | "alpine.install-v1"
+        | "alpine.install-v2" | "alpine.withdraw" => Duration::from_secs(1200),
         "publish.wait" => Duration::from_secs(600),
         _ => Duration::from_secs(900),
     }
@@ -68,6 +71,7 @@ impl Run {
             Scenario::Rpm => STEPS,
             Scenario::Arch => arch::STEPS,
             Scenario::Debian => debian::STEPS,
+            Scenario::Alpine => alpine::STEPS,
             Scenario::P2Source => p2_source::STEPS,
         };
         for &(id, deps) in steps {
@@ -100,6 +104,10 @@ impl Run {
                 }
                 Scenario::Debian => {
                     self.diagnose(debian::PROJECT, &["obsr-support", "obsr-lib", "obsr-app"])
+                        .await?
+                }
+                Scenario::Alpine => {
+                    self.diagnose(alpine::PROJECT, &["obsr-lib", "obsr-app"])
                         .await?
                 }
                 Scenario::P2Source => {}
@@ -151,6 +159,19 @@ impl Run {
                 self.debian_restrict().await?;
                 self.debian_install("restricted").await
             }
+            "alpine.projects" => self.alpine_projects().await,
+            "alpine.seed" => {
+                *seed = self.alpine_seed().await?;
+                Ok(())
+            }
+            "alpine.key" => self.alpine_key().await,
+            "alpine.explicit-repotype" => self.alpine_explicit_repotype().await,
+            "alpine.build-v1" => self.alpine_build(false).await,
+            "alpine.install-v1" => self.alpine_install("v1").await,
+            "alpine.oracle" => self.alpine_oracle(seed).await,
+            "alpine.build-v2" => self.alpine_build(true).await,
+            "alpine.install-v2" => self.alpine_install("v2").await,
+            "alpine.withdraw" => self.alpine_install("withdrawn").await,
             "arch.projects" => self.arch_projects().await,
             "arch.seed" => {
                 *seed = self.arch_seed().await?;

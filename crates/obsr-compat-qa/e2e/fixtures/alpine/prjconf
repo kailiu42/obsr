@@ -1,0 +1,13 @@
+Type: apk
+Binarytype: apk
+Repotype: apk
+ExpandFlags: preinstallexpand
+ExpandFlags: dosupplements
+
+VMinstall: busybox coreutils
+Preinstall: busybox apk-tools sed grep perl bash alpine-baselayout
+Runscripts: busybox
+
+Required: build-base
+Support: abuild>0 abuild-sudo
+Prefer: busybox-binsh isl26 acl-libs

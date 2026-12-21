@@ -6,7 +6,7 @@ use roxmltree::Document;
 use std::fs;
 use tokio::process::Command;
 
-fn project_fingerprint(project: &str, xml: &str, listing: &str) -> Result<String> {
+pub(super) fn project_fingerprint(project: &str, xml: &str, listing: &str) -> Result<String> {
     let doc = Document::parse(xml)?;
     let root = doc.root_element();
     ensure!(

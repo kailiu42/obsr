@@ -1,0 +1,10 @@
+<project name="obsr-e2e:alpinebase">
+  <title>Alpine 3.22 build root</title>
+  <description>Verified build inputs only.</description>
+  <person userid="obsr-e2e" role="maintainer"/>
+  <build><disable/></build>
+  <publish><disable/></publish>
+  <repository name="standard">
+    <arch>x86_64</arch>
+  </repository>
+</project>
