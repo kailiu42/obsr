@@ -39,6 +39,7 @@ declare -Ar tlc_routes=(
   [publish/safety]='components:publish_sign_tlc:sign induction:publish_induction:pub'
   [publish/liveness]='progress:publish_progress:pub components:publish_sign_live:sign'
   [publish/full]=publish:publish_tlc:full
+  [yocto/safety]='yocto:yocto_tlc:mixed yocto:yocto_batch_tlc:batch yocto:yocto_precise_tlc:precise'
 )
 
 read_tlc_targets() {
@@ -100,12 +101,15 @@ declare -Ar projection_routes=(
 
 simulate() {
   local model=$1 samples=$2 seed=$3 trace="out/$1/$command.itf.json"
+  local -a depth=()
+  # Yocto settles and replans between waves; cover several generations.
+  if [[ "$model" == yocto ]]; then depth=(--max-steps 60); fi
   mkdir -p -- "$(dirname -- "$trace")"
   rm -f -- "$trace"
   printf '%s: samples=%s seed=%s\n' "$model" "$samples" "$seed"
   "$quint" run "$model/$model.qnt" --main "${model}_sim" --backend rust \
     --invariants safety --max-samples "$samples" --seed "$seed" --n-threads 4 \
-    --out-itf "$trace"
+    "${depth[@]}" --out-itf "$trace"
   rm -f -- "$trace"
 }
 
