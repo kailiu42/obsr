@@ -1,5 +1,6 @@
 import { AxeBuilder } from "@axe-core/playwright";
 import { expect, test } from "@playwright/test";
+import type { Schema } from "../src/api/client";
 import { anonymous, authenticated } from "../src/test/fixtures";
 import { admin } from "./support/adminFixtures";
 import { mockProjects } from "./support/mockApi";
@@ -80,8 +81,66 @@ test("shows package breadcrumbs, navigates to the project, and offers only local
   );
 
   const footer = page.getByRole("contentinfo");
-  await expect(footer).toHaveText("OBSRProjects");
-  await expect(footer.getByRole("link")).toHaveAttribute("href", "/project");
+  await expect(footer.getByRole("link")).toHaveCount(2);
+  await expect(footer.getByRole("link", { name: "Projects" })).toHaveAttribute(
+    "href",
+    "/project",
+  );
+  await expect(
+    footer.getByRole("link", { name: "Components" }),
+  ).toHaveAttribute("href", "/components");
+});
+
+test("opens Components from the public footer and expands crates by keyboard on mobile", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.route("/ui-api/v1/components", (route) =>
+    route.fulfill({
+      json: {
+        components: [
+          {
+            id: "api",
+            name: "obsr-api",
+            role: "api",
+            status: "running",
+            version: "0.1.0",
+            git_commit: "fedcba987654",
+            crates: [{ name: "obsr-core", version: "0.1.0" }],
+            reason: null,
+          },
+        ],
+        errors: [],
+      } satisfies Schema["ComponentStatusResponse"],
+    }),
+  );
+  await page.goto("/");
+  const footerLink = page.getByRole("contentinfo").getByRole("link", {
+    name: "Components",
+  });
+  const footerColor = await footerLink.evaluate(
+    (el) => getComputedStyle(el).color,
+  );
+  await footerLink.hover();
+  await expect(footerLink).not.toHaveCSS("color", footerColor);
+  await footerLink.click();
+  await expect(page).toHaveURL("/components");
+  await expect(page.getByRole("heading", { name: "Components" })).toBeVisible();
+  await expect(page.getByText("Page loaded")).toBeVisible();
+
+  const inventory = page.getByRole("region", { name: "Component inventory" });
+  expect(
+    await inventory.evaluate((el) => el.scrollWidth > el.clientWidth),
+  ).toBe(true);
+  const summary = inventory.getByLabel("Details for api", { exact: true });
+  const crate = inventory.getByText("obsr-core", { exact: true });
+  await expect(crate).toBeHidden();
+  await summary.press("Enter");
+  await expect(summary).toBeFocused();
+  await expect(summary).toHaveCSS("outline-style", "solid");
+  await expect(crate).toBeVisible();
+  await summary.press("Space");
+  await expect(crate).toBeHidden();
 });
 
 test("keeps account actions on one line and long names inside the viewport", async ({

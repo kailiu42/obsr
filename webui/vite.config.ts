@@ -2,9 +2,19 @@ import { fileURLToPath } from "node:url";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vitest/config";
+import { readBuildMetadata } from "./build/metadata.ts";
 import headers from "./security-headers.json" with { type: "json" };
 
+const { version, commit } = readBuildMetadata(
+  fileURLToPath(new URL("..", import.meta.url)),
+  process.env.OBSR_GIT_COMMIT,
+);
+
 export default defineConfig(({ mode }) => ({
+  define: {
+    __OBSR_VERSION__: JSON.stringify(version),
+    __OBSR_GIT_COMMIT__: JSON.stringify(commit),
+  },
   plugins: [react(), tailwindcss()],
   resolve: {
     tsconfigPaths: true,
