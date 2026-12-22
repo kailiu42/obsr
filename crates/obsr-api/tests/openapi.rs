@@ -18,6 +18,37 @@ fn webui_contract_matches_the_server() {
 }
 
 #[test]
+fn component_inventory_is_a_public_get_operation() {
+    let api = contract();
+    let paths = &api["paths"];
+    let path = paths["/ui-api/v1/components"]
+        .as_object()
+        .expect("documented component inventory path");
+    assert_eq!(path.keys().map(String::as_str).collect::<Vec<_>>(), ["get"]);
+    let operation = &path["get"];
+    assert_eq!(operation["operationId"], "getComponents");
+    assert_eq!(operation["security"], json!([{}]));
+    assert_eq!(
+        operation["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/ComponentStatusResponse"
+    );
+    assert_eq!(
+        paths["/ui-api/v1/workerstatus"]["get"]["security"],
+        json!([{"sessionCookie": []}])
+    );
+    let component = &api["components"]["schemas"]["Component"];
+    let required = component["required"].as_array().expect("required fields");
+    for field in ["host_arch", "slots", "last_seen_at"] {
+        assert!(component["properties"][field].is_object(), "{field}");
+        assert!(!required.contains(&json!(field)), "{field} is worker-only");
+    }
+    assert_eq!(
+        component["properties"]["last_seen_at"]["type"],
+        json!(["string", "null"])
+    );
+}
+
+#[test]
 fn source_transfers_use_raw_bytes_instead_of_json_arrays() {
     let api = contract();
     let package = "/ui-api/v1/projects/{project}/packages/{package}";

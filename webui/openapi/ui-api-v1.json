@@ -110,6 +110,28 @@
         ]
       }
     },
+    "/ui-api/v1/components": {
+      "get": {
+        "summary": "Read live status and public build metadata for this instance.",
+        "operationId": "getComponents",
+        "responses": {
+          "200": {
+            "description": "Component status, including partial failures",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ComponentStatusResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [{}]
+      }
+    },
     "/ui-api/v1/configuration": {
       "get": {
         "summary": "Read the instance configuration.",
@@ -3675,6 +3697,129 @@
           },
           "revision": {
             "$ref": "#/components/schemas/Revision"
+          }
+        }
+      },
+      "Component": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "role",
+          "status",
+          "version",
+          "git_commit",
+          "crates",
+          "reason"
+        ],
+        "properties": {
+          "crates": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ComponentCrate"
+            }
+          },
+          "git_commit": {
+            "type": ["string", "null"],
+            "description": "Twelve lowercase hexadecimal digits, when available.",
+            "pattern": "^[0-9a-f]{12}$"
+          },
+          "host_arch": {
+            "type": ["string", "null"],
+            "description": "Worker only: recognized host architecture, or null if unknown."
+          },
+          "id": {
+            "type": "string",
+            "description": "A display ID. Worker IDs are snapshot-local and may change between requests."
+          },
+          "last_seen_at": {
+            "type": ["string", "null"],
+            "format": "date-time",
+            "description": "Worker only: last heartbeat (UTC), or null if unavailable."
+          },
+          "name": {
+            "type": "string"
+          },
+          "reason": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ComponentFailure"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "role": {
+            "$ref": "#/components/schemas/ComponentRole"
+          },
+          "slots": {
+            "type": ["integer", "null"],
+            "format": "int32",
+            "description": "Worker only: advertised build slots.",
+            "minimum": 0
+          },
+          "status": {
+            "$ref": "#/components/schemas/ComponentStatus"
+          },
+          "version": {
+            "type": ["string", "null"]
+          }
+        }
+      },
+      "ComponentCrate": {
+        "type": "object",
+        "required": ["name", "version"],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          }
+        }
+      },
+      "ComponentFailure": {
+        "type": "string",
+        "enum": ["timeout", "unavailable", "invalid_response"]
+      },
+      "ComponentGroupError": {
+        "type": "string",
+        "enum": ["control_plane_unconfigured", "workers_unavailable"]
+      },
+      "ComponentRole": {
+        "type": "string",
+        "enum": ["api", "control_plane", "worker"]
+      },
+      "ComponentStatus": {
+        "type": "string",
+        "enum": [
+          "running",
+          "healthy",
+          "degraded",
+          "unreachable",
+          "online",
+          "offline",
+          "unknown"
+        ]
+      },
+      "ComponentStatusResponse": {
+        "type": "object",
+        "required": ["components", "errors"],
+        "properties": {
+          "components": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Component"
+            },
+            "description": "The API, control plane targets by public ID, then registered workers."
+          },
+          "errors": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ComponentGroupError"
+            },
+            "description": "Groups for which no status could be collected."
           }
         }
       },

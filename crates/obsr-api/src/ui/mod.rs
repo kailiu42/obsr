@@ -41,6 +41,7 @@ pub(super) const CALLBACK_PATH: &str = "/ui-api/v1/auth/callback";
 pub(super) const LOGOUT_PATH: &str = "/ui-api/v1/auth/logout";
 pub(super) const LOGOUT_REDIRECT_PATH: &str = "/ui-api/v1/auth/logout/redirect";
 pub(super) const SESSION_PATH: &str = "/ui-api/v1/session";
+const COMPONENTS_PATH: &str = "/ui-api/v1/components";
 
 pub(crate) struct Bff {
     rp: RelyingParty,
@@ -153,6 +154,7 @@ fn documented() -> OpenApiRouter<AppState> {
         .routes(routes!(access::current))
         .routes(routes!(auth::login))
         .routes(routes!(auth::logout))
+        .routes(routes!(v1::components::get_components))
         .merge(v1::instance::router())
         .merge(v1::sources::router())
         .merge(v1::delete::router())

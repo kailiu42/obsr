@@ -116,6 +116,27 @@ and keep their ports out of any additional ingress rules. Existing
 traffic, health probes and metrics keep their separate ports. The Web
 UI has only its existing admin listener and is not an API dependency.
 
+Set `OBSR_COMPONENT_TARGETS` in `api.extraEnv` to enable live control plane
+status at the same-origin, public `GET /ui-api/v1/components` endpoint:
+
+```yaml
+api:
+  extraEnv:
+    - name: OBSR_COMPONENT_TARGETS
+      value: >-
+        [
+          {"id":"srcstore-1","role":"srcstore","origin":"http://example-obsr-status-srcstore-default:9490"},
+          {"id":"publisher-1","role":"publisher","origin":"http://example-obsr-status-publisher-default:9491"}
+        ]
+```
+
+Include one entry per rendered status Service. Use your actual Service names
+and ports; use `service-runner` and `service-runner-proxy` for those two roles.
+The public ID must be `<role>-<positive integer>` and unique in the list.
+Origins must not include credentials, paths, or query parameters. Omitting
+the list (or setting it to `[]`) still serves API and Worker status and
+reports `control_plane_unconfigured`. No new public ingress is needed.
+
 For the initial rollout of Worker component status, run the database
 migration first, then replace all dispatcher replicas and let Workers
 reconnect before enabling API aggregation. A registration that changes

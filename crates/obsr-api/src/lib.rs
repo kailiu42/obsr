@@ -13,6 +13,7 @@ pub mod build;
 mod client_ip;
 mod cmd;
 pub mod component;
+mod components;
 mod error;
 mod middleware;
 mod routes;
