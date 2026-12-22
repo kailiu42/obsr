@@ -107,10 +107,11 @@ impl Component {
             name: "API",
             role: ComponentRole::Api,
             status: ComponentStatus::Running,
-            version: Some(VERSION.into()),
+            version: is_public_version(VERSION).then(|| VERSION.into()),
             git_commit: Some(GIT_COMMIT.into()),
             crates: CRATES
                 .iter()
+                .filter(|&&(_, version)| is_public_version(version))
                 .map(|&(name, version)| ComponentCrate {
                     name: name.into(),
                     version: version.into(),
@@ -203,7 +204,29 @@ impl Component {
 }
 
 fn version(value: Option<String>) -> Option<Cow<'static, str>> {
-    value.filter(|v| is_component_version(v)).map(Cow::Owned)
+    value.filter(|v| is_public_version(v)).map(Cow::Owned)
+}
+
+fn is_public_version(version: &str) -> bool {
+    if !is_component_version(version) {
+        return false;
+    }
+    // SemVer rules already exclude IPv6 punctuation, but allow dotted IPv4
+    // addresses in prerelease and build labels, even next to letters.
+    for part in version.split(|c: char| !c.is_ascii_digit() && c != '.') {
+        let mut octets = 0;
+        for octet in part.split('.') {
+            if octet.len() <= 3 && octet.parse::<u8>().is_ok() {
+                octets += 1;
+                if octets == 4 {
+                    return false;
+                }
+            } else {
+                octets = 0;
+            }
+        }
+    }
+    true
 }
 
 fn commit(value: Option<String>) -> Option<Cow<'static, str>> {
@@ -216,7 +239,7 @@ fn workspace_crates(entries: impl Iterator<Item = (String, String)>) -> Vec<Comp
     entries
         .filter_map(|(name, version)| {
             let index = WORKSPACE_CRATES.binary_search(&name.as_str()).ok()?;
-            is_component_version(&version).then(|| ComponentCrate {
+            is_public_version(&version).then(|| ComponentCrate {
                 name: WORKSPACE_CRATES[index].into(),
                 version: version.into(),
             })
