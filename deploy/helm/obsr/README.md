@@ -103,7 +103,8 @@ Each storage Service checks exactly its named shard. Checking the
 default shard does not cover the other shards. Each publisher Service
 checks the publisher sidecar in the corresponding repostore shard's Pod,
 not the repostore process itself. A Service for a replicated workload
-selects a ready replica; it does not report every replica's status.
+selects one replica, including ones that fail application readiness so
+clients can still read `degraded`. It does not report every replica's status.
 
 The chart only provisions these listeners and Services when
 `networkPolicy.enabled` is true. Status ingress permits only API Pods
