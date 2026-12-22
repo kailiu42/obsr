@@ -1,0 +1,203 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: obsr-staging-deployer
+  namespace: obsr-staging
+data:
+  deploy.sh: |
+    #!/usr/bin/env bash
+    set -euo pipefail
+
+    fail() {
+      printf '%s\n' "$*" >&2
+      exit 1
+    }
+
+    namespace=obsr-staging
+    repository_owner=kailiu42
+    chart=deploy/helm/obsr
+    site_values=/etc/obsr-site/values.yaml
+    history_depth=20
+
+    # Helm 4 lists all statuses by default. Filtering by status can hide a
+    # pending or failed release and make it look like a first install.
+    releases=$(helm list --namespace "$namespace" --filter '^obsr$' --output json) ||
+      fail "Could not list the obsr Helm release."
+    release_status=$(jq -er --arg namespace "$namespace" '
+      if . == [] then "absent"
+      elif type == "array" and length == 1 and .[0].name == "obsr" and .[0].namespace == $namespace
+      then (.[0].status | strings | select(length > 0 and . != "absent"))
+      else error("unexpected Helm release list")
+      end
+    ' <<< "$releases") || fail "Could not determine the obsr Helm release status."
+
+    deployed=
+    case "$release_status" in
+      absent) ;;
+      deployed|failed)
+        # A failed revision may already have migrated the database. Treat its
+        # commit as the floor too, rather than rolling back to an older image.
+        values=$(helm get values obsr --namespace "$namespace" --output json) ||
+          fail "Could not read values for the obsr Helm release."
+        deployed_tag=$(jq -er '.api.image.tag | strings' <<< "$values") ||
+          fail "The obsr Helm release must have an api.image.tag of sha-<40 hex>."
+        [[ "$deployed_tag" =~ ^sha-[0-9a-f]{40}$ ]] ||
+          fail "The obsr Helm release must have an api.image.tag of sha-<40 hex>."
+        deployed=${deployed_tag#sha-}
+        ;;
+      *)
+        fail "The obsr Helm release is $release_status; see deploy/staging/README.md for recovery."
+        ;;
+    esac
+
+    scratch=$(mktemp -d)
+    trap 'rm -rf -- "$scratch"' EXIT
+    git clone --depth "$history_depth" --single-branch --branch main --no-tags \
+      "https://github.com/$repository_owner/obsr.git" "$scratch/obsr"
+    cd "$scratch/obsr"
+    history=$(git rev-list --first-parent --max-count="$history_depth" HEAD)
+
+    # Establish the deployment floor before looking at any newer candidates.
+    if [[ -n "$deployed" ]] && ! grep -Fxq -- "$deployed" <<< "$history"; then
+      fail "Current release commit $deployed is outside the first-parent $history_depth-commit window; see deploy/staging/README.md."
+    fi
+
+    targets=(admin backend publisher api webui service-runner source-services)
+    declare -A digests
+    selected=
+    while IFS= read -r commit; do
+      # A new install needs the chart shipped with the staging IdP.
+      if [[ -z "$deployed" ]] &&
+        ! git cat-file -e "$commit:deploy/staging/deployer-cronjob.yaml" 2>/dev/null; then
+        printf 'Skipping pre-deployer commit %s for first install.\n' "$commit"
+        continue
+      fi
+
+      tag=sha-$commit
+      report=$(bash deploy/container/check-image-tags.sh "$repository_owner" "$tag") ||
+        fail "Image readiness check failed for $tag."
+      digests=()
+      while read -r target digest; do
+        [[ -n "$target" ]] || continue
+        case "$target" in
+          admin|backend|publisher|api|webui|service-runner|source-services) ;;
+          *) fail "Unexpected image target $target for $tag." ;;
+        esac
+        [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ && -z "${digests[$target]:-}" ]] ||
+          fail "Invalid or duplicate digest for $target at $tag."
+        digests[$target]=$digest
+      done <<< "$report"
+
+      missing=()
+      for target in "${targets[@]}"; do
+        [[ -n "${digests[$target]:-}" ]] || missing+=("$target")
+      done
+      if (( ${#missing[@]} == 0 )); then
+        selected=$commit
+        break
+      fi
+      if [[ "$commit" == "$deployed" ]]; then
+        fail "Current release $tag is missing images (${missing[*]}); refusing to deploy an older commit."
+      fi
+      printf '%s is missing images: %s\n' "$tag" "${missing[*]}"
+    done <<< "$history"
+    [[ -n "$selected" ]] || fail "No eligible commit has all seven images in the first-parent $history_depth-commit window."
+
+    git checkout --detach "$selected"
+    # Bind digests to the exact repositories checked above. The site overlay
+    # can change role configuration, but not substitute a different image.
+    image_args=(--set-string "global.image.registry=ghcr.io/$repository_owner")
+    for role in migrations api webui publisher srcstore repostore scheduler dispatcher signer; do
+      case "$role" in
+        migrations) target="admin" ;;
+        api|webui|publisher) target=$role ;;
+        *) target="backend" ;;
+      esac
+      image_args+=(
+        --set-string "$role.image.name=$target"
+        --set-string "$role.image.tag=sha-$selected"
+        --set-string "$role.image.digest=${digests[$target]}"
+      )
+    done
+    printf 'Deploying %s to %s.\n' "$selected" "$namespace"
+    helm upgrade --install obsr "$chart" --namespace "$namespace" \
+      -f "$chart/values-staging.yaml" -f "$site_values" "${image_args[@]}" \
+      --wait --timeout 10m
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: obsr-staging-deployer
+  namespace: obsr-staging
+spec:
+  schedule: "0 4 * * *"
+  timeZone: Asia/Shanghai
+  suspend: true
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 3600
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: obsr-staging-deployer
+        spec:
+          serviceAccountName: obsr-staging-deployer
+          automountServiceAccountToken: true
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            fsGroup: 1000
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: deployer
+              image: docker.io/dtzar/helm-kubectl:4.3.3@sha256:b59634a14004a56692a2e6d8f3946883f05eb33e9a1f57d12f54c57c9e727bbf
+              command: [/bin/bash, /etc/obsr-deployer/deploy.sh]
+              workingDir: /work
+              env:
+                - name: HOME
+                  value: /home/deployer
+                - name: TMPDIR
+                  value: /work
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: [ALL]
+              resources:
+                requests: {cpu: 50m, memory: 128Mi}
+                limits: {cpu: 100m, memory: 512Mi}
+              volumeMounts:
+                - name: script
+                  mountPath: /etc/obsr-deployer
+                  readOnly: true
+                - name: site
+                  mountPath: /etc/obsr-site
+                  readOnly: true
+                - name: home
+                  mountPath: /home/deployer
+                - name: work
+                  mountPath: /work
+          volumes:
+            - name: script
+              configMap:
+                name: obsr-staging-deployer
+                items:
+                  - key: deploy.sh
+                    path: deploy.sh
+            - name: site
+              configMap:
+                name: obsr-staging-site
+                items:
+                  - key: values.yaml
+                    path: values.yaml
+            - name: home
+              emptyDir: {}
+            - name: work
+              emptyDir: {}

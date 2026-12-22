@@ -293,10 +293,8 @@ if chart_selector != kind_selector:
 PY
 }
 
-validate_config() {
-  local rendered=$1 component=$2 config_map=$3
-  local filename="$component.yaml" config_file="$tmp_dir/$component.yaml"
-  python3 - "$rendered" "$config_map" "$filename" > "$config_file" <<'PY'
+extract_config_map_file() {
+  python3 - "$@" <<'PY'
 import sys
 
 import yaml
@@ -310,13 +308,20 @@ with open(rendered, encoding="utf-8") as manifests:
     )
 sys.stdout.write(config)
 PY
+}
+
+validate_config() {
+  local rendered=$1 component=$2 config_map=$3
+  local filename="$component.yaml" config_file="$tmp_dir/$component.yaml"
+  extract_config_map_file "$rendered" "$config_map" "$filename" > "$config_file"
   "$OBSR_ADMIN_BIN" config validate --component "$component" --file "$config_file" \
     --no-env --skip-secret-files
 }
 
 staging_values=(--values "$chart_dir/values-staging.yaml")
 staging_dir="$chart_dir/../../staging"
-staging_databases=("$staging_dir/postgresql.yaml" "$staging_dir/valkey.yaml")
+staging_manifests=("$staging_dir/postgresql.yaml" "$staging_dir/valkey.yaml"
+  "$staging_dir/keycloak.yaml" "$staging_dir/deployer-cronjob.yaml")
 
 expect_version_error() {
   local version=$1 release=$2 namespace=$3 expected=$4
@@ -343,12 +348,19 @@ for version in 1.33.0 1.34.0 1.37.0; do
   "$helm" template obsr "$chart_dir" --namespace obsr-staging --kube-version "$version" \
     "${staging_values[@]}" > "$staging_render"
   kubeconform "$version" "$staging_render"
-  kubeconform "$version" "${staging_databases[@]}"
+  kubeconform "$version" "${staging_manifests[@]}"
   staging_checks=()
   if [[ "$version" == 1.33.0 ]]; then
     staging_checks+=(--negative)
   fi
-  python3 "$chart_dir/tests/staging_contract.py" "${staging_checks[@]}" "$staging_render" "${staging_databases[@]}"
+  python3 "$chart_dir/tests/staging_contract.py" "${staging_checks[@]}" "$staging_render" "${staging_manifests[@]}"
+
+  if [[ "$version" == 1.33.0 ]]; then
+    deploy_script="$tmp_dir/deploy.sh"
+    extract_config_map_file "$staging_dir/deployer-cronjob.yaml" obsr-staging-deployer deploy.sh > "$deploy_script"
+    "$tools_dir/bin/shellcheck" -x -P SCRIPTDIR "$deploy_script"
+    python3 "$chart_dir/tests/deployer_contract.py" "$deploy_script"
+  fi
 
   if [[ -n ${OBSR_ADMIN_BIN:-} ]]; then
     validate_config "$staging_render" admin obsr-migrate-config

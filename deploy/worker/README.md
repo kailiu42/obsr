@@ -66,9 +66,11 @@ each unit validates and runs that file. Give each instance a distinct
 for that pool. Do not set a shared `OBSR_WORKER_ID` override.
 
 The examples run the `staging` and `prod` KVM instances side by side.
-Replace the example IDs, pools, issuers and client IDs with the provisioned
-values. Replace the production `example.invalid` URLs with the production
-gateway, issuer and storage origins. Allow only the storage origins for
+Replace the example IDs and pools with the provisioned values. The
+[Staging deployment](../staging/README.md#connect-an-external-worker)
+provisions the Staging issuer and `obsr-worker-staging-primary` client.
+Replace the production client ID and `example.invalid` URLs with the
+production settings. Allow only the storage origins for
 each environment: srcstore serves source inputs; repostore serves binary
 inputs and accepts result uploads. Keep the origin lists free of paths.
 
@@ -84,7 +86,7 @@ worker:
 gateway:
   url: https://grpc.obsr-stag.jcsmt.com:443
 oidc:
-  issuer: https://id.example.invalid/realms/obsr-staging
+  issuer: https://sso.obsr-stag.jcsmt.com/realms/obsr-staging
   client_id: obsr-worker-staging-primary
   client_secret_file: /etc/obsr/secrets/staging/client-secret
 storage:
