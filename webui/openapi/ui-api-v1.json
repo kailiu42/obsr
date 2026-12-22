@@ -2426,6 +2426,397 @@
         ]
       }
     },
+    "/ui-api/v1/projects/{project}/packages/{package}/repositories/{repository}/{arch}/resources": {
+      "get": {
+        "summary": "Read sizing parameters, the active assignment, and recent attempt telemetry.",
+        "operationId": "getBuildResources",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "package",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repository",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "arch",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Maximum number of completed attempts (newest first).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "default": 50,
+              "maximum": 100,
+              "minimum": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BuildResources"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid path or limit",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Session required when anonymous reads are disabled",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown project, package or build target",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {},
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/ui-api/v1/projects/{project}/packages/{package}/repositories/{repository}/{arch}/resources/profile": {
+      "delete": {
+        "summary": "Reset the learned package profile without deleting its attempt history.",
+        "operationId": "resetBuildResourceProfile",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "package",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repository",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "arch",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Profile reset"
+          },
+          "400": {
+            "description": "Invalid path",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Session required",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Administrator or CSRF validation required",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown project, package or build target",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/ui-api/v1/projects/{project}/packages/{package}/resource-policy": {
+      "get": {
+        "summary": "Read a package's resource restrictions and the project policy it inherits.",
+        "operationId": "getPackageResourcePolicy",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "package",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResourcePolicyDocument"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Package is absent or not visible",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {},
+          {
+            "sessionCookie": []
+          }
+        ]
+      },
+      "put": {
+        "summary": "Replace package resource restrictions. Omit all overrides to clear the policy.",
+        "description": "Deleting and recreating a package under the same name discards its override.\nSet restrictions that must survive recreation at project scope.",
+        "operationId": "putPackageResourcePolicy",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "package",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "description": "The strong ETag from the last read",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResourcePolicyFields"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResourcePolicyDocument"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid policy value",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Edit, lock or field permission denied",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Package is absent or not visible",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "Stale ETag",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "428": {
+            "description": "Missing If-Match",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
     "/ui-api/v1/projects/{project}/packages/{package}/revisions": {
       "get": {
         "summary": "List committed source revisions, newest first.",
@@ -3189,6 +3580,176 @@
         ]
       }
     },
+    "/ui-api/v1/projects/{project}/resource-policy": {
+      "get": {
+        "summary": "Read resource restrictions and edit permissions for a visible project.",
+        "operationId": "getProjectResourcePolicy",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResourcePolicyDocument"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Project is absent or not visible",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {},
+          {
+            "sessionCookie": []
+          }
+        ]
+      },
+      "put": {
+        "summary": "Replace project resource restrictions. Omit all overrides to clear the policy.",
+        "operationId": "putProjectResourcePolicy",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "description": "The strong ETag from the last read",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResourcePolicyFields"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResourcePolicyDocument"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid policy value",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Edit, lock or field permission denied",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Project is absent or not visible",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "Stale ETag",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "428": {
+            "description": "Missing If-Match",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
     "/ui-api/v1/projects/{project}/results": {
       "get": {
         "summary": "Read project build results.",
@@ -3492,6 +4053,183 @@
         ]
       }
     },
+    "/ui-api/v1/resource-capabilities/{name}": {
+      "put": {
+        "summary": "Register a capability label. Re-registering an existing label has no effect.",
+        "operationId": "putResourceCapability",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Capability is registered"
+          },
+          "400": {
+            "description": "Invalid capability label",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Administrator required",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      },
+      "delete": {
+        "summary": "Unregister a capability label unless it is referenced by a stored policy.",
+        "operationId": "deleteResourceCapability",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Capability is not registered"
+          },
+          "400": {
+            "description": "Invalid capability label",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Administrator required",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A resource policy still references the capability",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/ui-api/v1/resource-options": {
+      "get": {
+        "summary": "List capability labels and, for administrators only, the registered worker pools.",
+        "operationId": "getResourceOptions",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResourceOptions"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
     "/ui-api/v1/session": {
       "get": {
         "summary": "Read the current browser session or the anonymous session state.",
@@ -3584,6 +4322,55 @@
           }
         }
       },
+      "AttemptResources": {
+        "type": "object",
+        "required": ["job_id", "attempt", "grant", "shadow_grant", "reasons"],
+        "properties": {
+          "attempt": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "grant": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Grant"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "inputs": {
+            "description": "Dispatcher input snapshot; omitted for non-administrators."
+          },
+          "job_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "reasons": {
+            "type": ["array", "null"],
+            "items": {
+              "type": "string"
+            },
+            "description": "Public explanations from the dispatcher, without cross-tenant identifiers."
+          },
+          "shadow_grant": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Grant"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "worker_id": {
+            "type": ["string", "null"],
+            "description": "Omitted for non-administrators."
+          }
+        }
+      },
       "BuildBinary": {
         "type": "object",
         "required": ["filename", "size", "mtime"],
@@ -3652,6 +4439,40 @@
           }
         }
       },
+      "BuildResources": {
+        "type": "object",
+        "required": ["profile", "current", "builds"],
+        "properties": {
+          "builds": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CompletedAttempt"
+            },
+            "description": "Completed attempts with retained telemetry, newest first."
+          },
+          "current": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CurrentAttempt",
+                "description": "Currently dispatched or building attempt, if any."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "profile": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ProfileSummary"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
       "BuildRule": {
         "type": "object",
         "required": ["kind", "state"],
@@ -3685,6 +4506,27 @@
         },
         "additionalProperties": false
       },
+      "Charge": {
+        "type": "object",
+        "required": ["cpu_millis", "memory_bytes", "disk_bytes"],
+        "properties": {
+          "cpu_millis": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "disk_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "memory_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
       "CommittedSources": {
         "type": "object",
         "required": ["revision", "files"],
@@ -3699,6 +4541,91 @@
             "$ref": "#/components/schemas/Revision"
           }
         }
+      },
+      "CompletedAttempt": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/AttemptResources"
+          },
+          {
+            "type": "object",
+            "required": [
+              "finished_at",
+              "outcome",
+              "failure_class",
+              "main_wall_ms",
+              "main_cpu_ms",
+              "setup_ms",
+              "post_ms",
+              "working_set_peak",
+              "memory_peak",
+              "disk_peak",
+              "oom_kills",
+              "quality"
+            ],
+            "properties": {
+              "disk_peak": {
+                "type": ["integer", "null"],
+                "format": "int64",
+                "minimum": 0
+              },
+              "evidence": {
+                "type": ["string", "null"],
+                "description": "Log excerpt; omitted without build log access."
+              },
+              "failure_class": {
+                "type": ["string", "null"]
+              },
+              "finished_at": {
+                "type": "integer",
+                "format": "int64",
+                "description": "Unix time in seconds when the submission was accepted."
+              },
+              "main_cpu_ms": {
+                "type": ["integer", "null"],
+                "format": "int64",
+                "minimum": 0
+              },
+              "main_wall_ms": {
+                "type": ["integer", "null"],
+                "format": "int64",
+                "minimum": 0
+              },
+              "memory_peak": {
+                "type": ["integer", "null"],
+                "format": "int64",
+                "minimum": 0
+              },
+              "oom_kills": {
+                "type": ["integer", "null"],
+                "format": "int64",
+                "minimum": 0
+              },
+              "outcome": {
+                "type": "string"
+              },
+              "post_ms": {
+                "type": ["integer", "null"],
+                "format": "int64",
+                "minimum": 0
+              },
+              "quality": {
+                "type": ["integer", "null"],
+                "format": "int32"
+              },
+              "setup_ms": {
+                "type": ["integer", "null"],
+                "format": "int64",
+                "minimum": 0
+              },
+              "working_set_peak": {
+                "type": ["integer", "null"],
+                "format": "int64",
+                "minimum": 0
+              }
+            }
+          }
+        ]
       },
       "Component": {
         "type": "object",
@@ -3964,9 +4891,81 @@
           }
         }
       },
+      "CurrentAttempt": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/AttemptResources"
+          }
+        ]
+      },
       "EditableRole": {
         "type": "string",
         "enum": ["maintainer", "bugowner", "reader", "downloader"]
+      },
+      "EffectiveResourcePolicy": {
+        "type": "object",
+        "required": [
+          "isolation_policy",
+          "worker_pool",
+          "capabilities",
+          "max_jobs",
+          "cap_cpu",
+          "cap_memory",
+          "cap_disk"
+        ],
+        "properties": {
+          "cap_cpu": {
+            "type": ["integer", "null"],
+            "format": "int64",
+            "minimum": 0
+          },
+          "cap_disk": {
+            "type": ["integer", "null"],
+            "format": "int64",
+            "minimum": 0
+          },
+          "cap_memory": {
+            "type": ["integer", "null"],
+            "format": "int64",
+            "minimum": 0
+          },
+          "capabilities": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "isolation_policy": {
+            "$ref": "#/components/schemas/ResourceIsolation"
+          },
+          "max_jobs": {
+            "type": ["integer", "null"],
+            "format": "int32",
+            "minimum": 0
+          },
+          "worker_pool": {
+            "type": ["string", "null"]
+          }
+        }
+      },
+      "Grant": {
+        "type": "object",
+        "required": ["charged", "jobs", "cpu_limit_millis"],
+        "properties": {
+          "charged": {
+            "$ref": "#/components/schemas/Charge"
+          },
+          "cpu_limit_millis": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "jobs": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
       },
       "GroupBinding": {
         "type": "object",
@@ -4364,6 +5363,65 @@
           }
         }
       },
+      "ProfileSummary": {
+        "type": "object",
+        "required": [
+          "model_version",
+          "sample_count",
+          "serial_ms",
+          "parallel_ms",
+          "mem_base",
+          "mem_per_job",
+          "disk_bound",
+          "mem_floor",
+          "race_cap",
+          "confidence"
+        ],
+        "properties": {
+          "confidence": {
+            "type": ["number", "null"],
+            "format": "double"
+          },
+          "disk_bound": {
+            "type": ["number", "null"],
+            "format": "double"
+          },
+          "mem_base": {
+            "type": ["number", "null"],
+            "format": "double"
+          },
+          "mem_floor": {
+            "type": ["integer", "null"],
+            "format": "int64",
+            "minimum": 0
+          },
+          "mem_per_job": {
+            "type": ["number", "null"],
+            "format": "double"
+          },
+          "model_version": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "parallel_ms": {
+            "type": ["number", "null"],
+            "format": "double"
+          },
+          "race_cap": {
+            "type": ["integer", "null"],
+            "format": "int32",
+            "minimum": 0
+          },
+          "sample_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "serial_ms": {
+            "type": ["number", "null"],
+            "format": "double"
+          }
+        }
+      },
       "ProjectDetail": {
         "type": "object",
         "required": [
@@ -4664,6 +5722,148 @@
         "properties": {
           "cursor": {
             "type": "string"
+          }
+        }
+      },
+      "ResourceIsolation": {
+        "type": "string",
+        "enum": ["any", "vm", "kvm"]
+      },
+      "ResourceOptions": {
+        "type": "object",
+        "required": ["capabilities"],
+        "properties": {
+          "capabilities": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "worker_pools": {
+            "type": ["array", "null"],
+            "items": {
+              "type": "string"
+            },
+            "uniqueItems": true
+          }
+        }
+      },
+      "ResourcePolicyDocument": {
+        "type": "object",
+        "required": [
+          "policy",
+          "project_policy",
+          "effective",
+          "updated_by",
+          "updated_at",
+          "permissions"
+        ],
+        "properties": {
+          "effective": {
+            "$ref": "#/components/schemas/EffectiveResourcePolicy"
+          },
+          "permissions": {
+            "$ref": "#/components/schemas/ResourcePolicyPermissions"
+          },
+          "policy": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ResourcePolicyFields",
+                "description": "The stored override at this scope, or null if it has never been set."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "project_policy": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ResourcePolicyFields",
+                "description": "The project's stored override on a package route; null on a project route."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "updated_at": {
+            "type": ["string", "null"],
+            "format": "date-time"
+          },
+          "updated_by": {
+            "type": ["string", "null"]
+          }
+        }
+      },
+      "ResourcePolicyFields": {
+        "type": "object",
+        "properties": {
+          "cap_cpu": {
+            "type": ["integer", "null"],
+            "format": "int64",
+            "minimum": 1
+          },
+          "cap_disk": {
+            "type": ["integer", "null"],
+            "format": "int64",
+            "minimum": 1
+          },
+          "cap_memory": {
+            "type": ["integer", "null"],
+            "format": "int64",
+            "minimum": 1
+          },
+          "capabilities": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "isolation_policy": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ResourceIsolation"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "max_jobs": {
+            "type": ["integer", "null"],
+            "format": "int32",
+            "maximum": 2147483647,
+            "minimum": 1
+          },
+          "worker_pool": {
+            "type": ["string", "null"]
+          }
+        }
+      },
+      "ResourcePolicyPermissions": {
+        "type": "object",
+        "required": ["edit", "admin_fields", "allowed_isolation"],
+        "properties": {
+          "admin_fields": {
+            "type": "boolean"
+          },
+          "allowed_isolation": {
+            "type": "array",
+            "items": {
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/ResourceIsolation"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "description": "Isolation overrides the caller may set; null restores inheritance."
+          },
+          "edit": {
+            "type": "boolean"
           }
         }
       },

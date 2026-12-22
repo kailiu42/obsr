@@ -12,6 +12,7 @@ mod flags;
 mod permission;
 mod policy;
 pub mod protection;
+pub(crate) mod resource_policy;
 mod store;
 #[cfg(test)]
 mod tests;
