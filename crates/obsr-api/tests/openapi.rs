@@ -99,7 +99,10 @@ fn management_operations_document_browser_guards_and_conflicts() {
                 .any(|p| p["name"] == name && p["in"] == "header" && p["required"] == true)
         };
         assert!(required("X-CSRF-Token"), "{method} {path}");
-        if path.ends_with("/roles") || path.ends_with("/flags") {
+        if path.ends_with("/roles")
+            || path.ends_with("/flags")
+            || path.ends_with("/resource-policy")
+        {
             assert!(required("If-Match"), "{path}");
             for status in ["412", "428"] {
                 assert!(
@@ -122,7 +125,7 @@ fn management_operations_document_browser_guards_and_conflicts() {
     ] {
         operation(base, "get");
         write(base, "delete");
-        for field in ["roles", "flags"] {
+        for field in ["roles", "flags", "resource-policy"] {
             let path = format!("{base}/{field}");
             operation(&path, "get");
             write(&path, "put");
@@ -132,6 +135,13 @@ fn management_operations_document_browser_guards_and_conflicts() {
         "projects/{project}/packages/{package}/repositories/{repository}/{arch}/binaries",
         "get",
     );
+    let resources =
+        "projects/{project}/packages/{package}/repositories/{repository}/{arch}/resources";
+    operation(resources, "get");
+    write(&format!("{resources}/profile"), "delete");
+    operation("resource-options", "get");
+    write("resource-capabilities/{name}", "put");
+    write("resource-capabilities/{name}", "delete");
 }
 
 #[test]
