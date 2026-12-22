@@ -51,9 +51,15 @@ spec:
             {{- with $scheduler.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
+            {{- if $.Values.networkPolicy.enabled }}
+            {{- include "obsr.componentStatus.env" $context | nindent 12 }}
+            {{- end }}
           {{- include "obsr.containerSecurity" $context | nindent 10 }}
           ports:
             {{- include "obsr.adminContainerPort" $context | nindent 12 }}
+            {{- if $.Values.networkPolicy.enabled }}
+            {{- include "obsr.componentStatus.containerPort" $context | nindent 12 }}
+            {{- end }}
             {{- if $scheduler.buildinfo.enabled }}
             - name: buildinfo
               containerPort: {{ include "obsr.scheduler.buildinfoPort" $context }}

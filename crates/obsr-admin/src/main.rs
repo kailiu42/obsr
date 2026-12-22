@@ -9,6 +9,10 @@ mod cmd;
 use clap::{Parser, Subcommand};
 use obsr_telemetry::{LogFormat, LogOptions, init_logging};
 
+mod build {
+    include!(concat!(env!("OUT_DIR"), "/component.rs"));
+}
+
 #[derive(Parser)]
 #[command(about = "Administer an OBSR installation", version)]
 struct Cli {
@@ -18,6 +22,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Print build metadata without contacting the installation.
+    BuildInfo,
     /// Validate configuration or print its schema.
     Config(cmd::config::Args),
     /// Apply database migrations.
@@ -31,13 +37,32 @@ enum Command {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    let _logging = init_logging(&LogOptions {
-        service: "obsr-admin",
-        format: LogFormat::Auto,
-        filter: None,
-    })?;
+    let _logging = (!matches!(cli.command, Command::BuildInfo))
+        .then(|| {
+            init_logging(&LogOptions {
+                service: "obsr-admin",
+                format: LogFormat::Auto,
+                filter: None,
+            })
+        })
+        .transpose()?;
 
     match cli.command {
+        Command::BuildInfo => {
+            let crates: Vec<_> = build::CRATES
+                .iter()
+                .map(|(name, version)| serde_json::json!({ "name": name, "version": version }))
+                .collect();
+            println!(
+                "{}",
+                serde_json::json!({
+                    "version": build::VERSION,
+                    "git_commit": build::GIT_COMMIT,
+                    "crates": crates,
+                })
+            );
+            Ok(())
+        }
         Command::Config(args) => cmd::config::run(args).await,
         Command::Migrate(args) => cmd::migrate::run(args).await,
         Command::Fsck(args) => cmd::fsck::run(args).await,

@@ -28,7 +28,7 @@ struct ServeArgs {
     /// Public HTTP listen address.
     #[arg(long, value_name = "ADDR", default_value = "0.0.0.0:8080")]
     listen: SocketAddr,
-    /// Listen address for probes and metrics (trusted networks only).
+    /// Listen address for probes, metrics, and status (trusted networks only).
     #[arg(long, value_name = "ADDR", default_value = "0.0.0.0:9464")]
     admin_listen: SocketAddr,
     /// Directory containing the built Web UI.

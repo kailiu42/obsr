@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use obsr_db::redis::{
     DaemonHeartbeat, DaemonKind, DaemonState, DaemonStatus, LogChunk, MAX_LOG_END, Redis, RedisOp,
-    RedisOptions, SchedulerStats, best_effort,
+    RedisOptions, SchedulerStats, WorkerBuildMetadata, best_effort,
 };
 use obsr_db::testing::TestRedis;
 use redis::aio::MultiplexedConnection;
@@ -40,6 +40,81 @@ async fn wire(test: &TestRedis) -> RedisResult<MultiplexedConnection> {
     Client::open(test.url())?
         .get_multiplexed_async_connection_with_config(&config)
         .await
+}
+
+#[tokio::test]
+async fn component_status_retains_metadata_after_heartbeat_and_expires_snapshot() -> TestResult {
+    let test = TestRedis::start().await;
+    let mut conn = wire(&test).await?;
+    let redis = daemon_client(&test)?;
+    let key = format!("{}worker:idle:component", test.key_prefix());
+    let metadata = WorkerBuildMetadata {
+        git_commit: "abcdef012345".into(),
+        crates: Vec::new(),
+    };
+    let generation = (1 << 53) + 1;
+    assert!(
+        redis
+            .register_worker_build("idle", generation, "old", Some(&metadata))
+            .await?
+    );
+    assert!(
+        !redis
+            .register_worker_build("idle", generation - 1, "older", None)
+            .await?
+    );
+    assert!(redis.refresh_worker_build("idle", "old").await?);
+    assert!(
+        redis
+            .register_worker_build("idle", generation, "old", Some(&metadata))
+            .await?
+    );
+    let view = redis.worker_build_snapshots(&["missing", "idle"]).await?;
+    assert!(view[0].is_none());
+    let hb = view[1].as_ref().expect("registered worker snapshot");
+    assert_eq!(hb.metadata.as_ref(), Some(&metadata));
+    assert!(
+        hb.last_seen_at.is_some(),
+        "registration retry must not erase heartbeat"
+    );
+
+    let ttl_ms: i64 = redis::cmd("PTTL").arg(&key).query_async(&mut conn).await?;
+    assert!(
+        (86_390_000..=86_400_000).contains(&ttl_ms),
+        "snapshot TTL {ttl_ms}"
+    );
+    timeout(WAIT, async {
+        loop {
+            let mut current = redis.worker_build_snapshots(&["idle"]).await?;
+            let hb = current
+                .pop()
+                .flatten()
+                .expect("offline snapshot is retained");
+            if !hb.online {
+                assert_eq!(hb.metadata.as_ref(), Some(&metadata));
+                assert!(hb.last_seen_at.is_some());
+                return Ok::<_, redis::RedisError>(());
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await??;
+    let expiring: bool = redis::cmd("PEXPIRE")
+        .arg(&key)
+        .arg(1)
+        .query_async(&mut conn)
+        .await?;
+    assert!(expiring);
+    timeout(WAIT, async {
+        while redis.worker_build_snapshots(&["idle"]).await?[0].is_some() {
+            sleep(Duration::from_millis(10)).await;
+        }
+        Ok::<_, redis::RedisError>(())
+    })
+    .await??;
+    assert!(!redis.refresh_worker_build("idle", "old").await?);
+    test.close().await;
+    Ok(())
 }
 
 fn daemon_client(test: &TestRedis) -> RedisResult<Redis> {

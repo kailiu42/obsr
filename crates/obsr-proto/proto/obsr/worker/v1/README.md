@@ -43,8 +43,10 @@ and dependency lists can make an assignment several MiB.
 1. **Connect.** `Hello` must be the first worker message. It identifies the
    worker and pool, advertises host/build architectures, hardware (CPU flags,
    processors, jobs, memory/swap/disk in bytes, native-only), sandbox, host
-   labels, Linux version/flavor, worker version, revision, and slot count. When
-   reconnecting, it lists outstanding `(job_id, attempt, lease_id)` tuples in
+   labels, Linux version/flavor, worker version, revision, and slot count.
+   `git_commit` and `crates` are optional build information for diagnostics,
+   not inputs to matching or leasing. When reconnecting, the worker lists
+   outstanding `(job_id, attempt, lease_id)` tuples in
    `resume`. If `resume` has more entries than `slots`, the dispatcher rejects
    `Hello` with `INVALID_ARGUMENT`. For each job, only the entry with the highest
    attempt and, within that attempt, the highest lease ID is considered for

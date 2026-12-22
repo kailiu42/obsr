@@ -70,6 +70,51 @@ will integrate the schemas exported by `obsr-admin config schema`.
   `<role>.image.digest` to `sha256:<64 lowercase hex characters>` to pin
   the image; the chart renders `repository:tag@sha256:…`.
 
+## Internal component status
+
+Same-release API Pods can request `GET /internal/status` over HTTP from
+the following dedicated ClusterIP Services in the release namespace.
+Use `http://<service>.<namespace>.svc:<port>/internal/status` (or the
+short Service name from that namespace).
+
+| Component | Service name | TCP port (port name) |
+| --- | --- | --- |
+| Source storage | `<fullname>-status-srcstore-<shard>` | `9490` (`status`) |
+| Repository storage | `<fullname>-status-repostore-<shard>` | `9490` (`status`) |
+| Repository publisher | `<fullname>-status-publisher-<shard>` | `9491` (`pub-status`) |
+| Scheduler | `<fullname>-status-scheduler-<arch>` | `9490` (`status`) |
+| Dispatcher | `<fullname>-status-dispatcher` | `9490` (`status`) |
+| Signer | `<fullname>-status-signer` | `9490` (`status`) |
+| Source service runner controller | `<fullname>-status-service-runner` | `9490` (`status`) |
+| Permitted egress proxy | `<fullname>-status-service-runner-proxy` | `9490` (`status`) |
+
+`<fullname>` follows the chart's release name and `fullnameOverride`
+convention. Architecture names use the scheduler's naming convention
+(for example, `x86_64` renders as `x86-64-7520b5a1`); long names use
+the chart's normal truncation and hash. Use the rendered Service names
+as the DNS contract. Deployment tooling can discover enabled instances
+from Services in the release namespace: match `app.kubernetes.io/instance`
+to the Helm release, `app.kubernetes.io/part-of` to `obsr`, and the named
+`status` or `pub-status` port. The `app.kubernetes.io/component` label identifies
+the role and the `obsr.io/storage-shard` and `obsr.io/scheduler-arch`
+labels identify the shard or architecture where applicable.
+
+Each storage Service checks exactly its named shard. Checking the
+default shard does not cover the other shards. Each publisher Service
+checks the publisher sidecar in the corresponding repostore shard's Pod,
+not the repostore process itself. A Service for a replicated workload
+selects a ready replica; it does not report every replica's status.
+
+The chart only provisions these listeners and Services when
+`networkPolicy.enabled` is true. Status ingress permits only API Pods
+with the same release labels in the same namespace; with
+`networkPolicy.egress.enabled`, the chart also allows API egress to
+the status ports on those components. Restricted clusters still need
+API DNS egress. Keep these unauthenticated Services off public routes
+and keep their ports out of any additional ingress rules. Existing
+traffic, health probes and metrics keep their separate ports. The Web
+UI has only its existing admin listener and is not an API dependency.
+
 ## Storage shards
 
 Enable `srcstore`, `repostore`, or both. Each enabled role requires a

@@ -2,11 +2,14 @@ use std::net::TcpListener;
 use std::time::Duration;
 
 use anyhow::Result;
-use obsr_backend::{Backend, WorkerStatusService};
+use obsr_backend::{Backend, WorkerComponentStatus, WorkerStatusService};
 use obsr_db::build::jobs::{BuildJobRepository, PgBuildJobs};
-use obsr_db::build::workers::{PgWorkers, WorkerAvailability, WorkerHello, WorkerRepository};
+use obsr_db::build::workers::{
+    PgWorkers, WorkerAvailability, WorkerHello, WorkerRepository, next_component_registration,
+};
 use obsr_db::redis::{
     DaemonHeartbeat, DaemonKind, DaemonState, Redis, RedisOptions, SchedulerStats,
+    WorkerBuildCrate, WorkerBuildMetadata,
 };
 use obsr_db::testing::{TestDb, TestRedis};
 use obsr_model::xml::worker::{
@@ -48,6 +51,117 @@ fn scheduler(arch: &str, instance: &str, started_at: u64) -> DaemonHeartbeat {
 fn backend(db: &TestDb, redis: Redis) -> Result<Backend> {
     // Worker status never needs storage credentials.
     Ok(Backend::connect(db.db().clone(), "unused-status-service-token")?.with_redis(redis))
+}
+
+#[tokio::test]
+async fn component_status_fences_previous_sessions_and_degrades_without_valkey() -> Result<()> {
+    let (db, valkey) = tokio::join!(TestDb::start(), TestRedis::start());
+    let redis = valkey.redis();
+    let unreachable = TcpListener::bind(("127.0.0.1", 0))?;
+    let failing = backend(
+        &db,
+        Redis::new(
+            format!("redis://{}/", unreachable.local_addr()?),
+            RedisOptions {
+                command_timeout: Duration::from_millis(30),
+                ..RedisOptions::default()
+            },
+        )?,
+    )?;
+    let backend = backend(&db, redis.clone())?;
+    let mut hello = WorkerHello {
+        worker_id: "first".into(),
+        pool: "default".into(),
+        host_arch: "x86_64".parse()?,
+        build_arches: vec!["x86_64".parse()?],
+        hardware: None,
+        sandbox: "kvm".into(),
+        host_labels: Vec::new(),
+        linux: None,
+        worker_version: "1.2.3".into(),
+        protocol_revision: 1,
+        slots: 2,
+    };
+    let mut tx = db.db().pool().begin().await?;
+    PgWorkers.register(&mut tx, &hello, "worker-pool").await?;
+    let first = next_component_registration(&mut tx, "first").await?;
+    hello.worker_id = "legacy".into();
+    PgWorkers.register(&mut tx, &hello, "worker-pool").await?;
+    let legacy = next_component_registration(&mut tx, "legacy").await?;
+    tx.commit().await?;
+
+    let metadata = WorkerBuildMetadata {
+        git_commit: "abcdef012345".into(),
+        crates: vec![WorkerBuildCrate {
+            name: "obsr-model".into(),
+            version: "0.1.0".into(),
+        }],
+    };
+    assert!(
+        redis
+            .register_worker_build("first", first, "s1", Some(&metadata))
+            .await?
+    );
+    assert!(
+        redis
+            .register_worker_build("legacy", legacy, "s0", None)
+            .await?
+    );
+    let view = backend.worker_components().await?;
+    assert_eq!(view[0].status, WorkerComponentStatus::Offline);
+    assert_eq!(
+        view[0].last_seen_at, None,
+        "registration is not a heartbeat"
+    );
+    assert_eq!(view[0].git_commit.as_deref(), Some("abcdef012345"));
+    assert_eq!(view[0].crates[0].name, "obsr-model");
+    assert_eq!(view[0].slots, 2);
+    assert!(redis.refresh_worker_build("first", "s1").await?);
+    assert!(redis.refresh_worker_build("legacy", "s0").await?);
+    let view = backend.worker_components().await?;
+    assert_eq!(view[0].status, WorkerComponentStatus::Online);
+    assert!(view[0].last_seen_at.is_some());
+    assert_eq!(view[1].status, WorkerComponentStatus::Online);
+    assert_eq!(view[1].version.as_deref(), Some("1.2.3"));
+    assert_eq!(view[1].git_commit, None);
+    assert!(view[1].crates.is_empty());
+
+    // The newer PostgreSQL registration must already hide the old cached snapshot,
+    // even if publication for the replacement session has not succeeded yet.
+    let mut tx = db.db().pool().begin().await?;
+    hello.worker_id = "first".into();
+    PgWorkers.register(&mut tx, &hello, "worker-pool").await?;
+    let latest = next_component_registration(&mut tx, "first").await?;
+    tx.commit().await?;
+    assert!(latest > first);
+    assert_eq!(backend.worker_components().await?[0].git_commit, None);
+    assert!(
+        redis
+            .register_worker_build("first", latest, "s2", None)
+            .await?
+    );
+    assert!(
+        !redis
+            .register_worker_build("first", first, "s1", Some(&metadata))
+            .await?
+    );
+    assert!(!redis.refresh_worker_build("first", "s1").await?);
+    let view = backend.worker_components().await?;
+    assert_eq!(view[0].git_commit, None);
+    assert_eq!(view[0].last_seen_at, None);
+    assert_eq!(view[0].status, WorkerComponentStatus::Offline);
+
+    let offline = failing.worker_components().await?;
+    assert_eq!(offline.len(), 2);
+    assert!(
+        offline
+            .iter()
+            .all(|entry| entry.status == WorkerComponentStatus::Unknown)
+    );
+    assert_eq!(offline[0].version.as_deref(), Some("1.2.3"));
+    valkey.close().await;
+    db.close().await;
+    Ok(())
 }
 
 #[tokio::test]

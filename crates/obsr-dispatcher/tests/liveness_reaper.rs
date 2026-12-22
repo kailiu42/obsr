@@ -7,13 +7,112 @@ use std::time::Duration;
 use common::{DEADLINE, Fixture, assign, commit, heartbeat, reply, resume};
 use obsr_db::build::jobs::BuildJobState;
 use obsr_db::build::{BuildError, ReaperEpoch};
+use obsr_db::redis::{Redis, WorkerBuildSnapshot};
 use obsr_db::testing::{TestRedis, expire_build_job_lease, terminate_advisory_lock_holder};
 use obsr_dispatcher::reaper;
 use obsr_dispatcher::testing::{WORKER_BEARER, hello};
-use obsr_proto::worker::v1::CancelMode;
+use obsr_proto::worker::v1::session_request::Message as WorkerMessage;
 use obsr_proto::worker::v1::session_response::Message;
+use obsr_proto::worker::v1::{CancelMode, CrateVersion, Heartbeat, SlotState, SlotStatus};
 use tokio::time::{sleep, timeout};
 use tonic::Code;
+
+async fn build_snapshot(
+    redis: &Redis,
+    worker: &str,
+    ready: impl Fn(&WorkerBuildSnapshot) -> bool,
+) -> WorkerBuildSnapshot {
+    timeout(DEADLINE, async {
+        loop {
+            let snapshots = redis
+                .worker_build_snapshots(&[worker])
+                .await
+                .expect("read worker build cache");
+            if let Some(snapshot) = snapshots.into_iter().flatten().next()
+                && ready(&snapshot)
+            {
+                return snapshot;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("observe the worker build cache update")
+}
+
+#[tokio::test]
+async fn registration_and_idle_heartbeat_publish_status_without_requiring_valid_metadata() {
+    const WORKER: &str = "build-metadata-worker";
+    const COMMIT: &str = "012345abcdef";
+    let fixture = Fixture::start().await;
+    let redis = TestRedis::start().await;
+    let cache = redis.redis();
+    let a = fixture.replica(Some(cache.clone())).await;
+    let b = fixture.replica(Some(cache.clone())).await;
+
+    let mut reported = hello(WORKER, 1);
+    reported.worker_version = "1.2.3".into();
+    reported.git_commit = COMMIT.into();
+    reported.crates.push(CrateVersion {
+        name: "obsr-proto".into(),
+        version: "1.2.3".into(),
+    });
+    let (worker, _) = a.connect(WORKER_BEARER, reported.clone()).await;
+    let registered = build_snapshot(cache, WORKER, |_| true).await;
+    let metadata = registered.metadata.expect("valid Hello was published");
+    assert_eq!(metadata.git_commit, COMMIT);
+    assert_eq!(metadata.crates[0].name, "obsr-proto");
+    assert_eq!(metadata.crates[0].version, "1.2.3");
+    assert_eq!(registered.last_seen_at, None);
+    assert!(!registered.online);
+
+    worker
+        .send(WorkerMessage::Heartbeat(Heartbeat {
+            slots: vec![SlotStatus {
+                state: SlotState::Idle.into(),
+                ..SlotStatus::default()
+            }],
+        }))
+        .await
+        .expect("report an idle slot");
+    let seen = build_snapshot(cache, WORKER, |snapshot| snapshot.last_seen_at.is_some()).await;
+    assert_eq!(seen.generation, registered.generation);
+    assert!(seen.online);
+    assert_eq!(seen.metadata.as_ref(), Some(&metadata));
+
+    // A newer session can report bad data but still dispatch work. It must not
+    // inherit the superseded session's build metadata or heartbeat.
+    reported.crates[0].name = "obsr-not-in-workspace".into();
+    let (mut replacement, _) = b.connect(WORKER_BEARER, reported).await;
+    let replaced = build_snapshot(cache, WORKER, |snapshot| {
+        snapshot.generation > seen.generation
+    })
+    .await;
+    assert_eq!(replaced.metadata, None);
+    assert_eq!(replaced.last_seen_at, None);
+    assert!(!replaced.online);
+    let id = fixture.enqueue("invalid-build-metadata").await;
+    assert_eq!(
+        assign(&mut replacement).await.job_id,
+        u64::try_from(id.get()).expect("fixture job has a positive ID")
+    );
+
+    let legacy = a.worker("legacy-build-worker", 1).await;
+    legacy
+        .send(WorkerMessage::Heartbeat(Heartbeat::default()))
+        .await
+        .expect("report a heartbeat from a worker without build metadata");
+    let legacy_status = build_snapshot(cache, "legacy-build-worker", |snapshot| {
+        snapshot.last_seen_at.is_some()
+    })
+    .await;
+    assert_eq!(legacy_status.metadata, None);
+    assert!(legacy_status.online);
+
+    drop((worker, replacement, legacy, a, b));
+    redis.close().await;
+    fixture.close().await;
+}
 
 #[tokio::test]
 async fn live_heartbeat_delays_reaping_then_the_new_leader_fences_the_old_attempt() {

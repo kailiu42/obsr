@@ -38,6 +38,7 @@ serde_json.workspace = true
 sqlx.workspace = true
 tempfile = { workspace = true, optional = true }
 thiserror.workspace = true
+time.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 tokio-stream = { workspace = true, features = ["net"], optional = true }
 tonic.workspace = true
@@ -50,7 +51,6 @@ obsr-source = { workspace = true, features = ["testing"] }
 obsr-storage-client = { workspace = true, features = ["sign-rpm", "sign-testing"] }
 redis.workspace = true
 tempfile.workspace = true
-time.workspace = true
 wiremock.workspace = true
 
 [lints]

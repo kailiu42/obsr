@@ -7,10 +7,10 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use obsr_proto::worker::v1::{Hardware, Hello, Linux};
+use obsr_proto::worker::v1::{CrateVersion, Hardware, Hello, Linux};
 use rustix::{fs::statvfs, io::Errno};
 
-use crate::{config::WorkerConfig, executor::VmType};
+use crate::{component, config::WorkerConfig, executor::VmType};
 
 const MIB: u64 = 1024 * 1024;
 
@@ -51,10 +51,18 @@ pub(crate) fn hello(config: &WorkerConfig) -> Result<Hello> {
         sandbox: build.vm_type.as_str().to_owned(),
         hostlabels: worker.hostlabels.clone(),
         linux,
-        worker_version: env!("CARGO_PKG_VERSION").to_owned(),
+        worker_version: component::VERSION.to_owned(),
         protocol_revision: 1,
         slots: worker.slots,
         resume: Vec::new(),
+        git_commit: component::GIT_COMMIT.to_owned(),
+        crates: component::CRATES
+            .iter()
+            .map(|&(name, version)| CrateVersion {
+                name: name.to_owned(),
+                version: version.to_owned(),
+            })
+            .collect(),
     })
 }
 

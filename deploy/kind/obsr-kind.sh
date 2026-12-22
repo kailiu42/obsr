@@ -310,7 +310,7 @@ deploy_worker() {
 }
 build_images() {
     [[ $# -gt 0 ]] || die 'use build-images TAG [TARGET...]'
-    local tag=$1 target LC_ALL=C
+    local tag=$1 target revision LC_ALL=C
     shift
     [[ $tag =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]] || die "invalid image tag: $tag"
     if [[ $# == 0 ]]; then
@@ -323,9 +323,12 @@ build_images() {
         esac
     done
     container_engine
+    need git
+    revision=$(git -C "$repo" rev-parse HEAD) || die 'cannot resolve checkout HEAD'
     for target in "$@"; do
         "$KIND_EXPERIMENTAL_PROVIDER" build -f "$repo/deploy/container/Containerfile" \
-            --target "$target" -t "obsr-$target:$tag" "$repo"
+            --build-arg "OBSR_GIT_COMMIT=${revision:0:12}" --target "$target" \
+            -t "obsr-$target:$tag" "$repo"
     done
 }
 load_image() {

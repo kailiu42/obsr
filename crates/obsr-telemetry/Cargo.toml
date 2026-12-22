@@ -11,6 +11,7 @@ repository.workspace = true
 axum.workspace = true
 metrics.workspace = true
 metrics-exporter-prometheus.workspace = true
+serde.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true

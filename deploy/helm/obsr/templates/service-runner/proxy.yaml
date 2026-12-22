@@ -52,11 +52,23 @@ spec:
           image: {{ include "obsr.serviceRunner.image" . | quote }}
           imagePullPolicy: {{ .Values.serviceRunner.image.pullPolicy | default "IfNotPresent" }}
           command: [/usr/bin/obsr-service-runner]
-          args: [proxy, --config, /etc/obsr-runner/egress.json, --tls-cert, /tls/tls.crt, --tls-key, /tls/tls.key, --bind, "0.0.0.0:8444"]
+          args:
+            - proxy
+            - --config
+            - /etc/obsr-runner/egress.json
+            - --tls-cert
+            - /tls/tls.crt
+            - --tls-key
+            - /tls/tls.key
+            - --bind
+            - "0.0.0.0:8444"
+            - --admin-bind
+            - {{ include "obsr.componentStatus.bind" $context | quote }}
           {{- include "obsr.containerSecurity" $context | nindent 10 }}
           ports:
             - name: proxy
               containerPort: 8444
+            {{- include "obsr.componentStatus.containerPort" $context | nindent 12 }}
           readinessProbe:
             tcpSocket:
               port: proxy

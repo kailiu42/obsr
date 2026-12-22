@@ -82,6 +82,7 @@ fn selects_only_affected_jobs() -> Result<()> {
         ("crates/recipe/fuzz/Cargo.toml", "", "kani fuzz"),
         ("crates/obsr-proto/x.proto", "backend publisher", "proto"),
         ("crates/unrelated/Cargo.toml", rust, ""),
+        ("build/component.rs", all, ""),
         ("deploy/container/Containerfile", all, ""),
         ("deploy/container/check.sh", all, "helm"),
         (

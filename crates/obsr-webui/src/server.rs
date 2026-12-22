@@ -13,7 +13,7 @@ use axum::{
     middleware::{self, Next},
     response::{IntoResponse, Response},
 };
-use obsr_telemetry::{Health, MetricsHandle};
+use obsr_telemetry::{ComponentStatus, Health, MetricsHandle};
 use percent_encoding::percent_decode_str;
 use tower::{ServiceExt, service_fn};
 use tower_http::{
@@ -24,6 +24,10 @@ use tower_http::{
 
 const HEADER_CONFIG: &str = include_str!("../../../webui/security-headers.json");
 const INDEX: &str = "index.html";
+
+mod build {
+    include!(concat!(env!("OUT_DIR"), "/component.rs"));
+}
 
 pub(crate) fn security_headers() -> anyhow::Result<Arc<HeaderMap>> {
     Ok(Arc::new(parse_headers(HEADER_CONFIG)?))
@@ -114,8 +118,12 @@ fn file_route(path: &str) -> Option<FileRoute> {
     if decoded.contains(['\\', '\0']) {
         return None;
     }
+    let path = Path::new(decoded.as_ref());
+    if path.strip_prefix(".").unwrap_or(path) == Path::new("internal/status") {
+        return None;
+    }
     let mut first = None;
-    for component in Path::new(decoded.as_ref()).components() {
+    for component in path.components() {
         match component {
             Component::Normal(name) => {
                 first.get_or_insert(name);
@@ -144,7 +152,14 @@ pub(crate) async fn admin_router(
         Ok(_) => tracing::warn!(path = %index.display(), "Web UI index is not a file"),
         Err(error) => tracing::warn!(path = %index.display(), %error, "Web UI index unavailable"),
     }
-    with_security_headers(obsr_telemetry::admin_router(health, metrics), headers)
+    let component = ComponentStatus::new(
+        health,
+        "webui",
+        build::VERSION,
+        build::GIT_COMMIT,
+        build::CRATES,
+    );
+    with_security_headers(component.admin_router(metrics), headers)
 }
 
 #[cfg(test)]

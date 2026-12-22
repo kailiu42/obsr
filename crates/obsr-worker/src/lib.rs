@@ -28,6 +28,10 @@ use tokio::sync::watch;
 
 use config::WorkerConfig;
 
+mod component {
+    include!(concat!(env!("OUT_DIR"), "/component.rs"));
+}
+
 struct Runtime {
     config: WorkerConfig,
     gateway: gateway::Gateway,

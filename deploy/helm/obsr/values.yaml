@@ -110,6 +110,7 @@ routing:
         port: 8080
 
 networkPolicy:
+  # Required for the chart to provision dedicated API-only status listeners.
   enabled: true
   gatewayFrom:
     namespaceSelector:

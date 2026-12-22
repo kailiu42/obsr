@@ -3,10 +3,12 @@
 mod admin;
 mod logging;
 mod metrics;
+mod status;
 
 pub use admin::{Health, Readiness, admin_router, serve_admin};
 pub use logging::{LogFormat, LogGuard, LogOptions, init_logging};
 pub use metrics::{MetricsHandle, install_metrics};
+pub use status::{ComponentStatus, bind_status_listener};
 
 /// A failure to configure process-wide telemetry.
 #[derive(Debug, thiserror::Error)]

@@ -42,6 +42,7 @@ runs:
         {
           printf 'image=obsr-%s:smoke\n' "$TARGET"
           printf 'base_digest=%s\n' "${base_labels##*=}"
+          printf 'git_commit=%.12s\n' "$revision"
           echo 'labels<<EOF'
           printf 'org.opencontainers.image.source=%s/%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY"
           printf 'org.opencontainers.image.revision=%s\n' "$revision"
@@ -60,6 +61,7 @@ runs:
         platforms: linux/${{ inputs.arch }}
         tags: ${{ steps.metadata.outputs.image }}
         labels: ${{ steps.metadata.outputs.labels }}
+        build-args: OBSR_GIT_COMMIT=${{ steps.metadata.outputs.git_commit }}
         cache-from: type=gha,scope=obsr-${{ inputs.target }}-${{ inputs.arch }}
         cache-to: type=gha,scope=obsr-${{ inputs.target }}-${{ inputs.arch }},mode=max
         load: true
@@ -97,6 +99,7 @@ runs:
         target: ${{ inputs.target }}
         platforms: linux/${{ inputs.arch }}
         labels: ${{ steps.metadata.outputs.labels }}
+        build-args: OBSR_GIT_COMMIT=${{ steps.metadata.outputs.git_commit }}
         outputs: type=image,name=${{ inputs.registry-image }},push-by-digest=true,name-canonical=true,push=true,oci-mediatypes=true
         provenance: mode=max
         sbom: true

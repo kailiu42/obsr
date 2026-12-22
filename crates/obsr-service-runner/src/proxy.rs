@@ -28,42 +28,58 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const ADDRESS_TIMEOUT: Duration = Duration::from_secs(2);
 const CONNECTION_LIFETIME: Duration = Duration::from_secs(300);
 
-pub(crate) async fn serve(
-    bind: SocketAddr,
+pub(crate) struct Proxy {
+    listener: TcpListener,
     tls: TlsAcceptor,
-    egress: &SourceServiceEgress,
-) -> Result<()> {
-    let origins = allowed_authorities(egress)?;
-    let listener = TcpListener::bind(bind)
-        .await
-        .context("binding HTTPS egress proxy")?;
-    let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
-    let dns = Arc::new(Semaphore::new(MAX_DNS_LOOKUPS));
+    origins: Arc<[(String, u16)]>,
+}
 
-    loop {
-        let client = match listener.accept().await {
-            Ok((client, _)) => client,
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset
-                ) =>
-            {
+impl Proxy {
+    pub(crate) async fn bind(
+        bind: SocketAddr,
+        tls: TlsAcceptor,
+        egress: &SourceServiceEgress,
+    ) -> Result<Self> {
+        let origins = allowed_authorities(egress)?;
+        let listener = TcpListener::bind(bind)
+            .await
+            .context("binding HTTPS egress proxy")?;
+        Ok(Self {
+            listener,
+            tls,
+            origins,
+        })
+    }
+
+    pub(crate) async fn serve(self) -> Result<()> {
+        let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+        let dns = Arc::new(Semaphore::new(MAX_DNS_LOOKUPS));
+
+        loop {
+            let client = match self.listener.accept().await {
+                Ok((client, _)) => client,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    continue;
+                }
+                Err(err) => return Err(err).context("accepting HTTPS egress proxy connection"),
+            };
+            let Ok(permit) = Arc::clone(&connections).try_acquire_owned() else {
                 continue;
-            }
-            Err(err) => return Err(err).context("accepting HTTPS egress proxy connection"),
-        };
-        let Ok(permit) = Arc::clone(&connections).try_acquire_owned() else {
-            continue;
-        };
-        let tls = tls.clone();
-        let origins = Arc::clone(&origins);
-        let dns = Arc::clone(&dns);
-        tokio::spawn(async move {
-            let _permit = permit;
-            // Do not log client input, destinations, or per-connection errors.
-            let _ = timeout(CONNECTION_LIFETIME, session(client, tls, &origins, &dns)).await;
-        });
+            };
+            let tls = self.tls.clone();
+            let origins = Arc::clone(&self.origins);
+            let dns = Arc::clone(&dns);
+            tokio::spawn(async move {
+                let _permit = permit;
+                // Do not log client input, destinations, or per-connection errors.
+                let _ = timeout(CONNECTION_LIFETIME, session(client, tls, &origins, &dns)).await;
+            });
+        }
     }
 }
 
@@ -464,6 +480,7 @@ mod tests {
         let allowed = [("allowed.example".into(), 443)];
         for request in [
             b"GET https://allowed.example/ HTTP/1.1\r\n\r\n".as_slice(),
+            b"GET /internal/status HTTP/1.1\r\n\r\n",
             b"POST https://allowed.example/ HTTP/1.1\r\n\r\n",
             b"CONNECT-UDP allowed.example:443 HTTP/1.1\r\n\r\n",
         ] {
@@ -486,6 +503,49 @@ mod tests {
                 Rejection::BadRequest
             );
         }
+    }
+
+    #[tokio::test]
+    async fn status_is_exposed_only_on_the_proxy_management_listener() -> Result<()> {
+        #[expect(deprecated, reason = "Explicitly select the workspace's ring provider")]
+        let provider = rustls::crypto::ring::default_provider();
+        // The traffic assertion sends plain HTTP, so a certificate is never selected.
+        let tls = rustls::ServerConfig::builder_with_provider(provider.into())
+            .with_safe_default_protocol_versions()?
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(rustls::server::ResolvesServerCertUsingSni::new()));
+        let policy = serde_json::from_str(
+            r#"{"proxy_url":"https://proxy.example:8444","allowed_origins":["https://allowed.example"]}"#,
+        )?;
+        let proxy = Proxy::bind("127.0.0.1:0".parse()?, Arc::new(tls).into(), &policy).await?;
+        let traffic = proxy.listener.local_addr()?;
+        let status_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let admin = status_listener.local_addr()?;
+        let mut servers = tokio::task::JoinSet::new();
+        servers.spawn(crate::serve_proxy_with_status(proxy, status_listener));
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()?;
+        let status = client
+            .get(format!("http://{admin}/internal/status"))
+            .send()
+            .await?;
+        assert_eq!(status.status(), reqwest::StatusCode::OK);
+        let report: serde_json::Value = serde_json::from_slice(&status.bytes().await?)?;
+        assert_eq!(report["name"], "service-runner-proxy");
+        assert_eq!(report["status"], "healthy");
+        for path in ["/livez", "/readyz", "/metrics"] {
+            let response = client.get(format!("http://{admin}{path}")).send().await?;
+            assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND, "{path}");
+        }
+        let error = client
+            .get(format!("http://{traffic}/internal/status"))
+            .send()
+            .await
+            .expect_err("plain HTTP must not be served on the TLS proxy port");
+        assert!(!error.is_timeout(), "proxy must promptly reject plain HTTP");
+        Ok(())
     }
 
     #[test]

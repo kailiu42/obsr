@@ -20,6 +20,7 @@ mod signing;
 pub mod source;
 #[cfg(feature = "testing")]
 pub mod testing;
+mod worker_components;
 mod worker_status;
 
 pub use backend::{Backend, BackendError, BackendErrorKind};
@@ -38,4 +39,5 @@ pub use repository_binaries::{
     RepositoryBinaries, RepositoryChange, RepositoryUploadOptions, UploadStream,
 };
 pub use signing::{KeyOwner, ProjectKey, PublicKeyInfo, SigningError, SigningKeys};
+pub use worker_components::{WorkerComponent, WorkerComponentCrate, WorkerComponentStatus};
 pub use worker_status::WorkerStatusService;

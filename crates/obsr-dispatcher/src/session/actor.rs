@@ -7,7 +7,9 @@ use obsr_db::build::jobs::{
     BuildAssignment, BuildJobRepository, BuildJobState, CancelMode, JobAttempt, JobLease,
     PgBuildJobs,
 };
-use obsr_db::build::workers::{PgWorkers, Worker, WorkerHello, WorkerRepository};
+use obsr_db::build::workers::{
+    PgWorkers, Worker, WorkerHello, WorkerRepository, next_component_registration,
+};
 use obsr_db::lease::Claim;
 use obsr_db::wakeup::{Topic, WakeupBus};
 use obsr_model::types::JobId;
@@ -18,7 +20,7 @@ use obsr_proto::worker::v1::{
     SessionResponse, SlotState, Sysrq, UpgradeRequired, Welcome,
 };
 use time::OffsetDateTime;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::time::{self as timer, Instant};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
@@ -31,6 +33,8 @@ use crate::lease::resume::Action;
 use crate::lease::{self, Event, Phase};
 use crate::wakeup::{self, Hint};
 use crate::{Gateway, capability, logs, matching, unavailable};
+
+use super::worker_build;
 
 const PROTOCOL_REVISION: u32 = 1;
 const HELLO_TIMEOUT: Duration = Duration::from_secs(15);
@@ -185,11 +189,23 @@ impl Connection {
             )
             .await
             .map_err(unavailable)?;
+        let build_registration = next_component_registration(&mut tx, &profile.worker_id)
+            .await
+            .map_err(unavailable)?;
         registration.before_commit();
         tx.commit().await.map_err(unavailable)?;
         registration.after_commit();
 
         let session_id = self.session.to_string();
+        let build_heartbeat = gateway.0.redis.as_ref().map(|redis| {
+            worker_build::publish(
+                redis.clone(),
+                profile.worker_id.clone(),
+                build_registration,
+                session_id.clone(),
+                worker_build::metadata(&hello.worker_version, hello.git_commit, hello.crates),
+            )
+        });
         send(
             outbox,
             Response::Welcome(Welcome {
@@ -216,6 +232,7 @@ impl Connection {
             credits: 0,
             drained: false,
             registration_checked: gateway.0.clock.now(),
+            build_heartbeat,
         };
         actor.resume(resumes).await?;
         actor.availability(worker).await?;
@@ -237,6 +254,7 @@ struct Actor<'session> {
     credits: u32,
     drained: bool,
     registration_checked: OffsetDateTime,
+    build_heartbeat: Option<watch::Sender<()>>,
 }
 
 struct Assignment {
@@ -378,6 +396,11 @@ impl Actor<'_> {
                         Some(Request::JobStarted(started)) => self.started(started).await?,
                         Some(Request::JobFinished(finished)) => self.finished(finished).await?,
                         Some(Request::Heartbeat(heartbeat)) => {
+                            // A decoded heartbeat (even from an idle worker) is a
+                            // status sighting independent of lease maintenance.
+                            if let Some(publisher) = &self.build_heartbeat {
+                                let _ = publisher.send(());
+                            }
                             if retry_at.is_some() {
                                 continue;
                             }

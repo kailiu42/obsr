@@ -42,5 +42,8 @@ rustls.workspace = true
 tokio-rustls.workspace = true
 tonic = { workspace = true, features = ["router"] }
 
+[build-dependencies]
+serde_json.workspace = true
+
 [lints]
 workspace = true

@@ -20,7 +20,7 @@ use crate::MetricsHandle;
 type Components = Arc<Mutex<BTreeMap<&'static str, bool>>>;
 
 /// Shared readiness state for the components of a service.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Health {
     components: Components,
 }
@@ -42,6 +42,14 @@ impl Health {
             components: self.components.clone(),
             name,
         }
+    }
+
+    pub(crate) fn is_ready(&self) -> bool {
+        self.components
+            .lock()
+            .expect("readiness state poisoned")
+            .values()
+            .all(|&ready| ready)
     }
 }
 
@@ -138,6 +146,7 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
+    use crate::ComponentStatus;
 
     async fn get(router: &Router, path: &str) -> Response {
         router
@@ -195,6 +204,59 @@ mod tests {
             get(&router, "/metrics").await.status(),
             StatusCode::NOT_FOUND
         );
+    }
+
+    #[tokio::test]
+    async fn component_report_has_only_build_metadata_and_aggregate_readiness() {
+        let health = Health::new();
+        let database = health.component("private-check-name");
+        let listener = health.component("listener");
+        let component = ComponentStatus::new(
+            health,
+            "test-role",
+            "1.2.3",
+            "0123456789abcdef",
+            &[("obsr-one", "1.2.3"), ("obsr-two", "1.0.0")],
+        );
+        let status = component.router();
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let admin = component.admin_router(Some(MetricsHandle(recorder.handle())));
+
+        database.set(true);
+        listener.set(true);
+        for (expected, ready) in [
+            ("healthy", StatusCode::OK),
+            ("degraded", StatusCode::SERVICE_UNAVAILABLE),
+        ] {
+            for router in [&status, &admin] {
+                let response = get(router, "/internal/status").await;
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+                let actual: serde_json::Value =
+                    serde_json::from_slice(&body(response).await).expect("status JSON");
+                assert_eq!(
+                    actual,
+                    serde_json::json!({
+                        "name": "test-role",
+                        "version": "1.2.3",
+                        "git_commit": "0123456789abcdef",
+                        "status": expected,
+                        "crates": [
+                            {"name": "obsr-one", "version": "1.2.3"},
+                            {"name": "obsr-two", "version": "1.0.0"}
+                        ]
+                    })
+                );
+            }
+            assert_eq!(get(&admin, "/readyz").await.status(), ready);
+            database.set(false);
+        }
+
+        for path in ["/livez", "/readyz", "/metrics"] {
+            assert_eq!(get(&status, path).await.status(), StatusCode::NOT_FOUND);
+        }
+        assert_eq!(get(&admin, "/livez").await.status(), StatusCode::OK);
+        assert_eq!(get(&admin, "/metrics").await.status(), StatusCode::OK);
     }
 
     #[tokio::test]

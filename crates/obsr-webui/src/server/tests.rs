@@ -219,7 +219,7 @@ async fn readiness_requires_a_regular_index_file_at_startup() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let index = dir.path().join("index.html");
     let headers = security_headers()?;
-    let assert_statuses = async |ready: StatusCode| -> Result<()> {
+    let assert_statuses = async |ready: StatusCode, component_status: &str| -> Result<()> {
         let admin = admin_router(dir.path(), None, headers.clone()).await;
         let response = request(&admin, Method::GET, "/livez", None).await?;
         assert_eq!(response.status(), StatusCode::OK);
@@ -229,13 +229,51 @@ async fn readiness_requires_a_regular_index_file_at_startup() -> Result<()> {
             response.headers()["content-security-policy"],
             headers["content-security-policy"]
         );
+        let response = request(&admin, Method::GET, "/internal/status", None).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()["content-security-policy"],
+            headers["content-security-policy"]
+        );
+        let bytes = to_bytes(response.into_body(), 4096).await?;
+        let report: serde_json::Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(report["name"], "webui");
+        assert_eq!(report["status"], component_status);
+        let crates = report["crates"].as_array().expect("component crates array");
+        assert!(crates.iter().any(|entry| entry["name"] == "obsr-telemetry"));
+        assert!(
+            !crates
+                .iter()
+                .any(|entry| entry["name"] == "obsr-backend-server")
+        );
         Ok(())
     };
 
-    assert_statuses(StatusCode::SERVICE_UNAVAILABLE).await?;
+    assert_statuses(StatusCode::SERVICE_UNAVAILABLE, "degraded").await?;
     fs::create_dir(&index)?;
-    assert_statuses(StatusCode::SERVICE_UNAVAILABLE).await?;
+    assert_statuses(StatusCode::SERVICE_UNAVAILABLE, "degraded").await?;
     fs::remove_dir(&index)?;
     fs::write(index, HTML)?;
-    assert_statuses(StatusCode::OK).await
+    assert_statuses(StatusCode::OK, "healthy").await
+}
+
+#[tokio::test]
+async fn component_status_is_not_served_from_the_public_files_or_spa_fallback() -> Result<()> {
+    let (dir, app) = fixture()?;
+    fs::create_dir(dir.path().join("internal"))?;
+    fs::write(
+        dir.path().join("internal/status"),
+        "not the status endpoint",
+    )?;
+    for path in [
+        "/internal/status",
+        "/%69nternal/status",
+        "/internal//status",
+    ] {
+        let response = request(&app, Method::GET, path, None).await?;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+    }
+    let response = request(&app, Method::GET, "/internal/other", None).await?;
+    assert_eq!(to_bytes(response.into_body(), 1024).await?, HTML);
+    Ok(())
 }

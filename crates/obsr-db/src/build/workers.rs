@@ -156,6 +156,100 @@ pub trait WorkerRepository: Sync {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct PgWorkers;
 
+/// Assigns a display-cache generation while the worker's registration row is locked.
+///
+/// Call only after successful registration in the same transaction. This fence
+/// does not change the durable capabilities timestamp or govern build leases.
+///
+/// # Errors
+///
+/// Returns a database error if the generation cannot be recorded.
+pub async fn next_component_registration(
+    tx: &mut PgTransaction<'_>,
+    worker_id: &str,
+) -> Result<i64, BuildError> {
+    Ok(sqlx::query_scalar(
+        "UPDATE workers SET component_registration = nextval('worker_component_registration_seq')
+         WHERE worker_id = $1 RETURNING component_registration",
+    )
+    .bind(worker_id)
+    .fetch_one(&mut **tx)
+    .await?)
+}
+
+/// Worker fields used by the component view, excluding credentials and routing data.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct WorkerComponentRegistration {
+    /// Registered instance ID.
+    pub worker_id: String,
+    /// Native host architecture.
+    pub host_arch: Arch,
+    /// Advertised build slots.
+    pub slots: u32,
+    /// Most recently advertised version, not yet validated for display.
+    pub worker_version: String,
+    /// Display-cache fence, absent before a component-aware registration.
+    pub generation: Option<i64>,
+}
+
+/// Lists registrations and their display-cache fences in one PostgreSQL snapshot.
+///
+/// # Errors
+///
+/// Returns an error if the query fails or a stored architecture or slot count is invalid.
+pub async fn component_registrations(
+    conn: &mut PgConnection,
+) -> Result<Vec<WorkerComponentRegistration>, BuildError> {
+    let rows: Vec<(String, String, i64, String, Option<i64>)> = sqlx::query_as(
+        "SELECT worker_id, host_arch, slots, worker_version, component_registration
+         FROM workers ORDER BY worker_id",
+    )
+    .fetch_all(conn)
+    .await?;
+    rows.into_iter()
+        .map(|(worker_id, arch, slots, worker_version, generation)| {
+            Ok(WorkerComponentRegistration {
+                worker_id,
+                host_arch: arch.try_into().map_err(|_| BuildError::InvalidInput)?,
+                slots: slots.try_into().map_err(|_| BuildError::InvalidInput)?,
+                worker_version,
+                generation,
+            })
+        })
+        .collect()
+}
+
+/// Checks a bounded SemVer string before exposing untrusted worker build information.
+pub fn is_component_version(version: &str) -> bool {
+    if version.len() > 128 {
+        return false;
+    }
+    fn numeric(id: &str) -> bool {
+        !id.is_empty()
+            && id.bytes().all(|b| b.is_ascii_digit())
+            && (id.len() == 1 || !id.starts_with('0'))
+    }
+    fn identifiers(value: &str, prerelease: bool) -> bool {
+        value.split('.').all(|id| {
+            !id.is_empty()
+                && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && (!prerelease || !id.bytes().all(|b| b.is_ascii_digit()) || numeric(id))
+        })
+    }
+    let (base, build) = version
+        .split_once('+')
+        .map_or((version, None), |(base, rest)| (base, Some(rest)));
+    let (core, pre) = base
+        .split_once('-')
+        .map_or((base, None), |(core, rest)| (core, Some(rest)));
+    let mut numbers = core.split('.');
+    numbers.by_ref().take(3).filter(|id| numeric(id)).count() == 3
+        && numbers.next().is_none()
+        && pre.is_none_or(|value| identifiers(value, true))
+        && build.is_none_or(|value| identifiers(value, false))
+}
+
 struct WorkerRow {
     worker_id: String,
     auth_subject: String,

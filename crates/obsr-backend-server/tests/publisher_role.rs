@@ -77,6 +77,7 @@ async fn recovers_once_volume_marker_and_shard_appear() -> Result<()> {
             status == 200
         })
         .await?;
+    publisher.check_component_status("healthy").await?;
     publisher.terminate().await?;
     pg.close().await;
     Ok(())
@@ -85,12 +86,15 @@ async fn recovers_once_volume_marker_and_shard_appear() -> Result<()> {
 struct PublisherProcess {
     child: Child,
     admin: SocketAddr,
+    status: SocketAddr,
 }
 
 impl PublisherProcess {
     fn spawn(dir: &Path, options: &PgConnectOptions) -> Result<Self> {
         let listener = TcpListener::bind(LOCAL)?;
         let admin = listener.local_addr()?;
+        let status_listener = TcpListener::bind(LOCAL)?;
+        let status = status_listener.local_addr()?;
         let config_path = dir.join("publisher.yaml");
         let database = role_config::database(dir, options)?;
         let config = json!({
@@ -110,6 +114,7 @@ impl PublisherProcess {
         command
             .args(["publisher", "--config"])
             .arg(config_path)
+            .env("OBSR_COMPONENT_STATUS_BIND", status.to_string())
             .kill_on_drop(true);
         for (key, _) in std::env::vars_os() {
             if key.to_string_lossy().starts_with("OBSR__") {
@@ -117,8 +122,13 @@ impl PublisherProcess {
             }
         }
         drop(listener);
+        drop(status_listener);
         let child = command.spawn().context("start obsr-backend publisher")?;
-        Ok(Self { child, admin })
+        Ok(Self {
+            child,
+            admin,
+            status,
+        })
     }
 
     fn check_running(&mut self) -> Result<()> {
@@ -129,8 +139,16 @@ impl PublisherProcess {
     }
 
     async fn probe<T>(&self, path: &str, parse: impl FnOnce(u16, &str) -> T) -> Result<T> {
+        Self::probe_at(self.admin, path, parse).await
+    }
+
+    async fn probe_at<T>(
+        addr: SocketAddr,
+        path: &str,
+        parse: impl FnOnce(u16, &str) -> T,
+    ) -> Result<T> {
         time::timeout(Duration::from_secs(1), async {
-            let mut tcp = TcpStream::connect(self.admin).await?;
+            let mut tcp = TcpStream::connect(addr).await?;
             let request = format!("GET {path} HTTP/1.0\r\n\r\n");
             tcp.write_all(request.as_bytes()).await?;
             let mut response = String::new();
@@ -189,6 +207,24 @@ impl PublisherProcess {
             "publisher must remain live during startup failure"
         );
         assert_eq!(ready, 503, "publisher must report the startup failure");
+        self.check_component_status("degraded").await?;
+        for path in ["/livez", "/readyz", "/metrics"] {
+            let code = Self::probe_at(self.status, path, |status, _| status).await?;
+            assert_eq!(code, 404, "{path} must stay on the admin port");
+        }
+        Ok(())
+    }
+
+    async fn check_component_status(&self, expected: &str) -> Result<()> {
+        for addr in [self.admin, self.status] {
+            let report = Self::probe_at(addr, "/internal/status", |status, body| {
+                assert_eq!(status, 200);
+                serde_json::from_str::<serde_json::Value>(body)
+            })
+            .await??;
+            assert_eq!(report["name"], "publisher");
+            assert_eq!(report["status"], expected);
+        }
         Ok(())
     }
 

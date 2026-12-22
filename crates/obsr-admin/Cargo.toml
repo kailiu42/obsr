@@ -23,5 +23,8 @@ percent-encoding = "2.3"
 tempfile.workspace = true
 url.workspace = true
 
+[build-dependencies]
+serde_json.workspace = true
+
 [lints]
 workspace = true

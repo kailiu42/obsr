@@ -32,13 +32,42 @@ use obsr_db::{
     redis::{DaemonHeartbeat, DaemonKind, DaemonState, Redis, RedisConnection, RedisOptions},
 };
 use obsr_storage_client::ServiceToken;
-use obsr_telemetry::{Health, LogFormat, LogOptions, admin_router, init_logging, install_metrics};
+use obsr_telemetry::{
+    ComponentStatus, Health, LogFormat, LogOptions, MetricsHandle, bind_status_listener,
+    init_logging, install_metrics,
+};
 use serde::{Deserialize, de::DeserializeOwned};
 use tokio::{net::TcpListener, task::JoinSet, time};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::{controller::Controller, job::KubeConfig, storage::Storage, transfer::Transfers};
+
+mod build {
+    include!(concat!(env!("OUT_DIR"), "/component.rs"));
+}
+
+#[derive(Clone, Copy)]
+enum Component {
+    Controller,
+    Proxy,
+}
+
+impl Component {
+    fn status(self, health: Health) -> ComponentStatus {
+        let name = match self {
+            Self::Controller => "service-runner",
+            Self::Proxy => "service-runner-proxy",
+        };
+        ComponentStatus::new(
+            health,
+            name,
+            build::VERSION,
+            build::GIT_COMMIT,
+            build::CRATES,
+        )
+    }
+}
 
 #[derive(Parser)]
 #[command(about = "Run OBSR source services", version)]
@@ -68,6 +97,9 @@ enum Command {
         tls_key: PathBuf,
         #[arg(long)]
         bind: SocketAddr,
+        /// Optional status-only HTTP listener for trusted management clients.
+        #[arg(long)]
+        admin_bind: Option<SocketAddr>,
     },
 }
 
@@ -100,7 +132,8 @@ async fn main() -> ExitCode {
             tls_cert,
             tls_key,
             bind,
-        } => run_proxy(&config, &tls_cert, &tls_key, bind).await,
+            admin_bind,
+        } => run_proxy(&config, &tls_cert, &tls_key, bind, admin_bind).await,
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -135,11 +168,35 @@ fn config<T: DeserializeOwned>(path: &Path) -> Result<T> {
     })
 }
 
-async fn run_proxy(path: &Path, cert: &Path, key: &Path, addr: SocketAddr) -> Result<()> {
+async fn run_proxy(
+    path: &Path,
+    cert: &Path,
+    key: &Path,
+    addr: SocketAddr,
+    admin_addr: Option<SocketAddr>,
+) -> Result<()> {
     let policy: SourceServiceEgress = config(path)?;
-    proxy::serve(addr, tls::acceptor(cert, key)?, &policy)
+    let proxy = proxy::Proxy::bind(addr, tls::acceptor(cert, key)?, &policy).await?;
+    let Some(admin_addr) = admin_addr else {
+        return proxy
+            .serve()
+            .await
+            .context("serve source-service egress proxy");
+    };
+    let admin = TcpListener::bind(admin_addr)
         .await
-        .context("serve source-service egress proxy")
+        .context("bind source-service egress proxy status listener")?;
+    serve_proxy_with_status(proxy, admin).await
+}
+
+async fn serve_proxy_with_status(proxy: proxy::Proxy, status_listener: TcpListener) -> Result<()> {
+    let status = Component::Proxy.status(Health::new());
+    tokio::select! {
+        result = proxy.serve() => result.context("serve source-service egress proxy"),
+        result = axum::serve(status_listener, status.router()) => {
+            result.context("serve source-service egress proxy status listener")
+        }
+    }
 }
 
 async fn run(path: &Path) -> Result<()> {
@@ -216,17 +273,19 @@ async fn run(path: &Path) -> Result<()> {
     let admin_tcp = TcpListener::bind(cfg.admin_bind)
         .await
         .context("bind source service admin listener")?;
+    let status_tcp = bind_status_listener()
+        .await
+        .context("bind source service status listener")?;
     let shutdown = CancellationToken::new();
     let mut servers = JoinSet::new();
     servers.spawn(transfers.serve(transfer_tcp, acceptor, shutdown.clone()));
-    let admin = admin_router(health, Some(metrics));
-    let admin_stop = shutdown.clone();
-    servers.spawn(async move {
-        axum::serve(admin_tcp, admin)
-            .with_graceful_shutdown(admin_stop.cancelled_owned())
-            .await
-            .context("serve source service admin")
-    });
+    servers.spawn(serve_controller_admin(
+        admin_tcp,
+        status_tcp,
+        health,
+        Some(metrics),
+        shutdown.clone(),
+    ));
     let controller_stop = shutdown.clone();
     let mut task = tokio::spawn(async move { controller.run(&readiness, controller_stop).await });
     let heartbeat = tokio::spawn(heartbeat(redis, shutdown.clone()));
@@ -244,6 +303,34 @@ async fn run(path: &Path) -> Result<()> {
     heartbeat.await.context("join source service heartbeat")?;
     servers.shutdown().await;
     status
+}
+
+async fn serve_controller_admin(
+    admin: TcpListener,
+    status: Option<TcpListener>,
+    health: Health,
+    metrics: Option<MetricsHandle>,
+    shutdown: CancellationToken,
+) -> Result<()> {
+    let component = Component::Controller.status(health);
+    tokio::try_join!(
+        async {
+            axum::serve(admin, component.admin_router(metrics))
+                .with_graceful_shutdown(shutdown.clone().cancelled_owned())
+                .await
+                .context("serve source service admin")
+        },
+        async {
+            if let Some(status) = status {
+                axum::serve(status, component.router())
+                    .with_graceful_shutdown(shutdown.clone().cancelled_owned())
+                    .await
+                    .context("serve source service status")?;
+            }
+            Ok::<(), anyhow::Error>(())
+        },
+    )?;
+    Ok(())
 }
 
 fn password(value: &Secret) -> Result<String> {
@@ -330,4 +417,70 @@ async fn shutdown_signal() -> Result<()> {
         _ = term.recv() => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::StatusCode;
+    use serde_json::Value;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn controller_status_tracks_readiness_on_both_management_listeners() -> Result<()> {
+        let health = Health::new();
+        let check = health.component("controller");
+        let admin = TcpListener::bind("127.0.0.1:0").await?;
+        let status = TcpListener::bind("127.0.0.1:0").await?;
+        let admin_url = format!("http://{}", admin.local_addr()?);
+        let status_url = format!("http://{}", status.local_addr()?);
+        let mut servers = JoinSet::new();
+        servers.spawn(serve_controller_admin(
+            admin,
+            Some(status),
+            health,
+            None,
+            CancellationToken::new(),
+        ));
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()?;
+
+        for (ready, expected, probe) in [
+            (true, "healthy", StatusCode::OK),
+            (false, "degraded", StatusCode::SERVICE_UNAVAILABLE),
+        ] {
+            check.set(ready);
+            assert_eq!(
+                client
+                    .get(format!("{admin_url}/readyz"))
+                    .send()
+                    .await?
+                    .status(),
+                probe
+            );
+            for base in [&admin_url, &status_url] {
+                let response = client.get(format!("{base}/internal/status")).send().await?;
+                assert_eq!(response.status(), StatusCode::OK);
+                let report: Value = serde_json::from_slice(&response.bytes().await?)?;
+                assert_eq!(report["name"], "service-runner");
+                assert_eq!(report["status"], expected);
+                assert_eq!(report["version"], env!("CARGO_PKG_VERSION"));
+                let crates = report["crates"].as_array().expect("component crates array");
+                assert!(crates.iter().any(|entry| entry["name"] == "obsr-telemetry"));
+                assert!(!crates.iter().any(|entry| {
+                    matches!(
+                        entry["name"].as_str(),
+                        Some("obsr-api" | "obsr-service-runner" | "reqwest")
+                    )
+                }));
+            }
+        }
+        for path in ["/livez", "/readyz", "/metrics"] {
+            let response = client.get(format!("{status_url}{path}")).send().await?;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+        }
+        Ok(())
+    }
 }

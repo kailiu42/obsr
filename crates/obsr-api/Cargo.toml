@@ -55,5 +55,8 @@ tokio = { workspace = true, features = ["io-util", "test-util"] }
 tonic.workspace = true
 wiremock.workspace = true
 
+[build-dependencies]
+serde_json.workspace = true
+
 [lints]
 workspace = true

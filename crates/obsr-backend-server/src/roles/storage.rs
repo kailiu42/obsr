@@ -31,14 +31,14 @@ use obsr_storage_client::sign::{DEFAULT_SIGNER_TOKEN_PATH, SignClient};
 use obsr_storage_client::{
     ServiceToken, ShardDescription, ShardEndpoint, ShardId, ShardKind, ShardRouter, StorageClient,
 };
-use obsr_telemetry::{Health, LogFormat, LogOptions, Readiness, admin_router, init_logging};
+use obsr_telemetry::{Health, LogFormat, LogOptions, Readiness, init_logging};
 use sqlx::Connection;
 use tokio::net::TcpListener;
 use tokio::time::{self, Instant, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
 use super::storage_metrics::StorageMetrics;
-use super::{heartbeat, repostore, search, transfer};
+use super::{Component, heartbeat, repostore, search, serve_management, transfer};
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(5);
 const POSTGRES_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
@@ -205,9 +205,9 @@ pub async fn run(args: Args, kind: ShardKind) -> Result<()> {
         storage,
         role,
     } = Config::load(args, kind).context("load storage role configuration")?;
-    let component = component_name(kind);
+    let component = Component::Storage(kind);
     let _logging = init_logging(&LogOptions {
-        service: component,
+        service: component.name(),
         format: match log.format {
             ConfigLogFormat::Json => LogFormat::Json,
             ConfigLogFormat::Pretty => LogFormat::Pretty,
@@ -226,8 +226,7 @@ pub async fn run(args: Args, kind: ShardKind) -> Result<()> {
 
     let shutdown = CancellationToken::new();
     let admin_shutdown = CancellationToken::new();
-    let admin = axum::serve(admin, admin_router(health, Some(metrics)))
-        .with_graceful_shutdown(admin_shutdown.clone().cancelled_owned());
+    let admin = serve_management(admin, component.status(health), metrics, &admin_shutdown);
     let daemon = match kind {
         ShardKind::Source => DaemonKind::Srcserver,
         ShardKind::Repository => DaemonKind::Repserver,
@@ -377,7 +376,7 @@ async fn initialize(
     checks: &Checks,
 ) -> Result<RunningStorage> {
     let kind = role.kind();
-    let component = component_name(kind);
+    let component = Component::Storage(kind).name();
     let volume = checks.open_volume(kind, &storage).await?;
 
     let registration = NewStorageShard {
@@ -588,13 +587,6 @@ async fn load_authenticator(
     })
 }
 
-fn component_name(kind: ShardKind) -> &'static str {
-    match kind {
-        ShardKind::Source => "srcstore",
-        ShardKind::Repository => "repostore",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -675,7 +667,9 @@ storage:
         let config = storage_config(dir.path(), "main");
         let health = Health::new();
         let checks = Checks::new(&health);
-        let admin = admin_router(health, None);
+        let admin = Component::Storage(ShardKind::Source)
+            .status(health)
+            .admin_router(None);
 
         let initial = unready_components(&admin).await;
         for dependency in ["volume", "database", "registration"] {
