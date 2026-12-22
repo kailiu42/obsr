@@ -8,7 +8,7 @@ use time::OffsetDateTime;
 
 use crate::dispatch::DispatchQueue;
 use crate::lease::{Attempt, Claim, LeaseLost};
-use crate::pool::Db;
+use crate::pool::{self, Db};
 use crate::wakeup::{self, Topic};
 
 pub(crate) const SOURCE_SERVICE_QUEUE: &str = "source.service.v1";
@@ -316,6 +316,19 @@ impl PgTaskQueue {
             TaskFailure::Permanent(message) => (message, false),
         };
         let mut tx = self.pool.begin().await?;
+        let result = Self::fail_in_tx(&mut tx, claim, message, retry).await;
+        if let Some((queue, kind)) = pool::finish(tx, result).await? {
+            count_failed(queue, kind, 1);
+        }
+        Ok(())
+    }
+
+    async fn fail_in_tx(
+        tx: &mut PgConnection,
+        claim: &Claim<Task>,
+        message: &str,
+        retry: bool,
+    ) -> Result<Option<(String, String)>, TaskError> {
         let row = sqlx::query!(
             r#"SELECT queue AS "queue!", kind AS "kind!", state AS "state!"
                FROM obsr_task_fail($1, $2, $3, $4)"#,
@@ -329,13 +342,9 @@ impl PgTaskQueue {
         .ok_or_else(|| lost(claim))?;
 
         if row.state == "pending" {
-            wakeup::notify(&mut tx, Topic::Tasks, &row.queue).await?;
+            wakeup::notify(tx, Topic::Tasks, &row.queue).await?;
         }
-        tx.commit().await?;
-        if row.state == "failed" {
-            count_failed(row.queue, row.kind, 1);
-        }
-        Ok(())
+        Ok((row.state == "failed").then_some((row.queue, row.kind)))
     }
 
     /// Handles expired work, respecting the attempt limit and pending-key supersession.

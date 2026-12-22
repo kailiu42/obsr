@@ -25,7 +25,7 @@ use crate::dispatch::DispatchQueue;
 use crate::error::constraint;
 use crate::events::{self, NewEvent};
 use crate::lease::{Attempt as QueueAttempt, Claim};
-use crate::pool::Db;
+use crate::pool::{self, Db};
 use crate::sign::{SignedFormat, SignedOutputs};
 use crate::transitions::StateMachine;
 use crate::wakeup::{self, Topic};
@@ -1845,7 +1845,7 @@ impl PgBuildJobQueue {
         lease: Duration,
         worker: &str,
         cursor: &mut MatchCursor,
-        mut matches: impl FnMut(&Candidate) -> bool + Send,
+        matches: impl FnMut(&Candidate) -> bool + Send,
     ) -> Result<Vec<Claim<BuildAssignment>>, BuildError> {
         let micros = assignment_args(selector, lease, worker)?;
         let limit = i64::from(limit).min(MATCH_BUDGET);
@@ -1853,59 +1853,10 @@ impl PgBuildJobQueue {
             return Ok(Vec::new());
         }
         let mut tx = self.db.pool().begin().await?;
-        let mut matched = Vec::new();
-        let (mut cursor_score, mut cursor_id) = cursor.0.unwrap_or((f64::INFINITY, 0));
-        let mut scanned = 0;
-        while scanned < MATCH_BUDGET && (matched.len() as i64) < limit {
-            let page_size = MATCH_BATCH.min(MATCH_BUDGET - scanned);
-            let rows = candidate_page(
-                &mut tx,
-                &selector.arch,
-                (cursor_score, cursor_id),
-                page_size,
-                worker,
-                false,
-            )
-            .await?;
-            let page_len = rows.len() as i64;
-            for row in rows {
-                cursor_score = row.dispatch_score;
-                cursor_id = row.id;
-                let candidate = Candidate {
-                    id: JobId::new(row.id),
-                    repository_id: row.repository_id,
-                    package_name: row.package_name.try_into()?,
-                    constraints: row.constraints,
-                };
-                if matches(&candidate) {
-                    matched.push(row.id);
-                    if matched.len() as i64 == limit {
-                        break;
-                    }
-                }
-            }
-            scanned += page_len;
-            if page_len < page_size {
-                break;
-            }
-        }
-        let claimed = if matched.is_empty() {
-            Vec::new()
-        } else {
-            assign(
-                &mut tx,
-                selector,
-                limit,
-                micros,
-                worker,
-                Some(&matched),
-                None,
-            )
-            .await?
-        };
-        tx.commit().await?;
-        cursor.0 = (scanned == MATCH_BUDGET && (claimed.len() as i64) < limit)
-            .then_some((cursor_score, cursor_id));
+        let result =
+            matching_in_tx(&mut tx, selector, limit, micros, worker, cursor, matches).await;
+        let (claimed, next_cursor) = pool::finish(tx, result).await?;
+        *cursor = next_cursor;
         Ok(claimed)
     }
 
@@ -1921,56 +1872,125 @@ impl PgBuildJobQueue {
     ///
     /// Returns an error for invalid dispatch parameters, an out-of-page choice,
     /// or a database failure. Neither lease nor grant is published on failure.
+    /// The method awaits rollback to release candidate row locks before returning
+    /// the original error.
     pub async fn claim_priced(
         &self,
         selector: &BuildJobSelector,
         lease: Duration,
         worker: &str,
         cursor: &mut MatchCursor,
-        mut price: impl FnMut(&[PricedCandidate]) -> Option<(JobId, GrantRecord)> + Send,
+        price: impl FnMut(&[PricedCandidate]) -> Option<(JobId, GrantRecord)> + Send,
     ) -> Result<Option<Claim<BuildAssignment>>, BuildError> {
         let micros = assignment_args(selector, lease, worker)?;
         let mut tx = self.db.pool().begin().await?;
-        let mut position = cursor.0.unwrap_or((f64::INFINITY, 0));
-        let mut scanned = 0;
-        while scanned < MATCH_BUDGET {
-            let page_size = MATCH_BATCH.min(MATCH_BUDGET - scanned);
-            let page =
-                candidate_page(&mut tx, &selector.arch, position, page_size, worker, true).await?;
-            let Some(last) = page.last() else {
-                break;
+        let result = priced_in_tx(&mut tx, selector, micros, worker, cursor, price).await;
+        let (claim, next_cursor) = pool::finish(tx, result).await?;
+        *cursor = next_cursor;
+        Ok(claim)
+    }
+}
+
+async fn matching_in_tx(
+    tx: &mut PgTransaction<'_>,
+    selector: &BuildJobSelector,
+    limit: i64,
+    micros: i64,
+    worker: &str,
+    cursor: &MatchCursor,
+    mut matches: impl FnMut(&Candidate) -> bool + Send,
+) -> Result<(Vec<Claim<BuildAssignment>>, MatchCursor), BuildError> {
+    let mut matched = Vec::new();
+    let (mut cursor_score, mut cursor_id) = cursor.0.unwrap_or((f64::INFINITY, 0));
+    let mut scanned = 0;
+    while scanned < MATCH_BUDGET && (matched.len() as i64) < limit {
+        let page_size = MATCH_BATCH.min(MATCH_BUDGET - scanned);
+        let rows = candidate_page(
+            tx,
+            &selector.arch,
+            (cursor_score, cursor_id),
+            page_size,
+            worker,
+            false,
+        )
+        .await?;
+        let page_len = rows.len() as i64;
+        for row in rows {
+            cursor_score = row.dispatch_score;
+            cursor_id = row.id;
+            let candidate = Candidate {
+                id: JobId::new(row.id),
+                repository_id: row.repository_id,
+                package_name: row.package_name.try_into()?,
+                constraints: row.constraints,
             };
-            position = (last.dispatch_score, last.id);
-            let page_len = page.len() as i64;
-            let candidates = priced_page(&mut tx, &selector.arch, page).await?;
-            if let Some((id, grant)) = price(&candidates) {
-                if !candidates.iter().any(|candidate| candidate.id == id) {
-                    return Err(BuildError::InvalidInput);
+            if matches(&candidate) {
+                matched.push(row.id);
+                if matched.len() as i64 == limit {
+                    break;
                 }
-                let mut claimed = assign(
-                    &mut tx,
-                    selector,
-                    1,
-                    micros,
-                    worker,
-                    Some(&[id.get()]),
-                    Some(&grant),
-                )
-                .await?;
-                let claim = claimed.pop().ok_or(BuildError::Fenced)?;
-                tx.commit().await?;
-                cursor.0 = None;
-                return Ok(Some(claim));
-            }
-            scanned += page_len;
-            if page_len < page_size {
-                break;
             }
         }
-        tx.commit().await?;
-        cursor.0 = (scanned == MATCH_BUDGET).then_some(position);
-        Ok(None)
+        scanned += page_len;
+        if page_len < page_size {
+            break;
+        }
     }
+    let claimed = if matched.is_empty() {
+        Vec::new()
+    } else {
+        assign(tx, selector, limit, micros, worker, Some(&matched), None).await?
+    };
+    let next = (scanned == MATCH_BUDGET && (claimed.len() as i64) < limit)
+        .then_some((cursor_score, cursor_id));
+    Ok((claimed, MatchCursor(next)))
+}
+
+async fn priced_in_tx(
+    tx: &mut PgTransaction<'_>,
+    selector: &BuildJobSelector,
+    micros: i64,
+    worker: &str,
+    cursor: &MatchCursor,
+    mut price: impl FnMut(&[PricedCandidate]) -> Option<(JobId, GrantRecord)> + Send,
+) -> Result<(Option<Claim<BuildAssignment>>, MatchCursor), BuildError> {
+    let mut position = cursor.0.unwrap_or((f64::INFINITY, 0));
+    let mut scanned = 0;
+    while scanned < MATCH_BUDGET {
+        let page_size = MATCH_BATCH.min(MATCH_BUDGET - scanned);
+        let page = candidate_page(tx, &selector.arch, position, page_size, worker, true).await?;
+        let Some(last) = page.last() else {
+            break;
+        };
+        position = (last.dispatch_score, last.id);
+        let page_len = page.len() as i64;
+        let candidates = priced_page(tx, &selector.arch, page).await?;
+        if let Some((id, grant)) = price(&candidates) {
+            if !candidates.iter().any(|candidate| candidate.id == id) {
+                return Err(BuildError::InvalidInput);
+            }
+            let mut claimed = assign(
+                tx,
+                selector,
+                1,
+                micros,
+                worker,
+                Some(&[id.get()]),
+                Some(&grant),
+            )
+            .await?;
+            let claim = claimed.pop().ok_or(BuildError::Fenced)?;
+            return Ok((Some(claim), MatchCursor::default()));
+        }
+        scanned += page_len;
+        if page_len < page_size {
+            break;
+        }
+    }
+    Ok((
+        None,
+        MatchCursor((scanned == MATCH_BUDGET).then_some(position)),
+    ))
 }
 
 struct CandidateRow {
@@ -2098,7 +2118,7 @@ impl DispatchQueue for PgBuildJobQueue {
             return Ok(Vec::new());
         }
         let mut tx = self.db.pool().begin().await?;
-        let claims = assign(
+        let result = assign(
             &mut tx,
             selector,
             i64::from(limit),
@@ -2107,9 +2127,8 @@ impl DispatchQueue for PgBuildJobQueue {
             None,
             None,
         )
-        .await?;
-        tx.commit().await?;
-        Ok(claims)
+        .await;
+        pool::finish(tx, result).await
     }
 
     async fn renew(
@@ -2118,9 +2137,8 @@ impl DispatchQueue for PgBuildJobQueue {
         lease: Duration,
     ) -> Result<BuildRenewal, BuildError> {
         let mut tx = self.db.pool().begin().await?;
-        let renewal = PgBuildJobs.renew(&mut tx, claim.item.lease, lease).await?;
-        tx.commit().await?;
-        Ok(renewal)
+        let result = PgBuildJobs.renew(&mut tx, claim.item.lease, lease).await;
+        pool::finish(tx, result).await
     }
 
     async fn requeue_expired(&self, fence: &ReaperEpoch, limit: u32) -> Result<u64, BuildError> {
@@ -2151,7 +2169,7 @@ impl PgBuildJobQueue {
     }
 
     async fn recover(&self, fence: &ReaperEpoch, mode: Recovery<'_>) -> Result<u64, BuildError> {
-        let (limit, leases, mut output) = match mode {
+        let (limit, leases, output) = match mode {
             Recovery::Batch(limit) => (Some(i64::from(limit)), &[][..], None),
             Recovery::Targeted(leases, output) => (None, leases, Some(output)),
         };
@@ -2165,8 +2183,23 @@ impl PgBuildJobQueue {
             generations.push(generation);
         }
         let mut tx = self.db.pool().begin().await?;
-        fence.fence(&mut tx).await?;
-        let rows = sqlx::query!(
+        let result =
+            recover_jobs(&mut tx, fence, limit, &ids, &attempts, &generations, output).await;
+        pool::finish(tx, result).await
+    }
+}
+
+async fn recover_jobs(
+    tx: &mut PgTransaction<'_>,
+    fence: &ReaperEpoch,
+    limit: Option<i64>,
+    ids: &[i64],
+    attempts: &[i32],
+    generations: &[i64],
+    mut output: Option<&mut Vec<Reaped>>,
+) -> Result<u64, BuildError> {
+    fence.fence(tx).await?;
+    let rows = sqlx::query!(
             r#"WITH expired AS MATERIALIZED (
                    SELECT id, lease_expires_at FROM build_jobs
                    WHERE state IN ('dispatched', 'building')
@@ -2183,36 +2216,34 @@ impl PgBuildJobQueue {
                FROM expired WHERE j.id = expired.id AND expired.lease_expires_at <= clock_timestamp()
                RETURNING j.id, j.attempt, j.arch, j.state, j.max_attempts"#,
             limit,
-            &ids,
-            &attempts,
-            &generations,
+            ids,
+            attempts,
+            generations,
         )
-        .fetch_all(&mut *tx)
+        .fetch_all(&mut **tx)
         .await
         .map_err(job_write)?;
-        let mut hints = HashSet::new();
-        let mut cancelled = Vec::new();
-        for row in &rows {
-            let state = BuildJobState::parse(&row.state)?;
-            if state == BuildJobState::Scheduled {
-                hints.insert((&row.arch, row.attempt >= row.max_attempts));
-            } else {
-                cancelled.push((row.id, row.attempt));
-            }
-            if let Some(output) = &mut output {
-                output.push(Reaped {
-                    job: from_db_attempt(row.id, row.attempt)?,
-                    state,
-                });
-            }
+    let mut hints = HashSet::new();
+    let mut cancelled = Vec::new();
+    for row in &rows {
+        let state = BuildJobState::parse(&row.state)?;
+        if state == BuildJobState::Scheduled {
+            hints.insert((&row.arch, row.attempt >= row.max_attempts));
+        } else {
+            cancelled.push((row.id, row.attempt));
         }
-        for (arch, exhausted) in hints {
-            notify_job(&mut tx, arch, exhausted).await?;
+        if let Some(output) = &mut output {
+            output.push(Reaped {
+                job: from_db_attempt(row.id, row.attempt)?,
+                state,
+            });
         }
-        emit_cancelled(&mut tx, &cancelled).await?;
-        tx.commit().await?;
-        Ok(rows.len() as u64)
     }
+    for (arch, exhausted) in hints {
+        notify_job(tx, arch, exhausted).await?;
+    }
+    emit_cancelled(tx, &cancelled).await?;
+    Ok(rows.len() as u64)
 }
 
 async fn assign(

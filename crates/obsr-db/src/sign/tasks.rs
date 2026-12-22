@@ -3,6 +3,7 @@ use std::time::Duration;
 use futures_util::TryStreamExt;
 use obsr_model::types::{Attempt as JobAttempt, JobId};
 use sqlx::PgPool;
+use sqlx::postgres::PgTransaction;
 use sqlx::types::Json;
 use time::OffsetDateTime;
 
@@ -11,7 +12,7 @@ use crate::build::jobs::ResultFile;
 use crate::dispatch::DispatchQueue;
 use crate::error::constraint;
 use crate::lease::{Attempt, Claim, LeaseLost};
-use crate::pool::Db;
+use crate::pool::{self, Db};
 use crate::transitions::StateMachine;
 use crate::wakeup::{self, Topic};
 
@@ -238,7 +239,17 @@ impl PgSignTaskQueue {
             return Err(SignTaskError::InvalidFingerprint);
         }
         let mut tx = self.pool.begin().await?;
+        let result = Self::complete_in_tx(&mut tx, claim, fingerprint, outputs, error).await;
+        pool::finish(tx, result).await
+    }
 
+    async fn complete_in_tx(
+        tx: &mut PgTransaction<'_>,
+        claim: &Claim<SignTask>,
+        fingerprint: Option<&str>,
+        outputs: Option<&SignedOutputs>,
+        error: Option<&str>,
+    ) -> Result<SignCompletion, SignTaskError> {
         // Job cancellation and repository deletion take job locks before task locks.
         let row = sqlx::query!(
             r#"
@@ -294,7 +305,7 @@ impl PgSignTaskQueue {
             i32::try_from(claim.item.job_attempt.get()).map_err(|_| lost(claim))?,
             outputs.map(Json) as _,
         )
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?
         .ok_or_else(|| lost(claim))?;
 
@@ -315,12 +326,11 @@ impl PgSignTaskQueue {
             } else {
                 SignCompletion::Failed
             };
-            wakeup::notify(&mut tx, Topic::Dispatch, &format!("import:{shard}")).await?;
+            wakeup::notify(tx, Topic::Dispatch, &format!("import:{shard}")).await?;
             completion
         } else {
             SignCompletion::Cancelled
         };
-        tx.commit().await?;
         Ok(completion)
     }
 
@@ -341,7 +351,16 @@ impl PgSignTaskQueue {
         let diagnostic = reason.diagnostic()?;
         let shutdown = matches!(reason, SignDeferral::Shutdown);
         let mut tx = self.pool.begin().await?;
+        let result = Self::defer_in_tx(&mut tx, claim, diagnostic, shutdown).await;
+        pool::finish(tx, result).await
+    }
 
+    async fn defer_in_tx(
+        tx: &mut PgTransaction<'_>,
+        claim: &Claim<SignTask>,
+        diagnostic: &str,
+        shutdown: bool,
+    ) -> Result<SignDeferred, SignTaskError> {
         // Lock in cancellation order and recheck expiry after both lock waits.
         let row = sqlx::query!(
             r#"
@@ -379,24 +398,18 @@ impl PgSignTaskQueue {
             shutdown,
             diagnostic,
         )
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?
         .ok_or_else(|| lost(claim))?;
 
         let result = if let Some(run_at) = row.run_at {
             if shutdown {
-                wakeup::notify(
-                    &mut tx,
-                    Topic::Dispatch,
-                    &format!("sign:{}", row.repo_shard_id),
-                )
-                .await?;
+                wakeup::notify(tx, Topic::Dispatch, &format!("sign:{}", row.repo_shard_id)).await?;
             }
             SignDeferred::Pending { run_at }
         } else {
             SignDeferred::Cancelled
         };
-        tx.commit().await?;
         Ok(result)
     }
 

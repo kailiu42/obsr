@@ -18,6 +18,7 @@ mod resource_telemetry;
 mod transitions;
 
 use std::collections::HashSet;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -30,6 +31,7 @@ use obsr_db::build::{BuildError, ReaperEpoch, SchedulerEpoch, Target};
 use obsr_db::dispatch::DispatchQueue;
 use obsr_db::leader::{LeaderElector, Leadership};
 use obsr_db::lease::Claim;
+use obsr_db::pool::{Db, DbOptions};
 use obsr_db::sign::{
     PgSignTaskQueue, SignCompletion, SignDeferral, SignOutcome, SignTask, SignedFile, SignedFormat,
     SignedOutputs,
@@ -916,6 +918,43 @@ async fn notify_sysrq_validates_the_attempt_and_preserves_a_space_key_on_commit(
     let expected = format!("sysrq:{}:{}: ", lease.job.id.get(), lease.job.attempt.get());
     expect_hint(&mut dispatch, &expected).await;
     drop(bus);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn rejected_expired_renewal_releases_row_before_requeue() {
+    let fixture = Fixture::start().await;
+    let id = fixture.schedule("expired-renewal", false).await;
+    let claim = fixture.claim_one().await;
+    assert!(
+        expire_build_job_lease(fixture.test.db().pool(), id)
+            .await
+            .expect("expire the claimed lease before renewal"),
+        "the renewal test must expire the dispatched job {id:?}"
+    );
+    let (reaper, fence) = fixture.elect_reaper().await;
+
+    let (paused_runtime, renewal) =
+        run_with_paused_queue_cleanup(&fixture.test, move |queue| async move {
+            queue.renew(&claim, LEASE).await
+        })
+        .await;
+    assert!(
+        matches!(renewal, Err(BuildError::Fenced)),
+        "renewing the expired lease must return Fenced, got {renewal:?}"
+    );
+    assert_eq!(
+        fixture
+            .queue
+            .requeue_expired(&fence, 1)
+            .await
+            .expect("requeue with the current reaper fence"),
+        1,
+        "the reaper must not skip the job after its renewal was rejected"
+    );
+
+    drop(paused_runtime);
+    drop(reaper);
     fixture.close().await;
 }
 
@@ -2120,6 +2159,44 @@ impl Fixture {
         drop(self.leader);
         self.test.close().await;
     }
+}
+
+struct PausedQueueRuntime(Option<tokio::runtime::Runtime>);
+
+impl Drop for PausedQueueRuntime {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.0.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
+
+async fn run_with_paused_queue_cleanup<F, T>(
+    test: &TestDb,
+    operation: impl FnOnce(PgBuildJobQueue) -> F + Send + 'static,
+) -> (PausedQueueRuntime, T)
+where
+    F: Future<Output = T>,
+    T: Send + 'static,
+{
+    let options = DbOptions::new(test.url());
+    tokio::task::spawn_blocking(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("start isolated queue runtime");
+        let result = runtime.block_on(async {
+            let db = Db::connect(&options)
+                .await
+                .expect("open independent database pool for rejected queue operation");
+            operation(PgBuildJobQueue::new(&db)).await
+        });
+        // Keep the connection alive but leave SQLx's deferred rollback unpolled
+        // while the caller checks the row from the fixture's pool.
+        (PausedQueueRuntime(Some(runtime)), result)
+    })
+    .await
+    .expect("run rejected queue operation on isolated runtime")
 }
 
 async fn backend_pid(tx: &mut PgTransaction<'_>) -> i32 {
