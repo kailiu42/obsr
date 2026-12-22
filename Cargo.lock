@@ -4024,6 +4024,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "obsr-egress"
+version = "0.1.0"
+dependencies = [
+ "rustls",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "url",
+]
+
+[[package]]
 name = "obsr-filestore"
 version = "0.1.0"
 dependencies = [
@@ -4272,6 +4283,7 @@ dependencies = [
  "metrics",
  "obsr-config",
  "obsr-db",
+ "obsr-egress",
  "obsr-model",
  "obsr-storage-client",
  "obsr-telemetry",

@@ -1,13 +1,13 @@
+//! HTTPS CONNECT proxy for a fixed allowlist of outbound origins.
+
 use std::{
-    io,
+    fmt, io,
     net::{IpAddr, SocketAddr, ToSocketAddrs},
     str,
     sync::Arc,
     time::Duration,
 };
 
-use anyhow::{Context, Result, ensure};
-use obsr_config::sections::SourceServiceEgress;
 use rustls::server::Acceptor;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -16,6 +16,7 @@ use tokio::{
     time::timeout,
 };
 use tokio_rustls::TlsAcceptor;
+use url::Url;
 
 const MAX_CONNECTIONS: usize = 32;
 const MAX_DNS_LOOKUPS: usize = 8;
@@ -28,22 +29,55 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const ADDRESS_TIMEOUT: Duration = Duration::from_secs(2);
 const CONNECTION_LIFETIME: Duration = Duration::from_secs(300);
 
-pub(crate) struct Proxy {
+/// Failure to configure, bind, or serve the HTTPS egress proxy.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum Error {
+    /// An allowlisted origin has no exact DNS hostname.
+    #[error("egress allowlist requires an exact DNS hostname")]
+    InvalidHostname,
+    /// An allowlisted origin has no valid explicit or default port.
+    #[error("egress allowlist requires a valid port")]
+    InvalidPort,
+    /// No origins were allowlisted.
+    #[error("egress allowlist cannot be empty")]
+    EmptyAllowlist,
+    /// The proxy listener could not bind.
+    #[error("binding HTTPS egress proxy")]
+    Bind(#[source] io::Error),
+    /// The proxy listener could not accept a connection.
+    #[error("accepting HTTPS egress proxy connection")]
+    Accept(#[source] io::Error),
+}
+
+/// A bound HTTPS CONNECT proxy that permits tunnels only to approved origins.
+pub struct Proxy {
     listener: TcpListener,
     tls: TlsAcceptor,
     origins: Arc<[(String, u16)]>,
 }
 
+impl fmt::Debug for Proxy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Proxy")
+            .field("listener", &self.listener)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Proxy {
-    pub(crate) async fn bind(
+    /// Validate the allowed origin authorities and bind the TLS traffic listener.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the allowlist is empty, an authority is invalid, or binding fails.
+    pub async fn bind<'a>(
         bind: SocketAddr,
         tls: TlsAcceptor,
-        egress: &SourceServiceEgress,
-    ) -> Result<Self> {
-        let origins = allowed_authorities(egress)?;
-        let listener = TcpListener::bind(bind)
-            .await
-            .context("binding HTTPS egress proxy")?;
+        allowed_origins: impl IntoIterator<Item = &'a Url>,
+    ) -> Result<Self, Error> {
+        let origins = allowed_authorities(allowed_origins)?;
+        let listener = TcpListener::bind(bind).await.map_err(Error::Bind)?;
         Ok(Self {
             listener,
             tls,
@@ -51,7 +85,22 @@ impl Proxy {
         })
     }
 
-    pub(crate) async fn serve(self) -> Result<()> {
+    /// Return the bound address of the TLS traffic listener.
+    ///
+    /// # Errors
+    ///
+    /// Returns the underlying I/O error if the listener address cannot be read.
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.listener.local_addr()
+    }
+
+    /// Accept and handle proxy traffic until a fatal listener error or cancellation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the listener fails to accept a connection for a reason
+    /// other than a reset or aborted connection.
+    pub async fn serve(self) -> Result<(), Error> {
         let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
         let dns = Arc::new(Semaphore::new(MAX_DNS_LOOKUPS));
 
@@ -66,7 +115,7 @@ impl Proxy {
                 {
                     continue;
                 }
-                Err(err) => return Err(err).context("accepting HTTPS egress proxy connection"),
+                Err(err) => return Err(Error::Accept(err)),
             };
             let Ok(permit) = Arc::clone(&connections).try_acquire_owned() else {
                 continue;
@@ -83,22 +132,26 @@ impl Proxy {
     }
 }
 
-fn allowed_authorities(egress: &SourceServiceEgress) -> Result<Arc<[(String, u16)]>> {
-    let origins = egress
-        .allowed_origins()
+fn allowed_authorities<'a>(
+    allowed_origins: impl IntoIterator<Item = &'a Url>,
+) -> Result<Arc<[(String, u16)]>, Error> {
+    let origins = allowed_origins
+        .into_iter()
         .map(|url| {
             let host = url
                 .host_str()
                 .filter(|host| valid_hostname(host))
-                .context("egress allowlist requires an exact DNS hostname")?;
+                .ok_or(Error::InvalidHostname)?;
             let port = url
                 .port_or_known_default()
                 .filter(|&port| port != 0)
-                .context("egress allowlist requires a valid port")?;
+                .ok_or(Error::InvalidPort)?;
             Ok((host.to_owned(), port))
         })
-        .collect::<Result<Vec<_>>>()?;
-    ensure!(!origins.is_empty(), "egress allowlist cannot be empty");
+        .collect::<Result<Vec<_>, Error>>()?;
+    if origins.is_empty() {
+        return Err(Error::EmptyAllowlist);
+    }
     Ok(origins.into())
 }
 
@@ -503,49 +556,6 @@ mod tests {
                 Rejection::BadRequest
             );
         }
-    }
-
-    #[tokio::test]
-    async fn status_is_exposed_only_on_the_proxy_management_listener() -> Result<()> {
-        #[expect(deprecated, reason = "Explicitly select the workspace's ring provider")]
-        let provider = rustls::crypto::ring::default_provider();
-        // The traffic assertion sends plain HTTP, so a certificate is never selected.
-        let tls = rustls::ServerConfig::builder_with_provider(provider.into())
-            .with_safe_default_protocol_versions()?
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::new(rustls::server::ResolvesServerCertUsingSni::new()));
-        let policy = serde_json::from_str(
-            r#"{"proxy_url":"https://proxy.example:8444","allowed_origins":["https://allowed.example"]}"#,
-        )?;
-        let proxy = Proxy::bind("127.0.0.1:0".parse()?, Arc::new(tls).into(), &policy).await?;
-        let traffic = proxy.listener.local_addr()?;
-        let status_listener = TcpListener::bind("127.0.0.1:0").await?;
-        let admin = status_listener.local_addr()?;
-        let mut servers = tokio::task::JoinSet::new();
-        servers.spawn(crate::serve_proxy_with_status(proxy, status_listener));
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(2))
-            .build()?;
-        let status = client
-            .get(format!("http://{admin}/internal/status"))
-            .send()
-            .await?;
-        assert_eq!(status.status(), reqwest::StatusCode::OK);
-        let report: serde_json::Value = serde_json::from_slice(&status.bytes().await?)?;
-        assert_eq!(report["name"], "service-runner-proxy");
-        assert_eq!(report["status"], "healthy");
-        for path in ["/livez", "/readyz", "/metrics"] {
-            let response = client.get(format!("http://{admin}{path}")).send().await?;
-            assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND, "{path}");
-        }
-        let error = client
-            .get(format!("http://{traffic}/internal/status"))
-            .send()
-            .await
-            .expect_err("plain HTTP must not be served on the TLS proxy port");
-        assert!(!error.is_timeout(), "proxy must promptly reject plain HTTP");
-        Ok(())
     }
 
     #[test]

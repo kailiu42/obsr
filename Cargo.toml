@@ -20,6 +20,7 @@ obsr-compat-qa = { path = "crates/obsr-compat-qa" }
 obsr-config = { path = "crates/obsr-config" }
 obsr-db = { path = "crates/obsr-db" }
 obsr-dispatcher = { path = "crates/obsr-dispatcher" }
+obsr-egress = { path = "crates/obsr-egress" }
 obsr-filestore = { path = "crates/obsr-filestore" }
 obsr-model = { path = "crates/obsr-model" }
 obsr-oidc = { path = "crates/obsr-oidc" }
