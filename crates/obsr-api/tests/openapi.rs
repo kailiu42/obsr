@@ -49,6 +49,19 @@ fn component_inventory_is_a_public_get_operation() {
 }
 
 #[test]
+fn resource_pool_reads_document_session_authentication() {
+    let api = contract();
+    for (path, operation_id) in [
+        ("/ui-api/v1/resource-pools", "getResourcePools"),
+        ("/ui-api/v1/resource-statistics", "getResourceStatistics"),
+    ] {
+        let operation = &api["paths"][path]["get"];
+        assert_eq!(operation["operationId"], operation_id);
+        assert_eq!(operation["security"], json!([{"sessionCookie": []}]));
+    }
+}
+
+#[test]
 fn source_transfers_use_raw_bytes_instead_of_json_arrays() {
     let api = contract();
     let package = "/ui-api/v1/projects/{project}/packages/{package}";

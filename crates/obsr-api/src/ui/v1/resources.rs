@@ -114,11 +114,21 @@ impl From<ResourceProfile> for ProfileSummary {
     }
 }
 
-#[derive(Serialize, ToSchema)]
-struct Charge {
+#[derive(Debug, Serialize, ToSchema)]
+pub(super) struct Charge {
     cpu_millis: u64,
     memory_bytes: u64,
     disk_bytes: u64,
+}
+
+impl From<ResourceVector> for Charge {
+    fn from(vector: ResourceVector) -> Self {
+        Self {
+            cpu_millis: vector.cpu_millis,
+            memory_bytes: vector.memory_bytes,
+            disk_bytes: vector.disk_bytes,
+        }
+    }
 }
 
 #[derive(Serialize, ToSchema)]
@@ -130,17 +140,8 @@ struct Grant {
 
 impl From<ResourceGrant> for Grant {
     fn from(grant: ResourceGrant) -> Self {
-        let ResourceVector {
-            cpu_millis,
-            memory_bytes,
-            disk_bytes,
-        } = grant.charged;
         Self {
-            charged: Charge {
-                cpu_millis,
-                memory_bytes,
-                disk_bytes,
-            },
+            charged: grant.charged.into(),
             jobs: grant.jobs,
             cpu_limit_millis: grant.cpu_limit_millis,
         }

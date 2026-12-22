@@ -312,7 +312,7 @@ struct WorkerCounts {
 }
 
 #[derive(Default)]
-struct WorkerPresence {
+pub(super) struct WorkerPresence {
     building: bool,
     available: bool,
     down: bool,
@@ -320,7 +320,13 @@ struct WorkerPresence {
     away: bool,
 }
 
-fn worker_counts(snapshot: &WorkerStatus) -> WorkerCounts {
+impl WorkerPresence {
+    pub(super) fn is_online(&self) -> bool {
+        (self.building || self.available) && !(self.down || self.dead || self.away)
+    }
+}
+
+pub(super) fn worker_presence(snapshot: &WorkerStatus) -> HashMap<&str, WorkerPresence> {
     let mut workers: HashMap<&str, WorkerPresence> = HashMap::new();
     for job in &snapshot.building {
         workers.entry(&job.worker_id).or_default().building = true;
@@ -337,18 +343,49 @@ fn worker_counts(snapshot: &WorkerStatus) -> WorkerCounts {
     for worker in &snapshot.away {
         workers.entry(&worker.worker_id).or_default().away = true;
     }
+    workers
+}
+
+fn worker_counts(snapshot: &WorkerStatus) -> WorkerCounts {
     let mut counts = WorkerCounts::default();
-    for worker in workers.into_values() {
+    for worker in worker_presence(snapshot).into_values() {
         counts.down += usize::from(worker.down);
         counts.dead += usize::from(worker.dead);
         counts.away += usize::from(worker.away);
-        if !(worker.down || worker.dead || worker.away) {
+        if worker.is_online() {
             counts.online += 1;
             counts.building += usize::from(worker.building);
             counts.available += usize::from(worker.available);
         }
     }
     counts
+}
+
+#[cfg(test)]
+mod presence_tests {
+    use super::WorkerPresence;
+
+    #[test]
+    fn offline_status_overrides_idle_or_building() {
+        for (available, building) in [(false, true), (true, true), (true, false)] {
+            for (down, dead, away) in [
+                (false, false, false),
+                (true, false, false),
+                (false, true, false),
+                (false, false, true),
+            ] {
+                let presence = WorkerPresence {
+                    building,
+                    available,
+                    down,
+                    dead,
+                    away,
+                };
+                assert_eq!(presence.is_online(), !(down || dead || away));
+            }
+        }
+        assert!(!WorkerPresence::default().is_online());
+    }
 }
 
 #[derive(Debug, Serialize, ToSchema)]
