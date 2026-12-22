@@ -54,6 +54,22 @@ WORKLOADS = {
     ("StatefulSet", "srcstore", "main"),
     ("StatefulSet", "repostore", "main"),
 }
+# PostgreSQL sessions each process opens outside its main pool, by config file.
+# Update these with the code that opens LISTEN, leader or advisory lock sessions.
+DIRECT_CONNECTIONS = {
+    "admin": 1,  # migration session
+    "api": 2,  # source service listeners
+    "dispatcher": 2,  # listener, reaper election
+    "scheduler": 2,  # listener, leader election
+    "srcstore": 1,  # search listener
+    "repostore": 2 + 4,  # import and signing listeners, one fence per concurrent import
+    "publisher": 2,  # publish and search listeners, plus one lock per publication
+    "signer": 0,
+}
+API_META_LOCK_CONNECTIONS = 4
+REPOSTORE_IMPORT_CONCURRENCY = 4
+POSTGRES_DEFAULT_MAX_CONNECTIONS = 100
+POSTGRES_OVERHEAD_CONNECTIONS = 1 + 3  # readiness probe, superuser_reserved_connections
 ROUTES = {
     ("HTTPRoute", DOMAIN, "/"): ("webui", 8080),
     ("HTTPRoute", DOMAIN, "/ui-api/"): ("api", 8080),
@@ -574,6 +590,63 @@ def check_deployer(documents):
                 "deployer: HOME and working directory must use emptyDir")
 
 
+def database_config(chart, pod, container, workload):
+    mounts = [(mount, match[1]) for mount in container.get("volumeMounts", [])
+              if (match := re.fullmatch(r"/etc/obsr/([a-z]+)\.yaml", mount["mountPath"]))]
+    require(len(mounts) == 1, f"{workload}: expected one /etc/obsr/<component>.yaml mount")
+    (mount, component), = mounts
+    require(component in DIRECT_CONNECTIONS, f"{workload}: no connection budget for component {component}")
+    source, = (volume for volume in pod.get("volumes", []) if volume["name"] == mount["name"])
+    config_map = find_object(chart, "ConfigMap", source["configMap"]["name"])
+    config = yaml.safe_load(config_map["data"][mount["subPath"]])
+    require("database" in config, f"{workload}: missing database configuration")
+    return component, config
+
+
+def postgres_max_connections(documents):
+    container, = pod_template(find_object(documents, "StatefulSet"))["spec"]["containers"]
+    args = container.get("args", [])
+    limit = POSTGRES_DEFAULT_MAX_CONNECTIONS
+    for flag, setting in zip(args, args[1:]):
+        if flag == "-c" and setting.startswith("max_connections="):
+            limit = int(setting.partition("=")[2])
+    return limit
+
+
+def check_database_connections(chart, postgresql, keycloak):
+    keycloak_container, = pod_template(keycloak)["spec"]["containers"]
+    keycloak_pool, = (int(item["value"]) for item in keycloak_container["env"]
+                      if item["name"] == "KC_DB_POOL_MAX_SIZE")
+    used = POSTGRES_OVERHEAD_CONNECTIONS + pod_count(keycloak) * keycloak_pool
+    for doc in chart:
+        template = pod_template(doc)
+        if template is None:
+            continue
+        pod = template["spec"]
+        for container in (*pod.get("initContainers", []), *pod["containers"]):
+            if container["name"] == "webui":
+                continue
+            workload = f"{doc['kind']}/{name(doc)}/{container['name']}"
+            component, config = database_config(chart, pod, container, workload)
+            database = config["database"]
+            require(database.get("ssl_mode") == "disable",
+                    f"{workload}: database.ssl_mode must be disable for the plaintext Staging PostgreSQL")
+            pool = database.get("max_connections")
+            require(isinstance(pool, int), f"{workload}: database.max_connections must be explicit")
+            connections = pool + DIRECT_CONNECTIONS[component]
+            if component == "api":
+                connections += min(pool, API_META_LOCK_CONNECTIONS)
+            elif component == "publisher":
+                connections += config["publisher"]["max_concurrency"]
+            elif component == "repostore":
+                require(pool > REPOSTORE_IMPORT_CONCURRENCY,
+                        f"{workload}: database.max_connections must exceed {REPOSTORE_IMPORT_CONCURRENCY}")
+            used += pod_count(doc) * connections
+    limit = postgres_max_connections(postgresql)
+    require(used <= limit, f"PostgreSQL connection budget exceeded: {used} > {limit}")
+    return used, limit
+
+
 def check_bundle(chart, databases, keycloak, deployer):
     services = {}
     compute = Counter()
@@ -633,7 +706,8 @@ def check_bundle(chart, databases, keycloak, deployer):
     require(storage <= 150 * GIB, f"quota exceeded: requests.storage = {storage / GIB:g}Gi > 150Gi")
     check_keycloak(keycloak, keycloak_deployment)
     check_deployer(deployer)
-    return compute, storage
+    connections = check_database_connections(chart, databases[0], keycloak_deployment)
+    return compute, storage, connections
 
 
 def expect_rejection(bundle, expected):
@@ -670,6 +744,26 @@ def check_negative_cases(chart, databases, keycloak, deployer):
         and doc["spec"]["rules"][0]["matches"][0]["path"]["value"] == "/ui-api/"
     )]
     expect_rejection((incomplete, databases, keycloak, deployer), "missing routes:")
+
+    def database_case(config_map, mutate, expected):
+        changed = deepcopy(chart)
+        data = find_object(changed, "ConfigMap", f"{RELEASE}-{config_map}-config")["data"]
+        (key, content), = data.items()
+        config = yaml.safe_load(content)
+        mutate(config["database"])
+        data[key] = yaml.safe_dump(config)
+        expect_rejection((changed, databases, keycloak, deployer), expected)
+
+    database_case("migrate", lambda database: database.pop("ssl_mode"), "database.ssl_mode must be disable")
+    database_case("repostore-main", lambda database: database.update(max_connections=4),
+                  "database.max_connections must exceed 4")
+    database_case("api", lambda database: database.update(max_connections=20),
+                  "PostgreSQL connection budget exceeded")
+    default_postgresql = deepcopy(databases[0])
+    postgres, = pod_template(find_object(default_postgresql, "StatefulSet"))["spec"]["containers"]
+    del postgres["args"]
+    expect_rejection((chart, (default_postgresql, databases[1]), keycloak, deployer),
+                     f"> {POSTGRES_DEFAULT_MAX_CONNECTIONS}")
 
     def keycloak_case(kind, mutate, expected):
         changed = deepcopy(keycloak)
@@ -733,18 +827,20 @@ def main():
     parser.add_argument("valkey")
     parser.add_argument("keycloak")
     parser.add_argument("deployer")
-    parser.add_argument("--negative", action="store_true", help="exercise security, quota, and route regressions")
+    parser.add_argument("--negative", action="store_true",
+                        help="exercise security, quota, route, and database connection regressions")
     args = parser.parse_args()
     bundle = (load(args.chart), (load(args.postgresql), load(args.valkey)),
               load(args.keycloak), load(args.deployer))
     try:
-        compute, storage = check_bundle(*bundle)
+        compute, storage, (connections, max_connections) = check_bundle(*bundle)
         summary = ", ".join(
             f"{scope}.{resource}={value / GIB if resource == 'memory' else value:g}"
             f"{'Gi' if resource == 'memory' else ' cores'}"
             for (scope, resource), value in compute.items()
         )
-        print(f"Staging peak: {summary}, requests.storage={storage / GIB:g}Gi")
+        print(f"Staging peak: {summary}, requests.storage={storage / GIB:g}Gi, "
+              f"PostgreSQL connections={connections}/{max_connections}")
         if args.negative:
             check_negative_cases(*bundle)
     except ContractError as exc:

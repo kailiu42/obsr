@@ -98,6 +98,9 @@ spec:
       containers:
         - name: postgresql
           image: docker.io/library/postgres:18.7@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
+          # Covers the peak of all OBSR pools and direct sessions during a rollout,
+          # plus Keycloak. deploy/helm/obsr/tests/staging_contract.py checks it.
+          args: ["postgres", "-c", "max_connections=200"]
           env:
             - name: POSTGRES_USER
               value: postgres

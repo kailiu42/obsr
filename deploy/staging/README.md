@@ -25,6 +25,11 @@ normal releases run inside the cluster.
   and dispatcher access to the public HTTPS issuer. The data services do
   not use TLS here. Restrict TCP 5432 to OBSR and Keycloak and TCP 6379 to
   OBSR; do not expose these Services publicly.
+- `values-staging.yaml` sets `ssl_mode: disable` for this plaintext
+  PostgreSQL only; the chart default remains `verify-full`. Its pools of 6
+  need up to 178 connections during a rollout, within the
+  `max_connections=200` set in `postgresql.yaml`. Recheck that limit when
+  changing replicas, scheduler architectures or pool sizes.
 - The `obsr-staging-deployer` ServiceAccount has namespace permissions to
   manage chart resources, read and write Helm release Secrets, and watch
   workload readiness. For Pods labeled `app.kubernetes.io/name:
@@ -39,6 +44,7 @@ Secret references, issuer and Staging resource budget intact; the deployer
 sets the images. Only grant `obsr-admins` membership to intended OBSR
 administrators. Keep `api.trusted_proxies` unset unless you have verified
 proxy addresses and the policy preventing direct access to the API Service.
+Do not override `database.config.database.*` here.
 
 ```yaml
 api:
@@ -133,6 +139,24 @@ kubectl -n obsr-staging apply -f deploy/staging/postgresql.yaml -f deploy/stagin
 kubectl -n obsr-staging rollout status statefulset/obsr-postgresql --timeout=5m
 kubectl -n obsr-staging rollout status statefulset/obsr-valkey --timeout=5m
 ```
+
+To raise `max_connections` on an existing environment, use a maintenance
+window because PostgreSQL restarts. Suspend the release CronJob and wait
+for active Jobs, then apply `postgresql.yaml` and check the limit before
+releasing the chart:
+
+```sh
+kubectl -n obsr-staging patch cronjob obsr-staging-deployer \
+  --type merge -p '{"spec":{"suspend":true}}'
+kubectl -n obsr-staging apply -f deploy/staging/postgresql.yaml
+kubectl -n obsr-staging rollout status statefulset/obsr-postgresql --timeout=5m
+kubectl -n obsr-staging exec obsr-postgresql-0 -- sh -c \
+  'PGPASSWORD="$(cat /run/secrets/obsr-database/password)" psql -X -h 127.0.0.1 -U obsr -d obsr -Atc "SHOW max_connections"'
+```
+
+The last command must print `200`. After the chart release succeeds,
+remove any `database.config.database` overrides from `obsr-staging-site`
+and resume the schedule.
 
 An initialized PostgreSQL PVC does not run the bootstrap again. If the
 `keycloak` database does not exist, back up first and connect with
