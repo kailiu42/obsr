@@ -106,6 +106,25 @@ pub async fn read_locked(
     package_id: Option<i64>,
 ) -> Result<(Option<StoredPolicy>, Option<StoredPolicy>), BuildError> {
     lock_scope(tx, project_id, package_id).await?;
+    read(tx, project_id, package_id).await
+}
+
+/// Reads the project and package policy overrides, in that order, without row locks.
+///
+/// If `package_id` is `None`, the package override is `None`. This does not
+/// validate that either scope exists or is live, or that the package belongs to
+/// the project. Resolve the IDs and call this function within the same
+/// `REPEATABLE READ` snapshot. Use [`read_locked`] for permission decisions
+/// before writing.
+///
+/// # Errors
+///
+/// Returns an error if the query or policy decoding fails.
+pub async fn read(
+    conn: &mut PgConnection,
+    project_id: i64,
+    package_id: Option<i64>,
+) -> Result<(Option<StoredPolicy>, Option<StoredPolicy>), BuildError> {
     let rows = sqlx::query_as::<_, PolicyRow>(
         "SELECT package_id, isolation_policy, worker_pool, capabilities, max_jobs,
                 cap_cpu, cap_memory, cap_disk, updated_by, updated_at
@@ -114,7 +133,7 @@ pub async fn read_locked(
     )
     .bind(project_id)
     .bind(package_id)
-    .fetch_all(&mut **tx)
+    .fetch_all(conn)
     .await?;
     let mut project = None;
     let mut package = None;
