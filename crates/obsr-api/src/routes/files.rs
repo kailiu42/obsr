@@ -27,7 +27,7 @@ use obsr_db::source::revisions::{PgSources, SourceRepository};
 use obsr_model::service::{MAX_SERVICE_BYTES, ServiceMark};
 use obsr_model::types::{FileName, Md5, PackageName, ProjectName, Rev, SrcMd5};
 use obsr_model::xml::{
-    Constraints, Directory,
+    Directory,
     directory::{DirectoryItem, DirectorySource},
 };
 
@@ -373,7 +373,7 @@ pub(crate) async fn upload_stream(
     request: Request,
 ) -> Result<SourceStream, ApiError> {
     let name = upload.name.as_str();
-    if !matches!(name, "_constraints" | "_link" | "_aggregate" | SERVICE_FILE) {
+    if !matches!(name, "_link" | "_aggregate" | SERVICE_FILE) {
         return Ok(Box::pin(
             request
                 .into_body()
@@ -388,14 +388,10 @@ pub(crate) async fn upload_stream(
         "_aggregate" => bounded_xml_body(state, request, special::MAX_AGGREGATE_BYTES).await?,
         _ => source_xml_body(state, request).await?,
     };
-    match name {
-        "_link" | "_aggregate" => {
-            special::preflight(state, subject, target, upload, &bytes).await?;
-        }
-        SERVICE_FILE => services::validate_package(&bytes)?,
-        _ => {
-            let _: Constraints = parse_xml(xml_input(&bytes)?)?;
-        }
+    if name == SERVICE_FILE {
+        services::validate_package(&bytes)?;
+    } else {
+        special::preflight(state, subject, target, upload, &bytes).await?;
     }
     Ok(Box::pin(stream::once(async move { Ok(bytes) })))
 }

@@ -590,7 +590,6 @@ async fn invalid_source_edits_do_not_create_revisions() {
         ("_service:x", StatusCode::FORBIDDEN, "file_read_only"),
         ("_attribute", StatusCode::BAD_REQUEST, "unsupported"),
         ("_link", StatusCode::BAD_REQUEST, "validation_failed"),
-        ("_constraints", StatusCode::BAD_REQUEST, "validation_failed"),
         ("_service", StatusCode::BAD_REQUEST, "validation_failed"),
     ] {
         let request = alice
@@ -610,6 +609,44 @@ async fn invalid_source_edits_do_not_create_revisions() {
         StatusCode::OK,
     );
     assert_eq!(history["items"], json!([]));
+    api.close().await;
+}
+
+#[tokio::test]
+async fn commits_and_downloads_invalid_constraints_as_opaque_bytes() {
+    let api = SourceApi::start().await;
+    let alice = seed_core(&api).await;
+
+    let invalid_xml = b"<constraints>\r\n\0\xff";
+    let mut binary = vec![b' '; XML_BODY_LIMIT + 1];
+    binary[..invalid_xml.len()].copy_from_slice(invalid_xml);
+    let binary = Bytes::from(binary);
+    let (prefix, suffix) = (
+        binary.slice(..invalid_xml.len()),
+        binary.slice(invalid_xml.len()..),
+    );
+    let stream = Body::from_stream(stream::iter([Ok::<_, std::io::Error>(prefix), Ok(suffix)]));
+    let uploaded = alice.upload(&api, PACKAGE, "_constraints", stream).await;
+    assert_eq!(uploaded["size"], binary.len());
+
+    let request = alice.commit(
+        PACKAGE,
+        0,
+        "add constraints",
+        json!([{"name":"_constraints","md5":uploaded["md5"]}]),
+        json!([]),
+    );
+    api.send(request).await.assert_status(StatusCode::OK);
+    assert_file(
+        &get(
+            &api,
+            &format!("{PACKAGE}/files/_constraints?rev=1"),
+            Some(&alice),
+        )
+        .await,
+        &uploaded["md5"],
+        &binary,
+    );
     api.close().await;
 }
 
