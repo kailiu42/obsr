@@ -126,10 +126,24 @@ async fn component_status_fences_previous_sessions_and_degrades_without_valkey()
     assert_eq!(view[1].git_commit, None);
     assert!(view[1].crates.is_empty());
 
+    // During a rolling upgrade a legacy dispatcher still updates capabilities
+    // through this upsert, but does not allocate a component generation.
+    hello.worker_id = "first".into();
+    hello.worker_version = "2.0.0".into();
+    let mut tx = db.db().pool().begin().await?;
+    assert!(PgWorkers.register(&mut tx, &hello, "worker-pool").await?);
+    tx.commit().await?;
+    assert!(redis.refresh_worker_build("first", "s1").await?);
+    let view = backend.worker_components().await?;
+    assert_eq!(view[0].version.as_deref(), Some("2.0.0"));
+    assert_eq!(view[0].git_commit, None);
+    assert!(view[0].crates.is_empty());
+    assert_eq!(view[0].last_seen_at, None);
+    assert_eq!(view[0].status, WorkerComponentStatus::Unknown);
+
     // The newer PostgreSQL registration must already hide the old cached snapshot,
     // even if publication for the replacement session has not succeeded yet.
     let mut tx = db.db().pool().begin().await?;
-    hello.worker_id = "first".into();
     PgWorkers.register(&mut tx, &hello, "worker-pool").await?;
     let latest = next_component_registration(&mut tx, "first").await?;
     tx.commit().await?;
@@ -158,7 +172,7 @@ async fn component_status_fences_previous_sessions_and_degrades_without_valkey()
             .iter()
             .all(|entry| entry.status == WorkerComponentStatus::Unknown)
     );
-    assert_eq!(offline[0].version.as_deref(), Some("1.2.3"));
+    assert_eq!(offline[0].version.as_deref(), Some("2.0.0"));
     valkey.close().await;
     db.close().await;
     Ok(())
