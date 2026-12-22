@@ -66,6 +66,55 @@ async fn aliases_require_login() {
 }
 
 #[tokio::test]
+async fn checkconstraints_requires_login_and_is_unsupported_without_looking_up_projects() {
+    let api = SourceApi::start().await;
+    api.call(
+        Method::PUT,
+        "/source/Hidden/_meta",
+        Some(ADMIN),
+        "<project><access><disable/></access></project>",
+    )
+    .await
+    .assert_ok();
+
+    let path = "/worker?cmd=checkconstraints&project=Hidden&package=pkg";
+    let anonymous = api.call(Method::POST, path, None, "").await;
+    anonymous.assert_status(StatusCode::UNAUTHORIZED);
+    assert!(anonymous.headers.contains_key(header::WWW_AUTHENTICATE));
+
+    let hidden = api.call(Method::POST, path, Some(BOB), "").await;
+    hidden.assert_error_summary(
+        StatusCode::BAD_REQUEST,
+        "unsupported",
+        "Unsupported: checkconstraints",
+    );
+    let missing = api
+        .call(
+            Method::POST,
+            "/worker?cmd=checkconstraints&project=Gone&package=pkg",
+            Some(BOB),
+            "",
+        )
+        .await;
+    missing.assert_status(StatusCode::BAD_REQUEST);
+    assert_eq!(hidden.text(), missing.text());
+
+    for path in [
+        "/worker",
+        "/worker?cmd=unknown",
+        "/worker/command/run?cmd=checkconstraints",
+    ] {
+        api.call(Method::POST, path, Some(BOB), "")
+            .await
+            .assert_error(StatusCode::NOT_FOUND, "not_found");
+    }
+    api.call(Method::GET, path, Some(BOB), "")
+        .await
+        .assert_error(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed");
+    api.close().await;
+}
+
+#[tokio::test]
 async fn aliases_mask_only_inaccessible_assignments_and_preserve_scheduler_status() {
     let api = fixture().await;
     for (name, meta) in [

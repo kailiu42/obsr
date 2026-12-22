@@ -8,6 +8,7 @@ use axum::{
     http::{Method, Request, StatusCode, header},
 };
 use futures_util::stream;
+use md5::Md5;
 use obsr_model::xml::{
     self, Directory, RevisionList,
     directory::{DirectoryEntry, DirectoryItem, DirectorySource, LinkInfo},
@@ -138,6 +139,10 @@ fn sha256(contents: &[u8]) -> String {
         write!(hash, "{byte:02x}").expect("write digest");
     }
     hash
+}
+
+fn md5(contents: &[u8]) -> String {
+    format!("{:032x}", u128::from_be_bytes(Md5::digest(contents).into()))
 }
 
 #[tokio::test]
@@ -605,8 +610,8 @@ async fn file_writes_validate_permissions_options_and_xml_without_creating_revis
         ),
         (
             Method::PUT,
-            "/source/home:alice/simple/_constraints",
-            "<invalid/>",
+            "/source/home:alice/simple/_aggregate",
+            "<aggregatelist>",
             "validation_failed",
         ),
         (
@@ -664,16 +669,76 @@ async fn file_writes_validate_permissions_options_and_xml_without_creating_revis
     }
     let untouched = api.call(Method::GET, HISTORY, Some(ALICE), "").await;
     assert!(history(&untouched).revisions.is_empty());
+    api.close().await;
+}
 
-    let inputs = "<constraints><hostlabel exclude=\"false\">fast</hostlabel>\
-        <hardware><jobs>4</jobs></hardware></constraints>";
-    let path = "/source/home:alice/simple/_constraints";
-    let put = api.call(Method::PUT, path, Some(ALICE), inputs).await;
-    revision(&put, "1");
+async fn assert_source_bytes(api: &SourceApi, path: &str, contents: &[u8]) {
     let stored = api.call(Method::GET, path, Some(BOB), "").await;
     stored.assert_status(StatusCode::OK);
-    support::xml::validate(&stored.body, "constraints.rng");
-    assert_eq!(stored.text(), inputs);
+    assert_eq!(stored.body.as_ref(), contents, "{path}");
+}
+
+#[tokio::test]
+async fn constraints_are_committed_and_read_as_ordinary_source_bytes() {
+    const CONSTRAINTS: &str = "/source/home:alice/simple/_constraints";
+    const VALID: &[u8] = b"<constraints><hostlabel exclude=\"false\">fast</hostlabel>\
+        <hardware><jobs>4</jobs></hardware></constraints>";
+    const INVALID: &[u8] = b"<constraints></broken>";
+
+    let api = fixture().await;
+    let file_md5 = md5(INVALID);
+    let ordinary = api.call(Method::PUT, FILE, Some(ALICE), INVALID).await;
+    assert_eq!(
+        revision(&ordinary, "1").srcmd5,
+        md5(format!("{file_md5}  foo\n").as_bytes())
+    );
+    assert_source_bytes(&api, FILE, INVALID).await;
+
+    let upload = api
+        .call(
+            Method::PUT,
+            &format!("{CONSTRAINTS}?rev=repository"),
+            Some(ALICE),
+            INVALID,
+        )
+        .await;
+    assert_eq!(revision(&upload, "repository").srcmd5, EMPTY_TREE);
+    let committed = api
+        .call(
+            Method::POST,
+            COMMIT_FILELIST,
+            Some(ALICE),
+            format!(r#"<directory><entry name="_constraints" md5="{file_md5}"/></directory>"#),
+        )
+        .await;
+    let committed = directory(&committed);
+    assert_eq!(entry_names(&committed), ["_constraints"]);
+    assert_digest(
+        &committed,
+        &md5(format!("{file_md5}  _constraints\n").as_bytes()),
+    );
+    assert_source_bytes(&api, CONSTRAINTS, INVALID).await;
+
+    // Trailing XML whitespace crosses the XML cap without making the XML invalid.
+    let mut oversized = vec![b' '; XML_BODY_LIMIT + 1];
+    oversized[..VALID.len()].copy_from_slice(VALID);
+    for (rev, contents) in [
+        ("3", Bytes::from_static(VALID)),
+        ("4", Bytes::new()),
+        ("5", Bytes::from_static(b"\xff\xfe\0")),
+        ("6", Bytes::from(oversized)),
+    ] {
+        let file_md5 = md5(&contents);
+        let put = api
+            .call(Method::PUT, CONSTRAINTS, Some(ALICE), contents.clone())
+            .await;
+        assert_eq!(
+            revision(&put, rev).srcmd5,
+            md5(format!("{file_md5}  _constraints\n").as_bytes()),
+            "revision {rev}"
+        );
+        assert_source_bytes(&api, CONSTRAINTS, &contents).await;
+    }
     api.close().await;
 }
 

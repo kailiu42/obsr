@@ -1,22 +1,42 @@
 use std::collections::HashMap;
 
-use axum::{Extension, Router, extract::State, response::Response, routing::get};
+use axum::{
+    Extension, Router,
+    extract::State,
+    http::Uri,
+    response::Response,
+    routing::{get, post},
+};
 use obsr_backend::BackendErrorKind;
 use obsr_model::xml::WorkerStatus;
+use url::form_urlencoded;
 
 use crate::{
     app::AppState,
     authz::{Denial, Subject},
     build::BuildReadError,
     error::ApiError,
-    xml,
+    source, xml,
 };
 
 pub(super) fn router() -> Router<AppState> {
     Router::new()
+        .route("/worker", post(command))
         .route("/worker/_status", get(status))
         .route("/build/_workerstatus", get(status))
         .route("/status/workerstatus", get(status))
+}
+
+async fn command(uri: Uri) -> ApiError {
+    let cmd = uri.query().and_then(|query| {
+        form_urlencoded::parse(query.as_bytes())
+            .filter_map(|(key, value)| (key == "cmd").then_some(value))
+            .last()
+    });
+    match cmd.as_deref() {
+        Some("checkconstraints") => source::unsupported("checkconstraints"),
+        _ => ApiError::missing(),
+    }
 }
 
 async fn status(
