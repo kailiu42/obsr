@@ -120,7 +120,7 @@ fn missing_grants_do_not_invent_job_evidence_and_disk_censoring_is_independent()
     assert_eq!(profile.parallel_ms, None);
     assert_eq!(profile.mem_base, None);
     assert_eq!(profile.mem_per_job, None);
-    near(profile.disk_bound, 8.5 * GIB as f64);
+    near(profile.disk_bound, 40.0 * GIB as f64);
 
     let empty = fit(&[]);
     assert_eq!(empty.disk_bound, None);

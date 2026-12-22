@@ -104,6 +104,8 @@ pub enum BindingCondition {
     RecipeJobsCap,
     /// Prior race-related failures restricted parallelism.
     RaceCap,
+    /// A previous build ran out of memory at this worker's effective ceiling.
+    MemoryFailureJobsCap,
     /// The attempt's retry ceiling restricted parallelism.
     RetryJobsCap,
     /// The quote reached the maximum range of verified parallelism.
@@ -138,6 +140,9 @@ impl BindingCondition {
             Self::PolicyJobsCap => "policy parallelism limit",
             Self::RecipeJobsCap => "recipe parallelism limit",
             Self::RaceCap => "parallelism limited after race-related failures",
+            Self::MemoryFailureJobsCap => {
+                "parallelism limited after an out-of-memory build at the memory ceiling"
+            }
             Self::RetryJobsCap => "retry parallelism limit",
             Self::VerifiedJobsCap => "limited extrapolation beyond verified parallelism",
             Self::TimingPlateau => "no meaningful speedup beyond the timing plateau",
@@ -247,10 +252,6 @@ impl MemoryQuote<'_> {
         } else {
             self.params.memory_multiplier
         }
-    }
-
-    fn quota(&self, jobs: u32) -> u64 {
-        self.with_floors(self.padded_quota(jobs))
     }
 
     fn with_floors(&self, padded: u64) -> u64 {
@@ -400,18 +401,23 @@ pub fn price(input: PriceInput<'_>, params: &SizingParams) -> PricedGrant {
     let disk_quota = disk_prediction.max(input.resource_floor.disk_bytes).max(1);
     let caps = bounds::limits(input.policy, input.worker_capacity);
     let race_cap = input.profile.and_then(|p| p.race_cap);
+    let oom_cap = input
+        .profile
+        .and_then(|profile| fit::oom_jobs_cap(profile, caps.memory_bytes, params));
     let timing_model = timing.as_ref().map(|(_, (model, _))| *model);
     let evidence = timing.as_ref().map(|(_, (_, evidence))| evidence);
     let plateau = evidence.and_then(|ev| ev.plateau);
     let verified_jobs = match &timing {
         Some((Source::Current, (_, ev))) => ev.verified_jobs,
-        _ => fit::verified_jobs(sources[0].samples(params)),
+        _ => fit::verified_jobs(sources[0].samples(params))
+            .or_else(|| evidence.and_then(|ev| ev.verified_jobs)),
     };
     let verified_cap = verified_jobs.map(|j| j.saturating_mul(params.verified_multiplier));
     let job_limits = [
         (Bind::PolicyJobsCap, input.policy.max_jobs),
         (Bind::RecipeJobsCap, input.maxjobs),
         (Bind::RaceCap, race_cap),
+        (Bind::MemoryFailureJobsCap, oom_cap),
         (Bind::RetryJobsCap, input.retry_jobs_cap),
         (Bind::VerifiedJobsCap, verified_cap),
         (Bind::TimingPlateau, plateau),
@@ -425,7 +431,9 @@ pub fn price(input: PriceInput<'_>, params: &SizingParams) -> PricedGrant {
     let cpu_price =
         cpu_pressure / (input.load.capacity.cpu_millis.max(1) as f64 / MILLICORES_PER_CORE as f64);
     let memory_price = memory_pressure / input.load.capacity.memory_bytes.max(1) as f64;
-    let fits_memory = |jobs| memory.quota(jobs) <= caps.memory_bytes;
+    // A floor raises the grant after pricing; it cannot make a smaller rung
+    // fit better, because it applies at every rung.
+    let fits_memory = |jobs| memory.padded_quota(jobs) <= caps.memory_bytes;
     let cpu_shortfall = |jobs| {
         input
             .resource_floor
@@ -438,7 +446,7 @@ pub fn price(input: PriceInput<'_>, params: &SizingParams) -> PricedGrant {
     let mut memory_blocked = None;
     for rung in jobs::rungs(cap) {
         if !fits_memory(rung) {
-            // Every memory model and quota floor is nondecreasing in the rung.
+            // The padded memory prediction is nondecreasing in the rung.
             memory_blocked = Some(rung);
             break;
         }
@@ -641,6 +649,7 @@ pub fn price(input: PriceInput<'_>, params: &SizingParams) -> PricedGrant {
                 "resource_floor": input.resource_floor,
                 "retry_jobs_cap": input.retry_jobs_cap,
                 "race_cap": race_cap,
+                "oom_jobs_cap": oom_cap,
                 "verified_jobs": verified_jobs,
                 "plateau": plateau,
                 "params": params,

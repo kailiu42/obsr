@@ -216,7 +216,7 @@ fn lower_jobs(previous: u32, cap: u32) -> Option<u32> {
     (previous > 1).then(|| (previous / 2).max(1).min(cap))
 }
 
-fn grow(current: u64, percent: u32, cap: u64) -> u64 {
+pub(crate) fn grow(current: u64, percent: u32, cap: u64) -> u64 {
     let scaled = (u128::from(current) * u128::from(percent)).div_ceil(100);
     scaled.max(u128::from(current) + 1).min(u128::from(cap)) as u64
 }

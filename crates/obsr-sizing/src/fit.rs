@@ -2,10 +2,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use obsr_model::types::{BuildOutcome, FailureClass, ProfileSample, ResourceProfile};
 
-use crate::{SizingParams, bounds::ceil_bytes};
+use crate::{
+    SizingParams,
+    bounds::{bytes_as_upper_bound, ceil_bytes},
+    retry::grow,
+};
 
 /// Version of the fitting algorithm persisted in each resource profile.
-pub const MODEL_VERSION: i32 = 1;
+pub const MODEL_VERSION: i32 = 2;
 
 /// Fits a resource profile from completed attempts in oldest-to-newest order.
 #[must_use]
@@ -23,16 +27,13 @@ pub fn fit_with_params(samples: &[ProfileSample], params: &SizingParams) -> Reso
     let current = after_drift(recent, params);
     let memory = memory_line(current, params);
     let timing = timing_line(current, params);
-    let disk_bound = current
+    let disk_estimate = current
         .iter()
         .filter(|sample| {
             matches!(
                 sample.outcome,
                 BuildOutcome::Succeeded | BuildOutcome::Failed
-            ) && !matches!(
-                sample.failure_class,
-                Some(FailureClass::DiskStrong | FailureClass::DiskWeak)
-            )
+            ) && !disk_exhausted(sample)
         })
         .filter_map(|sample| sample.disk_peak)
         .max()
@@ -40,6 +41,28 @@ pub fn fit_with_params(samples: &[ProfileSample], params: &SizingParams) -> Reso
             (peak as f64 * params.disk_multiplier + params.disk_padding_bytes as f64)
                 .min(u64::MAX as f64)
         });
+
+    // Censored failures are not peak observations. Carry the escalation into
+    // the next build instead of resetting when this job's retry budget ends.
+    let disk_floor = recent
+        .iter()
+        .filter(|sample| disk_exhausted(sample))
+        .filter_map(|sample| {
+            let from_grant = sample.grant.map(|grant| {
+                grow(
+                    grant.charged.disk_bytes,
+                    params.disk_retry_percent,
+                    u64::MAX,
+                )
+            });
+            from_grant.max(sample.disk_peak)
+        })
+        .max()
+        .map(bytes_as_upper_bound);
+    let disk_bound = match (disk_estimate, disk_floor) {
+        (Some(estimate), Some(floor)) => Some(estimate.max(floor)),
+        (estimate, floor) => estimate.or(floor),
+    };
 
     ResourceProfile {
         model_version: MODEL_VERSION,
@@ -165,6 +188,29 @@ fn oom(sample: &ProfileSample) -> bool {
         sample.failure_class,
         Some(FailureClass::MemoryStrong | FailureClass::MemoryWeak)
     ) || sample.oom_kills.is_some_and(|kills| kills > 0)
+}
+
+fn disk_exhausted(sample: &ProfileSample) -> bool {
+    sample.outcome == BuildOutcome::Failed
+        && matches!(
+            sample.failure_class,
+            Some(FailureClass::DiskStrong | FailureClass::DiskWeak)
+        )
+}
+
+pub(crate) fn oom_jobs_cap(
+    profile: &ResourceProfile,
+    current_limit: u64,
+    params: &SizingParams,
+) -> Option<u32> {
+    // This quote cannot offer more memory than the attempt that failed.
+    window(&profile.samples, params)
+        .iter()
+        .filter(|sample| sample.outcome == BuildOutcome::Failed && oom(sample))
+        .filter_map(|sample| sample.grant)
+        .filter(|grant| grant.jobs > 1 && grant.charged.memory_bytes >= current_limit)
+        .map(|grant| grant.jobs - 1)
+        .min()
 }
 
 fn successful_jobs(sample: &ProfileSample) -> Option<u32> {
@@ -308,19 +354,23 @@ fn memory_line(samples: &[ProfileSample], params: &SizingParams) -> Option<Line>
 fn timing_line(samples: &[ProfileSample], params: &SizingParams) -> Option<Line> {
     let mut regression = Regression::default();
     let mut range = JobRange::default();
-    let mut cpu = Mean::default();
+    let mut paired_cpu = Mean::default();
+    let mut paired_wall = Mean::default();
     for (sample, weight) in weighted(samples, params.sample_decay) {
         let Some(jobs) = successful_jobs(sample) else {
             continue;
         };
-        cpu.push(sample.main_cpu_ms, weight);
         if let Some(wall) = wall(sample) {
             regression.add(1.0 / f64::from(jobs), wall as f64, weight);
             range.add(jobs);
+            if let Some(cpu) = sample.main_cpu_ms {
+                paired_cpu.push(Some(cpu), weight);
+                paired_wall.push(Some(wall), weight);
+            }
         }
     }
     if let Some(jobs) = range.single() {
-        Some(invert(jobs, regression.mean_y, cpu.value))
+        (paired_cpu.weight > 0.0).then(|| invert(jobs, paired_wall.value, paired_cpu.value))
     } else {
         range.max.map(|_| regression.nonnegative_line())
     }
