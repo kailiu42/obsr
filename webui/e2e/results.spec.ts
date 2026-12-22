@@ -228,6 +228,12 @@ test("filters on visible target columns and restores all filters from the URL", 
   await expect(
     page.getByRole("link", { name: "Binaries: hello testing aarch64" }),
   ).toHaveAttribute("href", "/package/binaries/Factory/hello/testing/aarch64");
+  await expect(
+    page.getByRole("link", { name: "Resources: hello testing aarch64" }),
+  ).toHaveAttribute(
+    "href",
+    "/package/resources/Factory/hello?repository=testing&arch=aarch64",
+  );
   await page.getByRole("button", { name: "Clear filters" }).click();
   await expect(page).toHaveURL(monitor);
   await expect(page.getByText("5000 of 5000 packages")).toBeVisible();

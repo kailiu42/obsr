@@ -7,7 +7,7 @@ import { invalidatePermissions } from "../problemMessage";
 export const configurationPath = "/ui-api/v1/configuration";
 const workerStatusPath = "/ui-api/v1/workerstatus";
 
-const snapshotOptions = {
+export const snapshotOptions = {
   gcTime: 0,
   refetchOnReconnect: false,
   refetchOnWindowFocus: false,

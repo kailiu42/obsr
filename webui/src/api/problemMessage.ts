@@ -48,6 +48,10 @@ const messages = new Map([
   ],
   ["unknown_arch", "Unknown architecture. Check the repository architectures."],
   ["unknown_package", "Package not found. Check the project’s package list."],
+  [
+    "resource_policy_forbidden",
+    "Only site administrators can relax isolation or change the worker pool or resource caps.",
+  ],
 ]);
 
 export function problemMessage(error: unknown): string {

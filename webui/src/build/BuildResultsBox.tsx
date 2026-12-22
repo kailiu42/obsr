@@ -80,19 +80,33 @@ export function BuildResultsBox({
                     />
                   )}
                   {pkg !== undefined && (
-                    <Link
-                      className="body-link"
-                      to="/package/binaries/$project/$package/$repository/$arch"
-                      params={{
-                        project,
-                        package: pkg,
-                        repository: target.repository,
-                        arch: target.arch,
-                      }}
-                      aria-label={`Binaries: ${target.repository} ${target.arch}`}
-                    >
-                      Binaries
-                    </Link>
+                    <>
+                      <Link
+                        className="body-link"
+                        to="/package/binaries/$project/$package/$repository/$arch"
+                        params={{
+                          project,
+                          package: pkg,
+                          repository: target.repository,
+                          arch: target.arch,
+                        }}
+                        aria-label={`Binaries: ${target.repository} ${target.arch}`}
+                      >
+                        Binaries
+                      </Link>
+                      <Link
+                        className="body-link"
+                        to="/package/resources/$project/$package"
+                        params={{ project, package: pkg }}
+                        search={{
+                          repository: target.repository,
+                          arch: target.arch,
+                        }}
+                        aria-label={`Resources: ${target.repository} ${target.arch}`}
+                      >
+                        Resources
+                      </Link>
+                    </>
                   )}
                 </dd>
               </div>

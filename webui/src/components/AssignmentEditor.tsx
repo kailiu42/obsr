@@ -16,7 +16,7 @@ import { useSession } from "../auth";
 import { Button } from "./ui/button";
 
 type Props<T> = {
-  title: "Flags" | "Roles";
+  title: "Flags" | "Roles" | "Resource limits";
   source: Pick<
     UseQueryResult<AssignmentSnapshot<T>>,
     "data" | "error" | "isPending" | "isFetching" | "refetch"
@@ -158,7 +158,7 @@ export function AssignmentEditor<T>({
         >
           <p className="tw:m-0">
             {status === 412
-              ? `Save conflict: someone changed the metadata. Reload the latest ${label} before saving.`
+              ? `Save conflict: someone changed the ${label} or a related setting. Reload the latest ${label} before saving.`
               : `The ${label} version is unavailable. Reload the latest version before saving.`}
             {editing && " Reloading will discard your edits."}
           </p>

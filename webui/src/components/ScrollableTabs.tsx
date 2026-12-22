@@ -1,4 +1,9 @@
-import { Link, type RouteComponent, useParams } from "@tanstack/react-router";
+import {
+  Link,
+  type RouteComponent,
+  useMatches,
+  useParams,
+} from "@tanstack/react-router";
 import { sourcePackageName } from "../build/sourcePackage";
 import { PageHeading } from "../pages/PageHeading";
 
@@ -13,6 +18,7 @@ const projectTabs = [
 ] as const;
 const packageTabs = [
   ["/package/show/$project/$package", "Overview"],
+  ["/package/resources/$project/$package", "Resources"],
   ["/package/revisions/$project/$package", "Revisions"],
   ["/package/roles/$project/$package", "Users & Roles"],
   ["/projects/$project/packages/$package/meta", "Meta"],
@@ -21,6 +27,7 @@ const packageTabs = [
 export function withTabs(Page: RouteComponent): RouteComponent {
   function ResourceLayout() {
     const { project, package: name } = useParams({ strict: false });
+    const route = useMatches({ select: (matches) => matches.at(-1)?.routeId });
     if (!project) throw new Error("Missing project");
     const pkg = name && sourcePackageName(name);
     return (
@@ -33,6 +40,7 @@ export function withTabs(Page: RouteComponent): RouteComponent {
                   key={to}
                   to={to}
                   params={{ project, package: pkg }}
+                  aria-current={route === to ? "page" : undefined}
                   activeOptions={{ includeSearch: false }}
                 >
                   {label}

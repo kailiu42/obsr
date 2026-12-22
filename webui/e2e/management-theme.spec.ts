@@ -6,6 +6,13 @@ import { admin, configuration, workers } from "./support/adminFixtures";
 import { expectHighlight } from "./support/editor";
 import { expect, test } from "./support/mockApi";
 import {
+  mockPackageResources,
+  mockResourceSizing,
+  packageResourcesUrl,
+  resourcePolicy,
+  resourceSizingUrl,
+} from "./support/resourceFixtures";
+import {
   auditVisual,
   computedColors,
   pinTheme,
@@ -354,6 +361,41 @@ for (const visual of visualCases) {
         page.getByRole("table", { name: "Scheduler queues by architecture" }),
       ).toBeVisible();
       await auditVisual(page, info, visual, "worker-monitor");
+    });
+
+    test("package resources with an editable policy", async ({
+      page,
+    }, info) => {
+      await mockPackageResources(page, { policy: resourcePolicy("admin") });
+      await page.goto(packageResourcesUrl);
+      await expect(
+        page.getByText("Recommended (not applied)", { exact: true }),
+      ).toBeVisible();
+      await expect(
+        page.getByRole("table", { name: "Recent build attempts" }),
+      ).toBeVisible();
+      await page.getByRole("button", { name: "Edit resource limits" }).click();
+      await expect(
+        page.getByRole("checkbox", { name: "high-memory", exact: true }),
+      ).toBeEnabled();
+      await auditVisual(page, info, visual, "package-resources");
+    });
+
+    test("administrator resource sizing", async ({ page }, info) => {
+      await mockResourceSizing(page);
+      await page.goto(resourceSizingUrl);
+      await expect(
+        page.getByRole("heading", { name: "Resource Sizing", exact: true }),
+      ).toBeVisible();
+      const builders = page.getByRole("region", {
+        name: "Pool builders",
+        exact: true,
+      });
+      await expect(
+        builders.getByRole("table", { name: "Capacity and in-flight jobs" }),
+      ).toBeVisible();
+      await expect(builders.getByText(/latest observed mode/i)).toBeVisible();
+      await auditVisual(page, info, visual, "resource-sizing");
     });
   });
 }
