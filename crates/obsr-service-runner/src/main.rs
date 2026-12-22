@@ -7,7 +7,6 @@ mod archive;
 mod controller;
 mod job;
 mod outputs;
-mod proxy;
 mod storage;
 mod tls;
 mod transfer;
@@ -31,6 +30,7 @@ use obsr_db::{
     pool::{Db, DbOptions},
     redis::{DaemonHeartbeat, DaemonKind, DaemonState, Redis, RedisConnection, RedisOptions},
 };
+use obsr_egress::Proxy;
 use obsr_storage_client::ServiceToken;
 use obsr_telemetry::{
     ComponentStatus, Health, LogFormat, LogOptions, MetricsHandle, bind_status_listener,
@@ -176,7 +176,7 @@ async fn run_proxy(
     admin_addr: Option<SocketAddr>,
 ) -> Result<()> {
     let policy: SourceServiceEgress = config(path)?;
-    let proxy = proxy::Proxy::bind(addr, tls::acceptor(cert, key)?, &policy).await?;
+    let proxy = Proxy::bind(addr, tls::acceptor(cert, key)?, policy.allowed_origins()).await?;
     let Some(admin_addr) = admin_addr else {
         return proxy
             .serve()
@@ -189,7 +189,7 @@ async fn run_proxy(
     serve_proxy_with_status(proxy, admin).await
 }
 
-async fn serve_proxy_with_status(proxy: proxy::Proxy, status_listener: TcpListener) -> Result<()> {
+async fn serve_proxy_with_status(proxy: Proxy, status_listener: TcpListener) -> Result<()> {
     let status = Component::Proxy.status(Health::new());
     tokio::select! {
         result = proxy.serve() => result.context("serve source-service egress proxy"),
@@ -421,10 +421,60 @@ async fn shutdown_signal() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use axum::http::StatusCode;
     use serde_json::Value;
 
     use super::*;
+
+    #[tokio::test]
+    async fn status_is_exposed_only_on_the_proxy_management_listener() -> Result<()> {
+        #[expect(deprecated, reason = "Explicitly select the workspace's ring provider")]
+        let provider = rustls::crypto::ring::default_provider();
+        // The traffic assertion sends plain HTTP, so a certificate is never selected.
+        let tls = rustls::ServerConfig::builder_with_provider(provider.into())
+            .with_safe_default_protocol_versions()?
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(rustls::server::ResolvesServerCertUsingSni::new()));
+        let policy: SourceServiceEgress = serde_json::from_str(
+            r#"{"proxy_url":"https://proxy.example:8444","allowed_origins":["https://allowed.example"]}"#,
+        )?;
+        let proxy = Proxy::bind(
+            "127.0.0.1:0".parse()?,
+            Arc::new(tls).into(),
+            policy.allowed_origins(),
+        )
+        .await?;
+        let traffic = proxy.local_addr()?;
+        let status_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let admin = status_listener.local_addr()?;
+        let mut servers = JoinSet::new();
+        servers.spawn(serve_proxy_with_status(proxy, status_listener));
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()?;
+        let status = client
+            .get(format!("http://{admin}/internal/status"))
+            .send()
+            .await?;
+        assert_eq!(status.status(), reqwest::StatusCode::OK);
+        let report: Value = serde_json::from_slice(&status.bytes().await?)?;
+        assert_eq!(report["name"], "service-runner-proxy");
+        assert_eq!(report["status"], "healthy");
+        for path in ["/livez", "/readyz", "/metrics"] {
+            let response = client.get(format!("http://{admin}{path}")).send().await?;
+            assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND, "{path}");
+        }
+        let error = client
+            .get(format!("http://{traffic}/internal/status"))
+            .send()
+            .await
+            .expect_err("plain HTTP must not be served on the TLS proxy port");
+        assert!(!error.is_timeout(), "proxy must promptly reject plain HTTP");
+        Ok(())
+    }
 
     #[tokio::test]
     async fn controller_status_tracks_readiness_on_both_management_listeners() -> Result<()> {
