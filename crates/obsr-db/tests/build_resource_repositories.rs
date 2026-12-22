@@ -484,6 +484,325 @@ async fn profile_fold_is_fenced_atomic_and_keeps_latest_distinct_attempts() {
     fixture.test.close().await;
 }
 
+const REFIT_VERSION: i32 = 2;
+
+fn refit(samples: &[ProfileSample]) -> ResourceProfile {
+    ResourceProfile {
+        model_version: REFIT_VERSION,
+        parallel_ms: samples
+            .first()
+            .and_then(|sample| sample.main_wall_ms)
+            .map(|ms| ms as f64),
+        mem_base: Some(100.0),
+        mem_per_job: Some(10.0),
+        disk_bound: Some(200.0),
+        mem_floor: Some(125),
+        race_cap: Some(4),
+        confidence: None,
+        ..fit(samples)
+    }
+}
+
+async fn seed_profiles_without_telemetry(pool: &PgPool, fence: &ReaperEpoch, keys: &[(i64, &str)]) {
+    let (repositories, packages): (Vec<_>, Vec<_>) = keys.iter().copied().unzip();
+    let inserted = sqlx::query(
+        "INSERT INTO build_resource_telemetry (finished_at, job_id, attempt, repository_id, arch,
+             package_name, srcmd5, versrel, recipe_type, execution_class, worker_id, outcome, main_wall_ms)
+         SELECT statement_timestamp() + a.wall * interval '1 millisecond', p.ord * 10 + a.id, 1,
+                p.repository_id, 'x86_64', p.package_name, 'checksum', '1-1',
+                'spec', 'kvm', 'worker', 'succeeded', a.wall
+         FROM unnest($1::bigint[], $2::text[]) WITH ORDINALITY p(repository_id, package_name, ord)
+         CROSS JOIN (VALUES (2, 10), (1, 20)) a(id, wall)",
+    )
+    .bind(&repositories)
+    .bind(&packages)
+    .execute(pool)
+    .await
+    .expect("seed two attempts per profile");
+    let attempts = u32::try_from(inserted.rows_affected()).expect("few test attempts");
+    assert_eq!(
+        fold_committed(pool, fence, attempts).await,
+        u64::from(attempts)
+    );
+    sqlx::query("DELETE FROM build_resource_telemetry")
+        .execute(pool)
+        .await
+        .expect("discard telemetry after the initial fit");
+}
+
+async fn refit_committed(pool: &PgPool, fence: &ReaperEpoch, limit: u32) -> u64 {
+    let mut tx = pool.begin().await.expect("begin profile refit");
+    let count = profiles::refit_outdated(&mut tx, fence, REFIT_VERSION, limit, refit)
+        .await
+        .expect("refit outdated profiles");
+    tx.commit().await.expect("commit profile refit");
+    count
+}
+
+async fn sample_history(
+    fixture: &Fixture,
+    package: &MultibuildName,
+) -> (serde_json::Value, OffsetDateTime) {
+    sqlx::query_as(
+        "SELECT samples, updated_at FROM package_resource_profiles
+         WHERE repository_id = $1 AND arch = $2 AND package_name = $3",
+    )
+    .bind(fixture.target.repository_id)
+    .bind(fixture.target.arch.as_str())
+    .bind(package.as_str())
+    .fetch_one(fixture.pool())
+    .await
+    .expect("read saved sample history and update timestamp")
+}
+
+#[tokio::test]
+async fn profile_refit_is_bounded_reentrant_and_uses_only_saved_samples() {
+    let fixture = Fixture::start().await;
+    let pool = fixture.pool();
+    let repository = fixture.target.repository_id;
+    let leader = LeaderElector::new(fixture.test.db())
+        .acquire(ReaperEpoch::ELECTION_NAME, "profile-refit-test")
+        .await
+        .expect("acquire reaper leadership")
+        .expect("elect profile refitter");
+    let fence = ReaperEpoch {
+        epoch: leader.epoch(),
+    };
+    seed_profiles_without_telemetry(
+        pool,
+        &fence,
+        &[
+            (repository, "z-oldest"),
+            (repository, "a-older"),
+            (repository, "newer"),
+        ],
+    )
+    .await;
+    sqlx::query(
+        "UPDATE package_resource_profiles SET updated_at = 'epoch',
+             model_version = CASE package_name WHEN 'z-oldest' THEN 0
+                              WHEN 'newer' THEN $1 + 1 ELSE model_version END",
+    )
+    .bind(REFIT_VERSION)
+    .execute(pool)
+    .await
+    .expect("establish model version order distinct from package order");
+    let oldest = "z-oldest".parse().expect("valid oldest package");
+    let older = "a-older".parse().expect("valid older package");
+    let newer = "newer".parse().expect("valid newer package");
+    let original = read_profile(&fixture, &oldest)
+        .await
+        .expect("oldest profile");
+    let higher = read_profile(&fixture, &newer)
+        .await
+        .expect("higher-version profile");
+    let (saved, updated_at) = sample_history(&fixture, &oldest).await;
+    let higher_history = sample_history(&fixture, &newer).await;
+
+    let mut tx = pool.begin().await.expect("begin rollback refit");
+    assert_eq!(
+        profiles::refit_outdated(&mut tx, &fence, REFIT_VERSION, 1, refit)
+            .await
+            .expect("stage a single refit"),
+        1
+    );
+    tx.rollback().await.expect("roll back staged refit");
+    assert_eq!(
+        read_profile(&fixture, &oldest).await.as_ref(),
+        Some(&original)
+    );
+    assert_eq!(refit_committed(pool, &fence, 0).await, 0);
+    assert_eq!(refit_committed(pool, &fence, 1).await, 1);
+    let updated = read_profile(&fixture, &oldest)
+        .await
+        .expect("refitted oldest profile");
+    let mut expected = refit(&original.samples);
+    expected.samples = original.samples;
+    assert_eq!(updated, expected);
+    assert_eq!(
+        updated.parallel_ms,
+        Some(10.0),
+        "fit saw the oldest sample first"
+    );
+    assert_eq!(
+        updated
+            .samples
+            .iter()
+            .map(|sample| sample.job_id)
+            .collect::<Vec<_>>(),
+        [12, 11],
+        "samples are chronological, not sorted by job ID",
+    );
+    let (refitted_history, refitted_at) = sample_history(&fixture, &oldest).await;
+    assert_eq!(
+        refitted_history, saved,
+        "stored timestamps and samples are untouched"
+    );
+    assert!(refitted_at > updated_at);
+    assert_eq!(
+        read_profile(&fixture, &older)
+            .await
+            .expect("older profile")
+            .model_version,
+        1
+    );
+    assert_eq!(refit_committed(pool, &fence, 1).await, 1);
+    assert_eq!(
+        read_profile(&fixture, &older)
+            .await
+            .expect("refitted older profile")
+            .model_version,
+        REFIT_VERSION,
+    );
+    assert_eq!(refit_committed(pool, &fence, 1).await, 0);
+    assert_eq!(
+        sample_history(&fixture, &oldest).await,
+        (saved, refitted_at)
+    );
+    assert_eq!(read_profile(&fixture, &newer).await, Some(higher));
+    assert_eq!(sample_history(&fixture, &newer).await, higher_history);
+    drop(leader);
+    fixture.test.close().await;
+}
+
+#[tokio::test]
+async fn profile_refit_rejects_stale_fence_and_rolls_back_wrong_version_batch() {
+    let fixture = Fixture::start().await;
+    let pool = fixture.pool();
+    let repository = fixture.target.repository_id;
+    let leader = LeaderElector::new(fixture.test.db())
+        .acquire(ReaperEpoch::ELECTION_NAME, "profile-refit-errors-test")
+        .await
+        .expect("acquire reaper leadership")
+        .expect("elect profile refitter");
+    let fence = ReaperEpoch {
+        epoch: leader.epoch(),
+    };
+    seed_profiles_without_telemetry(
+        pool,
+        &fence,
+        &[(repository, "first"), (repository, "second")],
+    )
+    .await;
+
+    let mut tx = pool.begin().await.expect("begin rejected refits");
+    let stale = ReaperEpoch {
+        epoch: fence.epoch - 1,
+    };
+    assert!(matches!(
+        profiles::refit_outdated(&mut tx, &stale, REFIT_VERSION, 2, |_| {
+            panic!("stale leadership must not run the fitter")
+        })
+        .await,
+        Err(BuildError::Fenced),
+    ));
+    let mut calls = 0;
+    assert!(matches!(
+        profiles::refit_outdated(&mut tx, &fence, REFIT_VERSION, 2, |samples| {
+            calls += 1;
+            if calls == 1 {
+                refit(samples)
+            } else {
+                fit(samples)
+            }
+        })
+        .await,
+        Err(BuildError::InvalidInput),
+    ));
+    assert_eq!(calls, 2, "reject the second fit after staging the first");
+    tx.commit()
+        .await
+        .expect("commit the outer transaction after rejected savepoints");
+    assert_eq!(
+        refit_committed(pool, &fence, 2).await,
+        2,
+        "neither rejected refit saved a profile"
+    );
+    drop(leader);
+    fixture.test.close().await;
+}
+
+#[tokio::test]
+async fn profile_refit_skips_concurrent_reset_without_resurrecting_its_profile() {
+    let fixture = Fixture::start().await;
+    let pool = fixture.pool();
+    let repository = fixture.target.repository_id;
+    let other: i64 = sqlx::query_scalar(
+        "INSERT INTO repositories (project_id, name) VALUES ($1, 'standard') RETURNING id",
+    )
+    .bind(fixture.other_project)
+    .fetch_one(pool)
+    .await
+    .expect("create a second repository");
+    let leader = LeaderElector::new(fixture.test.db())
+        .acquire(ReaperEpoch::ELECTION_NAME, "profile-refit-reset-test")
+        .await
+        .expect("acquire reaper leadership")
+        .expect("elect profile refitter");
+    let fence = ReaperEpoch {
+        epoch: leader.epoch(),
+    };
+    seed_profiles_without_telemetry(
+        pool,
+        &fence,
+        &[
+            (repository, "removed"),
+            (repository, "sibling"),
+            (other, "available"),
+        ],
+    )
+    .await;
+    let removed = "removed".parse().expect("valid reset package");
+    let sibling = "sibling".parse().expect("valid sibling package");
+    let mut reset = pool.begin().await.expect("begin concurrent reset");
+    profiles::reset(&mut reset, &fixture.target, &removed)
+        .await
+        .expect("stage deletion while holding the repository advisory lock");
+
+    assert_eq!(
+        timeout(Duration::from_secs(5), refit_committed(pool, &fence, 2))
+            .await
+            .expect("refit must not wait for the reset"),
+        0,
+        "busy candidates must not be replaced by profiles beyond the limit",
+    );
+    assert_eq!(
+        timeout(Duration::from_secs(5), refit_committed(pool, &fence, 3))
+            .await
+            .expect("refit must make progress in another repository without waiting for reset"),
+        1,
+    );
+    let other_version: i32 = sqlx::query_scalar(
+        "SELECT model_version FROM package_resource_profiles
+         WHERE repository_id = $1 AND arch = 'x86_64' AND package_name = 'available'",
+    )
+    .bind(other)
+    .fetch_one(pool)
+    .await
+    .expect("read the profile in the available repository");
+    assert_eq!(other_version, REFIT_VERSION);
+    assert_eq!(
+        read_profile(&fixture, &sibling)
+            .await
+            .expect("sibling profile")
+            .model_version,
+        1,
+        "reset excludes refits of other packages in its repository",
+    );
+    reset.commit().await.expect("commit profile reset");
+    assert_eq!(refit_committed(pool, &fence, 3).await, 1);
+    assert_eq!(
+        read_profile(&fixture, &sibling)
+            .await
+            .expect("refitted sibling profile")
+            .model_version,
+        REFIT_VERSION,
+    );
+    assert!(read_profile(&fixture, &removed).await.is_none());
+    drop(leader);
+    fixture.test.close().await;
+}
+
 #[tokio::test]
 async fn reservations_serialize_conflicts_and_expired_holds_cannot_release_replacements() {
     let fixture = Fixture::start().await;

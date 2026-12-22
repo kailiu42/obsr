@@ -107,6 +107,27 @@ async fn creates_months_moves_default_rows_and_applies_opt_in_retention() {
             .await
             .expect("read retained rows");
     assert_eq!(remaining, [2, 3]);
+
+    sqlx::query(
+        "INSERT INTO build_job_history_default (
+             project_name, repository_name, arch, package_name, job_id, attempt,
+             srcmd5, versrel, bcnt, ready_at, finished_at, code
+         ) VALUES ('A', 'repo', 'x86_64', 'expired', 5, 1,
+                   '0123456789abcdef0123456789abcdef', '1-1', 1,
+                   '1999-01-02 00:00:00+00', '1999-01-02 00:00:00+00', 'succeeded')",
+    )
+    .execute(pool)
+    .await
+    .expect("leave only an expired history row in DEFAULT");
+    history::maintain_partitions(pool, Some(30))
+        .await
+        .expect("prune expired DEFAULT history without partition DDL");
+    let remaining: Vec<i64> =
+        sqlx::query_scalar("SELECT job_id FROM build_job_history ORDER BY job_id")
+            .fetch_all(pool)
+            .await
+            .expect("read history after pruning DEFAULT");
+    assert_eq!(remaining, [2, 3]);
     db.close().await;
 }
 

@@ -706,39 +706,63 @@ impl PgBuildJobs {
         create_job(tx, epoch, job, Some(package_id)).await
     }
 
-    /// Sets the critical-path estimate for the matching scheduled attempt.
+    /// Refreshes critical-path estimates for scheduled attempts in this scheduler's architecture.
     ///
-    /// Returns `false` if the job is no longer scheduled or its attempt changed.
-    /// A missing estimate clears an existing one.
+    /// Returns the number of changed rows, skipping locked jobs and unchanged estimates.
+    /// A missing estimate clears an existing one. The scheduler epoch is checked even for
+    /// an empty batch.
     ///
     /// # Errors
     ///
-    /// Returns an error for stale leadership, an out-of-range duration or a database failure.
-    pub async fn set_tail_seconds(
+    /// Returns an error for stale leadership, duplicate or nonpositive job IDs, out-of-range
+    /// durations, or database failures.
+    pub async fn refresh_tail_seconds(
         &self,
         tx: &mut PgTransaction<'_>,
         epoch: &SchedulerEpoch,
-        job: JobAttempt,
-        seconds: Option<u64>,
-    ) -> Result<bool, BuildError> {
+        tails: &[(JobAttempt, Option<u64>)],
+    ) -> Result<u64, BuildError> {
         epoch.fence(tx).await?;
-        let (id, attempt) = job.db()?;
-        let seconds = seconds
-            .map(i64::try_from)
-            .transpose()
-            .map_err(|_| BuildError::InvalidInput)?;
-        let result = sqlx::query!(
-            "UPDATE build_jobs SET tail_seconds = $4
-             WHERE id = $1 AND attempt = $2 AND arch = $3 AND state = 'scheduled'",
-            id,
-            attempt,
+        if tails.is_empty() {
+            return Ok(0);
+        }
+        let mut seen = HashSet::with_capacity(tails.len());
+        let mut ids = Vec::with_capacity(tails.len());
+        let mut attempts = Vec::with_capacity(tails.len());
+        let mut values = Vec::with_capacity(tails.len());
+        for &(job, seconds) in tails {
+            let id = job.id.get();
+            if id <= 0 || !seen.insert(id) {
+                return Err(BuildError::InvalidInput);
+            }
+            let seconds = seconds
+                .map(i64::try_from)
+                .transpose()
+                .map_err(|_| BuildError::InvalidInput)?;
+            ids.push(id);
+            attempts.push(i64::from(job.attempt.get()));
+            values.push(seconds);
+        }
+        let updated = sqlx::query!(
+            "WITH locked AS MATERIALIZED (
+                 SELECT j.id, tails.seconds
+                 FROM unnest($1::bigint[], $2::bigint[], $3::bigint[]) AS tails(id, attempt, seconds)
+                 JOIN build_jobs j ON j.id = tails.id AND j.attempt = tails.attempt
+                 WHERE j.arch = $4 AND j.state = 'scheduled'
+                   AND j.tail_seconds IS DISTINCT FROM tails.seconds
+                 ORDER BY j.id FOR UPDATE OF j SKIP LOCKED
+             )
+             UPDATE build_jobs j SET tail_seconds = locked.seconds
+             FROM locked WHERE j.id = locked.id",
+            &ids,
+            &attempts,
+            &values as _,
             epoch.arch.as_str(),
-            seconds,
         )
         .execute(&mut **tx)
         .await
         .map_err(job_write)?;
-        Ok(result.rows_affected() == 1)
+        Ok(updated.rows_affected())
     }
 
     /// Reads the current attempt's grant, if it was assigned with sizing data.

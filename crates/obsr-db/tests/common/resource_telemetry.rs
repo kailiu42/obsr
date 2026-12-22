@@ -1,11 +1,14 @@
-use obsr_db::build::jobs::{BuildJobRepository, CommitStatus, MatchCursor, PgBuildJobs};
-use obsr_db::build::{BuildError, SchedulerEpoch, telemetry};
+use obsr_db::build::jobs::{
+    BuildJobRepository, CommitStatus, JobAttempt, MatchCursor, NewBuildJob, PgBuildJobs,
+};
+use obsr_db::build::{BuildError, SchedulerEpoch, Target, telemetry};
+use obsr_db::leader::LeaderElector;
 use obsr_model::types::{
-    BuildOutcome, ExecutionClass, GrantRecord, IsolationPolicy, JobId, ResourceGrant,
+    Attempt, BuildOutcome, ExecutionClass, GrantRecord, IsolationPolicy, JobId, ResourceGrant,
     ResourceTelemetry, ResourceVector, SizingDecision, SizingMode,
 };
 
-use super::{DEADLINE, Fixture, LEASE, selector, undispatched};
+use super::{DEADLINE, Fixture, JOB_META_MD5, LEASE, SRCMD5, selector, undispatched};
 
 fn grant() -> GrantRecord {
     let actual = ResourceGrant {
@@ -202,6 +205,179 @@ async fn repository_delete_can_wait_on_a_result_commit_without_leaking_telemetry
 }
 
 #[tokio::test]
+async fn tail_refresh_changes_only_unlocked_scheduled_attempts_in_its_architecture() {
+    let fixture = Fixture::start().await;
+    fixture.schedule("dispatched", false).await;
+    let dispatched = fixture.claim_one().await.item.lease.job;
+    let stale = undispatched(fixture.schedule("requeued", false).await);
+    let lease = fixture.claim_one().await.item.lease;
+    assert_eq!(lease.job.id, stale.id);
+    let mut tx = fixture.begin().await;
+    PgBuildJobs
+        .release(&mut tx, lease)
+        .await
+        .expect("requeue attempt");
+    tx.commit().await.expect("publish requeue");
+    let changed = undispatched(fixture.schedule("changed", false).await);
+    let same = undispatched(fixture.schedule("same", false).await);
+    let clear = undispatched(fixture.schedule("clear", false).await);
+    let locked = undispatched(fixture.schedule("locked", false).await);
+
+    let arch = "aarch64".parse().expect("valid architecture");
+    let other_leader = LeaderElector::new(fixture.test.db())
+        .acquire(&SchedulerEpoch::election_name(&arch), "other-arch")
+        .await
+        .expect("elect scheduler for the other architecture")
+        .expect("become scheduler for the other architecture");
+    let other_target = Target {
+        repository_id: fixture.target.repository_id,
+        arch: arch.clone(),
+    };
+    let other_epoch = SchedulerEpoch {
+        arch,
+        epoch: other_leader.epoch(),
+    };
+    let package = "other".parse().expect("valid package");
+    let srcmd5 = SRCMD5.parse().expect("valid source hash");
+    let meta_md5 = JOB_META_MD5.parse().expect("valid meta checksum");
+    let mut tx = fixture.begin().await;
+    let other = undispatched(
+        PgBuildJobs
+            .create(
+                &mut tx,
+                &other_epoch,
+                NewBuildJob {
+                    target: &other_target,
+                    ..fixture.new_job(&package, &srcmd5, &meta_md5)
+                },
+            )
+            .await
+            .expect("schedule job on the other architecture"),
+    );
+    assert_eq!(
+        PgBuildJobs
+            .refresh_tail_seconds(
+                &mut tx,
+                &fixture.epoch,
+                &[(changed, Some(5)), (same, Some(7)), (clear, Some(9))],
+            )
+            .await
+            .expect("seed existing estimates"),
+        3,
+    );
+    tx.commit().await.expect("publish test jobs and estimates");
+    drop(other_leader);
+
+    let pool = fixture.test.db().pool();
+    let read_timestamps = || {
+        sqlx::query_scalar::<_, String>("SELECT updated_at::text FROM build_jobs ORDER BY id")
+            .fetch_all(pool)
+    };
+    let timestamps = read_timestamps().await.expect("read original timestamps");
+    let mut lock_holder = fixture.begin().await;
+    sqlx::query("SELECT id FROM build_jobs WHERE id = $1 FOR UPDATE")
+        .bind(locked.id.get())
+        .fetch_one(&mut *lock_holder)
+        .await
+        .expect("lock scheduled job outside refresh");
+    let tails = [
+        (other, Some(99)),
+        (clear, None),
+        (stale, Some(33)),
+        (same, Some(7)),
+        (dispatched, Some(11)),
+        (locked, Some(88)),
+        (changed, Some(21)),
+    ];
+    let mut tx = fixture.begin().await;
+    let updated = tokio::time::timeout(
+        DEADLINE,
+        PgBuildJobs.refresh_tail_seconds(&mut tx, &fixture.epoch, &tails),
+    )
+    .await
+    .expect("refresh must not wait for the externally locked job")
+    .expect("refresh mixed batch");
+    assert_eq!(updated, 2);
+    sqlx::query("SELECT id FROM build_jobs WHERE id = $1 FOR UPDATE NOWAIT")
+        .bind(same.id.get())
+        .fetch_one(&mut *lock_holder)
+        .await
+        .expect("unchanged estimate must not lock its job");
+    tx.commit().await.expect("publish changed estimates");
+    lock_holder
+        .rollback()
+        .await
+        .expect("release external row locks");
+    let actual =
+        sqlx::query_scalar::<_, Option<i64>>("SELECT tail_seconds FROM build_jobs ORDER BY id")
+            .fetch_all(pool)
+            .await
+            .expect("read persisted estimates");
+    assert_eq!(actual, [None, None, Some(21), Some(7), None, None, None]);
+    assert_eq!(
+        read_timestamps().await.expect("read final timestamps"),
+        timestamps,
+    );
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn tail_refresh_fences_empty_batches_and_rejects_invalid_batches_without_writes() {
+    let fixture = Fixture::start().await;
+    let job = undispatched(fixture.schedule("candidate", false).await);
+    let second = undispatched(fixture.schedule("second", false).await);
+    let stale = SchedulerEpoch {
+        epoch: fixture.epoch.epoch + 1,
+        ..fixture.epoch.clone()
+    };
+    let mut tx = fixture.begin().await;
+    let valid = (job, Some(42));
+    for tails in [&[][..], &[valid][..]] {
+        assert!(matches!(
+            PgBuildJobs
+                .refresh_tail_seconds(&mut tx, &stale, tails)
+                .await,
+            Err(BuildError::Fenced),
+        ));
+    }
+    assert_eq!(
+        PgBuildJobs
+            .refresh_tail_seconds(&mut tx, &fixture.epoch, &[])
+            .await
+            .expect("accept empty batch from current scheduler"),
+        0,
+    );
+    for invalid in [
+        (
+            JobAttempt {
+                attempt: Attempt::new(1),
+                ..job
+            },
+            None,
+        ),
+        (undispatched(JobId::new(0)), None),
+        (undispatched(JobId::new(-1)), None),
+        (second, Some(i64::MAX.unsigned_abs() + 1)),
+    ] {
+        let result = PgBuildJobs
+            .refresh_tail_seconds(&mut tx, &fixture.epoch, &[valid, invalid])
+            .await;
+        assert!(
+            matches!(result, Err(BuildError::InvalidInput)),
+            "{invalid:?}: {result:?}"
+        );
+    }
+    tx.commit().await.expect("commit rejected batches");
+    let actual =
+        sqlx::query_scalar::<_, Option<i64>>("SELECT tail_seconds FROM build_jobs ORDER BY id")
+            .fetch_all(fixture.test.db().pool())
+            .await
+            .expect("read estimates after rejected batches");
+    assert_eq!(actual, [None, None]);
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn price_failure_leaves_reservation_and_claim_fences_grants_by_attempt() {
     let fixture = Fixture::start().await;
     let id = fixture.schedule("reserved", false).await;
@@ -230,15 +406,16 @@ async fn price_failure_leaves_reservation_and_claim_fences_grants_by_attempt() {
     };
     assert!(matches!(
         PgBuildJobs
-            .set_tail_seconds(&mut tx, &stale, undispatched(id), Some(200))
+            .refresh_tail_seconds(&mut tx, &stale, &[(undispatched(id), Some(200))])
             .await,
         Err(BuildError::Fenced),
     ));
-    assert!(
+    assert_eq!(
         PgBuildJobs
-            .set_tail_seconds(&mut tx, &fixture.epoch, undispatched(id), Some(100))
+            .refresh_tail_seconds(&mut tx, &fixture.epoch, &[(undispatched(id), Some(100))])
             .await
-            .expect("set fenced tail duration")
+            .expect("set fenced tail duration"),
+        1,
     );
     tx.commit().await.expect("publish reservation and tail");
 
@@ -286,11 +463,12 @@ async fn price_failure_leaves_reservation_and_claim_fences_grants_by_attempt() {
             .await
             .expect("check consumed reservation");
     assert!(!reserved);
-    assert!(
-        !PgBuildJobs
-            .set_tail_seconds(&mut tx, &fixture.epoch, first.job, Some(900))
+    assert_eq!(
+        PgBuildJobs
+            .refresh_tail_seconds(&mut tx, &fixture.epoch, &[(first.job, Some(900))])
             .await
-            .expect("dispatched jobs are ineligible")
+            .expect("dispatched jobs are ineligible"),
+        0,
     );
     PgBuildJobs.release(&mut tx, first).await.expect("requeue");
     let old_lease: i64 = sqlx::query_scalar(
