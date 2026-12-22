@@ -1080,7 +1080,7 @@ fn c_option(text: Option<&str>) -> Result<Option<CString>, Error> {
 }
 
 fn name_len(text: &str) -> Result<u32, Error> {
-    // libsolv 0.7.41 strpool.c rejects larger individual strings by terminating the process.
+    // libsolv 0.7.42 strpool.c rejects larger individual strings by terminating the process.
     if text.len() >= 0x4000_0000 {
         Err(Error::InvalidInput("dependency name too long"))
     } else if text.as_bytes().contains(&0) {

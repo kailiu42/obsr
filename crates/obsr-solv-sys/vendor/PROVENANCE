@@ -1,8 +1,8 @@
 libsolv
 =======
 Upstream: https://github.com/openSUSE/libsolv
-Release: 0.7.41 (tag 0.7.41)
-Commit: fa356d93545033a9962dfa99c4685e6299932922
+Release: 0.7.42 (tag 0.7.42)
+Commit: 3256b93366b5b80d20dd200eb3eb013477aea48d
 License: BSD-3-Clause; see libsolv/LICENSE.BSD and upstream file notices.
 
 The libsolv directory is the unmodified git archive of the pinned commit.

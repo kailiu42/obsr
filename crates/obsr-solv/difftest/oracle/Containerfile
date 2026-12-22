@@ -14,7 +14,7 @@ RUN set -eu; \
       test "$(git -C "$1" rev-parse HEAD)" = "$3"; \
     }; \
     fetch . perl-BSSolv 9c0a99d71b50760f4375f6d6a3066b9e13089895; \
-    fetch libsolv libsolv fa356d93545033a9962dfa99c4685e6299932922; \
+    fetch libsolv libsolv 3256b93366b5b80d20dd200eb3eb013477aea48d; \
     fetch /opt/obs-build obs-build a1d70618b41ab5bc2f31985ae20d9af106060745
 
 # Both HAVE_* switches must be off to select libsolv's bundled qsort_r.
@@ -22,9 +22,10 @@ RUN set -eu; \
 RUN cmake -S libsolv -B libsolv/build \
         -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
         -DDISABLE_SHARED=ON -DENABLE_RPMPKG=ON -DENABLE_DEBIAN=ON \
-        -DENABLE_ARCHREPO=ON -DENABLE_APK=ON -DENABLE_LZMA_COMPRESSION=ON \
-        -DENABLE_ZSTD_COMPRESSION=ON -DENABLE_COMPLEX_DEPS=ON \
-        -DMULTI_SEMANTICS=ON -DHAVE_QSORT_R=OFF -DHAVE___QSORT_R=OFF \
+        -DENABLE_ARCHREPO=ON -DENABLE_APK=ON -DENABLE_ZLIB_COMPRESSION=ON \
+        -DENABLE_LZMA_COMPRESSION=ON -DENABLE_ZSTD_COMPRESSION=ON \
+        -DENABLE_COMPLEX_DEPS=ON -DMULTI_SEMANTICS=ON \
+        -DHAVE_QSORT_R=OFF -DHAVE___QSORT_R=OFF \
     && cmake --build libsolv/build --parallel 4 \
         --target rpms2solv deb2solv archpkgs2solv apk2solv \
     && perl Makefile.PL --bundled-libsolv \

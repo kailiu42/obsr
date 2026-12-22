@@ -688,7 +688,7 @@ fn updates_reuse_unchanged_headers_and_keep_old_package_on_io_failure() {
 
 #[test]
 fn truncated_zstd_arch_package_is_rejected_instead_of_hanging() {
-    // libsolv 0.7.41 loops forever reading a .zst stream that ends inside a frame
+    // libsolv 0.7.42 loops forever reading a .zst stream that ends inside a frame
     // (fuzzer reproducer: a single byte).
     let dir = std::env::temp_dir().join(format!("obsr-solv-zstd-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("create fixture directory");

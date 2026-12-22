@@ -2,8 +2,8 @@
 set -euo pipefail
 
 vendor=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-version=0.7.41
-commit=fa356d93545033a9962dfa99c4685e6299932922
+version=0.7.42
+commit=3256b93366b5b80d20dd200eb3eb013477aea48d
 work=$(mktemp -d "$vendor/.libsolv-update.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 

@@ -18,11 +18,12 @@ fn main() {
         .define("ENABLE_DEBIAN", "ON")
         .define("ENABLE_ARCHREPO", "ON")
         .define("ENABLE_APK", "ON")
+        .define("ENABLE_ZLIB_COMPRESSION", "ON")
         .define("ENABLE_LZMA_COMPRESSION", "ON")
         .define("ENABLE_ZSTD_COMPRESSION", "ON")
         .define("ENABLE_COMPLEX_DEPS", "ON")
         .define("MULTI_SEMANTICS", "ON")
-        // USE_OWN_QSORT in 0.7.41 is selected by disabling both libc probes.
+        // libsolv's USE_OWN_QSORT is selected by disabling both libc probes.
         .define("HAVE_QSORT_R", "OFF")
         .define("HAVE___QSORT_R", "OFF")
         // cmake prepends `build/` under OUT_DIR; these upstream target names build

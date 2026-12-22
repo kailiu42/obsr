@@ -6,7 +6,7 @@ it in safe Rust.
 
 ## Building
 
-`build.rs` compiles `vendor/libsolv` (0.7.41, unmodified; see
+`build.rs` compiles `vendor/libsolv` (0.7.42, unmodified; see
 [`vendor/PROVENANCE`](vendor/PROVENANCE)) with the same options as
 perl-BSSolv's bundled build, plus libsolv's own `qsort_r`. bindgen generates the
 bindings at build time.
@@ -63,25 +63,33 @@ Miri and run under ASan with both Rust and C code instrumented.
 ## Untrusted input
 
 Package headers (rpm, deb, arch, apk) and dependency strings are fuzzed under
-ASan/UBSan on every pull request. Fuzzing found one defect in libsolv
-0.7.41's package path: its zstd reader (`solv_xfopen.c`, `zstdread`) loops
-forever on a stream that ends inside a frame, so a truncated
+ASan/UBSan on every pull request. Fuzzing found one defect in libsolv's
+package path, still present in 0.7.42: its zstd reader (`solv_xfopen.c`,
+`zstdread`) loops forever on a stream that ends inside a frame, so a truncated
 `.pkg.tar.zst` hung `repo_add_arch_pkg`. The shim now walks the zstd frame
 headers (without decompressing) and rejects incomplete files first.
 
 Treat `.solv` bytes as a trusted cache that OBSR wrote itself. Fuzzing
-libsolv 0.7.41's `repo_add_solv` found these defects on malformed input:
+libsolv's `repo_add_solv` found these defects on malformed input. The status is
+for the vendored 0.7.42:
 
 | Defect | Status |
 | --- | --- |
-| zero schemata: `schemata[0]` read from a 1-byte allocation | rejected by the header check in `native.c` |
-| zero ids/keys: `read_id` bounds of 0 mean "unbounded"; zero keys later overflows `repowriter_write`'s keymap | rejected by the header check |
-| header counts far above the input size: multi-GiB up-front allocation, then `abort()` | rejected by the header check |
-| negative relation ids from `read_rel_id` pass the bounds check in `repo_integrate_rels_block` (`idmap[-1]`) | **open** in the vendored 0.7.41; fixed upstream in `a54f5b1`, not in a release yet |
+| zero schemata: `schemata[0]` read from a 1-byte allocation | open in libsolv; rejected by the header check in `native.c` |
+| zero ids: a `read_id` bound of 0 means "unbounded", so ids index past the id map | open in libsolv (`cc59a79` only guards its own `idmap[0]` write); rejected by the header check |
+| zero keys: the same unbounded `read_id`; writing the repository back overflows `repowriter_write`'s keymap | open in libsolv; rejected by the header check |
+| header counts far above the input size: multi-GiB up-front allocation, then `abort()` | open in libsolv; rejected by the header check |
+| negative relation ids from `read_rel_id` pass the bounds check in `repo_integrate_rels_block` (`idmap[-1]`) | fixed in 0.7.42 (`a54f5b1`) |
+| schema data size far above the input size: up to 8 GiB reserved up front | **open** |
+| compressed vertical pages: `unchecked_decompress_buf` reads out of bounds | **open** |
+| corrupt nested arrays: out-of-bounds read in `repo_add_solv`, out-of-bounds write in `repowriter_write` when written back | **open** |
 
 Only load `.solv` data in-process that OBSR wrote itself, such as the
 repositories the repository store generates and the `:full.solv` the
 scheduler fetches from it. `.solv` data from a remote OBS (interconnect,
 download on demand) must be rebuilt from package headers or parsed in an
-isolated process. The `solv_read` fuzz target runs nightly as a report-only
-job until a libsolv release includes the fix.
+isolated process. The `solv_read` fuzz target runs for 60 seconds on every
+pull request that touches the solver and for 10 minutes nightly, and a finding
+fails either job. Both start without a corpus and raise libFuzzer's
+single-allocation limit, so they are not expected to report the open defects above.
+Fuzzing from valid `.solv` files finds them within minutes.
