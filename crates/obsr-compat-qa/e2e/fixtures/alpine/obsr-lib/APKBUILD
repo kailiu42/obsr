@@ -11,14 +11,15 @@ source="obsr.c obsr.h"
 builddir="$srcdir"
 
 build() {
-    sed "s/@OBSR_VERSION@/$pkgver/" "$startdir/obsr.h" > obsr.h
-    "${CC:-cc}" $CPPFLAGS $CFLAGS -I. -fPIC -shared $LDFLAGS \
-        -Wl,-soname,libobsr.so.1 -o libobsr.so.1 "$startdir/obsr.c"
+    mkdir -p build
+    sed "s/@OBSR_VERSION@/$pkgver/" obsr.h > build/obsr.h
+    "${CC:-cc}" $CPPFLAGS $CFLAGS -Ibuild -fPIC -shared $LDFLAGS \
+        -Wl,-soname,libobsr.so.1 -o build/libobsr.so.1 obsr.c
 }
 
 package() {
-    install -Dm755 libobsr.so.1 "$pkgdir/usr/lib/libobsr.so.1"
-    install -Dm644 obsr.h "$pkgdir/usr/include/obsr.h"
+    install -Dm755 build/libobsr.so.1 "$pkgdir/usr/lib/libobsr.so.1"
+    install -Dm644 build/obsr.h "$pkgdir/usr/include/obsr.h"
     install -dm755 "$pkgdir/usr/share/obsr"
     printf '%s\n' "$pkgver" > "$pkgdir/usr/share/obsr/data"
 }
