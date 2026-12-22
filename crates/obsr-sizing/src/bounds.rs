@@ -14,6 +14,16 @@ pub(crate) fn ceil_bytes(value: f64) -> u64 {
     value.ceil() as u64
 }
 
+/// Preserve an integer floor when a profile stores its bound as a float.
+pub(crate) fn bytes_as_upper_bound(value: u64) -> f64 {
+    let rounded = value as f64;
+    if (rounded as u64) < value {
+        rounded.next_up()
+    } else {
+        rounded
+    }
+}
+
 pub(crate) fn limits(policy: &EffectivePolicy, worker: ResourceVector) -> ResourceVector {
     ResourceVector {
         cpu_millis: worker.cpu_millis.min(policy.cap_cpu.unwrap_or(u64::MAX)),

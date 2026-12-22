@@ -1,8 +1,11 @@
 use obsr_model::types::{
-    BuildOutcome, EffectivePolicy, ExecutionClass, ProfileSample, ResourceGrant, ResourceProfile,
-    ResourceVector,
+    BuildOutcome, EffectivePolicy, ExecutionClass, FailureClass, ProfileSample, ResourceGrant,
+    ResourceProfile, ResourceVector,
 };
-use obsr_sizing::{BindingCondition, ClusterLoad, ColdStart, PriceInput, SizingParams, fit, price};
+use obsr_sizing::{
+    BindingCondition, ClusterLoad, ColdStart, PriceInput, RetryInput, RetryState, SizingParams,
+    fit, price, retry,
+};
 use proptest::prelude::*;
 
 const GIB: u64 = 1 << 30;
@@ -132,6 +135,18 @@ fn rfc_worked_examples_and_verified_range() {
             .conditions
             .contains(&BindingCondition::VerifiedJobsCap)
     );
+    let cold = price(
+        PriceInput {
+            cold_start: ColdStart {
+                same_package: Some(&verified_8),
+                ..ColdStart::default()
+            },
+            ..request
+        },
+        &params,
+    );
+    assert_eq!(cold.grant.jobs, 16);
+    assert!(cold.conditions.contains(&BindingCondition::VerifiedJobsCap));
     assert_eq!(
         price(
             PriceInput {
@@ -144,6 +159,151 @@ fn rfc_worked_examples_and_verified_range() {
         .jobs,
         48
     );
+}
+
+#[test]
+fn weak_disk_failures_without_peaks_increase_the_next_builds_grant() {
+    let params = SizingParams::default();
+    let policy = EffectivePolicy::default();
+    let failure = |attempt, gib| {
+        let mut result = sample(1, 4, 0, 0);
+        result.attempt = attempt;
+        result.outcome = BuildOutcome::Failed;
+        result.failure_class = Some(FailureClass::DiskWeak);
+        result
+            .grant
+            .as_mut()
+            .expect("recorded failed grant")
+            .charged
+            .disk_bytes = gib * GIB;
+        result
+    };
+    let profile = fit(&[failure(1, 20), failure(2, 40)]);
+    let quote = price(
+        PriceInput {
+            profile: Some(&profile),
+            ..input(&policy)
+        },
+        &params,
+    );
+    assert_eq!(quote.grant.charged.disk_bytes, 80 * GIB);
+}
+
+#[test]
+fn capped_oom_retry_preserves_halved_parallelism_and_allows_later_parallel_builds() {
+    let params = SizingParams::default();
+    let policy = EffectivePolicy {
+        cap_memory: Some(16 * GIB),
+        ..EffectivePolicy::default()
+    };
+    let mut request = input(&policy);
+    request.critical = true;
+    request.tail_seconds = 100;
+    let mut oom = sample(2, 8, 0, 0);
+    oom.outcome = BuildOutcome::Failed;
+    oom.failure_class = Some(FailureClass::MemoryStrong);
+    let next = retry(
+        RetryInput {
+            previous: oom.grant.expect("actual failed grant"),
+            failure: FailureClass::MemoryStrong,
+            policy: &policy,
+            worker_capacity: request.worker_capacity,
+            state: RetryState::default(),
+            attempt: 1,
+            max_attempts: 4,
+        },
+        &params,
+    )
+    .expect("parallelism can be halved at the ceiling");
+    let mut history = vec![sample(1, 8, 600_000, 3_300_000), oom];
+    let profile = fit(&history);
+    assert_eq!(profile.mem_floor, Some(16 * GIB + 1));
+    let retried = price(
+        PriceInput {
+            profile: Some(&profile),
+            resource_floor: next.grant.charged,
+            retry_jobs_cap: Some(next.grant.jobs),
+            ..request.clone()
+        },
+        &params,
+    );
+    assert_eq!(retried.grant.jobs, 4);
+    assert_eq!(retried.grant.charged.memory_bytes, 16 * GIB);
+    let mut success = sample(2, 4, 985_714, 3_300_000);
+    success.attempt = 2;
+    success.grant = Some(retried.grant);
+    success.working_set_peak = Some(9 * GIB);
+    history.push(success);
+    let profile = fit(&history);
+    let rebuilt = price(
+        PriceInput {
+            profile: Some(&profile),
+            ..request
+        },
+        &params,
+    );
+    assert_eq!(rebuilt.grant.jobs, 6);
+    assert_eq!(rebuilt.grant.charged.memory_bytes, 16 * GIB);
+    assert!(
+        rebuilt
+            .conditions
+            .contains(&BindingCondition::MemoryFailureJobsCap)
+    );
+}
+
+#[test]
+fn wall_time_without_cpu_at_one_rung_does_not_invent_serial_work() {
+    let policy = EffectivePolicy::default();
+    let params = SizingParams::default();
+    let mut wall_only = sample(1, 8, 600_000, 3_300_000);
+    wall_only.main_cpu_ms = None;
+    let profile = fit(&[wall_only]);
+    let quote = price(
+        PriceInput {
+            profile: Some(&profile),
+            ..input(&policy)
+        },
+        &params,
+    );
+    assert_eq!(quote.grant.jobs, 4);
+    assert_eq!(quote.prediction.duration_ms, None);
+    assert!(quote.conditions.contains(&BindingCondition::StaticTiming));
+}
+
+#[test]
+fn pricing_recovers_parallelism_after_a_busy_serial_build() {
+    let policy = EffectivePolicy::default();
+    let params = SizingParams::default();
+    let mut history = vec![sample(1, 4, 175_000, 400_000)];
+    let profile = fit(&history);
+    let mut request = input(&policy);
+    request.critical = true;
+    request.tail_seconds = 100;
+    request.load.capacity.cpu_millis = 8_000;
+    request.load.cpu_pressure = 4.0;
+    request.load.memory_pressure = 4.0;
+    let busy = price(
+        PriceInput {
+            profile: Some(&profile),
+            ..request.clone()
+        },
+        &params,
+    );
+    assert_eq!(busy.grant.jobs, 1);
+    let mut serial = sample(2, 1, 400_000, 400_000);
+    serial.grant = Some(busy.grant);
+    history.push(serial);
+    let profile = fit(&history);
+    request.load.cpu_pressure = 0.05;
+    request.load.memory_pressure = 0.05;
+    let idle = price(
+        PriceInput {
+            profile: Some(&profile),
+            ..request
+        },
+        &params,
+    );
+    assert!(idle.grant.jobs > 1);
 }
 
 #[test]
