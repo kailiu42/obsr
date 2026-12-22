@@ -4321,6 +4321,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "obsr-sizing"
+version = "0.1.0"
+dependencies = [
+ "obsr-model",
+ "proptest",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "obsr-solv"
 version = "0.1.0"
 dependencies = [

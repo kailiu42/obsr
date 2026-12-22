@@ -1,0 +1,179 @@
+use std::{error::Error, fmt};
+
+use obsr_model::types::ResourceVector;
+use serde::{Deserialize, Serialize};
+
+const MIB: u64 = 1 << 20;
+const GIB: u64 = 1 << 30;
+
+// Keep the defaults, Serde field names, and the validated representation in sync.
+macro_rules! sizing_params {
+    ($($field:ident : $ty:ty = $default:expr),* $(,)?) => {
+        /// Validated sizing constants. Partial deserialization overrides RFC-0004 defaults.
+        ///
+        /// Unknown settings and values outside the supported ranges are rejected.
+        #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+        #[serde(try_from = "RawParams", into = "RawParams")]
+        pub struct SizingParams {
+            $(pub(crate) $field: $ty,)*
+        }
+
+        #[derive(Clone, Copy, Serialize, Deserialize)]
+        #[serde(default, deny_unknown_fields)]
+        struct RawParams {
+            $($field: $ty,)*
+        }
+
+        impl Default for SizingParams {
+            fn default() -> Self {
+                Self { $($field: $default,)* }
+            }
+        }
+
+        impl Default for RawParams {
+            fn default() -> Self {
+                SizingParams::default().into()
+            }
+        }
+
+        impl From<SizingParams> for RawParams {
+            fn from(params: SizingParams) -> Self {
+                Self { $($field: params.$field,)* }
+            }
+        }
+
+        impl TryFrom<RawParams> for SizingParams {
+            type Error = InvalidSizingParam;
+
+            fn try_from(raw: RawParams) -> Result<Self, Self::Error> {
+                let params = Self { $($field: raw.$field,)* };
+                params.validate()?;
+                Ok(params)
+            }
+        }
+    };
+}
+
+sizing_params! {
+    sample_window: usize = 20,
+    // 2^(-1/5): weight of an observation one sample older.
+    sample_decay: f64 = 0.870_550_563_296_124_1,
+    prior_slope_bytes: u64 = 512 * MIB,
+    disk_multiplier: f64 = 1.3,
+    disk_padding_bytes: u64 = 2 * GIB,
+    floor_successes: usize = 5,
+    floor_decay: f64 = 0.85,
+    drift_samples: usize = 2,
+    drift_fraction: f64 = 0.4,
+    platform_fraction: f64 = 0.1,
+    race_confirmations: usize = 2,
+    default_resources: ResourceVector = ResourceVector {
+        cpu_millis: 4_000,
+        memory_bytes: 8 * GIB,
+        disk_bytes: 20 * GIB,
+    },
+    default_jobs: u32 = 4,
+    memory_sigma: f64 = 3.0,
+    memory_multiplier: f64 = 1.15,
+    memory_padding_bytes: u64 = 512 * MIB,
+    version_multiplier: f64 = 1.25,
+    pressure_min: f64 = 0.05,
+    pressure_max: f64 = 4.0,
+    urgency_base: f64 = 0.05,
+    urgency_tail: f64 = 0.5,
+    verified_multiplier: u32 = 2,
+    exploration_fraction: f64 = 0.05,
+    exploration_pressure: f64 = 0.5,
+    retry_limit: u8 = 3,
+    strong_memory_retry_percent: u32 = 150,
+    weak_memory_retry_percent: u32 = 200,
+    disk_retry_percent: u32 = 200,
+}
+
+/// The sizing setting whose value is unsupported or conflicts with other settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidSizingParam(&'static str);
+
+impl fmt::Display for InvalidSizingParam {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "invalid sizing parameter: {}", self.0)
+    }
+}
+
+impl Error for InvalidSizingParam {}
+
+impl SizingParams {
+    /// Returns the RFC defaults.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn validate(&self) -> Result<(), InvalidSizingParam> {
+        let bounded = |value: f64, minimum: f64| value.is_finite() && value >= minimum;
+        let probability = |value: f64| (0.0..=1.0).contains(&value);
+        let unit_decay = |value: f64| value > 0.0 && value <= 1.0;
+        let window_count = |count: usize| (1..=self.sample_window).contains(&count);
+        for (name, valid) in [
+            ("sample_window", self.sample_window > 0),
+            ("sample_decay", unit_decay(self.sample_decay)),
+            ("disk_multiplier", bounded(self.disk_multiplier, 1.0)),
+            ("floor_successes", window_count(self.floor_successes)),
+            (
+                "floor_decay",
+                self.floor_decay > 0.0 && self.floor_decay < 1.0,
+            ),
+            ("drift_samples", window_count(self.drift_samples)),
+            ("drift_fraction", probability(self.drift_fraction)),
+            ("platform_fraction", probability(self.platform_fraction)),
+            ("race_confirmations", window_count(self.race_confirmations)),
+            ("default_jobs", self.default_jobs > 0),
+            (
+                "default_resources",
+                self.default_resources.cpu_millis > 0
+                    && self.default_resources.memory_bytes > 0
+                    && self.default_resources.disk_bytes > 0,
+            ),
+            ("memory_sigma", bounded(self.memory_sigma, 0.0)),
+            ("memory_multiplier", bounded(self.memory_multiplier, 1.0)),
+            (
+                "version_multiplier",
+                bounded(self.version_multiplier, self.memory_multiplier),
+            ),
+            (
+                "pressure_min",
+                bounded(self.pressure_min, f64::MIN_POSITIVE),
+            ),
+            (
+                "pressure_max",
+                bounded(self.pressure_max, self.pressure_min),
+            ),
+            ("urgency_base", bounded(self.urgency_base, 0.0)),
+            ("urgency_tail", bounded(self.urgency_tail, 0.0)),
+            ("verified_multiplier", self.verified_multiplier > 0),
+            (
+                "exploration_fraction",
+                probability(self.exploration_fraction),
+            ),
+            (
+                "exploration_pressure",
+                bounded(self.exploration_pressure, 0.0),
+            ),
+            ("retry_limit", self.retry_limit <= 3),
+            (
+                "strong_memory_retry_percent",
+                self.strong_memory_retry_percent > 100,
+            ),
+            (
+                "weak_memory_retry_percent",
+                self.weak_memory_retry_percent > 100,
+            ),
+            ("disk_retry_percent", self.disk_retry_percent > 100),
+        ] {
+            if !valid {
+                return Err(InvalidSizingParam(name));
+            }
+        }
+        Ok(())
+    }
+}
