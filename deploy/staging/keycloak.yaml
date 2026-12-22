@@ -157,6 +157,32 @@ data:
       ],
       "users": [
         {
+          "id": "5b0f2f0e-6f0b-4c0e-9d61-0a4f5b7c1e01",
+          "username": "admin",
+          "enabled": true,
+          "firstName": "Staging",
+          "lastName": "Admin",
+          "email": "staging-admin@example.invalid",
+          "emailVerified": true,
+          "credentials": [
+            { "type": "password", "value": "${OBSR_STAGING_ADMIN_PASSWORD}", "temporary": false }
+          ],
+          "groups": ["/obsr-admins"]
+        },
+        {
+          "id": "5b0f2f0e-6f0b-4c0e-9d61-0a4f5b7c1e02",
+          "username": "alice",
+          "enabled": true,
+          "firstName": "Staging",
+          "lastName": "User",
+          "email": "staging-alice@example.invalid",
+          "emailVerified": true,
+          "credentials": [
+            { "type": "password", "value": "${OBSR_STAGING_ALICE_PASSWORD}", "temporary": false }
+          ],
+          "groups": ["/obsr-users"]
+        },
+        {
           "username": "service-account-obsr-worker-staging-primary",
           "enabled": true,
           "serviceAccountClientId": "obsr-worker-staging-primary",
@@ -258,6 +284,16 @@ spec:
                 secretKeyRef:
                   name: obsr-staging-worker-oidc
                   key: client-secret
+            - name: OBSR_STAGING_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: obsr-keycloak-test-users
+                  key: admin-password
+            - name: OBSR_STAGING_ALICE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: obsr-keycloak-test-users
+                  key: alice-password
           ports:
             - name: http
               containerPort: 8080

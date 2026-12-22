@@ -27,6 +27,11 @@ CLIENT_SECRET_ENVS = {
     INTROSPECTION_CLIENT: "OBSR_INTROSPECTION_SECRET",
     WORKER_CLIENT: "OBSR_WORKER_SECRET",
 }
+WORKER_ACCOUNT = f"service-account-{WORKER_CLIENT}"
+TEST_USERS = {
+    "admin": ("5b0f2f0e-6f0b-4c0e-9d61-0a4f5b7c1e01", "/obsr-admins", "OBSR_STAGING_ADMIN_PASSWORD"),
+    "alice": ("5b0f2f0e-6f0b-4c0e-9d61-0a4f5b7c1e02", "/obsr-users", "OBSR_STAGING_ALICE_PASSWORD"),
+}
 KEYCLOAK_SECRET_REFS = {
     "KC_BOOTSTRAP_ADMIN_USERNAME": ("obsr-keycloak-admin", "username"),
     "KC_BOOTSTRAP_ADMIN_PASSWORD": ("obsr-keycloak-admin", "password"),
@@ -34,6 +39,7 @@ KEYCLOAK_SECRET_REFS = {
     CLIENT_SECRET_ENVS[WEB_CLIENT]: ("obsr-oidc", "client-secret"),
     CLIENT_SECRET_ENVS[INTROSPECTION_CLIENT]: ("obsr-oidc-introspection", "client-secret"),
     CLIENT_SECRET_ENVS[WORKER_CLIENT]: ("obsr-staging-worker-oidc", "client-secret"),
+    **{env: ("obsr-keycloak-test-users", f"{user}-password") for user, (_, _, env) in TEST_USERS.items()},
 }
 GIB = 1024**3
 COMPUTE_QUOTA = {
@@ -371,11 +377,30 @@ def check_realm(realm):
                     "oauth2.device.authorization.grant.enabled", "oidc.ciba.grant.enabled")),
                 f"Keycloak realm: {client_id} enables the wrong login flows")
 
-    # Client secrets above are the only credentials allowed in the import.
+    entries = realm.get("users", [])
+    users = {user["username"]: user for user in entries}
+    require(len(entries) == len(users) and users.keys() == {WORKER_ACCOUNT, *TEST_USERS},
+            "Keycloak realm: expected only the Worker service account, admin and alice")
+    for username, (user_id, group, env) in TEST_USERS.items():
+        user = users[username]
+        require(user.get("id") == user_id and user.get("enabled") is True and user.get("emailVerified") is True and
+                all(isinstance(user.get(key), str) and user[key].strip() for key in ("firstName", "lastName", "email")),
+                f"Keycloak realm: {username} must have a stable ID and a complete verified profile")
+        require(user.get("groups") == [group], f"Keycloak realm: {username} must belong only to {group}")
+        require(not {"realmRoles", "clientRoles", "requiredActions", "serviceAccountClientId"}.intersection(user),
+                f"Keycloak realm: {username} must use only its group for access and have no required actions")
+        placeholder = "${" + env + "}"
+        require(user.get("credentials") == [{"type": "password", "value": placeholder, "temporary": False}] and
+                user["credentials"][0]["temporary"] is False,
+                f"Keycloak realm: {username} password must use {placeholder} and not be temporary")
+
+    # Only the client secrets and test user credentials validated above are allowed.
     def no_credentials(element):
         if isinstance(element, dict):
             for field, value in element.items():
                 if field == "secret" and any(element is client for client in clients.values()):
+                    continue
+                if field == "credentials" and any(element is users[user] for user in TEST_USERS):
                     continue
                 require(field.lower() not in {"secret", "clientsecret", "password", "credentials"},
                         "Keycloak realm: unexpected credential in realm import")
@@ -414,10 +439,10 @@ def check_realm(realm):
                 for config in access_mappers(WORKER_CLIENT, "oidc-usermodel-realm-role-mapper")),
             "Keycloak realm: worker access token must map realm roles into the roles claim")
     worker_role = "obsr-worker"
-    accounts = [user for user in realm.get("users", []) if user.get("serviceAccountClientId") == WORKER_CLIENT]
+    worker = users[WORKER_ACCOUNT]
     require(worker_role in {role["name"] for role in realm.get("roles", {}).get("realm", [])} and
-            len(accounts) == 1 and accounts[0].get("enabled", True) is True and
-            accounts[0].get("realmRoles") == [worker_role],
+            worker.get("serviceAccountClientId") == WORKER_CLIENT and worker.get("enabled", True) is True and
+            worker.get("realmRoles") == [worker_role],
             "Keycloak realm: worker service account must hold the obsr-worker realm role")
 
 
@@ -683,13 +708,15 @@ def check_negative_cases(chart, databases, keycloak, deployer):
     keycloak_case("HTTPRoute", lambda doc: doc["spec"]["rules"][0]["matches"][0]["path"].update(value="/"),
                   "unexpected or duplicate route")
 
-    def inline_admin_password(doc):
+    def inline_password(doc, variable):
         container, = pod_template(doc)["spec"]["containers"]
-        index = next(i for i, env in enumerate(container["env"]) if env["name"] == "KC_BOOTSTRAP_ADMIN_PASSWORD")
-        container["env"][index] = {"name": "KC_BOOTSTRAP_ADMIN_PASSWORD", "value": "example-plaintext"}
+        index = next(i for i, env in enumerate(container["env"]) if env["name"] == variable)
+        container["env"][index] = {"name": variable, "value": "example-plaintext"}
 
-    keycloak_case("Deployment", inline_admin_password,
-                  "KC_BOOTSTRAP_ADMIN_PASSWORD must reference Secret obsr-keycloak-admin/password")
+    for variable in ("KC_BOOTSTRAP_ADMIN_PASSWORD", "OBSR_STAGING_ALICE_PASSWORD"):
+        secret, key = KEYCLOAK_SECRET_REFS[variable]
+        keycloak_case("Deployment", lambda doc: inline_password(doc, variable),
+                      f"{variable} must reference Secret {secret}/{key}")
 
     def mutate_realm(doc, mutate):
         key = f"{NAMESPACE}-realm.json"
@@ -712,6 +739,20 @@ def check_negative_cases(chart, databases, keycloak, deployer):
     keycloak_case("ConfigMap", lambda doc: mutate_realm(doc, inline_client_secret), "not plaintext")
     keycloak_case("ConfigMap", lambda doc: mutate_realm(doc, remove_introspection_audience),
                   f"{WEB_CLIENT} access-token audiences")
+
+    def realm_case(mutate, expected):
+        keycloak_case("ConfigMap", lambda doc: mutate_realm(doc, mutate), expected)
+
+    def alice(realm):
+        return next(user for user in realm["users"] if user["username"] == "alice")
+
+    for invalid_password in ("example-plaintext", "${OBSR_STAGING_ALICE_PASSWORD:example-plaintext}"):
+        realm_case(lambda realm: alice(realm)["credentials"][0].update(value=invalid_password),
+                   "alice password must use ${OBSR_STAGING_ALICE_PASSWORD}")
+    realm_case(lambda realm: alice(realm).update(groups=["/obsr-admins"]),
+               "alice must belong only to /obsr-users")
+    realm_case(lambda realm: realm["users"].append({"username": "unexpected"}),
+               "expected only the Worker service account, admin and alice")
 
     changed = deepcopy(deployer)
     cronjob = find_object(changed, "CronJob", DEPLOYER)
