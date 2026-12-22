@@ -3,9 +3,13 @@ import {
   createRoute,
   createRouter,
   lazyRouteComponent,
+  useNavigate,
+  useParams,
+  useSearch,
   type RouterHistory,
   type SearchSchemaInput,
 } from "@tanstack/react-router";
+import type { ReactElement } from "react";
 import { queryClient, sessionOptions } from "./api/client";
 import { architecturesOptions } from "./api/queries/create";
 import { NewProjectPage } from "./pages/project/NewProjectPage";
@@ -60,6 +64,30 @@ const roles = withTabs(
 const sourceFile = withTabs(
   lazyRouteComponent(() => import("./editor/SourceFilePage"), "SourceFilePage"),
 );
+const resourcesPath = "/package/resources/$project/$package";
+const ResourcesPage = lazyRouteComponent(
+  () => import("./pages/package/ResourcesPage"),
+  "ResourcesPage",
+);
+function ResourcesRoute(): ReactElement {
+  const { project, package: pkg } = useParams({ from: resourcesPath });
+  const { repository, arch } = useSearch({ from: resourcesPath });
+  const navigate = useNavigate({ from: resourcesPath });
+  return (
+    <ResourcesPage
+      project={project}
+      pkg={pkg}
+      repository={repository}
+      arch={arch}
+      onTargetChange={(repository, arch) => {
+        void navigate({ to: resourcesPath, search: { repository, arch } });
+      }}
+    />
+  );
+}
+ResourcesRoute.preload = () => ResourcesPage.preload?.();
+const packageResources = withTabs(ResourcesRoute);
+
 async function loadPackage(params: { project: string; package: string }) {
   await queryClient.ensureQueryData(
     packageOptions(params.project, params.package),
@@ -101,6 +129,14 @@ const routes = [
     component: lazyRouteComponent(
       () => import("./pages/admin/WorkerMonitorPage"),
       "WorkerMonitorPage",
+    ),
+  }),
+  createRoute({
+    getParentRoute,
+    path: "/admin/resources",
+    component: lazyRouteComponent(
+      () => import("./pages/admin/ResourceSizingPage"),
+      "ResourceSizingPage",
     ),
   }),
   createRoute({
@@ -148,6 +184,18 @@ const routes = [
     ),
     loader: async ({ params }) => {
       await queryClient.ensureQueryData(binariesOptions(params));
+    },
+  }),
+  createRoute({
+    getParentRoute,
+    path: resourcesPath,
+    component: packageResources,
+    validateSearch: (s): { repository?: string; arch?: string } => ({
+      repository: text(s.repository),
+      arch: text(s.arch),
+    }),
+    loader: async ({ params }) => {
+      await queryClient.ensureQueryData(projectOptions(params.project));
     },
   }),
   createRoute({

@@ -32,6 +32,12 @@ test("opens a build target from the package overview and saves the original RPM"
   const binaries = page.getByRole("link", {
     name: "Binaries: standard x86_64",
   });
+  await expect(
+    page.getByRole("link", { name: "Resources: standard x86_64" }),
+  ).toHaveAttribute(
+    "href",
+    "/package/resources/Factory/hello?repository=standard&arch=x86_64",
+  );
   await binaries.press("Enter");
   await expect(page).toHaveURL(`${binariesRoute}/x86_64`);
   await expect(page.getByText("Repository", { exact: true })).toBeVisible();

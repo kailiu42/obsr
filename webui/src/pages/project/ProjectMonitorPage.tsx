@@ -107,19 +107,30 @@ export function ProjectMonitorPage() {
               column={column}
             />
             {row.codes[column] != null && (
-              <Link
-                className="body-link"
-                to="/package/binaries/$project/$package/$repository/$arch"
-                params={{
-                  project,
-                  package: row.package,
-                  repository: target.repository,
-                  arch: target.arch,
-                }}
-                aria-label={`Binaries: ${row.package} ${target.repository} ${target.arch}`}
-              >
-                Binaries
-              </Link>
+              <>
+                <Link
+                  className="body-link"
+                  to="/package/binaries/$project/$package/$repository/$arch"
+                  params={{
+                    project,
+                    package: row.package,
+                    repository: target.repository,
+                    arch: target.arch,
+                  }}
+                  aria-label={`Binaries: ${row.package} ${target.repository} ${target.arch}`}
+                >
+                  Binaries
+                </Link>
+                <Link
+                  className="body-link"
+                  to="/package/resources/$project/$package"
+                  params={{ project, package: row.package }}
+                  search={{ repository: target.repository, arch: target.arch }}
+                  aria-label={`Resources: ${row.package} ${target.repository} ${target.arch}`}
+                >
+                  Resources
+                </Link>
+              </>
             )}
           </span>
         ),

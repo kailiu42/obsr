@@ -2,6 +2,7 @@ import { Link } from "@tanstack/react-router";
 import {
   Boxes,
   ChevronDown,
+  Gauge,
   House,
   LogIn,
   LogOut,
@@ -66,6 +67,10 @@ export function TopNavigation({
               <DropdownMenuItem render={<Link to="/admin/workers" />}>
                 <Workflow aria-hidden="true" />
                 Worker Monitor
+              </DropdownMenuItem>
+              <DropdownMenuItem render={<Link to="/admin/resources" />}>
+                <Gauge aria-hidden="true" />
+                Resource Sizing
               </DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenu>

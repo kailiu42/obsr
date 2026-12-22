@@ -6,6 +6,7 @@ const project = `${projects}/{project}`;
 const packages = `${project}/packages`;
 const pkg = `${packages}/{package}`;
 const log = `${pkg}/repositories/{repository}/{arch}/log`;
+const resources = `${pkg}/repositories/{repository}/{arch}/resources`;
 
 it.each([
   ["listArchitectures", "/ui-api/v1/architectures", "get"],
@@ -31,6 +32,13 @@ it.each([
   ["getBuildLog", log, "get"],
   ["streamBuildLog", `${log}/events`, "get"],
   ["downloadBuildLog", `${log}/download`, "get"],
+  ["getBuildResources", resources, "get"],
+  ["resetBuildResourceProfile", `${resources}/profile`, "delete"],
+  ["getPackageResourcePolicy", `${pkg}/resource-policy`, "get"],
+  ["putPackageResourcePolicy", `${pkg}/resource-policy`, "put"],
+  ["getResourceOptions", "/ui-api/v1/resource-options", "get"],
+  ["getResourcePools", "/ui-api/v1/resource-pools", "get"],
+  ["getResourceStatistics", "/ui-api/v1/resource-statistics", "get"],
   ["getProjectMeta", `${project}/meta`, "get"],
   ["putProjectMeta", `${project}/meta`, "put"],
   ["getPrjconf", `${project}/prjconf`, "get"],

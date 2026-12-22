@@ -24,11 +24,11 @@ const projectRolesPath = "/ui-api/v1/projects/{project}/roles";
 const packageRolesPath =
   "/ui-api/v1/projects/{project}/packages/{package}/roles";
 
-function strongEtag(etag: string | null): etag is string {
+export function strongEtag(etag: string | null): etag is string {
   return etag !== null && /^"[^"\s]*"$/.test(etag);
 }
 
-function readAssignment<T>(result: {
+export function readAssignment<T>(result: {
   data?: T;
   response: Response;
 }): AssignmentSnapshot<T> {

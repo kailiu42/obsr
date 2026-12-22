@@ -32,10 +32,14 @@ next error to pause following the tail. Navigation covers the latest 500
 errors still in the buffer, even with highlighting off. Turn **Follow**
 back on to return to live output.
 
-Select **Binaries** beside a package build target to see its files.
-For a build flavor such as `app:debug`, use that row in the project
-**Monitor**. Its binaries and logs belong to the flavor, while **Overview**
-and the other package tabs open the source package `app`.
+Select **Binaries** beside a package build target to see its files or
+**Resources** to compare its granted resources, observed usage, and any
+shadow recommendation. The Resources tab also shows build attempts and the
+package's resource limits, with editing available to maintainers and site
+administrators. For a build flavor such as `app:debug`, use that row in the
+project **Monitor**. Its binaries, logs, and resource history belong to the
+flavor, while **Overview** and the other package tabs open the source package
+`app`.
 Permission to view the list does not guarantee download access.
 
 On the latest package **Overview**, **Source Services** shows the current
@@ -59,9 +63,11 @@ and offers the public key as an `.asc` file. To delete a project or package,
 open its **Overview** and confirm the name. Resolve any blocking references
 before trying again.
 
-Administrators can open **Site Admin** to change **Site Configuration** or
-refresh **Worker Monitor**. Account registration and password changes are
-managed by the identity provider.
+Administrators can open **Site Admin** to change **Site Configuration**,
+refresh **Worker Monitor**, or check worker pool utilization and shadow
+rollout thresholds in **Resource Sizing**. The dashboard shows observations,
+not the current configuration, and does not switch pools to enforce mode.
+Account registration and password changes are managed by the identity provider.
 
 ## Contracts and checks
 
