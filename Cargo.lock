@@ -4265,6 +4265,7 @@ dependencies = [
  "obsr-config",
  "obsr-db",
  "obsr-model",
+ "obsr-sizing",
  "obsr-solv",
  "obsr-storage-client",
  "proptest",

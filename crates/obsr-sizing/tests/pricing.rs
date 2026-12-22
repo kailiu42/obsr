@@ -1,10 +1,12 @@
+use std::time::Duration;
+
 use obsr_model::types::{
     BuildOutcome, EffectivePolicy, ExecutionClass, FailureClass, ProfileSample, ResourceGrant,
     ResourceProfile, ResourceVector,
 };
 use obsr_sizing::{
     BindingCondition, ClusterLoad, ColdStart, PriceInput, RetryInput, RetryState, SizingParams,
-    fit, price, retry,
+    expected_duration, fit, price, retry,
 };
 use proptest::prelude::*;
 
@@ -73,6 +75,98 @@ fn rfc_profile(extra: &[ProfileSample]) -> ResourceProfile {
     profile.mem_base = Some(0.6 * GIB as f64);
     profile.mem_per_job = Some(0.7 * GIB as f64);
     profile
+}
+
+#[test]
+fn expected_duration_uses_observed_parallelism_and_fixed_stages() {
+    let params = SizingParams::default();
+    let serial = fit(&[sample(1, 1, 600_000, 600_000)]);
+    assert_eq!(
+        expected_duration(&serial, &params),
+        Some(Duration::from_secs(720))
+    );
+
+    let first = sample(1, 8, 600_000, 1_600_000);
+    let profile = fit(std::slice::from_ref(&first));
+    assert_eq!(
+        expected_duration(&profile, &params),
+        Some(Duration::from_secs(720))
+    );
+
+    let mut failed = sample(3, 1, 30_000, 30_000);
+    failed.outcome = BuildOutcome::Failed;
+    failed.setup_ms = Some(1_000);
+    failed.post_ms = Some(2_000);
+    let profile = fit(&[first, sample(2, 2, 900_000, 1_600_000), failed]);
+    assert_eq!(
+        expected_duration(&profile, &params),
+        Some(Duration::from_secs(1_020))
+    );
+}
+
+#[test]
+fn expected_duration_without_cpu_time_requires_distinct_wall_observations() {
+    let params = SizingParams::default();
+    let [mut first, mut second] = [sample(1, 8, 600_000, 0), sample(2, 2, 900_000, 0)];
+    first.main_cpu_ms = None;
+    second.main_cpu_ms = None;
+    assert_eq!(
+        expected_duration(&fit(std::slice::from_ref(&first)), &params),
+        None
+    );
+    assert_eq!(
+        expected_duration(&fit(&[first, second]), &params),
+        Some(Duration::from_secs(1_020))
+    );
+}
+
+#[test]
+fn failures_do_not_supply_timing_evidence_or_parallelism() {
+    let params: SizingParams =
+        serde_json::from_str(r#"{"default_jobs": 8}"#).expect("configure fallback parallelism");
+    let mut failed = sample(1, 2, 600_000, 3_300_000);
+    failed.outcome = BuildOutcome::Failed;
+    let mut profile = fit(&[failed]);
+    assert_eq!(expected_duration(&profile, &params), None);
+
+    // A stored curve can still be used when none of the stored attempts succeeded.
+    profile.serial_ms = Some(100_000.0);
+    profile.parallel_ms = Some(800_000.0);
+    assert_eq!(
+        expected_duration(&profile, &params),
+        Some(Duration::from_secs(200))
+    );
+}
+
+#[test]
+fn nonfinite_or_overflowing_timing_cannot_yield_a_duration() {
+    let params = SizingParams::default();
+    let mut profile = fit(&[]);
+    for (serial, parallel) in [
+        (f64::NAN, 1.0),
+        (1.0, f64::INFINITY),
+        (f64::NEG_INFINITY, 1.0),
+        (f64::MAX, f64::MAX),
+        (f64::MAX, 0.0),
+    ] {
+        profile.serial_ms = Some(serial);
+        profile.parallel_ms = Some(parallel);
+        assert_eq!(
+            expected_duration(&profile, &params),
+            None,
+            "serial={serial}, parallel={parallel}"
+        );
+    }
+}
+
+#[test]
+fn fallback_duration_is_configurable_but_must_be_positive() {
+    let params: SizingParams = serde_json::from_str(r#"{"default_duration_seconds":45}"#)
+        .expect("configure fallback duration");
+    assert_eq!(params.default_duration_seconds(), 45);
+    let invalid = serde_json::from_str::<SizingParams>(r#"{"default_duration_seconds":0}"#)
+        .expect_err("zero fallback duration must be rejected");
+    assert!(invalid.to_string().contains("default_duration_seconds"));
 }
 
 #[test]

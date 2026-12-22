@@ -1,6 +1,10 @@
 use obsr_model::types::{EffectivePolicy, ResourceVector};
 
-/// Returns a usable profile coefficient. Nonfinite coefficients are treated as missing.
+/// Treats nonfinite profile coefficients as missing.
+pub(crate) fn coefficient(value: Option<f64>) -> Option<f64> {
+    value.filter(|n| n.is_finite()).map(nonnegative)
+}
+
 pub(crate) fn nonnegative(value: f64) -> f64 {
     if value.is_finite() {
         value.max(0.0)

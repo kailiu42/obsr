@@ -374,6 +374,7 @@ pub(super) struct Fixture {
     _token: TempDir,
     expected: BTreeMap<String, ExpectedTarget>,
     repo_shard: i64,
+    storage: StorageClient,
     files: Arc<RwLock<SourceFiles>>,
     solv: SolvFixtures,
     transfer_views: Arc<RwLock<BTreeMap<String, TransferView>>>,
@@ -470,18 +471,7 @@ impl Fixture {
             epoch: leader.epoch(),
             arch,
         };
-        let checker = Checker::with_sources(
-            pool.clone(),
-            storage.clone(),
-            Sources::with_providers(
-                FixtureSources {
-                    files: Arc::clone(&files),
-                    storage,
-                },
-                FixtureRecipe,
-                solv.clone(),
-            ),
-        );
+        let checker = Self::make_checker(pool, &storage, &files, &solv);
         Ok(Self {
             db,
             server,
@@ -493,10 +483,35 @@ impl Fixture {
             _token: token,
             expected,
             repo_shard,
+            storage,
             files,
             solv,
             transfer_views,
         })
+    }
+
+    fn make_checker(
+        pool: &PgPool,
+        storage: &StorageClient,
+        files: &Arc<RwLock<SourceFiles>>,
+        solv: &SolvFixtures,
+    ) -> Checker {
+        Checker::with_sources(
+            pool.clone(),
+            storage.clone(),
+            Sources::with_providers(
+                FixtureSources {
+                    files: Arc::clone(files),
+                    storage: storage.clone(),
+                },
+                FixtureRecipe,
+                solv.clone(),
+            ),
+        )
+    }
+
+    pub fn restart_checker(&mut self) {
+        self.checker = Self::make_checker(self.pool(), &self.storage, &self.files, &self.solv);
     }
 
     pub async fn install_transfer_view(
