@@ -37,3 +37,4 @@ pub mod tasks;
 pub mod testing;
 pub mod transitions;
 pub mod wakeup;
+pub mod yocto;

@@ -10,6 +10,7 @@ pub mod projects;
 pub mod references;
 pub mod release_targets;
 pub mod revisions;
+pub mod scm;
 pub mod services;
 
 /// Selects whether listings also return soft-deleted records.

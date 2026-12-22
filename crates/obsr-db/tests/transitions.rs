@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use obsr_db::build::jobs::BuildJobState;
 use obsr_db::publish::PublishState;
 use obsr_db::sign::SignTaskState;
+use obsr_db::source::scm::ScmState;
 use obsr_db::testing::TestDb;
 use obsr_db::transitions::StateMachine;
 use obsr_model::types::TransferState;
@@ -23,6 +24,7 @@ async fn state_sets_match_the_live_postgres_check_constraints() {
     check_states::<SignTaskState>(pool).await;
     check_states::<PublishState>(pool).await;
     check_states::<TransferState>(pool).await;
+    check_states::<ScmState>(pool).await;
     db.close().await;
 }
 
