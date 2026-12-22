@@ -1,14 +1,23 @@
 #[path = "support/source.rs"]
 pub mod support;
 
+use std::time::Duration;
+
 use axum::{
     body::Body,
     http::{Method, Request, StatusCode, header},
 };
-use obsr_db::build::workers::{PgWorkers, WorkerHello, WorkerRepository as _};
+use obsr_db::{
+    build::workers::{PgWorkers, WorkerHello, WorkerRepository as _},
+    source::{
+        packages::{PackageRepository as _, PgPackages},
+        projects::{PgProjects, ProjectRepository as _},
+    },
+};
 use serde_json::{Value, json};
 use support::{ADMIN, ALICE, BOB, SourceApi, TestResponse};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use tokio::time::timeout;
 
 const PROJECT: &str = "/ui-api/v1/projects/Core/resource-policy";
 const PACKAGE: &str = "/ui-api/v1/projects/Core/packages/app/resource-policy";
@@ -155,13 +164,17 @@ async fn fixture() -> (SourceApi, Browser, Browser, Browser) {
 }
 
 async fn register_pools(api: &SourceApi) {
+    register_workers(api, &[(POOL, POOL), (AUX_POOL, AUX_POOL)]).await;
+}
+
+async fn register_workers(api: &SourceApi, registrations: &[(&str, &str)]) {
     let mut tx = api
         .db()
         .pool()
         .begin()
         .await
         .expect("worker fixture transaction");
-    for pool in [POOL, AUX_POOL] {
+    for &(id, pool) in registrations {
         let host_arch = "x86_64"
             .parse::<obsr_model::types::Arch>()
             .expect("fixture arch");
@@ -169,7 +182,7 @@ async fn register_pools(api: &SourceApi) {
             .register(
                 &mut tx,
                 &WorkerHello {
-                    worker_id: pool.to_owned(),
+                    worker_id: id.to_owned(),
                     pool: pool.to_owned(),
                     host_labels: vec![],
                     build_arches: vec![host_arch.clone()],
@@ -181,12 +194,84 @@ async fn register_pools(api: &SourceApi) {
                     protocol_revision: 1,
                     slots: 1,
                 },
-                pool,
+                id,
             )
             .await
             .expect("register fixture worker");
     }
     tx.commit().await.expect("commit test workers");
+}
+
+#[tokio::test]
+async fn vanished_worker_pool_can_only_be_preserved_at_its_stored_scope() {
+    const UNSET_PACKAGE: &str = "/ui-api/v1/projects/Core/packages/unset/resource-policy";
+    const WORKER: &str = "policy-worker";
+
+    let (api, admin, maintainer, _) = fixture().await;
+    set_meta(&api, "/source/Core/unset/_meta", "<package/>").await;
+    register_workers(&api, &[(WORKER, POOL)]).await;
+
+    let initial = json!({
+        "worker_pool": POOL,
+        "isolation_policy": "vm",
+        "max_jobs": 8,
+        "capabilities": [],
+        "cap_cpu": null,
+        "cap_memory": null,
+        "cap_disk": null,
+    });
+    for path in [PROJECT, PACKAGE] {
+        let unset = get(&api, path, Some(&admin)).await;
+        let saved = replace(&api, path, &admin, &unset, &initial).await;
+        assert_eq!(success(&saved)["policy"], initial, "{path}");
+    }
+    register_workers(&api, &[(WORKER, AUX_POOL)]).await;
+    let options = success(&get(&api, OPTIONS, Some(&admin)).await);
+    assert_eq!(options["worker_pools"], json!([AUX_POOL]));
+
+    let unset = get(&api, UNSET_PACKAGE, Some(&admin)).await;
+    let unset_view = success(&unset);
+    assert_eq!(unset_view.get("policy"), Some(&Value::Null));
+    assert_eq!(unset_view["effective"]["worker_pool"], POOL);
+    problem(
+        &replace(
+            &api,
+            UNSET_PACKAGE,
+            &admin,
+            &unset,
+            &json!({"worker_pool": POOL}),
+        )
+        .await,
+        StatusCode::BAD_REQUEST,
+    );
+
+    // Tighten the package first so the project's isolation does not mask that change.
+    for path in [PACKAGE, PROJECT] {
+        let current = get(&api, path, Some(&maintainer)).await;
+        assert_eq!(success(&current)["effective"]["isolation_policy"], "vm");
+        let mut updated = initial.clone();
+        updated["max_jobs"] = json!(4);
+        let saved = replace(&api, path, &maintainer, &current, &updated).await;
+        assert_eq!(success(&saved)["policy"], updated, "{path}: change limit");
+
+        updated["isolation_policy"] = json!("kvm");
+        let saved = replace(&api, path, &maintainer, &saved, &updated).await;
+        let view = success(&saved);
+        assert_eq!(view["policy"], updated, "{path}: tighten isolation");
+        assert_eq!(view["effective"]["isolation_policy"], "kvm", "{path}");
+
+        updated["worker_pool"] = json!(AUX_POOL);
+        problem(
+            &replace(&api, path, &maintainer, &saved, &updated).await,
+            StatusCode::FORBIDDEN,
+        );
+        updated["worker_pool"] = json!("unknown-pool");
+        problem(
+            &replace(&api, path, &admin, &saved, &updated).await,
+            StatusCode::BAD_REQUEST,
+        );
+    }
+    api.close().await;
 }
 
 #[tokio::test]
@@ -590,6 +675,130 @@ async fn stale_writers_cannot_change_policy_audit_or_obs_metadata() {
     assert_eq!(recreated.get("policy"), Some(&Value::Null));
     assert_eq!(recreated.get("updated_at"), Some(&Value::Null));
     assert_eq!(recreated["effective"]["max_jobs"], 4);
+    api.close().await;
+}
+
+#[tokio::test]
+async fn policy_reads_do_not_wait_for_row_locks_and_return_write_etags() {
+    const NESTED_PROJECT: &str = "/ui-api/v1/projects/Core:Nested/resource-policy";
+    const NESTED_PACKAGE: &str = "/ui-api/v1/projects/Core:Nested/packages/app/resource-policy";
+
+    let (api, admin, maintainer, _) = fixture().await;
+    set_meta(&api, "/source/Core:Nested/_meta", "<project/>").await;
+    set_meta(&api, "/source/Core:Nested/app/_meta", "<package/>").await;
+    let project = get(&api, NESTED_PROJECT, Some(&admin)).await;
+    let package = get(&api, NESTED_PACKAGE, Some(&admin)).await;
+    let project_view = success(&project);
+    let package_view = success(&package);
+
+    let pool = api.db().pool();
+    let mut locks = pool.begin().await.expect("begin competing transaction");
+    let ancestor = PgProjects
+        .get_by_name(&mut locks, &"Core".parse().expect("ancestor name"))
+        .await
+        .expect("look up ancestor")
+        .expect("live ancestor");
+    let nested = PgProjects
+        .get_by_name(&mut locks, &"Core:Nested".parse().expect("project name"))
+        .await
+        .expect("look up nested project")
+        .expect("live nested project");
+    let app = PgPackages
+        .get_by_name(&mut locks, nested.id, &"app".parse().expect("package name"))
+        .await
+        .expect("look up nested package")
+        .expect("live nested package");
+    PgProjects
+        .lock(&mut locks, ancestor.id)
+        .await
+        .expect("lock ancestor project row");
+    PgProjects
+        .lock(&mut locks, nested.id)
+        .await
+        .expect("lock nested project row");
+    PgPackages
+        .lock(&mut locks, app.id)
+        .await
+        .expect("lock nested package row");
+
+    let (public_project, editor_project, public_package, editor_package) =
+        timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                get(&api, NESTED_PROJECT, None),
+                get(&api, NESTED_PROJECT, Some(&maintainer)),
+                get(&api, NESTED_PACKAGE, None),
+                get(&api, NESTED_PACKAGE, Some(&maintainer)),
+            )
+        })
+        .await
+        .expect("project and package GETs must finish while row locks are held");
+    for (public, editor, before, view, path) in [
+        (
+            &public_project,
+            &editor_project,
+            &project,
+            &project_view,
+            NESTED_PROJECT,
+        ),
+        (
+            &public_package,
+            &editor_package,
+            &package,
+            &package_view,
+            NESTED_PACKAGE,
+        ),
+    ] {
+        for (read, can_edit) in [(public, false), (editor, true)] {
+            let body = success(read);
+            assert_eq!(body["permissions"]["edit"], can_edit, "{path}");
+            assert_eq!(body["effective"], view["effective"], "{path}");
+            assert_eq!(etag(read), etag(before), "{path}");
+        }
+    }
+    locks.rollback().await.expect("release competing row locks");
+
+    // Use the package tag before the project write invalidates it.
+    let saved_package = replace(
+        &api,
+        NESTED_PACKAGE,
+        &maintainer,
+        &editor_package,
+        &json!({"max_jobs": 2}),
+    )
+    .await;
+    assert_eq!(success(&saved_package)["policy"]["max_jobs"], 2);
+    let stale_change = json!({"max_jobs": 3});
+    problem(
+        &replace(
+            &api,
+            NESTED_PACKAGE,
+            &maintainer,
+            &public_package,
+            &stale_change,
+        )
+        .await,
+        StatusCode::PRECONDITION_FAILED,
+    );
+
+    let saved_project = replace(
+        &api,
+        NESTED_PROJECT,
+        &maintainer,
+        &public_project,
+        &json!({"max_jobs": 4}),
+    )
+    .await;
+    assert_eq!(success(&saved_project)["policy"]["max_jobs"], 4);
+
+    for (path, stale) in [
+        (NESTED_PACKAGE, &saved_package),
+        (NESTED_PROJECT, &editor_project),
+    ] {
+        problem(
+            &replace(&api, path, &maintainer, stale, &stale_change).await,
+            StatusCode::PRECONDITION_FAILED,
+        );
+    }
     api.close().await;
 }
 

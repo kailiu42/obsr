@@ -161,7 +161,7 @@ async fn get_project_resource_policy(
     Extension(principal): Extension<Principal>,
     Path(project): Path<ProjectName>,
 ) -> Result<Response, UiError> {
-    Ok(policy(&state, &principal, &project, None, None).await?)
+    Ok(get_policy(&state, &principal, &project, None).await?)
 }
 
 /// Replace project resource restrictions. Omit all overrides to clear the policy.
@@ -190,7 +190,7 @@ async fn put_project_resource_policy(
     headers: HeaderMap,
     Json(new): Json<ResourcePolicy>,
 ) -> Result<Response, UiError> {
-    Ok(policy(&state, &principal, &project, None, Some((&headers, &new))).await?)
+    Ok(put_policy(&state, &principal, &project, None, &headers, &new).await?)
 }
 
 /// Read a package's resource restrictions and the project policy it inherits.
@@ -208,7 +208,7 @@ async fn get_package_resource_policy(
     Extension(principal): Extension<Principal>,
     Path((project, package)): Path<(ProjectName, PackageName)>,
 ) -> Result<Response, UiError> {
-    Ok(policy(&state, &principal, &project, Some(&package), None).await?)
+    Ok(get_policy(&state, &principal, &project, Some(&package)).await?)
 }
 
 /// Replace package resource restrictions. Omit all overrides to clear the policy.
@@ -240,14 +240,7 @@ async fn put_package_resource_policy(
     headers: HeaderMap,
     Json(new): Json<ResourcePolicy>,
 ) -> Result<Response, UiError> {
-    Ok(policy(
-        &state,
-        &principal,
-        &project,
-        Some(&package),
-        Some((&headers, &new)),
-    )
-    .await?)
+    Ok(put_policy(&state, &principal, &project, Some(&package), &headers, &new).await?)
 }
 
 #[derive(Clone, Copy)]
@@ -262,22 +255,17 @@ impl Target {
         subject: &Subject,
         project: &ProjectName,
         package: Option<&PackageName>,
-        editing: bool,
     ) -> Result<Self, ApiError> {
         if let Some(package) = package {
             let scope = state.authz.package(subject, project, package).await?;
-            if editing {
-                let _authorized = scope.modify(LockMode::Enforce)?;
-            }
+            let _authorized = scope.modify(LockMode::Enforce)?;
             Ok(Self {
                 project: scope.project().id(),
                 package: Some(scope.id()),
             })
         } else {
             let scope = state.authz.project(subject, project).await?;
-            if editing {
-                let _authorized = scope.modify(LockMode::Enforce)?;
-            }
+            let _authorized = scope.modify(LockMode::Enforce)?;
             Ok(Self {
                 project: scope.id(),
                 package: None,
@@ -285,7 +273,7 @@ impl Target {
         }
     }
 
-    async fn read(self, tx: &mut PgTransaction<'_>) -> Result<Snapshot, ApiError> {
+    async fn read_locked(self, tx: &mut PgTransaction<'_>) -> Result<Snapshot, ApiError> {
         let (project, package) = policies::read_locked(tx, self.project, self.package)
             .await
             .map_err(ApiError::internal)?;
@@ -391,24 +379,90 @@ impl Snapshot {
             permissions,
         })
     }
+
+    async fn respond(
+        self,
+        mut tx: PgTransaction<'_>,
+        version: &str,
+        editor: Option<Editor>,
+    ) -> Result<Response, ApiError> {
+        let document = self.document(&mut tx, editor).await?;
+        tx.commit().await.map_err(ApiError::internal)?;
+        Ok(([(header::ETAG, meta::etag(version))], Json(document)).into_response())
+    }
 }
 
 fn stored_policy(row: Option<&StoredPolicy>) -> Option<&ResourcePolicy> {
     row.map(|r| &r.policy)
 }
 
-async fn policy(
+fn editor(subject: &Subject) -> Editor {
+    if subject.is_admin() {
+        Editor::Admin
+    } else {
+        Editor::Maintainer
+    }
+}
+
+async fn get_policy(
     state: &AppState,
     principal: &Principal,
     project: &ProjectName,
     package: Option<&PackageName>,
-    replacement: Option<(&HeaderMap, &ResourcePolicy)>,
+) -> Result<Response, ApiError> {
+    // Visibility, edit permissions and policy must come from the same snapshot.
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await
+        .map_err(ApiError::internal)?;
+    let subject = match principal {
+        Principal::Anonymous => Subject::public(),
+        Principal::User { user_id, .. } => Subject::for_owner(&mut tx, *user_id).await?,
+    };
+    let scope = subject.project_snapshot(&mut tx, project).await?;
+    let project_id = scope.id();
+    let (package_id, decision) = if let Some(package) = package {
+        let row = PgPackages
+            .get_by_name(&mut tx, project_id, package)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(|| Denial::UnknownPackage {
+                project: project.clone(),
+                package: package.clone(),
+            })?;
+        let scope = scope.package_in(&mut tx, row).await?;
+        (Some(scope.id()), scope.modify(LockMode::Enforce).map(drop))
+    } else {
+        (None, scope.modify(LockMode::Enforce).map(drop))
+    };
+    let (project, package) = policies::read(&mut tx, project_id, package_id)
+        .await
+        .map_err(ApiError::internal)?;
+    let snapshot = Snapshot {
+        target: Target {
+            project: project_id,
+            package: package_id,
+        },
+        project,
+        package,
+    };
+    let version = snapshot.version()?;
+    let editor = decision.ok().map(|()| editor(&subject));
+    snapshot.respond(tx, &version, editor).await
+}
+
+async fn put_policy(
+    state: &AppState,
+    principal: &Principal,
+    project: &ProjectName,
+    package: Option<&PackageName>,
+    headers: &HeaderMap,
+    new: &ResourcePolicy,
 ) -> Result<Response, ApiError> {
     let subject = state.authz.subject_uncached(principal).await?;
-    let target = Target::resolve(state, &subject, project, package, replacement.is_some()).await?;
-    let replacement = replacement
-        .map(|(headers, new)| required_if_match(headers).map(|expected| (expected, new)))
-        .transpose()?;
+    let target = Target::resolve(state, &subject, project, package).await?;
+    let expected = required_if_match(headers)?;
     let mut tx = state.pool.begin().await.map_err(ApiError::internal)?;
     let locked_project =
         PgProjects
@@ -446,50 +500,43 @@ async fn policy(
     } else {
         scope.modify(LockMode::Enforce).map(drop)
     };
-    let editor = match decision {
-        Ok(()) if subject.is_admin() => Some(Editor::Admin),
-        Ok(()) => Some(Editor::Maintainer),
-        Err(denial) if replacement.is_some() => return Err(denial.into()),
-        Err(_) => None,
-    };
-    let mut snapshot = target.read(&mut tx).await?;
+    decision?;
+    let editor = editor(&subject);
+    let mut snapshot = target.read_locked(&mut tx).await?;
     let mut version = snapshot.version()?;
-    if let Some((expected, new)) = replacement {
-        meta::check_match(expected, &version)?;
-        let empty = ResourcePolicy::default();
-        let old = stored_policy(snapshot.local()).unwrap_or(&empty);
-        let editor = editor.ok_or(Denial::Forbidden)?;
-        let denied = snapshot.scope().denied_fields(editor, old, new);
-        if !denied.is_empty() {
-            return Err(ApiError::new(
-                StatusCode::FORBIDDEN,
-                "resource_policy_forbidden",
-                format!("Not allowed to change: {}", denied.join(", ")),
-            ));
-        }
-        if old != new {
-            validate_policy(&mut tx, new).await?;
-            let user_id = subject
-                .user_id()
-                .ok_or_else(ApiError::authentication_required)?;
-            policies::write(&mut tx, target.project, target.package, new, user_id)
-                .await
-                .map_err(|error| match error {
-                    BuildError::InvalidInput => {
-                        invalid_policy("Select only registered capabilities")
-                    }
-                    error => ApiError::internal(error),
-                })?;
-            snapshot = target.read(&mut tx).await?;
-            version = snapshot.version()?;
-        }
+    meta::check_match(expected, &version)?;
+    let empty = ResourcePolicy::default();
+    let old = stored_policy(snapshot.local()).unwrap_or(&empty);
+    let denied = snapshot.scope().denied_fields(editor, old, new);
+    if !denied.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "resource_policy_forbidden",
+            format!("Not allowed to change: {}", denied.join(", ")),
+        ));
     }
-    let document = snapshot.document(&mut tx, editor).await?;
-    tx.commit().await.map_err(ApiError::internal)?;
-    Ok(([(header::ETAG, meta::etag(&version))], Json(document)).into_response())
+    if old != new {
+        validate_policy(&mut tx, old, new).await?;
+        let user_id = subject
+            .user_id()
+            .ok_or_else(ApiError::authentication_required)?;
+        policies::write(&mut tx, target.project, target.package, new, user_id)
+            .await
+            .map_err(|error| match error {
+                BuildError::InvalidInput => invalid_policy("Select only registered capabilities"),
+                error => ApiError::internal(error),
+            })?;
+        snapshot = target.read_locked(&mut tx).await?;
+        version = snapshot.version()?;
+    }
+    snapshot.respond(tx, &version, Some(editor)).await
 }
 
-async fn validate_policy(conn: &mut PgConnection, policy: &ResourcePolicy) -> Result<(), ApiError> {
+async fn validate_policy(
+    conn: &mut PgConnection,
+    old: &ResourcePolicy,
+    policy: &ResourcePolicy,
+) -> Result<(), ApiError> {
     if policy
         .max_jobs
         .is_some_and(|n| i32::try_from(n).is_err() || n == 0)
@@ -513,6 +560,7 @@ async fn validate_policy(conn: &mut PgConnection, policy: &ResourcePolicy) -> Re
         ));
     }
     if let Some(pool) = policy.worker_pool.as_deref()
+        && policy.worker_pool != old.worker_pool
         && (!valid_label(pool)
             || !PgWorkers
                 .list(conn)
