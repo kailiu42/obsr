@@ -62,9 +62,7 @@ def compare(side, directory, raw_report):
     index_signature, (body, contents) = members((directory / INDEX).read_bytes(), 2)
     key_name, signed = signature(index_signature[1], side)
     upstream = side == "upstream"
-    # OBS's bs_mkapkrepo emits the index tar as a continuation; OBSR emits
-    # ordinary tar terminators. Neither changes the list seen by apk.
-    files = tar(contents, {"APKINDEX", "DESCRIPTION"}, continuation=upstream)
+    files = tar(contents, {"APKINDEX", "DESCRIPTION"}, continuation=True)
     require(set(files) <= {"APKINDEX", "DESCRIPTION"} and files.get("APKINDEX") is not None
             and all(data is not None for data in files.values()),
             "unexpected index members")
