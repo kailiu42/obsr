@@ -20,7 +20,7 @@ while [ "$#" -gt 0 ]; do
         --statistics) statistics=yes ;;
         --kill) kill_build=yes ;;
         --sysrq) sysrq=$2; shift ;;
-        */demo.spec|*/_service:replay:APKBUILD) recipe=$1 ;;
+        */demo.spec|*/_service:replay:APKBUILD|*/_service:obsr-*:demo.spec|*/_service:obsr-*:APKBUILD) recipe=$1 ;;
     esac
     shift
 done
@@ -50,7 +50,7 @@ if [ "${OBSR_TEST_OUTSIDE_ENV+x}" ]; then
 fi
 results="$root/.build.packages"
 case "$recipe" in
-    */_service:replay:APKBUILD)
+    */_service:replay:APKBUILD|*/_service:obsr-*:APKBUILD)
         grep -Fqx 'pkgname=obsr-replay-apk' "$recipe"
         test -s "${recipe%/*}/apk-message.txt"
         mkdir -p "$results/APKS"
@@ -83,7 +83,7 @@ done
 [ -d "$control" ]
 printf '%s\n' 'fixture build is complete' >>"$log"
 case "$recipe" in
-    */_service:replay:APKBUILD) exit 1 ;; # This replay only exercises cancellation.
+    */_service:replay:APKBUILD|*/_service:obsr-*:APKBUILD) exit 1 ;; # This replay only exercises cancellation.
 esac
 printf '%s\n' 'fake rpm contents' >"$results/RPMS/x86_64/demo.rpm"
 mkdir "$results/OTHER"

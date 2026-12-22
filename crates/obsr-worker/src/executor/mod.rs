@@ -126,7 +126,7 @@ impl Executor for ObsBuildExecutor {
             .await
             .context("writing project build configuration")?;
         let vm_type = cfg.build.vm_type;
-        fs::create_dir(vm::build_root(root, vm_type))
+        fs::create_dir(vm::build_root(root))
             .await
             .context("creating obs-build root")?;
 
@@ -193,7 +193,7 @@ impl Executor for ObsBuildExecutor {
 
 pub(crate) async fn cleanup(cfg: &WorkerConfig, slot: u32) -> Result<()> {
     let root = cfg.build.root_dir.join(slot.to_string());
-    let mount = vm::build_root(&root, cfg.build.vm_type);
+    let mount = vm::build_root(&root);
     if vm::directory_exists(&root).await? && vm::directory_exists(&mount).await? {
         let podman = if cfg.build.vm_type == VmType::Podman {
             vm::PodmanRecipe::load(&root).await?

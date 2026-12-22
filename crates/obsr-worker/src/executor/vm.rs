@@ -18,39 +18,26 @@ use tokio::io::AsyncReadExt;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum VmType {
-    Chroot,
     Kvm,
     Podman,
-    Qemu,
-    Lxc,
 }
 
 impl VmType {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
-            Self::Chroot => "chroot",
             Self::Kvm => "kvm",
             Self::Podman => "podman",
-            Self::Qemu => "qemu",
-            Self::Lxc => "lxc",
         }
     }
 
     pub(super) fn supports_sysrq(self) -> bool {
-        matches!(self, Self::Kvm | Self::Qemu)
+        self == Self::Kvm
     }
 }
 
-pub(super) fn build_root(root: &Path, vm: VmType) -> PathBuf {
+pub(super) fn build_root(root: &Path) -> PathBuf {
     // --clean is allowed to wipe the build root, not the inputs and control files.
-    if vm == VmType::Lxc {
-        // LXC derives its container name from the basename, not the full path.
-        let mut name = OsString::from(".mount-lxc-");
-        name.push(root.file_name().unwrap_or_default());
-        root.join(name)
-    } else {
-        root.join(".mount")
-    }
+    root.join(".mount")
 }
 
 pub(super) async fn directory_exists(path: &Path) -> Result<bool> {

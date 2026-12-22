@@ -1,6 +1,8 @@
 /usr/bin/build
 --root
 /jobs/0/.mount
+--vm-type
+podman
 --clean
 --changelog
 --baselibs-internal

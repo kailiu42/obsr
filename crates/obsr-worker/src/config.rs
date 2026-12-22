@@ -1,6 +1,7 @@
 //! Worker YAML and startup validation.
 
 use std::{
+    borrow::Cow,
     env,
     fs::{self, File, Metadata},
     io::{self, Read},
@@ -146,7 +147,7 @@ pub(crate) struct Vm {
     pub(crate) memory: u32,
     /// VM disk size in MiB.
     pub(crate) disk: u32,
-    /// VM swap in MiB; the swap image also carries build results for KVM and QEMU.
+    /// VM swap in MiB; the swap image also carries KVM build results.
     pub(crate) swap: u32,
     pub(crate) filesystem: String,
 }
@@ -238,11 +239,22 @@ impl WorkerConfig {
         };
         serde_saphyr::from_str_with_options(text, options).map_err(|error| {
             // The parser's message and source snippet may contain inline credentials.
-            let hint = match &error {
-                serde_saphyr::Error::DuplicateMappingKey { .. } => "duplicate mapping key",
-                serde_saphyr::Error::MultipleDocuments { .. } => "expected one document",
-                serde_saphyr::Error::UnsupportedTag { .. } => "unsupported YAML tag",
-                _ => "check field names, value types, and required settings",
+            let mut cause = error.without_snippet();
+            while let serde_saphyr::Error::AliasError { error, .. } = cause {
+                cause = error.without_snippet();
+            }
+            let hint = match cause {
+                serde_saphyr::Error::DuplicateMappingKey { .. } => {
+                    Cow::Borrowed("duplicate mapping key")
+                }
+                serde_saphyr::Error::MultipleDocuments { .. } => {
+                    Cow::Borrowed("expected one document")
+                }
+                serde_saphyr::Error::UnsupportedTag { .. } => Cow::Borrowed("unsupported YAML tag"),
+                serde_saphyr::Error::SerdeUnknownVariant { expected, .. } => {
+                    Cow::Owned(format!("expected one of: {}", expected.join(", ")))
+                }
+                _ => Cow::Borrowed("check field names, value types, and required settings"),
             };
             match error.location() {
                 Some(pos) => anyhow!(
@@ -332,11 +344,11 @@ impl WorkerConfig {
             self.build.logsizelimit > 0,
             "build.logsizelimit must be positive"
         );
-        if matches!(self.build.vm_type, VmType::Kvm | VmType::Qemu) {
+        if self.build.vm_type == VmType::Kvm {
             let vm = &self.build.vm;
             ensure!(
                 vm.memory > 0 && vm.disk > 0 && vm.swap > 0,
-                "build.vm memory, disk, and swap must be positive for a disk VM"
+                "build.vm memory, disk, and swap must be positive for KVM"
             );
             ensure!(
                 vm.filesystem
@@ -643,7 +655,7 @@ worker: {id: worker-1, pool: default, hostarch: x86_64, shutdown_grace: '1m 250m
 gateway: {url: 'https://gateway.example'}
 oidc: {issuer: 'https://idp.example/realms/obsr', client_id: worker, client_secret_file: /secret}
 storage: {trusted_origins: ['https://storage.example']}
-build: {obs_build: /usr/bin/build, root_dir: /var/lib/obsr-worker/roots, vm_type: chroot}
+build: {obs_build: /usr/bin/build, root_dir: /var/lib/obsr-worker/roots, vm_type: podman}
 cache: {dir: /var/cache/obsr-worker}
 "#;
 
@@ -671,13 +683,52 @@ cache: {dir: /var/cache/obsr-worker}
 
     #[test]
     fn unknown_fields_and_duplicate_keys_are_rejected_without_echoing_input() {
-        for invalid in [
-            "id: worker-1, id: second",
+        let duplicate = YAML.replace("id: worker-1", "id: worker-1, id: second");
+        let error = WorkerConfig::parse(&duplicate).unwrap_err();
+        assert!(
+            error.to_string().contains("duplicate mapping key"),
+            "{error}"
+        );
+
+        let unknown = YAML.replace(
+            "id: worker-1",
             "id: worker-1, client_secret: RECOGNIZABLE_SECRET",
-        ] {
-            let error = WorkerConfig::parse(&YAML.replace("id: worker-1", invalid)).unwrap_err();
-            assert!(!format!("{error:#}").contains("RECOGNIZABLE_SECRET"));
+        );
+        let error = WorkerConfig::parse(&unknown).unwrap_err();
+        assert!(!format!("{error:#}").contains("RECOGNIZABLE_SECRET"));
+    }
+
+    #[test]
+    fn startup_rejects_unsupported_backends_without_echoing_the_value() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("worker.yaml");
+        for unsupported in ["chroot", "lxc", "qemu", "RECOGNIZABLE_SECRET"] {
+            fs::write(
+                &path,
+                YAML.replace("vm_type: podman", &format!("vm_type: {unsupported}")),
+            )?;
+            let error = format!("{:#}", WorkerConfig::load(&path).unwrap_err());
+            assert!(error.contains("at line 6, column "), "{error}");
+            assert!(error.contains("expected one of: kvm, podman"), "{error}");
+            assert!(!error.contains(unsupported), "{error}");
         }
+
+        let aliased = YAML
+            .replace("pool: default", "pool: &backend chroot")
+            .replace("vm_type: podman", "vm_type: *backend");
+        fs::write(&path, aliased)?;
+        let error = format!("{:#}", WorkerConfig::load(&path).unwrap_err());
+        assert!(error.contains("expected one of: kvm, podman"), "{error}");
+        assert!(!error.contains("chroot"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn supported_backends_parse() -> Result<()> {
+        assert_eq!(WorkerConfig::parse(YAML)?.build.vm_type, VmType::Podman);
+        let kvm = YAML.replace("vm_type: podman", "vm_type: kvm");
+        assert_eq!(WorkerConfig::parse(&kvm)?.build.vm_type, VmType::Kvm);
+        Ok(())
     }
 
     #[test]
