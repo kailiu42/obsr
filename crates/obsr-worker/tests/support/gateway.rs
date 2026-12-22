@@ -162,7 +162,7 @@ pub(crate) struct Published {
 
 #[derive(Debug)]
 enum Observation {
-    Commit(Published),
+    Commit(Box<Published>),
     Finished(u64),
 }
 
@@ -269,7 +269,7 @@ impl GatewayServer {
             match entry {
                 Observation::Commit(commit) if commit.request.job_id == job => {
                     assert!(!reported, "job {job} committed after JobFinished");
-                    calls.push(commit);
+                    calls.push(commit.as_ref());
                 }
                 Observation::Finished(id) if *id == job => {
                     assert!(!reported, "job {job} reported JobFinished again");
@@ -474,11 +474,13 @@ impl WorkerGateway for Gateway {
         let mismatched = self.store.mismatched(&request);
         let reply = {
             let mut journal = self.journal.lock().expect("gateway journal");
-            journal.sequence.push(Observation::Commit(Published {
-                request,
-                access_generation,
-                capability_generation,
-            }));
+            journal
+                .sequence
+                .push(Observation::Commit(Box::new(Published {
+                    request,
+                    access_generation,
+                    capability_generation,
+                })));
             journal.commits.pop_front()
         };
         let status = match reply {

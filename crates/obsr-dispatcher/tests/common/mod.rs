@@ -198,7 +198,10 @@ pub async fn reply(worker: &mut FakeWorker) -> Reply {
 
 pub async fn assign(worker: &mut FakeWorker) -> AssignJob {
     worker
-        .send(WorkerMessage::Ready(Ready { free_slots: 1 }))
+        .send(WorkerMessage::Ready(Ready {
+            free_slots: 1,
+            free: None,
+        }))
         .await
         .expect("send Ready");
     assigned(worker).await
@@ -237,6 +240,7 @@ pub fn failed_result(assignment: &AssignJob) -> CommitResultRequest {
         lease_id: assignment.lease_id,
         outcome: JobOutcome::Failed as i32,
         files: Vec::new(),
+        telemetry: None,
     }
 }
 

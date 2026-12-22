@@ -114,6 +114,7 @@ pub(crate) async fn commit(
                     lease_id,
                     outcome: outcome.into(),
                     files: files.to_vec(),
+                    telemetry: None,
                 })
             },
             |mut client, req| async move { client.commit_result(req).await },

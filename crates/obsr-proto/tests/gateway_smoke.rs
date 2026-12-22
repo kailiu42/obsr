@@ -6,9 +6,10 @@ use std::time::Duration;
 use obsr_proto::worker::v1::worker_gateway_client::WorkerGatewayClient;
 use obsr_proto::worker::v1::worker_gateway_server::{WorkerGateway, WorkerGatewayServer};
 use obsr_proto::worker::v1::{
-    BeginUploadRequest, BeginUploadResponse, CommitResultRequest, CommitResultResponse, Hello,
-    ResolveInputsRequest, ResolveInputsResponse, SessionRequest, SessionResponse, SourceInput,
-    StreamLogRequest, StreamLogResponse, Welcome, session_request, session_response,
+    BeginUploadRequest, BeginUploadResponse, CommitResultRequest, CommitResultResponse,
+    ExecutionClass, Hello, ResolveInputsRequest, ResolveInputsResponse, ResourceVector,
+    SessionRequest, SessionResponse, SourceInput, StreamLogRequest, StreamLogResponse, Welcome,
+    session_request, session_response,
 };
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -122,6 +123,13 @@ async fn exercise_gateway(address: SocketAddr) -> Result<(), Box<dyn Error>> {
             worker_id: "smoke-worker".into(),
             protocol_revision: 1,
             slots: 1,
+            capacity: Some(ResourceVector {
+                cpu_millis: 1_000,
+                memory_bytes: 1 << 30,
+                disk_bytes: 10 << 30,
+            }),
+            execution_class: ExecutionClass::Container as i32,
+            capabilities: vec!["network".into()],
             ..Default::default()
         })),
     })

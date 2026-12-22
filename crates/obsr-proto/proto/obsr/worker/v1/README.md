@@ -44,6 +44,7 @@ and dependency lists can make an assignment several MiB.
    worker and pool, advertises host/build architectures, hardware (CPU flags,
    processors, jobs, memory/swap/disk in bytes, native-only), sandbox, host
    labels, Linux version/flavor, worker version, revision, and slot count.
+   Revision 2 workers also advertise capacity, execution class and capabilities.
    `git_commit` and `crates` are optional build information for diagnostics,
    not inputs to matching or leasing. When reconnecting, the worker lists
    outstanding `(job_id, attempt, lease_id)` tuples in
@@ -56,13 +57,15 @@ and dependency lists can make an assignment several MiB.
    `UpgradeRequired` gives a minimum worker version and reason if an upgrade
    is required.
 2. **Advertise capacity.** An active worker sends `Ready` with its free slots;
-   the dispatcher assigns work in response to available capacity. `Heartbeat`
+   at revision 2 it can also report its free resources. The dispatcher assigns
+   work in response to available capacity. `Heartbeat`
    reports each slot as idle or busy and identifies its job and attempt if
    busy. Heartbeats are liveness reports, not completion or lease authority.
 3. **Assign and start.** `AssignJob` carries the job ID, attempt, lease ID and
    expiry, job name, buildinfo, and capability token. `buildinfo` is bytes of
    OBS-compatible `<buildinfo>` XML, including expanded project configuration;
-   the worker parses it using the `obsr-model` DTO. `JobStarted` reports the
+   the worker parses it using the `obsr-model` DTO. At revision 2 the assignment
+   can also carry a resource grant. `JobStarted` reports the
    slot selected for that assignment. The job ID is a nonzero `uint64`; the
    `uint32` attempt starts at 1. Lease IDs are `uint64` generation identifiers:
    the dispatcher issues a new generation on initial assignment and when
@@ -78,6 +81,8 @@ and dependency lists can make an assignment several MiB.
 5. **Finish.** Stage output files and call `CommitResult`; it is authoritative
    for result submission. `JobFinished` reports the outcome and whether it
    was committed, and releases the slot. It does not commit a result.
+   At revision 2, an assignment rejected before `JobStarted` ends with
+   `RejectJob` instead of `JobFinished`, without a `CommitResult` call.
 
 Session reports apply only to the sending session's current assignments.
 PostgreSQL is the authority for current attempts and lease generations;
@@ -98,6 +103,39 @@ The result outcomes mirror OBS `putjob`: `SUCCEEDED`, `FAILED`, `UNCHANGED`
 (the build output did not change), `BADHOST`, and `GENBUILDREQS` (generated
 build requirements changed).
 
+## Revision 2: resource grants
+
+`Hello.capacity` and `Ready.free` report the maximum grant the worker can
+accept after subtracting its reserves and the next build's executor overhead.
+CPU uses millicores; memory and disk use bytes. Omitted `free` means unknown;
+an explicitly present all-zero vector means exhausted. `free_slots` still
+limits concurrent builds. Unknown or `UNSPECIFIED` execution classes do not
+satisfy VM or KVM isolation.
+
+`AssignJob.grant` sets the charged resources, build parallelism (`jobs`, or
+`-j`) and CPU burst limit. Charged memory and disk are build-usable limits and
+exclude executor overhead. An omitted grant uses the worker's static local
+specification. A present grant with no `charged` vector or any zero numeric
+field is invalid.
+
+Only send `RejectJob` before `JobStarted`. It distinguishes temporarily
+insufficient resources, a grant that exceeds worker capacity, and an invalid
+grant. Ignore a rejection whose `lease_id` does not match the current
+assignment.
+
+Revision 2 workers send the new `Hello` fields before negotiation. Send
+`Ready.free`, `AssignJob.grant`, `CommitResultRequest.telemetry` and
+`RejectJob` only after negotiating at least `obsr_proto::RESOURCE_PROTOCOL_REVISION`.
+In particular, a revision 1 dispatcher disconnects a worker that sends
+`RejectJob`. Revision 1 workers continue to use their slots and static sizing.
+
+Every numeric measurement in `ResourceTelemetry` is optional: absence means
+unknown, not zero. Log signals are weak evidence, since build output can
+spoof them. Convert evidence to UTF-8 lossily, remove NULs and truncate on a
+character boundary to `obsr_proto::MAX_EVIDENCE_BYTES` (4 KiB). Receivers must
+validate lengths and ranges themselves, must not log raw evidence and must
+not use telemetry for authorization.
+
 ## Job RPCs
 
 | RPC | Semantics |
@@ -105,7 +143,7 @@ build requirements changed).
 | `StreamLog` | Separate client stream of `(job_id, attempt, offset, data)` chunks for one attempt. Offsets count bytes. Deduplicate retried bytes by offset and return `received_offset`, the next byte position accepted for resume. The log uploaded with the result, not this live stream, is the archive. |
 | `ResolveInputs` | Returns one entry per source file (name, MD5, SHA-256, size, URL) and per dependency binary (project, repository, arch, package, name, filename, header MD5, SHA-256, size, URL). The worker caches by SHA-256. Storage URL layouts are opaque to the worker. |
 | `BeginUpload` | Returns the attempt's staging URL, `max_chunk_bytes`, and `expires_at`. Retries for the same attempt return the same staging location. |
-| `CommitResult` | Submits the job, attempt, lease, outcome, and manifest entries with name, size, SHA-256, and MD5. Repostore checks the staged bytes against the manifest before acceptance. The operation is idempotent by `(job_id, attempt)`. |
+| `CommitResult` | Submits the job, attempt, lease, outcome, and manifest entries with name, size, SHA-256, and MD5. At revision 2 it can also carry resource telemetry. Repostore checks the staged bytes against the manifest before acceptance. The operation is idempotent by `(job_id, attempt)`. |
 
 On commit, `ACCEPTED` means the result was accepted, `ALREADY_COMMITTED`
 means it had already been accepted (not replaced), and `MISMATCH` identifies

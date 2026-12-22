@@ -208,7 +208,10 @@ async fn resolve_fixture(
         Some(session_response::Message::Welcome(_))
     ));
     worker
-        .send(session_request::Message::Ready(Ready { free_slots: 1 }))
+        .send(session_request::Message::Ready(Ready {
+            free_slots: 1,
+            free: None,
+        }))
         .await?;
     let Some(session_response::Message::AssignJob(assigned)) =
         timeout(Duration::from_secs(5), worker.recv()).await??
