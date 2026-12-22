@@ -108,3 +108,40 @@ fn negative_relation_id_is_rejected() -> Result<(), Error> {
     assert_eq!(pool.repos().collect::<Vec<_>>(), [valid]);
     Ok(())
 }
+
+#[test]
+#[cfg_attr(miri, ignore = "calls native libsolv")]
+fn string_prefix_is_bounded_by_the_previous_string() -> Result<(), Error> {
+    // Fuzzer reproducer, still open in libsolv 0.7.42: expanding a prefix longer than
+    // the previous string made memcpy's source and destination overlap.
+    let solv = |prefix: u8| {
+        // Strings "", "ab", and `prefix` bytes of "ab" followed by "c".
+        let strings = [0, 0, 0, b'a', b'b', 0, prefix, b'c', 0];
+        let mut data = Vec::from(*b"SOLV");
+        // Version; ids, rels, dirs, solvables, keys and schemata; prefix-pool flag;
+        // expanded string space size; prefix-compressed size.
+        let expanded = 1 + 3 + u32::from(prefix) + 2;
+        for word in [8u32, 4, 0, 0, 0, 1, 1, 4, expanded, strings.len() as u32] {
+            data.extend_from_slice(&word.to_be_bytes());
+        }
+        data.extend_from_slice(&strings);
+        // Schema data size, maximum entry size, data size, and main schema 0.
+        data.extend_from_slice(&[0, 1, 1, 0]);
+        data
+    };
+    let mut pool = Pool::new();
+    for prefix in [3, 0xff] {
+        let result = pool.load_repo("overlap", &solv(prefix));
+        assert!(
+            matches!(&result, Err(Error::Native { message, .. }) if message.contains("prefix")),
+            "{result:?}"
+        );
+    }
+    let mut truncated = solv(2);
+    truncated.truncate(50);
+    assert!(pool.load_repo("truncated", &truncated).is_err());
+    assert_eq!(pool.repos().count(), 0);
+
+    pool.load_repo("whole-string", &solv(2))?;
+    Ok(())
+}

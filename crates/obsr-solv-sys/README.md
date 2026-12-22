@@ -80,6 +80,7 @@ for the vendored 0.7.42:
 | zero keys: the same unbounded `read_id`; writing the repository back overflows `repowriter_write`'s keymap | open in libsolv; rejected by the header check |
 | header counts far above the input size: multi-GiB up-front allocation, then `abort()` | open in libsolv; rejected by the header check |
 | negative relation ids from `read_rel_id` pass the bounds check in `repo_integrate_rels_block` (`idmap[-1]`) | fixed in 0.7.42 (`a54f5b1`) |
+| a shared string prefix longer than the previous string: overlapping `memcpy` while expanding strings | open in libsolv; rejected by a prefix check in `native.c` |
 | schema data size far above the input size: up to 8 GiB reserved up front | **open** |
 | compressed vertical pages: `unchecked_decompress_buf` reads out of bounds | **open** |
 | corrupt nested arrays: out-of-bounds read in `repo_add_solv`, out-of-bounds write in `repowriter_write` when written back | **open** |

@@ -169,6 +169,30 @@ obsr_be32(const unsigned char *p)
   return (unsigned int)p[0] << 24 | (unsigned int)p[1] << 16 | (unsigned int)p[2] << 8 | p[3];
 }
 
+/* Reject shared string prefixes longer than the previous string. Each entry is a
+ * prefix length byte and a NUL-terminated suffix. libsolv 0.7.42 copies the prefix
+ * with memcpy without this check, so its source and destination overlap (found by
+ * fuzzing repo_add_solv). Its writer never emits such a prefix. Missing entries are
+ * left to libsolv, which pads the buffer and reports them. */
+static int
+obsr_check_solv_prefixes(Repo *repo, const unsigned char *p, size_t len, unsigned int numid)
+{
+  const unsigned char *end = p + len, *nul;
+  size_t previous = 0;
+  unsigned int i;
+  for (i = 1; i < numid && p < end; i++)
+    {
+      size_t same = *p++;
+      if (same > previous)
+        return pool_error(repo->pool, OBSR_SOLV_ERROR_CORRUPT, "SOLV string prefix exceeds previous string");
+      if (!(nul = memchr(p, 0, end - p)))
+        break;
+      previous = same + (nul - p);
+      p = nul + 1;
+    }
+  return 0;
+}
+
 /* Reject .solv headers that libsolv 0.7.42 would act on before noticing they are
  * inconsistent with the stream (both found by fuzzing repo_add_solv):
  * - zero ids, keys or schemata: libsolv uses these counts as read_id() bounds, where
@@ -182,7 +206,8 @@ obsr_be32(const unsigned char *p)
  *   string, relation, dir, solvable, key and schema takes at least one byte, and a
  *   prefix-compressed string expands by at most 255 bytes.
  * The header is big-endian u32: magic, version, ids, rels, dirs, solvables, keys,
- * schemata, flags, [userdata length + bytes], string space size.
+ * schemata, flags, [userdata length + bytes], string space size,
+ * [prefix-compressed size + bytes].
  * Non-SOLV input is left to libsolv's own magic check. */
 static int
 obsr_check_solv_header(Repo *repo, const unsigned char *buf, size_t len)
@@ -210,6 +235,18 @@ obsr_check_solv_header(Repo *repo, const unsigned char *buf, size_t len)
     }
   if (obsr_be32(buf + off) / 256 > len)
     return pool_error(repo->pool, OBSR_SOLV_ERROR_CORRUPT, "SOLV string space exceeds input size");
+  if (obsr_be32(buf + 32) & SOLV_FLAG_PREFIX_POOL)
+    {
+      size_t size;
+      off += 4;
+      if (len < off + 4)
+        return pool_error(repo->pool, OBSR_SOLV_ERROR_EOF, "truncated SOLV header");
+      size = obsr_be32(buf + off);
+      off += 4;
+      if (size > len - off)
+        return pool_error(repo->pool, OBSR_SOLV_ERROR_EOF, "SOLV string data exceeds input size");
+      return obsr_check_solv_prefixes(repo, buf + off, size, obsr_be32(buf + 8));
+    }
   return 0;
 }
 
