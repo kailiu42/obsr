@@ -181,6 +181,10 @@ allowed-closure = ["obsr-model", "obsr-proto", "obsr-storage-client", "obsr-tele
 domain = "obsr-worker"
 allowed-dependencies = []
 
+[crates.obsr-kube]
+domain = "obsr-worker"
+allowed-dependencies = []
+
 [crates.obsr-service-runner]
 domain = "obsr-worker"
 allowed-dependencies = [
@@ -188,6 +192,7 @@ allowed-dependencies = [
     "obsr-config",
     "obsr-db",
     "obsr-egress",
+    "obsr-kube",
     "obsr-telemetry",
     "obsr-storage-client",
 ]

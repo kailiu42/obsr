@@ -22,6 +22,7 @@ obsr-db = { path = "crates/obsr-db" }
 obsr-dispatcher = { path = "crates/obsr-dispatcher" }
 obsr-egress = { path = "crates/obsr-egress" }
 obsr-filestore = { path = "crates/obsr-filestore" }
+obsr-kube = { path = "crates/obsr-kube" }
 obsr-model = { path = "crates/obsr-model" }
 obsr-oidc = { path = "crates/obsr-oidc" }
 obsr-osc = { path = "crates/obsr-osc" }

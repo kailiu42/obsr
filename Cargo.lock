@@ -4054,6 +4054,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "obsr-kube"
+version = "0.1.0"
+dependencies = [
+ "rcgen",
+ "reqwest",
+ "rustls",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "url",
+]
+
+[[package]]
 name = "obsr-model"
 version = "0.1.0"
 dependencies = [
@@ -4284,6 +4298,7 @@ dependencies = [
  "obsr-config",
  "obsr-db",
  "obsr-egress",
+ "obsr-kube",
  "obsr-model",
  "obsr-storage-client",
  "obsr-telemetry",
