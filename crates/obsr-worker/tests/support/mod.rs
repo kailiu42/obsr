@@ -337,6 +337,7 @@ fn assignment(job: u64, lease: u64, lease_ttl: u64, buildinfo: String) -> Assign
         job_name: format!("fixture-{job}"),
         buildinfo: buildinfo.into_bytes(),
         capability_token: capability(job, lease),
+        grant: None,
     }
 }
 

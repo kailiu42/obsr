@@ -2,9 +2,10 @@ use std::fmt::Debug;
 
 use obsr_proto::worker::v1::{
     AssignJob, BeginUploadRequest, BeginUploadResponse, BinaryInput, CancelJob, CancelMode,
-    CommitResultRequest, CommitResultResponse, CommitResultStatus, CrateVersion, Drain, Hardware,
-    Heartbeat, Hello, JobFinished, JobOutcome, JobStarted, LeaseRenewed, Linux, Ready,
-    ResolveInputsRequest, ResolveInputsResponse, ResultFile, ResumeJob, SessionRequest,
+    CommitResultRequest, CommitResultResponse, CommitResultStatus, CrateVersion, Drain,
+    ExecutionClass, Hardware, Heartbeat, Hello, JobFinished, JobOutcome, JobStarted, LeaseRenewed,
+    Linux, LogSignal, Ready, RejectJob, RejectReason, ResolveInputsRequest, ResolveInputsResponse,
+    ResourceGrant, ResourceTelemetry, ResourceVector, ResultFile, ResumeJob, SessionRequest,
     SessionResponse, SlotState, SlotStatus, SourceInput, StreamLogRequest, StreamLogResponse,
     Sysrq, UpgradeRequired, Welcome, session_request::Message as RequestMessage,
     session_response::Message as ResponseMessage,
@@ -24,6 +25,52 @@ fn round_trip<T: Debug + Default + Message + PartialEq>(value: T) {
     let bytes = value.encode_to_vec();
     let decoded = T::decode(bytes.as_slice()).expect("decode the encoded fixture");
     assert_eq!(decoded, value);
+}
+
+fn assert_additive_wire_fields<T, Legacy>(value: &T, legacy_bytes: &[u8], added_fields: &[u8])
+where
+    T: Debug + Default + Message + PartialEq,
+    Legacy: Debug + Default + Message + PartialEq,
+{
+    // Decode the literal tags independently of the current encoder's field order.
+    let extended = [legacy_bytes, added_fields].concat();
+    assert_eq!(
+        &T::decode(extended.as_slice()).expect("decode the extended wire fixture"),
+        value
+    );
+
+    let encoded = value.encode_to_vec();
+    assert_eq!(
+        Legacy::decode(encoded.as_slice()).expect("legacy reader skips the new fields"),
+        Legacy::decode(legacy_bytes).expect("legacy reader accepts the original fixture")
+    );
+}
+
+fn telemetry_fixture() -> ResourceTelemetry {
+    ResourceTelemetry {
+        setup_wall_ms: Some(1),
+        setup_cpu_ms: Some(2),
+        main_wall_ms: Some(3),
+        main_cpu_ms: Some(4),
+        post_wall_ms: Some(5),
+        post_cpu_ms: Some(6),
+        working_set_peak_bytes: Some(7),
+        memory_peak_bytes: Some(8),
+        disk_peak_bytes: Some(9),
+        oom_kills: Some(10),
+        disk_evictions: Some(11),
+        cpu_pressure_us: Some(12),
+        memory_pressure_us: Some(13),
+        io_pressure_us: Some(14),
+        sample_interval_ms: Some(15),
+        sample_count: Some(16),
+        log_signals: vec![
+            LogSignal::KernelOom as i32,
+            LogSignal::NoSpace as i32,
+            LogSignal::ParallelRace as i32,
+        ],
+        evidence: "oom".into(),
+    }
 }
 
 #[test]
@@ -68,6 +115,13 @@ fn worker_session_messages_round_trip() {
                     version: "1.2.3".into(),
                 },
             ],
+            capacity: Some(ResourceVector {
+                cpu_millis: 12_000,
+                memory_bytes: 16 << 30,
+                disk_bytes: 100 << 30,
+            }),
+            execution_class: ExecutionClass::Kvm as i32,
+            capabilities: vec!["network".into(), "nested-virt".into()],
         }),
         RequestMessage::Heartbeat(Heartbeat {
             slots: vec![
@@ -85,7 +139,14 @@ fn worker_session_messages_round_trip() {
                 },
             ],
         }),
-        RequestMessage::Ready(Ready { free_slots: 1 }),
+        RequestMessage::Ready(Ready {
+            free_slots: 1,
+            free: Some(ResourceVector {
+                cpu_millis: 6_000,
+                memory_bytes: 8 << 30,
+                disk_bytes: 50 << 30,
+            }),
+        }),
         RequestMessage::JobStarted(JobStarted {
             job_id: JOB_ID,
             attempt: ATTEMPT,
@@ -96,6 +157,12 @@ fn worker_session_messages_round_trip() {
             attempt: ATTEMPT,
             outcome: JobOutcome::Succeeded as i32,
             committed: true,
+        }),
+        RequestMessage::RejectJob(RejectJob {
+            job_id: JOB_ID,
+            attempt: ATTEMPT,
+            lease_id: LEASE_ID,
+            reason: RejectReason::InsufficientResources as i32,
         }),
     ] {
         round_trip(SessionRequest {
@@ -128,6 +195,114 @@ fn hello_build_metadata_preserves_v1_wire_tags() {
 }
 
 #[test]
+fn hello_capacity_fields_preserve_v1_wire_compatibility() {
+    let legacy = b"\x0a\x01w\x12\x01p\x1a\x03x86\x22\x03x86\x22\x03arm\
+                   \x2a\x11\x0a\x03avx\x10\x08\x18\x04\x20\x10\x28\x20\x30\x40\x38\x01\
+                   \x32\x03kvm\x3a\x03ssd\x42\x06\x0a\x01v\x12\x01f\
+                   \x4a\x051.2.3\x50\x01\x58\x02\x62\x06\x08\x13\x10\x02\x18\x14\
+                   \x6a\x0c012345abcdef\x72\x06\x0a\x01n\x12\x01v";
+    let mut hello = Hello {
+        worker_id: "w".into(),
+        pool: "p".into(),
+        hostarch: "x86".into(),
+        buildarch: vec!["x86".into(), "arm".into()],
+        hardware: Some(Hardware {
+            cpu_flags: vec!["avx".into()],
+            processors: 8,
+            jobs: 4,
+            memory: 16,
+            swap: 32,
+            disk: 64,
+            nativeonly: true,
+        }),
+        sandbox: "kvm".into(),
+        hostlabels: vec!["ssd".into()],
+        linux: Some(Linux {
+            version: "v".into(),
+            flavor: "f".into(),
+        }),
+        worker_version: "1.2.3".into(),
+        protocol_revision: 1,
+        slots: 2,
+        resume: vec![ResumeJob {
+            job_id: 19,
+            attempt: 2,
+            lease_id: 20,
+        }],
+        git_commit: "012345abcdef".into(),
+        crates: vec![CrateVersion {
+            name: "n".into(),
+            version: "v".into(),
+        }],
+        capacity: None,
+        execution_class: ExecutionClass::Unspecified as i32,
+        capabilities: Vec::new(),
+    };
+    assert_eq!(
+        Hello::decode(&legacy[..]).expect("decode legacy Hello"),
+        hello
+    );
+
+    hello.capacity = Some(ResourceVector {
+        cpu_millis: 1,
+        memory_bytes: 2,
+        disk_bytes: 3,
+    });
+    hello.execution_class = ExecutionClass::Kvm as i32;
+    hello.capabilities = vec!["foo".into(), "bar".into()];
+    assert_additive_wire_fields::<_, legacy::Hello>(
+        &hello,
+        legacy,
+        b"\x7a\x06\x08\x01\x10\x02\x18\x03\x80\x01\x01\x8a\x01\x03foo\x8a\x01\x03bar",
+    );
+}
+
+#[test]
+fn ready_free_field_preserves_v1_wire_compatibility() {
+    let legacy = b"\x08\x02";
+    let mut ready = Ready {
+        free_slots: 2,
+        free: None,
+    };
+    assert_eq!(
+        Ready::decode(&legacy[..]).expect("decode legacy Ready"),
+        ready
+    );
+
+    ready.free = Some(ResourceVector {
+        cpu_millis: 4,
+        memory_bytes: 5,
+        disk_bytes: 6,
+    });
+    assert_additive_wire_fields::<_, legacy::Ready>(
+        &ready,
+        legacy,
+        b"\x12\x06\x08\x04\x10\x05\x18\x06",
+    );
+}
+
+#[test]
+fn reject_job_wire_branch_is_unknown_to_legacy_readers() {
+    let bytes = b"\x32\x08\x08\x13\x10\x02\x18\x14\x20\x03";
+    let request = SessionRequest {
+        message: Some(RequestMessage::RejectJob(RejectJob {
+            job_id: 19,
+            attempt: 2,
+            lease_id: 20,
+            reason: RejectReason::InvalidGrant as i32,
+        })),
+    };
+    assert_eq!(
+        SessionRequest::decode(&bytes[..]).expect("decode the RejectJob wire fixture"),
+        request
+    );
+    let encoded = request.encode_to_vec();
+    let legacy = legacy::SessionRequest::decode(encoded.as_slice())
+        .expect("legacy reader skips the RejectJob branch");
+    assert_eq!(legacy.message, None);
+}
+
+#[test]
 fn gateway_session_messages_round_trip() {
     for message in [
         ResponseMessage::Welcome(Welcome {
@@ -143,6 +318,15 @@ fn gateway_session_messages_round_trip() {
             job_name: "project::package".into(),
             buildinfo: b"<buildinfo/>".to_vec(),
             capability_token: ASSIGN_BEARER.into(),
+            grant: Some(ResourceGrant {
+                charged: Some(ResourceVector {
+                    cpu_millis: 4_000,
+                    memory_bytes: 6 << 30,
+                    disk_bytes: 25 << 30,
+                }),
+                jobs: 4,
+                cpu_limit_millis: 6_000,
+            }),
         }),
         ResponseMessage::LeaseRenewed(LeaseRenewed {
             job_id: JOB_ID,
@@ -173,6 +357,40 @@ fn gateway_session_messages_round_trip() {
             message: Some(message),
         });
     }
+}
+
+#[test]
+fn assign_job_grant_preserves_v1_wire_compatibility() {
+    let legacy = b"\x08\x13\x10\x02\x18\x14\x20\x15\x2a\x01j\x32\x03<b>\x3a\x01t";
+    let mut assignment = AssignJob {
+        job_id: 19,
+        attempt: 2,
+        lease_id: 20,
+        lease_expires_at: 21,
+        job_name: "j".into(),
+        buildinfo: b"<b>".to_vec(),
+        capability_token: "t".into(),
+        grant: None,
+    };
+    assert_eq!(
+        AssignJob::decode(&legacy[..]).expect("decode legacy AssignJob"),
+        assignment
+    );
+
+    assignment.grant = Some(ResourceGrant {
+        charged: Some(ResourceVector {
+            cpu_millis: 7,
+            memory_bytes: 8,
+            disk_bytes: 9,
+        }),
+        jobs: 2,
+        cpu_limit_millis: 10,
+    });
+    assert_additive_wire_fields::<_, legacy::AssignJob>(
+        &assignment,
+        legacy,
+        b"\x42\x0c\x0a\x06\x08\x07\x10\x08\x18\x09\x10\x02\x18\x0a",
+    );
 }
 
 #[test]
@@ -243,11 +461,109 @@ fn commit_result_messages_round_trip() {
             sha256: SHA256.into(),
             md5: MD5.into(),
         }],
+        telemetry: Some(telemetry_fixture()),
     });
     round_trip(CommitResultResponse {
         status: CommitResultStatus::Mismatch as i32,
         mismatched: vec!["logs/build.log".into()],
     });
+}
+
+#[test]
+fn commit_result_telemetry_preserves_v1_wire_compatibility() {
+    let legacy = b"\x08\x13\x10\x02\x18\x14\x20\x02\
+                   \x2a\x0b\x0a\x01f\x10\x05\x1a\x01s\x22\x01m";
+    let mut request = CommitResultRequest {
+        job_id: 19,
+        attempt: 2,
+        lease_id: 20,
+        outcome: JobOutcome::Failed as i32,
+        files: vec![ResultFile {
+            name: "f".into(),
+            size: 5,
+            sha256: "s".into(),
+            md5: "m".into(),
+        }],
+        telemetry: None,
+    };
+    assert_eq!(
+        CommitResultRequest::decode(&legacy[..]).expect("decode legacy CommitResultRequest"),
+        request
+    );
+
+    request.telemetry = Some(telemetry_fixture());
+    assert_additive_wire_fields::<_, legacy::CommitResultRequest>(
+        &request,
+        legacy,
+        b"\x32\x2d\x08\x01\x10\x02\x18\x03\x20\x04\x28\x05\x30\x06\x38\x07\x40\x08\
+          \x48\x09\x50\x0a\x58\x0b\x60\x0c\x68\x0d\x70\x0e\x78\x0f\x80\x01\x10\
+          \x8a\x01\x03\x01\x02\x03\x92\x01\x03oom",
+    );
+}
+
+#[test]
+fn resource_telemetry_distinguishes_absent_measurements_from_zero() {
+    let absent = ResourceTelemetry {
+        setup_wall_ms: None,
+        setup_cpu_ms: None,
+        main_wall_ms: None,
+        main_cpu_ms: None,
+        post_wall_ms: None,
+        post_cpu_ms: None,
+        working_set_peak_bytes: None,
+        memory_peak_bytes: None,
+        disk_peak_bytes: None,
+        oom_kills: None,
+        disk_evictions: None,
+        cpu_pressure_us: None,
+        memory_pressure_us: None,
+        io_pressure_us: None,
+        sample_interval_ms: None,
+        sample_count: None,
+        log_signals: Vec::new(),
+        evidence: String::new(),
+    };
+    assert_eq!(
+        ResourceTelemetry::decode(&[][..]).expect("decode unreported measurements"),
+        absent
+    );
+    assert!(absent.encode_to_vec().is_empty());
+
+    round_trip(ResourceTelemetry {
+        setup_wall_ms: Some(0),
+        setup_cpu_ms: Some(0),
+        main_wall_ms: Some(0),
+        main_cpu_ms: Some(0),
+        post_wall_ms: Some(0),
+        post_cpu_ms: Some(0),
+        working_set_peak_bytes: Some(0),
+        memory_peak_bytes: Some(0),
+        disk_peak_bytes: Some(0),
+        oom_kills: Some(0),
+        disk_evictions: Some(0),
+        cpu_pressure_us: Some(0),
+        memory_pressure_us: Some(0),
+        io_pressure_us: Some(0),
+        sample_interval_ms: Some(0),
+        sample_count: Some(0),
+        ..absent
+    });
+}
+
+#[test]
+fn ready_distinguishes_absent_free_resources_from_zero() {
+    let absent = Ready {
+        free_slots: 1,
+        free: None,
+    };
+    let zero = Ready {
+        free_slots: 1,
+        free: Some(ResourceVector::default()),
+    };
+    assert_eq!(absent.encode_to_vec(), [0x08, 0x01]);
+    assert_eq!(zero.encode_to_vec(), [0x08, 0x01, 0x12, 0x00]);
+    round_trip(absent);
+    round_trip(zero);
 }
 
 #[test]
@@ -285,6 +601,59 @@ fn unknown_enum_is_unspecified_to_typed_consumers() {
 }
 
 #[test]
+fn resource_enum_discriminants_match_v1() {
+    assert_eq!(
+        [
+            ExecutionClass::Unspecified,
+            ExecutionClass::Kvm,
+            ExecutionClass::Container,
+            ExecutionClass::Kata,
+        ]
+        .map(|class| class as i32),
+        [0, 1, 2, 3]
+    );
+    assert_eq!(
+        [
+            RejectReason::Unspecified,
+            RejectReason::InsufficientResources,
+            RejectReason::ExceedsCapacity,
+            RejectReason::InvalidGrant,
+        ]
+        .map(|reason| reason as i32),
+        [0, 1, 2, 3]
+    );
+    assert_eq!(LogSignal::Unspecified as i32, 0);
+}
+
+#[test]
+fn unknown_resource_enums_are_unspecified_to_typed_consumers() {
+    let hello = Hello::decode(&b"\x80\x01\x63"[..]).expect("decode an unknown execution class");
+    assert_eq!(hello.execution_class, 99);
+    assert_eq!(hello.execution_class(), ExecutionClass::Unspecified);
+
+    let rejection = RejectJob::decode(&b"\x20\x63"[..]).expect("decode an unknown reject reason");
+    assert_eq!(rejection.reason, 99);
+    assert_eq!(rejection.reason(), RejectReason::Unspecified);
+
+    let telemetry = ResourceTelemetry::decode(&b"\x8a\x01\x03\x01\x63\x03"[..])
+        .expect("decode log signals that include an unknown value");
+    assert_eq!(telemetry.log_signals, [1, 99, 3]);
+    let signals: Vec<_> = telemetry
+        .log_signals
+        .into_iter()
+        .map(|value| LogSignal::try_from(value).unwrap_or(LogSignal::Unspecified))
+        .collect();
+    assert_eq!(
+        signals,
+        [
+            LogSignal::KernelOom,
+            LogSignal::Unspecified,
+            LogSignal::ParallelRace,
+        ]
+    );
+}
+
+#[test]
 fn session_debug_does_not_expose_bearer_credentials() {
     for (bearer, message) in [
         (
@@ -309,5 +678,123 @@ fn session_debug_does_not_expose_bearer_credentials() {
             !format!("{response:?}").contains(bearer),
             "session debug output leaked a bearer credential"
         );
+    }
+}
+
+#[test]
+fn commit_result_debug_does_not_expose_telemetry_evidence() {
+    const EVIDENCE: &str = "private log excerpt: résumé";
+    let request = CommitResultRequest {
+        telemetry: Some(ResourceTelemetry {
+            evidence: EVIDENCE.into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let debug = format!("{request:?}");
+    assert!(
+        !debug.contains("private log excerpt"),
+        "commit result debug output leaked telemetry evidence"
+    );
+    assert!(debug.contains(&format!("evidence_bytes: {}", EVIDENCE.len())));
+}
+
+// The worker.v1 layout before resource reporting. Keep its tags independent of
+// the current generated types, reusing only messages that did not change.
+mod legacy {
+    use obsr_proto::worker::v1::{
+        CrateVersion, Hardware, Heartbeat, JobFinished, JobOutcome, JobStarted, Linux, ResultFile,
+        ResumeJob,
+    };
+    use prost::{Message, Oneof};
+
+    #[derive(Clone, PartialEq, Message)]
+    pub(super) struct Hello {
+        #[prost(string, tag = "1")]
+        worker_id: String,
+        #[prost(string, tag = "2")]
+        pool: String,
+        #[prost(string, tag = "3")]
+        hostarch: String,
+        #[prost(string, repeated, tag = "4")]
+        buildarch: Vec<String>,
+        #[prost(message, optional, tag = "5")]
+        hardware: Option<Hardware>,
+        #[prost(string, tag = "6")]
+        sandbox: String,
+        #[prost(string, repeated, tag = "7")]
+        hostlabels: Vec<String>,
+        #[prost(message, optional, tag = "8")]
+        linux: Option<Linux>,
+        #[prost(string, tag = "9")]
+        worker_version: String,
+        #[prost(uint32, tag = "10")]
+        protocol_revision: u32,
+        #[prost(uint32, tag = "11")]
+        slots: u32,
+        #[prost(message, repeated, tag = "12")]
+        resume: Vec<ResumeJob>,
+        #[prost(string, tag = "13")]
+        git_commit: String,
+        #[prost(message, repeated, tag = "14")]
+        crates: Vec<CrateVersion>,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    pub(super) struct Ready {
+        #[prost(uint32, tag = "1")]
+        free_slots: u32,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    pub(super) struct AssignJob {
+        #[prost(uint64, tag = "1")]
+        job_id: u64,
+        #[prost(uint32, tag = "2")]
+        attempt: u32,
+        #[prost(uint64, tag = "3")]
+        lease_id: u64,
+        #[prost(uint64, tag = "4")]
+        lease_expires_at: u64,
+        #[prost(string, tag = "5")]
+        job_name: String,
+        #[prost(bytes = "vec", tag = "6")]
+        buildinfo: Vec<u8>,
+        #[prost(string, tag = "7")]
+        capability_token: String,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    pub(super) struct CommitResultRequest {
+        #[prost(uint64, tag = "1")]
+        job_id: u64,
+        #[prost(uint32, tag = "2")]
+        attempt: u32,
+        #[prost(uint64, tag = "3")]
+        lease_id: u64,
+        #[prost(enumeration = "JobOutcome", tag = "4")]
+        outcome: i32,
+        #[prost(message, repeated, tag = "5")]
+        files: Vec<ResultFile>,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    pub(super) struct SessionRequest {
+        #[prost(oneof = "Request", tags = "1, 2, 3, 4, 5")]
+        pub(super) message: Option<Request>,
+    }
+
+    #[derive(Clone, PartialEq, Oneof)]
+    pub(super) enum Request {
+        #[prost(message, tag = "1")]
+        Hello(Box<Hello>),
+        #[prost(message, tag = "2")]
+        Heartbeat(Heartbeat),
+        #[prost(message, tag = "3")]
+        Ready(Ready),
+        #[prost(message, tag = "4")]
+        JobStarted(JobStarted),
+        #[prost(message, tag = "5")]
+        JobFinished(JobFinished),
     }
 }

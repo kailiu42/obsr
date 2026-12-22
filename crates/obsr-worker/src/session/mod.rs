@@ -586,6 +586,7 @@ impl Slots {
                 outbox,
                 Outgoing::Ready(Ready {
                     free_slots: self.free(),
+                    free: None,
                 }),
             )?;
         }
@@ -1102,7 +1103,10 @@ mod tests {
             if expected_ready {
                 assert_eq!(
                     receive.try_recv()?.body,
-                    request(Outgoing::Ready(Ready { free_slots: 1 }))
+                    request(Outgoing::Ready(Ready {
+                        free_slots: 1,
+                        free: None,
+                    }))
                 );
             }
             assert!(

@@ -7,7 +7,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use obsr_proto::worker::v1::{CrateVersion, Hardware, Hello, Linux};
+use obsr_proto::worker::v1::{CrateVersion, ExecutionClass, Hardware, Hello, Linux};
 use rustix::{fs::statvfs, io::Errno};
 
 use crate::{component, config::WorkerConfig, executor::VmType};
@@ -63,6 +63,9 @@ pub(crate) fn hello(config: &WorkerConfig) -> Result<Hello> {
                 version: version.to_owned(),
             })
             .collect(),
+        capacity: None,
+        execution_class: ExecutionClass::Unspecified as i32,
+        capabilities: Vec::new(),
     })
 }
 

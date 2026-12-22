@@ -59,7 +59,10 @@ async fn concurrent_replicas_claim_each_job_once_and_respect_pending_credit() {
         claims.spawn(async move {
             ready.wait().await;
             worker
-                .send(Message::Ready(Ready { free_slots: 2 }))
+                .send(Message::Ready(Ready {
+                    free_slots: 2,
+                    free: None,
+                }))
                 .await
                 .expect("advertise two free slots");
             let first = receive_claim(&mut worker, index, 0).await?;
@@ -67,7 +70,10 @@ async fn concurrent_replicas_claim_each_job_once_and_respect_pending_credit() {
 
             // An unacknowledged assignment already consumes a reported free slot.
             worker
-                .send(Message::Ready(Ready { free_slots: 2 }))
+                .send(Message::Ready(Ready {
+                    free_slots: 2,
+                    free: None,
+                }))
                 .await
                 .expect("repeat Ready before acknowledging assignments");
             assert!(
@@ -175,7 +181,10 @@ async fn concurrent_replicas_claim_each_job_once_and_respect_pending_credit() {
         .await
         .expect("report the newly free slot");
     worker
-        .send(Message::Ready(Ready { free_slots: 1 }))
+        .send(Message::Ready(Ready {
+            free_slots: 1,
+            free: None,
+        }))
         .await
         .expect("request work for the freed slot");
     let replacement = assigned(worker).await;

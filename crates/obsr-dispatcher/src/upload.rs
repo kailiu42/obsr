@@ -182,6 +182,7 @@ mod tests {
                 md5: MD5.into(),
                 sha256: SHA256.into(),
             }],
+            telemetry: None,
         }
     }
 

@@ -717,6 +717,7 @@ impl Actor<'_> {
             job_name,
             buildinfo: buildinfo.into_bytes(),
             capability_token,
+            grant: None,
         };
         self.assignments.insert(
             lease.job.id,

@@ -9,6 +9,7 @@ message SessionRequest {
     Ready ready = 3;
     JobStarted job_started = 4;
     JobFinished job_finished = 5;
+    RejectJob reject_job = 6;
   }
 }
 
@@ -43,6 +44,26 @@ message Hello {
   // Build information is not used for matching or leases.
   string git_commit = 13;
   repeated CrateVersion crates = 14;
+  // Revision 2 workers advertise these fields before negotiation.
+  // Maximum grant after subtracting reserves and one build's executor overhead.
+  ResourceVector capacity = 15;
+  ExecutionClass execution_class = 16;
+  repeated string capabilities = 17;
+}
+
+// Unspecified and unrecognized values do not satisfy VM or KVM isolation.
+enum ExecutionClass {
+  EXECUTION_CLASS_UNSPECIFIED = 0;
+  EXECUTION_CLASS_KVM = 1;
+  // Includes podman and user-namespace Pods.
+  EXECUTION_CLASS_CONTAINER = 2;
+  EXECUTION_CLASS_KATA = 3;
+}
+
+message ResourceVector {
+  uint64 cpu_millis = 1;
+  uint64 memory_bytes = 2;
+  uint64 disk_bytes = 3;
 }
 
 message CrateVersion {
@@ -99,6 +120,9 @@ enum SlotState {
 
 message Ready {
   uint32 free_slots = 1;
+  // Revision 2: grant that fits now, net of reserves and the next build's
+  // executor overhead. Absent means unknown; all zero means exhausted.
+  ResourceVector free = 2;
 }
 
 // Reports that this session started its assigned job in the indicated slot.
@@ -115,6 +139,25 @@ message JobFinished {
   JobOutcome outcome = 3;
   // Reports whether CommitResult already accepted the result.
   bool committed = 4;
+}
+
+// Requires negotiated revision 2 or later. Send before JobStarted, instead
+// of JobFinished, and do not call CommitResult for this assignment.
+message RejectJob {
+  uint64 job_id = 1;
+  uint32 attempt = 2;
+  // Ignore the report if this does not match the current assignment.
+  uint64 lease_id = 3;
+  RejectReason reason = 4;
+}
+
+enum RejectReason {
+  REJECT_REASON_UNSPECIFIED = 0;
+  // May fit after other builds release resources.
+  REJECT_REASON_INSUFFICIENT_RESOURCES = 1;
+  // Cannot fit even on an otherwise idle worker.
+  REJECT_REASON_EXCEEDS_CAPACITY = 2;
+  REJECT_REASON_INVALID_GRANT = 3;
 }
 
 enum JobOutcome {
@@ -146,6 +189,19 @@ message AssignJob {
   bytes buildinfo = 6;
   // Opaque bearer credential. Do not log.
   string capability_token = 7;
+  // Revision 2: absent means use the worker's local static sizing.
+  ResourceGrant grant = 8;
+}
+
+// A grant is invalid if charged is absent or any numeric value is zero.
+message ResourceGrant {
+  // Charge to the worker's ledger. Memory and disk are build-usable limits
+  // and exclude executor overhead.
+  ResourceVector charged = 1;
+  // Build parallelism (-j).
+  uint32 jobs = 2;
+  // CPU burst limit, in millicores.
+  uint64 cpu_limit_millis = 3;
 }
 
 message LeaseRenewed {

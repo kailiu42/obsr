@@ -88,6 +88,44 @@ message CommitResultRequest {
   uint64 lease_id = 3;
   JobOutcome outcome = 4;
   repeated ResultFile files = 5;
+  // Only sent when the session negotiated revision 2 or later.
+  ResourceTelemetry telemetry = 6;
+}
+
+// Untrusted observations for this attempt. Absent numeric fields are unknown,
+// not zero. Do not use telemetry for authorization.
+message ResourceTelemetry {
+  optional uint64 setup_wall_ms = 1;
+  optional uint64 setup_cpu_ms = 2;
+  optional uint64 main_wall_ms = 3;
+  optional uint64 main_cpu_ms = 4;
+  optional uint64 post_wall_ms = 5;
+  optional uint64 post_cpu_ms = 6;
+  optional uint64 working_set_peak_bytes = 7;
+  // Includes page cache; informational only.
+  optional uint64 memory_peak_bytes = 8;
+  optional uint64 disk_peak_bytes = 9;
+  // Counts observed outside the build by the executor.
+  optional uint32 oom_kills = 10;
+  // Evictions due to ephemeral storage limits, observed by the executor.
+  optional uint32 disk_evictions = 11;
+  // Cumulative PSI "some" stall times in microseconds.
+  optional uint64 cpu_pressure_us = 12;
+  optional uint64 memory_pressure_us = 13;
+  optional uint64 io_pressure_us = 14;
+  optional uint32 sample_interval_ms = 15;
+  optional uint32 sample_count = 16;
+  // Weak evidence: build output can spoof these signals.
+  repeated LogSignal log_signals = 17;
+  // At most 4 KiB of UTF-8 with no NUL bytes. Never log the raw text.
+  string evidence = 18;
+}
+
+enum LogSignal {
+  LOG_SIGNAL_UNSPECIFIED = 0;
+  LOG_SIGNAL_KERNEL_OOM = 1;
+  LOG_SIGNAL_NO_SPACE = 2;
+  LOG_SIGNAL_PARALLEL_RACE = 3;
 }
 
 message ResultFile {

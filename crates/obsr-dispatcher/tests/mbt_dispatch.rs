@@ -624,7 +624,10 @@ impl Trace {
 
     async fn claim(&mut self, j: usize, w: usize) -> Result<()> {
         self.connection(w)?
-            .send(ToGateway::Ready(v1::Ready { free_slots: 1 }))
+            .send(ToGateway::Ready(v1::Ready {
+                free_slots: 1,
+                free: None,
+            }))
             .await?;
         let ToWorker::AssignJob(assign) = self.recv(w).await? else {
             bail!("worker {w} did not receive AssignJob for job {j}");
@@ -997,6 +1000,7 @@ impl Trace {
                 lease_id: lease.lease_id.get(),
                 outcome: outcome.into(),
                 files: Vec::new(),
+                telemetry: None,
             },
             testing::WORKER_BEARER,
             Some(&a.capability),
