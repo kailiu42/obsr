@@ -60,6 +60,7 @@ def check_enabled(manifests):
         port, port_name = (9491, "pub-status") if role == "publisher" else (9490, "status")
         assert service["spec"] == {
             "type": "ClusterIP",
+            "publishNotReadyAddresses": True,
             "selector": selector,
             "ports": [{**tcp(port), "name": port_name, "targetPort": port_name}],
         }, suffix
