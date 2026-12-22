@@ -88,11 +88,22 @@ pub(crate) fn version(versrel: &str) -> &str {
 pub(crate) struct TimingEvidence {
     pub(crate) cpu_ms: Option<f64>,
     pub(crate) fixed_ms: f64,
+    pub(crate) recent_jobs: Option<u32>,
     pub(crate) plateau: Option<u32>,
     pub(crate) verified_jobs: Option<u32>,
 }
 
-pub(crate) fn timing_evidence(current: &[ProfileSample], params: &SizingParams) -> TimingEvidence {
+#[derive(Clone, Copy)]
+pub(crate) enum TimingScope {
+    Duration,
+    Price,
+}
+
+pub(crate) fn timing_evidence(
+    current: &[ProfileSample],
+    params: &SizingParams,
+    scope: TimingScope,
+) -> TimingEvidence {
     let mut evidence = TimingEvidence::default();
     let (mut cpu, mut setup, mut post) = (Mean::default(), Mean::default(), Mean::default());
     let mut by_jobs = BTreeMap::<u32, Mean>::new();
@@ -100,12 +111,15 @@ pub(crate) fn timing_evidence(current: &[ProfileSample], params: &SizingParams) 
         let Some(jobs) = successful_jobs(sample) else {
             continue;
         };
-        evidence.verified_jobs = evidence.verified_jobs.max(Some(jobs));
+        evidence.recent_jobs.get_or_insert(jobs);
         cpu.push(sample.main_cpu_ms, weight);
         setup.push(sample.setup_ms, weight);
         post.push(sample.post_ms, weight);
-        if let Some(wall) = wall(sample) {
-            by_jobs.entry(jobs).or_default().push(Some(wall), weight);
+        if matches!(scope, TimingScope::Price) {
+            evidence.verified_jobs = evidence.verified_jobs.max(Some(jobs));
+            if let Some(wall) = wall(sample) {
+                by_jobs.entry(jobs).or_default().push(Some(wall), weight);
+            }
         }
     }
     evidence.cpu_ms = (cpu.weight > 0.0).then_some(cpu.value);

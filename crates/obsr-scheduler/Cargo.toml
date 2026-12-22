@@ -18,6 +18,7 @@ obsr-buildrecipe.workspace = true
 obsr-config.workspace = true
 obsr-db.workspace = true
 obsr-model.workspace = true
+obsr-sizing.workspace = true
 obsr-solv.workspace = true
 obsr-storage-client = { workspace = true, features = ["buildinfo", "grpc-server"] }
 reqwest.workspace = true

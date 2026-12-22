@@ -73,6 +73,7 @@ sizing_params! {
         disk_bytes: 20 * GIB,
     },
     default_jobs: u32 = 4,
+    default_duration_seconds: u64 = 1200,
     memory_sigma: f64 = 3.0,
     memory_multiplier: f64 = 1.15,
     memory_padding_bytes: u64 = 512 * MIB,
@@ -109,6 +110,12 @@ impl SizingParams {
         Self::default()
     }
 
+    /// Returns the fallback duration in seconds for builds without a timing estimate.
+    #[must_use]
+    pub fn default_duration_seconds(&self) -> u64 {
+        self.default_duration_seconds
+    }
+
     fn validate(&self) -> Result<(), InvalidSizingParam> {
         let bounded = |value: f64, minimum: f64| value.is_finite() && value >= minimum;
         let probability = |value: f64| (0.0..=1.0).contains(&value);
@@ -128,6 +135,10 @@ impl SizingParams {
             ("platform_fraction", probability(self.platform_fraction)),
             ("race_confirmations", window_count(self.race_confirmations)),
             ("default_jobs", self.default_jobs > 0),
+            (
+                "default_duration_seconds",
+                self.default_duration_seconds > 0,
+            ),
             (
                 "default_resources",
                 self.default_resources.cpu_millis > 0

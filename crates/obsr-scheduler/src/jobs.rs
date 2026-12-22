@@ -8,7 +8,7 @@ use obsr_db::build::{
     jobs::{NewBuildJob, PgBuildJobs},
 };
 use obsr_model::{
-    types::{MultibuildName, Prp, SrcMd5},
+    types::{JobId, MultibuildName, Prp, SrcMd5},
     xml::{self, BuildInfo},
 };
 use sqlx::PgTransaction;
@@ -49,7 +49,7 @@ impl Writer<'_> {
         info: &mut BuildInfo,
         meta: &JobMeta,
         reason: &str,
-    ) -> Result<()> {
+    ) -> Result<JobId> {
         let package = &self.prepared.packages[name];
         // The checker has already locked the prepared source project and base package.
         let producer_id = package.producer_id()?;
@@ -90,7 +90,7 @@ impl Writer<'_> {
         }
         let buildinfo = xml::to_string(info)?;
         info.config = None;
-        PgBuildJobs
+        let id = PgBuildJobs
             .create_with_producer(
                 tx,
                 self.epoch,
@@ -109,18 +109,12 @@ impl Writer<'_> {
                     meta_md5: &meta.md5,
                     constraints: None,
                     sign: self.sign,
-                    dispatch_score: dispatch_score(
-                        0,
-                        0,
-                        reason == "source change",
-                        info.needed.unwrap_or_default(),
-                        0,
-                    ),
+                    dispatch_score: dispatch_score(0, 0, reason == "source change", 0, 0),
                 },
                 producer_id,
             )
             .await?;
-        Ok(())
+        Ok(id)
     }
 }
 

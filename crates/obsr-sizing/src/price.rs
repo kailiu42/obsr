@@ -307,10 +307,6 @@ fn first_estimate<'a, T>(
     })
 }
 
-fn coefficient(value: Option<f64>) -> Option<f64> {
-    value.filter(|n| n.is_finite()).map(bounds::nonnegative)
-}
-
 fn pressure(value: f64, params: &SizingParams) -> f64 {
     if value.is_nan() {
         params.pressure_max
@@ -353,18 +349,12 @@ pub fn price(input: PriceInput<'_>, params: &SizingParams) -> PricedGrant {
         samples: OnceCell::new(),
     });
     let timing = first_estimate(&sources, |candidate, profile| {
-        let serial_ms = coefficient(profile.serial_ms)?;
-        let parallel_ms = coefficient(profile.parallel_ms)?;
-        let evidence = fit::timing_evidence(candidate.samples(params), params);
-        Some((
-            Timing {
-                serial_ms,
-                parallel_ms,
-                cpu_ms: evidence.cpu_ms.unwrap_or(serial_ms + parallel_ms),
-                fixed_ms: bounds::nonnegative(evidence.fixed_ms),
-            },
-            evidence,
-        ))
+        Timing::from_profile(
+            profile,
+            || candidate.samples(params),
+            params,
+            fit::TimingScope::Price,
+        )
     });
     let memory = first_estimate(&sources, |candidate, profile| {
         let samples = candidate.samples(params);
@@ -375,8 +365,8 @@ pub fn price(input: PriceInput<'_>, params: &SizingParams) -> PricedGrant {
                 per_job: (params.prior_slope_bytes as f64).max(peak / f64::from(jobs)),
             }
         } else {
-            let base = coefficient(profile.mem_base);
-            let per_job = coefficient(profile.mem_per_job);
+            let base = bounds::coefficient(profile.mem_base);
+            let per_job = bounds::coefficient(profile.mem_per_job);
             base.or(per_job)?;
             MemoryCurve::Linear {
                 base: base.unwrap_or(0.0),
@@ -385,7 +375,9 @@ pub fn price(input: PriceInput<'_>, params: &SizingParams) -> PricedGrant {
         };
         Some((model, fit::memory_sigma(profile, samples, params)))
     });
-    let disk = first_estimate(&sources, |_, profile| coefficient(profile.disk_bound));
+    let disk = first_estimate(&sources, |_, profile| {
+        bounds::coefficient(profile.disk_bound)
+    });
     let memory_source = memory.map_or(Source::Static, |(source, _)| source);
     let memory = MemoryQuote {
         model: memory.map(|(_, (model, _))| model),

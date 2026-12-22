@@ -1,6 +1,9 @@
 #[expect(dead_code, reason = "the conflict tests use different fixture helpers")]
 mod common;
 
+#[path = "scenario/dispatch_tail.rs"]
+mod dispatch_tail;
+
 use std::{collections::BTreeSet, time::Duration};
 
 use anyhow::{Context, Result};

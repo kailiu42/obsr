@@ -53,6 +53,8 @@ pub struct Expanded {
     pub source_names: BTreeMap<MultibuildName, MultibuildName>,
     /// Readiness keys for remote binaries whose worker pin names a different producer.
     pub(crate) remote_sources: HashMap<String, MultibuildName>,
+    /// Known local dependency source names for recipes whose expansion failed.
+    pub(crate) unresolved: BTreeMap<MultibuildName, Vec<MultibuildName>>,
     /// Build inputs or rebuild-dependency expansion errors, keyed by OBS package name.
     ///
     /// The job writer adds the shared configuration and enqueue-time fields.
@@ -492,6 +494,7 @@ pub fn expand(input: &Prepared) -> Result<Expanded> {
         sccs: order.sccs,
         source_names: order.source_names,
         remote_sources: HashMap::new(),
+        unresolved: order.unresolved,
         packages,
         build_errors,
     })
@@ -845,6 +848,7 @@ struct Sorted<'a> {
     sccs: Vec<Vec<MultibuildName>>,
     source_names: BTreeMap<MultibuildName, MultibuildName>,
     needed: HashMap<&'a str, u64>,
+    unresolved: BTreeMap<MultibuildName, Vec<MultibuildName>>,
 }
 
 fn sort<'a>(
@@ -873,6 +877,7 @@ fn sort<'a>(
     let mut dependencies = HashMap::new();
     let mut source_names = BTreeMap::new();
     let mut needed = HashMap::new();
+    let mut unresolved = BTreeMap::new();
     for (&name, result) in pending {
         let recipe = input.packages[name]
             .recipe
@@ -898,6 +903,7 @@ fn sort<'a>(
                     || !hashes.dep2pkg.contains_key(*dep)
             })
             .collect();
+        let mut upstream = Vec::new();
         for &dep in &deps {
             let source = dep2src.get(dep).copied().unwrap_or(dep);
             if let Some(producer) = producers
@@ -907,7 +913,24 @@ fn sort<'a>(
                 .or_else(|| input.packages.get_key_value(source).map(|(name, _)| name))
             {
                 *needed.entry(producer.as_str()).or_default() += 1;
+                if result.is_err() {
+                    let source = input.packages[producer]
+                        .recipe
+                        .as_ref()
+                        .and_then(|recipe| source_name(producer, recipe).parse().ok());
+                    upstream.push(source.unwrap_or_else(|| producer.clone()));
+                }
+            } else if result.is_err()
+                && producers.contains_key(source)
+                && let Ok(source) = source.parse()
+            {
+                // The header name names several local producers. Resolve
+                // the whole source group when building the pending graph.
+                upstream.push(source);
             }
+        }
+        if !upstream.is_empty() {
+            unresolved.insert(name.clone(), upstream);
         }
         dependencies.insert(name.as_str(), deps);
     }
@@ -945,6 +968,7 @@ fn sort<'a>(
         sccs,
         source_names,
         needed,
+        unresolved,
     }
 }
 

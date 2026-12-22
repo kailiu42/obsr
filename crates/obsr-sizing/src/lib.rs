@@ -13,6 +13,7 @@ mod retry;
 pub mod sim;
 
 pub use fit::{MODEL_VERSION, fit, fit_with_params};
+pub use jobs::expected_duration;
 pub use packing::packing_score;
 pub use params::{InvalidSizingParam, SizingParams};
 pub use price::{

@@ -1,5 +1,14 @@
 //! Discrete parallelism, execution-time prediction, and reproducible exploration.
 
+use std::time::Duration;
+
+use obsr_model::types::{ProfileSample, ResourceProfile};
+
+use crate::{
+    SizingParams, bounds,
+    fit::{self, TimingEvidence, TimingScope},
+};
+
 #[cfg(kani)]
 mod verification;
 
@@ -47,6 +56,26 @@ pub(crate) struct Timing {
 }
 
 impl Timing {
+    pub(crate) fn from_profile<'a>(
+        profile: &ResourceProfile,
+        samples: impl FnOnce() -> &'a [ProfileSample],
+        params: &SizingParams,
+        scope: TimingScope,
+    ) -> Option<(Self, TimingEvidence)> {
+        let serial_ms = bounds::coefficient(profile.serial_ms)?;
+        let parallel_ms = bounds::coefficient(profile.parallel_ms)?;
+        let evidence = fit::timing_evidence(samples(), params, scope);
+        Some((
+            Self {
+                serial_ms,
+                parallel_ms,
+                cpu_ms: evidence.cpu_ms.unwrap_or(serial_ms + parallel_ms),
+                fixed_ms: bounds::nonnegative(evidence.fixed_ms),
+            },
+            evidence,
+        ))
+    }
+
     pub(crate) fn main_ms(self, jobs: u32) -> f64 {
         let jobs = f64::from(jobs);
         (self.serial_ms + self.parallel_ms / jobs).max(self.cpu_ms / jobs)
@@ -55,6 +84,22 @@ impl Timing {
     pub(crate) fn total_ms(self, jobs: u32) -> f64 {
         self.fixed_ms + self.main_ms(jobs)
     }
+}
+
+/// Estimates total build duration, including setup and post-build time.
+///
+/// Uses the latest successful job count, or the configured default parallelism
+/// when it is unavailable. Returns `None` without a valid, representable timing curve.
+#[must_use]
+pub fn expected_duration(profile: &ResourceProfile, params: &SizingParams) -> Option<Duration> {
+    let (timing, evidence) = Timing::from_profile(
+        profile,
+        || fit::fitted_samples(profile, params),
+        params,
+        TimingScope::Duration,
+    )?;
+    let jobs = evidence.recent_jobs.unwrap_or(params.default_jobs);
+    Duration::try_from_secs_f64(timing.total_ms(jobs) / 1000.0).ok()
 }
 
 /// Pick an immediate neighbor only for the sampled share of jobs.
