@@ -159,7 +159,7 @@ obsr_write_filter(Repo *repo, Repokey *key, void *data)
   return storage == KEY_STORAGE_VERTICAL_OFFSET ? KEY_STORAGE_DROPPED : storage;
 }
 
-/* Private to repo_solv.c in 0.7.41; keep the same codes as libsolv's own checks. */
+/* Private to libsolv's repo_solv.c; keep the same codes as libsolv's own checks. */
 #define OBSR_SOLV_ERROR_EOF 3
 #define OBSR_SOLV_ERROR_CORRUPT 6
 
@@ -169,7 +169,7 @@ obsr_be32(const unsigned char *p)
   return (unsigned int)p[0] << 24 | (unsigned int)p[1] << 16 | (unsigned int)p[2] << 8 | p[3];
 }
 
-/* Reject .solv headers that libsolv 0.7.41 would act on before noticing they are
+/* Reject .solv headers that libsolv 0.7.42 would act on before noticing they are
  * inconsistent with the stream (both found by fuzzing repo_add_solv):
  * - zero ids, keys or schemata: libsolv uses these counts as read_id() bounds, where
  *   0 means "unbounded", and sizes the matching arrays from them. This let ids index
@@ -262,7 +262,7 @@ obsr_buffer_free(unsigned char *buf)
   free(buf);
 }
 
-/* libsolv 0.7.41's zstd reader (solv_xfopen.c zstdread) loops forever when a
+/* libsolv 0.7.42's zstd reader (solv_xfopen.c zstdread) loops forever when a
  * .zst stream ends inside a frame (found by fuzzing: a 1-byte .pkg.tar.zst hangs
  * repo_add_arch_pkg). Walk the frame and block headers, without decompressing,
  * and reject the file unless it consists of complete frames. */

@@ -42,7 +42,7 @@ fn solv_header(counts: [u32; 6]) -> Vec<u8> {
 #[test]
 #[cfg_attr(miri, ignore = "calls native libsolv")]
 fn solv_header_without_reserved_key_or_schema_is_rejected() {
-    // Fuzzer reproducers for libsolv 0.7.41: zero ids or schemata made repo_add_solv read
+    // Fuzzer reproducers, still open in libsolv 0.7.42: zero ids or schemata made repo_add_solv read
     // past 1-byte allocations; zero keys made repowriter_write overrun its keymap.
     let mut pool = Pool::new();
     for (counts, expected) in [
@@ -73,4 +73,38 @@ fn solv_header_counts_are_bounded_by_the_input() {
         assert!(pool.load_repo("oversized", input).is_err());
     }
     assert_eq!(pool.repos().count(), 0);
+}
+
+/// A complete `.solv` file whose only content is one relation `<name> = ""`,
+/// with `name` in libsolv's variable-length id encoding.
+fn solv_with_relation(name: &[u8]) -> Vec<u8> {
+    let mut data = Vec::from(*b"SOLV");
+    // Version; ids, rels, dirs, solvables, keys and schemata; flags; string space size.
+    for word in [8u32, 2, 1, 0, 0, 1, 1, 0, 1] {
+        data.extend_from_slice(&word.to_be_bytes());
+    }
+    data.push(0); // String 1: "".
+    data.extend_from_slice(name);
+    data.extend_from_slice(&[1, 2]); // Version id 1 and the REL_EQ flag.
+    // Schema data size, maximum entry size, data size, and main schema 0.
+    data.extend_from_slice(&[0, 1, 1, 0]);
+    data
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "calls native libsolv")]
+fn negative_relation_id_is_rejected() -> Result<(), Error> {
+    // libsolv 0.7.41 compared ids as signed integers, so this one passed the bounds
+    // check and read idmap[-1].
+    let mut pool = Pool::new();
+    let result = pool.load_repo("negative", &solv_with_relation(&[0xff; 5]));
+    assert!(
+        matches!(&result, Err(Error::Native { message, .. }) if message.contains("read_rel_id")),
+        "{result:?}"
+    );
+    assert_eq!(pool.repos().count(), 0);
+
+    let valid = pool.load_repo("valid", &solv_with_relation(&[1]))?;
+    assert_eq!(pool.repos().collect::<Vec<_>>(), [valid]);
+    Ok(())
 }

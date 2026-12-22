@@ -600,7 +600,7 @@ repo_integrate_rels_block(Repo *repo, unsigned char *blk, int *blklenp, int numi
 	      chunk = j;
 	      break;
 	    }
-	  if (rd[j].name >= numid + i + j || rd[j].evr >= numid + i + j)
+	  if ((unsigned int)rd[j].name >= (unsigned int)(numid + i + j) || (unsigned int)rd[j].evr >= (unsigned int)(numid + i + j))
 	    return -1;
 	  solv_prefetch(idmap + rd[j].name);
 	  solv_prefetch(idmap + rd[j].evr);
@@ -1420,6 +1420,7 @@ printf("=> %s %s %p\n", pool_id2str(pool, keys[key].name), pool_id2str(pool, key
 		{
 		  id = keys[i].name;
 		  if ((keys[i].type == REPOKEY_TYPE_IDARRAY || keys[i].type == REPOKEY_TYPE_REL_IDARRAY)
+		      && keys[i].storage != KEY_STORAGE_IDARRAYBLOCK
 		      && id >= INTERESTED_START && id <= INTERESTED_END)
 		    {
 		      size_idarray += keys[i].size;
