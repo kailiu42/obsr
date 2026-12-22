@@ -288,6 +288,110 @@ async fn locked_policy_decisions_see_concurrent_creation_and_deletion() {
     fixture.test.close().await;
 }
 
+#[tokio::test]
+async fn unlocked_policy_reads_keep_their_snapshot() {
+    let fixture = Fixture::start().await;
+    let pool = fixture.pool();
+    let project = fixture.project;
+    let package = Some(fixture.package);
+    let other_package = Some(fixture.other_package);
+    let policy = |max_jobs| ResourcePolicy {
+        max_jobs: Some(max_jobs),
+        ..ResourcePolicy::default()
+    };
+
+    let mut seed = pool.begin().await.expect("begin policy setup");
+    for (project, package, max_jobs) in [
+        (project, None, 2),
+        (project, package, 3),
+        (fixture.other_project, other_package, 6),
+    ] {
+        policies::write(
+            &mut seed,
+            project,
+            package,
+            &policy(max_jobs),
+            fixture.editor,
+        )
+        .await
+        .expect("seed scope override");
+    }
+    seed.commit().await.expect("commit initial overrides");
+
+    let mut writer = pool.begin().await.expect("begin policy update");
+    let baseline = policies::read_locked(&mut writer, project, package)
+        .await
+        .expect("lock project and package");
+    for (package, max_jobs) in [(None, 4), (package, 5)] {
+        policies::write(
+            &mut writer,
+            project,
+            package,
+            &policy(max_jobs),
+            fixture.editor,
+        )
+        .await
+        .expect("update scope override");
+    }
+
+    let snapshot_sql = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY";
+    let mut reader = pool.begin_with(snapshot_sql).await.expect("begin snapshot");
+    let before = timeout(
+        Duration::from_secs(5),
+        policies::read(&mut reader, project, package),
+    )
+    .await
+    .expect("snapshot read must not wait on the writer")
+    .expect("read both overrides while writer holds locks");
+    assert_eq!(before, baseline);
+    let (old_project, old_package) = (&before.0, &before.1);
+    let old_project = old_project.as_ref().expect("old project override");
+    let old_package = old_package.as_ref().expect("old package override");
+    assert_eq!(old_project.policy, policy(2));
+    assert_eq!(old_package.policy, policy(3));
+    assert_eq!(old_project.updated_by, fixture.editor);
+    assert_eq!(old_package.updated_by, fixture.editor);
+
+    writer.commit().await.expect("commit new overrides");
+    assert_eq!(
+        policies::read(&mut reader, project, package)
+            .await
+            .expect("reread original snapshot"),
+        before
+    );
+    reader.commit().await.expect("end original snapshot");
+
+    let mut fresh = pool
+        .begin_with(snapshot_sql)
+        .await
+        .expect("begin new snapshot");
+    let (new_project, new_package) = policies::read(&mut fresh, project, package)
+        .await
+        .expect("read updated overrides");
+    assert_eq!(
+        new_project.as_ref().expect("new project override").policy,
+        policy(4)
+    );
+    assert_eq!(new_package.expect("new package override").policy, policy(5));
+    assert_eq!(
+        policies::read(&mut fresh, project, None)
+            .await
+            .expect("read project only"),
+        (new_project, None)
+    );
+    let (other_project, other_package) =
+        policies::read(&mut fresh, fixture.other_project, other_package)
+            .await
+            .expect("read package without a project override");
+    assert!(other_project.is_none());
+    assert_eq!(
+        other_package.expect("other package override").policy,
+        policy(6)
+    );
+    fresh.commit().await.expect("end new snapshot");
+    fixture.test.close().await;
+}
+
 fn fit(samples: &[ProfileSample]) -> ResourceProfile {
     ResourceProfile {
         model_version: 1,
