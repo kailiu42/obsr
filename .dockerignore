@@ -4,6 +4,8 @@
 !LICENSE
 !.cargo/
 !.cargo/**
+!build/
+!build/**
 !crates/
 !crates/**
 !xtask/

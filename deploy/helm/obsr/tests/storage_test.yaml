@@ -174,7 +174,9 @@ tests:
             image: ghcr.io/kailiu42/obsr-publisher:publish-ci
             command: [obsr-backend]
             args: [publisher, --config, /etc/obsr/publisher.yaml]
-            ports: [{name: publisher-admin, containerPort: 9465, protocol: TCP}]
+            ports:
+              - {name: publisher-admin, containerPort: 9465, protocol: TCP}
+              - {name: pub-status, containerPort: 9491, protocol: TCP}
             livenessProbe: {httpGet: {path: /livez, port: publisher-admin}}
             volumeMounts:
               - {name: publisher-config, mountPath: /etc/obsr/publisher.yaml, subPath: publisher.yaml, readOnly: true}

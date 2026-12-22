@@ -39,6 +39,15 @@ message Hello {
   uint32 slots = 11;
   // Outstanding assignments the worker wishes to resume, not proof of ownership.
   repeated ResumeJob resume = 12;
+  // Twelve lowercase hexadecimal digits of the build commit, or empty if absent.
+  // Build information is not used for matching or leases.
+  string git_commit = 13;
+  repeated CrateVersion crates = 14;
+}
+
+message CrateVersion {
+  string name = 1;
+  string version = 2;
 }
 
 message Hardware {

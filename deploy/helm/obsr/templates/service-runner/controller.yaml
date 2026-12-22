@@ -83,12 +83,15 @@ spec:
           imagePullPolicy: {{ $runner.image.pullPolicy | default "IfNotPresent" }}
           command: [/usr/bin/obsr-service-runner]
           args: [run, --config, /etc/obsr-runner/config.json]
+          env:
+            {{- include "obsr.componentStatus.env" $context | nindent 12 }}
           {{- include "obsr.containerSecurity" $context | nindent 10 }}
           ports:
             - name: transfer
               containerPort: 8443
             - name: admin
               containerPort: 8081
+            {{- include "obsr.componentStatus.containerPort" $context | nindent 12 }}
           {{- include "obsr.adminProbes" $context | nindent 10 }}
           volumeMounts:
             - name: config

@@ -31,6 +31,25 @@ const LEASE: u64 = 11;
 const RENEWED: u64 = LEASE + 1;
 const SPEC_SUCCESS: &[&str] = &["_buildenv", "_statistics", "demo.rpm", "logfile", "meta"];
 
+#[tokio::test]
+async fn hello_advertises_worker_build_metadata() {
+    mod component {
+        include!(concat!(env!("OUT_DIR"), "/component.rs"));
+    }
+
+    let mut worker = Worker::start(1, 120).await;
+    let session = worker.connect().await;
+    assert_eq!(session.hello.worker_version, component::VERSION);
+    assert_eq!(session.hello.git_commit, component::GIT_COMMIT);
+    let crates: Vec<_> = session
+        .hello
+        .crates
+        .iter()
+        .map(|entry| (entry.name.as_str(), entry.version.as_str()))
+        .collect();
+    assert_eq!(crates, component::CRATES);
+}
+
 async fn ready(worker: &mut Worker, slots: u32) -> Session {
     let mut session = worker.connect().await;
     assert_eq!(session.hello.worker_id, "integration-worker");

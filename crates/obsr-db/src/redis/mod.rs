@@ -12,6 +12,7 @@ mod daemon;
 mod keys;
 #[cfg(feature = "testing")]
 pub(crate) mod testing;
+mod worker_components;
 
 use std::borrow::Cow;
 use std::fmt;
@@ -29,6 +30,7 @@ use futures_util::StreamExt;
 pub use ::redis::{RedisError, RedisResult};
 pub use connection::RedisConnection;
 pub use daemon::{DaemonHeartbeat, DaemonKind, DaemonState, DaemonStatus, SchedulerStats};
+pub use worker_components::{WorkerBuildCrate, WorkerBuildMetadata, WorkerBuildSnapshot};
 
 use keys::Keys;
 
@@ -604,6 +606,12 @@ pub enum RedisOp {
     Heartbeat,
     /// Write a heartbeat.
     SetHeartbeat,
+    /// Bind a worker build to a display session.
+    RegisterWorkerBuild,
+    /// Refresh a worker display heartbeat.
+    RefreshWorkerBuild,
+    /// Read worker display snapshots.
+    WorkerBuildSnapshots,
     /// Refresh a daemon instance.
     SetDaemonHeartbeat,
     /// Remove a daemon instance on graceful shutdown.
@@ -641,6 +649,9 @@ impl RedisOp {
         match self {
             Self::Heartbeat => "heartbeat",
             Self::SetHeartbeat => "set_heartbeat",
+            Self::RegisterWorkerBuild => "register_worker_build",
+            Self::RefreshWorkerBuild => "refresh_worker_build",
+            Self::WorkerBuildSnapshots => "worker_build_snapshots",
             Self::SetDaemonHeartbeat => "set_daemon_heartbeat",
             Self::RemoveDaemonHeartbeat => "remove_daemon_heartbeat",
             Self::DaemonSnapshot => "daemon_snapshot",

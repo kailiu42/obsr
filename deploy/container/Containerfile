@@ -25,6 +25,16 @@ WORKDIR /src
 COPY rust-toolchain.toml .
 RUN rustup toolchain install
 
+ARG OBSR_GIT_COMMIT
+RUN case "$OBSR_GIT_COMMIT" in \
+        *[!0123456789abcdef]*) ;; \
+        ????????????) exit 0 ;; \
+    esac; \
+    printf '%s\n' 'OBSR_GIT_COMMIT must be exactly 12 lowercase ASCII hex digits' >&2; \
+    exit 1
+# Keep the validated value available to Cargo in descendant build stages only.
+ENV OBSR_GIT_COMMIT=$OBSR_GIT_COMMIT
+
 # Build the static server independently of the native backend toolchain.
 FROM builder AS webui-binary
 ARG TARGETARCH

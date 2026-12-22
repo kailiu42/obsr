@@ -7,17 +7,24 @@ openSUSE:Tools for `worker` and `source-services`). Node.js 24 and pnpm
 12.29.0 are installed inside the asset build stage; no host Node.js, pnpm,
 or prebuilt frontend assets are needed.
 
+Pass `OBSR_GIT_COMMIT` as a build argument: it must be the first 12
+lowercase hexadecimal characters of the checkout's `HEAD`. Builds reject
+a missing or malformed value. CI and the kind build script supply it
+automatically; it identifies the commit, not uncommitted edits.
+
 ```sh
-tag=dev-$(git rev-parse --short=12 HEAD)
+revision=$(git rev-parse HEAD)
+git_commit=$(printf '%.12s' "$revision")
+tag=dev-$git_commit
 for target in admin backend publisher api webui service-runner source-services; do
   image=ghcr.io/kailiu42/obsr-$target:$tag
   docker buildx build --load -f deploy/container/Containerfile \
-    --target "$target" -t "$image" .
+    --build-arg "OBSR_GIT_COMMIT=$git_commit" --target "$target" -t "$image" .
   deploy/container/smoke.sh docker "$image" "obsr-$target"
 done
 
 podman build -f deploy/container/Containerfile --target admin \
-  -t "localhost/obsr-admin:$tag" .
+  --build-arg "OBSR_GIT_COMMIT=$git_commit" -t "localhost/obsr-admin:$tag" .
 deploy/container/smoke.sh podman "localhost/obsr-admin:$tag" obsr-admin
 ```
 
@@ -26,7 +33,7 @@ publication matrix:
 
 ```sh
 podman build -f deploy/container/Containerfile --target worker \
-  -t "obsr-worker:$tag" .
+  --build-arg "OBSR_GIT_COMMIT=$git_commit" -t "obsr-worker:$tag" .
 deploy/container/smoke.sh podman "obsr-worker:$tag" obsr-worker
 ```
 
@@ -51,7 +58,9 @@ deploy/kind/obsr-kind.sh image-smoke "ghcr.io/kailiu42/obsr-admin:$tag"
 To build and serve only the Web UI locally:
 
 ```sh
+revision=$(git rev-parse HEAD)
 docker buildx build --load -f deploy/container/Containerfile \
+  --build-arg "OBSR_GIT_COMMIT=$(printf '%.12s' "$revision")" \
   --target webui -t obsr-webui:dev .
 bash deploy/container/smoke.sh docker obsr-webui:dev obsr-webui
 docker run --rm -d --name obsr-webui-local \

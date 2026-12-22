@@ -2,11 +2,12 @@ use std::fmt::Debug;
 
 use obsr_proto::worker::v1::{
     AssignJob, BeginUploadRequest, BeginUploadResponse, BinaryInput, CancelJob, CancelMode,
-    CommitResultRequest, CommitResultResponse, CommitResultStatus, Drain, Hardware, Heartbeat,
-    Hello, JobFinished, JobOutcome, JobStarted, LeaseRenewed, Linux, Ready, ResolveInputsRequest,
-    ResolveInputsResponse, ResultFile, ResumeJob, SessionRequest, SessionResponse, SlotState,
-    SlotStatus, SourceInput, StreamLogRequest, StreamLogResponse, Sysrq, UpgradeRequired, Welcome,
-    session_request::Message as RequestMessage, session_response::Message as ResponseMessage,
+    CommitResultRequest, CommitResultResponse, CommitResultStatus, CrateVersion, Drain, Hardware,
+    Heartbeat, Hello, JobFinished, JobOutcome, JobStarted, LeaseRenewed, Linux, Ready,
+    ResolveInputsRequest, ResolveInputsResponse, ResultFile, ResumeJob, SessionRequest,
+    SessionResponse, SlotState, SlotStatus, SourceInput, StreamLogRequest, StreamLogResponse,
+    Sysrq, UpgradeRequired, Welcome, session_request::Message as RequestMessage,
+    session_response::Message as ResponseMessage,
 };
 use prost::Message;
 
@@ -56,6 +57,17 @@ fn worker_session_messages_round_trip() {
                 attempt: ATTEMPT,
                 lease_id: LEASE_ID,
             }],
+            git_commit: "012345abcdef".into(),
+            crates: vec![
+                CrateVersion {
+                    name: "obsr-model".into(),
+                    version: "1.1.0".into(),
+                },
+                CrateVersion {
+                    name: "obsr-proto".into(),
+                    version: "1.2.3".into(),
+                },
+            ],
         }),
         RequestMessage::Heartbeat(Heartbeat {
             slots: vec![
@@ -90,6 +102,29 @@ fn worker_session_messages_round_trip() {
             message: Some(message),
         });
     }
+}
+
+#[test]
+fn hello_build_metadata_preserves_v1_wire_tags() {
+    // Hello from a v1 worker before build metadata was added: fields 1, 9, 10, 11.
+    let legacy = b"\x0a\x01w\x4a\x051.2.3\x50\x01\x58\x01";
+    let mut hello = Hello::decode(&legacy[..]).expect("decode legacy Hello");
+    assert_eq!(hello.worker_version, "1.2.3");
+    assert!(hello.git_commit.is_empty());
+    assert!(hello.crates.is_empty());
+
+    // Fields 13 and 14, with name (1) and version (2) within the crate entry.
+    let extended_fields = b"\x6a\x03git\x72\x0e\x0a\x05crate\x12\x051.0.0";
+    let extended = [legacy.as_slice(), extended_fields.as_slice()].concat();
+    hello.git_commit = "git".into();
+    hello.crates.push(CrateVersion {
+        name: "crate".into(),
+        version: "1.0.0".into(),
+    });
+    assert_eq!(
+        Hello::decode(extended.as_slice()).expect("decode extended Hello"),
+        hello
+    );
 }
 
 #[test]

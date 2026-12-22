@@ -394,6 +394,12 @@ for version in 1.34.0 1.37.0; do
     --set serviceRunner.proxy.enabled=true
   python3 "$chart_dir/tests/service_runner_contract.py" "$render_dir/default.yaml" \
     "$render_dir/service-runner.yaml" "$render_dir/service-runner-proxy.yaml"
+  render_case "$version" "$render_dir" component-status "${gateway_values[@]}" "${scheduler_values[@]}" \
+    "${signer_values[@]}" "${service_runner_values[@]}" \
+    --set publisher.enabled=true --set serviceRunner.proxy.enabled=true \
+    --set-json 'serviceRunner.controllerEgress=[{"to":[{"podSelector":{"matchLabels":{"app":"ci-dependency"}}}],"ports":[{"protocol":"TCP","port":443}]}]'
+  python3 "$chart_dir/tests/component_status_contract.py" "$render_dir/component-status.yaml" \
+    "$render_dir/networkpolicy-off.yaml"
   render_case "$version" "$render_dir" dev "${dev_values[@]}"
   render_case "$version" "$render_dir" dev-storage "${dev_storage_values[@]}"
   render_case "$version" "$render_dir" dev-build "${dev_storage_values[@]}" \

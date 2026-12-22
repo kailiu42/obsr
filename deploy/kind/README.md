@@ -37,7 +37,9 @@ deploy/kind/obsr-kind.sh build-images dev-1 api webui
 ```
 
 The images are tagged `obsr-<target>:TAG` (under `localhost/` with Podman).
-Use `load-image` to load them into an existing cluster for a manual deployment.
+The script uses Git to pass the first 12 characters of the checkout's `HEAD`
+to the image build. Use `load-image` to load the images into an existing
+cluster for a manual deployment.
 
 ## Start and inspect
 

@@ -23,6 +23,10 @@ impl Keys {
         format!("{}worker:{worker}:hb", self.0)
     }
 
+    pub(super) fn worker_build(&self, worker: &str) -> String {
+        format!("{}worker:{worker}:component", self.0)
+    }
+
     pub(super) fn route(&self, worker: &str) -> String {
         format!("{}worker:{worker}:route", self.0)
     }

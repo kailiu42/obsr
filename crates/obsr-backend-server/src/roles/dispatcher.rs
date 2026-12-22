@@ -9,13 +9,13 @@ use obsr_db::redis::{DaemonKind, Redis, RedisConnection, RedisOptions};
 use obsr_dispatcher::{Gateway, server::WorkerServer};
 use obsr_source::placement::PgShardCatalog;
 use obsr_storage_client::{ServiceToken, ShardRouter, StorageClient};
-use obsr_telemetry::{Health, LogFormat, LogOptions, Readiness, admin_router, init_logging};
+use obsr_telemetry::{Health, LogFormat, LogOptions, Readiness, init_logging};
 use sqlx::Connection as _;
 use tokio::net::TcpListener;
 use tokio::time::{self, Instant, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
-use super::heartbeat;
+use super::{Component, heartbeat, serve_management};
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(5);
 const POSTGRES_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
@@ -35,7 +35,7 @@ pub async fn run(args: Args) -> Result<()> {
     })
     .context("load dispatcher configuration")?;
     let _logging = init_logging(&LogOptions {
-        service: "dispatcher",
+        service: Component::Dispatcher.name(),
         format: match config.log.format {
             obsr_config::sections::LogFormat::Json => LogFormat::Json,
             obsr_config::sections::LogFormat::Pretty => LogFormat::Pretty,
@@ -65,8 +65,12 @@ pub async fn run(args: Args) -> Result<()> {
     };
     let shutdown = CancellationToken::new();
     let admin_shutdown = CancellationToken::new();
-    let admin = axum::serve(admin, admin_router(health, Some(metrics)))
-        .with_graceful_shutdown(admin_shutdown.clone().cancelled_owned());
+    let admin = serve_management(
+        admin,
+        Component::Dispatcher.status(health),
+        metrics,
+        &admin_shutdown,
+    );
 
     // The connection is lazy; Valkey availability does not gate readiness.
     let interval = config.dispatcher.heartbeat_interval();

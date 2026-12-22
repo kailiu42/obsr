@@ -45,6 +45,9 @@ tonic = { workspace = true, features = ["transport"] }
 tracing-subscriber.workspace = true
 wiremock.workspace = true
 
+[build-dependencies]
+serde_json.workspace = true
+
 [[test]]
 name = "mbt_dispatch"
 required-features = ["mbt"]

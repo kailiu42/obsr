@@ -104,7 +104,7 @@ dev dependencies of the crates listed in `verify-plan.kani.pr`.
 | Runs | Changed inputs |
 | --- | --- |
 | All conditional jobs and all image targets | Root `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/**`, `xtask/**`, `.github/actions/ci-changes/**`, or any path under `crates/` that no longer maps to a workspace member |
-| All image targets | Any member's `Cargo.toml`, `.sqlx/**`, `deploy/container/**`, `.dockerignore`, `LICENSE`, `.github/actions/build-image/**`, or `.github/workflows/images.yml` |
+| All image targets | Any member's `Cargo.toml`, `build/**`, `.sqlx/**`, `deploy/container/**`, `.dockerignore`, `LICENSE`, `.github/actions/build-image/**`, or `.github/workflows/images.yml` |
 | A specific image target | Its package's dependency closure: `admin` → `obsr-admin`, `backend` → `obsr-backend-server`, `api` → `obsr-api`, `webui` → `obsr-webui`. Changes to `webui/**` select `webui` only. |
 | `helm` | `deploy/helm/**`, `deploy/kind/**`, `deploy/container/*.sh`, or the `obsr-admin` dependency closure |
 | `proto` | `crates/obsr-proto/**` |

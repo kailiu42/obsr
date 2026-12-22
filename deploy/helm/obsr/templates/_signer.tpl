@@ -118,9 +118,14 @@ image: {{ include "obsr.image" . | quote }}
 imagePullPolicy: {{ default "IfNotPresent" $role.image.pullPolicy }}
 command: [obsr-backend]
 {{- include "obsr.containerSecurity" . | nindent 0 }}
-{{- with $role.extraEnv }}
+{{- if or $role.extraEnv .status }}
 env:
+  {{- with $role.extraEnv }}
   {{- toYaml . | nindent 2 }}
+  {{- end }}
+  {{- if .status }}
+  {{- include "obsr.componentStatus.env" . | nindent 2 }}
+  {{- end }}
 {{- end }}
 {{- with $role.resources }}
 resources:

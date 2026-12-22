@@ -1,6 +1,6 @@
 {{- if .Values.signer.enabled -}}
 {{- $dependencies := include "obsr.signer.dependencies" (dict "root" .) | fromYamlArray -}}
-{{- $context := dict "root" . "component" "signer" "imageName" "backend" "dependencies" $dependencies -}}
+{{- $context := dict "root" . "component" "signer" "imageName" "backend" "dependencies" $dependencies "status" .Values.networkPolicy.enabled -}}
 {{- $_ := set $context "configData" (include "obsr.signer.configData" $context) -}}
 apiVersion: apps/v1
 kind: Deployment
@@ -38,6 +38,9 @@ spec:
             - name: grpc
               containerPort: {{ include "obsr.signer.port" $context }}
             {{- include "obsr.adminContainerPort" $context | nindent 12 }}
+            {{- if $context.status }}
+            {{- include "obsr.componentStatus.containerPort" $context | nindent 12 }}
+            {{- end }}
           {{- include "obsr.adminProbes" $context | nindent 10 }}
           {{- include "obsr.volumeMounts" $context | nindent 10 }}
           {{- include "obsr.signer.kekMount" $context | nindent 12 }}

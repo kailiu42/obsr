@@ -4426,6 +4426,7 @@ dependencies = [
  "http-body-util",
  "metrics",
  "metrics-exporter-prometheus",
+ "serde",
  "serde_json",
  "thiserror",
  "tokio",

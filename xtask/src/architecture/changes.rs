@@ -90,6 +90,7 @@ pub(super) fn select<'a>(
                 path,
                 ".dockerignore" | "LICENSE" | ".github/workflows/images.yml"
             )
+            || path.starts_with("build/")
             || (!source_services && path.starts_with("deploy/container/"))
             || path.starts_with(".github/actions/build-image/");
         let rust_images = all
