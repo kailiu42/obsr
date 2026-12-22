@@ -8,8 +8,8 @@ use obsr_db::build::binaries::{
     PgBinaries,
 };
 use obsr_db::build::jobs::{
-    BuildImport, BuildJobRepository, BuildJobSelector, CommitStatus, JobAttempt, NewBuildJob,
-    PgBuildJobQueue, PgBuildJobs, ResultFile,
+    BuildImport, BuildJobRepository, BuildJobSelector, CommitStatus, JobAttempt, JobLease,
+    NewBuildJob, PgBuildJobQueue, PgBuildJobs, ResultFile,
 };
 use obsr_db::build::provenance::{BinaryEvidence, PgBinaryProvenance, ProvenanceMatch};
 use obsr_db::build::{BuildError, SchedulerEpoch, Target};
@@ -473,7 +473,26 @@ async fn upgrade_preserves_legacy_binaries_without_attributing_them() {
         .expect("schedule without a producer ID on the old schema");
     tx.commit().await.expect("commit old job");
     let staged = worker_file(RPM);
-    let job = fixture.finish(id, &staged).await;
+    // The current dispatcher writes sizing columns and consumes reservations.
+    // Dispatch with the old write shape while the fixture is on the old schema.
+    let lease = sqlx::query_scalar::<_, i64>(
+        "UPDATE build_jobs SET state = 'dispatched', attempt = 1,
+             lease_id = nextval('build_job_lease_seq'), lease_expires_at = now() + interval '1 minute',
+             session_id = 'provenance-worker-session', worker_id = 'worker', host_arch = arch,
+             dispatched_at = now()
+         WHERE id = $1 RETURNING lease_id",
+    )
+    .bind(id.get())
+    .fetch_one(fixture.db().pool())
+    .await
+    .expect("dispatch build on the old schema");
+    let lease = JobLease::from_wire(
+        id.get().try_into().expect("positive job ID"),
+        1,
+        lease.try_into().expect("positive lease ID"),
+    )
+    .expect("legacy assignment token");
+    let job = fixture.submit_result(lease, &staged).await;
     let file = binary_file(job, &staged.name, staged.sha256, staged.size);
     let mut tx = fixture.begin().await;
     let legacy = fixture.replace(&mut tx, &producer, &file).await;
@@ -661,6 +680,10 @@ impl Fixture {
             .expect("one build job");
         let lease = claim.item.lease;
         assert_eq!(lease.job.id, id);
+        self.submit_result(lease, file).await
+    }
+
+    async fn submit_result(&self, lease: JobLease, file: &ResultFile) -> JobAttempt {
         let mut tx = self.begin().await;
         assert_eq!(
             PgBuildJobs
