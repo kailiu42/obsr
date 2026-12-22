@@ -17,7 +17,7 @@ data:
     repository_owner=kailiu42
     chart=deploy/helm/obsr
     site_values=/etc/obsr-site/values.yaml
-    history_depth=20
+    candidate_limit=20
 
     # Helm 4 lists all statuses by default. Filtering by status can hide a
     # pending or failed release and make it look like a first install.
@@ -52,15 +52,17 @@ data:
 
     scratch=$(mktemp -d)
     trap 'rm -rf -- "$scratch"' EXIT
-    git clone --depth "$history_depth" --single-branch --branch main --no-tags \
+    git clone --filter=blob:none --single-branch --branch main --no-tags \
       "https://github.com/$repository_owner/obsr.git" "$scratch/obsr"
     cd "$scratch/obsr"
-    history=$(git rev-list --first-parent --max-count="$history_depth" HEAD)
 
-    # Establish the deployment floor before looking at any newer candidates.
-    if [[ -n "$deployed" ]] && ! grep -Fxq -- "$deployed" <<< "$history"; then
-      fail "Current release commit $deployed is outside the first-parent $history_depth-commit window; see deploy/staging/README.md."
+    # The candidate limit bounds registry checks, not the deployment floor.
+    # Read the entire stream so pipefail does not mistake an early match for a Git error.
+    if [[ -n "$deployed" ]] &&
+      ! git rev-list --first-parent HEAD | grep -Fx -- "$deployed" > /dev/null; then
+      fail "Could not verify current release commit $deployed on main's first-parent history; see deploy/staging/README.md."
     fi
+    candidates=$(git rev-list --first-parent --max-count="$candidate_limit" HEAD)
 
     targets=(admin backend publisher api webui service-runner source-services)
     declare -A digests
@@ -100,8 +102,8 @@ data:
         fail "Current release $tag is missing images (${missing[*]}); refusing to deploy an older commit."
       fi
       printf '%s is missing images: %s\n' "$tag" "${missing[*]}"
-    done <<< "$history"
-    [[ -n "$selected" ]] || fail "No eligible commit has all seven images in the first-parent $history_depth-commit window."
+    done <<< "$candidates"
+    [[ -n "$selected" ]] || fail "No eligible commit has all seven images in the first-parent $candidate_limit-commit window."
 
     git checkout --detach "$selected"
     # Bind digests to the exact repositories checked above. The site overlay
