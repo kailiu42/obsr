@@ -71,6 +71,23 @@ The fixtures use Docker unless `OBSR_TEST_DATABASE_URL` (a role with
 entrypoint uses M1's actions within a bounded schedule that can be driven
 over gRPC and compares durable job state after every step.
 
+For OBSR-340, `ReplayResourceRetry` maps to a `CommitResult(FAILED)` request
+with qualifying resource evidence. Configure the MBT resource retry cap to
+3 (the production ceiling; production allows only 1 retry for weak
+evidence). Expect `Accepted` and a `scheduled` row, and compare the model's
+`resourceRetries` with `build_jobs.resource_retries`. An ordinary
+`ReplayDeliver` of `FAILED` carries no resource evidence and, for a live,
+uncancelled current attempt, commits to `finished` instead. A replay of the
+same committed result must not increment the counter again, and an expired,
+stale-attempt or superseded-lease token must not change durable state.
+The `ReplayResourceRetry` wrapper is defined but excluded from `replayStep`
+until OBSR-340 implements and enables this path.
+
+The dispatch transition drift test also runs without the `mbt` feature:
+`cargo test -p obsr-dispatcher --test transitions_drift`. `ResourceRetry`
+uses existing edges from active states back to `scheduled`; neither the
+transition table nor its committed drift fixture changes.
+
 For a dispatch replay failure in `mbt-random`, download the
 `mbt-failures-<run_attempt>` artifact within seven days and inspect
 `dispatch-primary-failure.txt` for the initial replay or `dispatch-failure.txt`
@@ -126,6 +143,21 @@ row still holds the runnable key, the replacement waits for that row to
 leave the runnable states before insertion. A stale `AssignJob` or result
 message cannot restore the old row's authority.
 
+`ResourceRetry` models a server-side classification of a pending `FAILED`
+commit, not a worker outcome or a separate RPC. In the model, delivery can
+commit the failure normally or take the resource retry branch. The retry
+requires a live current attempt and lease, no cancellation, unused resource
+retry budget, and room for another claim under `MAX_ATTEMPTS`. In one write
+it releases the assignment, returns the job to `scheduled`, records the failed
+commit for idempotent replay, and increments `resourceRetries` without
+penalizing the worker as badhost. The retry itself does not increment the
+attempt; the next claim does and issues a new lease. Repeating the same
+committed result is read-only; old tokens cannot write to a later claim.
+
+D-S10 checks that the durable counter stays within the resource retry
+budget and that a resource-requeued row has a positive retry count, room
+for another claim, and no badhost penalty for the reporting worker.
+
 The mutation cases cover the following implementation requirements:
 
 | Mutation | Required behavior |
@@ -137,22 +169,33 @@ The mutation cases cover the following implementation requirements:
 | `badhost_in_memory` | The badhost penalty survives a change of dispatcher. |
 | `renew_drops_cancel` | A renewal response carries pending cancellation when the lease is still live. |
 | `reap_no_epoch` | Reaping writes are fenced by the current leader epoch. |
+| `resource_retry_no_lease` | A failed result cannot trigger a resource retry after its lease expires. |
+| `resource_retry_ignores_cancel` | A pending cancellation blocks a resource retry, including a superseding discard. |
+| `resource_retry_no_limit` | Exhausting the resource retry budget blocks another resource retry even if another claim is available. |
+| `resource_retry_at_attempt_cap` | A resource retry cannot requeue a job that has no claims left. |
+| `resource_retry_writes_badhost` | A resource retry does not penalize the reporting worker. |
 
 | Constant | Meaning |
 | --- | --- |
 | `JOBS`, `PKG_OF` | Finite job revisions and their package keys; revisions can share a key. |
 | `WORKERS`, `SLOTS`, `DISPATCHERS` | Worker identities, per-worker capacity and dispatcher replicas. |
 | `MAX_ATTEMPTS` | Maximum number of claims per job. A handover rotates the lease without counting as a claim. |
+| `RESOURCE_RETRIES` | Maximum number of resource-triggered requeues per job, separate from the claim limit. |
 | `LEASE_TICKS`, `HEARTBEAT_TICKS`, `BADHOST_TICKS` | Durations represented by saturating countdowns. |
 | Fault budgets | Bound individual faults and total disturbances per trace. |
 | `BUGS` | Fault injection for counterexample instances only; empty in the normative model. |
 
-TLC checks two job revisions, two workers and two dispatchers with
-`MAX_ATTEMPTS = LEASE_TICKS = 2`, one slot per worker, and at most two
-faults in total (one of each kind). The simulator uses three jobs and
-three workers. Time has no absolute origin: `Tick` advances lease,
-heartbeat and badhost countdowns, keeping the model finite. Liveness
-assumes weak fairness for protocol progress, not for fault steps.
+`dispatch_bounds.TLC` has two job revisions sharing one runnable key,
+two workers with one slot each, and two dispatchers. It sets
+`MAX_ATTEMPTS = LEASE_TICKS = 2`, `RESOURCE_RETRIES = 1`, and allows at
+most two faults in total (at most one of each kind). `HEAL` keeps those
+bounds except for `MAX_ATTEMPTS = 3`, so the resource retry budget can
+run out while another claim remains available. The `resource_retry_no_limit`
+mutant uses `HEAL` for that reason. The main simulator uses `SIM`, derived
+from `TLC`, not `HEAL`, with three jobs and three workers. Time has no
+absolute origin: `Tick` advances lease, heartbeat and badhost countdowns,
+keeping the model finite. Liveness assumes weak fairness for protocol
+progress, not for fault steps.
 
 D-L1 assumes at least one worker eventually stays online and out of
 `Drain`. Slot occupancy and badhost penalties still constrain `Claim`.
@@ -166,13 +209,20 @@ key. The new revision remains reserved until inserted. `Enqueue` is weakly
 fair **per reserved revision**: once insertion stays enabled, it must occur,
 even without worker capacity. Ordinary arrivals have no fairness requirement.
 
+D-L5 uses the same eventual capacity premise as D-L1. A resource-requeued
+phase must eventually end in a commit or cancellation, or give way to an
+existing requeue (release, badhost, or reap). In the last case D-L1 still
+requires terminal progress under that capacity premise. This does not
+guarantee a worker commit: consecutive lost attempts can end in `GiveUp`.
+No new fairness assumption is made for `ResourceRetry`.
+
 ### What TLC checks
 
 The concrete `dispatch_tlc` instance retains every message and counter for
-trace replay. The nightly checks use two compositional models at the same
-`dispatch_bounds.TLC` settings, rather than enumerating the Cartesian
-product of all message histories. Their state counts are **not** counts of
-reachable concrete database snapshots.
+trace replay at the `TLC` bounds. The nightly TLC safety and liveness
+checks use two compositional models at the `HEAL` bounds, rather than
+enumerating the Cartesian product of all message histories. Their state
+counts are **not** counts of reachable concrete database snapshots.
 
 * `induction.qnt` checks the initial state and preservation of safety by
   the real `dispatch.step`. It includes unreachable pre-states. For each
@@ -192,12 +242,14 @@ reachable concrete database snapshots.
   before/after states on each concrete step against `progress_relation`.
   Stuttering is legal. A disturbance must consume concrete rank: each unused
   fault pays for up to three steps, including a reconnect and a handover.
-  `sim` runs the same check on 5,000 concrete histories from `traceInit` to
-  exercise combinations of messages, routes, epochs, drains and failures.
+  `sim` also runs this check on concrete histories from `traceInit` at the
+  `HEAL` bounds to exercise combinations of messages, routes, epochs, drains
+  and failures.
 * `progress.qnt` checks temporal obligations per job. It projects away
   payloads and unrelated steps, retaining the countdowns, settlement,
-  attempts and capacity needed for progress. See the model for the mapping
-  of concrete steps and weak fairness to the projection.
+  attempts, resource-requeued phase and capacity needed for progress. See
+  the model for the mapping of concrete steps and weak fairness to the
+  projection.
 
 Weak fairness transfers only when a continuously enabled abstract action
 has a continuously enabled concrete counterpart. `Tick`, `Reap`, `GiveUp`

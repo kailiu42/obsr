@@ -7,14 +7,24 @@ module dispatch_bounds {
   type Bounds = {
     jobs: Set[int], packages: int -> int, workers: Set[int], slots: int -> int,
     dispatchers: Set[int], routes: int -> int, attempts: int, leaseTicks: int, heartbeatTicks: int,
-    badhostTicks: int, faults: int, crashes: int, sessionDrops: int, failovers: int,
+    badhostTicks: int, resourceRetries: int, faults: int, crashes: int, sessionDrops: int, failovers: int,
     redisLosses: int, losses: int, duplicates: int, trackEdges: bool
   }
   pure val TLC: Bounds = {
     jobs: Set(1, 2), packages: Map(1 -> 1, 2 -> 1),
     workers: Set(1, 2), slots: Map(1 -> 1, 2 -> 1), dispatchers: Set(1, 2),
     routes: Map(1 -> 1, 2 -> 2),
-    attempts: 2, leaseTicks: 2, heartbeatTicks: 2, badhostTicks: 2,
+    attempts: 2, leaseTicks: 2, heartbeatTicks: 2, badhostTicks: 2, resourceRetries: 1,
+    faults: 2, crashes: 1, sessionDrops: 1, failovers: 1, redisLosses: 1,
+    losses: 1, duplicates: 1, trackEdges: false
+  }
+  // One claim beyond the resource retry limit, so either cap can bind first.
+  // Keep this a literal: Quint 0.35 cannot flatten a value derived from TLC.
+  pure val HEAL: Bounds = {
+    jobs: Set(1, 2), packages: Map(1 -> 1, 2 -> 1),
+    workers: Set(1, 2), slots: Map(1 -> 1, 2 -> 1), dispatchers: Set(1, 2),
+    routes: Map(1 -> 1, 2 -> 2),
+    attempts: 3, leaseTicks: 2, heartbeatTicks: 2, badhostTicks: 2, resourceRetries: 1,
     faults: 2, crashes: 1, sessionDrops: 1, failovers: 1, redisLosses: 1,
     losses: 1, duplicates: 1, trackEdges: false
   }
@@ -41,6 +51,7 @@ module dispatch {
   pure val LEASE_TICKS = BOUNDS.leaseTicks
   pure val HEARTBEAT_TICKS = BOUNDS.heartbeatTicks
   pure val BADHOST_TICKS = BOUNDS.badhostTicks
+  pure val RESOURCE_RETRIES = BOUNDS.resourceRetries
   pure val FAULT_BUDGET = BOUNDS.faults
   pure val CRASH_BUDGET = BOUNDS.crashes
   pure val DROP_SESSION_BUDGET = BOUNDS.sessionDrops
@@ -55,6 +66,7 @@ module dispatch {
   type Row = {
     status: str, attempt: int, lastLease: int, leaseTicks: int,
     worker: int, session: int, cancel: str, committed: str, sign: bool,
+    resourceRetries: int,
     badhosts: int -> Penalty
   }
   type Job = {
@@ -85,7 +97,7 @@ module dispatch {
   pure val emptyJob: Job = {
     row: {
       status: "absent", attempt: 0, lastLease: 0, leaseTicks: 0, worker: 0, session: 0,
-      cancel: "", committed: "", sign: false, badhosts: WORKERS.mapBy(_ => NO_PENALTY)
+      cancel: "", committed: "", sign: false, resourceRetries: 0, badhosts: WORKERS.mapBy(_ => NO_PENALTY)
     },
     accepted: false, informed: "", heartbeat: 0, messages: Set(),
     replaces: 0, superseded: false
@@ -438,6 +450,28 @@ module dispatch {
     }
   }
 
+  // The server classifies an accepted FAILED result inside the commit
+  // transaction. The choice is nondeterministic: a worker only reports FAILED.
+  pure def resourceQueued(r: Row): bool = r.status == "scheduled" and r.committed == "failed"
+  pure def mayResourceRetry(a: Job, m: Message): bool = all {
+    m.kind == "commit", m.payload == "failed", not(alreadyCommitted(a.row, m)),
+    if (BUGS.contains("resource_retry_no_lease")) current(a.row, m.token) else lockLive(a.row, m.token),
+    a.row.cancel == "" or BUGS.contains("resource_retry_ignores_cancel"),
+    a.row.resourceRetries < RESOURCE_RETRIES or BUGS.contains("resource_retry_no_limit"),
+    a.row.attempt < MAX_ATTEMPTS or BUGS.contains("resource_retry_at_attempt_cap")
+  }
+  pure def applyResourceRetry(s: State, j: int, a: Job, m: Message): State = {
+    val live = lockLive(a.row, m.token)
+    val waiting = retired(a, "scheduled")
+    val nextRow = waiting.row.with("committed", m.payload).with("cancel", "")
+      .with("resourceRetries", a.row.resourceRetries + 1)
+    val updated = writeJob(s, j, waiting.with("row",
+      if (BUGS.contains("resource_retry_writes_badhost")) nextRow.with("badhosts",
+        nextRow.badhosts.set(m.token.worker, { ticks: BADHOST_TICKS, replica: 0 }))
+      else nextRow))
+    updated.with("ghost", updated.ghost.with("commitOk", updated.ghost.commitOk and live))
+  }
+
   // JobFinished{committed=false} -> PgBuildJobs::release. A stale release
   // cannot clear a new assignment, even when both tokens are in flight.
   pure def applyFinish(a: Job, t: Token): Job =
@@ -471,6 +505,22 @@ module dispatch {
     nondet j = JOBS.filter(j => job(j).messages.size() > 0).oneOf()
     nondet m = job(j).messages.oneOf()
     deliverAt(j, m)
+  }
+  action resourceRetryAt(j: int, m: Message, keep: bool): bool = {
+    val before = job(j)
+    val a = if (keep) before else before.with("messages", take(before.messages, m))
+    val updated = applyResourceRetry(state, j, a, m)
+    all {
+      before.messages.contains(m), mayResourceRetry(before, m),
+      not(keep) or faultAvailable("duplicate"),
+      state' = if (keep) spend(updated, "duplicate") else updated
+    }
+  }
+  action ResourceRetry = {
+    nondet j = JOBS.oneOf()
+    nondet m = job(j).messages.filter(m => mayResourceRetry(job(j), m)).oneOf()
+    nondet keep = Bool.oneOf()
+    resourceRetryAt(j, m, keep)
   }
   action dropAt(j: int, m: Message): bool = all {
     faultAvailable("loss"), job(j).messages.contains(m),
@@ -645,7 +695,7 @@ module dispatch {
   action Idle = state' = state
   action step = any {
     Enqueue, Claim, Start, Heartbeat, Renew, Commit, Finish, RequestCancel,
-    Supersede, Drain, Deliver, DropMessage, DuplicateMessage, Reap, GiveUp,
+    Supersede, Drain, Deliver, ResourceRetry, DropMessage, DuplicateMessage, Reap, GiveUp,
     SignSettle, Import, ImportFail, WorkerCrash, SessionDrop, Connect,
     Reconnect, LeaderFailover, RedisLoss, RedisRecover, Tick, Idle
   }
@@ -676,10 +726,19 @@ module dispatch {
   invariant dS8 = state.ghost.badhostOk
   // D-S9: a successful renew carries any persisted cancellation in the reply.
   invariant dS9 = state.ghost.renewOk
+  // D-S10: a resource retry is bounded, leaves a claim available, and does not
+  // penalize the worker that reported the failure.
+  invariant dS10 = JOBS.forall(j => all {
+    row(j).resourceRetries <= RESOURCE_RETRIES,
+    resourceQueued(row(j)) implies all {
+      row(j).resourceRetries > 0, row(j).attempt < MAX_ATTEMPTS,
+      row(j).badhosts.get(row(j).worker).ticks == 0
+    }
+  })
   invariant reapWithoutRedis = JOBS.forall(j =>
     (not(state.redis) and active(row(j)) and row(j).leaseTicks == 0)
       implies reapReady(job(j), state.redis))
-  invariant safety = all { dS1, dS2, dS3, dS4, dS5, dS6, dS7, dS8, dS9, reapWithoutRedis }
+  invariant safety = all { dS1, dS2, dS3, dS4, dS5, dS6, dS7, dS8, dS9, dS10, reapWithoutRedis }
 
   observation oldAndCurrentTokens = JOBS.exists(j =>
     row(j).leaseTicks > 0 and active(row(j)) and knownTokens(j).size() > 1)
@@ -806,6 +865,56 @@ module dispatch_bug_handover_reuses_lease {
   action init = M::init
   action step = any {
     M::Enqueue, M::Claim, M::Deliver, M::SessionDrop, M::Connect, M::Reconnect, M::Idle
+  }
+  invariant safety = M::safety
+}
+
+module dispatch_bug_resource_retry_no_lease {
+  import dispatch_bounds.TLC
+  import dispatch(BOUNDS = TLC, BUGS = Set("resource_retry_no_lease")) as M
+  action init = M::init
+  action step = any {
+    M::Enqueue, M::Claim, M::Deliver, M::Commit, M::ResourceRetry, M::Tick, M::Idle
+  }
+  invariant safety = M::safety
+}
+
+module dispatch_bug_resource_retry_ignores_cancel {
+  import dispatch_bounds.TLC
+  import dispatch(BOUNDS = TLC, BUGS = Set("resource_retry_ignores_cancel")) as M
+  action init = M::init
+  action step = any {
+    M::Enqueue, M::Claim, M::Deliver, M::Commit, M::ResourceRetry, M::Supersede, M::RequestCancel, M::Idle
+  }
+  invariant safety = M::safety
+}
+
+module dispatch_bug_resource_retry_no_limit {
+  import dispatch_bounds.HEAL
+  import dispatch(BOUNDS = HEAL, BUGS = Set("resource_retry_no_limit")) as M
+  action init = M::init
+  action step = any {
+    M::Enqueue, M::Claim, M::Deliver, M::Commit, M::ResourceRetry, M::Tick, M::Idle
+  }
+  invariant safety = M::safety
+}
+
+module dispatch_bug_resource_retry_at_attempt_cap {
+  import dispatch_bounds.TLC
+  import dispatch(BOUNDS = TLC, BUGS = Set("resource_retry_at_attempt_cap")) as M
+  action init = M::init
+  action step = any {
+    M::Enqueue, M::Claim, M::Deliver, M::Commit, M::ResourceRetry, M::Tick, M::Reap, M::Idle
+  }
+  invariant safety = M::safety
+}
+
+module dispatch_bug_resource_retry_writes_badhost {
+  import dispatch_bounds.TLC
+  import dispatch(BOUNDS = TLC, BUGS = Set("resource_retry_writes_badhost")) as M
+  action init = M::init
+  action step = any {
+    M::Enqueue, M::Claim, M::Deliver, M::Commit, M::ResourceRetry, M::Tick, M::Idle
   }
   invariant safety = M::safety
 }

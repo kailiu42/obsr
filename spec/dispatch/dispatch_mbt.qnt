@@ -1,8 +1,8 @@
 module dispatch_mbt {
   import dispatch_bounds.TLC from "./dispatch"
-  // Use the production attempt limit and one runnable key, so a Ready slot
+  // Use the production attempt and resource retry ceilings and one runnable key, so a Ready slot
   // selects exactly the revision requested by the trace.
-  pure val MBT = TLC.with("attempts", 5)
+  pure val MBT = TLC.with("attempts", 5).with("resourceRetries", 3)
   import dispatch(BOUNDS = MBT, BUGS = Set()).* from "./dispatch"
 
   action replayInit = init
@@ -59,6 +59,14 @@ module dispatch_mbt {
     nondet j = JOBS.oneOf()
     nondet m = job(j).messages.filter(m => deliverable(j, m)).oneOf()
     duplicateAt(j, m)
+  }
+  // The implementation driver only replays ordinary FAILED commits today.
+  // Resource retry is modeled separately so those traces keep their meaning.
+  action ReplayResourceRetry = {
+    nondet j = JOBS.oneOf()
+    nondet m = job(j).messages.filter(m => mayResourceRetry(job(j), m)).oneOf()
+    nondet keep = Bool.oneOf()
+    resourceRetryAt(j, m, keep)
   }
 
   action replayStep = any {

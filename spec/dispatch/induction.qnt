@@ -3,9 +3,9 @@
 // step. The strengthening below is needed for induction (in particular, D-S4
 // alone would admit a superseded row whose cancellation had been lost).
 module dispatch_induction {
-  import dispatch_bounds.TLC from "./dispatch"
-  import dispatch(BOUNDS = TLC, BUGS = Set()) as M from "./dispatch"
-  import progress_relation as P from "./progress"
+  import dispatch_bounds.HEAL from "./dispatch"
+  import dispatch(BOUNDS = HEAL, BUGS = Set()) as M from "./dispatch"
+  import progress_relation as P from "./progress_relation"
 
   var checked: bool
   var previous: M::State
@@ -24,7 +24,7 @@ module dispatch_induction {
         w.online and w.session != a.row.session
       } else false
     })
-    3 * (TLC.faults - used) + 2 * M::WORKERS.filter(w => not(s.workers.get(w).online)).size()
+    3 * (HEAL.faults - used) + 2 * M::WORKERS.filter(w => not(s.workers.get(w).online)).size()
       + resumes.size() + (if (s.redis) 0 else 1)
       + M::WORKERS.filter(w => not(s.workers.get(w).draining)).size()
   }
@@ -46,6 +46,7 @@ module dispatch_induction {
       phase: r.status, attempt: r.attempt, lease: r.leaseTicks, heartbeat: a.heartbeat,
       penalty: if (M::runnable(r)) maximum else 0,
       cancel: M::active(r) and r.cancel != "", report: report, pending: pending,
+      healed: M::resourceQueued(r),
       reserved: M::JOBS.exists(k => s.jobs.get(k).replaces == j),
       capacity: M::WORKERS.exists(w => s.workers.get(w).online and not(s.workers.get(w).draining)),
       redis: s.redis, changesLeft: P::initial.changesLeft
@@ -122,16 +123,32 @@ module dispatch_induction {
     nondet ttl = 0.to(M::LEASE_TICKS).oneOf()
     nondet redis = Bool.oneOf()
     nondet sign = Bool.oneOf()
+    nondet retries = 0.to(M::RESOURCE_RETRIES).oneOf()
     nondet attempt = 1.to(M::MAX_ATTEMPTS).oneOf()
     nondet kind = Set("receive", "accepted", "send", "resume").oneOf()
     val r = M::emptyJob.row.with("status", phase).with("attempt", attempt)
       .with("lastLease", 2).with("worker", w).with("session", if (kind == "resume") 0 else 1)
       .with("cancel", cancel).with("sign", sign).with("leaseTicks", ttl)
+      .with("resourceRetries", retries)
     val a = M::emptyJob.with("row", r).with("accepted", kind != "receive")
       .with("messages", if (kind == "receive" or kind == "accepted") deliveries(r) else Set())
       .with("heartbeat", if (redis and kind == "accepted") M::HEARTBEAT_TICKS else 0)
       .with("superseded", cancel == "discard" and kind != "send")
     M::state' = basis(j, a, redis)
+  }
+
+  // A resource retry keeps its committed token, so a replay must stay a no-op.
+  action healed = {
+    nondet j = M::JOBS.oneOf()
+    nondet w = M::WORKERS.oneOf()
+    nondet n = 1.to(M::MAX_ATTEMPTS - 1).oneOf()
+    nondet banned = M::WORKERS.exclude(Set(w)).powerset().oneOf()
+    nondet redis = Bool.oneOf()
+    val bans = M::WORKERS.mapBy(x => {ticks: if (banned.contains(x)) M::BADHOST_TICKS else 0, replica: 0})
+    val r = M::emptyJob.row.with("status", "scheduled").with("attempt", n).with("worker", w)
+      .with("committed", "failed").with("resourceRetries", M::RESOURCE_RETRIES)
+      .with("badhosts", bans).with("lastLease", 2)
+    M::state' = basis(j, M::emptyJob.with("row", r).with("messages", deliveries(r)), redis)
   }
 
   // Exercise the unique-key exclusion itself, including when the other
@@ -151,7 +168,7 @@ module dispatch_induction {
   action traceStep = all { previous' = M::state, M::step, checked' = true }
   action init = all {
     checked' = false, previous' = M::initialState,
-    any { M::init, inactive, running, reserved }
+    any { M::init, inactive, running, healed, reserved }
   }
   action step = all { not(checked), traceStep }
 
@@ -175,6 +192,8 @@ module dispatch_induction {
       and old.attempt == M::row(j).attempt and old.session != M::row(j).session
       and old.lastLease < M::row(j).lastLease
   })
+  observation resourceRequeued = checked and M::JOBS.exists(j =>
+    M::active(previous.jobs.get(j).row) and M::resourceQueued(M::row(j)))
   observation discarded = checked and M::JOBS.exists(j => M::job(j).superseded and
     M::row(j).status == "cancelled")
 }
