@@ -56,9 +56,6 @@ jobs:
         run: cat .github/verify-tools.env >> "$GITHUB_ENV"
       - run: rustup toolchain install "$KANI_TOOLCHAIN" --profile minimal --component rust-src
       - run: cargo install cargo-fuzz --locked --version "$CARGO_FUZZ_VERSION"
-      # solv_read is not part of the merge gate: libsolv 0.7.41's .solv reader has
-      # parser defects on malformed input (see crates/obsr-solv-sys/README.md), so it
-      # runs in the report-only nightly job below.
       - name: Fuzz native input and OBS scheduler algorithms
         working-directory: crates/obsr-solv
         env:
@@ -69,13 +66,15 @@ jobs:
           for target in pkg_header dep_parse expand_small meta_lines; do
             cargo "+$KANI_TOOLCHAIN" fuzz run "$target" -- -max_total_time=60 -max_len=2048
           done
+          # Malformed counts make libsolv reserve up to 8 GiB of untouched memory, so
+          # raise the single-allocation limit; the 2 GiB RSS limit still applies.
+          cargo "+$KANI_TOOLCHAIN" fuzz run solv_read -- -max_total_time=60 -max_len=2048 -malloc_limit_mb=9216
           git diff --exit-code -- fuzz/Cargo.lock
 
+  # A longer run of the solv_read target that the fuzz job runs for 60 seconds.
   fuzz-solv-reader:
-    if: github.event_name != 'pull_request'
+    if: github.event_name == 'schedule'
     runs-on: ubuntu-24.04
-    # Report-only until the known libsolv .solv reader defects are resolved upstream.
-    continue-on-error: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -90,7 +89,7 @@ jobs:
         env:
           CC: clang
           OBSR_SOLV_SANITIZE: address,undefined
-        run: cargo "+$KANI_TOOLCHAIN" fuzz run solv_read -- -max_total_time=600 -max_len=2048
+        run: cargo "+$KANI_TOOLCHAIN" fuzz run solv_read -- -max_total_time=600 -max_len=2048 -malloc_limit_mb=9216
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
