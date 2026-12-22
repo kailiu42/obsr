@@ -1,0 +1,106 @@
+{
+  "pool": "synthetic",
+  "workers": [
+    {
+      "capacity": {"cpu_millis": 4000, "memory_bytes": 17179869184, "disk_bytes": 107374182400},
+      "execution_class": "kvm"
+    }
+  ],
+  "jobs": [
+    {
+      "job_id": 1,
+      "package": "serial-build",
+      "recipe_type": "spec",
+      "arrival_ms": 0,
+      "static_grant": {
+        "charged": {"cpu_millis": 4000, "memory_bytes": 8589934592, "disk_bytes": 21474836480},
+        "jobs": 4,
+        "cpu_limit_millis": 4000
+      },
+      "curve": {
+        "memory_base_bytes": 1073741824,
+        "memory_per_job_bytes": 0,
+        "disk_base_bytes": 1073741824,
+        "disk_per_job_bytes": 0,
+        "serial_ms": 1000,
+        "parallel_ms": 0
+      }
+    },
+    {
+      "job_id": 5,
+      "package": "serial-build",
+      "recipe_type": "spec",
+      "arrival_ms": 2000,
+      "static_grant": {
+        "charged": {"cpu_millis": 4000, "memory_bytes": 8589934592, "disk_bytes": 21474836480},
+        "jobs": 4,
+        "cpu_limit_millis": 4000
+      },
+      "curve": {
+        "memory_base_bytes": 1073741824,
+        "memory_per_job_bytes": 0,
+        "disk_base_bytes": 1073741824,
+        "disk_per_job_bytes": 0,
+        "serial_ms": 1000,
+        "parallel_ms": 0
+      }
+    },
+    {
+      "job_id": 4,
+      "package": "serial-build",
+      "recipe_type": "spec",
+      "arrival_ms": 2000,
+      "static_grant": {
+        "charged": {"cpu_millis": 4000, "memory_bytes": 8589934592, "disk_bytes": 21474836480},
+        "jobs": 4,
+        "cpu_limit_millis": 4000
+      },
+      "curve": {
+        "memory_base_bytes": 1073741824,
+        "memory_per_job_bytes": 0,
+        "disk_base_bytes": 1073741824,
+        "disk_per_job_bytes": 0,
+        "serial_ms": 1000,
+        "parallel_ms": 0
+      }
+    },
+    {
+      "job_id": 3,
+      "package": "serial-build",
+      "recipe_type": "spec",
+      "arrival_ms": 2000,
+      "static_grant": {
+        "charged": {"cpu_millis": 4000, "memory_bytes": 8589934592, "disk_bytes": 21474836480},
+        "jobs": 4,
+        "cpu_limit_millis": 4000
+      },
+      "curve": {
+        "memory_base_bytes": 1073741824,
+        "memory_per_job_bytes": 0,
+        "disk_base_bytes": 1073741824,
+        "disk_per_job_bytes": 0,
+        "serial_ms": 1000,
+        "parallel_ms": 0
+      }
+    },
+    {
+      "job_id": 2,
+      "package": "serial-build",
+      "recipe_type": "spec",
+      "arrival_ms": 2000,
+      "static_grant": {
+        "charged": {"cpu_millis": 4000, "memory_bytes": 8589934592, "disk_bytes": 21474836480},
+        "jobs": 4,
+        "cpu_limit_millis": 4000
+      },
+      "curve": {
+        "memory_base_bytes": 1073741824,
+        "memory_per_job_bytes": 0,
+        "disk_base_bytes": 1073741824,
+        "disk_per_job_bytes": 0,
+        "serial_ms": 1000,
+        "parallel_ms": 0
+      }
+    }
+  ]
+}

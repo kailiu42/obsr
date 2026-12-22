@@ -31,6 +31,7 @@ obsr-repostore = { path = "crates/obsr-repostore" }
 obsr-scheduler = { path = "crates/obsr-scheduler" }
 obsr-service-runner = { path = "crates/obsr-service-runner" }
 obsr-signer = { path = "crates/obsr-signer" }
+obsr-sizing = { path = "crates/obsr-sizing" }
 obsr-solv = { path = "crates/obsr-solv" }
 obsr-solv-sys = { path = "crates/obsr-solv-sys" }
 obsr-source = { path = "crates/obsr-source" }
