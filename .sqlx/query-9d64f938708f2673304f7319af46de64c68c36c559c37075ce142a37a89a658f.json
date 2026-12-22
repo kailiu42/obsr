@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO build_resource_telemetry (\n             finished_at, job_id, attempt, repository_id, arch, package_name, srcmd5, versrel,\n             recipe_type, execution_class, worker_id, resource_grant, shadow_grant, decision,\n             outcome, failure_class, evidence, main_wall_ms, main_cpu_ms, setup_ms, post_ms,\n             working_set_peak, memory_peak, disk_peak, oom_kills, quality, metadata,\n             worker_pool, sizing_mode\n         )\n         SELECT j.committed_at, j.id, j.attempt, j.repository_id, j.arch, j.package_name,\n             j.srcmd5, j.versrel,\n             coalesce(g.record ->> 'recipe_type', o.recipe_type),\n             coalesce(g.record ->> 'execution_class', o.execution_class), j.worker_id,\n             nullif(g.record -> 'actual', 'null'), nullif(g.record -> 'shadow', 'null'),\n             nullif(g.record -> 'decision', 'null'),\n             $3, o.failure_class, o.evidence, o.main_wall_ms, o.main_cpu_ms, o.setup_ms, o.post_ms,\n             o.working_set_peak, o.memory_peak, o.disk_peak, o.oom_kills, o.quality, o.metadata,\n             g.record ->> 'pool', g.record ->> 'mode'\n         FROM build_jobs j\n         CROSS JOIN LATERAL (\n             SELECT CASE WHEN j.resource_grant -> 'attempt' = to_jsonb(j.attempt)\n                         THEN j.resource_grant END AS record\n         ) g\n         CROSS JOIN jsonb_to_record($4::jsonb) o(\n             recipe_type text, execution_class text, failure_class text, evidence text,\n             main_wall_ms bigint, main_cpu_ms bigint, setup_ms bigint, post_ms bigint,\n             working_set_peak bigint, memory_peak bigint, disk_peak bigint, oom_kills bigint,\n             quality smallint, metadata jsonb\n         )\n         WHERE j.id = $1 AND j.attempt = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int4",
+        "Text",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9d64f938708f2673304f7319af46de64c68c36c559c37075ce142a37a89a658f"
+}

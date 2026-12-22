@@ -128,6 +128,84 @@ async fn upgrade_preserves_a_live_legacy_attempt_and_accepts_legacy_writes() {
 }
 
 #[tokio::test]
+async fn telemetry_attribution_upgrade_keeps_legacy_rows_and_survives_default_repair() {
+    type Observation = (i64, i64, Option<String>, Option<String>, bool);
+
+    const LEGACY_INSERT: &str = "INSERT INTO build_resource_telemetry (
+             finished_at, job_id, attempt, repository_id, arch, package_name, srcmd5,
+             versrel, worker_id, outcome, working_set_peak
+         ) VALUES ($2::text::timestamptz, $1::bigint, 1, 1, 'x86_64', 'pkg',
+                   '0123456789abcdef0123456789abcdef', '1-1', 'worker', 'succeeded', $1 + 100)";
+    const REPAIR: &str = "SELECT build_resource_telemetry_maintain_partitions(NULL)";
+    let fixture = TestDb::empty().await;
+    let pool = fixture.db().pool();
+    MIGRATOR
+        .run_to(20261222000301, pool)
+        .await
+        .expect("apply migrations before telemetry gains pool attribution");
+    sqlx::query(LEGACY_INSERT)
+        .bind(1_i64)
+        .bind("2000-02-03 00:00:00+00")
+        .execute(pool)
+        .await
+        .expect("write a pre-upgrade observation");
+    sqlx::query(REPAIR)
+        .execute(pool)
+        .await
+        .expect("create the pre-upgrade row's partition");
+
+    MIGRATOR
+        .run_to(20261222000400, pool)
+        .await
+        .expect("upgrade the telemetry table");
+    sqlx::query(LEGACY_INSERT)
+        .bind(2_i64)
+        .bind("2000-03-03 00:00:00+00")
+        .execute(pool)
+        .await
+        .expect("legacy writers can still omit the new columns");
+    sqlx::query(
+        "INSERT INTO build_resource_telemetry (
+             finished_at, job_id, attempt, repository_id, arch, package_name, srcmd5,
+             versrel, worker_id, outcome, working_set_peak, worker_pool, sizing_mode
+         ) VALUES ('2000-03-04 00:00:00+00', 3, 1, 1, 'x86_64', 'pkg',
+                   '0123456789abcdef0123456789abcdef', '1-1', 'worker', 'succeeded', 103,
+                   'large', 'shadow')",
+    )
+    .execute(pool)
+    .await
+    .expect("write an attributed row to DEFAULT after the upgrade");
+    let default_rows: Vec<i64> =
+        sqlx::query_scalar("SELECT job_id FROM build_resource_telemetry_default ORDER BY job_id")
+            .fetch_all(pool)
+            .await
+            .expect("verify the rows waiting for partition repair");
+    assert_eq!(default_rows, [2, 3]);
+    sqlx::query(REPAIR)
+        .execute(pool)
+        .await
+        .expect("move DEFAULT observations to their monthly partition");
+    let rows: Vec<Observation> = sqlx::query_as(
+        "SELECT job_id, working_set_peak, worker_pool, sizing_mode,
+                tableoid::regclass::text =
+                    'build_resource_telemetry_' || to_char(finished_at AT TIME ZONE 'UTC', 'YYYYMM')
+         FROM build_resource_telemetry ORDER BY job_id",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("read legacy and attributed telemetry after repair");
+    assert_eq!(
+        rows,
+        [
+            (1, 101, None, None, true),
+            (2, 102, None, None, true),
+            (3, 103, Some("large".into()), Some("shadow".into()), true),
+        ],
+    );
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn maintenance_routes_default_rows_by_utc_and_prunes_only_when_requested() {
     let fixture = TestDb::empty().await;
     let db = fixture.db();

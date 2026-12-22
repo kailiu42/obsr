@@ -1,9 +1,11 @@
 //! Attempt telemetry archived alongside fenced result commits.
 
 use std::num::NonZeroU32;
+use std::ops::Range;
 
 use obsr_model::types::{
-    BuildOutcome, MultibuildName, ResourceGrant, ResourceTelemetry, SizingDecision,
+    BuildOutcome, MultibuildName, ResourceGrant, ResourceTelemetry, ResourceVector, SizingDecision,
+    SizingMode,
 };
 use sqlx::postgres::PgTransaction;
 use sqlx::types::Json;
@@ -37,6 +39,64 @@ pub struct TelemetryRow {
     pub decision: Option<SizingDecision>,
     /// Observations, with absent metrics kept distinct from zero.
     pub observations: ResourceTelemetry,
+}
+
+/// Observed build attempts in one pool and rollout mode.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct PoolStats {
+    /// Worker pool captured at dispatch.
+    pub pool: String,
+    /// Rollout mode captured at dispatch.
+    pub mode: SizingMode,
+    /// Attributed attempts, excluding host failures.
+    pub samples: u64,
+    /// Earliest accepted result in the group.
+    pub first_finished_at: OffsetDateTime,
+    /// Latest accepted result in the group.
+    pub last_finished_at: OffsetDateTime,
+    /// Coverage counts, or `None` when no sample can establish coverage.
+    pub memory_coverage: Option<MemoryCoverage>,
+    /// Median recommended memory divided by the observed nonzero working set.
+    pub memory_ratio_median: Option<f64>,
+    /// First-attempt counts, or `None` when the group contains only retries.
+    pub first_attempts: Option<FirstAttempts>,
+    /// Recommended versus actual charges on attempts with both grants.
+    pub shadow: Option<ShadowComparison>,
+}
+
+/// Counts for the memory recommendation coverage rate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MemoryCoverage {
+    /// Samples whose recommendation covered the observed working set.
+    pub covered: u64,
+    /// Samples with a known recommendation and a conclusive comparison.
+    pub known: u64,
+}
+
+/// Observed first attempts, with OOMs separated by evidence strength.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FirstAttempts {
+    /// All first attempts in the group.
+    pub total: u64,
+    /// First attempts with strong evidence of memory exhaustion.
+    pub oom_strong: u64,
+    /// First attempts with weak evidence of memory exhaustion.
+    pub oom_weak: u64,
+}
+
+/// Charged resources summed over attempts with both a shadow and an actual grant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ShadowComparison {
+    /// Number of paired grants.
+    pub samples: u64,
+    /// Recommended charges, capped at `i64::MAX` per resource.
+    pub recommended: ResourceVector,
+    /// Actual charges, capped at `i64::MAX` per resource.
+    pub actual: ResourceVector,
 }
 
 /// Lists a package flavor's retained attempts newest first.
@@ -85,6 +145,116 @@ pub async fn package_history(
         .collect()
 }
 
+/// Summarizes attributed telemetry in a half-open completion time window.
+///
+/// Unattributed and bad-host attempts are excluded; an empty window has no
+/// groups. A shadow grant takes precedence over an enforced actual grant as
+/// the recommendation. For OOMs the measured peak is only a lower bound, so
+/// it can establish insufficient memory but cannot establish coverage.
+///
+/// # Errors
+///
+/// Returns an error if the query fails or a stored mode cannot be decoded.
+pub async fn pool_stats(
+    connection: &mut PgConnection,
+    window: Range<OffsetDateTime>,
+) -> Result<Vec<PoolStats>, BuildError> {
+    let rows = sqlx::query!(
+        r#"WITH attributed AS (
+               SELECT worker_pool, sizing_mode, finished_at, attempt, failure_class,
+                      working_set_peak, shadow_grant -> 'charged' AS shadow,
+                      resource_grant -> 'charged' AS actual,
+                      coalesce(
+                          shadow_grant #>> '{charged,memory_bytes}',
+                          CASE WHEN sizing_mode = 'enforce'
+                               THEN resource_grant #>> '{charged,memory_bytes}' END
+                      )::numeric AS recommended_memory
+               FROM build_resource_telemetry
+               WHERE finished_at >= $1 AND finished_at < $2
+                 AND worker_pool IS NOT NULL AND sizing_mode IS NOT NULL
+                 AND outcome <> 'badhost'
+           ), comparable AS (
+               SELECT *,
+                      (shadow IS NOT NULL AND actual IS NOT NULL) AS paired,
+                      (recommended_memory IS NOT NULL AND working_set_peak IS NOT NULL
+                       AND (failure_class IS NULL
+                            OR failure_class NOT IN ('memory_strong', 'memory_weak')
+                            OR recommended_memory < working_set_peak)) AS known
+               FROM attributed
+           )
+           SELECT worker_pool AS "pool!",
+                  to_jsonb(sizing_mode) AS "mode!: Json<SizingMode>",
+                  count(*) AS "samples!",
+                  min(finished_at) AS "first_finished_at!",
+                  max(finished_at) AS "last_finished_at!",
+                  count(*) FILTER (WHERE known) AS "memory_known!",
+                  count(*) FILTER (WHERE known AND recommended_memory >= working_set_peak)
+                      AS "memory_covered!",
+                  percentile_cont(0.5) WITHIN GROUP (
+                      ORDER BY recommended_memory::double precision / nullif(working_set_peak, 0)
+                  ) FILTER (WHERE known) AS memory_ratio_median,
+                  count(*) FILTER (WHERE attempt = 1) AS "first_attempts!",
+                  count(*) FILTER (WHERE attempt = 1 AND failure_class = 'memory_strong')
+                      AS "oom_strong!",
+                  count(*) FILTER (WHERE attempt = 1 AND failure_class = 'memory_weak')
+                      AS "oom_weak!",
+                  count(*) FILTER (WHERE paired) AS "paired!",
+                  least(coalesce(sum((shadow ->> 'cpu_millis')::numeric)
+                      FILTER (WHERE paired), 0), $3::bigint)::bigint AS "shadow_cpu!",
+                  least(coalesce(sum((shadow ->> 'memory_bytes')::numeric)
+                      FILTER (WHERE paired), 0), $3::bigint)::bigint AS "shadow_memory!",
+                  least(coalesce(sum((shadow ->> 'disk_bytes')::numeric)
+                      FILTER (WHERE paired), 0), $3::bigint)::bigint AS "shadow_disk!",
+                  least(coalesce(sum((actual ->> 'cpu_millis')::numeric)
+                      FILTER (WHERE paired), 0), $3::bigint)::bigint AS "actual_cpu!",
+                  least(coalesce(sum((actual ->> 'memory_bytes')::numeric)
+                      FILTER (WHERE paired), 0), $3::bigint)::bigint AS "actual_memory!",
+                  least(coalesce(sum((actual ->> 'disk_bytes')::numeric)
+                      FILTER (WHERE paired), 0), $3::bigint)::bigint AS "actual_disk!"
+           FROM comparable
+           GROUP BY worker_pool, sizing_mode
+           ORDER BY worker_pool, sizing_mode"#,
+        window.start,
+        window.end,
+        i64::MAX,
+    )
+    .fetch_all(connection)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| PoolStats {
+            pool: row.pool,
+            mode: row.mode.0,
+            samples: row.samples as u64,
+            first_finished_at: row.first_finished_at,
+            last_finished_at: row.last_finished_at,
+            memory_coverage: (row.memory_known != 0).then_some(MemoryCoverage {
+                covered: row.memory_covered as u64,
+                known: row.memory_known as u64,
+            }),
+            memory_ratio_median: row.memory_ratio_median,
+            first_attempts: (row.first_attempts != 0).then_some(FirstAttempts {
+                total: row.first_attempts as u64,
+                oom_strong: row.oom_strong as u64,
+                oom_weak: row.oom_weak as u64,
+            }),
+            shadow: (row.paired != 0).then_some(ShadowComparison {
+                samples: row.paired as u64,
+                recommended: ResourceVector {
+                    cpu_millis: row.shadow_cpu as u64,
+                    memory_bytes: row.shadow_memory as u64,
+                    disk_bytes: row.shadow_disk as u64,
+                },
+                actual: ResourceVector {
+                    cpu_millis: row.actual_cpu as u64,
+                    memory_bytes: row.actual_memory as u64,
+                    disk_bytes: row.actual_disk as u64,
+                },
+            }),
+        })
+        .collect())
+}
+
 /// Precreates and repairs UTC monthly partitions and drops expired whole months.
 ///
 /// `None` uses the database default of 90 days. Migration-time precreation is
@@ -129,7 +299,8 @@ pub(super) async fn record_commit(
              finished_at, job_id, attempt, repository_id, arch, package_name, srcmd5, versrel,
              recipe_type, execution_class, worker_id, resource_grant, shadow_grant, decision,
              outcome, failure_class, evidence, main_wall_ms, main_cpu_ms, setup_ms, post_ms,
-             working_set_peak, memory_peak, disk_peak, oom_kills, quality, metadata
+             working_set_peak, memory_peak, disk_peak, oom_kills, quality, metadata,
+             worker_pool, sizing_mode
          )
          SELECT j.committed_at, j.id, j.attempt, j.repository_id, j.arch, j.package_name,
              j.srcmd5, j.versrel,
@@ -138,7 +309,8 @@ pub(super) async fn record_commit(
              nullif(g.record -> 'actual', 'null'), nullif(g.record -> 'shadow', 'null'),
              nullif(g.record -> 'decision', 'null'),
              $3, o.failure_class, o.evidence, o.main_wall_ms, o.main_cpu_ms, o.setup_ms, o.post_ms,
-             o.working_set_peak, o.memory_peak, o.disk_peak, o.oom_kills, o.quality, o.metadata
+             o.working_set_peak, o.memory_peak, o.disk_peak, o.oom_kills, o.quality, o.metadata,
+             g.record ->> 'pool', g.record ->> 'mode'
          FROM build_jobs j
          CROSS JOIN LATERAL (
              SELECT CASE WHEN j.resource_grant -> 'attempt' = to_jsonb(j.attempt)

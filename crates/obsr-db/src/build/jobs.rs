@@ -32,7 +32,7 @@ use crate::wakeup::{self, Topic};
 
 mod reads;
 mod sysrq;
-pub use reads::{ActiveJob, BuildingJob, DispatchInputs, ExpiredLease};
+pub use reads::{ActiveJob, BuildingJob, DispatchInputs, ExpiredLease, WorkerGrants};
 pub use sysrq::{SysrqHint, notify_sysrq};
 
 const MATCH_BATCH: i64 = 64;
@@ -788,6 +788,21 @@ impl PgBuildJobs {
         .fetch_optional(connection)
         .await?;
         Ok(grant.flatten().map(|value| value.0))
+    }
+
+    /// Summarizes the grants of dispatched and building attempts in worker ID order.
+    ///
+    /// An expired assignment counts until it leaves an active state. Jobs without
+    /// a grant for their current attempt are counted as unpriced.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the query or decoding fails.
+    pub async fn active_grants(
+        &self,
+        connection: &mut PgConnection,
+    ) -> Result<Vec<WorkerGrants>, BuildError> {
+        reads::active_grants(connection).await
     }
 
     /// Settles an attempt and archives its telemetry in the caller's transaction.

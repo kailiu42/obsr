@@ -1,0 +1,58 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH active AS (\n               SELECT worker_id COLLATE \"C\" AS worker_id,\n                      CASE WHEN resource_grant -> 'attempt' = to_jsonb(attempt)\n                           THEN resource_grant END AS grant_record\n               FROM build_jobs\n               WHERE state IN ('dispatched', 'building')\n           )\n           SELECT worker_id AS \"worker_id!\", count(grant_record) AS \"priced_jobs!\",\n                  count(*) - count(grant_record) AS \"unpriced_jobs!\",\n                  LEAST(COALESCE(sum((grant_record #>> '{actual,charged,cpu_millis}')::numeric), 0),\n                        $1::bigint)::bigint AS \"cpu_millis!\",\n                  LEAST(COALESCE(sum((grant_record #>> '{actual,charged,memory_bytes}')::numeric), 0),\n                        $1::bigint)::bigint AS \"memory_bytes!\",\n                  LEAST(COALESCE(sum((grant_record #>> '{actual,charged,disk_bytes}')::numeric), 0),\n                        $1::bigint)::bigint AS \"disk_bytes!\"\n           FROM active GROUP BY worker_id ORDER BY worker_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "worker_id!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "priced_jobs!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "unpriced_jobs!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "cpu_millis!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "memory_bytes!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "disk_bytes!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "bc75eb54d5dff9c82e05b4ada4d1280be235f20fdf6d20aef40d9e66b01ca3fd"
+}

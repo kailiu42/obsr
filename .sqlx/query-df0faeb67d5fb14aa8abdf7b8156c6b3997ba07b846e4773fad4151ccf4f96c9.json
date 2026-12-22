@@ -1,0 +1,149 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH attributed AS (\n               SELECT worker_pool, sizing_mode, finished_at, attempt, failure_class,\n                      working_set_peak, shadow_grant -> 'charged' AS shadow,\n                      resource_grant -> 'charged' AS actual,\n                      coalesce(\n                          shadow_grant #>> '{charged,memory_bytes}',\n                          CASE WHEN sizing_mode = 'enforce'\n                               THEN resource_grant #>> '{charged,memory_bytes}' END\n                      )::numeric AS recommended_memory\n               FROM build_resource_telemetry\n               WHERE finished_at >= $1 AND finished_at < $2\n                 AND worker_pool IS NOT NULL AND sizing_mode IS NOT NULL\n                 AND outcome <> 'badhost'\n           ), comparable AS (\n               SELECT *,\n                      (shadow IS NOT NULL AND actual IS NOT NULL) AS paired,\n                      (recommended_memory IS NOT NULL AND working_set_peak IS NOT NULL\n                       AND (failure_class IS NULL\n                            OR failure_class NOT IN ('memory_strong', 'memory_weak')\n                            OR recommended_memory < working_set_peak)) AS known\n               FROM attributed\n           )\n           SELECT worker_pool AS \"pool!\",\n                  to_jsonb(sizing_mode) AS \"mode!: Json<SizingMode>\",\n                  count(*) AS \"samples!\",\n                  min(finished_at) AS \"first_finished_at!\",\n                  max(finished_at) AS \"last_finished_at!\",\n                  count(*) FILTER (WHERE known) AS \"memory_known!\",\n                  count(*) FILTER (WHERE known AND recommended_memory >= working_set_peak)\n                      AS \"memory_covered!\",\n                  percentile_cont(0.5) WITHIN GROUP (\n                      ORDER BY recommended_memory::double precision / nullif(working_set_peak, 0)\n                  ) FILTER (WHERE known) AS memory_ratio_median,\n                  count(*) FILTER (WHERE attempt = 1) AS \"first_attempts!\",\n                  count(*) FILTER (WHERE attempt = 1 AND failure_class = 'memory_strong')\n                      AS \"oom_strong!\",\n                  count(*) FILTER (WHERE attempt = 1 AND failure_class = 'memory_weak')\n                      AS \"oom_weak!\",\n                  count(*) FILTER (WHERE paired) AS \"paired!\",\n                  least(coalesce(sum((shadow ->> 'cpu_millis')::numeric)\n                      FILTER (WHERE paired), 0), $3::bigint)::bigint AS \"shadow_cpu!\",\n                  least(coalesce(sum((shadow ->> 'memory_bytes')::numeric)\n                      FILTER (WHERE paired), 0), $3::bigint)::bigint AS \"shadow_memory!\",\n                  least(coalesce(sum((shadow ->> 'disk_bytes')::numeric)\n                      FILTER (WHERE paired), 0), $3::bigint)::bigint AS \"shadow_disk!\",\n                  least(coalesce(sum((actual ->> 'cpu_millis')::numeric)\n                      FILTER (WHERE paired), 0), $3::bigint)::bigint AS \"actual_cpu!\",\n                  least(coalesce(sum((actual ->> 'memory_bytes')::numeric)\n                      FILTER (WHERE paired), 0), $3::bigint)::bigint AS \"actual_memory!\",\n                  least(coalesce(sum((actual ->> 'disk_bytes')::numeric)\n                      FILTER (WHERE paired), 0), $3::bigint)::bigint AS \"actual_disk!\"\n           FROM comparable\n           GROUP BY worker_pool, sizing_mode\n           ORDER BY worker_pool, sizing_mode",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "pool!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_resource_telemetry",
+            "name": "worker_pool"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "mode!: Json<SizingMode>",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "samples!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "first_finished_at!",
+        "type_info": "Timestamptz",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "last_finished_at!",
+        "type_info": "Timestamptz",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "memory_known!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "memory_covered!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "memory_ratio_median",
+        "type_info": "Float8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 8,
+        "name": "first_attempts!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 9,
+        "name": "oom_strong!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 10,
+        "name": "oom_weak!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 11,
+        "name": "paired!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 12,
+        "name": "shadow_cpu!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 13,
+        "name": "shadow_memory!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 14,
+        "name": "shadow_disk!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 15,
+        "name": "actual_cpu!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 16,
+        "name": "actual_memory!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 17,
+        "name": "actual_disk!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Timestamptz",
+        "Timestamptz",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      true,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "df0faeb67d5fb14aa8abdf7b8156c6b3997ba07b846e4773fad4151ccf4f96c9"
+}
