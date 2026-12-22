@@ -166,6 +166,8 @@ fn documented() -> OpenApiRouter<AppState> {
         .merge(v1::rebuild::router())
         .merge(v1::meta::router())
         .merge(v1::resource_policy::router())
+        .merge(v1::resource_pools::router())
+        .merge(v1::resource_statistics::router())
         .merge(v1::resources::router())
         .merge(v1::results::router())
         .merge(v1::logs::router())
