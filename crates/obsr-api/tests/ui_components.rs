@@ -199,6 +199,7 @@ async fn control_plane_probes_isolate_failures_and_publish_only_safe_metadata() 
             {"name": "obsr-model", "version": "2.3.4"},
             {"name": "obsr-worker", "version": "3.4.5"},
             {"name": "obsr-config", "version": "01.2.3"},
+            {"name": "obsr-model", "version": "1.2.3-rc.10.20.30.40"},
             {"name": "obsr-private-not-a-workspace-crate", "version": "1.2.3"},
             {"name": "third-party-dependency", "version": "1.2.3"}
         ],
@@ -318,6 +319,7 @@ async fn control_plane_probes_isolate_failures_and_publish_only_safe_metadata() 
         &result,
         &[
             "127.0.0.1",
+            "10.20.30.40",
             "private-upstream",
             "private-degraded",
             "private-not-a-status",
@@ -494,7 +496,7 @@ async fn worker_inventory_uses_registration_order_and_handles_cache_or_registry_
         false,
     )
     .await;
-    let offline_generation = register_worker(&db, offline, "aarch64", 3, "2.0.0", true)
+    let offline_generation = register_worker(&db, offline, "aarch64", 3, "1.2.3+10.20.30.40", true)
         .await
         .expect("offline generation");
     let online_generation = register_worker(&db, online, "x86_64", 8, "3.0.0", true)
@@ -558,7 +560,7 @@ async fn worker_inventory_uses_registration_order_and_handles_cache_or_registry_
     assert_eq!(workers[1]["status"], "offline");
     assert_eq!(workers[1]["host_arch"], "aarch64");
     assert_eq!(workers[1]["slots"], 3);
-    assert_eq!(workers[1]["version"], "2.0.0");
+    assert_eq!(workers[1].get("version"), Some(&Value::Null));
     assert_eq!(workers[1].get("last_seen_at"), Some(&Value::Null));
     assert_eq!(workers[2]["status"], "unknown");
     assert_eq!(workers[2].get("host_arch"), Some(&Value::Null));
@@ -569,7 +571,7 @@ async fn worker_inventory_uses_registration_order_and_handles_cache_or_registry_
         assert_eq!(worker["role"], "worker");
         assert_eq!(worker.get("reason"), Some(&Value::Null));
     }
-    assert_redacted(&result, &["private-worker", "private_port"]);
+    assert_redacted(&result, &["private-worker", "private_port", "10.20.30.40"]);
 
     let closed = closed_port();
     let disconnected = Redis::new(
@@ -601,6 +603,8 @@ async fn worker_inventory_uses_registration_order_and_handles_cache_or_registry_
             assert_eq!(worker["crates"], json!([]));
         }
         assert_eq!(result["components"][2]["version"], "3.0.0");
+        assert_eq!(result["components"][3].get("version"), Some(&Value::Null));
+        assert_redacted(&result, &["10.20.30.40"]);
     }
 
     let mut locked = db.db().pool().begin().await.expect("lock worker registry");
