@@ -297,8 +297,10 @@ module yocto_test_mutants {
   import yocto_model(C = TLC, BUG = "ingest_out_of_order") as OutOfOrder from "./yocto"
   import yocto_model(C = TLC, BUG = "adopt_old_plan") as AdoptOld from "./yocto"
   import yocto_model(C = TLC, BUG = "success_on_mismatch") as Mismatch from "./yocto"
+  import yocto_model(C = TLC, BUG = "confirm_mismatched_signature") as WrongConfirmation from "./yocto"
   import yocto_model(C = TLC, BUG = "reimport_appends") as Reimport from "./yocto"
   import yocto_model(C = TLC, BUG = "split_import") as Split from "./yocto"
+  import yocto_model(C = TLC, BUG = "omit_result_row") as MissingRow from "./yocto"
   import yocto_model(C = TLC, BUG = "foreign_unit") as Foreign from "./yocto"
   import yocto_model(C = TLC, BUG = "runnable_key_only") as Runnable from "./yocto"
   import yocto_model(C = TLC, BUG = "mixed_modes") as Mixed from "./yocto"
@@ -332,13 +334,22 @@ module yocto_test_mutants {
     .expect(AdoptOld::s.results.get(1).job == 1 and not(AdoptOld::yS2))
   run successOnMismatchCounterexampleTest = Mismatch::InitAt(Set(), Set(1), 0)
     .then(Path::mismatch.length().reps(i => Mismatch::takeEvent(Path::mismatch.nth(i))))
-    .expect(Mismatch::classify(2) == "succeeded" and not(Mismatch::yS3))
+    .expect(Mismatch::s.results.get(2).actual == 1 and Mismatch::s.results.get(2).lastSuccess == 2 and
+      Mismatch::classify(2) == "succeeded" and not(Mismatch::yS3))
+  run confirmMismatchedSignatureCounterexampleTest = WrongConfirmation::InitAt(Set(), Set(), 0)
+    .then(Path::confirmMismatch.length().reps(i => WrongConfirmation::takeEvent(Path::confirmMismatch.nth(i))))
+    .expect(WrongConfirmation::s.results.get(1).actual == 1 and WrongConfirmation::s.results.get(1).lastSuccess == 2 and
+      WrongConfirmation::classify(1) == "succeeded" and not(WrongConfirmation::yS3))
   run reimportAppendsCounterexampleTest = Reimport::InitAt(Set(), Set(), 0)
     .then(Path::reimport.length().reps(i => Reimport::takeEvent(Path::reimport.nth(i))))
     .expect(Reimport::s.settleSeq == 2 and not(Reimport::yS4))
   run splitImportCounterexampleTest = Split::InitAt(Set(), Set(), 0)
     .then(Path::split.length().reps(i => Split::takeEvent(Path::split.nth(i))))
     .expect(Split::s.lastSettled.status == "done" and Split::s.results.get(2).job == 0 and not(Split::yS5))
+  run omitResultRowCounterexampleTest = MissingRow::InitAt(Set(), Set(), 0)
+    .then(Path::doneBatch.length().reps(i => MissingRow::takeEvent(Path::doneBatch.nth(i))))
+    .expect(MissingRow::s.lastSettled.status == "done" and MissingRow::s.lastSettled.applied == Set(1, 2) and
+      MissingRow::s.results.get(2).job == 0 and not(MissingRow::yS5))
   run foreignUnitCounterexampleTest = Foreign::InitAt(Set(), Set(), 0)
     .then(Path::foreign.length().reps(i => Foreign::takeEvent(Path::foreign.nth(i))))
     .expect(Foreign::s.results.get(2).job == 1 and not(Foreign::yS5))

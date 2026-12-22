@@ -22,7 +22,9 @@ module yocto_core {
   // A finished job is its durable CommitResult message. Replays consult the
   // settlement watermark; only the latest settlement retains row contents.
   // The audit records summarize comparisons at the actual write boundaries.
-  type Audit = { fenced: bool, monotone: bool, once: bool, edges: bool, held: bool }
+  type Audit = {
+    fenced: bool, monotone: bool, successProven: bool, once: bool, completeImport: bool, edges: bool, held: bool,
+  }
   type State = {
     context: int, pending: bool, epoch: int, planner: Planner, nextPlanner: int, plan: Plan, previousPlan: Plan,
     jobs: int -> Job, lastSettled: Job, nextJob: int, settleSeq: int, results: int -> Result,
@@ -62,7 +64,7 @@ module yocto_core {
     jobs: Map(), lastSettled: noJob, nextJob: 1, settleSeq: 0,
     results: units(c).mapBy(_ => noResult), failures: failures, equivalent: equivalent,
     broken: broken, merged: Set(), faults: 0,
-    audit: { fenced: true, monotone: true, once: true, edges: true, held: true },
+    audit: { fenced: true, monotone: true, successProven: true, once: true, completeImport: true, edges: true, held: true },
     blockedBefore: Set(), observed: Set(),
   }
 
@@ -84,7 +86,7 @@ module yocto_core {
     val sig = expected(x, p)
     if (sig == noSignature) "scheduled"
     else if (r.actual == sig and r.outcome == "failed") "failed"
-    else if (r.lastSuccess == sig or (bug == "success_on_mismatch" and r.outcome == "succeeded")) "succeeded"
+    else if (r.lastSuccess == sig) "succeeded"
     else if (bug == "blocked_is_sticky" and r.outcome == "blocked") "blocked"
     else "scheduled"
   }
@@ -145,17 +147,30 @@ module yocto_core {
     if (x.jobs.keys().contains(id)) x.jobs.get(id)
     else if (id == x.lastSettled.id) x.lastSettled else noJob
 
+  // A retained historical success need not match this row's latest result.
+  // Check the evidence when a new success is recorded, not when it is read.
+  pure def provesSuccess(before: Result, after: Result, planned: int): bool =
+    after.lastSuccess == before.lastSuccess or
+      (after.outcome == "succeeded" and after.lastSuccess == after.actual and after.actual == planned)
+
   pure def install(x: State, p: Plan, epoch: int, bug: str): State = {
     val cutoff = x.plan.generation > 0 and p.expected.keys().exists(i =>
       p.expected.get(i) != x.plan.expected.get(i) and x.results.get(i).lastSuccess == p.expected.get(i))
+    val rs = x.results.keys().mapBy(i => {
+      val r = x.results.get(i)
+      val sig = p.expected.get(i)
+      if (r.outcome == "succeeded" and (r.actual == sig or bug == "confirm_mismatched_signature"))
+        r.with("lastSuccess", sig)
+      else r
+    })
     val installed = { ...x, plan: p, planner: noPlanner,
       previousPlan: if (bug == "ingest_out_of_order") x.plan else noPlan,
-      results: x.results.keys().mapBy(i => {
-        val r = x.results.get(i)
-        if (r.actual == p.expected.get(i) and r.outcome == "succeeded") r.with("lastSuccess", r.actual) else r
-      }),
-      audit: x.audit.with("monotone", x.audit.monotone and
-        p.generation >= x.plan.generation and p.context >= x.plan.context),
+      results: rs,
+      audit: { ...x.audit,
+        monotone: x.audit.monotone and p.generation >= x.plan.generation and p.context >= x.plan.context,
+        successProven: x.audit.successProven and rs.keys().forall(i =>
+          provesSuccess(x.results.get(i), rs.get(i), p.expected.get(i))),
+      },
     }
     fenced(observe(installed, "cut", cutoff), epoch == x.epoch)
   }
@@ -203,7 +218,7 @@ module yocto_core {
   }
   pure def accepts(x: State, j: Job, p: int, out: Output): bool =
     j.generation == x.plan.generation or out.actual == expected(x, p)
-  pure def writeResult(x: State, j: Job, p: int, r: Result, out: Output): Result = {
+  pure def writeResult(x: State, j: Job, p: int, r: Result, out: Output, bug: str): Result = {
     // A blocked marker is not a hold. If the blocker has vanished (or is
     // not a durable failure), use the expected signature to stop retrying.
     val hasFailedDep = deps(p).exists(d =>
@@ -218,7 +233,9 @@ module yocto_core {
       exceptional: out.exceptional or orphan or (out.outcome == "blocked" and deps(p).exists(d =>
         j.built.keys().contains(d) and j.built.get(d).exceptional)),
       job: j.id, attempt: j.attempt,
-      lastSuccess: if (out.outcome == "succeeded" and out.actual == expected(x, p)) out.actual else r.lastSuccess,
+      lastSuccess: if (out.outcome == "succeeded" and (out.actual == expected(x, p) or bug == "success_on_mismatch"))
+        expected(x, p)
+      else r.lastSuccess,
     }
   }
   pure def settlement(x: State, j: Job, amounts: int -> Output, written: Set[int], done: bool, bug: str): State = {
@@ -227,12 +244,27 @@ module yocto_core {
     val admissible = chosen.forall(p => accepts(x, j, p, amounts.get(p)) and j.id >= x.results.get(p).job)
     val rs = x.results.keys().mapBy(p => {
       val r = x.results.get(p)
-      if (chosen.contains(p)) writeResult(x, j, p, r, amounts.get(p)) else r
+      if (chosen.contains(p) and not(bug == "omit_result_row" and p == 2))
+        writeResult(x, j, p, r, amounts.get(p), bug)
+      else r
+    })
+    // Derive the required writes from the committed job, not from the
+    // importer-supplied coverage or its selection of rows.
+    val complete = not(done) or x.results.keys().forall(p => {
+      val before = x.results.get(p)
+      val after = rs.get(p)
+      if (j.units.contains(p) and j.id >= before.job and
+        (j.generation == x.plan.generation or j.built.get(p).actual == expected(x, p)))
+        after.job == j.id and after.attempt == j.attempt
+      else after == before
     })
     val finished = if (done) j.with("status", "done") else j
     val audit = { ...x.audit,
       monotone: x.audit.monotone and admissible,
+      successProven: x.audit.successProven and rs.keys().forall(p =>
+        provesSuccess(x.results.get(p), rs.get(p), expected(x, p))),
       once: x.audit.once and not(j.settled),
+      completeImport: x.audit.completeImport and complete,
       edges: x.audit.edges and (j.status == finished.status or TRANSITIONS.contains((j.status, finished.status))),
     }
     val settled = { ...x, jobs: retainJobs(x, j),
@@ -358,12 +390,12 @@ module yocto_core {
 
   pure def s1(x: State): bool = x.audit.fenced
   pure def s2(x: State): bool = x.audit.monotone
-  pure def s3(x: State, c: Config, bug: str): bool = units(c).forall(p =>
-    classifyIn(x, p, bug) != "succeeded" or x.results.get(p).lastSuccess == expected(x, p))
+  pure def s3(x: State): bool = x.audit.successProven
   pure def s4(x: State): bool = x.audit.once
   pure def s5(x: State): bool = {
     val j = x.lastSettled
-    (j.status == "done") == (j.settled and j.applied == j.units and j.status != "failed" and j.status != "cancelled")
+    x.audit.completeImport and (
+      (j.status == "done") == (j.settled and j.applied == j.units and j.status != "failed" and j.status != "cancelled"))
   }
   pure def s6(x: State): bool = {
     val jobs = x.jobs.keys()
@@ -478,7 +510,7 @@ module yocto_model {
   val obsDependencyRecovered = s.observed.contains("recover")
   invariant yS1 = s1(s)
   invariant yS2 = s2(s)
-  invariant yS3 = s3(s, C, BUG)
+  invariant yS3 = s3(s)
   invariant yS4 = s4(s)
   invariant yS5 = s5(s)
   invariant yS6 = s6(s)
@@ -606,6 +638,7 @@ module yocto_schedules {
   pure val oldPlan = rootJob.concat(List(source)).concat(planFor(2)).concat(List(commitFirst, importFirst))
   pure val mismatch = List(source).concat(plan).concat(List(batch)).concat(buildRoot).concat(List(
     at("UnihashChange", 1), ev("BuildUnit", 1, 2), commitFirst, importFirst))
+  pure val confirmMismatch = doneBatch.concat(List(source)).concat(planFor(2))
   pure val reimport = doneBatch.concat(List(importFirst))
   pure val split = doneBatch
   pure val foreign = rootJob.concat(List(commitFirst, importFirst))
@@ -639,7 +672,7 @@ module yocto_mutation {
   invariant safety =
     if (TARGET == 1) s1(s)
     else if (TARGET == 2) s2(s)
-    else if (TARGET == 3) s3(s, TLC, BUG)
+    else if (TARGET == 3) s3(s)
     else if (TARGET == 4) s4(s)
     else if (TARGET == 5) s5(s)
     else if (TARGET == 6) s6(s)
@@ -676,6 +709,11 @@ module yocto_bug_success_on_mismatch {
   import yocto_schedules.mismatch
   import yocto_mutation(BUG = "success_on_mismatch", PATH = mismatch, TARGET = 3, FAILURES = Set(), BROKEN = 0).*
 }
+module yocto_bug_confirm_mismatched_signature {
+  import yocto_schedules.confirmMismatch
+  import yocto_mutation(BUG = "confirm_mismatched_signature", PATH = confirmMismatch, TARGET = 3,
+    FAILURES = Set(), BROKEN = 0).*
+}
 module yocto_bug_reimport_appends {
   import yocto_schedules.reimport
   import yocto_mutation(BUG = "reimport_appends", PATH = reimport, TARGET = 4, FAILURES = Set(), BROKEN = 0).*
@@ -683,6 +721,10 @@ module yocto_bug_reimport_appends {
 module yocto_bug_split_import {
   import yocto_schedules.split
   import yocto_mutation(BUG = "split_import", PATH = split, TARGET = 5, FAILURES = Set(), BROKEN = 0).*
+}
+module yocto_bug_omit_result_row {
+  import yocto_schedules.doneBatch
+  import yocto_mutation(BUG = "omit_result_row", PATH = doneBatch, TARGET = 5, FAILURES = Set(), BROKEN = 0).*
 }
 module yocto_bug_foreign_unit {
   import yocto_schedules.foreign
