@@ -882,8 +882,13 @@ invalid import require explicit settlement even without output.
 The parameterized action entry points support later MBT replay. They
 specify database effects, not a wire protocol. M3 treats task signatures
 as opaque values: it models `taskhash → unihash` equivalence changes,
-assuming at most one remapping per taskhash. Eviction of a mapping in use
-may cause an extra rebuild; eviction itself is not modeled.
+assuming at most one remapping per taskhash. Only the downstream signature
+reflects the library's remapping here; the library's own signature stays
+keyed to its source context. `UnihashChange` may request planning early;
+the required request is the one registered by job settlement. Eviction of a
+mapping in use may cause an extra rebuild; eviction itself is not modeled.
+Y-S1 assumes attempt numbers strictly increase for each claim of the same
+job; the lease protocol belongs to M1.
 
 ### Properties
 
@@ -891,9 +896,9 @@ may cause an extra rebuild; eviction itself is not modeled.
 | --- | --- |
 | Y-S1: fence worker attempts, planner tasks and attempts, and scheduler epochs | `commit_stale_attempt`, `plan_stale_attempt`, `plan_stale_task`, `ingest_stale_epoch` |
 | Y-S2: monotonic plan and result versions; compare old plans against the current signature | `ingest_out_of_order`, `adopt_old_plan` |
-| Y-S3: success requires matching actual output | `success_on_mismatch` |
+| Y-S3: a new durable success must match the successful actual output at import or plan confirmation | `success_on_mismatch`, `confirm_mismatched_signature` |
 | Y-S4: duplicate submission/import is idempotent, with one settlement | `reimport_appends` |
-| Y-S5: a completed job imports its exact Package set atomically | `split_import`, `foreign_unit` |
+| Y-S5: a completed job accounts for its exact Package set and writes all eligible rows atomically | `split_import`, `foreign_unit`, `omit_result_row` |
 | Y-S6: one unsettled batch, no mixed active modes, independent precise jobs | `runnable_key_only`, `mixed_modes` |
 | Y-S7: quiescence implies the latest context was planned and Package results match the reference | `coalesce_into_running`, `blocked_is_sticky`, `lost_job_unsettled` |
 | Y-S8: every job status change follows the shared table | `reopen_done_job` |
@@ -938,10 +943,10 @@ Local TLC runs (Quint 0.35.0, Apalache 0.62.4, Java 21, four TLC workers):
 
 | Pass | Generated | Distinct | TLC check time |
 | --- | ---: | ---: | ---: |
-| Mixed safety | 6,491,358 | 2,340,670 | 2m 15s |
-| Batch-only safety | 1,407,522 | 509,562 | 33s |
-| Precise-only safety | 1,141,553 | 418,098 | 27s |
-| Mixed liveness | 6,491,358 | 2,340,670 | 23m 18s |
+| Mixed safety | 6,491,358 | 2,340,670 | 1m 59s |
+| Batch-only safety | 1,407,522 | 509,562 | 29s |
+| Precise-only safety | 1,141,553 | 418,098 | 22s |
+| Mixed liveness | 6,491,358 | 2,340,670 | 20m 43s |
 
 All checks passed. Times exclude translation and observation searches.
 TLC witnessed old-plan adoption and rejection, downstream
