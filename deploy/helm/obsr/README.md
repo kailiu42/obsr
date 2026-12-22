@@ -588,6 +588,26 @@ without `worker.enabled: true`, `worker.privileged: true` and a nonempty
 `worker.nodeSelector`. Install only one worker DaemonSet per pool: the
 worker ID is the node name, not the ephemeral Pod name.
 
+The only supported `worker.config.build.vm_type` values are `kvm` for
+production and `podman` for development and end-to-end testing.
+
+### Upgrade from a removed backend
+
+Workers configured with `chroot`, `lxc`, or `qemu` will not start on the
+new version, even if Helm accepts the values. Drain the affected workers
+while they are still running the old version. Update
+`worker.config.build.vm_type` in the release values and validate the
+rendered worker configuration with the new worker image and the same
+credential and CA mounts as the intended deployment:
+
+```sh
+obsr-worker config validate --config /etc/obsr/worker.yaml
+```
+
+Use the updated values to upgrade the release only after validation succeeds.
+
+### Configure a worker release
+
 Create a Secret in that namespace with a `client-secret` key containing the
 worker's OIDC client credential. Keep the value out of Helm and use a
 dedicated OIDC client, not the API's client. Build and load or push a

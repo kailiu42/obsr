@@ -23,12 +23,12 @@ pub(crate) fn hello(config: &WorkerConfig) -> Result<Hello> {
     let version = fs::read_to_string("/proc/version").context("reading /proc/version")?;
     let linux = parse_linux(&version);
     let (memory, swap, disk) = match build.vm_type {
-        VmType::Kvm | VmType::Qemu => (
+        VmType::Kvm => (
             u64::from(build.vm.memory) * MIB,
             u64::from(build.vm.swap) * MIB,
             u64::from(build.vm.disk) * MIB,
         ),
-        _ => {
+        VmType::Podman => {
             let meminfo = fs::read_to_string("/proc/meminfo").context("reading /proc/meminfo")?;
             let (memory, swap) = parse_meminfo(&meminfo)?;
             (memory, swap, disk_capacity(&build.root_dir)?)

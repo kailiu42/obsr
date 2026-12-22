@@ -3,10 +3,11 @@
 Use a dedicated Linux build host. The worker runs as root because obs-build
 sets up an isolated build environment. Install `obsr-worker`, obs-build
 (usually the `build` package on openSUSE), and the host tools for your
-chosen backend. For KVM, enable host virtualization, make `/dev/kvm`
-available, and install native QEMU and the filesystem tools for the
-configured VM disk format. For `podman`, install rootful Podman and an OCI
-runtime. Use `chroot` only for trusted builds on disposable hosts.
+chosen backend. The only supported `build.vm_type` values are `kvm` for
+production and `podman` for development and end-to-end testing. For KVM,
+enable host virtualization, make `/dev/kvm` available, and install native
+QEMU and the filesystem tools for the configured VM disk format. For
+Podman, install rootful Podman and an OCI runtime.
 
 Provide a WorkerGateway URL, an OIDC client authorized for workers and
 the HTTPS origins serving source inputs, binary inputs and result uploads.
@@ -15,6 +16,21 @@ DNS); it does not accept inbound build traffic. A Gateway or Ingress
 fronting storage must support **8 MiB PATCH request bodies** and
 **long-running GET requests**. The WorkerGateway needs long-lived gRPC
 streams over HTTP/2.
+
+## Upgrade from a removed backend
+
+Workers configured with `build.vm_type: chroot`, `lxc`, or `qemu` will
+not start on the new version. Stop the affected units and let the old
+workers drain before replacing their binary. Then update each worker's
+configuration to `kvm` for production or `podman` for development and
+end-to-end testing. Before upgrading the installed worker, validate each
+updated configuration with the new binary:
+
+```sh
+sudo /path/to/new/obsr-worker config validate --config /etc/obsr/worker.yaml
+```
+
+For an instance unit, pass its `/etc/obsr/worker-<instance>.yaml` instead.
 
 ## Single worker
 

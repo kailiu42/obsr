@@ -207,25 +207,25 @@ impl BuildObservation {
 }
 
 #[tokio::test]
-#[ignore = "requires pinned obs-build and locked root packages in a disposable x86_64 container"]
+#[ignore = "requires pinned obs-build and locked root packages in a disposable x86_64 worker image container with nested Podman"]
 async fn real_obs_build_debian_dsc() {
     real_obs_build(Scenario::Dsc).await;
 }
 
 #[tokio::test]
-#[ignore = "requires pinned obs-build and locked root packages in a disposable x86_64 container"]
+#[ignore = "requires pinned obs-build and locked root packages in a disposable x86_64 worker image container with nested Podman"]
 async fn real_obs_build_debian_control() {
     real_obs_build(Scenario::Control).await;
 }
 
 #[tokio::test]
-#[ignore = "requires pinned obs-build and locked root packages in a disposable x86_64 container"]
+#[ignore = "requires pinned obs-build and locked root packages in a disposable x86_64 worker image container with nested Podman"]
 async fn real_obs_build_arch_split() {
     real_obs_build(Scenario::Arch).await;
 }
 
 #[tokio::test]
-#[ignore = "requires pinned obs-build and locked root packages in a disposable x86_64 container"]
+#[ignore = "requires pinned obs-build and locked root packages in a disposable x86_64 worker image container with nested Podman"]
 async fn real_obs_build_alpine_split() {
     real_obs_build(Scenario::Apk).await;
 }
@@ -413,7 +413,7 @@ async fn real_obs_build(scenario: Scenario) {
 /// W3: accepted staging manifest precedes JobFinished; the log is live.
 #[tokio::test]
 async fn mtls_handshake_heartbeat_and_successful_publication() {
-    // Sysrq is supported by VM backends only.
+    // KVM supports Sysrq and guest statistics.
     let mut worker = Worker::with_sandbox(1, 120, "kvm").await;
     worker.gateway.expire_next_upload();
     let mut session = ready(&mut worker, 1).await;
@@ -566,7 +566,7 @@ async fn result_metadata_is_worker_owned_and_follows_final_outcome() {
                 let stats = observation.statistics(&document, job);
                 assert!(
                     stats.disk.is_none() && stats.memory.is_none() && stats.times.main.is_none(),
-                    "chroot statistics unexpectedly came from the guest"
+                    "Podman statistics unexpectedly came from the guest"
                 );
             }
         });

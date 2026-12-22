@@ -294,6 +294,7 @@ worker:
     storage:
       trusted_origins: []
     build:
+      # Supported backends: kvm for production, podman for development and end-to-end testing.
       vm_type: kvm
 serviceRunner:
   enabled: false

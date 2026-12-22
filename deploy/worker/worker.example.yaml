@@ -26,6 +26,7 @@ storage:
 build:
   obs_build: /usr/bin/build
   root_dir: /var/lib/obsr-worker/roots
+  # Supported backends: kvm for production, podman for development and end-to-end testing.
   vm_type: kvm
 
 cache:

@@ -204,18 +204,12 @@ pub(super) fn root_args(cfg: &WorkerConfig, root: &Path) -> Vec<OsString> {
 }
 
 fn push_vm_root_args(args: &mut Vec<OsString>, vm: VmType, root: &Path) {
-    push_option(args, "--root", vm::build_root(root, vm));
-    if vm != VmType::Chroot {
-        push_option(args, "--vm-type", vm.as_str());
-    }
-    if disk_vm(vm) {
+    push_option(args, "--root", vm::build_root(root));
+    push_option(args, "--vm-type", vm.as_str());
+    if vm == VmType::Kvm {
         push_option(args, "--vm-disk", root.join(".vm-disk"));
         push_option(args, "--vm-swap", root.join(".vm-swap"));
     }
-}
-
-fn disk_vm(vm: VmType) -> bool {
-    matches!(vm, VmType::Kvm | VmType::Qemu)
 }
 
 /// The command and whether it exposes uninstalled package archives to the build.
@@ -341,7 +335,7 @@ fn render<'a>(
     }
     args.push(settings.obs_build.into());
     push_vm_root_args(&mut args, settings.vm_type, root);
-    if disk_vm(settings.vm_type) {
+    if settings.vm_type == VmType::Kvm {
         args.extend(["--statistics".into(), "--vm-watchdog".into()]);
         push_nonzero(&mut args, "--memory", settings.memory);
         push_nonzero(&mut args, "--vmdisk-rootsize", settings.disk);
@@ -362,8 +356,6 @@ fn render<'a>(
                 OsStr::from_bytes(options.as_bytes()),
             );
         }
-    } else if settings.vm_type == VmType::Lxc {
-        push_nonzero(&mut args, "--memory", settings.memory);
     }
 
     args.extend([
@@ -565,36 +557,21 @@ mod tests {
 
     #[test]
     fn golden_obs_build_argv() {
+        let info = job();
         for (vm_type, golden) in [
             (VmType::Kvm, include_str!("../../tests/golden/args/kvm.txt")),
             (
                 VmType::Podman,
                 include_str!("../../tests/golden/args/podman.txt"),
             ),
-            (
-                VmType::Chroot,
-                include_str!("../../tests/golden/args/chroot.txt"),
-            ),
-            (
-                VmType::Qemu,
-                include_str!("../../tests/golden/args/qemu.txt"),
-            ),
-            (VmType::Lxc, include_str!("../../tests/golden/args/lxc.txt")),
         ] {
-            let mut info = job();
-            if vm_type == VmType::Chroot {
-                info.arch = Some("x86_64".parse().unwrap());
-                info.file = Some("_service:source:APKBUILD".into());
-                info.config =
-                    Some("Preinstall: apk-tools\nRepotype: apk\nBuildFlags: setvcs:0\n".into());
-            }
-            let recipe: &[u8] = if vm_type == VmType::Chroot {
-                b"pkgname=sample"
-            } else {
-                b"Name: @OBS_PACKAGE@"
-            };
-            let invocation = invocation(&settings(vm_type), Path::new("/jobs/0"), &info, recipe)
-                .expect("render OBS command");
+            let invocation = invocation(
+                &settings(vm_type),
+                Path::new("/jobs/0"),
+                &info,
+                b"Name: @OBS_PACKAGE@",
+            )
+            .expect("render OBS command");
             assert_eq!(
                 invocation.argv,
                 golden.lines().map(OsString::from).collect::<Vec<_>>(),
@@ -604,8 +581,28 @@ mod tests {
     }
 
     #[test]
+    fn golden_podman_apk_argv() {
+        let mut info = job();
+        info.arch = Some("x86_64".parse().unwrap());
+        info.file = Some("_service:source:APKBUILD".into());
+        info.config = Some("Preinstall: apk-tools\nRepotype: apk\nBuildFlags: setvcs:0\n".into());
+        let invocation = invocation(
+            &settings(VmType::Podman),
+            Path::new("/jobs/0"),
+            &info,
+            b"pkgname=sample",
+        )
+        .expect("render native Podman APK command");
+        let golden = include_str!("../../tests/golden/args/podman-apk.txt");
+        assert_eq!(
+            invocation.argv,
+            golden.lines().map(OsString::from).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
     fn raw_binary_exposure_follows_recipe_markers_and_effective_engines() {
-        let settings = settings(VmType::Chroot);
+        let settings = settings(VmType::Podman);
         let mut info = job();
         for (name, recipe, config, exposed) in [
             (
@@ -663,7 +660,7 @@ mod tests {
         info.specfile = Some("_service:scm:debian.control".into());
         info.config = Some("Type: deb\nMacros:\n%foo bar\n".into());
         let root = Path::new("/jobs/1");
-        let invocation = invocation(&settings(VmType::Chroot), root, &info, b"").unwrap();
+        let invocation = invocation(&settings(VmType::Podman), root, &info, b"").unwrap();
         let parsed = prjconf::read_config(b"i586", &invocation.config);
         assert_eq!(parsed.recipe_type, "dsc");
         assert_eq!(parsed.binarytype, "deb");
@@ -708,7 +705,7 @@ mod tests {
             let plan = BuildPlan::new(&info).unwrap_or_else(|err| panic!("{config:?}: {err}"));
             assert_eq!(plan.dependencies, RecipeType::Apk);
             let invocation = render(
-                &settings(VmType::Chroot),
+                &settings(VmType::Podman),
                 root,
                 &plan,
                 b"pkgname=sample\npkgver=1.2.3\npkgrel=4\n",

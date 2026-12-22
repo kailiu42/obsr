@@ -743,7 +743,7 @@ worker: {pool: test}
 gateway: {url: 'https://gateway.example'}
 oidc: {issuer: 'https://idp.example', client_id: test, client_secret_file: /unused}
 storage: {trusted_origins: ['https://storage.example']}
-build: {obs_build: /bin/true, root_dir: /unused, vm_type: chroot, kill_grace: '50ms'}
+build: {obs_build: /bin/true, root_dir: /unused, vm_type: podman, kill_grace: '50ms'}
 cache: {dir: /unused}
 "#,
             serde_saphyr::options! { strict_booleans: true, },

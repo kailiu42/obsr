@@ -53,7 +53,7 @@ enum BuildRunner {
 
 impl Worker {
     pub(crate) async fn start(slots: u32, token_ttl: u64) -> Self {
-        Self::with_sandbox(slots, token_ttl, "chroot").await
+        Self::with_sandbox(slots, token_ttl, "podman").await
     }
 
     pub(crate) async fn with_sandbox(slots: u32, token_ttl: u64, sandbox: &str) -> Self {

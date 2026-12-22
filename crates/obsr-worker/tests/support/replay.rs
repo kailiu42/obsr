@@ -112,7 +112,7 @@ impl Scenario {
         let assignment = assignment(job, lease, 22 * 60, buildinfo);
         let inputs = ReplayInputs { sources, binaries };
         (
-            Worker::launch(1, 25 * 60, "chroot", BuildRunner::ObsBuild, Some(inputs)).await,
+            Worker::launch(1, 25 * 60, "podman", BuildRunner::ObsBuild, Some(inputs)).await,
             assignment,
         )
     }
@@ -244,7 +244,7 @@ pub(crate) async fn apk_cancel_fixture() -> Worker {
         sources: APK_SOURCES,
         binaries: Vec::new(),
     };
-    Worker::launch(1, 120, "chroot", BuildRunner::Fixture, Some(inputs)).await
+    Worker::launch(1, 120, "podman", BuildRunner::Fixture, Some(inputs)).await
 }
 
 pub(crate) fn apk_cancel_assignment(job: u64, lease: u64) -> AssignJob {

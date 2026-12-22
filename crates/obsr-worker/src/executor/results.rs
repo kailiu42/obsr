@@ -63,14 +63,14 @@ pub(super) async fn collect(
         .genbuildreqs
         .as_ref()
         .and_then(|md5| u128::from_str_radix(md5.as_str(), 16).ok());
-    let mount = vm::build_root(root, vm);
+    let mount = vm::build_root(root);
     let collected = tokio::task::spawn_blocking(move || {
         collect_files(
             &mount,
             layout,
             expected,
             counter_sync,
-            matches!(vm, VmType::Kvm | VmType::Qemu),
+            matches!(vm, VmType::Kvm),
             result,
         )
     })
@@ -288,7 +288,7 @@ fn result_dir(mount: &Path) -> Result<Option<OwnedFd>> {
     let path = match FileType::from_raw_mode(metadata.st_mode) {
         FileType::Directory => Path::new(RESULT_DIR),
         FileType::Symlink => {
-            // Chroot and container obs-build point .build.packages at their topdir.
+            // obs-build can point .build.packages at its topdir inside the build root.
             target = readlinkat(&base, RESULT_DIR, Vec::new())
                 .context("reading obs-build topdir link")?;
             let path = Path::new(OsStr::from_bytes(target.to_bytes()));
@@ -688,7 +688,7 @@ mod tests {
     async fn collect_success(root: &Path, layout: Layout) -> Result<BuildResult> {
         collect(
             root,
-            VmType::Chroot,
+            VmType::Podman,
             layout,
             test_metadata(&BuildInfo::default()),
             Some(0),
@@ -713,10 +713,10 @@ mod tests {
     #[tokio::test]
     async fn unchanged_without_guest_results_has_worker_statistics() -> Result<()> {
         let slot = tempfile::tempdir()?;
-        fs::create_dir(vm::build_root(slot.path(), VmType::Chroot))?;
+        fs::create_dir(vm::build_root(slot.path()))?;
         let result = collect(
             slot.path(),
-            VmType::Chroot,
+            VmType::Podman,
             Layout::Rpm,
             test_metadata(&BuildInfo::default()),
             Some(2),
@@ -736,7 +736,7 @@ mod tests {
     async fn reserves_metadata_names_without_accepting_guest_files() -> Result<()> {
         for unsafe_link in [false, true] {
             let slot = tempfile::tempdir()?;
-            let topdir = vm::build_root(slot.path(), VmType::Chroot).join(RESULT_DIR);
+            let topdir = vm::build_root(slot.path()).join(RESULT_DIR);
             write_result(&topdir, "RPMS/x86_64/test.rpm", b"package")?;
             write_result(&topdir, "_buildenv", b"not the real build environment")?;
             write_result(&topdir, "OTHER/_buildenv", b"another guest collision")?;
@@ -763,7 +763,7 @@ mod tests {
     async fn disk_vm_reads_only_bounded_other_statistics() -> Result<()> {
         for oversized in [false, true] {
             let slot = tempfile::tempdir()?;
-            let topdir = vm::build_root(slot.path(), VmType::Kvm).join(RESULT_DIR);
+            let topdir = vm::build_root(slot.path()).join(RESULT_DIR);
             write_result(&topdir, "RPMS/x86_64/test.rpm", b"package")?;
             write_result(&topdir, "_statistics", b"TIME_postchecks: 123\n")?;
             write_result(&topdir, "OTHER/_statistics", b"TIME_main_build: 17\n")?;
@@ -840,7 +840,7 @@ mod tests {
             ),
         ] {
             let root = tempfile::tempdir()?;
-            let mount = vm::build_root(root.path(), VmType::Chroot);
+            let mount = vm::build_root(root.path());
             let packages = mount.join(RESULT_DIR);
             for artifact in kept.iter().copied().chain([ignored, "OTHER/common.txt"]) {
                 write_result(&packages, artifact, b"artifact")?;
@@ -869,7 +869,7 @@ mod tests {
     #[tokio::test]
     async fn apk_upload_keeps_flat_packages_and_controlled_metadata_only() -> Result<()> {
         let slot = tempfile::tempdir()?;
-        let topdir = vm::build_root(slot.path(), VmType::Chroot).join(RESULT_DIR);
+        let topdir = vm::build_root(slot.path()).join(RESULT_DIR);
         for (path, bytes) in [
             ("APKS/demo.apk", APK),
             ("APKS/demo-doc.apk", APK_SUBPACKAGE),
@@ -916,7 +916,7 @@ mod tests {
             b"ADBc",
         ] {
             let slot = tempfile::tempdir()?;
-            let topdir = vm::build_root(slot.path(), VmType::Chroot).join(RESULT_DIR);
+            let topdir = vm::build_root(slot.path()).join(RESULT_DIR);
             write_result(&topdir, "APKS/demo.apk", APK)?;
             write_result(&topdir, "APKS/invalid.apk", bytes)?;
             let result = collect_success(slot.path(), Layout::Apk).await?;
@@ -935,7 +935,7 @@ mod tests {
             "APK directory",
         ] {
             let slot = tempfile::tempdir()?;
-            let topdir = vm::build_root(slot.path(), VmType::Chroot).join(RESULT_DIR);
+            let topdir = vm::build_root(slot.path()).join(RESULT_DIR);
             if case == "APKS symlink" {
                 write_result(&topdir, "packages/demo.apk", APK)?;
                 symlink("packages", topdir.join("APKS"))?;
@@ -957,46 +957,56 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn confines_chroot_topdir_and_rejects_unexpected_links() -> Result<()> {
-        for attack in [
-            "none",
-            "topdir",
-            "nested",
-            "directory",
-            "symlink",
-            "hardlink",
-        ] {
-            let root = tempfile::tempdir()?;
-            let secret = root.path().join("secret");
-            fs::write(&secret, b"outside")?;
-            let mount = vm::build_root(root.path(), VmType::Chroot);
-            let topdir = mount.join("usr/src/packages");
-            write_result(&topdir, "RPMS/x86_64/good.rpm", b"inside")?;
-            fs::create_dir_all(topdir.join("OTHER"))?;
-            let packages = mount.join(RESULT_DIR);
-            match attack {
-                "topdir" => symlink(root.path(), &packages)?,
-                "nested" => {
-                    symlink("usr/src/packages", mount.join("alias"))?;
-                    symlink("alias", &packages)?;
+    async fn confines_result_topdir_and_rejects_unexpected_links() -> Result<()> {
+        for vm in [VmType::Kvm, VmType::Podman] {
+            for attack in [
+                "none",
+                "topdir",
+                "nested",
+                "directory",
+                "symlink",
+                "hardlink",
+            ] {
+                let root = tempfile::tempdir()?;
+                let secret = root.path().join("secret");
+                fs::write(&secret, b"outside")?;
+                let mount = vm::build_root(root.path());
+                let topdir = mount.join("usr/src/packages");
+                write_result(&topdir, "RPMS/x86_64/good.rpm", b"inside")?;
+                fs::create_dir_all(topdir.join("OTHER"))?;
+                let packages = mount.join(RESULT_DIR);
+                match attack {
+                    "topdir" => symlink(root.path(), &packages)?,
+                    "nested" => {
+                        symlink("usr/src/packages", mount.join("alias"))?;
+                        symlink("alias", &packages)?;
+                    }
+                    _ => symlink("usr/src/packages", &packages)?,
                 }
-                _ => symlink("usr/src/packages", &packages)?,
+                match attack {
+                    "directory" => symlink(root.path(), topdir.join("SRPMS"))?,
+                    "symlink" => symlink(&secret, topdir.join("bad"))?,
+                    "hardlink" => fs::hard_link(&secret, topdir.join("OTHER/hard"))?,
+                    _ => {}
+                }
+                let result = collect(
+                    root.path(),
+                    vm,
+                    Layout::Rpm,
+                    test_metadata(&BuildInfo::default()),
+                    Some(0),
+                    false,
+                )
+                .await?;
+                if attack == "none" {
+                    assert_eq!(result.outcome, JobOutcome::Succeeded, "{vm:?}");
+                    assert_eq!(fs::read(&result.files["good.rpm"])?, b"inside", "{vm:?}");
+                } else {
+                    assert_eq!(result.outcome, JobOutcome::Failed, "{vm:?} {attack}");
+                    assert!(result.files.is_empty(), "{vm:?} {attack}");
+                }
+                assert_eq!(fs::read(secret)?, b"outside", "{vm:?} {attack}");
             }
-            match attack {
-                "directory" => symlink(root.path(), topdir.join("SRPMS"))?,
-                "symlink" => symlink(&secret, topdir.join("bad"))?,
-                "hardlink" => fs::hard_link(&secret, topdir.join("OTHER/hard"))?,
-                _ => {}
-            }
-            let result = collect_success(root.path(), Layout::Rpm).await?;
-            if attack == "none" {
-                assert_eq!(result.outcome, JobOutcome::Succeeded);
-                assert_eq!(fs::read(&result.files["good.rpm"])?, b"inside");
-            } else {
-                assert_eq!(result.outcome, JobOutcome::Failed, "{attack}");
-                assert!(result.files.is_empty(), "{attack}");
-            }
-            assert_eq!(fs::read(secret)?, b"outside");
         }
         Ok(())
     }
@@ -1019,7 +1029,7 @@ mod tests {
             (Layout::Apk, "APKS/APKINDEX.tar.gz", b"repository index"),
         ] {
             let root = tempfile::tempdir()?;
-            let mount = vm::build_root(root.path(), VmType::Chroot);
+            let mount = vm::build_root(root.path());
             write_result(&mount.join(RESULT_DIR), path, bytes)?;
             let result = collect_success(root.path(), layout).await?;
             assert_eq!(result.outcome, JobOutcome::Failed, "{layout:?} {path}");
@@ -1033,7 +1043,7 @@ mod tests {
     {
         for source_dir in ["SOURCES", "SOURCES.DEB"] {
             let slot = tempfile::tempdir()?;
-            let topdir = vm::build_root(slot.path(), VmType::Chroot).join(RESULT_DIR);
+            let topdir = vm::build_root(slot.path()).join(RESULT_DIR);
             write_result(&topdir, "DEBS/demo_1_amd64.deb", b"abc")?;
             write_result(&topdir, "DEBS/demo_1_amd64.buildinfo", b"buildinfo")?;
             write_result(
@@ -1076,7 +1086,7 @@ mod tests {
             } else {
                 Layout::NativeDeb
             };
-            let topdir = vm::build_root(slot.path(), VmType::Chroot).join(RESULT_DIR);
+            let topdir = vm::build_root(slot.path()).join(RESULT_DIR);
             let outputs = topdir.join(if case == "debbuild" {
                 "DEBS/amd64"
             } else {
@@ -1116,7 +1126,7 @@ mod tests {
             ),
         ] {
             let root = tempfile::tempdir()?;
-            let topdir = vm::build_root(root.path(), VmType::Chroot).join(RESULT_DIR);
+            let topdir = vm::build_root(root.path()).join(RESULT_DIR);
             write_result(&topdir, "DEBS/demo.deb", b"abc")?;
             write_result(&topdir, name, bytes)?;
             let result = collect_success(root.path(), Layout::NativeDeb).await?;
@@ -1129,7 +1139,7 @@ mod tests {
     #[test]
     fn duplicate_flattened_basename_is_rejected() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let mount = vm::build_root(root.path(), VmType::Chroot);
+        let mount = vm::build_root(root.path());
         let packages = mount.join(RESULT_DIR);
         for arch in ["x86_64", "noarch"] {
             let dir = packages.join("RPMS").join(arch);
@@ -1161,7 +1171,7 @@ mod tests {
             (b"abc\xff".as_slice(), None, None),
         ] {
             let root = tempfile::tempdir()?;
-            let mount = vm::build_root(root.path(), VmType::Chroot);
+            let mount = vm::build_root(root.path());
             let packages = mount.join(RESULT_DIR);
             fs::create_dir_all(packages.join("OTHER"))?;
             write_result(&packages, "RPMS/x86_64/test.rpm", b"package")?;
@@ -1201,7 +1211,7 @@ mod tests {
     #[tokio::test]
     async fn apk_upload_preserves_the_generated_requirements_outcome() -> Result<()> {
         let slot = tempfile::tempdir()?;
-        let topdir = vm::build_root(slot.path(), VmType::Chroot).join(RESULT_DIR);
+        let topdir = vm::build_root(slot.path()).join(RESULT_DIR);
         write_result(&topdir, "APKS/demo.apk", APK)?;
         write_result(&topdir, "OTHER/_generated_buildreqs", b"demo-dev\n")?;
         write_result(&topdir, "OTHER/APKINDEX.tar.gz", b"repository index")?;
@@ -1230,7 +1240,7 @@ mod tests {
             let mut info = BuildInfo::default();
             info.reason = reason.map(str::to_owned);
             let root = tempfile::tempdir()?;
-            let mount = vm::build_root(root.path(), VmType::Chroot);
+            let mount = vm::build_root(root.path());
             let packages = mount.join(RESULT_DIR);
             fs::create_dir_all(packages.join("OTHER"))?;
             fs::write(packages.join("same_result_marker"), b"")?;
@@ -1238,7 +1248,7 @@ mod tests {
             write_result(&packages, "RPMS/x86_64/test.rpm", b"package")?;
             let result = collect(
                 root.path(),
-                VmType::Chroot,
+                VmType::Podman,
                 Layout::Rpm,
                 test_metadata(&info),
                 code,
