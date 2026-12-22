@@ -54,6 +54,7 @@ def gzip_members(blob, count):
 
 
 def parse_tar(body, wanted, *, continuation=False):
+    require(len(body) % tarfile.BLOCKSIZE == 0, "truncated APK v2 tar member")
     with tarfile.open(fileobj=io.BytesIO(body), mode="r:") as tar:
         files = {}
         for item in tar:
@@ -124,7 +125,8 @@ def package(blob, key_name):
 
 def index_records(blob, key_name):
     _, body = signed_members(blob, 2, key_name)
-    files = parse_tar(body[1], {"APKINDEX"})
+    # OBSR, like OBS, ends the index at the next tar header boundary.
+    files = parse_tar(body[1], {"APKINDEX"}, continuation=True)
     require(
         set(files) <= {"DESCRIPTION", "APKINDEX"} and files.get("APKINDEX") is not None,
         "unexpected APKINDEX tar members",
