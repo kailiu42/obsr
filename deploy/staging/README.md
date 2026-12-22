@@ -245,11 +245,14 @@ the base manifest suspends the schedule; explicitly resume it after
 changes. Update site settings through `obsr-staging-site`. The chart
 references existing Secrets; it does not recreate them.
 
-The Job checks up to 20 first-parent commits of `main`, prefers the newest
-complete image set and never goes back past the installed SHA. A registry
-error aborts the run. If the installed SHA is no longer in the window,
-investigate and advance manually to a verified newer chart/image set
-before resuming; do not edit the recorded SHA to bypass the guard.
+The Job checks `main`'s first-parent history to verify the installed
+commit, even if it is more than 20 commits behind. It then checks only
+the latest 20 first-parent commits for images and picks the newest
+complete set at or above the installed commit. If none is ready, the
+release is unchanged. Registry errors also abort the run. If the
+installed SHA cannot be verified on `main`'s first-parent history, check
+for a history rewrite or a manual deployment before resuming. Do not
+edit the recorded SHA to bypass the guard.
 
 For an on-demand release, set `spec.suspend: true` and wait for active Jobs
 to finish before creating a uniquely named Job with `kubectl -n

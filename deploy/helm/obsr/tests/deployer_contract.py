@@ -95,13 +95,17 @@ class DeployerContract(unittest.TestCase):
         git("init", "--quiet", "--initial-branch=main")
         git("config", "user.name", "Deployer Contract")
         git("config", "user.email", "deployer@example.invalid")
+        git("config", "uploadpack.allowFilter", "true")
         checker = cls.repo / "deploy/container/check-image-tags.sh"
         checker.parent.mkdir(parents=True)
         checker.write_text('exec registry "$@"\n', encoding="utf-8")
         git("add", ".")
         cls.outside_window = commit("outside the 20-commit window")
+        older_candidates = []
         for i in range(18):
             cls.before_feature = commit(f"before feature {i}")
+            older_candidates.append(cls.before_feature)
+        cls.before_window = older_candidates[0]
         marker = cls.repo / MARKER
         marker.parent.mkdir(parents=True)
         marker.touch()
@@ -113,6 +117,7 @@ class DeployerContract(unittest.TestCase):
         cls.previous = commit("first-parent change")
         git("merge", "--quiet", "--no-ff", "--no-edit", "topic")
         cls.head = git("rev-parse", "HEAD")
+        cls.candidates = [cls.head, cls.previous, cls.feature, *reversed(older_candidates[1:])]
 
     def deploy(self, *, images=None, current=None, status=None, upgrade_exit=0):
         with tempfile.TemporaryDirectory(dir=self.root) as scratch:
@@ -212,11 +217,21 @@ class DeployerContract(unittest.TestCase):
         self.assert_rejected("refusing to deploy an older commit")
         self.assert_checked(self.head, self.previous)
 
-    def test_ready_head_does_not_bypass_unknown_deployment_floor(self):
-        for current in (self.outside_window, self.side_commit):
+    def test_ready_head_upgrades_installation_older_than_candidate_window(self):
+        self.deploy(images={self.head: TARGETS}, current=self.outside_window)
+        self.assert_deployed(self.head)
+        self.assert_checked(self.head)
+
+    def test_old_installation_does_not_expand_candidate_window(self):
+        self.deploy(images={self.before_window: TARGETS}, current=self.outside_window)
+        self.assert_rejected("No eligible commit has all seven images")
+        self.assert_checked(*self.candidates)
+
+    def test_ready_head_does_not_bypass_unverified_deployment_floor(self):
+        for current in (self.side_commit, "f" * 40):
             with self.subTest(current=current):
                 self.deploy(images={self.head: TARGETS}, current=current)
-                self.assert_rejected("outside the first-parent 20-commit window")
+                self.assert_rejected("on main's first-parent history")
                 self.assert_checked()
 
     def test_registry_error_is_not_an_unpublished_tag(self):
