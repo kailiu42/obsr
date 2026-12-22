@@ -10,6 +10,7 @@ module dispatch_test {
   import dispatch_test_reap_no_epoch as G5
   import dispatch_test_commit_no_lease as Lease
   import dispatch_test_handover as Handover
+  import dispatch_test_resource_retry_cap as ResourceCap
 
   def onWire(kind: str, payload: str): Message = message(kind, token(row(1)), payload)
   action accept = deliverAt(1, onWire("assign", ""))
@@ -207,6 +208,46 @@ module dispatch_test {
     .expect(not(state.redis) and reapWithoutRedis)
     .then(reapAt(1, 1)).expect(not(state.redis) and row(1).status == "cancelled")
 
+  run failedOnce = init.then(enqueueAt(1, 1, false)).then(claimAt(1, 1, 1))
+    .then(accept).then(startAt(1)).then(commitAt(1, "failed"))
+
+  // The replay is read-only and the same worker is immediately eligible.
+  run dS10WitnessTest = failedOnce.then(resourceRetryAt(1, onWire("commit", "failed"), true))
+    .expect(saw("building", "scheduled") and row(1).resourceRetries == 1 and dS10)
+    .expect(mayClaim(1, 1, 1) and not(mayResourceRetry(job(1), onWire("commit", "failed"))))
+    .then(deliverCommit("failed")).expect(row(1).status == "scheduled" and row(1).resourceRetries == 1)
+    .then(claimAt(1, 1, 1)).then(accept).then(commitAt(1, "failed"))
+    .expect(not(mayResourceRetry(job(1), onWire("commit", "failed"))))
+    .then(deliverCommit("failed")).expect(row(1).status == "finished" and safety)
+
+  run resourceRetryCancelTest = failedOnce.then(requestCancelAt(1, 1, "kill"))
+    .then(resourceRetryAt(1, onWire("commit", "failed"), false).fail())
+
+  run resourceRetrySupersedeTest = failedOnce.then(supersedeAt(1, 2, 1, false))
+    .then(resourceRetryAt(1, onWire("commit", "failed"), false).fail())
+
+  run resourceRetryThenSupersedeTest = failedOnce
+    .then(resourceRetryAt(1, onWire("commit", "failed"), false))
+    .then(supersedeAt(1, 2, 1, false))
+    .expect(row(1).status == "cancelled" and row(2).status == "scheduled" and safety)
+
+  run resourceRetryExpiredTest = failedOnce.then(Tick).then(Tick)
+    .then(resourceRetryAt(1, onWire("commit", "failed"), false).fail())
+
+  run resourceRetryAttemptCapTest = init.then(enqueueAt(1, 1, false))
+    .then(claimAt(1, 1, 1)).then(Tick).then(Tick).then(reapAt(1, 1))
+    .then(claimAt(1, 1, 1)).then(accept).then(commitAt(1, "failed"))
+    .expect(row(1).attempt == MAX_ATTEMPTS and row(1).resourceRetries < RESOURCE_RETRIES)
+    .expect(not(mayResourceRetry(job(1), onWire("commit", "failed"))))
+    .then(deliverCommit("failed"))
+    .expect(row(1).status == "finished" and row(1).resourceRetries == 0 and safety)
+
+  run resourceRetryStaleTest = failedOnce.then(resourceRetryAt(1, onWire("commit", "failed"), true))
+    .then(claimAt(1, 2, 2))
+    .expect(not(mayResourceRetry(job(1), message("commit", { attempt: 1, lease: 1, worker: 1 }, "failed"))))
+    .then(deliverAt(1, message("commit", { attempt: 1, lease: 1, worker: 1 }, "failed")))
+    .expect(row(1).status == "dispatched" and row(1).attempt == 2 and safety)
+
   // All workers can be deliberately taken out of service with no faults.
   // The fair stuttering continuation lacks D-L1's capacity premise.
   run allDrainedCounterexampleTest = init.then(enqueueAt(1, 1, false))
@@ -221,6 +262,23 @@ module dispatch_test {
     .then(claimAt(1, 2, 2)).then(accept)
     .then(commitAt(1, "succeeded")).then(deliverCommit("succeeded"))
     .expect(row(1).status == "finished" and safety)
+}
+
+module dispatch_test_resource_retry_cap {
+  import dispatch_bounds.HEAL from "./dispatch"
+  import dispatch(BOUNDS = HEAL, BUGS = Set()).* from "./dispatch"
+
+  def frame(kind: str, payload: str): Message = message(kind, token(row(1)), payload)
+  action claimAndFail = claimAt(1, 1, 1).then(deliverAt(1, frame("assign", "")))
+    .then(commitAt(1, "failed"))
+
+  run resourceRetryBudgetTest = init.then(enqueueAt(1, 1, false)).then(claimAndFail)
+    .then(resourceRetryAt(1, frame("commit", "failed"), false))
+    .then(claimAndFail)
+    .expect(row(1).resourceRetries == RESOURCE_RETRIES and row(1).attempt < MAX_ATTEMPTS)
+    .expect(not(mayResourceRetry(job(1), frame("commit", "failed"))))
+    .then(deliverAt(1, frame("commit", "failed")))
+    .expect(row(1).status == "finished" and row(1).resourceRetries == RESOURCE_RETRIES and safety)
 }
 
 module dispatch_test_claim_no_attempt_cap {
