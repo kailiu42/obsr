@@ -10,7 +10,10 @@ use obsr_model::types::{
 };
 use time::{Duration, OffsetDateTime};
 
-use super::{DEADLINE, Fixture, JOB_META_MD5, LEASE, SRCMD5, selector, undispatched};
+use super::{
+    DEADLINE, Fixture, JOB_META_MD5, LEASE, SRCMD5, run_with_paused_queue_cleanup, selector,
+    undispatched,
+};
 
 fn grant() -> GrantRecord {
     let actual = ResourceGrant {
@@ -552,6 +555,54 @@ async fn tail_refresh_fences_empty_batches_and_rejects_invalid_batches_without_w
             .await
             .expect("read estimates after rejected batches");
     assert_eq!(actual, [None, None]);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn rejected_out_of_page_price_releases_row_before_next_claim() {
+    let fixture = Fixture::start().await;
+    let id = fixture.schedule("out-of-page", false).await;
+    let (paused_runtime, rejected) =
+        run_with_paused_queue_cleanup(&fixture.test, move |queue| async move {
+            queue
+                .claim_priced(
+                    &selector("rejected"),
+                    LEASE,
+                    "worker",
+                    &mut MatchCursor::default(),
+                    |page| {
+                        assert!(
+                            page.iter().any(|candidate| candidate.id == id),
+                            "the rejected price must run with job {id:?} in its locked page"
+                        );
+                        Some((JobId::new(id.get() + 1), grant()))
+                    },
+                )
+                .await
+        })
+        .await;
+    assert!(
+        matches!(rejected, Err(BuildError::InvalidInput)),
+        "pricing an out-of-page job must return InvalidInput, got {rejected:?}"
+    );
+    let claimed = fixture
+        .queue
+        .claim_priced(
+            &selector("alternate"),
+            LEASE,
+            "worker",
+            &mut MatchCursor::default(),
+            |page| page.first().map(|candidate| (candidate.id, grant())),
+        )
+        .await
+        .expect("claim priced work from an independent database connection")
+        .expect("the next claim must not skip the job after its price was rejected");
+    assert_eq!(
+        claimed.item.lease.job.id, id,
+        "claim the same scheduled job"
+    );
+
+    drop(paused_runtime);
     fixture.close().await;
 }
 

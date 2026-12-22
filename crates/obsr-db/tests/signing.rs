@@ -1168,6 +1168,71 @@ async fn malformed_signing_outputs_and_mismatched_claims_leave_the_lease_live() 
 }
 
 #[tokio::test]
+async fn invalid_signing_outputs_release_job_and_task_locks_before_returning() {
+    let test = TestDb::start().await;
+    let pool = test.db().pool();
+    let repo = repo_fixture(pool, "InvalidOutputLocks").await;
+    seed_signing_jobs_with_manifest(pool, repo, 1, &arch_result_files()).await;
+    let queue = PgSignTaskQueue::new(test.db());
+    let claim = claim_one(&queue, repo.shard).await;
+    let job_id = claim.item.job_id.get();
+    let task_id = claim.id;
+    let mut probe = pool
+        .begin()
+        .await
+        .expect("reserve a separate lock probe transaction");
+    let (completed, completion) = tokio::sync::oneshot::channel();
+    let (release, released) = tokio::sync::oneshot::channel();
+    let worker = tokio::task::spawn_blocking(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("start the signing completion runtime");
+        let result = runtime.block_on(queue.complete(&claim, SIGNED));
+        // Leave the runtime idle so it cannot run a rollback queued by transaction drop.
+        if completed.send(result).is_ok() {
+            let _ = released.blocking_recv();
+        }
+    });
+
+    let result = completion.await.expect("receive the signing completion");
+    assert!(
+        matches!(result, Err(SignTaskError::InvalidOutputs(_))),
+        "a signable manifest requires signed outputs: {result:?}",
+    );
+
+    let job_state: String =
+        sqlx::query_scalar("SELECT state FROM build_jobs WHERE id = $1 FOR UPDATE NOWAIT")
+            .bind(job_id)
+            .fetch_one(&mut *probe)
+            .await
+            .expect("invalid signing completion must release the build job row lock");
+    let task_state: String =
+        sqlx::query_scalar("SELECT state FROM sign_tasks WHERE id = $1 FOR UPDATE NOWAIT")
+            .bind(task_id)
+            .fetch_one(&mut *probe)
+            .await
+            .expect("invalid signing completion must release the sign task row lock");
+    assert_eq!(
+        job_state, "signing",
+        "invalid outputs must not finish the build job"
+    );
+    assert_eq!(
+        task_state, "running",
+        "invalid outputs must not finish the sign task"
+    );
+    probe
+        .commit()
+        .await
+        .expect("release the lock probe's row locks");
+    release
+        .send(())
+        .expect("release the signing completion runtime");
+    worker.await.expect("join the signing completion worker");
+    test.close().await;
+}
+
+#[tokio::test]
 async fn signing_outputs_are_fenced_after_a_lock_wait_and_only_the_winner_is_persisted() {
     let test = TestDb::start().await;
     let pool = test.db().pool();
