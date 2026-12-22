@@ -104,12 +104,14 @@ impl Build<'_> {
 
         let (name, version, package) = component.ok_or("component is not a workspace member")?;
         let mut source = String::new();
-        if name == "obsr-dispatcher" {
-            writeln!(source, "const WORKSPACE_CRATES: &[&str] = &[")?;
+        if matches!(name, "obsr-api" | "obsr-dispatcher") {
+            writeln!(source, "pub(crate) const WORKSPACE_CRATES: &[&str] = &[")?;
             for name in members.keys() {
                 writeln!(source, "    {name:?},")?;
             }
-        } else {
+            source.push_str("];\n");
+        }
+        if name != "obsr-dispatcher" {
             let commit = commit(root, self.commit_override, &mut inputs)?;
             let features = package["features"]
                 .as_object()
@@ -170,8 +172,8 @@ impl Build<'_> {
             for (name, version) in crates {
                 writeln!(source, "    ({name:?}, {version:?}),")?;
             }
+            source.push_str("];\n");
         }
-        source.push_str("];\n");
         fs::write(self.out_dir.join("component.rs"), source)?;
         Ok(inputs)
     }

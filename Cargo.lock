@@ -3816,6 +3816,7 @@ dependencies = [
  "obsr-telemetry",
  "percent-encoding",
  "quick-xml",
+ "reqwest",
  "roxmltree",
  "serde",
  "serde_json",

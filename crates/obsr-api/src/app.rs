@@ -36,6 +36,7 @@ use crate::{
         BuildCommands, BuildInfoReads, BuildReads, PublishedReads, RepositoryUploads,
         WorkerStatusReads,
     },
+    components::Probes,
     error::ApiError,
     middleware as api_middleware, routes,
     signing::ProjectKeys,
@@ -71,6 +72,8 @@ pub(crate) struct AppState {
     pub(crate) build_control: Option<Arc<dyn BuildCommands>>,
     pub(crate) published: Option<Arc<dyn PublishedReads>>,
     pub(crate) workers: Option<Arc<dyn WorkerStatusReads>>,
+    pub(crate) component_probes: Option<Arc<Probes>>,
+    pub(crate) worker_components: Option<Arc<obsr_backend::Backend>>,
     pub(crate) repository_uploads: Option<Arc<dyn RepositoryUploads>>,
     pub(crate) signing_keys: Option<Arc<dyn ProjectKeys>>,
     pub(crate) buildinfo: Option<Arc<dyn BuildInfoReads>>,
@@ -147,6 +150,8 @@ impl Api {
             build_control: None,
             published: None,
             workers: None,
+            component_probes: None,
+            worker_components: None,
             repository_uploads: None,
             signing_keys: None,
             buildinfo: None,
@@ -242,6 +247,23 @@ impl Api {
     #[must_use]
     pub fn with_workers(mut self, workers: Arc<dyn WorkerStatusReads>) -> Self {
         self.0.workers = Some(workers);
+        self
+    }
+
+    /// Configures the internal HTTP targets for the public Components view.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the target list or probe client cannot be configured.
+    pub fn with_component_targets(mut self, targets: Option<&str>) -> anyhow::Result<Self> {
+        self.0.component_probes = targets.map(Probes::new).transpose()?.map(Arc::new);
+        Ok(self)
+    }
+
+    /// Reuses the build backend to read worker registrations and heartbeats.
+    #[must_use]
+    pub fn with_worker_components(mut self, builds: Arc<obsr_backend::Backend>) -> Self {
+        self.0.worker_components = Some(builds);
         self
     }
 

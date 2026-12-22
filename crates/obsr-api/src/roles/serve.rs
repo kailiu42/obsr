@@ -1,6 +1,6 @@
 //! HTTP API process entry point (RFC-0001 §12; OBSR-11).
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{env, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::Context;
 use obsr_backend::{BuildInfoService, SigningKeys, source::BackendSourceService};
@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 const STORAGE_CLIENT_TOKEN: &str = "/var/run/secrets/obsr/storage/token";
 const SIGNER_CLIENT_TOKEN: &str = "/var/run/secrets/obsr/signer/token";
 const BUILDINFO_CLIENT_TOKEN: &str = "/var/run/secrets/obsr/buildinfo/token";
+const COMPONENT_TARGETS: &str = "OBSR_COMPONENT_TARGETS";
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -28,6 +29,11 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         ..LoadOptions::default()
     })
     .context("load API configuration")?;
+    let component_targets = match env::var(COMPONENT_TARGETS) {
+        Ok(value) => Some(value),
+        Err(env::VarError::NotPresent) => None,
+        Err(env::VarError::NotUnicode(_)) => anyhow::bail!("{COMPONENT_TARGETS} must be UTF-8"),
+    };
     let _logging = obsr_telemetry::init_logging(&LogOptions {
         service: "obsr-api",
         format: match config.log.format {
@@ -68,6 +74,8 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         None => Arc::new(obsr_api::ReadOnlyKeys(SigningKeys::read_only(db.clone()))),
     };
     let mut api = obsr_api::Api::new(&config, pool, cache, Arc::new(sources))?
+        .with_component_targets(component_targets.as_deref())?
+        .with_worker_components(builds.clone())
         .with_source_service_wakeups(&db)
         .with_signing_keys(keys)
         .with_build_reads(builds.clone())

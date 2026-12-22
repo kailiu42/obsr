@@ -13,8 +13,8 @@ use serde::Serialize;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use super::{
-    Bff, CALLBACK_PATH, LOGIN_PATH, LOGOUT_PATH, LOGOUT_REDIRECT_PATH, SESSION_PATH, cookie, csrf,
-    seal,
+    Bff, CALLBACK_PATH, COMPONENTS_PATH, LOGIN_PATH, LOGOUT_PATH, LOGOUT_REDIRECT_PATH,
+    SESSION_PATH, cookie, csrf, seal,
     session::{self, Account, LiveSession},
     sse,
 };
@@ -60,6 +60,7 @@ pub(crate) async fn authenticate(
             LOGIN_PATH | CALLBACK_PATH | LOGOUT_REDIRECT_PATH | SESSION_PATH | LOGOUT_PATH => {
                 AuthPolicy::Public
             }
+            COMPONENTS_PATH if matches!(*method, Method::GET | Method::HEAD) => AuthPolicy::Public,
             _ if project_read => AuthPolicy::AnonymousIfAllowed,
             _ => AuthPolicy::Authenticated,
         });
