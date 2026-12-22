@@ -75,6 +75,7 @@ or commit rendered Secret manifests.
 | `obsr-redis` | `password` | Valkey client and readiness probe password |
 | `obsr-valkey-auth` | `users.acl` | Valkey ACL file, derived from the client password |
 | `obsr-keycloak-admin` | `username`, `password` | Temporary Keycloak bootstrap administrator |
+| `obsr-keycloak-test-users` | `admin-password`, `alice-password` | Operator-supplied passwords for the `obsr-staging` realm users |
 | `obsr-oidc` | `client-secret` | Shared by Keycloak and OBSR for `obsr-staging-webui` |
 | `obsr-oidc-introspection` | `client-secret` | Shared by Keycloak and OBSR for `obsr-staging-introspection` |
 | `obsr-staging-worker-oidc` | `client-secret` | Shared by Keycloak and the external `obsr-worker-staging-primary` instance |
@@ -83,7 +84,52 @@ or commit rendered Secret manifests.
 | `obsr-capability-private` | `private.pem` | Dispatcher Ed25519 PKCS#8 private key |
 | `obsr-capability-public` | `public.pem` | Matching Ed25519 SPKI public key |
 
-Example for a fresh namespace (Bash on a trusted workstation, without tracing):
+Create `obsr-keycloak-test-users` before applying `keycloak.yaml`, even on
+an existing Staging install. Each password must be strong, unique to its
+account and environment, and at least 16 characters drawn from
+`A-Z a-z 0-9 . _ ~ + = @ % -`. Keycloak substitutes the values into the
+realm JSON before parsing it, so do not include quotes, backslashes,
+whitespace, or `${...}` expressions. Supply explicit operator-chosen
+values from your secret manager; do not generate them in this script.
+
+For manual provisioning, set `ADMIN_PASSWORD_FILE` and `ALICE_PASSWORD_FILE`
+to the paths of two protected files. The example creates or updates a
+manually managed Secret; do not use it on a Secret managed by a controller.
+Run this before creating the other Secrets (Bash on a trusted workstation,
+without tracing):
+
+```bash
+(
+  set -euo pipefail
+  export LC_ALL=C
+  umask 077
+  files=$(mktemp -d)
+  trap 'rm -rf -- "$files"' EXIT
+  prepare_password() {
+    local password
+    # Read the whole file; a successful read means a NUL was found.
+    if [[ ! -f $1 || ! -r $1 ]] || IFS= read -r -d '' password < "$1"; then
+      printf 'Expected a readable password file without NUL bytes for %s\n' "$2" >&2
+      return 1
+    fi
+    password=${password%$'\n'}
+    if [[ ! $password =~ ^[A-Za-z0-9._~+=@%-]{16,}$ ]]; then
+      printf 'Invalid password format for %s\n' "$2" >&2
+      return 1
+    fi
+    printf '%s' "$password" > "$files/$2"
+  }
+  prepare_password "${ADMIN_PASSWORD_FILE:?set the admin password file path}" admin-password
+  prepare_password "${ALICE_PASSWORD_FILE:?set the alice password file path}" alice-password
+  kubectl -n obsr-staging create secret generic obsr-keycloak-test-users \
+    --dry-run=client -o yaml \
+    --from-file="admin-password=$files/admin-password" \
+    --from-file="alice-password=$files/alice-password" |
+    kubectl -n obsr-staging apply --server-side --field-manager=obsr-staging-test-users -f -
+)
+```
+
+Create the remaining Secrets for a fresh namespace:
 
 ```bash
 (
@@ -175,6 +221,11 @@ REVOKE CONNECT ON DATABASE obsr FROM PUBLIC;
 
 ## 3. Initialize Keycloak
 
+Provision the test-user Secret first. Keycloak uses `Recreate`, so applying
+the Deployment stops the old Pod before starting the new one. A missing
+Secret or key prevents the new Pod from starting; even with the Secret
+in place, plan for a short sign-in outage during the rollout.
+
 ```sh
 kubectl -n obsr-staging apply -f deploy/staging/keycloak.yaml
 kubectl -n obsr-staging rollout status deployment/keycloak-obsr-staging --timeout=12m
@@ -183,7 +234,12 @@ curl -fsS https://sso.obsr-stag.jcsmt.com/realms/obsr-staging/.well-known/openid
 ```
 
 The first start imports realm `obsr-staging` into its own PostgreSQL
-database, with no additional PVC:
+database, with no additional PVC. Sign in to OBSR as `admin` or `alice`
+using the corresponding Secret value; no manual user creation is needed.
+`admin` belongs to `/obsr-admins` and gets OBSR administrator privileges
+through `api.config.oidc.global_roles` in `staging-site.yaml`. `alice`
+belongs to `/obsr-users`. These are Staging realm users, not Keycloak
+administrators in `master`.
 
 | Client | Configuration |
 | --- | --- |
@@ -207,10 +263,6 @@ kc create users -r master -s username=staging-idp-admin -s enabled=true \
   -s firstName=Staging -s lastName=Admin -s email=idp-admin@example.invalid
 kc set-password -r master --username staging-idp-admin
 kc add-roles -r master --uusername staging-idp-admin --rolename admin
-kc create users -r obsr-staging -s username=staging-operator -s enabled=true \
-  -s firstName=Staging -s lastName=Operator -s email=operator@example.invalid \
-  -s 'groups=["/obsr-admins"]'
-kc set-password -r obsr-staging --username staging-operator
 
 # Sign in as the permanent administrator before deleting the bootstrap user.
 kc config credentials --server http://127.0.0.1:8080 --realm master --user staging-idp-admin
@@ -223,7 +275,75 @@ Invalidate the retired bootstrap password in your secret manager; keep the
 referenced Secret and both keys present for Pod restarts. Keycloak only
 uses them to bootstrap a new master realm.
 
-Startup import skips an existing realm. To rotate a client credential,
+### Add missing test users to an existing realm
+
+Startup import skips an existing realm. Provision the Secret, apply the
+Deployment and wait for rollout as above. Open a Pod shell and define
+`work` and `kc` as above, then sign in as `staging-idp-admin`. Run the
+following with shell tracing disabled; the passwords go through stdin,
+not command-line arguments.
+
+```bash
+kc config credentials --server http://127.0.0.1:8080 --realm master --user staging-idp-admin
+printf '{
+  "ifResourceExists": "SKIP",
+  "users": [
+    {
+      "id": "5b0f2f0e-6f0b-4c0e-9d61-0a4f5b7c1e01",
+      "username": "admin", "enabled": true, "emailVerified": true,
+      "firstName": "Staging", "lastName": "Admin", "email": "staging-admin@example.invalid",
+      "groups": ["/obsr-admins"],
+      "credentials": [{"type": "password", "temporary": false, "value": "%s"}]
+    },
+    {
+      "id": "5b0f2f0e-6f0b-4c0e-9d61-0a4f5b7c1e02",
+      "username": "alice", "enabled": true, "emailVerified": true,
+      "firstName": "Staging", "lastName": "User", "email": "staging-alice@example.invalid",
+      "groups": ["/obsr-users"],
+      "credentials": [{"type": "password", "temporary": false, "value": "%s"}]
+    }
+  ]
+}\n' "$OBSR_STAGING_ADMIN_PASSWORD" "$OBSR_STAGING_ALICE_PASSWORD" |
+  kc create partialImport -r obsr-staging -o -f -
+```
+
+`SKIP` preserves any same-name account. Before using one, confirm it is
+the intended test account and verify its groups against the list above
+(`kc get users/UUID/groups -r obsr-staging`). Use its existing UUID for
+password rotation; do not delete and recreate it, since OBSR binds the
+account to the Keycloak user ID.
+
+### Rotate test user passwords
+
+Update the matching keys in `obsr-keycloak-test-users` through the same
+secret manager or file-based process, keeping the password format above.
+Restart Keycloak and wait for rollout in a maintenance window. Updating
+the Secret and restarting only refreshes the Pod environment; it does not
+change an existing realm user's password.
+
+```sh
+kubectl -n obsr-staging rollout restart deployment/keycloak-obsr-staging
+kubectl -n obsr-staging rollout status deployment/keycloak-obsr-staging --timeout=12m
+```
+
+Open the new Pod shell, set up `kc`, and sign in as `staging-idp-admin`
+as above. Look up each user by exact name and use its returned UUID:
+
+```bash
+kc get users -r obsr-staging -q username=admin -q exact=true --fields id,username
+kc get users -r obsr-staging -q username=alice -q exact=true --fields id,username
+# Replace the UUID placeholders. Run the command for each rotated password.
+printf '{"type":"password","temporary":false,"value":"%s"}\n' "$OBSR_STAGING_ADMIN_PASSWORD" |
+  kc update 'users/<admin-uuid>/reset-password' -r obsr-staging -n -f -
+printf '{"type":"password","temporary":false,"value":"%s"}\n' "$OBSR_STAGING_ALICE_PASSWORD" |
+  kc update 'users/<alice-uuid>/reset-password' -r obsr-staging -n -f -
+```
+
+Verify sign-in with the new passwords at `https://obsr-stag.jcsmt.com`.
+
+### Rotate client credentials
+
+To rotate a client credential,
 use `kc get clients -r obsr-staging -q clientId=CLIENT --fields id,clientId`
 to find the UUID. In a maintenance window run `kc create
 clients/UUID/client-secret -r obsr-staging > "$work/new-client-secret.json"`.
