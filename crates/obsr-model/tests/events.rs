@@ -1,7 +1,8 @@
 use obsr_model::events::{
     AbortMode, ArtifactTransferredV1, BuildCancelledV1, BuildFinishedV1, Event, EventPayload,
-    ProjectChange, ProjectChangedV1, RepoAbortV1, RepoAbortV2, RepoFinishedV1, RepoFinishedV2,
-    RepoRebuildV1, RepoScanV1, RepoWipeV1, SourceChange, SourceChangedV1, SourceServiceChangedV1,
+    LayerSyncedV1, ProjectChange, ProjectChangedV1, RepoAbortV1, RepoAbortV2, RepoFinishedV1,
+    RepoFinishedV2, RepoRebuildV1, RepoScanV1, RepoWipeV1, SourceChange, SourceChangedV1,
+    SourceServiceChangedV1, YoctoConfigChangedV1,
 };
 use obsr_model::service::{ServiceMark, ServiceRunId};
 use obsr_model::types::{
@@ -68,6 +69,29 @@ fn source_changed_v1() {
         include_str!("data/events/source.changed.v1.json"),
         expected,
         Event::SourceChangedV1,
+    );
+}
+
+#[test]
+fn layer_synced_v1() {
+    let commit = "0123456789abcdef0123456789abcdef01234567"
+        .parse()
+        .expect("valid Git commit");
+    assert_golden(
+        "layer.synced",
+        include_str!("data/events/layer.synced.v1.json"),
+        LayerSyncedV1::new(project(), commit, 19),
+        Event::LayerSyncedV1,
+    );
+}
+
+#[test]
+fn yocto_config_changed_v1() {
+    assert_golden(
+        "yocto.config.changed",
+        include_str!("data/events/yocto.config.changed.v1.json"),
+        YoctoConfigChangedV1::new(project(), 42),
+        Event::YoctoConfigChangedV1,
     );
 }
 

@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use crate::scm::CommitSha;
 use crate::service::{ServiceMark, ServiceRunId};
 use crate::types::{PackageName, ProjectName, Rev, SrcMd5};
 
@@ -92,5 +93,57 @@ impl SourceServiceChangedV1 {
 
 impl EventPayload for SourceServiceChangedV1 {
     const TYPE: &'static str = "source.service.changed";
+    const VERSION: u16 = 1;
+}
+
+/// Identifies the new snapshot of a Yocto layer or BitBake project.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct LayerSyncedV1 {
+    /// Project that owns the synchronized source.
+    pub project: ProjectName,
+    /// Git commit captured by the snapshot.
+    pub commit_sha: CommitSha,
+    /// New snapshot identity.
+    pub snapshot_id: i64,
+}
+
+impl LayerSyncedV1 {
+    /// Creates a layer synchronization notification.
+    #[must_use]
+    pub fn new(project: ProjectName, commit_sha: CommitSha, snapshot_id: i64) -> Self {
+        Self {
+            project,
+            commit_sha,
+            snapshot_id,
+        }
+    }
+}
+
+impl EventPayload for LayerSyncedV1 {
+    const TYPE: &'static str = "layer.synced";
+    const VERSION: u16 = 1;
+}
+
+/// Invalidates a Yocto project's composition configuration.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct YoctoConfigChangedV1 {
+    /// Project that owns the changed configuration.
+    pub project: ProjectName,
+    /// New configuration revision.
+    pub revision: i64,
+}
+
+impl YoctoConfigChangedV1 {
+    /// Creates a composition configuration notification.
+    #[must_use]
+    pub fn new(project: ProjectName, revision: i64) -> Self {
+        Self { project, revision }
+    }
+}
+
+impl EventPayload for YoctoConfigChangedV1 {
+    const TYPE: &'static str = "yocto.config.changed";
     const VERSION: u16 = 1;
 }
