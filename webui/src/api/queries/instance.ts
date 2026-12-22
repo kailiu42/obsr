@@ -14,6 +14,22 @@ const snapshotOptions = {
   retry: false,
 } as const;
 
+let componentSnapshot = 0;
+
+export function componentsOptions() {
+  return queryOptions({
+    ...snapshotOptions,
+    queryKey: keys.components(),
+    async queryFn({ signal }) {
+      const snapshot = unwrap(
+        await api.GET("/ui-api/v1/components", { signal }),
+      );
+      // Worker IDs are only meaningful within one successful response.
+      return { snapshot, revision: ++componentSnapshot };
+    },
+  });
+}
+
 export function configurationOptions() {
   return queryOptions({
     ...snapshotOptions,

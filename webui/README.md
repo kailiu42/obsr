@@ -65,6 +65,13 @@ managed by the identity provider.
 
 ## Contracts and checks
 
+The Web UI takes its version from `[workspace.package]` in the root
+`Cargo.toml`. By default it uses the first 12 characters of the checkout's
+Git `HEAD` as its commit. When building from a source archive or without
+Git, keep the root manifest and set `OBSR_GIT_COMMIT` to the first 12
+lowercase hexadecimal digits of the source commit. For a container build,
+pass the same value as `--build-arg OBSR_GIT_COMMIT=<commit>`.
+
 `pnpm gen:api` regenerates `src/api/schema.gen.ts` from
 `openapi/ui-api-v1.json`, exported by `obsr-api`. Development, lint,
 typecheck and build regenerate the types. Vitest checks the published

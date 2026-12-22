@@ -7,6 +7,7 @@ export function Footer({ login }: { login?: string }) {
       <div className="shell-container shell-footer-links">
         <strong>OBSR</strong>
         <Link to={places.projects.to}>{places.projects.label}</Link>
+        <Link to={places.components.to}>{places.components.label}</Link>
         {login && (
           <Link
             to={places.homeProject.to}

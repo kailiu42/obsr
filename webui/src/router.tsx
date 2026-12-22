@@ -27,6 +27,7 @@ import { rolesOptions } from "./api/queries/assignments";
 import { logOptions } from "./api/queries/logs";
 import { documentOptions } from "./api/queries/meta";
 import { AppShell } from "./layout/AppShell";
+import { places } from "./layout/places";
 import { HomePage } from "./pages/BuildPages";
 import {
   NotFoundPage,
@@ -78,6 +79,14 @@ function revisionSearch(s: SearchSchemaInput & { rev?: number | string }): {
 
 const routes = [
   createRoute({ getParentRoute, path: "/", component: HomePage }),
+  createRoute({
+    getParentRoute,
+    path: places.components.to,
+    component: lazyRouteComponent(
+      () => import("./pages/ComponentsPage"),
+      "ComponentsPage",
+    ),
+  }),
   createRoute({
     getParentRoute,
     path: "/admin/configuration",

@@ -10,6 +10,7 @@ import {
 import { places } from "./places";
 
 const sections: Record<string, string> = {
+  [places.components.to]: places.components.label,
   "/admin/configuration": "Site Configuration",
   "/admin/workers": "Worker Monitor",
   "/project/key/$project": "Signing Key",

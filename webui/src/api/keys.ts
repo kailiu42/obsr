@@ -1,5 +1,6 @@
 export const keys = {
   configuration: () => ["configuration"] as const,
+  components: () => ["components"] as const,
   workerStatus: () => ["workerStatus"] as const,
   projectKey: (project: string) => ["project", project, "key"] as const,
   flags: (project: string) => ["project", project, "flags"] as const,

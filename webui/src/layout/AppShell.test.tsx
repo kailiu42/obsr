@@ -26,7 +26,12 @@ function sidebar() {
 }
 
 test("offers public Places links but not a home project to an anonymous visitor", async () => {
-  renderShell();
+  server.use(
+    http.get("/ui-api/v1/components", () =>
+      HttpResponse.json({ components: [], errors: [] }),
+    ),
+  );
+  const router = renderShell();
   await screen.findByRole("link", { name: "Log In" });
 
   const places = sidebar();
@@ -35,14 +40,24 @@ test("offers public Places links but not a home project to an anonymous visitor"
   ).toBe("/project");
   expect(places.queryByRole("link", { name: "Your Home Project" })).toBeNull();
   const footer = within(screen.getByRole("contentinfo"));
+  const components = footer.getByRole("link", { name: "Components" });
   expect(footer.getAllByRole("link")).toEqual([
     footer.getByRole("link", { name: "Projects" }),
+    components,
   ]);
+  await userEvent.click(components);
+  expect(
+    await screen.findByRole("heading", { name: "Components" }),
+  ).toBeVisible();
+  expect(router.state.location.pathname).toBe("/components");
 });
 
 test("offers a signed-in visitor a link to their own home project", async () => {
   server.use(
     http.get("/ui-api/v1/session", () => HttpResponse.json(authenticated)),
+    http.get("/ui-api/v1/components", () =>
+      HttpResponse.json({ components: [], errors: [] }),
+    ),
   );
   renderShell();
   const user = userEvent.setup();
@@ -63,6 +78,15 @@ test("offers a signed-in visitor a link to their own home project", async () => 
   expect(decodeURIComponent(menuLink.getAttribute("href") ?? "")).toBe(
     "/project/show/home:alice",
   );
+  await user.keyboard("{Escape}");
+  await user.click(
+    within(screen.getByRole("contentinfo")).getByRole("link", {
+      name: "Components",
+    }),
+  );
+  expect(
+    await screen.findByRole("heading", { name: "Components" }),
+  ).toBeVisible();
 });
 
 test("a session-expired response prompts for sign-in without leaving the current route", async () => {
