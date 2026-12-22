@@ -17,6 +17,7 @@ metrics.workspace = true
 obsr-config.workspace = true
 obsr-db = { workspace = true, features = ["redis"] }
 obsr-egress.workspace = true
+obsr-kube.workspace = true
 obsr-model.workspace = true
 obsr-storage-client.workspace = true
 obsr-telemetry.workspace = true

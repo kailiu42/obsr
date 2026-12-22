@@ -1,24 +1,21 @@
-//! The controller's Kubernetes API boundary and fixed source-service Job template.
+//! The controller's Kubernetes isolation policy and fixed source-service Job template.
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::future::{Future, ready};
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::pin::Pin;
 use std::time::Duration;
 
+use obsr_kube::{Client, Error, METADATA, METADATA_LIST, ca_certificates, decode, usable_ip};
 use obsr_model::service::ServiceProgram;
-use reqwest::{Client, Method, Response, StatusCode};
+use reqwest::{Method, StatusCode};
 use serde::Deserialize;
-use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use tokio::time::{sleep, timeout};
-use url::Url;
 use uuid::Uuid;
 
-const SA_ROOT: &str = "/var/run/secrets/kubernetes.io/serviceaccount";
-const AUTH_TOKEN: &str = "/var/run/secrets/kubernetes.io/serviceaccount/token";
 const APP: &str = "obsr-source-service-job";
 const INSTANCE: &str = "app.kubernetes.io/instance";
 const NAME: &str = "app.kubernetes.io/name";
@@ -27,8 +24,6 @@ const NODE_LABEL: &str = "obsr.io.node-restriction.kubernetes.io/source-service"
 const PIDS_ATTESTATION: &str = "obsr.io/pod-pids-limit";
 const TICKET_CA: &str = "source-service-transfer-ca";
 const JOB_PREFIX: &str = "obsr-ss-";
-const METADATA: &str = "application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1";
-const METADATA_LIST: &str = "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1";
 const CREATE: &[(&str, &str)] = &[("fieldValidation", "Strict")];
 const DRY_RUN: &[(&str, &str)] = &[("fieldValidation", "Strict"), ("dryRun", "All")];
 const RUNNER: &str = "/usr/bin/obsr-service-runner";
@@ -36,7 +31,6 @@ const SERVICE_WRAPPER: &str = "/usr/bin/obsr-source-service";
 const GRACE: u64 = 5;
 const TTL: u64 = 60;
 const POLL: Duration = Duration::from_secs(1);
-const API_TIMEOUT: Duration = Duration::from_secs(5);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(25);
 const INPUT_BYTES: u64 = 512 * 1024 * 1024;
 const OUTPUT_BYTES: u64 = 896 * 1024 * 1024;
@@ -44,7 +38,6 @@ const MAX_DEADLINE_SECONDS: u32 = 300;
 const MAX_PIDS: u16 = 128;
 const EXIT_TRANSFER_LIMIT: u64 = 42;
 const EXIT_TRANSFER_VERIFICATION: u64 = 43;
-const MAX_API_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ARG_BYTES: usize = 64 * 1024;
 
 /// Trusted deployment settings, independent of the package's service definition.
@@ -144,12 +137,24 @@ impl fmt::Display for JobError {
 
 impl std::error::Error for JobError {}
 
+impl From<Error> for JobError {
+    fn from(error: Error) -> Self {
+        match error {
+            Error::Status(StatusCode::FORBIDDEN | StatusCode::UNPROCESSABLE_ENTITY)
+            | Error::InvalidConfig
+            | Error::UnexpectedKind => Self::Policy,
+            Error::Environment | Error::Transport | Error::Status(_) | Error::Response => {
+                Self::Infrastructure
+            }
+        }
+    }
+}
+
 type Result<T> = std::result::Result<T, JobError>;
 
-/// An HTTPS client authenticated by the controller's rotating projected API token.
+/// Sandbox policy and Job lifecycle for the configured Kubernetes namespace.
 pub(crate) struct Kube {
     client: Client,
-    server: String,
     config: KubeConfig,
     transfer_host: String,
     proxy_host: Option<String>,
@@ -161,36 +166,10 @@ impl Kube {
     /// Connect only to the in-cluster service IP, using its projected trust roots.
     pub(crate) async fn in_cluster(config: KubeConfig) -> Result<Self> {
         let (transfer_host, proxy_host) = config.validate()?;
-        let host = cluster_env("KUBERNETES_SERVICE_HOST")?;
-        let port = cluster_env("KUBERNETES_SERVICE_PORT_HTTPS")?;
-        let address = SocketAddr::new(
-            host.parse().map_err(|_| JobError::Policy)?,
-            port.parse().map_err(|_| JobError::Policy)?,
-        );
-        if address.port() == 0 || !usable_ip(address.ip()) {
-            return Err(JobError::Policy);
-        }
-        let namespace = tokio::fs::read_to_string(format!("{SA_ROOT}/namespace"))
-            .await
-            .map_err(|_| JobError::Infrastructure)?;
-        if namespace.trim() != config.controller_namespace {
-            return Err(JobError::Policy);
-        }
-        let ca = tokio::fs::read(format!("{SA_ROOT}/ca.crt"))
-            .await
-            .map_err(|_| JobError::Infrastructure)?;
-        let client = Client::builder()
-            .https_only(true)
-            .tls_certs_only(certificates(&ca)?)
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .timeout(API_TIMEOUT)
-            .build()
-            .map_err(|_| JobError::Infrastructure)?;
+        let client =
+            Client::in_cluster(|namespace| namespace == config.controller_namespace).await?;
         Ok(Self {
             client,
-            server: format!("https://{address}"),
             config,
             transfer_host,
             proxy_host,
@@ -208,11 +187,11 @@ impl Kube {
         let ca_path = self.core(&format!("configmaps/{TICKET_CA}"));
         let network_path = self.network_policies();
         let (ns, class, sa, ca, policies) = tokio::try_join!(
-            self.get(&ns_path),
-            self.get(&runtime_path),
-            self.get(&account_path),
-            self.get(&ca_path),
-            self.list(&network_path, &[], None),
+            self.client.get(&ns_path),
+            self.client.get(&runtime_path),
+            self.client.get(&account_path),
+            self.client.get(&ca_path),
+            self.client.list(&network_path, &[], None),
         )?;
         if ns["status"]["phase"] != "Active"
             || ns["metadata"]["labels"]["pod-security.kubernetes.io/enforce"] != "restricted"
@@ -232,7 +211,7 @@ impl Kube {
         {
             return Err(JobError::Policy);
         }
-        certificates(
+        ca_certificates(
             ca["data"]["ca.crt"]
                 .as_str()
                 .ok_or(JobError::Policy)?
@@ -282,6 +261,7 @@ impl Kube {
                 output_count,
             )?;
             let admitted = self
+                .client
                 .request(Method::POST, &self.jobs(), DRY_RUN, Some(&job), None)
                 .await?;
             verify_admitted_job(&job, decode(admitted).await?)?;
@@ -292,10 +272,11 @@ impl Kube {
                 wrong_parallelism["spec"]["parallelism"] = json!(2);
                 for rejected in [&wrong_account, &wrong_parallelism] {
                     match self
+                        .client
                         .request(Method::POST, &self.jobs(), DRY_RUN, Some(rejected), None)
                         .await
                     {
-                        Err(ApiError::Status(
+                        Err(Error::Status(
                             StatusCode::FORBIDDEN | StatusCode::UNPROCESSABLE_ENTITY,
                         )) => {}
                         Err(error) => return Err(error.into()),
@@ -401,9 +382,10 @@ impl Kube {
 
     async fn create_job(&self, job: &Value) -> Result<Value> {
         let response = self
+            .client
             .request(Method::POST, &self.jobs(), CREATE, Some(job), None)
             .await?;
-        decode(response).await
+        decode(response).await.map_err(JobError::from)
     }
 
     fn core(&self, resource: &str) -> String {
@@ -425,78 +407,6 @@ impl Kube {
         format!("{NAME}={APP},{INSTANCE}={}", self.config.release)
     }
 
-    async fn request(
-        &self,
-        method: Method,
-        path: &str,
-        query: &[(&str, &str)],
-        body: Option<&Value>,
-        accept: Option<&str>,
-    ) -> std::result::Result<Response, ApiError> {
-        let token = tokio::fs::read_to_string(AUTH_TOKEN)
-            .await
-            .map_err(|_| ApiError::Transport)?;
-        let mut url =
-            Url::parse(&format!("{}{path}", self.server)).map_err(|_| ApiError::Transport)?;
-        if !query.is_empty() {
-            url.query_pairs_mut().extend_pairs(query.iter().copied());
-        }
-        let mut request = self.client.request(method, url).bearer_auth(token.trim());
-        if let Some(accept) = accept {
-            request = request.header(reqwest::header::ACCEPT, accept);
-        }
-        if let Some(body) = body {
-            request = request.json(body);
-        }
-        let response = request.send().await.map_err(|_| ApiError::Transport)?;
-        if response.status().is_success() {
-            Ok(response)
-        } else {
-            Err(ApiError::Status(response.status()))
-        }
-    }
-
-    async fn get(&self, path: &str) -> Result<Value> {
-        decode(self.request(Method::GET, path, &[], None, None).await?).await
-    }
-
-    async fn list(
-        &self,
-        path: &str,
-        query: &[(&str, &str)],
-        accept: Option<&str>,
-    ) -> Result<Vec<Value>> {
-        let mut items = Vec::new();
-        let mut cursor = String::new();
-        loop {
-            let mut query = query.to_vec();
-            query.push(("limit", "100"));
-            if !cursor.is_empty() {
-                query.push(("continue", cursor.as_str()));
-            }
-            let mut page: Value = decode(
-                self.request(Method::GET, path, &query, None, accept)
-                    .await?,
-            )
-            .await?;
-            if accept == Some(METADATA_LIST) && page["kind"] != "PartialObjectMetadataList" {
-                return Err(JobError::Policy);
-            }
-            let next = page["metadata"]["continue"].as_str().unwrap_or("");
-            if !next.is_empty() && (next == cursor || items.len() >= 1000) {
-                return Err(JobError::Infrastructure);
-            }
-            cursor = next.to_owned();
-            let Some(Value::Array(mut page_items)) = page.get_mut("items").map(Value::take) else {
-                return Err(JobError::Infrastructure);
-            };
-            items.append(&mut page_items);
-            if cursor.is_empty() {
-                return Ok(items);
-            }
-        }
-    }
-
     async fn check_permissions(&self) -> Result<()> {
         for (group, resource, verbs) in [
             ("batch", "jobs", &["get", "list", "delete"][..]),
@@ -512,6 +422,7 @@ impl Kube {
                     }}
                 });
                 let response = self
+                    .client
                     .request(
                         Method::POST,
                         "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews",
@@ -520,7 +431,7 @@ impl Kube {
                         None,
                     )
                     .await?;
-                let result: Value = decode(response).await?;
+                let result = decode(response).await?;
                 if result["status"]["allowed"] != true
                     || result["status"]["evaluationError"]
                         .as_str()
@@ -617,6 +528,7 @@ impl Kube {
         port: u16,
     ) -> Result<()> {
         let object = self
+            .client
             .get(&format!("/api/v1/namespaces/{namespace}/services/{name}"))
             .await?;
         let spec = &object["spec"];
@@ -645,8 +557,10 @@ impl Kube {
             let name = format!("source-service-{}-{resource}", self.config.namespace);
             let policy_path = format!("{prefix}/validatingadmissionpolicies/{name}");
             let binding_path = format!("{prefix}/validatingadmissionpolicybindings/{name}");
-            let (policy, binding) =
-                tokio::try_join!(self.get(&policy_path), self.get(&binding_path),)?;
+            let (policy, binding) = tokio::try_join!(
+                self.client.get(&policy_path),
+                self.client.get(&binding_path),
+            )?;
             let spec = &policy["spec"];
             let matches = &spec["matchConstraints"];
             let narrow = &binding["spec"]["matchResources"];
@@ -849,14 +763,15 @@ impl Kube {
             },
             "stringData": {"token": ticket}
         });
-        self.request(
-            Method::POST,
-            &self.core("secrets"),
-            CREATE,
-            Some(&secret),
-            None,
-        )
-        .await?;
+        self.client
+            .request(
+                Method::POST,
+                &self.core("secrets"),
+                CREATE,
+                Some(&secret),
+                None,
+            )
+            .await?;
         Ok(())
     }
 
@@ -865,7 +780,7 @@ impl Kube {
         let path = format!("{}/{name}", self.jobs());
         timeout(deadline, async {
             loop {
-                let job = self.get(&path).await?;
+                let job = self.client.get(&path).await?;
                 if self.identity(&job, name)? != uid
                     || !job["metadata"]["deletionTimestamp"].is_null()
                 {
@@ -877,6 +792,7 @@ impl Kube {
                     JobState::Failed => {
                         let selector = format!("batch.kubernetes.io/controller-uid={uid}");
                         let pods = self
+                            .client
                             .list(&self.core("pods"), &[("labelSelector", &selector)], None)
                             .await?;
                         return Err(classify_pod_failure(&pods, uid));
@@ -896,15 +812,16 @@ impl Kube {
         }
         // A timeout or cancelled POST may have committed before the response arrived.
         match self
+            .client
             .request(Method::GET, &path, &[], None, Some(METADATA))
             .await
         {
             Ok(response) => {
-                let job: Value = decode(response).await?;
+                let job = decode(response).await?;
                 self.delete_and_wait(&path, self.identity(&job, name)?)
                     .await
             }
-            Err(ApiError::Status(StatusCode::NOT_FOUND)) => Ok(()),
+            Err(Error::Status(StatusCode::NOT_FOUND)) => Ok(()),
             Err(error) => Err(error.into()),
         }
     }
@@ -915,22 +832,24 @@ impl Kube {
             "propagationPolicy": "Foreground", "gracePeriodSeconds": GRACE,
         });
         match self
+            .client
             .request(Method::DELETE, path, &[], Some(&options), None)
             .await
         {
-            Err(ApiError::Status(StatusCode::NOT_FOUND)) => return Ok(()),
+            Err(Error::Status(StatusCode::NOT_FOUND)) => return Ok(()),
             Err(error) => return Err(error.into()),
             Ok(_) => {}
         }
         loop {
             match self
+                .client
                 .request(Method::GET, path, &[], None, Some(METADATA))
                 .await
             {
-                Err(ApiError::Status(StatusCode::NOT_FOUND)) => return Ok(()),
+                Err(Error::Status(StatusCode::NOT_FOUND)) => return Ok(()),
                 Err(error) => return Err(error.into()),
                 Ok(response) => {
-                    let current: Value = decode(response).await?;
+                    let current = decode(response).await?;
                     if current["metadata"]["uid"] != uid {
                         return Err(JobError::Infrastructure);
                     }
@@ -943,6 +862,7 @@ impl Kube {
     async fn sweep(&self) -> Result<()> {
         let selector = self.selector();
         let jobs = self
+            .client
             .list(
                 &self.jobs(),
                 &[("labelSelector", &selector)],
@@ -957,6 +877,7 @@ impl Kube {
         }
 
         let secrets = self
+            .client
             .list(
                 &self.core("secrets"),
                 &[("labelSelector", &selector)],
@@ -980,6 +901,7 @@ impl Kube {
                 "preconditions": {"uid": uid}, "propagationPolicy": "Background",
             });
             match self
+                .client
                 .request(
                     Method::DELETE,
                     &self.core(&format!("secrets/{name}")),
@@ -989,7 +911,7 @@ impl Kube {
                 )
                 .await
             {
-                Ok(_) | Err(ApiError::Status(StatusCode::NOT_FOUND)) => {}
+                Ok(_) | Err(Error::Status(StatusCode::NOT_FOUND)) => {}
                 Err(error) => return Err(error.into()),
             }
         }
@@ -1112,16 +1034,6 @@ fn checked_service_host(
     Ok(host)
 }
 
-fn usable_ip(ip: IpAddr) -> bool {
-    !ip.is_unspecified()
-        && !ip.is_loopback()
-        && !ip.is_multicast()
-        && match ip {
-            IpAddr::V4(ip) => !ip.is_link_local() && !ip.is_broadcast(),
-            IpAddr::V6(ip) => !ip.is_unicast_link_local() && ip.to_ipv4_mapped().is_none(),
-        }
-}
-
 fn dns_label(value: &str) -> bool {
     let alnum = |b: &u8| b.is_ascii_lowercase() || b.is_ascii_digit();
     value.len() <= 63
@@ -1179,50 +1091,6 @@ fn object_uid(object: &Value) -> Result<&str> {
     let uid = object["metadata"]["uid"].as_str().ok_or(JobError::Policy)?;
     Uuid::try_parse(uid).map_err(|_| JobError::Policy)?;
     Ok(uid)
-}
-
-fn cluster_env(key: &str) -> Result<String> {
-    std::env::var(key).map_err(|_| JobError::Infrastructure)
-}
-
-fn certificates(pem: &[u8]) -> Result<Vec<reqwest::Certificate>> {
-    let certs = reqwest::Certificate::from_pem_bundle(pem).map_err(|_| JobError::Policy)?;
-    if certs.is_empty() {
-        return Err(JobError::Policy);
-    }
-    Ok(certs)
-}
-
-#[derive(Clone, Copy)]
-enum ApiError {
-    Transport,
-    Status(StatusCode),
-}
-
-impl From<ApiError> for JobError {
-    fn from(error: ApiError) -> Self {
-        match error {
-            ApiError::Status(StatusCode::FORBIDDEN | StatusCode::UNPROCESSABLE_ENTITY) => {
-                Self::Policy
-            }
-            _ => Self::Infrastructure,
-        }
-    }
-}
-
-async fn decode<T: DeserializeOwned>(mut response: Response) -> Result<T> {
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|_| JobError::Infrastructure)?
-    {
-        if bytes.len() + chunk.len() > MAX_API_BYTES {
-            return Err(JobError::Infrastructure);
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    serde_json::from_slice(&bytes).map_err(|_| JobError::Infrastructure)
 }
 
 fn container(name: &str, image: &str, command: &str) -> Value {
@@ -1453,6 +1321,32 @@ fn classify_pod_failure(pods: &[Value], uid: &str) -> JobError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kubernetes_errors_are_classified_for_the_controller() {
+        for (error, expected) in [
+            (Error::Environment, JobError::Infrastructure),
+            (Error::InvalidConfig, JobError::Policy),
+            (Error::Transport, JobError::Infrastructure),
+            (Error::Status(StatusCode::FORBIDDEN), JobError::Policy),
+            (
+                Error::Status(StatusCode::UNPROCESSABLE_ENTITY),
+                JobError::Policy,
+            ),
+            (
+                Error::Status(StatusCode::NOT_FOUND),
+                JobError::Infrastructure,
+            ),
+            (
+                Error::Status(StatusCode::SERVICE_UNAVAILABLE),
+                JobError::Infrastructure,
+            ),
+            (Error::Response, JobError::Infrastructure),
+            (Error::UnexpectedKind, JobError::Policy),
+        ] {
+            assert_eq!(JobError::from(error), expected, "{error:?}");
+        }
+    }
 
     #[test]
     fn a_terminating_job_is_not_a_success() {
