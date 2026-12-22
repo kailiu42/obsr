@@ -116,6 +116,13 @@ and keep their ports out of any additional ingress rules. Existing
 traffic, health probes and metrics keep their separate ports. The Web
 UI has only its existing admin listener and is not an API dependency.
 
+For the initial rollout of Worker component status, run the database
+migration first, then replace all dispatcher replicas and let Workers
+reconnect before enabling API aggregation. A registration that changes
+capabilities invalidates the previous snapshot even on an old dispatcher.
+An unchanged reconnect handled by an old dispatcher does not write the
+registration row, so it cannot invalidate the previous snapshot.
+
 ## Storage shards
 
 Enable `srcstore`, `repostore`, or both. Each enabled role requires a
