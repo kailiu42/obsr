@@ -176,7 +176,7 @@ RUN set -eu; \
         "$@" podman runc curl dpkg e2fsprogs xfsprogs btrfsprogs util-linux \
         bzip2 cpio gzip xz zstd; \
     repo=https://download.opensuse.org/repositories/openSUSE:/Tools/16.1; \
-    version=20261204-bp161.1.6; \
+    version=20261221-bp161.1.1; \
     tmp=$(mktemp -d); \
     trap 'rm -rf "$tmp"' EXIT; \
     cd "$tmp"; \
@@ -185,8 +185,8 @@ RUN set -eu; \
     curl -fsSLo build-mkbaselibs.rpm "$repo/noarch/build-mkbaselibs-$version.noarch.rpm"; \
     printf '%s\n' \
         'cd995054b1ae0e9662b61ad41b7bb926d48e72a5acf38812160351f5606b5c23  tools.key' \
-        'fdfe8071b92589304c1af5f36517cc26121cb5c913ff7637d64948c6a6d6d3bd  build.rpm' \
-        '1d42f16b01026492746f5566040aea793c5b7c234ab1f1b3491a25fc84432815  build-mkbaselibs.rpm' \
+        'd2437f740a82acbeb272705d6ef15c5f020988e2a9362b2204c4686bc74b57ea  build.rpm' \
+        '249aeef146705b0d990838a57935eb3675766bf37e78d4c2a2bb3e7fbb808bf7  build-mkbaselibs.rpm' \
         | sha256sum --check --strict; \
     rpmkeys --import tools.key; \
     rpmkeys --checksig --verbose build.rpm build-mkbaselibs.rpm; \
