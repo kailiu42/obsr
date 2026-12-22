@@ -17,7 +17,10 @@ database:
   existingSecret: obsr-database
   config:
     database:
-      max_connections: 4
+      # ../../staging/postgresql.yaml serves plaintext inside the namespace.
+      ssl_mode: disable
+      # repostore needs more than 4. Keep the rollout peak within the server limit.
+      max_connections: 6
 redis:
   url: valkey://obsr-valkey.obsr-staging.svc:6379/0
   existingSecret: obsr-redis
