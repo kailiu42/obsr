@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH locked AS MATERIALIZED (\n                 SELECT j.id, tails.seconds\n                 FROM unnest($1::bigint[], $2::bigint[], $3::bigint[]) AS tails(id, attempt, seconds)\n                 JOIN build_jobs j ON j.id = tails.id AND j.attempt = tails.attempt\n                 WHERE j.arch = $4 AND j.state = 'scheduled'\n                   AND j.tail_seconds IS DISTINCT FROM tails.seconds\n                 ORDER BY j.id FOR UPDATE OF j SKIP LOCKED\n             )\n             UPDATE build_jobs j SET tail_seconds = locked.seconds\n             FROM locked WHERE j.id = locked.id",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8Array",
+        "Int8Array",
+        "Int8Array",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9eceaac9dc0e1cfdc7d837fdfa021f0d2476f79fb83b881d2641d9607854d839"
+}

@@ -191,15 +191,41 @@ async fn maintenance_routes_default_rows_by_utc_and_prunes_only_when_requested()
     .expect("inspect surviving partition routes");
     assert_eq!(retained, [(2, true), (3, true), (5, true)]);
 
+    sqlx::query(
+        "INSERT INTO build_resource_telemetry_default (
+             finished_at, job_id, attempt, repository_id, arch, package_name, srcmd5,
+             versrel, worker_id, outcome
+         ) VALUES ('1999-01-02 00:00:00+00', 6, 1, 1, 'x86_64', 'pkg:flavor',
+                   '0123456789abcdef0123456789abcdef', '1-1', 'worker', 'succeeded')",
+    )
+    .execute(&mut *connection)
+    .await
+    .expect("leave only an expired observation in DEFAULT");
+    let dropped: i32 = sqlx::query_scalar("SELECT build_resource_telemetry_maintain_partitions()")
+        .fetch_one(&mut *connection)
+        .await
+        .expect("prune expired DEFAULT rows without partition DDL");
+    assert_eq!(dropped, 0);
+    let remaining: Vec<i64> =
+        sqlx::query_scalar("SELECT job_id FROM build_resource_telemetry ORDER BY job_id")
+            .fetch_all(&mut *connection)
+            .await
+            .expect("read observations after pruning DEFAULT");
+    assert_eq!(remaining, [2, 3, 5]);
+
     let mut writer = pool.begin().await.expect("begin writer transaction");
     sqlx::query("LOCK TABLE ONLY build_resource_telemetry IN ROW EXCLUSIVE MODE")
         .execute(&mut *writer)
         .await
         .expect("hold a writer's lock");
+    sqlx::query("LOCK TABLE build_resource_telemetry_default IN SHARE MODE")
+        .execute(&mut *writer)
+        .await
+        .expect("allow checking DEFAULT but block redundant writes");
     let repeat: i32 = sqlx::query_scalar("SELECT build_resource_telemetry_maintain_partitions()")
         .fetch_one(&mut *connection)
         .await
-        .expect("maintenance with nothing to do must not wait for an exclusive lock");
+        .expect("maintenance with nothing to do must not wait for write locks");
     assert_eq!(repeat, 0);
     writer.rollback().await.expect("release writer lock");
     drop(connection);

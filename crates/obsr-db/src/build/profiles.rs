@@ -1,7 +1,7 @@
 //! Learned package sizing profiles and their transactional telemetry fold.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use obsr_model::types::{
     Arch, BuildOutcome, MultibuildName, ProfileSample, ResourceGrant, ResourceProfile,
@@ -232,7 +232,7 @@ impl PendingRow {
     }
 }
 
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
+#[derive(PartialEq, Eq, PartialOrd, Ord, sqlx::FromRow)]
 struct ProfileKey {
     repository_id: i64,
     arch: String,
@@ -412,4 +412,102 @@ async fn save_profile(
     .execute(&mut **tx)
     .await?;
     Ok(())
+}
+
+/// Refits a bounded batch of outdated profiles from their saved samples.
+///
+/// Candidates are ordered by model version, repository, architecture, and
+/// package. Busy repositories are skipped without replacing their candidates
+/// in the batch. The fitter receives samples in their saved chronological
+/// order; only the fitted parameters and update timestamp are changed.
+///
+/// # Errors
+///
+/// Returns [`BuildError::Fenced`] for stale leadership or
+/// [`BuildError::InvalidInput`] if the fit returns a different model version
+/// or out-of-range parameters. A failed batch saves nothing.
+pub async fn refit_outdated(
+    tx: &mut PgTransaction<'_>,
+    fence: &ReaperEpoch,
+    model_version: i32,
+    limit: u32,
+    mut fit: impl FnMut(&[ProfileSample]) -> ResourceProfile + Send,
+) -> Result<u64, BuildError> {
+    let mut batch = tx.begin().await?;
+    fence.fence(&mut batch).await?;
+    // Take the FK parent locks first, in the same order as the telemetry fold.
+    // Only select keys here: reading samples must wait for the advisory lock.
+    let candidates = sqlx::query_as::<_, ProfileKey>(
+        "WITH candidates AS MATERIALIZED (
+             SELECT model_version, repository_id, arch, package_name
+             FROM package_resource_profiles WHERE model_version < $1
+             ORDER BY model_version, repository_id, arch, package_name LIMIT $2
+         ), locked AS MATERIALIZED (
+             SELECT r.id FROM repositories r
+             WHERE r.id IN (SELECT repository_id FROM candidates)
+             ORDER BY r.id FOR KEY SHARE OF r SKIP LOCKED
+         )
+         SELECT c.repository_id, c.arch, c.package_name
+         FROM candidates c JOIN locked r ON r.id = c.repository_id
+         ORDER BY c.model_version, c.repository_id, c.arch, c.package_name",
+    )
+    .bind(model_version)
+    .bind(i64::from(limit))
+    .fetch_all(&mut *batch)
+    .await?;
+    let repositories: BTreeSet<_> = candidates.iter().map(|key| key.repository_id).collect();
+    let mut busy = HashSet::new();
+    for repository in repositories {
+        if !advisory::try_xact_lock(&mut batch, PROFILE_LOCK, &repository.to_string()).await? {
+            busy.insert(repository);
+        }
+    }
+    let mut refitted = 0;
+    for key in candidates {
+        if busy.contains(&key.repository_id) {
+            continue;
+        }
+        let stored = sqlx::query_scalar::<_, Json<Vec<StoredSample>>>(
+            "SELECT samples FROM package_resource_profiles
+             WHERE repository_id = $1 AND arch = $2 AND package_name = $3 AND model_version < $4",
+        )
+        .bind(key.repository_id)
+        .bind(&key.arch)
+        .bind(&key.package_name)
+        .bind(model_version)
+        .fetch_optional(&mut *batch)
+        .await?;
+        let Some(Json(stored)) = stored else {
+            continue;
+        };
+        let samples: Vec<_> = stored.into_iter().map(|stored| stored.sample).collect();
+        let fitted = fit(&samples);
+        if fitted.model_version != model_version {
+            return Err(BuildError::InvalidInput);
+        }
+        refitted += sqlx::query(
+            "UPDATE package_resource_profiles SET
+                 model_version = $4, serial_ms = $5, parallel_ms = $6,
+                 mem_base = $7, mem_per_job = $8, disk_bound = $9, mem_floor = $10,
+                 race_cap = $11, confidence = $12, updated_at = statement_timestamp()
+             WHERE repository_id = $1 AND arch = $2 AND package_name = $3 AND model_version < $4",
+        )
+        .bind(key.repository_id)
+        .bind(&key.arch)
+        .bind(&key.package_name)
+        .bind(model_version)
+        .bind(fitted.serial_ms)
+        .bind(fitted.parallel_ms)
+        .bind(fitted.mem_base)
+        .bind(fitted.mem_per_job)
+        .bind(fitted.disk_bound)
+        .bind(optional_int::<_, i64>(fitted.mem_floor)?)
+        .bind(optional_int::<_, i32>(fitted.race_cap)?)
+        .bind(fitted.confidence)
+        .execute(&mut *batch)
+        .await?
+        .rows_affected();
+    }
+    batch.commit().await?;
+    Ok(refitted)
 }
