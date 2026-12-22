@@ -1,7 +1,14 @@
-use std::{collections::HashSet, net::SocketAddr, path::PathBuf, time};
+use std::{
+    collections::{BTreeMap, HashSet},
+    net::SocketAddr,
+    num::NonZeroU32,
+    path::PathBuf,
+    time,
+};
 
+use obsr_model::types::SizingMode;
 use schemars::JsonSchema;
-use serde::{Deserialize, Deserializer, de};
+use serde::{Deserialize, Deserializer, Serialize, de};
 
 use crate::{
     Component, ComponentConfig, Validate, ValidationIssues,
@@ -69,6 +76,9 @@ pub struct DispatcherSettings {
     #[serde(default = "secure_sandboxes")]
     #[schemars(inner(pattern(names::DNS_LABEL_PATTERN)), extend("uniqueItems" = true))]
     pub secure_sandboxes: Vec<String>,
+    /// Rollout and telemetry retention settings for resource sizing.
+    #[serde(default)]
+    pub sizing: SizingSettings,
     /// Signing and verification keys for worker capability tokens.
     pub capability: CapabilityIssuerConfig,
     /// TLS settings for the worker listener, if it terminates TLS.
@@ -124,10 +134,98 @@ impl Validate for DispatcherSettings {
             }
         }
         self.capability.validate("dispatcher.capability", issues);
+        self.sizing.validate(issues);
         if let Some(tls) = &self.tls {
             tls.validate(issues);
         }
     }
+}
+
+/// Resource sizing configuration shared by all worker pools.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct SizingSettings {
+    /// Number of days of attempt telemetry to retain.
+    #[serde(default = "telemetry_retention_days")]
+    #[schemars(extend("maximum" = i32::MAX))]
+    pub telemetry_retention_days: NonZeroU32,
+    /// Per-pool rollout settings. Unlisted pools remain off.
+    #[serde(default)]
+    pub pools: BTreeMap<String, PoolSizingConfig>,
+}
+
+impl SizingSettings {
+    /// Returns the rollout mode for the exact worker pool name.
+    #[must_use]
+    pub fn mode_for_pool(&self, pool: &str) -> SizingMode {
+        self.pools
+            .get(pool)
+            .map_or(SizingMode::Off, |config| config.mode)
+    }
+}
+
+impl Default for SizingSettings {
+    fn default() -> Self {
+        Self {
+            telemetry_retention_days: telemetry_retention_days(),
+            pools: BTreeMap::new(),
+        }
+    }
+}
+
+impl Validate for SizingSettings {
+    fn validate(&self, issues: &mut ValidationIssues) {
+        if i32::try_from(self.telemetry_retention_days.get()).is_err() {
+            issues.add(
+                "dispatcher.sizing.telemetry_retention_days",
+                "must be at most 2147483647",
+            );
+        }
+        for (pool, config) in &self.pools {
+            let mut seen = HashSet::new();
+            for (index, dimension) in config.enforce.iter().enumerate() {
+                if !seen.insert(dimension) {
+                    issues.add(
+                        format!("dispatcher.sizing.pools.{pool}.enforce[{index}]"),
+                        "must be unique",
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Resource sizing rollout for one worker pool.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct PoolSizingConfig {
+    /// Whether sizing is off, recorded in shadow, or enforced.
+    #[schemars(with = "String", extend("enum" = [
+        SizingMode::Off.as_str(), SizingMode::Shadow.as_str(), SizingMode::Enforce.as_str()
+    ]))]
+    pub mode: SizingMode,
+    /// Dimensions to apply when the pool is in enforce mode.
+    #[serde(default)]
+    #[schemars(extend("uniqueItems" = true))]
+    pub enforce: Vec<SizingDimension>,
+}
+
+/// A grant dimension that can be rolled out independently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SizingDimension {
+    /// Memory budget.
+    Memory,
+    /// Disk budget.
+    Disk,
+    /// Build parallelism (`-j`).
+    Jobs,
+}
+
+const fn telemetry_retention_days() -> NonZeroU32 {
+    NonZeroU32::new(90).expect("default telemetry retention must be positive")
 }
 
 /// Certificate paths for establishing TLS with workers.

@@ -25,6 +25,12 @@ dispatcher:
   lease_duration: "300s"
   # Replaces the defaults. Use [] to prevent dispatch of sandbox=secure jobs.
   secure_sandboxes: [kvm, xen, zvm]
+  sizing:
+    telemetry_retention_days: 90
+    pools:
+      example-pool:
+        mode: off # Use shadow to record recommendations without applying them.
+        # To apply only memory recommendations, set mode: enforce and enforce: [memory].
   capability:
     signing_kid: dispatcher-2026-12
     signing_key_file: /run/secrets/obsr/capability/signing-key.pem

@@ -242,6 +242,14 @@
           "type": "array",
           "uniqueItems": true
         },
+        "sizing": {
+          "$ref": "#/$defs/SizingSettings",
+          "default": {
+            "pools": {},
+            "telemetry_retention_days": 90
+          },
+          "description": "Rollout and telemetry retention settings for resource sizing."
+        },
         "tls": {
           "anyOf": [
             {
@@ -353,6 +361,34 @@
         }
       ]
     },
+    "PoolSizingConfig": {
+      "additionalProperties": false,
+      "description": "Resource sizing rollout for one worker pool.",
+      "properties": {
+        "enforce": {
+          "default": [],
+          "description": "Dimensions to apply when the pool is in enforce mode.",
+          "items": {
+            "$ref": "#/$defs/SizingDimension"
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
+        "mode": {
+          "description": "Whether sizing is off, recorded in shadow, or enforced.",
+          "enum": [
+            "off",
+            "shadow",
+            "enforce"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "mode"
+      ],
+      "type": "object"
+    },
     "ProbesConfig": {
       "additionalProperties": false,
       "description": "Bind address for health, readiness, and metrics probes.",
@@ -408,6 +444,49 @@
     "Secret": {
       "description": "Sensitive text whose debug and display representations never reveal its value.",
       "type": "string"
+    },
+    "SizingDimension": {
+      "description": "A grant dimension that can be rolled out independently.",
+      "oneOf": [
+        {
+          "const": "memory",
+          "description": "Memory budget.",
+          "type": "string"
+        },
+        {
+          "const": "disk",
+          "description": "Disk budget.",
+          "type": "string"
+        },
+        {
+          "const": "jobs",
+          "description": "Build parallelism (`-j`).",
+          "type": "string"
+        }
+      ]
+    },
+    "SizingSettings": {
+      "additionalProperties": false,
+      "description": "Resource sizing configuration shared by all worker pools.",
+      "properties": {
+        "pools": {
+          "additionalProperties": {
+            "$ref": "#/$defs/PoolSizingConfig"
+          },
+          "default": {},
+          "description": "Per-pool rollout settings. Unlisted pools remain off.",
+          "type": "object"
+        },
+        "telemetry_retention_days": {
+          "default": 90,
+          "description": "Number of days of attempt telemetry to retain.",
+          "format": "uint32",
+          "maximum": 2147483647,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "type": "object"
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",

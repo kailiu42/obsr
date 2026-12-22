@@ -1,0 +1,638 @@
+#![cfg(feature = "testing")]
+
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+use obsr_db::build::reservations::{self, ReservationRequest};
+use obsr_db::build::{BuildError, ReaperEpoch, Target, policies, profiles};
+use obsr_db::leader::LeaderElector;
+use obsr_db::testing::TestDb;
+use obsr_model::types::{
+    IsolationPolicy, JobId, MultibuildName, ProfileSample, ResourcePolicy, ResourceProfile,
+    ResourceVector,
+};
+use sqlx::{PgConnection, PgPool};
+use time::OffsetDateTime;
+use tokio::time::{sleep, timeout};
+
+struct Fixture {
+    test: TestDb,
+    target: Target,
+    project: i64,
+    package: i64,
+    other_project: i64,
+    other_package: i64,
+    editor: i64,
+}
+
+impl Fixture {
+    async fn start() -> Self {
+        let test = TestDb::start().await;
+        let (repository_id, project, package, other_project, other_package, editor) =
+            sqlx::query_as(
+                "WITH s AS (
+                     INSERT INTO storage_shards (kind, name, internal_url, external_url)
+                     VALUES ('src', 'main', 'https://src.example', 'https://src.example'),
+                            ('repo', 'main', 'https://repo.example', 'https://repo.example')
+                     RETURNING id, kind
+                 ), p AS (
+                     INSERT INTO projects (name, src_shard_id, repo_shard_id)
+                     SELECT names.name, src.id, repo.id FROM s src CROSS JOIN s repo
+                     CROSS JOIN (VALUES ('Build'), ('Other')) names(name)
+                     WHERE src.kind = 'src' AND repo.kind = 'repo'
+                     RETURNING id, name
+                 ), r AS (
+                     INSERT INTO repositories (project_id, name)
+                     SELECT p.id, 'standard' FROM p WHERE p.name = 'Build'
+                     RETURNING id, project_id
+                 ), k AS (
+                     INSERT INTO packages (project_id, name)
+                     SELECT id, 'pkg' FROM p RETURNING id, project_id
+                 ), u AS (
+                     INSERT INTO users (login) VALUES ('editor') RETURNING id
+                 )
+                 SELECT r.id, r.project_id, k.id, p.id, other.id, u.id
+                 FROM r JOIN k USING (project_id)
+                 JOIN p ON p.name = 'Other'
+                 JOIN k other ON other.project_id = p.id
+                 CROSS JOIN u",
+            )
+            .fetch_one(test.db().pool())
+            .await
+            .expect("seed projects, packages, repository and editor");
+        Self {
+            test,
+            target: Target {
+                repository_id,
+                arch: "x86_64".parse().expect("valid architecture"),
+            },
+            project,
+            package,
+            other_project,
+            other_package,
+            editor,
+        }
+    }
+
+    fn pool(&self) -> &PgPool {
+        self.test.db().pool()
+    }
+}
+
+async fn pid(conn: &mut PgConnection) -> i32 {
+    sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(conn)
+        .await
+        .expect("read transaction backend ID")
+}
+
+async fn wait_for_blocker(pool: &PgPool, blocker: i32, blocked: i32) {
+    timeout(Duration::from_secs(5), async {
+        while !sqlx::query_scalar::<_, bool>("SELECT $1 = ANY(pg_blocking_pids($2))")
+            .bind(blocker)
+            .bind(blocked)
+            .fetch_one(pool)
+            .await
+            .expect("inspect row lock wait")
+        {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("reader or writer must wait for the first transaction");
+}
+
+#[tokio::test]
+async fn policy_merge_uses_only_the_live_destination_package() {
+    let fixture = Fixture::start().await;
+    let pool = fixture.pool();
+    let mut tx = pool.begin().await.expect("begin policy setup");
+    for capability in ["avx512", "gpu"] {
+        assert!(
+            policies::register_capability(&mut tx, capability)
+                .await
+                .expect("register capability")
+        );
+    }
+    let project = ResourcePolicy {
+        isolation_policy: Some(IsolationPolicy::Kvm),
+        worker_pool: Some("default".into()),
+        capabilities: BTreeSet::from(["avx512".into()]),
+        max_jobs: Some(8),
+        cap_cpu: Some(8000),
+        cap_memory: Some(1000),
+        cap_disk: Some(3000),
+    };
+    let package = ResourcePolicy {
+        isolation_policy: Some(IsolationPolicy::Any),
+        worker_pool: Some("fast".into()),
+        capabilities: BTreeSet::from(["gpu".into()]),
+        max_jobs: Some(16),
+        cap_cpu: Some(4000),
+        cap_memory: None,
+        cap_disk: Some(6000),
+    };
+    policies::write(&mut tx, fixture.project, None, &project, fixture.editor)
+        .await
+        .expect("write project override");
+    policies::write(
+        &mut tx,
+        fixture.project,
+        Some(fixture.package),
+        &package,
+        fixture.editor,
+    )
+    .await
+    .expect("write package override");
+    policies::write(
+        &mut tx,
+        fixture.other_project,
+        Some(fixture.other_package),
+        &ResourcePolicy {
+            worker_pool: Some("foreign".into()),
+            ..ResourcePolicy::default()
+        },
+        fixture.editor,
+    )
+    .await
+    .expect("write same-name package's override in a different project");
+    assert!(matches!(
+        policies::unregister_capability(&mut tx, "gpu").await,
+        Err(BuildError::Conflict)
+    ));
+    assert!(matches!(
+        policies::write(
+            &mut tx,
+            fixture.project,
+            Some(fixture.other_package),
+            &package,
+            fixture.editor,
+        )
+        .await,
+        Err(BuildError::InvalidInput)
+    ));
+    tx.commit()
+        .await
+        .expect("commit project and package policy");
+
+    let mut conn = pool.acquire().await.expect("acquire lookup connection");
+    let flavor: MultibuildName = "pkg:flavor".parse().expect("valid flavored package");
+    let missing = "not-present".parse().expect("valid missing package name");
+    let keys = [
+        (fixture.target.repository_id, &missing),
+        (fixture.target.repository_id, &flavor),
+    ];
+    let mut effective = policies::load_effective_batch(&mut conn, &keys)
+        .await
+        .expect("load merged policies");
+    let merged = effective.pop().expect("effective flavor policy");
+    let project_only = effective.pop().expect("effective project policy");
+    assert_eq!(merged.isolation_policy, IsolationPolicy::Kvm);
+    assert_eq!(merged.worker_pool.as_deref(), Some("fast"));
+    assert_eq!(
+        merged.capabilities,
+        BTreeSet::from(["avx512".into(), "gpu".into()])
+    );
+    assert_eq!(merged.max_jobs, Some(8));
+    assert_eq!(merged.cap_cpu, Some(4000));
+    assert_eq!(merged.cap_memory, Some(1000));
+    assert_eq!(merged.cap_disk, Some(3000));
+    assert_eq!(project_only.worker_pool.as_deref(), Some("default"));
+
+    let error = sqlx::query(
+        "INSERT INTO resource_policies (project_id, package_id, updated_by) VALUES ($1, $2, $3)",
+    )
+    .bind(fixture.project)
+    .bind(fixture.other_package)
+    .bind(fixture.editor)
+    .execute(&mut *conn)
+    .await
+    .expect_err("database must reject cross-project package policies");
+    assert_eq!(
+        error
+            .as_database_error()
+            .and_then(|error| error.code())
+            .as_deref(),
+        Some("23503")
+    );
+
+    sqlx::query("UPDATE packages SET deleted_at = clock_timestamp() WHERE id = $1")
+        .bind(fixture.package)
+        .execute(&mut *conn)
+        .await
+        .expect("soft delete the target package");
+    assert_eq!(
+        policies::load_effective_batch(&mut conn, &keys)
+            .await
+            .expect("load effective policy after soft delete"),
+        [project_only.clone(), project_only],
+        "neither a deleted target package nor a same-name foreign package applies",
+    );
+    drop(conn);
+    fixture.test.close().await;
+}
+
+#[tokio::test]
+async fn locked_policy_decisions_see_concurrent_creation_and_deletion() {
+    let fixture = Fixture::start().await;
+    let pool = fixture.pool();
+    let policy = ResourcePolicy {
+        isolation_policy: Some(IsolationPolicy::Kvm),
+        ..ResourcePolicy::default()
+    };
+    let mut writer = pool.begin().await.expect("begin policy creation");
+    assert!(
+        policies::read_locked(&mut writer, fixture.project, None)
+            .await
+            .expect("lock a scope with no override")
+            .0
+            .is_none()
+    );
+    policies::write(&mut writer, fixture.project, None, &policy, fixture.editor)
+        .await
+        .expect("create previously absent override");
+    let mut reader = pool
+        .begin()
+        .await
+        .expect("begin concurrent package decision");
+    let (blocker, blocked) = (pid(&mut writer).await, pid(&mut reader).await);
+    let (created, ()) = tokio::join!(
+        policies::read_locked(&mut reader, fixture.project, Some(fixture.package)),
+        async {
+            wait_for_blocker(pool, blocker, blocked).await;
+            writer.commit().await.expect("commit creation");
+        },
+    );
+    let (created, package) = created.expect("read after creation");
+    assert_eq!(created.expect("see committed override").policy, policy);
+    assert!(package.is_none());
+    assert!(
+        policies::delete(&mut reader, fixture.project, None)
+            .await
+            .expect("delete the project override")
+    );
+    let mut follower = pool
+        .begin()
+        .await
+        .expect("begin decision concurrent with delete");
+    let blocked = pid(&mut follower).await;
+    let (deleted, ()) = tokio::join!(
+        policies::read_locked(&mut follower, fixture.project, Some(fixture.package)),
+        async {
+            wait_for_blocker(pool, pid(&mut reader).await, blocked).await;
+            reader.commit().await.expect("commit deletion");
+        },
+    );
+    assert_eq!(deleted.expect("read after deletion"), (None, None));
+    follower.rollback().await.expect("end decision transaction");
+    fixture.test.close().await;
+}
+
+fn fit(samples: &[ProfileSample]) -> ResourceProfile {
+    ResourceProfile {
+        model_version: 1,
+        samples: Vec::new(),
+        serial_ms: samples
+            .last()
+            .and_then(|sample| sample.main_wall_ms)
+            .map(|ms| ms as f64 + 0.5),
+        parallel_ms: None,
+        mem_base: None,
+        mem_per_job: None,
+        disk_bound: None,
+        mem_floor: None,
+        race_cap: None,
+        confidence: Some(0.75),
+    }
+}
+
+async fn read_profile(fixture: &Fixture, package: &MultibuildName) -> Option<ResourceProfile> {
+    let mut conn = fixture
+        .pool()
+        .acquire()
+        .await
+        .expect("acquire connection to read profile");
+    profiles::load_batch(
+        &mut conn,
+        &fixture.target.arch,
+        &[(fixture.target.repository_id, package)],
+    )
+    .await
+    .expect("load package profile")
+    .pop()
+    .expect("lookup returns a slot for the requested key")
+}
+
+async fn fold_committed(pool: &PgPool, fence: &ReaperEpoch, limit: u32) -> u64 {
+    let mut tx = pool.begin().await.expect("begin profile fold");
+    let folded = profiles::fold_pending(&mut tx, fence, limit, fit)
+        .await
+        .expect("fold pending telemetry");
+    tx.commit().await.expect("commit profile fold");
+    folded
+}
+
+#[tokio::test]
+async fn profile_fold_is_fenced_atomic_and_keeps_latest_distinct_attempts() {
+    let fixture = Fixture::start().await;
+    let pool = fixture.pool();
+    let repository = fixture.target.repository_id;
+    let package = "pkg:flavor".parse().expect("valid flavored package");
+    let leader = LeaderElector::new(fixture.test.db())
+        .acquire(ReaperEpoch::ELECTION_NAME, "profiles-test")
+        .await
+        .expect("acquire reaper leadership")
+        .expect("elect profile folder");
+    let fence = ReaperEpoch {
+        epoch: leader.epoch(),
+    };
+    let start: OffsetDateTime = sqlx::query_scalar("SELECT statement_timestamp()")
+        .fetch_one(pool)
+        .await
+        .expect("read database time");
+    sqlx::query(
+        "INSERT INTO build_resource_telemetry (finished_at, job_id, attempt, repository_id, arch,
+             package_name, srcmd5, versrel, recipe_type, execution_class, worker_id, outcome, main_wall_ms)
+         SELECT $1::timestamptz + n * interval '1 millisecond', n, 1, $2, 'x86_64', 'pkg:flavor',
+                'checksum', '1-1', 'spec', CASE WHEN n <> 24 THEN 'kvm' END, 'worker',
+                CASE WHEN n = 23 THEN 'badhost' ELSE 'succeeded' END, n
+         FROM generate_series(1, 24) AS n",
+    )
+    .bind(start)
+    .bind(repository)
+    .execute(pool)
+    .await
+    .expect("seed successful, bad-host and unknown-provenance attempts");
+
+    let mut tx = pool.begin().await.expect("begin fenced profile fold");
+    let stale = ReaperEpoch {
+        epoch: fence.epoch - 1,
+    };
+    assert!(matches!(
+        profiles::fold_pending(&mut tx, &stale, 24, fit).await,
+        Err(BuildError::Fenced)
+    ));
+    tx.rollback().await.expect("end fenced fold");
+    let mut tx = pool.begin().await.expect("begin rollback fold");
+    assert_eq!(
+        profiles::fold_pending(&mut tx, &fence, 24, fit)
+            .await
+            .expect("stage fold before rollback"),
+        24
+    );
+    tx.rollback()
+        .await
+        .expect("roll back profile and fold markers");
+    assert!(read_profile(&fixture, &package).await.is_none());
+    assert_eq!(fold_committed(pool, &fence, 24).await, 24);
+    let first = read_profile(&fixture, &package)
+        .await
+        .expect("profile after first fold");
+    assert_eq!(
+        first.samples.iter().map(|s| s.job_id).collect::<Vec<_>>(),
+        (3..=22).collect::<Vec<_>>()
+    );
+    assert_eq!(first.serial_ms, Some(22.5));
+    assert_eq!(fold_committed(pool, &fence, 24).await, 0);
+    assert_eq!(read_profile(&fixture, &package).await, Some(first));
+
+    sqlx::query(
+        "INSERT INTO build_resource_telemetry (finished_at, job_id, attempt, repository_id, arch,
+             package_name, srcmd5, versrel, recipe_type, execution_class, worker_id, outcome, main_wall_ms)
+         SELECT $1::timestamptz + offset_ms * interval '1 millisecond', id, attempt, $2, 'x86_64', 'pkg:flavor',
+                'checksum', '1-1', 'spec', 'kvm', 'worker', 'succeeded', wall
+         FROM (VALUES (21, 2, 25, 25), (20, 1, 26, 26), (999, 1, 0, 999)) v(id, attempt, offset_ms, wall)",
+    )
+    .bind(start)
+    .bind(repository)
+    .execute(pool)
+    .await
+    .expect("insert an old attempt, a retry and a duplicate");
+    assert_eq!(fold_committed(pool, &fence, 2).await, 2);
+    assert_eq!(fold_committed(pool, &fence, 2).await, 1);
+    let updated = read_profile(&fixture, &package)
+        .await
+        .expect("profile after deduplication");
+    let ids = updated
+        .samples
+        .iter()
+        .map(|s| (s.job_id, s.attempt))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        ids,
+        (4..=22)
+            .filter(|&id| id != 20)
+            .map(|id| (id, 1))
+            .chain([(21, 2), (20, 1)])
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(updated.serial_ms, Some(26.5));
+
+    sqlx::query(
+        "UPDATE build_resource_telemetry SET folded = false
+         WHERE repository_id = $1 AND job_id = 22",
+    )
+    .bind(repository)
+    .execute(pool)
+    .await
+    .expect("expose a pending attempt before reset");
+    let mut reset = pool.begin().await.expect("begin reset");
+    profiles::reset(&mut reset, &fixture.target, &package)
+        .await
+        .expect("stage reset and pending-sample consumption");
+    assert_eq!(
+        fold_committed(pool, &fence, 24).await,
+        0,
+        "a pending reset must not permit another transaction to refold its telemetry",
+    );
+    reset.commit().await.expect("finish reset");
+    assert_eq!(fold_committed(pool, &fence, 24).await, 0);
+    assert!(read_profile(&fixture, &package).await.is_none());
+    let archived: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM build_resource_telemetry WHERE repository_id = $1 AND folded",
+    )
+    .bind(repository)
+    .fetch_one(pool)
+    .await
+    .expect("count the retained telemetry history");
+    assert_eq!(archived, 27, "reset keeps folded telemetry history intact");
+
+    sqlx::query("UPDATE build_resource_telemetry SET folded = false WHERE repository_id = $1 AND job_id = 22")
+        .bind(repository)
+        .execute(pool)
+        .await
+        .expect("expose a pending attempt to rebuild the profile");
+    assert_eq!(fold_committed(pool, &fence, 24).await, 1);
+    sqlx::query("DELETE FROM repositories WHERE id = $1")
+        .bind(repository)
+        .execute(pool)
+        .await
+        .expect("delete repository");
+    assert!(read_profile(&fixture, &package).await.is_none());
+    let remaining: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM build_resource_telemetry WHERE repository_id = $1",
+    )
+    .bind(repository)
+    .fetch_one(pool)
+    .await
+    .expect("count telemetry after repository deletion");
+    assert_eq!(
+        remaining, 0,
+        "deleting the repository removes its telemetry"
+    );
+    drop(leader);
+    fixture.test.close().await;
+}
+
+#[tokio::test]
+async fn reservations_serialize_conflicts_and_expired_holds_cannot_release_replacements() {
+    let fixture = Fixture::start().await;
+    let pool = fixture.pool();
+    sqlx::query(
+        "INSERT INTO workers (worker_id, auth_subject, pool, host_arch, build_arches, sandbox,
+                             host_labels, worker_version, protocol_revision, slots)
+         SELECT worker_id, 'owner', 'default', 'x86_64', ARRAY['x86_64'], 'kvm', '{}', 'test', 2, 1
+         FROM (VALUES ('worker'), ('spare')) AS workers(worker_id)",
+    )
+    .execute(pool)
+    .await
+    .expect("register two workers");
+    let jobs: Vec<i64> = sqlx::query_scalar(
+        "INSERT INTO build_jobs (repository_id, arch, package_name, repo_shard_id,
+             job_name, srcmd5, versrel, bcnt, buildinfo, epoch)
+         SELECT $1, 'x86_64', n, repo_shard_id, n, 'checksum', '1-1', 1, '<buildinfo/>', 1
+         FROM projects CROSS JOIN (VALUES ('one'), ('two')) names(n) WHERE projects.id = $2
+         RETURNING id",
+    )
+    .bind(fixture.target.repository_id)
+    .bind(fixture.project)
+    .fetch_all(pool)
+    .await
+    .expect("seed two scheduled jobs");
+    let now: OffsetDateTime = sqlx::query_scalar("SELECT statement_timestamp()")
+        .fetch_one(pool)
+        .await
+        .expect("read database time");
+    let request = ReservationRequest {
+        worker_id: "worker",
+        job_id: JobId::new(jobs[0]),
+        reserved: ResourceVector {
+            cpu_millis: 2000,
+            memory_bytes: 8 << 30,
+            disk_bytes: 20 << 30,
+        },
+        starts_at: now + time::Duration::minutes(10),
+        expires_at: now + time::Duration::minutes(20),
+    };
+    let mut tx = pool.begin().await.expect("begin original reservation");
+    let old = reservations::reserve(&mut tx, &request)
+        .await
+        .expect("write original hold")
+        .expect("worker and job were unreserved");
+    tx.commit().await.expect("commit original hold");
+    sqlx::query(
+        "UPDATE dispatch_reservations SET starts_at = $1::timestamptz - interval '2 minutes',
+             expires_at = $1::timestamptz - interval '1 minute' WHERE worker_id = 'worker'",
+    )
+    .bind(now)
+    .execute(pool)
+    .await
+    .expect("expire the original hold without deleting it");
+    let mut conn = pool
+        .acquire()
+        .await
+        .expect("acquire reservation lookup connection");
+    assert!(
+        reservations::list_active(&mut conn)
+            .await
+            .expect("read active holds after expiry")
+            .is_empty()
+    );
+    let mut winner = pool
+        .begin()
+        .await
+        .expect("begin expiry cleanup and replacement");
+    let replacement = reservations::reserve(&mut winner, &request)
+        .await
+        .expect("reclaim expired worker")
+        .expect("expired hold did not block the same job and worker");
+    let mut loser = pool.begin().await.expect("begin competing reservation");
+    let (blocker, blocked) = (pid(&mut winner).await, pid(&mut loser).await);
+    let competing = ReservationRequest {
+        job_id: JobId::new(jobs[1]),
+        ..request
+    };
+    let (lost, ()) = tokio::join!(reservations::reserve(&mut loser, &competing), async {
+        wait_for_blocker(pool, blocker, blocked).await;
+        winner
+            .commit()
+            .await
+            .expect("commit expiry cleanup and replacement");
+    },);
+    assert!(
+        lost.expect("complete competing reservation").is_none(),
+        "one worker cannot be reserved for both jobs"
+    );
+    assert!(
+        !reservations::release(&mut loser, &old)
+            .await
+            .expect("try to release with old token"),
+        "an old token cannot release the same worker and job's new hold"
+    );
+    let alternate = ReservationRequest {
+        worker_id: "spare",
+        ..request
+    };
+    assert!(
+        reservations::reserve(&mut loser, &alternate)
+            .await
+            .expect("check whether the same job can hold another worker")
+            .is_none(),
+        "one job cannot hold multiple workers"
+    );
+    loser.commit().await.expect("end competing reservation");
+    let active = reservations::list_active(&mut conn)
+        .await
+        .expect("read active replacement");
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].job_id, replacement.job_id);
+    assert_eq!(active[0].reserved, replacement.reserved);
+    let mut tx = pool.begin().await.expect("begin release");
+    assert!(
+        reservations::release(&mut tx, &replacement)
+            .await
+            .expect("release with current token")
+    );
+    tx.commit().await.expect("commit release");
+    assert!(
+        reservations::list_active(&mut conn)
+            .await
+            .expect("read active reservations after release")
+            .is_empty()
+    );
+
+    let mut assign = pool.begin().await.expect("begin assignment");
+    sqlx::query(
+        "UPDATE build_jobs SET state = 'dispatched', attempt = 1, lease_id = 1,
+             lease_expires_at = statement_timestamp() + interval '1 minute', session_id = 'session',
+             worker_id = 'worker', host_arch = 'x86_64', dispatched_at = statement_timestamp()
+         WHERE id = $1",
+    )
+    .bind(competing.job_id.get())
+    .execute(&mut *assign)
+    .await
+    .expect("stage assignment of the second job");
+    let mut late = pool.begin().await.expect("begin late reservation");
+    let (blocker, blocked) = (pid(&mut assign).await, pid(&mut late).await);
+    let (late_result, ()) = tokio::join!(reservations::reserve(&mut late, &competing), async {
+        wait_for_blocker(pool, blocker, blocked).await;
+        assign.commit().await.expect("commit winning assignment");
+    },);
+    assert!(
+        late_result.expect("complete late reservation").is_none(),
+        "a racing reservation cannot outlive assignment of its job"
+    );
+    late.rollback().await.expect("end late reservation");
+    drop(conn);
+    fixture.test.close().await;
+}

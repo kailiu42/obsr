@@ -5,6 +5,7 @@ mod hash;
 mod name;
 mod producer;
 mod prpa;
+mod resources;
 mod rev;
 mod sysrq;
 mod transfer;
@@ -20,6 +21,12 @@ pub use name::{
 };
 pub use producer::Producer;
 pub use prpa::{Prp, Prpa};
+pub use resources::{
+    EffectivePolicy, ExecutionClass, FailureClass, GrantRecord, InvalidExecutionClass,
+    InvalidFailureClass, InvalidIsolationPolicy, IsolationPolicy, ProfileSample, ResourceGrant,
+    ResourcePolicy, ResourceProfile, ResourceTelemetry, ResourceVector, SizingDecision, SizingMode,
+    TelemetryLogFeatures, TelemetryMetadata,
+};
 pub use rev::{
     Attempt, InvalidId, JobId, LeaseId, LinkRev, PublicationGeneration, RepositoryId, Rev, RevSpec,
     TriggerInvocationId, TriggerTokenId, VRev,

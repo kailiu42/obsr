@@ -1,0 +1,141 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT job_id, attempt, finished_at, srcmd5, versrel, worker_id,\n               to_jsonb(outcome) AS \"outcome!: Json<BuildOutcome>\",\n               resource_grant AS \"grant: Json<ResourceGrant>\",\n               shadow_grant AS \"shadow_grant: Json<ResourceGrant>\",\n               decision AS \"decision: Json<SizingDecision>\",\n               to_jsonb(t) AS \"observations!: Json<ResourceTelemetry>\"\n           FROM build_resource_telemetry t\n           WHERE repository_id = $1 AND arch = $2 AND package_name = $3\n           ORDER BY finished_at DESC, job_id DESC, attempt DESC LIMIT $4",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "job_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "build_resource_telemetry",
+            "name": "job_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "attempt",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "build_resource_telemetry",
+            "name": "attempt"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "finished_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "build_resource_telemetry",
+            "name": "finished_at"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "srcmd5",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_resource_telemetry",
+            "name": "srcmd5"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "versrel",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_resource_telemetry",
+            "name": "versrel"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "worker_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_resource_telemetry",
+            "name": "worker_id"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "outcome!: Json<BuildOutcome>",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "grant: Json<ResourceGrant>",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "build_resource_telemetry",
+            "name": "resource_grant"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "shadow_grant: Json<ResourceGrant>",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "build_resource_telemetry",
+            "name": "shadow_grant"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "decision: Json<SizingDecision>",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "build_resource_telemetry",
+            "name": "decision"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "observations!: Json<ResourceTelemetry>",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      null,
+      true,
+      true,
+      true,
+      null
+    ]
+  },
+  "hash": "8e1b29b56766e1bf570259c2fe9287856d28f9f028454c501d85026ca3423557"
+}

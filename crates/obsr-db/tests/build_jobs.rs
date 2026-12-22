@@ -10,6 +10,8 @@ mod build_dispatch_reads;
 mod build_job_transitions;
 #[path = "common/build_score_refresh.rs"]
 mod build_score_refresh;
+#[path = "common/resource_telemetry.rs"]
+mod resource_telemetry;
 #[path = "common/transitions.rs"]
 mod transitions;
 

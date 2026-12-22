@@ -76,6 +76,35 @@ fn dispatcher_schema_allows_empty_but_not_invalid_secure_sandboxes() {
 }
 
 #[test]
+fn dispatcher_schema_checks_pool_modes_and_enforcement_dimensions() {
+    let validator = jsonschema::validator_for(&schema(Component::Dispatcher))
+        .expect("compile dispatcher schema");
+    let options = serde_saphyr::options! { strict_booleans: true };
+    let mut sample: Value =
+        serde_saphyr::from_str_with_options(include_str!("../samples/dispatcher.yaml"), options)
+            .expect("parse dispatcher sample");
+    assert!(validator.is_valid(&sample));
+    sample["dispatcher"]["sizing"] =
+        json!({"pools": {"canary": {"mode": "enforce", "enforce": ["memory", "disk", "jobs"]}}});
+    assert!(validator.is_valid(&sample));
+    for invalid in [
+        json!({"telemetry_retention_days": 0}),
+        json!({"telemetry_retention_days": 2147483648_u64}),
+        json!({"pools": {"canary": {"mode": "enforcing"}}}),
+        json!({"pools": {"canary": {"mode": "enforce", "enforce": ["cpu"]}}}),
+        json!({"pools": {"canary": {"mode": "enforce", "enforce": ["memory", "memory"]}}}),
+        json!({"pools": {"canary": {"mode": "shadow", "typo": true}}}),
+    ] {
+        sample["dispatcher"]["sizing"] = invalid;
+        assert!(
+            !validator.is_valid(&sample),
+            "{}",
+            sample["dispatcher"]["sizing"]
+        );
+    }
+}
+
+#[test]
 fn publisher_schema_requires_positive_concurrency() {
     let publisher = schema(Component::Publisher);
     let concurrency = &publisher["$defs"]["PublisherSettings"]["properties"]["max_concurrency"];

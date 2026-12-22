@@ -13,7 +13,10 @@ pub use api::{
     ApiConfig, ApiSettings, BuildInfoClientConfig, OwnerSearchLimits, RateLimitConfig,
     RateLimitQuota, SignerClientConfig,
 };
-pub use dispatcher::{DispatcherConfig, DispatcherSettings, DispatcherTlsConfig};
+pub use dispatcher::{
+    DispatcherConfig, DispatcherSettings, DispatcherTlsConfig, PoolSizingConfig, SizingDimension,
+    SizingSettings,
+};
 pub use publisher::{PublisherConfig, PublisherSettings};
 pub use scheduler::{
     BuildInfoAuthConfig, BuildInfoServerConfig, SchedulerConfig, SchedulerSettings,
