@@ -5,7 +5,8 @@ Change the model with (or before) a corresponding implementation change.
 Each modeled PostgreSQL operation must be atomic in the implementation.
 The models expose named actions for model-based testing and versioned
 transition exports for comparison with `obsr-db`: M1 exports `build_jobs`;
-M2 exports `sign_tasks` and `published_repos`.
+M2 exports `sign_tasks` and `published_repos`; M3 exports the Yocto planner
+and shared build job state machines.
 
 ## Running the checks
 
@@ -26,6 +27,7 @@ To update the committed transition export after changing the model:
 ```sh
 spec/scripts/quint-ci.sh transitions dispatch > spec/dispatch/transitions.json
 spec/scripts/quint-ci.sh transitions publish > spec/publish/transitions.json
+spec/scripts/quint-ci.sh transitions yocto > spec/yocto/transitions.json
 ```
 
 The runner uses pre-installed backends. On Linux x86-64, use the versions
@@ -841,3 +843,113 @@ cargo xtask check-arch
   eventually to produce a durable publication request. The model covers
   companion ownership and policy coverage, not individual package codecs
   or repository metadata formats.
+
+## M3: Yocto planning, dispatch, and backfill
+
+The model specifies RFC-0005 §7.5 for one `(repository, arch)`. Plan
+ingestion, enqueue, import, and settlement serialize on that key. The
+scheduler checks the leader epoch and rereads the current plan while
+holding the lock. A planner attempt owns a snapshot of the requested
+context, hash equivalences, and settlement sequence; a newer request
+remains pending even if the current attempt succeeds. A completion must
+match both the task ID and its attempt number, since a replacement task
+can start again at attempt one.
+
+A wave starts only after every previous job has settled, including jobs
+waiting for import. Each plan can enqueue at most one wave. A precise wave
+contains independent single-Package jobs; a batch is one job. Replanning
+after settlement can avoid scheduling downstream Packages if hash
+equivalence restores their signatures. Failed results are held by
+signature until explicit retry or a signature change. Dependency blocking
+is derived, so it does not survive recovery of the failed dependency.
+
+At import, an older attempt has no write authority. An older plan can
+contribute a Package result only if its actual signature agrees with the
+current plan and it cannot replace a newer job's result. A result from the
+current plan with a new actual signature is retained for confirmation by a
+later plan, not reported as success at the old signature. Normal import
+settles all job Packages atomically. Cancellation, exhausted attempts or
+invalid import require explicit settlement even without output.
+
+| Actions | Implementation contract |
+| --- | --- |
+| `StartPlan`, `CommitPlan`, `ReapPlan` | Planner request, attempt and lease lifecycle (OBSR-376) |
+| `IngestPlan` | Fenced `YoctoChecker` plan ingest (OBSR-377) |
+| `EnqueueBatch`, `EnqueueWave`, `SettleLost` | `YoctoChecker` batch settlement and precise waves (OBSR-380, OBSR-389) |
+| `Claim`, `BuildUnit`, `Commit`, `Reap`, `GiveUp` | Abstract worker/build job lifecycle; lease details remain in M1 |
+| `Import`, `ImportInvalid` | Repostore multi-Package import and validation (OBSR-379) |
+
+The parameterized action entry points support later MBT replay. They
+specify database effects, not a wire protocol. M3 treats task signatures
+as opaque values: it models `taskhash → unihash` equivalence changes,
+assuming at most one remapping per taskhash. Eviction of a mapping in use
+may cause an extra rebuild; eviction itself is not modeled.
+
+### Properties
+
+| Property | Rejected mutations |
+| --- | --- |
+| Y-S1: fence worker attempts, planner tasks and attempts, and scheduler epochs | `commit_stale_attempt`, `plan_stale_attempt`, `plan_stale_task`, `ingest_stale_epoch` |
+| Y-S2: monotonic plan and result versions; compare old plans against the current signature | `ingest_out_of_order`, `adopt_old_plan` |
+| Y-S3: success requires matching actual output | `success_on_mismatch` |
+| Y-S4: duplicate submission/import is idempotent, with one settlement | `reimport_appends` |
+| Y-S5: a completed job imports its exact Package set atomically | `split_import`, `foreign_unit` |
+| Y-S6: one unsettled batch, no mixed active modes, independent precise jobs | `runnable_key_only`, `mixed_modes` |
+| Y-S7: quiescence implies the latest context was planned and Package results match the reference | `coalesce_into_running`, `blocked_is_sticky`, `lost_job_unsettled` |
+| Y-S8: every job status change follows the shared table | `reopen_done_job` |
+| Y-S9: do not dispatch the same failed signature without retry | `failure_not_held` |
+
+Quiescent Package status and signature are compared against the same
+mode-independent reference in batch-only, precise-only and mixed runs.
+The reference depends on the final source context, unihash and intrinsic
+failures, not which waves ran. It does not compare historical success on
+failed or blocked Packages or demand reference outcomes for unresolved
+operational failures (transient failure, cancellation, attempt exhaustion,
+invalid import).
+
+Liveness requires weak fairness for continuously enabled protocol steps,
+including lease recovery and terminal settlement. Source arrivals and
+faults are not fair. Y-L1 requires each request context to be planned or
+superseded by one that is; a parse error counts as a planned `broken`
+context. Y-L2 assumes eventual worker availability; consecutive failed
+attempts may settle without successful output. Y-L3 also assumes source
+and equivalence changes stop; Packages then reach a terminal result (or
+the context is `broken`). A finite fault budget bounds the disruptions
+in each checked trace, not the production retry policy.
+
+### Running M3
+
+```sh
+spec/scripts/quint-ci.sh tlc yocto safety
+spec/scripts/quint-ci.sh tlc yocto liveness
+```
+
+The normal simulator and nightly deep simulator use 60 steps for M3, so
+they can cross several waves. SIM has a library with two independent
+dependents, three contexts, four faults, and two attempts. TLC has two
+Packages with one dependency, two contexts, two faults, and two attempts.
+Its 24 initial configurations vary intrinsic failures, output equivalence
+and parse failure. Only the latest settled row is retained: older jobs are
+no longer writeable, and Package rows retain the latest result provenance.
+Stale deliveries and exact duplicates are disabled or stutter in the
+correct model; deterministic tests exercise them with actual old tokens.
+
+Local TLC runs (Quint 0.35.0, Apalache 0.62.4, Java 21, four TLC workers):
+
+| Pass | Generated | Distinct | TLC check time |
+| --- | ---: | ---: | ---: |
+| Mixed safety | 6,491,358 | 2,340,670 | 2m 15s |
+| Batch-only safety | 1,407,522 | 509,562 | 33s |
+| Precise-only safety | 1,141,553 | 418,098 | 27s |
+| Mixed liveness | 6,491,358 | 2,340,670 | 23m 18s |
+
+All checks passed. Times exclude translation and observation searches.
+TLC witnessed old-plan adoption and rejection, downstream
+hash-equivalence cutoff, precise-to-batch switch, and progress after
+dependency recovery. Fixed-mode passes omit only the switch witness.
+Running the `yocto_no_plan_fair` main with `--no-invariant --temporal
+liveness` produces the expected counterexample when `StartPlan` is not fair.
+
+The model omits resolve and fetch internals, sstate contents and GC,
+artifact signing and publication (M2), trust domains, quotas, Redis
+progress, and PR service.
