@@ -1,5 +1,5 @@
 # Use release obsr in namespace obsr-staging. See ../../staging/README.md for
-# the site-specific image and OIDC overlay, and Secret provisioning.
+# the site overlay, Keycloak setup, and Secret provisioning.
 global:
   domain: obsr-stag.jcsmt.com
 
@@ -61,8 +61,7 @@ api:
     existingSecret: obsr-api-session
   config:
     oidc:
-      # Override both API and dispatcher with the operator-provisioned issuer.
-      issuer: https://id.example.invalid/realms/obsr-staging
+      issuer: https://sso.obsr-stag.jcsmt.com/realms/obsr-staging
       web_client:
         client_id: obsr-staging-webui
         scopes: [openid, profile, email]
@@ -121,7 +120,7 @@ dispatcher:
   enabled: true
   config:
     oidc:
-      issuer: https://id.example.invalid/realms/obsr-staging
+      issuer: https://sso.obsr-stag.jcsmt.com/realms/obsr-staging
   capability:
     signingKid: staging-1
     existingSecret: obsr-capability-private

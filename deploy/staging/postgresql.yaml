@@ -8,10 +8,15 @@ data:
     #!/usr/bin/env bash
     set -euo pipefail
 
-    export OBSR_DB_PASSWORD
+    export OBSR_DB_PASSWORD KEYCLOAK_DB_PASSWORD
     OBSR_DB_PASSWORD=$(cat /run/secrets/obsr-database/password)
+    KEYCLOAK_DB_PASSWORD=$(cat /run/secrets/obsr-keycloak-database/password)
     if [[ -z "$OBSR_DB_PASSWORD" ]]; then
       echo "obsr-database/password must not be empty" >&2
+      exit 1
+    fi
+    if [[ -z "$KEYCLOAK_DB_PASSWORD" ]]; then
+      echo "obsr-keycloak-database/password must not be empty" >&2
       exit 1
     fi
 
@@ -21,14 +26,19 @@ data:
         >/dev/null 2>&1 <<'SQL'
     SET log_statement = 'none';
     SET log_min_error_statement = 'panic';
-    \getenv password OBSR_DB_PASSWORD
+    \getenv obsr_password OBSR_DB_PASSWORD
+    \getenv keycloak_password KEYCLOAK_DB_PASSWORD
     BEGIN;
-    CREATE ROLE obsr LOGIN PASSWORD :'password';
+    CREATE ROLE obsr LOGIN PASSWORD :'obsr_password';
     ALTER DATABASE obsr OWNER TO obsr;
+    REVOKE CONNECT ON DATABASE obsr FROM PUBLIC;
+    CREATE ROLE keycloak LOGIN PASSWORD :'keycloak_password';
     COMMIT;
+    CREATE DATABASE keycloak OWNER keycloak;
+    REVOKE CONNECT ON DATABASE keycloak FROM PUBLIC;
     SQL
     then
-      echo "PostgreSQL bootstrap of the obsr role and database ownership failed" >&2
+      echo "PostgreSQL bootstrap of the obsr and keycloak databases and roles failed" >&2
       exit 1
     fi
 ---
@@ -144,6 +154,9 @@ spec:
             - name: app-password
               mountPath: /run/secrets/obsr-database
               readOnly: true
+            - name: keycloak-password
+              mountPath: /run/secrets/obsr-keycloak-database
+              readOnly: true
       volumes:
         - name: bootstrap
           configMap:
@@ -159,6 +172,13 @@ spec:
         - name: app-password
           secret:
             secretName: obsr-database
+            defaultMode: 0440
+            items:
+              - key: password
+                path: password
+        - name: keycloak-password
+          secret:
+            secretName: obsr-keycloak-database
             defaultMode: 0440
             items:
               - key: password

@@ -1,8 +1,10 @@
 """Verify the complete Staging bundle without Kubernetes admission or a cluster."""
 
 import argparse
+import json
 import re
 from collections import Counter
+from copy import deepcopy
 from decimal import Decimal
 
 import yaml
@@ -13,6 +15,26 @@ RELEASE = "obsr"
 DOMAIN = "obsr-stag.jcsmt.com"
 STORAGE_CLASS = "longhorn-1r-del"
 COMPONENT = "app.kubernetes.io/component"
+APP_NAME = "app.kubernetes.io/name"
+KEYCLOAK = "keycloak-obsr-staging"
+SSO = f"sso.{DOMAIN}"
+DEPLOYER = "obsr-staging-deployer"
+WEB_CLIENT = "obsr-staging-webui"
+INTROSPECTION_CLIENT = "obsr-staging-introspection"
+WORKER_CLIENT = "obsr-worker-staging-primary"
+CLIENT_SECRET_ENVS = {
+    WEB_CLIENT: "OBSR_WEBUI_SECRET",
+    INTROSPECTION_CLIENT: "OBSR_INTROSPECTION_SECRET",
+    WORKER_CLIENT: "OBSR_WORKER_SECRET",
+}
+KEYCLOAK_SECRET_REFS = {
+    "KC_BOOTSTRAP_ADMIN_USERNAME": ("obsr-keycloak-admin", "username"),
+    "KC_BOOTSTRAP_ADMIN_PASSWORD": ("obsr-keycloak-admin", "password"),
+    "KC_DB_PASSWORD": ("obsr-keycloak-database", "password"),
+    CLIENT_SECRET_ENVS[WEB_CLIENT]: ("obsr-oidc", "client-secret"),
+    CLIENT_SECRET_ENVS[INTROSPECTION_CLIENT]: ("obsr-oidc-introspection", "client-secret"),
+    CLIENT_SECRET_ENVS[WORKER_CLIENT]: ("obsr-staging-worker-oidc", "client-secret"),
+}
 GIB = 1024**3
 COMPUTE_QUOTA = {
     ("requests", "cpu"): 8,
@@ -40,6 +62,8 @@ ROUTES = {
     ("HTTPRoute", f"srcstore.{DOMAIN}", "/srcstore/main/"): ("srcstore", 8080),
     ("HTTPRoute", f"repostore.{DOMAIN}", "/repostore/main/"): ("repostore", 8080),
     ("GRPCRoute", f"grpc.{DOMAIN}", None): ("dispatcher", 9090),
+    ("HTTPRoute", SSO, f"/realms/{NAMESPACE}"): (KEYCLOAK, 8080),
+    ("HTTPRoute", SSO, "/resources"): (KEYCLOAK, 8080),
 }
 RESTRICTED_VOLUMES = {
     "configMap", "csi", "downwardAPI", "emptyDir", "ephemeral",
@@ -167,6 +191,10 @@ def pod_count(doc):
         return 1
     if kind == "Job":
         return spec.get("parallelism", 1)
+    if kind == "CronJob":
+        require(spec.get("concurrencyPolicy") == "Forbid",
+                f"{name(doc)}: concurrencyPolicy must be Forbid for a bounded Pod count")
+        return spec["jobTemplate"]["spec"].get("parallelism", 1)
     require(kind in ("StatefulSet", "Deployment", "ReplicaSet", "ReplicationController"),
             f"{kind}/{name(doc)}: no bounded Pod count for this workload")
     replicas = spec.get("replicas", 1)
@@ -259,6 +287,13 @@ def service_selects(spec, labels):
     return bool(selector) and selector.items() <= labels.items()
 
 
+def find_object(documents, kind, expected_name=None):
+    objects = [doc for doc in documents if doc["kind"] == kind
+               and (expected_name is None or name(doc) == expected_name)]
+    require(len(objects) == 1, f"expected one {kind} {expected_name or ''}".rstrip())
+    return objects[0]
+
+
 def check_routes(documents, services, workloads):
     seen = set()
     for doc in documents:
@@ -273,51 +308,283 @@ def check_routes(documents, services, workloads):
             "group": "gateway.networking.k8s.io", "kind": "Gateway",
             "name": "infra-obsr-staging-gateway", "namespace": "infra-services",
         }, f"{route}: unexpected Gateway parent {parent}")
-        require(len(spec["hostnames"]) == len(spec["rules"]) == 1,
-                f"{route}: expected one hostname and rule")
-        rule = spec["rules"][0]
-        matches = rule.get("matches", [])
-        if doc["kind"] == "HTTPRoute":
-            require(len(matches) == 1 and matches[0].keys() == {"path"} and
-                    matches[0]["path"].get("type") == "PathPrefix",
-                    f"{route}: expected one PathPrefix match")
-            path = matches[0]["path"]["value"]
-        else:
-            require(not matches, f"{route}: expected an unrestricted gRPC method match")
-            path = None
-        key = doc["kind"], spec["hostnames"][0], path
-        require(key in ROUTES and key not in seen, f"{route}: unexpected or duplicate route {key}")
-        seen.add(key)
+        require(len(spec["hostnames"]) == 1, f"{route}: expected one hostname")
+        host, = spec["hostnames"]
+        max_rules = 2 if host == SSO else 1
+        require(1 <= len(spec["rules"]) <= max_rules, f"{route}: unexpected number of rules")
+        for rule in spec["rules"]:
+            matches = rule.get("matches", [])
+            if doc["kind"] == "HTTPRoute":
+                require(1 <= len(matches) <= max_rules and all(
+                    match.keys() == {"path"} and match["path"].get("type") == "PathPrefix"
+                    for match in matches), f"{route}: expected explicit PathPrefix matches")
+                paths = [match["path"]["value"] for match in matches]
+            else:
+                require(not matches, f"{route}: expected an unrestricted gRPC method match")
+                paths = [None]
+            for path in paths:
+                key = doc["kind"], host, path
+                require(key in ROUTES and key not in seen, f"{route}: unexpected or duplicate route {key}")
+                seen.add(key)
 
-        component, port = ROUTES[key]
-        refs = rule.get("backendRefs", [])
-        require(not rule.get("filters") and len(refs) == 1, f"{route}: expected one unfiltered backend")
-        ref = refs[0]
-        require(ref.get("kind", "Service") == "Service" and ref.get("group", "") == "" and
-                ref.get("namespace", NAMESPACE) == NAMESPACE and ref["port"] == port and
-                ref.get("weight", 1) > 0 and not ref.get("filters") and ref["name"] in services,
-                f"{route}: expected a local Service backend on port {port}")
-        service = services[ref["name"]]["spec"]
-        require(service.get("clusterIP") != "None", f"{route}: require a non-headless backend")
-        targets = [key[1] for key, template in workloads.items()
-                   if service_selects(service, template["metadata"]["labels"])]
-        require(targets == [component], f"{route}: Service selects {targets}, expected {component}")
-        require(any(item["port"] == port and (doc["kind"] != "GRPCRoute" or
-                                             item.get("appProtocol") == "kubernetes.io/h2c")
-                    for item in service["ports"]), f"{route}: Service lacks the required backend port/protocol")
+                component, port = ROUTES[key]
+                refs = rule.get("backendRefs", [])
+                require(not rule.get("filters") and len(refs) == 1,
+                        f"{route}: expected one unfiltered backend")
+                ref = refs[0]
+                require(ref.get("kind", "Service") == "Service" and ref.get("group", "") == "" and
+                        ref.get("namespace", NAMESPACE) == NAMESPACE and ref["port"] == port and
+                        ref.get("weight", 1) > 0 and not ref.get("filters") and ref["name"] in services,
+                        f"{route}: expected a local Service backend on port {port}")
+                if host == SSO:
+                    require(ref["name"] == KEYCLOAK, f"{route}: expected Service {KEYCLOAK}")
+                service = services[ref["name"]]["spec"]
+                require(service.get("clusterIP") != "None", f"{route}: require a non-headless backend")
+                targets = [key[1] for key, template in workloads.items()
+                           if service_selects(service, template["metadata"]["labels"])]
+                require(targets == [component], f"{route}: Service selects {targets}, expected {component}")
+                require(any(item["port"] == port and (doc["kind"] != "GRPCRoute" or
+                                                     item.get("appProtocol") == "kubernetes.io/h2c")
+                            for item in service["ports"]), f"{route}: Service lacks required backend port/protocol")
     require(seen == ROUTES.keys(), f"missing routes: {ROUTES.keys() - seen}")
 
 
-def check_bundle(chart, databases):
+def check_realm(realm):
+    require(realm.get("realm") == NAMESPACE and realm.get("enabled") is True,
+            f"Keycloak: expected enabled {NAMESPACE} realm")
+    entries = realm.get("clients", [])
+    clients = {client["clientId"]: client for client in entries}
+    require(len(entries) == len(clients) and clients.keys() == CLIENT_SECRET_ENVS.keys(),
+            "Keycloak realm: expected exactly the three Staging clients")
+    for client_id, client in clients.items():
+        placeholder = "${" + CLIENT_SECRET_ENVS[client_id] + "}"
+        require(client.get("secret") == placeholder,
+                f"Keycloak realm: {client_id} secret must use {placeholder}, not plaintext")
+        require(client.get("protocol") == "openid-connect" and client.get("enabled") is True and
+                client.get("publicClient") is False and not client.get("bearerOnly") and
+                client.get("clientAuthenticatorType", "client-secret") == "client-secret",
+                f"Keycloak realm: {client_id} must be an enabled confidential OIDC client")
+        require(client.get("standardFlowEnabled") is (client_id == WEB_CLIENT) and
+                client.get("serviceAccountsEnabled", False) is (client_id == WORKER_CLIENT) and
+                not client.get("directAccessGrantsEnabled") and not client.get("implicitFlowEnabled") and
+                all(client.get("attributes", {}).get(grant, "false") == "false" for grant in (
+                    "oauth2.device.authorization.grant.enabled", "oidc.ciba.grant.enabled")),
+                f"Keycloak realm: {client_id} enables the wrong login flows")
+
+    # Client secrets above are the only credentials allowed in the import.
+    def no_credentials(element):
+        if isinstance(element, dict):
+            for field, value in element.items():
+                if field == "secret" and any(element is client for client in clients.values()):
+                    continue
+                require(field.lower() not in {"secret", "clientsecret", "password", "credentials"},
+                        "Keycloak realm: unexpected credential in realm import")
+                no_credentials(value)
+        elif isinstance(element, list):
+            for value in element:
+                no_credentials(value)
+
+    no_credentials(realm)
+    web = clients[WEB_CLIENT]
+    attributes = web.get("attributes", {})
+    require(attributes.get("pkce.code.challenge.method") == "S256", "Keycloak realm: webui needs S256 PKCE")
+    require(web.get("redirectUris") == [f"https://{DOMAIN}/ui-api/v1/auth/callback"] and
+            attributes.get("post.logout.redirect.uris") == f"https://{DOMAIN}/",
+            "Keycloak realm: unexpected webui callback or logout URI")
+
+    scopes = {scope["name"]: scope for scope in realm.get("clientScopes", [])}
+
+    def access_mappers(client_id, mapper_type):
+        client = clients[client_id]
+        for source in (client, *(scopes.get(scope, {}) for scope in client.get("defaultClientScopes", []))):
+            for mapper in source.get("protocolMappers", []):
+                config = mapper.get("config", {})
+                if (mapper.get("protocol") == "openid-connect" and mapper.get("protocolMapper") == mapper_type
+                        and config.get("access.token.claim") == "true"):
+                    yield config
+
+    for client_id, expected in ((WEB_CLIENT, {"obsr-api", INTROSPECTION_CLIENT}),
+                                (WORKER_CLIENT, {"obsr-dispatcher"})):
+        audiences = {mapper[field] for mapper in access_mappers(client_id, "oidc-audience-mapper")
+                     for field in ("included.custom.audience", "included.client.audience") if mapper.get(field)}
+        require(audiences == expected,
+                f"Keycloak realm: {client_id} access-token audiences must be {sorted(expected)}")
+
+    require(any(config.get("claim.name") == "roles" and config.get("multivalued") == "true"
+                for config in access_mappers(WORKER_CLIENT, "oidc-usermodel-realm-role-mapper")),
+            "Keycloak realm: worker access token must map realm roles into the roles claim")
+    worker_role = "obsr-worker"
+    accounts = [user for user in realm.get("users", []) if user.get("serviceAccountClientId") == WORKER_CLIENT]
+    require(worker_role in {role["name"] for role in realm.get("roles", {}).get("realm", [])} and
+            len(accounts) == 1 and accounts[0].get("enabled", True) is True and
+            accounts[0].get("realmRoles") == [worker_role],
+            "Keycloak realm: worker service account must hold the obsr-worker realm role")
+
+
+def mounted_volume(pod, container, path, *, read_only):
+    mounts = [mount for mount in container.get("volumeMounts", []) if mount["mountPath"] == path]
+    require(len(mounts) == 1 and mounts[0].get("readOnly", False) is read_only and
+            not (mounts[0].get("subPath") or mounts[0].get("subPathExpr")),
+            f"{container['name']}: expected a {'read-only' if read_only else 'writable'} directory mount at {path}")
+    volumes = {volume["name"]: volume for volume in pod.get("volumes", [])}
+    return volumes.get(mounts[0]["name"], {})
+
+
+def config_map_mount(pod, container, path):
+    return mounted_volume(pod, container, path, read_only=True).get("configMap", {})
+
+
+def check_config_map_source(source, expected_name, key):
+    require(source.get("name") == expected_name and not source.get("optional") and
+            ("items" not in source or any(item["key"] == key and item["path"] == key for item in source["items"])),
+            f"expected required ConfigMap {expected_name} to mount {key}")
+
+
+def check_no_literal_credentials(env, component):
+    require(not any("value" in item and re.search(r"password|secret|token", item["name"], re.IGNORECASE)
+                    for item in env), f"{component}: plaintext credential environment variable")
+
+
+def check_keycloak(documents, deployment):
+    require(Counter(doc["kind"] for doc in documents) ==
+            {"Deployment": 1, "Service": 1, "ConfigMap": 1, "HTTPRoute": 1},
+            "Keycloak: expected one Deployment, Service, realm ConfigMap and HTTPRoute")
+    require(find_object(documents, "HTTPRoute")["spec"]["hostnames"] == [SSO],
+            f"Keycloak: HTTPRoute must serve only {SSO}")
+    spec = deployment["spec"]
+    require(spec.get("replicas", 1) == 1 and spec.get("strategy", {}).get("type") == "Recreate",
+            "Keycloak: expected a single replica with Recreate")
+    template = pod_template(deployment)
+    labels = template["metadata"]["labels"]
+    pod = template["spec"]
+    require(labels.get(APP_NAME) == KEYCLOAK and spec["selector"] == {"matchLabels": {APP_NAME: KEYCLOAK}},
+            f"Keycloak: selector and Pod label {APP_NAME} must be {KEYCLOAK}")
+    require(pod.get("automountServiceAccountToken") is False and
+            not any("serviceAccountToken" in source
+                    for volume in pod.get("volumes", [])
+                    for source in volume.get("projected", {}).get("sources", [])),
+            "Keycloak: must not mount a ServiceAccount token")
+    require(len(pod["containers"]) == 1 and not pod.get("initContainers"),
+            "Keycloak: expected just the Keycloak container")
+    container, = pod["containers"]
+    require(container.get("args") == ["start", "--import-realm"],
+            "Keycloak: expected production startup with realm import")
+    require(container.get("securityContext", {}).get("runAsUser", pod.get("securityContext", {}).get("runAsUser"))
+            == 1000, "Keycloak: expected UID 1000")
+
+    ports = container.get("ports", [])
+    require(len(ports) == 2 and {port["containerPort"] for port in ports} == {8080, 9000} and
+            all(port.get("protocol", "TCP") == "TCP" for port in ports),
+            "Keycloak: expected only TCP 8080 and TCP 9000")
+    targets = {port["name"]: port["containerPort"] for port in ports if "name" in port}
+    service = find_object(documents, "Service", KEYCLOAK)["spec"]
+    require(service["selector"].get(APP_NAME) == KEYCLOAK and len(service["ports"]) == 1,
+            "Keycloak: Service must select Keycloak and have one public-facing port")
+    port, = service["ports"]
+    target = port.get("targetPort", port["port"])
+    require(port.get("protocol", "TCP") == "TCP" and port["port"] == 8080 and
+            targets.get(target, target) == 8080,
+            "Keycloak: Service must expose only TCP 8080 to container TCP 8080")
+    for probe in ("startupProbe", "readinessProbe", "livenessProbe"):
+        target = container.get(probe, {}).get("httpGet", {}).get("port")
+        require(targets.get(target, target) == 9000, f"Keycloak: {probe} must use management port 9000")
+    startup = container["startupProbe"]
+    require(startup.get("periodSeconds", 10) * startup.get("failureThreshold", 3) >= 600,
+            "Keycloak: startup probe must allow at least ten minutes")
+
+    require(not container.get("envFrom"), "Keycloak: credentials must use explicit Secret key references")
+    entries = container.get("env", [])
+    env = {item["name"]: item for item in entries}
+    require(len(env) == len(entries), "Keycloak: duplicate environment variable")
+    for variable, (secret, key) in KEYCLOAK_SECRET_REFS.items():
+        item = env.get(variable, {})
+        source = item.get("valueFrom", {})
+        ref = source.get("secretKeyRef", {})
+        require("value" not in item and source.keys() == {"secretKeyRef"} and not ref.get("optional") and
+                (ref.get("name"), ref.get("key")) == (secret, key),
+                f"Keycloak: {variable} must reference Secret {secret}/{key}, not plaintext")
+    settings = {
+        "KC_DB": "postgres",
+        "KC_DB_URL": f"jdbc:postgresql://obsr-postgresql.{NAMESPACE}.svc:5432/keycloak",
+        "KC_DB_USERNAME": "keycloak",
+        "KC_DB_POOL_MAX_SIZE": "10",
+        "KC_HOSTNAME": f"https://{SSO}",
+        "KC_HTTP_ENABLED": "true",
+        "KC_PROXY_HEADERS": "xforwarded",
+        "KC_CACHE": "local",
+        "KC_HEALTH_ENABLED": "true",
+    }
+    for variable, value in settings.items():
+        require(env.get(variable, {}).get("value") == value, f"Keycloak: unexpected {variable} setting")
+    check_no_literal_credentials(entries, "Keycloak")
+
+    realm_config = find_object(documents, "ConfigMap")
+    realm_key = f"{NAMESPACE}-realm.json"
+    check_config_map_source(config_map_mount(pod, container, "/opt/keycloak/data/import"),
+                            name(realm_config), realm_key)
+    require(realm_key in realm_config.get("data", {}), f"Keycloak: ConfigMap must contain {realm_key}")
+    try:
+        realm = json.loads(realm_config["data"][realm_key])
+    except ValueError:
+        raise ContractError("Keycloak: invalid realm JSON") from None
+    check_realm(realm)
+
+
+def check_deployer(documents):
+    require(Counter(doc["kind"] for doc in documents) == {"CronJob": 1, "ConfigMap": 1},
+            "deployer: expected only the CronJob and script ConfigMap")
+    cronjob = find_object(documents, "CronJob", DEPLOYER)
+    script = find_object(documents, "ConfigMap", DEPLOYER)
+    require(bool(script.get("data", {}).get("deploy.sh", "").strip()), "deployer: missing deploy.sh")
+    spec = cronjob["spec"]
+    require(spec.get("schedule") == "0 4 * * *" and spec.get("timeZone") == "Asia/Shanghai",
+            "deployer: expected the approved daily schedule")
+    job = spec["jobTemplate"]["spec"]
+    require(job.get("parallelism", 1) == 1 and job.get("completions", 1) == 1 and
+            job.get("backoffLimit") == 0 and job.get("activeDeadlineSeconds") == 3600,
+            "deployer: expected a single run with no retry and a one-hour deadline")
+    template = pod_template(cronjob)
+    pod = template["spec"]
+    require(template["metadata"]["labels"].get(APP_NAME) == DEPLOYER and
+            pod.get("serviceAccountName") == DEPLOYER,
+            f"deployer: expected {APP_NAME} and service account {DEPLOYER}")
+    require(pod.get("automountServiceAccountToken") is True,
+            "deployer: must automount its ServiceAccount token")
+    require(pod.get("restartPolicy") == "Never" and len(pod["containers"]) == 1 and
+            not pod.get("initContainers"), "deployer: expected one container with restartPolicy Never")
+    container, = pod["containers"]
+    token_path = "/var/run/secrets/kubernetes.io/serviceaccount"
+    require(not any(mount["mountPath"].rstrip("/") == token_path or
+                    token_path.startswith(mount["mountPath"].rstrip("/") + "/") or
+                    mount["mountPath"].startswith(token_path + "/")
+                    for mount in container.get("volumeMounts", [])),
+            "deployer: a volume mount shadows the ServiceAccount token")
+    require(container.get("command", []) + container.get("args", []) ==
+            ["/bin/bash", "/etc/obsr-deployer/deploy.sh"],
+            "deployer: expected to run the mounted deploy.sh")
+    check_no_literal_credentials(container.get("env", []), "deployer")
+    check_config_map_source(config_map_mount(pod, container, "/etc/obsr-deployer"), DEPLOYER, "deploy.sh")
+    check_config_map_source(config_map_mount(pod, container, "/etc/obsr-site"), "obsr-staging-site", "values.yaml")
+    env = {item["name"]: item.get("value", "") for item in container.get("env", [])}
+    work_dir = container.get("workingDir")
+    require(env.get("HOME", "").startswith("/") and work_dir and work_dir.startswith("/") and
+            env.get("TMPDIR") == work_dir, "deployer: set HOME and a working directory used for temporary files")
+    for directory in (env["HOME"], work_dir):
+        require("emptyDir" in mounted_volume(pod, container, directory, read_only=False),
+                "deployer: HOME and working directory must use emptyDir")
+
+
+def check_bundle(chart, databases, keycloak, deployer):
     services = {}
     compute = Counter()
     storage = 0
-    documents = [*chart, *databases[0], *databases[1]]
+    documents = [*chart, *databases[0], *databases[1], *keycloak, *deployer]
     for index, doc in enumerate(documents):
         kind, meta = doc["kind"], doc["metadata"]
         workload = f"{kind}/{name(doc)}"
         require(kind not in {"Role", "RoleBinding", "ClusterRole", "ClusterRoleBinding", "NetworkPolicy",
-                             "Ingress", "Gateway", "Namespace", "HorizontalPodAutoscaler"} and
+                             "Ingress", "Gateway", "Namespace", "HorizontalPodAutoscaler", "Secret"} and
+                not (kind == "ServiceAccount" and name(doc) == DEPLOYER) and
                 not doc["apiVersion"].startswith("rbac.authorization.k8s.io/"),
                 f"{workload}: forbidden resource")
         if index < len(chart):
@@ -357,17 +624,21 @@ def check_bundle(chart, databases):
                 storage += count * claim_storage(claim["spec"], f"{workload}/{name(claim)}")
 
     workloads = check_workloads(chart, databases)
+    keycloak_deployment = find_object(keycloak, "Deployment", KEYCLOAK)
+    workloads["Deployment", KEYCLOAK, None] = pod_template(keycloak_deployment)
     check_routes(documents, services, workloads)
     for (scope, resource), ceiling in COMPUTE_QUOTA.items():
         used = compute[scope, resource]
         require(used <= ceiling, f"quota exceeded: {scope}.{resource} = {used} > {ceiling}")
     require(storage <= 150 * GIB, f"quota exceeded: requests.storage = {storage / GIB:g}Gi > 150Gi")
+    check_keycloak(keycloak, keycloak_deployment)
+    check_deployer(deployer)
     return compute, storage
 
 
-def expect_rejection(chart, databases, expected):
+def expect_rejection(bundle, expected):
     try:
-        check_bundle(chart, databases)
+        check_bundle(*bundle)
     except ContractError as exc:
         require(expected in str(exc), f"expected rejection for {expected!r}, got: {exc}")
         print(f"Rejected Staging negative case: {exc}")
@@ -375,7 +646,8 @@ def expect_rejection(chart, databases, expected):
     raise ContractError(f"expected rejection for {expected!r}, but Staging passed")
 
 
-def check_negative_cases(chart, databases):
+def check_negative_cases(chart, databases, keycloak, deployer):
+    bundle = (chart, databases, keycloak, deployer)
     api = next(doc for doc in chart if doc["kind"] == "Deployment"
                and doc["metadata"]["labels"][COMPONENT] == "api")
     pod = api["spec"]["template"]["spec"]
@@ -388,16 +660,70 @@ def check_negative_cases(chart, databases):
     init_containers = pod.setdefault("initContainers", [])
     init_containers.append(init)
     try:
-        expect_rejection(chart, databases, "/initContainers/contract-init: allowPrivilegeEscalation")
+        expect_rejection(bundle, "/initContainers/contract-init: allowPrivilegeEscalation")
         init["securityContext"]["allowPrivilegeEscalation"] = False
-        expect_rejection(chart, databases, "quota exceeded: requests.cpu")
+        expect_rejection(bundle, "quota exceeded: requests.cpu")
     finally:
         init_containers.pop()
     incomplete = [doc for doc in chart if not (
         doc["kind"] == "HTTPRoute" and doc["spec"]["hostnames"] == [DOMAIN]
         and doc["spec"]["rules"][0]["matches"][0]["path"]["value"] == "/ui-api/"
     )]
-    expect_rejection(incomplete, databases, "missing routes:")
+    expect_rejection((incomplete, databases, keycloak, deployer), "missing routes:")
+
+    def keycloak_case(kind, mutate, expected):
+        changed = deepcopy(keycloak)
+        mutate(find_object(changed, kind))
+        expect_rejection((chart, databases, changed, deployer), expected)
+
+    keycloak_case("Deployment", lambda doc: doc["spec"].update(strategy={"type": "RollingUpdate"}),
+                  "quota exceeded: limits.cpu")
+    keycloak_case("HTTPRoute", lambda doc: doc["spec"]["parentRefs"][0].update(sectionName="https"),
+                  "unexpected Gateway parent")
+    keycloak_case("HTTPRoute", lambda doc: doc["spec"]["rules"][0]["matches"][0]["path"].update(value="/"),
+                  "unexpected or duplicate route")
+
+    def inline_admin_password(doc):
+        container, = pod_template(doc)["spec"]["containers"]
+        index = next(i for i, env in enumerate(container["env"]) if env["name"] == "KC_BOOTSTRAP_ADMIN_PASSWORD")
+        container["env"][index] = {"name": "KC_BOOTSTRAP_ADMIN_PASSWORD", "value": "example-plaintext"}
+
+    keycloak_case("Deployment", inline_admin_password,
+                  "KC_BOOTSTRAP_ADMIN_PASSWORD must reference Secret obsr-keycloak-admin/password")
+
+    def mutate_realm(doc, mutate):
+        key = f"{NAMESPACE}-realm.json"
+        realm = json.loads(doc["data"][key])
+        mutate(realm)
+        doc["data"][key] = json.dumps(realm)
+
+    def inline_client_secret(realm):
+        web = next(client for client in realm["clients"] if client["clientId"] == WEB_CLIENT)
+        web["secret"] = "example-plaintext"
+
+    def remove_introspection_audience(realm):
+        for source in (*realm["clientScopes"], *realm["clients"]):
+            for mapper in source.get("protocolMappers", []):
+                config = mapper.get("config", {})
+                for field in ("included.custom.audience", "included.client.audience"):
+                    if config.get(field) == INTROSPECTION_CLIENT:
+                        del config[field]
+
+    keycloak_case("ConfigMap", lambda doc: mutate_realm(doc, inline_client_secret), "not plaintext")
+    keycloak_case("ConfigMap", lambda doc: mutate_realm(doc, remove_introspection_audience),
+                  f"{WEB_CLIENT} access-token audiences")
+
+    changed = deepcopy(deployer)
+    cronjob = find_object(changed, "CronJob", DEPLOYER)
+    cronjob["spec"]["concurrencyPolicy"] = "Allow"
+    expect_rejection((chart, databases, keycloak, changed), "concurrencyPolicy must be Forbid")
+    cronjob["spec"]["concurrencyPolicy"] = "Forbid"
+    pod = pod_template(cronjob)["spec"]
+    pod["volumes"].append({"name": "contract-wrong-token", "emptyDir": {}})
+    pod["containers"][0]["volumeMounts"].append({
+        "name": "contract-wrong-token", "mountPath": "/var/run/secrets/kubernetes.io/serviceaccount",
+    })
+    expect_rejection((chart, databases, keycloak, changed), "volume mount shadows the ServiceAccount token")
 
 
 def main():
@@ -405,12 +731,14 @@ def main():
     parser.add_argument("chart")
     parser.add_argument("postgresql")
     parser.add_argument("valkey")
+    parser.add_argument("keycloak")
+    parser.add_argument("deployer")
     parser.add_argument("--negative", action="store_true", help="exercise security, quota, and route regressions")
     args = parser.parse_args()
-    chart = load(args.chart)
-    databases = (load(args.postgresql), load(args.valkey))
+    bundle = (load(args.chart), (load(args.postgresql), load(args.valkey)),
+              load(args.keycloak), load(args.deployer))
     try:
-        compute, storage = check_bundle(chart, databases)
+        compute, storage = check_bundle(*bundle)
         summary = ", ".join(
             f"{scope}.{resource}={value / GIB if resource == 'memory' else value:g}"
             f"{'Gi' if resource == 'memory' else ' cores'}"
@@ -418,7 +746,7 @@ def main():
         )
         print(f"Staging peak: {summary}, requests.storage={storage / GIB:g}Gi")
         if args.negative:
-            check_negative_cases(chart, databases)
+            check_negative_cases(*bundle)
     except ContractError as exc:
         raise SystemExit(f"Staging contract: {exc}") from None
 

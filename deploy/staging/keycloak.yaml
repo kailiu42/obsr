@@ -1,0 +1,326 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: keycloak-obsr-staging-realm
+  namespace: obsr-staging
+data:
+  # TLS terminates at the Gateway; "external" also permits pod-local kcadm.
+  obsr-staging-realm.json: |
+    {
+      "realm": "obsr-staging",
+      "enabled": true,
+      "sslRequired": "external",
+      "attributes": {
+        "CreateDefaultClientScopes": "true"
+      },
+      "roles": {
+        "realm": [
+          { "name": "obsr-worker" }
+        ]
+      },
+      "groups": [
+        { "name": "obsr-admins" },
+        { "name": "obsr-users" },
+        { "name": "obsr-bots" }
+      ],
+      "clientScopes": [
+        {
+          "name": "obsr-token",
+          "protocol": "openid-connect",
+          "protocolMappers": [
+            {
+              "name": "obsr-api audience",
+              "protocol": "openid-connect",
+              "protocolMapper": "oidc-audience-mapper",
+              "config": {
+                "included.custom.audience": "obsr-api",
+                "access.token.claim": "true",
+                "introspection.token.claim": "true",
+                "id.token.claim": "false"
+              }
+            },
+            {
+              "name": "obsr-staging-introspection audience",
+              "protocol": "openid-connect",
+              "protocolMapper": "oidc-audience-mapper",
+              "config": {
+                "included.custom.audience": "obsr-staging-introspection",
+                "access.token.claim": "true",
+                "introspection.token.claim": "true",
+                "id.token.claim": "false"
+              }
+            },
+            {
+              "name": "OBSR groups",
+              "protocol": "openid-connect",
+              "protocolMapper": "oidc-group-membership-mapper",
+              "config": {
+                "claim.name": "groups",
+                "full.path": "false",
+                "access.token.claim": "true",
+                "introspection.token.claim": "true",
+                "id.token.claim": "true",
+                "userinfo.token.claim": "true"
+              }
+            },
+            {
+              "name": "OBSR realm roles",
+              "protocol": "openid-connect",
+              "protocolMapper": "oidc-usermodel-realm-role-mapper",
+              "config": {
+                "claim.name": "roles",
+                "jsonType.label": "String",
+                "multivalued": "true",
+                "access.token.claim": "true",
+                "introspection.token.claim": "true",
+                "id.token.claim": "true",
+                "userinfo.token.claim": "true"
+              }
+            }
+          ]
+        },
+        {
+          "name": "obsr-worker-token",
+          "protocol": "openid-connect",
+          "protocolMappers": [
+            {
+              "name": "obsr-dispatcher audience",
+              "protocol": "openid-connect",
+              "protocolMapper": "oidc-audience-mapper",
+              "config": {
+                "included.custom.audience": "obsr-dispatcher",
+                "access.token.claim": "true",
+                "id.token.claim": "false"
+              }
+            },
+            {
+              "name": "OBSR worker roles",
+              "protocol": "openid-connect",
+              "protocolMapper": "oidc-usermodel-realm-role-mapper",
+              "config": {
+                "claim.name": "roles",
+                "jsonType.label": "String",
+                "multivalued": "true",
+                "access.token.claim": "true",
+                "id.token.claim": "false"
+              }
+            }
+          ]
+        }
+      ],
+      "clients": [
+        {
+          "clientId": "obsr-staging-webui",
+          "protocol": "openid-connect",
+          "enabled": true,
+          "publicClient": false,
+          "secret": "${OBSR_WEBUI_SECRET}",
+          "standardFlowEnabled": true,
+          "implicitFlowEnabled": false,
+          "directAccessGrantsEnabled": false,
+          "serviceAccountsEnabled": false,
+          "redirectUris": ["https://obsr-stag.jcsmt.com/ui-api/v1/auth/callback"],
+          "webOrigins": ["https://obsr-stag.jcsmt.com"],
+          "attributes": {
+            "pkce.code.challenge.method": "S256",
+            "post.logout.redirect.uris": "https://obsr-stag.jcsmt.com/"
+          },
+          "defaultClientScopes": ["basic", "profile", "email", "obsr-token"],
+          "optionalClientScopes": []
+        },
+        {
+          "clientId": "obsr-staging-introspection",
+          "protocol": "openid-connect",
+          "enabled": true,
+          "publicClient": false,
+          "secret": "${OBSR_INTROSPECTION_SECRET}",
+          "standardFlowEnabled": false,
+          "implicitFlowEnabled": false,
+          "directAccessGrantsEnabled": false,
+          "serviceAccountsEnabled": false,
+          "defaultClientScopes": [],
+          "optionalClientScopes": []
+        },
+        {
+          "clientId": "obsr-worker-staging-primary",
+          "protocol": "openid-connect",
+          "enabled": true,
+          "publicClient": false,
+          "secret": "${OBSR_WORKER_SECRET}",
+          "standardFlowEnabled": false,
+          "implicitFlowEnabled": false,
+          "directAccessGrantsEnabled": false,
+          "serviceAccountsEnabled": true,
+          "defaultClientScopes": ["basic", "obsr-worker-token"],
+          "optionalClientScopes": []
+        }
+      ],
+      "users": [
+        {
+          "username": "service-account-obsr-worker-staging-primary",
+          "enabled": true,
+          "serviceAccountClientId": "obsr-worker-staging-primary",
+          "realmRoles": ["obsr-worker"]
+        }
+      ]
+    }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: keycloak-obsr-staging
+  namespace: obsr-staging
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: keycloak-obsr-staging
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: keycloak-obsr-staging
+  namespace: obsr-staging
+spec:
+  replicas: 1
+  # The staging CPU quota cannot accommodate a surge Pod.
+  strategy:
+    type: Recreate
+  progressDeadlineSeconds: 900
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: keycloak-obsr-staging
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: keycloak-obsr-staging
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: keycloak
+          image: quay.io/keycloak/keycloak:26.8.4@sha256:787cf57bff6f1b363a17e15bb87e08b9807159c67c22dc643cf794b740157504
+          args: [start, --import-realm]
+          env:
+            - name: KC_DB
+              value: postgres
+            - name: KC_DB_URL
+              value: jdbc:postgresql://obsr-postgresql.obsr-staging.svc:5432/keycloak
+            - name: KC_DB_USERNAME
+              value: keycloak
+            - name: KC_DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: obsr-keycloak-database
+                  key: password
+            - name: KC_DB_POOL_MAX_SIZE
+              value: "10"
+            - name: KC_HOSTNAME
+              value: https://sso.obsr-stag.jcsmt.com
+            - name: KC_HTTP_ENABLED
+              value: "true"
+            - name: KC_PROXY_HEADERS
+              value: xforwarded
+            - name: KC_CACHE
+              value: local
+            - name: KC_HEALTH_ENABLED
+              value: "true"
+            - name: KC_BOOTSTRAP_ADMIN_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: obsr-keycloak-admin
+                  key: username
+            - name: KC_BOOTSTRAP_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: obsr-keycloak-admin
+                  key: password
+            - name: OBSR_WEBUI_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: obsr-oidc
+                  key: client-secret
+            - name: OBSR_INTROSPECTION_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: obsr-oidc-introspection
+                  key: client-secret
+            - name: OBSR_WORKER_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: obsr-staging-worker-oidc
+                  key: client-secret
+          ports:
+            - name: http
+              containerPort: 8080
+            - name: management
+              containerPort: 9000
+          startupProbe:
+            httpGet:
+              path: /health/started
+              port: management
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 60
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: management
+            periodSeconds: 5
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: management
+            periodSeconds: 10
+            timeoutSeconds: 3
+          resources:
+            requests:
+              cpu: 250m
+              memory: 1Gi
+            limits:
+              cpu: 500m
+              memory: 2Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: realm
+              mountPath: /opt/keycloak/data/import
+              readOnly: true
+      volumes:
+        - name: realm
+          configMap:
+            name: keycloak-obsr-staging-realm
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: keycloak-obsr-staging
+  namespace: obsr-staging
+spec:
+  parentRefs:
+    - name: infra-obsr-staging-gateway
+      namespace: infra-services
+  hostnames:
+    - sso.obsr-stag.jcsmt.com
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /realms/obsr-staging
+        - path:
+            type: PathPrefix
+            value: /resources
+      backendRefs:
+        - name: keycloak-obsr-staging
+          port: 8080
