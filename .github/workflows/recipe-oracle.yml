@@ -120,7 +120,10 @@ jobs:
 
   arch-corpus-cache:
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    # At 50 requests/minute, 300 minutes allows 15,000 request starts.
+    # A cold cache needs about 250 minutes, leaving about 50 for retries.
+    # The job budget leaves another 20 minutes for setup, caching, and log upload.
+    timeout-minutes: 320
     outputs:
       corpus-hash: ${{ steps.corpus-ref.outputs.hash }}
       complete-key: ${{ steps.arch-cache.outputs.cache-primary-key }}
@@ -147,7 +150,7 @@ jobs:
         run: |
           mkdir -p target
           status=0
-          python3 -B crates/obsr-buildrecipe/corpus/recipes fetch arch target/recipe-corpus-cache --max-seconds 6300 \
+          python3 -B crates/obsr-buildrecipe/corpus/recipes fetch arch target/recipe-corpus-cache --max-seconds 18000 \
             > target/arch-corpus-fetch.log 2>&1 || status=$?
           cat target/arch-corpus-fetch.log
           echo "status=$status" >> "$GITHUB_OUTPUT"

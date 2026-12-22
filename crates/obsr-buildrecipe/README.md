@@ -70,11 +70,12 @@ reports also show per-parse budget peaks and their case IDs. A stale recipe
 difference or a resource limit on a corpus recipe fails the run.
 
 The nightly Recipe oracle uses one job to fill the pinned Arch cache. It
-reuses a complete cache for the current corpus inputs or resumes the latest
-saved progress for those inputs. If the fetch hits its 105-minute budget
-(exit 75), the job saves progress, uploads the fetch log, and fails. Rerun
-the job or wait for the next nightly run to resume. Other fetch failures
-also save progress; check the fetch log before rerunning.
+reuses a complete cache for the current corpus inputs, resumes from saved
+progress if that cache is still available, or starts from an empty cache.
+The job allows 300 minutes for the fetch and 320 minutes in total. If the
+fetch hits its budget (exit 75), the job saves progress, uploads the fetch
+log, and fails. Other fetch failures also save progress; check the fetch
+log before rerunning.
 
 Only a successful fetch publishes the complete cache. The `arch` and
 `versions` comparisons require that cache, while the other recipe families
