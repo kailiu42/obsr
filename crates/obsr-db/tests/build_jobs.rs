@@ -1,5 +1,7 @@
 #![cfg(feature = "testing")]
 
+#[path = "common/active_grants.rs"]
+mod active_grants;
 #[path = "common/build_dispatch_claims.rs"]
 mod build_dispatch_claims;
 #[path = "common/build_dispatch_fencing.rs"]

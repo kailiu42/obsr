@@ -1,12 +1,14 @@
 use obsr_db::build::jobs::{
-    BuildJobRepository, CommitStatus, JobAttempt, MatchCursor, NewBuildJob, PgBuildJobs,
+    BuildJobRepository, CommitStatus, JobAttempt, JobLease, MatchCursor, NewBuildJob, PgBuildJobs,
 };
+use obsr_db::build::workers::{PgWorkers, WorkerHello, WorkerRepository};
 use obsr_db::build::{BuildError, SchedulerEpoch, Target, telemetry};
 use obsr_db::leader::LeaderElector;
 use obsr_model::types::{
     Attempt, BuildOutcome, ExecutionClass, GrantRecord, IsolationPolicy, JobId, ResourceGrant,
     ResourceTelemetry, ResourceVector, SizingDecision, SizingMode,
 };
+use time::{Duration, OffsetDateTime};
 
 use super::{DEADLINE, Fixture, JOB_META_MD5, LEASE, SRCMD5, selector, undispatched};
 
@@ -22,6 +24,7 @@ fn grant() -> GrantRecord {
     };
     GrantRecord {
         attempt: -1,
+        pool: "dispatch".into(),
         mode: SizingMode::Shadow,
         actual,
         shadow: Some(ResourceGrant { jobs: 1, ..actual }),
@@ -141,6 +144,181 @@ async fn observations_commit_with_result_once_and_preserve_unknowns() {
         row.observations.evidence.expect("bounded UTF-8 evidence"),
         "❄".repeat(ResourceTelemetry::MAX_EVIDENCE_BYTES / 3),
     );
+    drop(conn);
+    fixture.close().await;
+}
+
+async fn register_in_pool(fixture: &Fixture, pool: &str) {
+    let arch = &fixture.target.arch;
+    let hello = WorkerHello {
+        worker_id: "worker".into(),
+        pool: pool.into(),
+        host_arch: arch.clone(),
+        build_arches: vec![arch.clone()],
+        hardware: None,
+        sandbox: "kvm".into(),
+        host_labels: Vec::new(),
+        linux: None,
+        worker_version: "test".into(),
+        protocol_revision: 2,
+        slots: 1,
+    };
+    let mut tx = fixture.begin().await;
+    PgWorkers
+        .register(&mut tx, &hello, "worker")
+        .await
+        .expect("register the worker in its new pool");
+    tx.commit().await.expect("publish the worker registration");
+}
+
+async fn commit_observation(fixture: &Fixture, lease: JobLease) -> CommitStatus {
+    let mut tx = fixture.begin().await;
+    let status = PgBuildJobs
+        .commit_result_with_telemetry(
+            &mut tx,
+            lease,
+            &BuildOutcome::Succeeded,
+            &[],
+            Some(ResourceTelemetry {
+                working_set_peak: Some(64),
+                ..ResourceTelemetry::default()
+            }),
+        )
+        .await
+        .expect("submit a result with telemetry");
+    tx.commit().await.expect("publish the result");
+    status
+}
+
+#[tokio::test]
+async fn pool_stats_keep_the_attempts_dispatch_pool_and_mode() {
+    let fixture = Fixture::start().await;
+    for (package, mode) in [
+        ("shadow", SizingMode::Shadow),
+        ("enforce", SizingMode::Enforce),
+    ] {
+        register_in_pool(&fixture, "dispatch").await;
+        let id = fixture.schedule(package, false).await;
+        let lease = fixture
+            .queue
+            .claim_priced(
+                &selector("session"),
+                LEASE,
+                "worker",
+                &mut MatchCursor::default(),
+                |_| Some((id, GrantRecord { mode, ..grant() })),
+            )
+            .await
+            .expect("claim with the current pool mode")
+            .expect("one priced job")
+            .item
+            .lease;
+
+        register_in_pool(&fixture, "before-commit").await;
+        assert_eq!(
+            commit_observation(&fixture, lease).await,
+            CommitStatus::Accepted
+        );
+        register_in_pool(&fixture, "after-commit").await;
+        assert_eq!(
+            commit_observation(&fixture, lease).await,
+            CommitStatus::AlreadyCommitted,
+        );
+    }
+
+    fixture.schedule("unpriced", false).await;
+    let unpriced = fixture.claim_one().await.item.lease;
+    assert_eq!(
+        commit_observation(&fixture, unpriced).await,
+        CommitStatus::Accepted
+    );
+
+    let id = fixture.schedule("stale", false).await;
+    let first = fixture
+        .queue
+        .claim_priced(
+            &selector("session"),
+            LEASE,
+            "worker",
+            &mut MatchCursor::default(),
+            |_| Some((id, grant())),
+        )
+        .await
+        .expect("claim the first attempt with a grant")
+        .expect("one priced job")
+        .item
+        .lease;
+    let mut tx = fixture.begin().await;
+    let stale = PgBuildJobs
+        .resource_grant(&mut tx, first.job)
+        .await
+        .expect("read the first attempt's grant")
+        .expect("first attempt has a grant");
+    PgBuildJobs.release(&mut tx, first).await.expect("requeue");
+    tx.commit().await.expect("publish the release");
+    let retry = fixture.claim_one().await.item.lease;
+    assert_eq!(retry.job.attempt.get(), 2);
+    sqlx::query("UPDATE build_jobs SET resource_grant = $2 WHERE id = $1")
+        .bind(id.get())
+        .bind(sqlx::types::Json(stale))
+        .execute(fixture.test.db().pool())
+        .await
+        .expect("simulate legacy dispatch leaving the prior grant behind");
+    assert_eq!(
+        commit_observation(&fixture, retry).await,
+        CommitStatus::Accepted
+    );
+
+    let mut conn = fixture
+        .test
+        .db()
+        .pool()
+        .acquire()
+        .await
+        .expect("stats reader");
+    let observations: Vec<(String, Option<String>, Option<String>, OffsetDateTime)> =
+        sqlx::query_as(
+            "SELECT package_name, worker_pool, sizing_mode, finished_at
+         FROM build_resource_telemetry ORDER BY job_id",
+        )
+        .fetch_all(&mut *conn)
+        .await
+        .expect("read the attribution persisted at commit");
+    let attribution: Vec<_> = observations
+        .iter()
+        .map(|(name, pool, mode, _)| (name.as_str(), pool.as_deref(), mode.as_deref()))
+        .collect();
+    assert_eq!(
+        attribution,
+        [
+            ("shadow", Some("dispatch"), Some("shadow")),
+            ("enforce", Some("dispatch"), Some("enforce")),
+            ("unpriced", None, None),
+            ("stale", None, None),
+        ],
+    );
+    let start = observations
+        .iter()
+        .map(|row| row.3)
+        .min()
+        .expect("first finish");
+    let last = observations
+        .iter()
+        .map(|row| row.3)
+        .max()
+        .expect("last finish");
+    let end = last + Duration::seconds(1);
+    let stats = telemetry::pool_stats(&mut conn, start..end)
+        .await
+        .expect("read stats after worker pool changes");
+    assert_eq!(stats.len(), 2);
+    for mode in [SizingMode::Shadow, SizingMode::Enforce] {
+        let row = stats
+            .iter()
+            .find(|row| row.pool == "dispatch" && row.mode == mode)
+            .expect("one group for the assigned pool and mode");
+        assert_eq!(row.samples, 1);
+    }
     drop(conn);
     fixture.close().await;
 }

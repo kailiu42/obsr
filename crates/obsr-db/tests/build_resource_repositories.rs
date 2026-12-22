@@ -4,12 +4,12 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use obsr_db::build::reservations::{self, ReservationRequest};
-use obsr_db::build::{BuildError, ReaperEpoch, Target, policies, profiles};
+use obsr_db::build::{BuildError, ReaperEpoch, Target, policies, profiles, telemetry};
 use obsr_db::leader::LeaderElector;
 use obsr_db::testing::TestDb;
 use obsr_model::types::{
     IsolationPolicy, JobId, MultibuildName, ProfileSample, ResourcePolicy, ResourceProfile,
-    ResourceVector,
+    ResourceVector, SizingMode,
 };
 use sqlx::{PgConnection, PgPool};
 use time::OffsetDateTime;
@@ -100,6 +100,193 @@ async fn wait_for_blocker(pool: &PgPool, blocker: i32, blocked: i32) {
     })
     .await
     .expect("reader or writer must wait for the first transaction");
+}
+
+#[tokio::test]
+async fn pool_stats_aggregate_only_known_samples_in_the_half_open_window() {
+    let fixture = TestDb::start().await;
+    let start = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("valid fixture time");
+    let stamp = |seconds| start + time::Duration::seconds(seconds);
+    sqlx::query(
+        "WITH grants(name, cpu, memory, disk) AS (
+             VALUES ('base', 20::numeric, 256::numeric, 200::numeric),
+                    ('s32', 10, 32, 100), ('s64', 10, 64, 100),
+                    ('s96', 10, 96, 100), ('s128', 10, 128, 100),
+                    ('huge-actual', 18446744073709551615, 9223372036854775807, 9223372036854775807),
+                    ('huge-shadow', 9223372036854775807, 18446744073709551615, 9223372036854775807)
+         ), samples(id, seconds, pool, mode, attempt, outcome, failure, peak, actual, shadow) AS (
+             VALUES (1,  -1, 'fast', 'shadow',  1, 'succeeded', NULL, 64, 'base', 's64'),
+                    (2,   0, 'fast', 'shadow',  1, 'succeeded', NULL, 64, 'base', 's128'),
+                    (3,   1, 'fast', 'shadow',  1, 'failed', 'memory_strong', 128, 'base', 's64'),
+                    (4,   2, 'fast', 'shadow',  1, 'failed', 'memory_weak', 128, 'base', 's96'),
+                    (5,   3, 'fast', 'shadow',  1, 'failed', 'memory_weak', 64, 'base', 's64'),
+                    (6,   4, 'fast', 'shadow',  1, 'failed', 'memory_strong', 64, 'base', 's128'),
+                    (7,   5, 'fast', 'shadow',  2, 'failed', 'memory_strong', 128, 'base', 's32'),
+                    (8,   6, 'fast', 'shadow',  1, 'succeeded', NULL, 0, 'base', 's64'),
+                    (9,   7, 'fast', 'shadow',  1, 'succeeded', NULL, NULL, 'base', 's64'),
+                    (10,  8, 'fast', 'shadow',  1, 'succeeded', NULL, 64, 'base', NULL),
+                    (11,  9, 'fast', 'shadow',  1, 'failed', 'disk_strong', 64, 'base', 's128'),
+                    (12, 10, 'fast', 'shadow',  1, 'succeeded', NULL, 64, NULL, 's64'),
+                    (13, 11, 'fast', 'shadow',  1, 'succeeded', NULL, 64, 'base', 's64'),
+                    (14,  2, 'fast', 'enforce', 1, 'succeeded', NULL, 128, 'base', NULL),
+                    (15,  3, 'fast', 'enforce', 1, 'succeeded', NULL, 128, 'base', 's64'),
+                    (16,  4, 'idle', 'off',     2, 'succeeded', NULL, 128, 'base', 's64'),
+                    (17,  5, 'idle', 'off',     3, 'succeeded', NULL, 128, 'base', NULL),
+                    (18,  4, 'huge', 'off',     2, 'succeeded', NULL, NULL, 'huge-actual', 'huge-shadow'),
+                    (19,  5, 'huge', 'off',     3, 'succeeded', NULL, NULL, 'huge-actual', 'huge-shadow'),
+                    (20,  6, 'solo', 'enforce', 1, 'succeeded', NULL, NULL, 'base', NULL),
+                    (21,  7, 'fast', 'shadow',  1, 'badhost', 'memory_strong', 128, 'base', 's64'),
+                    (22,  7, 'only-bad', 'off', 1, 'badhost', NULL, 64, 'base', 's64'),
+                    (23,  8, NULL, 'shadow',    1, 'succeeded', NULL, 64, 'base', 's64'),
+                    (24,  8, 'fast', NULL,      1, 'succeeded', NULL, 64, 'base', 's64')
+         ), resource_grants AS (
+             SELECT name, jsonb_build_object(
+                 'charged', jsonb_build_object('cpu_millis', cpu, 'memory_bytes', memory, 'disk_bytes', disk),
+                 'jobs', 1, 'cpu_limit_millis', 1000
+             ) AS value FROM grants
+         )
+         INSERT INTO build_resource_telemetry (
+             finished_at, job_id, attempt, repository_id, arch, package_name, srcmd5,
+             versrel, worker_id, worker_pool, sizing_mode, outcome, failure_class,
+             working_set_peak, resource_grant, shadow_grant
+         )
+         SELECT $1::timestamptz + s.seconds * interval '1 second', s.id, s.attempt, 1, 'x86_64',
+                'pkg', '0123456789abcdef0123456789abcdef', '1-1', 'worker',
+                s.pool, s.mode, s.outcome, s.failure, s.peak, a.value, r.value
+         FROM samples s
+         LEFT JOIN resource_grants a ON a.name = s.actual
+         LEFT JOIN resource_grants r ON r.name = s.shadow",
+    )
+    .bind(start)
+    .execute(fixture.db().pool())
+    .await
+    .expect("seed timestamped telemetry");
+
+    let mut conn = fixture.db().pool().acquire().await.expect("stats reader");
+    let stats = telemetry::pool_stats(&mut conn, start..stamp(11))
+        .await
+        .expect("aggregate saved attempts");
+    assert_eq!(
+        stats.len(),
+        5,
+        "exclude unknown attribution and badhost-only groups"
+    );
+    let group = |pool: &str, mode| {
+        stats
+            .iter()
+            .find(|row| row.pool == pool && row.mode == mode)
+            .unwrap_or_else(|| panic!("missing stats for {pool}:{mode:?}"))
+    };
+    let shadow = group("fast", SizingMode::Shadow);
+    assert_eq!(shadow.samples, 11);
+    assert_eq!(shadow.first_finished_at, start);
+    assert_eq!(shadow.last_finished_at, stamp(10));
+    let coverage = shadow.memory_coverage.as_ref().expect("known working sets");
+    assert_eq!((coverage.covered, coverage.known), (4, 7));
+    assert_eq!(shadow.memory_ratio_median, Some(0.875));
+    let first = shadow.first_attempts.as_ref().expect("first attempts");
+    assert_eq!((first.total, first.oom_strong, first.oom_weak), (10, 2, 2));
+    let paired = shadow.shadow.as_ref().expect("paired grants");
+    assert_eq!(paired.samples, 9);
+    assert_eq!(
+        paired.recommended,
+        ResourceVector {
+            cpu_millis: 90,
+            memory_bytes: 768,
+            disk_bytes: 900,
+        },
+    );
+    assert_eq!(
+        paired.actual,
+        ResourceVector {
+            cpu_millis: 180,
+            memory_bytes: 2304,
+            disk_bytes: 1800,
+        },
+    );
+
+    let enforce = group("fast", SizingMode::Enforce);
+    assert_eq!(enforce.samples, 2);
+    let coverage = enforce
+        .memory_coverage
+        .as_ref()
+        .expect("enforce suggestions");
+    assert_eq!((coverage.covered, coverage.known), (1, 2));
+    assert_eq!(enforce.memory_ratio_median, Some(1.25));
+    let first = enforce.first_attempts.as_ref().expect("first attempts");
+    assert_eq!((first.total, first.oom_strong, first.oom_weak), (2, 0, 0));
+    let paired = enforce
+        .shadow
+        .as_ref()
+        .expect("paired grants even in enforce");
+    assert_eq!(paired.samples, 1);
+    assert_eq!(
+        paired.recommended,
+        ResourceVector {
+            cpu_millis: 10,
+            memory_bytes: 64,
+            disk_bytes: 100,
+        },
+    );
+    assert_eq!(
+        paired.actual,
+        ResourceVector {
+            cpu_millis: 20,
+            memory_bytes: 256,
+            disk_bytes: 200,
+        },
+    );
+
+    let off = group("idle", SizingMode::Off);
+    assert_eq!(off.samples, 2);
+    let coverage = off
+        .memory_coverage
+        .as_ref()
+        .expect("explicit recommendation in off mode");
+    assert_eq!((coverage.covered, coverage.known), (0, 1));
+    assert_eq!(off.memory_ratio_median, Some(0.5));
+    assert!(off.first_attempts.is_none(), "retry-only group");
+    assert_eq!(
+        off.shadow
+            .as_ref()
+            .expect("paired grants in off mode")
+            .samples,
+        1
+    );
+
+    let huge = group("huge", SizingMode::Off);
+    assert!(huge.memory_coverage.is_none());
+    assert!(huge.memory_ratio_median.is_none());
+    let paired = huge
+        .shadow
+        .as_ref()
+        .expect("paired grants with unsigned values");
+    let limit = i64::MAX.unsigned_abs();
+    let saturated = ResourceVector {
+        cpu_millis: limit,
+        memory_bytes: limit,
+        disk_bytes: limit,
+    };
+    assert_eq!(paired.samples, 2);
+    assert_eq!(paired.recommended, saturated);
+    assert_eq!(paired.actual, saturated);
+
+    let solo = group("solo", SizingMode::Enforce);
+    assert!(solo.memory_coverage.is_none());
+    assert!(solo.memory_ratio_median.is_none());
+    assert!(
+        solo.shadow.is_none(),
+        "an unpaired actual grant is not a comparison"
+    );
+
+    assert!(
+        telemetry::pool_stats(&mut conn, stamp(12)..stamp(13))
+            .await
+            .expect("query an empty window")
+            .is_empty()
+    );
+    drop(conn);
+    fixture.close().await;
 }
 
 #[tokio::test]

@@ -428,6 +428,8 @@ pub struct SizingDecision {
 pub struct GrantRecord {
     /// Attempt to which this record applies.
     pub attempt: i32,
+    /// Worker pool used to select the rollout mode at assignment time.
+    pub pool: String,
     /// Pool rollout mode at assignment time.
     pub mode: SizingMode,
     /// Grant actually assigned to the executor.

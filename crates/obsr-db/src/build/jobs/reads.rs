@@ -1,6 +1,6 @@
 //! Unlocked dispatcher snapshots. Jobs remain visible during project deletion.
 
-use obsr_model::types::{Arch, JobId, LeaseId, MultibuildName, Prpa};
+use obsr_model::types::{Arch, JobId, LeaseId, MultibuildName, Prpa, ResourceVector};
 use sqlx::PgConnection;
 use time::OffsetDateTime;
 
@@ -74,6 +74,21 @@ pub struct ActiveJob {
     pub dispatched_at: OffsetDateTime,
     /// Time the worker started building, if reported.
     pub started_at: Option<OffsetDateTime>,
+}
+
+/// Snapshot of the capacity charged to active assignments on one worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct WorkerGrants {
+    /// Assigned worker.
+    pub worker_id: String,
+    /// Sum of current grants, capped at the signed bigint maximum per dimension.
+    /// `None` means no active job has a current grant.
+    pub charged: Option<ResourceVector>,
+    /// Number of active jobs with a current grant.
+    pub priced_jobs: u64,
+    /// Number of active jobs with a missing or stale grant.
+    pub unpriced_jobs: u64,
 }
 
 impl PgBuildJobQueue {
@@ -225,6 +240,52 @@ pub(super) async fn active_leases_for_worker(
         Ok(JobLease {
             job: from_db_attempt(row.id, row.attempt)?,
             lease_id: from_db_lease(row.lease_id)?,
+        })
+    })
+    .collect()
+}
+
+pub(super) async fn active_grants(
+    connection: &mut PgConnection,
+) -> Result<Vec<WorkerGrants>, BuildError> {
+    sqlx::query!(
+        r#"WITH active AS (
+               SELECT worker_id COLLATE "C" AS worker_id,
+                      CASE WHEN resource_grant -> 'attempt' = to_jsonb(attempt)
+                           THEN resource_grant END AS grant_record
+               FROM build_jobs
+               WHERE state IN ('dispatched', 'building')
+           )
+           SELECT worker_id AS "worker_id!", count(grant_record) AS "priced_jobs!",
+                  count(*) - count(grant_record) AS "unpriced_jobs!",
+                  LEAST(COALESCE(sum((grant_record #>> '{actual,charged,cpu_millis}')::numeric), 0),
+                        $1::bigint)::bigint AS "cpu_millis!",
+                  LEAST(COALESCE(sum((grant_record #>> '{actual,charged,memory_bytes}')::numeric), 0),
+                        $1::bigint)::bigint AS "memory_bytes!",
+                  LEAST(COALESCE(sum((grant_record #>> '{actual,charged,disk_bytes}')::numeric), 0),
+                        $1::bigint)::bigint AS "disk_bytes!"
+           FROM active GROUP BY worker_id ORDER BY worker_id"#,
+        i64::MAX,
+    )
+    .fetch_all(connection)
+    .await?
+    .into_iter()
+    .map(|row| {
+        let unsigned = |value| u64::try_from(value).map_err(|_| BuildError::InvalidInput);
+        let charged = if row.priced_jobs == 0 {
+            None
+        } else {
+            Some(ResourceVector {
+                cpu_millis: unsigned(row.cpu_millis)?,
+                memory_bytes: unsigned(row.memory_bytes)?,
+                disk_bytes: unsigned(row.disk_bytes)?,
+            })
+        };
+        Ok(WorkerGrants {
+            worker_id: row.worker_id,
+            charged,
+            priced_jobs: unsigned(row.priced_jobs)?,
+            unpriced_jobs: unsigned(row.unpriced_jobs)?,
         })
     })
     .collect()

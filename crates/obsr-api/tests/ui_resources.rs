@@ -111,6 +111,7 @@ fn grant() -> GrantRecord {
     };
     GrantRecord {
         attempt: -1, // The dispatcher stamps the actual attempt.
+        pool: "default".into(),
         mode: SizingMode::Shadow,
         actual,
         shadow: Some(ResourceGrant { jobs: 1, ..actual }),
