@@ -63,8 +63,6 @@ class IndexCliTest(unittest.TestCase):
             records.append(f"P:{name}\nV:1.0-r1\nA:x86_64\nS:{len(package)}\n"
                            f"C:Q1{control_id}\nT:{index_title or title}\n\n")
         body = entry("DESCRIPTION", b"test repository") + entry("APKINDEX", "".join(records).encode())
-        if side == "obsr":
-            body += bytes(1024)
         (directory / INDEX).write_bytes(self.sign(side, gzip.compress(body, mtime=0)))
 
     def cli(self, operation, directory):

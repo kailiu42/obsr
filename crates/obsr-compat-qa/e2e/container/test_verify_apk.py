@@ -82,9 +82,22 @@ class PolicyTest(unittest.TestCase):
             apk.package(self.signature + self.control + apk.flipped(self.data, 4), KEY)
 
     def test_rejects_duplicate_index_metadata(self):
-        index = apk.archive_file("APKINDEX", b"P:obsr-data\nV:2.0-r1\nV:3.0-r1\n")
+        index = apk.archive_file("APKINDEX", b"P:obsr-data\nV:2.0-r1\nV:3.0-r1\n", continuation=True)
         with self.assertRaisesRegex(apk.Invalid, "bad index line"):
             apk.index_records(self.signature + index, KEY)
+
+    def test_index_requires_eof_at_tar_entry_boundary(self):
+        index = apk.archive_file("APKINDEX", b"P:obsr-data\nV:2.0-r1\n", continuation=True)
+        self.assertEqual(apk.index_records(self.signature + index, KEY)["obsr-data"]["V"], "2.0-r1")
+        body = gzip.decompress(index)
+        for invalid, diagnostic in (
+            (body[:-1], "truncated APK v2 tar member"),
+            (body + bytes(512), "unexpected tar terminator"),
+            (body + bytes(1024), "unexpected tar terminator"),
+        ):
+            with self.subTest(size=len(invalid)):
+                with self.assertRaisesRegex(apk.Invalid, diagnostic):
+                    apk.index_records(self.signature + gzip.compress(invalid), KEY)
 
     def test_invalid_control_version_cannot_use_the_expected_filename(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -174,7 +187,7 @@ def write_generation(path, version, payloads, sign):
             + f"I:{len(content)}\nT:APK verifier fixture\nL:MIT\n"
             + ("D:obsr-lib obsr-data\n" if name == "obsr-app" else "") + "\n",
         )
-    body = apk.archive_file("APKINDEX", "".join(records).encode())
+    body = apk.archive_file("APKINDEX", "".join(records).encode(), continuation=True)
     (path / apk.INDEX).write_bytes(sign(body) + body)
     (path / "expected.tsv").write_text("".join(manifest))
 
