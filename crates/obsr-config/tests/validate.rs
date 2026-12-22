@@ -9,11 +9,13 @@ use std::{
 use obsr_config::{
     Component, ConfigError, EnvSource, FileSource, LoadOptions, SecretFiles, check,
     components::{
-        AdminConfig, ApiConfig, DispatcherConfig, DispatcherSettings, SignerConfig, SrcstoreConfig,
+        AdminConfig, ApiConfig, DispatcherConfig, DispatcherSettings, SignerConfig,
+        SizingDimension, SrcstoreConfig,
     },
     load,
     sections::{DatabaseSslMode, DomainMode, LogFormat},
 };
+use obsr_model::types::SizingMode;
 use tempfile::{NamedTempFile, tempdir};
 
 const DATABASE: &str = "\
@@ -370,6 +372,91 @@ fn dispatcher_secure_sandboxes_replace_lower_layers_even_when_empty() {
             assert_eq!(settings.is_secure_sandbox(name), expected.contains(&name));
         }
     }
+}
+
+#[test]
+fn dispatcher_sizing_loads_pool_overrides_without_enforcing_unlisted_pools() {
+    let sizing = "
+  sizing:
+    pools:
+      canary:
+        mode: enforce
+        enforce: [memory, disk, jobs]
+      observation:
+        mode: shadow
+";
+    let (_file, mut options) =
+        write_config(&format!("{DATABASE}{REDIS}{OIDC}{DISPATCHER}{sizing}"));
+    options.env = EnvSource::Vars(vec![
+        dispatcher_signing_key_env(),
+        (
+            "OBSR__DISPATCHER__SIZING__TELEMETRY_RETENTION_DAYS".into(),
+            "120".into(),
+        ),
+    ]);
+    let sizing = load::<DispatcherConfig>(&options)
+        .expect("load per-pool sizing settings")
+        .dispatcher
+        .sizing;
+    assert_eq!(sizing.telemetry_retention_days.get(), 120);
+    assert_eq!(sizing.mode_for_pool("canary"), SizingMode::Enforce);
+    assert_eq!(
+        sizing.pools["canary"].enforce,
+        [
+            SizingDimension::Memory,
+            SizingDimension::Disk,
+            SizingDimension::Jobs,
+        ],
+    );
+    assert_eq!(sizing.mode_for_pool("observation"), SizingMode::Shadow);
+    assert_eq!(sizing.mode_for_pool("unlisted"), SizingMode::Off);
+}
+
+#[test]
+fn dispatcher_sizing_defaults_to_static_grants_and_ninety_days_of_telemetry() {
+    let (_file, mut options) = write_config(&format!("{DATABASE}{REDIS}{OIDC}{DISPATCHER}"));
+    options.env = EnvSource::Vars(vec![dispatcher_signing_key_env()]);
+    let sizing = load::<DispatcherConfig>(&options)
+        .expect("load dispatcher config with omitted sizing settings")
+        .dispatcher
+        .sizing;
+    assert_eq!(sizing.telemetry_retention_days.get(), 90);
+    assert_eq!(sizing.mode_for_pool("canary"), SizingMode::Off);
+}
+
+#[test]
+fn dispatcher_sizing_rejects_invalid_retention_and_rollout_settings() {
+    for (sizing, path) in [
+        ("{telemetry_retention_days: 0}", "telemetry_retention_days"),
+        (
+            "{telemetry_retention_days: 2147483648}",
+            "telemetry_retention_days",
+        ),
+        ("{typo: true}", "dispatcher.sizing"),
+        (
+            "{pools: {local: {mode: enforce, typo: true}}}",
+            "pools.local",
+        ),
+        ("{pools: {local: {mode: enforcing}}}", "pools.local.mode"),
+        (
+            "{pools: {local: {mode: enforce, enforce: [cpu]}}}",
+            "pools.local.enforce",
+        ),
+        (
+            "{pools: {local: {mode: enforce, enforce: [memory, memory]}}}",
+            "pools.local.enforce[1]",
+        ),
+    ] {
+        let yaml = format!("{DATABASE}{REDIS}{OIDC}{DISPATCHER}  sizing: {sizing}\n");
+        assert_failure(check_yaml(Component::Dispatcher, &yaml), path);
+    }
+
+    let duplicate = "{pools: {local: {mode: off}, local: {mode: enforce}}}";
+    let yaml = format!("{DATABASE}{REDIS}{OIDC}{DISPATCHER}  sizing: {duplicate}\n");
+    assert_failure(
+        check_yaml(Component::Dispatcher, &yaml),
+        "duplicate YAML mapping key",
+    );
 }
 
 #[test]

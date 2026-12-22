@@ -77,7 +77,7 @@ pub async fn status(db: &Db) -> Result<Status, SchemaError> {
     status_on(&mut connection).await
 }
 
-/// Applies pending migrations and maintains the outbox and job history partitions.
+/// Applies pending migrations and precreates outbox, job history, and telemetry partitions.
 ///
 /// Run migrations through this API, not a concurrent SQLx CLI migration.
 ///
@@ -95,6 +95,9 @@ pub async fn run(db: &Db) -> Result<Report, SchemaError> {
     MIGRATOR.run(&mut connection).await?;
     crate::events::maintain_partitions(db.pool()).await?;
     crate::build::history::maintain_partitions(db.pool(), None).await?;
+    sqlx::query("SELECT build_resource_telemetry_maintain_partitions(NULL)")
+        .execute(db.pool())
+        .await?;
     connection.unlock().await?;
     Ok(Report {
         previously_applied: state.applied,

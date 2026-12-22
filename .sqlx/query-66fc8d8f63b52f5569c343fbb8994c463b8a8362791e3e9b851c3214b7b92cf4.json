@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT resource_grant AS \"resource_grant: Json<GrantRecord>\" FROM build_jobs\n               WHERE id = $1 AND attempt = $2 AND resource_grant -> 'attempt' = to_jsonb(attempt)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "resource_grant: Json<GrantRecord>",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "resource_grant"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int4"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "66fc8d8f63b52f5569c343fbb8994c463b8a8362791e3e9b851c3214b7b92cf4"
+}

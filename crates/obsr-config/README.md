@@ -145,6 +145,15 @@ unique lowercase DNS labels (1–63 letters, digits or internal hyphens) and
 match exactly. Upgrade the dispatcher binary before adding this field:
 older versions reject unknown fields.
 
+`dispatcher.sizing.telemetry_retention_days` defaults to `90` and must be a
+positive integer no larger than `2147483647`.
+`dispatcher.sizing.pools` maps exact worker pool names to their rollout
+settings; an unlisted pool uses `off`. In `off`, workers use static grants
+and telemetry can still be collected. In `shadow`, recommendations are
+recorded without applying them. In `enforce`, only dimensions listed in
+`enforce` are applied; the list defaults to empty. The supported dimensions
+are `memory`, `disk`, and `jobs` (`-j`), and each may appear at most once.
+
 `dispatcher.tls` is optional. To terminate TLS at the dispatcher, set both
 `cert_file` and `key_file`. Set `client_ca_file` to require worker client
 certificates (mTLS). All supplied TLS paths must be nonempty.

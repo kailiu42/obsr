@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use obsr_model::events::{BuildCancelledV1, EventPayload};
 use obsr_model::types::{
-    Arch, Attempt, BuildOutcome, JobId, LeaseId, Md5, MultibuildName, Prpa, RevSpec, Sha256, SrcMd5,
+    Arch, Attempt, BuildOutcome, EffectivePolicy, GrantRecord, JobId, LeaseId, Md5, MultibuildName,
+    Prpa, ResourceProfile, ResourceTelemetry, ResourceVector, RevSpec, Sha256, SrcMd5,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::PgConnection;
@@ -16,7 +17,10 @@ use time::OffsetDateTime;
 
 use super::binaries::BinaryFile;
 use super::meta::meta_md5;
-use super::{BuildError, ReaperEpoch, SchedulerEpoch, Target, history, provenance};
+use super::{
+    BuildError, ReaperEpoch, SchedulerEpoch, Target, history, policies, profiles, provenance,
+    telemetry,
+};
 use crate::dispatch::DispatchQueue;
 use crate::error::constraint;
 use crate::events::{self, NewEvent};
@@ -702,6 +706,181 @@ impl PgBuildJobs {
         create_job(tx, epoch, job, Some(package_id)).await
     }
 
+    /// Sets the critical-path estimate for the matching scheduled attempt.
+    ///
+    /// Returns `false` if the job is no longer scheduled or its attempt changed.
+    /// A missing estimate clears an existing one.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for stale leadership, an out-of-range duration or a database failure.
+    pub async fn set_tail_seconds(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        epoch: &SchedulerEpoch,
+        job: JobAttempt,
+        seconds: Option<u64>,
+    ) -> Result<bool, BuildError> {
+        epoch.fence(tx).await?;
+        let (id, attempt) = job.db()?;
+        let seconds = seconds
+            .map(i64::try_from)
+            .transpose()
+            .map_err(|_| BuildError::InvalidInput)?;
+        let result = sqlx::query!(
+            "UPDATE build_jobs SET tail_seconds = $4
+             WHERE id = $1 AND attempt = $2 AND arch = $3 AND state = 'scheduled'",
+            id,
+            attempt,
+            epoch.arch.as_str(),
+            seconds,
+        )
+        .execute(&mut **tx)
+        .await
+        .map_err(job_write)?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// Reads the current attempt's grant, if it was assigned with sizing data.
+    ///
+    /// Older dispatchers do not overwrite the grant column. Ignore any record that
+    /// does not identify the requested and currently stored attempt.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid attempt token or a failed database read.
+    pub async fn resource_grant(
+        &self,
+        connection: &mut PgConnection,
+        job: JobAttempt,
+    ) -> Result<Option<GrantRecord>, BuildError> {
+        let (id, attempt) = job.db()?;
+        let grant = sqlx::query_scalar!(
+            r#"SELECT resource_grant AS "resource_grant: Json<GrantRecord>" FROM build_jobs
+               WHERE id = $1 AND attempt = $2 AND resource_grant -> 'attempt' = to_jsonb(attempt)"#,
+            id,
+            attempt,
+        )
+        .fetch_optional(connection)
+        .await?;
+        Ok(grant.flatten().map(|value| value.0))
+    }
+
+    /// Settles an attempt and archives its telemetry in the caller's transaction.
+    ///
+    /// Only the accepted submission writes telemetry. An identical result retry
+    /// may carry different observations without conflicting with the stored result.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for stale leases, conflicting submissions, or failed writes.
+    /// Roll back the caller's transaction on error.
+    pub async fn commit_result_with_telemetry(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        lease: JobLease,
+        outcome: &BuildOutcome,
+        manifest: &[ResultFile],
+        mut observations: Option<ResourceTelemetry>,
+    ) -> Result<CommitStatus, BuildError> {
+        let (id, attempt, lease_id) = lease.db()?;
+        let outcome = match outcome {
+            BuildOutcome::Succeeded
+            | BuildOutcome::Failed
+            | BuildOutcome::Unchanged
+            | BuildOutcome::GenBuildReqs
+            | BuildOutcome::BadHost => outcome.as_str(),
+            _ => return Err(BuildError::InvalidInput),
+        };
+        let mut ordered: Vec<_> = manifest.iter().collect();
+        ordered.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        if ordered
+            .windows(2)
+            .any(|files| files[0].name == files[1].name)
+        {
+            return Err(BuildError::InvalidInput);
+        }
+        let manifest = serde_json::to_value(&ordered)?;
+        let row = sqlx::query!(
+            r#"SELECT sign, arch, repo_shard_id, cancel_mode, committed_lease_id, manifest_digest, max_attempts,
+                   sha256(convert_to(jsonb_build_array($4::text, $5::jsonb)::text, 'UTF8')) AS "digest!"
+               FROM build_jobs WHERE id = $1 AND attempt = $2
+                   AND (lease_id = $3 OR committed_lease_id = $3)
+               FOR UPDATE"#,
+            id,
+            attempt,
+            lease_id,
+            outcome,
+            manifest,
+        )
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(BuildError::Fenced)?;
+        if row.committed_lease_id == Some(lease_id) {
+            return if row.manifest_digest.as_deref() == Some(row.digest.as_slice()) {
+                Ok(CommitStatus::AlreadyCommitted)
+            } else {
+                Err(BuildError::Conflict)
+            };
+        }
+        if !matches!(
+            (row.cancel_mode.as_deref(), outcome),
+            (None, _) | (Some("kill"), "failed") | (Some("badhost"), "badhost"),
+        ) {
+            return Err(BuildError::Fenced);
+        }
+        let (state, result) = match outcome {
+            "badhost" => ("scheduled", None),
+            "succeeded" if row.sign => ("signing", Some(outcome)),
+            _ => ("finished", Some(outcome)),
+        };
+        // Enqueue first if necessary, but bind both writes to the same post-lock lease check.
+        let updated = sqlx::query!(
+            "WITH live AS MATERIALIZED (
+                 SELECT id, attempt, repo_shard_id, checked_at FROM build_jobs,
+                     (SELECT clock_timestamp() AS checked_at) AS clock
+                 WHERE id = $1 AND attempt = $2 AND lease_id = $3 AND lease_expires_at > checked_at
+                     AND state IN ('dispatched', 'building')
+             ), enqueued AS (
+                 INSERT INTO sign_tasks (job_id, job_attempt, repo_shard_id)
+                 SELECT id, attempt, repo_shard_id FROM live WHERE $4::text = 'signing'
+                 RETURNING job_id
+             )
+             UPDATE build_jobs j SET state = $4, result = $5, manifest = $6, manifest_digest = $7,
+                 committed_lease_id = $3, committed_at = live.checked_at,
+                 badhosts = CASE WHEN $4 = 'scheduled' THEN j.badhosts || jsonb_build_object(
+                     j.worker_id, live.checked_at + $8::bigint * interval '1 microsecond')
+                     ELSE j.badhosts END,
+                 finished_at = CASE WHEN $4 <> 'scheduled' THEN live.checked_at END,
+                 updated_at = live.checked_at, lease_id = NULL, session_id = NULL,
+                 lease_expires_at = NULL, cancel_requested_at = NULL, cancel_mode = NULL
+             FROM live WHERE j.id = live.id
+                 AND ($4 <> 'signing' OR EXISTS (SELECT FROM enqueued WHERE job_id = j.id))",
+            id,
+            attempt,
+            lease_id,
+            state,
+            result,
+            manifest,
+            row.digest,
+            lease_micros(BADHOST_PENALTY)?,
+        )
+        .execute(&mut **tx)
+        .await
+        .map_err(job_write)?;
+        fence_updated(updated.rows_affected())?;
+        if let Some(observations) = &mut observations {
+            observations.normalize();
+            telemetry::record_commit(tx, id, attempt, outcome, observations).await?;
+        }
+        match state {
+            "scheduled" => notify_job(tx, &row.arch, attempt >= row.max_attempts).await?,
+            "signing" => notify_shard(tx, "sign", row.repo_shard_id).await?,
+            _ => notify_shard(tx, "import", row.repo_shard_id).await?,
+        }
+        Ok(CommitStatus::Accepted)
+    }
+
     /// Finishes a claimed import and records the exact indexed files for a bound success.
     ///
     /// Call in the `claim_imports` transaction, after replacing the producer's result
@@ -1096,98 +1275,8 @@ impl BuildJobRepository for PgBuildJobs {
         outcome: &BuildOutcome,
         manifest: &[ResultFile],
     ) -> Result<CommitStatus, BuildError> {
-        let (id, attempt, lease_id) = lease.db()?;
-        let outcome = match outcome {
-            BuildOutcome::Succeeded
-            | BuildOutcome::Failed
-            | BuildOutcome::Unchanged
-            | BuildOutcome::GenBuildReqs
-            | BuildOutcome::BadHost => outcome.as_str(),
-            _ => return Err(BuildError::InvalidInput),
-        };
-        let mut ordered: Vec<_> = manifest.iter().collect();
-        ordered.sort_unstable_by(|a, b| a.name.cmp(&b.name));
-        if ordered
-            .windows(2)
-            .any(|files| files[0].name == files[1].name)
-        {
-            return Err(BuildError::InvalidInput);
-        }
-        let manifest = serde_json::to_value(&ordered)?;
-        let row = sqlx::query!(
-            r#"SELECT sign, arch, repo_shard_id, cancel_mode, committed_lease_id, manifest_digest, max_attempts,
-                   sha256(convert_to(jsonb_build_array($4::text, $5::jsonb)::text, 'UTF8')) AS "digest!"
-               FROM build_jobs WHERE id = $1 AND attempt = $2
-                   AND (lease_id = $3 OR committed_lease_id = $3)
-               FOR UPDATE"#,
-            id,
-            attempt,
-            lease_id,
-            outcome,
-            manifest,
-        )
-        .fetch_optional(&mut **tx)
-        .await?
-        .ok_or(BuildError::Fenced)?;
-        if row.committed_lease_id == Some(lease_id) {
-            return if row.manifest_digest.as_deref() == Some(row.digest.as_slice()) {
-                Ok(CommitStatus::AlreadyCommitted)
-            } else {
-                Err(BuildError::Conflict)
-            };
-        }
-        if !matches!(
-            (row.cancel_mode.as_deref(), outcome),
-            (None, _) | (Some("kill"), "failed") | (Some("badhost"), "badhost"),
-        ) {
-            return Err(BuildError::Fenced);
-        }
-        let (state, result) = match outcome {
-            "badhost" => ("scheduled", None),
-            "succeeded" if row.sign => ("signing", Some(outcome)),
-            _ => ("finished", Some(outcome)),
-        };
-        // Enqueue first if necessary, but bind both writes to the same post-lock lease check.
-        let updated = sqlx::query!(
-            "WITH live AS MATERIALIZED (
-                 SELECT id, attempt, repo_shard_id, checked_at FROM build_jobs,
-                     (SELECT clock_timestamp() AS checked_at) AS clock
-                 WHERE id = $1 AND attempt = $2 AND lease_id = $3 AND lease_expires_at > checked_at
-                     AND state IN ('dispatched', 'building')
-             ), enqueued AS (
-                 INSERT INTO sign_tasks (job_id, job_attempt, repo_shard_id)
-                 SELECT id, attempt, repo_shard_id FROM live WHERE $4::text = 'signing'
-                 RETURNING job_id
-             )
-             UPDATE build_jobs j SET state = $4, result = $5, manifest = $6, manifest_digest = $7,
-                 committed_lease_id = $3, committed_at = live.checked_at,
-                 badhosts = CASE WHEN $4 = 'scheduled' THEN j.badhosts || jsonb_build_object(
-                     j.worker_id, live.checked_at + $8::bigint * interval '1 microsecond')
-                     ELSE j.badhosts END,
-                 finished_at = CASE WHEN $4 <> 'scheduled' THEN live.checked_at END,
-                 updated_at = live.checked_at, lease_id = NULL, session_id = NULL,
-                 lease_expires_at = NULL, cancel_requested_at = NULL, cancel_mode = NULL
-             FROM live WHERE j.id = live.id
-                 AND ($4 <> 'signing' OR EXISTS (SELECT FROM enqueued WHERE job_id = j.id))",
-            id,
-            attempt,
-            lease_id,
-            state,
-            result,
-            manifest,
-            row.digest,
-            lease_micros(BADHOST_PENALTY)?,
-        )
-        .execute(&mut **tx)
-        .await
-        .map_err(job_write)?;
-        fence_updated(updated.rows_affected())?;
-        match state {
-            "scheduled" => notify_job(tx, &row.arch, attempt >= row.max_attempts).await?,
-            "signing" => notify_shard(tx, "sign", row.repo_shard_id).await?,
-            _ => notify_shard(tx, "import", row.repo_shard_id).await?,
-        }
-        Ok(CommitStatus::Accepted)
+        self.commit_result_with_telemetry(tx, lease, outcome, manifest, None)
+            .await
     }
 
     async fn release(&self, tx: &mut PgTransaction<'_>, lease: JobLease) -> Result<(), BuildError> {
@@ -1334,7 +1423,7 @@ impl BuildJobRepository for PgBuildJobs {
     }
 }
 
-fn producer_base_name(producer: &MultibuildName) -> &str {
+pub(super) fn producer_base_name(producer: &MultibuildName) -> &str {
     let name = producer.as_str();
     // Generated products and patchinfos contain a colon in the source name itself.
     match name.split_once(':') {
@@ -1643,6 +1732,32 @@ pub struct Candidate {
     pub constraints: Option<String>,
 }
 
+/// Inputs for pricing a scheduled job without loading its buildinfo.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct PricedCandidate {
+    /// Job ID.
+    pub id: JobId,
+    /// Repository of the build destination.
+    pub repository_id: i64,
+    /// Source package, with its flavor if applicable.
+    pub package_name: MultibuildName,
+    /// Scheduler order, including its priority and fairness fields.
+    pub dispatch_score: f64,
+    /// When the scheduler first made this job ready.
+    pub ready_at: OffsetDateTime,
+    /// Estimate of the critical-path duration, when known.
+    pub tail_seconds: Option<u64>,
+    /// Number of resource retries consumed by this job.
+    pub resource_retries: u32,
+    /// Bounds from resource failures of this job, if any.
+    pub resource_floor: Option<ResourceVector>,
+    /// Effective control-plane policy for the destination package.
+    pub policy: EffectivePolicy,
+    /// Most recent folded profile of the destination package flavor.
+    pub profile: Option<ResourceProfile>,
+}
+
 /// Worker payload of a dispatched job.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuildAssignment {
@@ -1704,36 +1819,14 @@ impl PgBuildJobQueue {
         let mut scanned = 0;
         while scanned < MATCH_BUDGET && (matched.len() as i64) < limit {
             let page_size = MATCH_BATCH.min(MATCH_BUDGET - scanned);
-            // Separate tied and lower scores so both index scans start at the cursor.
-            let rows = sqlx::query!(
-                r#"WITH tied AS MATERIALIZED (
-                       SELECT id, repository_id, package_name, constraints, dispatch_score
-                       FROM build_jobs
-                       WHERE arch = $1 AND state = 'scheduled' AND dispatch_score = $2 AND id > $3
-                           AND attempt < max_attempts
-                           AND ((badhosts ->> $5::text)::timestamptz > clock_timestamp()) IS NOT TRUE
-                       ORDER BY id LIMIT $4 FOR UPDATE SKIP LOCKED
-                   ), lower AS (
-                       SELECT id, repository_id, package_name, constraints, dispatch_score
-                       FROM build_jobs
-                       WHERE arch = $1 AND state = 'scheduled' AND dispatch_score < $2
-                           AND attempt < max_attempts
-                           AND ((badhosts ->> $5::text)::timestamptz > clock_timestamp()) IS NOT TRUE
-                       ORDER BY dispatch_score DESC, id
-                       LIMIT ($4 - (SELECT count(*) FROM tied)) FOR UPDATE SKIP LOCKED
-                   )
-                   SELECT id AS "id!", repository_id AS "repository_id!",
-                       package_name AS "package_name!", constraints, dispatch_score AS "dispatch_score!"
-                   FROM tied
-                   UNION ALL SELECT id, repository_id, package_name, constraints, dispatch_score FROM lower
-                   ORDER BY "dispatch_score!" DESC, "id!""#,
-                selector.arch.as_str(),
-                cursor_score,
-                cursor_id,
+            let rows = candidate_page(
+                &mut tx,
+                &selector.arch,
+                (cursor_score, cursor_id),
                 page_size,
                 worker,
+                false,
             )
-            .fetch_all(&mut *tx)
             .await?;
             let page_len = rows.len() as i64;
             for row in rows {
@@ -1760,13 +1853,191 @@ impl PgBuildJobQueue {
         let claimed = if matched.is_empty() {
             Vec::new()
         } else {
-            assign(&mut tx, selector, limit, micros, worker, Some(&matched)).await?
+            assign(
+                &mut tx,
+                selector,
+                limit,
+                micros,
+                worker,
+                Some(&matched),
+                None,
+            )
+            .await?
         };
         tx.commit().await?;
         cursor.0 = (scanned == MATCH_BUDGET && (claimed.len() as i64) < limit)
             .then_some((cursor_score, cursor_id));
         Ok(claimed)
     }
+
+    /// Prices up to 64 eligible candidates at a time and claims the chosen job.
+    ///
+    /// Pages follow the same order and scan budget as [`Self::claim_matching`].
+    /// The callback must respect fairness boundaries and may choose only a job
+    /// from its current page. It runs under row locks and must not block.
+    /// The database stamps the grant with the new attempt; the caller's
+    /// supplied attempt is ignored.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid dispatch parameters, an out-of-page choice,
+    /// or a database failure. Neither lease nor grant is published on failure.
+    pub async fn claim_priced(
+        &self,
+        selector: &BuildJobSelector,
+        lease: Duration,
+        worker: &str,
+        cursor: &mut MatchCursor,
+        mut price: impl FnMut(&[PricedCandidate]) -> Option<(JobId, GrantRecord)> + Send,
+    ) -> Result<Option<Claim<BuildAssignment>>, BuildError> {
+        let micros = assignment_args(selector, lease, worker)?;
+        let mut tx = self.db.pool().begin().await?;
+        let mut position = cursor.0.unwrap_or((f64::INFINITY, 0));
+        let mut scanned = 0;
+        while scanned < MATCH_BUDGET {
+            let page_size = MATCH_BATCH.min(MATCH_BUDGET - scanned);
+            let page =
+                candidate_page(&mut tx, &selector.arch, position, page_size, worker, true).await?;
+            let Some(last) = page.last() else {
+                break;
+            };
+            position = (last.dispatch_score, last.id);
+            let page_len = page.len() as i64;
+            let candidates = priced_page(&mut tx, &selector.arch, page).await?;
+            if let Some((id, grant)) = price(&candidates) {
+                if !candidates.iter().any(|candidate| candidate.id == id) {
+                    return Err(BuildError::InvalidInput);
+                }
+                let mut claimed = assign(
+                    &mut tx,
+                    selector,
+                    1,
+                    micros,
+                    worker,
+                    Some(&[id.get()]),
+                    Some(&grant),
+                )
+                .await?;
+                let claim = claimed.pop().ok_or(BuildError::Fenced)?;
+                tx.commit().await?;
+                cursor.0 = None;
+                return Ok(Some(claim));
+            }
+            scanned += page_len;
+            if page_len < page_size {
+                break;
+            }
+        }
+        tx.commit().await?;
+        cursor.0 = (scanned == MATCH_BUDGET).then_some(position);
+        Ok(None)
+    }
+}
+
+struct CandidateRow {
+    id: i64,
+    repository_id: i64,
+    package_name: String,
+    constraints: Option<String>,
+    dispatch_score: f64,
+    ready_at: OffsetDateTime,
+    tail_seconds: Option<i64>,
+    resource_retries: i32,
+    resource_floor: Option<Json<ResourceVector>>,
+}
+
+async fn candidate_page(
+    connection: &mut PgConnection,
+    arch: &Arch,
+    (score, id): (f64, i64),
+    size: i64,
+    worker: &str,
+    priced: bool,
+) -> Result<Vec<CandidateRow>, BuildError> {
+    // Separate tied and lower scores so both index scans start at the cursor.
+    Ok(sqlx::query_as!(
+        CandidateRow,
+        r#"WITH tied AS MATERIALIZED (
+               SELECT id, repository_id, package_name,
+                   CASE WHEN NOT $6 THEN constraints END AS constraints,
+                   dispatch_score, ready_at, tail_seconds, resource_retries,
+                   CASE WHEN $6 THEN resource_floor END AS resource_floor
+               FROM build_jobs
+               WHERE arch = $1 AND state = 'scheduled' AND dispatch_score = $2 AND id > $3
+                   AND attempt < max_attempts
+                   AND ((badhosts ->> $5::text)::timestamptz > clock_timestamp()) IS NOT TRUE
+               ORDER BY id LIMIT $4 FOR UPDATE SKIP LOCKED
+           ), lower AS (
+               SELECT id, repository_id, package_name,
+                   CASE WHEN NOT $6 THEN constraints END AS constraints,
+                   dispatch_score, ready_at, tail_seconds, resource_retries,
+                   CASE WHEN $6 THEN resource_floor END AS resource_floor
+               FROM build_jobs
+               WHERE arch = $1 AND state = 'scheduled' AND dispatch_score < $2
+                   AND attempt < max_attempts
+                   AND ((badhosts ->> $5::text)::timestamptz > clock_timestamp()) IS NOT TRUE
+               ORDER BY dispatch_score DESC, id
+               LIMIT ($4 - (SELECT count(*) FROM tied)) FOR UPDATE SKIP LOCKED
+           )
+           SELECT id AS "id!", repository_id AS "repository_id!",
+               package_name AS "package_name!", constraints, dispatch_score AS "dispatch_score!",
+               ready_at AS "ready_at!", tail_seconds, resource_retries AS "resource_retries!",
+               resource_floor AS "resource_floor: Json<ResourceVector>"
+           FROM tied
+           UNION ALL SELECT * FROM lower
+           ORDER BY "dispatch_score!" DESC, "id!""#,
+        arch.as_str(),
+        score,
+        id,
+        size,
+        worker,
+        priced,
+    )
+    .fetch_all(connection)
+    .await?)
+}
+
+async fn priced_page(
+    connection: &mut PgConnection,
+    arch: &Arch,
+    page: Vec<CandidateRow>,
+) -> Result<Vec<PricedCandidate>, BuildError> {
+    let rows = page
+        .into_iter()
+        .map(|mut row| {
+            let package = std::mem::take(&mut row.package_name).try_into()?;
+            Ok((row, package))
+        })
+        .collect::<Result<Vec<(_, MultibuildName)>, BuildError>>()?;
+    let keys: Vec<_> = rows
+        .iter()
+        .map(|(row, package)| (row.repository_id, package))
+        .collect();
+    let policies = policies::load_effective_batch(connection, &keys).await?;
+    let profiles = profiles::load_batch(connection, arch, &keys).await?;
+    rows.into_iter()
+        .zip(policies)
+        .zip(profiles)
+        .map(|(((row, package_name), policy), profile)| {
+            Ok(PricedCandidate {
+                id: JobId::new(row.id),
+                repository_id: row.repository_id,
+                package_name,
+                dispatch_score: row.dispatch_score,
+                ready_at: row.ready_at,
+                tail_seconds: row
+                    .tail_seconds
+                    .map(u64::try_from)
+                    .transpose()
+                    .map_err(|_| BuildError::InvalidInput)?,
+                resource_retries: u32::try_from(row.resource_retries)
+                    .map_err(|_| BuildError::InvalidInput)?,
+                resource_floor: row.resource_floor.map(|value| value.0),
+                policy,
+                profile,
+            })
+        })
+        .collect()
 }
 
 impl DispatchQueue for PgBuildJobQueue {
@@ -1788,7 +2059,16 @@ impl DispatchQueue for PgBuildJobQueue {
             return Ok(Vec::new());
         }
         let mut tx = self.db.pool().begin().await?;
-        let claims = assign(&mut tx, selector, i64::from(limit), micros, owner, None).await?;
+        let claims = assign(
+            &mut tx,
+            selector,
+            i64::from(limit),
+            micros,
+            owner,
+            None,
+            None,
+        )
+        .await?;
         tx.commit().await?;
         Ok(claims)
     }
@@ -1903,6 +2183,7 @@ async fn assign(
     micros: i64,
     worker: &str,
     matching: Option<&[i64]>,
+    grant: Option<&GrantRecord>,
 ) -> Result<Vec<Claim<BuildAssignment>>, BuildError> {
     let rows = sqlx::query!(
         r#"WITH picked AS (
@@ -1918,9 +2199,12 @@ async fn assign(
                    worker_id = $4, session_id = $5, host_arch = $7,
                    dispatched_at = clock_timestamp(), started_at = NULL, finished_at = NULL,
                    manifest = NULL, manifest_digest = NULL, committed_lease_id = NULL, committed_at = NULL,
+                   resource_grant = jsonb_set($8::jsonb, '{attempt}', to_jsonb(j.attempt + 1)),
                    updated_at = clock_timestamp()
                FROM picked WHERE j.id = picked.id
                RETURNING j.id, j.attempt, j.lease_id, j.lease_expires_at, j.job_name, j.buildinfo, j.dispatch_score
+           ), released AS (
+               DELETE FROM dispatch_reservations r USING assigned WHERE r.job_id = assigned.id
            )
            SELECT id, attempt, lease_id AS "lease_id!", lease_expires_at AS "lease_expires_at!",
                job_name, buildinfo FROM assigned ORDER BY dispatch_score DESC, id"#,
@@ -1931,6 +2215,7 @@ async fn assign(
         selector.session_id.as_str(),
         matching,
         selector.host_arch.as_str(),
+        grant.map(Json) as _,
     )
     .fetch_all(&mut **tx)
     .await

@@ -5,10 +5,14 @@ pub mod binaries;
 pub mod history;
 pub mod jobs;
 pub mod meta;
+pub mod policies;
+pub mod profiles;
 pub mod provenance;
 pub mod prpa_state;
+pub mod reservations;
 pub mod scheduling;
 pub mod success_meta;
+pub mod telemetry;
 pub mod transfers;
 pub mod workers;
 
