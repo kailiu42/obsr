@@ -261,15 +261,16 @@ impl Run {
     }
 
     pub(super) async fn alpine_install(&mut self, phase: &str) -> Result<()> {
-        let root = publish::repository_url(&self.get("/configuration").await?, PROJECT)?;
+        let repo_url = publish::repository_url(&self.get("/configuration").await?, PROJECT)?;
         ensure!(
-            root == format!(
-                "{}/obsr-e2e:/alpine/{REPO}",
-                self.download_url.as_str().trim_end_matches('/')
-            ),
+            repo_url
+                == format!(
+                    "{}/obsr-e2e:/alpine/{REPO}",
+                    self.download_url.as_str().trim_end_matches('/')
+                ),
             "unexpected Alpine publication URL"
         );
-        let url = format!("{root}/{ARCH}");
+        let arch_url = format!("{repo_url}/{ARCH}");
         let work = self.private.join("apk");
         let phase_dir = work.join(phase);
         let key = fs::read_to_string(work.join("key-name"))?;
@@ -313,7 +314,7 @@ impl Run {
                 let result = self.get(&format!("/build/{PROJECT}/_result")).await?;
                 if publish::is_published(&result, PROJECT)?
                     && self
-                        .alpine_snapshot(&url, &key, &pem, &phase_dir, &packages, removed)
+                        .alpine_snapshot(&arch_url, &key, &pem, &phase_dir, &packages, removed)
                         .await?
                 {
                     fs::write(
@@ -331,11 +332,13 @@ impl Run {
             format!("waiting for signed Alpine {phase} publication matching the build manifest")
         })??;
         ensure!(
-            self.download_apk(&url, "APKINDEX.adb").await?.is_none(),
+            self.download_apk(&arch_url, "APKINDEX.adb")
+                .await?
+                .is_none(),
             "unexpected v3 index"
         );
         ensure!(
-            self.download_apk(&root, "repodata/repomd.xml")
+            self.download_apk(&repo_url, "repodata/repomd.xml")
                 .await?
                 .is_none(),
             "unexpected rpm-md fallback"
@@ -367,6 +370,7 @@ impl Run {
         if let Some(host) = publish::loopback_host(&self.download_url) {
             cmd.arg("--add-host").arg(host);
         }
+        // apk appends its architecture to the repository URL.
         cmd.arg("--mount")
             .arg(format!(
                 "type=bind,source={},target=/verify.sh,readonly",
@@ -374,10 +378,10 @@ impl Run {
             ))
             .arg("--mount")
             .arg(format!("type=bind,source={},target=/work", work.display()))
-            .args([&image, "sh", "/verify.sh", phase, &url, &key]);
+            .args([&image, "sh", "/verify.sh", phase, &repo_url, &key]);
         fs::write(
             self.artifacts.join(format!("alpine-{phase}-client.txt")),
-            format!("{image} (linux/amd64) sh /verify.sh {phase} {url} {key}\n"),
+            format!("{image} (linux/amd64) sh /verify.sh {phase} {repo_url} {key}\n"),
         )?;
         self.exec(&mut cmd).await?;
         Ok(())
