@@ -122,11 +122,13 @@ the same origin; `obsr-webui` only serves static content.
 - The controller uses the `service-runner` image. Its Jobs use a separate,
   digest-pinned `source-services` image with no default command or control-plane
   credentials. The five supported upstream programs are installed under
-  `/usr/lib/obs/service`; the Job launcher invokes only those five and discards
-  raw program logs. Their licenses, verified RPM inventory and corresponding
-  source are shipped under `/usr/share/licenses/obsr/source-services` and
-  `/usr/share/obsr/source-services`. The image smoke test uses a local HTTPS
-  fixture and requires `openssl` on the build host.
+  `/usr/lib/obs/service`; the source-service launcher invokes only those five
+  and discards raw program logs. Their licenses, verified RPM inventory and
+  corresponding source are shipped under `/usr/share/licenses/obsr/source-services`
+  and `/usr/share/obsr/source-services`. Layer synchronization uses
+  `obsr-layer-fetch` and the distribution's `git-core` from the same image.
+  The image smoke test uses local HTTPS fixtures and requires `openssl` on the
+  build host.
 - Dependabot groups `bci-base` and `bci-micro` digest updates for the
   current tag in one PR. Review both pins; if only one index was rebuilt,
   the other digest stays unchanged. The image build rejects different

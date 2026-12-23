@@ -62,7 +62,8 @@ COPY --exclude=webui . .
 RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/root/.cargo/registry,sharing=locked \
     --mount=type=cache,id=cargo-target-${TARGETARCH},target=/src/target,sharing=locked \
     cargo build --release --locked -p obsr-service-runner \
-    && install -Dm755 -t /out target/release/obsr-service-runner target/release/obsr-source-service
+    && install -Dm755 -t /out target/release/obsr-service-runner target/release/obsr-source-service \
+       target/release/obsr-layer-fetch
 
 FROM builder AS binaries
 ARG TARGETARCH
@@ -154,10 +155,10 @@ ENTRYPOINT ["/usr/bin/obsr-service-runner"]
 
 # The job supplies the approved program and arguments to the fixed launcher.
 FROM runtime AS source-services
-LABEL org.opencontainers.image.licenses="GPL-2.0-or-later AND MIT"
+LABEL org.opencontainers.image.licenses="GPL-2.0-or-later AND GPL-2.0-only AND MIT"
 ENV CURL_HOME=/etc/obsr/source-services
 COPY --from=source-services-rootfs /target/ /
-COPY --from=service-runner-binary /out/obsr-source-service /usr/bin/
+COPY --from=service-runner-binary /out/obsr-source-service /out/obsr-layer-fetch /usr/bin/
 
 FROM bci-base AS worker
 LABEL org.opencontainers.image.source="https://github.com/kailiu42/obsr" \

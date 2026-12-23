@@ -157,6 +157,9 @@ storage_values=(--values "$fixtures/storage-values.yaml")
 scheduler_values=("${storage_values[@]}" --values "$fixtures/scheduler-values.yaml" --set networkPolicy.egress.enabled=true)
 signer_values=(--values "$fixtures/signer-values.yaml")
 service_runner_values=("${storage_values[@]}" --values "$fixtures/service-runner-values.yaml")
+layer_sync_values=("${service_runner_values[@]}" --set serviceRunner.layerSync.enabled=true \
+  --set serviceRunner.proxy.enabled=true --set networkPolicy.egress.enabled=true \
+  --set-json 'serviceRunner.controllerEgress=[{"to":[{"podSelector":{"matchLabels":{"app":"ci-dependency"}}}],"ports":[{"protocol":"TCP","port":443}]}]')
 expect_schema_error_args /signer/kek/existingSecret --set signer.enabled=true
 expect_schema_error_args /signer/globalKey/userId "${signer_values[@]}" --set signer.globalKey.enabled=true
 expect_schema_error_args /routing/routes/sign/component "${signer_values[@]}" \
@@ -198,6 +201,12 @@ expect_schema_error_args /serviceRunner/proxy/allowedOrigins/0 "${service_runner
 expect_schema_error_args /serviceRunner/proxy/dns/podLabels "${service_runner_values[@]}" \
   --set serviceRunner.proxy.enabled=true --set-json 'serviceRunner.proxy.dns.podLabels={}' \
   --set 'serviceRunner.proxy.dns.podLabels.k8s-app=null'
+expect_schema_error_args /serviceRunner/layerSync/image "${layer_sync_values[@]}" \
+  --set-string serviceRunner.layerSync.image=registry.example.test/source-services:latest
+expect_schema_error_args /serviceRunner/layerSync/maxAttempts "${layer_sync_values[@]}" \
+  --set serviceRunner.layerSync.maxAttempts=4
+expect_schema_error_args /serviceRunner/layerSync/limits/maxTotalBytes "${layer_sync_values[@]}" \
+  --set serviceRunner.layerSync.limits.maxTotalBytes=536870913
 
 expect_runner_render_error() {
   local expected=$1
@@ -216,6 +225,26 @@ expect_runner_render_error 'serviceRunner requires networkPolicy.enabled' \
   --set networkPolicy.enabled=false
 expect_runner_render_error 'requires a digest-pinned serviceRunner.sandbox.downloadImage' \
   --set serviceRunner.proxy.enabled=true --set-string serviceRunner.sandbox.downloadImage=
+expect_runner_render_error 'serviceRunner.layerSync.enabled requires serviceRunner.enabled' \
+  --set serviceRunner.enabled=false --set serviceRunner.layerSync.enabled=true
+expect_runner_render_error 'serviceRunner.layerSync.enabled requires serviceRunner.proxy.enabled' \
+  --set serviceRunner.layerSync.enabled=true
+expect_runner_render_error 'serviceRunner.layerSync.enabled requires serviceRunner.proxy.controlSecret' \
+  "${layer_sync_values[@]}" --set-string serviceRunner.proxy.controlSecret=
+expect_runner_render_error 'serviceRunner.proxy.credentials Secret "ci-service-proxy-control" must be unique' \
+  "${layer_sync_values[@]}" --set-string 'serviceRunner.proxy.credentials[0].name=ci-service-proxy-control'
+expect_runner_render_error 'invalid pathPrefix in serviceRunner.proxy.credentials' \
+  "${layer_sync_values[@]}" --set-string 'serviceRunner.proxy.credentials[0].pathPrefix=/team/%2e%2e'
+expect_runner_render_error 'CIDR 10.40.0.0/24 overlaps protected CIDR 10.40.0.12/32' \
+  "${layer_sync_values[@]}" --set-string 'serviceRunner.proxy.protectedCIDRs[0]=10.40.0.12/32'
+expect_runner_render_error 'CIDR 10.40.0.0/24 overlaps protected CIDR 10.40.0.0/16' \
+  "${layer_sync_values[@]}" --set-string 'serviceRunner.proxy.protectedCIDRs[0]=10.40.0.0/16'
+expect_runner_render_error 'CIDR "10.40.0.1/24" must be aligned' \
+  "${layer_sync_values[@]}" --set-json 'serviceRunner.proxy.privateOrigins[0].cidrs=["10.40.0.1/24"]'
+expect_runner_render_error 'CIDR 169.254.169.254/32 overlaps protected CIDR 169.254.0.0/16' \
+  "${layer_sync_values[@]}" --set-json 'serviceRunner.proxy.privateOrigins[0].cidrs=["169.254.169.254/32"]'
+expect_runner_render_error 'must be unique and not in proxy.allowedOrigins' \
+  "${layer_sync_values[@]}" --set-string 'serviceRunner.proxy.allowedOrigins[0]=https://git.private.example.test:9443/'
 
 consumer_chart="$tmp_dir/consumer"
 cp -R "$chart_dir/tests/consumer" "$consumer_chart"
@@ -414,8 +443,12 @@ for version in 1.34.0 1.37.0; do
   render_case "$version" "$render_dir" service-runner "${service_runner_values[@]}"
   render_case "$version" "$render_dir" service-runner-proxy "${service_runner_values[@]}" \
     --set serviceRunner.proxy.enabled=true
+  render_case "$version" "$render_dir" service-runner-layer "${layer_sync_values[@]}"
+  render_case "$version" "$render_dir" service-runner-layer-only "${layer_sync_values[@]}" \
+    --set-json 'serviceRunner.proxy.allowedOrigins=[]' --set-string serviceRunner.sandbox.downloadImage=
   python3 "$chart_dir/tests/service_runner_contract.py" "$render_dir/default.yaml" \
-    "$render_dir/service-runner.yaml" "$render_dir/service-runner-proxy.yaml"
+    "$render_dir/service-runner.yaml" "$render_dir/service-runner-proxy.yaml" \
+    "$render_dir/service-runner-layer.yaml" "$render_dir/service-runner-layer-only.yaml"
   render_case "$version" "$render_dir" component-status "${gateway_values[@]}" "${scheduler_values[@]}" \
     "${signer_values[@]}" "${service_runner_values[@]}" \
     --set publisher.enabled=true --set serviceRunner.proxy.enabled=true \

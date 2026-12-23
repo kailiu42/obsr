@@ -1,8 +1,22 @@
 {{- if and .Values.serviceRunner.enabled .Values.serviceRunner.proxy.enabled -}}
 {{- $proxy := .Values.serviceRunner.proxy -}}
+{{- $layer := (.Values.serviceRunner.layerSync | default dict).enabled -}}
 {{- $context := dict "root" . "component" "service-runner-proxy" -}}
 {{- $name := include "obsr.componentFullname" $context -}}
-{{- $config := include "obsr.serviceRunner.proxyConfig" . -}}
+{{- $settings := include "obsr.serviceRunner.proxyConfig" . | fromJson -}}
+{{- if $layer -}}
+  {{- $credentials := list -}}
+  {{- range $proxy.credentials -}}
+    {{- $credentials = append $credentials (dict "name" .name "origin" .origin "path_prefix" .pathPrefix) -}}
+  {{- end -}}
+  {{- $private := list -}}
+  {{- range $proxy.privateOrigins -}}
+    {{- $private = append $private (dict "origin" .origin "cidrs" .cidrs "ca_bundle" .caBundle) -}}
+  {{- end -}}
+  {{- $_ := set $settings "control" (dict "bind" "0.0.0.0:8445" "token" "/var/run/obsr/proxy-control/token"
+      "credentials" $credentials "private_origins" $private) -}}
+{{- end -}}
+{{- $config := mustToJson $settings -}}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -31,6 +45,10 @@ metadata:
     {{- include "obsr.labels" $context | nindent 4 }}
 spec:
   replicas: 1
+  {{- if $layer }}
+  strategy:
+    type: Recreate
+  {{- end }}
   selector:
     matchLabels:
       {{- include "obsr.selectorLabels" $context | nindent 6 }}
@@ -68,6 +86,10 @@ spec:
           ports:
             - name: proxy
               containerPort: 8444
+            {{- if $layer }}
+            - name: control
+              containerPort: 8445
+            {{- end }}
             {{- include "obsr.componentStatus.containerPort" $context | nindent 12 }}
           readinessProbe:
             tcpSocket:
@@ -79,6 +101,16 @@ spec:
             - name: tls
               mountPath: /tls
               readOnly: true
+            {{- if $layer }}
+            - name: proxy-control
+              mountPath: /var/run/obsr/proxy-control
+              readOnly: true
+            {{- range $i, $credential := $proxy.credentials }}
+            - name: repo-credential-{{ $i }}
+              mountPath: {{ printf "/var/run/obsr/proxy-credentials/%s" $credential.name | quote }}
+              readOnly: true
+            {{- end }}
+            {{- end }}
           {{- with $proxy.resources }}
           resources:
             {{- toYaml . | nindent 12 }}
@@ -88,6 +120,31 @@ spec:
           configMap:
             name: {{ include "obsr.configName" $context }}
         {{- include "obsr.serviceRunner.tlsVolume" $proxy.tlsSecret | nindent 8 }}
+        {{- if $layer }}
+        - name: proxy-control
+          secret:
+            secretName: {{ $proxy.controlSecret | quote }}
+            defaultMode: 288 # 0440
+            items:
+              - key: token
+                path: token
+        {{- range $i, $credential := $proxy.credentials }}
+        - name: repo-credential-{{ $i }}
+          secret:
+            secretName: {{ $credential.name | quote }}
+            defaultMode: 288 # 0440
+            items:
+              - key: username
+                path: username
+              - key: password
+                path: password
+        {{- end }}
+        {{- end }}
 ---
 {{ include "obsr.serviceRunner.service" (dict "root" . "context" $context "clusterIP" $proxy.clusterIP "port" 8444) }}
+{{- if $layer }}
+---
+{{ include "obsr.serviceRunner.service" (dict "root" . "context" (dict "root" . "component" "service-runner-proxy-control")
+    "selectorContext" $context "port" 8445) }}
+{{- end }}
 {{- end }}

@@ -577,6 +577,31 @@
             }
           }
         },
+        "layerSync": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled", "image", "allowedOrigins", "pollInterval", "maxAttempts", "retryDelay", "limits"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "image": { "$ref": "#/$defs/optionalPinnedImage" },
+            "allowedOrigins": { "$ref": "#/$defs/httpsOrigins" },
+            "pollInterval": { "$ref": "#/$defs/runnerDuration" },
+            "maxAttempts": { "const": 3 },
+            "retryDelay": { "$ref": "#/$defs/runnerDuration" },
+            "limits": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["maxFiles", "maxTotalBytes", "maxFileBytes"],
+              "properties": {
+                "maxFiles": { "type": "integer", "minimum": 1, "maximum": 100000 },
+                "maxTotalBytes": { "type": "integer", "minimum": 1, "maximum": 536870912 },
+                "maxFileBytes": { "type": "integer", "minimum": 1, "maximum": 536870912 }
+              }
+            }
+          },
+          "if": { "properties": { "enabled": { "const": true } } },
+          "then": { "properties": { "image": { "minLength": 1 } } }
+        },
         "controllerEgress": { "type": "array", "items": { "type": "object" } },
         "proxy": {
           "type": "object",
@@ -587,14 +612,34 @@
             "resources": { "type": "object" },
             "clusterIP": { "$ref": "#/$defs/optionalIpv4" },
             "tlsSecret": { "$ref": "#/$defs/optionalReference" },
-            "allowedOrigins": {
+            "allowedOrigins": { "$ref": "#/$defs/httpsOrigins" },
+            "controlSecret": { "$ref": "#/$defs/optionalReference" },
+            "credentials": {
               "type": "array",
               "maxItems": 64,
-              "uniqueItems": true,
               "items": {
-                "type": "string",
-                "pattern": "^https://([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?(:[1-9][0-9]{0,4})?/?$",
-                "maxLength": 268
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["name", "origin", "pathPrefix"],
+                "properties": {
+                  "name": { "$ref": "#/$defs/dnsSubdomain" },
+                  "origin": { "$ref": "#/$defs/httpsOrigin" },
+                  "pathPrefix": { "type": "string", "pattern": "^/[A-Za-z0-9_.%~/-]*$", "maxLength": 2048 }
+                }
+              }
+            },
+            "privateOrigins": {
+              "type": "array",
+              "maxItems": 64,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["origin", "cidrs", "caBundle"],
+                "properties": {
+                  "origin": { "$ref": "#/$defs/httpsOrigin" },
+                  "cidrs": { "type": "array", "minItems": 1, "maxItems": 64, "uniqueItems": true, "items": { "$ref": "#/$defs/ipv4Cidr" } },
+                  "caBundle": { "$ref": "#/$defs/runnerCaBundle" }
+                }
               }
             },
             "dns": {
@@ -610,10 +655,7 @@
             "protectedCIDRs": {
               "type": "array",
               "uniqueItems": true,
-              "items": {
-                "type": "string",
-                "pattern": "^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])/(3[0-2]|[12]?[0-9])$"
-              }
+              "items": { "$ref": "#/$defs/ipv4Cidr" }
             }
           },
           "if": { "properties": { "enabled": { "const": true } } },
@@ -621,7 +663,6 @@
             "properties": {
               "clusterIP": { "minLength": 1 },
               "tlsSecret": { "minLength": 1 },
-              "allowedOrigins": { "minItems": 1 },
               "protectedCIDRs": { "minItems": 1 },
               "dns": {
                 "properties": {
@@ -652,7 +693,7 @@
             "properties": {
               "clusterIP": { "minLength": 1 },
               "tlsSecret": { "minLength": 1 },
-              "caBundle": { "pattern": "^\\s*(-----BEGIN CERTIFICATE-----\\r?\\n[A-Za-z0-9+/=\\r\\n]+-----END CERTIFICATE-----\\s*)+$" }
+              "caBundle": { "$ref": "#/$defs/runnerCaBundle" }
             }
           }
         }
@@ -660,6 +701,18 @@
     }
   },
   "$defs": {
+    "runnerDuration": { "type": "string", "pattern": "^[1-9][0-9]{0,8}(ms|s|m|h|d)$" },
+    "runnerCaBundle": { "type": "string", "pattern": "^\\s*(-----BEGIN CERTIFICATE-----\\r?\\n[A-Za-z0-9+/=\\r\\n]+-----END CERTIFICATE-----\\s*)+$" },
+    "httpsOrigins": { "type": "array", "maxItems": 64, "uniqueItems": true, "items": { "$ref": "#/$defs/httpsOrigin" } },
+    "httpsOrigin": {
+      "type": "string",
+      "pattern": "^https://([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?(:[1-9][0-9]{0,4})?/?$",
+      "maxLength": 268
+    },
+    "ipv4Cidr": {
+      "type": "string",
+      "pattern": "^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])/(3[0-2]|[12]?[0-9])$"
+    },
     "optionalIpv4": {
       "type": "string",
       "pattern": "^(((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9]))?$",

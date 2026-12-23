@@ -288,7 +288,65 @@ by `transfer.caBundle`. Configure the exact approved HTTPS origins, the trusted
 DNS Service IP and DNS Pod selector, and all protected IPv4 CIDRs in
 `proxy.protectedCIDRs`. Verify that no other policies widen sandbox or proxy
 egress. The proxy can reach only DNS and public IPv4 addresses at the
-configured HTTPS ports. No other source service can use the proxy.
+configured HTTPS ports when Layer sync is disabled. No other source service
+can use the proxy.
+
+### Layer Git synchronization
+
+Layer synchronization runs in a separate sandbox slot and is off by default.
+Enable both `serviceRunner.layerSync.enabled` and `serviceRunner.proxy.enabled`.
+Pin `serviceRunner.layerSync.image` to a `source-services` image digest that
+includes `obsr-layer-fetch`. Set `layerSync.allowedOrigins` to the exact HTTPS
+origins permitted for anonymous Git fetches. These are independent of
+`proxy.allowedOrigins` for `download_files`. To run only Layer sync, leave
+`proxy.allowedOrigins` and `sandbox.downloadImage` empty. `layerSync.pollInterval`
+and `retryDelay` configure scheduling, with three attempts per queued sync.
+Set `layerSync.limits` to cap the file count, total bytes, and individual file
+size. Budget 3 GiB of controller scratch for the two independent slots.
+
+- The sandbox uses the proxy **data** Service (`<release>-service-runner-proxy`
+  on TCP 8444) through its fixed IPv4 hosts entry, not DNS. The controller
+  resolves the separate **control** Service
+  (`<release>-service-runner-proxy-control` on TCP 8445) via cluster DNS.
+  Neither Service is exposed outside the cluster. Both forward to the same
+  proxy Pod. Verify that the CNI applies selectors after Service translation
+  and that only the controller can reach 8445. With chart-wide egress
+  isolation, keep DNS in the controller's `controllerEgress`.
+- The two HTTPS ports use the same `proxy.tlsSecret`. Include both rendered
+  Service hostnames (in the proxy and control URLs, typically
+  `<service>.<release-namespace>.svc`) as DNS SANs. The certificate must chain
+  to `transfer.caBundle`. Provision `proxy.controlSecret` in the release
+  namespace with a `token` key containing a high-entropy URL-safe bearer token
+  (for example, generated with `openssl rand -hex 32`). The chart mounts only
+  that key, only in the controller and proxy. Do not put the token in Helm
+  values. The proxy replaces its Pod rather than overlapping instances; an
+  in-flight transfer can retry after proxy restart.
+- For authenticated Git, create a `kubernetes.io/basic-auth` Secret in the
+  release namespace with `username` and `password` keys. List its Secret
+  `name`, exact HTTPS `origin`, and repository `pathPrefix` in
+  `proxy.credentials`. The prefix matches on path segments, not a partial
+  segment; choose the smallest repository scope. The database's credential
+  reference must use the same name and may not widen the proxy scope.
+  Only the proxy mounts the Secret and injects the upstream credential.
+  Use a read-only credential; mounted credential updates apply to new sessions.
+- For private Git, separately list the exact `origin`, specific IPv4 `cidrs`,
+  and the upstream public `caBundle` (PEM) in `proxy.privateOrigins`. This
+  makes those CIDRs reachable only on that origin's TCP port. It is not an
+  authorization grant: the origin also needs (as applicable) an anonymous
+  origin allowlist entry or a scoped credential. Include every protected Pod,
+  Service, node, control-plane, metadata, and other sensitive range in
+  `proxy.protectedCIDRs`; an overlap with any private origin is rejected.
+  Job egress remains restricted to transfer and proxy data Services. Because
+  Layer fetch sessions can authorize exact public origins on nonstandard
+  ports, the proxy's public IPv4 rule uses the TCP port range `1–65535`,
+  excluding protected, special-use, and private-origin CIDRs. The proxy
+  enforces session and origin authorization independently. Verify that the
+  CNI supports NetworkPolicy `endPort` and that no additive policy widens
+  this egress.
+- The same fail-closed Job and Pod admission policies enforce the fixed
+  `layer-sync` template only when enabled. The fetcher gets its scoped
+  session over the one-shot input transfer; no repository credentials,
+  bearer token, or transfer tickets are mounted in the fetcher.
 
 Drain sandbox Jobs before disabling or uninstalling the runner. The chart
 keeps the namespace, default-deny policy and admission policies/bindings

@@ -9,11 +9,18 @@ use obsr_db::lease::Claim;
 use obsr_db::pool::Db;
 use obsr_db::source::projects::{PgProjects, ProjectRepository};
 use obsr_db::source::revisions::{PgSources, RevisionSelector, SourceRepository};
+use obsr_db::source::scm::{
+    self,
+    queue::{self, PgScmQueue, ScmClaim, ScmError},
+};
 use obsr_db::source::services::{self, AttemptIdentity, CheckedAttempt, RunSelector, RunState};
 use obsr_db::storage::{PgStorageShards, ShardKind as DbShardKind, StorageShardRepository};
 use obsr_db::tasks::{PgTaskQueue, Task, TaskError};
+use obsr_db::yocto::projects as yocto_projects;
+use obsr_model::scm::CommitSha;
 use obsr_model::service::ServiceRunId;
 use obsr_model::types::{Attempt, FileName, ProjectName};
+use obsr_model::yocto::YoctoRole;
 use obsr_storage_client::v1::services::{
     ServiceAttempt, ServiceFinishOutcome, ServiceFinishRequest, ServiceManifest, ServiceOutputFile,
 };
@@ -142,12 +149,110 @@ impl Storage {
         })
     }
 
+    pub(crate) fn scm_queue(&self) -> PgScmQueue {
+        PgScmQueue::new(&self.0.db)
+    }
+
+    pub(crate) async fn claim_layer(
+        &self,
+        queue: &PgScmQueue,
+    ) -> Result<Option<ScmClaim>, ScmError> {
+        Ok(queue.claim(1, LEASE, &self.0.owner).await?.pop())
+    }
+
+    pub(crate) async fn renew_layer(
+        &self,
+        queue: &PgScmQueue,
+        claim: &ScmClaim,
+    ) -> Result<(), ScmError> {
+        queue.renew(claim, LEASE).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn layer_source(
+        &self,
+        claim: &ScmClaim,
+    ) -> Result<LayerSource, LayerSourceError> {
+        use LayerSourceError::{LeaseLost, Rejected, Unavailable};
+
+        if claim.item.package_id.is_some() {
+            return Err(Rejected);
+        }
+        let mut conn = self.0.db.pool().acquire().await.map_err(|_| Unavailable)?;
+        let active = queue::find_claim(&mut conn, claim.id, claim.attempt, &self.0.owner)
+            .await
+            .map_err(LayerSourceError::from_scm)?;
+        if active.claim.item != claim.item {
+            return Err(LeaseLost);
+        }
+        let project = claim.item.project_id;
+        if !yocto_projects::by_project(&mut conn, project)
+            .await
+            .map_err(|_| Unavailable)?
+            .is_some_and(|row| matches!(row.role, YoctoRole::Layer | YoctoRole::Bitbake))
+        {
+            return Err(Rejected);
+        }
+        let source = scm::find_source(&mut conn, project, None)
+            .await
+            .map_err(LayerSourceError::from_scm)?
+            .filter(|source| source.id == claim.id && source.url == claim.item.url)
+            .ok_or(LeaseLost)?;
+        Ok(LayerSource {
+            shard: ShardId(active.src_shard_id),
+            current: source.current_commit,
+        })
+    }
+
+    pub(crate) async fn finish_unchanged(
+        &self,
+        claim: &ScmClaim,
+        commit: &CommitSha,
+    ) -> Result<(), LayerSourceError> {
+        use LayerSourceError::Unavailable;
+
+        let mut tx = self.0.db.pool().begin().await.map_err(|_| Unavailable)?;
+        PgProjects
+            .lock(&mut tx, claim.item.project_id)
+            .await
+            .map_err(|_| Unavailable)?;
+        queue::finish(&mut tx, claim, commit)
+            .await
+            .map_err(LayerSourceError::from_scm)?;
+        tx.commit().await.map_err(|_| Unavailable)
+    }
+
+    pub(crate) fn runner(&self) -> &RunnerClient {
+        &self.0.client
+    }
+
     fn identity(&self, attempt: ServiceAttempt) -> AttemptIdentity<'_> {
         AttemptIdentity {
             run_id: attempt.run_id,
             task_id: attempt.task_id,
             attempt: obsr_db::lease::Attempt::new(attempt.attempt.get().cast_signed()),
             owner: &self.0.owner,
+        }
+    }
+}
+
+pub(crate) struct LayerSource {
+    pub(crate) shard: ShardId,
+    pub(crate) current: Option<CommitSha>,
+}
+
+pub(crate) enum LayerSourceError {
+    LeaseLost,
+    Rejected,
+    Unavailable,
+}
+
+impl LayerSourceError {
+    fn from_scm(error: ScmError) -> Self {
+        match error {
+            ScmError::LeaseLost(_) => Self::LeaseLost,
+            ScmError::CommitMismatch => Self::Rejected,
+            _ => Self::Unavailable,
         }
     }
 }
