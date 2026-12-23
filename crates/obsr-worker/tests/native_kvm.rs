@@ -460,7 +460,7 @@ fn cancellation_reaps_qemu_without_artifacts() -> Result<()> {
     stopped.expect(Outcome::Canceled)?;
     let sample = stopped.final_build_sample()?;
     ensure!(
-        sample.oom_events == Some(0),
+        sample.oom_events == Some(0) && sample.oom_kills == Some(0),
         "cancel was not an OOM: {sample:?}"
     );
     Ok(())
@@ -486,7 +486,8 @@ fn cgroup_oom_reaps_qemu_and_reports_failure_without_artifacts() -> Result<()> {
     let sample = attempt.final_build_sample()?;
     ensure!(
         failed.report.observations.last() == Some(sample)
-            && sample.oom_events.is_some_and(|events| events > 0),
+            && sample.oom_events.is_some_and(|events| events > 0)
+            && sample.oom_kills.is_some_and(|kills| kills > 0),
         "memory pressure was not recorded in the build cgroup: {sample:?}"
     );
     Ok(())

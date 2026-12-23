@@ -250,13 +250,17 @@ fn cgroup_number(cgroup: &str, key: &str) -> Option<u64> {
 }
 
 fn cgroup_field(cgroup: &str, file: &str, field: &str) -> Option<u64> {
-    fs::read_to_string(Path::new(cgroup).join(file))
-        .ok()?
-        .lines()
-        .find_map(|line| {
-            let (key, value) = line.split_once(' ')?;
-            (key == field).then(|| value.trim().parse().ok()).flatten()
-        })
+    counter(
+        &fs::read_to_string(Path::new(cgroup).join(file)).ok()?,
+        field,
+    )
+}
+
+fn counter(contents: &str, field: &str) -> Option<u64> {
+    contents.lines().find_map(|line| {
+        let (key, value) = line.split_once(' ')?;
+        (key == field).then(|| value.trim().parse().ok()).flatten()
+    })
 }
 
 fn cgroup_pressure(cgroup: &Path, file: &str) -> Option<Pressure> {
@@ -289,6 +293,7 @@ pub(super) fn sample(
             .checked_mul(stat.f_frsize)
     });
     let path = Path::new(cgroup);
+    let memory_events = fs::read_to_string(path.join("memory.events")).ok();
     let psi = PressureStall {
         cpu: cgroup_pressure(path, "cpu.pressure"),
         memory: cgroup_pressure(path, "memory.pressure"),
@@ -299,8 +304,13 @@ pub(super) fn sample(
         memory_working_set_bytes: cgroup_number(cgroup, "memory.current")
             .zip(cgroup_field(cgroup, "memory.stat", "inactive_file"))
             .map(|(current, inactive)| current.saturating_sub(inactive)),
-        // The dedicated cgroup starts at zero. The wire field counts OOM events, not kills.
-        oom_events: cgroup_field(cgroup, "memory.events", "oom"),
+        // The dedicated cgroup starts at zero, so these counters are run-local.
+        oom_events: memory_events
+            .as_deref()
+            .and_then(|text| counter(text, "oom")),
+        oom_kills: memory_events
+            .as_deref()
+            .and_then(|text| counter(text, "oom_kill")),
         cpu_usage_usec: cgroup_field(cgroup, "cpu.stat", "usage_usec"),
         psi: (psi.cpu.is_some() || psi.memory.is_some() || psi.io.is_some()).then_some(psi),
         root_used_peak_bytes: root_usage,
@@ -390,7 +400,7 @@ mod tests {
         let path = cgroup.path().to_str().context("non-UTF-8 cgroup path")?;
         let observed = sample(path, cgroup.path(), Instant::now(), None, SampleKind::Final);
         assert_eq!(observed.oom_events, Some(3));
-        assert_eq!(cgroup_field(path, "memory.events", "oom_kill"), Some(0));
+        assert_eq!(observed.oom_kills, Some(0));
         Ok(())
     }
 
@@ -404,7 +414,11 @@ mod tests {
         let path = cgroup.path().to_str().context("non-UTF-8 cgroup path")?;
         let observed = sample(path, cgroup.path(), Instant::now(), None, SampleKind::Final);
         assert_eq!(observed.oom_events, Some(4));
-        assert_eq!(cgroup_field(path, "memory.events", "oom_kill"), Some(2));
+        assert_eq!(observed.oom_kills, Some(2));
+        fs::write(cgroup.path().join("memory.events"), "oom 4\n")?;
+        let observed = sample(path, cgroup.path(), Instant::now(), None, SampleKind::Final);
+        assert_eq!(observed.oom_events, Some(4));
+        assert_eq!(observed.oom_kills, None);
         Ok(())
     }
 
