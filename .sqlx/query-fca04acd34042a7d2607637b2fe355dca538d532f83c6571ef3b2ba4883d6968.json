@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT FROM projects WHERE id IN (\n             SELECT project_id FROM packages\n             WHERE devel_package_id = ANY($1) AND id <> devel_package_id\n         ) ORDER BY id FOR SHARE",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8Array"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "fca04acd34042a7d2607637b2fe355dca538d532f83c6571ef3b2ba4883d6968"
+}

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "WITH changed AS (\n             UPDATE packages SET devel_package_id = NULL, updated_at = now()\n             WHERE devel_package_id = $1 AND id <> $1\n             RETURNING id, project_id, name, deleted_at\n           ) SELECT j.name AS project, p.name AS \"package!\" FROM changed p\n             JOIN projects j ON j.id = p.project_id\n             WHERE p.deleted_at IS NULL AND j.deleted_at IS NULL ORDER BY p.id",
+  "query": "WITH changed AS (\n             UPDATE packages SET devel_package_id = NULL, updated_at = now()\n             WHERE devel_package_id = ANY($1) AND id <> devel_package_id\n             RETURNING id, project_id, name, deleted_at\n           ) SELECT j.name AS project, p.name AS \"package!\" FROM changed p\n             JOIN projects j ON j.id = p.project_id\n             WHERE p.deleted_at IS NULL AND j.deleted_at IS NULL ORDER BY p.id",
   "describe": {
     "columns": [
       {
@@ -28,7 +28,7 @@
     ],
     "parameters": {
       "Left": [
-        "Int8"
+        "Int8Array"
       ]
     },
     "nullable": [
@@ -36,5 +36,5 @@
       false
     ]
   },
-  "hash": "a312ab8a88a337d8d32285c2a849b6bd41edac2f66c2e7c2404cf02d02f76e64"
+  "hash": "18b86814f0588a9b525517c04c1583cb88598bb0f301ac276ce86c673fb27704"
 }

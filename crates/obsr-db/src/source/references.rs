@@ -125,19 +125,29 @@ async fn lock_package(tx: &mut PgTransaction<'_>, id: i64) -> Result<(), Package
         return Err(PackageError::RequiresReadCommitted);
     }
     lock_package_target(tx, id).await?;
+    lock_devel_referrers(tx, &[id]).await?;
+    Ok(())
+}
+
+/// Locks candidate owners after their development targets have been locked FOR UPDATE.
+pub(crate) async fn lock_devel_referrers(
+    tx: &mut PgTransaction<'_>,
+    targets: &[i64],
+) -> Result<(), sqlx::Error> {
     sqlx::query!(
         "SELECT FROM projects WHERE id IN (
-             SELECT project_id FROM packages WHERE devel_package_id = $1 AND id <> $1
+             SELECT project_id FROM packages
+             WHERE devel_package_id = ANY($1) AND id <> devel_package_id
          ) ORDER BY id FOR SHARE",
-        id
+        targets
     )
     .execute(&mut **tx)
     .await?;
     // A single-package restore also takes a shared parent lock.
     sqlx::query!(
-        "SELECT FROM packages WHERE devel_package_id = $1 AND id <> $1
+        "SELECT FROM packages WHERE devel_package_id = ANY($1) AND id <> devel_package_id
          ORDER BY id FOR NO KEY UPDATE",
-        id
+        targets
     )
     .execute(&mut **tx)
     .await?;
@@ -251,28 +261,35 @@ pub(super) async fn detach_devel_referrers(
     id: i64,
 ) -> Result<Vec<PackageRef>, PackageError> {
     lock_package(tx, id).await?;
-    let rows = sqlx::query_as!(
+    Ok(package_refs(clear_devel_referrers(tx, &[id]).await?)?)
+}
+
+/// Clears references from locked owners, returning only live owners in package ID order.
+pub(crate) async fn clear_devel_referrers(
+    tx: &mut PgTransaction<'_>,
+    targets: &[i64],
+) -> Result<Vec<PackageRow>, sqlx::Error> {
+    sqlx::query_as!(
         PackageRow,
         r#"WITH changed AS (
              UPDATE packages SET devel_package_id = NULL, updated_at = now()
-             WHERE devel_package_id = $1 AND id <> $1
+             WHERE devel_package_id = ANY($1) AND id <> devel_package_id
              RETURNING id, project_id, name, deleted_at
            ) SELECT j.name AS project, p.name AS "package!" FROM changed p
              JOIN projects j ON j.id = p.project_id
              WHERE p.deleted_at IS NULL AND j.deleted_at IS NULL ORDER BY p.id"#,
-        id
+        targets
     )
     .fetch_all(&mut **tx)
-    .await?;
-    Ok(package_refs(rows)?)
+    .await
 }
 
-struct PackageRow {
+pub(crate) struct PackageRow {
     project: String,
     package: String,
 }
 
-fn package_refs(rows: Vec<PackageRow>) -> Result<Vec<PackageRef>, NameError> {
+pub(crate) fn package_refs(rows: Vec<PackageRow>) -> Result<Vec<PackageRef>, NameError> {
     rows.into_iter()
         .map(|row| {
             Ok(PackageRef {

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT FROM packages WHERE devel_package_id = ANY($1) AND id <> devel_package_id\n         ORDER BY id FOR NO KEY UPDATE",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8Array"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "50304cbc3eb196757bf04e24828e93e838600dc851d3460dba12422ba237fe77"
+}
