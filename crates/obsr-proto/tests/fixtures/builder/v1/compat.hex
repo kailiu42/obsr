@@ -17,3 +17,15 @@
 # Future minor: File with wide seq, ID and offset
 00 00 00 26 08 01 10 11 1a 05 72 75 6e 2d 31 20 82 80 80 80 10 a2 01 12 08 83 80 80 80 10 10 84
 80 80 80 10 1a 04 66 69 6c 65
+
+# Legacy Sample: oom_events only
+00 00 00 10 08 01 1a 05 72 75 6e 2d 31 20 05 8a 01 02 18 05
+
+# Sample: oom_events with explicit zero oom_kills
+00 00 00 12 08 01 1a 05 72 75 6e 2d 31 20 06 8a 01 04 18 05 58 00
+
+# Sample: oom_kills only
+00 00 00 10 08 01 1a 05 72 75 6e 2d 31 20 07 8a 01 02 58 02
+
+# Sample: different oom_events and oom_kills counts
+00 00 00 12 08 01 1a 05 72 75 6e 2d 31 20 08 8a 01 04 18 05 58 02

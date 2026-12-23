@@ -346,6 +346,19 @@ fn older_and_newer_minors_preserve_known_fields() {
     assert_eq!(file.id, WIDE + 2);
     assert_eq!(file.offset, WIDE + 3);
     assert_eq!(file.data.as_slice(), b"file");
+    for (seq, counts) in [
+        (5, (Some(5), None)),
+        (6, (Some(5), Some(0))),
+        (7, (None, Some(2))),
+        (8, (Some(5), Some(2))),
+    ] {
+        let sample = body!(frames.next(RUN_ID, seq, 0, true), Sample);
+        assert_eq!(
+            (sample.oom_events, sample.oom_kills),
+            counts,
+            "sequence {seq}"
+        );
+    }
     frames.end();
 }
 

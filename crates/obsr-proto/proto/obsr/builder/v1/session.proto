@@ -150,6 +150,8 @@ message Sample {
   optional uint64 elapsed_millis = 8;
   SampleKind kind = 9;
   optional Phase phase = 10;
+  // Delta of the memory.events oom_kill counter since the run started.
+  optional uint64 oom_kills = 11;
 }
 
 // Guest liveness on the control stream, independent of data progress or lease.
