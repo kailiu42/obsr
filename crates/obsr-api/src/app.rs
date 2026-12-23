@@ -9,7 +9,7 @@ use axum::{
     routing::get,
 };
 use ipnet::IpNet;
-use obsr_backend::source::SourceService;
+use obsr_backend::source::{BackendSourceService, SourceService};
 use obsr_config::components::{ApiConfig, OwnerSearchLimits};
 use obsr_db::{
     auth::trigger_tokens::{PgTriggerTokens, TriggerTokenRepository},
@@ -76,6 +76,7 @@ pub(crate) struct AppState {
     pub(crate) worker_components: Option<Arc<obsr_backend::Backend>>,
     pub(crate) repository_uploads: Option<Arc<dyn RepositoryUploads>>,
     pub(crate) signing_keys: Option<Arc<dyn ProjectKeys>>,
+    pub(crate) layers: Option<Arc<BackendSourceService>>,
     pub(crate) buildinfo: Option<Arc<dyn BuildInfoReads>>,
     pub(crate) sse: Sse,
     pub(crate) source_service_wakeups: Option<Arc<ServiceWakeups>>,
@@ -154,6 +155,7 @@ impl Api {
             worker_components: None,
             repository_uploads: None,
             signing_keys: None,
+            layers: None,
             buildinfo: None,
             sse: Sse::new(SseOptions::default(), build_shutdown.clone()),
             source_service_wakeups: None,
@@ -205,6 +207,13 @@ impl Api {
     #[must_use]
     pub fn with_source_service_wakeups(mut self, db: &Db) -> Self {
         self.0.source_service_wakeups = Some(Arc::new(ServiceWakeups::new(db.clone())));
+        self
+    }
+
+    /// Enables Layer snapshot browsing through the source storage backend.
+    #[must_use]
+    pub fn with_layers(mut self, source: Arc<BackendSourceService>) -> Self {
+        self.0.layers = Some(source);
         self
     }
 

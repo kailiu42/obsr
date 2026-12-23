@@ -1,8 +1,11 @@
 //! Shared OBS source responses and metadata operations.
 
 mod error;
+pub(crate) mod layers;
 pub(crate) mod meta;
+pub(crate) mod scm;
 pub(crate) mod services;
+pub(crate) mod yocto;
 
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};

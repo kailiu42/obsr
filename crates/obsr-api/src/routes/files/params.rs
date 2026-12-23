@@ -13,11 +13,11 @@ use serde::{Deserialize, Deserializer, de};
 
 use crate::{auth::Principal, error::ApiError, source::invalid};
 
-use super::{file_name, parse_xml, validation_failed, xml_input};
+use super::{SourceRead, file_name, parse_xml, validation_failed, xml_input};
 
 #[derive(Deserialize)]
 pub(super) struct SourceQuery {
-    pub(super) rev: Option<RevSpec>,
+    pub(super) rev: Option<String>,
     linkrev: Option<LinkRev>,
     #[serde(default, deserialize_with = "binary_flag")]
     expand: Option<bool>,
@@ -46,19 +46,33 @@ pub(super) struct SourceQuery {
 
 impl SourceQuery {
     pub(super) fn parse(uri: &Uri) -> Result<Self, ApiError> {
+        let query = Self::parse_file_read(uri)?;
+        if query
+            .revision()
+            .is_some_and(|rev| rev.parse::<RevSpec>().is_err())
+        {
+            return Err(invalid("query"));
+        }
+        Ok(query)
+    }
+
+    pub(super) fn parse_file_read(uri: &Uri) -> Result<Self, ApiError> {
         Query::<Self>::try_from_uri(uri)
             .map(|Query(query)| query)
             .map_err(|_| invalid("query"))
     }
 
-    pub(super) fn read(self) -> ReadOptions {
+    pub(super) fn read(self) -> SourceRead {
         let deferred = self.deferred();
-        ReadOptions {
+        SourceRead {
             rev: self.rev,
-            expand: self.expand.unwrap_or_default(),
-            linkrev: self.linkrev,
-            meta: self.meta.unwrap_or_default(),
-            deferred,
+            options: ReadOptions {
+                expand: self.expand.unwrap_or_default(),
+                linkrev: self.linkrev,
+                meta: self.meta.unwrap_or_default(),
+                deferred,
+                ..ReadOptions::default()
+            },
         }
     }
 
@@ -79,7 +93,7 @@ impl SourceQuery {
     }
 
     pub(super) fn revision(&self) -> Option<&str> {
-        self.rev.as_ref().map(RevSpec::as_str)
+        self.rev.as_deref()
     }
 
     pub(super) fn commit_target(&self) -> Result<CommitTarget, ApiError> {
@@ -102,7 +116,7 @@ impl SourceQuery {
 }
 
 pub(crate) fn read_options(uri: &Uri) -> Result<ReadOptions, ApiError> {
-    SourceQuery::parse(uri).map(SourceQuery::read)
+    SourceQuery::parse_file_read(uri)?.read().standard()
 }
 
 pub(crate) fn binary_flag<'de, D: Deserializer<'de>>(

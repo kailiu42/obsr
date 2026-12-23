@@ -1,12 +1,11 @@
 use obsr_db::source::{
     meta::{FlagSpec, GroupSpec, PersonSpec, RepositoryPathKind, RepositorySpec},
-    packages::PackageMetaSpec,
     projects::{LinkRevisionMode, ProjectMetaSpec},
 };
 use obsr_model::{
     types::{
         Arch, BlockMode, FlagKind, FlagState, GroupTitle, LinkedBuildMode, LocalRole, Login,
-        PackageName, ProjectKind, ProjectName, Prp, RebuildMode, RepoName,
+        ProjectKind, ProjectName, Prp, RebuildMode, RepoName,
     },
     xml::{
         self,
@@ -29,17 +28,6 @@ struct Project<'a> {
 }
 
 #[derive(Serialize)]
-#[serde(rename = "package")]
-struct Package<'a> {
-    #[serde(rename = "@name")]
-    name: &'a PackageName,
-    #[serde(rename = "@project")]
-    project: &'a ProjectName,
-    #[serde(rename = "$value")]
-    children: Vec<Element<'a>>,
-}
-
-#[derive(Serialize)]
 #[serde(rename_all = "lowercase")]
 enum Element<'a> {
     Title(&'a str),
@@ -51,12 +39,10 @@ enum Element<'a> {
         vrevmode: Option<VRevMode>,
     },
     Url(&'a str),
-    ReleaseName(&'a str),
+    ScmSync(&'a str),
     Devel {
         #[serde(rename = "@project")]
         project: &'a ProjectName,
-        #[serde(rename = "@package", skip_serializing_if = "Option::is_none")]
-        package: Option<&'a PackageName>,
     },
     Person {
         #[serde(rename = "@userid")]
@@ -79,7 +65,6 @@ enum Element<'a> {
     SourceAccess(FlagSet<'a>),
     Access(FlagSet<'a>),
     Repository(Repository<'a>),
-    BcntSyncTag(&'a str),
 }
 
 #[derive(Serialize)]
@@ -157,10 +142,17 @@ pub(crate) fn project(name: &ProjectName, spec: &ProjectMetaSpec) -> Result<Stri
         },
     }));
     children.extend(present(fields.url.as_deref()).map(Element::Url));
-    children.extend(fields.devel_project.as_ref().map(|project| Element::Devel {
-        project,
-        package: None,
-    }));
+    children.extend(
+        fields
+            .devel_project
+            .as_ref()
+            .map(|project| Element::Devel { project }),
+    );
+    children.extend(
+        spec.scmsync
+            .as_ref()
+            .map(|url| Element::ScmSync(url.as_str())),
+    );
     let meta = &spec.children;
     assignments(&mut children, &meta.people, &meta.groups, &meta.flags);
 
@@ -182,36 +174,7 @@ pub(crate) fn project(name: &ProjectName, spec: &ProjectMetaSpec) -> Result<Stri
     .map_err(ApiError::internal)
 }
 
-/// Render the canonical package metadata document.
-pub(crate) fn package(
-    project: &ProjectName,
-    name: &PackageName,
-    spec: &PackageMetaSpec,
-) -> Result<String, ApiError> {
-    let fields = &spec.fields;
-    let mut children = vec![
-        Element::Title(&fields.title),
-        Element::Description(&fields.description),
-    ];
-    children.extend(fields.releasename.as_deref().map(Element::ReleaseName));
-    children.extend(fields.devel_package.as_ref().map(|target| Element::Devel {
-        project: &target.project,
-        package: Some(&target.package),
-    }));
-    let meta = &spec.children;
-    assignments(&mut children, &meta.people, &meta.groups, &meta.flags);
-    children.extend(present(fields.url.as_deref()).map(Element::Url));
-    children.extend(present(fields.bcntsynctag.as_deref()).map(Element::BcntSyncTag));
-
-    xml::to_string(&Package {
-        name,
-        project,
-        children,
-    })
-    .map_err(ApiError::internal)
-}
-
-pub(super) fn present(value: Option<&str>) -> Option<&str> {
+fn present(value: Option<&str>) -> Option<&str> {
     value.filter(|text| !text.trim().is_empty())
 }
 

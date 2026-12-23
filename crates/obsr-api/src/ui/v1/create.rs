@@ -5,6 +5,7 @@ use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
 };
+use obsr_backend::source::render_package_meta;
 use obsr_db::source::{
     meta::{RepositoryPathKind, RepositoryPathSpec, RepositorySpec},
     packages::{PackageFields, PackageMetaSpec},
@@ -186,7 +187,7 @@ async fn put_project_repositories(
     responses(
         (status = 201, description = "Package created", body = PackageDetail),
         (status = 400, description = "Invalid package metadata", body = Problem<'_>, content_type = "application/problem+json"),
-        (status = 403, description = "Package creation is not permitted", body = Problem<'_>, content_type = "application/problem+json"),
+        (status = 403, description = "Package creation is not permitted, including in SCM-managed projects", body = Problem<'_>, content_type = "application/problem+json"),
         (status = 409, description = "The package already exists", body = Problem<'_>, content_type = "application/problem+json")
     )
 )]
@@ -210,7 +211,7 @@ async fn create_package(
         },
         ..Default::default()
     };
-    let body = render::package(&project, &name, &spec)?;
+    let body = render_package_meta(&project, &name, &spec).map_err(crate::error::ApiError::from)?;
     meta::write_package_meta(
         &state,
         &principal,

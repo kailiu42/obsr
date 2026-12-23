@@ -25,9 +25,9 @@ use obsr_backend::source::{
 use obsr_db::source::project_services::NewProjectService;
 use obsr_db::source::revisions::{PgSources, SourceRepository};
 use obsr_model::service::{MAX_SERVICE_BYTES, ServiceMark};
-use obsr_model::types::{FileName, Md5, PackageName, ProjectName, Rev, SrcMd5};
+use obsr_model::types::{FileName, Md5, PackageName, ProjectName, Rev, RevSpec, SrcMd5};
 use obsr_model::xml::{
-    Directory,
+    Directory, RevisionList,
     directory::{DirectoryItem, DirectorySource},
 };
 
@@ -36,7 +36,7 @@ use crate::{
     auth::Principal,
     authz::{Authorized, Denial, LockMode, ModifyPackage, ModifyProject, Subject},
     error::ApiError,
-    source::{api_ok, backend_ok, invalid, meta, services, unsupported},
+    source::{api_ok, backend_ok, invalid, layers, meta, scm, services, unsupported},
     xml,
 };
 
@@ -70,7 +70,7 @@ async fn package(
     let (project, package) = names(project, package)?;
     authorize_read(&state, &subject, &project, &package).await?;
 
-    let query = SourceQuery::parse(&uri)?;
+    let query = SourceQuery::parse_file_read(&uri)?;
     for (present, option) in [
         (query.deleted.is_some(), "deleted"),
         (query.emptylink.is_some(), "emptylink"),
@@ -85,7 +85,7 @@ async fn package(
         &subject,
         &project,
         &package,
-        &query.read(),
+        query.read(),
         passthrough_error,
     )
     .await?;
@@ -99,15 +99,28 @@ pub(crate) async fn read_directory(
     subject: &Subject,
     project: &ProjectName,
     package: &PackageName,
-    options: &ReadOptions,
+    selection: SourceRead,
     map_error: impl FnOnce(SourceServiceError) -> ApiError,
 ) -> Result<Directory, ApiError> {
+    if let Some(flat) = layers::FlatPackage::select(
+        state,
+        subject,
+        project,
+        package,
+        selection.rev.as_deref(),
+        &selection.options,
+    )
+    .await?
+    {
+        return flat.directory(state, project, package).await;
+    }
+    let options = selection.standard()?;
     let mut directory = state
         .sources
-        .list_files(project, package, options)
+        .list_files(project, package, &options)
         .await
         .map_err(map_error)?;
-    let target = links::authorize(state, subject, &directory, options).await?;
+    let target = links::authorize(state, subject, &directory, &options).await?;
     sanitize_link_errors(&mut directory, target);
     Ok(directory)
 }
@@ -123,14 +136,28 @@ async fn history(
     let (project, package) = names(project, package)?;
     authorize_read(&state, &subject, &project, &package).await?;
 
-    let query = SourceQuery::parse(&uri)?;
+    let query = SourceQuery::parse_file_read(&uri)?;
     if query.deleted.is_some() {
         return Err(unsupported("deleted"));
     }
     if query.rev.is_some() && query.startbefore.is_some() {
         return Err(invalid("startbefore"));
     }
-    let mut history = if query.meta.unwrap_or_default() {
+    let meta = query.meta.unwrap_or_default();
+    if !meta && package.as_str() != PROJECT_PACKAGE {
+        let scope = state.authz.project(&subject, &project).await?;
+        if layers::is_layer(&state, scope.id()).await? {
+            scope.source_access()?;
+            return revision::history_response(&RevisionList::default());
+        }
+    }
+    if query
+        .revision()
+        .is_some_and(|rev| rev.parse::<RevSpec>().is_err())
+    {
+        return Err(invalid("query"));
+    }
+    let mut history = if meta {
         revision::meta_history(&state, &project, &package).await?
     } else {
         state.sources.history(&project, &package).await?
@@ -173,9 +200,7 @@ async fn download(
     } else {
         authorize_read(&state, &subject, &project, &package).await?;
     }
-    let name = file_name(file)?;
-
-    let query = SourceQuery::parse(&uri)?;
+    let query = SourceQuery::parse_file_read(&uri)?;
     if query.deleted.unwrap_or_default() {
         return Err(unsupported("deleted"));
     }
@@ -185,7 +210,7 @@ async fn download(
     let download = open_source_file(
         &state,
         &subject,
-        (&project, &package, &name),
+        (&project, &package, file),
         query.read(),
         byte_range(&headers),
         passthrough_error,
@@ -194,15 +219,49 @@ async fn download(
     download_response(download)
 }
 
+/// Preserves layer-specific selectors until the project role is known.
+pub(crate) struct SourceRead {
+    pub(crate) rev: Option<String>,
+    pub(crate) options: ReadOptions,
+}
+
+impl SourceRead {
+    fn standard(self) -> Result<ReadOptions, ApiError> {
+        let rev = self
+            .rev
+            .map(|value| value.try_into())
+            .transpose()
+            .map_err(|_| invalid("query"))?;
+        Ok(ReadOptions {
+            rev,
+            ..self.options
+        })
+    }
+}
+
 /// Open a file after checking every target involved in any selected link expansion.
 pub(crate) async fn open_source_file(
     state: &AppState,
     subject: &Subject,
-    (project, package, name): (&ProjectName, &PackageName, &FileName),
-    mut options: ReadOptions,
+    (project, package, name): (&ProjectName, &PackageName, String),
+    selection: SourceRead,
     range: Option<ByteRange>,
     map_error: impl Fn(SourceServiceError) -> ApiError,
 ) -> Result<FileDownload, ApiError> {
+    if let Some(flat) = layers::FlatPackage::select(
+        state,
+        subject,
+        project,
+        package,
+        selection.rev.as_deref(),
+        &selection.options,
+    )
+    .await?
+    {
+        return flat.open(state, project, &name, range).await;
+    }
+    let name = file_name(name)?;
+    let mut options = selection.standard()?;
     let select_expansion = links::can_select_expansion(package, &options);
     let generated = select_expansion && options.expand && name.as_str() == "_multibuild";
     let fresh = generated.then(|| subject.uncached());
@@ -259,7 +318,7 @@ pub(crate) async fn open_source_file(
     }
     let download = state
         .sources
-        .open_file(project, package, name, &options, range)
+        .open_file(project, package, &name, &options, range)
         .await
         .map_err(map_error)?;
     if let Some(id) = package_id
@@ -512,7 +571,7 @@ async fn authorize_project_service(
     operation: FileWrite,
 ) -> Result<Authorized<ModifyProject>, ApiError> {
     let scope = state.authz.project(subject, project).await?;
-    scope
+    let authorized = scope
         .modify(LockMode::Enforce)
         .map_err(|denial| match denial {
             Denial::Forbidden | Denial::Locked => ApiError::new(
@@ -523,8 +582,10 @@ async fn authorize_project_service(
                 },
                 "Insufficient permissions to modify the project service definition",
             ),
-            denial => denial.into(),
-        })
+            denial => ApiError::from(denial),
+        })?;
+    scm::ensure_writable(state, authorized.target().id, None).await?;
+    Ok(authorized)
 }
 
 pub(crate) enum PackageWriteCommand {
@@ -796,15 +857,18 @@ async fn authorize_write(
         state.authz.project(subject, project).await?;
         return Err(operation.forbidden(project, package));
     }
-    state
+    let authorized = state
         .authz
         .package(subject, project, package)
         .await?
         .modify(LockMode::Enforce)
         .map_err(|denial| match denial {
             Denial::Forbidden | Denial::Locked => operation.forbidden(project, package),
-            denial => denial.into(),
-        })
+            denial => ApiError::from(denial),
+        })?;
+    let target = authorized.target();
+    scm::ensure_writable(state, target.project_id, Some(target.id)).await?;
+    Ok(authorized)
 }
 
 fn xml_input(bytes: &[u8]) -> Result<&str, ApiError> {

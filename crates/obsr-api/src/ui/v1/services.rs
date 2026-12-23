@@ -32,7 +32,7 @@ use crate::{
     auth::Principal,
     authz::{LockMode, Subject},
     error::ApiError,
-    source::{meta::write_lock, services as access},
+    source::{meta::write_lock, scm, services as access},
     ui::{UiError, problem::Problem, sse::Client},
 };
 
@@ -227,7 +227,8 @@ async fn status(
 ) -> Result<Response, UiError> {
     let subject = state.authz.subject_uncached(&principal).await?;
     let scope = access::read_package(&state, &subject, &project, &package).await?;
-    let writable = scope.modify(LockMode::Enforce).is_ok();
+    let writable = scope.modify(LockMode::Enforce).is_ok()
+        && !scm::is_managed(&state, scope.project().id(), Some(scope.id())).await?;
     let head = Head::read(&state, scope.id(), writable).await?;
     let capabilities = head
         .capabilities(&state, &subject, &project, &package, writable)
@@ -297,6 +298,8 @@ async fn read_project_plan(
     security(("sessionCookie" = [])),
     responses(
         (status = 202, description = "Run accepted; no run ID is returned"),
+        (status = 403, description = "Service execution is forbidden or SCM-managed", body = Problem<'_>,
+            content_type = "application/problem+json"),
         (status = 409, description = "Source revision or service inputs changed", body = Problem<'_>,
             content_type = "application/problem+json")
     )
@@ -338,6 +341,8 @@ struct SourceServiceMerged {
     request_body = SourceServiceMerge,
     responses(
         (status = 200, body = SourceServiceMerged),
+        (status = 403, description = "Service merge is forbidden or SCM-managed", body = Problem<'_>,
+            content_type = "application/problem+json"),
         (status = 409, description = "The source revision or mark changed, or an XML upload is pending",
             body = Problem<'_>, content_type = "application/problem+json")
     )
@@ -462,7 +467,10 @@ impl Feed {
             if scope.id() != self.package_id {
                 return None;
             }
-            let writable = scope.modify(LockMode::Enforce).is_ok();
+            let writable = scope.modify(LockMode::Enforce).is_ok()
+                && !scm::is_managed(&self.state, scope.project().id(), Some(scope.id()))
+                    .await
+                    .ok()?;
             let head = Head::read(&self.state, self.package_id, writable)
                 .await
                 .ok()?;

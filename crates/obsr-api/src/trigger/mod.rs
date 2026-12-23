@@ -6,7 +6,7 @@ mod release;
 
 use axum::http::StatusCode;
 use obsr_db::{
-    auth::trigger_tokens::{TriggerError, TriggerTarget, TriggerToken},
+    auth::trigger_tokens::TriggerError,
     source::{
         packages::{PackageError, PackageRepository, PgPackages},
         projects::{PgProjects, ProjectError, ProjectRepository},
@@ -20,14 +20,6 @@ use crate::error::ApiError;
 
 pub(crate) use admission::invoke;
 pub(crate) use credentials::{Keys, authenticate};
-
-pub(crate) fn package_binding(token: &TriggerToken) -> Result<Option<i64>, ApiError> {
-    match token.binding {
-        Some(TriggerTarget::Package(id)) => Ok(Some(id)),
-        Some(TriggerTarget::Project(_)) => Err(bad_request()),
-        None => Ok(None),
-    }
-}
 
 /// The repository exposes immutable names by ID through its lock operations.
 /// Release the package's parent SHARE lock before looking up the project:
@@ -45,11 +37,21 @@ pub(crate) async fn binding(
         Err(PackageError::NotFound) => return Ok(None),
         Err(error) => return Err(ApiError::internal(error)),
     };
+    Ok(project_binding(conn, package.project_id)
+        .await?
+        .map(|project| (project, package.name)))
+}
+
+/// Like a package binding, this name is only a hint until the live ID is checked again.
+pub(crate) async fn project_binding(
+    conn: &mut PgConnection,
+    project_id: i64,
+) -> Result<Option<ProjectName>, ApiError> {
     let mut tx = conn.begin().await.map_err(ApiError::internal)?;
-    let project = PgProjects.lock(&mut tx, package.project_id).await;
+    let project = PgProjects.lock(&mut tx, project_id).await;
     tx.rollback().await.map_err(ApiError::internal)?;
     match project {
-        Ok(project) => Ok(Some((project.name, package.name))),
+        Ok(project) => Ok(Some(project.name)),
         Err(ProjectError::NotFound) => Ok(None),
         Err(error) => Err(ApiError::internal(error)),
     }

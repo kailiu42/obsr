@@ -19,7 +19,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use obsr_backend::source::{MetaUpdate, SourceErrorKind, SourceServiceError};
+use obsr_backend::source::{MetaUpdate, SourceErrorKind, SourceServiceError, render_package_meta};
 use obsr_db::{
     advisory,
     source::{
@@ -29,8 +29,10 @@ use obsr_db::{
     },
 };
 use obsr_model::{
+    scm::ScmUrl,
     types::{FileName, FlagKind, FlagState, LocalRole, Login, PackageName, ProjectName, RevSpec},
-    xml::{PackageMeta, ProjectMeta, project::ProjectChild},
+    xml::{PackageMeta, ProjectMeta, package::PackageChild, project::ProjectChild},
+    yocto::YoctoRole,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -40,13 +42,13 @@ use crate::{
     app::AppState,
     auth::Principal,
     authz::{
-        Denial, LockMode, ProjectScope, Subject,
+        Authorized, Denial, LockMode, ModifyProject, ProjectScope, Subject,
         protection::{self, ExistingPackage},
     },
     error::{ApiError, XML_CONTENT_TYPE},
     routes::files::{byte_range, download_response, read_options},
     signing,
-    source::{api_ok, invalid, unsupported},
+    source::{api_ok, invalid, scm, unsupported},
     ui::events::results_changed,
 };
 
@@ -227,7 +229,7 @@ pub(crate) async fn read_package_meta(
     package: &PackageName,
 ) -> Result<String, ApiError> {
     let spec = state.sources.package_meta(project, package).await?;
-    render::package(project, package, &spec)
+    Ok(render_package_meta(project, package, &spec)?)
 }
 
 async fn put_project(
@@ -272,13 +274,22 @@ pub(crate) async fn write_project_meta(
         .children
         .iter()
         .any(|child| matches!(child, ProjectChild::Access(_)));
+    let (spec, scm_url) = spec::project(meta)?;
     let edit = SpecEdit {
-        spec: spec::project(meta)?,
+        spec,
         comment: edit.comment,
         precondition: edit.precondition,
     };
-    let (_, xml) =
-        write_project_spec(state, principal, login, project, edit, explicit_access).await?;
+    let (_, xml) = write_project_spec(
+        state,
+        principal,
+        login,
+        project,
+        edit,
+        explicit_access,
+        scm_url.as_deref(),
+    )
+    .await?;
     Ok(xml)
 }
 
@@ -289,6 +300,7 @@ async fn write_project_spec(
     project: &ProjectName,
     edit: SpecEdit<'_, ProjectMetaSpec>,
     explicit_access: bool,
+    scm_url: Option<&str>,
 ) -> Result<(ProjectMetaSpec, String), ApiError> {
     let SpecEdit {
         mut spec,
@@ -296,16 +308,19 @@ async fn write_project_spec(
         precondition,
     } = edit;
 
-    let tx = write_lock(state, project).await?;
+    let mut tx = write_lock(state, project).await?;
     let actor = state.authz.subject_uncached(principal).await?;
-    let previous = match state.authz.project(&actor, project).await {
+    let (previous, role) = match state.authz.project(&actor, project).await {
         Ok(_) if precondition == Precondition::CreateOnly => return Err(project_exists()),
         Ok(scope) => {
             let previous = project_update_spec(state, &scope).await?;
             if let Precondition::IfMatch(expected) = precondition {
                 check_match(expected, &render::project(project, &previous)?)?;
             }
-            Some(previous)
+            (
+                Some(previous),
+                scm::project_role(&mut tx, scope.id()).await?,
+            )
         }
         Err(Denial::UnknownProject(_)) if !matches!(precondition, Precondition::IfMatch(_)) => {
             let _authorized = state
@@ -313,10 +328,15 @@ async fn write_project_spec(
                 .create_project(&actor, project)
                 .await
                 .map_err(create_project_denial)?;
-            None
+            (None, None)
         }
         Err(denial) => return Err(denial.into()),
     };
+    validate_layer_repository(role, &spec.children.repositories)?;
+    if let Some(url) = scm_url {
+        require_scm_role(role)?;
+        spec.scmsync = Some(validate_scm_url(url)?);
+    }
     let settings = state.authz.settings().await?;
     if previous.is_none() {
         if settings.default_access_disabled && !explicit_access {
@@ -381,17 +401,93 @@ async fn project_update_spec(
     state: &AppState,
     scope: &ProjectScope<'_>,
 ) -> Result<ProjectMetaSpec, ApiError> {
-    let authorized = scope.modify(LockMode::Enforce).map_err(|denial| {
+    let authorized = authorize_project_update(scope)?;
+    Ok(state
+        .sources
+        .project_meta(&authorized.target().name)
+        .await?)
+}
+
+fn authorize_project_update(
+    scope: &ProjectScope<'_>,
+) -> Result<Authorized<ModifyProject>, ApiError> {
+    scope.modify(LockMode::Enforce).map_err(|denial| {
         operation_denial(
             denial,
             "change_project_no_permission",
             "No permission to change project",
         )
-    })?;
-    Ok(state
+    })
+}
+
+fn validate_layer_repository(
+    role: Option<YoctoRole>,
+    repositories: &[RepositorySpec],
+) -> Result<(), ApiError> {
+    if role == Some(YoctoRole::Layer)
+        && !matches!(repositories, [repo] if repo.name.as_str() == "layer" && repo.architectures.is_empty())
+    {
+        return Err(validation_failed(
+            "A Layer project must have one repository named layer without architectures",
+        ));
+    }
+    Ok(())
+}
+
+fn require_scm_role(role: Option<YoctoRole>) -> Result<(), ApiError> {
+    if !matches!(role, Some(YoctoRole::Layer | YoctoRole::Bitbake)) {
+        return Err(unsupported("scmsync"));
+    }
+    Ok(())
+}
+
+fn validate_scm_url(raw: &str) -> Result<ScmUrl, ApiError> {
+    let invalid_url =
+        |_| validation_failed("Invalid scmsync URL; only the subdir option is supported");
+    let url = ScmUrl::parse(raw).map_err(invalid_url)?;
+    url.for_layer().map_err(invalid_url)?;
+    Ok(url)
+}
+
+/// Update just the SCM registration through the ordinary atomic metadata write.
+pub(crate) async fn write_project_scmsync(
+    state: &AppState,
+    principal: &Principal,
+    project: &ProjectName,
+    raw_url: Option<&str>,
+) -> Result<(), ApiError> {
+    let login = login(principal)?;
+    let mut tx = write_lock(state, project).await?;
+    let actor = state.authz.subject_uncached(principal).await?;
+    let scope = state.authz.project(&actor, project).await?;
+    let authorized = authorize_project_update(&scope)?;
+    let role = scm::project_role(&mut tx, authorized.target().id).await?;
+    require_scm_role(role)?;
+    let mut spec = state.sources.project_meta(project).await?;
+    validate_layer_repository(role, &spec.children.repositories)?;
+    spec.scmsync = raw_url.map(validate_scm_url).transpose()?;
+    let xml = render::project(project, &spec)?;
+    state
         .sources
-        .project_meta(&authorized.target().name)
-        .await?)
+        .put_project_meta(project, metadata_update(&spec, &xml, login, None))
+        .await?;
+    finish_write(state, project, tx).await
+}
+
+/// Commit the initial Layer repository for a caller holding the project write lock.
+pub(crate) async fn bootstrap_layer_repository(
+    state: &AppState,
+    authorized: &Authorized<ModifyProject>,
+    spec: &ProjectMetaSpec,
+    login: &Login,
+) -> Result<(), ApiError> {
+    let project = &authorized.target().name;
+    let xml = render::project(project, spec)?;
+    state
+        .sources
+        .put_project_meta(project, metadata_update(spec, &xml, login, None))
+        .await?;
+    Ok(())
 }
 
 /// Amend a matching project metadata snapshot and return the committed spec and XML.
@@ -415,6 +511,7 @@ pub(crate) async fn edit_project_spec(
         project,
         edit.with_spec(spec),
         false,
+        None,
     )
     .await
 }
@@ -507,8 +604,14 @@ pub(crate) async fn write_package_meta(
     let meta: PackageMeta = parse_xml(edit.body, Schema::Package)?;
     check_name(meta.project.as_ref(), project, Schema::Project)?;
     check_name(meta.name.as_ref(), package, Schema::Package)?;
+    let explicit_visibility = meta.children.iter().any(|child| {
+        matches!(
+            child,
+            PackageChild::SourceAccess(_) | PackageChild::Access(_)
+        )
+    });
     let edit = SpecEdit {
-        spec: spec::package(project, package, meta)?,
+        spec: (spec::package(project, package, meta)?, explicit_visibility),
         comment: edit.comment,
         precondition: edit.precondition,
     };
@@ -522,31 +625,45 @@ async fn write_package_spec(
     login: &Login,
     project: &ProjectName,
     package: &PackageName,
-    edit: SpecEdit<'_, PackageMetaSpec>,
+    edit: SpecEdit<'_, (PackageMetaSpec, bool)>,
 ) -> Result<(PackageMetaSpec, String), ApiError> {
     let SpecEdit {
-        mut spec,
+        spec: (mut spec, explicit_visibility),
         comment,
         precondition,
     } = edit;
-    let tx = write_lock(state, project).await?;
+    let mut tx = write_lock(state, project).await?;
     let actor = state.authz.subject_uncached(principal).await?;
-    let previous = match state.authz.package(&actor, project, package).await {
+    let (previous, project_id) = match state.authz.package(&actor, project, package).await {
         Ok(_) if precondition == Precondition::CreateOnly => return Err(package_exists()),
         Ok(scope) => {
             let previous = package_update_spec(state, &scope).await?;
             if let Precondition::IfMatch(expected) = precondition {
-                check_match(expected, &render::package(project, package, &previous)?)?;
+                check_match(expected, &render_package_meta(project, package, &previous)?)?;
             }
-            Some(previous)
+            (Some(previous), scope.project().id())
         }
         Err(Denial::UnknownPackage { .. }) if !matches!(precondition, Precondition::IfMatch(_)) => {
             let scope = state.authz.project(&actor, project).await?;
-            let _authorized = scope.create_package(package).map_err(package_meta_denial)?;
-            None
+            let authorized = scope.create_package(package).map_err(package_meta_denial)?;
+            let project_id = authorized.target().project_id;
+            scm::ensure_writable_in(&mut tx, project_id, None).await?;
+            (None, project_id)
         }
         Err(denial) => return Err(denial.into()),
     };
+    if (explicit_visibility
+        || spec
+            .children
+            .flags
+            .iter()
+            .any(|flag| matches!(flag.kind, FlagKind::Access | FlagKind::SourceAccess)))
+        && scm::project_role(&mut tx, project_id).await? == Some(YoctoRole::Layer)
+    {
+        return Err(validation_failed(
+            "Access and sourceaccess flags must be set on the Layer project",
+        ));
+    }
     let project_spec = if previous.is_some() {
         Some(state.sources.project_meta(project).await?)
     } else {
@@ -562,7 +679,7 @@ async fn write_package_spec(
     protection::check_package_meta(&actor, current, &spec.children.flags)
         .map_err(package_meta_denial)?;
     spec::validate_package(state, &actor, project, package, &mut spec).await?;
-    let xml = render::package(project, package, &spec)?;
+    let xml = render_package_meta(project, package, &spec)?;
     let update = metadata_update(&spec, &xml, login, comment);
     if previous.is_some() {
         state
@@ -613,7 +730,10 @@ pub(crate) async fn edit_package_spec(
     let actor = state.authz.subject(principal).await?;
     let scope = state.authz.package(&actor, project, package).await?;
     let mut spec = package_update_spec(state, &scope).await?;
-    check_match(edit.expected, &render::package(project, package, &spec)?)?;
+    check_match(
+        edit.expected,
+        &render_package_meta(project, package, &spec)?,
+    )?;
     amend(&mut spec);
     write_package_spec(
         state,
@@ -621,7 +741,7 @@ pub(crate) async fn edit_package_spec(
         login,
         project,
         package,
-        edit.with_spec(spec),
+        edit.with_spec((spec, false)),
     )
     .await
 }
@@ -664,7 +784,7 @@ pub(crate) async fn set_lock(
             .package_meta(&target.project, &target.package)
             .await?;
         change_lock(&mut spec.children.flags, action)?;
-        let xml = render::package(&target.project, &target.package, &spec)?;
+        let xml = render_package_meta(&target.project, &target.package, &spec)?;
         state
             .sources
             .put_package_meta(

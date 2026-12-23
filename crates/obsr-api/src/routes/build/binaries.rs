@@ -30,7 +30,7 @@ use super::{
 use crate::{
     app::AppState,
     auth::Principal,
-    authz::{PackageScope, ProjectScope, Subject},
+    authz::{Denial, PackageScope, ProjectScope, Subject},
     build::{
         access::{
             package_file_visible, package_filter, package_source_access, source_package,
@@ -114,7 +114,11 @@ impl<'a> ArtifactAccess<'a> {
             let result = check(project)?;
             let source = match scope {
                 Some(scope) => package_source_access(scope)?,
-                None => project.can_read_uploaded_sources()?,
+                None => match project.source_access() {
+                    Ok(()) => true,
+                    Err(Denial::SourceAccess) => false,
+                    Err(denial) => return Err(denial.into()),
+                },
             };
             Ok((
                 Self {

@@ -11,6 +11,7 @@ mod search;
 mod tokens;
 pub(crate) mod trigger;
 pub(crate) mod worker;
+mod yocto;
 
 pub(crate) use instance::architecture_catalog;
 
@@ -34,6 +35,7 @@ pub(crate) fn router() -> Router<AppState> {
         .merge(published::router())
         .merge(search::router())
         .merge(worker::router())
+        .merge(yocto::router())
         .merge(crate::source::meta::router())
         .route(cmd::PERSON, post(person::command))
         .route(

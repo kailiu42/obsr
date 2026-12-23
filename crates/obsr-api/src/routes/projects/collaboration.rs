@@ -24,6 +24,7 @@ use obsr_model::{
         ApiStatus,
         status::{StatusData, StatusItem},
     },
+    yocto::YoctoRole,
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use url::form_urlencoded;
@@ -36,7 +37,7 @@ use crate::{
     error::ApiError,
     routes::files::{revision::committed_response, special},
     source::{
-        invalid,
+        invalid, scm,
         services::{self, Access},
         unsupported, xml,
     },
@@ -433,6 +434,8 @@ impl<'a> MutationAccess<'a> {
                     .modify(LockMode::Enforce)
                     .map_err(|error| write_error(error, "update_project_not_authorized"))?;
             }
+            let mut conn = self.state.pool.acquire().await?;
+            scm::ensure_writable_in(&mut conn, project_id, Some(package_id)).await?;
             return Ok(Protection {
                 hidden: scope.project().hidden(),
                 sources: scope.source_protected(),
@@ -451,6 +454,7 @@ impl<'a> MutationAccess<'a> {
             .map_err(|error| write_error(error, "create_package_not_authorized"))?;
         // Creating a package already requires project change rights under the same lock.
         let mut conn = self.state.pool.acquire().await?;
+        scm::ensure_writable_in(&mut conn, project_id, None).await?;
         if PgPackages
             .get_by_name(&mut conn, project_id, package)
             .await?
@@ -463,6 +467,18 @@ impl<'a> MutationAccess<'a> {
             sources: scope.source_protected(),
         })
     }
+
+    async fn check_source_role(&self, project_id: i64) -> Result<(), SourceServiceError> {
+        let mut conn = self.state.pool.acquire().await?;
+        if scm::project_role(&mut conn, project_id).await? == Some(YoctoRole::Layer) {
+            return Err(SourceServiceError::new(
+                SourceErrorKind::Unsupported,
+                "unsupported",
+                "Unsupported: copying or branching a Layer package",
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl ServiceAccess for MutationAccess<'_> {
@@ -472,7 +488,13 @@ impl ServiceAccess for MutationAccess<'_> {
         package: Option<&'a PackageName>,
     ) -> SourceFuture<'a, ()> {
         Box::pin(async move {
-            check_requested(self.state, self.subject, project, package)
+            if let Some(package) = package {
+                let scope = services::read_package(self.state, self.subject, project, package)
+                    .await
+                    .map_err(policy_error)?;
+                return self.check_source_role(scope.project().id()).await;
+            }
+            services::read_project(self.state, self.subject, project)
                 .await
                 .map_err(policy_error)
         })
@@ -481,6 +503,9 @@ impl ServiceAccess for MutationAccess<'_> {
     fn check_observed<'a>(&'a self, input: &'a ReadObservation) -> SourceFuture<'a, ()> {
         Box::pin(async move {
             let (hidden, sources) = self.read.observed_protection(input).await?;
+            if let (Some(project_id), Some(_)) = (input.project_id, input.package_id) {
+                self.check_source_role(project_id).await?;
+            }
             let mut protection = self
                 .protection
                 .lock()
@@ -520,11 +545,13 @@ impl CollaborationAccess for MutationAccess<'_> {
         &'a self,
         candidate: &'a CollaborationCandidate<'_>,
     ) -> SourceFuture<'a, ()> {
-        Box::pin(special::authorize_collaboration_candidate(
-            self.state,
-            self.subject,
-            candidate,
-        ))
+        Box::pin(async move {
+            if let Some(project_id) = candidate.project_id() {
+                let mut conn = self.state.pool.acquire().await?;
+                scm::ensure_writable_in(&mut conn, project_id, candidate.package_id()).await?;
+            }
+            special::authorize_collaboration_candidate(self.state, self.subject, candidate).await
+        })
     }
 }
 

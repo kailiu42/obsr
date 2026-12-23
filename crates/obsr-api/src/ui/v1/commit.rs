@@ -9,8 +9,8 @@ use axum::{
     response::Response,
 };
 use obsr_backend::source::{
-    CommitEntry, CommitOptions, CommitTarget, FileListCommit, ReadOptions, SourceServiceError,
-    UploadFile, UploadTarget,
+    CommitEntry, CommitOptions, CommitTarget, FileListCommit, SourceServiceError, UploadFile,
+    UploadTarget,
 };
 use obsr_db::source::revisions::{PgSources, RevisionSelector, SourceRepository, TreeEntry};
 use obsr_model::{
@@ -30,7 +30,7 @@ use crate::{
         byte_range, check_upload_name, download_response, file_name, open_source_file, read_error,
         upload_stream, validate_stored_service,
     },
-    source::{meta::write_lock, services},
+    source::{meta::write_lock, scm, services},
     ui::{UiError, problem::Problem},
 };
 
@@ -80,17 +80,11 @@ async fn get_source_file(
         .package(&subject, &project, &package)
         .await?
         .source_access()?;
-    let name = file_name(file)?;
-    let options = ReadOptions {
-        rev: query.rev,
-        expand: query.expand.unwrap_or_default(),
-        ..ReadOptions::default()
-    };
     let download = open_source_file(
         &state,
         &subject,
-        (&project, &package, &name),
-        options,
+        (&project, &package, file),
+        query.selection(),
         byte_range(&headers),
         read_error,
     )
@@ -126,6 +120,8 @@ struct SourceBlob {
     request_body(content_type = "application/octet-stream"),
     responses(
         (status = 200, body = SourceBlob),
+        (status = 403, description = "Source edits are forbidden or SCM-managed", body = Problem<'_>,
+            content_type = "application/problem+json"),
         (status = 413, description = "Source blob exceeds the size limit", body = Problem<'_>,
             content_type = "application/problem+json")
     )
@@ -137,9 +133,10 @@ async fn upload_source_blob(
     request: Request,
 ) -> Result<Json<SourceBlob>, UiError> {
     let user = login(&principal)?;
-    let subject = state.authz.subject(&principal).await?;
+    let subject = state.authz.subject_uncached(&principal).await?;
     let authorized = authorize_write(&state, &subject, &project, &package).await?;
     let target = authorized.target();
+    scm::ensure_writable(&state, target.project_id, Some(target.id)).await?;
     let name = file_name(file)?;
     check_upload_name(&name)?;
     let upload = UploadFile {
@@ -209,6 +206,8 @@ struct CommittedSources {
         (status = 200, body = CommittedSources),
         (status = 400, description = "Invalid edits or missing file content", body = Problem<'_>,
             content_type = "application/problem+json"),
+        (status = 403, description = "Source edits are forbidden or SCM-managed", body = Problem<'_>,
+            content_type = "application/problem+json"),
         (status = 409, description = "stale_revision: reload the checked-in files. upload_pending: commit or discard the pending XML upload before retrying; reloading alone will not resolve it.", body = Problem<'_>,
             content_type = "application/problem+json")
     )
@@ -221,10 +220,11 @@ async fn commit_sources(
 ) -> Result<Json<CommittedSources>, UiError> {
     let user = login(&principal)?;
     // Keep the authorized incarnation stable through the name-based commit.
-    let metadata = write_lock(&state, &project).await?;
+    let mut metadata = write_lock(&state, &project).await?;
     let subject = state.authz.subject_uncached(&principal).await?;
     let authorized = authorize_write(&state, &subject, &project, &package).await?;
     let target = authorized.target();
+    scm::ensure_writable_in(&mut metadata, target.project_id, Some(target.id)).await?;
     let SourceCommit {
         base_rev,
         comment,
