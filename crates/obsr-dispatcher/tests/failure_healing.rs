@@ -85,10 +85,19 @@ async fn next(
     worker: &mut FakeWorker,
     expected: JobId,
 ) -> anyhow::Result<AssignJob> {
+    next_with_capacity(fixture, worker, expected, FREE).await
+}
+
+async fn next_with_capacity(
+    fixture: &Fixture,
+    worker: &mut FakeWorker,
+    expected: JobId,
+    capacity: ResourceVector,
+) -> anyhow::Result<AssignJob> {
     worker
         .send(Message::Ready(Ready {
             free_slots: 1,
-            free: Some(FREE),
+            free: Some(capacity),
         }))
         .await?;
     let assignment = assigned(worker).await;
@@ -280,13 +289,124 @@ async fn memory_and_disk_retries_apply_the_floor_before_folding() -> anyhow::Res
         assert_eq!(observations.len(), 2);
         assert_eq!(observations[0].outcome, BuildOutcome::Succeeded);
         assert!(observations[1].decision.as_ref().is_some_and(|decision| {
-            decision
-                .reasons
-                .iter()
-                .any(|reason| reason.contains("retry with at least"))
+            decision.reasons.iter().any(|reason| {
+                reason.contains("retry with up to")
+                    && reason.contains("at least")
+                    && reason.contains("bytes of memory")
+                    && reason.contains("bytes of disk")
+            })
         }));
     }
     drop((worker, replica));
+    redis.close().await;
+    fixture.close().await;
+    Ok(())
+}
+
+async fn sized_worker(
+    replica: &Replica,
+    liveness: &RedisLiveness,
+    id: &str,
+    memory_gib: u64,
+    static_disk_gib: u64,
+) -> anyhow::Result<(FakeWorker, ResourceVector)> {
+    let capacity = ResourceVector {
+        memory_bytes: memory_gib * GIB,
+        ..FREE
+    };
+    let mut profile = profile(ExecutionClass::Container);
+    profile.worker_id = id.into();
+    profile.capacity = Some(capacity);
+    profile.hardware.as_mut().expect("fixture hardware").disk = static_disk_gib * GIB;
+    let (worker, _) = replica.connect(WORKER_BEARER, profile).await;
+    worker.send(Message::Heartbeat(Default::default())).await?;
+    timeout(DEADLINE, async {
+        while !matches!(liveness.heartbeat(id).await, Heartbeat::Present(_)) {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
+    Ok((worker, capacity))
+}
+
+#[tokio::test]
+async fn memory_retry_does_not_require_the_original_workers_static_disk() -> anyhow::Result<()> {
+    let dimensions = &["memory"];
+    let (fixture, bootstrap) = setup(ResourcePolicy::default(), dimensions).await?;
+    drop(bootstrap);
+    let redis = TestRedis::start().await;
+    let liveness = RedisLiveness::new(Some(redis.redis().clone()));
+    let replica = fixture
+        .start_replica(
+            fixture.db().clone(),
+            config(dimensions),
+            Some(redis.redis().clone()),
+        )
+        .await;
+    let (mut first, first_capacity) = sized_worker(&replica, &liveness, "first", 10, 96).await?;
+    let (mut larger, larger_capacity) = sized_worker(&replica, &liveness, "larger", 64, 48).await?;
+    let id = fixture.enqueue("memory-with-static-disk").await;
+    let attempt = next_with_capacity(&fixture, &mut first, id, first_capacity).await?;
+    assert_eq!(usage(&attempt).disk_bytes, 96 * GIB);
+    assert_eq!(
+        submit(&replica, &attempt, JobOutcome::Failed, Some(oom())).await?,
+        CommitResultStatus::Accepted as i32
+    );
+    assert_eq!(fixture.location(id).await.state, BuildJobState::Scheduled);
+    let retried = next_with_capacity(&fixture, &mut larger, id, larger_capacity).await?;
+    assert_eq!(retried.attempt, attempt.attempt + 1);
+    assert_eq!(usage(&retried).memory_bytes, 12 * GIB);
+    assert_eq!(usage(&retried).disk_bytes, 48 * GIB);
+    drop((first, larger, replica));
+    redis.close().await;
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn memory_ceiling_retry_keeps_the_larger_quota_at_equal_parallelism() -> anyhow::Result<()> {
+    let dimensions = &["memory", "jobs"];
+    let (fixture, bootstrap) = setup(ResourcePolicy::default(), dimensions).await?;
+    drop(bootstrap);
+    let redis = TestRedis::start().await;
+    let liveness = RedisLiveness::new(Some(redis.redis().clone()));
+    let replica = fixture
+        .start_replica(
+            fixture.db().clone(),
+            config(dimensions),
+            Some(redis.redis().clone()),
+        )
+        .await;
+    // PostgreSQL lists workers by ID, so the small worker is considered first.
+    let (small, small_capacity) = sized_worker(&replica, &liveness, "a-small", 4, 48).await?;
+    let (mut large, large_capacity) = sized_worker(&replica, &liveness, "z-large", 8, 48).await?;
+    let id = fixture.enqueue("keep-memory").await;
+    let attempt = next_with_capacity(&fixture, &mut large, id, large_capacity).await?;
+    assert_eq!(usage(&attempt).memory_bytes, 8 * GIB);
+    assert_eq!(attempt.grant.as_ref().expect("enforced grant").jobs, 4);
+    submit(&replica, &attempt, JobOutcome::Failed, Some(oom())).await?;
+    assert_eq!(fixture.location(id).await.state, BuildJobState::Scheduled);
+    let rows = history(&fixture, "keep-memory").await?;
+    assert!(
+        rows[0]
+            .decision
+            .as_ref()
+            .expect("retry decision")
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("at least 8589934592 bytes of memory"))
+    );
+    small
+        .send(Message::Ready(Ready {
+            free_slots: 1,
+            free: Some(small_capacity),
+        }))
+        .await?;
+    finished(&large, &attempt, JobOutcome::Failed).await?;
+    let retried = next_with_capacity(&fixture, &mut large, id, large_capacity).await?;
+    assert_eq!(retried.grant.as_ref().expect("enforced retry").jobs, 2);
+    assert_eq!(usage(&retried).memory_bytes, 8 * GIB);
+    drop((small, large, replica));
     redis.close().await;
     fixture.close().await;
     Ok(())
