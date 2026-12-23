@@ -485,6 +485,7 @@ impl Observed {
                 .last
                 .root_used_peak_bytes
                 .max(sample.root_used_peak_bytes);
+            self.last.oom_kills = self.last.oom_kills.max(sample.oom_kills);
             if let Some(psi) = sample.psi.as_ref() {
                 let pressure = [psi.cpu, psi.memory, psi.io].map(|value| value?.some_usec);
                 for (last, value) in self.pressure.iter_mut().zip(pressure) {
@@ -534,7 +535,7 @@ impl Observed {
             working_set_peak_bytes: sample.memory_working_set_bytes,
             memory_peak_bytes: sample.memory_peak_bytes,
             disk_peak_bytes: sample.root_used_peak_bytes,
-            // Builder Sample.oom_events is the kernel's `oom` counter, not `oom_kill`.
+            oom_kills: sample.oom_kills.and_then(|count| u32::try_from(count).ok()),
             cpu_pressure_us,
             memory_pressure_us,
             io_pressure_us,
@@ -600,15 +601,31 @@ mod tests {
     }
 
     #[test]
-    fn guest_oom_events_do_not_imply_kills() {
+    fn guest_oom_kill_counter_preserves_missing_zero_and_kills() {
         let mut observed = Observed::default();
         observed.event(&Body::Sample(Sample {
             oom_events: Some(3),
             ..Sample::default()
         }));
+        assert_eq!(observed.telemetry().and_then(|value| value.oom_kills), None);
+        observed.event(&Body::Sample(Sample {
+            oom_events: Some(3),
+            oom_kills: Some(0),
+            ..Sample::default()
+        }));
         assert_eq!(
-            observed.telemetry().expect("has an observation").oom_kills,
-            None
+            observed.telemetry().and_then(|value| value.oom_kills),
+            Some(0)
+        );
+        observed.event(&Body::Sample(Sample {
+            oom_events: Some(4),
+            oom_kills: Some(2),
+            ..Sample::default()
+        }));
+        observed.event(&Body::Sample(Sample::default()));
+        assert_eq!(
+            observed.telemetry().and_then(|value| value.oom_kills),
+            Some(2)
         );
     }
 
