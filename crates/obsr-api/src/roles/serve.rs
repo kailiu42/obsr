@@ -58,7 +58,10 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
             None
         }
     };
-    let sources = BackendSourceService::connect(db.clone(), STORAGE_CLIENT_TOKEN)?;
+    let sources = Arc::new(BackendSourceService::connect(
+        db.clone(),
+        STORAGE_CLIENT_TOKEN,
+    )?);
     let mut builds = obsr_backend::Backend::connect(db.clone(), STORAGE_CLIENT_TOKEN)?;
     if let Some(redis) = &cache {
         builds = builds.with_redis(redis.clone());
@@ -73,8 +76,9 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         )?),
         None => Arc::new(obsr_api::ReadOnlyKeys(SigningKeys::read_only(db.clone()))),
     };
-    let mut api = obsr_api::Api::new(&config, pool, cache, Arc::new(sources))?
+    let mut api = obsr_api::Api::new(&config, pool, cache, sources.clone())?
         .with_component_targets(component_targets.as_deref())?
+        .with_layers(sources)
         .with_worker_components(builds.clone())
         .with_source_service_wakeups(&db)
         .with_signing_keys(keys)

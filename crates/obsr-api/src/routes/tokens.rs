@@ -87,19 +87,28 @@ async fn list(
         .list(&mut conn, owner_id)
         .await
         .map_err(trigger::storage)?;
-    let mut bindings = HashMap::new();
+    let mut package_bindings = HashMap::new();
+    let mut project_bindings = HashMap::new();
     for token in &tokens {
-        if let Some(id) = trigger::package_binding(token)?
-            && let Entry::Vacant(entry) = bindings.entry(id)
-        {
-            entry.insert(trigger::binding(&mut conn, id).await?);
+        match token.binding {
+            Some(TriggerTarget::Package(id)) => {
+                if let Entry::Vacant(entry) = package_bindings.entry(id) {
+                    entry.insert(trigger::binding(&mut conn, id).await?);
+                }
+            }
+            Some(TriggerTarget::Project(id)) => {
+                if let Entry::Vacant(entry) = project_bindings.entry(id) {
+                    entry.insert(trigger::project_binding(&mut conn, id).await?);
+                }
+            }
+            None => {}
         }
     }
     drop(conn);
 
     // Keep rows manageable after deletion or loss of visibility, without
-    // exposing the old scope or mistaking a replacement package for the binding.
-    for (&id, binding) in &mut bindings {
+    // exposing the old scope or mistaking a replacement entity for the binding.
+    for (&id, binding) in &mut package_bindings {
         if let Some((project, package)) = binding {
             match state.authz.package(&actor, project, package).await {
                 Ok(scope) if scope.id() == id => {}
@@ -110,24 +119,42 @@ async fn list(
             }
         }
     }
+    for (&id, binding) in &mut project_bindings {
+        if let Some(project) = binding {
+            match state.authz.project(&actor, project).await {
+                Ok(scope) if scope.id() == id => {}
+                Ok(_) | Err(Denial::UnknownProject(_)) => *binding = None,
+                Err(denial) => return Err(denial.into()),
+            }
+        }
+    }
     let entries = tokens
         .into_iter()
-        .map(|token| -> Result<_, ApiError> {
-            let binding = trigger::package_binding(&token)?
-                .and_then(|id| bindings.get(&id))
-                .and_then(Option::as_ref);
-            Ok(TokenEntry {
+        .map(|token| {
+            let (project, package) = match token.binding {
+                Some(TriggerTarget::Package(id)) => package_bindings
+                    .get(&id)
+                    .and_then(Option::as_ref)
+                    .map_or((None, None), |(project, package)| {
+                        (Some(project), Some(package))
+                    }),
+                Some(TriggerTarget::Project(id)) => {
+                    (project_bindings.get(&id).and_then(Option::as_ref), None)
+                }
+                None => (None, None),
+            };
+            TokenEntry {
                 id: token.id,
                 masked: MASK,
                 operation: token.operation,
                 description: token.description,
                 enabled: token.state == TokenState::Enabled,
                 triggered_at: token.triggered_at.map_or_else(String::new, timestamp),
-                project: binding.map(|(project, _)| project),
-                package: binding.map(|(_, package)| package),
-            })
+                project,
+                package,
+            }
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Vec<_>>();
     xml::response(&TokenDirectory {
         count: entries.len(),
         entries,
@@ -163,9 +190,6 @@ async fn create(
     let owner_id = owner(&mut conn, &actor, &login).await?;
     drop(conn);
 
-    if matches!(&query, Ok(Query(query)) if query.operation == Some(TriggerOperation::Scmsync)) {
-        return Err(trigger::bad_request());
-    }
     let keys = state
         .trigger_keys
         .as_ref()
@@ -176,11 +200,15 @@ async fn create(
     }
     check_description(&query.description)?;
     let operation = query.operation.unwrap_or(TriggerOperation::Runservice);
-    let binding = match (query.project, query.package) {
-        (Some(project), Some(package)) => Some(TriggerTarget::Package(
+    let binding = match (operation, query.project, query.package) {
+        (TriggerOperation::Scmsync, Some(project), None) => Some(TriggerTarget::Project(
+            state.authz.project(&actor, &project).await?.id(),
+        )),
+        (TriggerOperation::Scmsync, _, Some(_)) => return Err(trigger::bad_request()),
+        (_, Some(project), Some(package)) => Some(TriggerTarget::Package(
             state.authz.package(&actor, &project, &package).await?.id(),
         )),
-        (None, None) => None,
+        (_, None, None) => None,
         _ => return Err(trigger::bad_request()),
     };
 

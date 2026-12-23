@@ -86,7 +86,7 @@ async fn delete_project(
         (status = 204, description = "Package deleted"),
         (status = 400, description = "Invalid request or blocking development references", body = Problem<'_>, content_type = "application/problem+json"),
         (status = 401, description = "Session required", body = Problem<'_>, content_type = "application/problem+json"),
-        (status = 403, description = "Deletion or CSRF authorization failed", body = Problem<'_>, content_type = "application/problem+json"),
+        (status = 403, description = "Deletion is not permitted, including for SCM-managed sources", body = Problem<'_>, content_type = "application/problem+json"),
         (status = 404, description = "Project or package not found", body = Problem<'_>, content_type = "application/problem+json"),
         (status = 503, description = "Metadata write lock unavailable", body = Problem<'_>, content_type = "application/problem+json")
     )

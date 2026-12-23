@@ -172,6 +172,12 @@ fn documented() -> OpenApiRouter<AppState> {
         .merge(v1::results::router())
         .merge(v1::logs::router())
         .merge(v1::services::router())
+        .merge(v1::scmsync::router())
+        .merge(v1::yocto::router())
+        .merge(v1::layers::router())
+        .merge(v1::domains::router())
+        .merge(v1::credentials::router())
+        .merge(v1::egress::router())
 }
 
 pub(crate) fn router(state: &AppState) -> Router<AppState> {

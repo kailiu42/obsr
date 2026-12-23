@@ -5,10 +5,7 @@ pub mod support;
 
 use std::{fmt::Write as _, future::Future, pin::pin, sync::Arc, time::Duration};
 
-use aws_lc_rs::{
-    aead::{AES_256_GCM, Aad, RandomizedNonceKey},
-    hmac::{self, HMAC_SHA256, Key},
-};
+use aws_lc_rs::hmac::{self, HMAC_SHA256, Key};
 use axum::{
     Router,
     body::Body,
@@ -21,15 +18,16 @@ use obsr_backend::{BackendError, BuildControlQuery};
 use obsr_db::{
     advisory,
     auth::{
-        trigger_tokens::{
-            NewTriggerToken, PgTriggerTokens, TokenChange, TokenDigest, TokenSeal, TriggerTarget,
-            TriggerTokenRepository,
-        },
+        trigger_tokens::{PgTriggerTokens, TokenChange, TriggerTokenRepository},
         users::{PgUsers, Suspension, UserRepository},
     },
-    source::packages::{PackageRepository, PgPackages},
+    source::{
+        packages::{PackageRepository, PgPackages},
+        projects::{PgProjects, ProjectRepository},
+        scm::{self, queue::PgScmQueue},
+    },
 };
-use obsr_model::types::{Arch, MultibuildName, Prp, SysrqKey, TriggerOperation};
+use obsr_model::types::{Arch, MultibuildName, Prp, SysrqKey};
 use roxmltree::Document;
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, PgTransaction};
@@ -47,6 +45,10 @@ const ALICE_TOKENS: &str = "/person/alice/token";
 const REBUILD: &str = "?operation=rebuild";
 const BOUND: &str = "?operation=rebuild&project=Example&package=pkg";
 const BOUND_SERVICE: &str = "?operation=runservice&project=Example&package=pkg";
+const SYNC: &str = "?operation=scmsync";
+const BOUND_SYNC: &str = "?operation=scmsync&project=Sync";
+const SCM_TRIGGER: &str = "/trigger/scmsync";
+const GIT_URL: &str = "https://git.example.test/source.git";
 const SERVICE_TRIGGER: &str = "/trigger/runservice";
 const WEBHOOK: &str = "/trigger/webhook";
 const SIGNATURE: &str = "x-obs-signature";
@@ -127,6 +129,40 @@ impl Fixture {
             "/source/Example/pkg/_meta",
             Some(ADMIN),
             "<package/>",
+        )
+        .await
+        .assert_ok();
+    }
+
+    async fn create_sync_project(&self) {
+        SourceApi::call_on(
+            &self.router,
+            Method::PUT,
+            "/source/Sync/_meta",
+            Some(ADMIN),
+            "<project/>",
+        )
+        .await
+        .assert_ok();
+        SourceApi::call_on(
+            &self.router,
+            Method::POST,
+            "/source/Sync/_yocto?cmd=setrole&role=bitbake",
+            Some(ADMIN),
+            "",
+        )
+        .await
+        .assert_ok();
+        self.put_sync_project(MAINTAINER).await;
+    }
+
+    async fn put_sync_project(&self, options: &str) {
+        SourceApi::call_on(
+            &self.router,
+            Method::PUT,
+            "/source/Sync/_meta",
+            Some(ADMIN),
+            format!("<project>{options}<scmsync>{GIT_URL}</scmsync></project>"),
         )
         .await
         .assert_ok();
@@ -383,13 +419,18 @@ async fn osc_create_command_is_optional_but_must_be_unique_and_exact() {
 }
 
 #[tokio::test]
-async fn scmsync_is_rejected_after_authentication_without_admitting_an_invocation() {
+async fn scmsync_lists_mixed_bindings_and_admits_project_checks() {
     let f = Fixture::start().await;
-    for suffix in ["", "&project=Example", "&project=Example&package=pkg"] {
+    f.create_sync_project().await;
+    for query in [
+        "?operation=scmsync&project=Example&package=pkg",
+        "?operation=scmsync&package=pkg",
+        "?operation=rebuild&project=Sync",
+    ] {
         manage(
             &f.router,
             Method::POST,
-            &format!("{ALICE_TOKENS}?operation=scmsync{suffix}"),
+            &format!("{ALICE_TOKENS}{query}"),
             ALICE,
             "",
         )
@@ -397,88 +438,267 @@ async fn scmsync_is_rejected_after_authentication_without_admitting_an_invocatio
         .assert_error(StatusCode::BAD_REQUEST, "invalid_parameter");
     }
 
-    // API issuance is gated, so provision the future credential through the repository.
-    let mut tx = f.pool().begin().await.expect("begin provisioning");
-    let owner_id: i64 = sqlx::query_scalar("SELECT id FROM users WHERE login = 'alice'")
-        .fetch_one(&mut *tx)
-        .await
-        .expect("look up active token owner");
-    let project_id: i64 = sqlx::query_scalar("SELECT id FROM projects WHERE name = 'Example'")
-        .fetch_one(&mut *tx)
-        .await
-        .expect("look up live target project");
-    let id = PgTriggerTokens
-        .reserve_id(&mut tx)
-        .await
-        .expect("reserve token");
-    let token = Issued {
-        id: id.get(),
-        value: "A".repeat(43),
-    };
-    let mut aad =
-        *b"obsr-trigger-token\x01\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x04\x02\0\0\0\0\0\0\0\0";
-    aad[19..27].copy_from_slice(&token.id.to_be_bytes());
-    aad[27..35].copy_from_slice(&owner_id.to_be_bytes());
-    aad[37..45].copy_from_slice(&project_id.to_be_bytes());
-    let mut ciphertext = token.value.as_bytes().to_vec();
-    let (nonce, tag) = RandomizedNonceKey::new(&AES_256_GCM, &OLD.1)
-        .expect("initialize fixture seal key")
-        .seal_in_place_separate_tag(Aad::from(&aad[..]), &mut ciphertext)
-        .expect("seal the project-scoped credential");
-    ciphertext.extend_from_slice(tag.as_ref());
-    PgTriggerTokens
-        .create(
-            &mut tx,
-            &NewTriggerToken {
-                id,
-                owner_id,
-                binding: Some(TriggerTarget::Project(project_id)),
-                operation: TriggerOperation::Scmsync,
-                description: "project sync",
-                digest: TokenDigest(Sha256::digest(token.value.as_bytes()).into()),
-                seal: TokenSeal {
-                    ciphertext,
-                    nonce: *nonce.as_ref(),
-                    key_id: OLD.0.to_owned(),
-                },
-            },
-        )
-        .await
-        .expect("provision scmsync token");
-    tx.commit().await.expect("commit provisioning");
-
+    let global = f.issue(SYNC).await;
+    let package = f.issue(BOUND).await;
+    let bound = f.issue(BOUND_SYNC).await;
     let response = manage(&f.router, Method::GET, ALICE_TOKENS, ALICE, "").await;
-    response.assert_error(StatusCode::BAD_REQUEST, "invalid_parameter");
-    assert_redacted(&response, &token.value);
+    let list = token_list(&response, &bound);
+    assert_eq!(list.root_element().attribute("count"), Some("3"));
+    for (token, operation, project, package_name) in [
+        (&global, "scmsync", None, None),
+        (&package, "rebuild", Some("Example"), Some("pkg")),
+        (&bound, "scmsync", Some("Sync"), None),
+    ] {
+        assert_redacted(&response, &token.value);
+        let id = token.id.to_string();
+        let entry = list
+            .root_element()
+            .children()
+            .find(|entry| entry.attribute("id") == Some(id.as_str()))
+            .expect("issued token is listed");
+        assert_eq!(entry.attribute("kind"), Some(operation));
+        assert_eq!(entry.attribute("project"), project);
+        assert_eq!(entry.attribute("package"), package_name);
+    }
 
-    let body = b"project push";
-    let response = token.trigger(&f.router, "/trigger").await;
-    trigger_error(&response, StatusCode::BAD_REQUEST, "invalid_parameter");
-    let response = token.signed(&f.router, WEBHOOK, SIGNATURE, body).await;
-    trigger_error(&response, StatusCode::BAD_REQUEST, "invalid_parameter");
-
-    let signed_with_selector = format!("{WEBHOOK}?id={}&project=Other", token.id);
-    let signature = token.signature(body);
+    for (token, path, status, code) in [
+        (
+            &global,
+            SCM_TRIGGER,
+            StatusCode::BAD_REQUEST,
+            "missing_parameter",
+        ),
+        (
+            &bound,
+            "/trigger?project=Example",
+            StatusCode::FORBIDDEN,
+            "invalid_token",
+        ),
+        (
+            &bound,
+            "/trigger?package=pkg",
+            StatusCode::BAD_REQUEST,
+            "invalid_parameter",
+        ),
+        (
+            &bound,
+            "/trigger?repository=standard",
+            StatusCode::BAD_REQUEST,
+            "invalid_parameter",
+        ),
+        (
+            &bound,
+            "/trigger?arch=x86_64",
+            StatusCode::BAD_REQUEST,
+            "invalid_parameter",
+        ),
+        (
+            &bound,
+            "/trigger/rebuild",
+            StatusCode::FORBIDDEN,
+            "invalid_token",
+        ),
+    ] {
+        trigger_error(&token.trigger(&f.router, path).await, status, code);
+    }
+    let body = b"not an event document; only authentication uses the body";
+    trigger_error(
+        &global.signed(&f.router, WEBHOOK, SIGNATURE, body).await,
+        StatusCode::FORBIDDEN,
+        "invalid_token",
+    );
     let response = invoke(
         &f.router,
-        &signed_with_selector,
-        &[(SIGNATURE, &signature)],
+        &format!("{WEBHOOK}?id={}&project=Sync", bound.id),
+        &[(SIGNATURE, &bound.signature(body))],
         body,
     )
     .await;
-    trigger_error(&response, StatusCode::BAD_REQUEST, "invalid_parameter");
-    let response = invoke(
-        &f.router,
-        &signed_with_selector,
-        &[(SIGNATURE, &signature)],
-        b"different body",
+    trigger_error(&response, StatusCode::FORBIDDEN, "invalid_token");
+    f.assert_unused(&global).await;
+    f.assert_unused(&bound).await;
+
+    // Hold a worker claim without running a fetch. Requests while it is in
+    // flight must request one follow-up, not replace or finish its lease.
+    let claim = PgScmQueue::new(f.source.db())
+        .claim(1, Duration::from_secs(60), "trigger-test")
+        .await
+        .expect("claim initial SCM check")
+        .pop()
+        .expect("metadata queued a project SCM check");
+    let project_id = claim.item.project_id;
+    bound.trigger(&f.router, "/trigger").await.assert_ok();
+    bound
+        .signed(&f.router, WEBHOOK, SIGNATURE, body)
+        .await
+        .assert_ok();
+    trigger_error(
+        &bound.signed(&f.router, SCM_TRIGGER, HUB, body).await,
+        StatusCode::CONFLICT,
+        "duplicate_trigger",
+    );
+    global
+        .trigger(&f.router, "/trigger/scmsync?project=Sync")
+        .await
+        .assert_ok();
+    let audit = f.audit(&bound).await;
+    let unbound_audit = f.audit(&global).await;
+    assert_eq!(audit.len(), 2, "replays must not be admitted");
+    assert_eq!(unbound_audit.len(), 1);
+    assert_eq!(audit[0].message_digest, None);
+    let digest: [u8; 32] = Sha256::digest(body).into();
+    assert_eq!(audit[1].message_digest.as_deref(), Some(&digest[..]));
+    for call in audit.into_iter().chain(unbound_audit) {
+        assert_eq!(call.project_id, Some(project_id));
+        assert_eq!(call.package_id, None);
+        assert_eq!(call.result, "succeeded");
+        assert!(call.finished_at.is_some());
+    }
+
+    let mut tx = f.pool().begin().await.expect("begin finishing claim");
+    PgProjects
+        .lock(&mut tx, project_id)
+        .await
+        .expect("lock project before finishing claim");
+    let commit = "0123456789abcdef0123456789abcdef01234567"
+        .parse()
+        .expect("fixture commit");
+    scm::queue::finish(&mut tx, &claim, &commit)
+        .await
+        .expect("finish the original check");
+    tx.commit().await.expect("commit completed check");
+    let pending = sqlx::query_as::<_, (String, bool, Option<OffsetDateTime>)>(
+        "SELECT state, rerun, run_at FROM scm_sources WHERE id = $1",
     )
-    .await;
-    trigger_error(&response, StatusCode::FORBIDDEN, "invalid_token");
-    let unknown = format!("Token {}", "B".repeat(token.value.len()));
-    let response = invoke(&f.router, "/trigger", &[(AUTHORIZATION, &unknown)], &[]).await;
-    trigger_error(&response, StatusCode::FORBIDDEN, "invalid_token");
+    .bind(claim.id)
+    .fetch_one(f.pool())
+    .await
+    .expect("read next scheduled SCM check");
+    assert_eq!(pending.0, "pending");
+    assert!(!pending.1);
+    assert!(pending.2.is_some());
+    f.close().await;
+}
+
+#[tokio::test]
+async fn scmsync_rechecks_owner_and_cannot_redirect_a_recreated_project_binding() {
+    let f = Fixture::start().await;
+    f.create_sync_project().await;
+    let token = f.issue(BOUND_SYNC).await;
+    let claim = PgScmQueue::new(f.source.db())
+        .claim(1, Duration::from_secs(60), "trigger-test")
+        .await
+        .expect("claim initial SCM check")
+        .pop()
+        .expect("metadata queued a project SCM check");
+    let body = b"pull latest source";
+    for (options, status, code) in [
+        ("", StatusCode::FORBIDDEN, "permission_denied"),
+        (
+            "<access><disable/></access>",
+            StatusCode::NOT_FOUND,
+            "not_found",
+        ),
+        (
+            r#"<person userid="alice" role="maintainer"/><lock><enable/></lock>"#,
+            StatusCode::FORBIDDEN,
+            "locked",
+        ),
+    ] {
+        f.put_sync_project(options).await;
+        trigger_error(
+            &token.signed(&f.router, WEBHOOK, SIGNATURE, body).await,
+            status,
+            code,
+        );
+        if status == StatusCode::NOT_FOUND {
+            assert_hidden_sync_binding(&f.router, &token).await;
+        }
+    }
+    let rerun: bool = sqlx::query_scalar("SELECT rerun FROM scm_sources WHERE id = $1")
+        .bind(claim.id)
+        .fetch_one(f.pool())
+        .await
+        .expect("read rerun flag for running check");
+    assert!(
+        !rerun,
+        "unauthorized requests must not queue follow-up work"
+    );
+
+    SourceApi::call_on(
+        &f.router,
+        Method::POST,
+        "/source/Sync?cmd=unlock&comment=replace",
+        Some(ADMIN),
+        "",
+    )
+    .await
+    .assert_ok();
+    SourceApi::call_on(&f.router, Method::DELETE, "/source/Sync", Some(ADMIN), "")
+        .await
+        .assert_ok();
+    f.create_sync_project().await;
+    assert_hidden_sync_binding(&f.router, &token).await;
+    trigger_error(
+        &token
+            .trigger(&f.router, "/trigger/scmsync?project=Sync")
+            .await,
+        StatusCode::NOT_FOUND,
+        "not_found",
+    );
     f.assert_unused(&token).await;
+    f.close().await;
+}
+
+async fn assert_hidden_sync_binding(router: &Router, token: &Issued) {
+    let response = manage(router, Method::GET, ALICE_TOKENS, ALICE, "").await;
+    let list = token_list(&response, token);
+    let entry = list
+        .root_element()
+        .first_element_child()
+        .expect("retained token");
+    assert_eq!(entry.attribute("id"), Some(token.id.to_string().as_str()));
+    assert_eq!(entry.attribute("project"), None);
+    assert_eq!(entry.attribute("package"), None);
+}
+
+#[tokio::test]
+async fn package_scmsync_does_not_satisfy_project_tokens_and_blocks_source_writes() {
+    let f = Fixture::start().await;
+    f.put_service().await;
+    let sync = f.issue("?operation=scmsync&project=Example").await;
+    let service = f.issue(BOUND_SERVICE).await;
+    let release = f
+        .issue("?operation=release&project=Example&package=pkg")
+        .await;
+    let package_id = f.metadata(&service).await.1.expect("bound package");
+    let project_id: i64 = sqlx::query_scalar("SELECT project_id FROM packages WHERE id = $1")
+        .bind(package_id)
+        .fetch_one(f.pool())
+        .await
+        .expect("resolve package's project");
+    let mut tx = f.pool().begin().await.expect("begin fixture registration");
+    let url = GIT_URL.parse().expect("valid fixture SCM URL");
+    scm::set_source(&mut tx, project_id, Some(package_id), &url)
+        .await
+        .expect("register a legacy package source");
+    tx.commit().await.expect("commit registration");
+    trigger_error(
+        &sync.trigger(&f.router, SCM_TRIGGER).await,
+        StatusCode::BAD_REQUEST,
+        "no_scm_source",
+    );
+    let revisions = f.revisions(package_id).await;
+    for (token, route) in [(&service, SERVICE_TRIGGER), (&release, "/trigger/release")] {
+        trigger_error(
+            &token.trigger(&f.router, route).await,
+            StatusCode::FORBIDDEN,
+            "scmsync_read_only",
+        );
+        f.assert_unused(token).await;
+    }
+    assert_eq!(f.revisions(package_id).await, revisions);
+    f.assert_unused(&sync).await;
     f.close().await;
 }
 

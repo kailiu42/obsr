@@ -9,7 +9,7 @@ use axum::{
     response::Response,
     routing::post,
 };
-use obsr_model::types::{TriggerOperation, TriggerTokenId};
+use obsr_model::types::TriggerTokenId;
 
 use crate::{
     app::AppState,
@@ -26,6 +26,7 @@ pub(crate) fn router(state: &AppState) -> Router<AppState> {
         .route("/trigger/rebuild", post(dispatch))
         .route("/trigger/runservice", post(dispatch))
         .route("/trigger/release", post(dispatch))
+        .route("/trigger/scmsync", post(dispatch))
         .method_not_allowed_fallback(super::method_not_allowed)
         .route_layer(middleware::from_fn_with_state(state.clone(), quota))
 }
@@ -67,9 +68,6 @@ async fn dispatch(
         .as_ref()
         .ok_or_else(trigger::unavailable)?;
     let (token, digest) = trigger::authenticate(keys, &state.pool, &headers, id, &body).await?;
-    if token.operation == TriggerOperation::Scmsync {
-        return Err(bad_request());
-    }
     // Only the body is signed. Neither the URL nor a query parameter may
     // supply any part of the operation or its scope for a signed request.
     if digest.is_some() && (token.binding.is_none() || selection.has_selectors()) {

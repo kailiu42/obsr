@@ -135,11 +135,16 @@ impl<'subject> ProjectScope<'subject> {
         }
     }
 
-    /// Direct uploads have no package roles or flags to inherit.
-    pub(crate) fn can_read_uploaded_sources(&self) -> Result<bool, Denial> {
+    /// Checks source access for a project-wide tree, independent of package policy.
+    pub(crate) fn source_access(&self) -> Result<(), Denial> {
         let user = self.subject.active_facts()?;
-        Ok(!self.source_protected()
-            || user.is_some_and(|user| allows(user, Permission::SourceAccess, &self.chain, None)))
+        if !self.source_protected()
+            || user.is_some_and(|user| allows(user, Permission::SourceAccess, &self.chain, None))
+        {
+            Ok(())
+        } else {
+            Err(Denial::SourceAccess)
+        }
     }
 
     pub(crate) fn hidden(&self) -> bool {

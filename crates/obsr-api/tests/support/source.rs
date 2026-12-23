@@ -159,6 +159,14 @@ impl SourceApi {
         self.db.db()
     }
 
+    #[allow(
+        dead_code,
+        reason = "shared with tests that do not publish Layer snapshots"
+    )]
+    pub fn store(&self) -> &TestSourceStore {
+        &self.store
+    }
+
     pub fn replica(&self, config: &ApiConfig) -> Api {
         source_replica(config, self.db(), &self.store)
     }
@@ -233,10 +241,13 @@ impl SourceApi {
 }
 
 fn source_replica(config: &ApiConfig, db: &Db, store: &TestSourceStore) -> Api {
-    let sources = BackendSourceService::connect(db.clone(), store.token_path())
-        .expect("connect to the real source store");
-    Api::new(config, db.pool().clone(), None, Arc::new(sources))
+    let sources = Arc::new(
+        BackendSourceService::connect(db.clone(), store.token_path())
+            .expect("connect to the real source store"),
+    );
+    Api::new(config, db.pool().clone(), None, sources.clone())
         .expect("assemble source API with test services")
+        .with_layers(sources)
         .with_source_service_wakeups(db)
 }
 

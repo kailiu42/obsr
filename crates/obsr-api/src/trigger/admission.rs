@@ -25,11 +25,15 @@ use crate::{
     build::access::source_package,
     error::ApiError,
     routes::build::rebuild_selection,
-    source::{meta::write_lock, services, unsupported},
+    source::{
+        meta::write_lock,
+        scm::{ensure_writable_in, queue_project_sync},
+        services, unsupported,
+    },
     ui::events,
 };
 
-use super::{Selection, bad_request, binding, invalid, package_binding, release, storage};
+use super::{Selection, bad_request, binding, invalid, project_binding, release, storage};
 
 enum Selected {
     Rebuild {
@@ -41,6 +45,7 @@ enum Selected {
         package: PackageName,
     },
     Release(Box<release::Prepared>),
+    Scmsync(ProjectName),
 }
 
 impl Selected {
@@ -52,6 +57,7 @@ impl Selected {
                 let source = &prepared.options.source;
                 (&source.project, Some(&source.package))
             }
+            Self::Scmsync(project) => (project, None),
         }
     }
 }
@@ -107,22 +113,29 @@ pub(crate) async fn invoke(
     if token.operation != TriggerOperation::Release && selection.has_release_selectors() {
         return Err(bad_request());
     }
-    let package_binding = package_binding(&token)?;
+    let package_binding = || match token.binding {
+        Some(TriggerTarget::Package(id)) => Ok(Some(id)),
+        Some(TriggerTarget::Project(_)) => Err(bad_request()),
+        None => Ok(None),
+    };
     let selection = match token.operation {
-        TriggerOperation::Rebuild => select_rebuild(state, package_binding, selection).await?,
+        TriggerOperation::Rebuild => select_rebuild(state, package_binding()?, selection).await?,
         TriggerOperation::Runservice => {
-            select_runservice(state, package_binding, selection).await?
+            select_runservice(state, package_binding()?, selection).await?
         }
         TriggerOperation::Release => {
-            select_release(state, &token, package_binding, selection).await?
+            select_release(state, &token, package_binding()?, selection).await?
         }
-        TriggerOperation::Scmsync => return Err(bad_request()),
+        TriggerOperation::Scmsync => select_scmsync(state, token.binding, selection).await?,
     };
     // Metadata writers take the same lock. Take it before opening the admission
     // transaction and keep it across the name-based backend dispatch.
     let metadata = write_lock(state, selection.target().0).await?;
     let mut tx = state.pool.begin().await.map_err(database)?;
-    let (id, dispatch) = admit(&mut tx, &token, digest, selection).await?;
+    let Some((id, dispatch)) = admit(&mut tx, &token, digest, selection).await? else {
+        // SCM synchronization is queued and settled atomically with admission.
+        return tx.commit().await.map_err(database);
+    };
 
     // Once commit starts, client cancellation must not interrupt dispatch or settlement.
     let state = state.clone();
@@ -207,6 +220,32 @@ async fn select_runservice(
         ),
     };
     Ok(Selected::Runservice { project, package })
+}
+
+async fn select_scmsync(
+    state: &AppState,
+    binding: Option<TriggerTarget>,
+    selection: Selection,
+) -> Result<Selected, ApiError> {
+    if selection.package.is_some() || selection.repository.is_some() || selection.arch.is_some() {
+        return Err(bad_request());
+    }
+    let project = selector::<ProjectName>(selection.project)?;
+    let project = match binding {
+        Some(TriggerTarget::Project(id)) => {
+            let mut conn = state.pool.acquire().await.map_err(database)?;
+            let bound = project_binding(&mut conn, id)
+                .await?
+                .ok_or_else(target_missing)?;
+            if project.is_some_and(|project| project != bound) {
+                return Err(invalid());
+            }
+            bound
+        }
+        Some(TriggerTarget::Package(_)) => return Err(bad_request()),
+        None => project.ok_or_else(|| missing_parameter("project"))?,
+    };
+    Ok(Selected::Scmsync(project))
 }
 
 async fn select_release(
@@ -301,7 +340,7 @@ async fn admit(
     token: &TriggerToken,
     digest: Option<MessageDigest>,
     selection: Selected,
-) -> Result<(TriggerInvocationId, Dispatch), ApiError> {
+) -> Result<Option<(TriggerInvocationId, Dispatch)>, ApiError> {
     let missing: fn() -> ApiError = if matches!(
         &selection,
         Selected::Runservice { .. } | Selected::Release(_)
@@ -386,14 +425,29 @@ async fn admit(
                 .await
                 .map_err(project_denial)?;
             let package = authorize_package(tx, scope, package.ok_or_else(missing)?).await?;
+            let target = package.target();
+            ensure_writable_in(tx, target.project_id, Some(target.id)).await?;
             Dispatch::Runservice { owner, package }
         }
         Selected::Release(prepared) => {
             prepared.admit(tx, &owner).await?;
             Dispatch::Release { owner, prepared }
         }
+        Selected::Scmsync(_) => {
+            let (scope, _) = owner
+                .project_in(tx, project)
+                .await
+                .map_err(project_denial)?;
+            let project = scope.modify(LockMode::Enforce).map_err(admission_denial)?;
+            queue_project_sync(tx, project.target().id).await?;
+            PgTriggerTokens
+                .finish(tx, id, TriggerResult::Succeeded)
+                .await
+                .map_err(storage)?;
+            return Ok(None);
+        }
     };
-    Ok((id, dispatch))
+    Ok(Some((id, dispatch)))
 }
 
 async fn authorize_package(

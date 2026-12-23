@@ -11,6 +11,7 @@ use axum::{
 };
 use obsr_backend::source::{
     DeleteMode, DeleteOptions, MetaRenderer, SourceErrorKind, SourceServiceError,
+    render_package_meta,
 };
 use obsr_db::source::{
     Visibility, packages::PackageMetaSpec, prjconf::NewProjectConfig, projects::ProjectMetaSpec,
@@ -36,7 +37,7 @@ use crate::{
     source::{
         self, api_ok, backend_ok, invalid,
         meta::{self, LockAction},
-        services, unsupported, xml,
+        scm, services, unsupported, xml,
     },
     ui::events::results_changed,
 };
@@ -353,26 +354,30 @@ async fn delete_project(
 
 async fn delete_package(
     State(state): State<AppState>,
-    Extension(subject): Extension<Subject>,
+    Extension(actor): Extension<Principal>,
     path: Result<Path<(ProjectName, PackageName)>, PathRejection>,
 ) -> Result<Response, ApiError> {
     let (project, package) = package_names(path)?;
-    remove_package(&state, &subject, &project, &package).await
+    remove_package(&state, &actor, &project, &package).await
 }
 
 async fn remove_package(
     state: &AppState,
-    subject: &Subject,
+    actor: &Principal,
     project: &ProjectName,
     package: &PackageName,
 ) -> Result<Response, ApiError> {
-    let authorized = authorize_delete_package(state, subject, project, package).await?;
+    let mut tx = meta::write_lock(state, project).await?;
+    let subject = state.authz.subject_uncached(actor).await?;
+    let authorized = authorize_delete_package(state, &subject, project, package).await?;
     let target = authorized.target();
+    scm::ensure_writable_in(&mut tx, target.project_id, Some(target.id)).await?;
     state
         .sources
         .delete_package(&target.project, &target.package)
         .await?;
     state.authz.invalidate().await;
+    tx.commit().await.map_err(ApiError::internal)?;
     // source_package_controller.rb:64 also defines the receipt for our deletepac alias.
     Ok(api_ok())
 }
@@ -440,7 +445,7 @@ pub(crate) async fn delete_checked(
     let Principal::User { login, .. } = actor else {
         return Err(Denial::Forbidden.into());
     };
-    let tx = meta::write_lock(state, project).await?;
+    let mut tx = meta::write_lock(state, project).await?;
     let subject = state.authz.subject_uncached(actor).await?;
     let options = DeleteOptions {
         mode,
@@ -450,6 +455,7 @@ pub(crate) async fn delete_checked(
     if let Some(package) = package {
         let authorized = authorize_delete_package(state, &subject, project, package).await?;
         let target = authorized.target();
+        scm::ensure_writable_in(&mut tx, target.project_id, Some(target.id)).await?;
         state
             .sources
             .delete_package_checked(&target.project, &target.package, options, &MetadataRenderer)
@@ -484,7 +490,7 @@ impl MetaRenderer for MetadataRenderer {
         name: &PackageName,
         spec: &PackageMetaSpec,
     ) -> Result<String, SourceServiceError> {
-        meta::render::package(project, name, spec).map_err(metadata_render_error)
+        render_package_meta(project, name, spec)
     }
 }
 
@@ -531,7 +537,7 @@ async fn project_command(
             let package = required(query.package.as_deref(), "package")?
                 .parse()
                 .map_err(|_| invalid("Invalid package name"))?;
-            remove_package(&state, &subject, &project, &package).await
+            remove_package(&state, &actor, &project, &package).await
         }
         "lock" => command_lock(&state, &actor, &project, None, &query, LockAction::Lock).await,
         "unlock" => command_lock(&state, &actor, &project, None, &query, LockAction::Unlock).await,
@@ -619,7 +625,10 @@ async fn package_command(
         "deleteuploadrev" => Some(PackageWriteCommand::DeleteUploadRev),
         "runservice" => Some(PackageWriteCommand::RunService),
         "mergeservice" => {
+            let subject = state.authz.subject_uncached(&actor).await?;
             let before = authorize_package_update(&state, &subject, &project, &package).await?;
+            let target = before.target();
+            scm::ensure_writable(&state, target.project_id, Some(target.id)).await?;
             let (expected_rev, expected_mark) = services::observe_merge(&state, &before).await?;
             Some(PackageWriteCommand::MergeService {
                 package_id: before.target().id,
@@ -639,12 +648,12 @@ async fn package_command(
         } else {
             None
         };
-        let subject = if service_write {
-            state.authz.subject_uncached(&actor).await?
-        } else {
-            subject
-        };
+        let subject = state.authz.subject_uncached(&actor).await?;
         let authorized = authorize_package_update(&state, &subject, &project, &package).await?;
+        if !service_write {
+            let target = authorized.target();
+            scm::ensure_writable(&state, target.project_id, Some(target.id)).await?;
+        }
         let (uri, body) = if matches!(command, PackageWriteCommand::CommitFileList) {
             let uri = request.uri().clone();
             (uri, read_body(&state, request).await?)
@@ -660,8 +669,8 @@ async fn package_command(
         return Ok(response);
     }
     match command {
-        "undelete" => restore_package(&state, &subject, &project, &package, &query).await,
-        "deletepac" => remove_package(&state, &subject, &project, &package).await,
+        "undelete" => restore_package(&state, &actor, &project, &package, &query).await,
+        "deletepac" => remove_package(&state, &actor, &project, &package).await,
         "lock" => {
             command_lock(
                 &state,
@@ -748,12 +757,14 @@ async fn authorize_package_update(
 
 async fn restore_package(
     state: &AppState,
-    subject: &Subject,
+    actor: &Principal,
     project: &ProjectName,
     package: &PackageName,
     query: &CommandQuery,
 ) -> Result<Response, ApiError> {
-    let scope = state.authz.project(subject, project).await?;
+    let mut tx = meta::write_lock(state, project).await?;
+    let subject = state.authz.subject_uncached(actor).await?;
+    let scope = state.authz.project(&subject, project).await?;
     let authorized = match scope.create_package(package) {
         Ok(target) => target,
         Err(denial) => {
@@ -763,13 +774,14 @@ async fn restore_package(
             ));
         }
     };
+    let target = authorized.target();
+    scm::ensure_writable_in(&mut tx, target.project_id, None).await?;
     if query.time.is_some() {
         return Err(unsupported("time"));
     }
-    let target = authorized.target();
     match state
         .authz
-        .package(subject, &target.project, &target.package)
+        .package(&subject, &target.project, &target.package)
         .await
     {
         Ok(_) => {
@@ -787,6 +799,7 @@ async fn restore_package(
         .undelete_package(&target.project, &target.package)
         .await?;
     state.authz.invalidate().await;
+    tx.commit().await.map_err(ApiError::internal)?;
     // source_package_command_controller.rb:160 renders undelete locally.
     Ok(api_ok())
 }

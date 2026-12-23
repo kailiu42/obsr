@@ -36,8 +36,9 @@ use crate::{
 
 use super::validation_failed;
 
-pub(super) fn project(meta: ProjectMeta) -> Result<ProjectMetaSpec, ApiError> {
+pub(super) fn project(meta: ProjectMeta) -> Result<(ProjectMetaSpec, Option<String>), ApiError> {
     let mut spec = ProjectMetaSpec::default();
+    let mut scm_url = None;
     let fields = &mut spec.fields;
     let children = &mut spec.children;
     fields.title = meta.title.unwrap_or_default();
@@ -95,14 +96,17 @@ pub(super) fn project(meta: ProjectMeta) -> Result<ProjectMetaSpec, ApiError> {
             ProjectChild::MountProject(_) => return Err(unsupported("mountproject")),
             ProjectChild::RemoteUrl(_) => return Err(unsupported("remoteurl")),
             ProjectChild::RemoteProject(_) => return Err(unsupported("remoteproject")),
-            ProjectChild::ScmSync(_) => return Err(unsupported("scmsync")),
+            ProjectChild::ScmSync(url) => {
+                set_once(&mut scm_url, url, "scmsync")?;
+                continue;
+            }
             ProjectChild::Maintenance(_) => return Err(unsupported("maintenance")),
             ProjectChild::Config(_) => return Err(unsupported("config")),
             _ => return Err(unsupported("project metadata element")),
         };
         append_flags(&mut kinds, &mut children.flags, kind, set)?;
     }
-    Ok(spec)
+    Ok((spec, scm_url))
 }
 
 pub(super) fn package(

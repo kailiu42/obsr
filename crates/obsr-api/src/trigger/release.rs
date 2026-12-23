@@ -26,7 +26,7 @@ use crate::{
     app::AppState,
     authz::{Denial, LockMode, Subject},
     error::ApiError,
-    source::services,
+    source::{scm::ensure_writable_in, services},
 };
 
 use super::admission::{admission_denial, target_missing, unknown_package};
@@ -65,6 +65,7 @@ impl Prepared {
             {
                 return Err(target_missing());
             }
+            ensure_writable_in(&mut conn, ids.0, Some(ids.1)).await?;
             let routes = selected_routes(&mut conn, ids.0, &options)
                 .await
                 .map_err(api_error)?;
@@ -256,6 +257,12 @@ async fn authorize(
     {
         return Err(stale());
     }
+    ensure_writable_in(
+        tx,
+        preview.source_project_id,
+        Some(preview.source_package_id),
+    )
+    .await?;
     for dependency in &preview.read {
         if let Some(package) = &dependency.package {
             if (&dependency.project, package) != (&preview.source.project, &preview.source.package)
@@ -275,9 +282,7 @@ async fn authorize(
                     Denial::UnknownProject(_) => policy_error(Denial::SourceAccess),
                     denial => policy_error(denial),
                 })?;
-            if !project.can_read_uploaded_sources().map_err(policy_error)? {
-                return Err(policy_error(Denial::SourceAccess));
-            }
+            project.source_access().map_err(policy_error)?;
         }
     }
 
@@ -325,6 +330,7 @@ async fn authorize_destination(
         project.check_create_package().map_err(policy_error)?;
     }
 
+    ensure_writable_in(tx, target.project_id, target.package_id).await?;
     check_limit(tx, target.project_id, None, source).await?;
     if let Some(id) = target.package_id {
         check_limit(tx, target.project_id, Some(id), source).await?;

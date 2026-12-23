@@ -214,6 +214,127 @@
         ]
       }
     },
+    "/ui-api/v1/egress/origins": {
+      "get": {
+        "summary": "List the configured exact HTTPS origins.",
+        "operationId": "listEgressOrigins",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/AllowedOrigin"
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      },
+      "post": {
+        "summary": "Add an exact HTTPS hostname and port. Private-network exceptions remain deployment-only.",
+        "operationId": "addEgressOrigin",
+        "parameters": [
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OriginInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Origin added"
+          },
+          "204": {
+            "description": "Origin already exists"
+          },
+          "400": {
+            "description": "Invalid HTTPS origin"
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      },
+      "delete": {
+        "summary": "Remove a configured HTTPS origin.",
+        "operationId": "removeEgressOrigin",
+        "parameters": [
+          {
+            "name": "host",
+            "in": "query",
+            "description": "Exact, lower-case DNS hostname. Does not permit private IP access.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "port",
+            "in": "query",
+            "description": "HTTPS port.",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Origin removed"
+          },
+          "400": {
+            "description": "Invalid HTTPS origin"
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
     "/ui-api/v1/projects": {
       "get": {
         "summary": "List visible projects in name order.",
@@ -878,6 +999,346 @@
         ]
       }
     },
+    "/ui-api/v1/projects/{project}/layer/diff": {
+      "get": {
+        "summary": "Compare two snapshots of the same project, optionally producing a unified diff for one file.",
+        "operationId": "getLayerDiff",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "from",
+            "in": "query",
+            "description": "The earlier snapshot ID.",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "to",
+            "in": "query",
+            "description": "The later snapshot ID.",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "description": "Layer-relative file to compare; omit for a summary of changed paths.",
+            "required": false,
+            "schema": {
+              "type": ["string", "null"]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DiffView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid layer-relative path or diff exceeds storage limits"
+          },
+          "403": {
+            "description": "Project sources are protected"
+          },
+          "404": {
+            "description": "Project, snapshot or file not found"
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {},
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/ui-api/v1/projects/{project}/layer/snapshots": {
+      "get": {
+        "summary": "List this project's immutable snapshots, newest snapshot ID first.",
+        "operationId": "listLayerSnapshots",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "description": "The previous page's next_before.",
+            "required": false,
+            "schema": {
+              "type": ["integer", "null"],
+              "format": "int64"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": ["integer", "null"],
+              "format": "int32",
+              "default": 100,
+              "maximum": 500,
+              "minimum": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SnapshotPage"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Project sources are protected"
+          },
+          "404": {
+            "description": "Layer or BitBake project is not visible or does not exist"
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {},
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/ui-api/v1/projects/{project}/layer/snapshots/{id}/file": {
+      "get": {
+        "summary": "Stream a single file. Symbolic links return their literal target, never the target file.",
+        "operationId": "getLayerFile",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "description": "Required layer-relative file path.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Range",
+            "in": "header",
+            "description": "A single byte range",
+            "required": false,
+            "schema": {
+              "type": ["string", "null"]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "headers": {
+              "Accept-Ranges": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Content-Security-Policy": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Content-Type-Options": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/octet-stream": {}
+            }
+          },
+          "206": {
+            "headers": {
+              "Accept-Ranges": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Content-Range": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Content-Security-Policy": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Content-Type-Options": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/octet-stream": {}
+            }
+          },
+          "400": {
+            "description": "Invalid layer-relative path"
+          },
+          "403": {
+            "description": "Project sources are protected"
+          },
+          "404": {
+            "description": "Project, snapshot or file not found"
+          },
+          "416": {
+            "description": "Unsatisfiable range",
+            "headers": {
+              "Content-Range": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {},
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/ui-api/v1/projects/{project}/layer/snapshots/{id}/tree": {
+      "get": {
+        "summary": "List a directory's children in path order, or return a single file's metadata.",
+        "operationId": "getLayerTree",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "description": "Layer-relative directory or file; omit to list the root.",
+            "required": false,
+            "schema": {
+              "type": ["string", "null"]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TreeView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid layer-relative path"
+          },
+          "403": {
+            "description": "Project sources are protected"
+          },
+          "404": {
+            "description": "Project, snapshot or path not found"
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {},
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
     "/ui-api/v1/projects/{project}/meta": {
       "get": {
         "summary": "Read the current project metadata XML.",
@@ -1106,7 +1567,7 @@
             }
           },
           "403": {
-            "description": "Package creation is not permitted",
+            "description": "Package creation is not permitted, including in SCM-managed projects",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -1252,7 +1713,7 @@
             }
           },
           "403": {
-            "description": "Deletion or CSRF authorization failed",
+            "description": "Deletion is not permitted, including for SCM-managed sources",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -1346,6 +1807,16 @@
               }
             }
           },
+          "403": {
+            "description": "Source edits are forbidden or SCM-managed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "413": {
             "description": "Source blob exceeds the size limit",
             "content": {
@@ -1427,6 +1898,16 @@
               }
             }
           },
+          "403": {
+            "description": "Source edits are forbidden or SCM-managed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "409": {
             "description": "stale_revision: reload the checked-in files. upload_pending: commit or discard the pending XML upload before retrying; reloading alone will not resolve it.",
             "content": {
@@ -1472,7 +1953,7 @@
           {
             "name": "rev",
             "in": "query",
-            "description": "A revision number, digest or named source tree.",
+            "description": "A revision number, digest or named source tree; for a layer, a Git commit or latest.",
             "required": false,
             "schema": {
               "type": ["string", "null"]
@@ -1542,7 +2023,7 @@
           {
             "name": "rev",
             "in": "query",
-            "description": "A revision number, digest or named source tree.",
+            "description": "A revision number, digest or named source tree; for a layer, a Git commit or latest.",
             "required": false,
             "schema": {
               "type": ["string", "null"]
@@ -3165,6 +3646,16 @@
               }
             }
           },
+          "403": {
+            "description": "Service merge is forbidden or SCM-managed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "409": {
             "description": "The source revision or mark changed, or an XML upload is pending",
             "content": {
@@ -3219,6 +3710,16 @@
         "responses": {
           "202": {
             "description": "Run accepted; no run ID is returned"
+          },
+          "403": {
+            "description": "Service execution is forbidden or SCM-managed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
           },
           "409": {
             "description": "Source revision or service inputs changed",
@@ -4053,6 +4554,709 @@
         ]
       }
     },
+    "/ui-api/v1/projects/{project}/scmsync": {
+      "get": {
+        "summary": "Read the configured source and its last synchronization result.",
+        "operationId": "getProjectScmsync",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScmsyncStatus"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Project not found",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {},
+          {
+            "sessionCookie": []
+          }
+        ]
+      },
+      "put": {
+        "summary": "Set or remove the project source. A changed URL automatically queues synchronization.",
+        "operationId": "putProjectScmsync",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ScmsyncUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScmsyncStatus"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid URL or a role other than Layer or BitBake",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Project modification is not permitted",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Project not found",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/ui-api/v1/projects/{project}/scmsync/sync": {
+      "post": {
+        "summary": "Request an asynchronous check of the configured project source.",
+        "operationId": "syncProjectScmsync",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Synchronization requested"
+          },
+          "400": {
+            "description": "No synchronizable project source",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Project modification is not permitted",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Project not found",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/ui-api/v1/projects/{project}/yocto": {
+      "get": {
+        "summary": "Read the project's installed Yocto role.",
+        "operationId": "getYoctoRole",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/YoctoRoleView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Project not visible",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {},
+          {
+            "sessionCookie": []
+          }
+        ]
+      },
+      "put": {
+        "summary": "Install an immutable Yocto role on a project with no packages.",
+        "operationId": "putYoctoRole",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetYoctoRole"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/YoctoRoleView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Project has packages or is incompatible with the role",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Maintainer permission required or project is locked",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Project not visible",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A different role is already installed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/ui-api/v1/projects/{project}/yocto/config": {
+      "get": {
+        "summary": "Read the current or selected composition revision as original YAML.",
+        "operationId": "getYoctoConfig",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "rev",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/YoctoConfigDocument"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "A source or reference is not readable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Project not visible or revision not found",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {},
+          {
+            "sessionCookie": []
+          }
+        ]
+      },
+      "put": {
+        "summary": "Write a new composition revision, preserving the submitted YAML.",
+        "operationId": "putYoctoConfig",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "description": "The last configuration ETag, or the literal \"0\" (including quotes) for the first revision",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/YoctoConfigEdit"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/YoctoConfigDocument"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid configuration, role or project reference",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Maintainer permission required or project is locked",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Project not visible",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "Stale ETag",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body too large",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "428": {
+            "description": "Missing If-Match",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/ui-api/v1/projects/{project}/yocto/config/revisions": {
+      "get": {
+        "summary": "List revision metadata for the composition without any YAML bodies.",
+        "operationId": "listYoctoConfigRevisions",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "description": "Return revisions strictly older than this revision number",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 1
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size; defaults to 100",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 500,
+              "minimum": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/YoctoConfigRevisions"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid pagination",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "A source or reference is not readable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Project not visible",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {},
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/ui-api/v1/projects/{project}/yocto/domain": {
+      "put": {
+        "summary": "Assign or clear the trust domain of a Yocto project as an administrator.",
+        "operationId": "putYoctoProjectDomain",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetYoctoDomain"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/YoctoRoleView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The project has no Yocto role",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Administrator permission required",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Project or domain not found",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
     "/ui-api/v1/resource-capabilities/{name}": {
       "put": {
         "summary": "Register a capability label. Re-registering an existing label has no effect.",
@@ -4366,6 +5570,290 @@
         ]
       }
     },
+    "/ui-api/v1/scm/credentials": {
+      "get": {
+        "summary": "List credential scopes and grants. Credential values are managed outside the API.",
+        "operationId": "listScmCredentials",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Credential"
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      },
+      "post": {
+        "summary": "Register a credential scope. The deployment must configure a credential with the same name\nand allow the host and path before a grant can take effect.",
+        "operationId": "registerScmCredential",
+        "parameters": [
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Registration"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Credential scope registered"
+          },
+          "400": {
+            "description": "Invalid credential name or scope"
+          },
+          "409": {
+            "description": "Name already exists"
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/ui-api/v1/scm/credentials/{name}": {
+      "delete": {
+        "summary": "Remove credential metadata and its grants from future syncs. Running syncs continue.",
+        "operationId": "deleteScmCredential",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Credential metadata deleted"
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/ui-api/v1/scm/credentials/{name}/grants/domains/{domain}": {
+      "put": {
+        "summary": "Grant use to Fetch jobs of the exact trust domain, not its descendants.",
+        "operationId": "grantDomainScmCredential",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "domain",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Credential granted to domain"
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      },
+      "delete": {
+        "summary": "Revoke the exact domain's grant for subsequent jobs without interrupting running jobs.",
+        "operationId": "revokeDomainScmCredential",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "domain",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Domain grant revoked"
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/ui-api/v1/scm/credentials/{name}/grants/projects/{project}": {
+      "put": {
+        "summary": "Allow subsequent Git syncs for a project to use the named credential.",
+        "operationId": "grantProjectScmCredential",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Credential granted to project"
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      },
+      "delete": {
+        "summary": "Revoke a credential for subsequent project syncs without interrupting a running sync.",
+        "operationId": "revokeProjectScmCredential",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Project grant revoked"
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
     "/ui-api/v1/session": {
       "get": {
         "summary": "Read the current browser session or the anonymous session state.",
@@ -4427,10 +5915,191 @@
           }
         ]
       }
+    },
+    "/ui-api/v1/yocto/domains": {
+      "get": {
+        "summary": "List trust domains and the number of projects directly assigned to each domain.",
+        "operationId": "listYoctoDomains",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/TrustDomain"
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      },
+      "post": {
+        "summary": "Register a trust domain, optionally with a parent and an explicit quota.",
+        "operationId": "createYoctoDomain",
+        "parameters": [
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewDomain"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Domain created"
+          },
+          "409": {
+            "description": "Name already exists or ancestry cycle"
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/ui-api/v1/yocto/domains/{name}": {
+      "put": {
+        "summary": "Replace the domain's immediate parent and quota together.",
+        "operationId": "updateYoctoDomain",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DomainSettings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Domain updated"
+          },
+          "400": {
+            "description": "Invalid quota"
+          },
+          "409": {
+            "description": "Ancestry cycle"
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      },
+      "delete": {
+        "summary": "Delete a domain which is not referenced by a child or active or archived project.",
+        "operationId": "deleteYoctoDomain",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Domain deleted"
+          },
+          "409": {
+            "description": "Domain in use"
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
     }
   },
   "components": {
     "schemas": {
+      "AllowedOrigin": {
+        "type": "object",
+        "required": ["host", "port", "created_by", "created_at"],
+        "properties": {
+          "created_at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Time first allowlisted, in Unix seconds."
+          },
+          "created_by": {
+            "type": "string"
+          },
+          "host": {
+            "type": "string"
+          },
+          "port": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
       "Architecture": {
         "type": "object",
         "description": "A catalog entry and its current scheduler availability.",
@@ -5027,12 +6696,108 @@
           }
         }
       },
+      "Credential": {
+        "type": "object",
+        "required": [
+          "name",
+          "host",
+          "port",
+          "path_prefix",
+          "project_grants",
+          "domain_grants"
+        ],
+        "properties": {
+          "domain_grants": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "host": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "path_prefix": {
+            "type": "string"
+          },
+          "port": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "project_grants": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
       "CurrentAttempt": {
         "allOf": [
           {
             "$ref": "#/components/schemas/AttemptResources"
           }
         ]
+      },
+      "DiffChange": {
+        "type": "object",
+        "required": ["path", "kind"],
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/DiffKind"
+          },
+          "path": {
+            "type": "string"
+          }
+        }
+      },
+      "DiffKind": {
+        "type": "string",
+        "enum": ["added", "deleted", "modified", "mode_changed"]
+      },
+      "DiffSummary": {
+        "type": "object",
+        "required": ["changes", "truncated"],
+        "properties": {
+          "changes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DiffChange"
+            }
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "True if more than 10,000 paths changed."
+          }
+        }
+      },
+      "DiffView": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/DiffSummary"
+          },
+          {
+            "$ref": "#/components/schemas/FileDiff"
+          }
+        ]
+      },
+      "DomainSettings": {
+        "type": "object",
+        "properties": {
+          "parent": {
+            "type": ["string", "null"],
+            "description": "Immediate parent, or null/omitted to clear the parent."
+          },
+          "quota_bytes": {
+            "type": ["integer", "null"],
+            "format": "int64",
+            "description": "Storage quota in bytes, or null/omitted to clear the quota."
+          }
+        },
+        "additionalProperties": false
       },
       "EditableRole": {
         "type": "string",
@@ -5083,6 +6848,43 @@
             "type": ["string", "null"]
           }
         }
+      },
+      "FileDiff": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": ["kind"],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": ["unchanged"]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": ["patch", "kind"],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": ["text"]
+              },
+              "patch": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": ["kind"],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": ["binary"]
+              }
+            }
+          }
+        ]
       },
       "FirstAttempts": {
         "type": "object",
@@ -5531,6 +7333,23 @@
           }
         }
       },
+      "NewDomain": {
+        "type": "object",
+        "required": ["name"],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "parent": {
+            "type": ["string", "null"]
+          },
+          "quota_bytes": {
+            "type": ["integer", "null"],
+            "format": "int64"
+          }
+        },
+        "additionalProperties": false
+      },
       "OfflineResources": {
         "type": "object",
         "required": ["workers", "in_flight"],
@@ -5588,6 +7407,23 @@
             "minimum": 0
           }
         }
+      },
+      "OriginInput": {
+        "type": "object",
+        "required": ["host", "port"],
+        "properties": {
+          "host": {
+            "type": "string",
+            "description": "Exact, lower-case DNS hostname. Does not permit private IP access."
+          },
+          "port": {
+            "type": "integer",
+            "format": "int32",
+            "description": "HTTPS port.",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
       },
       "PackageCode": {
         "type": "string",
@@ -6014,6 +7850,27 @@
             "description": "Limit the rebuild to this configured repository."
           }
         }
+      },
+      "Registration": {
+        "type": "object",
+        "required": ["name", "host", "port", "path_prefix"],
+        "properties": {
+          "host": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "path_prefix": {
+            "type": "string"
+          },
+          "port": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
       },
       "ReplaceRepositories": {
         "type": "object",
@@ -6588,6 +8445,103 @@
           }
         }
       },
+      "ScmsyncDiagnostic": {
+        "type": "object",
+        "required": ["code", "detail"],
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "detail": {
+            "type": "string"
+          }
+        }
+      },
+      "ScmsyncSource": {
+        "type": "object",
+        "required": [
+          "url",
+          "state",
+          "current_commit",
+          "checked_at",
+          "synced_at",
+          "last_error",
+          "sync_required_after_unlock"
+        ],
+        "properties": {
+          "checked_at": {
+            "type": ["string", "null"],
+            "format": "date-time"
+          },
+          "current_commit": {
+            "type": ["string", "null"],
+            "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"
+          },
+          "last_error": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ScmsyncDiagnostic"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/ScmsyncState"
+          },
+          "sync_required_after_unlock": {
+            "type": "boolean",
+            "description": "The source is pinned to a commit and needs a manual sync after unlocking."
+          },
+          "synced_at": {
+            "type": ["string", "null"],
+            "format": "date-time"
+          },
+          "url": {
+            "type": "string",
+            "description": "The configured Git address in its original form."
+          }
+        }
+      },
+      "ScmsyncState": {
+        "type": "string",
+        "enum": ["pending", "running", "idle", "failed"]
+      },
+      "ScmsyncStatus": {
+        "type": "object",
+        "required": ["source", "can_edit", "can_sync"],
+        "properties": {
+          "can_edit": {
+            "type": "boolean"
+          },
+          "can_sync": {
+            "type": "boolean"
+          },
+          "source": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ScmsyncSource",
+                "description": "Project-wide source, or null if not configured."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "ScmsyncUpdate": {
+        "type": "object",
+        "required": ["url"],
+        "properties": {
+          "url": {
+            "type": ["string", "null"],
+            "description": "A Git URL with an optional ref and subdir, or null to stop syncing.\nRemoving the source preserves the last snapshot and does not enable source edits."
+          }
+        },
+        "additionalProperties": false
+      },
       "Session": {
         "type": "object",
         "required": ["user", "csrf_token", "expires_at", "login_url"],
@@ -6645,6 +8599,27 @@
           }
         }
       },
+      "SetYoctoDomain": {
+        "type": "object",
+        "required": ["domain"],
+        "properties": {
+          "domain": {
+            "type": ["string", "null"],
+            "description": "Registered trust domain name, or null to remove the assignment."
+          }
+        },
+        "additionalProperties": false
+      },
+      "SetYoctoRole": {
+        "type": "object",
+        "required": ["role"],
+        "properties": {
+          "role": {
+            "$ref": "#/components/schemas/YoctoRoleName"
+          }
+        },
+        "additionalProperties": false
+      },
       "ShadowStatistics": {
         "type": "object",
         "required": ["samples", "recommended", "actual", "ratio"],
@@ -6663,6 +8638,66 @@
             "type": "integer",
             "format": "int64",
             "minimum": 0
+          }
+        }
+      },
+      "Snapshot": {
+        "type": "object",
+        "required": [
+          "id",
+          "commit_sha",
+          "subdir",
+          "manifest_sha256",
+          "commit_time",
+          "commit_author",
+          "commit_subject",
+          "created_at"
+        ],
+        "properties": {
+          "commit_author": {
+            "type": ["string", "null"]
+          },
+          "commit_sha": {
+            "type": "string"
+          },
+          "commit_subject": {
+            "type": ["string", "null"]
+          },
+          "commit_time": {
+            "type": ["integer", "null"],
+            "format": "int64",
+            "description": "Git commit time in Unix seconds."
+          },
+          "created_at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Snapshot creation time in Unix seconds."
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "manifest_sha256": {
+            "type": "string"
+          },
+          "subdir": {
+            "type": ["string", "null"]
+          }
+        }
+      },
+      "SnapshotPage": {
+        "type": "object",
+        "required": ["items", "next_before"],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Snapshot"
+            }
+          },
+          "next_before": {
+            "type": ["integer", "null"],
+            "format": "int64"
           }
         }
       },
@@ -6993,6 +9028,127 @@
           }
         ]
       },
+      "TreeEntry": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": ["path", "kind"],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": ["directory"]
+              },
+              "path": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": ["path", "sha256", "size", "kind"],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": ["file"]
+              },
+              "path": {
+                "type": "string"
+              },
+              "sha256": {
+                "type": "string"
+              },
+              "size": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": ["path", "sha256", "size", "kind"],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": ["exec"]
+              },
+              "path": {
+                "type": "string"
+              },
+              "sha256": {
+                "type": "string"
+              },
+              "size": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": ["path", "target", "kind"],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": ["symlink"]
+              },
+              "path": {
+                "type": "string"
+              },
+              "target": {
+                "type": "string"
+              }
+            }
+          }
+        ]
+      },
+      "TreeView": {
+        "type": "object",
+        "required": ["entries", "truncated"],
+        "properties": {
+          "entries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TreeEntry"
+            }
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "True if more than 10,000 entries matched."
+          }
+        }
+      },
+      "TrustDomain": {
+        "type": "object",
+        "required": [
+          "name",
+          "parent",
+          "quota_bytes",
+          "active_project_count",
+          "archived_project_count"
+        ],
+        "properties": {
+          "active_project_count": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "archived_project_count": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "name": {
+            "type": "string"
+          },
+          "parent": {
+            "type": ["string", "null"]
+          },
+          "quota_bytes": {
+            "type": ["integer", "null"],
+            "format": "int64"
+          }
+        }
+      },
       "UserBinding": {
         "type": "object",
         "required": ["login", "role"],
@@ -7126,6 +9282,101 @@
           },
           "workers": {
             "$ref": "#/components/schemas/WorkerCounts"
+          }
+        }
+      },
+      "YoctoConfigDocument": {
+        "type": "object",
+        "required": ["content", "rev", "sha256"],
+        "properties": {
+          "content": {
+            "type": "string"
+          },
+          "rev": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "sha256": {
+            "type": "string"
+          }
+        }
+      },
+      "YoctoConfigEdit": {
+        "type": "object",
+        "required": ["content"],
+        "properties": {
+          "comment": {
+            "type": ["string", "null"]
+          },
+          "content": {
+            "type": "string",
+            "description": "Original composition YAML, up to 256 KiB of UTF-8."
+          }
+        },
+        "additionalProperties": false
+      },
+      "YoctoConfigRevisionItem": {
+        "type": "object",
+        "required": ["rev", "sha256", "time", "user"],
+        "properties": {
+          "comment": {
+            "type": ["string", "null"]
+          },
+          "rev": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "time": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp in seconds."
+          },
+          "user": {
+            "type": "string"
+          }
+        }
+      },
+      "YoctoConfigRevisions": {
+        "type": "object",
+        "required": ["items", "next_before"],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/YoctoConfigRevisionItem"
+            }
+          },
+          "next_before": {
+            "type": ["integer", "null"],
+            "format": "int64"
+          }
+        }
+      },
+      "YoctoRoleName": {
+        "type": "string",
+        "enum": ["layer", "bitbake", "composition"]
+      },
+      "YoctoRoleView": {
+        "type": "object",
+        "required": ["role"],
+        "properties": {
+          "domain": {
+            "type": ["string", "null"],
+            "description": "Returned only to administrators and project maintainers."
+          },
+          "role": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/YoctoRoleName",
+                "description": "Null if no role is installed."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       }

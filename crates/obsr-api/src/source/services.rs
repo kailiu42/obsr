@@ -26,6 +26,8 @@ use crate::{
     routes::files::special,
 };
 
+use super::scm;
+
 /// Checks source visibility at each hop discovered by storage.
 pub(crate) struct Access<'a> {
     state: &'a AppState,
@@ -91,12 +93,7 @@ impl<'a> Access<'a> {
             // A missing package asserts no package capabilities.
             return Ok((false, false));
         }
-        if !scope
-            .can_read_uploaded_sources()
-            .map_err(dependency_error)?
-        {
-            return Err(dependency_error(Denial::SourceAccess));
-        }
+        scope.source_access().map_err(dependency_error)?;
         Ok((scope.hidden(), scope.source_protected()))
     }
 }
@@ -169,6 +166,9 @@ impl CommitAccess for Access<'_> {
             let _authorized = scope
                 .modify(LockMode::Enforce)
                 .map_err(|_| stale_candidate())?;
+            let mut conn = self.state.pool.acquire().await?;
+            scm::ensure_writable_in(&mut conn, target.project_id, Some(target.id)).await?;
+            drop(conn);
             special::validate_candidate(self.state, &self.subject, target, candidate).await
         })
     }
@@ -226,10 +226,7 @@ pub(crate) async fn read_project(
     project: &ProjectName,
 ) -> Result<(), Denial> {
     let scope = state.authz.project(subject, project).await?;
-    if !scope.can_read_uploaded_sources()? {
-        return Err(Denial::SourceAccess);
-    }
-    Ok(())
+    scope.source_access()
 }
 
 pub(crate) fn validate_package(bytes: &[u8]) -> Result<(), ApiError> {
@@ -288,6 +285,7 @@ pub(crate) async fn run(
     options: CommitOptions<'_>,
 ) -> Result<(), ApiError> {
     let target = authorized.target();
+    scm::ensure_writable(state, target.project_id, Some(target.id)).await?;
     state
         .sources
         .run_service(
@@ -331,6 +329,7 @@ pub(crate) async fn merge(
     expected_mark: Option<&ServiceMark>,
 ) -> Result<Revision, ApiError> {
     let target = authorized.target();
+    scm::ensure_writable(state, target.project_id, Some(target.id)).await?;
     state
         .sources
         .merge_service(

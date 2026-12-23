@@ -13,7 +13,7 @@ use obsr_db::source::{
     revisions::{PgSources, RevisionSelector, SourceRepository, SourceRevision},
 };
 use obsr_model::{
-    types::{Arch, PackageName, ProjectName, RevSpec},
+    types::{Arch, PackageName, ProjectName},
     xml::directory::{DirectoryEntry, DirectoryItem, DirectoryRevision, DirectorySource, LinkInfo},
 };
 use serde::{Deserialize, Serialize};
@@ -26,10 +26,10 @@ use crate::{
     authz::{LockMode, Subject},
     error::ApiError,
     routes::{
-        files::{read_directory, read_error},
+        files::{SourceRead, read_directory, read_error},
         projects::package_deletable,
     },
-    source::{self, invalid, meta},
+    source::{self, invalid, layers, meta, scm},
     ui::UiError,
 };
 
@@ -197,6 +197,8 @@ pub(super) async fn project(
     let subject = state.authz.subject(&principal).await?;
     let scope = state.authz.project(&subject, &project).await?;
     let editable = scope.modify(LockMode::Enforce).is_ok();
+    let create_package =
+        scope.check_create_package().is_ok() && !scm::is_managed(&state, scope.id(), None).await?;
     let meta = state.sources.project_meta(&project).await?;
     Ok(Json(ProjectDetail {
         meta_etag: meta::etag(&meta::render::project(&project, &meta)?),
@@ -214,7 +216,7 @@ pub(super) async fn project(
         permissions: ProjectPermissions {
             edit_meta: editable,
             edit_prjconf: editable,
-            create_package: scope.check_create_package().is_ok(),
+            create_package,
             create_subproject: scope.can_create_subproject(),
             rebuild: editable,
             delete: editable,
@@ -358,14 +360,21 @@ pub(super) async fn package(
     let subject = state.authz.subject(&principal).await?;
     let scope = state.authz.package(&subject, &project, &package).await?;
     let meta = state.sources.package_meta(&project, &package).await?;
-    let source_access = scope.source_access().is_ok();
+    let layer = layers::is_layer(&state, scope.project().id()).await?;
+    let source_access = if layer {
+        scope.project().source_access().is_ok()
+    } else {
+        scope.source_access().is_ok()
+    };
     let editable = scope.modify(LockMode::Enforce).is_ok();
-    let delete = editable && package_deletable(&package);
-    let (current, linkinfo) = if source_access {
+    let writable =
+        editable && !scm::is_managed(&state, scope.project().id(), Some(scope.id())).await?;
+    let (current, linkinfo) = if source_access && !layer {
         current_source(&state, &subject, &project, &package, scope.id()).await?
     } else {
         (None, None)
     };
+    let delete = writable && package_deletable(&package);
     Ok(Json(PackageDetail {
         name: package.into(),
         title: meta.fields.title,
@@ -376,7 +385,7 @@ pub(super) async fn package(
         permissions: PackagePermissions {
             edit_meta: editable,
             source_access,
-            edit_sources: editable && source_access,
+            edit_sources: writable && source_access,
             rebuild: editable || scope.project().modify(LockMode::Enforce).is_ok(),
             delete,
         },
@@ -409,11 +418,11 @@ async fn current_source(
         return Ok((Some(head.into()), None));
     }
     // Pin the link to this commit even if there is a staged upload or a new head.
-    let options = ReadOptions {
-        rev: Some(head.rev.to_string().parse().map_err(ApiError::internal)?),
-        ..ReadOptions::default()
+    let selection = SourceRead {
+        rev: Some(head.rev.to_string()),
+        options: ReadOptions::default(),
     };
-    let directory = read_directory(state, subject, project, package, &options, read_error).await;
+    let directory = read_directory(state, subject, project, package, selection, read_error).await;
     let linkinfo = match directory {
         Ok(directory) => directory.items.into_iter().find_map(|item| match item {
             DirectoryItem::LinkInfo(info) => Some(info.into()),
@@ -435,11 +444,22 @@ async fn current_source(
 
 #[derive(Deserialize, IntoParams)]
 pub(super) struct FileQuery {
-    /// A revision number, digest or named source tree.
-    #[param(value_type = Option<String>)]
-    pub(super) rev: Option<RevSpec>,
+    /// A revision number, digest or named source tree; for a layer, a Git commit or latest.
+    rev: Option<String>,
     /// Resolve source links.
-    pub(super) expand: Option<bool>,
+    expand: Option<bool>,
+}
+
+impl FileQuery {
+    pub(super) fn selection(self) -> SourceRead {
+        SourceRead {
+            rev: self.rev,
+            options: ReadOptions {
+                expand: self.expand.unwrap_or_default(),
+                ..ReadOptions::default()
+            },
+        }
+    }
 }
 
 #[derive(Serialize, ToSchema)]
@@ -501,13 +521,15 @@ async fn files(
         .package(&subject, &project, &package)
         .await?
         .source_access()?;
-    let options = ReadOptions {
-        rev: query.rev,
-        expand: query.expand.unwrap_or_default(),
-        ..ReadOptions::default()
-    };
-    let directory =
-        read_directory(&state, &subject, &project, &package, &options, read_error).await?;
+    let directory = read_directory(
+        &state,
+        &subject,
+        &project,
+        &package,
+        query.selection(),
+        read_error,
+    )
+    .await?;
     let mut files = Vec::with_capacity(directory.items.len());
     let mut linkinfo = None;
     for item in directory.items {
@@ -563,6 +585,13 @@ async fn revisions(
     let subject = state.authz.subject(&principal).await?;
     let scope = state.authz.package(&subject, &project, &package).await?;
     scope.source_access()?;
+    if layers::is_layer(&state, scope.project().id()).await? {
+        scope.project().source_access()?;
+        return Ok(Json(RevisionPage {
+            items: Vec::new(),
+            next_before: None,
+        }));
+    }
     let mut conn = state.pool.acquire().await.map_err(ApiError::internal)?;
     let rows = PgSources
         .history(&mut conn, scope.id())
