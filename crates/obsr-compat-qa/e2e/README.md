@@ -65,6 +65,28 @@ and retains that directory for 14 days.
    pins API and dispatcher replicas, and retains the storage smoke account
    on the repostore allowlist.
 
+## Adaptive sizing and B12
+
+Run `bash crates/obsr-compat-qa/e2e/sizing.sh run` from the repository root on
+the same disposable Linux runner. The `sizing` nightly matrix entry uses this
+wrapper and shares the locked RPM cache. It uses only the single Podman worker
+in the `qa-sizing` test pool. Do not run it concurrently with any other
+`obsr-dev` cluster.
+
+The probes use the worker's real memory cgroup, a verified 64 MiB private
+`/dev/shm` for ENOSPC, a parallel file collision, and a compiler error. No
+write targets the host disk to manufacture ENOSPC. The authenticated package
+resources API records the grant, classification, retry reason, and profile;
+RPM build logs report actual limits and parallelism. B12 uses real RPMs and
+compares the retired command against its pinned upstream recording.
+
+The rev 1 dispatcher direction starts a separate cluster from the historical
+schema and control plane, with the current worker. It does not downgrade the
+current cluster's database. In the other direction the rev 1 worker uses a
+bounded build volume: a package with a learned disk requirement above that
+volume stays scheduled while smaller RPMs build. Both phases write evidence under
+`target/compat/e2e/report/`; neither publishes the private login files.
+
 ## P2 source differential and RPM acceptance
 
 Run after merge on a dedicated Linux runner with a **verified source-service

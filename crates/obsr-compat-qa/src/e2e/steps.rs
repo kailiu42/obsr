@@ -4,7 +4,9 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use tokio::time::timeout;
 
-use super::{Run, Scenario, alpine, arch, debian, p2_source, pending::Pending, report::Report};
+use super::{
+    Run, Scenario, alpine, arch, debian, p2_source, pending::Pending, report::Report, sizing,
+};
 
 // Only block consumers of a failed check. In particular, missing build APIs
 // must not prevent either client from exercising the source API.
@@ -36,6 +38,13 @@ pub(super) const STEPS: &[(&str, &[&str])] = &[
 
 fn step_timeout(id: &str, build_timeout: Duration) -> Duration {
     match id {
+        "sizing.race" | "sizing.shadow" => {
+            build_timeout.saturating_mul(3) + Duration::from_secs(180)
+        }
+        "sizing.b12" => build_timeout.saturating_mul(5) + Duration::from_secs(120),
+        "sizing.oom" | "sizing.disk" | "sizing.protocol" => {
+            build_timeout.saturating_mul(4) + Duration::from_secs(120)
+        }
         // Let the inner deadline report the last package status first.
         "build.wait" => build_timeout.saturating_add(Duration::from_secs(60)),
         "arch.build-v1" | "arch.build-v2" | "debian.build-v1" | "debian.build-v2"
@@ -72,6 +81,12 @@ impl Run {
             Scenario::Arch => arch::STEPS,
             Scenario::Debian => debian::STEPS,
             Scenario::Alpine => alpine::STEPS,
+            Scenario::Sizing
+                if std::env::var("OBSR_E2E_PROTOCOL_MODE").as_deref() == Ok("old-dispatcher") =>
+            {
+                sizing::LEGACY_STEPS
+            }
+            Scenario::Sizing => sizing::STEPS,
             Scenario::P2Source => p2_source::STEPS,
         };
         for &(id, deps) in steps {
@@ -111,6 +126,7 @@ impl Run {
                         .await?
                 }
                 Scenario::P2Source => {}
+                Scenario::Sizing => self.diagnose(sizing::PROJECT, sizing::PACKAGES).await?,
             }
             return Ok(ExitCode::FAILURE);
         }
@@ -191,6 +207,7 @@ impl Run {
             }
             "base.upload" => self.base_upload().await,
             "base.ready" => self.base_ready().await,
+            id if id.starts_with("sizing.") => sizing::step(self, id).await,
             "hello.project" => {
                 self.login_admin().await?;
                 self.hello_project().await

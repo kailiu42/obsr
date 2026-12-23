@@ -161,6 +161,36 @@ title = "Web UI URLs and AJAX"
 ref = "RFC-0001 §18"
 untestable = "Browser routes and legacy AJAX are not XML API endpoints."
 
+[[breaking]]
+id = "B12"
+title = "Source constraints are opaque and do not guide scheduling"
+ref = "RFC-0004"
+covered_by = ["sizing/checkconstraints/anonymous", "sizing/checkconstraints/authenticated"]
+
+[[differences]]
+scenario = "sizing/checkconstraints"
+step = "authenticated"
+kind = "status"
+left = 200
+right = 400
+reason = "OBS evaluates worker constraints; OBSR does not support the command"
+ref = "B12"
+
+[[differences]]
+scenario = "sizing/checkconstraints"
+step = "authenticated"
+kind = "missing-element"
+selector = "/directory"
+reason = "The oracle's empty worker list is absent when the command is unsupported"
+ref = "B12"
+
+[[differences]]
+scenario = "sizing/checkconstraints"
+step = "authenticated"
+selector = "/status[@code='unsupported']"
+reason = "OBSR reports that the worker constraints command is unsupported"
+ref = "B12"
+
 [[differences]]
 scenario = "p1/breaking"
 step = "configuration"

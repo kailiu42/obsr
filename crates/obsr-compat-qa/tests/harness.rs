@@ -88,6 +88,7 @@ ref = "test-2"
 #[derive(Clone)]
 struct Endpoint {
     bearer: bool,
+    worker_code: Option<&'static str>,
     token_requests: Arc<AtomicUsize>,
     setups: Arc<AtomicUsize>,
     teardowns: Arc<AtomicUsize>,
@@ -97,6 +98,7 @@ impl Endpoint {
     fn new(bearer: bool) -> Self {
         Self {
             bearer,
+            worker_code: None,
             token_requests: Arc::new(AtomicUsize::new(0)),
             setups: Arc::new(AtomicUsize::new(0)),
             teardowns: Arc::new(AtomicUsize::new(0)),
@@ -138,8 +140,31 @@ async fn serve(
     RoutePath(resource): RoutePath<String>,
     req: Request,
 ) -> Response {
+    if let Some(code) = endpoint.worker_code
+        && resource == "worker"
+    {
+        let (status, body) = if endpoint.authorized(req.headers()) {
+            (
+                StatusCode::BAD_REQUEST,
+                format!(
+                    r#"<status code="{code}"><summary>Unsupported: checkconstraints</summary></status>"#
+                ),
+            )
+        } else {
+            (
+                StatusCode::UNAUTHORIZED,
+                r#"<status code="authentication_required"><summary>Authentication Required</summary></status>"#.to_owned(),
+            )
+        };
+        return (status, [(header::CONTENT_TYPE, "application/xml")], body).into_response();
+    }
     if !endpoint.authorized(req.headers()) {
         return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if endpoint.worker_code.is_some()
+        && resource.starts_with("source/home:alice:compat-checkconstraints")
+    {
+        return StatusCode::OK.into_response();
     }
     if let Some(case) = resource.strip_prefix("phase-status/") {
         return phase_status_response(case, endpoint.bearer);
@@ -705,6 +730,88 @@ fn offline_lint_requires_recordings_and_valid_coverage() -> Result<()> {
     ] {
         fs::write(&known, invalid)?;
         cli(root, &check, 2)?;
+    }
+    let b12 = BREAKING.replace("\"B1\"", "\"B12\"");
+    fs::write(&known, &b12)?;
+    cli(root, &check, 0)?;
+    fs::write(
+        &known,
+        b12.replace("smoke/example/probe", "smoke/example/absent"),
+    )?;
+    let invalid = String::from_utf8(cli(root, &check, 2)?.stderr)?;
+    assert!(
+        invalid.contains("breaking change B12 covered_by refers to unknown step"),
+        "{invalid}"
+    );
+    fs::write(&known, b12.replace("\"B12\"", "\"B11\""))?;
+    let invalid = String::from_utf8(cli(root, &check, 2)?.stderr)?;
+    assert!(
+        invalid.contains("invalid breaking change ID \"B11\""),
+        "{invalid}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn b12_replay_requires_the_unsupported_xml_status() -> Result<()> {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    make_config(root, "", "")?;
+    fs::create_dir(root.join("scenarios/sizing"))?;
+    for path in [
+        "scenarios/sizing/checkconstraints.toml",
+        "known-differences.toml",
+        "upstream/api/directory.xsd",
+        "upstream/api/status.rng",
+    ] {
+        fs::copy(fixture.join(path), root.join(path))?;
+    }
+    fs::write(
+        root.join("schema-catalog.toml"),
+        "[schemas]\nstatus = 'status.rng'\n",
+    )?;
+    let recordings = fixture.join("recordings/upstream");
+    let recordings = recordings.to_str().context("non-UTF-8 recording path")?;
+    for (xml_code, exit, outcome) in [
+        ("unsupported", 0, "expected-diff"),
+        ("invalid_argument", 1, "diff"),
+    ] {
+        let mut endpoint = Endpoint::new(true);
+        endpoint.worker_code = Some(xml_code);
+        let address = spawn(&endpoint).await?;
+        fs::write(
+            root.join("targets/bearer.toml"),
+            format!(
+                r#"
+base_url = "{address}"
+[identities.anonymous]
+auth = "anonymous"
+[identities.alice]
+auth = "client-credentials"
+login = "alice"
+token_url = "{address}/token"
+client_id = "runner"
+client_secret_file = "../oauth-secret"
+"#,
+            ),
+        )?;
+        cli(
+            root,
+            &[
+                "replay",
+                "--target",
+                "bearer",
+                "--suite",
+                "sizing",
+                "--recordings",
+                recordings,
+            ],
+            exit,
+        )?;
+        let report: Value = serde_json::from_slice(&fs::read(root.join("report/report.json"))?)?;
+        assert_eq!(report["steps"][0]["status"], "pass", "{report}");
+        assert_eq!(report["steps"][1]["status"], outcome, "{report}");
     }
     Ok(())
 }

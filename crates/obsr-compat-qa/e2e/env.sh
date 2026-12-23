@@ -144,8 +144,19 @@ deploy() {
     owned_cluster || { printf '%s\n' 'Not an e2e-owned cluster.' >&2; return 1; }
     export KUBECONFIG=$state/kubeconfig
     local -a p2_args=()
+    local -a sizing_args=() sizing_worker=()
     local -a local_images=(obsr-admin:smoke obsr-backend:smoke obsr-api:smoke obsr-publisher:smoke)
     local p2_url registry='' image
+    if [[ ${OBSR_E2E_SIZING:-0} == 1 ]]; then
+        [[ -z ${OBSR_E2E_P2_RUNNER_VALUES:-} ]] || return 1
+        sizing_args=(-f "$here/values-sizing.yaml")
+        sizing_worker=(
+            --set-string worker.config.worker.pool=qa-sizing
+            --set worker.config.worker.slots=1 --set worker.config.worker.jobs=1
+            --set worker.config.capacity.cpu_millis=2000
+            --set worker.config.capacity.memory=1536
+        )
+    fi
     if [[ -n ${OBSR_E2E_P2_RUNNER_VALUES:-} ]]; then
         # This overlay is supplied by the owner of the verified sandbox. Stock
         # kind cannot attest to a dedicated, isolated source-service runtime.
@@ -178,7 +189,7 @@ deploy() {
     "$kind_script" load-image "${local_images[@]}" obsr-worker:smoke
     "$kind_script" deploy -f "$repo/deploy/kind/values-storage.yaml" \
         -f "$repo/deploy/kind/values-build.yaml" -f "$here/values-e2e.yaml" \
-        "${p2_args[@]}" \
+        "${p2_args[@]}" "${sizing_args[@]}" \
         --set-string "global.image.registry=$registry" \
         --set-string migrations.image.tag=smoke --set-string api.image.tag=smoke \
         --set-string dispatcher.image.tag=smoke --set-string scheduler.image.tag=smoke \
@@ -192,10 +203,43 @@ deploy() {
         kubectl -n obsr patch deployment obsr-api --type strategic --patch \
             '{"spec":{"template":{"spec":{"containers":[{"name":"api","volumeMounts":[{"name":"e2e-trigger","mountPath":"/etc/obsr/secrets/e2e-trigger","readOnly":true}]}],"volumes":[{"name":"e2e-trigger","secret":{"secretName":"obsr-e2e-trigger-key","defaultMode":288}}]}}}}' >/dev/null
     fi
-    "$kind_script" deploy-worker --set-string global.image.registry= --set-string worker.image.tag=smoke
+    "$kind_script" deploy-worker --set-string global.image.registry= --set-string worker.image.tag=smoke \
+        "${sizing_worker[@]}"
     kubectl -n obsr rollout status statefulset --timeout=300s
     kubectl -n obsr rollout status deployment --timeout=300s
     kubectl -n obsr-workers rollout status daemonset/obsr-worker --timeout=300s
+}
+
+sizing() {
+    local api=$1 action=$2 value=${3:-} kind_domain
+    if [[ ${OBSR_E2E_SIZING:-0} != 1 || ! -s $state/kubeconfig || ! -s $state/domain ]] ||
+        ! owned_cluster; then
+        printf '%s\n' 'Not an e2e-owned sizing cluster.' >&2
+        return 1
+    fi
+    kind_domain=$(<"$state/domain")
+    [[ $api == "https://api.$kind_domain:8443" ]] || return 1
+    export KUBECONFIG=$state/kubeconfig
+    case $action in
+        mode)
+            case $value in off|shadow|enforce) ;; *) return 2 ;; esac
+            helm -n obsr upgrade obsr "$repo/deploy/helm/obsr" --reuse-values \
+                --set-string "dispatcher.config.dispatcher.sizing.pools.qa-sizing.mode=$value"
+            kubectl -n obsr rollout status deployment/obsr-dispatcher --timeout=300s
+            ;;
+        disk-signal)
+            case $value in first|next) ;; *) return 2 ;; esac
+            kubectl -n obsr-workers exec -i ds/obsr-worker -c worker -- sh -se -- "$value" <<'SCRIPT'
+set -- "$1" /var/lib/obsr-worker/roots/*/.mount/tmp/obsr-sizing-disk-ready
+[ "$#" -eq 2 ] || exit 1
+[ -f "$2" ] && [ ! -L "$2" ] || exit 1
+touch -- "${2%ready}$1"
+SCRIPT
+            ;;
+        old-worker) bash "$here/sizing-protocol.sh" switch old-worker ;;
+        restore-worker) bash "$here/sizing-protocol.sh" restore old-worker ;;
+        *) return 2 ;;
+    esac
 }
 
 collect() {
@@ -225,6 +269,8 @@ collect() {
 case ${1:-} in
     admin-login|writer-login|reader-login) kind_login "$2" "$1" ;;
     allow-containers) shift; allow_containers "$@" ;;
+    sizing) shift; sizing "$@" ;;
+    sizing-protocol-switch) sizing "$2" old-worker ;;
     tools|images|up|deploy) "$1" ;;
     p2-source-url) p2_source_url ;;
     collect) shift; collect "$@" ;;

@@ -13,7 +13,9 @@ use crate::report::StepReport;
 use crate::scenario::{self, Scenario};
 use crate::xml::{self, Normalized};
 
-const BREAKING_IDS: [&str; 10] = ["B1", "B2", "B3", "B4", "B5", "B6", "B7", "B8", "B9", "B10"];
+const BREAKING_IDS: [&str; 11] = [
+    "B1", "B2", "B3", "B4", "B5", "B6", "B7", "B8", "B9", "B10", "B12",
+];
 
 #[derive(Debug, Default)]
 pub(crate) struct Known {
@@ -128,7 +130,7 @@ impl Known {
         for entry in &breaking {
             ensure!(
                 BREAKING_IDS.contains(&entry.id.as_str()),
-                "invalid breaking change ID {:?}; expected B1–B10",
+                "invalid breaking change ID {:?}; expected B1–B10 or B12",
                 entry.id
             );
             ensure!(
