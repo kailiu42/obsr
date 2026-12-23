@@ -441,16 +441,21 @@ class SeedContract(unittest.TestCase):
         self.seed("invalid OIDC token response")
         self.assertEqual(self.state.writes, [])
 
-    def test_missing_secret_does_not_contact_issuer(self):
-        (self.root / "client-secret").unlink()
-        self.seed("missing OIDC client secret file")
-        self.assertEqual(self.state.tokens, 0)
-        self.assertEqual(self.state.writes, [])
+    def test_missing_or_empty_secret_does_not_contact_issuer(self):
+        secret = self.root / "client-secret"
+        secret.unlink()
+        for exists in (False, True):
+            with self.subTest(secret_exists=exists):
+                if exists:
+                    secret.touch()
+                self.seed("missing OIDC client secret file")
+                self.assertEqual(self.state.tokens, 0)
+                self.assertEqual(self.state.writes, [])
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(add_help=False)
-    parser.add_argument("--seed-image", help="run seed.sh inside this deployer image")
+    parser.add_argument("--seed-image", help="run seed.sh inside this clean-deploy image")
     args, unittest_args = parser.parse_known_args()
     IMAGE = args.seed_image
     unittest.main(argv=[__file__, *unittest_args])

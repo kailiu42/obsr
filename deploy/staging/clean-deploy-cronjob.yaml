@@ -1,0 +1,294 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: obsr-staging-clean-deploy
+  namespace: obsr-staging
+data:
+  clean-deploy.sh: |
+    #!/usr/bin/env bash
+    set +x
+    set -euo pipefail
+    umask 077
+    # shellcheck source=common.sh
+    source "$(dirname -- "${BASH_SOURCE[0]}")/common.sh"
+
+    nightly=obsr-staging-deployer
+    restore_pending=false
+
+    patch_nightly_suspend() {
+      kube patch cronjob "$nightly" --type=merge -p "{\"spec\":{\"suspend\":$1}}" > /dev/null
+    }
+
+    restore_nightly() {
+      if [[ "$restore_pending" == true ]]; then
+        patch_nightly_suspend "$nightly_suspend"
+      fi
+    }
+
+    manifest_json() {
+      kube create --dry-run=client --validate=false "$@" -o json 2>/dev/null
+    }
+
+    reject_protected_resources() {
+      jq -es '
+        def resources: if .kind == "List" then .items[] | resources else . end;
+        [ .[] | resources ] | length > 0 and all(.[];
+          .kind != "Secret" and .kind != "SealedSecret" and .kind != "ExternalSecret"
+          and (.kind != "ConfigMap" or .metadata.name != "obsr-staging-site"))
+      ' "$@" > /dev/null 2>&1
+    }
+
+    check_required_secrets() {
+      local refs name keys
+      # Keyed env vars, whole env sources, direct and projected volumes, and
+      # ingress TLS all have different shapes. Normalize them before reading
+      # each Secret once; "" denotes a reference to the whole Secret.
+      refs=$(jq -csr '
+        def resources: if .kind == "List" then .items[] | resources else . end;
+        def podspec:
+          if .kind == "Pod" then .spec
+          elif .kind == "CronJob" then .spec.jobTemplate.spec.template.spec
+          else .spec.template.spec // empty end;
+        def volume_refs($name):
+          select(.optional != true)
+          | if (.items // [] | length) == 0 then [$name, ""]
+            else .items[] | [$name, .key] end;
+        def refs:
+          (select(.kind == "Ingress") | .spec.tls[]? | select(.secretName != null)
+            | [.secretName, "tls.crt"], [.secretName, "tls.key"]),
+          (podspec
+            | ((.containers[]?, .initContainers[]?, .ephemeralContainers[]?)
+                | (.env[]?.valueFrom.secretKeyRef // empty
+                    | select(.optional != true) | [.name, .key]),
+                  (.envFrom[]?.secretRef // empty
+                    | select(.optional != true) | [.name, ""])),
+              (.volumes[]?
+                | (.secret // empty | volume_refs(.secretName)),
+                  (.projected.sources[]?.secret // empty | volume_refs(.name))),
+              (.imagePullSecrets[]? | [.name, ""]));
+        [ ["obsr-staging-seed-oidc", "client-secret"], (.[] | resources | refs) ]
+        | if all(.[]; (.[0] | type == "string" and test("\\A[a-z0-9][a-z0-9.-]*\\z"))
+            and (.[1] | type == "string" and test("\\A[A-Za-z0-9_.-]*\\z")))
+          then group_by(.[0])[] | [.[0][0], (map(.[1]) | unique | tojson)] | @tsv
+          else error("invalid Secret reference") end
+      ' "$@" 2>/dev/null) || fail "Could not read required Secret references."
+
+      while IFS=$'\t' read -r name keys; do
+        if ! kube get secret "$name" -o json 2>/dev/null |
+            jq -e --argjson keys "$keys" '
+              (.data // {}) as $data
+              | all($keys[]; . == "" or ($data[.] | type == "string" and length > 0))
+            ' > /dev/null 2>&1; then
+          fail "Required Secret $name is unreadable or missing a nonempty key from $keys."
+        fi
+      done <<< "$refs"
+    }
+
+    add_owned_hook() {
+      local component=$1 hook=$2 job
+      job=$(kube get job "obsr-$component" --ignore-not-found -o json) ||
+        fail "Could not inspect old Job obsr-$component."
+      [[ -n "$job" ]] || return 0
+      jq -e --arg component "$component" --arg hook "$hook" '
+        .metadata
+        | .labels["app.kubernetes.io/instance"] == "obsr"
+          and .labels["app.kubernetes.io/managed-by"] == "Helm"
+          and .labels["app.kubernetes.io/component"] == $component
+          and .annotations["helm.sh/hook"] == $hook
+      ' <<< "$job" > /dev/null || fail "Job obsr-$component is not the expected Helm hook."
+      old_hooks+=("job/obsr-$component")
+    }
+
+    # Refuse a controller-scheduled run even if the template was accidentally unsuspended.
+    if ! kube get job "${DEPLOY_JOB_NAME:?Missing Job name}" -o json | jq -e '
+      .metadata
+      | .annotations["cronjob.kubernetes.io/instantiate"] == "manual"
+        and any(.ownerReferences[]?; .kind == "CronJob" and .name == "obsr-staging-clean-deploy")
+    ' > /dev/null; then
+      fail "Clean deploy requires a manual Job created from cronjob/obsr-staging-clean-deploy."
+    fi
+    acquire_deploy_lock
+    nightly_suspend=$(kube get cronjob "$nightly" -o json | jq -er '
+      .spec.suspend | if . == null then "false" elif type == "boolean" then tostring
+      else error("invalid CronJob suspend state") end
+    ') || fail "Could not read the nightly CronJob suspend state."
+    # A failed or interrupted patch can still have reached the API server.
+    restore_pending=true
+    patch_nightly_suspend true
+    skip_if_deploy_job_active
+
+    select_revision ""
+    staging=deploy/staging
+    seed=$staging/seed/seed.sh
+    seed_data=${OBSR_SEED_DATA_DIR:-$staging/seed}
+    seed_secret=${OBSR_SEED_SECRET_FILE:-/etc/obsr-seed-oidc/client-secret}
+    for tool in awk bash cpio curl gzip helm jq kubectl md5sum mkdir mktemp mv od rm rmdir sha256sum tail tr wc; do
+      command -v "$tool" > /dev/null || fail "Required command is unavailable: $tool."
+    done
+    for file in "$chart/Chart.yaml" "$chart/values-staging.yaml" \
+        "$staging/postgresql.yaml" "$staging/valkey.yaml" "$staging/keycloak.yaml" \
+        "$seed" "$seed_data/base.lock" "$seed_data/sources.lock" \
+        "$seed_data/base.xml" "$seed_data/home.xml" "$seed_data/prjconf"; do
+      [[ -f "$file" && -r "$file" && -s "$file" ]] || fail "Required file is missing, empty or unreadable: $file."
+    done
+    [[ -r "$seed_secret" && -s "$seed_secret" ]] || fail "Seed OIDC client Secret file is missing, empty or unreadable."
+    bash -n "$seed" || fail "The selected seed script is invalid."
+
+    kube_version=$(kube version -o json | jq -er '.serverVersion.gitVersion | strings') ||
+      fail "Could not determine the Staging Kubernetes version."
+    chart_json=$scratch/clean-chart.json
+    staging_json=$scratch/clean-staging.json
+    helm template obsr "$chart" "${chart_args[@]}" --kube-version "$kube_version" 2>/dev/null |
+      manifest_json -f - > "$chart_json" || fail "Could not render the selected Helm chart and site values."
+    manifest_json -f "$staging/postgresql.yaml" -f "$staging/valkey.yaml" \
+      -f "$staging/keycloak.yaml" > "$staging_json" || fail "Could not read the selected staging manifests."
+    if ! reject_protected_resources "$chart_json" || ! reject_protected_resources "$staging_json"; then
+      fail "Selected manifests are invalid or would manage a protected Secret or site ConfigMap."
+    fi
+    check_required_secrets "$chart_json" "$staging_json"
+
+    status=$(release_status)
+    case "$status" in
+      absent|uninstalled) ;;
+      deployed|failed)
+        helm get manifest obsr --namespace "$namespace" 2>/dev/null |
+          manifest_json -f - | reject_protected_resources ||
+          fail "Could not verify that uninstall preserves the staging Secrets and site ConfigMap."
+        ;;
+      *) fail "The obsr Helm release is $status; see deploy/staging/README.md for recovery." ;;
+    esac
+    old_hooks=()
+    add_owned_hook migrate pre-install,pre-upgrade
+    add_owned_hook signer-key post-install,post-upgrade
+
+    printf 'Resetting %s to %s.\n' "$namespace" "$selected"
+    if [[ "$status" == deployed || "$status" == failed ]]; then
+      # Clean the two known install/upgrade Jobs explicitly; do not run any
+      # release deletion hooks against the persistent staging configuration.
+      helm uninstall obsr --namespace "$namespace" --keep-history --wait --timeout 10m \
+        --no-hooks --cascade foreground
+    fi
+    kube delete deployment/keycloak-obsr-staging statefulset/obsr-postgresql \
+      statefulset/obsr-valkey "${old_hooks[@]}" \
+      --ignore-not-found --cascade=foreground --wait=true --timeout=5m
+    kube delete pvc data-obsr-postgresql-0 data-obsr-valkey-0 \
+      data-obsr-srcstore-main-0 data-obsr-repostore-main-0 \
+      --ignore-not-found --cascade=foreground --wait=true --timeout=5m
+
+    kube apply -f "$staging/postgresql.yaml" -f "$staging/valkey.yaml"
+    kube rollout status statefulset/obsr-postgresql --timeout=5m
+    kube rollout status statefulset/obsr-valkey --timeout=5m
+    kube apply -f "$staging/keycloak.yaml"
+    kube rollout status deployment/keycloak-obsr-staging --timeout=12m
+    install_obsr
+    bash "$seed"
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: obsr-staging-clean-deploy
+  namespace: obsr-staging
+spec:
+  schedule: "0 4 * * *"
+  timeZone: Asia/Shanghai
+  suspend: true
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    metadata:
+      labels:
+        app.kubernetes.io/name: obsr-staging-deployer
+        app.kubernetes.io/component: clean-deploy
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 3600
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: obsr-staging-deployer
+            app.kubernetes.io/component: clean-deploy
+        spec:
+          serviceAccountName: obsr-staging-deployer
+          automountServiceAccountToken: true
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            fsGroup: 1000
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: deployer
+              image: docker.io/dtzar/helm-kubectl:4.3.3@sha256:b59634a14004a56692a2e6d8f3946883f05eb33e9a1f57d12f54c57c9e727bbf
+              command: [/bin/bash, /etc/obsr-deployer/clean-deploy.sh]
+              workingDir: /work
+              env:
+                - name: HOME
+                  value: /home/deployer
+                - name: TMPDIR
+                  value: /work
+                - name: DEPLOY_JOB_NAME
+                  valueFrom:
+                    fieldRef:
+                      fieldPath: metadata.labels['batch.kubernetes.io/job-name']
+                - name: DEPLOY_POD_UID
+                  valueFrom:
+                    fieldRef:
+                      fieldPath: metadata.uid
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: [ALL]
+              resources:
+                requests: {cpu: 50m, memory: 128Mi}
+                limits: {cpu: 100m, memory: 512Mi}
+              volumeMounts:
+                - name: script
+                  mountPath: /etc/obsr-deployer
+                  readOnly: true
+                - name: site
+                  mountPath: /etc/obsr-site
+                  readOnly: true
+                - name: seed-oidc
+                  mountPath: /etc/obsr-seed-oidc
+                  readOnly: true
+                - name: home
+                  mountPath: /home/deployer
+                - name: work
+                  mountPath: /work
+          volumes:
+            - name: script
+              projected:
+                sources:
+                  - configMap:
+                      name: obsr-staging-deployer
+                      items:
+                        - key: common.sh
+                          path: common.sh
+                  - configMap:
+                      name: obsr-staging-clean-deploy
+                      items:
+                        - key: clean-deploy.sh
+                          path: clean-deploy.sh
+            - name: site
+              configMap:
+                name: obsr-staging-site
+                items:
+                  - key: values.yaml
+                    path: values.yaml
+            - name: home
+              emptyDir: {}
+            - name: work
+              emptyDir:
+                sizeLimit: 2Gi
+            - name: seed-oidc
+              secret:
+                secretName: obsr-staging-seed-oidc
+                optional: false
+                defaultMode: 0440
+                items:
+                  - key: client-secret
+                    path: client-secret

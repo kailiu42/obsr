@@ -1,4 +1,4 @@
-"""Exercise an extracted deploy.sh against a local Git repo and stub services."""
+"""Exercise both extracted deployment entrypoints against a local Git repo."""
 
 import json
 import os
@@ -15,6 +15,13 @@ TARGETS = {name: f"sha256:{i:064x}" for i, name in enumerate(
 )}
 MARKER = Path("deploy/staging/deployer-cronjob.yaml")
 SEED = Path("deploy/staging/seed/seed.sh")
+LOCK = "obsr-staging-deploy-lock"
+NIGHTLY = "obsr-staging-deployer"
+JOB = "operator-chose-this-name"
+PVC_NAMES = [
+    "data-obsr-postgresql-0", "data-obsr-valkey-0",
+    "data-obsr-srcstore-main-0", "data-obsr-repostore-main-0",
+]
 
 # This stub records what the deployer would send to Helm or GHCR. Unknown
 # commands are errors, including Helm 3's --all (Helm 4 removed it).
@@ -22,6 +29,7 @@ STUB = """#!/usr/bin/env python3
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 
@@ -30,7 +38,8 @@ scenario = json.loads(os.environ["DEPLOYER_TEST_SCENARIO"])
 event = [kind, *args]
 if kind == "seed" or (kind == "helm" and args[0] == "upgrade"):
     event.append(subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip())
-with open(os.environ["DEPLOYER_TEST_LOG"], "a") as log:
+log_path = Path(os.environ["DEPLOYER_TEST_LOG"])
+with log_path.open("a") as log:
     print(json.dumps(event), file=log)
 
 if kind == "registry" and len(args) == 2 and args[0] == "kailiu42":
@@ -54,6 +63,80 @@ elif kind == "helm" and args == [
     print(json.dumps({"api": {"image": {"tag": scenario["current_tag"]}}}))
 elif kind == "helm" and args[0] == "upgrade":
     sys.exit(scenario["upgrade_exit"])
+elif kind == "helm" and args[0] == "template":
+    print("selected")
+    sys.exit(scenario.get("template_exit", 0))
+elif kind == "helm" and args[:3] == ["get", "manifest", "obsr"]:
+    print("installed")
+elif kind == "helm" and args[:2] == ["uninstall", "obsr"]:
+    pass
+elif kind == "kubectl" and args[:2] == ["-n", "obsr-staging"]:
+    args = args[2:]
+    lock = log_path.with_suffix(".lock")
+    lock_name = "obsr-staging-deploy-lock"
+    if args[:2] == ["get", "jobs"]:
+        count = sum(json.loads(line)[3:5] == ["get", "jobs"]
+                    for line in log_path.read_text().splitlines())
+        print(json.dumps({"items": scenario.get("jobs_after_suspend",
+                                                scenario.get("jobs", []))
+                          if count > 1 else scenario.get("jobs", [])}))
+        sys.exit(scenario.get("list_exit", 0))
+    elif args[:3] == ["create", "configmap", lock_name]:
+        if scenario.get("lock_owner") or scenario.get("lock_create_exit"):
+            sys.exit(scenario.get("lock_create_exit", 1))
+        owner, = (arg.split("=", 2)[2] for arg in args if arg.startswith("--from-literal=owner="))
+        lock.write_text(owner)
+    elif args[:3] == ["get", "configmap", lock_name]:
+        print(lock.read_text() if lock.exists() else scenario.get("lock_owner", ""), end="")
+    elif args[:3] == ["delete", "configmap", lock_name]:
+        lock.unlink()
+    elif args[:3] == ["get", "cronjob", "obsr-staging-deployer"]:
+        print(json.dumps({"spec": {"suspend": scenario.get("suspend", False)}}))
+    elif args[:3] == ["patch", "cronjob", "obsr-staging-deployer"]:
+        if scenario.get("restore_exit") and sum(
+            json.loads(line)[3:6] == args[:3] for line in log_path.read_text().splitlines()
+        ) > 1:
+            sys.exit(scenario["restore_exit"])
+    elif args == ["version", "-o", "json"]:
+        print(json.dumps({"serverVersion": {"gitVersion": "v1.33.0"}}))
+    elif args[:2] == ["create", "--dry-run=client"]:
+        source = sys.stdin.read().strip() if args[args.index("-f") + 1] == "-" else "staging"
+        resource = scenario.get("protected_resources", {}).get(source) or {
+            "kind": "Deployment",
+            "metadata": {"name": "test-workload", "namespace": "obsr-staging"},
+            "spec": {"template": {"spec": {"volumes": [
+                {"name": "config", "secret": {"secretName": "test-secret",
+                                                "items": [{"key": "password"}]}},
+            ]}}},
+        }
+        print(json.dumps(resource))
+    elif args[:2] == ["get", "secret"]:
+        if scenario.get("missing_secret") == args[2]:
+            sys.exit(1)
+        print(json.dumps({"data": {"password": "dGVzdA==", "client-secret": "dGVzdA=="}}))
+    elif args[:2] == ["get", "job"]:
+        if args[2] == os.environ["DEPLOY_JOB_NAME"]:
+            result = {"metadata": {
+                "ownerReferences": [{"kind": "CronJob", "name": "obsr-staging-clean-deploy"}],
+                "annotations": ({"cronjob.kubernetes.io/instantiate": "manual"}
+                                if scenario.get("manual", True) else {}),
+            }}
+        else:
+            result = scenario.get("hook_jobs", {}).get(args[2])
+        if result is not None:
+            print(json.dumps(result))
+    elif args[0] == "delete":
+        if any("data-obsr-" in arg for arg in args):
+            sys.exit(scenario.get("pvc_exit", 0))
+    elif args[0] == "apply":
+        pass
+    elif args[:2] == ["rollout", "status"]:
+        if scenario.get("terminate_at") == args[2]:
+            os.kill(os.getppid(), signal.SIGTERM)
+        if scenario.get("not_ready") == args[2]:
+            sys.exit(25)
+    else:
+        sys.exit(f"unexpected kubectl command: {args}")
 elif kind == "seed" and not args:
     sys.exit(scenario["seed_exit"])
 else:
@@ -71,7 +154,7 @@ class DeployerContract(unittest.TestCase):
         cls.repo.mkdir()
         cls.bin = cls.root / "bin"
         cls.bin.mkdir()
-        for name in ("helm", "registry", "seed"):
+        for name in ("helm", "kubectl", "registry", "seed"):
             command = cls.bin / name
             command.write_text(STUB, encoding="utf-8")
             command.chmod(0o755)
@@ -120,21 +203,36 @@ class DeployerContract(unittest.TestCase):
         seed = cls.repo / SEED
         seed.parent.mkdir()
         seed.write_text("exec seed\n", encoding="utf-8")
-        git("add", SEED)
+        chart = cls.repo / "deploy/helm/obsr"
+        chart.mkdir(parents=True)
+        for path in (chart / "Chart.yaml", chart / "values-staging.yaml",
+                     *(marker.parent / name for name in ("postgresql.yaml", "valkey.yaml", "keycloak.yaml")),
+                     *(seed.parent / name for name in
+                       ("base.lock", "sources.lock", "base.xml", "home.xml", "prjconf"))):
+            path.write_text("fixture\n", encoding="utf-8")
+        git("add", ".")
         cls.previous = commit("first-parent change")
         git("merge", "--quiet", "--no-ff", "--no-edit", "topic")
         cls.head = git("rev-parse", "HEAD")
         cls.candidates = [cls.head, cls.previous, cls.feature, *reversed(older_candidates[1:])]
 
-    def deploy(self, *, images=None, current=None, status=None, upgrade_exit=0, seed_exit=0):
+    def deploy(self, *, clean=False, images=None, current=None, status=None,
+               upgrade_exit=0, seed_exit=0, seed_secret=True, **scenario):
         with tempfile.TemporaryDirectory(dir=self.root) as scratch:
-            log = Path(scratch) / "calls.jsonl"
+            scratch_path = Path(scratch)
+            log = scratch_path / "calls.jsonl"
+            secret = scratch_path / "seed-secret"
+            if seed_secret:
+                secret.write_text("fixture\n", encoding="utf-8")
             result = subprocess.run(
-                ["bash", self.script],
+                ["bash", self.clean_script if clean else self.script],
                 cwd=scratch,
                 env={
                     **self.env,
                     "TMPDIR": scratch,
+                    "DEPLOY_JOB_NAME": JOB,
+                    "DEPLOY_POD_UID": "test-pod-uid",
+                    "OBSR_SEED_SECRET_FILE": str(secret),
                     "DEPLOYER_TEST_LOG": str(log),
                     "DEPLOYER_TEST_SCENARIO": json.dumps({
                         "status": status if status is not None else ("deployed" if current else None),
@@ -148,6 +246,7 @@ class DeployerContract(unittest.TestCase):
                         },
                         "upgrade_exit": upgrade_exit,
                         "seed_exit": seed_exit,
+                        **scenario,
                     }),
                 },
                 capture_output=True,
@@ -161,14 +260,14 @@ class DeployerContract(unittest.TestCase):
         tags = [call[2] for call in self.calls if call[0] == "registry"]
         self.assertEqual(tags, [f"sha-{commit}" for commit in commits])
 
-    def assert_deployed(self, commit):
+    def assert_deployed(self, commit, *, clean=False):
         self.assertEqual(self.result.returncode, 0, self.result.stdout + self.result.stderr)
-        self.assert_release_then_seed(commit)
+        self.assert_helm_upgrade(commit)
+        if not clean:
+            self.assert_no_cleanup()
+            self.assertFalse(any(call[0] == "seed" for call in self.calls))
 
-    def assert_release_then_seed(self, commit):
-        self.assertEqual(self.calls[-1], ["seed", commit])
-        self.assertEqual(sum(call[0] == "seed" for call in self.calls), 1)
-        self.assertEqual(self.calls[-2][:2], ["helm", "upgrade"])
+    def assert_helm_upgrade(self, commit):
         upgrades = [call[2:] for call in self.calls if call[:2] == ["helm", "upgrade"]]
         self.assertEqual(len(upgrades), 1)
         *args, checkout = upgrades[0]
@@ -194,6 +293,21 @@ class DeployerContract(unittest.TestCase):
                 f"{role}.image.digest={TARGETS[target]}",
             ])
         self.assertCountEqual(pins, expected)
+
+    def assert_no_cleanup(self):
+        self.assertFalse(any(call[:2] == ["helm", "uninstall"] for call in self.calls))
+        self.assertFalse(any(call[:4] == ["kubectl", "-n", "obsr-staging", "delete"] and
+                             call[4:6] != ["configmap", LOCK] for call in self.calls))
+
+    def kube_calls(self, *prefix):
+        return [call[3:] for call in self.calls if call[:3] == ["kubectl", "-n", "obsr-staging"]
+                and call[3:3 + len(prefix)] == list(prefix)]
+
+    def assert_restored_and_unlocked(self, original=False):
+        patches = self.kube_calls("patch", "cronjob", NIGHTLY)
+        self.assertEqual([json.loads(call[call.index("-p") + 1]) for call in patches],
+                         [{"spec": {"suspend": True}}, {"spec": {"suspend": original}}])
+        self.assertEqual(self.calls[-1][3:6], ["delete", "configmap", LOCK])
 
     def assert_rejected(self, diagnostic):
         self.assertNotEqual(self.result.returncode, 0, self.result.stdout)
@@ -290,25 +404,171 @@ class DeployerContract(unittest.TestCase):
     def test_helm_upgrade_failure_is_propagated(self):
         self.deploy(images={self.head: TARGETS}, upgrade_exit=23)
         self.assertEqual(self.result.returncode, 23)
-        self.assertEqual(self.calls[-1][:2], ["helm", "upgrade"])
+        self.assert_helm_upgrade(self.head)
         self.assertFalse(any(call[0] == "seed" for call in self.calls))
         self.assert_checked(self.head)
 
     def test_seed_failure_is_propagated_after_helm(self):
-        self.deploy(images={self.head: TARGETS}, seed_exit=37)
-        self.assertEqual(self.result.returncode, 37)
-        self.assertIn("Staging seed failed after deployment", self.result.stderr)
-        self.assert_release_then_seed(self.head)
+        self.deploy(clean=True, images={self.head: TARGETS}, seed_exit=37)
+        self.assertEqual(self.result.returncode, 37, self.result.stderr)
+        self.assert_helm_upgrade(self.head)
+        self.assertEqual([call for call in self.calls if call[0] == "seed"], [["seed", self.head]])
+        self.assert_restored_and_unlocked()
 
-    def test_missing_seed_script_is_reported_after_helm(self):
+    def test_nightly_can_upgrade_without_seed_script(self):
         self.deploy(images={self.feature: TARGETS}, current=self.feature)
+        self.assert_deployed(self.feature)
+
+    def test_lock_contention_is_not_permission_error(self):
+        for clean in (False, True):
+            with self.subTest(clean=clean):
+                self.deploy(clean=clean, images={self.head: TARGETS}, lock_owner="peer")
+                self.assertEqual(self.result.returncode, 0, self.result.stderr)
+                self.assertFalse(self.kube_calls("delete"))
+                self.assertFalse(self.kube_calls("patch"))
+                self.assert_checked()
+                self.deploy(clean=clean, images={self.head: TARGETS}, lock_create_exit=1)
+                self.assert_rejected("Could not acquire Staging deployment lock")
+                self.assert_checked()
+
+    def test_job_list_error_fails_closed(self):
+        self.deploy(list_exit=1, images={self.head: TARGETS})
+        self.assert_rejected("Could not check Staging deployment Jobs")
+        self.assertFalse(self.kube_calls("create"))
+
+    def test_pending_manual_or_old_nightly_job_blocks_deployment(self):
+        jobs = [
+            {"metadata": {"name": "custom-clean", "labels": {
+                "app.kubernetes.io/name": NIGHTLY, "app.kubernetes.io/component": "clean-deploy",
+            }}},
+            {"metadata": {"name": "custom-old-nightly"}, "spec": {"template": {
+                "metadata": {"labels": {"app.kubernetes.io/name": NIGHTLY}},
+                "spec": {"serviceAccountName": NIGHTLY},
+            }}},
+            {"metadata": {"name": "old-scheduled-nightly", "ownerReferences": [
+                {"kind": "CronJob", "name": NIGHTLY},
+            ]}},
+        ]
+        for clean in (False, True):
+            for job in jobs:
+                with self.subTest(clean=clean, job=job["metadata"]["name"]):
+                    self.deploy(clean=clean, images={self.head: TARGETS}, jobs=[job])
+                    self.assertEqual(self.result.returncode, 0, self.result.stderr)
+                    self.assertIn(job["metadata"]["name"], self.result.stdout)
+                    self.assertFalse(self.kube_calls("create"))
+                    self.assert_checked()
+
+    def test_clean_rechecks_after_suspending_nightly(self):
+        peer = {"metadata": {"name": "racing-nightly",
+                             "ownerReferences": [{"kind": "CronJob", "name": NIGHTLY}]}}
+        self.deploy(clean=True, jobs_after_suspend=[peer], images={self.head: TARGETS})
+        self.assertEqual(self.result.returncode, 0, self.result.stderr)
+        self.assert_checked()
+        self.assert_no_cleanup()
+        self.assert_restored_and_unlocked()
+
+    def test_clean_refuses_a_scheduled_job(self):
+        self.deploy(clean=True, manual=False, images={self.head: TARGETS})
+        self.assert_rejected("Clean deploy requires a manual Job")
+        self.assert_no_cleanup()
+        self.assertFalse(self.kube_calls("create"))
+        self.assertFalse(self.kube_calls("patch"))
+        self.assert_checked()
+
+    def test_clean_rebuild_order_and_exact_pvcs(self):
+        labels = {"app.kubernetes.io/name": NIGHTLY, "app.kubernetes.io/component": "clean-deploy"}
+        jobs = [
+            {"metadata": {"name": JOB, "labels": labels}},
+            {"metadata": {"name": "old-clean", "labels": labels},
+             "status": {"conditions": [{"type": "Failed", "status": "True"}]}},
+        ]
+        hook = {"metadata": {"labels": {
+            "app.kubernetes.io/instance": "obsr", "app.kubernetes.io/managed-by": "Helm",
+            "app.kubernetes.io/component": "migrate",
+        }, "annotations": {"helm.sh/hook": "pre-install,pre-upgrade"}}}
+        self.deploy(clean=True, current=self.previous, images={self.head: TARGETS},
+                    jobs=jobs, suspend=True, hook_jobs={"obsr-migrate": hook})
+        self.assert_deployed(self.head, clean=True)
+        actions = []
+        for call in self.calls:
+            if call[0] in ("registry", "seed"):
+                actions.append(call[0])
+            elif call[0] == "helm" and call[1] in ("template", "uninstall", "upgrade"):
+                actions.append(call[1])
+            elif call[0] == "kubectl" and call[3] in ("delete", "apply", "rollout"):
+                if call[4:6] != ["configmap", LOCK]:
+                    actions.append((call[3], call[5] if call[3] == "rollout" else call[4]))
+        self.assertEqual(actions, [
+            "registry", "template", "uninstall",
+            ("delete", "deployment/keycloak-obsr-staging"), ("delete", "pvc"),
+            ("apply", "-f"), ("rollout", "statefulset/obsr-postgresql"),
+            ("rollout", "statefulset/obsr-valkey"), ("apply", "-f"),
+            ("rollout", "deployment/keycloak-obsr-staging"), "upgrade", "seed",
+        ])
+        delete_workloads, = self.kube_calls("delete", "deployment/keycloak-obsr-staging")
+        self.assertCountEqual([arg for arg in delete_workloads[1:] if not arg.startswith("--")],
+                              ["deployment/keycloak-obsr-staging", "statefulset/obsr-postgresql",
+                               "statefulset/obsr-valkey", "job/obsr-migrate"])
+        delete_pvcs, = self.kube_calls("delete", "pvc")
+        self.assertCountEqual([arg for arg in delete_pvcs[2:] if not arg.startswith("--")], PVC_NAMES)
+        for command in (delete_workloads, delete_pvcs):
+            self.assertIn("--cascade=foreground", command)
+            self.assertIn("--wait=true", command)
+            self.assertIn("--timeout=5m", command)
+        uninstall, = (call for call in self.calls if call[:2] == ["helm", "uninstall"])
+        self.assertIn("--keep-history", uninstall)
+        self.assertEqual(uninstall[uninstall.index("--cascade") + 1], "foreground")
+        self.assert_restored_and_unlocked(original=True)
+
+    def test_clean_preflight_errors_leave_instance_intact(self):
+        cases = [
+            {"images": {}},
+            {"images": {self.feature: TARGETS}},
+            {"seed_secret": False},
+            {"template_exit": 29},
+            {"missing_secret": "test-secret"},
+            {"status": "api-error"},
+            {"current": self.previous, "protected_resources": {
+                "installed": {"kind": "Secret", "metadata": {"name": "existing"}},
+            }},
+            {"protected_resources": {
+                "staging": {"kind": "ConfigMap", "metadata": {"name": "obsr-staging-site"}},
+            }},
+            {"hook_jobs": {"obsr-migrate": {"metadata": {"name": "obsr-migrate"}}}},
+        ]
+        for overrides in cases:
+            with self.subTest(overrides=overrides):
+                self.deploy(clean=True, **({"images": {self.head: TARGETS}} | overrides))
+                self.assertNotEqual(self.result.returncode, 0, self.result.stdout)
+                self.assert_no_cleanup()
+                self.assertFalse(self.kube_calls("apply"))
+                self.assert_restored_and_unlocked()
+
+    def test_failed_rebuild_phase_prevents_seed_and_restores_schedule(self):
+        cases = [
+            ({"pvc_exit": 21}, 21),
+            ({"not_ready": "statefulset/obsr-postgresql"}, 25),
+            ({"not_ready": "deployment/keycloak-obsr-staging"}, 25),
+            ({"upgrade_exit": 23}, 23),
+            ({"terminate_at": "statefulset/obsr-postgresql"}, 143),
+        ]
+        for scenario, code in cases:
+            with self.subTest(scenario=scenario):
+                self.deploy(clean=True, images={self.head: TARGETS}, **scenario)
+                self.assertEqual(self.result.returncode, code, self.result.stdout + self.result.stderr)
+                self.assertFalse(any(call[0] == "seed" for call in self.calls))
+                self.assert_restored_and_unlocked()
+
+    def test_restore_failure_leaves_lock_for_manual_recovery(self):
+        self.deploy(clean=True, images={}, restore_exit=31)
         self.assertNotEqual(self.result.returncode, 0)
-        self.assertIn(f"Deployed {self.feature}, but it does not contain {SEED}", self.result.stderr)
-        self.assertEqual(self.calls[-1][:2], ["helm", "upgrade"])
+        self.assertIn("retaining", self.result.stderr)
+        self.assertFalse(self.kube_calls("delete", "configmap", LOCK))
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        sys.exit(f"usage: {sys.argv[0]} PATH_TO_EXTRACTED_DEPLOY_SH")
+    if len(sys.argv) != 3:
+        sys.exit(f"usage: {sys.argv[0]} EXTRACTED_DEPLOY_SH EXTRACTED_CLEAN_DEPLOY_SH")
+    DeployerContract.clean_script = Path(sys.argv.pop()).resolve(strict=True)
     DeployerContract.script = Path(sys.argv.pop()).resolve(strict=True)
     unittest.main(verbosity=2)

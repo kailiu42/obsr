@@ -8,6 +8,23 @@ data:
     #!/usr/bin/env bash
     set -euo pipefail
 
+    # shellcheck source=common.sh
+    source "$(dirname -- "${BASH_SOURCE[0]}")/common.sh"
+
+    acquire_deploy_lock
+    status=$(release_status)
+    deployed=
+    case "$status" in
+      absent|uninstalled) ;;
+      deployed|failed) deployed=$(deployment_floor) ;;
+      *) fail "The obsr Helm release is $status; see deploy/staging/README.md for recovery." ;;
+    esac
+
+    select_revision "$deployed"
+    install_obsr
+  common.sh: |
+    # shellcheck shell=bash
+
     fail() {
       printf '%s\n' "$*" >&2
       exit 1
@@ -18,120 +35,188 @@ data:
     chart=deploy/helm/obsr
     site_values=/etc/obsr-site/values.yaml
     candidate_limit=20
+    lock=obsr-staging-deploy-lock
+    scratch=
+    lock_attempted=false
 
-    # Helm 4 lists all statuses by default. Filtering by status can hide a
-    # pending or failed release and make it look like a first install.
-    releases=$(helm list --namespace "$namespace" --filter '^obsr$' --output json) ||
-      fail "Could not list the obsr Helm release."
-    release_status=$(jq -er --arg namespace "$namespace" '
-      if . == [] then "absent"
-      elif type == "array" and length == 1 and .[0].name == "obsr" and .[0].namespace == $namespace
-      then (.[0].status | strings | select(length > 0 and . != "absent"))
-      else error("unexpected Helm release list")
-      end
-    ' <<< "$releases") || fail "Could not determine the obsr Helm release status."
+    kube() {
+      kubectl -n "$namespace" "$@"
+    }
 
-    deployed=
-    case "$release_status" in
-      absent) ;;
-      deployed|failed)
-        # A failed revision may already have migrated the database. Treat its
-        # commit as the floor too, rather than rolling back to an older image.
-        values=$(helm get values obsr --namespace "$namespace" --output json) ||
-          fail "Could not read values for the obsr Helm release."
-        deployed_tag=$(jq -er '.api.image.tag | strings' <<< "$values") ||
-          fail "The obsr Helm release must have an api.image.tag of sha-<40 hex>."
-        [[ "$deployed_tag" =~ ^sha-[0-9a-f]{40}$ ]] ||
-          fail "The obsr Helm release must have an api.image.tag of sha-<40 hex>."
-        deployed=${deployed_tag#sha-}
-        ;;
-      *)
-        fail "The obsr Helm release is $release_status; see deploy/staging/README.md for recovery."
-        ;;
-    esac
-
-    scratch=$(mktemp -d)
-    trap 'rm -rf -- "$scratch"' EXIT
-    git clone --filter=blob:none --single-branch --branch main --no-tags \
-      "https://github.com/$repository_owner/obsr.git" "$scratch/obsr"
-    cd "$scratch/obsr"
-
-    # The candidate limit bounds registry checks, not the deployment floor.
-    # Read the entire stream so pipefail does not mistake an early match for a Git error.
-    if [[ -n "$deployed" ]] &&
-      ! git rev-list --first-parent HEAD | grep -Fx -- "$deployed" > /dev/null; then
-      fail "Could not verify current release commit $deployed on main's first-parent history; see deploy/staging/README.md."
-    fi
-    candidates=$(git rev-list --first-parent --max-count="$candidate_limit" HEAD)
-
-    targets=(admin backend publisher api webui service-runner source-services)
-    declare -A digests
-    selected=
-    while IFS= read -r commit; do
-      # A new install needs the chart shipped with the staging IdP.
-      if [[ -z "$deployed" ]] &&
-        ! git cat-file -e "$commit:deploy/staging/deployer-cronjob.yaml" 2>/dev/null; then
-        printf 'Skipping pre-deployer commit %s for first install.\n' "$commit"
-        continue
+    skip_if_deploy_job_active() {
+      local jobs active
+      jobs=$(kube get jobs -o json) || fail "Could not check Staging deployment Jobs."
+      active=$(jq -r --arg self "$DEPLOY_JOB_NAME" '
+        .items[]
+        | select(.metadata.name != $self)
+        | select((.metadata.labels["app.kubernetes.io/name"] == "obsr-staging-deployer"
+                  and (.metadata.labels["app.kubernetes.io/component"] | IN("nightly", "clean-deploy")))
+                 or any(.metadata.ownerReferences[]?;
+                     .kind == "CronJob" and
+                     (.name == "obsr-staging-deployer" or .name == "obsr-staging-clean-deploy"))
+                 or (.spec.template.spec.serviceAccountName == "obsr-staging-deployer"
+                     and .spec.template.metadata.labels["app.kubernetes.io/name"] == "obsr-staging-deployer"))
+        | select(all(.status.conditions[]?;
+            .status != "True" or (.type != "Complete" and .type != "Failed")))
+        | .metadata.name
+      ' <<< "$jobs") || fail "Could not read Staging deployment Jobs."
+      if [[ -n "$active" ]]; then
+        printf 'Skipping deployment; unfinished Staging deployment Job(s):\n%s\n' "$active"
+        exit 0
       fi
+    }
 
-      tag=sha-$commit
-      report=$(bash deploy/container/check-image-tags.sh "$repository_owner" "$tag") ||
-        fail "Image readiness check failed for $tag."
-      digests=()
-      while read -r target digest; do
-        [[ -n "$target" ]] || continue
-        case "$target" in
-          admin|backend|publisher|api|webui|service-runner|source-services) ;;
-          *) fail "Unexpected image target $target for $tag." ;;
-        esac
-        [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ && -z "${digests[$target]:-}" ]] ||
-          fail "Invalid or duplicate digest for $target at $tag."
-        digests[$target]=$digest
-      done <<< "$report"
-
-      missing=()
-      for target in "${targets[@]}"; do
-        [[ -n "${digests[$target]:-}" ]] || missing+=("$target")
-      done
-      if (( ${#missing[@]} == 0 )); then
-        selected=$commit
-        break
+    deployment_cleanup() {
+      local status=$? result=0 owner
+      trap - EXIT
+      trap '' TERM INT
+      if declare -F restore_nightly >/dev/null && ! restore_nightly; then
+        # Retain the lock for operator recovery if scheduling could not be restored.
+        printf 'Could not restore nightly scheduling; retaining %s.\n' "$lock" >&2
+        result=1
+      elif "$lock_attempted"; then
+        if ! owner=$(kube get configmap "$lock" --ignore-not-found -o 'jsonpath={.data.owner}'); then
+          printf 'Could not check ownership of %s.\n' "$lock" >&2
+          result=1
+        elif [[ "$owner" == "$DEPLOY_POD_UID" ]] &&
+          ! kube delete configmap "$lock" --timeout=20s; then
+          printf 'Could not release %s.\n' "$lock" >&2
+          result=1
+        fi
       fi
-      if [[ "$commit" == "$deployed" ]]; then
-        fail "Current release $tag is missing images (${missing[*]}); refusing to deploy an older commit."
+      if [[ -n "$scratch" ]]; then
+        rm -rf -- "$scratch" || result=1
       fi
-      printf '%s is missing images: %s\n' "$tag" "${missing[*]}"
-    done <<< "$candidates"
-    [[ -n "$selected" ]] || fail "No eligible commit has all seven images in the first-parent $candidate_limit-commit window."
+      exit "$((status != 0 ? status : result))"
+    }
 
-    git checkout --detach "$selected"
-    # Bind digests to the exact repositories checked above. The site overlay
-    # can change role configuration, but not substitute a different image.
-    image_args=(--set-string "global.image.registry=ghcr.io/$repository_owner")
-    for role in migrations api webui publisher srcstore repostore scheduler dispatcher signer; do
-      case "$role" in
-        migrations) target="admin" ;;
-        api|webui|publisher) target=$role ;;
-        *) target="backend" ;;
-      esac
-      image_args+=(
-        --set-string "$role.image.name=$target"
-        --set-string "$role.image.tag=sha-$selected"
-        --set-string "$role.image.digest=${digests[$target]}"
+    acquire_deploy_lock() {
+      local error owner
+      : "${DEPLOY_JOB_NAME:?Missing Job name}" "${DEPLOY_POD_UID:?Missing Pod UID}"
+      skip_if_deploy_job_active
+      trap deployment_cleanup EXIT
+      trap 'exit 143' TERM
+      trap 'exit 130' INT
+      lock_attempted=true
+      if ! error=$(kube create configmap "$lock" --from-literal="owner=$DEPLOY_POD_UID" \
+        --from-literal="job=$DEPLOY_JOB_NAME" 2>&1); then
+        owner=$(kube get configmap "$lock" --ignore-not-found -o 'jsonpath={.data.owner}') ||
+          fail "Could not check Staging deployment lock: $error"
+        if [[ -n "$owner" && "$owner" != "$DEPLOY_POD_UID" ]]; then
+          printf 'Skipping deployment; %s is held by another Pod.\n' "$lock"
+          exit 0
+        fi
+        fail "Could not acquire Staging deployment lock: $error"
+      fi
+    }
+
+    release_status() {
+      local releases
+      # Helm 4 lists all statuses by default; filtering can hide a pending release.
+      releases=$(helm list --namespace "$namespace" --filter '^obsr$' --output json) ||
+        fail "Could not list the obsr Helm release."
+      jq -er --arg namespace "$namespace" '
+        if . == [] then "absent"
+        elif type == "array" and length == 1 and .[0].name == "obsr" and .[0].namespace == $namespace
+        then (.[0].status | strings | select(length > 0 and . != "absent"))
+        else error("unexpected Helm release list")
+        end
+      ' <<< "$releases" || fail "Could not determine the obsr Helm release status."
+    }
+
+    deployment_floor() {
+      local values deployed_tag
+      # A failed revision may already have migrated the database.
+      values=$(helm get values obsr --namespace "$namespace" --output json) ||
+        fail "Could not read values for the obsr Helm release."
+      deployed_tag=$(jq -er '.api.image.tag | strings' <<< "$values") ||
+        fail "The obsr Helm release must have an api.image.tag of sha-<40 hex>."
+      [[ "$deployed_tag" =~ ^sha-[0-9a-f]{40}$ ]] ||
+        fail "The obsr Helm release must have an api.image.tag of sha-<40 hex>."
+      printf '%s\n' "${deployed_tag#sha-}"
+    }
+
+    select_revision() {
+      local deployed=$1 candidates commit tag report target digest role
+      local -a targets=(admin backend publisher api webui service-runner source-services) missing
+      local -A digests
+      scratch=$(mktemp -d)
+      git clone --filter=blob:none --single-branch --branch main --no-tags \
+        "https://github.com/$repository_owner/obsr.git" "$scratch/obsr"
+      cd "$scratch/obsr" || fail "Could not enter the selected checkout."
+
+      # The candidate limit bounds registry checks, not the deployment floor.
+      # Read the entire stream so pipefail does not mistake an early match for a Git error.
+      if [[ -n "$deployed" ]] &&
+        ! git rev-list --first-parent HEAD | grep -Fx -- "$deployed" > /dev/null; then
+        fail "Could not verify current release commit $deployed on main's first-parent history; see deploy/staging/README.md."
+      fi
+      candidates=$(git rev-list --first-parent --max-count="$candidate_limit" HEAD)
+
+      selected=
+      while IFS= read -r commit; do
+        # A new install needs the chart shipped with the staging IdP.
+        if [[ -z "$deployed" ]] &&
+          ! git cat-file -e "$commit:deploy/staging/deployer-cronjob.yaml" 2>/dev/null; then
+          printf 'Skipping pre-deployer commit %s for first install.\n' "$commit"
+          continue
+        fi
+
+        tag=sha-$commit
+        report=$(bash deploy/container/check-image-tags.sh "$repository_owner" "$tag") ||
+          fail "Image readiness check failed for $tag."
+        digests=()
+        while read -r target digest; do
+          [[ -n "$target" ]] || continue
+          case "$target" in
+            admin|backend|publisher|api|webui|service-runner|source-services) ;;
+            *) fail "Unexpected image target $target for $tag." ;;
+          esac
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ && -z "${digests[$target]:-}" ]] ||
+            fail "Invalid or duplicate digest for $target at $tag."
+          digests[$target]=$digest
+        done <<< "$report"
+
+        missing=()
+        for target in "${targets[@]}"; do
+          [[ -n "${digests[$target]:-}" ]] || missing+=("$target")
+        done
+        if (( ${#missing[@]} == 0 )); then
+          selected=$commit
+          break
+        fi
+        if [[ "$commit" == "$deployed" ]]; then
+          fail "Current release $tag is missing images (${missing[*]}); refusing to deploy an older commit."
+        fi
+        printf '%s is missing images: %s\n' "$tag" "${missing[*]}"
+      done <<< "$candidates"
+      [[ -n "$selected" ]] || fail "No eligible commit has all seven images in the first-parent $candidate_limit-commit window."
+
+      git checkout --detach "$selected"
+      # Bind digests to the exact repositories checked above. The site overlay
+      # can change role configuration, but not substitute a different image.
+      chart_args=(
+        --namespace "$namespace"
+        -f "$chart/values-staging.yaml" -f "$site_values"
+        --set-string "global.image.registry=ghcr.io/$repository_owner"
       )
-    done
-    printf 'Deploying %s to %s.\n' "$selected" "$namespace"
-    helm upgrade --install obsr "$chart" --namespace "$namespace" \
-      -f "$chart/values-staging.yaml" -f "$site_values" "${image_args[@]}" \
-      --wait --timeout 10m
+      for role in migrations api webui publisher srcstore repostore scheduler dispatcher signer; do
+        case "$role" in
+          migrations) target="admin" ;;
+          api|webui|publisher) target=$role ;;
+          *) target=backend ;;
+        esac
+        chart_args+=(
+          --set-string "$role.image.name=$target"
+          --set-string "$role.image.tag=sha-$selected"
+          --set-string "$role.image.digest=${digests[$target]}"
+        )
+      done
+    }
 
-    seed=deploy/staging/seed/seed.sh
-    [[ -r "$seed" ]] || fail "Deployed $selected, but it does not contain $seed."
-    bash "$seed" || {
-      status=$?
-      printf 'Staging seed failed after deployment of %s (exit %s).\n' "$selected" "$status" >&2
-      exit "$status"
+    install_obsr() {
+      printf 'Deploying %s to %s.\n' "$selected" "$namespace"
+      helm upgrade --install obsr "$chart" "${chart_args[@]}" --wait --timeout 10m
     }
 ---
 apiVersion: batch/v1
@@ -142,11 +227,15 @@ metadata:
 spec:
   schedule: "0 4 * * *"
   timeZone: Asia/Shanghai
-  suspend: true
+  suspend: false
   concurrencyPolicy: Forbid
   successfulJobsHistoryLimit: 1
   failedJobsHistoryLimit: 3
   jobTemplate:
+    metadata:
+      labels:
+        app.kubernetes.io/name: obsr-staging-deployer
+        app.kubernetes.io/component: nightly
     spec:
       backoffLimit: 0
       activeDeadlineSeconds: 3600
@@ -154,6 +243,7 @@ spec:
         metadata:
           labels:
             app.kubernetes.io/name: obsr-staging-deployer
+            app.kubernetes.io/component: nightly
         spec:
           serviceAccountName: obsr-staging-deployer
           automountServiceAccountToken: true
@@ -175,6 +265,14 @@ spec:
                   value: /home/deployer
                 - name: TMPDIR
                   value: /work
+                - name: DEPLOY_JOB_NAME
+                  valueFrom:
+                    fieldRef:
+                      fieldPath: metadata.labels['batch.kubernetes.io/job-name']
+                - name: DEPLOY_POD_UID
+                  valueFrom:
+                    fieldRef:
+                      fieldPath: metadata.uid
               securityContext:
                 allowPrivilegeEscalation: false
                 readOnlyRootFilesystem: true
@@ -190,9 +288,6 @@ spec:
                 - name: site
                   mountPath: /etc/obsr-site
                   readOnly: true
-                - name: seed-oidc
-                  mountPath: /etc/obsr-seed-oidc
-                  readOnly: true
                 - name: home
                   mountPath: /home/deployer
                 - name: work
@@ -204,6 +299,8 @@ spec:
                 items:
                   - key: deploy.sh
                     path: deploy.sh
+                  - key: common.sh
+                    path: common.sh
             - name: site
               configMap:
                 name: obsr-staging-site
@@ -215,11 +312,3 @@ spec:
             - name: work
               emptyDir:
                 sizeLimit: 2Gi
-            - name: seed-oidc
-              secret:
-                secretName: obsr-staging-seed-oidc
-                optional: true
-                defaultMode: 0440
-                items:
-                  - key: client-secret
-                    path: client-secret
