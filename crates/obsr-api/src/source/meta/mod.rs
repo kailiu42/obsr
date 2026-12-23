@@ -29,14 +29,14 @@ use obsr_db::{
     },
 };
 use obsr_model::{
-    scm::ScmUrl,
+    scm::{CredentialScope, ScmError, ScmUrl},
     types::{FileName, FlagKind, FlagState, LocalRole, Login, PackageName, ProjectName, RevSpec},
     xml::{PackageMeta, ProjectMeta, package::PackageChild, project::ProjectChild},
     yocto::YoctoRole,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use sqlx::PgTransaction;
+use sqlx::{PgConnection, PgTransaction};
 
 use crate::{
     app::AppState,
@@ -91,6 +91,12 @@ struct SpecEdit<'a, T> {
     spec: T,
     comment: Option<&'a str>,
     precondition: Precondition<'a>,
+    scmsync: ScmsyncEdit<'a>,
+}
+
+enum ScmsyncEdit<'a> {
+    Preserve,
+    Replace(Option<&'a str>),
 }
 
 impl<'a> ConditionalEdit<'a> {
@@ -99,6 +105,7 @@ impl<'a> ConditionalEdit<'a> {
             spec,
             comment: self.comment,
             precondition: Precondition::IfMatch(self.expected),
+            scmsync: ScmsyncEdit::Preserve,
         }
     }
 }
@@ -279,17 +286,10 @@ pub(crate) async fn write_project_meta(
         spec,
         comment: edit.comment,
         precondition: edit.precondition,
+        scmsync: ScmsyncEdit::Replace(scm_url.as_deref()),
     };
-    let (_, xml) = write_project_spec(
-        state,
-        principal,
-        login,
-        project,
-        edit,
-        explicit_access,
-        scm_url.as_deref(),
-    )
-    .await?;
+    let (_, xml) =
+        write_project_spec(state, principal, login, project, edit, explicit_access).await?;
     Ok(xml)
 }
 
@@ -300,17 +300,17 @@ async fn write_project_spec(
     project: &ProjectName,
     edit: SpecEdit<'_, ProjectMetaSpec>,
     explicit_access: bool,
-    scm_url: Option<&str>,
 ) -> Result<(ProjectMetaSpec, String), ApiError> {
     let SpecEdit {
         mut spec,
         comment,
         precondition,
+        scmsync,
     } = edit;
 
     let mut tx = write_lock(state, project).await?;
     let actor = state.authz.subject_uncached(principal).await?;
-    let (previous, role) = match state.authz.project(&actor, project).await {
+    let (mut previous, role) = match state.authz.project(&actor, project).await {
         Ok(_) if precondition == Precondition::CreateOnly => return Err(project_exists()),
         Ok(scope) => {
             let previous = project_update_spec(state, &scope).await?;
@@ -333,10 +333,16 @@ async fn write_project_spec(
         Err(denial) => return Err(denial.into()),
     };
     validate_layer_repository(role, &spec.children.repositories)?;
-    if let Some(url) = scm_url {
-        require_scm_role(role)?;
-        spec.scmsync = Some(validate_scm_url(url)?);
-    }
+    let previous_url = previous.as_mut().and_then(|meta| meta.scmsync.take());
+    spec.scmsync = match scmsync {
+        ScmsyncEdit::Preserve => previous_url,
+        ScmsyncEdit::Replace(url) => {
+            if url.is_some() {
+                require_project_scmsync(role)?;
+            }
+            updated_scm_url(previous_url, url, role)?
+        }
+    };
     let settings = state.authz.settings().await?;
     if previous.is_none() {
         if settings.default_access_disabled && !explicit_access {
@@ -434,19 +440,103 @@ fn validate_layer_repository(
     Ok(())
 }
 
-fn require_scm_role(role: Option<YoctoRole>) -> Result<(), ApiError> {
-    if !matches!(role, Some(YoctoRole::Layer | YoctoRole::Bitbake)) {
+fn require_project_scmsync(role: Option<YoctoRole>) -> Result<(), ApiError> {
+    if role == Some(YoctoRole::Composition) {
         return Err(unsupported("scmsync"));
     }
     Ok(())
 }
 
-fn validate_scm_url(raw: &str) -> Result<ScmUrl, ApiError> {
-    let invalid_url =
+fn updated_scm_url(
+    previous: Option<ScmUrl>,
+    raw: Option<&str>,
+    role: Option<YoctoRole>,
+) -> Result<Option<ScmUrl>, ApiError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    if previous.as_ref().is_some_and(|url| url.as_str() == raw) {
+        return Ok(previous);
+    }
+    let invalid_layer_url =
         |_| validation_failed("Invalid scmsync URL; only the subdir option is supported");
-    let url = ScmUrl::parse(raw).map_err(invalid_url)?;
-    url.for_layer().map_err(invalid_url)?;
-    Ok(url)
+    let layer = matches!(role, Some(YoctoRole::Layer | YoctoRole::Bitbake));
+    let url = ScmUrl::parse(raw).map_err(|error| {
+        if layer {
+            invalid_layer_url(error)
+        } else if matches!(error, ScmError::KeepMeta) {
+            validation_failed("Invalid scmsync URL; the keepmeta option is not supported")
+        } else {
+            validation_failed("Invalid scmsync URL")
+        }
+    })?;
+    if layer {
+        url.for_layer().map_err(invalid_layer_url)?;
+    }
+    // Preserve the stored spelling for canonical aliases so the database
+    // neither replaces the registration nor resets its synchronization state.
+    Ok(Some(
+        previous
+            .filter(|old| same_scm_address(old, &url))
+            .unwrap_or(url),
+    ))
+}
+
+fn same_scm_address(left: &ScmUrl, right: &ScmUrl) -> bool {
+    left.repository_url() == right.repository_url()
+        && left.git_ref() == right.git_ref()
+        && left.options() == right.options()
+        // An alias must not change whether credentials are usable.
+        && CredentialScope::new(left.host(), left.port(), "/")
+            .is_ok_and(|scope| scope.allows(left) == scope.allows(right))
+}
+
+/// Whether a package may configure or synchronize a direct source.
+#[derive(Debug)]
+pub(crate) enum PackageScmsync {
+    /// Package SCM can be managed independently.
+    Writable,
+    /// The project owns source synchronization for its packages.
+    Inherited,
+    /// The project role does not support source synchronization.
+    Unsupported,
+}
+
+impl PackageScmsync {
+    fn require_writable(&self) -> Result<(), ApiError> {
+        match self {
+            Self::Writable => Ok(()),
+            Self::Inherited => Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "scmsync_read_only",
+                "SCM-managed sources are read-only",
+            )),
+            Self::Unsupported => Err(unsupported("scmsync")),
+        }
+    }
+}
+
+/// Resolve direct package SCM permissions without falling back to an inherited registration.
+pub(crate) async fn package_scmsync(
+    conn: &mut PgConnection,
+    project_id: i64,
+    role: Option<YoctoRole>,
+) -> Result<PackageScmsync, ApiError> {
+    Ok(match role {
+        Some(YoctoRole::Composition) => PackageScmsync::Unsupported,
+        Some(YoctoRole::Layer | YoctoRole::Bitbake) => PackageScmsync::Inherited,
+        None => {
+            if obsr_db::source::scm::find_source(conn, project_id, None)
+                .await
+                .map_err(ApiError::internal)?
+                .is_some()
+            {
+                PackageScmsync::Inherited
+            } else {
+                PackageScmsync::Writable
+            }
+        }
+    })
 }
 
 /// Update just the SCM registration through the ordinary atomic metadata write.
@@ -462,14 +552,41 @@ pub(crate) async fn write_project_scmsync(
     let scope = state.authz.project(&actor, project).await?;
     let authorized = authorize_project_update(&scope)?;
     let role = scm::project_role(&mut tx, authorized.target().id).await?;
-    require_scm_role(role)?;
+    require_project_scmsync(role)?;
     let mut spec = state.sources.project_meta(project).await?;
     validate_layer_repository(role, &spec.children.repositories)?;
-    spec.scmsync = raw_url.map(validate_scm_url).transpose()?;
+    spec.scmsync = updated_scm_url(spec.scmsync.take(), raw_url, role)?;
     let xml = render::project(project, &spec)?;
     state
         .sources
         .put_project_meta(project, metadata_update(&spec, &xml, login, None))
+        .await?;
+    finish_write(state, project, tx).await
+}
+
+/// Update the exact package SCM registration without changing other package metadata.
+pub(crate) async fn write_package_scmsync(
+    state: &AppState,
+    principal: &Principal,
+    project: &ProjectName,
+    package: &PackageName,
+    raw_url: Option<&str>,
+) -> Result<(), ApiError> {
+    let login = login(principal)?;
+    let mut tx = write_lock(state, project).await?;
+    let actor = state.authz.subject_uncached(principal).await?;
+    let scope = state.authz.package(&actor, project, package).await?;
+    let project_id = scope.project().id();
+    let mut spec = package_update_spec(state, &scope).await?;
+    let role = scm::project_role(&mut tx, project_id).await?;
+    package_scmsync(&mut tx, project_id, role)
+        .await?
+        .require_writable()?;
+    spec.scmsync = updated_scm_url(spec.scmsync.take(), raw_url, role)?;
+    let xml = render_package_meta(project, package, &spec)?;
+    state
+        .sources
+        .put_package_meta(project, package, metadata_update(&spec, &xml, login, None))
         .await?;
     finish_write(state, project, tx).await
 }
@@ -511,7 +628,6 @@ pub(crate) async fn edit_project_spec(
         project,
         edit.with_spec(spec),
         false,
-        None,
     )
     .await
 }
@@ -610,10 +726,12 @@ pub(crate) async fn write_package_meta(
             PackageChild::SourceAccess(_) | PackageChild::Access(_)
         )
     });
+    let (spec, scm_url) = spec::package(project, package, meta)?;
     let edit = SpecEdit {
-        spec: (spec::package(project, package, meta)?, explicit_visibility),
+        spec: (spec, explicit_visibility),
         comment: edit.comment,
         precondition: edit.precondition,
+        scmsync: ScmsyncEdit::Replace(scm_url.as_deref()),
     };
     let (_, xml) = write_package_spec(state, principal, login, project, package, edit).await?;
     Ok(xml)
@@ -631,6 +749,7 @@ async fn write_package_spec(
         spec: (mut spec, explicit_visibility),
         comment,
         precondition,
+        scmsync,
     } = edit;
     let mut tx = write_lock(state, project).await?;
     let actor = state.authz.subject_uncached(principal).await?;
@@ -652,13 +771,14 @@ async fn write_package_spec(
         }
         Err(denial) => return Err(denial.into()),
     };
-    if (explicit_visibility
-        || spec
-            .children
-            .flags
-            .iter()
-            .any(|flag| matches!(flag.kind, FlagKind::Access | FlagKind::SourceAccess)))
-        && scm::project_role(&mut tx, project_id).await? == Some(YoctoRole::Layer)
+    let role = scm::project_role(&mut tx, project_id).await?;
+    if role == Some(YoctoRole::Layer)
+        && (explicit_visibility
+            || spec
+                .children
+                .flags
+                .iter()
+                .any(|flag| matches!(flag.kind, FlagKind::Access | FlagKind::SourceAccess)))
     {
         return Err(validation_failed(
             "Access and sourceaccess flags must be set on the Layer project",
@@ -678,10 +798,24 @@ async fn write_package_spec(
         });
     protection::check_package_meta(&actor, current, &spec.children.flags)
         .map_err(package_meta_denial)?;
-    // Package XML cannot express a direct Git registration; leave it unchanged.
-    spec.scmsync = previous
-        .as_mut()
-        .and_then(|previous| previous.scmsync.take());
+    let previous_url = previous.as_mut().and_then(|meta| meta.scmsync.take());
+    spec.scmsync = match scmsync {
+        ScmsyncEdit::Preserve => previous_url,
+        ScmsyncEdit::Replace(None) if previous_url.is_none() => None,
+        ScmsyncEdit::Replace(url) => {
+            let policy = package_scmsync(&mut tx, project_id, role).await?;
+            if url.is_some() {
+                policy.require_writable()?;
+            }
+            if matches!(policy, PackageScmsync::Writable) {
+                updated_scm_url(previous_url, url, role)?
+            } else {
+                // Existing packages may amend metadata without altering SCM
+                // registrations owned by the project.
+                previous_url
+            }
+        }
+    };
     spec::validate_package(state, &actor, project, package, &mut spec).await?;
     let xml = render_package_meta(project, package, &spec)?;
     let update = metadata_update(&spec, &xml, login, comment);

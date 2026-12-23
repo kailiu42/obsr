@@ -204,7 +204,6 @@ async fn create(
         (TriggerOperation::Scmsync, Some(project), None) => Some(TriggerTarget::Project(
             state.authz.project(&actor, &project).await?.id(),
         )),
-        (TriggerOperation::Scmsync, _, Some(_)) => return Err(trigger::bad_request()),
         (_, Some(project), Some(package)) => Some(TriggerTarget::Package(
             state.authz.package(&actor, &project, &package).await?.id(),
         )),

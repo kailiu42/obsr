@@ -15,6 +15,7 @@ use obsr_backend::ResultQuery;
 use obsr_db::source::{
     packages::{PackageRepository, PgPackages},
     projects::{PgProjects, ProjectError, ProjectRepository},
+    scm,
 };
 use obsr_model::{
     types::{Arch, Md5, MultibuildName, PackageCode, ProjectName, Prpa, RepoName},
@@ -23,6 +24,7 @@ use obsr_model::{
         result::{RepositoryResult, ResultEntry, ResultSummary, StatusCount},
     },
 };
+use sqlx::PgConnection;
 
 use super::{
     binaries::binary_file,
@@ -145,9 +147,16 @@ impl Filter {
         project_id: i64,
         reads: &dyn BuildReads,
     ) -> Result<Rendered, ApiError> {
-        let mut results = if !self.preflight(state, project_id).await? {
-            ResultList::default()
-        } else if self.expand_flavors {
+        let source = {
+            let mut conn = state.pool.acquire().await.map_err(ApiError::internal)?;
+            if !self.preflight(&mut conn, project_id).await? {
+                return Rendered::new(ResultList::default(), result_state(&[]));
+            }
+            scm::find_source(&mut conn, project_id, None)
+                .await
+                .map_err(ApiError::internal)?
+        };
+        let mut results = if self.expand_flavors {
             self.multibuild(reads).await?
         } else {
             let mut results = reads.status(&self.backend).await?;
@@ -156,27 +165,35 @@ impl Filter {
         };
         let cursor = result_state(&results.results);
         for result in &mut results.results {
+            // Only the exact, authorized project registration applies.
+            let source = source
+                .as_ref()
+                .filter(|_| result.project == self.backend.project);
+            result.scm_sync = source.map(|source| source.url.as_str().to_owned());
+            result.scm_info = source
+                .and_then(|source| source.current_commit.as_ref())
+                .map(|commit| commit.as_str().to_owned());
             self.views.apply(result, reads).await?;
         }
         Rendered::new(results, cursor)
     }
 
-    async fn preflight(&self, state: &AppState, project_id: i64) -> Result<bool, ApiError> {
+    async fn preflight(&self, conn: &mut PgConnection, project_id: i64) -> Result<bool, ApiError> {
         let select_targets = !self.repositories.is_empty() || !self.arches.is_empty();
         if !select_targets && self.backend.packages.is_empty() {
             return Ok(true);
         }
-        let mut conn = state.pool.acquire().await.map_err(ApiError::internal)?;
         let has_targets = if select_targets {
-            let meta = PgProjects
-                .load_meta(&mut conn, project_id)
-                .await
-                .map_err(|error| match error {
-                    ProjectError::NotFound => {
-                        Denial::UnknownProject(self.backend.project.clone()).into()
-                    }
-                    other => ApiError::internal(other),
-                })?;
+            let meta =
+                PgProjects
+                    .load_meta(conn, project_id)
+                    .await
+                    .map_err(|error| match error {
+                        ProjectError::NotFound => {
+                            Denial::UnknownProject(self.backend.project.clone()).into()
+                        }
+                        other => ApiError::internal(other),
+                    })?;
             let repositories = &meta.children.repositories;
             for name in &self.repositories {
                 if !repositories.iter().any(|repo| &repo.name == name) {
@@ -204,7 +221,7 @@ impl Filter {
                 continue;
             }
             if PgPackages
-                .get_by_name(&mut conn, project_id, &source)
+                .get_by_name(conn, project_id, &source)
                 .await
                 .map_err(ApiError::internal)?
                 .is_none()

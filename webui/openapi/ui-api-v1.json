@@ -3507,6 +3507,224 @@
         ]
       }
     },
+    "/ui-api/v1/projects/{project}/packages/{package}/scmsync": {
+      "get": {
+        "summary": "Read the package's directly configured source and its last synchronization result.",
+        "operationId": "getPackageScmsync",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "package",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScmsyncStatus"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Project or package not found",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {},
+          {
+            "sessionCookie": []
+          }
+        ]
+      },
+      "put": {
+        "summary": "Set or remove the package source. A changed URL automatically queues synchronization.",
+        "operationId": "putPackageScmsync",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "package",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ScmsyncUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScmsyncStatus"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid URL or a Composition project",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Package modification is not permitted or sources are managed by the project",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Project or package not found",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
+    "/ui-api/v1/projects/{project}/packages/{package}/scmsync/sync": {
+      "post": {
+        "summary": "Request an asynchronous check of the directly configured package source.",
+        "operationId": "syncPackageScmsync",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "package",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-CSRF-Token",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Synchronization requested"
+          },
+          "400": {
+            "description": "No synchronizable package source",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Package modification is not permitted",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Project or package not found",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ]
+      }
+    },
     "/ui-api/v1/projects/{project}/packages/{package}/services": {
       "get": {
         "summary": "Read the source service state of the authorized, committed package HEAD.",
@@ -4641,7 +4859,7 @@
             }
           },
           "400": {
-            "description": "Invalid URL or a role other than Layer or BitBake",
+            "description": "Invalid URL or a Composition project",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -8522,7 +8740,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/ScmsyncSource",
-                "description": "Project-wide source, or null if not configured."
+                "description": "Directly configured source, or null if no source is configured at this scope."
               },
               {
                 "type": "null"
@@ -8537,7 +8755,7 @@
         "properties": {
           "url": {
             "type": ["string", "null"],
-            "description": "A Git URL with an optional ref and subdir, or null to stop syncing.\nRemoving the source preserves the last snapshot and does not enable source edits."
+            "description": "A Git URL with optional SCM options and ref, or null to stop syncing.\nRemoving the source preserves the last snapshot. Layer and BitBake source edits remain disabled."
           }
         },
         "additionalProperties": false

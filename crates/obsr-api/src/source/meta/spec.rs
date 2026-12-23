@@ -113,8 +113,9 @@ pub(super) fn package(
     project: &ProjectName,
     name: &PackageName,
     meta: PackageMeta,
-) -> Result<PackageMetaSpec, ApiError> {
+) -> Result<(PackageMetaSpec, Option<String>), ApiError> {
     let mut spec = PackageMetaSpec::default();
+    let mut scm_url = None;
     let fields = &mut spec.fields;
     let children = &mut spec.children;
     let mut title = None;
@@ -173,7 +174,10 @@ pub(super) fn package(
             PackageChild::BinaryDownload(set) => (FlagKind::BinaryDownload, set),
             PackageChild::SourceAccess(set) => (FlagKind::SourceAccess, set),
             PackageChild::Access(set) => (FlagKind::Access, set),
-            PackageChild::ScmSync(_) => return Err(unsupported("scmsync")),
+            PackageChild::ScmSync(url) => {
+                set_once(&mut scm_url, url, "scmsync")?;
+                continue;
+            }
             PackageChild::Enable(_) => return Err(unsupported("package-level enable")),
             PackageChild::Disable(_) => return Err(unsupported("package-level disable")),
             _ => return Err(unsupported("package metadata element")),
@@ -182,7 +186,7 @@ pub(super) fn package(
     }
     fields.title = title.unwrap_or_default();
     fields.description = description.unwrap_or_default();
-    Ok(spec)
+    Ok((spec, scm_url))
 }
 
 fn set_once<T>(field: &mut Option<T>, value: T, name: &str) -> Result<(), ApiError> {

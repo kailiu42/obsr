@@ -1,7 +1,7 @@
 #[path = "support/source.rs"]
 pub mod support;
 
-use std::{fmt::Write as _, pin::pin, sync::Arc, time::Duration};
+use std::{fmt::Write as _, num::NonZeroU32, pin::pin, sync::Arc, time::Duration};
 
 use axum::{
     body::Body,
@@ -19,7 +19,13 @@ use obsr_db::{
     advisory,
     lease::Claim,
     source::{
+        projects::{PgProjects, ProjectRepository},
         revisions::{PgSources, PseudoEntry, SourceRepository, TreeEntry},
+        scm::{
+            self,
+            issues::{ScmSyncIssue, ScmSyncIssueCode, replace_sync_issues},
+            queue::{PgScmQueue, RetryPolicy, ScmFailure},
+        },
         services::{self, Failure, Outcome, Receipt, RunSelector, RunState, ServiceRun},
     },
     tasks::{PgTaskQueue, Task},
@@ -87,6 +93,92 @@ async fn get(api: &SourceApi, path: &str) -> TestResponse {
 
 async fn post(api: &SourceApi, path: &str, token: &str, body: impl Into<Body>) -> TestResponse {
     api.call(Method::POST, path, Some(token), body).await
+}
+
+#[tokio::test]
+async fn waitservice_reports_a_scm_failure_using_the_source_service_error_format() {
+    let api = fixture().await;
+    put(
+        &api,
+        &format!("{PACKAGE}/_meta"),
+        "<package><scmsync>https://git.example.invalid/src.git</scmsync></package>",
+    )
+    .await
+    .assert_ok();
+    let queue = PgScmQueue::new(api.db());
+    let claim = queue
+        .claim(1, LEASE, WORKER)
+        .await
+        .expect("claim pending SCM source")
+        .pop()
+        .expect("package registration queued a sync");
+    queue
+        .fail(
+            &claim,
+            ScmFailure::AccessDenied,
+            &RetryPolicy {
+                max_attempts: NonZeroU32::MIN,
+                delay: Duration::ZERO,
+            },
+        )
+        .await
+        .expect("record credential-free SCM failure");
+    post(&api, WAIT, ALICE, "")
+        .await
+        .assert_rescued_backend_error(
+            StatusCode::BAD_REQUEST,
+            "repository not found or access denied",
+        );
+
+    put(&api, &format!("{PACKAGE}/_meta"), "<package/>")
+        .await
+        .assert_ok();
+    post(&api, WAIT, ALICE, "").await.assert_backend_ok();
+
+    put(&api, &format!("{PROJECT}/other/_meta"), "<package/>")
+        .await
+        .assert_ok();
+    put(
+        &api,
+        &format!("{PROJECT}/_meta"),
+        "<project><scmsync>https://git.example.invalid/project.git</scmsync></project>",
+    )
+    .await
+    .assert_ok();
+    let claim = queue
+        .claim(1, LEASE, WORKER)
+        .await
+        .expect("claim pending SCM source")
+        .pop()
+        .expect("project registration queued a sync");
+    let mut tx = api.db().pool().begin().await.expect("begin SCM settlement");
+    PgProjects
+        .lock(&mut tx, claim.item.project_id)
+        .await
+        .expect("lock synchronized project");
+    let issues = [
+        ScmSyncIssue::new("demo", ScmSyncIssueCode::InvalidMeta).expect("package diagnostic"),
+        ScmSyncIssue::new("<unknown&>", ScmSyncIssueCode::InvalidName)
+            .expect("untrusted diagnostic"),
+    ];
+    replace_sync_issues(&mut tx, &claim, &issues)
+        .await
+        .expect("record project-scope diagnostics");
+    scm::queue::finish(
+        &mut tx,
+        &claim,
+        &"a".repeat(40).parse().expect("fixture Git commit"),
+    )
+    .await
+    .expect("settle project sync");
+    tx.commit().await.expect("commit SCM result");
+    post(&api, WAIT, ALICE, "")
+        .await
+        .assert_rescued_backend_error(StatusCode::BAD_REQUEST, "invalid package metadata");
+    post(&api, &format!("{PROJECT}/other?cmd=waitservice"), ALICE, "")
+        .await
+        .assert_backend_ok();
+    api.close().await;
 }
 
 async fn history(api: &SourceApi) -> RevisionList {

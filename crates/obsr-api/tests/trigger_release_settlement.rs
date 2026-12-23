@@ -30,7 +30,9 @@ use obsr_db::{
     testing::TestDb,
 };
 use obsr_model::{
-    events::{EventPayload as _, RepoFinishedV2},
+    events::{
+        ArtifactTransferredV1, EventPayload as _, RepoFinishedV2, SourceChange, SourceChangedV1,
+    },
     types::{PackageName, Producer, Prpa, TransferState},
 };
 use serde::Deserialize as _;
@@ -269,6 +271,122 @@ async fn settlement_rejects_revoked_second_target_permissions() -> Result<()> {
 #[tokio::test]
 async fn settlement_rejects_advanced_second_target_generation() -> Result<()> {
     rejects_competing_edit(CompetingEdit::AdvanceGeneration).await
+}
+
+#[tokio::test]
+async fn settlement_rejects_new_package_scmsync_registration() -> Result<()> {
+    let mut fixture = Fixture::start().await?;
+    fixture.grant_targets().await;
+    let token = fixture.issue().await;
+    let uri = fixture.release_uri();
+    invoke(&fixture.router, &token, &uri).await.assert_ok();
+    let committed = fixture.release_ids().await?;
+    assert_eq!(committed.len(), 1);
+
+    // Change a destination HEAD so the next invocation stages a new release
+    // rather than returning the committed result of the first one.
+    let first_file = fixture.source_file(fixture.targets[0].prpa.project().as_str());
+    fixture
+        .call(
+            Method::PUT,
+            &first_file,
+            ALICE,
+            "Name: destination-edit\nVersion: 1\nRelease: 1\n",
+        )
+        .await
+        .assert_status(StatusCode::OK);
+    let before = fixture.states().await?;
+    let artifacts = [
+        live_artifacts(&mut fixture.storage, 0).await?,
+        live_artifacts(&mut fixture.storage, 1).await?,
+    ];
+    let kinds = [
+        SourceChangedV1::TYPE.to_owned(),
+        RepoFinishedV2::TYPE.to_owned(),
+        ArtifactTransferredV1::TYPE.to_owned(),
+    ];
+    let last_event: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM events")
+        .fetch_one(fixture.pool())
+        .await?;
+
+    let second = &fixture.targets[1];
+    let package_id = before[1].package_id.context("released target package")?;
+    let package_meta = format!(
+        "/source/{}/{}/_meta",
+        second.prpa.project(),
+        fixture.package
+    );
+    fixture.storage.arm().await?;
+    let (id, response) = {
+        let mut request = pin!(invoke(&fixture.router, &token, &uri));
+        let pause = tokio::select! {
+            pause = fixture.storage.wait_paused() => pause?,
+            response = &mut request => bail!(
+                "trigger finished before settlement pause: {} {}",
+                response.status,
+                response.text()
+            ),
+        };
+        fixture
+            .call(
+                Method::PUT,
+                &package_meta,
+                ADMIN,
+                format!("<package><scmsync>{SCM_URL}</scmsync></package>"),
+            )
+            .await
+            .assert_ok();
+        let id = pause.transfer_id;
+        fixture.storage.resume(pause).await?;
+        (id, request.await)
+    };
+
+    let mut conn = fixture.pool().acquire().await?;
+    let source = scm::find_source(&mut conn, second.project_id, Some(package_id))
+        .await?
+        .context("persisted package SCM registration")?;
+    assert_eq!(source.url, SCM_URL.parse()?);
+    drop(conn);
+
+    assert_eq!(fixture.states().await?, before);
+    for (index, expected) in artifacts.into_iter().enumerate() {
+        assert_eq!(
+            live_artifacts(&mut fixture.storage, index).await?,
+            expected,
+            "target {index} served different source or RPM bytes"
+        );
+    }
+    assert_eq!(fixture.release_ids().await?, committed);
+    let attempt = PgTransfers.get(fixture.pool(), id).await?;
+    assert_eq!(attempt.state, TransferState::Aborted);
+    assert!(PgTransfers.results(fixture.pool(), id).await?.is_empty());
+    // Inspect the isolated outbox directly; a consumer may wait for the global
+    // transaction watermark even after this fixture's writes have committed.
+    let events: Vec<(String, i16, serde_json::Value)> = sqlx::query_as(
+        "SELECT kind, version, payload FROM events WHERE id > $1 AND kind = ANY($2)",
+    )
+    .bind(last_event)
+    .bind(&kinds[..])
+    .fetch_all(fixture.pool())
+    .await?;
+    let [(kind, version, payload)] = events.as_slice() else {
+        bail!("expected only the metadata event, got {events:?}");
+    };
+    assert_eq!(kind, SourceChangedV1::TYPE);
+    assert_eq!(u16::try_from(*version)?, SourceChangedV1::VERSION);
+    assert_eq!(
+        SourceChangedV1::deserialize(payload)?,
+        SourceChangedV1::new(
+            second.prpa.project().clone(),
+            fixture.package.clone(),
+            SourceChange::Meta,
+        )
+    );
+    fixture
+        .assert_audit(&token, &["succeeded", "failed"])
+        .await?;
+    response.assert_error(StatusCode::CONFLICT, "release_stale");
+    fixture.close().await
 }
 
 enum CompetingEdit {
@@ -738,6 +856,12 @@ async fn assert_unwritten(storage: &mut TestRelease, index: usize) -> Result<()>
         "target {index} exposed an RPM"
     );
     Ok(())
+}
+
+async fn live_artifacts(storage: &mut TestRelease, index: usize) -> Result<(Vec<u8>, Vec<u8>)> {
+    let source = storage.source(index).await?.context("target source")?;
+    let binary = storage.binary(index).await?.context("target RPM")?;
+    Ok((source, binary))
 }
 
 async fn assert_handoffs(cursor: &EventConsumer, expected: &[RepoFinishedV2]) -> Result<()> {

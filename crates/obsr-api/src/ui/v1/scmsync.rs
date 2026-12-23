@@ -1,4 +1,4 @@
-//! Project SCM configuration and redacted synchronization status.
+//! Project and package SCM configuration and redacted synchronization status.
 
 use axum::{
     Extension, Json,
@@ -6,7 +6,11 @@ use axum::{
     http::StatusCode,
 };
 use obsr_db::source::scm::{self, ManagedSource, ScmState};
-use obsr_model::{scm::CommitSha, types::ProjectName, yocto::YoctoRole};
+use obsr_model::{
+    scm::CommitSha,
+    types::{PackageName, ProjectName},
+    yocto::YoctoRole,
+};
 use serde::{Deserialize, Serialize};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use utoipa::ToSchema;
@@ -23,16 +27,20 @@ use crate::{
 
 const SOURCE: &str = "/ui-api/v1/projects/{project}/scmsync";
 const SYNC: &str = "/ui-api/v1/projects/{project}/scmsync/sync";
+const PACKAGE_SOURCE: &str = "/ui-api/v1/projects/{project}/packages/{package}/scmsync";
+const PACKAGE_SYNC: &str = "/ui-api/v1/projects/{project}/packages/{package}/scmsync/sync";
 
 pub(crate) fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(get_scmsync, put_scmsync))
         .routes(routes!(sync))
+        .routes(routes!(get_package_scmsync, put_package_scmsync))
+        .routes(routes!(sync_package))
 }
 
 #[derive(Serialize, ToSchema)]
 struct ScmsyncStatus {
-    /// Project-wide source, or null if not configured.
+    /// Directly configured source, or null if no source is configured at this scope.
     #[schema(required)]
     source: Option<ScmsyncSource>,
     can_edit: bool,
@@ -86,10 +94,9 @@ impl TryFrom<ManagedSource> for ScmsyncSource {
             .git_ref()
             .is_some_and(|git_ref| git_ref.as_str().parse::<CommitSha>().is_ok());
         let sync_required_after_unlock = fixed
-            && source
-                .last_error
-                .as_ref()
-                .is_some_and(|error| error.code == "project_locked");
+            && source.last_error.as_ref().is_some_and(|error| {
+                matches!(error.code.as_str(), "project_locked" | "package_locked")
+            });
         Ok(Self {
             url: source.url.as_str().to_owned(),
             state: match source.state {
@@ -113,8 +120,8 @@ impl TryFrom<ManagedSource> for ScmsyncSource {
 #[derive(Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 struct ScmsyncUpdate {
-    /// A Git URL with an optional ref and subdir, or null to stop syncing.
-    /// Removing the source preserves the last snapshot and does not enable source edits.
+    /// A Git URL with optional SCM options and ref, or null to stop syncing.
+    /// Removing the source preserves the last snapshot. Layer and BitBake source edits remain disabled.
     #[serde(deserialize_with = "Deserialize::deserialize")]
     #[schema(required)]
     url: Option<String>,
@@ -124,20 +131,42 @@ async fn status(
     state: &AppState,
     principal: &Principal,
     project: &ProjectName,
+    package: Option<&PackageName>,
 ) -> Result<ScmsyncStatus, UiError> {
     let subject = state.authz.subject_uncached(principal).await?;
-    let scope = state.authz.project(&subject, project).await?;
+    let (project_id, package_id, writable) = if let Some(package) = package {
+        let scope = state.authz.package(&subject, project, package).await?;
+        (
+            scope.project().id(),
+            Some(scope.id()),
+            scope.modify(LockMode::Enforce).is_ok(),
+        )
+    } else {
+        let scope = state.authz.project(&subject, project).await?;
+        (scope.id(), None, scope.modify(LockMode::Enforce).is_ok())
+    };
     let mut conn = state.pool.acquire().await.map_err(ApiError::internal)?;
-    let source = scm::find_source(&mut conn, scope.id(), None)
+    let source = scm::find_source(&mut conn, project_id, package_id)
         .await
         .map_err(ApiError::internal)?
         .map(ScmsyncSource::try_from)
         .transpose()?;
-    let role = policy::project_role(&mut conn, scope.id()).await?;
-    let writable = scope.modify(LockMode::Enforce).is_ok();
+    let can_edit = if !writable {
+        false
+    } else {
+        let role = policy::project_role(&mut conn, project_id).await?;
+        if package_id.is_some() {
+            matches!(
+                meta::package_scmsync(&mut conn, project_id, role).await?,
+                meta::PackageScmsync::Writable
+            )
+        } else {
+            role != Some(YoctoRole::Composition)
+        }
+    };
     Ok(ScmsyncStatus {
-        can_edit: writable && matches!(role, Some(YoctoRole::Layer | YoctoRole::Bitbake)),
-        can_sync: writable && source.is_some() && role != Some(YoctoRole::Composition),
+        can_edit,
+        can_sync: can_edit && source.is_some(),
         source,
     })
 }
@@ -157,7 +186,7 @@ async fn get_scmsync(
     Extension(principal): Extension<Principal>,
     Path(project): Path<ProjectName>,
 ) -> Result<Json<ScmsyncStatus>, UiError> {
-    Ok(Json(status(&state, &principal, &project).await?))
+    Ok(Json(status(&state, &principal, &project, None).await?))
 }
 
 /// Set or remove the project source. A changed URL automatically queues synchronization.
@@ -168,7 +197,7 @@ async fn get_scmsync(
     request_body = ScmsyncUpdate,
     responses(
         (status = 200, body = ScmsyncStatus),
-        (status = 400, description = "Invalid URL or a role other than Layer or BitBake", body = Problem<'_>, content_type = "application/problem+json"),
+        (status = 400, description = "Invalid URL or a Composition project", body = Problem<'_>, content_type = "application/problem+json"),
         (status = 403, description = "Project modification is not permitted", body = Problem<'_>, content_type = "application/problem+json"),
         (status = 404, description = "Project not found", body = Problem<'_>, content_type = "application/problem+json")
     )
@@ -180,7 +209,7 @@ async fn put_scmsync(
     Json(update): Json<ScmsyncUpdate>,
 ) -> Result<Json<ScmsyncStatus>, UiError> {
     meta::write_project_scmsync(&state, &principal, &project, update.url.as_deref()).await?;
-    Ok(Json(status(&state, &principal, &project).await?))
+    Ok(Json(status(&state, &principal, &project, None).await?))
 }
 
 /// Request an asynchronous check of the configured project source.
@@ -201,5 +230,78 @@ async fn sync(
     Path(project): Path<ProjectName>,
 ) -> Result<StatusCode, UiError> {
     policy::sync_project(&state, &principal, &project).await?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+/// Read the package's directly configured source and its last synchronization result.
+#[utoipa::path(
+    get, path = PACKAGE_SOURCE, operation_id = "getPackageScmsync",
+    params(("project" = String, Path), ("package" = String, Path)),
+    security((), ("sessionCookie" = [])),
+    responses(
+        (status = 200, body = ScmsyncStatus),
+        (status = 404, description = "Project or package not found", body = Problem<'_>, content_type = "application/problem+json")
+    )
+)]
+async fn get_package_scmsync(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path((project, package)): Path<(ProjectName, PackageName)>,
+) -> Result<Json<ScmsyncStatus>, UiError> {
+    Ok(Json(
+        status(&state, &principal, &project, Some(&package)).await?,
+    ))
+}
+
+/// Set or remove the package source. A changed URL automatically queues synchronization.
+#[utoipa::path(
+    put, path = PACKAGE_SOURCE, operation_id = "putPackageScmsync",
+    params(("project" = String, Path), ("package" = String, Path), ("X-CSRF-Token" = String, Header)),
+    security(("sessionCookie" = [])),
+    request_body = ScmsyncUpdate,
+    responses(
+        (status = 200, body = ScmsyncStatus),
+        (status = 400, description = "Invalid URL or a Composition project", body = Problem<'_>, content_type = "application/problem+json"),
+        (status = 403, description = "Package modification is not permitted or sources are managed by the project", body = Problem<'_>, content_type = "application/problem+json"),
+        (status = 404, description = "Project or package not found", body = Problem<'_>, content_type = "application/problem+json")
+    )
+)]
+async fn put_package_scmsync(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path((project, package)): Path<(ProjectName, PackageName)>,
+    Json(update): Json<ScmsyncUpdate>,
+) -> Result<Json<ScmsyncStatus>, UiError> {
+    meta::write_package_scmsync(
+        &state,
+        &principal,
+        &project,
+        &package,
+        update.url.as_deref(),
+    )
+    .await?;
+    Ok(Json(
+        status(&state, &principal, &project, Some(&package)).await?,
+    ))
+}
+
+/// Request an asynchronous check of the directly configured package source.
+#[utoipa::path(
+    post, path = PACKAGE_SYNC, operation_id = "syncPackageScmsync",
+    params(("project" = String, Path), ("package" = String, Path), ("X-CSRF-Token" = String, Header)),
+    security(("sessionCookie" = [])),
+    responses(
+        (status = 202, description = "Synchronization requested"),
+        (status = 400, description = "No synchronizable package source", body = Problem<'_>, content_type = "application/problem+json"),
+        (status = 403, description = "Package modification is not permitted", body = Problem<'_>, content_type = "application/problem+json"),
+        (status = 404, description = "Project or package not found", body = Problem<'_>, content_type = "application/problem+json")
+    )
+)]
+async fn sync_package(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    Path((project, package)): Path<(ProjectName, PackageName)>,
+) -> Result<StatusCode, UiError> {
+    policy::sync_package(&state, &principal, &project, &package).await?;
     Ok(StatusCode::ACCEPTED)
 }

@@ -1,5 +1,7 @@
 //! Authorization, validation, and public errors shared by source service entry points.
 
+use std::time::Duration;
+
 use axum::http::StatusCode;
 use obsr_backend::source::{
     CommitAccess, CommitCandidate, CommitOptions, ServiceAccess, SourceErrorKind, SourceFuture,
@@ -7,6 +9,7 @@ use obsr_backend::source::{
 };
 use obsr_db::source::{
     revisions::{PgSources, RevisionSelector, SourceRepository},
+    scm::{ScmState, find_managing_source, issues::list_sync_issues},
     services::{self, RunSelector},
 };
 use obsr_model::{
@@ -351,8 +354,59 @@ pub(crate) async fn wait(
     package: &PackageName,
 ) -> Result<(), ApiError> {
     let subject = state.authz.subject_uncached(actor).await?;
-    let id = read_package(state, &subject, project, package).await?.id();
-    let result = state.sources.wait_service(project, package).await;
+    let scope = read_package(state, &subject, project, package).await?;
+    let id = scope.id();
+    let project_id = scope.project().id();
+    let mut registration = None;
+    let result = loop {
+        let mut conn = state.pool.acquire().await.map_err(ApiError::internal)?;
+        let Some(source) = find_managing_source(&mut conn, project_id, Some(id))
+            .await
+            .map_err(ApiError::internal)?
+        else {
+            drop(conn);
+            break if registration.is_none() {
+                state.sources.wait_service(project, package).await
+            } else {
+                Ok(())
+            };
+        };
+        if registration
+            .as_ref()
+            .is_some_and(|(id, url)| source.id != *id || &source.url != url)
+        {
+            break Ok(());
+        }
+        if source.stale && matches!(source.state, ScmState::Pending | ScmState::Running) {
+            // The SCM queue has no mark-specific notification. Do not retain a
+            // connection while waiting, or switch to a new registration.
+            drop(conn);
+            registration.get_or_insert((source.id, source.url));
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let subject = state.authz.subject_uncached(actor).await?;
+            if read_package(state, &subject, project, package).await?.id() != id {
+                return Err(ApiError::missing());
+            }
+            continue;
+        }
+        let detail = if let Some(diagnostic) = source.last_error {
+            Some(diagnostic.detail)
+        } else {
+            list_sync_issues(&mut conn, source.id)
+                .await
+                .map_err(ApiError::internal)?
+                .into_iter()
+                .find(|issue| issue.package_name() == package.as_str())
+                .map(|issue| issue.detail().to_owned())
+        };
+        break detail.map_or(Ok(()), |detail| {
+            Err(SourceServiceError::new(
+                SourceErrorKind::BadRequest,
+                "source_service_failed",
+                detail,
+            ))
+        });
+    };
     let subject = state.authz.subject_uncached(actor).await?;
     if read_package(state, &subject, project, package).await?.id() != id {
         return Err(ApiError::missing());

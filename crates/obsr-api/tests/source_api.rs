@@ -1190,7 +1190,6 @@ async fn metadata_is_validated_before_writes_and_rendered_in_obs_order() {
         "<mountproject>Base</mountproject>",
         "<remoteurl>https://example.test</remoteurl>",
         "<remoteproject>Base</remoteproject>",
-        "<scmsync>https://example.test</scmsync>",
         r#"<maintenance><maintains project="Base"/></maintenance>"#,
         "<config>Macros:</config>",
     ] {
@@ -1212,11 +1211,7 @@ async fn metadata_is_validated_before_writes_and_rendered_in_obs_order() {
             .await
             .assert_error(StatusCode::BAD_REQUEST, "unsupported");
     }
-    for element in [
-        "<enable/>",
-        "<disable/>",
-        "<scmsync>https://example.test</scmsync>",
-    ] {
+    for element in ["<enable/>", "<disable/>"] {
         api.call(
             Method::PUT,
             PACKAGE_META,

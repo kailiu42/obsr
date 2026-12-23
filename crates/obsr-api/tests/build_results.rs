@@ -17,9 +17,20 @@ use std::{
 use axum::http::{Method, StatusCode, header};
 use build_reads::FakeBuildReads;
 use obsr_api::SseOptions;
-use obsr_db::build::{
-    binaries::{BinaryFile, BinaryKind, BinaryOrigin, BinaryRepository, PgBinaries},
-    resolve_target,
+use obsr_db::{
+    build::{
+        binaries::{BinaryFile, BinaryKind, BinaryOrigin, BinaryRepository, PgBinaries},
+        resolve_target,
+    },
+    source::{
+        packages::{PackageRepository, PgPackages},
+        projects::{PgProjects, ProjectRepository},
+        scm::{
+            self,
+            issues::{ScmSyncIssue, ScmSyncIssueCode, replace_sync_issues},
+            queue::{PgScmQueue, finish},
+        },
+    },
 };
 use obsr_model::{
     types::{Attempt, JobId, PackageCode, Producer, Prpa, RepoStateCode},
@@ -247,6 +258,128 @@ async fn validates_access_and_query_before_returning_results() {
     let empty = result(&api, "?repository=backup&arch=aarch64").await;
     assert!(empty.results.is_empty());
     assert_eq!(empty.state.expect("state").as_str(), ZERO);
+    close(api).await;
+}
+
+#[tokio::test]
+async fn projects_scm_on_result_targets_without_changing_source_directories() {
+    const URL: &str = "https://git.example.invalid/core.git?subdir=sources&lfs=0#main";
+    const SCM_ELEMENT: &str =
+        "<scmsync>https://git.example.invalid/core.git?subdir=sources&amp;lfs=0#main</scmsync>";
+    const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+    let (api, reads) = fixture(Duration::from_secs(3)).await;
+    reads.set_results(snapshot(vec![
+        target(
+            "standard",
+            "x86_64",
+            vec![status("pkg", PackageCode::Succeeded)],
+        ),
+        target(
+            "backup",
+            "x86_64",
+            vec![status("pkg", PackageCode::Succeeded)],
+        ),
+    ]));
+    let suffix = "?view=summary";
+    let directory = api.call(Method::GET, "/source/Core", Some(BOB), "").await;
+    directory.assert_api_wire_xml(StatusCode::OK);
+    let pool = api.db().pool();
+    let mut tx = pool.begin().await.expect("register package source");
+    let project = PgProjects
+        .get_by_name(&mut tx, &"Core".parse().expect("project name"))
+        .await
+        .expect("read project")
+        .expect("Core")
+        .id;
+    let package = PgPackages
+        .get_by_name(&mut tx, project, &"pkg".parse().expect("package name"))
+        .await
+        .expect("read package")
+        .expect("pkg")
+        .id;
+    let package_source = scm::set_source(
+        &mut tx,
+        project,
+        Some(package),
+        &"https://git.example.invalid/package.git#main"
+            .parse()
+            .expect("package SCM URL"),
+    )
+    .await
+    .expect("set package source");
+    tx.commit().await.expect("commit package registration");
+    let absent = response(&api, suffix).await;
+    absent.assert_backend_xml(StatusCode::OK, "buildresult.rng");
+    assert!(!absent.text().contains("scmsync"));
+    assert!(!absent.text().contains("scminfo"));
+    let result_without_scm: ResultList = xml::from_str(absent.text()).expect("ordinary result");
+
+    let mut tx = pool.begin().await.expect("register project source");
+    let project_source = scm::set_source(
+        &mut tx,
+        project,
+        None,
+        &URL.parse().expect("project SCM URL"),
+    )
+    .await
+    .expect("set project source");
+    tx.commit().await.expect("commit project registration");
+    // The upstream result serializer emits these children, but the published
+    // buildresult.rng does not describe them.
+    let pending = response(&api, suffix).await;
+    pending.assert_backend_wire_xml(StatusCode::OK);
+    assert_eq!(pending.text().matches(SCM_ELEMENT).count(), 2);
+    assert!(!pending.text().contains("scminfo"));
+
+    let claims = PgScmQueue::new(api.db())
+        .claim(2, Duration::from_secs(60), "result-test")
+        .await
+        .expect("claim fixture registrations");
+    let project_claim = claims
+        .iter()
+        .find(|claim| claim.id == project_source)
+        .expect("project source claim");
+    let package_claim = claims
+        .iter()
+        .find(|claim| claim.id == package_source)
+        .expect("package source claim");
+    let mut tx = pool.begin().await.expect("settle project source");
+    PgProjects
+        .lock(&mut tx, project)
+        .await
+        .expect("lock synchronized project");
+    replace_sync_issues(
+        &mut tx,
+        project_claim,
+        &[ScmSyncIssue::new("<unmatched&>", ScmSyncIssueCode::InvalidName).expect("invalid name")],
+    )
+    .await
+    .expect("record unmatched issue");
+    replace_sync_issues(
+        &mut tx,
+        package_claim,
+        &[ScmSyncIssue::new("pkg", ScmSyncIssueCode::InvalidLink).expect("package issue")],
+    )
+    .await
+    .expect("record package issue");
+    finish(&mut tx, project_claim, &COMMIT.parse().expect("commit SHA"))
+        .await
+        .expect("finish project synchronization");
+    tx.commit().await.expect("persist synchronization result");
+    let synced = response(&api, suffix).await;
+    synced.assert_backend_wire_xml(StatusCode::OK);
+    for diagnostic in ["unmatched", "invalid package link", "/SERVICE"] {
+        assert!(!synced.text().contains(diagnostic));
+    }
+    let mut actual: ResultList = xml::from_str(synced.text()).expect("result with SCM information");
+    for target in &mut actual.results {
+        assert_eq!(target.scm_sync.take().as_deref(), Some(URL));
+        assert_eq!(target.scm_info.take().as_deref(), Some(COMMIT));
+    }
+    assert_eq!(actual, result_without_scm);
+    let directory_after = api.call(Method::GET, "/source/Core", Some(BOB), "").await;
+    directory_after.assert_api_wire_xml(StatusCode::OK);
+    assert_eq!(directory_after.body, directory.body);
     close(api).await;
 }
 
