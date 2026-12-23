@@ -13,39 +13,37 @@ import {
   sourceDownloadHref,
   useCommitSources,
 } from "../api/queries/sources";
+import { yoctoRoleOptions } from "../api/queries/yocto";
 import { useSession, useSessionExpired } from "../auth";
 import { Badge } from "../components/ui/badge";
 import { Button, buttonVariants } from "../components/ui/button";
 import { CommitMessageField } from "../pages/package/CommitMessageField";
+import { isLayerProject } from "../pages/project/isLayerProject";
 import { CodeEditor, type EditorHandle } from "./CodeEditor";
+import { decodeText, textPreviewLimit } from "./decodeText";
 import { sourceFileLanguage } from "./languages";
 
 const overview = "/package/show/$project/$package";
-const previewLimit = 2 * 1024 * 1024;
 
-function previewable(file: Schema["SourceFile"] | undefined) {
-  return !!file && file.size <= previewLimit && isWritableSourceFile(file.name);
+function previewable(file: Schema["SourceFile"] | undefined, layer = false) {
+  return (
+    !!file &&
+    file.size <= textPreviewLimit &&
+    (layer || isWritableSourceFile(file.name))
+  );
 }
 
-function decodeText(bytes: ArrayBuffer) {
-  if (bytes.byteLength > previewLimit) return null;
-  try {
-    const text = new TextDecoder("utf-8", {
-      fatal: true,
-      ignoreBOM: true,
-    }).decode(bytes);
-    if (text.includes("\0")) return null;
-    // CodeMirror normalizes line breaks to LF. Only a uniform separator
-    // can be restored without rewriting untouched lines.
-    const separator = text.match(/\r\n?|\n/)?.[0] ?? "\n";
-    const mixed =
-      separator === "\r\n"
-        ? /\r(?!\n)|(?<!\r)\n/.test(text)
-        : text.includes(separator === "\n" ? "\r" : "\n");
-    return { text, separator: mixed ? null : separator };
-  } catch {
-    return null;
-  }
+function decodeSource(bytes: ArrayBuffer) {
+  const text = decodeText(bytes);
+  if (text === null) return null;
+  // CodeMirror normalizes line breaks to LF. Only a uniform separator
+  // can be restored without rewriting untouched lines.
+  const separator = text.match(/\r\n?|\n/)?.[0] ?? "\n";
+  const mixed =
+    separator === "\r\n"
+      ? /\r(?!\n)|(?<!\r)\n/.test(text)
+      : text.includes(separator === "\n" ? "\r" : "\n");
+  return { text, separator: mixed ? null : separator };
 }
 
 function encodeText(content: string, separator: string) {
@@ -66,6 +64,7 @@ type Props = {
   filename: string;
   selectedRev?: string;
   head: number;
+  layer: boolean;
   canRead: boolean;
   canEdit: boolean;
 };
@@ -76,11 +75,16 @@ function FileViewer({
   filename,
   selectedRev,
   head,
+  layer,
   canRead,
   canEdit,
 }: Props) {
   const historical = selectedRev !== undefined;
-  const requestedRev = historical ? numberedRevision(selectedRev) : head;
+  const requestedRev = layer
+    ? (selectedRev ?? "latest")
+    : historical
+      ? numberedRevision(selectedRev)
+      : head;
   const [draft, setDraft] = useState<{
     rev: number;
     text: string;
@@ -94,18 +98,20 @@ function FileViewer({
   const rev = draft?.rev ?? requestedRev;
   const listing = useQuery({
     ...filesOptions(project, pkg, String(rev)),
-    enabled: canRead && rev > 0,
+    enabled: canRead && rev !== 0,
   });
   const listingError = listing.error;
   useEffect(() => {
     invalidatePermissions(listingError, project, pkg);
   }, [listingError, project, pkg]);
   const file = listing.data?.files.find((entry) => entry.name === filename);
-  const canPreview = canRead && previewable(file);
+  // Pin both preview and download to the selector returned with the listing.
+  const fileRev = layer ? listing.data?.rev : rev;
+  const canPreview = canRead && fileRev != null && previewable(file, layer);
   const source = useQuery({
-    ...fileContentOptions(project, pkg, filename, rev),
+    ...fileContentOptions(project, pkg, filename, fileRev ?? rev),
     enabled: canPreview,
-    select: decodeText,
+    select: decodeSource,
   });
   const stale = isStaleSourceRevision(commit.error);
   const text = draft?.text ?? source.data?.text;
@@ -185,11 +191,11 @@ function FileViewer({
             <ArrowLeft aria-hidden="true" />
             Back to package
           </Link>
-          {canRead && file && (
+          {canRead && file && fileRev != null && (
             <a
               className={buttonVariants({ variant: "outline" })}
               data-slot="button"
-              href={sourceDownloadHref(project, pkg, filename, rev)}
+              href={sourceDownloadHref(project, pkg, filename, fileRev)}
               download={filename}
             >
               <Download aria-hidden="true" />
@@ -201,7 +207,7 @@ function FileViewer({
               type="button"
               onClick={() => {
                 commit.reset();
-                setDraft({ rev, text, separator });
+                setDraft({ rev: head, text, separator });
               }}
             >
               <Pencil aria-hidden="true" />
@@ -238,7 +244,7 @@ function FileViewer({
         <p className="core-muted">
           Access to this package’s source is restricted.
         </p>
-      ) : rev <= 0 ? (
+      ) : rev === 0 ? (
         <p className="core-muted">
           {historical
             ? "Select a numbered revision to open this file."
@@ -258,16 +264,22 @@ function FileViewer({
         <div className="core-panel core-editor source-preview">
           <p role="status">
             <Badge variant="secondary">
-              {commit.isSuccess
-                ? "Changes saved"
-                : draft && writable
-                  ? `Editing revision ${draft.rev}`
-                  : historical
-                    ? `Historical revision ${rev} (read-only)`
-                    : "Read-only"}
+              {commit.isSuccess ? (
+                "Changes saved"
+              ) : draft && writable ? (
+                `Editing revision ${draft.rev}`
+              ) : layer && fileRev != null ? (
+                <>
+                  Read-only: <code>{fileRev}</code>
+                </>
+              ) : historical ? (
+                `Historical revision ${rev} (read-only)`
+              ) : (
+                "Read-only"
+              )}
             </Badge>
           </p>
-          {separator === null && (
+          {separator === null && !layer && (
             <p className="core-muted">
               This file has mixed line endings. Download it to edit without
               changing untouched lines.
@@ -330,9 +342,14 @@ function FileViewer({
 
 export function SourceFilePage() {
   const { project, package: pkg, filename } = useParams({ strict: false });
-  const { rev } = useSearch({ strict: false });
+  const rev = useSearch({
+    strict: false,
+    select: (search) => search.rev?.toString(),
+  });
   if (!project || !pkg || !filename) throw new Error("Missing source file");
   const { data } = useSuspenseQuery(packageOptions(project, pkg));
+  const { data: yocto } = useQuery(yoctoRoleOptions(project));
+  const role = yocto?.role;
   const session = useSession();
   const expired = useSessionExpired();
   return (
@@ -343,9 +360,13 @@ export function SourceFilePage() {
       filename={filename}
       selectedRev={rev}
       head={data.current?.rev ?? 0}
+      layer={role === "layer"}
       canRead={data.permissions.source_access}
       canEdit={Boolean(
-        session.data?.user && !expired && data.permissions.edit_sources,
+        session.data?.user &&
+        !expired &&
+        !isLayerProject(role) &&
+        data.permissions.edit_sources,
       )}
     />
   );

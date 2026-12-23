@@ -1,0 +1,297 @@
+import { useQuery } from "@tanstack/react-query";
+import { useId, useState } from "react";
+import type { Schema } from "../../api/client";
+import {
+  credentialsOptions,
+  credentialsPath,
+  useChangeCredential,
+} from "../../api/queries/sourceAdmin";
+import { Button } from "../../components/ui/button";
+import { Card, CardContent } from "../../components/ui/card";
+import {
+  ConfirmSourceChange,
+  Feedback,
+  formLayout,
+  quiet,
+  readField,
+  ReadState,
+  row,
+  rows,
+  sectionHeading,
+  SourceInput,
+  SourceSelect,
+} from "./sourceAdminFields";
+
+type Credential = Schema["Credential"];
+
+export function CredentialsTab({ login }: { login: string }) {
+  const query = useQuery(credentialsOptions(login));
+  const change = useChangeCredential(login);
+  const [removed, setRemoved] = useState(false);
+
+  return (
+    <section className="tw:grid tw:min-w-0 tw:gap-4">
+      <header className="tw:grid tw:gap-1">
+        <h2 className={sectionHeading}>SCM credentials</h2>
+        <p className={quiet}>
+          Register scopes and manage grants here. Secret values stay in the
+          deployment. The deployed credential must match the registered name and
+          allow the host, port, and path.
+        </p>
+        <p className={quiet}>
+          Project grants apply to future Git syncs. Domain grants apply to
+          future Fetch jobs in the exact domain, not its children. Revoking a
+          grant or deleting a registration does not cancel jobs already running.
+        </p>
+      </header>
+      {query.isError || !query.data ? (
+        <ReadState query={query} label="SCM credentials" />
+      ) : (
+        <>
+          <Card size="sm">
+            <CardContent>
+              <RegisterCredential login={login} />
+            </CardContent>
+          </Card>
+          <Feedback
+            status={removed ? "Credential registration deleted." : undefined}
+          />
+          {query.data.length ? (
+            <ul className={rows} role="list">
+              {query.data.map((credential) => (
+                <li className={row} key={credential.name}>
+                  <div className="tw:flex tw:flex-wrap tw:items-start tw:justify-between tw:gap-3">
+                    <div className="tw:grid tw:min-w-0 tw:gap-1">
+                      <h3 className="tw:m-0! tw:text-base tw:font-semibold">
+                        {credential.name}
+                      </h3>
+                      <p className={quiet}>
+                        {credential.host}:{credential.port}
+                        {credential.path_prefix}
+                      </p>
+                    </div>
+                    <ConfirmSourceChange
+                      action="Delete"
+                      target={credential.name}
+                      description="This removes the registration and its grants for future syncs and Fetch jobs. Running jobs continue."
+                      path={credentialsPath}
+                      disabled={change.isPending}
+                      run={async () => {
+                        setRemoved(false);
+                        await change.mutateAsync({
+                          kind: "delete",
+                          name: credential.name,
+                        });
+                        setRemoved(true);
+                      }}
+                    />
+                  </div>
+                  <CredentialGrants login={login} credential={credential} />
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className={quiet}>No credential scopes registered.</p>
+          )}
+        </>
+      )}
+    </section>
+  );
+}
+
+function RegisterCredential({ login }: { login: string }) {
+  const title = useId();
+  const register = useChangeCredential(login);
+
+  return (
+    <form
+      aria-labelledby={title}
+      action={credentialsPath}
+      method="post"
+      className={formLayout}
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (register.isPending) return;
+        const form = event.currentTarget;
+        const fields = new FormData(form);
+        register.mutate(
+          {
+            kind: "register",
+            body: {
+              name: readField(fields, "name"),
+              host: readField(fields, "host"),
+              port: Number(readField(fields, "port")),
+              path_prefix: readField(fields, "path_prefix"),
+            },
+          },
+          { onSuccess: () => form.reset() },
+        );
+      }}
+    >
+      <h3 id={title} className="tw:m-0! tw:text-base tw:font-semibold">
+        Register a credential scope
+      </h3>
+      <SourceInput label="Credential name (required)" name="name" required />
+      <SourceInput label="Host (required)" name="host" required />
+      <SourceInput
+        label="HTTPS port (required)"
+        name="port"
+        type="number"
+        min={1}
+        max={65535}
+        step={1}
+        defaultValue={443}
+        required
+      />
+      <SourceInput
+        label="Path prefix (required)"
+        name="path_prefix"
+        hint="Enter an absolute path, such as /team."
+        required
+      />
+      <Button
+        type="submit"
+        className="tw:justify-self-start"
+        disabled={register.isPending}
+      >
+        Register credential
+      </Button>
+      <Feedback
+        error={register.error}
+        status={
+          register.isPending
+            ? "Registering scope…"
+            : register.isSuccess
+              ? "Credential scope registered."
+              : undefined
+        }
+      />
+    </form>
+  );
+}
+
+function CredentialGrants({
+  login,
+  credential,
+}: {
+  login: string;
+  credential: Credential;
+}) {
+  const title = useId();
+  const grant = useChangeCredential(login);
+  const revoke = useChangeCredential(login);
+  const [scope, setScope] = useState<"project" | "domain">("project");
+  const groups = [
+    ["project", "Project grants", credential.project_grants],
+    ["domain", "Domain grants", credential.domain_grants],
+  ] as const;
+
+  return (
+    <>
+      {groups.map(([kind, label, targets]) => (
+        <div key={kind} className="tw:grid tw:min-w-0 tw:gap-1">
+          <h4 className="tw:m-0! tw:text-sm tw:font-semibold">{label}</h4>
+          {targets.length ? (
+            <ul
+              role="list"
+              className="tw:m-0! tw:grid tw:list-none tw:gap-1 tw:p-0!"
+            >
+              {targets.map((target) => (
+                <li
+                  key={target}
+                  className="tw:flex tw:min-w-0 tw:flex-wrap tw:items-center tw:gap-2 tw:text-sm"
+                >
+                  <span className="tw:min-w-0">{target}</span>
+                  <ConfirmSourceChange
+                    action="Revoke"
+                    target={`${kind} grant for ${target} on ${credential.name}`}
+                    description="Future jobs can no longer use this grant. Running jobs are not cancelled."
+                    path={credentialsPath}
+                    disabled={revoke.isPending}
+                    run={() =>
+                      revoke.mutateAsync({
+                        kind: "revoke",
+                        name: credential.name,
+                        scope: kind,
+                        target,
+                      })
+                    }
+                  />
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className={quiet}>None</p>
+          )}
+        </div>
+      ))}
+      <Feedback
+        status={revoke.isSuccess ? "Credential grant revoked." : undefined}
+      />
+      <form
+        aria-labelledby={title}
+        action={credentialsPath}
+        method="post"
+        className={formLayout}
+        onSubmit={(event) => {
+          event.preventDefault();
+          if (grant.isPending) return;
+          const form = event.currentTarget;
+          grant.mutate(
+            {
+              kind: "grant",
+              name: credential.name,
+              scope,
+              target: readField(new FormData(form), "target"),
+            },
+            { onSuccess: () => form.reset() },
+          );
+        }}
+      >
+        <h4 id={title} className="tw:m-0! tw:text-sm tw:font-semibold">
+          Add a grant for {credential.name}
+        </h4>
+        <SourceSelect
+          label="Grant type"
+          name="scope"
+          value={scope}
+          onChange={(event) =>
+            setScope(
+              event.currentTarget.value === "domain" ? "domain" : "project",
+            )
+          }
+        >
+          <option value="project">Project</option>
+          <option value="domain">Trust domain</option>
+        </SourceSelect>
+        <SourceInput
+          key={scope}
+          label={
+            scope === "project"
+              ? "Project name (required)"
+              : "Trust domain name (required)"
+          }
+          name="target"
+          required
+        />
+        <Button
+          type="submit"
+          className="tw:justify-self-start"
+          disabled={grant.isPending}
+        >
+          Grant access
+        </Button>
+        <Feedback
+          error={grant.error}
+          status={
+            grant.isPending
+              ? "Granting access…"
+              : grant.isSuccess
+                ? "Credential access granted."
+                : undefined
+          }
+        />
+      </form>
+    </>
+  );
+}

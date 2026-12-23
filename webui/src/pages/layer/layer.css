@@ -1,0 +1,29 @@
+.layer-page .core-header h2 {
+  margin: 0;
+}
+
+.layer-page .layer-path {
+  overflow-wrap: anywhere;
+}
+
+.layer-page .layer-path code {
+  white-space: pre-wrap;
+}
+
+.layer-page .layer-entry svg {
+  display: inline-block;
+  inline-size: 1rem;
+  block-size: 1rem;
+  margin-inline-end: 0.25rem;
+  vertical-align: text-bottom;
+}
+
+.layer-page .layer-compare-form {
+  align-items: end;
+}
+
+.layer-compare-form label {
+  display: grid;
+  gap: 0.375rem;
+  inline-size: min(12rem, 100%);
+}

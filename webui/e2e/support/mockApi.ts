@@ -38,6 +38,12 @@ export async function mockProjects(page: Page, writes = mockWrites()) {
         });
       case "packages":
         return route.fulfill({ json: packages });
+      case "yocto":
+        return route.fulfill({ json: { role: null } });
+      case "scmsync":
+        return route.fulfill({
+          json: { source: null, can_edit: false, can_sync: false },
+        });
       case "files": {
         const rev = searchParams.get("rev");
         return route.fulfill({

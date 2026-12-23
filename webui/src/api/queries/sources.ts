@@ -21,7 +21,7 @@ export function fileContentOptions(
   project: string,
   pkg: string,
   name: string,
-  rev: number,
+  rev: number | string,
 ) {
   return queryOptions({
     queryKey: keys.fileContent(project, pkg, name, rev),
@@ -56,14 +56,13 @@ export function sourceDownloadHref(
   project: string,
   pkg: string,
   name: string,
-  rev: number,
+  rev: number | string,
 ) {
+  const query = new URLSearchParams({ rev: String(rev), expand: "false" });
   return `${filePath
     .replace("{project}", () => encodeURIComponent(project))
     .replace("{package}", () => encodeURIComponent(pkg))
-    .replace("{file}", () =>
-      encodeURIComponent(name),
-    )}?rev=${rev}&expand=false`;
+    .replace("{file}", () => encodeURIComponent(name))}?${query}`;
 }
 
 export function isWritableSourceFile(name: string) {

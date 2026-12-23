@@ -2,7 +2,7 @@ import { syntaxTree } from "@codemirror/language";
 import { EditorState, type Extension } from "@codemirror/state";
 import { classHighlighter, highlightTree } from "@lezer/highlight";
 import { expect, test } from "vitest";
-import { projectConfig, sourceFileLanguage } from "./languages";
+import { diffSource, projectConfig, sourceFileLanguage } from "./languages";
 
 function tokens(doc: string, language: Extension = []) {
   const state = EditorState.create({ doc, extensions: language });
@@ -62,5 +62,14 @@ test("prjconf separates directives, macro blocks, and comments", () => {
     ["%ifarch", "tok-keyword"],
     ["Optflags:", "tok-keyword"],
     ["%endif", "tok-keyword"],
+  ]);
+});
+
+test("unified diffs distinguish added and removed source", () => {
+  const doc = "@@ -1 +1 @@\n-release: kirkstone\n+release: scarthgap";
+  expect(tokens(doc, diffSource)).toEqual([
+    ["@@ -1 +1 @@", "tok-meta"],
+    ["-release: kirkstone", "tok-deleted"],
+    ["+release: scarthgap", "tok-inserted"],
   ]);
 });

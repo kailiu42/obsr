@@ -1,9 +1,15 @@
 import { queryOptions, useMutation } from "@tanstack/react-query";
 import { api, sessionOptions, type Schema, unwrap } from "../client";
 import { keys } from "../keys";
+import { ProblemError } from "../problem";
 import { invalidateAssignments } from "./assignments";
+import {
+  readYoctoConfig,
+  writeYoctoConfig,
+  yoctoRevisionsOptions,
+} from "./yocto";
 
-type Kind = "meta" | "prjconf";
+type Kind = "meta" | "prjconf" | "yocto";
 export type SourceDocument = Schema["MetaDocument"] & { etag: string };
 
 function readDocument(result: {
@@ -20,10 +26,26 @@ export function documentOptions(
   project: string,
   pkg: string | undefined,
   kind: Kind,
+  rev?: string,
 ) {
+  const key = keys.document(project, pkg, kind);
   return queryOptions({
-    queryKey: keys.document(project, pkg, kind),
+    queryKey: rev === undefined ? key : ([...key, rev] as const),
     async queryFn({ signal }) {
+      if (kind === "yocto") {
+        try {
+          return readDocument(await readYoctoConfig(project, rev, signal));
+        } catch (error) {
+          if (
+            rev === undefined &&
+            error instanceof ProblemError &&
+            error.status === 404 &&
+            error.code === "unknown_yocto_config"
+          )
+            return { content: "", etag: '"0"' };
+          throw error;
+        }
+      }
       const result =
         pkg === undefined
           ? await api.GET(`/ui-api/v1/projects/{project}/${kind}`, {
@@ -51,11 +73,18 @@ export function useSaveDocument(
 ) {
   const { queryKey } = documentOptions(project, pkg, kind);
   return useMutation({
-    async mutationFn({ content, etag }: SourceDocument, { client }) {
+    async mutationFn(
+      { content, etag, comment }: SourceDocument & { comment?: string },
+      { client },
+    ) {
       const session = await client.ensureQueryData(sessionOptions);
       if (!session.csrf_token) throw new Error("Sign in again before saving.");
       const header = { "If-Match": etag, "X-CSRF-Token": session.csrf_token };
       const body = { content };
+      if (kind === "yocto")
+        return readDocument(
+          await writeYoctoConfig(project, header, { content, comment }),
+        );
       const result =
         pkg === undefined
           ? await api.PUT(`/ui-api/v1/projects/{project}/${kind}`, {
@@ -71,16 +100,25 @@ export function useSaveDocument(
             );
       return readDocument(result);
     },
-    async onMutate(next, { client }) {
+    async onMutate({ content, etag }, { client }) {
+      if (kind === "yocto") return;
       await client.cancelQueries({ queryKey });
       const previous = client.getQueryData(queryKey);
-      client.setQueryData(queryKey, next);
+      client.setQueryData(queryKey, { content, etag });
       return previous;
     },
     onError(_error, _next, previous, { client }) {
-      client.setQueryData(queryKey, previous);
+      if (kind !== "yocto") client.setQueryData(queryKey, previous);
     },
     async onSuccess(saved, _next, _previous, { client }) {
+      if (kind === "yocto") {
+        await client.cancelQueries({ queryKey, exact: true });
+        client.setQueryData(queryKey, saved);
+        await client.invalidateQueries({
+          queryKey: yoctoRevisionsOptions(project).queryKey,
+        });
+        return;
+      }
       client.setQueryData(queryKey, saved);
       if (pkg !== undefined) {
         await Promise.all([

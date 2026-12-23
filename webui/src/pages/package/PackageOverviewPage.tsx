@@ -1,13 +1,15 @@
-import { useSuspenseQuery } from "@tanstack/react-query";
+import { useQuery, useSuspenseQuery } from "@tanstack/react-query";
 import { Link, useParams, useSearch } from "@tanstack/react-router";
 import { FilePlus } from "lucide-react";
 import { filesOptions, packageOptions } from "../../api/queries/packages";
+import { yoctoRoleOptions } from "../../api/queries/yocto";
 import { useSession } from "../../auth";
 import { BuildResultsBox } from "../../build/BuildResultsBox";
 import { RebuildButton } from "../../build/RebuildButton";
 import { DeleteResourceDialog } from "../../components/DeleteResourceDialog";
 import { buttonVariants } from "../../components/ui/button";
 import { Card, CardContent } from "../../components/ui/card";
+import { isLayerProject } from "../project/isLayerProject";
 import { DeleteFileButton } from "./DeleteFileButton";
 import { SourceServices } from "./SourceServices";
 
@@ -26,9 +28,13 @@ function SourceTime({ seconds }: { seconds: number }) {
 function SourceFiles({
   canEdit: editable,
   baseRev,
+  layer,
+  managed,
 }: {
   canEdit: boolean;
   baseRev: number;
+  layer: boolean;
+  managed: boolean;
 }) {
   const params = useParams({ from });
   const { rev } = useSearch({ from });
@@ -38,18 +44,25 @@ function SourceFiles({
   // The listing and package can refetch independently. Never delete a
   // version the user hasn't seen.
   const canEdit = editable && data.rev === String(baseRev);
-  const selectedRev = rev === undefined ? undefined : (data.rev ?? rev);
+  const selectedRev =
+    rev === undefined && !layer ? undefined : (data.rev ?? rev);
   const fileSearch = {
     rev:
-      selectedRev && /^\d+$/.test(selectedRev)
+      !layer && selectedRev && /^\d+$/.test(selectedRev)
         ? Number(selectedRev)
         : selectedRev,
   };
   return (
     <>
+      {layer && data.rev !== null && (
+        <p className="browse-note">
+          {data.rev.length === 40 ? "Git commit" : "Source digest"}:{" "}
+          <code>{data.rev}</code> (read-only)
+        </p>
+      )}
       {rev !== undefined && (
         <p className="browse-note">
-          Showing revision {data.rev ?? rev}.{" "}
+          {!layer && <>Showing revision {data.rev ?? rev}. </>}
           <Link className="body-link" to={from} params={params} search={{}}>
             View latest files
           </Link>
@@ -101,7 +114,9 @@ function SourceFiles({
                     <SourceTime seconds={file.mtime} />
                   </td>
                   <td className="browse-md5">{file.md5}</td>
-                  {rev === undefined && (
+                  {!managed && rev === undefined && (
+                    // Keep pending reload dialogs mounted when the listing
+                    // and overview briefly refer to different revisions.
                     <td hidden={!canEdit}>
                       <DeleteFileButton
                         project={params.project}
@@ -143,13 +158,23 @@ export function PackageOverviewPage() {
       },
     },
   } = useSuspenseQuery(packageOptions(project, pkg));
+  const { data: yocto } = useQuery(yoctoRoleOptions(project));
+  const role = yocto?.role;
+  const layer = role === "layer";
+  const managed = isLayerProject(role);
   const { data: session } = useSession();
   const login = session?.user?.login ?? null;
   const canEdit = Boolean(
-    session?.user && sourceAccess && edit_sources && rev === undefined,
+    !managed &&
+    session?.user &&
+    sourceAccess &&
+    edit_sources &&
+    rev === undefined,
   );
   const showActions =
-    session?.user && (canEdit || (rev === undefined && rebuild) || canDelete);
+    !managed &&
+    session?.user &&
+    (canEdit || (rev === undefined && rebuild) || canDelete);
   return (
     <div className="core-page core-browse">
       {(title || description) && (
@@ -188,37 +213,41 @@ export function PackageOverviewPage() {
           {linkinfo.error && `: ${linkinfo.error}`}
         </p>
       )}
-      <div className="core-toolbar" hidden={!showActions}>
-        {canEdit && (
-          <Link
-            className={buttonVariants()}
-            data-slot="button"
-            to="/projects/$project/packages/$package/files/new"
-            params={{ project, package: pkg }}
-          >
-            <FilePlus aria-hidden="true" />
-            Add File
-          </Link>
-        )}
-        {session?.user && rev === undefined && (
-          <RebuildButton
-            key={`${project}/${pkg}`}
+      {!managed && (
+        <div className="core-toolbar" hidden={!showActions}>
+          {canEdit && (
+            <Link
+              className={buttonVariants()}
+              data-slot="button"
+              to="/projects/$project/packages/$package/files/new"
+              params={{ project, package: pkg }}
+            >
+              <FilePlus aria-hidden="true" />
+              Add File
+            </Link>
+          )}
+          {session?.user && rev === undefined && (
+            <RebuildButton
+              key={`${project}/${pkg}`}
+              project={project}
+              pkg={pkg}
+              canRebuild={rebuild ?? false}
+            />
+          )}
+          <DeleteResourceDialog
+            key={`delete/${project}/${pkg}`}
             project={project}
             pkg={pkg}
-            canRebuild={rebuild ?? false}
+            canDelete={Boolean(session?.user) && canDelete === true}
           />
+        </div>
+      )}
+      <div className={managed ? "browse-stack" : "browse-overview"}>
+        {!managed && (
+          <Card className="core-panel browse-results" size="sm">
+            <BuildResultsBox project={project} pkg={pkg} />
+          </Card>
         )}
-        <DeleteResourceDialog
-          key={`delete/${project}/${pkg}`}
-          project={project}
-          pkg={pkg}
-          canDelete={Boolean(session?.user) && canDelete === true}
-        />
-      </div>
-      <div className="browse-overview">
-        <Card className="core-panel browse-results" size="sm">
-          <BuildResultsBox project={project} pkg={pkg} />
-        </Card>
         <div className="browse-stack">
           <section className="core-panel browse-panel">
             <div className="browse-panel-head">
@@ -227,7 +256,7 @@ export function PackageOverviewPage() {
                 <p className="core-muted">
                   Access to this package's source is restricted.
                 </p>
-              ) : current ? (
+              ) : layer ? null : current ? (
                 <p className="core-muted browse-status">
                   Current revision: <strong>{current.rev}</strong>
                   {current.version && ` (version ${current.version})`} by{" "}
@@ -241,15 +270,17 @@ export function PackageOverviewPage() {
                 </p>
               ) : null}
             </div>
-            {sourceAccess && (current || rev !== undefined) && (
+            {sourceAccess && (layer || current || rev !== undefined) && (
               <SourceFiles
                 key={`${project}/${pkg}`}
                 canEdit={canEdit}
                 baseRev={current?.rev ?? 0}
+                layer={layer}
+                managed={managed}
               />
             )}
           </section>
-          {session && sourceAccess && rev === undefined && (
+          {!managed && session && sourceAccess && rev === undefined && (
             <SourceServices
               key={JSON.stringify([project, pkg, login])}
               project={project}

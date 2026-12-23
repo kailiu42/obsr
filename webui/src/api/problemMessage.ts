@@ -41,6 +41,10 @@ const messages = new Map([
   ["empty_commit", "No source changes to commit."],
   ["duplicate_file", "Each file name must be unique. Remove duplicate files."],
   ["file_read_only", "This file is read-only. Choose a different file."],
+  [
+    "scmsync_read_only",
+    "This source is managed by Git. Make changes in the Git repository.",
+  ],
   ["too_many_files", "Too many files. Commit fewer files at a time."],
   [
     "unknown_repository",

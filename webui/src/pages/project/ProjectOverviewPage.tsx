@@ -1,9 +1,11 @@
-import { useSuspenseQuery } from "@tanstack/react-query";
+import { useQuery, useSuspenseQuery } from "@tanstack/react-query";
 import { Link, useParams } from "@tanstack/react-router";
 import { FolderPlus, LockKeyhole, PackagePlus } from "lucide-react";
 import { useMemo, useRef, useState } from "react";
 import type { Schema } from "../../api/client";
+import { documentOptions } from "../../api/queries/meta";
 import { packagesOptions, projectOptions } from "../../api/queries/projects";
+import { yoctoRoleOptions } from "../../api/queries/yocto";
 import { useSession } from "../../auth";
 import { BuildResultsBox } from "../../build/BuildResultsBox";
 import { RebuildButton } from "../../build/RebuildButton";
@@ -13,7 +15,10 @@ import { buttonVariants } from "../../components/ui/button";
 import { Card, CardContent } from "../../components/ui/card";
 import { Input } from "../../components/ui/input";
 import { VirtualTable } from "../../components/VirtualTable";
+import { ScmsyncStatus } from "../../scmsync/ScmsyncStatus";
 import { useCreationReturnFocus } from "../CreationDialog";
+import { isLayerProject } from "./isLayerProject";
+import { isKirkstone, kirkstoneAdvisory } from "./yoctoRelease";
 
 type PackageItem = Schema["SourceSummary"];
 
@@ -93,6 +98,12 @@ export function ProjectOverviewPage() {
   const { project } = useParams({ from: "/project/show/$project" });
   const { data } = useSuspenseQuery(projectOptions(project));
   const { data: session } = useSession();
+  const { data: yocto } = useQuery(yoctoRoleOptions(project));
+  const layer = isLayerProject(yocto?.role);
+  const { data: config, isSuccess: configReadable } = useQuery({
+    ...documentOptions(project, undefined, "yocto"),
+    enabled: yocto?.role === "composition",
+  });
   const {
     create_package,
     create_subproject,
@@ -101,7 +112,9 @@ export function ProjectOverviewPage() {
   } = data.permissions;
   const signedIn = Boolean(session?.user);
   const showActions =
-    signedIn && (create_package || create_subproject || rebuild || canDelete);
+    signedIn &&
+    !layer &&
+    (create_package || create_subproject || rebuild || canDelete);
   const root = useRef<HTMLDivElement>(null);
   useCreationReturnFocus(root, "overview");
   return (
@@ -128,48 +141,56 @@ export function ProjectOverviewPage() {
           </CardContent>
         </Card>
       )}
-      <div className="core-toolbar" hidden={!showActions}>
-        {signedIn && create_package && (
-          <Link
-            className={buttonVariants()}
-            data-slot="button"
-            data-create-trigger="package"
-            to="/package/new/$project"
-            params={{ project }}
-          >
-            <PackagePlus aria-hidden="true" />
-            Create Package
-          </Link>
-        )}
-        {signedIn && create_subproject && (
-          <Link
-            className={buttonVariants({ variant: "outline" })}
-            data-slot="button"
-            data-create-trigger="subproject"
-            to="/project/new"
-            search={{ namespace: project }}
-          >
-            <FolderPlus aria-hidden="true" />
-            Create Subproject
-          </Link>
-        )}
-        {signedIn && (
+      {configReadable && isKirkstone(config.content) && (
+        <p className="core-panel browse-note browse-note-warning">
+          {kirkstoneAdvisory}
+        </p>
+      )}
+      <ScmsyncStatus key={project} project={project} />
+      {showActions && (
+        <div className="core-toolbar">
+          {create_package && (
+            <Link
+              className={buttonVariants()}
+              data-slot="button"
+              data-create-trigger="package"
+              to="/package/new/$project"
+              params={{ project }}
+            >
+              <PackagePlus aria-hidden="true" />
+              Create Package
+            </Link>
+          )}
+          {create_subproject && (
+            <Link
+              className={buttonVariants({ variant: "outline" })}
+              data-slot="button"
+              data-create-trigger="subproject"
+              to="/project/new"
+              search={{ namespace: project }}
+            >
+              <FolderPlus aria-hidden="true" />
+              Create Subproject
+            </Link>
+          )}
           <RebuildButton
             key={`rebuild/${project}`}
             project={project}
             canRebuild={rebuild ?? false}
           />
+          <DeleteResourceDialog
+            key={`delete/${project}`}
+            project={project}
+            canDelete={canDelete === true}
+          />
+        </div>
+      )}
+      <div className={layer ? "browse-stack" : "browse-overview"}>
+        {!layer && (
+          <Card className="core-panel browse-results" size="sm">
+            <BuildResultsBox project={project} />
+          </Card>
         )}
-        <DeleteResourceDialog
-          key={`delete/${project}`}
-          project={project}
-          canDelete={signedIn && canDelete === true}
-        />
-      </div>
-      <div className="browse-overview">
-        <Card className="core-panel browse-results" size="sm">
-          <BuildResultsBox project={project} />
-        </Card>
         <Packages key={project} project={project} />
       </div>
     </div>

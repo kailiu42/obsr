@@ -11,8 +11,12 @@ export const keys = {
   binaries: (project: string, pkg: string, repository: string, arch: string) =>
     ["project", project, "package", pkg, "binaries", repository, arch] as const,
   architectures: () => ["architectures"] as const,
-  fileContent: (project: string, pkg: string, name: string, rev: number) =>
-    ["project", project, "package", pkg, "content", name, rev] as const,
+  fileContent: (
+    project: string,
+    pkg: string,
+    name: string,
+    rev: number | string,
+  ) => ["project", project, "package", pkg, "content", name, rev] as const,
   projects: (q: string, all: boolean) => ["projects", q, all] as const,
   project: (project: string) => ["project", project, "overview"] as const,
   packages: (project: string) => ["project", project, "packages"] as const,
@@ -56,7 +60,7 @@ export const keys = {
   document: (
     project: string,
     pkg: string | undefined,
-    kind: "meta" | "prjconf",
+    kind: "meta" | "prjconf" | "yocto",
   ) => ["project", project, "document", pkg, kind] as const,
   log: (project: string, pkg: string, repository: string, arch: string) =>
     ["project", project, "log", pkg, repository, arch] as const,

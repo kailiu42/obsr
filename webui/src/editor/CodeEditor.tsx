@@ -6,7 +6,12 @@ import {
 } from "@codemirror/language";
 import { searchKeymap } from "@codemirror/search";
 import { Compartment, EditorState } from "@codemirror/state";
-import { EditorView, keymap, lineNumbers } from "@codemirror/view";
+import {
+  EditorView,
+  highlightSpecialChars,
+  keymap,
+  lineNumbers,
+} from "@codemirror/view";
 import { classHighlighter } from "@lezer/highlight";
 import { type Ref, useImperativeHandle, useLayoutEffect, useRef } from "react";
 import palette from "./editor-highlight.css?inline";
@@ -86,6 +91,18 @@ const theme = EditorView.theme({
 });
 const mode = new Compartment();
 const highlighting = syntaxHighlighting(classHighlighter);
+const specialCharacters = highlightSpecialChars({
+  addSpecialChars: /\p{Cf}/gu,
+  render(_code, description, placeholder) {
+    const glyph = document.createElement("span");
+    glyph.className = "cm-specialChar";
+    glyph.textContent = placeholder;
+    glyph.setAttribute("role", "img");
+    glyph.setAttribute("aria-label", description ?? placeholder);
+    if (description !== null) glyph.title = description;
+    return glyph;
+  },
+});
 const bindings = keymap.of([
   ...defaultKeymap,
   ...historyKeymap,
@@ -95,7 +112,7 @@ const bindings = keymap.of([
 export type EditorHandle = { read: () => string };
 
 type Props = {
-  ref: Ref<EditorHandle>;
+  ref?: Ref<EditorHandle>;
   label: string;
   initialContent: string;
   language?: Language | LanguageSupport;
@@ -136,6 +153,7 @@ export function CodeEditor({
       extensions: [
         theme,
         lineNumbers(),
+        specialCharacters,
         history(),
         bindings,
         ...(language ? [language, highlighting, replaceSelectedText] : []),
