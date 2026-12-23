@@ -1,5 +1,6 @@
 use std::fmt;
 
+use crate::builder::v1::{BuildSpec, Capabilities, File, Hello, Log, Start};
 use crate::worker::v1::{AssignJob, LeaseRenewed, ResourceTelemetry};
 
 impl fmt::Debug for AssignJob {
@@ -46,6 +47,64 @@ impl fmt::Debug for ResourceTelemetry {
             .field("sample_count", &self.sample_count)
             .field("log_signals", &self.log_signals)
             .field("evidence_bytes", &self.evidence.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for BuildSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BuildSpec")
+            .field("format", &self.format())
+            .field(
+                "object_count",
+                &self.inputs.as_ref().map(|inputs| inputs.objects.len()),
+            )
+            .field("required_feature_count", &self.required_features.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for Hello {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Hello")
+            .field("challenge_bytes", &self.challenge.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for Capabilities {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Capabilities")
+            .field("challenge_response_bytes", &self.challenge_response.len())
+            .field("supported_feature_count", &self.supported_features.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for Start {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Start")
+            .field("spec_bytes", &self.spec.len())
+            .field("spec_sha256_bytes", &self.spec_sha256.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for Log {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Log")
+            .field("offset", &self.offset)
+            .field("data_bytes", &self.data.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for File {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("File")
+            .field("id", &self.id)
+            .field("offset", &self.offset)
+            .field("data_bytes", &self.data.len())
             .finish_non_exhaustive()
     }
 }
