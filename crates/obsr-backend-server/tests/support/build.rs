@@ -79,6 +79,8 @@ impl Build {
                     epoch: leader.epoch(),
                 },
                 NewBuildJob {
+                    recipe_type: None,
+                    recipe_max_jobs: None,
                     target: &self.target,
                     package_name: &self.package,
                     job_name: JOB_NAME,

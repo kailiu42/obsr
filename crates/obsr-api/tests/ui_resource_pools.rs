@@ -304,15 +304,25 @@ async fn live_capacity_and_charges_keep_offline_work_and_unknown_values_separate
     .execute(api.db().pool())
     .await
     .expect("stage fully priced in-flight work");
+    sqlx::query("UPDATE workers SET capacity = $1 WHERE worker_id = 'private-worker-vm'")
+        .bind(Json(ResourceVector {
+            cpu_millis: 12_000,
+            memory_bytes: 12 * GIB,
+            disk_bytes: 24 * GIB,
+        }))
+        .execute(api.db().pool())
+        .await
+        .expect("advertise explicit capacity for the KVM worker");
     let response = get_json(&api, POOLS, &admin).await;
     let online = &response["pools"][0]["online"];
+    assert_eq!(online["capacity"], charge(16_000, 16 * GIB, 32 * GIB));
     assert_eq!(
         online["in_flight"],
         in_flight(charge(12_000, 6 * GIB, 12 * GIB), 2, 0)
     );
     assert_eq!(
         online["utilization"],
-        json!({"cpu": 1.5, "memory": 0.5, "disk": 0.5})
+        json!({"cpu": 0.75, "memory": 0.375, "disk": 0.375})
     );
     api.close().await;
 }

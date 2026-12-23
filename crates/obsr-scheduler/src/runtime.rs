@@ -660,6 +660,8 @@ pub(crate) mod fixtures {
                     tx,
                     &self.epoch,
                     NewBuildJob {
+                        recipe_type: None,
+                        recipe_max_jobs: None,
                         target: &self.target,
                         package_name: &name.parse().expect("valid package name"),
                         job_name: &format!("Project::standard::{name}-{SRCMD5}"),

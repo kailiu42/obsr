@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH locked AS MATERIALIZED (\n             SELECT j.id, reason.value\n             FROM unnest($1::bigint[], $2::integer[], $3::text[]) AS reason(id, attempt, value)\n             JOIN build_jobs j ON j.id = reason.id AND j.attempt = reason.attempt\n             WHERE j.state = 'scheduled' AND j.attempt < j.max_attempts\n               AND j.wait_reason IS DISTINCT FROM reason.value\n             ORDER BY j.id FOR UPDATE OF j SKIP LOCKED\n         )\n         UPDATE build_jobs j SET wait_reason = locked.value\n         FROM locked WHERE j.id = locked.id",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8Array",
+        "Int4Array",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e27c3fbe90e250b78142eee4fe2b7a508bdd04956a5a824da25e24bbe0b681f1"
+}

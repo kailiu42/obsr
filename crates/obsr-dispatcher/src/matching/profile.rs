@@ -31,6 +31,9 @@ pub fn profile(hello: &Hello) -> Option<WorkerHello> {
     // The worker has already accounted for nativeonly when advertising its
     // build arches; a non-host arch can still run without a personality helper.
     Some(WorkerHello {
+        capacity: None,
+        execution_class: None,
+        capabilities: Default::default(),
         worker_id: hello.worker_id.clone(),
         pool: hello.pool.clone(),
         host_arch,

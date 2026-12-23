@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, attempt, package_name, state, srcmd5, job_name, cancel_mode, worker_id,\n                ready_at, result\n         FROM build_jobs\n         WHERE repository_id = $1 AND arch = $2\n           AND state IN ('scheduled', 'dispatched', 'building', 'signing', 'finished')\n         ORDER BY package_name, id",
+  "query": "SELECT id, attempt, package_name, state, srcmd5, job_name, cancel_mode, worker_id,\n                ready_at, result, CASE WHEN state = 'scheduled' THEN wait_reason END AS wait_reason\n         FROM build_jobs\n         WHERE repository_id = $1 AND arch = $2\n           AND state IN ('scheduled', 'dispatched', 'building', 'signing', 'finished')\n         ORDER BY package_name, id",
   "describe": {
     "columns": [
       {
@@ -112,6 +112,12 @@
             "name": "result"
           }
         }
+      },
+      {
+        "ordinal": 10,
+        "name": "wait_reason",
+        "type_info": "Text",
+        "origin": "Expression"
       }
     ],
     "parameters": {
@@ -130,8 +136,9 @@
       true,
       true,
       false,
-      true
+      true,
+      null
     ]
   },
-  "hash": "ad3198fb95de16187266699ae4779fb2a6af8ab2991a8080326989ca97671044"
+  "hash": "dc20c3ad6052953443e40497d65c1c736918784d9cf8ece965c8135f41a43f77"
 }

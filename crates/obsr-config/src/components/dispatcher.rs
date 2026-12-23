@@ -9,6 +9,7 @@ use std::{
 use obsr_model::types::SizingMode;
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize, de};
+use serde_json::{Map, Value};
 
 use crate::{
     Component, ComponentConfig, Validate, ValidationIssues,
@@ -76,7 +77,7 @@ pub struct DispatcherSettings {
     #[serde(default = "secure_sandboxes")]
     #[schemars(inner(pattern(names::DNS_LABEL_PATTERN)), extend("uniqueItems" = true))]
     pub secure_sandboxes: Vec<String>,
-    /// Rollout and telemetry retention settings for resource sizing.
+    /// Rollout, parameters, and telemetry retention settings for resource sizing.
     #[serde(default)]
     pub sizing: SizingSettings,
     /// Signing and verification keys for worker capability tokens.
@@ -153,6 +154,9 @@ pub struct SizingSettings {
     /// Per-pool rollout settings. Unlisted pools remain off.
     #[serde(default)]
     pub pools: BTreeMap<String, PoolSizingConfig>,
+    /// Raw sizing parameters passed through for dispatcher validation.
+    #[serde(default)]
+    pub params: Map<String, Value>,
 }
 
 impl SizingSettings {
@@ -170,6 +174,7 @@ impl Default for SizingSettings {
         Self {
             telemetry_retention_days: telemetry_retention_days(),
             pools: BTreeMap::new(),
+            params: Map::new(),
         }
     }
 }

@@ -198,6 +198,8 @@ async fn grants_and_retry_history_have_separate_admin_and_log_visibility() {
             &mut tx,
             &epoch,
             NewBuildJob {
+                recipe_type: None,
+                recipe_max_jobs: None,
                 target: &target,
                 package_name: &"app:debug".parse().expect("package flavor"),
                 job_name: "app:debug-1",

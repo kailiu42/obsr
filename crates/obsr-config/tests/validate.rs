@@ -16,6 +16,7 @@ use obsr_config::{
     sections::{DatabaseSslMode, DomainMode, LogFormat},
 };
 use obsr_model::types::SizingMode;
+use serde_json::{Value, json};
 use tempfile::{NamedTempFile, tempdir};
 
 const DATABASE: &str = "\
@@ -410,6 +411,7 @@ fn dispatcher_sizing_loads_pool_overrides_without_enforcing_unlisted_pools() {
     );
     assert_eq!(sizing.mode_for_pool("observation"), SizingMode::Shadow);
     assert_eq!(sizing.mode_for_pool("unlisted"), SizingMode::Off);
+    assert!(sizing.params.is_empty());
 }
 
 #[test]
@@ -422,6 +424,81 @@ fn dispatcher_sizing_defaults_to_static_grants_and_ninety_days_of_telemetry() {
         .sizing;
     assert_eq!(sizing.telemetry_retention_days.get(), 90);
     assert_eq!(sizing.mode_for_pool("canary"), SizingMode::Off);
+    assert!(sizing.params.is_empty());
+}
+
+#[test]
+fn dispatcher_sizing_passes_raw_params_through_and_replaces_them_with_env() {
+    let sizing = "
+  sizing:
+    params:
+      FileOnly: true
+      Nested: {from_file: 7}
+";
+    let (_file, mut options) =
+        write_config(&format!("{DATABASE}{REDIS}{OIDC}{DISPATCHER}{sizing}"));
+    options.env = EnvSource::Vars(vec![dispatcher_signing_key_env()]);
+    let params = load::<DispatcherConfig>(&options)
+        .expect("load raw sizing parameters from YAML")
+        .dispatcher
+        .sizing
+        .params;
+    assert_eq!(
+        Value::Object(params),
+        json!({"FileOnly": true, "Nested": {"from_file": 7}}),
+    );
+
+    for (value, expected) in [
+        (
+            r#"{Nested: {from_env: [1.5, "7", false, null]}}"#,
+            json!({"Nested": {"from_env": [1.5, "7", false, null]}}),
+        ),
+        ("{}", json!({})),
+    ] {
+        options.env = EnvSource::Vars(vec![
+            dispatcher_signing_key_env(),
+            ("OBSR__DISPATCHER__SIZING__PARAMS".into(), value.into()),
+        ]);
+        let params = load::<DispatcherConfig>(&options)
+            .expect("replace raw sizing parameters via environment")
+            .dispatcher
+            .sizing
+            .params;
+        assert_eq!(Value::Object(params), expected);
+    }
+}
+
+#[test]
+fn dispatcher_sizing_params_require_a_whole_mapping() {
+    let yaml = format!("{DATABASE}{REDIS}{OIDC}{DISPATCHER}");
+    let (_file, mut options) = write_config(&yaml);
+    options.secret_files = SecretFiles::PathOnly;
+    for invalid in ["null", "true", "42", "'text'", "[1, 2]"] {
+        assert_failure(
+            check_yaml(
+                Component::Dispatcher,
+                &format!("{yaml}  sizing:\n    params: {invalid}\n"),
+            ),
+            "dispatcher.sizing.params",
+        );
+        options.env = EnvSource::Vars(vec![(
+            "OBSR__DISPATCHER__SIZING__PARAMS".into(),
+            invalid.into(),
+        )]);
+        assert_failure(
+            check(Component::Dispatcher, &options),
+            "dispatcher.sizing.params",
+        );
+    }
+
+    options.env = EnvSource::Vars(vec![(
+        "OBSR__DISPATCHER__SIZING__PARAMS__PARAMETER".into(),
+        "1".into(),
+    )]);
+    assert_failure(
+        check(Component::Dispatcher, &options),
+        "dispatcher.sizing.params.parameter",
+    );
 }
 
 #[test]

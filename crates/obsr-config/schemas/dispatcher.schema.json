@@ -245,10 +245,11 @@
         "sizing": {
           "$ref": "#/$defs/SizingSettings",
           "default": {
+            "params": {},
             "pools": {},
             "telemetry_retention_days": 90
           },
-          "description": "Rollout and telemetry retention settings for resource sizing."
+          "description": "Rollout, parameters, and telemetry retention settings for resource sizing."
         },
         "tls": {
           "anyOf": [
@@ -469,6 +470,12 @@
       "additionalProperties": false,
       "description": "Resource sizing configuration shared by all worker pools.",
       "properties": {
+        "params": {
+          "additionalProperties": true,
+          "default": {},
+          "description": "Raw sizing parameters passed through for dispatcher validation.",
+          "type": "object"
+        },
         "pools": {
           "additionalProperties": {
             "$ref": "#/$defs/PoolSizingConfig"

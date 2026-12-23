@@ -182,6 +182,9 @@ async fn register_workers(api: &SourceApi, registrations: &[(&str, &str)]) {
             .register(
                 &mut tx,
                 &WorkerHello {
+                    capacity: None,
+                    execution_class: None,
+                    capabilities: Default::default(),
                     worker_id: id.to_owned(),
                     pool: pool.to_owned(),
                     host_labels: vec![],

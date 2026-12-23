@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT worker_id, auth_subject, pool, host_arch, build_arches,\n                      hardware AS \"hardware: Json<WorkerHardware>\", sandbox, host_labels,\n                      linux AS \"linux: Json<WorkerLinux>\", worker_version, protocol_revision,\n                      slots, disabled_at, disabled_reason, first_seen_at, registered_at\n               FROM workers WHERE worker_id = $1",
+  "query": "SELECT worker_id, auth_subject, pool, host_arch, build_arches,\n                      hardware AS \"hardware: Json<WorkerHardware>\", sandbox, host_labels,\n                      linux AS \"linux: Json<WorkerLinux>\", worker_version, protocol_revision,\n                      slots, capacity AS \"capacity: Json<ResourceVector>\", execution_class,\n                      capabilities, disabled_at, disabled_reason, first_seen_at, registered_at\n               FROM workers WHERE worker_id = $1",
   "describe": {
     "columns": [
       {
@@ -137,6 +137,39 @@
       },
       {
         "ordinal": 12,
+        "name": "capacity: Json<ResourceVector>",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "workers",
+            "name": "capacity"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "execution_class",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "workers",
+            "name": "execution_class"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "capabilities",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "workers",
+            "name": "capabilities"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
         "name": "disabled_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -147,7 +180,7 @@
         }
       },
       {
-        "ordinal": 13,
+        "ordinal": 16,
         "name": "disabled_reason",
         "type_info": "Text",
         "origin": {
@@ -158,7 +191,7 @@
         }
       },
       {
-        "ordinal": 14,
+        "ordinal": 17,
         "name": "first_seen_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -169,7 +202,7 @@
         }
       },
       {
-        "ordinal": 15,
+        "ordinal": 18,
         "name": "registered_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -201,8 +234,11 @@
       true,
       true,
       false,
+      true,
+      true,
+      false,
       false
     ]
   },
-  "hash": "147fa2ae568cd50ddefb01d97f905c4816ab201d6b0c2e2f1c07cc3686ad3b5a"
+  "hash": "19cfbb8a9ffc0d5969090eb70632ccc50a95b2e2bc155f209ce7204e81934360"
 }

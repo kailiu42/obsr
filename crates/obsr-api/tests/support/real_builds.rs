@@ -214,6 +214,8 @@ async fn schedule(db: &Db, prpa: &Prpa, package: &MultibuildName) -> Result<()> 
             &mut tx,
             &epoch,
             NewBuildJob {
+                recipe_type: None,
+                recipe_max_jobs: None,
                 target: &target,
                 package_name: package,
                 job_name: package.as_str(),

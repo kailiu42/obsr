@@ -466,15 +466,26 @@ async fn upgrade_preserves_legacy_binaries_without_attributing_them() {
     let fixture = Fixture::with_db(test).await;
     fixture.package(fixture.build_project, "example").await;
     let producer = "example".parse().expect("valid producer");
-    let mut tx = fixture.begin().await;
-    let id = PgBuildJobs
-        .create(&mut tx, &fixture.epoch, fixture.job(&producer))
+    // Use legacy writes while the fixture is on the pre-provenance schema.
+    let id = JobId::new(
+        sqlx::query_scalar(
+            "INSERT INTO build_jobs (
+                 repository_id, arch, package_name, repo_shard_id, job_name, srcmd5,
+                 versrel, bcnt, buildinfo, epoch, meta, meta_md5
+             ) VALUES ($1, $2, 'example', $3, 'example', $4, '1-1', 1, '<buildinfo/>', $5, $6, $7)
+             RETURNING id",
+        )
+        .bind(fixture.target.repository_id)
+        .bind(fixture.target.arch.as_str())
+        .bind(fixture.shard)
+        .bind(fixture.srcmd5.as_str())
+        .bind(fixture.epoch.epoch)
+        .bind("abc\n")
+        .bind(fixture.meta_md5.as_str())
+        .fetch_one(fixture.db().pool())
         .await
-        .expect("schedule without a producer ID on the old schema");
-    tx.commit().await.expect("commit old job");
-    let staged = worker_file(RPM);
-    // The current dispatcher writes sizing columns and consumes reservations.
-    // Dispatch with the old write shape while the fixture is on the old schema.
+        .expect("schedule without a producer ID on the old schema"),
+    );
     let lease = sqlx::query_scalar::<_, i64>(
         "UPDATE build_jobs SET state = 'dispatched', attempt = 1,
              lease_id = nextval('build_job_lease_seq'), lease_expires_at = now() + interval '1 minute',
@@ -492,6 +503,7 @@ async fn upgrade_preserves_legacy_binaries_without_attributing_them() {
         lease.try_into().expect("positive lease ID"),
     )
     .expect("legacy assignment token");
+    let staged = worker_file(RPM);
     let job = fixture.submit_result(lease, &staged).await;
     let file = binary_file(job, &staged.name, staged.sha256, staged.size);
     let mut tx = fixture.begin().await;
@@ -626,6 +638,8 @@ impl Fixture {
 
     fn job<'a>(&'a self, producer: &'a MultibuildName) -> NewBuildJob<'a> {
         NewBuildJob {
+            recipe_type: None,
+            recipe_max_jobs: None,
             target: &self.target,
             package_name: producer,
             job_name: producer.as_str(),

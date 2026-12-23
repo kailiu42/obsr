@@ -1,11 +1,141 @@
 #![cfg(feature = "testing")]
 
+use obsr_db::build::Target;
+use obsr_db::build::scheduling::list_target_jobs;
 use obsr_db::migrate;
 use obsr_db::testing::TestDb;
+use obsr_model::types::WaitReason;
 use sqlx::PgPool;
 use sqlx::migrate::Migrator;
 
 static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+
+#[tokio::test]
+async fn pricing_inputs_upgrade_accepts_legacy_jobs_and_worker_registration() {
+    const CHECKS: &str = "SELECT convalidated FROM pg_constraint
+                          WHERE conrelid = 'build_jobs'::regclass AND conname IN
+                          ('build_jobs_recipe_max_jobs_check', 'build_jobs_wait_reason_check')";
+    let fixture = TestDb::empty().await;
+    let db = fixture.db();
+    let pool = db.pool();
+    MIGRATOR
+        .run_to(20261222000400, pool)
+        .await
+        .expect("apply the last pre-pricing migration");
+    let (repository_id, shard) = seed_repository(pool).await;
+    let previous = legacy_create(pool, repository_id, shard, "pre-upgrade").await;
+    legacy_register_worker(pool, "legacy", 1).await;
+
+    MIGRATOR
+        .run_to(20261223000400, pool)
+        .await
+        .expect("expand build_jobs without scanning it");
+    let checks: Vec<bool> = sqlx::query_scalar(CHECKS)
+        .fetch_all(pool)
+        .await
+        .expect("read new checks before validation");
+    assert_eq!(checks, [false, false]);
+    assert_pricing_checks(pool, previous).await;
+    migrate::run(db)
+        .await
+        .expect("complete the pricing upgrade");
+    let checks: Vec<bool> = sqlx::query_scalar(CHECKS)
+        .fetch_all(pool)
+        .await
+        .expect("read new checks after validation");
+    assert_eq!(checks, [true, true]);
+
+    let scheduled = legacy_create(pool, repository_id, shard, "legacy-insert").await;
+    let null_inputs: Vec<bool> = sqlx::query_scalar(
+        "SELECT recipe_type IS NULL AND recipe_max_jobs IS NULL AND wait_reason IS NULL
+         FROM build_jobs ORDER BY id",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("inspect pricing defaults on old and new job rows");
+    assert_eq!(null_inputs, [true, true]);
+    assert_pricing_checks(pool, scheduled).await;
+
+    sqlx::query("UPDATE build_jobs SET wait_reason = 'no_worker' WHERE id IN ($1, $2)")
+        .bind(previous)
+        .bind(scheduled)
+        .execute(pool)
+        .await
+        .expect("persist a wait reason on both scheduled jobs");
+    legacy_claim(pool, previous).await;
+    let persisted: Option<String> =
+        sqlx::query_scalar("SELECT wait_reason FROM build_jobs WHERE id = $1")
+            .bind(previous)
+            .fetch_one(pool)
+            .await
+            .expect("read wait reason left behind by legacy dispatcher");
+    assert_eq!(persisted.as_deref(), Some("no_worker"));
+
+    let target = Target {
+        repository_id,
+        arch: "x86_64".parse().expect("valid architecture"),
+    };
+    let mut conn = pool.acquire().await.expect("connect to upgraded database");
+    let jobs = list_target_jobs(&mut conn, &target)
+        .await
+        .expect("read target projection after legacy claim");
+    assert_eq!(
+        jobs.iter()
+            .map(|job| (job.job.id.get(), job.wait_reason))
+            .collect::<Vec<_>>(),
+        [(scheduled, Some(WaitReason::NoWorker)), (previous, None)],
+    );
+    drop(conn);
+
+    legacy_register_worker(pool, "legacy", 2).await;
+    legacy_register_worker(pool, "new-legacy", 3).await;
+    let workers: Vec<(i64, bool)> = sqlx::query_as(
+        "SELECT slots, capacity IS NULL AND execution_class IS NULL AND capabilities = '{}'
+         FROM workers ORDER BY worker_id",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("check legacy worker re-registration and additive defaults");
+    assert_eq!(workers, [(2, true), (3, true)]);
+    fixture.close().await;
+}
+
+async fn assert_pricing_checks(pool: &PgPool, job: i64) {
+    for (max_jobs, wait_reason, constraint) in [
+        (Some(0), None, "build_jobs_recipe_max_jobs_check"),
+        (Some(-1), None, "build_jobs_recipe_max_jobs_check"),
+        (None, Some("unsupported"), "build_jobs_wait_reason_check"),
+    ] {
+        let error = sqlx::query(
+            "UPDATE build_jobs SET recipe_max_jobs = $1, wait_reason = $2 WHERE id = $3",
+        )
+        .bind(max_jobs)
+        .bind(wait_reason)
+        .bind(job)
+        .execute(pool)
+        .await
+        .expect_err("invalid pricing inputs must be rejected");
+        assert_eq!(
+            error.as_database_error().and_then(|db| db.constraint()),
+            Some(constraint),
+        );
+    }
+}
+
+async fn legacy_register_worker(pool: &PgPool, worker: &str, slots: i64) {
+    sqlx::query(
+        "INSERT INTO workers (worker_id, auth_subject, pool, host_arch, build_arches, sandbox,
+                             host_labels, worker_version, protocol_revision, slots)
+         VALUES ($1, $1, 'default', 'x86_64', ARRAY['x86_64'], 'kvm', '{}', 'test', 2, $2)
+         ON CONFLICT (worker_id) DO UPDATE
+         SET slots = excluded.slots, registered_at = statement_timestamp()",
+    )
+    .bind(worker)
+    .bind(slots)
+    .execute(pool)
+    .await
+    .expect("register a worker using pre-upgrade columns");
+}
 
 #[tokio::test]
 async fn upgrade_preserves_a_live_legacy_attempt_and_accepts_legacy_writes() {

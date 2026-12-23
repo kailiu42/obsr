@@ -3,12 +3,14 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
+use futures_util::TryStreamExt;
 use obsr_model::types::{
     Arch, BuildOutcome, MultibuildName, ProfileSample, ResourceGrant, ResourceProfile,
 };
 use serde::{Deserialize, Serialize};
+use sqlx::postgres::PgRow;
 use sqlx::types::Json;
-use sqlx::{Acquire, PgConnection, PgTransaction};
+use sqlx::{Acquire, FromRow, PgConnection, PgTransaction, Row};
 use time::OffsetDateTime;
 
 use super::{BuildError, ReaperEpoch, Target};
@@ -16,6 +18,12 @@ use crate::advisory;
 
 const PROFILE_LOCK: &str = "resource-profiles";
 const SAMPLE_LIMIT: usize = 20;
+
+const EXACT_PROFILES: &str = "SELECT k.ord, p.model_version, p.samples, p.serial_ms, p.parallel_ms,
+        p.mem_base, p.mem_per_job, p.disk_bound, p.mem_floor, p.race_cap, p.confidence
+ FROM unnest($1::bigint[], $2::text[]) WITH ORDINALITY k(repository_id, package_name, ord)
+ JOIN package_resource_profiles p USING (repository_id, package_name)
+ WHERE p.arch = $3 ORDER BY k.ord";
 
 #[derive(Serialize, Deserialize)]
 struct StoredSample {
@@ -86,20 +94,16 @@ pub async fn load_batch(
     if keys.is_empty() {
         return Ok(Vec::new());
     }
-    let repositories: Vec<_> = keys.iter().map(|&(repository, _)| repository).collect();
-    let packages: Vec<_> = keys.iter().map(|&(_, package)| package.as_str()).collect();
-    let rows = sqlx::query_as::<_, ProfileRow>(
-        "SELECT k.ord, p.model_version, p.samples, p.serial_ms, p.parallel_ms, p.mem_base,
-                p.mem_per_job, p.disk_bound, p.mem_floor, p.race_cap, p.confidence
-         FROM unnest($1::bigint[], $2::text[]) WITH ORDINALITY k(repository_id, package_name, ord)
-         JOIN package_resource_profiles p USING (repository_id, package_name)
-         WHERE p.arch = $3 ORDER BY k.ord",
-    )
-    .bind(&repositories)
-    .bind(&packages)
-    .bind(arch.as_str())
-    .fetch_all(conn)
-    .await?;
+    let (repositories, packages): (Vec<_>, Vec<_>) = keys
+        .iter()
+        .map(|&(repository, package)| (repository, package.as_str()))
+        .unzip();
+    let rows = sqlx::query_as::<_, ProfileRow>(EXACT_PROFILES)
+        .bind(&repositories)
+        .bind(&packages)
+        .bind(arch.as_str())
+        .fetch_all(conn)
+        .await?;
     let mut rows = rows.into_iter().peekable();
     let count = i64::try_from(keys.len()).map_err(|_| BuildError::InvalidInput)?;
     (1..=count)
@@ -109,6 +113,192 @@ pub async fn load_batch(
                 .transpose()
         })
         .collect()
+}
+
+/// The exact profile and, when it is missing or unreadable, its best sibling.
+pub(super) type PricingProfiles = (Option<ResourceProfile>, Option<ResourceProfile>);
+
+/// Loads exact and fallback profiles in input order, ignoring corrupt profile data.
+pub(super) async fn load_pricing_batch(
+    conn: &mut PgConnection,
+    arch: &Arch,
+    keys: &[(i64, &MultibuildName)],
+) -> Result<Vec<PricingProfiles>, BuildError> {
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (mut repositories, mut packages): (Vec<_>, Vec<_>) = keys
+        .iter()
+        .map(|&(repository, package)| (repository, package.as_str()))
+        .unzip();
+    let mut profiles = vec![(None, None); keys.len()];
+    {
+        let mut rows = sqlx::query(EXACT_PROFILES)
+            .bind(&repositories)
+            .bind(&packages)
+            .bind(arch.as_str())
+            .fetch(&mut *conn);
+        while let Some(row) = rows.try_next().await? {
+            let index = input_index(&row)?;
+            let (repository, package) = keys[index];
+            profiles[index].0 = pricing_profile(&row, repository, arch.as_str(), package.as_str());
+        }
+    }
+
+    repositories.clear();
+    packages.clear();
+    let mut missing = Vec::new();
+    for (index, (&(repository, package), (exact, _))) in keys.iter().zip(&profiles).enumerate() {
+        if exact.is_none() {
+            repositories.push(repository);
+            packages.push(package.as_str());
+            missing.push(index);
+        }
+    }
+    if missing.is_empty() {
+        return Ok(profiles);
+    }
+
+    let mut rows = sqlx::query(
+        "SELECT k.ord, sibling.*
+         FROM unnest($1::bigint[], $2::text[]) WITH ORDINALITY k(repository_id, package_name, ord)
+         JOIN repositories requested ON requested.id = k.repository_id
+         CROSS JOIN LATERAL (
+             SELECT p.repository_id, p.arch, p.model_version, p.samples, p.serial_ms, p.parallel_ms,
+                    p.mem_base, p.mem_per_job, p.disk_bound, p.mem_floor, p.race_cap, p.confidence
+             FROM repositories r
+             JOIN package_resource_profiles p ON p.repository_id = r.id
+             JOIN repository_architectures a USING (repository_id, arch)
+             WHERE r.project_id = requested.project_id AND p.package_name = k.package_name
+               AND (p.repository_id <> k.repository_id OR p.arch <> $3)
+             ORDER BY CASE WHEN jsonb_typeof(p.samples) = 'array' THEN jsonb_array_length(p.samples)
+                           ELSE -1 END DESC,
+                      p.updated_at DESC, p.repository_id, p.arch
+             LIMIT 1
+         ) sibling",
+    )
+    .bind(&repositories)
+    .bind(&packages)
+    .bind(arch.as_str())
+    .fetch(conn);
+    while let Some(row) = rows.try_next().await? {
+        let index = input_index(&row)?;
+        profiles[missing[index]].1 = pricing_profile(
+            &row,
+            row.try_get("repository_id")?,
+            row.try_get("arch")?,
+            packages[index],
+        );
+    }
+    Ok(profiles)
+}
+
+fn input_index(row: &PgRow) -> Result<usize, BuildError> {
+    let ordinal: i64 = row.try_get("ord")?;
+    usize::try_from(ordinal - 1).map_err(|_| BuildError::InvalidInput)
+}
+
+fn pricing_profile(
+    row: &PgRow,
+    repository_id: i64,
+    arch: &str,
+    package: &str,
+) -> Option<ResourceProfile> {
+    match ProfileRow::from_row(row)
+        .map_err(|_| "decode")
+        .and_then(|row| ResourceProfile::try_from(row).map_err(|_| "conversion"))
+    {
+        Ok(profile) => Some(profile),
+        Err(category) => {
+            tracing::warn!(
+                repository_id,
+                arch,
+                package,
+                category,
+                "ignoring corrupt resource profile during pricing"
+            );
+            None
+        }
+    }
+}
+
+/// Computes site-wide sizing medians by the latest saved sample's recipe type.
+///
+/// Only profiles fitted with `model_version` contribute. Individual coefficients
+/// without a finite, nonnegative observation are left unset.
+///
+/// # Errors
+///
+/// Returns a database error if the profiles cannot be read.
+pub async fn recipe_medians(
+    conn: &mut PgConnection,
+    model_version: i32,
+) -> Result<BTreeMap<String, ResourceProfile>, BuildError> {
+    let mut rows = sqlx::query(
+        "SELECT samples -> -1 AS latest_sample, serial_ms, parallel_ms, mem_base, mem_per_job,
+                disk_bound
+         FROM package_resource_profiles
+         WHERE model_version = $1 AND jsonb_typeof(samples) = 'array'
+           AND samples -> -1 ->> 'recipe_type' NOT IN ('', 'unknown')",
+    )
+    .bind(model_version)
+    .fetch(conn);
+    let mut recipes: BTreeMap<String, [Vec<f64>; 5]> = BTreeMap::new();
+    while let Some(row) = rows.try_next().await? {
+        // The extracted recipe string alone does not establish that this is a saved sample.
+        let Ok(Json(latest)) = row.try_get::<Json<StoredSample>, _>("latest_sample") else {
+            continue;
+        };
+        let coefficients = recipes.entry(latest.sample.recipe_type).or_default();
+        for (values, column) in coefficients.iter_mut().zip([
+            "serial_ms",
+            "parallel_ms",
+            "mem_base",
+            "mem_per_job",
+            "disk_bound",
+        ]) {
+            let value: Option<f64> = row.try_get(column)?;
+            if let Some(value) = value.filter(|value| value.is_finite() && *value >= 0.0) {
+                values.push(value);
+            }
+        }
+    }
+    Ok(recipes
+        .into_iter()
+        .map(|(recipe, mut coefficients)| {
+            let [serial_ms, parallel_ms, mem_base, mem_per_job, disk_bound] =
+                coefficients.each_mut().map(|values| median(values));
+            (
+                recipe,
+                ResourceProfile {
+                    model_version,
+                    samples: Vec::new(),
+                    serial_ms,
+                    parallel_ms,
+                    mem_base,
+                    mem_per_job,
+                    disk_bound,
+                    mem_floor: None,
+                    race_cap: None,
+                    confidence: None,
+                },
+            )
+        })
+        .collect())
+}
+
+fn median(values: &mut [f64]) -> Option<f64> {
+    let len = values.len();
+    if len == 0 {
+        return None;
+    }
+    let (lower, middle, _) = values.select_nth_unstable_by(len / 2, f64::total_cmp);
+    if len.is_multiple_of(2) {
+        let lower_middle = lower.iter().copied().max_by(f64::total_cmp)?;
+        Some(lower_middle.midpoint(*middle))
+    } else {
+        Some(*middle)
+    }
 }
 
 /// Resets a profile and consumes its already recorded telemetry in the same transaction.

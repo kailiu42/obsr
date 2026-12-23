@@ -7,6 +7,7 @@ use obsr_db::build::workers::{
     PgWorkers, WorkerAvailability, WorkerHardware, WorkerHello, WorkerLinux, WorkerRepository,
 };
 use obsr_db::testing::TestDb;
+use obsr_model::types::{ExecutionClass, ResourceVector};
 use sqlx::{PgConnection, PgPool};
 use tokio::time::{sleep, timeout};
 
@@ -29,6 +30,9 @@ fn hello(worker_id: &str) -> WorkerHello {
         worker_version: "1.0".to_owned(),
         protocol_revision: 1,
         slots: 2,
+        capacity: None,
+        execution_class: None,
+        capabilities: Default::default(),
     }
 }
 
@@ -204,6 +208,162 @@ async fn updated_hello_preserves_admin_disable_and_first_seen() {
 }
 
 #[tokio::test]
+async fn legacy_hello_clears_previously_advertised_resources() {
+    let test = TestDb::start().await;
+    let pool = test.db().pool();
+    let legacy = hello("builder:resources");
+    let modern = WorkerHello {
+        protocol_revision: 2,
+        capacity: Some(ResourceVector {
+            cpu_millis: 8_000,
+            memory_bytes: 16 << 30,
+            disk_bytes: 64 << 30,
+        }),
+        execution_class: Some(ExecutionClass::Kvm),
+        capabilities: ["virtiofs".to_owned()].into(),
+        ..legacy.clone()
+    };
+    let mut tx = pool.begin().await.expect("begin modern registration");
+    assert!(
+        PgWorkers
+            .register(&mut tx, &modern, OWNER)
+            .await
+            .expect("register worker resources")
+    );
+    let stored = PgWorkers
+        .get(&mut tx, &legacy.worker_id)
+        .await
+        .expect("read modern registration")
+        .expect("worker exists");
+    assert_eq!(stored.hello, modern);
+    tx.commit().await.expect("commit modern registration");
+
+    let mut tx = pool.begin().await.expect("begin legacy registration");
+    assert!(
+        PgWorkers
+            .register(&mut tx, &legacy, OWNER)
+            .await
+            .expect("register legacy worker")
+    );
+    let stored = PgWorkers
+        .list(&mut tx)
+        .await
+        .expect("list workers")
+        .pop()
+        .expect("worker exists");
+    assert_eq!(stored.hello, legacy);
+    tx.commit().await.expect("commit legacy registration");
+    test.close().await;
+}
+
+#[tokio::test]
+async fn equivalent_capability_sets_do_not_rewrite_the_registration() {
+    let test = TestDb::start().await;
+    let pool = test.db().pool();
+    let mut worker = hello("builder:capabilities");
+    worker.protocol_revision = 2;
+    worker.capabilities = ["virtiofs", "vhost"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let mut tx = pool.begin().await.expect("begin initial registration");
+    assert!(
+        PgWorkers
+            .register(&mut tx, &worker, OWNER)
+            .await
+            .expect("register worker")
+    );
+    let initial_xmin = xmin(&mut tx, &worker.worker_id).await;
+    tx.commit().await.expect("commit initial registration");
+
+    worker.capabilities = ["vhost", "virtiofs", "vhost"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let mut tx = pool.begin().await.expect("begin equivalent registration");
+    assert!(
+        !PgWorkers
+            .register(&mut tx, &worker, OWNER)
+            .await
+            .expect("register equivalent capabilities")
+    );
+    assert_eq!(xmin(&mut tx, &worker.worker_id).await, initial_xmin);
+    tx.commit().await.expect("commit equivalent registration");
+    test.close().await;
+}
+
+#[tokio::test]
+async fn changing_only_one_resource_field_updates_the_registration() {
+    let test = TestDb::start().await;
+    let mut tx = test.db().pool().begin().await.expect("begin registration");
+    let mut worker = hello("builder:resource-changes");
+    worker.protocol_revision = 2;
+    PgWorkers
+        .register(&mut tx, &worker, OWNER)
+        .await
+        .expect("register worker");
+
+    let with_capacity = WorkerHello {
+        capacity: Some(ResourceVector {
+            cpu_millis: 8_000,
+            memory_bytes: 16 << 30,
+            disk_bytes: 64 << 30,
+        }),
+        ..worker
+    };
+    let with_class = WorkerHello {
+        execution_class: Some(ExecutionClass::Kvm),
+        ..with_capacity.clone()
+    };
+    let with_capabilities = WorkerHello {
+        capabilities: ["virtiofs".to_owned()].into(),
+        ..with_class.clone()
+    };
+    for updated in [with_capacity, with_class, with_capabilities] {
+        assert!(
+            PgWorkers
+                .register(&mut tx, &updated, OWNER)
+                .await
+                .expect("update worker resources"),
+            "worker should change to {updated:?}"
+        );
+        let stored = PgWorkers
+            .get(&mut tx, &updated.worker_id)
+            .await
+            .expect("read updated worker")
+            .expect("worker exists");
+        assert_eq!(stored.hello, updated);
+    }
+    tx.commit().await.expect("commit resource changes");
+    test.close().await;
+}
+
+#[tokio::test]
+async fn unknown_stored_execution_class_does_not_hide_the_worker() {
+    let test = TestDb::start().await;
+    let mut tx = test.db().pool().begin().await.expect("begin registration");
+    let mut worker = hello("builder:future-class");
+    worker.protocol_revision = 2;
+    PgWorkers
+        .register(&mut tx, &worker, OWNER)
+        .await
+        .expect("register worker");
+    sqlx::query("UPDATE workers SET execution_class = 'future-class' WHERE worker_id = $1")
+        .bind(&worker.worker_id)
+        .execute(&mut *tx)
+        .await
+        .expect("store a future execution class");
+    let stored = PgWorkers
+        .get(&mut tx, &worker.worker_id)
+        .await
+        .expect("read worker with a future execution class")
+        .expect("worker exists");
+    assert_eq!(stored.hello, worker);
+    tx.commit().await.expect("commit registration");
+    test.close().await;
+}
+
+#[tokio::test]
 async fn worker_writes_reject_nul_without_aborting_the_transaction() {
     let test = TestDb::start().await;
     let mut tx = test.db().pool().begin().await.expect("begin worker writes");
@@ -229,6 +389,11 @@ async fn worker_writes_reject_nul_without_aborting_the_transaction() {
         },
         WorkerHello {
             host_labels: vec!["fast".to_owned(), nul.to_owned()],
+            ..hello(worker_id)
+        },
+        WorkerHello {
+            protocol_revision: 2,
+            capabilities: ["virtiofs".to_owned(), nul.to_owned()].into(),
             ..hello(worker_id)
         },
         WorkerHello {

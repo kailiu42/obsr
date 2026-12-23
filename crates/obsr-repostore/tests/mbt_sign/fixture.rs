@@ -462,6 +462,8 @@ async fn commit(
             &mut tx,
             epoch,
             NewBuildJob {
+                recipe_type: None,
+                recipe_max_jobs: None,
                 target,
                 package_name: &package,
                 job_name: name,

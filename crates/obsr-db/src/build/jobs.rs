@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::future::Future;
+use std::num::NonZeroU32;
 use std::time::Duration;
 
 use obsr_model::events::{BuildCancelledV1, EventPayload};
@@ -32,8 +33,10 @@ use crate::wakeup::{self, Topic};
 
 mod reads;
 mod sysrq;
-pub use reads::{ActiveJob, BuildingJob, DispatchInputs, ExpiredLease, WorkerGrants};
+mod waiting;
+pub use reads::{ActiveJob, BuildingJob, DispatchInputs, ExpiredLease, QueueStats, WorkerGrants};
 pub use sysrq::{SysrqHint, notify_sysrq};
+pub use waiting::WaitingJob;
 
 const MATCH_BATCH: i64 = 64;
 const MATCH_BUDGET: i64 = 4_096;
@@ -135,6 +138,10 @@ pub struct NewBuildJob<'data> {
     pub rev: Option<&'data RevSpec>,
     /// Combined package version and release.
     pub versrel: &'data str,
+    /// Recipe type selected at scheduling time, if known.
+    pub recipe_type: Option<&'data str>,
+    /// Recipe-specified parallelism ceiling, if any.
+    pub recipe_max_jobs: Option<NonZeroU32>,
     /// Build counter within this version and release.
     pub bcnt: i32,
     /// Human-readable scheduling reason.
@@ -687,6 +694,18 @@ pub trait BuildJobRepository: Sync {
 pub struct PgBuildJobs;
 
 impl PgBuildJobs {
+    /// Reads the site-wide dispatch-eligible job count and longest known tail.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the query fails or the aggregate values are invalid.
+    pub async fn queue_stats(
+        &self,
+        connection: &mut PgConnection,
+    ) -> Result<QueueStats, BuildError> {
+        reads::queue_stats(connection).await
+    }
+
     /// Schedules a job with the stable base package selected by source resolution.
     ///
     /// The source owner can belong to a linked project, and every flavor of that
@@ -1501,9 +1520,9 @@ async fn create_job(
         "INSERT INTO build_jobs
              (repository_id, arch, package_name, repo_shard_id, job_name, srcmd5,
               verifymd5, rev, versrel, bcnt, reason, buildinfo, constraints, sign, epoch,
-              dispatch_score, meta, meta_md5)
+              dispatch_score, meta, meta_md5, recipe_type, recipe_max_jobs)
          SELECT r.id, $2, $3, p.repo_shard_id, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
-                $14, $15, $16, $17
+                $14, $15, $16, $17, $18, $19
          FROM repositories r JOIN projects p ON p.id = r.project_id
          WHERE r.id = $1 AND p.deleted_at IS NULL
          RETURNING id",
@@ -1524,6 +1543,9 @@ async fn create_job(
         job.dispatch_score,
         job.meta,
         job.meta_md5.as_str(),
+        job.recipe_type,
+        job.recipe_max_jobs
+            .map(|jobs| i32::try_from(jobs.get()).unwrap_or(i32::MAX)),
     )
     .fetch_optional(&mut **tx)
     .await
@@ -1781,6 +1803,12 @@ pub struct PricedCandidate {
     pub repository_id: i64,
     /// Source package, with its flavor if applicable.
     pub package_name: MultibuildName,
+    /// Combined package version and release.
+    pub versrel: String,
+    /// Recipe type selected at scheduling time, if known.
+    pub recipe_type: Option<String>,
+    /// Recipe-specified parallelism ceiling, if any.
+    pub recipe_max_jobs: Option<u32>,
     /// Scheduler order, including its priority and fairness fields.
     pub dispatch_score: f64,
     /// When the scheduler first made this job ready.
@@ -1795,6 +1823,8 @@ pub struct PricedCandidate {
     pub policy: EffectivePolicy,
     /// Most recent folded profile of the destination package flavor.
     pub profile: Option<ResourceProfile>,
+    /// Fallback profile of the same package flavor in another repository or architecture.
+    pub sibling_profile: Option<ResourceProfile>,
 }
 
 /// Worker payload of a dispatched job.
@@ -1998,6 +2028,9 @@ struct CandidateRow {
     repository_id: i64,
     package_name: String,
     constraints: Option<String>,
+    versrel: String,
+    recipe_type: Option<String>,
+    recipe_max_jobs: Option<i32>,
     dispatch_score: f64,
     ready_at: OffsetDateTime,
     tail_seconds: Option<i64>,
@@ -2019,6 +2052,9 @@ async fn candidate_page(
         r#"WITH tied AS MATERIALIZED (
                SELECT id, repository_id, package_name,
                    CASE WHEN NOT $6 THEN constraints END AS constraints,
+                   CASE WHEN $6 THEN versrel ELSE '' END AS versrel,
+                   CASE WHEN $6 THEN recipe_type END AS recipe_type,
+                   CASE WHEN $6 THEN recipe_max_jobs END AS recipe_max_jobs,
                    dispatch_score, ready_at, tail_seconds, resource_retries,
                    CASE WHEN $6 THEN resource_floor END AS resource_floor
                FROM build_jobs
@@ -2029,6 +2065,9 @@ async fn candidate_page(
            ), lower AS (
                SELECT id, repository_id, package_name,
                    CASE WHEN NOT $6 THEN constraints END AS constraints,
+                   CASE WHEN $6 THEN versrel ELSE '' END AS versrel,
+                   CASE WHEN $6 THEN recipe_type END AS recipe_type,
+                   CASE WHEN $6 THEN recipe_max_jobs END AS recipe_max_jobs,
                    dispatch_score, ready_at, tail_seconds, resource_retries,
                    CASE WHEN $6 THEN resource_floor END AS resource_floor
                FROM build_jobs
@@ -2039,7 +2078,8 @@ async fn candidate_page(
                LIMIT ($4 - (SELECT count(*) FROM tied)) FOR UPDATE SKIP LOCKED
            )
            SELECT id AS "id!", repository_id AS "repository_id!",
-               package_name AS "package_name!", constraints, dispatch_score AS "dispatch_score!",
+               package_name AS "package_name!", constraints, versrel AS "versrel!", recipe_type,
+               recipe_max_jobs, dispatch_score AS "dispatch_score!",
                ready_at AS "ready_at!", tail_seconds, resource_retries AS "resource_retries!",
                resource_floor AS "resource_floor: Json<ResourceVector>"
            FROM tied
@@ -2073,29 +2113,39 @@ async fn priced_page(
         .map(|(row, package)| (row.repository_id, package))
         .collect();
     let policies = policies::load_effective_batch(connection, &keys).await?;
-    let profiles = profiles::load_batch(connection, arch, &keys).await?;
+    let profiles = profiles::load_pricing_batch(connection, arch, &keys).await?;
     rows.into_iter()
         .zip(policies)
         .zip(profiles)
-        .map(|(((row, package_name), policy), profile)| {
-            Ok(PricedCandidate {
-                id: JobId::new(row.id),
-                repository_id: row.repository_id,
-                package_name,
-                dispatch_score: row.dispatch_score,
-                ready_at: row.ready_at,
-                tail_seconds: row
-                    .tail_seconds
-                    .map(u64::try_from)
-                    .transpose()
-                    .map_err(|_| BuildError::InvalidInput)?,
-                resource_retries: u32::try_from(row.resource_retries)
-                    .map_err(|_| BuildError::InvalidInput)?,
-                resource_floor: row.resource_floor.map(|value| value.0),
-                policy,
-                profile,
-            })
-        })
+        .map(
+            |(((row, package_name), policy), (profile, sibling_profile))| {
+                Ok(PricedCandidate {
+                    id: JobId::new(row.id),
+                    repository_id: row.repository_id,
+                    package_name,
+                    versrel: row.versrel,
+                    recipe_type: row.recipe_type,
+                    recipe_max_jobs: row
+                        .recipe_max_jobs
+                        .map(u32::try_from)
+                        .transpose()
+                        .map_err(|_| BuildError::InvalidInput)?,
+                    dispatch_score: row.dispatch_score,
+                    ready_at: row.ready_at,
+                    tail_seconds: row
+                        .tail_seconds
+                        .map(u64::try_from)
+                        .transpose()
+                        .map_err(|_| BuildError::InvalidInput)?,
+                    resource_retries: u32::try_from(row.resource_retries)
+                        .map_err(|_| BuildError::InvalidInput)?,
+                    resource_floor: row.resource_floor.map(|value| value.0),
+                    policy,
+                    profile,
+                    sibling_profile,
+                })
+            },
+        )
         .collect()
 }
 
@@ -2270,6 +2320,7 @@ async fn assign(
                    dispatched_at = clock_timestamp(), started_at = NULL, finished_at = NULL,
                    manifest = NULL, manifest_digest = NULL, committed_lease_id = NULL, committed_at = NULL,
                    resource_grant = jsonb_set($8::jsonb, '{attempt}', to_jsonb(j.attempt + 1)),
+                   wait_reason = NULL,
                    updated_at = clock_timestamp()
                FROM picked WHERE j.id = picked.id
                RETURNING j.id, j.attempt, j.lease_id, j.lease_expires_at, j.job_name, j.buildinfo, j.dispatch_score

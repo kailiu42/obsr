@@ -6,7 +6,7 @@ use axum::{Extension, Json, extract::State};
 use obsr_backend::BackendErrorKind;
 use obsr_db::build::{
     jobs::{PgBuildJobs, WorkerGrants},
-    workers::{PgWorkers, Worker, WorkerHello, WorkerRepository},
+    workers::{PgWorkers, Worker, WorkerRepository},
 };
 use obsr_model::{types::ResourceVector, xml::WorkerStatus};
 use serde::Serialize;
@@ -224,7 +224,7 @@ fn summarize_pools(
                 .is_some_and(WorkerPresence::is_online);
         let charges = if online {
             pool.online += 1;
-            if let Some(capacity) = worker_capacity(&hello) {
+            if let Some(capacity) = hello.effective_capacity() {
                 add_resources(&mut pool.capacity, capacity);
             } else {
                 pool.workers_without_capacity += 1;
@@ -246,24 +246,6 @@ fn summarize_pools(
     }
 }
 
-fn worker_capacity(worker: &WorkerHello) -> Option<ResourceVector> {
-    let hardware = worker.hardware.as_ref()?;
-    // KVM reports guest RAM/disk per slot; podman reports host-wide capacity.
-    let scale = match worker.sandbox.as_str() {
-        "kvm" => u64::from(worker.slots),
-        "podman" => 1,
-        _ => return None,
-    };
-    let cpu_millis = u64::from(hardware.processors) * 1_000;
-    let memory_bytes = hardware.memory.saturating_mul(scale);
-    let disk_bytes = hardware.disk.saturating_mul(scale);
-    (cpu_millis != 0 && memory_bytes != 0 && disk_bytes != 0).then_some(ResourceVector {
-        cpu_millis,
-        memory_bytes,
-        disk_bytes,
-    })
-}
-
 fn add_resources(total: &mut ResourceVector, resources: ResourceVector) {
     total.cpu_millis = total.cpu_millis.saturating_add(resources.cpu_millis);
     total.memory_bytes = total.memory_bytes.saturating_add(resources.memory_bytes);
@@ -272,74 +254,30 @@ fn add_resources(total: &mut ResourceVector, resources: ResourceVector) {
 
 #[cfg(test)]
 mod tests {
-    use obsr_db::build::workers::WorkerHardware;
-
     use super::*;
 
-    fn hello(sandbox: &str, hardware: Option<WorkerHardware>) -> WorkerHello {
-        WorkerHello {
-            worker_id: "worker".into(),
-            pool: "pool".into(),
-            host_arch: "x86_64".parse().unwrap(),
-            build_arches: vec![],
-            hardware,
-            sandbox: sandbox.into(),
-            host_labels: vec![],
-            linux: None,
-            worker_version: String::new(),
-            protocol_revision: 1,
-            slots: 3,
-        }
-    }
-
     #[test]
-    fn capacity_scales_guest_resources_but_not_host_resources() {
-        let hardware = WorkerHardware {
-            processors: 8,
-            memory: u64::MAX,
-            disk: 1_024,
-            ..WorkerHardware::default()
+    fn pool_resources_saturate_instead_of_wrapping() {
+        let mut total = ResourceVector {
+            cpu_millis: 1_000,
+            memory_bytes: u64::MAX,
+            disk_bytes: 2_048,
         };
-        let guest = worker_capacity(&hello("kvm", Some(hardware.clone()))).unwrap();
-        let host = worker_capacity(&hello("podman", Some(hardware))).unwrap();
-        assert_eq!(
-            (guest.cpu_millis, guest.memory_bytes, guest.disk_bytes),
-            (8_000, u64::MAX, 3_072)
+        add_resources(
+            &mut total,
+            ResourceVector {
+                cpu_millis: 2_000,
+                memory_bytes: 1,
+                disk_bytes: 1_024,
+            },
         );
         assert_eq!(
-            (host.cpu_millis, host.memory_bytes, host.disk_bytes),
-            (8_000, u64::MAX, 1_024)
+            total,
+            ResourceVector {
+                cpu_millis: 3_000,
+                memory_bytes: u64::MAX,
+                disk_bytes: 3_072,
+            }
         );
-        let mut pool = guest;
-        add_resources(&mut pool, host);
-        assert_eq!(pool.memory_bytes, u64::MAX);
-    }
-
-    #[test]
-    fn capacity_is_unknown_without_all_dimensions_and_a_supported_sandbox() {
-        let complete = WorkerHardware {
-            processors: 8,
-            memory: 2_048,
-            disk: 1_024,
-            ..WorkerHardware::default()
-        };
-        assert!(worker_capacity(&hello("podman", None)).is_none());
-        assert!(worker_capacity(&hello("other", Some(complete.clone()))).is_none());
-        for hardware in [
-            WorkerHardware {
-                processors: 0,
-                ..complete.clone()
-            },
-            WorkerHardware {
-                memory: 0,
-                ..complete.clone()
-            },
-            WorkerHardware {
-                disk: 0,
-                ..complete
-            },
-        ] {
-            assert!(worker_capacity(&hello("kvm", Some(hardware))).is_none());
-        }
     }
 }

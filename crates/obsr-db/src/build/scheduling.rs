@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use obsr_model::types::{
     Arch, BlockMode, BuildOutcome, JobId, LinkedBuildMode, MultibuildName, PackageName,
-    ProjectKind, ProjectName, Prp, RebuildMode, RepoName, Rev, SrcMd5, VRev,
+    ProjectKind, ProjectName, Prp, RebuildMode, RepoName, Rev, SrcMd5, VRev, WaitReason,
 };
 use sqlx::PgConnection;
 use time::OffsetDateTime;
@@ -143,6 +143,8 @@ pub struct TargetJob {
     pub package_name: MultibuildName,
     /// Current state in the dispatch and import pipeline.
     pub state: BuildJobState,
+    /// Why no worker matched this job, if it is still scheduled and has been classified.
+    pub wait_reason: Option<WaitReason>,
     /// Source checksum selected for the build.
     pub srcmd5: SrcMd5,
     /// OBS backend job name.
@@ -518,7 +520,7 @@ pub async fn list_target_jobs(
 ) -> Result<Vec<TargetJob>, BuildError> {
     sqlx::query!(
         "SELECT id, attempt, package_name, state, srcmd5, job_name, cancel_mode, worker_id,
-                ready_at, result
+                ready_at, result, CASE WHEN state = 'scheduled' THEN wait_reason END AS wait_reason
          FROM build_jobs
          WHERE repository_id = $1 AND arch = $2
            AND state IN ('scheduled', 'dispatched', 'building', 'signing', 'finished')
@@ -534,6 +536,10 @@ pub async fn list_target_jobs(
             job: from_db_attempt(row.id, row.attempt)?,
             package_name: row.package_name.try_into()?,
             state: BuildJobState::parse(&row.state)?,
+            wait_reason: row
+                .wait_reason
+                .as_deref()
+                .and_then(|reason| reason.parse().ok()),
             srcmd5: row.srcmd5.try_into()?,
             job_name: row.job_name,
             cancel_mode: row

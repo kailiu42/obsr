@@ -27,6 +27,7 @@ dispatcher:
   secure_sandboxes: [kvm, xen, zvm]
   sizing:
     telemetry_retention_days: 90
+    params: {} # Sizing parameters are not used until dispatcher sizing is integrated.
     pools:
       example-pool:
         mode: off # Use shadow to record recommendations without applying them.

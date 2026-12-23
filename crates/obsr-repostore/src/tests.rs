@@ -276,6 +276,8 @@ impl Fixture {
                     epoch: leadership.epoch(),
                 },
                 NewBuildJob {
+                    recipe_type: None,
+                    recipe_max_jobs: None,
                     target: &self.target,
                     package_name: &self.package,
                     job_name: "repostore-fixture",
