@@ -32,10 +32,10 @@ normal releases run inside the cluster.
   reachable only by the API Pods in `obsr-staging`, never by the Gateway
   or other namespaces. The chart does not create the policies.
 - `values-staging.yaml` sets `ssl_mode: disable` for this plaintext
-  PostgreSQL only; the chart default remains `verify-full`. Its pools of 6
-  need up to 178 connections during a rollout, within the
-  `max_connections=200` set in `postgresql.yaml`. Recheck that limit when
-  changing replicas, scheduler architectures or pool sizes.
+  PostgreSQL only; the chart default remains `verify-full`. With pools of
+  6, the rollout budget is 185 connections, within the `max_connections=200`
+  set in `postgresql.yaml`. Recheck that limit when changing replicas,
+  scheduler architectures or pool sizes.
 - The `obsr-staging-deployer` ServiceAccount has namespace permissions to
   manage chart resources, read and write Helm release Secrets, and watch
   workload readiness. For Pods labeled `app.kubernetes.io/name:
@@ -44,6 +44,14 @@ normal releases run inside the cluster.
   `pkg-containers.githubusercontent.com` (TCP 443). The seven GHCR
   packages must be public. The bundle does not create these cluster-side
   policies, permissions, or the deployer ServiceAccount.
+- Before enabling the seeded deployer, update the cluster policy in
+  `services/obsr/06-deployer-egress.yaml` for the same deployer Pod selector:
+  allow `downloadcontentcdn.opensuse.org:443` for openSUSE RPMs and
+  `sso.obsr-stag.jcsmt.com:443` for the Staging token endpoint, in addition to
+  the existing GitHub/GHCR hosts. The CDN is the only new public upstream;
+  the seed does not follow redirects. Permit TCP 8080 to the in-namespace
+  `obsr-api.obsr-staging.svc` Service and allow matching API ingress from
+  the deployer.
 
 Save this non-secret overlay as `staging-site.yaml`. Keep the external
 Secret references, issuer and Staging resource budget intact; the deployer
@@ -85,6 +93,7 @@ or commit rendered Secret manifests.
 | `obsr-oidc` | `client-secret` | Shared by Keycloak and OBSR for `obsr-staging-webui` |
 | `obsr-oidc-introspection` | `client-secret` | Shared by Keycloak and OBSR for `obsr-staging-introspection` |
 | `obsr-staging-worker-oidc` | `client-secret` | Shared by Keycloak and the external `obsr-worker-staging-primary` instance |
+| `obsr-staging-seed-oidc` | `client-secret` | Shared by Keycloak and the deployer's `obsr-staging-seed` client |
 | `obsr-api-session` | `keys` | Base64 of 32 random bytes per line, newest key first |
 | `obsr-signer-kek` | `kek` | Base64 of 32 random bytes; back it up with the database |
 | `obsr-capability-private` | `private.pem` | Dispatcher Ed25519 PKCS#8 private key |
@@ -147,13 +156,14 @@ Create the remaining Secrets for a fresh namespace:
     kubectl -n obsr-staging create secret generic "$1" --from-file="$2=$3"
   }
   for name in obsr-postgresql-admin obsr-database obsr-keycloak-database obsr-redis \
-      obsr-keycloak-admin obsr-oidc obsr-oidc-introspection obsr-staging-worker-oidc; do
+      obsr-keycloak-admin obsr-oidc obsr-oidc-introspection obsr-staging-worker-oidc \
+      obsr-staging-seed-oidc; do
     openssl rand -hex 32 | tr -d '\n' > "$files/$name"
   done
   for name in obsr-postgresql-admin obsr-database obsr-keycloak-database obsr-redis; do
     secret "$name" password "$files/$name"
   done
-  for name in obsr-oidc obsr-oidc-introspection obsr-staging-worker-oidc; do
+  for name in obsr-oidc obsr-oidc-introspection obsr-staging-worker-oidc obsr-staging-seed-oidc; do
     secret "$name" client-secret "$files/$name"
   done
   printf '%s' staging-bootstrap > "$files/admin-username"
@@ -227,10 +237,10 @@ REVOKE CONNECT ON DATABASE obsr FROM PUBLIC;
 
 ## 3. Initialize Keycloak
 
-Provision the test-user Secret first. Keycloak uses `Recreate`, so applying
-the Deployment stops the old Pod before starting the new one. A missing
-Secret or key prevents the new Pod from starting; even with the Secret
-in place, plan for a short sign-in outage during the rollout.
+Provision both the test-user and seed-client Secrets first. Keycloak uses
+`Recreate`, so applying the Deployment stops the old Pod before starting
+the new one. A missing Secret or key prevents the new Pod from starting;
+even with the Secrets in place, plan for a short sign-in outage.
 
 ```sh
 kubectl -n obsr-staging apply -f deploy/staging/keycloak.yaml
@@ -252,6 +262,7 @@ administrators in `master`.
 | `obsr-staging-webui` | Confidential Authorization Code + PKCE S256. Callback: `https://obsr-stag.jcsmt.com/ui-api/v1/auth/callback`. Post-logout: `https://obsr-stag.jcsmt.com/`. Audiences: `obsr-api`, `obsr-staging-introspection`. |
 | `obsr-staging-introspection` | Confidential token introspection; no login flows. |
 | `obsr-worker-staging-primary` | Client credentials with audience `obsr-dispatcher` and service account role `obsr-worker` in `roles`. |
+| `obsr-staging-seed` | Client credentials with audiences `obsr-api` and `obsr-staging-introspection`. Its service account belongs to `/obsr-admins` so it can import the repository and create the examples. No user login flows. |
 
 The Gateway exposes only the Staging realm and shared login resources.
 Manage Keycloak inside the Pod. Replace the example names and emails;
@@ -319,6 +330,61 @@ the intended test account and verify its groups against the list above
 password rotation; do not delete and recreate it, since OBSR binds the
 account to the Keycloak user ID.
 
+### Add the seed client to an existing realm
+
+Startup import does not change an existing realm. When upgrading, generate
+the `obsr-staging-seed-oidc` value with `openssl rand -hex 32` as in section
+1, provision the Secret, and roll out `keycloak.yaml`. Before enabling the
+new deployer, sign in to `kc` in the Keycloak Pod as above and check whether
+the seed client already exists:
+
+```bash
+kc get clients -r obsr-staging -q clientId=obsr-staging-seed --fields id,clientId
+```
+
+Only if it is absent, create it with tracing disabled. The secret enters
+`kcadm` through stdin, not as an argument.
+
+```bash
+set +x
+if [[ ${OBSR_SEED_SECRET:-} =~ ^[0-9a-f]{64}$ ]]; then
+  printf '{
+    "clientId": "obsr-staging-seed",
+    "protocol": "openid-connect",
+    "enabled": true,
+    "publicClient": false,
+    "secret": "%s",
+    "standardFlowEnabled": false,
+    "implicitFlowEnabled": false,
+    "directAccessGrantsEnabled": false,
+    "serviceAccountsEnabled": true,
+    "defaultClientScopes": ["basic", "profile", "obsr-token"],
+    "optionalClientScopes": []
+  }\n' "$OBSR_SEED_SECRET" | kc create clients -r obsr-staging -i -f -
+else
+  printf 'Missing or invalid bootstrap seed client secret.\n' >&2
+fi
+```
+
+Look up the client, service account and group IDs; the group path must
+be `/obsr-admins`. Substitute the IDs in the commands below:
+
+```bash
+kc get clients -r obsr-staging -q clientId=obsr-staging-seed --fields id,clientId
+kc get 'clients/<client-id>/service-account-user' -r obsr-staging --fields id,username
+kc get groups -r obsr-staging -q search=obsr-admins --fields id,name,path
+kc update 'users/<service-account-id>/groups/<obsr-admins-group-id>' -r obsr-staging -n
+kc get 'users/<service-account-id>/groups' -r obsr-staging --fields name,path
+```
+
+The migration hook pre-creates the local `admin` account for project
+ownership without granting privileges. It does not modify an existing
+local account. Check the Keycloak `admin` UUID before the first seeded
+release: `kc get users -r obsr-staging -q username=admin -q exact=true --fields id,username`.
+If the UUID differs from `5b0f2f0e-6f0b-4c0e-9d61-0a4f5b7c1e01`,
+sign in to OBSR as that user successfully before upgrading so the hook
+preserves the existing binding.
+
 ### Rotate test user passwords
 
 Update the matching keys in `obsr-keycloak-test-users` through the same
@@ -354,8 +420,11 @@ use `kc get clients -r obsr-staging -q clientId=CLIENT --fields id,clientId`
 to find the UUID. In a maintenance window run `kc create
 clients/UUID/client-secret -r obsr-staging > "$work/new-client-secret.json"`.
 Transfer the new value through the secret manager, not terminal output or
-CI logs. Update the matching Secret, restart the affected API Pods or
-external Worker, and verify login, introspection or Worker registration.
+CI logs. Update the matching Secret, restart affected API Pods or the
+external Worker if applicable, and verify the corresponding flow. For the
+seed client, suspend and drain the CronJob before rotating; a new Job reads
+the new Secret and should finish without importing anything on an
+initialized instance.
 Changing the realm ConfigMap or the Secret alone does not update existing
 Keycloak client state.
 
@@ -375,8 +444,11 @@ kubectl -n obsr-staging wait --for=condition=complete job/obsr-staging-bootstrap
 
 The release Job checks image availability, checks out the chart from the
 same commit and pins its images by tag and digest. Helm runs the database
-migration and signer key hooks. Preserve the PVCs and existing Secrets
-when retrying. Check workload readiness and Gateway `Accepted` and
+migration and signer key hooks. After Helm succeeds, the Job runs the seed
+script from that commit. A missing seed script, a missing Secret, or a seed
+error fails the Job without rolling back the successful Helm release. Fix
+the reported cause and retry with a new Job, preserving the PVCs and
+existing Secrets. Check workload readiness and Gateway `Accepted` and
 `ResolvedRefs` for HTTP and gRPC routes. Verify browser sign-in at
 `obsr-stag.jcsmt.com`, XML API at `api.obsr-stag.jcsmt.com`, and downloads
 under `download.obsr-stag.jcsmt.com/repositories/`. The `srcstore` and
@@ -424,6 +496,38 @@ have the release operator back up and recover the stale revision after
 checking which migrations ran. Do not blindly delete Helm release
 Secrets, uninstall, or roll back against an upgraded database. Fix the
 cause and advance to a compatible release.
+
+## Verify and maintain the Staging examples
+
+The seed fills `openSUSE:Leap:16.0/standard/x86_64` with the locked Leap
+16.0 RPM build root, creates `home:admin` and its signing key if missing,
+and imports `glibc`, `kernel` (`kernel-default`), `zlib`, `gawk`, and
+`hello`. Repeat Jobs preserve existing metadata, config revisions, signing
+keys, same-name RPMs (even at different versions), and packages with source
+history. If a run stops before a package's first revision is committed,
+the next run can finish the import. A deleted example will be recreated;
+refreshing the lock does not upgrade anything that is already installed.
+
+To refresh `base.lock` and `sources.lock`, run `bash
+deploy/staging/seed/refresh-lock.sh` from the repository root with Docker
+or set `CONTAINER_ENGINE=podman`. The helper checks openSUSE signatures
+and selects the combined dependency closure for the five recipes. Review
+the lock diffs before committing; the deployer uses their pinned checksums
+and does not resolve versions at night.
+
+The initial locks contain 211 binary RPMs (271 MB) and six source RPMs
+(238 MB). The first run downloads about 509 MB; the binary RPMs and their
+upload archive temporarily occupy about 542 MB, plus the Git checkout.
+Downloads, extraction and uploads use the disk-backed `2Gi` `/work`
+volume and stream data instead of buffering RPMs in memory. The Job keeps
+its `100m` CPU and `512Mi` memory limits and one-hour deadline, including
+Helm. Imports use the existing `35Gi` source and `60Gi` repository PVCs.
+
+After the first release Job, run one more Job while scheduling is
+suspended and verify its log reports no changes. Use `osc results
+home:admin -r standard -a x86_64` to check all five packages; none should
+report `unresolvable`. Running the builds and checking signatures also
+requires an online `x86_64` KVM Worker.
 
 ## Connect an external Worker
 

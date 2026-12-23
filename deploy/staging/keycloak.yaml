@@ -142,6 +142,19 @@ data:
           "optionalClientScopes": []
         },
         {
+          "clientId": "obsr-staging-seed",
+          "protocol": "openid-connect",
+          "enabled": true,
+          "publicClient": false,
+          "secret": "${OBSR_SEED_SECRET}",
+          "standardFlowEnabled": false,
+          "implicitFlowEnabled": false,
+          "directAccessGrantsEnabled": false,
+          "serviceAccountsEnabled": true,
+          "defaultClientScopes": ["basic", "profile", "obsr-token"],
+          "optionalClientScopes": []
+        },
+        {
           "clientId": "obsr-worker-staging-primary",
           "protocol": "openid-connect",
           "enabled": true,
@@ -181,6 +194,12 @@ data:
             { "type": "password", "value": "${OBSR_STAGING_ALICE_PASSWORD}", "temporary": false }
           ],
           "groups": ["/obsr-users"]
+        },
+        {
+          "username": "service-account-obsr-staging-seed",
+          "enabled": true,
+          "serviceAccountClientId": "obsr-staging-seed",
+          "groups": ["/obsr-admins"]
         },
         {
           "username": "service-account-obsr-worker-staging-primary",
@@ -283,6 +302,11 @@ spec:
               valueFrom:
                 secretKeyRef:
                   name: obsr-staging-worker-oidc
+                  key: client-secret
+            - name: OBSR_SEED_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: obsr-staging-seed-oidc
                   key: client-secret
             - name: OBSR_STAGING_ADMIN_PASSWORD
               valueFrom:

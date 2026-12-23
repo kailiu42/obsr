@@ -13,7 +13,8 @@ helm="$tools_dir/bin/helm"
 export HELM_PLUGINS="$tools_dir/plugins"
 
 "$tools_dir/bin/shellcheck" -x -P SCRIPTDIR "$chart_dir"/hack/*.sh \
-  "$chart_dir"/../../kind/*.sh "$chart_dir"/../../container/*.sh
+  "$chart_dir"/../../kind/*.sh "$chart_dir"/../../container/*.sh \
+  "$chart_dir"/../../staging/seed/*.sh
 keycloak="$chart_dir/../../kind/keycloak"
 realm="$keycloak/obsr-realm.json"
 realm_contract="$keycloak/realm-contract.jq"
@@ -368,6 +369,7 @@ for version in 1.33.0 1.34.0 1.37.0; do
     extract_config_map_file "$staging_dir/deployer-cronjob.yaml" obsr-staging-deployer deploy.sh > "$deploy_script"
     "$tools_dir/bin/shellcheck" -x -P SCRIPTDIR "$deploy_script"
     python3 "$chart_dir/tests/deployer_contract.py" "$deploy_script"
+    python3 "$chart_dir/tests/seed_contract.py"
   fi
 
   if [[ -n ${OBSR_ADMIN_BIN:-} ]]; then

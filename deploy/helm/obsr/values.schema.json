@@ -131,6 +131,20 @@
         "enabled": { "type": "boolean" },
         "image": { "$ref": "#/$defs/image" },
         "config": { "type": "object" },
+        "accounts": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["login", "issuer", "subject"],
+            "properties": {
+              "login": { "type": "string", "minLength": 1 },
+              "issuer": { "type": "string", "minLength": 1 },
+              "subject": { "type": "string", "minLength": 1 }
+            }
+          }
+        },
         "resources": { "type": "object" },
         "activeDeadlineSeconds": { "type": "integer", "minimum": 1 },
         "ttlSecondsAfterFinished": { "type": "integer", "minimum": 0, "maximum": 2147483647 }

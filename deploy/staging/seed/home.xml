@@ -1,0 +1,9 @@
+<project name="home:admin">
+  <title>Staging examples</title>
+  <description>Example packages built against openSUSE Leap 16.0.</description>
+  <person userid="admin" role="maintainer"/>
+  <repository name="standard">
+    <path project="openSUSE:Leap:16.0" repository="standard"/>
+    <arch>x86_64</arch>
+  </repository>
+</project>

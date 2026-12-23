@@ -1,0 +1,51 @@
+# Leap 16.0 x86_64 RPM build environment for the staging seed.
+Type: spec
+Repotype: rpm-md
+
+Preinstall: aaa_base filesystem attr bash bash-sh coreutils diffutils
+Preinstall: fillup glibc grep pam permissions rpm sed tar
+Preinstall: libbz2-1 libgcc_s1 libncurses6 libreadline8 libz1 libselinux1
+Preinstall: libgcrypt20 libgpg-error0 liblzma5 libcap2 libacl1 libattr1
+Preinstall: libpopt0 libelf1 libzstd1 libpcre2-8-0 libeconf0 liblua5_4-5
+VMinstall: util-linux libmount1 perl-base libblkid1 libuuid1 libsmartcols1 libcrypt1 kernel-obs-build
+
+Required: gcc gcc-c++ gcc-PIE make rpm-build
+Support: perl build-mkbaselibs compat-usrmerge-build brp-check-suse post-build-checks
+Support: gzip xz patch findutils gawk which
+
+FileProvides: /bin/sh bash-sh bash-legacybin busybox-sh dash-sh zsh-sh
+FileProvides: /bin/bash bash bash-legacybin
+FileProvides: /usr/bin/awk gawk busybox-gawk
+FileProvides: /usr/bin/pkg-config pkgconf-pkg-config
+FileProvides: /usr/bin/tack tack
+FileProvides: /usr/bin/tput ncurses-utils
+Prefer: bash-sh gawk coreutils gzip kmod openssl-3 python313-base lua54
+Prefer: -bash-legacybin -busybox-sh -coreutils-single -zstd-gzip
+Prefer: libasan8 libatomic1 libgomp1 libhwasan0 libitm1 liblsan0 libstdc++6 libtsan2 libubsan1
+Prefer: zlib-devel p11-kit-nss-trust
+Prefer: -sdbootutil-rpm-scriptlets
+
+%define suse_version 1600
+%define sle_version 0
+%define gcc_version 13
+%define is_opensuse 1
+%define is_backports 1
+%define opensuse_bs 1
+%define do_profiling 1
+%define want_reproducible_builds 1
+
+Macros:
+%suse_version 1600
+%sle_version 0
+%gcc_version 13
+%is_opensuse 1
+%is_backports 1
+%opensuse_bs 1
+%distribution openSUSE Leap 16.0
+%do_profiling 1
+%want_reproducible_builds 1
+%set_mtime_to_source_date_epoch Y
+%build_mtime_policy clamp_to_buildtime
+%use_source_date_epoch_as_buildtime Y
+%_buildhost reproducible
+:Macros

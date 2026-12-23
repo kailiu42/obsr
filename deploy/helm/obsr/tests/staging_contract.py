@@ -22,10 +22,14 @@ DEPLOYER = "obsr-staging-deployer"
 WEB_CLIENT = "obsr-staging-webui"
 INTROSPECTION_CLIENT = "obsr-staging-introspection"
 WORKER_CLIENT = "obsr-worker-staging-primary"
+SEED_CLIENT = "obsr-staging-seed"
+SEED_SECRET = "obsr-staging-seed-oidc"
+SEED_ACCOUNT = f"service-account-{SEED_CLIENT}"
 CLIENT_SECRET_ENVS = {
     WEB_CLIENT: "OBSR_WEBUI_SECRET",
     INTROSPECTION_CLIENT: "OBSR_INTROSPECTION_SECRET",
     WORKER_CLIENT: "OBSR_WORKER_SECRET",
+    SEED_CLIENT: "OBSR_SEED_SECRET",
 }
 WORKER_ACCOUNT = f"service-account-{WORKER_CLIENT}"
 TEST_USERS = {
@@ -39,6 +43,7 @@ KEYCLOAK_SECRET_REFS = {
     CLIENT_SECRET_ENVS[WEB_CLIENT]: ("obsr-oidc", "client-secret"),
     CLIENT_SECRET_ENVS[INTROSPECTION_CLIENT]: ("obsr-oidc-introspection", "client-secret"),
     CLIENT_SECRET_ENVS[WORKER_CLIENT]: ("obsr-staging-worker-oidc", "client-secret"),
+    CLIENT_SECRET_ENVS[SEED_CLIENT]: (SEED_SECRET, "client-secret"),
     **{env: ("obsr-keycloak-test-users", f"{user}-password") for user, (_, _, env) in TEST_USERS.items()},
 }
 GIB = 1024**3
@@ -446,7 +451,7 @@ def check_realm(realm):
     entries = realm.get("clients", [])
     clients = {client["clientId"]: client for client in entries}
     require(len(entries) == len(clients) and clients.keys() == CLIENT_SECRET_ENVS.keys(),
-            "Keycloak realm: expected exactly the three Staging clients")
+            "Keycloak realm: expected exactly the four Staging clients")
     for client_id, client in clients.items():
         placeholder = "${" + CLIENT_SECRET_ENVS[client_id] + "}"
         require(client.get("secret") == placeholder,
@@ -456,7 +461,7 @@ def check_realm(realm):
                 client.get("clientAuthenticatorType", "client-secret") == "client-secret",
                 f"Keycloak realm: {client_id} must be an enabled confidential OIDC client")
         require(client.get("standardFlowEnabled") is (client_id == WEB_CLIENT) and
-                client.get("serviceAccountsEnabled", False) is (client_id == WORKER_CLIENT) and
+                client.get("serviceAccountsEnabled", False) is (client_id in {WORKER_CLIENT, SEED_CLIENT}) and
                 not client.get("directAccessGrantsEnabled") and not client.get("implicitFlowEnabled") and
                 all(client.get("attributes", {}).get(grant, "false") == "false" for grant in (
                     "oauth2.device.authorization.grant.enabled", "oidc.ciba.grant.enabled")),
@@ -464,8 +469,8 @@ def check_realm(realm):
 
     entries = realm.get("users", [])
     users = {user["username"]: user for user in entries}
-    require(len(entries) == len(users) and users.keys() == {WORKER_ACCOUNT, *TEST_USERS},
-            "Keycloak realm: expected only the Worker service account, admin and alice")
+    require(len(entries) == len(users) and users.keys() == {WORKER_ACCOUNT, SEED_ACCOUNT, *TEST_USERS},
+            "Keycloak realm: expected only the Worker and seed service accounts, admin and alice")
     for username, (user_id, group, env) in TEST_USERS.items():
         user = users[username]
         require(user.get("id") == user_id and user.get("enabled") is True and user.get("emailVerified") is True and
@@ -502,6 +507,17 @@ def check_realm(realm):
             attributes.get("post.logout.redirect.uris") == f"https://{DOMAIN}/",
             "Keycloak realm: unexpected webui callback or logout URI")
 
+    seed = clients[SEED_CLIENT]
+    require(seed.get("defaultClientScopes") == ["basic", "profile", "obsr-token"] and
+            seed.get("optionalClientScopes") == [], "Keycloak realm: unexpected seed client scopes")
+    require(not seed.get("redirectUris") and not seed.get("webOrigins"),
+            "Keycloak realm: seed client must not have web origins or callback URLs")
+    account = users[SEED_ACCOUNT]
+    require(account.get("enabled") is True and account.get("serviceAccountClientId") == SEED_CLIENT and
+            account.get("groups") == ["/obsr-admins"] and
+            not {"realmRoles", "clientRoles", "requiredActions"}.intersection(account),
+            "Keycloak realm: seed service account must belong only to /obsr-admins with no explicit roles")
+
     scopes = {scope["name"]: scope for scope in realm.get("clientScopes", [])}
 
     def access_mappers(client_id, mapper_type):
@@ -514,12 +530,17 @@ def check_realm(realm):
                     yield config
 
     for client_id, expected in ((WEB_CLIENT, {"obsr-api", INTROSPECTION_CLIENT}),
+                                (SEED_CLIENT, {"obsr-api", INTROSPECTION_CLIENT}),
                                 (WORKER_CLIENT, {"obsr-dispatcher"})):
         audiences = {mapper[field] for mapper in access_mappers(client_id, "oidc-audience-mapper")
                      for field in ("included.custom.audience", "included.client.audience") if mapper.get(field)}
         require(audiences == expected,
                 f"Keycloak realm: {client_id} access-token audiences must be {sorted(expected)}")
 
+    require(any(config.get("claim.name") == "groups" and config.get("full.path") == "false" and
+                config.get("introspection.token.claim") == "true"
+                for config in access_mappers(SEED_CLIENT, "oidc-group-membership-mapper")),
+            "Keycloak realm: seed must expose group names in access tokens and introspection")
     require(any(config.get("claim.name") == "roles" and config.get("multivalued") == "true"
                 for config in access_mappers(WORKER_CLIENT, "oidc-usermodel-realm-role-mapper")),
             "Keycloak realm: worker access token must map realm roles into the roles claim")
@@ -640,6 +661,26 @@ def check_keycloak(documents, deployment):
     check_realm(realm)
 
 
+def check_migration_accounts(chart):
+    job = find_object(chart, "Job", f"{RELEASE}-migrate")
+    pod = pod_template(job)["spec"]
+    init = pod.get("initContainers", [])
+    require(len(init) == 1 and len(pod["containers"]) == 1,
+            "migrate: expected one migration init container before account provisioning")
+    migrate, = init
+    provision, = pod["containers"]
+    require(migrate.get("name") == "migrate" and migrate.get("command") == ["obsr-admin"] and
+            migrate.get("args") == ["migrate", "--config", "/etc/obsr/admin.yaml"],
+            "migrate: init container must apply database migrations")
+    require(provision.get("name") == "ensure-accounts" and provision.get("command") == ["/bin/sh", "-ec"] and
+            provision.get("args", [])[1:] ==
+            ["ensure-accounts", "admin", f"https://{SSO}/realms/{NAMESPACE}", TEST_USERS["admin"][0]],
+            "migrate: must provision admin with the Staging Keycloak issuer and fixed subject")
+    for field in ("image", "resources", "volumeMounts"):
+        require(provision.get(field) == migrate.get(field),
+                f"migrate: provisioning must share the migration {field}")
+
+
 def check_deployer(documents):
     require(Counter(doc["kind"] for doc in documents) == {"CronJob": 1, "ConfigMap": 1},
             "deployer: expected only the CronJob and script ConfigMap")
@@ -682,6 +723,14 @@ def check_deployer(documents):
     for directory in (env["HOME"], work_dir):
         require("emptyDir" in mounted_volume(pod, container, directory, read_only=False),
                 "deployer: HOME and working directory must use emptyDir")
+    work = mounted_volume(pod, container, work_dir, read_only=False)["emptyDir"]
+    require(quantity(work.get("sizeLimit", ""), "deployer work sizeLimit") == 2 * GIB,
+            "deployer: work volume must be limited to 2Gi")
+    seed_secret = mounted_volume(pod, container, "/etc/obsr-seed-oidc", read_only=True).get("secret", {})
+    require(seed_secret == {
+        "secretName": SEED_SECRET, "defaultMode": 0o440, "optional": True,
+        "items": [{"key": "client-secret", "path": "client-secret"}],
+    }, f"deployer: must project only the optional {SEED_SECRET}/client-secret as a read-only file")
 
 
 def database_config(chart, pod, container, workload):
@@ -800,6 +849,7 @@ def check_bundle(chart, databases, keycloak, deployer):
         require(used <= ceiling, f"quota exceeded: {scope}.{resource} = {used} > {ceiling}")
     require(storage <= 150 * GIB, f"quota exceeded: requests.storage = {storage / GIB:g}Gi > 150Gi")
     check_keycloak(keycloak, keycloak_deployment)
+    check_migration_accounts(chart)
     check_deployer(deployer)
     connections = check_database_connections(chart, databases[0], keycloak_deployment)
     return compute, storage, connections
@@ -893,7 +943,7 @@ def check_negative_cases(chart, databases, keycloak, deployer):
         index = next(i for i, env in enumerate(container["env"]) if env["name"] == variable)
         container["env"][index] = {"name": variable, "value": "example-plaintext"}
 
-    for variable in ("KC_BOOTSTRAP_ADMIN_PASSWORD", "OBSR_STAGING_ALICE_PASSWORD"):
+    for variable in ("KC_BOOTSTRAP_ADMIN_PASSWORD", "OBSR_STAGING_ALICE_PASSWORD", CLIENT_SECRET_ENVS[SEED_CLIENT]):
         secret, key = KEYCLOAK_SECRET_REFS[variable]
         keycloak_case("Deployment", lambda doc: inline_password(doc, variable),
                       f"{variable} must reference Secret {secret}/{key}")
@@ -904,9 +954,9 @@ def check_negative_cases(chart, databases, keycloak, deployer):
         mutate(realm)
         doc["data"][key] = json.dumps(realm)
 
-    def inline_client_secret(realm):
-        web = next(client for client in realm["clients"] if client["clientId"] == WEB_CLIENT)
-        web["secret"] = "example-plaintext"
+    def inline_client_secret(realm, client_id):
+        client = next(client for client in realm["clients"] if client["clientId"] == client_id)
+        client["secret"] = "example-plaintext"
 
     def remove_introspection_audience(realm):
         for source in (*realm["clientScopes"], *realm["clients"]):
@@ -916,7 +966,9 @@ def check_negative_cases(chart, databases, keycloak, deployer):
                     if config.get(field) == INTROSPECTION_CLIENT:
                         del config[field]
 
-    keycloak_case("ConfigMap", lambda doc: mutate_realm(doc, inline_client_secret), "not plaintext")
+    for client_id in (WEB_CLIENT, SEED_CLIENT):
+        keycloak_case("ConfigMap", lambda doc: mutate_realm(doc, lambda realm: inline_client_secret(realm, client_id)),
+                      "not plaintext")
     keycloak_case("ConfigMap", lambda doc: mutate_realm(doc, remove_introspection_audience),
                   f"{WEB_CLIENT} access-token audiences")
 
@@ -931,8 +983,15 @@ def check_negative_cases(chart, databases, keycloak, deployer):
                    "alice password must use ${OBSR_STAGING_ALICE_PASSWORD}")
     realm_case(lambda realm: alice(realm).update(groups=["/obsr-admins"]),
                "alice must belong only to /obsr-users")
+    realm_case(lambda realm: next(user for user in realm["users"] if user["username"] == SEED_ACCOUNT)
+               .update(groups=["/obsr-users"]), "seed service account must belong only to /obsr-admins")
     realm_case(lambda realm: realm["users"].append({"username": "unexpected"}),
-               "expected only the Worker service account, admin and alice")
+               "expected only the Worker and seed service accounts, admin and alice")
+
+    wrong_subject = deepcopy(chart)
+    job = find_object(wrong_subject, "Job", f"{RELEASE}-migrate")
+    pod_template(job)["spec"]["containers"][0]["args"][-1] = "wrong-subject"
+    expect_rejection((wrong_subject, databases, keycloak, deployer), "fixed subject")
 
     changed = deepcopy(deployer)
     cronjob = find_object(changed, "CronJob", DEPLOYER)
@@ -940,6 +999,10 @@ def check_negative_cases(chart, databases, keycloak, deployer):
     expect_rejection((chart, databases, keycloak, changed), "concurrencyPolicy must be Forbid")
     cronjob["spec"]["concurrencyPolicy"] = "Forbid"
     pod = pod_template(cronjob)["spec"]
+    seed_secret = next(volume["secret"] for volume in pod["volumes"] if volume["name"] == "seed-oidc")
+    seed_secret["optional"] = False
+    expect_rejection((chart, databases, keycloak, changed), "must project only the optional")
+    seed_secret["optional"] = True
     pod["volumes"].append({"name": "contract-wrong-token", "emptyDir": {}})
     pod["containers"][0]["volumeMounts"].append({
         "name": "contract-wrong-token", "mountPath": "/var/run/secrets/kubernetes.io/serviceaccount",
