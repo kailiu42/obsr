@@ -169,21 +169,25 @@ impl LayerSync {
     }
 
     async fn next(&self, slots: u32, idle: bool) -> Result<Vec<ScmClaim>> {
-        if idle {
-            self.sandbox.reap_orphans().await?;
-            self.sandbox.verify_isolation().await?;
-        }
-        time::timeout(QUEUE_TIMEOUT, async {
-            self.queue
-                .requeue_expired(&self.policy, SWEEP_BATCH)
-                .await?;
-            self.queue
-                .enqueue_due(self.poll_interval, SWEEP_BATCH)
-                .await?;
-            self.storage.claim_scm(&self.queue, slots).await
-        })
-        .await?
-        .context("claim SCM synchronization")
+        admit_batch(
+            idle,
+            async { Ok(self.sandbox.reap_orphans().await?) },
+            async { Ok(self.sandbox.verify_isolation().await?) },
+            async {
+                time::timeout(QUEUE_TIMEOUT, async {
+                    self.queue
+                        .requeue_expired(&self.policy, SWEEP_BATCH)
+                        .await?;
+                    self.queue
+                        .enqueue_due(self.poll_interval, SWEEP_BATCH)
+                        .await?;
+                    self.storage.claim_scm(&self.queue, slots).await
+                })
+                .await?
+                .context("claim SCM synchronization")
+            },
+        )
+        .await
     }
 
     async fn handle(&self, claim: &ScmClaim, stop: &CancellationToken) {
@@ -546,6 +550,21 @@ impl LayerSync {
     }
 }
 
+async fn admit_batch<T>(
+    idle: bool,
+    reap: impl Future<Output = Result<()>>,
+    verify: impl Future<Output = Result<()>>,
+    claim: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    if idle {
+        reap.await?;
+    }
+    // Admission depends on current cluster policy, even when refilling a
+    // partially occupied batch. Verification does not touch running Jobs.
+    verify.await?;
+    claim.await
+}
+
 fn permits_public<'a>(
     url: &ScmUrl,
     deployed: &[Url],
@@ -602,6 +621,70 @@ async fn while_live<T>(attempt: &CancellationToken, work: impl Future<Output = T
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn refill_waits_for_isolation_recovery_without_reaping_running_jobs() {
+        use std::cell::{Cell, RefCell};
+        use std::collections::VecDeque;
+
+        let queued = RefCell::new(VecDeque::from([1, 2, 3]));
+        let isolated = Cell::new(true);
+        let running = CancellationToken::new();
+        let mut attempts = JoinSet::new();
+        let claim_batch = |slots: usize, idle| {
+            let (running, queued) = (&running, &queued);
+            admit_batch(
+                idle,
+                async move {
+                    if !idle {
+                        running.cancel();
+                    }
+                    Ok(())
+                },
+                async {
+                    ensure!(isolated.get(), "sandbox isolation unavailable");
+                    Ok(())
+                },
+                async move {
+                    let mut queued = queued.borrow_mut();
+                    let count = slots.min(queued.len());
+                    Ok(queued.drain(..count).collect::<Vec<_>>())
+                },
+            )
+        };
+
+        let first = claim_batch(2_usize, attempts.is_empty())
+            .await
+            .expect("initial admission");
+        let (finished, finish) = tokio::sync::oneshot::channel();
+        let stop = running.clone();
+        let mut first = first.into_iter();
+        let job = first.next().expect("first running job");
+        attempts.spawn(async move {
+            stop.cancelled().await;
+            job
+        });
+        let job = first.next().expect("second running job");
+        attempts.spawn(async move {
+            finish.await.expect("finish signal");
+            job
+        });
+
+        isolated.set(false);
+        finished.send(()).expect("release one slot");
+        assert_eq!(attempts.join_next().await.unwrap().unwrap(), 2);
+        let refill = || claim_batch(2 - attempts.len(), attempts.is_empty());
+        assert!(refill().await.is_err());
+        assert_eq!(queued.borrow().front(), Some(&3), "no new Job was claimed");
+        assert!(!running.is_cancelled(), "in-flight Job was not reaped");
+
+        isolated.set(true);
+        assert_eq!(refill().await.expect("isolation restored"), [3]);
+        assert!(queued.borrow().is_empty());
+        assert!(!running.is_cancelled());
+        running.cancel();
+        assert_eq!(attempts.join_next().await.unwrap().unwrap(), 1);
+    }
 
     #[test]
     fn public_egress_is_an_exact_union_of_deployment_and_current_database_origins() {
