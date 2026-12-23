@@ -156,6 +156,29 @@ pub(crate) struct Build {
     pub(crate) kill_grace: Duration,
     #[serde(default)]
     pub(crate) vm: Vm,
+    /// Opt in to one hardware-validated native RPM bundle. Omit to use legacy only.
+    pub(crate) native_kvm: Option<NativeKvm>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NativeKvm {
+    /// Absolute path to the active signed bundle in the pool's local cache.
+    pub(crate) bundle: PathBuf,
+    /// Trusted Ed25519 public key, as 64 hexadecimal digits.
+    pub(crate) public_key: String,
+    /// SHA-256 of the exact manifest verified for this CPU/firmware combination.
+    pub(crate) verified_manifest_sha256: String,
+    /// Aggregate physical allowance for source staging and the immutable object disk (MiB).
+    pub(crate) input_mib: u32,
+    /// Host staging limit for all returned package files (MiB).
+    pub(crate) output_mib: u32,
+    /// Filesystem and metadata reservation for the native path (MiB).
+    pub(crate) filesystem_mib: u32,
+    /// Guest system reservation included in `build.vm.overhead` (MiB).
+    pub(crate) guest_reserved_mib: u32,
+    /// Maximum number of returned files for one build.
+    pub(crate) max_output_files: u32,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -331,6 +354,14 @@ impl WorkerConfig {
                         .any(|ch| ch.is_whitespace() || ch.is_control())),
             "worker.capabilities must not contain empty labels, whitespace or control characters"
         );
+        ensure!(
+            !self
+                .worker
+                .capabilities
+                .iter()
+                .any(|label| label == crate::executor::native::CAPABILITY),
+            "worker.capabilities must not override the probed native KVM capability"
+        );
         if let Some(capacity) = &self.capacity {
             ensure!(
                 capacity.cpu_millis != Some(0),
@@ -402,6 +433,30 @@ impl WorkerConfig {
                         .all(|ch| ch.is_ascii_alphanumeric() || ch == b'_' || ch == b'-'),
                 "build.vm.filesystem must be a filesystem name"
             );
+        }
+        if let Some(native) = &self.build.native_kvm {
+            ensure!(
+                self.build.vm_type == VmType::Kvm && native.bundle.is_absolute(),
+                "build.native_kvm requires KVM and an absolute bundle directory"
+            );
+            ensure!(
+                native.input_mib > 0
+                    && native.output_mib > 0
+                    && native.filesystem_mib > 1
+                    && native.guest_reserved_mib > 0
+                    && native.guest_reserved_mib < self.build.vm.overhead
+                    && native.max_output_files > 0,
+                "invalid build.native_kvm storage, memory or file budget"
+            );
+            for (field, text) in [
+                ("public_key", &native.public_key),
+                ("verified_manifest_sha256", &native.verified_manifest_sha256),
+            ] {
+                ensure!(
+                    native_digest(text).is_some(),
+                    "build.native_kvm.{field} must be 64 hexadecimal digits"
+                );
+            }
         }
 
         let gateway_path = validate_https("gateway.url", &self.gateway.url)?;
@@ -482,6 +537,12 @@ impl WorkerConfig {
         }
         builder.build().context("configuring storage TLS")
     }
+}
+
+pub(crate) fn native_digest(text: &str) -> Option<[u8; 32]> {
+    let mut bytes = [0; 32];
+    hex::decode_to_slice(text, &mut bytes).ok()?;
+    Some(bytes)
 }
 
 impl Worker {

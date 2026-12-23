@@ -12,11 +12,11 @@ use obsr_proto::{
 };
 use tokio::{
     sync::{mpsc, watch},
-    time::timeout,
+    time::{Instant, timeout},
 };
 use tonic::{Code, Request, Response, Status};
 
-use crate::{Runtime, gateway};
+use crate::{Runtime, gateway, resources::Execution};
 
 pub(crate) const OWNER: &str = ".obsr-slot";
 
@@ -52,6 +52,13 @@ impl Handle {
 pub(crate) struct LeaseConnection {
     pub id: u64,
     pub revision: u32,
+    pub deadline: Instant,
+}
+
+pub(crate) struct Launch {
+    pub(super) execution: Execution,
+    pub(super) revision: u32,
+    pub(super) deadline: Instant,
 }
 
 pub(crate) fn spawn(
@@ -59,13 +66,14 @@ pub(crate) fn spawn(
     slot: u32,
     assign: AssignJob,
     cap: CapabilityToken,
-    revision: u32,
+    launch: Launch,
     events: mpsc::UnboundedSender<Event>,
 ) -> Handle {
     let (cap, cap_rx) = watch::channel(cap);
     let (lease, lease_rx) = watch::channel(Some(LeaseConnection {
         id: assign.lease_id,
-        revision,
+        revision: launch.revision,
+        deadline: launch.deadline,
     }));
     let (cancel, cancel_rx) = watch::channel(CancelMode::Unspecified);
     let (sysrq, sysrq_rx) = mpsc::channel(8);
@@ -74,6 +82,8 @@ pub(crate) fn spawn(
         attempt: assign.attempt,
         slot,
         grant: assign.grant,
+        execution: launch.execution,
+        generation: assign.lease_id,
         root: runtime.config.build.root_dir.join(slot.to_string()),
         runtime,
         cap: cap_rx,
@@ -120,6 +130,8 @@ pub(crate) struct Job {
     pub attempt: u32,
     slot: u32,
     grant: Option<ResourceGrant>,
+    execution: Execution,
+    generation: u64,
     pub root: PathBuf,
     pub runtime: Arc<Runtime>,
     pub cap: watch::Receiver<CapabilityToken>,
@@ -168,6 +180,9 @@ impl Job {
         let (connection, req) = {
             let lease = self.lease.borrow();
             let connection = lease.ok_or(Failure::Retry)?;
+            if Instant::now() >= connection.deadline {
+                return Err(Failure::Fenced);
+            }
             let request = gateway::job_request(body(connection)?, &self.cap.borrow())
                 .map_err(|_| Failure::Fenced)?;
             (connection, request)

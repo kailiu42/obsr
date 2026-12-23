@@ -1,6 +1,7 @@
 use std::{collections::BTreeMap, time::Duration};
 
 use obsr_model::xml::{self, BuildInfo};
+use obsr_proto::builder::v1::{BuildLane, ServerIdentity};
 use obsr_proto::worker::v1::{CancelMode, CommitResultStatus, JobOutcome, ResolveInputsRequest};
 use tokio::{
     fs,
@@ -14,9 +15,11 @@ use super::{
 };
 use crate::{
     executor::{
-        self, BuildAttempt, BuildClock, BuildPlan, BuildResult, Executor, ObsBuildExecutor,
+        self, BuildAttempt, BuildClock, BuildPlan, BuildResult, Executor, ObsBuildExecutor, native,
     },
-    inputs, logs, upload,
+    inputs, logs,
+    resources::Execution,
+    upload,
 };
 
 const RETRY: Duration = Duration::from_millis(250);
@@ -153,6 +156,27 @@ impl Job {
             Some(Err(Failure::Fenced)) => return Err(Superseded),
             Some(Ok(inputs)) => inputs,
         };
+        if self.execution == Execution::NativeKvm {
+            return Ok(native::execute(
+                native::Attempt {
+                    runtime: self.runtime.clone(),
+                    root: self.root.clone(),
+                    info,
+                    inputs,
+                    identity: ServerIdentity {
+                        job_id: self.id,
+                        attempt: self.attempt,
+                        lease_generation: self.generation,
+                        lane: BuildLane::Primary as i32,
+                    },
+                    grant: self.grant,
+                    slot: self.slot,
+                    clock,
+                },
+                self.cancel.clone(),
+            )
+            .await);
+        }
         Ok(
             match ObsBuildExecutor
                 .execute(
@@ -204,10 +228,29 @@ impl Job {
             }
         };
         let mut renewed = false;
+        let native_cap = if self.execution == Execution::NativeKvm {
+            self.runtime
+                .config
+                .build
+                .native_kvm
+                .as_ref()
+                .map(native::input_stage_cap)
+        } else {
+            None
+        };
         loop {
             self.connected().await?;
             let previous = self.cap.borrow().clone();
-            match inputs::prepare(&self.runtime, &self.root, plan, &resolved, &self.cap).await {
+            match inputs::prepare(
+                &self.runtime,
+                &self.root,
+                plan,
+                &resolved,
+                &self.cap,
+                native_cap,
+            )
+            .await
+            {
                 Ok(inputs) => return Ok(inputs),
                 Err(err) if err.unauthorized() && !renewed => {
                     self.refreshed(&previous).await?;

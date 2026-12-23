@@ -609,4 +609,31 @@ proptest! {
         };
         prop_assert_eq!(session.outcome(), Some(winner));
     }
+
+    #[test]
+    fn disconnect_cancel_and_success_preserve_the_first_terminal_decision(
+        actions in proptest::collection::vec(0u8..4, 1..16),
+        verified in any::<bool>(),
+    ) {
+        let mut session = SessionState::default();
+        session.start([1; 32]).unwrap();
+        if verified {
+            session.verified().unwrap();
+        }
+        let expected = actions.iter().find_map(|action| match action {
+            0 => Some(v1::Outcome::InfrastructureFailure),
+            1 | 2 => Some(v1::Outcome::Canceled),
+            3 if verified => Some(v1::Outcome::Success),
+            _ => None,
+        });
+        for action in actions {
+            match action {
+                0 => { session.disconnect(); }
+                1 => { session.cancel(v1::StopReason::Canceled); }
+                2 => { session.cancel(v1::StopReason::LeaseExpired); }
+                _ => { let _ = session.finish(v1::Outcome::Success); }
+            }
+        }
+        prop_assert_eq!(session.outcome(), expected);
+    }
 }

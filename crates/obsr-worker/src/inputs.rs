@@ -82,9 +82,28 @@ pub(crate) async fn prepare(
     plan: &BuildPlan<'_>,
     resolved: &ResolveInputsResponse,
     cap: &watch::Receiver<CapabilityToken>,
+    native_input_cap: Option<u64>,
 ) -> Result<PreparedInputs, InputError> {
     let sources = Source::check_manifest(plan, &resolved.sources)?;
     let binaries = binaries(plan, resolved)?;
+    if let Some(limit) = native_input_cap {
+        // Cache materialization can copy across filesystems or retain an unlinked
+        // cache inode. Charge the full staged size before downloading anything.
+        let size = resolved
+            .sources
+            .iter()
+            .map(|input| input.size)
+            .chain(resolved.binaries.iter().map(|input| input.size))
+            .try_fold(0_u64, |total, bytes| {
+                // Include block rounding and per-input staging metadata.
+                total.checked_add(bytes.checked_next_multiple_of(4096)?.checked_add(4096)?)
+            });
+        if size.is_none_or(|size| size > limit) {
+            return Err(InputError::Manifest(
+                "native input staging exceeds its budget",
+            ));
+        }
+    }
     let root = if root.is_absolute() {
         Cow::Borrowed(root)
     } else {
@@ -98,32 +117,53 @@ pub(crate) async fn prepare(
     fs::create_dir(&staged_sources)?;
     fs::create_dir(&staged_packages)?;
 
+    let mut inputs = PreparedInputs {
+        packages: BTreeMap::new(),
+        dependencies: Vec::with_capacity(binaries.len()),
+        sources: Vec::new(),
+        package_pins: BTreeMap::new(),
+    };
     for source in sources {
         let path = staged_sources.join(&source.record.name);
         let outcome = runtime.plane.download(&source.input, cap, &path).await?;
         metrics::counter!("obsr_worker_download_bytes_total").increment(outcome.size);
         verify_source(path, &source.record.md5).await?;
+        if native_input_cap.is_some() {
+            inputs.sources.push(PreparedSource {
+                name: source.record.name.clone(),
+                md5: source.record.md5.clone(),
+                path: root.join(SOURCES).join(&source.record.name),
+                size: outcome.size,
+                sha256: outcome.sha256,
+            });
+        }
     }
 
     let packages = root.join(PACKAGES);
-    let mut inputs = PreparedInputs {
-        packages: BTreeMap::new(),
-        dependencies: Vec::with_capacity(binaries.len()),
-    };
     for (index, binary) in binaries {
-        let ResolvedBinary { file, dependency } = binary;
+        let ResolvedBinary {
+            file,
+            mut dependency,
+            record,
+        } = binary;
         // Different dependencies can have the same package basename. Preserve
         // the basename and its format suffix without letting one replace the other.
-        let index = index.to_string();
-        let staged = staged_packages.join(&index);
+        let index_path = index.to_string();
+        let staged = staged_packages.join(&index_path);
         fs::create_dir(&staged)?;
         runtime
             .cache
             .materialize(&runtime.plane, cap, &file, &staged.join(file.filename()))
             .await?;
+        if native_input_cap.is_some() {
+            dependency.srcmd5 = plan.info.build_dependencies[index].srcmd5.clone();
+            inputs
+                .package_pins
+                .insert(file.name().to_owned(), (record.size, record.sha256.clone()));
+        }
         inputs.packages.insert(
             file.name().to_owned(),
-            packages.join(index).join(file.filename()),
+            packages.join(index_path).join(file.filename()),
         );
         inputs.dependencies.push(dependency);
     }
@@ -137,6 +177,16 @@ pub(crate) async fn prepare(
 pub(crate) struct PreparedInputs {
     pub(crate) packages: BTreeMap<String, PathBuf>,
     pub(crate) dependencies: Vec<BuildDependency>,
+    pub(crate) sources: Vec<PreparedSource>,
+    pub(crate) package_pins: BTreeMap<String, (u64, String)>,
+}
+
+pub(crate) struct PreparedSource {
+    pub(crate) name: String,
+    pub(crate) path: PathBuf,
+    pub(crate) md5: String,
+    pub(crate) size: u64,
+    pub(crate) sha256: String,
 }
 
 /// Gives archives that obs-build exposes their own inodes before it can link them into the build.
@@ -244,6 +294,7 @@ impl<'a> Source<'a> {
 struct ResolvedBinary<'a> {
     file: BinaryFile<'a>,
     dependency: BuildDependency,
+    record: &'a BinaryInput,
 }
 
 fn binaries<'a>(
@@ -302,6 +353,7 @@ fn binaries<'a>(
             ResolvedBinary {
                 file: BinaryFile::try_from(binary)?,
                 dependency: dependency_provenance(dep, binary)?,
+                record: binary,
             },
         ));
     }

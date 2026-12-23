@@ -120,8 +120,8 @@ pub(crate) struct BuildPlan<'a> {
     pub(crate) info: &'a BuildInfo,
     pub(crate) name: &'a str,
     pub(crate) dependencies: RecipeType,
-    kind: RecipeType,
-    config: BuildConfig,
+    pub(super) kind: RecipeType,
+    pub(super) config: BuildConfig,
 }
 
 impl<'a> BuildPlan<'a> {
@@ -449,7 +449,7 @@ fn render<'a>(
     })
 }
 
-fn effective_engine(kind: RecipeType, config: &BuildConfig) -> Option<&[u8]> {
+pub(super) fn effective_engine(kind: RecipeType, config: &BuildConfig) -> Option<&[u8]> {
     let flag: &[u8] = match kind {
         RecipeType::Spec => b"buildengine.spec",
         RecipeType::Dsc => b"buildengine.dsc",

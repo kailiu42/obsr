@@ -5,4 +5,6 @@
 pub mod core;
 pub mod driver;
 #[cfg(target_os = "linux")]
+pub mod kvm;
+#[cfg(target_os = "linux")]
 pub mod runtime;

@@ -3,7 +3,7 @@
 use std::{fs, io, os::unix::fs::MetadataExt, path::Path};
 
 use anyhow::{Context, Result, anyhow, ensure};
-use obsr_proto::worker::v1::{RejectReason, ResourceGrant, ResourceVector};
+use obsr_proto::worker::v1::{AssignJob, RejectReason, ResourceGrant, ResourceVector};
 use rustix::fs::statvfs;
 use rustix::thread::{self, CpuSet};
 
@@ -12,12 +12,25 @@ use crate::{cgroup, config::WorkerConfig, executor::VmType, hostinfo};
 pub(crate) const MIB: u64 = 1024 * 1024;
 const SUPERVISOR_MEMORY: u64 = 1024 * MIB;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Execution {
+    Legacy,
+    NativeKvm,
+}
+
 pub(crate) struct Resources {
     capacity: ResourceVector,
     overhead: ResourceVector,
     static_charge: ResourceVector,
+    native: Option<NativeCharge>,
     vm: VmType,
     delegated: bool,
+}
+
+struct NativeCharge {
+    architecture: String,
+    disk_overhead: u64,
+    static_charge: ResourceVector,
 }
 
 impl Resources {
@@ -84,10 +97,30 @@ impl Resources {
             static_charge.memory_bytes = u64::from(build.vm.memory) * MIB + overhead.memory_bytes;
             static_charge.disk_bytes = u64::from(build.vm.disk) * MIB + overhead.disk_bytes;
         }
+        let native = build.native_kvm.as_ref().map(|profile| {
+            let disk_overhead = (u64::from(profile.input_mib)
+                + u64::from(profile.output_mib)
+                + u64::from(profile.filesystem_mib))
+                * MIB;
+            NativeCharge {
+                architecture: config.worker.hostarch.clone(),
+                disk_overhead,
+                static_charge: ResourceVector {
+                    disk_bytes: u64::from(build.vm.disk) * MIB + disk_overhead,
+                    ..static_charge
+                },
+            }
+        });
         let slots = u128::from(config.worker.slots);
+        let worst_disk = native.as_ref().map_or(static_charge.disk_bytes, |native| {
+            native
+                .static_charge
+                .disk_bytes
+                .max(static_charge.disk_bytes)
+        });
         if slots * u128::from(static_charge.cpu_millis) > u128::from(capacity.cpu_millis)
             || slots * u128::from(static_charge.memory_bytes) > u128::from(capacity.memory_bytes)
-            || slots * u128::from(static_charge.disk_bytes) > u128::from(capacity.disk_bytes)
+            || slots * u128::from(worst_disk) > u128::from(capacity.disk_bytes)
         {
             tracing::warn!(
                 slots,
@@ -100,16 +133,43 @@ impl Resources {
             capacity,
             overhead,
             static_charge,
+            native,
             vm: build.vm_type,
             delegated,
         })
     }
 
-    pub(crate) fn static_charge(&self) -> ResourceVector {
-        self.static_charge
+    pub(crate) fn execution(&self, assign: &AssignJob) -> Execution {
+        if let Some(native) = &self.native
+            && crate::executor::native::supports(&assign.buildinfo, &native.architecture)
+        {
+            Execution::NativeKvm
+        } else {
+            Execution::Legacy
+        }
     }
 
-    pub(crate) fn charge(&self, grant: &ResourceGrant) -> Result<ResourceVector, RejectReason> {
+    pub(crate) fn enforces_static_budget(&self) -> bool {
+        self.native.is_some()
+    }
+
+    pub(crate) fn static_charge(&self, execution: Execution) -> ResourceVector {
+        match execution {
+            Execution::Legacy => self.static_charge,
+            Execution::NativeKvm => {
+                self.native
+                    .as_ref()
+                    .expect("native execution was selected only for a configured native pool")
+                    .static_charge
+            }
+        }
+    }
+
+    pub(crate) fn charge(
+        &self,
+        grant: &ResourceGrant,
+        execution: Execution,
+    ) -> Result<ResourceVector, RejectReason> {
         let Some(mut charge) = grant.charged else {
             return Err(RejectReason::InvalidGrant);
         };
@@ -130,11 +190,23 @@ impl Resources {
             // Without CPU delegation --jobs is the only enforceable CPU cap.
             return Err(RejectReason::ExceedsCapacity);
         }
-        if !fits(charge, self.advertised(self.capacity)) {
+        let overhead = ResourceVector {
+            disk_bytes: match execution {
+                Execution::Legacy => self.overhead.disk_bytes,
+                Execution::NativeKvm => {
+                    self.native
+                        .as_ref()
+                        .ok_or(RejectReason::ExceedsCapacity)?
+                        .disk_overhead
+                }
+            },
+            ..self.overhead
+        };
+        if !fits(charge, subtract(self.capacity, overhead)) {
             return Err(RejectReason::ExceedsCapacity);
         }
-        charge.memory_bytes += self.overhead.memory_bytes;
-        charge.disk_bytes += self.overhead.disk_bytes;
+        charge.memory_bytes += overhead.memory_bytes;
+        charge.disk_bytes += overhead.disk_bytes;
         Ok(charge)
     }
 
@@ -148,7 +220,19 @@ impl Resources {
     pub(crate) fn advertised(&self, remaining: ResourceVector) -> ResourceVector {
         // Wire quantities are the largest grant we can still accept, excluding
         // the overhead that would be added when accepting that next grant.
-        subtract(remaining, self.overhead)
+        let disk_bytes = self
+            .native
+            .as_ref()
+            .map_or(self.overhead.disk_bytes, |native| {
+                native.disk_overhead.max(self.overhead.disk_bytes)
+            });
+        subtract(
+            remaining,
+            ResourceVector {
+                disk_bytes,
+                ..self.overhead
+            },
+        )
     }
 
     pub(crate) fn metrics(&self, available: ResourceVector) {
@@ -175,6 +259,7 @@ impl Resources {
             capacity,
             overhead: ResourceVector::default(),
             static_charge,
+            native: None,
             vm: VmType::Podman,
             delegated: true,
         }
@@ -291,6 +376,7 @@ mod tests {
         let overhead = vector(0, 512 * MIB, 2048 * MIB);
         let resources = Resources {
             overhead,
+            native: None,
             vm: VmType::Kvm,
             ..Resources::fixture(capacity, ResourceVector::default())
         };
@@ -301,17 +387,24 @@ mod tests {
             jobs: 8,
             cpu_limit_millis: 8000,
         };
-        assert_eq!(resources.charge(&grant), Ok(capacity));
+        assert_eq!(resources.charge(&grant, Execution::Legacy), Ok(capacity));
         grant.charged = Some(vector(1, u64::MAX, 2048 * MIB));
-        assert_eq!(resources.charge(&grant), Err(RejectReason::ExceedsCapacity));
+        assert_eq!(
+            resources.charge(&grant, Execution::Legacy),
+            Err(RejectReason::ExceedsCapacity)
+        );
         grant.charged = Some(vector(1, MIB, MIB - 1));
-        assert_eq!(resources.charge(&grant), Err(RejectReason::InvalidGrant));
+        assert_eq!(
+            resources.charge(&grant, Execution::Legacy),
+            Err(RejectReason::InvalidGrant)
+        );
     }
 
     #[test]
     fn kvm_without_delegation_does_not_admit_unenforceable_cpu_cap() {
         let resources = Resources {
             delegated: false,
+            native: None,
             vm: VmType::Kvm,
             ..Resources::fixture(vector(2000, 2 * MIB, 2 * MIB), ResourceVector::default())
         };
@@ -320,9 +413,47 @@ mod tests {
             jobs: 2,
             cpu_limit_millis: 1500,
         };
-        assert_eq!(resources.charge(&grant), Err(RejectReason::ExceedsCapacity));
+        assert_eq!(
+            resources.charge(&grant, Execution::Legacy),
+            Err(RejectReason::ExceedsCapacity)
+        );
         grant.cpu_limit_millis = 2000;
-        assert_eq!(resources.charge(&grant), Ok(vector(1000, MIB, MIB)));
+        assert_eq!(
+            resources.charge(&grant, Execution::Legacy),
+            Ok(vector(1000, MIB, MIB))
+        );
+    }
+
+    #[test]
+    fn native_and_legacy_share_capacity_without_charging_native_for_swap() {
+        let capacity = vector(4000, 8192 * MIB, 30 * MIB);
+        let static_native = vector(1000, 2048 * MIB, 19 * MIB);
+        let resources = Resources {
+            vm: VmType::Kvm,
+            overhead: vector(0, 512 * MIB, 10 * MIB),
+            native: Some(NativeCharge {
+                architecture: "x86_64".to_owned(),
+                disk_overhead: 7 * MIB,
+                static_charge: static_native,
+            }),
+            ..Resources::fixture(capacity, vector(1000, 2048 * MIB, 22 * MIB))
+        };
+        let grant = ResourceGrant {
+            charged: Some(vector(1000, 1536 * MIB, 12 * MIB)),
+            jobs: 1,
+            cpu_limit_millis: 1000,
+        };
+        assert_eq!(
+            resources.charge(&grant, Execution::NativeKvm),
+            Ok(static_native)
+        );
+        let legacy = resources
+            .charge(&grant, Execution::Legacy)
+            .expect("fits an idle host");
+        assert_eq!(legacy.disk_bytes, 22 * MIB);
+        assert!(!fits(legacy, resources.remaining([static_native])));
+        assert_eq!(resources.advertised(capacity).disk_bytes, 20 * MIB);
+        assert_eq!(resources.remaining([]), capacity);
     }
 
     #[test]
@@ -372,7 +503,7 @@ mod tests {
                             cpu_limit_millis: 1000,
                         };
                         let free = resources.remaining(live.iter().copied().flatten());
-                        if let Ok(charge) = resources.charge(&grant)
+                        if let Ok(charge) = resources.charge(&grant, Execution::Legacy)
                             && fits(charge, free)
                         {
                             live[slot] = Some(charge);

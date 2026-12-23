@@ -17,11 +17,12 @@ use obsr_proto::builder::v1::{
     self, CheckKind, CheckOutcome, CheckResult, CheckSeverity, FileRole, Outcome, Phase,
 };
 use rpm::CompressionType;
+use rustix::fs::{Mode, OFlags, open, openat};
 
 use order::Package;
 
 use super::{Context, WorkerControl, archive, tool_status};
-use crate::core::ValidatedSpec;
+use crate::core::{ValidatedSpec, validate_output_name};
 
 pub(super) const RPM_TOPDIR: &str = "/obsr-build";
 pub(super) const RPM_SOURCES: &str = "obsr-build/SOURCES";
@@ -274,7 +275,7 @@ fn unpack_bootstrap(
         input,
         root,
         archive_limits,
-        &["proc", "run", "dev/pts", "dev/shm"],
+        &["proc", "run", "run/lock", "dev", "dev/pts", "dev/shm"],
     )
     .with_context(|| format!("extract RPM bootstrap dependency object {}", package.id))?;
     Ok(())
@@ -672,15 +673,103 @@ pub(super) fn package_name(file: &mut File) -> Result<String> {
 
 pub(super) fn artifact_role(file: &mut File, main_package: &str) -> Result<FileRole> {
     let metadata = header::read(file)?;
-    let role = if metadata.is_source_package() {
+    file.rewind()?;
+    output_role(&metadata, main_package)
+}
+
+fn output_role(metadata: &rpm::PackageMetadata, main_package: &str) -> Result<FileRole> {
+    Ok(if metadata.is_source_package() {
         FileRole::SourcePackage
     } else if metadata.get_name()? == main_package {
         FileRole::MainPackage
     } else {
         FileRole::Package
+    })
+}
+
+/// Verify the identities and roles of staged RPMs independently of the guest.
+///
+/// The driver must already have verified the file sizes and digests and reaped
+/// the guest. This inspects bounded RPM headers without reading payloads again.
+///
+/// # Errors
+/// Rejects missing, non-regular, or malformed artifacts, names that disagree with
+/// their headers, and manifests without exactly one source RPM and a main RPM.
+pub fn verify_rpm_artifacts(staging: &Path, manifest: &v1::Manifest) -> Result<()> {
+    let directory = open(
+        staging,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::DIRECTORY | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )?;
+    let inspect = |entry: &v1::FileEntry| -> Result<rpm::PackageMetadata> {
+        validate_output_name(&entry.relative_name)?;
+        let mut file = File::from(openat(
+            &directory,
+            entry.relative_name.as_str(),
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+            Mode::empty(),
+        )?);
+        let file_meta = file.metadata()?;
+        ensure!(
+            file_meta.is_file() && file_meta.len() == entry.size_bytes,
+            "invalid staged artifact {:?}",
+            entry.relative_name
+        );
+        let meta = header::read(&mut file)
+            .with_context(|| format!("read staged RPM header {:?}", entry.relative_name))?;
+        ensure!(
+            output_name_matches(&meta, &entry.relative_name)?,
+            "staged RPM name disagrees with header: {:?}",
+            entry.relative_name
+        );
+        Ok(meta)
     };
-    file.rewind()?;
-    Ok(role)
+    let is_source = |entry: &v1::FileEntry| entry.role == FileRole::SourcePackage as i32;
+    let mut sources = manifest.files.iter().filter(|entry| is_source(entry));
+    let source = sources.next().context("missing staged source RPM")?;
+    ensure!(
+        sources.next().is_none(),
+        "expected exactly one staged source RPM"
+    );
+    let main = {
+        let meta = inspect(source)?;
+        ensure!(
+            meta.is_source_package(),
+            "staged source RPM is not a source package"
+        );
+        meta.get_name()?.to_owned()
+    };
+    let mut has_main = false;
+    for entry in manifest.files.iter().filter(|entry| !is_source(entry)) {
+        let role = output_role(&inspect(entry)?, &main)?;
+        ensure!(
+            role != FileRole::SourcePackage && entry.role == role as i32,
+            "staged RPM role disagrees with header: {:?}",
+            entry.relative_name
+        );
+        has_main |= role == FileRole::MainPackage;
+    }
+    ensure!(has_main, "missing staged main RPM");
+    Ok(())
+}
+
+fn output_name_matches(meta: &rpm::PackageMetadata, filename: &str) -> Result<bool> {
+    let package = meta.get_name()?;
+    let version = meta.get_version()?;
+    let release = meta.get_release()?;
+    let suffix = filename
+        .strip_prefix(package)
+        .and_then(|rest| rest.strip_prefix('-'))
+        .and_then(|rest| rest.strip_prefix(version))
+        .and_then(|rest| rest.strip_prefix('-'))
+        .and_then(|rest| rest.strip_prefix(release))
+        .and_then(|rest| rest.strip_prefix('.'))
+        .and_then(|rest| rest.strip_suffix(".rpm"));
+    if meta.is_source_package() {
+        Ok(matches!(suffix, Some("src" | "nosrc")))
+    } else {
+        Ok(suffix == Some(meta.get_arch()?))
+    }
 }
 
 #[cfg(test)]

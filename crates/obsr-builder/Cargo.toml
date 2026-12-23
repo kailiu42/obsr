@@ -18,17 +18,27 @@ thiserror.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 bzip2.workspace = true
+capctl.workspace = true
+ed25519-dalek.workspace = true
 flate2.workspace = true
+hmac.workspace = true
+libc.workspace = true
 lzma-rust2.workspace = true
 rpm.workspace = true
 rpm-version.workspace = true
-rustix.workspace = true
+rustix = { workspace = true, features = ["event", "net"] }
 ruzstd.workspace = true
+seccompiler.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+socket2 = { workspace = true, features = ["all"] }
 tar.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
 prost.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

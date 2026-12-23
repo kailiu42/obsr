@@ -1,7 +1,9 @@
-//! Prepare and supervise a single obs-build invocation in its slot.
+//! Prepare and supervise the executor selected at slot admission.
 
 mod args;
 pub(crate) mod meta;
+pub(crate) mod native;
+mod native_inputs;
 mod process;
 mod result_metadata;
 mod results;

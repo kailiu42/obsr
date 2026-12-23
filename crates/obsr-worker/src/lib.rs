@@ -41,6 +41,7 @@ struct Runtime {
     plane: WorkerDataPlane,
     cache: cache::BinaryCache,
     resources: resources::Resources,
+    native_kvm: Option<obsr_builder::kvm::Bundle>,
     cgroups: Option<cgroup::Cgroups>,
     ready: watch::Sender<bool>,
 }
@@ -53,6 +54,7 @@ pub fn schema() -> schemars::Schema {
 /// Checks local settings and credentials without contacting the dispatcher.
 pub async fn validate(path: &Path) -> Result<()> {
     let config = WorkerConfig::load(path)?;
+    executor::native::load(&config)?;
     config.plane()?;
     gateway::Gateway::new(&config).await?;
     Ok(())
@@ -66,6 +68,7 @@ pub async fn run(path: &Path) -> Result<()> {
         filter: None,
     })?;
     let config = WorkerConfig::load(path)?;
+    let native_kvm = executor::native::load(&config)?;
     let health = Health::new();
     let session_ready = health.component("gateway");
     let router = admin_router(health, Some(install_metrics()?));
@@ -129,6 +132,11 @@ pub async fn run(path: &Path) -> Result<()> {
                 executor::VmType::Podman => ExecutionClass::Container,
             } as i32;
             hello.capabilities.clone_from(&config.worker.capabilities);
+            if native_kvm.is_some() {
+                hello
+                    .capabilities
+                    .push(executor::native::CAPABILITY.to_owned());
+            }
         }
         session::run(
             Arc::new(Runtime {
@@ -137,6 +145,7 @@ pub async fn run(path: &Path) -> Result<()> {
                 plane,
                 cache,
                 resources,
+                native_kvm,
                 cgroups,
                 ready,
             }),
