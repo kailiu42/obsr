@@ -28,7 +28,7 @@ use tokio::{
     time::{self, Instant, MissedTickBehavior},
 };
 
-use crate::{Gateway, maintenance, matching, wakeup::Hint};
+use crate::{Gateway, lease, maintenance, matching, wakeup::Hint};
 
 const LOAD_INTERVAL: Duration = Duration::from_secs(10);
 const LOAD_MAX_AGE: Duration = Duration::from_secs(20);
@@ -113,7 +113,10 @@ impl Snapshot {
         params: &SizingParams,
     ) -> PageSnapshot<'_> {
         if self.mode == SizingMode::Off {
-            return PageSnapshot::default();
+            return PageSnapshot {
+                medians: self.medians.as_deref(),
+                ..PageSnapshot::default()
+            };
         }
         PageSnapshot {
             cluster: self
@@ -186,8 +189,8 @@ impl Sizing {
             .map(|(_, workers)| Arc::clone(workers))
     }
 
-    pub(crate) fn snapshot(&self, mode: SizingMode, arch: &Arch) -> Snapshot {
-        if mode == SizingMode::Off {
+    pub(crate) fn snapshot(&self, mode: SizingMode, arch: &Arch, revision: u32) -> Snapshot {
+        if mode == SizingMode::Off && revision != 1 {
             return Snapshot::default();
         }
         let cache = self.cache.read().expect("sizing cache poisoned");
@@ -202,17 +205,17 @@ impl Sizing {
         }
     }
 
-    pub(crate) fn grant(
+    pub(crate) fn quote(
         &self,
         candidate: &PricedCandidate,
         worker: &WorkerHello,
         mode: SizingMode,
         dimensions: RetryDimensions,
         snapshot: &PageSnapshot<'_>,
-    ) -> (GrantRecord, Option<u64>) {
+    ) -> Option<(GrantRecord, Option<u64>)> {
         let actual = static_grant(&self.params, worker, candidate.recipe_max_jobs);
         let recipe = candidate.recipe_type.as_deref().unwrap_or("unknown");
-        let mut record = GrantRecord {
+        let record = || GrantRecord {
             attempt: 0, // Stamped by the claim transaction.
             pool: worker.pool.clone(),
             mode,
@@ -222,11 +225,13 @@ impl Sizing {
             recipe_type: recipe.to_owned(),
             execution_class: matching::execution_class(worker),
         };
-        if mode == SizingMode::Off {
-            return (record, None);
+        let legacy = worker.protocol_revision == 1;
+        if mode == SizingMode::Off && !legacy {
+            return Some((record(), None));
         }
-
-        let advertised = worker.effective_capacity();
+        let advertised = (mode != SizingMode::Off)
+            .then(|| worker.effective_capacity())
+            .flatten();
         let worker_capacity = advertised.unwrap_or(actual.charged);
         let tail = candidate.tail_seconds.unwrap_or(0);
         let load = snapshot.load(worker_capacity);
@@ -262,6 +267,13 @@ impl Sizing {
             retry_jobs_cap: candidate.retry_jobs_cap,
             fixed_jobs: None,
         };
+        if legacy && !self.legacy_fits(candidate, worker, actual, &input) {
+            return None;
+        }
+        let mut record = record();
+        if mode == SizingMode::Off {
+            return Some((record, None));
+        }
         let fallback = advertised
             .filter(|_| mode == SizingMode::Enforce)
             .and_then(|capacity| {
@@ -336,7 +348,59 @@ impl Sizing {
             }
         }
         let duration_ms = predicted_duration_ms(&record);
-        (record, duration_ms)
+        Some((record, duration_ms))
+    }
+
+    fn legacy_fits(
+        &self,
+        candidate: &PricedCandidate,
+        worker: &WorkerHello,
+        actual: ResourceGrant,
+        input: &PriceInput<'_>,
+    ) -> bool {
+        let capacity = legacy_capacity(worker, actual);
+        if candidate.resource_floor.is_some_and(|floor| {
+            !lease::fits(matching::retry_floor(&candidate.policy, floor), capacity)
+        }) || candidate
+            .retry_jobs_cap
+            .is_some_and(|cap| actual.jobs > cap)
+        {
+            return false;
+        }
+        let (memory, disk) = if input.profile.is_none()
+            && input.cold_start.same_package.is_none()
+            && input.cold_start.recipe_median.is_none()
+        {
+            let baseline = self.params.static_defaults().0;
+            (baseline.memory_bytes, baseline.disk_bytes)
+        } else {
+            // A legacy worker cannot lower its actual -j in response to an
+            // adaptive cap. Price that fixed -j, then compare before clipping.
+            let priced = price(
+                PriceInput {
+                    policy: &EffectivePolicy::default(),
+                    worker_capacity: ResourceVector {
+                        cpu_millis: actual.cpu_limit_millis,
+                        ..capacity
+                    },
+                    maxjobs: candidate.recipe_max_jobs,
+                    resource_floor: ResourceVector::default(),
+                    retry_jobs_cap: None,
+                    fixed_jobs: Some(actual.jobs),
+                    ..input.clone()
+                },
+                &self.params,
+            );
+            (priced.prediction.memory_bytes, priced.prediction.disk_bytes)
+        };
+        memory <= capacity.memory_bytes && disk <= capacity.disk_bytes
+    }
+
+    pub(crate) fn legacy_retry_fits(&self, worker: &WorkerHello, floor: ResourceVector) -> bool {
+        lease::fits(
+            floor,
+            legacy_capacity(worker, static_grant(&self.params, worker, None)),
+        )
     }
 }
 
@@ -433,6 +497,23 @@ fn static_grant(
     }
 }
 
+fn legacy_capacity(worker: &WorkerHello, actual: ResourceGrant) -> ResourceVector {
+    let mut capacity = actual.charged;
+    if let Some(hw) = &worker.hardware {
+        let slots = if worker.sandbox == "podman" {
+            u64::from(worker.slots.max(1))
+        } else {
+            1
+        };
+        if hw.processors > 0 {
+            capacity.cpu_millis = capacity
+                .cpu_millis
+                .min(u64::from(hw.processors) * 1_000 / slots);
+        }
+    }
+    capacity
+}
+
 fn bounded_static(
     static_grant: ResourceGrant,
     capacity: ResourceVector,
@@ -510,6 +591,7 @@ pub(crate) async fn refresh_pools(g: &Gateway) -> Result<(), BuildError> {
 }
 
 pub(crate) async fn refresh(g: Gateway) {
+    let adaptive = enabled(&g.0.settings.sizing);
     let mut load = time::interval(LOAD_INTERVAL);
     load.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut pools = time::interval(LOAD_INTERVAL);
@@ -527,7 +609,7 @@ pub(crate) async fn refresh(g: Gateway) {
                     tracing::warn!(%error, "could not refresh sizing pool state");
                 }
             }
-        } => {}
+        }, if adaptive => {}
         () = async {
             loop {
                 load.tick().await;
@@ -535,7 +617,7 @@ pub(crate) async fn refresh(g: Gateway) {
                     tracing::warn!(%error, "could not refresh sizing load");
                 }
             }
-        } => {}
+        }, if adaptive => {}
         () = async {
             loop {
                 medians.tick().await;
@@ -736,7 +818,7 @@ mod tests {
         let sizing = Sizing::new(&mut SizingSettings::default())?;
         let load = || {
             sizing
-                .snapshot(SizingMode::Enforce, &x86)
+                .snapshot(SizingMode::Enforce, &x86, 2)
                 .for_page(&[], &sizing.params)
                 .load(capacity)
         };

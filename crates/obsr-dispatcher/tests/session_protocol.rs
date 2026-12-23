@@ -2,17 +2,22 @@
 
 mod common;
 
-use common::{DEADLINE, Fixture, Replica, assign, assigned, commit, heartbeat, reply};
+use common::{
+    DEADLINE, Fixture, Replica, assign, assigned, commit, failed_result, heartbeat, reply,
+};
 use obsr_db::build::jobs::BuildJobState;
+use obsr_db::build::{profiles, telemetry};
 use obsr_db::testing::expire_build_job_lease;
-use obsr_dispatcher::testing::{FakeWorker, WORKER_BEARER, hello, lane_hooks};
+use obsr_dispatcher::testing::{
+    FakeWorker, WORKER_BEARER, hello, lane_hooks, rpc_request, settings,
+};
 use obsr_model::types::{IsolationPolicy, ResourcePolicy};
 use obsr_proto::RESOURCE_PROTOCOL_REVISION;
 use obsr_proto::worker::v1::session_request::Message as Request;
 use obsr_proto::worker::v1::session_response::Message as Reply;
 use obsr_proto::worker::v1::{
-    AssignJob, CommitResultStatus, ExecutionClass, JobStarted, Ready, RejectJob, RejectReason,
-    ResourceVector,
+    AssignJob, CommitResultStatus, ExecutionClass, Hardware, JobOutcome, JobStarted, Ready,
+    RejectJob, RejectReason, ResourceTelemetry, ResourceVector,
 };
 use tokio::time::timeout;
 use tonic::Code;
@@ -77,21 +82,100 @@ async fn renew(fixture: &Fixture, worker: &mut FakeWorker, job: &AssignJob) {
 }
 
 #[tokio::test]
-async fn revision_one_uses_legacy_kvm_and_cannot_reject_jobs() {
+async fn revision_one_uses_legacy_kvm_and_cannot_reject_jobs() -> anyhow::Result<()> {
+    const PACKAGE: &str = "legacy";
+    const GIB: u64 = 1 << 30;
+
     let fixture = Fixture::start().await;
-    let replica = fixture.replica(None).await;
-    fixture.enqueue("legacy").await;
-    let mut hello = hello("legacy-kvm", 1);
-    hello.execution_class = ExecutionClass::Container.into();
-    let (mut worker, welcome) = replica.connect(WORKER_BEARER, hello).await;
+    let mut config = settings();
+    config.sizing.pools.insert(
+        "fixture".into(),
+        serde_json::from_value(serde_json::json!({"mode": "shadow"}))?,
+    );
+    let replica = fixture.replica_with(fixture.db().clone(), config).await;
+    let mut legacy = hello("legacy-kvm", 1);
+    legacy.hardware = Some(Hardware {
+        processors: 4,
+        jobs: 4,
+        memory: 16 * GIB,
+        disk: 64 * GIB,
+        ..Hardware::default()
+    });
+
+    // A modern commit for the same package proves this fixture can archive
+    // telemetry and supplies the profile that the legacy build must not change.
+    let observed_id = fixture.jobs.enqueue_priced(PACKAGE, 2).await?;
+    let mut modern = legacy.clone();
+    modern.worker_id = "modern-kvm".into();
+    modern.protocol_revision = RESOURCE_PROTOCOL_REVISION;
+    modern.execution_class = ExecutionClass::Kvm.into();
+    modern.capacity = Some(ResourceVector {
+        cpu_millis: 4_000,
+        memory_bytes: 16 * GIB,
+        disk_bytes: 64 * GIB,
+    });
+    let (mut modern, welcome) = replica.connect(WORKER_BEARER, modern).await;
+    assert_eq!(welcome.protocol_revision, RESOURCE_PROTOCOL_REVISION);
+    let observed = assign(&mut modern).await;
+    assert_eq!(observed.job_id, u64::try_from(observed_id.get())?);
+    let mut result = failed_result(&observed);
+    result.outcome = JobOutcome::Succeeded.into();
+    result.telemetry = Some(ResourceTelemetry {
+        working_set_peak_bytes: Some(GIB),
+        disk_peak_bytes: Some(2 * GIB),
+        ..ResourceTelemetry::default()
+    });
+    let request = rpc_request(result, WORKER_BEARER, Some(&observed.capability_token))?;
+    let accepted = timeout(DEADLINE, replica.rpc().commit_result(request)).await??;
+    assert_eq!(
+        accepted.into_inner().status,
+        i32::from(CommitResultStatus::Accepted)
+    );
+    drop(modern);
+
+    let (leader, epoch) = fixture.elect_reaper("legacy-telemetry").await;
+    let target = &fixture.jobs.target;
+    let package = PACKAGE.parse()?;
+    let keys = [(target.repository_id, &package)];
+    let mut tx = fixture.db().pool().begin().await?;
+    assert_eq!(
+        profiles::fold_pending(&mut tx, &epoch, 16, obsr_sizing::fit).await?,
+        1
+    );
+    let before = profiles::load_batch(&mut tx, &target.arch, &keys)
+        .await?
+        .pop()
+        .flatten()
+        .expect("the modern commit produced a learned profile");
+    tx.commit().await?;
+
+    let legacy_id = fixture.jobs.enqueue_priced(PACKAGE, 2).await?;
+    let (mut worker, welcome) = replica.connect(WORKER_BEARER, legacy).await;
     assert_eq!(welcome.protocol_revision, 1);
 
     let job = assign(&mut worker).await;
-    assert!(job.grant.is_none());
+    assert_eq!(job.job_id, u64::try_from(legacy_id.get())?);
+    assert!(
+        job.grant.is_none(),
+        "revision 1 receives a slot, not a grant"
+    );
     let committed = commit(&replica, &job)
         .await
         .expect("legacy worker can commit on a revision-2 gateway");
     assert_eq!(committed.status, i32::from(CommitResultStatus::Accepted));
+
+    let mut tx = fixture.db().pool().begin().await?;
+    profiles::fold_pending(&mut tx, &epoch, 16, obsr_sizing::fit).await?;
+    let history = telemetry::package_history(&mut tx, target, &package, 16).await?;
+    assert_eq!(history.len(), 1, "legacy commit must not archive telemetry");
+    assert_eq!(history[0].job.id, observed_id);
+    let after = profiles::load_batch(&mut tx, &target.arch, &keys).await?;
+    assert_eq!(
+        after.as_slice(),
+        &[Some(before)],
+        "legacy commit must not change the profile"
+    );
+    tx.commit().await?;
 
     reject(&worker, rejection(&job, RejectReason::InvalidGrant)).await;
     let error = timeout(DEADLINE, worker.recv())
@@ -100,8 +184,9 @@ async fn revision_one_uses_legacy_kvm_and_cannot_reject_jobs() {
         .expect_err("revision 1 cannot send RejectJob");
     assert_eq!(error.code(), Code::InvalidArgument);
 
-    drop((worker, replica));
+    drop((leader, worker, replica));
     fixture.close().await;
+    Ok(())
 }
 
 #[tokio::test]

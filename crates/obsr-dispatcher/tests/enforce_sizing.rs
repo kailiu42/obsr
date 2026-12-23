@@ -6,8 +6,10 @@ mod common;
 use std::{num::NonZeroU32, time::Duration};
 
 use obsr_config::components::DispatcherSettings;
-use obsr_db::build::jobs::{BuildJobState, CommitStatus, JobLease, PgBuildJobs};
-use obsr_db::build::sizing_pools;
+use obsr_db::build::jobs::{
+    BuildJobRepository, BuildJobState, CommitStatus, JobLease, PgBuildJobs,
+};
+use obsr_db::build::{profiles, sizing_pools};
 use obsr_dispatcher::testing::{FakeWorker, WORKER_BEARER, hello, lane_hooks, settings};
 use obsr_model::types::{
     BuildOutcome, FailureClass, FailureResolution, GrantRecord, IsolationPolicy, JobId,
@@ -19,7 +21,7 @@ use obsr_proto::worker::v1::{
 };
 use tokio::time::timeout;
 
-use common::{DEADLINE, Fixture, assign, assigned};
+use common::{DEADLINE, Fixture, Replica, assign, assigned};
 
 const POOL: &str = "fixture";
 const GIB: u64 = 1 << 30;
@@ -70,15 +72,179 @@ async fn only_enabled_dimensions_change_the_wire_and_recorded_grant() {
 }
 
 #[tokio::test]
-async fn legacy_workers_empty_rollouts_and_suspended_or_unreconciled_pools_use_slots() {
+async fn empty_rollouts_and_suspended_or_unreconciled_pools_use_slots() {
     let fixture = fixture(None).await;
-    assert_shadow(&fixture, "unreconciled", 2, &["memory"]).await;
+    assert_shadow(&fixture, "unreconciled", &["memory"]).await;
 
     enable_pool(&fixture).await;
-    assert_shadow(&fixture, "legacy", 1, &["memory"]).await;
-    assert_shadow(&fixture, "empty-rollout", 2, &[]).await;
+    assert_shadow(&fixture, "empty-rollout", &[]).await;
     suspend_pool(&fixture).await;
-    assert_shadow(&fixture, "suspended", 2, &["memory"]).await;
+    assert_shadow(&fixture, "suspended", &["memory"]).await;
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn legacy_memory_admission_is_independent_of_rollout() {
+    let fixture = fixture(None).await;
+    enable_pool(&fixture).await;
+    // At the worker's fixed four jobs, the first package needs 12 GiB,
+    // though it would fit the small worker if it could lower parallelism.
+    train_profiles(
+        &fixture,
+        &[
+            ("memory-heavy", 1, 3 * GIB, 4),
+            ("boundary", 4, 12 * GIB - 1, 10),
+        ],
+    )
+    .await;
+
+    for (mode, recorded_mode) in [
+        (SizingMode::Off, SizingMode::Off),
+        (SizingMode::Shadow, SizingMode::Shadow),
+        (SizingMode::Enforce, SizingMode::Shadow),
+    ] {
+        let replica = fixture
+            .replica_with(
+                fixture.db().clone(),
+                configure_mode(mode, &["memory", "disk", "jobs"]),
+            )
+            .await;
+        let heavy = fixture
+            .jobs
+            .enqueue_ranked("memory-heavy", 4, 2.0)
+            .await
+            .unwrap();
+        let fitting = fixture
+            .jobs
+            .enqueue_ranked("boundary", 4, 1.0)
+            .await
+            .unwrap();
+
+        let mut hello = legacy_hello("small-kvm", 1, 4, 12, 32);
+        hello.hardware.as_mut().unwrap().memory -= 1;
+        let mut small = connect_legacy(&replica, hello).await;
+        let assignment = assert_legacy_assignment(&mut small, fitting, 1).await;
+        assert_legacy_unassigned(&fixture, heavy, 0).await;
+        assert_eq!(record(&fixture, &assignment).await.mode, recorded_mode);
+        finish_success(&fixture, &assignment, None).await;
+
+        let mut large = connect_legacy(&replica, legacy_hello("large-kvm", 1, 4, 12, 32)).await;
+        let assignment = assert_legacy_assignment(&mut large, heavy, 1).await;
+        finish_success(&fixture, &assignment, None).await;
+    }
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn legacy_podman_checks_per_slot_limits_even_with_one_free_slot_or_unknown_hardware() {
+    let fixture = fixture(None).await;
+    train_profiles(
+        &fixture,
+        &[
+            ("memory-heavy", 4, 12 * GIB, 4),
+            ("disk-heavy", 4, 4 * GIB, 20),
+            ("boundary", 4, 8 * GIB, 10),
+        ],
+    )
+    .await;
+    let replica = fixture.replica(None).await;
+
+    for (name, memory, disk, packages) in [
+        ("known", 16, 32, &["memory-heavy", "disk-heavy"][..]),
+        ("unknown-memory", 0, 32, &["disk-heavy"][..]),
+        ("unknown-disk", 16, 0, &["memory-heavy"][..]),
+    ] {
+        let mut blocked = Vec::with_capacity(packages.len());
+        for (score, package) in [3.0, 2.0].into_iter().zip(packages) {
+            blocked.push(
+                fixture
+                    .jobs
+                    .enqueue_ranked(package, 4, score)
+                    .await
+                    .unwrap(),
+            );
+        }
+        let fitting = fixture
+            .jobs
+            .enqueue_ranked("boundary", 4, 1.0)
+            .await
+            .unwrap();
+        let mut small = connect_legacy(
+            &replica,
+            Hello {
+                sandbox: "podman".into(),
+                ..legacy_hello(name, 2, 4, memory, disk)
+            },
+        )
+        .await;
+        // The two advertised slots divide the host limits even though Ready
+        // reports just one free slot.
+        let assignment = assert_legacy_assignment(&mut small, fitting, 1).await;
+        for &job in &blocked {
+            assert_legacy_unassigned(&fixture, job, 0).await;
+        }
+        finish_success(&fixture, &assignment, None).await;
+
+        for (name, job) in ["large-podman-a", "large-podman-b"]
+            .into_iter()
+            .zip(blocked)
+        {
+            let mut worker = connect_legacy(
+                &replica,
+                Hello {
+                    sandbox: "podman".into(),
+                    ..legacy_hello(name, 2, 4, 24, 64)
+                },
+            )
+            .await;
+            let assignment = assert_legacy_assignment(&mut worker, job, 1).await;
+            finish_success(&fixture, &assignment, None).await;
+        }
+    }
+    drop(replica);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn legacy_retry_requires_room_for_its_floors_and_compatible_fixed_jobs() {
+    let fixture = fixture(None).await;
+    let replica = fixture.replica(None).await;
+    let retry = fixture.jobs.enqueue_ranked("retry", 8, 2.0).await.unwrap();
+    let mut previous = connect_legacy(&replica, legacy_hello("previous", 1, 8, 16, 64)).await;
+    let assignment = assert_legacy_assignment(&mut previous, retry, 1).await;
+    let resolution = retry_with_floor(
+        ModelResources {
+            cpu_millis: 4_000,
+            memory_bytes: 12 * GIB,
+            disk_bytes: 32 * GIB,
+        },
+        NonZeroU32::new(4).unwrap(),
+    );
+    assert_eq!(
+        commit_oom(&fixture, &assignment, Some(resolution)).await,
+        CommitStatus::Requeued
+    );
+    drop(previous);
+
+    for (name, jobs, memory, disk) in [
+        ("small-cpu", 2, 12, 32),
+        ("small-memory", 4, 8, 32),
+        ("small-disk", 4, 12, 24),
+        ("unknown-memory", 4, 0, 32),
+        ("unknown-disk", 4, 12, 0),
+        ("too-many-jobs", 8, 16, 64),
+    ] {
+        let fitting = fixture.jobs.enqueue_ranked(name, 1, 1.0).await.unwrap();
+        let mut worker = connect_legacy(&replica, legacy_hello(name, 1, jobs, memory, disk)).await;
+        let assignment = assert_legacy_assignment(&mut worker, fitting, 1).await;
+        assert_legacy_unassigned(&fixture, retry, 1).await;
+        finish_success(&fixture, &assignment, None).await;
+    }
+
+    let mut worker = connect_legacy(&replica, legacy_hello("compatible", 1, 4, 12, 32)).await;
+    let assignment = assert_legacy_assignment(&mut worker, retry, 2).await;
+    finish_success(&fixture, &assignment, None).await;
+    drop((worker, replica));
     fixture.close().await;
 }
 
@@ -316,22 +482,29 @@ async fn requeue_with_floor(fixture: &Fixture, id: JobId) {
     let mut worker = replica.worker("previous-attempt", 1).await;
     let assignment = assign(&mut worker).await;
     assert_eq!(assignment.job_id, id.get().cast_unsigned());
-    let retry = FailureResolution::Retry {
-        state: RetryState {
-            resource_retries: 1,
-            ..RetryState::default()
-        },
-        floor: ModelResources {
+    let retry = retry_with_floor(
+        ModelResources {
             memory_bytes: 12 * GIB,
             ..ModelResources::default()
         },
-        jobs_cap: NonZeroU32::MIN,
-        reason: "increase memory".into(),
-    };
+        NonZeroU32::MIN,
+    );
     assert_eq!(
         commit_oom(fixture, &assignment, Some(retry)).await,
         CommitStatus::Requeued
     );
+}
+
+fn retry_with_floor(floor: ModelResources, jobs_cap: NonZeroU32) -> FailureResolution {
+    FailureResolution::Retry {
+        state: RetryState {
+            resource_retries: 1,
+            ..RetryState::default()
+        },
+        floor,
+        jobs_cap,
+        reason: "increase resources".into(),
+    }
 }
 
 async fn commit_oom(
@@ -362,16 +535,119 @@ async fn commit_oom(
 }
 
 fn configure(dimensions: &[&str]) -> DispatcherSettings {
+    configure_mode(SizingMode::Enforce, dimensions)
+}
+
+fn configure_mode(mode: SizingMode, dimensions: &[&str]) -> DispatcherSettings {
     let mut settings = settings();
     settings.sizing.pools.insert(
         POOL.into(),
         serde_json::from_value(serde_json::json!({
-            "mode": "enforce",
+            "mode": mode,
             "enforce": dimensions,
         }))
         .unwrap(),
     );
     settings
+}
+
+fn legacy_hello(id: &str, slots: u32, jobs: u32, memory_gib: u64, disk_gib: u64) -> Hello {
+    let mut hello = hello(id, slots);
+    let hardware = hello.hardware.as_mut().unwrap();
+    hardware.processors = jobs;
+    hardware.jobs = jobs;
+    hardware.memory = memory_gib * GIB;
+    hardware.disk = disk_gib * GIB;
+    hello
+}
+
+async fn connect_legacy(replica: &Replica, hello: Hello) -> FakeWorker {
+    let (worker, welcome) = replica.connect(WORKER_BEARER, hello).await;
+    assert_eq!(welcome.protocol_revision, 1);
+    worker
+}
+
+async fn assert_legacy_assignment(worker: &mut FakeWorker, job: JobId, attempt: u32) -> AssignJob {
+    let assignment = assign(worker).await;
+    assert_eq!(assignment.job_id, job.get().cast_unsigned());
+    assert_eq!(assignment.attempt, attempt);
+    assert!(assignment.grant.is_none(), "rev1 has no wire grant");
+    assignment
+}
+
+async fn assert_legacy_unassigned(fixture: &Fixture, job: JobId, attempt: u32) {
+    let mut conn = fixture.db().pool().acquire().await.unwrap();
+    let input = PgBuildJobs
+        .dispatch_inputs(&mut conn, job)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(input.state, BuildJobState::Scheduled, "job {job:?}");
+    assert_eq!(input.job.attempt.get(), attempt, "job {job:?}");
+    assert!(input.lease_id.is_none(), "job {job:?} has a worker lease");
+    assert!(
+        !PgBuildJobs
+            .active_jobs(&mut conn)
+            .await
+            .unwrap()
+            .iter()
+            .any(|active| active.job.id == job),
+        "job {job:?} has an active worker"
+    );
+}
+
+async fn train_profiles(fixture: &Fixture, samples: &[(&str, u32, u64, u64)]) {
+    let replica = fixture.replica(None).await;
+    for &(package, jobs, memory_bytes, disk_gib) in samples {
+        let job = fixture.jobs.enqueue_priced(package, jobs).await.unwrap();
+        let (mut worker, _) = replica.connect(WORKER_BEARER, worker("training")).await;
+        let assignment = assign(&mut worker).await;
+        assert_eq!(assignment.job_id, job.get().cast_unsigned());
+        finish_success(
+            fixture,
+            &assignment,
+            Some(ResourceTelemetry {
+                working_set_peak: Some(memory_bytes),
+                disk_peak: Some(disk_gib * GIB),
+                ..ResourceTelemetry::default()
+            }),
+        )
+        .await;
+    }
+    let (_leader, fence) = fixture.elect_reaper("legacy-profiles").await;
+    let mut tx = fixture.db().pool().begin().await.unwrap();
+    assert_eq!(
+        profiles::fold_pending(&mut tx, &fence, 8, obsr_sizing::fit)
+            .await
+            .unwrap(),
+        samples.len() as u64
+    );
+    tx.commit().await.unwrap();
+}
+
+async fn finish_success(
+    fixture: &Fixture,
+    assignment: &AssignJob,
+    telemetry: Option<ResourceTelemetry>,
+) {
+    let lease = JobLease::from_wire(assignment.job_id, assignment.attempt, assignment.lease_id)
+        .expect("valid lease");
+    let mut tx = fixture.db().pool().begin().await.unwrap();
+    assert_eq!(
+        PgBuildJobs
+            .commit_result_with_telemetry(
+                &mut tx,
+                lease,
+                &BuildOutcome::Succeeded,
+                &[],
+                telemetry,
+                None,
+            )
+            .await
+            .unwrap(),
+        CommitStatus::Accepted
+    );
+    tx.commit().await.unwrap();
 }
 
 fn worker(id: &str) -> Hello {
@@ -431,21 +707,13 @@ async fn record(fixture: &Fixture, assignment: &AssignJob) -> GrantRecord {
         .unwrap()
 }
 
-async fn assert_shadow(fixture: &Fixture, name: &str, revision: u32, dimensions: &[&str]) {
+async fn assert_shadow(fixture: &Fixture, name: &str, dimensions: &[&str]) {
     let job = fixture.jobs.enqueue_priced(name, 1).await.unwrap();
     let replica = fixture
         .replica_with(fixture.db().clone(), configure(dimensions))
         .await;
-    let (mut worker, welcome) = replica
-        .connect(
-            WORKER_BEARER,
-            Hello {
-                protocol_revision: revision,
-                ..worker(name)
-            },
-        )
-        .await;
-    assert_eq!(welcome.protocol_revision, revision);
+    let (mut worker, welcome) = replica.connect(WORKER_BEARER, worker(name)).await;
+    assert_eq!(welcome.protocol_revision, 2);
     ready(&mut worker, None).await;
     let assignment = assigned(&mut worker).await;
     assert_eq!(assignment.job_id, job.get().cast_unsigned());

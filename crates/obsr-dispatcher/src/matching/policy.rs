@@ -69,10 +69,14 @@ pub(crate) fn wait_reason(
         let (i, p, c) = checks(&job.policy, worker);
         if i && p && c {
             if floor.is_none_or(|floor| {
-                g.0.sizing
-                    .mode(&g.0.settings.sizing, &worker.pool, worker.protocol_revision)
-                    != SizingMode::Enforce
-                    || has_retry_capacity(worker, floor)
+                if worker.protocol_revision == 1 {
+                    g.0.sizing.legacy_retry_fits(worker, floor)
+                } else {
+                    g.0.sizing
+                        .mode(&g.0.settings.sizing, &worker.pool, worker.protocol_revision)
+                        != SizingMode::Enforce
+                        || has_retry_capacity(worker, floor)
+                }
             }) {
                 return None;
             }
