@@ -333,7 +333,18 @@ fn supervise(
                 receive.ended = value.phase;
                 events(&body);
             }
-            Body::Sample(_) | Body::Heartbeat(_) | Body::Stopping(_) => events(&body),
+            Body::Stopping(ref message) => {
+                let reason = StopReason::try_from(message.reason)?;
+                ensure!(
+                    reason != StopReason::Unspecified,
+                    "missing runner stop reason"
+                );
+                cancellation.stop(reason);
+                events(&body);
+                // Never consume a late Finished, even after acknowledging all files.
+                return Ok(stopped(reason));
+            }
+            Body::Sample(_) | Body::Heartbeat(_) => events(&body),
             _ => anyhow::bail!("unexpected runner control message"),
         }
     }
@@ -520,12 +531,226 @@ pub fn write_frame(
 
 #[cfg(test)]
 mod tests {
-    use anyhow::Result;
+    use std::{
+        cell::Cell,
+        collections::VecDeque,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    use anyhow::{Context as _, Result};
     use md5::Md5;
-    use obsr_proto::builder::v1::{File, FileEntry, FileRole, Manifest, StopReason};
+    use obsr_proto::builder::v1::{self, File, FileEntry, FileRole, Manifest, StopReason};
+    use prost::Message;
     use sha2::{Digest, Sha256};
 
-    use super::{Cancellation, Stage};
+    use super::{Body, Cancellation, RunRequest, RunResult, Stage, Transport, envelope, execute};
+    use crate::core::tests::{RUN, profile, spec, start};
+
+    #[derive(Default)]
+    struct Trace {
+        verified: Cell<bool>,
+        reaped: Cell<bool>,
+        cancel: Cell<Option<StopReason>>,
+    }
+
+    struct Replay<'a> {
+        trace: &'a Trace,
+        queue: VecDeque<(Duration, v1::Envelope)>,
+        started: Instant,
+    }
+
+    impl Transport for Replay<'_> {
+        fn send(&mut self, message: v1::Envelope, _: Instant) -> Result<()> {
+            match message.body {
+                Some(Body::VerifiedAck(_)) => self.trace.verified.set(true),
+                Some(Body::Cancel(cancel)) => self.trace.cancel.set(Some(cancel.reason())),
+                _ => {}
+            }
+            Ok(())
+        }
+
+        fn receive(&mut self, deadline: Instant) -> Result<Option<v1::Envelope>> {
+            if let Some((delay, _)) = self.queue.front()
+                && self.started + *delay <= deadline
+                && let Some((delay, message)) = self.queue.pop_front()
+            {
+                thread::sleep(delay.saturating_sub(self.started.elapsed()));
+                return Ok(Some(message));
+            }
+            thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            Ok(None)
+        }
+
+        fn reap(self) -> Result<()> {
+            self.trace.reaped.set(true);
+            Ok(())
+        }
+    }
+
+    struct RunFrames {
+        control: u64,
+        frames: VecDeque<(Duration, v1::Envelope)>,
+        delay: Duration,
+    }
+
+    impl RunFrames {
+        fn new(digest: Vec<u8>) -> Self {
+            let mut run = Self {
+                control: 0,
+                frames: VecDeque::new(),
+                delay: Duration::ZERO,
+            };
+            run.push(Body::Accepted(v1::Accepted {
+                spec_sha256: digest,
+            }));
+            run
+        }
+
+        fn push(&mut self, body: Body) {
+            let seq = if matches!(body, Body::File(_)) {
+                1
+            } else {
+                self.control += 1;
+                self.control
+            };
+            self.frames
+                .push_back((self.delay, envelope(RUN, seq, body)));
+        }
+
+        fn begin(&mut self, phase: v1::Phase) {
+            self.push(Body::PhaseStarted(v1::PhaseStarted {
+                phase: phase.into(),
+            }));
+        }
+
+        fn end(&mut self, phase: v1::Phase) {
+            self.push(Body::PhaseEnded(v1::PhaseEnded {
+                phase: phase.into(),
+                tool_status: None,
+            }));
+        }
+
+        fn artifacts(&mut self) -> Manifest {
+            use v1::Phase::{Build, Check, Collect, Install};
+            for phase in [Install, Build, Check] {
+                self.begin(phase);
+                self.end(phase);
+            }
+            self.begin(Collect);
+            let manifest = manifest(b"rpm fixture");
+            self.push(Body::Manifest(manifest.clone()));
+            self.push(Body::File(File {
+                id: 1,
+                offset: 0,
+                data: b"rpm fixture".to_vec(),
+            }));
+            manifest
+        }
+
+        fn success(&mut self, manifest: Manifest) {
+            self.end(v1::Phase::Collect);
+            self.begin(v1::Phase::Finish);
+            self.end(v1::Phase::Finish);
+            self.push(Body::Finished(v1::Finished {
+                report: Some(v1::BuildReport {
+                    outcome: v1::Outcome::Success.into(),
+                    manifest: Some(manifest),
+                    ..Default::default()
+                }),
+            }));
+        }
+    }
+
+    fn execute_replay(
+        staging: &std::path::Path,
+        trace: &Trace,
+        frames: impl FnOnce(&mut RunFrames),
+    ) -> Result<RunResult> {
+        let mut candidate = spec();
+        let limits = candidate.limits.as_mut().context("missing test limits")?;
+        limits.handshake_timeout_ms = 1_000;
+        limits.heartbeat_timeout_ms = 350;
+        limits.wall_timeout_ms = 2_000;
+        let start = start(candidate.encode_to_vec());
+        let mut run = RunFrames::new(start.spec_sha256.clone());
+        run.begin(v1::Phase::Prepare);
+        run.end(v1::Phase::Prepare);
+        run.begin(v1::Phase::Bootstrap);
+        frames(&mut run);
+        let objects = tempfile::tempfile()?;
+        objects.set_len(1)?;
+        execute(
+            RunRequest {
+                run_id: RUN,
+                start,
+                objects: &objects,
+                profile: &profile(),
+                staging,
+                cancellation: &Cancellation::default(),
+            },
+            |_, _| {
+                Ok(Replay {
+                    trace,
+                    queue: run.frames,
+                    started: Instant::now(),
+                })
+            },
+            |_| {},
+        )
+    }
+
+    #[test]
+    fn stopping_after_verified_ack_discards_artifacts_despite_late_success() -> Result<()> {
+        let staging = tempfile::tempdir()?;
+        let trace = Trace::default();
+        let result = execute_replay(staging.path(), &trace, |run| {
+            run.end(v1::Phase::Bootstrap);
+            let manifest = run.artifacts();
+            run.push(Body::Stopping(v1::Stopping {
+                reason: StopReason::Timeout.into(),
+            }));
+            run.success(manifest);
+        })?;
+        assert!(trace.verified.get());
+        assert!(trace.reaped.get());
+        assert_eq!(result.report.outcome(), v1::Outcome::Timeout);
+        assert!(result.artifacts.is_none());
+        assert_eq!(staging.path().read_dir()?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn slow_bootstrap_with_heartbeats_can_complete() -> Result<()> {
+        let staging = tempfile::tempdir()?;
+        let trace = Trace::default();
+        let result = execute_replay(staging.path(), &trace, |run| {
+            for ms in [100, 200, 300, 400] {
+                run.delay = Duration::from_millis(ms);
+                run.push(Body::Heartbeat(v1::Heartbeat {}));
+            }
+            run.end(v1::Phase::Bootstrap);
+            let manifest = run.artifacts();
+            run.success(manifest);
+        })?;
+        assert_eq!(result.report.outcome(), v1::Outcome::Success);
+        assert!(result.artifacts.is_some());
+        assert_eq!(trace.cancel.get(), None);
+        assert!(trace.reaped.get());
+        Ok(())
+    }
+
+    #[test]
+    fn silent_bootstrap_times_out_and_reaps() -> Result<()> {
+        let staging = tempfile::tempdir()?;
+        let trace = Trace::default();
+        let result = execute_replay(staging.path(), &trace, |_| {})?;
+        assert_eq!(result.report.outcome(), v1::Outcome::Timeout);
+        assert!(result.artifacts.is_none());
+        assert_eq!(trace.cancel.get(), Some(StopReason::Timeout));
+        assert!(trace.reaped.get());
+        Ok(())
+    }
 
     fn manifest(data: &[u8]) -> Manifest {
         Manifest {

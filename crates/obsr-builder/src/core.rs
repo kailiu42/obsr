@@ -11,7 +11,7 @@ mod validate;
 #[cfg(kani)]
 mod proofs;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub use limits::{Budget, checked_chunk_end, checked_span};
 pub use manifest::{validate_manifest, validate_output_name};

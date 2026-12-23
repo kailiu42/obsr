@@ -40,7 +40,7 @@ while read -r digest name _epoch version release arch; do
         for pid in "${pending[@]}"; do wait "$pid"; done
         pending=()
     fi
-done < "$fixture_dir/rpms.lock"
+done < <(cat -- "$fixture_dir/rpms.lock" "$fixture_dir/inspection-rpms.lock")
 for pid in "${pending[@]}"; do wait "$pid"; done
 
 if ! docker image inspect "$image" >/dev/null 2>&1; then
