@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: '41 4 * * *'
   workflow_dispatch:
+    inputs:
+      sizing_only:
+        description: Run only the adaptive sizing scenario
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -25,13 +30,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [rpm, arch, debian, alpine]
+        scenario: ${{ fromJSON(inputs.sizing_only && '["sizing"]' || '["rpm","arch","debian","alpine","sizing"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ matrix.scenario == 'rpm' && 150 || 210 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: ${{ matrix.scenario == 'sizing' && '0' || '1' }}
       - name: Free disk space and install host dependencies
         run: |
           sudo rm -rf /usr/local/lib/android /opt/ghc /usr/share/dotnet
@@ -50,7 +56,7 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/compat/e2e/cache
-          key: e2e-${{ matrix.scenario }}-${{ runner.os }}-${{ matrix.scenario == 'rpm' && hashFiles('crates/obsr-compat-qa/e2e/fixtures/base/rpms.lock') || hashFiles(format('crates/obsr-compat-qa/e2e/fixtures/{0}/*', matrix.scenario)) }}
+          key: e2e-${{ (matrix.scenario == 'sizing' && 'rpm' || matrix.scenario) }}-${{ runner.os }}-${{ (matrix.scenario == 'rpm' || matrix.scenario == 'sizing') && hashFiles('crates/obsr-compat-qa/e2e/fixtures/base/rpms.lock') || hashFiles(format('crates/obsr-compat-qa/e2e/fixtures/{0}/*', matrix.scenario)) }}
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -111,22 +117,25 @@ jobs:
           arch: amd64
           version: e2e
       - name: Start cluster and trust its development CA
+        if: matrix.scenario != 'sizing'
         run: |
           echo '127.0.0.1 api.obsr.localhost id.obsr.localhost storage.obsr.localhost download.obsr.localhost' | sudo tee -a /etc/hosts
           bash "$COMPAT_ROOT/e2e/env.sh" up
           sudo install -m 644 deploy/kind/.state/ca.crt /usr/local/share/ca-certificates/obsr-kind.crt
           sudo update-ca-certificates
       - name: Deploy OBSR
+        if: matrix.scenario != 'sizing'
         run: |
           bash "$COMPAT_ROOT/e2e/env.sh" deploy
           docker image prune -f
       - name: Start the pinned upstream OBS oracle
-        if: matrix.scenario != 'rpm'
+        if: contains(fromJSON('["arch", "debian", "alpine"]'), matrix.scenario)
         timeout-minutes: 40
         env:
           OBSR_COMPAT_ALPINE: ${{ matrix.scenario == 'alpine' && '1' || '0' }}
         run: '"$COMPAT_ROOT/oracle/up.sh"'
       - name: Run end-to-end flow
+        if: matrix.scenario != 'sizing'
         run: |
           mkdir -p target/compat/e2e/report
           git rev-parse HEAD > target/compat/e2e/report/commit.txt
@@ -142,8 +151,15 @@ jobs:
             --cache "$GITHUB_WORKSPACE/target/compat/e2e/cache" \
             --osc "$GITHUB_WORKSPACE/target/debug/osc" \
             --python-osc "$GITHUB_WORKSPACE/target/compat/e2e/venv/bin/osc"
+      - name: Run adaptive sizing and worker protocol lifecycle
+        if: matrix.scenario == 'sizing'
+        env:
+          OBSR_E2E_SIZING_PREBUILT: '1'
+        run: |
+          echo '127.0.0.1 api.obsr.localhost id.obsr.localhost storage.obsr.localhost download.obsr.localhost' | sudo tee -a /etc/hosts
+          bash "$COMPAT_ROOT/e2e/sizing.sh" run
       - name: Stop the upstream oracle
-        if: always() && matrix.scenario != 'rpm'
+        if: always() && contains(fromJSON('["arch", "debian", "alpine"]'), matrix.scenario)
         timeout-minutes: 5
         run: '"$COMPAT_ROOT/oracle/down.sh"'
       - name: Collect cluster diagnostics

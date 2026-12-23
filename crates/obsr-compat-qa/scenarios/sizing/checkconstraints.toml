@@ -1,0 +1,48 @@
+id = "sizing/checkconstraints"
+description = "B12: OBS evaluates a worker constraint; OBSR authenticates but does not support the command"
+tags = ["worker", "sizing"]
+
+[[setup]]
+kind = "http"
+name = "remove-old-project"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:compat-checkconstraints?force=1" }
+expect = { allow_not_found = true }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-project"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:compat-checkconstraints/_meta", headers = { "content-type" = "application/xml" }, body = '<project name="home:alice:compat-checkconstraints"><title>Worker constraint probe</title><description/><build><disable/></build><repository name="standard"><arch>x86_64</arch></repository></project>' }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create-package"
+identity = "alice"
+request = { method = "PUT", path = "/source/home:alice:compat-checkconstraints/probe/_meta", headers = { "content-type" = "application/xml" }, body = '<package project="home:alice:compat-checkconstraints" name="probe"><title>Worker constraint probe</title><description/></package>' }
+body = { kind = "ignore" }
+
+[[steps]]
+kind = "http"
+name = "anonymous"
+identity = "anonymous"
+request = { method = "POST", path = "/worker?cmd=checkconstraints&project=home:alice:compat-checkconstraints&package=probe&repository=standard&arch=x86_64", headers = { Accept = "application/xml", "content-type" = "application/xml" }, body = '<constraints><hardware><physicalmemory><size unit="G">1048576</size></physicalmemory></hardware></constraints>' }
+expect = { status = 401 }
+body = { kind = "xml" }
+
+[[steps]]
+kind = "http"
+name = "authenticated"
+identity = "alice"
+request = { method = "POST", path = "/worker?cmd=checkconstraints&project=home:alice:compat-checkconstraints&package=probe&repository=standard&arch=x86_64", headers = { Accept = "application/xml", "content-type" = "application/xml" }, body = '<constraints><hardware><physicalmemory><size unit="G">1048576</size></physicalmemory></hardware></constraints>' }
+expect = { status = 200, schema = "status.rng", oracle_schema = "directory.xsd" }
+body = { kind = "xml" }
+
+[[teardown]]
+kind = "http"
+name = "delete-project"
+identity = "alice"
+request = { method = "DELETE", path = "/source/home:alice:compat-checkconstraints?force=1" }
+body = { kind = "ignore" }

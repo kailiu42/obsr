@@ -1,6 +1,6 @@
 //! Live acceptance against the public source-service, browser and publishing interfaces.
 
-mod bff;
+pub(in crate::e2e) mod bff;
 mod clients;
 mod policy;
 mod rpm;

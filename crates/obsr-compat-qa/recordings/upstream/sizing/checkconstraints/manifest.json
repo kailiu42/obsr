@@ -1,0 +1,54 @@
+{
+  "format": 2,
+  "scenario": "sizing/checkconstraints",
+  "provenance": {
+    "target": "upstream",
+    "harness": "0.1.0",
+    "upstream": "d0db5019b21101973cd2024a11ad0dc3c11525c8",
+    "images": {
+      "backend": "sha256:5402041cd9d6d9c086de29dacc2736302d75bbb837263bce93988cfbc073c7b7",
+      "cache": "sha256:d09297bbdabba2dc79e7b6ae2fd5c4a0f245991a488d4ad51098b2bf2dbf9445",
+      "db": "sha256:0be53586822ad387143d32bfb1710e10303c941b6fb09266457f81f294c13799",
+      "frontend": "sha256:e6cccfff5ef5b516d4add01b9ee1c6c70d9e242fc8df37b310416198f22c9a60",
+      "obs_build_arch_sha256": "41becd41019b4ff4a38ed772c5a2040fd4c513fae063a8709bc08dc815f2e7ce",
+      "worker": "sha256:5402041cd9d6d9c086de29dacc2736302d75bbb837263bce93988cfbc073c7b7"
+    }
+  },
+  "rewrites": {
+    "base_url": "http://127.0.0.1:3000",
+    "logins": {
+      "admin": "Admin",
+      "alice": "alice",
+      "alice-basic": "alice",
+      "bob": "bob"
+    }
+  },
+  "steps": [
+    {
+      "name": "anonymous",
+      "method": "POST",
+      "path": "/worker?cmd=checkconstraints&project=home:alice:compat-checkconstraints&package=probe&repository=standard&arch=x86_64",
+      "identity": "anonymous",
+      "request_md5": "2c1a64a3c4465e6082a241c29b5a95a3",
+      "status": 401,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "057317a26df5f7abc0a09fb84d8ff2bc",
+      "size": 95,
+      "retained": true
+    },
+    {
+      "name": "authenticated",
+      "method": "POST",
+      "path": "/worker?cmd=checkconstraints&project=home:alice:compat-checkconstraints&package=probe&repository=standard&arch=x86_64",
+      "identity": "alice",
+      "request_md5": "2c1a64a3c4465e6082a241c29b5a95a3",
+      "status": 200,
+      "media_type": "application/xml",
+      "headers": {},
+      "md5": "ab22ed59a0bd3c0230f6200a13b2da9e",
+      "size": 13,
+      "retained": true
+    }
+  ]
+}

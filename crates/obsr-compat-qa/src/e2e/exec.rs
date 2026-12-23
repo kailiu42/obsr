@@ -63,7 +63,7 @@ impl Run {
         Ok(())
     }
 
-    async fn kind_token(&self, login: &str) -> Result<String> {
+    pub(super) async fn kind_token(&self, login: &str) -> Result<String> {
         // Never send the login helper's output through the command log.
         let output = timeout(
             Duration::from_secs(90),

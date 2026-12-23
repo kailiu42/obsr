@@ -105,7 +105,7 @@ impl Run {
     }
 }
 
-struct Browser {
+pub(in crate::e2e) struct Browser {
     client: Client,
     ui: Url,
     cookie: HeaderValue,
@@ -113,7 +113,7 @@ struct Browser {
 }
 
 impl Browser {
-    async fn login(run: &Run) -> Result<Self> {
+    pub(in crate::e2e) async fn login(run: &Run) -> Result<Self> {
         let api = crate::http::credential_url(&run.api)?;
         let domain = api
             .host_str()
@@ -205,7 +205,7 @@ impl Browser {
         })
     }
 
-    fn request(&self, method: Method, path: &str) -> RequestBuilder {
+    pub(in crate::e2e) fn request(&self, method: Method, path: &str) -> RequestBuilder {
         self.client
             .request(
                 method,
@@ -219,7 +219,7 @@ impl Browser {
             .header("x-csrf-token", &self.csrf)
     }
 
-    async fn logout(&self) -> Result<()> {
+    pub(in crate::e2e) async fn logout(&self) -> Result<()> {
         request(self.post(LOGOUT), StatusCode::OK, "close BFF session").await?;
         Ok(())
     }

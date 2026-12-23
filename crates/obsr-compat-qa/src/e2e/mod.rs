@@ -11,6 +11,7 @@ mod p2_source;
 mod pending;
 mod publish;
 mod report;
+mod sizing;
 mod steps;
 mod trust;
 
@@ -71,6 +72,7 @@ enum Scenario {
     Arch,
     Debian,
     Alpine,
+    Sizing,
     #[value(skip)]
     P2Source,
 }
@@ -195,7 +197,11 @@ async fn run(args: Args, root: PathBuf, artifacts: PathBuf) -> Result<ExitCode> 
                 .pending
                 .unwrap_or_else(|| root.join("e2e/pending.toml")),
         )?,
-        scenario @ (Scenario::Arch | Scenario::Debian | Scenario::Alpine | Scenario::P2Source) => {
+        scenario @ (Scenario::Arch
+        | Scenario::Debian
+        | Scenario::Alpine
+        | Scenario::Sizing
+        | Scenario::P2Source) => {
             ensure!(
                 args.pending.is_none(),
                 "--pending is forbidden for {scenario:?}"

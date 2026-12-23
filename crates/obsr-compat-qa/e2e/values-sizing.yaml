@@ -1,0 +1,25 @@
+# Applied only to the disposable kind sizing scenario.
+dispatcher:
+  config:
+    dispatcher:
+      sizing:
+        pools:
+          qa-sizing:
+            mode: "off"
+            enforce: [memory, disk, jobs]
+        params:
+          default_resources:
+            cpu_millis: 2000
+            memory_bytes: 402653184 # 384 MiB; first escalation reaches 576 MiB.
+            disk_bytes: 33554432 # 32 MiB; below the sampled RPM build root.
+          default_jobs: 2
+          prior_slope_bytes: 67108864
+          memory_padding_bytes: 33554432
+          # The constrained write is on a different filesystem; avoid padding
+          # the observed root beyond the strong-evidence threshold.
+          disk_multiplier: 1.0
+          disk_padding_bytes: 0
+          # Exercise exploration deterministically whenever a noncritical build
+          # can move one rung; two independent race pairs confirm the cap.
+          exploration_fraction: 1.0
+          pressure_max: 0.25
