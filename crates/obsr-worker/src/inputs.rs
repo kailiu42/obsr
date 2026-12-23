@@ -17,16 +17,16 @@ use obsr_proto::{
     capability::CapabilityToken,
     worker::v1::{BinaryInput, JobOutcome, ResolveInputsResponse, SourceInput},
 };
-use obsr_storage_client::worker::{ConflictKind, DataPlaneError, InputFile};
+use obsr_storage_client::worker::{ConflictKind, DataPlaneError, InputFile, WorkerDataPlane};
 use tokio::sync::watch;
 
 use crate::{
     Runtime,
-    cache::{BinaryFile, detach_artifact, digest_eq, digest_reader, disk},
+    cache::{BinaryCache, BinaryFile, detach_artifact, digest_eq, digest_reader, disk},
     executor::BuildPlan,
 };
 
-const SOURCES: &str = ".build-srcdir";
+pub(crate) const SOURCES: &str = ".build-srcdir";
 const PACKAGES: &str = ".pkgs";
 
 /// A failed input preparation; messages are safe for the build log.
@@ -84,6 +84,28 @@ pub(crate) async fn prepare(
     cap: &watch::Receiver<CapabilityToken>,
     native_input_cap: Option<u64>,
 ) -> Result<PreparedInputs, InputError> {
+    stage(
+        &runtime.plane,
+        Some(&runtime.cache),
+        root,
+        plan,
+        resolved,
+        cap,
+        native_input_cap,
+    )
+    .await
+}
+
+/// Stages verified inputs with an optional daemon cache and native staging budget.
+pub(crate) async fn stage(
+    plane: &WorkerDataPlane,
+    cache: Option<&BinaryCache>,
+    root: &Path,
+    plan: &BuildPlan<'_>,
+    resolved: &ResolveInputsResponse,
+    cap: &watch::Receiver<CapabilityToken>,
+    native_input_cap: Option<u64>,
+) -> Result<PreparedInputs, InputError> {
     let sources = Source::check_manifest(plan, &resolved.sources)?;
     let binaries = binaries(plan, resolved)?;
     if let Some(limit) = native_input_cap {
@@ -125,7 +147,7 @@ pub(crate) async fn prepare(
     };
     for source in sources {
         let path = staged_sources.join(&source.record.name);
-        let outcome = runtime.plane.download(&source.input, cap, &path).await?;
+        let outcome = plane.download(&source.input, cap, &path).await?;
         metrics::counter!("obsr_worker_download_bytes_total").increment(outcome.size);
         verify_source(path, &source.record.md5).await?;
         if native_input_cap.is_some() {
@@ -151,10 +173,15 @@ pub(crate) async fn prepare(
         let index_path = index.to_string();
         let staged = staged_packages.join(&index_path);
         fs::create_dir(&staged)?;
-        runtime
-            .cache
-            .materialize(&runtime.plane, cap, &file, &staged.join(file.filename()))
-            .await?;
+        let path = staged.join(file.filename());
+        if let Some(cache) = cache {
+            cache.materialize(plane, cap, &file, &path).await?;
+        } else {
+            let outcome = plane
+                .download(&InputFile::try_from(record)?, cap, &path)
+                .await?;
+            metrics::counter!("obsr_worker_download_bytes_total").increment(outcome.size);
+        }
         if native_input_cap.is_some() {
             dependency.srcmd5 = plan.info.build_dependencies[index].srcmd5.clone();
             inputs
@@ -187,6 +214,18 @@ pub(crate) struct PreparedSource {
     pub(crate) md5: String,
     pub(crate) size: u64,
     pub(crate) sha256: String,
+}
+
+/// Validates resolution against buildinfo and recovers dependency provenance in build order.
+pub(crate) fn provenance(
+    plan: &BuildPlan<'_>,
+    resolved: &ResolveInputsResponse,
+) -> Result<Vec<BuildDependency>, InputError> {
+    Source::check_manifest(plan, &resolved.sources)?;
+    Ok(binaries(plan, resolved)?
+        .into_iter()
+        .map(|(_, binary)| binary.dependency)
+        .collect())
 }
 
 /// Gives archives that obs-build exposes their own inodes before it can link them into the build.

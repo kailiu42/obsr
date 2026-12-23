@@ -527,6 +527,101 @@
         }
       }
     },
+    "podWorker": {
+      "allOf": [{ "$ref": "#/$defs/componentBase" }],
+      "unevaluatedProperties": false,
+      "properties": {
+        "replicas": false,
+        "extraEnv": false,
+        "image": {
+          "properties": { "pullPolicy": { "const": "IfNotPresent" } }
+        },
+        "terminationGracePeriodSeconds": { "type": "integer", "minimum": 1 },
+        "workspace": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["size", "storageClassName"],
+          "properties": {
+            "size": { "type": "string", "pattern": "^[1-9][0-9]*(Mi|Gi|Ti)$" },
+            "storageClassName": { "$ref": "#/$defs/optionalReference" }
+          }
+        },
+        "oidc": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["existingSecret", "key"],
+          "properties": {
+            "existingSecret": { "$ref": "#/$defs/optionalReference" },
+            "key": { "$ref": "#/$defs/secretKey" }
+          }
+        },
+        "gatewayMtls": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["existingSecret", "certKey", "keyKey"],
+          "properties": {
+            "existingSecret": { "$ref": "#/$defs/optionalReference" },
+            "certKey": { "$ref": "#/$defs/secretKey" },
+            "keyKey": { "$ref": "#/$defs/secretKey" }
+          }
+        },
+        "config": {
+          "type": "object",
+          "required": ["build", "kubernetes", "capacity", "gateway", "oidc", "storage"],
+          "properties": {
+            "build": { "required": ["vm_type"], "properties": { "vm_type": { "const": "kube" } } },
+            "capacity": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "cpu_millis": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+                "memory": { "type": "integer", "minimum": 1, "maximum": 8796093021183 },
+                "disk": { "type": "integer", "minimum": 1, "maximum": 8796093021183 }
+              }
+            },
+            "kubernetes": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["namespace", "owner", "storage_ip", "storage_hostname", "node_selector", "disk_overhead_mib"],
+              "properties": {
+                "namespace": { "anyOf": [{ "const": "" }, { "$ref": "#/$defs/dnsLabel" }] },
+                "owner": { "anyOf": [{ "const": "" }, { "$ref": "#/$defs/dnsLabel" }] },
+                "runtime_class": { "anyOf": [{ "const": "" }, { "$ref": "#/$defs/dnsLabel" }] },
+                "apparmor_profile": { "enum": ["", "obsr-pod-build"] },
+                "storage_ip": { "$ref": "#/$defs/optionalIpv4" },
+                "storage_hostname": { "$ref": "#/$defs/optionalReference" },
+                "node_selector": { "$ref": "#/$defs/stringMap" },
+                "disk_overhead_mib": { "type": "integer", "minimum": 1, "maximum": 8796093021183 }
+              }
+            }
+          }
+        }
+      },
+      "if": { "properties": { "enabled": { "const": true } } },
+      "then": {
+        "properties": {
+          "image": { "required": ["digest"] },
+          "oidc": { "properties": { "existingSecret": { "minLength": 1 } } },
+          "config": {
+            "properties": {
+              "capacity": { "required": ["cpu_millis", "memory", "disk"] },
+              "kubernetes": {
+                "properties": {
+                  "namespace": { "minLength": 1 },
+                  "owner": { "minLength": 1 },
+                  "storage_ip": { "minLength": 1 },
+                  "storage_hostname": { "pattern": "^([a-z0-9-]+\\.)+[a-z][a-z0-9-]*$" },
+                  "node_selector": {
+                    "required": ["obsr.io.node-restriction.kubernetes.io/build"],
+                    "properties": { "obsr.io.node-restriction.kubernetes.io/build": { "$ref": "#/$defs/dnsLabel" } }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "serviceRunner": {
       "type": "object",
       "additionalProperties": false,
@@ -764,7 +859,7 @@
     },
     "componentKey": {
       "enum": ["api", "webui", "srcstore", "repostore", "scheduler", "dispatcher",
-               "signer", "worker", "serviceRunner"]
+               "signer", "worker", "podWorker", "serviceRunner"]
     },
     "componentBase": {
       "type": "object",
@@ -903,7 +998,7 @@
       "additionalProperties": false,
       "required": ["component", "kind", "host"],
       "properties": {
-        "component": { "$ref": "#/$defs/componentKey", "not": { "const": "signer" } },
+        "component": { "$ref": "#/$defs/componentKey", "not": { "enum": ["signer", "podWorker"] } },
         "shard": { "$ref": "#/$defs/dnsLabel" },
         "kind": { "enum": ["http", "grpc"] },
         "host": { "$ref": "#/$defs/hostKey" },

@@ -10,19 +10,21 @@ use anyhow::{Context, Result};
 use obsr_buildrecipe::recipe::RecipeType;
 use obsr_model::types::{Arch, MultibuildName, ProjectName, RepoName, RevSpec, SrcMd5};
 use obsr_model::xml::{self, BuildInfo, buildinfo::BuildDependency};
-use obsr_proto::worker::v1::JobOutcome;
+use obsr_proto::worker::v1::{JobOutcome, ResourceTelemetry};
 use serde::Serialize;
 
 use super::{BuildResult, VmType};
+use crate::resources::MIB;
 
-const BUILDENV: &str = "_buildenv";
-const STATISTICS: &str = "_statistics";
+pub(crate) const BUILDENV: &str = "_buildenv";
+pub(crate) const STATISTICS: &str = "_statistics";
+pub(crate) const STAGED_METADATA: &str = ".result-metadata";
 
 /// Wall-clock origin and an independent monotonic clock for elapsed build time.
 #[derive(Debug)]
 pub(crate) struct BuildClock {
     start: SystemTime,
-    monotonic: Instant,
+    monotonic: Option<Instant>,
 }
 
 impl BuildClock {
@@ -30,13 +32,26 @@ impl BuildClock {
     pub(crate) fn start() -> Self {
         Self {
             start: SystemTime::now(),
-            monotonic: Instant::now(),
+            monotonic: Some(Instant::now()),
+        }
+    }
+
+    pub(crate) fn from_wall_clock(start: SystemTime) -> Self {
+        Self {
+            start,
+            monotonic: None,
         }
     }
 
     fn finish(&self) -> Result<BuildTimes> {
         let end = SystemTime::now();
-        let elapsed = self.monotonic.elapsed().as_secs();
+        let elapsed = self
+            .monotonic
+            .map_or_else(
+                || end.duration_since(self.start).unwrap_or_default(),
+                |time| time.elapsed(),
+            )
+            .as_secs();
         Ok(BuildTimes {
             start: self.start.duration_since(UNIX_EPOCH)?.as_secs(),
             end: end.duration_since(UNIX_EPOCH)?.as_secs(),
@@ -52,15 +67,15 @@ struct BuildTimes {
 }
 
 /// Host-known inputs for metadata published after the final outcome is determined.
-pub(super) struct Metadata<'a> {
-    pub(super) info: &'a BuildInfo,
-    pub(super) config: &'a str,
-    pub(super) dependencies: &'a [BuildDependency],
-    pub(super) hostarch: &'a str,
-    pub(super) workerid: &'a str,
-    pub(super) jobid: u64,
-    pub(super) recipe: &'a str,
-    pub(super) clock: BuildClock,
+pub(crate) struct Metadata<'a> {
+    pub(crate) info: &'a BuildInfo,
+    pub(crate) config: &'a str,
+    pub(crate) dependencies: &'a [BuildDependency],
+    pub(crate) hostarch: &'a str,
+    pub(crate) workerid: &'a str,
+    pub(crate) jobid: u64,
+    pub(crate) recipe: &'a str,
+    pub(crate) clock: BuildClock,
 }
 
 impl Metadata<'_> {
@@ -69,7 +84,7 @@ impl Metadata<'_> {
     /// # Errors
     ///
     /// Returns an error if the worker cannot serialize or stage the metadata.
-    pub(super) async fn write(
+    pub(crate) async fn write(
         self,
         root: &Path,
         result: &mut BuildResult,
@@ -84,7 +99,7 @@ impl Metadata<'_> {
         let statistics = self.statistics_xml(times, stats)?;
         let buildenv = succeeded.then(|| self.buildenv_xml()).transpose()?;
 
-        let dir = root.join(".result-metadata");
+        let dir = root.join(STAGED_METADATA);
         let (statistics, buildenv) = tokio::task::spawn_blocking(move || {
             DirBuilder::new()
                 .mode(0o700)
@@ -325,7 +340,7 @@ struct PhaseTimes {
 }
 
 #[derive(Debug, Default)]
-pub(super) struct ObsStatistics {
+pub(crate) struct ObsStatistics {
     pub(super) disk_size: Option<u64>,
     pub(super) memory_size: Option<u64>,
     // Sum read and write entries without wrapping before checking the output range.
@@ -335,6 +350,24 @@ pub(super) struct ObsStatistics {
 }
 
 impl ObsStatistics {
+    pub(crate) fn from_sample(sample: Option<&ResourceTelemetry>) -> Self {
+        let Some(sample) = sample else {
+            return Self::default();
+        };
+        Self {
+            disk_size: sample.disk_peak_bytes.map(|bytes| bytes.div_ceil(MIB)),
+            memory_size: sample
+                .memory_peak_bytes
+                .or(sample.working_set_peak_bytes)
+                .map(|bytes| bytes.div_ceil(MIB)),
+            times: PhaseTimes {
+                main: sample.main_wall_ms.map(|ms| Phase::seconds(ms / 1000)),
+                ..PhaseTimes::default()
+            },
+            ..Self::default()
+        }
+    }
+
     pub(super) fn main_seconds(&self) -> Option<u64> {
         self.times.main.as_ref().map(|main| main.time.value)
     }
@@ -342,8 +375,8 @@ impl ObsStatistics {
     pub(super) fn parse(text: &str, vm: VmType) -> Self {
         let mut stats = Self::default();
         for (key, value) in text.lines().filter_map(|line| line.split_once(": ")) {
-            // The Podman build tool observes host memory and disk, not container usage.
-            if vm == VmType::Podman && (!key.starts_with("TIME_") || key == "TIME_cpusteal") {
+            // Container builds sample their own cgroup instead of using guest-wide values.
+            if vm != VmType::Kvm && (!key.starts_with("TIME_") || key == "TIME_cpusteal") {
                 continue;
             }
             let value = value.trim_ascii();

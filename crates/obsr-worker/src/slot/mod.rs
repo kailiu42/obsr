@@ -22,6 +22,8 @@ pub(crate) const OWNER: &str = ".obsr-slot";
 
 pub(crate) enum Event {
     Finished(u32, JobFinished),
+    Started(u32, u64, u32),
+    Unschedulable(u32, u64, u32),
     Drain,
 }
 
@@ -69,12 +71,63 @@ pub(crate) fn spawn(
     launch: Launch,
     events: mpsc::UnboundedSender<Event>,
 ) -> Handle {
+    start(runtime, slot, assign, Some((cap, launch)), events)
+}
+
+pub(crate) fn recover(
+    runtime: Arc<Runtime>,
+    slot: u32,
+    assign: AssignJob,
+    events: mpsc::UnboundedSender<Event>,
+) -> Handle {
+    start(runtime, slot, assign, None, events)
+}
+
+pub(crate) fn persist_lease(runtime: &Runtime, index: u32, lease_id: u64) -> anyhow::Result<()> {
+    if let Some(kube) = &runtime.kube {
+        kube.persist_lease(index, lease_id)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn forget(runtime: &Runtime, index: u32) -> anyhow::Result<()> {
+    if let Some(kube) = &runtime.kube {
+        kube.forget(index)?;
+    }
+    Ok(())
+}
+
+fn start(
+    runtime: Arc<Runtime>,
+    slot: u32,
+    assign: AssignJob,
+    accepted: Option<(CapabilityToken, Launch)>,
+    events: mpsc::UnboundedSender<Event>,
+) -> Handle {
+    let kube = runtime.kube.as_ref();
+    let initialized =
+        accepted.is_none() || kube.is_none_or(|kube| kube.initialize(slot, &assign).is_ok());
+    let (cap, lease, execution) = match accepted {
+        Some((token, launch)) => (
+            token,
+            Some(LeaseConnection {
+                id: assign.lease_id,
+                revision: launch.revision,
+                deadline: launch.deadline,
+            }),
+            launch.execution,
+        ),
+        // The recovery task must not consume this value. No gateway or storage
+        // call is allowed before the session confirms a fresh lease.
+        None => (
+            CapabilityToken::try_from("obsrcap.pending.resume".to_owned())
+                .expect("fixed inert recovery token is syntactically valid"),
+            None,
+            Execution::Legacy,
+        ),
+    };
     let (cap, cap_rx) = watch::channel(cap);
-    let (lease, lease_rx) = watch::channel(Some(LeaseConnection {
-        id: assign.lease_id,
-        revision: launch.revision,
-        deadline: launch.deadline,
-    }));
+    let (lease, lease_rx) = watch::channel(lease);
     let (cancel, cancel_rx) = watch::channel(CancelMode::Unspecified);
     let (sysrq, sysrq_rx) = mpsc::channel(8);
     let job = Job {
@@ -82,9 +135,12 @@ pub(crate) fn spawn(
         attempt: assign.attempt,
         slot,
         grant: assign.grant,
-        execution: launch.execution,
+        execution,
         generation: assign.lease_id,
-        root: runtime.config.build.root_dir.join(slot.to_string()),
+        root: kube.map_or_else(
+            || runtime.config.build.root_dir.join(slot.to_string()),
+            |kube| kube.slot_root(slot),
+        ),
         runtime,
         cap: cap_rx,
         lease: lease_rx,
@@ -99,14 +155,26 @@ pub(crate) fn spawn(
     let control = cancel.clone();
     let notifications = events.clone();
     let worker = tokio::spawn(async move {
+        if !initialized {
+            tracing::error!(
+                slot,
+                "could not persist Kubernetes assignment; draining worker"
+            );
+            let _ = notifications.send(Event::Drain);
+            return runner::Disposition::Finished(JobOutcome::Badhost, false);
+        }
         job.run(assign.buildinfo, control, sysrq_rx, notifications)
             .await
     });
     tokio::spawn(async move {
         match worker.await {
-            Ok((outcome, committed)) => {
+            Ok(runner::Disposition::Finished(outcome, committed)) => {
                 report.outcome = outcome.into();
                 report.committed = committed;
+            }
+            Ok(runner::Disposition::Unschedulable) => {
+                let _ = events.send(Event::Unschedulable(slot, report.job_id, report.attempt));
+                return;
             }
             Err(_) => {
                 tracing::error!(slot, "worker task stopped unexpectedly; quarantining host");
@@ -128,8 +196,8 @@ pub(crate) fn spawn(
 pub(crate) struct Job {
     pub id: u64,
     pub attempt: u32,
-    slot: u32,
-    grant: Option<ResourceGrant>,
+    pub(crate) slot: u32,
+    pub(crate) grant: Option<ResourceGrant>,
     execution: Execution,
     generation: u64,
     pub root: PathBuf,

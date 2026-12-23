@@ -162,22 +162,14 @@ ENV CURL_HOME=/etc/obsr/source-services
 COPY --from=source-services-rootfs /target/ /
 COPY --from=service-runner-binary /out/obsr-source-service /out/obsr-layer-fetch /out/obsr-scm-bridge /usr/bin/
 
-FROM bci-base AS worker
+FROM bci-base AS worker-obs-build
 LABEL org.opencontainers.image.source="https://github.com/kailiu42/obsr" \
       org.opencontainers.image.licenses="GPL-3.0-or-later"
 # Pin the openSUSE:Tools signing key (FCAD AFC8 1273 B9E7 F184 F2B0 8266 59A9 013E 5B65)
 # and package bytes, and verify the RPM signatures before installation.
 RUN set -eu; \
-    case "$(uname -m)" in \
-        x86_64) set -- qemu-x86 qemu-seabios ;; \
-        aarch64) set -- qemu-arm ;; \
-        ppc64le) set -- qemu-ppc qemu-skiboot ;; \
-        s390x) set -- qemu-s390x ;; \
-        *) echo 'Unsupported worker image architecture' >&2; exit 1 ;; \
-    esac; \
     zypper --non-interactive install --no-recommends --download-as-needed \
-        "$@" podman runc curl dpkg e2fsprogs xfsprogs btrfsprogs util-linux \
-        bzip2 cpio gzip xz zstd; \
+        curl dpkg util-linux bzip2 cpio gzip xz zstd; \
     repo=https://download.opensuse.org/repositories/openSUSE:/Tools/16.1; \
     version=20261221-bp161.1.1; \
     tmp=$(mktemp -d); \
@@ -195,6 +187,19 @@ RUN set -eu; \
     rpmkeys --checksig --verbose build.rpm build-mkbaselibs.rpm; \
     zypper --non-interactive install --no-recommends --download-as-needed \
         "$tmp/build.rpm" "$tmp/build-mkbaselibs.rpm"; \
+    zypper clean --all
+
+FROM worker-obs-build AS worker
+RUN set -eu; \
+    case "$(uname -m)" in \
+        x86_64) set -- qemu-x86 qemu-seabios ;; \
+        aarch64) set -- qemu-arm ;; \
+        ppc64le) set -- qemu-ppc qemu-skiboot ;; \
+        s390x) set -- qemu-s390x ;; \
+        *) echo 'Unsupported worker image architecture' >&2; exit 1 ;; \
+    esac; \
+    zypper --non-interactive install --no-recommends --download-as-needed \
+        "$@" podman runc e2fsprogs xfsprogs btrfsprogs; \
     zypper clean --all
 RUN --mount=type=bind,source=deploy/worker/obs-build-podman-dsc.patch,target=/tmp/obs-build-podman-dsc.patch \
     set -eu; \
@@ -214,6 +219,14 @@ COPY --from=licenses /out/ /usr/share/licenses/obsr/
 COPY --from=worker-binary /out/obsr-worker /usr/bin/
 USER 0:0
 ENTRYPOINT ["/usr/bin/obsr-worker"]
+
+FROM worker-obs-build AS pod-worker
+# OBS build helpers use this marker; the container root filesystem is read-only.
+RUN mkdir -p /run && touch /run/.containerenv
+COPY --from=licenses /out/ /usr/share/licenses/obsr/
+COPY --from=worker-binary /out/obsr-worker /usr/local/bin/
+USER 0:0
+ENTRYPOINT ["/usr/local/bin/obsr-worker"]
 
 FROM runtime AS webui
 COPY --from=rootfs /target/ /

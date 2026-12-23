@@ -308,6 +308,49 @@ worker:
     build:
       # Supported backends: kvm for production, podman for development and end-to-end testing.
       vm_type: kvm
+podWorker:
+  enabled: false
+  # One pinned obsr-pod-worker image, used by the controller and every Job phase.
+  image: {}
+  resources: {}
+  terminationGracePeriodSeconds: 720
+  workspace:
+    # A dedicated ReadWriteOnce claim for this controller's state and cache.
+    size: 32Gi
+    storageClassName: ""
+  oidc:
+    existingSecret: ""
+    key: client-secret
+  gatewayMtls:
+    existingSecret: ""
+    certKey: tls.crt
+    keyKey: tls.key
+  config:
+    worker:
+      pool: default
+    gateway:
+      url: ""
+    oidc:
+      issuer: ""
+      client_id: obsr-worker-default
+    storage:
+      trusted_origins: []
+    build:
+      vm_type: kube
+    # All three dimensions are required when enabled: CPU in millicores,
+    # memory and ephemeral-storage in MiB, including the executor overhead.
+    capacity: {}
+    kubernetes:
+      namespace: ""
+      owner: ""
+      # Set to an installed Kata RuntimeClass; omit for Kubernetes userns.
+      runtime_class: ""
+      # Required for userns; if set, must be the shipped bounded profile.
+      apparmor_profile: ""
+      storage_ip: ""
+      storage_hostname: ""
+      node_selector: {}
+      disk_overhead_mib: 4096
 serviceRunner:
   enabled: false
   # Digest-pinned obsr-service-runner image; also used for Job transfers.

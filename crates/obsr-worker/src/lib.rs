@@ -13,7 +13,9 @@ mod executor;
 mod gateway;
 mod hostinfo;
 mod inputs;
+mod kube;
 mod logs;
+pub mod pod;
 mod resources;
 mod session;
 mod slot;
@@ -43,6 +45,7 @@ struct Runtime {
     resources: resources::Resources,
     native_kvm: Option<obsr_builder::kvm::Bundle>,
     cgroups: Option<cgroup::Cgroups>,
+    kube: Option<kube::Controller>,
     ready: watch::Sender<bool>,
 }
 
@@ -84,26 +87,42 @@ pub async fn run(path: &Path) -> Result<()> {
         let plane = config.plane()?;
         let gateway = gateway::Gateway::new(&config).await?;
         let vm = config.build.vm_type;
-        let cgroups = match cgroup::Cgroups::setup(vm, &config.build.root_dir).await {
-            Ok(cgroups) => Some(cgroups),
-            Err(error) => {
-                let error = error
-                    .context("build cgroup v2 delegation unavailable (systemd needs Delegate=yes)");
-                match vm {
-                    executor::VmType::Podman if config.capacity.is_some() => return Err(error),
-                    executor::VmType::Podman => tracing::warn!(
-                        error = %format_args!("{error:#}"),
-                        "Podman is using static sizing and worker protocol revision 1"
-                    ),
-                    executor::VmType::Kvm => tracing::warn!(
-                        error = %format_args!("{error:#}"),
-                        "KVM cgroup metrics and CPU caps below guest vCPU count are unavailable"
-                    ),
+        let kube = match &config.kubernetes {
+            Some(settings) => {
+                Some(kube::Controller::new(settings, config.build.root_dir.clone()).await?)
+            }
+            None => None,
+        };
+        let cgroups = if kube.is_some() {
+            None
+        } else {
+            match cgroup::Cgroups::setup(vm, &config.build.root_dir).await {
+                Ok(cgroups) => Some(cgroups),
+                Err(error) => {
+                    let error = error.context(
+                        "build cgroup v2 delegation unavailable (systemd needs Delegate=yes)",
+                    );
+                    match vm {
+                        executor::VmType::Podman if config.capacity.is_some() => return Err(error),
+                        executor::VmType::Podman => tracing::warn!(
+                            error = %format_args!("{error:#}"),
+                            "Podman is using static sizing and worker protocol revision 1"
+                        ),
+                        executor::VmType::Kvm => tracing::warn!(
+                            error = %format_args!("{error:#}"),
+                            "KVM cgroup metrics and CPU caps below guest vCPU count are unavailable"
+                        ),
+                        executor::VmType::Kube => unreachable!("Kubernetes uses remote cgroups"),
+                    }
+                    None
                 }
-                None
             }
         };
-        for slot in stale_slots(&config, cgroups.as_ref())? {
+        for slot in if kube.is_none() {
+            stale_slots(&config, cgroups.as_ref())?
+        } else {
+            BTreeSet::new()
+        } {
             let root = config.build.root_dir.join(slot.to_string());
             if root.try_exists()? {
                 ensure!(
@@ -118,18 +137,31 @@ pub async fn run(path: &Path) -> Result<()> {
             }
             executor::clear_root(&root).await?;
         }
-        let resources = resources::Resources::discover(
+        let mut resources = resources::Resources::discover(
             &config,
             cache.remaining_growth().await,
             cgroups.is_some(),
         )?;
         let mut hello = hostinfo::hello(&config)?;
-        if vm == executor::VmType::Kvm || cgroups.is_some() {
+        if let Some(kube) = &kube {
+            resources.include_runtime_overhead(kube.overhead().await?)?;
+            kube.preflight().await?;
+        }
+        if vm != executor::VmType::Podman || cgroups.is_some() {
             hello.protocol_revision = RESOURCE_PROTOCOL_REVISION;
             hello.capacity = Some(resources.advertised(resources.remaining([])));
             hello.execution_class = match vm {
                 executor::VmType::Kvm => ExecutionClass::Kvm,
                 executor::VmType::Podman => ExecutionClass::Container,
+                executor::VmType::Kube
+                    if config
+                        .kubernetes
+                        .as_ref()
+                        .is_some_and(|k| k.runtime_class.is_some()) =>
+                {
+                    ExecutionClass::Kata
+                }
+                executor::VmType::Kube => ExecutionClass::Container,
             } as i32;
             hello.capabilities.clone_from(&config.worker.capabilities);
             if native_kvm.is_some() {
@@ -147,6 +179,7 @@ pub async fn run(path: &Path) -> Result<()> {
                 resources,
                 native_kvm,
                 cgroups,
+                kube,
                 ready,
             }),
             hello,

@@ -1,0 +1,248 @@
+{{- if .Values.podWorker.enabled -}}
+{{- $ctx := dict "root" . "component" "podWorker" -}}
+{{- $kube := .Values.podWorker.config.kubernetes -}}
+{{- range $kind := list "job" "pod" "input" "ticket" "access" }}
+{{- $job := eq $kind "job" }}
+{{- $access := eq $kind "access" }}
+{{- $workload := or $job (eq $kind "pod") }}
+{{- $name := printf "obsr-build-%s-%s" $kube.namespace $kind }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $name }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - operations: {{ ternary (list "CONNECT") (list "CREATE" "UPDATE") $access | mustToJson }}
+        apiGroups: [{{ ternary "batch" "" $job | quote }}]
+        apiVersions: [v1]
+        resources: {{ get (dict "job" (list "jobs") "pod" (list "pods" "pods/ephemeralcontainers" "pods/resize") "input" (list "configmaps") "ticket" (list "secrets") "access" (list "pods/exec" "pods/attach" "pods/portforward")) $kind | mustToJson }}
+        scope: Namespaced
+    {{- if eq $kind "input" }}
+    # Kubernetes maintains this public ConfigMap in every namespace.
+    excludeResourceRules:
+      - operations: [CREATE, UPDATE]
+        apiGroups: [""]
+        apiVersions: [v1]
+        resources: [configmaps]
+        resourceNames: [kube-root-ca.crt]
+    {{- end }}
+  {{- if $workload }}
+  variables:
+    - name: pod
+      expression: {{ ternary "object.spec.template.spec" "object.spec" $job }}
+    - name: meta
+      expression: {{ ternary "object.spec.template.metadata" "object.metadata" $job }}
+    - name: jobName
+      expression: {{ ternary "object.metadata.name" "object.metadata.ownerReferences[0].name" $job }}
+    - name: preflight
+      expression: variables.jobName == 'obsrb-preflight'
+    - name: build
+      expression: >-
+        variables.preflight ? variables.pod.containers[0] : variables.pod.initContainers[1]
+  {{- end }}
+  validations:
+    {{- if $access }}
+    - expression: "false"
+      message: Interactive access and port forwarding are disabled for OBSR build Pods.
+    {{- else }}
+    {{- if eq $kind "pod" }}
+    - expression: >-
+        request.subResource == '' &&
+        (request.operation != 'CREATE' ||
+          (request.userInfo.username in ['system:serviceaccount:kube-system:job-controller', 'system:kube-controller-manager'] &&
+            (!has(variables.pod.nodeName) || variables.pod.nodeName == ''))) &&
+        size(object.metadata.ownerReferences) == 1 &&
+        object.metadata.ownerReferences[0].apiVersion == 'batch/v1' &&
+        object.metadata.ownerReferences[0].kind == 'Job' &&
+        object.metadata.ownerReferences[0].controller
+      message: Only Kubernetes Job controller Pods without ephemeral containers or in-place resizing are admitted.
+    {{- else }}
+    - expression: >-
+        {{- if $job }}
+        request.operation != 'CREATE' ||
+        {{- end }}
+        request.userInfo.username == {{ include "obsr.podWorker.identity" $ctx | mustToJson }}
+      message: Only the OBSR build controller may write build inputs or create build Jobs.
+    - expression: >-
+        object.metadata.labels['app.kubernetes.io/name'] == 'obsr-build' &&
+        object.metadata.labels['obsr.build/owner'] == {{ $kube.owner | mustToJson }} &&
+        (!has(object.metadata.annotations) || size(object.metadata.annotations) == 0)
+      message: OBSR build resources must use the configured owner and no annotations.
+    {{- end }}
+    {{- if $job }}
+    - expression: >-
+        object.spec.parallelism == 1 && object.spec.completions == 1 &&
+        object.spec.backoffLimit == 0 && object.spec.podReplacementPolicy == 'Failed' &&
+        object.spec.ttlSecondsAfterFinished == 900 &&
+        object.spec.activeDeadlineSeconds > 0 &&
+        (!variables.preflight || object.spec.activeDeadlineSeconds == 120) &&
+        (!has(object.spec.suspend) || !object.spec.suspend) &&
+        (!has(object.spec.manualSelector) || !object.spec.manualSelector) &&
+        !has(object.spec.managedBy) && !has(object.spec.podFailurePolicy) &&
+        !has(object.spec.successPolicy) && !has(object.spec.backoffLimitPerIndex) &&
+        !has(object.spec.maxFailedIndexes) &&
+        (!has(object.spec.completionMode) || object.spec.completionMode == 'NonIndexed') &&
+        (request.operation != 'UPDATE' || object.spec == oldObject.spec) &&
+        (!has(object.metadata.ownerReferences) || size(object.metadata.ownerReferences) == 0)
+      message: Build Jobs must run a single bounded Pod without retries.
+    {{- end }}
+    {{- if $workload }}
+    - expression: >-
+        (variables.preflight || variables.jobName.matches('^obsrb-[a-f0-9]+-[a-f0-9]+-[0-9]+$')) &&
+        variables.meta.labels['app.kubernetes.io/name'] == 'obsr-build' &&
+        variables.meta.labels['obsr.build/owner'] == {{ $kube.owner | mustToJson }} &&
+        (!has(variables.meta.annotations) || size(variables.meta.annotations) == 0)
+      message: Build Pods must carry the configured controller's Job identity and no annotations.
+    - expression: >-
+        variables.pod.os.name == 'linux' &&
+        {{- if $job }}
+        (!has(variables.pod.serviceAccountName) || variables.pod.serviceAccountName in ['', 'default']) &&
+        {{- else }}
+        variables.pod.serviceAccountName == 'default' &&
+        {{- end }}
+        (!has(variables.pod.serviceAccount) || variables.pod.serviceAccount in ['', 'default']) &&
+        has(variables.pod.automountServiceAccountToken) && !variables.pod.automountServiceAccountToken &&
+        has(variables.pod.enableServiceLinks) && !variables.pod.enableServiceLinks &&
+        (!has(variables.pod.imagePullSecrets) || size(variables.pod.imagePullSecrets) == 0) &&
+        variables.pod.restartPolicy == 'Never' && variables.pod.terminationGracePeriodSeconds == 5 &&
+        !has(variables.pod.activeDeadlineSeconds) &&
+        (!has(variables.pod.hostNetwork) || !variables.pod.hostNetwork) &&
+        (!has(variables.pod.hostPID) || !variables.pod.hostPID) &&
+        (!has(variables.pod.hostIPC) || !variables.pod.hostIPC) &&
+        (!has(variables.pod.shareProcessNamespace) || !variables.pod.shareProcessNamespace) &&
+        (!has(variables.pod.ephemeralContainers) || size(variables.pod.ephemeralContainers) == 0) &&
+        !has(variables.pod.resources) &&
+        (!has(variables.pod.resourceClaims) || size(variables.pod.resourceClaims) == 0)
+      message: Build Pods may not use host namespaces, a service-account token, or cluster resources.
+    - expression: >-
+        {{- if $kube.runtime_class }}
+        variables.pod.runtimeClassName == {{ $kube.runtime_class | mustToJson }} &&
+        (!has(variables.pod.hostUsers) || variables.pod.hostUsers) &&
+        {{- else }}
+        !has(variables.pod.runtimeClassName) &&
+        has(variables.pod.hostUsers) && !variables.pod.hostUsers &&
+        {{- end }}
+        variables.pod.schedulerName == 'default-scheduler' &&
+        (!has(variables.pod.priorityClassName) || variables.pod.priorityClassName == '') &&
+        (!has(variables.pod.priority) || variables.pod.priority == 0) &&
+        (!has(variables.pod.schedulingGates) || size(variables.pod.schedulingGates) == 0) &&
+        (!has(variables.pod.topologySpreadConstraints) || size(variables.pod.topologySpreadConstraints) == 0) &&
+        {{- if $job }}
+        (!has(variables.pod.nodeName) || variables.pod.nodeName == '') &&
+        {{- end }}
+        {{- if or $job (not $kube.runtime_class) }}
+        {{- if $job }}
+        (!has(variables.pod.tolerations) || size(variables.pod.tolerations) == 0) &&
+        {{- else }}
+        (!has(variables.pod.tolerations) || size(variables.pod.tolerations) == 0 ||
+          (size(variables.pod.tolerations) <= 2 &&
+            {{ include "obsr.podWorker.toleration" 0 | nindent 12 | trim }} &&
+            (size(variables.pod.tolerations) == 1 ||
+              {{ include "obsr.podWorker.toleration" 1 | nindent 14 | trim }}))) &&
+        {{- end }}
+        {{- end }}
+        {{- if or $job (not $kube.runtime_class) }}
+        size(variables.pod.nodeSelector) == {{ len $kube.node_selector }} &&
+        {{- end }}
+        {{- range $key, $value := $kube.node_selector }}
+        variables.pod.nodeSelector[{{ $key | mustToJson }}] == {{ $value | mustToJson }} &&
+        {{- end }}
+        (!has(variables.pod.affinity) ||
+          (!has(variables.pod.affinity.podAffinity) && !has(variables.pod.affinity.podAntiAffinity) &&
+            has(variables.pod.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution) &&
+            !has(variables.pod.affinity.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution) &&
+            [variables.pod.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms].all(terms,
+              size(terms) == 1 && (!has(terms[0].matchExpressions) || size(terms[0].matchExpressions) == 0) &&
+              size(terms[0].matchFields) in [1, 2] &&
+              {{ include "obsr.podWorker.nodeExclusion" 0 | nindent 14 | trim }} &&
+              (size(terms[0].matchFields) == 1 || {{ include "obsr.podWorker.nodeExclusion" 1 }}))))
+      message: Build Pods must use the configured isolation runtime and dedicated nodes.
+    - expression: >-
+        variables.pod.dnsPolicy == 'None' &&
+        variables.pod.dnsConfig.nameservers == ['127.0.0.1'] &&
+        (!has(variables.pod.dnsConfig.searches) || size(variables.pod.dnsConfig.searches) == 0) &&
+        (!has(variables.pod.dnsConfig.options) || size(variables.pod.dnsConfig.options) == 0) &&
+        size(variables.pod.hostAliases) == 1 &&
+        variables.pod.hostAliases[0].ip == {{ $kube.storage_ip | mustToJson }} &&
+        variables.pod.hostAliases[0].hostnames == [{{ $kube.storage_hostname | mustToJson }}]
+      message: Only the fixed TLS storage alias is available without DNS.
+    - expression: >-
+        variables.pod.securityContext.runAsUser == 0 &&
+        variables.pod.securityContext.runAsGroup == 0 &&
+        (!has(variables.pod.securityContext.runAsNonRoot) || !variables.pod.securityContext.runAsNonRoot) &&
+        variables.pod.securityContext.seccompProfile.type == 'RuntimeDefault' &&
+        (!has(variables.pod.securityContext.appArmorProfile) || variables.pod.securityContext.appArmorProfile.type == 'RuntimeDefault') &&
+        !has(variables.pod.securityContext.fsGroup) &&
+        !has(variables.pod.securityContext.seLinuxOptions) && !has(variables.pod.securityContext.windowsOptions) &&
+        (!has(variables.pod.securityContext.supplementalGroups) || size(variables.pod.securityContext.supplementalGroups) == 0) &&
+        (!has(variables.pod.securityContext.sysctls) || size(variables.pod.securityContext.sysctls) == 0)
+      message: Build Pods require a fixed UID and GID, default seccomp and no host group or kernel settings.
+    - expression: >-
+        size(variables.pod.containers) == 1 &&
+        (variables.preflight
+          ? (!has(variables.pod.initContainers) || size(variables.pod.initContainers) == 0)
+          : size(variables.pod.initContainers) == 2)
+      message: Only the fixed fetch, build and transfer phases, or the single preflight phase, may run.
+    - expression: >-
+        {{ include "obsr.podWorker.container" (merge (dict "container" "variables.build" "phase" "build" "build" true) $ctx) | nindent 8 | trim }}
+      message: The build phase must use the pinned executable, capability set, filesystem and resource budget.
+    {{- range $phase, $container := dict "fetch" "variables.pod.initContainers[0]" "transfer" "variables.pod.containers[0]" }}
+    - expression: >-
+        variables.preflight ||
+        {{ include "obsr.podWorker.container" (merge (dict "container" $container "phase" $phase "build" false) $ctx) | nindent 8 | trim }}
+      message: The {{ $phase }} phase must use the pinned executable and only the same Job's input and tickets.
+    {{- end }}
+    - expression: >-
+        size(variables.pod.volumes) == (variables.preflight ? 1 : 3) &&
+        variables.pod.volumes[0].name == 'work' && has(variables.pod.volumes[0].emptyDir) &&
+        (!has(variables.pod.volumes[0].emptyDir.medium) || variables.pod.volumes[0].emptyDir.medium == '') &&
+        (variables.preflight ||
+          ([variables.pod.volumes[1]].all(v,
+            v.name == 'job' && v.configMap.name == variables.jobName && v.configMap.defaultMode == 292 &&
+            (!has(v.configMap.optional) || !v.configMap.optional) && size(v.configMap.items) == 1 &&
+            v.configMap.items[0].key == 'input.gz' && v.configMap.items[0].path == 'input.gz' &&
+            !has(v.configMap.items[0].mode)) &&
+           [variables.pod.volumes[2]].all(v,
+            v.name == 'ticket' && v.secret.secretName == variables.jobName && v.secret.defaultMode == 256 &&
+            (!has(v.secret.optional) || !v.secret.optional) && size(v.secret.items) == 2 &&
+            v.secret.items[0].key == 'token' && v.secret.items[0].path == 'token' && !has(v.secret.items[0].mode) &&
+            v.secret.items[1].key == 'upload' && v.secret.items[1].path == 'upload' && !has(v.secret.items[1].mode))))
+      message: Build Pods use only bounded scratch and the approved inputs and tickets scoped to this Job.
+    {{- else }}
+    - expression: >-
+        object.metadata.name.matches('^obsrb-[a-f0-9]+-[a-f0-9]+-[0-9]+$') &&
+        size(object.metadata.ownerReferences) == 1 &&
+        object.metadata.ownerReferences[0].apiVersion == 'batch/v1' &&
+        object.metadata.ownerReferences[0].kind == 'Job' &&
+        object.metadata.ownerReferences[0].name == object.metadata.name &&
+        {{- if eq $kind "input" }}
+        object.immutable && (!has(object.data) || size(object.data) == 0) &&
+        size(object.binaryData) == 1 && 'input.gz' in object.binaryData
+        {{- else }}
+        object.type == 'Opaque' && (!has(object.immutable) || !object.immutable) &&
+        size(object.data) == 2 && 'token' in object.data && 'upload' in object.data
+        {{- end }}
+      message: Inputs and tickets contain only the approved keys and are named for one build Job.
+    {{- end }}
+    {{- end }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $name }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  policyName: {{ $name }}
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ $kube.namespace | quote }}
+{{- end }}
+{{- end }}

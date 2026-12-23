@@ -1,17 +1,18 @@
-//! In-cluster Kubernetes JSON requests using projected service-account credentials.
+//! In-cluster Kubernetes JSON requests and pod logs using projected service-account credentials.
 
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use reqwest::{Certificate, Method, Response, StatusCode};
+use reqwest::{Certificate, Method, RequestBuilder, Response, StatusCode, header};
 use serde_json::Value;
-use url::Url;
+use url::{Position, Url};
 
 const SA_ROOT: &str = "/var/run/secrets/kubernetes.io/serviceaccount";
 const API_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_API_BYTES: usize = 4 * 1024 * 1024;
+const MERGE_PATCH: &str = "application/merge-patch+json";
 
 /// Accept header for a single partial object.
 pub const METADATA: &str = "application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1";
@@ -53,7 +54,7 @@ impl std::error::Error for Error {}
 /// HTTPS client for the cluster service address, authenticated with a rotating projected token.
 pub struct Client {
     http: reqwest::Client,
-    server: String,
+    server: Url,
     namespace: String,
     token_path: PathBuf,
 }
@@ -80,17 +81,26 @@ impl Client {
             host.parse().map_err(|_| Error::InvalidConfig)?,
             port.parse().map_err(|_| Error::InvalidConfig)?,
         );
-        if address.port() == 0 || !usable_ip(address.ip()) {
-            return Err(Error::InvalidConfig);
-        }
         Self::from_projected_account(address, Path::new(SA_ROOT), accept_namespace).await
     }
 
-    async fn from_projected_account(
+    /// Load projected service-account credentials for an explicitly configured API address.
+    ///
+    /// The caller must supply the trusted cluster service address and projection root. The
+    /// supplied address is used as the HTTPS origin, and only the projected CA bundle is trusted.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the address, namespace, or trust bundle is rejected or the projection
+    /// cannot be read.
+    pub async fn from_projected_account(
         address: SocketAddr,
         root: &Path,
         accept_namespace: impl FnOnce(&str) -> bool,
     ) -> Result<Self, Error> {
+        if address.port() == 0 || !usable_ip(address.ip()) {
+            return Err(Error::InvalidConfig);
+        }
         let namespace = tokio::fs::read_to_string(root.join("namespace"))
             .await
             .map_err(|_| Error::Environment)?;
@@ -115,12 +125,12 @@ impl Client {
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
-            .timeout(API_TIMEOUT)
+            .connect_timeout(API_TIMEOUT)
             .build()
             .map_err(|_| Error::Environment)?;
         Ok(Self {
             http,
-            server: format!("https://{address}"),
+            server: Url::parse(&format!("https://{address}")).map_err(|_| Error::InvalidConfig)?,
             namespace,
             token_path,
         })
@@ -145,30 +155,106 @@ impl Client {
         body: Option<&Value>,
         accept: Option<&str>,
     ) -> Result<Response, Error> {
-        if !path.starts_with('/') {
-            return Err(Error::Transport);
-        }
-        let token = tokio::fs::read_to_string(&self.token_path)
-            .await
-            .map_err(|_| Error::Transport)?;
-        let mut url =
-            Url::parse(&format!("{}{path}", self.server)).map_err(|_| Error::Transport)?;
+        let mut url = self.api_url(path)?;
         if !query.is_empty() {
             url.query_pairs_mut().extend_pairs(query.iter().copied());
         }
-        let mut request = self.http.request(method, url).bearer_auth(token.trim());
+        let mut request = self
+            .request_builder(method, url)
+            .await?
+            .timeout(API_TIMEOUT);
         if let Some(accept) = accept {
-            request = request.header(reqwest::header::ACCEPT, accept);
+            request = request.header(header::ACCEPT, accept);
         }
         if let Some(body) = body {
             request = request.json(body);
         }
-        let response = request.send().await.map_err(|_| Error::Transport)?;
-        if response.status().is_success() {
-            Ok(response)
-        } else {
-            Err(Error::Status(response.status()))
+        send(request).await
+    }
+
+    /// Apply a JSON merge patch and decode the updated Kubernetes object.
+    ///
+    /// # Errors
+    ///
+    /// Returns a request or JSON response error.
+    pub async fn merge_patch(&self, path: &str, body: &Value) -> Result<Value, Error> {
+        let request = self
+            .request_builder(Method::PATCH, self.api_url(path)?)
+            .await?
+            .timeout(API_TIMEOUT)
+            .header(header::CONTENT_TYPE, MERGE_PATCH)
+            .json(body);
+        decode(send(request).await?).await
+    }
+
+    /// Follow a pod container's available logs, yielding bytes incrementally.
+    ///
+    /// Opening the stream is subject to the API deadline. Once open, the stream has no total
+    /// timeout. Drop the returned handle to stop following the logs.
+    ///
+    /// # Errors
+    ///
+    /// Returns a request error if the stream cannot be opened or the API rejects the request.
+    pub async fn follow_pod_logs(
+        &self,
+        namespace: &str,
+        pod: &str,
+        container: &str,
+    ) -> Result<PodLogs, Error> {
+        self.pod_logs(namespace, pod, container, "true").await
+    }
+
+    /// Read the available pod container logs without waiting for new output.
+    ///
+    /// As with [`Self::follow_pod_logs`], only opening the stream has an API deadline.
+    ///
+    /// # Errors
+    ///
+    /// Returns a request error if the stream cannot be opened or the API rejects the request.
+    pub async fn snapshot_pod_logs(
+        &self,
+        namespace: &str,
+        pod: &str,
+        container: &str,
+    ) -> Result<PodLogs, Error> {
+        self.pod_logs(namespace, pod, container, "false").await
+    }
+
+    async fn pod_logs(
+        &self,
+        namespace: &str,
+        pod: &str,
+        container: &str,
+        follow: &str,
+    ) -> Result<PodLogs, Error> {
+        let mut url = self.server.clone();
+        url.path_segments_mut()
+            .map_err(|()| Error::Transport)?
+            .clear()
+            .extend(["api", "v1", "namespaces", namespace, "pods", pod, "log"]);
+        url.query_pairs_mut()
+            .append_pair("container", container)
+            .append_pair("follow", follow);
+        let request = self.request_builder(Method::GET, url).await?;
+        let response = tokio::time::timeout(API_TIMEOUT, send(request))
+            .await
+            .map_err(|_| Error::Transport)??;
+        Ok(PodLogs { response })
+    }
+
+    fn api_url(&self, path: &str) -> Result<Url, Error> {
+        if !path.starts_with('/') {
+            return Err(Error::Transport);
         }
+        Url::parse(&format!("{}{path}", &self.server[..Position::BeforePath]))
+            .map_err(|_| Error::Transport)
+    }
+
+    async fn request_builder(&self, method: Method, url: Url) -> Result<RequestBuilder, Error> {
+        let token = tokio::fs::read_to_string(&self.token_path)
+            .await
+            .map_err(|_| Error::Transport)?;
+        Ok(self.http.request(method, url).bearer_auth(token.trim()))
     }
 
     /// Fetch and decode a single Kubernetes object as JSON.
@@ -222,6 +308,39 @@ impl Client {
             }
         }
     }
+}
+
+/// An open pod log response that can be read incrementally without buffering the full stream.
+pub struct PodLogs {
+    response: Response,
+}
+
+impl fmt::Debug for PodLogs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PodLogs").finish_non_exhaustive()
+    }
+}
+
+impl PodLogs {
+    /// Read the next chunk, or return `None` at end of stream.
+    ///
+    /// Chunk boundaries do not correspond to lines or UTF-8 characters.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Response`] if the body cannot be read.
+    pub async fn chunk(&mut self) -> Result<Option<impl AsRef<[u8]> + Send + use<>>, Error> {
+        self.response.chunk().await.map_err(|_| Error::Response)
+    }
+}
+
+async fn send(request: RequestBuilder) -> Result<Response, Error> {
+    let response = request.send().await.map_err(|_| Error::Transport)?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(Error::Status(status));
+    }
+    Ok(response)
 }
 
 fn cluster_env(key: &str) -> Result<String, Error> {

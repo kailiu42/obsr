@@ -20,6 +20,7 @@ use tokio::io::AsyncReadExt;
 pub(crate) enum VmType {
     Kvm,
     Podman,
+    Kube,
 }
 
 impl VmType {
@@ -27,6 +28,7 @@ impl VmType {
         match self {
             Self::Kvm => "kvm",
             Self::Podman => "podman",
+            Self::Kube => "kube",
         }
     }
 
@@ -35,7 +37,7 @@ impl VmType {
     }
 }
 
-pub(super) fn build_root(root: &Path) -> PathBuf {
+pub(crate) fn build_root(root: &Path) -> PathBuf {
     // --clean is allowed to wipe the build root, not the inputs and control files.
     root.join(".mount")
 }

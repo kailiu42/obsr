@@ -23,11 +23,11 @@ use tokio::{fs, task::JoinHandle};
 use super::{VmType, result_metadata::ObsStatistics};
 use crate::{cgroup::JobCgroup, resources::MIB};
 
-pub(super) const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
+pub(crate) const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 const DISK_INTERVAL: Duration = Duration::from_secs(30);
 const USEC_PER_MSEC: u64 = 1_000;
 
-pub(super) struct Samples {
+pub(crate) struct Samples {
     vm: VmType,
     elapsed: Duration,
     cpu: Vec<(Duration, u64)>,
@@ -43,7 +43,7 @@ pub(super) struct Samples {
 }
 
 impl Samples {
-    pub(super) fn new(vm: VmType) -> Self {
+    pub(crate) fn new(vm: VmType) -> Self {
         Self {
             vm,
             elapsed: Duration::ZERO,
@@ -66,8 +66,18 @@ impl Samples {
         build_root: Option<&Path>,
         elapsed: Duration,
     ) {
+        self.observe_path(group.map(JobCgroup::path), build_root, elapsed)
+            .await;
+    }
+
+    pub(crate) async fn observe_path(
+        &mut self,
+        group: Option<&Path>,
+        build_root: Option<&Path>,
+        elapsed: Duration,
+    ) {
         self.elapsed = elapsed;
-        if self.vm == VmType::Podman
+        if self.vm != VmType::Kvm
             && let Some(root) = build_root
             && elapsed >= self.next_disk
         {
@@ -84,10 +94,9 @@ impl Samples {
             }
         }
 
-        let Some(group) = group else {
+        let Some(path) = group else {
             return;
         };
-        let path = group.path();
         let (cpu, cpu_psi, memory_psi, io_psi) = tokio::join!(
             fs::read_to_string(path.join("cpu.stat")),
             fs::read_to_string(path.join("cpu.pressure")),
@@ -103,8 +112,14 @@ impl Samples {
             *observed = value.or(*observed);
         }
 
-        let (working, peak, oom) = if self.vm == VmType::Podman {
-            let container = path.join("libpod_parent");
+        let (working, peak, oom) = if self.vm != VmType::Kvm {
+            let podman;
+            let container = if self.vm == VmType::Podman {
+                podman = path.join("libpod_parent");
+                &podman
+            } else {
+                path
+            };
             let (stats, peak, events) = tokio::join!(
                 fs::read_to_string(container.join("memory.stat")),
                 number(container.join("memory.peak")),
@@ -134,7 +149,7 @@ impl Samples {
         self.oom_kills = self.oom_kills.max(oom);
     }
 
-    pub(super) fn log(&mut self, bytes: &[u8], elapsed: Duration) {
+    pub(crate) fn log(&mut self, bytes: &[u8], elapsed: Duration) {
         self.log.ingest(bytes, elapsed);
     }
 
@@ -155,6 +170,15 @@ impl Samples {
     /// `stats` has only host-accepted values; failed KVM builds have no guest statistics.
     pub(super) fn finish(mut self, stats: &ObsStatistics) -> ResourceTelemetry {
         self.log.flush(self.elapsed, 0);
+        self.report(stats)
+    }
+
+    /// Returns cumulative measurements so a controller can retain the last live sample.
+    pub(crate) fn snapshot(&self) -> ResourceTelemetry {
+        self.report(&ObsStatistics::default())
+    }
+
+    fn report(&self, stats: &ObsStatistics) -> ResourceTelemetry {
         let main_start = self.log.main.map(|start| start.min(self.elapsed));
         let setup_end = main_start.unwrap_or(self.elapsed);
         let main_end = main_start.map(|start| {
@@ -167,7 +191,7 @@ impl Samples {
         let post_start = main_end.filter(|_| stats.main_seconds().is_some());
         let [cpu_pressure_us, memory_pressure_us, io_pressure_us] = self.pressure;
         let (working_set_peak_bytes, memory_peak_bytes, disk_peak_bytes) = match self.vm {
-            VmType::Podman => (self.working_set, self.memory_peak, self.disk_peak),
+            VmType::Podman | VmType::Kube => (self.working_set, self.memory_peak, self.disk_peak),
             VmType::Kvm => {
                 let guest = mib_to_bytes(stats.memory_size);
                 if let Some(overhead) = self
@@ -365,23 +389,23 @@ impl Log {
         self.partial.truncate(self.partial.len() - tail);
     }
 
-    fn evidence(self, oom_kills: Option<u32>) -> (Vec<i32>, String) {
+    fn evidence(&self, oom_kills: Option<u32>) -> (Vec<i32>, String) {
         let mut signals = Vec::new();
         let mut evidence = String::new();
         if let Some(kills) = oom_kills.filter(|&kills| kills > 0) {
             let _ = write!(evidence, "memory.events: oom_kill {kills}");
         }
         for (line, signal) in [
-            (self.oom, LogSignal::KernelOom),
-            (self.no_space, LogSignal::NoSpace),
-            (self.race, LogSignal::ParallelRace),
+            (&self.oom, LogSignal::KernelOom),
+            (&self.no_space, LogSignal::NoSpace),
+            (&self.race, LogSignal::ParallelRace),
         ] {
             if let Some(line) = line {
                 signals.push(signal as i32);
                 if !evidence.is_empty() {
                     evidence.push('\n');
                 }
-                evidence.push_str(&line);
+                evidence.push_str(line);
             }
         }
         evidence.truncate(evidence.floor_char_boundary(MAX_EVIDENCE_BYTES));

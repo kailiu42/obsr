@@ -9,7 +9,7 @@ use obsr_model::xml::BuildInfo;
 use obsr_model::xml::buildinfo::BuildDependency;
 
 /// Writes dependency paths in buildinfo order, followed by install flag lists.
-pub(super) fn render(info: &BuildInfo, packages: &BTreeMap<String, PathBuf>) -> Result<String> {
+pub(crate) fn render(info: &BuildInfo, packages: &BTreeMap<String, PathBuf>) -> Result<String> {
     let mut list = String::new();
     let deps = || {
         info.build_dependencies
