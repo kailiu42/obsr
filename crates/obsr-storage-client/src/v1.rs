@@ -8,7 +8,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use obsr_model::service::ServiceMark;
 use obsr_model::types::{
     BuildOutcome, FileName, LeaseId, Login, Md5, MultibuildName, PackageName, ProjectName,
-    RepoName, Rev, Sha256, SrcMd5, VRev,
+    RepoName, ResourceTelemetry, Rev, Sha256, SrcMd5, VRev,
 };
 use obsr_proto::dataplane::MAX_RESULT_NAME_BYTES;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
@@ -248,6 +248,9 @@ pub struct CommitRequest {
     pub outcome: BuildOutcome,
     /// Complete manifest of staged results, including the uploaded log.
     pub files: Vec<CommitFile>,
+    /// Observations for the first accepted submission; not part of the manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry: Option<ResourceTelemetry>,
 }
 
 /// The result of checking and accepting a commit. Fencing and conflicts are HTTP errors.

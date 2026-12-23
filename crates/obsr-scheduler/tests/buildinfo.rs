@@ -58,19 +58,24 @@ projects:
       VMinstall: bootstrap vm
       Runscripts: bootstrap
       Constraint: memory 2G
+      BuildFlags: maxjobs:11
+      %ifarch x86_64
+      BuildFlags: maxjobs:3
+      %endif
       Release: fixture.<CI_CNT>.<B_CNT>
     paths: [Inputs]
     packages:
       app:
         files:
           app.spec: |
+            #!BuildConstraint: hardware:disk
             Name: app
             Version: 3
             Release: 1
             BuildRequires: dep
             %package -n z-current
             %package -n a-current
-          _constraints: "<constraints/>"
+          _constraints: "not an XML constraint document"
 "#;
 
 const FAILURE_TARGETS: &str = r##"
@@ -383,11 +388,14 @@ async fn get_matches_scheduled_inputs_without_scheduling() -> Result<()> {
     assert_eq!(writes, (0, 0, 2), "GET is not a scheduler check");
 
     assert_eq!(f.check(ROOT).await?.created, 1);
-    let job_xml: String =
-        sqlx::query_scalar("SELECT buildinfo FROM build_jobs WHERE repository_id = $1")
-            .bind(repository_id)
-            .fetch_one(f.pool())
-            .await?;
+    let (job_xml, recipe_type, max_jobs): (String, Option<String>, Option<i32>) = sqlx::query_as(
+        "SELECT buildinfo, recipe_type, recipe_max_jobs FROM build_jobs WHERE repository_id = $1",
+    )
+    .bind(repository_id)
+    .fetch_one(f.pool())
+    .await?;
+    assert_eq!(recipe_type.as_deref(), Some("spec"));
+    assert_eq!(max_jobs, Some(3));
     let job: BuildInfo = xml::from_str(&job_xml)?;
     assert_eq!(dependency_inputs(&info), dependency_inputs(&job));
     assert_eq!(info.paths, job.paths);
@@ -419,10 +427,11 @@ async fn get_matches_scheduled_inputs_without_scheduling() -> Result<()> {
     assert_eq!(internal.specfile, None);
     assert_eq!(internal.revtime, job.revtime);
     assert!(internal.revtime.is_some());
-    assert_eq!(internal.constraintsmd5, job.constraintsmd5);
-    assert!(internal.constraintsmd5.is_some());
-    assert_eq!(internal.project_constraints, job.project_constraints);
-    assert!(!internal.project_constraints.is_empty());
+    for buildinfo in [&job, &internal, &info] {
+        assert!(buildinfo.constraintsmd5.is_none());
+        assert!(buildinfo.project_constraints.is_empty());
+        assert_eq!(buildinfo.recipe_constraints, ["hardware:disk"]);
+    }
     assert_eq!(internal.subpackages, job.subpackages);
     assert_eq!(internal.subpackages, info.subpackages);
     let pinned = dep(&internal, "dep");

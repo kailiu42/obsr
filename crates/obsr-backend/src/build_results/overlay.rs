@@ -4,7 +4,7 @@ use obsr_db::build::jobs::BuildJobState;
 use obsr_db::build::prpa_state::{PackageStatus, PgPrpaState, PrpaStateRepository};
 use obsr_db::build::scheduling::TargetJob;
 use obsr_db::publish::{PgPublishedRepos, PublishInputs, PublishState, PublishedRepoRepository};
-use obsr_model::types::{Arch, PackageCode, RepoStateCode};
+use obsr_model::types::{Arch, PackageCode, RepoStateCode, WaitReason};
 use obsr_model::xml::result::RepositoryResult;
 use sqlx::PgConnection;
 
@@ -15,6 +15,18 @@ pub(super) fn job(status: &mut PackageStatus, job: &TargetJob) {
         return;
     }
     match job.state {
+        BuildJobState::Scheduled => {
+            if let Some(reason) = job.wait_reason {
+                let detail = match reason {
+                    WaitReason::NoWorker => "no worker available for this architecture",
+                    WaitReason::Isolation => "no worker meets the isolation policy",
+                    WaitReason::WorkerPool => "no worker available in the required pool",
+                    WaitReason::Capabilities => "no worker provides the required capabilities",
+                    WaitReason::Combined => "no worker meets all policy requirements",
+                };
+                status.details = Some(detail.to_owned());
+            }
+        }
         BuildJobState::Dispatched => status.code = PackageCode::Dispatching,
         BuildJobState::Building => {
             status.code = PackageCode::Building;
@@ -28,7 +40,7 @@ pub(super) fn job(status: &mut PackageStatus, job: &TargetJob) {
             status.code = PackageCode::Finished;
             status.details = job.result.as_ref().map(ToString::to_string);
         }
-        BuildJobState::Scheduled | BuildJobState::Cancelled | BuildJobState::Failed => {}
+        BuildJobState::Cancelled | BuildJobState::Failed => {}
     }
 }
 

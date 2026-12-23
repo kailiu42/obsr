@@ -18,6 +18,24 @@ fronting storage must support **8 MiB PATCH request bodies** and
 **long-running GET requests**. The WorkerGateway needs long-lived gRPC
 streams over HTTP/2.
 
+## Worker isolation
+
+Projects without an explicit isolation policy require a VM (`vm`).
+KVM workers satisfy the default, including revision 1 workers reporting
+`kvm` as their sandbox. Ordinary Podman workers do not. If no worker
+matches, jobs stay `scheduled` and the build result has a `details`
+message rather than falling back to weaker isolation.
+
+For trusted Podman-only development builds, an administrator must opt in
+the relevant projects before upgrading the dispatcher. Use the
+[kind command](../kind/README.md#deploy-a-development-worker) only on
+managed kind; elsewhere use
+`PUT /ui-api/v1/projects/{project}/resource-policy` with a browser
+administrator session. See the [upgrade guide](../helm/obsr/README.md#upgrade-for-worker-isolation)
+for the request and the migration, repostore, scheduler, dispatcher and
+worker rollout order. Do not downgrade to a dispatcher that ignores
+isolation policies.
+
 ## Upgrade from a removed backend
 
 Workers configured with `build.vm_type: chroot`, `lxc`, or `qemu` will

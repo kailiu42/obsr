@@ -3,16 +3,18 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::net::Ipv4Addr;
+use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Context;
 use obsr_config::components::DispatcherSettings;
+use obsr_db::auth::users::{OidcIdentity, PgUsers, UserProfile, UserRepository};
 use obsr_db::build::jobs::{
     BuildJobRepository, CommitStatus, JobAttempt, JobLease, NewBuildJob, PgBuildJobs, ResultFile,
 };
-use obsr_db::build::{BuildError, SchedulerEpoch, Target, resolve_target};
+use obsr_db::build::{BuildError, SchedulerEpoch, Target, policies, resolve_target};
 use obsr_db::leader::{LeaderElector, Leadership};
 use obsr_db::pool::Db;
 use obsr_db::redis::Redis;
@@ -21,7 +23,7 @@ use obsr_db::source::projects::{PgProjects, ProjectMetaSpec, ProjectRepository};
 use obsr_db::storage::{
     NewStorageShard, PgStorageShards, ShardDefault, ShardKind, StorageShardRepository,
 };
-use obsr_model::types::{Arch, JobId, MultibuildName, ProjectName, Prpa, RepoName};
+use obsr_model::types::{Arch, JobId, MultibuildName, ProjectName, Prpa, RepoName, ResourcePolicy};
 use obsr_proto::MAX_MESSAGE_BYTES;
 use obsr_proto::capability::CAPABILITY_METADATA_KEY;
 use obsr_proto::worker::v1::worker_gateway_client::WorkerGatewayClient;
@@ -133,7 +135,13 @@ impl ResultCommitter for PgDirectCommitter {
             lease_id: result.lease_id,
         };
         let status = PgBuildJobs
-            .commit_result(&mut tx, lease, &result.outcome, &manifest)
+            .commit_result_with_telemetry(
+                &mut tx,
+                lease,
+                &result.outcome,
+                &manifest,
+                result.telemetry.clone(),
+            )
             .await
             .map_err(|error| match error {
                 BuildError::Fenced | BuildError::Conflict => {
@@ -399,7 +407,7 @@ pub fn settings() -> DispatcherSettings {
     .expect("valid dispatcher fixture settings")
 }
 
-/// Returns Hello for an x86_64 worker advertising the requested slot count.
+/// Returns a revision-1 x86_64 KVM worker with the requested slot count.
 pub fn hello(worker: &str, slots: u32) -> Hello {
     Hello {
         worker_id: worker.into(),
@@ -538,6 +546,7 @@ impl FakeWorker {
 pub struct JobFixture {
     db: Db,
     _leader: Leadership,
+    project_id: i64,
     /// The assigned x86_64 build target.
     pub target: Target,
     /// The repository storage shard ID.
@@ -604,18 +613,60 @@ impl JobFixture {
         Ok(Self {
             db: db.clone(),
             _leader: leader,
+            project_id: project.id,
             target,
             repo_shard_id: project.repo_shard_id,
             epoch,
         })
     }
 
-    /// Enqueues a job with valid minimal buildinfo and no worker constraints.
+    /// Replaces the project resource policy under a fixture editor's identity.
+    ///
+    /// # Errors
+    /// Returns an error if the editor cannot be provisioned or the policy cannot be saved.
+    pub async fn set_policy(&self, policy: &ResourcePolicy) -> anyhow::Result<()> {
+        let mut tx = self.db.pool().begin().await?;
+        let editor = PgUsers
+            .login_upsert(
+                &mut tx,
+                OidcIdentity {
+                    issuer: "https://dispatcher-fixture.test",
+                    subject: "policy-editor",
+                },
+                &"policy-editor".parse()?,
+                UserProfile::default(),
+            )
+            .await?;
+        policies::write(&mut tx, self.project_id, None, policy, editor.id).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Enqueues a job with valid minimal buildinfo and the fixture's project policy.
     pub async fn enqueue(&self, package: &str, sign: bool) -> anyhow::Result<JobId> {
+        self.enqueue_minimal(package, sign, None).await
+    }
+
+    /// Enqueues an unsigned spec job whose recipe limits build parallelism.
+    ///
+    /// # Errors
+    /// Returns an error if the package name or maxjobs is invalid, or scheduling fails.
+    pub async fn enqueue_priced(&self, package: &str, maxjobs: u32) -> anyhow::Result<JobId> {
+        let maxjobs = NonZeroU32::new(maxjobs).context("test recipe maxjobs must be positive")?;
+        self.enqueue_minimal(package, false, Some(maxjobs)).await
+    }
+
+    async fn enqueue_minimal(
+        &self,
+        package: &str,
+        sign: bool,
+        spec_max_jobs: Option<NonZeroU32>,
+    ) -> anyhow::Result<JobId> {
         let buildinfo = format!(
             r#"<buildinfo project="{PROJECT}" repository="{REPOSITORY}" package="{package}"><arch>{ARCH}</arch><srcmd5>{SRCMD5}</srcmd5></buildinfo>"#
         );
-        self.enqueue_with_buildinfo(package, sign, &buildinfo).await
+        self.enqueue_job(package, sign, &buildinfo, spec_max_jobs)
+            .await
     }
 
     /// Enqueues scheduler-supplied buildinfo without checking its worker grants.
@@ -628,6 +679,16 @@ impl JobFixture {
         sign: bool,
         buildinfo: &str,
     ) -> anyhow::Result<JobId> {
+        self.enqueue_job(package, sign, buildinfo, None).await
+    }
+
+    async fn enqueue_job(
+        &self,
+        package: &str,
+        sign: bool,
+        buildinfo: &str,
+        spec_max_jobs: Option<NonZeroU32>,
+    ) -> anyhow::Result<JobId> {
         let package: MultibuildName = package.parse()?;
         let mut tx = self.db.pool().begin().await?;
         let id = PgBuildJobs
@@ -635,8 +696,8 @@ impl JobFixture {
                 &mut tx,
                 &self.epoch,
                 NewBuildJob {
-                    recipe_type: None,
-                    recipe_max_jobs: None,
+                    recipe_type: spec_max_jobs.map(|_| "spec"),
+                    recipe_max_jobs: spec_max_jobs,
                     target: &self.target,
                     package_name: &package,
                     job_name: package.as_str(),

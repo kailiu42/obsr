@@ -1,7 +1,15 @@
 //! Materialize scheduling requests inside the fenced target transaction.
-use crate::{buildinfo, core::score::dispatch_score, meta::JobMeta, sources::Prepared};
+use std::num::NonZeroU32;
+
+use crate::{
+    buildinfo,
+    core::score::dispatch_score,
+    meta::JobMeta,
+    sources::{Prepared, recipe_format},
+};
 use anyhow::{Context, Result, anyhow};
 use md5::{Digest, Md5};
+use obsr_buildrecipe::prjconf::{BuildConfig, RepositoryFormat};
 use obsr_db::build::{
     SchedulerEpoch, Target,
     history::next_bcnt,
@@ -33,11 +41,28 @@ fn job_name(prp: &Prp, package: &MultibuildName, source: &SrcMd5) -> String {
     format!("{stem}-{source}")
 }
 
+#[derive(Default)]
+pub(super) struct QueuedConfig {
+    text: String,
+    max_jobs: Option<NonZeroU32>,
+}
+
+impl QueuedConfig {
+    pub(super) fn new(text: String, parsed: &BuildConfig) -> Self {
+        // The worker treats a bare maxjobs flag as 1 and ignores values that
+        // don't parse as positive u32s.
+        let max_jobs = parsed
+            .buildflag(b"maxjobs")
+            .and_then(|flag| std::str::from_utf8(flag.as_bytes()).ok()?.parse().ok());
+        Self { text, max_jobs }
+    }
+}
+
 pub(crate) struct Writer<'a> {
     pub epoch: &'a SchedulerEpoch,
     pub target: &'a Target,
     pub prepared: &'a Prepared,
-    pub config: &'a str,
+    pub config: &'a QueuedConfig,
     pub sign: bool,
     pub now: i64,
 }
@@ -80,7 +105,7 @@ impl Writer<'_> {
         );
         // Attach the potentially large configuration only to jobs
         // selected for dispatch, not every parsed recipe in the target.
-        info.config = Some(self.config.to_owned());
+        info.config = Some(self.config.text.clone());
         if package.has_expanded_service()
             && &package.origin_project != self.prepared.target.project()
         {
@@ -95,8 +120,8 @@ impl Writer<'_> {
                 tx,
                 self.epoch,
                 NewBuildJob {
-                    recipe_type: None,
-                    recipe_max_jobs: None,
+                    recipe_type: recipe_format(recipe.kind).map(RepositoryFormat::recipe),
+                    recipe_max_jobs: self.config.max_jobs,
                     target: self.target,
                     package_name: name,
                     job_name: &job,
@@ -123,6 +148,30 @@ impl Writer<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn maxjobs_accepts_only_positive_worker_flag_values() {
+        for (directive, expected) in [
+            ("", None),
+            ("maxjobs", Some(1)),
+            ("maxjobs:+7", Some(7)),
+            ("maxjobs:0", None),
+            ("maxjobs:-1", None),
+            ("maxjobs:not-a-number", None),
+            ("maxjobs:4294967295", Some(u32::MAX)),
+            ("maxjobs:4294967296", None),
+        ] {
+            let text = format!("Type: spec\nBuildFlags: {directive}\n");
+            let parsed = obsr_buildrecipe::prjconf::read_config(b"x86_64", text.as_bytes());
+            let queued = QueuedConfig::new(text, &parsed);
+            assert_eq!(
+                queued.max_jobs.map(NonZeroU32::get),
+                expected,
+                "{directive}"
+            );
+        }
+    }
+
     #[test]
     fn shorten_only_long_stems() {
         let source = "0123456789abcdef0123456789abcdef".parse().expect("digest");

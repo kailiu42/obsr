@@ -10,7 +10,7 @@ use crate::{
         repo_state::{Publication, PublicationChanges, publication},
     },
     expand::{Expanded, expand},
-    jobs::Writer,
+    jobs::{QueuedConfig, Writer},
     meta::{Compared, MetaBatch, MetaRequest, MetaSnapshot, Metadata, QuickChecks},
     policy::{self, PackageSigning, ResolvedKey},
     sources::{Prepared, SetupError, Sources, base_name},
@@ -164,7 +164,7 @@ async fn job_config(
     path: &[SchedulingTarget],
     prepared: &Prepared,
     key: Option<&ResolvedKey>,
-) -> Result<String> {
+) -> Result<QueuedConfig> {
     let vendor = vendor_project(conn, target, key.and_then(|key| key.owner)).await?;
     let instance = PgConfiguration.get(conn).await?;
     let context = BuildConfigContext {
@@ -203,7 +203,7 @@ async fn job_config(
             prepared.target
         );
     }
-    Ok(text)
+    Ok(QueuedConfig::new(text, &config))
 }
 
 fn build_info<'a>(expanded: &'a Expanded, name: &MultibuildName) -> Option<&'a BuildInfo> {
@@ -957,7 +957,7 @@ impl Checker {
             let signing = policy::package_signing(expanded.format, live_key.as_ref());
             if let PackageSigning::MissingKey(details) = signing {
                 block_unsigned_jobs(&mut result, details);
-                (false, String::new())
+                (false, QueuedConfig::default())
             } else {
                 (
                     signing == PackageSigning::Required,
@@ -965,7 +965,7 @@ impl Checker {
                 )
             }
         } else {
-            (false, String::new())
+            (false, QueuedConfig::default())
         };
         let writer = Writer {
             epoch,

@@ -465,6 +465,59 @@ quickstart() (
     printf 'View generated credentials in a private terminal: %q creds\nNext steps: docs/quickstart.md\n' "$0"
 )
 
+allow_containers() {
+    [[ $# -gt 0 ]] || die 'use allow-containers PROJECT...'
+    need kubectl jq
+    require_cluster
+    local pg projects errors
+    pg=$(k -n obsr-deps get pods -l 'cnpg.io/cluster=obsr-pg,cnpg.io/instanceRole=primary' \
+        -o json | jq -er '
+            .items | select(length == 1) | .[0]
+            | select(.metadata.deletionTimestamp == null and .status.phase == "Running"
+                and any(.status.containerStatuses[]?; .name == "postgres" and .ready))
+            | .metadata.name
+        ') || die 'expected exactly one ready obsr-pg primary'
+    projects=$(jq -cn --args '$ARGS.positional' -- "$@")
+    # Use peer authentication inside the managed kind database Pod. Bind the
+    # entire list as data and check every live project before changing any row.
+    errors=$(k -n obsr-deps exec -i "$pg" -c postgres -- env \
+        PGOPTIONS='-c statement_timeout=5000' \
+        psql -XqAtw -v ON_ERROR_STOP=1 -h /controller/run -U postgres -d obsr \
+        -v "projects=$projects" <<'SQL'
+WITH requested AS (
+    SELECT DISTINCT jsonb_array_elements_text($1::jsonb) AS name
+), live AS (
+    SELECT p.id, p.name FROM public.projects AS p
+    JOIN requested AS r ON p.name = r.name
+    WHERE p.deleted_at IS NULL
+    ORDER BY p.id
+    FOR NO KEY UPDATE OF p
+), missing AS (
+    SELECT name FROM requested EXCEPT SELECT name FROM live
+), actor AS (
+    SELECT id FROM public.users WHERE login = 'admin'
+), changed AS (
+    INSERT INTO public.resource_policies AS policy
+        (project_id, isolation_policy, updated_by)
+    SELECT live.id, 'any', actor.id FROM live CROSS JOIN actor
+    WHERE NOT EXISTS (SELECT FROM missing)
+    ON CONFLICT (project_id, package_id) DO UPDATE
+    SET isolation_policy = EXCLUDED.isolation_policy,
+        updated_by = EXCLUDED.updated_by,
+        updated_at = statement_timestamp()
+    WHERE policy.isolation_policy IS DISTINCT FROM EXCLUDED.isolation_policy
+)
+SELECT 'unknown project: ' || to_json(name)::text FROM missing
+UNION ALL
+SELECT 'kind admin user missing; sign in as admin first'
+WHERE NOT EXISTS (SELECT FROM actor)
+\bind :projects
+\g
+SQL
+    ) || die 'could not set the kind project isolation policy; ensure migrations have run'
+    [[ -z $errors ]] || die "$errors"
+}
+
 image_smoke() (
     export LC_ALL=C
     local image=$1 tagged=${1%%@*} digest='' registry='' name tag
@@ -581,7 +634,7 @@ image_smoke() (
 )
 
 usage() {
-    printf 'Usage: %s {up|down [--purge]|status|check|deploy [helm args]|deploy-worker [helm args]|build-images TAG [TARGET...]|load-image IMAGE...|quickstart [--skip-build]|image-smoke ADMIN_IMAGE|creds}\n' "$0"
+    printf 'Usage: %s {up|down [--purge]|status|check|deploy [helm args]|deploy-worker [helm args]|build-images TAG [TARGET...]|load-image IMAGE...|quickstart [--skip-build]|allow-containers PROJECT...|image-smoke ADMIN_IMAGE|creds}\n' "$0"
 }
 choose_domain
 case ${1:-} in
@@ -609,6 +662,7 @@ case ${1:-} in
     build-images) shift; build_images "$@" ;;
     load-image) shift; [[ $# -gt 0 ]] || die 'supply at least one image'; load_image "$@" ;;
     quickstart) shift; quickstart "$@" ;;
+    allow-containers) shift; allow_containers "$@" ;;
     image-smoke) [[ $# == 2 ]] || die 'use image-smoke ADMIN_IMAGE'; image_smoke "$2" ;;
     creds)
         [[ $# == 1 ]] || die 'creds takes no arguments'

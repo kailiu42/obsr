@@ -1,0 +1,141 @@
+//! Resource maintenance under the same leadership epoch as lease recovery.
+
+use std::time::Duration;
+
+use obsr_db::build::{
+    BuildError, ReaperEpoch,
+    jobs::PgBuildJobQueue,
+    profiles, telemetry,
+    workers::{PgWorkers, WorkerHello, WorkerRepository},
+};
+use obsr_sizing::{MODEL_VERSION, fit_with_params};
+use tokio::time::{self, Interval, MissedTickBehavior};
+
+use crate::{Gateway, liveness::Heartbeat, matching};
+
+const FOLD_LIMIT: u32 = 64;
+const REFIT_LIMIT: u32 = 32;
+const WAIT_LIMIT: u32 = 256;
+
+fn interval(seconds: u64) -> Interval {
+    let mut interval = time::interval(Duration::from_secs(seconds));
+    interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    interval
+}
+
+pub(crate) async fn run(g: &Gateway, fence: &ReaperEpoch) {
+    tokio::select! {
+        () = fold(g, fence) => {}
+        () = refit(g, fence) => {}
+        () = wait_reasons(g, fence) => {}
+        () = partitions(g) => {}
+    }
+}
+
+async fn fold(g: &Gateway, fence: &ReaperEpoch) {
+    let mut timer = interval(10);
+    loop {
+        timer.tick().await;
+        loop {
+            let result = async {
+                let mut tx = g.0.db.pool().begin().await?;
+                let folded = profiles::fold_pending(&mut tx, fence, FOLD_LIMIT, |samples| {
+                    fit_with_params(samples, &g.0.sizing.params)
+                })
+                .await?;
+                tx.commit().await?;
+                Ok(folded)
+            }
+            .await;
+            match result {
+                Ok(rows) if rows == u64::from(FOLD_LIMIT) => tokio::task::yield_now().await,
+                Ok(_) => break,
+                Err(BuildError::Fenced) => return,
+                Err(error) => {
+                    metrics::counter!("obsr_dispatcher_profile_fold_failures_total").increment(1);
+                    tracing::warn!(%error, "resource profile fold failed");
+                    break;
+                }
+            }
+        }
+    }
+}
+
+async fn refit(g: &Gateway, fence: &ReaperEpoch) {
+    let mut timer = interval(60);
+    loop {
+        timer.tick().await;
+        let result = async {
+            let mut tx = g.0.db.pool().begin().await?;
+            profiles::refit_outdated(&mut tx, fence, MODEL_VERSION, REFIT_LIMIT, |samples| {
+                fit_with_params(samples, &g.0.sizing.params)
+            })
+            .await?;
+            tx.commit().await?;
+            Ok(())
+        }
+        .await;
+        match result {
+            Ok(()) => {}
+            Err(BuildError::Fenced) => return,
+            Err(error) => {
+                metrics::counter!("obsr_dispatcher_profile_refit_failures_total").increment(1);
+                tracing::warn!(%error, "resource profile refit failed");
+            }
+        }
+    }
+}
+
+async fn partitions(g: &Gateway) {
+    let mut timer = interval(3_600);
+    loop {
+        timer.tick().await;
+        let retention = g.0.settings.sizing.telemetry_retention_days;
+        if let Err(error) = telemetry::maintain_partitions(g.0.db.pool(), Some(retention)).await {
+            tracing::warn!(%error, "resource telemetry partition maintenance failed");
+        }
+    }
+}
+
+async fn wait_reasons(g: &Gateway, fence: &ReaperEpoch) {
+    let queue = PgBuildJobQueue::new(&g.0.db);
+    let mut after = None;
+    let mut timer = interval(15);
+    loop {
+        timer.tick().await;
+        let result = async {
+            let Some(workers) = online_workers(g).await? else {
+                return Ok(after);
+            };
+            queue
+                .refresh_wait_reasons(fence, after, WAIT_LIMIT, |job| {
+                    matching::wait_reason(job, &workers)
+                })
+                .await
+        }
+        .await;
+        match result {
+            Ok(next) => after = next,
+            Err(BuildError::Fenced) => return,
+            Err(error) => tracing::warn!(%error, "scheduled job wait reason refresh failed"),
+        }
+    }
+}
+
+pub(crate) async fn online_workers(g: &Gateway) -> Result<Option<Vec<WorkerHello>>, BuildError> {
+    let workers = {
+        let mut conn = g.0.db.pool().acquire().await?;
+        PgWorkers.list(&mut conn).await?
+    };
+    let mut online = Vec::new();
+    for worker in workers {
+        // Check the store even for disabled registrations to distinguish an
+        // outage from a healthy snapshot with no eligible workers.
+        match g.0.live.heartbeat(&worker.hello.worker_id).await {
+            Heartbeat::Unavailable => return Ok(None),
+            Heartbeat::Present(_) if worker.disabled_at.is_none() => online.push(worker.hello),
+            Heartbeat::Missing | Heartbeat::Present(_) => {}
+        }
+    }
+    Ok(Some(online))
+}

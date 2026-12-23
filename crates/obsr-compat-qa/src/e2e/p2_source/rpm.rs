@@ -229,6 +229,8 @@ impl Run {
             self.p2_project(project, OWNER, enabled, is_source, targets)
                 .await?;
         }
+        self.allow_containers(&[&names.source, &names.aggregate])
+            .await?;
 
         let source_path = source(&names.source);
         self.p2_services(

@@ -1,6 +1,6 @@
 //! Issues repository staging URLs and submits worker result manifests.
 
-use obsr_db::build::jobs::JobAttempt;
+use obsr_db::build::jobs::{JobAttempt, PgBuildJobs};
 use obsr_db::storage::ShardKind;
 use obsr_model::types::LeaseId;
 use obsr_proto::dataplane::validate_result_name;
@@ -8,6 +8,7 @@ use obsr_proto::worker::v1::{
     BeginUploadRequest, BeginUploadResponse, CommitResultRequest, CommitResultResponse,
     CommitResultStatus, JobOutcome, ResultFile,
 };
+use obsr_sizing::ClassifyInput;
 use obsr_storage_client::routes::worker_upload_url;
 use obsr_storage_client::v1::{
     CommitFile, CommitRequest, CommitResponse, MAX_RESULT_FILES, MAX_UPLOAD_CHUNK_BYTES,
@@ -18,7 +19,7 @@ use tonic::Status;
 use crate::capability::Authorized;
 use crate::inputs::{external_url, shards};
 use crate::lease::model_outcome;
-use crate::{Gateway, unavailable};
+use crate::{Gateway, telemetry, unavailable};
 
 /// Submits results to the attempt's storage shard, which verifies staging and fences publication.
 #[tonic::async_trait]
@@ -73,13 +74,50 @@ pub(crate) async fn commit(
     a.capability
         .ensure_lease(req.job_id, req.attempt, req.lease_id)
         .map_err(|_| fenced())?;
-    let result = manifest(req)?;
+    let disk_evictions = req
+        .telemetry
+        .as_ref()
+        .and_then(|sample| sample.disk_evictions);
+    let mut result = manifest(req)?;
+    let grant = match async {
+        let mut connection = g.0.db.pool().acquire().await?;
+        PgBuildJobs
+            .resource_grant(&mut connection, a.inputs.job)
+            .await
+    }
+    .await
+    {
+        Ok(grant) => grant,
+        Err(_) => {
+            tracing::warn!(job = ?a.inputs.job, "could not read attempt grant for telemetry");
+            None
+        }
+    };
+    if let (Some(grant), Some(sample)) = (&grant, &mut result.telemetry) {
+        let verified_jobs = grant
+            .decision
+            .as_ref()
+            .and_then(|decision| decision.inputs["verified_jobs"].as_u64())
+            .and_then(|jobs| u32::try_from(jobs).ok());
+        sample.failure_class = obsr_sizing::classify(ClassifyInput {
+            outcome: &result.outcome,
+            actual: grant.actual,
+            telemetry: sample,
+            disk_evictions,
+            verified_jobs,
+        });
+    }
     // Repostore compares the lease atomically with publication and recognizes
     // identical retries, including after an attempt no longer has a live lease.
     let response =
         g.0.committer
             .commit_result(ShardId(a.inputs.repo_shard_id), a.inputs.job, &result)
             .await?;
+    if matches!(response, CommitResponse::Accepted)
+        && let Some(grant) = grant
+    {
+        telemetry::record_accepted(a.inputs.prpa.arch(), grant, result.telemetry.as_ref());
+    }
     commit_response(response)
 }
 
@@ -100,6 +138,7 @@ fn manifest(req: CommitResultRequest) -> Result<CommitRequest, Status> {
         lease_id: LeaseId::new(req.lease_id),
         outcome,
         files,
+        telemetry: req.telemetry.map(telemetry::cleanse),
     })
 }
 

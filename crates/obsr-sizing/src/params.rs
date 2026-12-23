@@ -116,6 +116,18 @@ impl SizingParams {
         self.default_duration_seconds
     }
 
+    /// Returns the static sizing baseline and its parallelism.
+    #[must_use]
+    pub fn static_defaults(&self) -> (ResourceVector, u32) {
+        (self.default_resources, self.default_jobs)
+    }
+
+    /// Bounds exploration around a parallelism baseline.
+    #[must_use]
+    pub fn extrapolated_jobs(&self, baseline: u32) -> u32 {
+        baseline.saturating_mul(self.verified_multiplier)
+    }
+
     fn validate(&self) -> Result<(), InvalidSizingParam> {
         let bounded = |value: f64, minimum: f64| value.is_finite() && value >= minimum;
         let probability = |value: f64| (0.0..=1.0).contains(&value);

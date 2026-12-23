@@ -166,6 +166,7 @@ impl Run {
         self.project_meta("prjconf", BASE, "debian/prjconf").await?;
         self.project_meta("prj", PROJECT, "debian/project.xml")
             .await?;
+        self.allow_containers(&[PROJECT]).await?;
         let meta = self
             .admin_request(Method::GET, &format!("/source/{PROJECT}/_meta"))
             .send()

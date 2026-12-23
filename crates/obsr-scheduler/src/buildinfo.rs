@@ -139,13 +139,7 @@ impl<'a> JobInfo<'a> {
     ) -> Result<BuildInfo, String> {
         let mut info = Self::source_base(&self.prepared.target, Some(name), package);
         Self::set_versrel(&mut info, package, recipe)?;
-        Self::set_recipe_fields(
-            &mut info,
-            &self.prepared.config,
-            package,
-            recipe,
-            BuildInfoView::Scheduled,
-        )?;
+        Self::set_recipe_fields(&mut info, recipe, BuildInfoView::Scheduled)?;
         info.debuginfo = debuginfo.then_some(true);
         info.subpackages = previous_subpacks.to_vec();
         info.paths.clone_from(&self.paths);
@@ -183,23 +177,11 @@ impl<'a> JobInfo<'a> {
 
     pub fn set_recipe_fields(
         info: &mut BuildInfo,
-        config: &BuildConfig,
-        package: &PreparedPackage,
         recipe: &PreparedRecipe,
         view: BuildInfoView,
     ) -> Result<(), String> {
         if matches!(view, BuildInfoView::Scheduled) {
             info.nouseforbuild = recipe.info.no_use_for_build.then_some(true);
-        }
-        if view.has_job_fields() {
-            info.constraintsmd5.clone_from(&package.constraintsmd5);
-            info.project_constraints = text_list(&config.constraint)?;
-        } else {
-            // Report invalid project constraints consistently without copying hidden fields.
-            config
-                .constraint
-                .iter()
-                .try_for_each(|value| constraint_text(value).map(|_| ()))?;
         }
         info.recipe_constraints = text_list(&recipe.info.build_constraints)?;
         Ok(())
@@ -258,8 +240,6 @@ pub(crate) async fn add_build_counter(
 pub(crate) fn fixup(info: &mut BuildInfo, uploaded: Option<&PreparedRecipe>) {
     info.job = None;
     info.needed = None;
-    info.constraintsmd5 = None;
-    info.project_constraints.clear();
     info.nounchanged = None;
     info.revtime = None;
     info.reason = None;
@@ -556,7 +536,6 @@ mod tests {
         info.revtime = Some(2);
         info.reason = Some("new source".into());
         info.config = Some("Type: spec".into());
-        info.project_constraints.push("hardware:cpu".into());
         info.recipe_constraints.push("hardware:disk".into());
         info.versrel = Some("1-2".into());
         info.bcnt = Some(3);
@@ -583,7 +562,6 @@ mod tests {
         assert_eq!(info.bcnt, Some(3));
         assert_eq!(info.release.as_deref(), Some("2.3"));
         assert_eq!(info.recipe_constraints, ["hardware:disk"]);
-        assert!(info.project_constraints.is_empty());
         assert!(info.job.is_none() && info.needed.is_none() && info.revtime.is_none());
         assert!(info.reason.is_none() && info.config.is_none());
         let dep = &info.build_dependencies[0];
