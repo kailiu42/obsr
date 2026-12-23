@@ -155,6 +155,8 @@ deploy() {
             --set worker.config.worker.slots=1 --set worker.config.worker.jobs=1
             --set worker.config.capacity.cpu_millis=2000
             --set worker.config.capacity.memory=1536
+            --set worker.config.capacity.disk=2048
+            --set worker.config.cache.size=268435456
         )
     fi
     if [[ -n ${OBSR_E2E_P2_RUNNER_VALUES:-} ]]; then
@@ -233,11 +235,26 @@ sizing() {
 set -- "$1" /var/lib/obsr-worker/roots/*/.mount/tmp/obsr-sizing-disk-ready
 [ "$#" -eq 2 ] || exit 1
 [ -f "$2" ] && [ ! -L "$2" ] || exit 1
-touch -- "${2%ready}$1"
+slot=${2%/.mount/tmp/obsr-sizing-disk-ready}
+recipe=$(cat "$slot/.podman-recipe")
+case $recipe in _service:obsr-*:*.spec) ;; *) exit 1 ;; esac
+name=build_$(printf '%s' "$recipe" | tr : -)
+pid=$(nsenter --mount="$slot/.podman-mount-ns" --cgroup="$slot/.podman-cgroup-ns" \
+    -- podman inspect --format '{{.State.Pid}}' "$name")
+case $pid in ''|0|*[!0-9]*) exit 1 ;; esac
+# obs-build can remount /dev/shm without the engine's configured size. Put
+# the probe's private tmpfs in the build container's own mount namespace.
+nsenter --target "$pid" --mount --root -- /usr/bin/mount -t tmpfs \
+    -o size=64M,mode=1777,nodev,nosuid,noexec obsr-sizing /tmp/obsr-sizing-volume
+mv -- "$2" "${2%ready}$1"
 SCRIPT
             ;;
         old-worker) bash "$here/sizing-protocol.sh" switch old-worker ;;
         restore-worker) bash "$here/sizing-protocol.sh" restore old-worker ;;
+        refresh-scheduler)
+            kubectl -n obsr rollout restart deployment -l app.kubernetes.io/component=scheduler
+            kubectl -n obsr rollout status deployment -l app.kubernetes.io/component=scheduler --timeout=300s
+            ;;
         *) return 2 ;;
     esac
 }
