@@ -12,13 +12,14 @@ mod build_dispatch_reads;
 mod build_job_transitions;
 #[path = "common/build_score_refresh.rs"]
 mod build_score_refresh;
+#[path = "common/paused_runtime.rs"]
+mod paused_runtime;
 #[path = "common/resource_telemetry.rs"]
 mod resource_telemetry;
 #[path = "common/transitions.rs"]
 mod transitions;
 
 use std::collections::HashSet;
-use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -31,7 +32,6 @@ use obsr_db::build::{BuildError, ReaperEpoch, SchedulerEpoch, Target};
 use obsr_db::dispatch::DispatchQueue;
 use obsr_db::leader::{LeaderElector, Leadership};
 use obsr_db::lease::Claim;
-use obsr_db::pool::{Db, DbOptions};
 use obsr_db::sign::{
     PgSignTaskQueue, SignCompletion, SignDeferral, SignOutcome, SignTask, SignedFile, SignedFormat,
     SignedOutputs,
@@ -44,6 +44,8 @@ use sqlx::postgres::PgTransaction;
 use tokio::sync::Barrier;
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
+
+use paused_runtime::run_with_paused_queue_cleanup;
 
 const LEASE: Duration = Duration::from_secs(30);
 const DEADLINE: Duration = Duration::from_secs(5);
@@ -935,8 +937,8 @@ async fn rejected_expired_renewal_releases_row_before_requeue() {
     let (reaper, fence) = fixture.elect_reaper().await;
 
     let (paused_runtime, renewal) =
-        run_with_paused_queue_cleanup(&fixture.test, move |queue| async move {
-            queue.renew(&claim, LEASE).await
+        run_with_paused_queue_cleanup(&fixture.test, move |db| async move {
+            PgBuildJobQueue::new(&db).renew(&claim, LEASE).await
         })
         .await;
     assert!(
@@ -2159,44 +2161,6 @@ impl Fixture {
         drop(self.leader);
         self.test.close().await;
     }
-}
-
-struct PausedQueueRuntime(Option<tokio::runtime::Runtime>);
-
-impl Drop for PausedQueueRuntime {
-    fn drop(&mut self) {
-        if let Some(runtime) = self.0.take() {
-            runtime.shutdown_background();
-        }
-    }
-}
-
-async fn run_with_paused_queue_cleanup<F, T>(
-    test: &TestDb,
-    operation: impl FnOnce(PgBuildJobQueue) -> F + Send + 'static,
-) -> (PausedQueueRuntime, T)
-where
-    F: Future<Output = T>,
-    T: Send + 'static,
-{
-    let options = DbOptions::new(test.url());
-    tokio::task::spawn_blocking(move || {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("start isolated queue runtime");
-        let result = runtime.block_on(async {
-            let db = Db::connect(&options)
-                .await
-                .expect("open independent database pool for rejected queue operation");
-            operation(PgBuildJobQueue::new(&db)).await
-        });
-        // Keep the connection alive but leave SQLx's deferred rollback unpolled
-        // while the caller checks the row from the fixture's pool.
-        (PausedQueueRuntime(Some(runtime)), result)
-    })
-    .await
-    .expect("run rejected queue operation on isolated runtime")
 }
 
 async fn backend_pid(tx: &mut PgTransaction<'_>) -> i32 {
