@@ -1,5 +1,6 @@
 mod attributes;
 pub(crate) mod build;
+mod build_isolation;
 pub(crate) mod files;
 mod group;
 pub(crate) mod instance;
@@ -32,6 +33,7 @@ pub(crate) fn router() -> Router<AppState> {
         .merge(keys::router())
         .merge(files::router())
         .merge(build::router())
+        .merge(build_isolation::router())
         .merge(published::router())
         .merge(search::router())
         .merge(worker::router())
