@@ -19,7 +19,7 @@ obsr-proto.workspace = true
 obsr-storage-client.workspace = true
 obsr-telemetry.workspace = true
 reqwest = { workspace = true, features = ["stream"] }
-rustix.workspace = true
+rustix = { workspace = true, features = ["thread"] }
 schemars.workspace = true
 serde.workspace = true
 serde-saphyr.workspace = true

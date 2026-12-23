@@ -5,13 +5,15 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
+use rustix::mount::{MountPropagationFlags, mount_bind, mount_change};
+use tokio::process::Command;
 use tokio::time::{self, Instant};
 
-use crate::executor::VmType;
+use crate::executor::{VmType, clear_root};
 
 const SUPERVISOR: &str = "obsr-supervisor";
 const JOBS: &str = "obsr-jobs";
@@ -55,9 +57,19 @@ pub(crate) struct JobCgroup {
 impl Cgroups {
     /// Prepare the subtree before accepting work. A populated delegation shared
     /// with unrelated processes is not usable (the kernel rejects enabling controllers).
-    pub(crate) fn setup(vm: VmType) -> Result<Self> {
-        Self::setup_at(vm, &current_path()?)
-            .context("setting up cgroup v2 for the worker (systemd service needs Delegate=yes)")
+    pub(crate) async fn setup(vm: VmType, build_root: &Path) -> Result<Self> {
+        let groups = Self::setup_at(vm, &current_path()?)
+            .context("setting up cgroup v2 for the worker (systemd service needs Delegate=yes)")?;
+        if vm == VmType::Podman {
+            let probe =
+                tempfile::tempdir_in(build_root).context("creating namespace probe root")?;
+            let result = probe_podman_namespace(probe.path()).await;
+            clear_root(probe.path())
+                .await
+                .context("cleaning up the Podman namespace probe")?;
+            result?;
+        }
+        Ok(groups)
     }
 
     fn setup_at(vm: VmType, current: &Path) -> Result<Self> {
@@ -107,27 +119,6 @@ impl Cgroups {
             .open(jobs.join("cgroup.kill"))
             .context("checking cgroup.kill is available")?;
 
-        if vm == VmType::Podman {
-            let output = Command::new("/usr/bin/unshare")
-                .args([
-                    "--cgroup",
-                    "--mount",
-                    "--",
-                    "/bin/sh",
-                    "-c",
-                    "mount -t cgroup2 none /sys/fs/cgroup",
-                ])
-                .env_clear()
-                .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
-                .stdin(Stdio::null())
-                .output()
-                .context("probing the Podman cgroup namespace")?;
-            ensure!(
-                output.status.success(),
-                "cannot mount the Podman cgroup namespace: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
-        }
         Ok(Self { jobs, vm })
     }
 
@@ -228,17 +219,9 @@ impl JobCgroup {
             .collect();
         argv.push(self.path.as_os_str().to_owned());
         if self.vm == VmType::Podman {
-            for name in [CGROUP_NS, MOUNT_NS] {
-                OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(root.join(name))?;
-            }
             // The extra success marker is created only after both namespace
             // handles were bound and the tool was placed below the slot.
-            argv.push("/usr/bin/unshare".into());
-            argv.push(namespace_arg("--cgroup=", &root.join(CGROUP_NS)));
-            argv.push(namespace_arg("--mount=", &root.join(MOUNT_NS)));
+            argv.extend(podman_unshare(root)?);
             argv.extend(
                 ["--", "/bin/sh", "-c", ENTER_PODMAN, "obsr-podman"]
                     .into_iter()
@@ -328,6 +311,50 @@ impl JobCgroup {
         }
         Ok(true)
     }
+}
+
+fn podman_unshare(root: &Path) -> Result<[OsString; 3]> {
+    // The kernel rejects binding a mount namespace handle below a shared
+    // mount. Keep the worker and its parent mounts unchanged.
+    mount_bind(root, root).context("binding the Podman slot root")?;
+    mount_change(root, MountPropagationFlags::PRIVATE)
+        .context("making the Podman slot root private")?;
+    for name in [CGROUP_NS, MOUNT_NS] {
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(root.join(name))?;
+    }
+    Ok([
+        "/usr/bin/unshare".into(),
+        namespace_arg("--cgroup=", &root.join(CGROUP_NS)),
+        namespace_arg("--mount=", &root.join(MOUNT_NS)),
+    ])
+}
+
+async fn probe_podman_namespace(root: &Path) -> Result<()> {
+    let [program, cgroup, mount] = podman_unshare(root)?;
+    let output = Command::new(program)
+        .args([cgroup, mount])
+        .args([
+            "--",
+            "/bin/sh",
+            "-c",
+            "mount -t cgroup2 none /sys/fs/cgroup",
+        ])
+        .env_clear()
+        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .context("probing persistent Podman namespaces")?;
+    ensure!(
+        output.status.success(),
+        "cannot mount and persist the Podman namespaces: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(())
 }
 
 fn namespace_arg(option: &str, path: &Path) -> OsString {

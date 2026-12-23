@@ -220,7 +220,8 @@ async fn run_inner(
         .group
         .is_some_and(|group| !group.launch_ready(root));
     if setup_failed {
-        code = Some(3);
+        // A broken host namespace is not specific to this assignment.
+        code = Some(4);
     }
     let pipes_open = output
         .transpose()
@@ -1009,8 +1010,17 @@ mod tests {
             return real_podman_case(case.as_os_str(), &root).await;
         }
         let exe = args.next().context("test executable")?;
-        let groups = Cgroups::setup(VmType::Podman)?;
         let work = tempfile::tempdir()?;
+        use rustix::mount::{
+            MountPropagationFlags, UnmountFlags, mount_bind, mount_change, unmount,
+        };
+        mount_bind(work.path(), work.path())?;
+        mount_change(work.path(), MountPropagationFlags::SHARED)?;
+        let groups = Cgroups::setup(VmType::Podman, work.path()).await?;
+        assert!(
+            std::fs::read_dir(work.path())?.next().is_none(),
+            "namespace probe left a mounted root"
+        );
         let fixture = work.path().join("obs-build");
         std::fs::write(
             &fixture,
@@ -1032,7 +1042,9 @@ mod tests {
             "+cpu +memory",
         )?;
         run_test_child(&exe, &path, work.path(), "missing-pids").await?;
-        partial.cleanup(Duration::from_secs(1)).await
+        partial.cleanup(Duration::from_secs(1)).await?;
+        unmount(work.path(), UnmountFlags::DETACH | UnmountFlags::NOFOLLOW)?;
+        Ok(())
     }
 
     async fn run_test_child(exe: &OsStr, group: &Path, root: &Path, case: &str) -> Result<()> {
@@ -1058,14 +1070,16 @@ mod tests {
 
     async fn real_podman_case(case: &OsStr, work: &Path) -> Result<()> {
         if case == "missing-pids" {
-            let error = Cgroups::setup(VmType::Podman).expect_err("pids is not delegated");
+            let error = Cgroups::setup(VmType::Podman, work)
+                .await
+                .expect_err("pids is not delegated");
             assert!(
                 format!("{error:#}").contains("missing pids controller"),
                 "{error:#}"
             );
             return Ok(());
         }
-        let groups = Cgroups::setup(VmType::Podman)?;
+        let groups = Cgroups::setup(VmType::Podman, work).await?;
         let cfg = config(work, &work.join("obs-build"), Duration::from_secs(4))?;
         if case == "builds" {
             for (slot, workload) in [(3, "oom"), (4, "cpu"), (5, "cancel")] {

@@ -440,6 +440,9 @@ fn disk_bytes(root: &Path, cancel: &AtomicBool) -> Result<u64> {
         let stat = fstat(&fd)?;
         let kind = FileType::from_raw_mode(stat.st_mode);
         if kind.is_dir() {
+            if dirs.len() >= MAX_DISK_SCAN_DEPTH {
+                return Err(Errno::OVERFLOW);
+            }
             dirs.push(Dir::new(openat(&fd, c".", DIRECTORY, Mode::empty())?)?);
         } else if stat.st_nlink > 1 && !hardlinks.insert(stat.st_ino) {
             continue;
@@ -450,9 +453,27 @@ fn disk_bytes(root: &Path, cancel: &AtomicBool) -> Result<u64> {
     blocks.checked_mul(BLOCK_BYTES).ok_or(Errno::OVERFLOW)
 }
 
+// Each level holds a directory descriptor; abandon an over-deep sample.
+const MAX_DISK_SCAN_DEPTH: usize = 64;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disk_sample_does_not_hold_descriptors_for_unbounded_depth() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut directory = root.path().to_owned();
+        for _ in 0..MAX_DISK_SCAN_DEPTH {
+            directory.push("sub");
+            std::fs::create_dir(&directory)?;
+        }
+        assert_eq!(
+            disk_bytes(root.path(), &AtomicBool::new(false)),
+            Err(Errno::OVERFLOW)
+        );
+        Ok(())
+    }
 
     #[test]
     fn accounts_for_old_kernel_memory_fields_without_using_clean_file_cache() {
