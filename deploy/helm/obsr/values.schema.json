@@ -581,7 +581,7 @@
               "properties": {
                 "maxFiles": { "type": "integer", "minimum": 1, "maximum": 100000 },
                 "maxTotalBytes": { "type": "integer", "minimum": 1, "maximum": 536870912 },
-                "maxFileBytes": { "type": "integer", "minimum": 1, "maximum": 536870912 }
+                "maxFileBytes": { "type": "integer", "minimum": 1, "maximum": 134217728 }
               }
             }
           },

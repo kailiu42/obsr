@@ -129,7 +129,9 @@ impl Upstream<'_> {
     ) -> Result<Response<ResponseBody>, StatusCode> {
         let scope = authorize(&request, self.authority, &intercept.scopes)?;
         let (mut parts, body) = request.into_parts();
-        strip_connection_headers(&mut parts.headers).ok_or(StatusCode::BAD_REQUEST)?;
+        if strip_connection_headers(&mut parts.headers) != Some(false) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
         parts.headers.retain(|name, _| forward_request_header(name));
         let body = if parts.method == Method::POST {
             if body.size_hint().lower() > REQUEST_BYTES as u64 {
@@ -305,14 +307,15 @@ pub(crate) fn allows_path(prefix: &str, path: &str) -> bool {
         .is_some_and(|(prefix, path)| within(&prefix, &path))
 }
 
-fn strip_connection_headers(headers: &mut HeaderMap) -> Option<()> {
+// Report a nomination of Upgrade separately: requests must not negotiate an
+// upgrade, but an ordinary upstream response may advertise one.
+fn strip_connection_headers(headers: &mut HeaderMap) -> Option<bool> {
     let mut nominated = Vec::new();
+    let mut upgrade = false;
     for value in headers.get_all(header::CONNECTION) {
         for name in value.to_str().ok()?.split(',') {
             let name = HeaderName::from_bytes(name.trim().as_bytes()).ok()?;
-            if name == header::UPGRADE {
-                return None;
-            }
+            upgrade |= name == header::UPGRADE;
             nominated.push(name);
         }
     }
@@ -332,7 +335,7 @@ fn strip_connection_headers(headers: &mut HeaderMap) -> Option<()> {
     ] {
         headers.remove(name);
     }
-    Some(())
+    Some(upgrade)
 }
 
 fn forward_request_header(name: &HeaderName) -> bool {
@@ -343,6 +346,7 @@ fn forward_request_header(name: &HeaderName) -> bool {
         "accept"
             | "accept-encoding"
             | "cache-control"
+            | "content-encoding"
             | "content-type"
             | "git-protocol"
             | "if-modified-since"

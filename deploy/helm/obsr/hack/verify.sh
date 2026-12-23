@@ -206,6 +206,8 @@ expect_schema_error_args /serviceRunner/layerSync/maxAttempts "${layer_sync_valu
   --set serviceRunner.layerSync.maxAttempts=4
 expect_schema_error_args /serviceRunner/layerSync/limits/maxTotalBytes "${layer_sync_values[@]}" \
   --set serviceRunner.layerSync.limits.maxTotalBytes=536870913
+expect_schema_error_args /serviceRunner/layerSync/limits/maxFileBytes "${layer_sync_values[@]}" \
+  --set serviceRunner.layerSync.limits.maxFileBytes=134217729
 
 expect_runner_render_error() {
   local expected=$1
