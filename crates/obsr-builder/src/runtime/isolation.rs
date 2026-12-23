@@ -12,7 +12,9 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use obsr_proto::builder::v1::{Phase, Sample, SampleKind, SampleProvenance};
+use obsr_proto::builder::v1::{
+    Phase, Pressure, PressureStall, Sample, SampleKind, SampleProvenance,
+};
 use rustix::{
     fs::{OFlags, fcntl_getfl, major, minor, statvfs},
     io::{Errno, FdFlags, fcntl_getfd},
@@ -257,6 +259,23 @@ fn cgroup_field(cgroup: &str, file: &str, field: &str) -> Option<u64> {
         })
 }
 
+fn cgroup_pressure(cgroup: &Path, file: &str) -> Option<Pressure> {
+    let contents = fs::read_to_string(cgroup.join(file)).ok()?;
+    let mut pressure = Pressure::default();
+    for line in contents.lines() {
+        let mut fields = line.split_ascii_whitespace();
+        let counter = match fields.next() {
+            Some("some") => &mut pressure.some_usec,
+            Some("full") => &mut pressure.full_usec,
+            _ => continue,
+        };
+        *counter = fields
+            .find_map(|field| field.strip_prefix("total="))
+            .and_then(|value| value.parse().ok());
+    }
+    (pressure.some_usec.is_some() || pressure.full_usec.is_some()).then_some(pressure)
+}
+
 pub(super) fn sample(
     cgroup: &str,
     root: &Path,
@@ -269,19 +288,26 @@ pub(super) fn sample(
             .checked_sub(stat.f_bfree)?
             .checked_mul(stat.f_frsize)
     });
+    let path = Path::new(cgroup);
+    let psi = PressureStall {
+        cpu: cgroup_pressure(path, "cpu.pressure"),
+        memory: cgroup_pressure(path, "memory.pressure"),
+        io: cgroup_pressure(path, "io.pressure"),
+    };
     Sample {
         memory_peak_bytes: cgroup_number(cgroup, "memory.peak"),
         memory_working_set_bytes: cgroup_number(cgroup, "memory.current")
             .zip(cgroup_field(cgroup, "memory.stat", "inactive_file"))
             .map(|(current, inactive)| current.saturating_sub(inactive)),
+        // The dedicated cgroup starts at zero. The wire field counts OOM events, not kills.
         oom_events: cgroup_field(cgroup, "memory.events", "oom"),
         cpu_usage_usec: cgroup_field(cgroup, "cpu.stat", "usage_usec"),
+        psi: (psi.cpu.is_some() || psi.memory.is_some() || psi.io.is_some()).then_some(psi),
         root_used_peak_bytes: root_usage,
         elapsed_millis: u64::try_from(started.elapsed().as_millis()).ok(),
         provenance: SampleProvenance::Guest as i32,
         kind: kind as i32,
         phase: phase.map(|phase| phase as i32),
-        ..Sample::default()
     }
 }
 
@@ -350,5 +376,80 @@ pub(super) fn reap_children() -> Result<()> {
             "failed to reap isolated build processes"
         );
         thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oom_events_without_a_kill_are_distinct() -> Result<()> {
+        let cgroup = tempfile::tempdir()?;
+        fs::write(cgroup.path().join("memory.events"), "oom 3\noom_kill 0\n")?;
+        let path = cgroup.path().to_str().context("non-UTF-8 cgroup path")?;
+        let observed = sample(path, cgroup.path(), Instant::now(), None, SampleKind::Final);
+        assert_eq!(observed.oom_events, Some(3));
+        assert_eq!(cgroup_field(path, "memory.events", "oom_kill"), Some(0));
+        Ok(())
+    }
+
+    #[test]
+    fn oom_kills_are_not_counted_as_oom_events() -> Result<()> {
+        let cgroup = tempfile::tempdir()?;
+        fs::write(
+            cgroup.path().join("memory.events"),
+            "oom_group_kill 1\noom_kill 2\noom 4\n",
+        )?;
+        let path = cgroup.path().to_str().context("non-UTF-8 cgroup path")?;
+        let observed = sample(path, cgroup.path(), Instant::now(), None, SampleKind::Final);
+        assert_eq!(observed.oom_events, Some(4));
+        assert_eq!(cgroup_field(path, "memory.events", "oom_kill"), Some(2));
+        Ok(())
+    }
+
+    #[test]
+    fn psi_is_absent_when_no_stall_total_can_be_read() -> Result<()> {
+        let cgroup = tempfile::tempdir()?;
+        fs::write(cgroup.path().join("cpu.pressure"), "some avg10=0.00\n")?;
+        fs::write(
+            cgroup.path().join("memory.pressure"),
+            "some total=invalid\n",
+        )?;
+        let path = cgroup.path().to_str().context("non-UTF-8 cgroup path")?;
+        let observed = sample(path, cgroup.path(), Instant::now(), None, SampleKind::Final);
+        assert_eq!(observed.psi, None);
+        Ok(())
+    }
+
+    #[test]
+    fn psi_uses_cumulative_totals_and_preserves_missing_stall_classes() -> Result<()> {
+        let cgroup = tempfile::tempdir()?;
+        fs::write(
+            cgroup.path().join("cpu.pressure"),
+            "some avg10=12.30 avg60=0.00 avg300=0.00 total=0\n",
+        )?;
+        fs::write(
+            cgroup.path().join("memory.pressure"),
+            "some avg10=1.00 total=12345\nfull avg10=0.25 total=867\n",
+        )?;
+        fs::write(
+            cgroup.path().join("io.pressure"),
+            "some avg10=0.20 total=82\nfull avg10=0.10 total=41\n",
+        )?;
+        let path = cgroup.path().to_str().context("non-UTF-8 cgroup path")?;
+        let psi = sample(path, cgroup.path(), Instant::now(), None, SampleKind::Final)
+            .psi
+            .context("missing cgroup PSI")?;
+        let cpu = psi.cpu.context("missing CPU pressure")?;
+        let memory = psi.memory.context("missing memory pressure")?;
+        let io = psi.io.context("missing IO pressure")?;
+        assert_eq!((cpu.some_usec, cpu.full_usec), (Some(0), None));
+        assert_eq!(
+            (memory.some_usec, memory.full_usec),
+            (Some(12345), Some(867))
+        );
+        assert_eq!((io.some_usec, io.full_usec), (Some(82), Some(41)));
+        Ok(())
     }
 }

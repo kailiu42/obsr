@@ -447,6 +447,7 @@ fn generated(requirements: &[String]) -> Result<Vec<u8>> {
 #[derive(Default)]
 struct Observed {
     last: Sample,
+    pressure: [Option<u64>; 3],
     count: u32,
     started: Option<Instant>,
     main_start: Option<Instant>,
@@ -484,12 +485,11 @@ impl Observed {
                 .last
                 .root_used_peak_bytes
                 .max(sample.root_used_peak_bytes);
-            self.last.oom_events = self.last.oom_events.max(sample.oom_events);
             if let Some(psi) = sample.psi.as_ref() {
-                let last = self.last.psi.get_or_insert_with(Default::default);
-                last.cpu = psi.cpu.or(last.cpu);
-                last.memory = psi.memory.or(last.memory);
-                last.io = psi.io.or(last.io);
+                let pressure = [psi.cpu, psi.memory, psi.io].map(|value| value?.some_usec);
+                for (last, value) in self.pressure.iter_mut().zip(pressure) {
+                    *last = value.or(*last);
+                }
             }
             if let Some(cpu) = sample.cpu_usage_usec {
                 let phase = sample.phase.and_then(|value| Phase::try_from(value).ok());
@@ -523,7 +523,7 @@ impl Observed {
             return None;
         }
         let sample = &self.last;
-        let psi = sample.psi.as_ref();
+        let [cpu_pressure_us, memory_pressure_us, io_pressure_us] = self.pressure;
         Some(ResourceTelemetry {
             setup_wall_ms: elapsed_ms(self.started, self.main_start),
             setup_cpu_ms: self.setup_cpu.map(|usec| usec / 1000),
@@ -534,12 +534,10 @@ impl Observed {
             working_set_peak_bytes: sample.memory_working_set_bytes,
             memory_peak_bytes: sample.memory_peak_bytes,
             disk_peak_bytes: sample.root_used_peak_bytes,
-            oom_kills: sample
-                .oom_events
-                .and_then(|count| u32::try_from(count).ok()),
-            cpu_pressure_us: psi.and_then(|p| p.cpu.as_ref()?.some_usec),
-            memory_pressure_us: psi.and_then(|p| p.memory.as_ref()?.some_usec),
-            io_pressure_us: psi.and_then(|p| p.io.as_ref()?.some_usec),
+            // Builder Sample.oom_events is the kernel's `oom` counter, not `oom_kill`.
+            cpu_pressure_us,
+            memory_pressure_us,
+            io_pressure_us,
             sample_count: (self.count != 0).then_some(self.count),
             ..ResourceTelemetry::default()
         })
@@ -599,5 +597,74 @@ mod tests {
         assert_eq!(telemetry.memory_peak_bytes, Some(900));
         assert_eq!(telemetry.disk_peak_bytes, None);
         assert_eq!(telemetry.oom_kills, None);
+    }
+
+    #[test]
+    fn guest_oom_events_do_not_imply_kills() {
+        let mut observed = Observed::default();
+        observed.event(&Body::Sample(Sample {
+            oom_events: Some(3),
+            ..Sample::default()
+        }));
+        assert_eq!(
+            observed.telemetry().expect("has an observation").oom_kills,
+            None
+        );
+    }
+
+    #[test]
+    fn guest_pressure_keeps_missing_totals_unknown() {
+        let mut observed = Observed::default();
+        observed.event(&Body::Sample(Sample {
+            psi: Some(wire::PressureStall {
+                memory: Some(wire::Pressure {
+                    some_usec: None,
+                    full_usec: Some(30),
+                }),
+                ..wire::PressureStall::default()
+            }),
+            ..Sample::default()
+        }));
+        let telemetry = observed.telemetry().expect("has an observation");
+        assert_eq!(telemetry.cpu_pressure_us, None);
+        assert_eq!(telemetry.memory_pressure_us, None);
+        assert_eq!(telemetry.io_pressure_us, None);
+    }
+
+    #[test]
+    fn guest_pressure_keeps_last_some_total_per_resource() {
+        let mut observed = Observed::default();
+        observed.event(&Body::Sample(Sample {
+            psi: Some(wire::PressureStall {
+                cpu: Some(wire::Pressure {
+                    some_usec: Some(0),
+                    full_usec: None,
+                }),
+                memory: Some(wire::Pressure {
+                    some_usec: Some(220),
+                    full_usec: Some(30),
+                }),
+                io: None,
+            }),
+            ..Sample::default()
+        }));
+        observed.event(&Body::Sample(Sample {
+            psi: Some(wire::PressureStall {
+                cpu: None,
+                memory: Some(wire::Pressure {
+                    some_usec: None,
+                    full_usec: Some(40),
+                }),
+                io: Some(wire::Pressure {
+                    some_usec: Some(420),
+                    full_usec: Some(32),
+                }),
+            }),
+            ..Sample::default()
+        }));
+        let telemetry = observed.telemetry().expect("has an observation");
+        assert_eq!(telemetry.cpu_pressure_us, Some(0));
+        assert_eq!(telemetry.memory_pressure_us, Some(220));
+        assert_eq!(telemetry.io_pressure_us, Some(420));
     }
 }

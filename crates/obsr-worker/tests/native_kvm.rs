@@ -26,7 +26,7 @@ use std::{
     env,
     fs::{self, File, OpenOptions},
     io,
-    os::fd::OwnedFd,
+    os::fd::{AsFd, OwnedFd},
     path::{Path, PathBuf},
 };
 
@@ -40,13 +40,15 @@ use obsr_builder::{
     kvm::{self, Bundle, VmBudget},
 };
 use obsr_proto::builder::v1::{
-    CheckOutcome, ExecutionProfile, FileRole, IsolationClass, Outcome, Phase, Start, StopReason,
-    envelope::Body,
+    CheckOutcome, ExecutionProfile, FileRole, IsolationClass, Outcome, Phase, Sample, SampleKind,
+    SampleProvenance, Start, StopReason, build_limits, envelope::Body, tool_status,
 };
 use prost::Message;
 use rustix::{
-    event::{PollFd, PollFlags, Timespec, poll},
-    process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal},
+    io::Errno,
+    process::{
+        Pid, PidfdFlags, Signal, WaitId, WaitIdOptions, pidfd_open, pidfd_send_signal, waitid,
+    },
 };
 use sha2::{Digest, Sha256};
 use tempfile::{TempDir, tempdir};
@@ -57,10 +59,30 @@ const VM: VmBudget = VmBudget {
     jobs: 2,
 };
 const STOP_MARKER: &str = "obsr-native-kvm-ready-to-stop";
-const NO_SWAP: &str = "obsr-native-kvm-no-swap";
-const PROBE_NO_SWAP: &str = r#"test "$(wc -l </proc/swaps)" -eq 1
+const ISOLATION_MARKER: &str = "obsr-native-kvm-isolation-ok";
+const MEMORY_MARKER: &str = "obsr-native-kvm-memory-pressure";
+const LOW_MEMORY: u64 = 128 * 1024 * 1024;
+const PROBE_ISOLATION: &str = r#"set -e
+test "$(wc -l </proc/swaps)" -eq 1
 awk '/^SwapTotal:/ { ok = ($2 == 0) } END { exit !ok }' /proc/meminfo
-echo obsr-native-kvm-no-swap"#;
+IFS= read -r supervisor </proc/1/cgroup
+test "$supervisor" = '0::/'
+IFS= read -r recipe </proc/self/cgroup
+test "$recipe" = '0::/build'
+test "$(cat /proc/self/cgroup)" = '0::/build'
+test ! -e /sys/fs/cgroup/build
+echo obsr-native-kvm-isolation-ok"#;
+const PRESSURE_MEMORY: &str = r#"cat >obsr-memory-pressure.c <<'EOF'
+static volatile unsigned char pages[256u * 1024u * 1024u];
+int main(void) {
+    for (unsigned int i = 0; i < sizeof pages; i += 4096u)
+        pages[i] = 1;
+    return 0;
+}
+EOF
+gcc -O2 obsr-memory-pressure.c -o obsr-memory-pressure
+echo obsr-native-kvm-memory-pressure
+./obsr-memory-pressure"#;
 
 #[derive(Clone, Copy)]
 enum Scenario {
@@ -69,6 +91,7 @@ enum Scenario {
     FileLimit,
     Cancel,
     Disconnect,
+    LowMemory,
     InsufficientAllocation,
 }
 
@@ -80,14 +103,18 @@ impl Scenario {
             Self::FileLimit => "native-kvm-file-limit",
             Self::Cancel => "native-kvm-cancel",
             Self::Disconnect => "native-kvm-disconnect",
+            Self::LowMemory => "native-kvm-low-memory",
             Self::InsufficientAllocation => "native-kvm-insufficient-allocation",
         }
     }
 
     fn recipe(self, recipe: &str) -> Cow<'_, str> {
         let checks = match self {
-            Self::Attributes => PROBE_NO_SWAP.to_owned(),
-            Self::Cancel | Self::Disconnect => format!("echo {STOP_MARKER}\nsleep 180"),
+            Self::Attributes => Cow::Borrowed(PROBE_ISOLATION),
+            Self::Cancel | Self::Disconnect => {
+                Cow::Owned(format!("sleep 180 &\necho {STOP_MARKER}\nwait"))
+            }
+            Self::LowMemory => Cow::Borrowed(PRESSURE_MEMORY),
             _ => return Cow::Borrowed(recipe),
         };
         recipe
@@ -99,6 +126,7 @@ impl Scenario {
 struct Attempt {
     result: Result<RunResult>,
     log: Vec<u8>,
+    final_sample: Option<Sample>,
     // Stage output must remain available for the independent offline inspection.
     _staging: TempDir,
 }
@@ -129,6 +157,21 @@ impl Attempt {
             );
         }
         Ok(run)
+    }
+
+    fn final_build_sample(&self) -> Result<&Sample> {
+        let sample = self
+            .final_sample
+            .as_ref()
+            .context("missing final guest sample")?;
+        ensure!(
+            sample.provenance == SampleProvenance::Guest as i32
+                && sample.phase == Some(Phase::Build as i32)
+                && sample.cpu_usage_usec.is_some_and(|usage| usage > 0)
+                && sample.memory_peak_bytes.is_some_and(|peak| peak > 0),
+            "missing final build accounting in the guest report: {sample:?}"
+        );
+        Ok(sample)
     }
 }
 
@@ -182,6 +225,13 @@ fn run(bundle: &Bundle, fixture: &mut Fixture, scenario: Scenario) -> Result<Att
         // The attribute fixture emits a main RPM, a helper RPM and an SRPM.
         limits.max_output_files = 2;
     }
+    if matches!(scenario, Scenario::LowMemory) {
+        let Some(build_limits::Budget::StaticBudget(budget)) = limits.budget.as_mut() else {
+            bail!("memory-pressure fixture requires a static guest budget");
+        };
+        // Keep VM RAM unchanged so only the build cgroup can run out of memory.
+        budget.memory_bytes = LOW_MEMORY;
+    }
     let spec = spec.encode_to_vec();
     let start = Start {
         spec_sha256: Sha256::digest(&spec).to_vec(),
@@ -196,7 +246,8 @@ fn run(bundle: &Bundle, fixture: &mut Fixture, scenario: Scenario) -> Result<Att
     let objects = File::open(&object_path)?;
     let cancellation = Cancellation::default();
     let mut log = Vec::new();
-    let mut signaled = None;
+    let mut qemu = None;
+    let mut final_sample = None;
     let budget = if matches!(scenario, Scenario::InsufficientAllocation) {
         VmBudget {
             memory_bytes: MEMORY - 1024 * 1024,
@@ -218,21 +269,32 @@ fn run(bundle: &Bundle, fixture: &mut Fixture, scenario: Scenario) -> Result<Att
             cancellation: &cancellation,
         },
         |event| {
+            if let Body::Sample(sample) = event
+                && sample.kind == SampleKind::Final as i32
+            {
+                final_sample = Some(*sample);
+            }
+            if qemu.is_none()
+                && matches!(scenario, Scenario::LowMemory)
+                && matches!(event, Body::PhaseStarted(_))
+            {
+                qemu = Some(qemu_child());
+            }
             if let Body::Log(chunk) = event {
                 let tail = log.len().saturating_sub(STOP_MARKER.len() + 2);
                 log.extend_from_slice(&chunk.data);
-                if signaled.is_none()
+                if qemu.is_none()
                     && matches!(scenario, Scenario::Cancel | Scenario::Disconnect)
                     && has_log_line(&log[tail..], STOP_MARKER)
                 {
-                    signaled = Some(qemu_child().and_then(|fd| {
+                    qemu = Some(qemu_child().and_then(|fd| {
                         if matches!(scenario, Scenario::Disconnect) {
                             pidfd_send_signal(&fd, Signal::KILL)?;
                         }
                         Ok(fd)
                     }));
                     if matches!(scenario, Scenario::Cancel)
-                        || signaled.as_ref().is_some_and(Result::is_err)
+                        || qemu.as_ref().is_some_and(Result::is_err)
                     {
                         // Stop the sleeping recipe even if collecting its pidfd failed.
                         cancellation.stop(StopReason::Canceled);
@@ -241,17 +303,22 @@ fn run(bundle: &Bundle, fixture: &mut Fixture, scenario: Scenario) -> Result<Att
             }
         },
     );
-    if matches!(scenario, Scenario::Cancel | Scenario::Disconnect) {
-        let pidfd = signaled
-            .with_context(|| format!("recipe never reached stop marker:\n{}", log_tail(&log)))??;
-        let mut fds = [PollFd::new(&pidfd, PollFlags::IN)];
-        let now = Timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
+    if matches!(
+        scenario,
+        Scenario::Cancel | Scenario::Disconnect | Scenario::LowMemory
+    ) {
+        let pidfd = qemu.with_context(|| {
+            format!("QEMU was not observed for {run_id}:\n{}", log_tail(&log))
+        })??;
         ensure!(
-            poll(&mut fds, Some(&now))? == 1,
-            "QEMU still running after native execution returned"
+            matches!(
+                waitid(
+                    WaitId::PidFd(pidfd.as_fd()),
+                    WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+                ),
+                Err(Errno::CHILD)
+            ),
+            "QEMU still running or unreaped after native execution returned"
         );
     }
     ensure!(
@@ -267,6 +334,7 @@ fn run(bundle: &Bundle, fixture: &mut Fixture, scenario: Scenario) -> Result<Att
     Ok(Attempt {
         result,
         log,
+        final_sample,
         _staging: staging,
     })
 }
@@ -337,14 +405,14 @@ fn builds_rpm_and_srpm_and_installs_offline() -> Result<()> {
 
 #[test]
 #[ignore = "requires a signed native KVM bundle and verified Leap RPM fixtures"]
-fn has_no_swap_and_preserves_packaged_permissions_and_caps() -> Result<()> {
+fn isolates_recipe_limits_and_preserves_packaged_permissions_and_caps() -> Result<()> {
     let bundle = signed_bundle()?;
     let mut attrs = Fixture::prepare(true)?;
     let built = run(&bundle, &mut attrs, Scenario::Attributes)?;
     let checked = built.expect(Outcome::Success)?;
     ensure!(
-        has_log_line(&built.log, NO_SWAP),
-        "guest did not prove zero swaps:\n{}",
+        has_log_line(&built.log, ISOLATION_MARKER),
+        "guest did not prove separate supervisor/build cgroups and zero swap:\n{}",
         log_tail(&built.log)
     );
     artifact(checked, &attrs.source_rpm, FileRole::SourcePackage)?;
@@ -388,7 +456,39 @@ fn rejects_insufficient_allocation_and_oversized_output() -> Result<()> {
 fn cancellation_reaps_qemu_without_artifacts() -> Result<()> {
     let bundle = signed_bundle()?;
     let mut attrs = Fixture::prepare(true)?;
-    run(&bundle, &mut attrs, Scenario::Cancel)?.expect(Outcome::Canceled)?;
+    let stopped = run(&bundle, &mut attrs, Scenario::Cancel)?;
+    stopped.expect(Outcome::Canceled)?;
+    let sample = stopped.final_build_sample()?;
+    ensure!(
+        sample.oom_events == Some(0),
+        "cancel was not an OOM: {sample:?}"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a signed native KVM bundle and verified Leap RPM fixtures"]
+fn cgroup_oom_reaps_qemu_and_reports_failure_without_artifacts() -> Result<()> {
+    let bundle = signed_bundle()?;
+    let mut attrs = Fixture::prepare(true)?;
+    let attempt = run(&bundle, &mut attrs, Scenario::LowMemory)?;
+    let failed = attempt.expect(Outcome::RecipeFailure)?;
+    ensure!(
+        has_log_line(&attempt.log, MEMORY_MARKER)
+            && failed.report.failure_stage == Some(Phase::Build as i32)
+            && failed.report.tool_status.and_then(|status| status.status)
+                == Some(tool_status::Status::Signal(u32::try_from(
+                    Signal::KILL.as_raw()
+                )?)),
+        "memory pressure did not kill the build workload:\n{}",
+        log_tail(&attempt.log)
+    );
+    let sample = attempt.final_build_sample()?;
+    ensure!(
+        failed.report.observations.last() == Some(sample)
+            && sample.oom_events.is_some_and(|events| events > 0),
+        "memory pressure was not recorded in the build cgroup: {sample:?}"
+    );
     Ok(())
 }
 
