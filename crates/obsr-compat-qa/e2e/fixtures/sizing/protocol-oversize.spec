@@ -11,7 +11,8 @@ Hold an allocated file in the RPM build tree long enough to measure peak usage.
 %build
 payload=$(mktemp "%{_builddir}/obsr-oversize.XXXXXXXX")
 trap 'rm -f -- "$payload"' EXIT
-dd if=/dev/zero of="$payload" bs=1M count=1280 conv=fsync status=none
+# Reserve real blocks without charging 1280 MiB of dirty pages to the build.
+fallocate -l 1280M -- "$payload"
 blocks=$(stat -c '%%b' -- "$payload")
 test "$((blocks * 512))" -ge 1342177280
 echo 'OBSR protocol allocated 1280 MiB'

@@ -14,7 +14,9 @@ dispatcher:
             disk_bytes: 33554432 # 32 MiB; below the sampled RPM build root.
           default_jobs: 2
           prior_slope_bytes: 67108864
-          memory_padding_bytes: 33554432
+          # Short RPM setup steps can finish between memory samples. Leave
+          # room for them so the disk and race probes isolate their own faults.
+          memory_padding_bytes: 268435456
           # The constrained write is on a different filesystem; avoid padding
           # the observed root beyond the strong-evidence threshold.
           disk_multiplier: 1.0
