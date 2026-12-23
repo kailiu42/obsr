@@ -1,0 +1,612 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+#![allow(clippy::unwrap_used)]
+
+use obsr_proto::builder::{CodecError, MAX_CHUNK_BYTES, MAX_FRAME_BYTES, v1};
+use proptest::prelude::*;
+use prost::Message;
+use sha2::{Digest, Sha256};
+
+use super::*;
+
+const RUN: &str = "run-native-rpm";
+const BOOTSTRAP_HASH: [u8; 32] = [7; 32];
+
+fn profile() -> TrustedProfile {
+    TrustedProfile {
+        id: "native".into(),
+        bootstrap_id: "leap".into(),
+        bootstrap_sha256: BOOTSTRAP_HASH,
+        isolation: v1::IsolationClass::Container,
+        architecture: "x86_64".into(),
+    }
+}
+
+fn local_origin() -> v1::InputOrigin {
+    v1::InputOrigin {
+        kind: v1::InputOriginKind::Local as i32,
+        ..Default::default()
+    }
+}
+
+fn object(id: u64) -> v1::Blob {
+    v1::Blob {
+        id,
+        disk_offset: id - 1,
+        size_bytes: 1,
+        sha256: vec![2; 32],
+    }
+}
+
+fn spec() -> v1::BuildSpec {
+    v1::BuildSpec {
+        run_id: RUN.into(),
+        identity: Some(v1::build_spec::Identity::Local(v1::LocalIdentity {
+            local_id: "local-build-1".into(),
+        })),
+        target: Some(v1::BuildTarget {
+            project: "Base:Development".into(),
+            repository: "leap".into(),
+            package: "demo".into(),
+            flavor: Some(String::new()),
+        }),
+        build_arch: "x86_64".into(),
+        target_arch: "x86_64".into(),
+        format: v1::RecipeFormat::Rpm as i32,
+        recipe: "demo.spec".into(),
+        inputs: Some(v1::BuildInputs {
+            source_origin: Some(local_origin()),
+            sources: Some(v1::SourceList {
+                entries: vec![v1::Source {
+                    object_id: 1,
+                    name: "demo.spec".into(),
+                    ..Default::default()
+                }],
+            }),
+            install: Some(v1::InstallPlan {
+                order_basis: v1::InstallOrderBasis::PackageMetadata as i32,
+                bootstrap_profile: Some(v1::BootstrapProfile {
+                    profile_id: "leap".into(),
+                    sha256: BOOTSTRAP_HASH.to_vec(),
+                }),
+                ..Default::default()
+            }),
+            objects: vec![object(1)],
+            ..Default::default()
+        }),
+        profile: Some(v1::ExecutionProfile {
+            profile_id: "native".into(),
+            isolation: v1::IsolationClass::Container as i32,
+        }),
+        limits: Some(v1::BuildLimits {
+            budget: Some(v1::build_limits::Budget::StaticBudget(v1::StaticBudget {
+                cpu_limit_millis: 3_500,
+                memory_bytes: 4 << 30,
+                disk_bytes: 8 << 30,
+                jobs: 4,
+            })),
+            handshake_timeout_ms: 10,
+            heartbeat_timeout_ms: 10,
+            wall_timeout_ms: 1_000,
+            log_idle_timeout_ms: 500,
+            max_log_bytes: 4_096,
+            max_output_bytes: 8_192,
+            max_output_files: 10,
+        }),
+        options: Some(v1::BuildOptions {
+            tools: Some(v1::BuildToolConfig {
+                max_jobs: Some(2),
+                debian: None,
+            }),
+            ..Default::default()
+        }),
+        required_features: vec!["input-v1".into()],
+        ..Default::default()
+    }
+}
+
+fn start(bytes: Vec<u8>) -> v1::Start {
+    v1::Start {
+        spec_sha256: Sha256::digest(&bytes).to_vec(),
+        spec: bytes,
+    }
+}
+
+fn validate_spec(spec: &v1::BuildSpec) -> Result<ValidatedSpec, ValidationError> {
+    validate(&start(spec.encode_to_vec()), RUN, &profile(), 32)
+}
+
+fn add_dep(spec: &mut v1::BuildSpec, name: &str, flags: v1::DependencyFlags) -> u64 {
+    let inputs = spec.inputs.as_mut().unwrap();
+    let id = inputs.objects.len() as u64 + 1;
+    inputs.objects.push(object(id));
+    inputs
+        .dependencies
+        .get_or_insert_with(v1::DependencyList::default)
+        .entries
+        .push(v1::Dependency {
+            object_id: id,
+            nevra: Some(v1::Nevra {
+                name: name.into(),
+                version: Some("2.1^git".into()),
+                arch: Some("x86_64".into()),
+                ..Default::default()
+            }),
+            flags: Some(flags),
+            origin: Some(local_origin()),
+            ..Default::default()
+        });
+    id
+}
+
+#[test]
+fn exact_bytes_are_checked_before_decoding() {
+    let mut raw = spec().encode_to_vec();
+    raw.extend([0xf8, 0x07, 0x01]); // Optional unknown varint field.
+    let validated = validate(&start(raw), RUN, &profile(), 32).unwrap();
+    assert_eq!(validated.spec().recipe, "demo.spec");
+
+    let undecodable = start(vec![0x80]);
+    assert!(matches!(
+        validate(&undecodable, RUN, &profile(), 32),
+        Err(ValidationError::Wire(CodecError::Decode(_)))
+    ));
+    let mut wrong_digest = undecodable;
+    wrong_digest.spec_sha256[0] ^= 1;
+    assert!(matches!(
+        validate(&wrong_digest, RUN, &profile(), 32),
+        Err(ValidationError::SpecDigest)
+    ));
+    assert!(matches!(
+        validate(&start(vec![0; MAX_FRAME_BYTES + 1]), RUN, &profile(), 32,),
+        Err(ValidationError::SpecTooLarge)
+    ));
+}
+
+#[test]
+fn required_feature_and_profile_cannot_be_spoofed() {
+    let mut spec = spec();
+    spec.required_features.push("input-v2".into());
+    assert!(matches!(
+        validate_spec(&spec),
+        Err(ValidationError::Wire(CodecError::UnknownRequiredFeature(_)))
+    ));
+    spec.required_features.pop();
+
+    spec.profile.as_mut().unwrap().isolation = v1::IsolationClass::Kvm as i32;
+    assert!(matches!(
+        validate_spec(&spec),
+        Err(ValidationError::Profile)
+    ));
+    spec.profile.as_mut().unwrap().isolation = v1::IsolationClass::Container as i32;
+    spec.inputs
+        .as_mut()
+        .unwrap()
+        .install
+        .as_mut()
+        .unwrap()
+        .bootstrap_profile
+        .as_mut()
+        .unwrap()
+        .sha256[0] ^= 1;
+    assert!(matches!(
+        validate_spec(&spec),
+        Err(ValidationError::Profile)
+    ));
+}
+
+#[test]
+fn local_build_cannot_claim_internal_provenance() {
+    let mut spec = spec();
+    spec.inputs
+        .as_mut()
+        .unwrap()
+        .source_origin
+        .as_mut()
+        .unwrap()
+        .kind = v1::InputOriginKind::InternalObs as i32;
+    assert!(matches!(
+        validate_spec(&spec),
+        Err(ValidationError::Invalid(_))
+    ));
+    spec.identity = Some(v1::build_spec::Identity::Server(v1::ServerIdentity {
+        job_id: 7,
+        attempt: 1,
+        lease_generation: 1,
+        lane: v1::BuildLane::Shadow as i32,
+    }));
+    assert!(validate_spec(&spec).is_ok());
+    let Some(v1::build_spec::Identity::Server(identity)) = spec.identity.as_mut() else {
+        panic!("expected server identity");
+    };
+    identity.lease_generation = 0;
+    assert!(matches!(
+        validate_spec(&spec),
+        Err(ValidationError::Invalid(_))
+    ));
+}
+
+#[test]
+fn grant_charge_and_project_jobs_are_distinct_from_ceiling() {
+    let mut spec = spec();
+    let make_grant = |charge| {
+        Some(v1::build_limits::Budget::Grant(v1::ResourceGrant {
+            charged: Some(v1::ResourceVector {
+                cpu_millis: charge,
+                memory_bytes: 2 << 30,
+                disk_bytes: 4 << 30,
+            }),
+            cpu_limit_millis: 3_500,
+            jobs: 4,
+        }))
+    };
+    spec.limits.as_mut().unwrap().budget = make_grant(2_000);
+    let budget = validate_spec(&spec).unwrap().budget();
+    assert_eq!(budget.jobs, 2);
+    assert_eq!(budget.cpu_limit_millis, 3_500);
+    spec.limits.as_mut().unwrap().budget = make_grant(3_501);
+    assert!(matches!(
+        validate_spec(&spec),
+        Err(ValidationError::Limit("CPU charge"))
+    ));
+}
+
+#[test]
+fn raw_source_names_are_used_for_md5_but_materialization_uses_stripped_names() {
+    let mut spec = spec();
+    spec.recipe = "_service:gen:demo.spec".into();
+    let inputs = spec.inputs.as_mut().unwrap();
+    inputs.srcmd5 = Some("00000000000000000000000000000000".into());
+    inputs.verifymd5 = Some("9A6C7F1B41D87C76F767F33429010E12".into());
+    let sources = &mut inputs.sources.as_mut().unwrap().entries;
+    sources[0].name.clone_from(&spec.recipe);
+    sources[0].md5 = Some(vec![0; 16]);
+    sources.push(v1::Source {
+        object_id: 1,
+        name: "_service:fetch:base.patch".into(),
+        md5: Some(vec![255; 16]),
+        origin: None,
+    });
+    let validated = validate_spec(&spec).unwrap();
+    assert_eq!(validated.recipe(), "demo.spec");
+    assert_eq!(validated.sources()[1].name, "base.patch");
+    let inputs = spec.inputs.as_mut().unwrap();
+    inputs.verifymd5 = None;
+    assert!(matches!(
+        validate_spec(&spec),
+        Err(ValidationError::SourceManifest)
+    ));
+}
+
+#[test]
+fn object_reference_cannot_escape_length_or_alias_duplicate_ids() {
+    let mut spec = spec();
+    let inputs = spec.inputs.as_mut().unwrap();
+    inputs.objects[0].disk_offset = 32;
+    assert!(matches!(
+        validate_spec(&spec),
+        Err(ValidationError::ObjectRange)
+    ));
+    let inputs = spec.inputs.as_mut().unwrap();
+    inputs.objects[0].disk_offset = 31;
+    assert!(validate_spec(&spec).is_ok());
+    spec.inputs.as_mut().unwrap().objects.push(object(1));
+    assert!(matches!(
+        validate_spec(&spec),
+        Err(ValidationError::Duplicate("object ID"))
+    ));
+}
+
+#[test]
+fn bootstrap_distinguishes_omitted_and_empty_directives() {
+    let mut spec = spec();
+    let id = add_dep(
+        &mut spec,
+        "libdemo",
+        v1::DependencyFlags {
+            preinstall: Some(true),
+            vminstall: Some(true),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        validate_spec(&spec).unwrap().bootstrap(),
+        &Bootstrap {
+            preinstall: vec![id],
+            vminstall: vec![id],
+            runscripts: vec![id]
+        },
+    );
+    let install = spec.inputs.as_mut().unwrap().install.as_mut().unwrap();
+    install.runscripts = Some(v1::BootstrapList::default());
+    install.vminstall = Some(v1::BootstrapList::default());
+    assert_eq!(
+        validate_spec(&spec).unwrap().bootstrap(),
+        &Bootstrap {
+            preinstall: vec![id],
+            vminstall: vec![],
+            runscripts: vec![]
+        },
+    );
+    spec.inputs
+        .as_mut()
+        .unwrap()
+        .install
+        .as_mut()
+        .unwrap()
+        .preinstall = Some(v1::BootstrapList::default());
+    assert_eq!(
+        validate_spec(&spec).unwrap().bootstrap(),
+        &Bootstrap::default()
+    );
+}
+
+#[test]
+fn install_exposure_and_metadata_flags_are_independent() {
+    let mut spec = spec();
+    for (name, flags) in [
+        (
+            "noinstall",
+            v1::DependencyFlags {
+                noinstall: Some(true),
+                preinstall: Some(true),
+                ..Default::default()
+            },
+        ),
+        (
+            "installonly",
+            v1::DependencyFlags {
+                installonly: Some(true),
+                ..Default::default()
+            },
+        ),
+        (
+            "notmeta",
+            v1::DependencyFlags {
+                notmeta: Some(true),
+                ..Default::default()
+            },
+        ),
+    ] {
+        add_dep(&mut spec, name, flags);
+    }
+    let spec = validate_spec(&spec).unwrap();
+    assert_eq!(spec.order(&[vec![], vec![0], vec![1]]).unwrap(), [1, 2]);
+    assert_eq!(
+        spec.recipe_dependencies()
+            .map(|(i, _)| i)
+            .collect::<Vec<_>>(),
+        [2]
+    );
+    assert_eq!(
+        spec.metadata_dependencies()
+            .map(|(i, _)| i)
+            .collect::<Vec<_>>(),
+        [0, 1]
+    );
+    assert!(spec.bootstrap().preinstall.is_empty());
+}
+
+#[test]
+fn cycles_are_left_for_the_native_transaction() {
+    let mut spec = spec();
+    for name in ["cycle-first", "cycle-second", "dependent", "independent"] {
+        add_dep(&mut spec, name, v1::DependencyFlags::default());
+    }
+    let spec = validate_spec(&spec).unwrap();
+    assert_eq!(
+        spec.order(&[vec![1], vec![0], vec![1], vec![]]).unwrap(),
+        [3, 0, 1, 2]
+    );
+    assert!(matches!(
+        spec.order(&[vec![], vec![], vec![4], vec![]]),
+        Err(ValidationError::DependencyGraph)
+    ));
+}
+
+#[test]
+fn cross_build_and_enabled_cross_build_flags_are_rejected() {
+    for flags in [
+        v1::DependencyFlags {
+            cbpreinstall: Some(true),
+            ..Default::default()
+        },
+        v1::DependencyFlags {
+            cbinstall: Some(true),
+            ..Default::default()
+        },
+        v1::DependencyFlags {
+            sysroot: Some(true),
+            ..Default::default()
+        },
+    ] {
+        let mut spec = spec();
+        add_dep(&mut spec, "dependency", flags);
+        assert!(matches!(
+            validate_spec(&spec),
+            Err(ValidationError::Unsupported(_))
+        ));
+    }
+    let mut spec = spec();
+    spec.target_arch = "aarch64".into();
+    assert!(matches!(
+        validate_spec(&spec),
+        Err(ValidationError::Unsupported(_))
+    ));
+}
+
+fn file(id: u64, name: &str, size_bytes: u64, role: v1::FileRole) -> v1::FileEntry {
+    v1::FileEntry {
+        id,
+        relative_name: name.into(),
+        size_bytes,
+        sha256: vec![0; 32],
+        md5: vec![0; 16],
+        role: role as i32,
+    }
+}
+
+#[test]
+fn output_manifest_requires_main_package_and_checks_total_before_staging() {
+    let mut manifest = v1::Manifest {
+        files: vec![file(1, "demo.src.rpm", 2, v1::FileRole::SourcePackage)],
+    };
+    assert!(matches!(
+        validate_manifest(&manifest, 3, 2),
+        Err(ValidationError::Manifest("missing main package"))
+    ));
+    manifest
+        .files
+        .push(file(2, "demo.rpm", 1, v1::FileRole::MainPackage));
+    assert!(validate_manifest(&manifest, 3, 2).is_ok());
+    assert!(validate_manifest(&manifest, 3, 1).is_err());
+    assert!(validate_manifest(&manifest, 2, 2).is_err());
+    manifest.files[1].size_bytes = u64::MAX;
+    assert!(matches!(
+        validate_manifest(&manifest, u64::MAX, 2),
+        Err(ValidationError::Limit("output bytes"))
+    ));
+    for reserved in [
+        "/absolute",
+        "../parent",
+        "sub/nested",
+        "_buildenv",
+        "_statistics",
+        "p.rpm.sig",
+    ] {
+        assert!(
+            validate_output_name(reserved).is_err(),
+            "accepted {reserved}"
+        );
+    }
+}
+
+#[test]
+fn changed_start_and_cancellation_cannot_be_overridden_by_success() {
+    let mut canceled = SessionState::default();
+    let digest = [1; 32];
+    assert_eq!(canceled.start(digest), Ok(StartDisposition::Started));
+    assert_eq!(canceled.start(digest), Ok(StartDisposition::Duplicate));
+    assert_eq!(
+        canceled.finish(v1::Outcome::Success),
+        Err(SessionError::UnverifiedSuccess)
+    );
+    canceled.verified().unwrap();
+    assert!(canceled.cancel(v1::StopReason::LeaseExpired));
+    assert_eq!(
+        canceled.finish(v1::Outcome::Success),
+        Err(SessionError::Phase)
+    );
+    assert_eq!(canceled.outcome(), Some(v1::Outcome::Canceled));
+
+    let mut mismatch = SessionState::default();
+    mismatch.start(digest).unwrap();
+    assert_eq!(mismatch.start([2; 32]), Err(SessionError::StartMismatch));
+    assert_eq!(mismatch.verified(), Err(SessionError::Phase));
+    assert_eq!(mismatch.outcome(), Some(v1::Outcome::InfrastructureFailure));
+}
+
+proptest! {
+    #[test]
+    fn ranges_are_contiguous_bounded_and_overflow_safe(
+        offset in any::<u64>(),
+        bytes in any::<u64>(),
+        limit in any::<u64>(),
+        len in 0..=(MAX_CHUNK_BYTES + 1),
+        continuous in any::<bool>(),
+    ) {
+        let sum = u128::from(offset) + u128::from(bytes);
+        let expected = (sum <= u128::from(limit)).then_some(sum as u64);
+        prop_assert_eq!(checked_span(offset, bytes, limit), expected);
+        let next = if continuous { offset } else { offset ^ 1 };
+        let end = u128::from(offset) + len as u128;
+        let expected =
+            (continuous && len <= MAX_CHUNK_BYTES && end <= u128::from(limit)).then_some(end as u64);
+        prop_assert_eq!(checked_chunk_end(next, offset, len, limit), expected);
+    }
+
+    #[test]
+    fn stripped_source_collisions_are_rejected(basename in "[A-Za-z][A-Za-z0-9]{0,32}") {
+        let mut spec = spec();
+        let entries = spec.inputs.as_mut().unwrap().sources.as_mut().unwrap();
+        for name in [basename.clone(), format!("_service:gen:{basename}")] {
+            entries.entries.push(v1::Source { object_id: 1, name, ..Default::default() });
+        }
+        let collision = matches!(
+            validate_spec(&spec),
+            Err(ValidationError::Duplicate("materialized source name"))
+        );
+        prop_assert!(collision);
+    }
+
+    #[test]
+    fn stable_order_always_chooses_the_first_available_original_index(
+        keys in proptest::collection::vec(0u8..32, 1..12),
+        edges in any::<[u16; 12]>(),
+    ) {
+        let deps = vec![v1::Dependency::default(); keys.len()];
+        let graph: Vec<Vec<_>> = keys.iter().enumerate().map(|(index, key)| {
+            keys.iter().enumerate().filter_map(|(candidate, prior)| {
+                (prior < key && (edges[index] & (1 << candidate)) != 0).then_some(candidate)
+            }).collect()
+        }).collect();
+        let order = super::order::stable_order(&deps, &graph).unwrap();
+        let mut emitted = vec![false; keys.len()];
+        for index in order {
+            let expected = graph.iter().enumerate().position(|(node, prereqs)| {
+                !emitted[node] && prereqs.iter().all(|&prereq| emitted[prereq])
+            });
+            prop_assert_eq!(Some(index), expected);
+            emitted[index] = true;
+        }
+        prop_assert!(emitted.into_iter().all(|seen| seen));
+    }
+
+    #[test]
+    fn duplicate_manifest_id_is_rejected(id in 1u64..=u64::MAX) {
+        let mut manifest = v1::Manifest {
+            files: vec![
+                file(id, "demo.rpm", 2, v1::FileRole::MainPackage),
+                file(id ^ 1, "sub.rpm", 1, v1::FileRole::Package),
+            ],
+        };
+        if manifest.files[1].id == 0 {
+            manifest.files[1].id = 2;
+        }
+        prop_assert!(validate_manifest(&manifest, 3, 2).is_ok());
+        manifest.files[1].id = id;
+        prop_assert!(validate_manifest(&manifest, 3, 2).is_err());
+    }
+
+    #[test]
+    fn cancellation_race_preserves_first_terminal_decision(
+        cancel_index in 0usize..32,
+        success_index in 0usize..32,
+    ) {
+        let mut session = SessionState::default();
+        let digest = [1; 32];
+        prop_assert_eq!(session.start(digest), Ok(StartDisposition::Started));
+        session.verified().unwrap();
+        for index in 0..32 {
+            if index == cancel_index {
+                prop_assert_eq!(
+                    session.cancel(v1::StopReason::LeaseExpired),
+                    cancel_index <= success_index,
+                );
+            }
+            if index == success_index {
+                prop_assert_eq!(
+                    session.finish(v1::Outcome::Success).is_ok(),
+                    success_index < cancel_index,
+                );
+            }
+            prop_assert_eq!(session.start(digest), Ok(StartDisposition::Duplicate));
+        }
+        let winner = if cancel_index <= success_index {
+            v1::Outcome::Canceled
+        } else {
+            v1::Outcome::Success
+        };
+        prop_assert_eq!(session.outcome(), Some(winner));
+    }
+}
