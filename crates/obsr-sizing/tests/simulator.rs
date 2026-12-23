@@ -307,6 +307,69 @@ fn reserved_job_runs_first_and_only_known_early_jobs_backfill() {
 }
 
 #[test]
+fn reserved_job_has_priority_only_on_its_held_worker() {
+    let params: SizingParams = serde_json::from_str(r#"{"starvation_wait_seconds":1}"#)
+        .expect("short starvation wait is valid");
+    let mut worker_a = worker(2, 16, 40);
+    worker_a.capabilities.insert("a".to_owned());
+    let mut worker_b = worker(2, 16, 40);
+    worker_b.capabilities.insert("b".to_owned());
+
+    let mut blocker_a = job(1, 0, 1);
+    blocker_a.policy.capabilities.insert("a".to_owned());
+    blocker_a.curve.serial_ms = 5000;
+    let mut blocker_b = job(2, 0, 1);
+    blocker_b.policy.capabilities.insert("b".to_owned());
+    blocker_b.curve.serial_ms = 2000;
+
+    let mut large = job(3, 1, 1);
+    large.policy.max_jobs = Some(2);
+    large.static_grant.charged = resources(2, 4, 4);
+    large.static_grant.jobs = 2;
+    large.static_grant.cpu_limit_millis = 2000;
+    let mut high = job(4, 2000, 1);
+    high.tier = 1;
+    let mut other = job(5, 2500, 1);
+    other.policy.capabilities.insert("a".to_owned());
+    let mut workload = Workload {
+        pool: None,
+        workers: vec![worker_a, worker_b],
+        jobs: vec![blocker_a, blocker_b, large, high, other],
+        max_attempts: 1,
+    };
+
+    // The blockers have identical estimates, so the hold goes to A by worker order.
+    // B frees first in both runs; only the high-tier job's duration changes.
+    for (high_duration, large_placement, other_start) in
+        [(4000, (0, 5000), 5100), (100, (1, 2100), 2500)]
+    {
+        workload.jobs[3].curve.serial_ms = high_duration;
+        let adaptive = replay(&workload, &params).adaptive;
+        let placement = |job| {
+            let attempt = adaptive
+                .attempts
+                .iter()
+                .find(|attempt| attempt.job == job)
+                .expect("queued job should dispatch");
+            (attempt.worker, attempt.started_ms)
+        };
+        assert_eq!(placement(3), (1, 2000), "B follows normal tier order");
+        assert_eq!(
+            placement(2),
+            large_placement,
+            "high duration {high_duration}"
+        );
+        assert_eq!(
+            placement(4),
+            (0, other_start),
+            "A stays fenced only until the large job dispatches",
+        );
+        assert_eq!(adaptive.metrics.succeeded_jobs, workload.jobs.len());
+        assert_capacity(&workload, &adaptive);
+    }
+}
+
+#[test]
 fn queue_tier_and_tail_control_overtaking_only_in_adaptive_mode() {
     let mut head = job(1, 0, 1);
     head.tail_seconds = 100;

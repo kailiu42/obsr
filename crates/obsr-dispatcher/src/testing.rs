@@ -19,6 +19,7 @@ use obsr_db::leader::{LeaderElector, Leadership};
 use obsr_db::pool::Db;
 use obsr_db::redis::Redis;
 use obsr_db::source::meta::{ProjectMetaChildren, RepositorySpec};
+use obsr_db::source::packages::{PackageRepository, PgPackages};
 use obsr_db::source::projects::{PgProjects, ProjectMetaSpec, ProjectRepository};
 use obsr_db::storage::{
     NewStorageShard, PgStorageShards, ShardDefault, ShardKind, StorageShardRepository,
@@ -638,7 +639,37 @@ impl JobFixture {
     /// # Errors
     /// Returns an error if the editor cannot be provisioned or the policy cannot be saved.
     pub async fn set_policy(&self, policy: &ResourcePolicy) -> anyhow::Result<()> {
+        self.write_policy(None, policy).await
+    }
+
+    /// Sets the policy for a newly created fixture package.
+    ///
+    /// # Errors
+    /// Returns an error if the package or policy cannot be created.
+    pub async fn set_new_package_policy(
+        &self,
+        package: &str,
+        policy: &ResourcePolicy,
+    ) -> anyhow::Result<()> {
+        self.write_policy(Some(package), policy).await
+    }
+
+    async fn write_policy(
+        &self,
+        package: Option<&str>,
+        policy: &ResourcePolicy,
+    ) -> anyhow::Result<()> {
         let mut tx = self.db.pool().begin().await?;
+        let package_id = if let Some(name) = package {
+            Some(
+                PgPackages
+                    .create(&mut tx, self.project_id, &name.parse()?)
+                    .await?
+                    .id,
+            )
+        } else {
+            None
+        };
         let editor = PgUsers
             .login_upsert(
                 &mut tx,
@@ -650,7 +681,7 @@ impl JobFixture {
                 UserProfile::default(),
             )
             .await?;
-        policies::write(&mut tx, self.project_id, None, policy, editor.id).await?;
+        policies::write(&mut tx, self.project_id, package_id, policy, editor.id).await?;
         tx.commit().await?;
         Ok(())
     }

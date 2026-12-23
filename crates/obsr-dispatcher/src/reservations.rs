@@ -49,21 +49,26 @@ pub(crate) async fn create(
             .saturating_mul(1_000);
     let active = PgBuildJobs.active_jobs(&mut tx).await?;
     let mut completions = Vec::new();
+    let mut drain_delay = None;
     for active in active
         .into_iter()
         .filter(|active| active.worker_id == worker.worker_id)
     {
-        // Missing or superseded grants cannot tell us how much capacity will return.
-        if let Some(grant) = PgBuildJobs.resource_grant(&mut tx, active.job).await? {
-            let prediction = sizing::predicted_duration_ms(&grant);
-            let started = active.started_at.unwrap_or(active.dispatched_at);
-            completions.push((
-                remaining_ms(now, started, prediction, default_ms),
-                grant.actual.charged,
-            ));
+        let grant = PgBuildJobs.resource_grant(&mut tx, active.job).await?;
+        let prediction = grant.as_ref().and_then(sizing::predicted_duration_ms);
+        let started = active.started_at.unwrap_or(active.dispatched_at);
+        let remaining = remaining_ms(now, started, prediction, default_ms);
+        drain_delay = drain_delay.max(Some(remaining));
+        if let Some(grant) = grant {
+            completions.push((remaining, grant.actual.charged));
         }
     }
-    let Some(delay) = packing::earliest_start(free, demand, capacity, &mut completions) else {
+    // Ready can include per-build overhead absent from the stored grants.
+    // If their releases cannot explain the gap, wait for the worker to drain.
+    // Assignment still requires the full charge to fit the latest Ready.
+    let delay = packing::earliest_start(free, demand, capacity, &mut completions)
+        .or_else(|| drain_delay.filter(|_| lease::fits(demand, capacity)));
+    let Some(delay) = delay else {
         tx.rollback().await?;
         return Ok(None);
     };
