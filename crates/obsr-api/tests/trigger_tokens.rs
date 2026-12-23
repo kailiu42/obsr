@@ -5,7 +5,10 @@ pub mod support;
 
 use std::{fmt::Write as _, future::Future, pin::pin, sync::Arc, time::Duration};
 
-use aws_lc_rs::hmac::{self, HMAC_SHA256, Key};
+use aws_lc_rs::{
+    aead::{AES_256_GCM, Aad, RandomizedNonceKey},
+    hmac::{self, HMAC_SHA256, Key},
+};
 use axum::{
     Router,
     body::Body,
@@ -18,12 +21,15 @@ use obsr_backend::{BackendError, BuildControlQuery};
 use obsr_db::{
     advisory,
     auth::{
-        trigger_tokens::{PgTriggerTokens, TokenChange, TriggerTokenRepository},
+        trigger_tokens::{
+            NewTriggerToken, PgTriggerTokens, TokenChange, TokenDigest, TokenSeal, TriggerTarget,
+            TriggerTokenRepository,
+        },
         users::{PgUsers, Suspension, UserRepository},
     },
     source::packages::{PackageRepository, PgPackages},
 };
-use obsr_model::types::{Arch, MultibuildName, Prp, SysrqKey};
+use obsr_model::types::{Arch, MultibuildName, Prp, SysrqKey, TriggerOperation};
 use roxmltree::Document;
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, PgTransaction};
@@ -373,6 +379,106 @@ async fn osc_create_command_is_optional_but_must_be_unique_and_exact() {
     assert_eq!(rebuild.attribute("project"), Some("Example"));
     assert_eq!(rebuild.attribute("package"), Some("pkg"));
     assert!(entries.next().is_none());
+    f.close().await;
+}
+
+#[tokio::test]
+async fn scmsync_is_rejected_after_authentication_without_admitting_an_invocation() {
+    let f = Fixture::start().await;
+    for suffix in ["", "&project=Example", "&project=Example&package=pkg"] {
+        manage(
+            &f.router,
+            Method::POST,
+            &format!("{ALICE_TOKENS}?operation=scmsync{suffix}"),
+            ALICE,
+            "",
+        )
+        .await
+        .assert_error(StatusCode::BAD_REQUEST, "invalid_parameter");
+    }
+
+    // API issuance is gated, so provision the future credential through the repository.
+    let mut tx = f.pool().begin().await.expect("begin provisioning");
+    let owner_id: i64 = sqlx::query_scalar("SELECT id FROM users WHERE login = 'alice'")
+        .fetch_one(&mut *tx)
+        .await
+        .expect("look up active token owner");
+    let project_id: i64 = sqlx::query_scalar("SELECT id FROM projects WHERE name = 'Example'")
+        .fetch_one(&mut *tx)
+        .await
+        .expect("look up live target project");
+    let id = PgTriggerTokens
+        .reserve_id(&mut tx)
+        .await
+        .expect("reserve token");
+    let token = Issued {
+        id: id.get(),
+        value: "A".repeat(43),
+    };
+    let mut aad =
+        *b"obsr-trigger-token\x01\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x04\x02\0\0\0\0\0\0\0\0";
+    aad[19..27].copy_from_slice(&token.id.to_be_bytes());
+    aad[27..35].copy_from_slice(&owner_id.to_be_bytes());
+    aad[37..45].copy_from_slice(&project_id.to_be_bytes());
+    let mut ciphertext = token.value.as_bytes().to_vec();
+    let (nonce, tag) = RandomizedNonceKey::new(&AES_256_GCM, &OLD.1)
+        .expect("initialize fixture seal key")
+        .seal_in_place_separate_tag(Aad::from(&aad[..]), &mut ciphertext)
+        .expect("seal the project-scoped credential");
+    ciphertext.extend_from_slice(tag.as_ref());
+    PgTriggerTokens
+        .create(
+            &mut tx,
+            &NewTriggerToken {
+                id,
+                owner_id,
+                binding: Some(TriggerTarget::Project(project_id)),
+                operation: TriggerOperation::Scmsync,
+                description: "project sync",
+                digest: TokenDigest(Sha256::digest(token.value.as_bytes()).into()),
+                seal: TokenSeal {
+                    ciphertext,
+                    nonce: *nonce.as_ref(),
+                    key_id: OLD.0.to_owned(),
+                },
+            },
+        )
+        .await
+        .expect("provision scmsync token");
+    tx.commit().await.expect("commit provisioning");
+
+    let response = manage(&f.router, Method::GET, ALICE_TOKENS, ALICE, "").await;
+    response.assert_error(StatusCode::BAD_REQUEST, "invalid_parameter");
+    assert_redacted(&response, &token.value);
+
+    let body = b"project push";
+    let response = token.trigger(&f.router, "/trigger").await;
+    trigger_error(&response, StatusCode::BAD_REQUEST, "invalid_parameter");
+    let response = token.signed(&f.router, WEBHOOK, SIGNATURE, body).await;
+    trigger_error(&response, StatusCode::BAD_REQUEST, "invalid_parameter");
+
+    let signed_with_selector = format!("{WEBHOOK}?id={}&project=Other", token.id);
+    let signature = token.signature(body);
+    let response = invoke(
+        &f.router,
+        &signed_with_selector,
+        &[(SIGNATURE, &signature)],
+        body,
+    )
+    .await;
+    trigger_error(&response, StatusCode::BAD_REQUEST, "invalid_parameter");
+    let response = invoke(
+        &f.router,
+        &signed_with_selector,
+        &[(SIGNATURE, &signature)],
+        b"different body",
+    )
+    .await;
+    trigger_error(&response, StatusCode::FORBIDDEN, "invalid_token");
+    let unknown = format!("Token {}", "B".repeat(token.value.len()));
+    let response = invoke(&f.router, "/trigger", &[(AUTHORIZATION, &unknown)], &[]).await;
+    trigger_error(&response, StatusCode::FORBIDDEN, "invalid_token");
+    f.assert_unused(&token).await;
     f.close().await;
 }
 

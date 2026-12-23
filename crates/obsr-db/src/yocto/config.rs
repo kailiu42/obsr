@@ -8,6 +8,7 @@ use time::OffsetDateTime;
 
 use super::projects::{self, YoctoProjectError};
 use crate::events::{self, NewEvent};
+use crate::source::projects::PageLimit;
 
 /// Composition YAML and audit metadata for a configuration revision.
 #[derive(Debug, Clone, Copy)]
@@ -40,6 +41,32 @@ pub struct YoctoConfigRevision {
     pub comment: Option<String>,
 }
 
+/// Audit metadata for a configuration revision, without the YAML content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct YoctoConfigRevisionSummary {
+    /// Revision number within the project, starting at one.
+    pub rev: i64,
+    /// SHA-256 of the original UTF-8 text.
+    pub sha256: Sha256,
+    /// Database transaction time at whole-second precision.
+    pub time: OffsetDateTime,
+    /// Login recorded for the revision.
+    pub user_login: Login,
+    /// Commit message, if supplied.
+    pub comment: Option<String>,
+}
+
+/// A page of configuration revision summaries, newest revision first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct YoctoConfigRevisionPage {
+    /// Revision summaries belonging to the requested live composition.
+    pub items: Vec<YoctoConfigRevisionSummary>,
+    /// Last returned revision number if an older revision exists.
+    pub next_before: Option<i64>,
+}
+
 /// Failure to append or read configuration history.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -70,22 +97,26 @@ pub enum ConfigError {
 #[derive(sqlx::FromRow)]
 struct ConfigRow {
     project_id: i64,
-    rev: i64,
     content: String,
+    #[sqlx(flatten)]
+    summary: RevisionSummaryRow,
+}
+
+#[derive(sqlx::FromRow)]
+struct RevisionSummaryRow {
+    rev: i64,
     sha256: String,
     time: OffsetDateTime,
     user_login: String,
     comment: Option<String>,
 }
 
-impl TryFrom<ConfigRow> for YoctoConfigRevision {
+impl TryFrom<RevisionSummaryRow> for YoctoConfigRevisionSummary {
     type Error = ConfigError;
 
-    fn try_from(row: ConfigRow) -> Result<Self, Self::Error> {
+    fn try_from(row: RevisionSummaryRow) -> Result<Self, Self::Error> {
         Ok(Self {
-            project_id: row.project_id,
             rev: row.rev,
-            content: row.content,
             sha256: row
                 .sha256
                 .try_into()
@@ -96,6 +127,23 @@ impl TryFrom<ConfigRow> for YoctoConfigRevision {
                 .try_into()
                 .map_err(|_| ConfigError::InvalidStoredValue)?,
             comment: row.comment,
+        })
+    }
+}
+
+impl TryFrom<ConfigRow> for YoctoConfigRevision {
+    type Error = ConfigError;
+
+    fn try_from(row: ConfigRow) -> Result<Self, Self::Error> {
+        let summary = YoctoConfigRevisionSummary::try_from(row.summary)?;
+        Ok(Self {
+            project_id: row.project_id,
+            content: row.content,
+            rev: summary.rev,
+            sha256: summary.sha256,
+            time: summary.time,
+            user_login: summary.user_login,
+            comment: summary.comment,
         })
     }
 }
@@ -203,24 +251,40 @@ pub async fn get(
     .transpose()
 }
 
-/// Reads a live composition's configuration revisions in ascending order.
+/// Lists configuration metadata in descending revision order, exclusively below `before` if set.
 ///
 /// # Errors
 ///
 /// Returns an error on database failure or invalid stored data.
-pub async fn history(
+pub async fn revision_page(
     conn: &mut PgConnection,
     project_id: i64,
-) -> Result<Vec<YoctoConfigRevision>, ConfigError> {
-    sqlx::query_as::<_, ConfigRow>(
-        "SELECT r.* FROM yocto_config_revisions r
+    before: Option<i64>,
+    limit: PageLimit,
+) -> Result<YoctoConfigRevisionPage, ConfigError> {
+    let limit = limit.get();
+    let mut rows = sqlx::query_as::<_, RevisionSummaryRow>(
+        "SELECT r.rev, r.sha256, r.time, r.user_login, r.comment FROM yocto_config_revisions r
          JOIN projects p ON p.id = r.project_id AND p.deleted_at IS NULL
-         WHERE r.project_id = $1 ORDER BY r.rev",
+         WHERE r.project_id = $1 AND ($2::bigint IS NULL OR r.rev < $2)
+         ORDER BY r.rev DESC LIMIT $3",
     )
     .bind(project_id)
+    .bind(before)
+    .bind(i64::from(limit) + 1)
     .fetch_all(conn)
-    .await?
-    .into_iter()
-    .map(YoctoConfigRevision::try_from)
-    .collect()
+    .await?;
+
+    let has_more = rows.len() > usize::from(limit);
+    rows.truncate(usize::from(limit));
+    let next_before = if has_more {
+        rows.last().map(|row| row.rev)
+    } else {
+        None
+    };
+    let items = rows
+        .into_iter()
+        .map(YoctoConfigRevisionSummary::try_from)
+        .collect::<Result<_, _>>()?;
+    Ok(YoctoConfigRevisionPage { items, next_before })
 }

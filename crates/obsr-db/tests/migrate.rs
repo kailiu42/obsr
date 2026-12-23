@@ -1085,6 +1085,8 @@ async fn trigger_token_migration_preserves_scope_revocation_and_audit() {
     static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
     const BEFORE_TRIGGER_TOKENS: i64 = 20261214120100;
     const TRIGGER_TOKENS: i64 = 20261215120000;
+    const SCMSYNC_TOKENS: i64 = 20261223000800;
+    const SCMSYNC_TOKENS_VALIDATE: i64 = 20261223000801;
 
     let fixture = TestDb::empty().await;
     let pool = fixture.db().pool();
@@ -1231,6 +1233,136 @@ async fn trigger_token_migration_preserves_scope_revocation_and_audit() {
     .await
     .expect("read preserved audit attribution and terminal result");
     assert_eq!(audit, (token_id, package_id, String::from("succeeded")));
+
+    let legacy_tokens: Vec<String> =
+        sqlx::query_scalar("SELECT to_jsonb(t)::text FROM trigger_tokens t ORDER BY id")
+            .fetch_all(pool)
+            .await
+            .expect("snapshot legacy bound revoked and unbound enabled tokens");
+    let legacy_invocation: String =
+        sqlx::query_scalar("SELECT to_jsonb(i)::text FROM trigger_invocations i WHERE id = $1")
+            .bind(invocation_id)
+            .fetch_one(pool)
+            .await
+            .expect("snapshot the legacy signed package invocation");
+
+    for (version, validated) in [(SCMSYNC_TOKENS, false), (SCMSYNC_TOKENS_VALIDATE, true)] {
+        MIGRATOR
+            .run_to(version, pool)
+            .await
+            .expect("apply scmsync token migration phase");
+        let validations: Vec<bool> = sqlx::query_scalar(
+            "SELECT convalidated FROM pg_constraint
+             WHERE (conrelid = 'trigger_tokens'::regclass AND
+                    conname IN ('trigger_tokens_operation_check', 'trigger_tokens_binding_check'))
+                OR (conrelid = 'trigger_invocations'::regclass AND
+                    conname = 'trigger_invocations_target_check')",
+        )
+        .fetch_all(pool)
+        .await
+        .expect("inspect scmsync check validation status");
+        assert_eq!(validations, [validated; 3]);
+
+        for (operation, has_project, has_package, constraint) in [
+            ("rebuild", true, false, "trigger_tokens_binding_check"),
+            ("scmsync", true, true, "trigger_tokens_binding_check"),
+            ("unknown", false, false, "trigger_tokens_operation_check"),
+        ] {
+            let error = sqlx::query(
+                "INSERT INTO trigger_tokens (owner_id, project_id, package_id, operation,
+                                             description, digest, ciphertext, nonce, key_id)
+                 SELECT $1, CASE WHEN $2 THEN project_id END, CASE WHEN $3 THEN id END, $4, 'invalid',
+                        sha256('invalid'::bytea), 'sealed'::bytea, decode(repeat('00',12),'hex'), 'key-1'
+                 FROM packages WHERE id = $5",
+            )
+            .bind(owner_id)
+            .bind(has_project)
+            .bind(has_package)
+            .bind(operation)
+            .bind(package_id)
+            .execute(pool)
+            .await
+            .expect_err("reject incompatible token operation or binding");
+            assert_eq!(
+                error.as_database_error().and_then(|db| db.constraint()),
+                Some(constraint)
+            );
+        }
+        for (project, package) in [(false, false), (true, true)] {
+            let error = sqlx::query(
+                "INSERT INTO trigger_invocations (token_id, project_id, package_id, started_at)
+                 SELECT $1, CASE WHEN $2 THEN project_id END, CASE WHEN $3 THEN id END,
+                        statement_timestamp() FROM packages WHERE id = $4",
+            )
+            .bind(global_id)
+            .bind(project)
+            .bind(package)
+            .bind(package_id)
+            .execute(pool)
+            .await
+            .expect_err("reject an invocation without exactly one target");
+            assert_eq!(
+                error.as_database_error().and_then(|db| db.constraint()),
+                Some("trigger_invocations_target_check")
+            );
+        }
+    }
+
+    let preserved_tokens: Vec<String> = sqlx::query_scalar(
+        "SELECT (to_jsonb(t) - 'project_id')::text FROM trigger_tokens t
+         WHERE project_id IS NULL ORDER BY id",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("read legacy tokens after scmsync upgrade");
+    assert_eq!(preserved_tokens, legacy_tokens);
+    let preserved_invocation: String =
+        sqlx::query_scalar("SELECT to_jsonb(i)::text FROM trigger_invocations i WHERE id = $1")
+            .bind(invocation_id)
+            .fetch_one(pool)
+            .await
+            .expect("read the legacy invocation after scmsync upgrade");
+    assert_eq!(preserved_invocation, legacy_invocation);
+
+    let (project_id, scmsync_id): (i64, i64) = sqlx::query_as(
+        "WITH project AS (
+             INSERT INTO projects (name, src_shard_id, repo_shard_id)
+             SELECT 'ScmsyncTest', src_shard_id, repo_shard_id FROM projects WHERE name = 'Test'
+             RETURNING id
+         )
+         INSERT INTO trigger_tokens (owner_id, project_id, operation, description,
+                                     digest, ciphertext, nonce, key_id)
+         SELECT $1, id, 'scmsync', 'project scope', sha256('project scope'::bytea),
+                'sealed'::bytea, decode(repeat('00',12),'hex'), 'key-1' FROM project
+         RETURNING project_id, id",
+    )
+    .bind(owner_id)
+    .fetch_one(pool)
+    .await
+    .expect("create a project-bound scmsync token");
+    for (statement, id, constraint) in [
+        (
+            "UPDATE trigger_tokens SET project_id = NULL WHERE id = $1",
+            scmsync_id,
+            "trigger_tokens_identity_immutable",
+        ),
+        (
+            "DELETE FROM projects WHERE id = $1",
+            project_id,
+            "trigger_tokens_project_id_fkey",
+        ),
+    ] {
+        assert_trigger_constraint(pool, statement, id, constraint).await;
+    }
+    sqlx::query(
+        "INSERT INTO trigger_invocations (token_id, project_id, started_at, message_digest)
+         VALUES ($1, $2, statement_timestamp(), sha256('signed project message'::bytea))",
+    )
+    .bind(scmsync_id)
+    .bind(project_id)
+    .execute(pool)
+    .await
+    .expect("record a signed project invocation after validation");
 
     fixture.close().await;
 }

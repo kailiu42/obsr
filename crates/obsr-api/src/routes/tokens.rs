@@ -15,7 +15,8 @@ use axum::{
     routing::{get, put},
 };
 use obsr_db::auth::trigger_tokens::{
-    NewTriggerToken, PgTriggerTokens, TokenChange, TokenState, TriggerTokenRepository,
+    NewTriggerToken, PgTriggerTokens, TokenChange, TokenState, TriggerTarget,
+    TriggerTokenRepository,
 };
 use obsr_model::{
     types::{Login, PackageName, ProjectName, TriggerOperation, TriggerTokenId},
@@ -87,9 +88,11 @@ async fn list(
         .await
         .map_err(trigger::storage)?;
     let mut bindings = HashMap::new();
-    for package_id in tokens.iter().filter_map(|token| token.package_id) {
-        if let Entry::Vacant(entry) = bindings.entry(package_id) {
-            entry.insert(trigger::binding(&mut conn, package_id).await?);
+    for token in &tokens {
+        if let Some(id) = trigger::package_binding(token)?
+            && let Entry::Vacant(entry) = bindings.entry(id)
+        {
+            entry.insert(trigger::binding(&mut conn, id).await?);
         }
     }
     drop(conn);
@@ -107,14 +110,13 @@ async fn list(
             }
         }
     }
-    let entries: Vec<_> = tokens
+    let entries = tokens
         .into_iter()
-        .map(|token| {
-            let binding = token
-                .package_id
+        .map(|token| -> Result<_, ApiError> {
+            let binding = trigger::package_binding(&token)?
                 .and_then(|id| bindings.get(&id))
                 .and_then(Option::as_ref);
-            TokenEntry {
+            Ok(TokenEntry {
                 id: token.id,
                 masked: MASK,
                 operation: token.operation,
@@ -123,9 +125,9 @@ async fn list(
                 triggered_at: token.triggered_at.map_or_else(String::new, timestamp),
                 project: binding.map(|(project, _)| project),
                 package: binding.map(|(_, package)| package),
-            }
+            })
         })
-        .collect();
+        .collect::<Result<Vec<_>, _>>()?;
     xml::response(&TokenDirectory {
         count: entries.len(),
         entries,
@@ -161,6 +163,9 @@ async fn create(
     let owner_id = owner(&mut conn, &actor, &login).await?;
     drop(conn);
 
+    if matches!(&query, Ok(Query(query)) if query.operation == Some(TriggerOperation::Scmsync)) {
+        return Err(trigger::bad_request());
+    }
     let keys = state
         .trigger_keys
         .as_ref()
@@ -171,10 +176,10 @@ async fn create(
     }
     check_description(&query.description)?;
     let operation = query.operation.unwrap_or(TriggerOperation::Runservice);
-    let package_id = match (query.project, query.package) {
-        (Some(project), Some(package)) => {
-            Some(state.authz.package(&actor, &project, &package).await?.id())
-        }
+    let binding = match (query.project, query.package) {
+        (Some(project), Some(package)) => Some(TriggerTarget::Package(
+            state.authz.package(&actor, &project, &package).await?.id(),
+        )),
         (None, None) => None,
         _ => return Err(trigger::bad_request()),
     };
@@ -184,7 +189,7 @@ async fn create(
         .reserve_id(&mut tx)
         .await
         .map_err(trigger::storage)?;
-    let (secret, digest, seal) = keys.issue(id, owner_id, operation, package_id)?;
+    let (secret, digest, seal) = keys.issue(id, owner_id, operation, binding)?;
     PgTriggerTokens
         .create(
             &mut tx,
@@ -192,7 +197,7 @@ async fn create(
                 id,
                 owner_id,
                 operation,
-                package_id,
+                binding,
                 description: &query.description,
                 digest,
                 seal,

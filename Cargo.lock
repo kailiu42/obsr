@@ -4079,6 +4079,7 @@ dependencies = [
  "serde",
  "serde-saphyr",
  "serde_json",
+ "sha2 0.11.3",
  "thiserror",
  "url",
 ]

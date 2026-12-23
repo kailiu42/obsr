@@ -2,8 +2,15 @@
 
 use std::time::Duration;
 
+use obsr_db::source::projects::{PgProjects, ProjectRepository};
+use obsr_db::source::scm::credentials::{GrantTarget, PgScmCredentials};
 use obsr_db::testing::TestDb;
-use obsr_db::yocto::domains::{DomainError, ancestors, create_domain, domain_by_name, set_parent};
+use obsr_db::yocto::domains::{
+    DomainError, ancestors, create_domain, delete, domain_by_name, list, set_parent, set_quota,
+};
+use obsr_db::yocto::projects;
+use obsr_model::scm::CredentialScope;
+use obsr_model::yocto::YoctoRole;
 use sqlx::{PgPool, PgTransaction};
 
 #[tokio::test]
@@ -58,25 +65,18 @@ async fn domains_have_no_default_and_report_ancestors_nearest_first() {
     ));
     assert_eq!(actual, [reloaded, root]);
 
-    let error = create_domain(&mut conn, "zero-quota", Some(0))
-        .await
-        .expect_err("registering a zero quota must fail");
-    assert!(
-        matches!(error, DomainError::Database(sqlx::Error::Database(db))
-        if db.constraint() == Some("yocto_domains_quota_ck"))
-    );
-
-    let delete = sqlx::query("DELETE FROM yocto_domains WHERE id = $1")
-        .bind(branch.id)
-        .execute(&mut *conn)
-        .await;
-    assert_eq!(
-        delete
-            .expect_err("a referenced parent must not be deleted")
-            .as_database_error()
-            .and_then(|error| error.constraint()),
-        Some("yocto_domains_parent_fk")
-    );
+    assert!(matches!(
+        create_domain(&mut conn, "zero-quota", Some(0)).await,
+        Err(DomainError::InvalidQuota)
+    ));
+    assert!(matches!(
+        create_domain(&mut conn, "root", None).await,
+        Err(DomainError::NameExists)
+    ));
+    assert!(matches!(
+        delete(&mut conn, branch.id).await,
+        Err(DomainError::InUse)
+    ));
     drop(conn);
 
     let mut tx = pool.begin().await.expect("begin detach");
@@ -91,6 +91,142 @@ async fn domains_have_no_default_and_report_ancestors_nearest_first() {
         [branch.id]
     );
     tx.commit().await.expect("commit detach");
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn administration_lists_direct_project_counts_and_preserves_project_references() {
+    let fixture = TestDb::start().await;
+    let pool = fixture.db().pool();
+    let mut tx = pool.begin().await.expect("begin domain setup");
+    sqlx::query(
+        "INSERT INTO storage_shards (kind, name, internal_url, external_url, is_default)
+         VALUES ('src', 'default', 'http://src.test', 'https://src.test', true),
+                ('repo', 'default', 'http://repo.test', 'https://repo.test', true)",
+    )
+    .execute(&mut *tx)
+    .await
+    .expect("seed default shards");
+    let parent = create_domain(&mut tx, "parent", None)
+        .await
+        .expect("register parent");
+    let child = create_domain(&mut tx, "child", None)
+        .await
+        .expect("register child");
+    let empty = create_domain(&mut tx, "empty", None)
+        .await
+        .expect("register empty domain");
+    set_parent(&mut tx, child.id, Some(parent.id))
+        .await
+        .expect("assign parent");
+    for (name, domain, archived) in [("Live", child.id, false), ("Archived", parent.id, true)] {
+        let project = PgProjects
+            .create(&mut tx, &name.parse().expect("valid project name"))
+            .await
+            .expect("create project")
+            .id;
+        projects::install_role(&mut tx, project, YoctoRole::Layer)
+            .await
+            .expect("install layer role");
+        projects::set_domain(&mut tx, project, Some(domain))
+            .await
+            .expect("assign project to domain");
+        if archived {
+            PgProjects
+                .soft_delete(&mut tx, project)
+                .await
+                .expect("archive project");
+        }
+    }
+    let credential_name = "empty-domain-token".parse().expect("valid credential name");
+    let scope = CredentialScope::new("git.example.org", 443, "/repos").expect("valid scope");
+    let credential = PgScmCredentials
+        .register_credential(&mut tx, &credential_name, &scope)
+        .await
+        .expect("register credential");
+    PgScmCredentials
+        .grant_credential(&mut tx, credential, GrantTarget::Domain(empty.id))
+        .await
+        .expect("grant credential to empty domain");
+    tx.commit().await.expect("commit setup");
+
+    let mut conn = pool.acquire().await.expect("acquire admin connection");
+    set_quota(&mut conn, child.id, Some(8192))
+        .await
+        .expect("set explicit quota");
+    assert!(matches!(
+        set_quota(&mut conn, child.id, Some(0)).await,
+        Err(DomainError::InvalidQuota)
+    ));
+    let summaries = list(&mut conn).await.expect("list domains");
+    let details: Vec<_> = summaries
+        .iter()
+        .map(|row| {
+            (
+                row.domain.name.as_str(),
+                row.domain.quota_bytes,
+                row.parent_name.as_deref(),
+                row.active_project_count,
+                row.archived_project_count,
+            )
+        })
+        .collect();
+    assert_eq!(
+        details,
+        [
+            ("child", Some(8192), Some("parent"), 1, 0),
+            ("empty", None, None, 0, 0),
+            ("parent", None, None, 0, 1),
+        ]
+    );
+    assert!(matches!(
+        delete(&mut conn, child.id).await,
+        Err(DomainError::InUse)
+    ));
+    set_quota(&mut conn, child.id, None)
+        .await
+        .expect("clear explicit quota");
+    assert_eq!(
+        domain_by_name(&mut conn, "child")
+            .await
+            .expect("load child")
+            .expect("child still exists")
+            .quota_bytes,
+        None
+    );
+    delete(&mut conn, empty.id)
+        .await
+        .expect("delete domain with grants but no projects");
+    let credentials = PgScmCredentials
+        .list(&mut conn)
+        .await
+        .expect("list credentials after domain deletion");
+    assert_eq!(credentials[0].credential.id, credential);
+    assert!(credentials[0].domain_grants.is_empty());
+    let grant_exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT FROM scm_credential_grants WHERE domain_id = $1)")
+            .bind(empty.id)
+            .fetch_one(&mut *conn)
+            .await
+            .expect("check that the domain grant was deleted");
+    assert!(!grant_exists);
+    assert!(matches!(
+        delete(&mut conn, empty.id).await,
+        Err(DomainError::NotFound)
+    ));
+    drop(conn);
+
+    let mut tx = pool.begin().await.expect("begin detach");
+    set_parent(&mut tx, child.id, None)
+        .await
+        .expect("remove child reference");
+    tx.commit().await.expect("commit detach");
+    let mut conn = pool.acquire().await.expect("acquire admin connection");
+    assert!(matches!(
+        delete(&mut conn, parent.id).await,
+        Err(DomainError::InUse)
+    ));
+    drop(conn);
     fixture.close().await;
 }
 

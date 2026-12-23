@@ -46,6 +46,28 @@ fn accepts_scp_style_addresses_without_scm_options() {
 }
 
 #[test]
+fn debug_distinguishes_urls_without_revealing_them() {
+    let original =
+        "ssh://private-user@private-host.test/private-repo?subdir=private-layer#private-ref";
+    let changed =
+        "ssh://private-user@private-host.test/private-repo?subdir=private-layer#other-ref";
+    let url = ScmUrl::parse(original).expect("valid original URL");
+    let changed = ScmUrl::parse(changed).expect("valid changed URL");
+    let debug = format!("{url:?}");
+    assert_ne!(debug, format!("{changed:?}"));
+    for private_value in [
+        original,
+        "private-user",
+        "private-host.test",
+        "private-repo",
+        "private-layer",
+        "private-ref",
+    ] {
+        assert!(!debug.contains(private_value));
+    }
+}
+
+#[test]
 fn transport_errors_do_not_echo_untrusted_values() {
     for invalid in [
         "http://example.test/private",

@@ -71,12 +71,12 @@ impl Fixture {
     async fn issue(
         &self,
         operation: TriggerOperation,
-        scope: Option<i64>,
+        binding: Option<TriggerTarget>,
         tag: u8,
     ) -> TriggerToken {
         let mut tx = self.pool().begin().await.expect("begin issuance");
         let id = self
-            .create(&mut tx, operation, scope, tag)
+            .create(&mut tx, operation, binding, tag)
             .await
             .expect("issue sealed trigger token");
         tx.commit().await.expect("commit issuance");
@@ -87,7 +87,7 @@ impl Fixture {
         &self,
         tx: &mut PgTransaction<'_>,
         operation: TriggerOperation,
-        scope: Option<i64>,
+        binding: Option<TriggerTarget>,
         tag: u8,
     ) -> Result<TriggerTokenId, TriggerError> {
         let id = PgTriggerTokens.reserve_id(tx).await?;
@@ -97,7 +97,7 @@ impl Fixture {
                 &NewTriggerToken {
                     id,
                     owner_id: self.owner,
-                    package_id: scope,
+                    binding,
                     operation,
                     description: DESCRIPTION,
                     digest: TokenDigest([tag; 32]),
@@ -248,7 +248,13 @@ async fn commit_while_waiting<T: Debug>(
 async fn project_rebuild_records_one_target_and_waits_for_archival() {
     let f = Fixture::start().await;
     let global = f.issue(TriggerOperation::Rebuild, None, 1).await;
-    let bound = f.issue(TriggerOperation::Rebuild, Some(f.package), 2).await;
+    let bound = f
+        .issue(
+            TriggerOperation::Rebuild,
+            Some(TriggerTarget::Package(f.package)),
+            2,
+        )
+        .await;
     let service = f.issue(TriggerOperation::Runservice, None, 3).await;
     let release = f.issue(TriggerOperation::Release, None, 4).await;
     let project = |token: &TriggerToken, message_digest| TriggerRequest {
@@ -298,6 +304,141 @@ async fn project_rebuild_records_one_target_and_waits_for_archival() {
     admission.rollback().await.expect("end rejected admission");
     assert_eq!(f.audit(global.id).await, audit);
     assert_eq!(f.token(global.id).await.triggered_at, started);
+    f.db.close().await;
+}
+
+#[tokio::test]
+async fn scmsync_admits_only_the_exact_binding_and_rejects_signed_unbound_calls() {
+    let f = Fixture::start().await;
+    let project_binding = Some(TriggerTarget::Project(f.project));
+    let package_binding = Some(TriggerTarget::Package(f.package));
+    let project = f.issue(TriggerOperation::Scmsync, project_binding, 1).await;
+    let package = f.issue(TriggerOperation::Scmsync, package_binding, 2).await;
+    let global = f.issue(TriggerOperation::Scmsync, None, 3).await;
+    assert_eq!(project.binding, project_binding);
+    assert_eq!(package.binding, package_binding);
+
+    let mut tx = f.pool().begin().await.expect("begin scmsync scope checks");
+    for operation in [
+        TriggerOperation::Rebuild,
+        TriggerOperation::Release,
+        TriggerOperation::Runservice,
+    ] {
+        assert_eq!(
+            f.create(&mut tx, operation, project_binding, 4).await,
+            Err(TriggerError::Invalid)
+        );
+    }
+    let another_project = PgProjects
+        .create(
+            &mut tx,
+            &"OtherProject".parse().expect("valid project name"),
+        )
+        .await
+        .expect("create a different live project")
+        .id;
+    let another_package = create_package(&mut tx, f.project, "other").await;
+    tx.commit().await.expect("commit additional live targets");
+
+    let signed = Some(MessageDigest([5; 32]));
+    let project_request = TriggerRequest {
+        target: TriggerTarget::Project(f.project),
+        ..request(&project, f.package, signed)
+    };
+    let package_request = request(&package, f.package, signed);
+    for rejected in [
+        TriggerRequest {
+            target: TriggerTarget::Package(f.package),
+            ..project_request
+        },
+        TriggerRequest {
+            target: TriggerTarget::Project(another_project),
+            ..project_request
+        },
+        TriggerRequest {
+            target: TriggerTarget::Project(f.project),
+            ..package_request
+        },
+        TriggerRequest {
+            target: TriggerTarget::Package(another_package),
+            ..package_request
+        },
+        TriggerRequest {
+            target: TriggerTarget::Project(f.project),
+            ..request(&global, f.package, signed)
+        },
+        request(&global, f.package, signed),
+    ] {
+        assert_eq!(f.submit(rejected).await, Err(TriggerError::Invalid));
+        assert!(f.audit(rejected.token_id).await.is_empty());
+    }
+
+    let unsigned = TriggerRequest {
+        message_digest: None,
+        ..project_request
+    };
+    let first = f
+        .submit(project_request)
+        .await
+        .expect("admit signed project");
+    assert_eq!(
+        f.submit(project_request).await,
+        Err(TriggerError::Duplicate)
+    );
+    for _ in 0..2 {
+        f.submit(unsigned).await.expect("admit unsigned project");
+    }
+    f.submit(package_request)
+        .await
+        .expect("admit signed package with the same digest but different token");
+    f.submit(TriggerRequest {
+        target: TriggerTarget::Project(f.project),
+        ..request(&global, f.package, None)
+    })
+    .await
+    .expect("admit unsigned project with the unbound token");
+
+    let audit = f.audit(project.id).await;
+    assert_eq!(audit.len(), 3);
+    assert_eq!(audit[0].id, first.get());
+    for (row, digest) in audit.iter().zip([Some([5; 32].as_slice()), None, None]) {
+        assert_eq!(row.project_id, Some(f.project));
+        assert_eq!(row.package_id, None);
+        assert_eq!(row.message_digest.as_deref(), digest);
+    }
+    let package_audit = f.audit(package.id).await;
+    assert_eq!(package_audit.len(), 1);
+    assert_eq!(package_audit[0].project_id, None);
+    assert_eq!(package_audit[0].package_id, Some(f.package));
+
+    let mut archive = f.pool().begin().await.expect("begin archival");
+    PgProjects
+        .soft_delete(&mut archive, f.project)
+        .await
+        .expect("archive the bound project");
+    let replacement = PgProjects
+        .create(
+            &mut archive,
+            &"TriggerProject".parse().expect("valid project name"),
+        )
+        .await
+        .expect("recreate the project name")
+        .id;
+    assert_ne!(replacement, f.project);
+    archive
+        .commit()
+        .await
+        .expect("commit archival and recreation");
+    assert_eq!(f.submit(unsigned).await, Err(TriggerError::Target));
+    assert_eq!(
+        f.submit(TriggerRequest {
+            target: TriggerTarget::Project(replacement),
+            ..unsigned
+        })
+        .await,
+        Err(TriggerError::Invalid)
+    );
+    assert_eq!(f.audit(project.id).await, audit);
     f.db.close().await;
 }
 
@@ -360,7 +501,11 @@ async fn disabling_or_revoking_before_admission_leaves_no_invocation() {
         (2, TokenChange::Revoke, "revoked"),
     ] {
         let token = f
-            .issue(TriggerOperation::Rebuild, Some(f.package), tag)
+            .issue(
+                TriggerOperation::Rebuild,
+                Some(TriggerTarget::Package(f.package)),
+                tag,
+            )
             .await;
         let mut update = f.pool().begin().await.expect("begin state change");
         PgTriggerTokens
@@ -409,7 +554,11 @@ async fn admission_that_commits_first_survives_later_disabling_or_revocation() {
         (2, TokenChange::Revoke, "revoked"),
     ] {
         let token = f
-            .issue(TriggerOperation::Runservice, Some(f.package), tag)
+            .issue(
+                TriggerOperation::Runservice,
+                Some(TriggerTarget::Package(f.package)),
+                tag,
+            )
             .await;
         let mut admission = f.pool().begin().await.expect("begin admission");
         let invocation = PgTriggerTokens
@@ -466,7 +615,13 @@ async fn admission_that_commits_first_survives_later_disabling_or_revocation() {
 #[tokio::test]
 async fn resealing_checks_version_and_serializes_with_revocation() {
     let f = Fixture::start().await;
-    let token = f.issue(TriggerOperation::Release, Some(f.package), 1).await;
+    let token = f
+        .issue(
+            TriggerOperation::Release,
+            Some(TriggerTarget::Package(f.package)),
+            1,
+        )
+        .await;
     let replacement = TokenSeal {
         nonce: [71; 12],
         ..seal(NEW_KEY)
@@ -530,7 +685,13 @@ async fn resealing_checks_version_and_serializes_with_revocation() {
     revoke.commit().await.expect("commit revocation");
     assert_revoked(&f, token.id, 1).await;
 
-    let token = f.issue(TriggerOperation::Release, Some(f.package), 2).await;
+    let token = f
+        .issue(
+            TriggerOperation::Release,
+            Some(TriggerTarget::Package(f.package)),
+            2,
+        )
+        .await;
     let mut disable = f.pool().begin().await.expect("begin disabling the token");
     PgTriggerTokens
         .update(&mut disable, f.owner, token.id, TokenChange::Disable)
@@ -643,7 +804,13 @@ async fn assert_revoked(f: &Fixture, id: TriggerTokenId, tag: u8) {
 #[tokio::test]
 async fn admission_revalidates_owner_target_operation_and_version() {
     let f = Fixture::start().await;
-    let bound = f.issue(TriggerOperation::Rebuild, Some(f.package), 1).await;
+    let bound = f
+        .issue(
+            TriggerOperation::Rebuild,
+            Some(TriggerTarget::Package(f.package)),
+            1,
+        )
+        .await;
     let global = f.issue(TriggerOperation::Release, None, 2).await;
     let stranger: i64 =
         sqlx::query_scalar("INSERT INTO users (login) VALUES ('stranger') RETURNING id")
@@ -703,7 +870,7 @@ async fn admission_revalidates_owner_target_operation_and_version() {
     let current = f.token(bound.id).await;
     assert_eq!(current.description, "updated description");
     assert_eq!(current.owner_id, f.owner);
-    assert_eq!(current.package_id, Some(f.package));
+    assert_eq!(current.binding, Some(TriggerTarget::Package(f.package)));
     assert_eq!(current.operation, TriggerOperation::Rebuild);
     let fresh_global = f.token(global.id).await;
     for rejected in [
@@ -745,7 +912,10 @@ async fn admission_revalidates_owner_target_operation_and_version() {
     );
     assert!(f.audit(current.id).await.is_empty());
     assert_eq!(f.token(current.id).await.triggered_at, None);
-    assert_eq!(f.token(current.id).await.package_id, Some(f.package));
+    assert_eq!(
+        f.token(current.id).await.binding,
+        Some(TriggerTarget::Package(f.package))
+    );
 
     let global = fresh_global;
     let global_invocation = f
@@ -820,9 +990,14 @@ async fn admission_revalidates_owner_target_operation_and_version() {
         .expect("begin issuance for archived targets");
     for package in [f.package, replacement] {
         assert!(
-            f.create(&mut tx, TriggerOperation::Release, Some(package), 3)
-                .await
-                .is_err()
+            f.create(
+                &mut tx,
+                TriggerOperation::Release,
+                Some(TriggerTarget::Package(package)),
+                3
+            )
+            .await
+            .is_err()
         );
     }
     tx.rollback()
@@ -868,7 +1043,11 @@ async fn seed_replay(f: &Fixture, id: TriggerTokenId, tag: u8, age_seconds: i32)
 async fn same_signed_message_is_admitted_once_per_window_but_other_runs_are_independent() {
     let f = Fixture::start().await;
     let token = f
-        .issue(TriggerOperation::Runservice, Some(f.package), 1)
+        .issue(
+            TriggerOperation::Runservice,
+            Some(TriggerTarget::Package(f.package)),
+            1,
+        )
         .await;
     let signed = || request(&token, f.package, Some(MessageDigest([3; 32])));
     let mut first = f.pool().begin().await.expect("begin first submission");
@@ -979,7 +1158,13 @@ async fn same_signed_message_is_admitted_once_per_window_but_other_runs_are_inde
 #[tokio::test]
 async fn failed_admission_transaction_does_not_advance_activity_or_consume_replay_window() {
     let f = Fixture::start().await;
-    let token = f.issue(TriggerOperation::Rebuild, Some(f.package), 1).await;
+    let token = f
+        .issue(
+            TriggerOperation::Rebuild,
+            Some(TriggerTarget::Package(f.package)),
+            1,
+        )
+        .await;
     let first = f
         .submit(request(&token, f.package, None))
         .await
@@ -1017,7 +1202,13 @@ async fn failed_admission_transaction_does_not_advance_activity_or_consume_repla
 #[tokio::test]
 async fn audit_keeps_only_minimal_fields_and_settlement_does_not_overwrite_terminal_results() {
     let f = Fixture::start().await;
-    let token = f.issue(TriggerOperation::Rebuild, Some(f.package), 1).await;
+    let token = f
+        .issue(
+            TriggerOperation::Rebuild,
+            Some(TriggerTarget::Package(f.package)),
+            1,
+        )
+        .await;
     let columns: Vec<String> = sqlx::query_scalar(
         "SELECT column_name FROM information_schema.columns
          WHERE table_schema = 'public' AND table_name = 'trigger_invocations'
@@ -1120,7 +1311,11 @@ async fn audit_keeps_only_minimal_fields_and_settlement_does_not_overwrite_termi
 async fn sealed_material_and_digest_constraint_failures_are_redacted() {
     let f = Fixture::start().await;
     let token = f
-        .issue(TriggerOperation::Runservice, Some(f.package), 153)
+        .issue(
+            TriggerOperation::Runservice,
+            Some(TriggerTarget::Package(f.package)),
+            153,
+        )
         .await;
     let mut tx = f.pool().begin().await.expect("begin redaction checks");
     let other_owner: i64 =
@@ -1149,7 +1344,7 @@ async fn sealed_material_and_digest_constraint_failures_are_redacted() {
     let duplicate = NewTriggerToken {
         id,
         owner_id: other_owner,
-        package_id: Some(f.package),
+        binding: Some(TriggerTarget::Package(f.package)),
         operation: TriggerOperation::Rebuild,
         description: DESCRIPTION,
         digest: TokenDigest([153; 32]),

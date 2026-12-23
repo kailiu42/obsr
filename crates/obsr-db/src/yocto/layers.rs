@@ -10,6 +10,7 @@ use time::OffsetDateTime;
 
 use super::projects::{self, YoctoProjectError};
 use crate::events::{self, NewEvent};
+use crate::source::projects::PageLimit;
 use crate::source::references::{self, PackageRef};
 use crate::source::scm::queue::{self, ScmClaim, ScmError};
 
@@ -65,6 +66,16 @@ pub struct LayerSnapshot {
     pub commit_subject: Option<String>,
     /// Time this immutable scan was first stored.
     pub created_at: OffsetDateTime,
+}
+
+/// A page of immutable snapshots, newest identity first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct LayerSnapshotPage {
+    /// Snapshots belonging to the requested live project.
+    pub items: Vec<LayerSnapshot>,
+    /// Last returned snapshot ID if an older snapshot exists.
+    pub next_before: Option<i64>,
 }
 
 /// Outcome of committing a scan and updating the live projection.
@@ -569,26 +580,42 @@ pub async fn by_commit(
     .transpose()
 }
 
-/// Lists a live project's snapshots, oldest identity first.
+/// Lists a live project's snapshots in descending ID order, exclusively below `before` if set.
 ///
 /// # Errors
 ///
 /// Returns an error on database failure or invalid stored data.
-pub async fn history(
+pub async fn snapshot_page(
     conn: &mut PgConnection,
     project_id: i64,
-) -> Result<Vec<LayerSnapshot>, LayerError> {
-    sqlx::query_as::<_, SnapshotRow>(
+    before: Option<i64>,
+    limit: PageLimit,
+) -> Result<LayerSnapshotPage, LayerError> {
+    let limit = limit.get();
+    let mut rows = sqlx::query_as::<_, SnapshotRow>(
         "SELECT s.* FROM yocto_layer_snapshots s
          JOIN projects p ON p.id = s.project_id AND p.deleted_at IS NULL
-         WHERE s.project_id = $1 ORDER BY s.id",
+         WHERE s.project_id = $1 AND ($2::bigint IS NULL OR s.id < $2)
+         ORDER BY s.id DESC LIMIT $3",
     )
     .bind(project_id)
+    .bind(before)
+    .bind(i64::from(limit) + 1)
     .fetch_all(conn)
-    .await?
-    .into_iter()
-    .map(LayerSnapshot::try_from)
-    .collect()
+    .await?;
+
+    let has_more = rows.len() > usize::from(limit);
+    rows.truncate(usize::from(limit));
+    let next_before = if has_more {
+        rows.last().map(|row| row.id)
+    } else {
+        None
+    };
+    let items = rows
+        .into_iter()
+        .map(LayerSnapshot::try_from)
+        .collect::<Result<_, _>>()?;
+    Ok(LayerSnapshotPage { items, next_before })
 }
 
 /// Lists distinct manifest digests, sorted by digest, for all snapshots on a source shard.
@@ -640,6 +667,34 @@ pub async fn entries(
     )
     .bind(project_id)
     .bind(snapshot_id)
+    .fetch_all(conn)
+    .await?
+    .into_iter()
+    .map(LayerEntry::try_from)
+    .collect()
+}
+
+/// Reads every recipe and append of a package in a live project's snapshot in path order.
+///
+/// # Errors
+///
+/// Returns an error on database failure or invalid stored data.
+pub async fn entries_for_package(
+    conn: &mut PgConnection,
+    project_id: i64,
+    snapshot_id: i64,
+    package_name: &PackageName,
+) -> Result<Vec<LayerEntry>, LayerError> {
+    sqlx::query_as::<_, EntryRow>(
+        "SELECT e.path, e.package_name, e.kind, e.version FROM yocto_layer_entries e
+         JOIN yocto_layer_snapshots s ON s.id = e.snapshot_id
+         JOIN projects p ON p.id = s.project_id AND p.deleted_at IS NULL
+         WHERE s.project_id = $1 AND e.snapshot_id = $2 AND e.package_name = $3
+         ORDER BY e.path",
+    )
+    .bind(project_id)
+    .bind(snapshot_id)
+    .bind(package_name.as_str())
     .fetch_all(conn)
     .await?
     .into_iter()

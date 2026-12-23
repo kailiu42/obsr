@@ -19,6 +19,7 @@ pub mod auth;
 pub mod build;
 pub mod config;
 pub mod dispatch;
+pub mod egress;
 pub mod error;
 pub mod events;
 pub mod leader;

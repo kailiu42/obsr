@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, owner_id, package_id, operation, description, state, version,\n                      triggered_at, revoked_at, ciphertext AS \"ciphertext!\",\n                      nonce AS \"nonce!\", key_id AS \"key_id!\"\n               FROM trigger_tokens WHERE id = $1 AND state <> 'revoked'",
+  "query": "SELECT id, owner_id, project_id, package_id, operation, description, state, version,\n                      triggered_at, revoked_at, ciphertext AS \"ciphertext!\",\n                      nonce AS \"nonce!\", key_id AS \"key_id!\"\n               FROM trigger_tokens WHERE id = $1 AND state <> 'revoked'",
   "describe": {
     "columns": [
       {
@@ -27,6 +27,17 @@
       },
       {
         "ordinal": 2,
+        "name": "project_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "trigger_tokens",
+            "name": "project_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
         "name": "package_id",
         "type_info": "Int8",
         "origin": {
@@ -37,7 +48,7 @@
         }
       },
       {
-        "ordinal": 3,
+        "ordinal": 4,
         "name": "operation",
         "type_info": "Text",
         "origin": {
@@ -48,7 +59,7 @@
         }
       },
       {
-        "ordinal": 4,
+        "ordinal": 5,
         "name": "description",
         "type_info": "Text",
         "origin": {
@@ -59,7 +70,7 @@
         }
       },
       {
-        "ordinal": 5,
+        "ordinal": 6,
         "name": "state",
         "type_info": "Text",
         "origin": {
@@ -70,7 +81,7 @@
         }
       },
       {
-        "ordinal": 6,
+        "ordinal": 7,
         "name": "version",
         "type_info": "Int8",
         "origin": {
@@ -81,7 +92,7 @@
         }
       },
       {
-        "ordinal": 7,
+        "ordinal": 8,
         "name": "triggered_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -92,7 +103,7 @@
         }
       },
       {
-        "ordinal": 8,
+        "ordinal": 9,
         "name": "revoked_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -103,7 +114,7 @@
         }
       },
       {
-        "ordinal": 9,
+        "ordinal": 10,
         "name": "ciphertext!",
         "type_info": "Bytea",
         "origin": {
@@ -114,7 +125,7 @@
         }
       },
       {
-        "ordinal": 10,
+        "ordinal": 11,
         "name": "nonce!",
         "type_info": "Bytea",
         "origin": {
@@ -125,7 +136,7 @@
         }
       },
       {
-        "ordinal": 11,
+        "ordinal": 12,
         "name": "key_id!",
         "type_info": "Text",
         "origin": {
@@ -145,6 +156,7 @@
       false,
       false,
       true,
+      true,
       false,
       false,
       false,
@@ -156,5 +168,5 @@
       true
     ]
   },
-  "hash": "772251e59d47d8d91f0a1cda1504f630f3d261c185e3486ba015806bdd85eb51"
+  "hash": "e725157262085c9483b1adf1475008a29f24de4321cafc1acc81a823a59672c3"
 }

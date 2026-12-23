@@ -114,6 +114,131 @@ async fn credential_grants_are_exact_and_never_cross_project_and_domain_scopes()
 }
 
 #[tokio::test]
+async fn credential_administration_lists_visible_grants_and_revokes_future_selection_on_delete() {
+    let fixture = fixture().await;
+    let pool = fixture.db().pool();
+    let mut tx = pool.begin().await.expect("begin credential fixture");
+    let mut projects = Vec::new();
+    for name in ["Zulu", "Alpha", "Archived"] {
+        let project = PgProjects
+            .create(&mut tx, &name.parse().expect("valid project name"))
+            .await
+            .expect("create project");
+        projects.push(project.id);
+    }
+    let zulu = create_domain(&mut tx, "zulu", None)
+        .await
+        .expect("create zulu domain");
+    let alpha = create_domain(&mut tx, "alpha", None)
+        .await
+        .expect("create alpha domain");
+    let (granted, name) = register(&mut tx, "zulu-token", "/repos/team").await;
+    let (ungranted, _) = register(&mut tx, "alpha-token", "/repos").await;
+    let (archived_only, _) = register(&mut tx, "archived-token", "/repos").await;
+    for target in [
+        GrantTarget::Project(projects[0]),
+        GrantTarget::Domain(zulu.id),
+        GrantTarget::Project(projects[1]),
+        GrantTarget::Domain(alpha.id),
+        GrantTarget::Project(projects[2]),
+    ] {
+        PgScmCredentials
+            .grant_credential(&mut tx, granted, target)
+            .await
+            .expect("grant credential");
+    }
+    PgScmCredentials
+        .grant_credential(&mut tx, archived_only, GrantTarget::Project(projects[2]))
+        .await
+        .expect("grant credential to project before archiving");
+    PgProjects
+        .soft_delete(&mut tx, projects[2])
+        .await
+        .expect("archive granted project");
+    tx.commit().await.expect("commit credential setup");
+
+    let mut conn = pool.acquire().await.expect("acquire admin connection");
+    let scope = CredentialScope::new("git.example.org", 443, "/other").expect("valid scope");
+    assert!(matches!(
+        PgScmCredentials
+            .register_credential(&mut conn, &name, &scope)
+            .await,
+        Err(CredentialError::NameExists)
+    ));
+    let credentials = PgScmCredentials
+        .list(&mut conn)
+        .await
+        .expect("list credentials");
+    let names: Vec<_> = credentials
+        .iter()
+        .map(|entry| entry.credential.name.as_str())
+        .collect();
+    assert_eq!(names, ["alpha-token", "archived-token", "zulu-token"]);
+    for (entry, id) in [
+        (&credentials[0], ungranted),
+        (&credentials[1], archived_only),
+    ] {
+        assert_eq!(entry.credential.id, id);
+        assert!(entry.project_grants.is_empty());
+        assert!(entry.domain_grants.is_empty());
+    }
+    assert_eq!(credentials[2].credential.scope.path_prefix(), "/repos/team");
+    assert_eq!(credentials[2].project_grants, ["Alpha", "Zulu"]);
+    assert_eq!(credentials[2].domain_grants, ["alpha", "zulu"]);
+
+    let url = url("https://git.example.org/repos/team/repo.git");
+    let selected = PgScmCredentials
+        .for_project(&mut conn, projects[0], &url)
+        .await
+        .expect("resolve project credential");
+    assert_eq!(selected.as_ref(), Some(&name));
+    assert_eq!(
+        PgScmCredentials
+            .for_domain(&mut conn, zulu.id, &url)
+            .await
+            .expect("resolve domain credential"),
+        selected
+    );
+
+    assert!(
+        PgScmCredentials
+            .delete_credential(&mut conn, granted)
+            .await
+            .expect("delete credential and its grants")
+    );
+    assert!(
+        !PgScmCredentials
+            .delete_credential(&mut conn, granted)
+            .await
+            .expect("detect deleted credential")
+    );
+    let grant_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM scm_credential_grants WHERE credential_id = $1)",
+    )
+    .bind(granted)
+    .fetch_one(&mut *conn)
+    .await
+    .expect("check that all grants were deleted");
+    assert!(!grant_exists);
+    assert_eq!(
+        PgScmCredentials
+            .for_project(&mut conn, projects[0], &url)
+            .await
+            .expect("resolve project after deletion"),
+        None
+    );
+    assert_eq!(
+        PgScmCredentials
+            .for_domain(&mut conn, zulu.id, &url)
+            .await
+            .expect("resolve domain after deletion"),
+        None
+    );
+    drop(conn);
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn scope_matching_prefers_longest_boundary_prefix_then_name_and_honors_revocation() {
     let fixture = TestDb::start().await;
     let mut tx = fixture

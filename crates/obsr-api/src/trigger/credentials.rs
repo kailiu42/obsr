@@ -7,7 +7,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use obsr_config::sections::TriggerTokensConfig;
 use obsr_db::auth::trigger_tokens::{
     MessageDigest, PgTriggerTokens, SealedToken, TokenDigest, TokenSeal, TokenState, TriggerError,
-    TriggerToken, TriggerTokenRepository,
+    TriggerTarget, TriggerToken, TriggerTokenRepository,
 };
 use obsr_model::types::{TriggerOperation, TriggerTokenId};
 use sha2::{Digest, Sha256};
@@ -68,13 +68,13 @@ impl Keys {
         id: TriggerTokenId,
         owner: i64,
         operation: TriggerOperation,
-        package: Option<i64>,
+        binding: Option<TriggerTarget>,
     ) -> Result<(String, TokenDigest, TokenSeal), ApiError> {
         let scope = Scope {
             id,
             owner,
             operation,
-            package,
+            binding,
         };
         let mut bytes = [0; RANDOM_LEN];
         rand::fill(&mut bytes)
@@ -133,7 +133,7 @@ struct Scope {
     id: TriggerTokenId,
     owner: i64,
     operation: TriggerOperation,
-    package: Option<i64>,
+    binding: Option<TriggerTarget>,
 }
 
 impl From<&TriggerToken> for Scope {
@@ -142,7 +142,7 @@ impl From<&TriggerToken> for Scope {
             id: token.id,
             owner: token.owner_id,
             operation: token.operation,
-            package: token.package_id,
+            binding: token.binding,
         }
     }
 }
@@ -154,14 +154,20 @@ impl Scope {
             TriggerOperation::Rebuild => 1,
             TriggerOperation::Runservice => 2,
             TriggerOperation::Release => 3,
+            TriggerOperation::Scmsync => 4,
+        };
+        let (binding, target): (_, i64) = match self.binding {
+            None => (0, 0),
+            Some(TriggerTarget::Package(id)) => (1, id),
+            Some(TriggerTarget::Project(id)) => (2, id),
         };
         let fields: [&[u8]; 6] = [
             AAD_DOMAIN,
             &self.id.get().to_be_bytes(),
             &self.owner.to_be_bytes(),
             &[operation],
-            &[u8::from(self.package.is_some())],
-            &self.package.unwrap_or_default().to_be_bytes(),
+            &[binding],
+            &target.to_be_bytes(),
         ];
         let mut aad = [0; AAD_LEN];
         let mut remaining = aad.as_mut_slice();
@@ -325,8 +331,43 @@ mod tests {
             id: TriggerTokenId::try_from(13).expect("positive ID"),
             owner: 17,
             operation: TriggerOperation::Rebuild,
-            package: Some(19),
+            binding: Some(TriggerTarget::Package(19)),
         }
+    }
+
+    #[test]
+    fn v1_seal_scope_bytes_remain_stable() {
+        let package = scope();
+        let unbound = Scope {
+            operation: TriggerOperation::Runservice,
+            binding: None,
+            ..package
+        };
+        let project = Scope {
+            operation: TriggerOperation::Scmsync,
+            binding: Some(TriggerTarget::Project(19)),
+            ..package
+        };
+        assert_eq!(
+            &package.aad(),
+            b"obsr-trigger-token\x01\0\0\0\0\0\0\0\x0d\0\0\0\0\0\0\0\x11\x01\x01\0\0\0\0\0\0\0\x13"
+        );
+        assert_eq!(
+            &unbound.aad(),
+            b"obsr-trigger-token\x01\0\0\0\0\0\0\0\x0d\0\0\0\0\0\0\0\x11\x02\x00\0\0\0\0\0\0\0\0"
+        );
+        assert_eq!(
+            &Scope {
+                operation: TriggerOperation::Release,
+                ..package
+            }
+            .aad(),
+            b"obsr-trigger-token\x01\0\0\0\0\0\0\0\x0d\0\0\0\0\0\0\0\x11\x03\x01\0\0\0\0\0\0\0\x13"
+        );
+        assert_eq!(
+            &project.aad(),
+            b"obsr-trigger-token\x01\0\0\0\0\0\0\0\x0d\0\0\0\0\0\0\0\x11\x04\x02\0\0\0\0\0\0\0\x13"
+        );
     }
 
     fn keys(active: usize, entries: &[(&str, u8)]) -> Keys {
@@ -347,7 +388,7 @@ mod tests {
         let keys = keys(0, &[("current", 1)]);
         let scope = scope();
         let (value, _, mut seal) = keys
-            .issue(scope.id, scope.owner, scope.operation, scope.package)
+            .issue(scope.id, scope.owner, scope.operation, scope.binding)
             .expect("issue credential");
         let mut buffer = [0; SEALED_LEN];
         assert!(keys.open(scope, &seal, &mut buffer) == Some(value.as_bytes()));
@@ -362,11 +403,15 @@ mod tests {
                 ..scope
             },
             Scope {
-                package: Some(20),
+                binding: Some(TriggerTarget::Package(20)),
                 ..scope
             },
             Scope {
-                package: None,
+                binding: Some(TriggerTarget::Project(19)),
+                ..scope
+            },
+            Scope {
+                binding: None,
                 ..scope
             },
         ] {
@@ -386,7 +431,7 @@ mod tests {
         let both = keys(1, &[("old", 1), ("new", 2)]);
         let scope = scope();
         let (secret, _, original) = old
-            .issue(scope.id, scope.owner, scope.operation, scope.package)
+            .issue(scope.id, scope.owner, scope.operation, scope.binding)
             .expect("issue with previous key");
         let mut buffer = [0; SEALED_LEN];
         assert!(new.open(scope, &original, &mut buffer).is_none());
@@ -436,7 +481,7 @@ mod tests {
         let keys = keys(0, &[("current", 1)]);
         let scope = scope();
         let (secret, expected, _) = keys
-            .issue(scope.id, scope.owner, scope.operation, scope.package)
+            .issue(scope.id, scope.owner, scope.operation, scope.binding)
             .expect("issue a credential");
         let mut headers = HeaderMap::new();
         for (name, value) in [

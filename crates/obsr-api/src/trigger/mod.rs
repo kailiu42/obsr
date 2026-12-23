@@ -6,7 +6,7 @@ mod release;
 
 use axum::http::StatusCode;
 use obsr_db::{
-    auth::trigger_tokens::TriggerError,
+    auth::trigger_tokens::{TriggerError, TriggerTarget, TriggerToken},
     source::{
         packages::{PackageError, PackageRepository, PgPackages},
         projects::{PgProjects, ProjectError, ProjectRepository},
@@ -20,6 +20,14 @@ use crate::error::ApiError;
 
 pub(crate) use admission::invoke;
 pub(crate) use credentials::{Keys, authenticate};
+
+pub(crate) fn package_binding(token: &TriggerToken) -> Result<Option<i64>, ApiError> {
+    match token.binding {
+        Some(TriggerTarget::Package(id)) => Ok(Some(id)),
+        Some(TriggerTarget::Project(_)) => Err(bad_request()),
+        None => Ok(None),
+    }
+}
 
 /// The repository exposes immutable names by ID through its lock operations.
 /// Release the package's parent SHARE lock before looking up the project:
