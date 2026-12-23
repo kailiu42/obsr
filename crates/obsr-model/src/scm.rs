@@ -19,7 +19,9 @@ const SSH_PORT: u16 = 22;
 #[non_exhaustive]
 pub enum ScmError {
     /// The repository address is invalid or has a disallowed transport.
-    #[error("invalid SCM URL; expected an HTTPS, git+https or SSH repository without a password")]
+    #[error(
+        "invalid SCM URL; expected https://, git+https://, ssh:// or git@host:path without a password"
+    )]
     Url,
     /// The URL contains a malformed option or repeated singleton.
     #[error("invalid or repeated SCM URL option")]
@@ -160,8 +162,27 @@ pub struct ScmUrl {
     scope_path_unambiguous: bool,
 }
 
+fn scp_style_ssh_url(address: &str) -> Result<String, ScmError> {
+    let (host, suffix) = address.split_once(':').ok_or(ScmError::Url)?;
+    if host.is_empty() || host.contains(['/', '?', '#', '[', ']']) {
+        return Err(ScmError::Url);
+    }
+    let first_segment = suffix.split(['/', '?', '#']).next().unwrap_or_default();
+    // Absolute and home-relative paths do not have a defined HTTPS equivalent.
+    // A numeric first segment could be a mistakenly supplied SSH port.
+    if first_segment.is_empty()
+        || first_segment == "~"
+        || first_segment.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Err(ScmError::Url);
+    }
+    Ok(format!("ssh://git@{host}/{suffix}"))
+}
+
 impl ScmUrl {
     /// Parses an SCM address without exposing untrusted input in diagnostics.
+    ///
+    /// `git@host:path` is parsed like `ssh://git@host/path` and fetched over HTTPS.
     ///
     /// # Errors
     ///
@@ -174,7 +195,14 @@ impl ScmUrl {
             return Err(ScmError::Url);
         }
 
-        let (scheme, rest) = value.split_once("://").ok_or(ScmError::Url)?;
+        let rewritten;
+        let transport = if let Some(address) = value.strip_prefix("git@") {
+            rewritten = scp_style_ssh_url(address)?;
+            rewritten.as_str()
+        } else {
+            value
+        };
+        let (scheme, rest) = transport.split_once("://").ok_or(ScmError::Url)?;
         let end_authority = rest.find(['/', '?', '#']).unwrap_or(rest.len());
         let (authority, suffix) = rest.split_at(end_authority);
         if authority.is_empty()
@@ -199,7 +227,7 @@ impl ScmUrl {
             if authority.contains('@') {
                 return Err(ScmError::Url);
             }
-            Url::parse(value)
+            Url::parse(transport)
         } else if scheme.eq_ignore_ascii_case("git+https") {
             if authority.contains('@') {
                 return Err(ScmError::Url);
@@ -214,7 +242,7 @@ impl ScmUrl {
             } else {
                 authority
             };
-            let ssh = Url::parse(value).map_err(|_| ScmError::Url)?;
+            let ssh = Url::parse(transport).map_err(|_| ScmError::Url)?;
             if ssh.port().is_some_and(|port| port != SSH_PORT) || host.is_empty() {
                 return Err(ScmError::Url);
             }
