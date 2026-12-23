@@ -128,12 +128,11 @@ impl Gateway {
             sizing,
         }));
         wakeup::start(&gateway).await?;
-        if sizing::enabled(&gateway.0.settings.sizing) {
-            if let Err(error) = sizing::refresh_pools(&gateway).await {
-                tracing::warn!(%error, "could not load initial sizing pool state");
-            }
-            tokio::spawn(sizing::refresh(gateway.clone()));
+        if let Err(error) = sizing::refresh_pools(&gateway).await {
+            tracing::warn!(%error, "could not load initial sizing pool state");
         }
+        // Fixed-spec workers use recipe medians even when adaptive sizing is off.
+        tokio::spawn(sizing::refresh(gateway.clone()));
         Ok(gateway)
     }
 }

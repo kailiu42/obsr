@@ -299,13 +299,13 @@ impl Round<'_> {
         if floor.is_some_and(|floor| !matching::has_retry_capacity(self.profile, floor)) {
             return None;
         }
-        let quote = self.gateway.0.sizing.grant(
+        let quote = self.gateway.0.sizing.quote(
             candidate,
             self.profile,
             self.mode,
             self.dimensions,
             snapshot,
-        );
+        )?;
         if floor.is_some_and(|floor| !lease::fits(floor, quote.0.actual.charged)) {
             return None;
         }
@@ -337,7 +337,11 @@ impl Round<'_> {
             host_arch: self.selector.host_arch.clone(),
             session_id: self.selector.session_id.clone(),
         };
-        let snapshot = self.gateway.0.sizing.snapshot(self.mode, &selector.arch);
+        let snapshot = self.gateway.0.sizing.snapshot(
+            self.mode,
+            &selector.arch,
+            self.profile.protocol_revision,
+        );
         let mut admission = Admission::Slot;
         let claim = queue
             .claim_reserved(
@@ -373,7 +377,11 @@ async fn claim(
     } else {
         None
     };
-    let snapshot = sizing.snapshot(round.mode, &round.selector.arch);
+    let snapshot = sizing.snapshot(
+        round.mode,
+        &round.selector.arch,
+        round.profile.protocol_revision,
+    );
     let mut allow_create = true;
     let mut packer = Packer::default();
     loop {
