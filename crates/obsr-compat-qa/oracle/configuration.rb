@@ -10,8 +10,10 @@ if defined?(Rails::Server)
   Rails.cache = ActiveSupport::Cache::NullStore.new
   Rails.application.config.to_prepare do
     ConfigurationWriteToBackendJob.queue_adapter = :inline
-    # A delayed insert between project_log_entries cleanup and project
-    # deletion violates the foreign key during scenario teardown.
+    # Inline only in the web process. The clock and delayed workers can
+    # still write logs, so lock the project before any destroy callback
+    # cleans up its associations.
     CreateProjectLogEntryJob.queue_adapter = :inline
+    Project.before_destroy(prepend: true) { reload(lock: true) }
   end
 end

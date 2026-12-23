@@ -61,6 +61,9 @@ jobs:
         run: |
           target/debug/obsr-compat-qa --report-dir target/compat/oracle-report \
             replay --target upstream --suite smoke --suite p1 --suite p2 --recordings "$COMMITTED_RECORDINGS"
+      - name: Check concurrent project deletion
+        timeout-minutes: 3
+        run: bash "$COMPAT_ROOT/oracle/check-project-delete.sh"
       - name: Stop oracle and collect logs
         if: always()
         timeout-minutes: 5
