@@ -24,7 +24,8 @@ use obsr_db::{
     source::{
         packages::{PackageRepository as _, PgPackages},
         projects::{PgProjects, ProjectRepository as _},
-        revisions::{PgSources, SourceRepository as _},
+        revisions::{PgSources, RevisionSelector, SourceRepository as _, SourceRevision},
+        scm,
     },
     testing::TestDb,
 };
@@ -44,6 +45,7 @@ const RING: TriggerRing<'static> = TriggerRing {
 };
 const MAINTAINER: &str = r#"<person userid="alice" role="maintainer"/>"#;
 const SOURCE_BYTES: &[u8] = b"Name: package\nVersion: 1\nRelease: 1\n";
+const SCM_URL: &str = "https://git.example.invalid/source.git";
 const EVENT_BATCH: NonZeroU32 = NonZeroU32::new(64).unwrap();
 
 #[tokio::test]
@@ -151,6 +153,111 @@ async fn dedicated_release_is_idempotent_until_a_destination_head_changes() -> R
     fixture
         .assert_audit(&token, &["succeeded", "succeeded", "succeeded"])
         .await?;
+    fixture.close().await
+}
+
+#[tokio::test]
+async fn release_accepts_package_scmsync_source() -> Result<()> {
+    release_from_scmsync_source(ScmScope::Package).await
+}
+
+#[tokio::test]
+async fn release_accepts_project_scmsync_source() -> Result<()> {
+    release_from_scmsync_source(ScmScope::Project).await
+}
+
+#[tokio::test]
+async fn release_rejects_package_scmsync_destination() -> Result<()> {
+    reject_scmsync_destination(ScmScope::Package).await
+}
+
+#[tokio::test]
+async fn release_rejects_project_scmsync_destination() -> Result<()> {
+    reject_scmsync_destination(ScmScope::Project).await
+}
+
+enum ScmScope {
+    Package,
+    Project,
+}
+
+async fn release_from_scmsync_source(scope: ScmScope) -> Result<()> {
+    let fixture = Fixture::start().await?;
+    fixture.grant_targets().await;
+    fixture
+        .register_scm(scope, fixture.source_project_id, fixture.source_package_id)
+        .await?;
+    let source = fixture.source_revision().await?;
+    let cursor = fixture.event_cursor().await?;
+    let token = fixture.issue().await;
+
+    invoke(&fixture.router, &token, &fixture.release_uri())
+        .await
+        .assert_ok();
+
+    let transfers = fixture.release_ids().await?;
+    assert_eq!(transfers.len(), 1);
+    let released = fixture.states().await?;
+    fixture
+        .assert_released(transfers[0], &[(0, &released[0]), (1, &released[1])])
+        .await?;
+    assert_eq!(
+        fixture.source_revision().await?,
+        source,
+        "release changed the scmsync source revision"
+    );
+    assert_handoffs(
+        &cursor,
+        &[fixture.targets[0].handoff()?, fixture.targets[1].handoff()?],
+    )
+    .await?;
+    fixture.assert_audit(&token, &["succeeded"]).await?;
+    fixture.close().await
+}
+
+async fn reject_scmsync_destination(scope: ScmScope) -> Result<()> {
+    let fixture = Fixture::start().await?;
+    fixture.grant_targets().await;
+    let cursor = fixture.event_cursor().await?;
+    let token = fixture.issue().await;
+    let uri = fixture.release_uri();
+
+    invoke(&fixture.router, &token, &uri).await.assert_ok();
+    let transfers = fixture.release_ids().await?;
+    assert_eq!(transfers.len(), 1);
+    let committed = fixture.states().await?;
+    fixture
+        .assert_released(transfers[0], &[(0, &committed[0]), (1, &committed[1])])
+        .await?;
+    assert_handoffs(
+        &cursor,
+        &[fixture.targets[0].handoff()?, fixture.targets[1].handoff()?],
+    )
+    .await?;
+    fixture
+        .register_scm(
+            scope,
+            fixture.targets[1].project_id,
+            committed[1].package_id.context("released package")?,
+        )
+        .await?;
+
+    invoke(&fixture.router, &token, &uri)
+        .await
+        .assert_error(StatusCode::FORBIDDEN, "scmsync_read_only");
+
+    assert_eq!(
+        fixture.states().await?,
+        committed,
+        "rejected release changed target live state"
+    );
+    assert_eq!(
+        fixture.all_release_ids().await?,
+        transfers,
+        "rejected release created a transfer"
+    );
+    assert_handoffs(&cursor, &[]).await?;
+    fixture.assert_audit(&token, &["succeeded"]).await?;
     fixture.close().await
 }
 
@@ -313,6 +420,7 @@ struct Fixture {
     _idp: MockServer,
     storage: TestRelease,
     database: TestDb,
+    source_project_id: i64,
     source_package_id: i64,
     package: PackageName,
     producer: Producer,
@@ -382,6 +490,7 @@ impl Fixture {
             _idp: idp,
             storage,
             database,
+            source_project_id: project.id,
             source_package_id: source_package.id,
             package,
             producer,
@@ -446,6 +555,26 @@ impl Fixture {
         }
     }
 
+    async fn register_scm(&self, scope: ScmScope, project_id: i64, package_id: i64) -> Result<()> {
+        let package_id = match scope {
+            ScmScope::Package => Some(package_id),
+            ScmScope::Project => None,
+        };
+        let url = SCM_URL.parse()?;
+        let mut tx = self.pool().begin().await?;
+        scm::set_source(&mut tx, project_id, package_id, &url).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn source_revision(&self) -> Result<SourceRevision> {
+        let mut conn = self.pool().acquire().await?;
+        PgSources
+            .get_revision(&mut conn, self.source_package_id, RevisionSelector::Latest)
+            .await?
+            .context("release source revision")
+    }
+
     async fn issue(&self) -> Token {
         let project = &self.storage.scenario().source_project;
         let (id, value) = self
@@ -478,6 +607,16 @@ impl Fixture {
             .into_iter()
             .map(|transfer| transfer.id)
             .collect())
+    }
+
+    async fn all_release_ids(&self) -> Result<Vec<i64>> {
+        Ok(sqlx::query_scalar(
+            "SELECT id FROM artifact_transfers WHERE kind = 'release' AND source_package_id = $1
+             ORDER BY id",
+        )
+        .bind(self.source_package_id)
+        .fetch_all(self.pool())
+        .await?)
     }
 
     async fn state(&self, index: usize) -> Result<LiveState> {
