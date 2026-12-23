@@ -8,6 +8,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 use obsr_db::egress::{self, EgressEntry};
 use obsr_db::lease::Claim;
 use obsr_db::pool::Db;
+use obsr_db::source::packages::{PackageRepository, PgPackages};
 use obsr_db::source::projects::{PgProjects, ProjectRepository};
 use obsr_db::source::revisions::{PgSources, RevisionSelector, SourceRepository};
 use obsr_db::source::scm::{
@@ -167,14 +168,15 @@ impl Storage {
             .map_err(|_| LayerSourceError::Unavailable)
     }
 
-    pub(crate) async fn claim_layer(
+    pub(crate) async fn claim_scm(
         &self,
         queue: &PgScmQueue,
-    ) -> Result<Option<ScmClaim>, ScmError> {
-        Ok(queue.claim(1, LEASE, &self.0.owner).await?.pop())
+        slots: u32,
+    ) -> Result<Vec<ScmClaim>, ScmError> {
+        queue.claim(slots, LEASE, &self.0.owner).await
     }
 
-    pub(crate) async fn renew_layer(
+    pub(crate) async fn renew_scm(
         &self,
         queue: &PgScmQueue,
         claim: &ScmClaim,
@@ -183,15 +185,9 @@ impl Storage {
         Ok(())
     }
 
-    pub(crate) async fn layer_source(
-        &self,
-        claim: &ScmClaim,
-    ) -> Result<LayerSource, LayerSourceError> {
-        use LayerSourceError::{LeaseLost, Rejected, Unavailable};
+    pub(crate) async fn scm_source(&self, claim: &ScmClaim) -> Result<ScmSource, LayerSourceError> {
+        use LayerSourceError::{LeaseLost, Unavailable};
 
-        if claim.item.package_id.is_some() {
-            return Err(Rejected);
-        }
         let mut conn = self.0.db.pool().acquire().await.map_err(|_| Unavailable)?;
         let active = queue::find_claim(&mut conn, claim.id, claim.attempt, &self.0.owner)
             .await
@@ -200,21 +196,41 @@ impl Storage {
             return Err(LeaseLost);
         }
         let project = claim.item.project_id;
-        if !yocto_projects::by_project(&mut conn, project)
-            .await
-            .map_err(|_| Unavailable)?
-            .is_some_and(|row| matches!(row.role, YoctoRole::Layer | YoctoRole::Bitbake))
-        {
-            return Err(Rejected);
-        }
-        let source = scm::find_source(&mut conn, project, None)
+        let package = claim.item.package_id;
+        let source = scm::find_source(&mut conn, project, package)
             .await
             .map_err(LayerSourceError::from_scm)?
             .filter(|source| source.id == claim.id && source.url == claim.item.url)
             .ok_or(LeaseLost)?;
-        Ok(LayerSource {
+        let mode = if let Some(package) = package {
+            let projectscmsync = if scm::find_source(&mut conn, project, None)
+                .await
+                .map_err(LayerSourceError::from_scm)?
+                .is_some()
+            {
+                PgPackages
+                    .load_meta(&mut conn, package)
+                    .await
+                    .map_err(|_| Unavailable)?
+                    .fields
+                    .url
+            } else {
+                None
+            };
+            ScmMode::Package { projectscmsync }
+        } else if yocto_projects::by_project(&mut conn, project)
+            .await
+            .map_err(|_| Unavailable)?
+            .is_some_and(|row| matches!(row.role, YoctoRole::Layer | YoctoRole::Bitbake))
+        {
+            ScmMode::Layer
+        } else {
+            ScmMode::Project
+        };
+        Ok(ScmSource {
             shard: ShardId(active.src_shard_id),
             current: source.current_commit,
+            mode,
         })
     }
 
@@ -250,9 +266,16 @@ impl Storage {
     }
 }
 
-pub(crate) struct LayerSource {
+pub(crate) struct ScmSource {
     pub(crate) shard: ShardId,
     pub(crate) current: Option<CommitSha>,
+    pub(crate) mode: ScmMode,
+}
+
+pub(crate) enum ScmMode {
+    Layer,
+    Project,
+    Package { projectscmsync: Option<String> },
 }
 
 pub(crate) enum LayerSourceError {

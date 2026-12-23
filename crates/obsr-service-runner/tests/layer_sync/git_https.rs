@@ -13,7 +13,9 @@ use axum::extract::{Request, State};
 use axum::http::{HeaderName, HeaderValue, Method, StatusCode, header, request};
 use axum::response::{IntoResponse as _, Response};
 use axum::serve::Listener;
-use obsr_egress::{InterceptRule, PrivateOrigin, Proxy, SessionGrant, SessionSpec, Sessions};
+use obsr_egress::{
+    BridgeSessionSpec, InterceptRule, PrivateOrigin, Proxy, SessionGrant, SessionSpec, Sessions,
+};
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
     KeyUsagePurpose,
@@ -31,7 +33,7 @@ use super::{OTHER_REPO, REDIRECT_REPO, REPO, UPSTREAM_SECRET, bounded_command, r
 
 const PUBLIC_HOST: &str = "public.example.test";
 const PRIVATE_HOST: &str = "private.example.test";
-const REDIRECT_HOST: &str = "redirect.example.test";
+pub(super) const SECONDARY_HOST: &str = "redirect.example.test";
 const PORT: u16 = 443;
 const LOOPBACK: ([u8; 4], u16) = ([127, 0, 0, 1], 0);
 
@@ -39,7 +41,14 @@ pub(super) enum Route {
     Public,
     Authenticated,
     AdvertisesUpgrade,
+    Bridge {
+        authorization: Option<String>,
+        lfs: bool,
+        extra_response: ExtraResponse,
+    },
 }
+
+pub(super) type ExtraResponse = fn(&request::Parts, &[u8]) -> Option<Response>;
 
 pub(super) struct GitHttps {
     route: Route,
@@ -59,7 +68,7 @@ impl GitHttps {
         let address = SocketAddr::from(LOOPBACK);
         let tcp = TcpListener::bind(address).await.expect("bind Git origin");
         let upstream = tcp.local_addr().expect("Git origin address");
-        let (acceptor, upstream_ca) = tls([PUBLIC_HOST, PRIVATE_HOST, REDIRECT_HOST]);
+        let (acceptor, upstream_ca) = tls([PUBLIC_HOST, PRIVATE_HOST, SECONDARY_HOST]);
         let listener = TlsListener { tcp, acceptor };
         let state = Arc::new(Backend {
             root: root.to_owned(),
@@ -67,6 +76,10 @@ impl GitHttps {
             advertises_upgrade: matches!(route, Route::AdvertisesUpgrade),
             authorization: HeaderValue::from_str(&format!("Bearer {UPSTREAM_SECRET}"))
                 .expect("valid fixture authorization"),
+            extra_response: match &route {
+                Route::Bridge { extra_response, .. } => Some(*extra_response),
+                _ => None,
+            },
         });
         let app = Router::new()
             .fallback(serve_git)
@@ -75,38 +88,54 @@ impl GitHttps {
             axum::serve(listener, app).await.expect("serve Git fixture");
         });
 
-        let tunnels = match route {
-            Route::Public => vec![origin(PUBLIC_HOST)],
-            Route::Authenticated | Route::AdvertisesUpgrade => vec![origin(REDIRECT_HOST)],
-        };
         let private_ip = SocketAddr::from(([10, 20, 30, 1], PORT));
         let public_ip = SocketAddr::from(([8, 8, 8, 8], PORT));
-        let mut intercepts = Vec::new();
-        let mut private_origins = Vec::new();
-        if !matches!(route, Route::Public) {
-            let origin = origin(PRIVATE_HOST);
-            for repo in [REPO, REDIRECT_REPO] {
-                intercepts.push(InterceptRule {
-                    origin: origin.clone(),
-                    path_prefix: repo.to_owned(),
-                    authorization: format!("Bearer {UPSTREAM_SECRET}"),
-                });
-            }
-            private_origins.push(PrivateOrigin {
-                origin,
-                cidrs: vec!["10.20.30.1/32".parse().expect("valid fixture CIDR")],
-                ca_bundle: upstream_ca.clone(),
-            });
-        }
         let sessions = Sessions::default();
-        let grant = sessions
-            .create(SessionSpec {
-                tunnels,
-                intercepts,
-                private_origins,
-                lifetime: Duration::from_secs(120),
-            })
-            .expect("create Git proxy session");
+        let private_origin = || PrivateOrigin {
+            origin: origin(PRIVATE_HOST),
+            cidrs: vec!["10.20.30.1/32".parse().expect("valid fixture CIDR")],
+            ca_bundle: upstream_ca.clone(),
+        };
+        let lifetime = Duration::from_secs(120);
+        let grant = match &route {
+            Route::Public => sessions.create(SessionSpec {
+                tunnels: vec![origin(PUBLIC_HOST)],
+                intercepts: vec![],
+                private_origins: vec![],
+                lifetime,
+            }),
+            Route::Authenticated | Route::AdvertisesUpgrade => sessions.create(SessionSpec {
+                tunnels: vec![origin(SECONDARY_HOST)],
+                intercepts: [REPO, REDIRECT_REPO]
+                    .into_iter()
+                    .map(|repo| InterceptRule {
+                        origin: origin(PRIVATE_HOST),
+                        path_prefix: repo.to_owned(),
+                        authorization: format!("Bearer {UPSTREAM_SECRET}"),
+                    })
+                    .collect(),
+                private_origins: vec![private_origin()],
+                lifetime,
+            }),
+            Route::Bridge {
+                authorization, lfs, ..
+            } => sessions.create_bridge(BridgeSessionSpec {
+                repository: origin(PRIVATE_HOST).join(REPO).expect("valid fixture URL"),
+                authorization: authorization.clone(),
+                lfs: *lfs,
+                asset_origins: vec![origin(SECONDARY_HOST)],
+                private_origins: vec![
+                    private_origin(),
+                    PrivateOrigin {
+                        origin: origin(SECONDARY_HOST),
+                        cidrs: vec!["8.8.8.8/32".parse().expect("valid fixture CIDR")],
+                        ca_bundle: upstream_ca.clone(),
+                    },
+                ],
+                lifetime,
+            }),
+        }
+        .expect("create Git proxy session");
 
         let (proxy_tls, proxy_ca) = tls(["127.0.0.1"]);
         let redirects = Arc::new(AtomicUsize::new(0));
@@ -121,7 +150,7 @@ impl GitHttps {
                     let logical = match (host, port) {
                         (PUBLIC_HOST, PORT) => public_ip,
                         (PRIVATE_HOST, PORT) => private_ip,
-                        (REDIRECT_HOST, PORT) => {
+                        (SECONDARY_HOST, PORT) => {
                             count_redirect.fetch_add(1, Ordering::Relaxed);
                             public_ip
                         }
@@ -154,7 +183,7 @@ impl GitHttps {
     pub(super) fn repository(&self, path: &str) -> Url {
         let host = match self.route {
             Route::Public => PUBLIC_HOST,
-            Route::Authenticated | Route::AdvertisesUpgrade => PRIVATE_HOST,
+            Route::Authenticated | Route::AdvertisesUpgrade | Route::Bridge { .. } => PRIVATE_HOST,
         };
         origin(host).join(path).expect("valid repository URL")
     }
@@ -255,12 +284,13 @@ struct Backend {
     requests: Mutex<Vec<Seen>>,
     advertises_upgrade: bool,
     authorization: HeaderValue,
+    extra_response: Option<ExtraResponse>,
 }
 
 #[derive(Clone, Debug)]
 pub(super) struct Seen {
-    method: Method,
-    path: String,
+    pub(super) method: Method,
+    pub(super) path: String,
     query: Option<String>,
     pub(super) has_auth: bool,
     pub(super) expected_auth: bool,
@@ -321,17 +351,23 @@ async fn serve_git(State(backend): State<Arc<Backend>>, request: Request) -> Res
             .path()
             .strip_prefix(REDIRECT_REPO)
             .expect("redirect repository path");
-        let mut target = origin(REDIRECT_HOST);
+        let mut target = origin(SECONDARY_HOST);
         target.set_path(&format!("{REPO}{suffix}"));
         target.set_query(parts.uri.query());
         return (StatusCode::FOUND, [(header::LOCATION, target.as_str())]).into_response();
     }
-    if !belongs_to(REPO) && !belongs_to(OTHER_REPO) {
-        return StatusCode::NOT_FOUND.into_response();
-    }
     let Ok(data) = to_bytes(body, 1 << 20).await else {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
+    if let Some(response) = backend
+        .extra_response
+        .and_then(|serve| serve(&parts, &data))
+    {
+        return response;
+    }
+    if !belongs_to(REPO) && !belongs_to(OTHER_REPO) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let advertise = backend.advertises_upgrade && parts.method == Method::GET;
     match tokio::task::spawn_blocking(move || cgi(&backend.root, &parts, &data)).await {
         Ok(Ok(mut response)) => {

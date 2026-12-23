@@ -1,6 +1,7 @@
 {{- if and .Values.serviceRunner.enabled .Values.serviceRunner.proxy.enabled -}}
 {{- $proxy := .Values.serviceRunner.proxy -}}
-{{- $layer := (.Values.serviceRunner.layerSync | default dict).enabled -}}
+{{- $layer := default false (.Values.serviceRunner.layerSync | default dict).enabled -}}
+{{- $scmPort := 8446 -}}
 {{- $context := dict "root" . "component" "service-runner-proxy" -}}
 {{- $name := include "obsr.componentFullname" $context -}}
 {{- $settings := include "obsr.serviceRunner.proxyConfig" . | fromJson -}}
@@ -15,6 +16,7 @@
   {{- end -}}
   {{- $_ := set $settings "control" (dict "bind" "0.0.0.0:8445" "token" "/var/run/obsr/proxy-control/token"
       "credentials" $credentials "private_origins" $private) -}}
+  {{- $_ := set $settings "session_bind" (printf "0.0.0.0:%d" $scmPort) -}}
 {{- end -}}
 {{- $config := mustToJson $settings -}}
 apiVersion: v1
@@ -89,6 +91,8 @@ spec:
             {{- if $layer }}
             - name: control
               containerPort: 8445
+            - name: scm
+              containerPort: {{ $scmPort }}
             {{- end }}
             {{- include "obsr.componentStatus.containerPort" $context | nindent 12 }}
           readinessProbe:
@@ -141,7 +145,8 @@ spec:
         {{- end }}
         {{- end }}
 ---
-{{ include "obsr.serviceRunner.service" (dict "root" . "context" $context "clusterIP" $proxy.clusterIP "port" 8444) }}
+{{ include "obsr.serviceRunner.service" (dict "root" . "context" $context "clusterIP" $proxy.clusterIP "port" 8444
+    "scmPort" (ternary $scmPort 0 $layer)) }}
 {{- if $layer }}
 ---
 {{ include "obsr.serviceRunner.service" (dict "root" . "context" (dict "root" . "component" "service-runner-proxy-control")

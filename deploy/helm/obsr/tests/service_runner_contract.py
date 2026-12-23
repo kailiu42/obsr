@@ -88,7 +88,8 @@ def check_runner(manifests, with_proxy, layer=False, legacy_download=True):
     assert admin_port == int(config["admin_bind"].rsplit(":", 1)[1]) == 8081
     assert urlparse(config["kubernetes"]["transfer_url"]).hostname == f"{controller}.{release_ns}.svc"
     volumes = {volume["name"]: volume for volume in pod["volumes"]}
-    assert volumes["scratch"]["emptyDir"]["sizeLimit"] == ("3Gi" if layer else "2Gi")
+    scm_scratch = f"{2048 + config['layer_sync']['concurrency'] * 640}Mi" if layer else "2Gi"
+    assert volumes["scratch"]["emptyDir"]["sizeLimit"] == scm_scratch
     assert ("layer_sync" in config) == layer
     assert ("proxy-control" in volumes) == layer
     if not layer:
@@ -122,8 +123,12 @@ def check_runner(manifests, with_proxy, layer=False, legacy_download=True):
     sandbox_policies = {
         name for kind, ns, name in manifests if kind == "NetworkPolicy" and ns == sandbox
     }
-    assert sandbox_policies == ({"default-deny", "transfer", "download-proxy"} if with_proxy else
-                                {"default-deny", "transfer"})
+    expected_policies = {"default-deny", "transfer"}
+    if with_proxy:
+        expected_policies.add("download-proxy")
+    if layer:
+        expected_policies.add("scm-proxy")
+    assert sandbox_policies == expected_policies
 
     transfer = service_policy(manifests, sandbox, "transfer")
     assert transfer["policyTypes"] == ["Egress"]
@@ -152,6 +157,9 @@ def check_runner(manifests, with_proxy, layer=False, legacy_download=True):
         rules = "\n".join(rule["expression"] for rule in policy["validations"])
         assert ('variables.workload in ["source-service","layer-sync"]' in rules) == layer
         assert ("'/usr/bin/obsr-layer-fetch'" in rules) == layer
+        assert ("variables.meta.labels['obsr.io/network'] == "
+                "(variables.layer ? 'scm' : (variables.download ? 'download' : 'offline'))") in rules
+        assert ("variables.service.env[0].value == variables.send.env[2].value" in rules) == layer
         assert ("variables.service.image == \"registry.example.test/source-services-download@" in rules) == (
             with_proxy and legacy_download
         )
@@ -168,7 +176,23 @@ def check_runner(manifests, with_proxy, layer=False, legacy_download=True):
             assert config["kubernetes"]["download_image"] == ""
             assert "download_egress" not in config["source_service"]
         proxy_service = manifests["Service", release_ns, proxy]["spec"]
-        assert proxy_service["ports"] == [{"name": "https", **tcp(8444), "targetPort": 8444}]
+        assert config["kubernetes"]["proxy"] == {
+            "url": f"https://{proxy}.{release_ns}.svc:8444",
+            "namespace": release_ns,
+            "service": proxy,
+            "pod_selector": proxy_service["selector"],
+            "port": 8444,
+            "ip": proxy_service["clusterIP"],
+        }
+        service_ports = [{"name": "https", **tcp(8444), "targetPort": 8444}]
+        container_ports = {"proxy": 8444}
+        if layer:
+            service_ports.append({"name": "scm", **tcp(8446), "targetPort": 8446})
+            container_ports.update(control=8445, scm=8446)
+        assert proxy_service["ports"] == service_ports
+        proxy_container, = manifests["Deployment", release_ns, proxy]["spec"]["template"]["spec"]["containers"]
+        assert {port["name"]: port["containerPort"] for port in proxy_container["ports"]
+                if port["name"] != "status"} == container_ports
         downloader = service_policy(manifests, sandbox, "download-proxy")
         job_labels = transfer["podSelector"]["matchLabels"]
         assert downloader["podSelector"]["matchLabels"] == {**job_labels, "obsr.io/network": "download"}
@@ -180,6 +204,14 @@ def check_runner(manifests, with_proxy, layer=False, legacy_download=True):
             {"from": [sandbox_peer(sandbox, downloader["podSelector"]["matchLabels"])], "ports": [tcp(8444)]}
         ]
         if layer:
+            scm = service_policy(manifests, sandbox, "scm-proxy")
+            assert scm["podSelector"]["matchLabels"] == {**job_labels, "obsr.io/network": "scm"}
+            assert scm["policyTypes"] == ["Egress"]
+            assert scm["egress"] == [
+                {"to": [sandbox_peer(release_ns, proxy_service["selector"])], "ports": [tcp(8446)]}
+            ]
+            ingress.append({"from": [sandbox_peer(sandbox, scm["podSelector"]["matchLabels"])],
+                            "ports": [tcp(8446)]})
             ingress.append({"from": [sandbox_peer(release_ns, transfer_service["selector"])], "ports": [tcp(8445)]})
             controller_policy = service_policy(manifests, release_ns, controller)
             assert {"to": [sandbox_peer(release_ns, proxy_service["selector"])], "ports": [tcp(8445)]} in (
@@ -214,6 +246,7 @@ def check_layer(manifests, ns, controller, proxy, layer, egress, private, public
     assert layer["control_token"] == control["token"] == token_path
     assert layer["control_ca"] == ca_path
     assert control["bind"] == "0.0.0.0:8445"
+    assert egress["session_bind"] == "0.0.0.0:8446"
     assert layer["allowed_origins"] == ["https://git.example.test"]
     assert not set(layer["allowed_origins"]) & set(egress["allowed_origins"])
     assert layer["limits"] == {"max_files": 100000, "max_total_bytes": 536870912, "max_file_bytes": 134217728}

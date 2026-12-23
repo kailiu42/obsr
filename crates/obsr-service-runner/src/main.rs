@@ -9,6 +9,7 @@ mod job;
 mod layer_sync;
 mod outputs;
 mod proxy_control;
+mod scmsync;
 mod storage;
 mod tls;
 mod transfer;
@@ -133,6 +134,7 @@ struct ProxyConfig {
     proxy_url: url::Url,
     allowed_origins: Vec<url::Url>,
     control: Option<proxy_control::ControlConfig>,
+    session_bind: Option<SocketAddr>,
 }
 
 #[tokio::main]
@@ -197,17 +199,25 @@ async fn run_proxy(
         "invalid proxy endpoint or allowed origins"
     );
     let tls = tls::acceptor(cert, key)?;
-    let (proxy, control) = if let Some(control) = policy.control {
-        let sessions = Sessions::default();
-        let proxy =
-            Proxy::bind_with_sessions(addr, tls.clone(), &policy.allowed_origins, sessions.clone())
-                .await?;
-        (
-            proxy,
-            Some(proxy_control::bind(control, sessions, tls).await?),
-        )
-    } else {
-        (Proxy::bind(addr, tls, &policy.allowed_origins).await?, None)
+    let (proxy, scm) = match (policy.control, policy.session_bind) {
+        (Some(control), Some(session_bind)) => {
+            let sessions = Sessions::default();
+            let scm =
+                Proxy::bind_with_sessions(session_bind, tls.clone(), &[], sessions.clone()).await?;
+            let control = proxy_control::bind(control, sessions, tls.clone()).await?;
+            let proxy = if policy.allowed_origins.is_empty() {
+                Proxy::bind_with_sessions(addr, tls, &[], Sessions::default()).await?
+            } else {
+                Proxy::bind(addr, tls, &policy.allowed_origins).await?
+            };
+            (proxy, Some((scm, control)))
+        }
+        (None, None) => (Proxy::bind(addr, tls, &policy.allowed_origins).await?, None),
+        _ => {
+            return Err(anyhow!(
+                "SCM proxy requires both session and control listeners"
+            ));
+        }
     };
     let serve = async {
         match admin_addr {
@@ -223,9 +233,10 @@ async fn run_proxy(
                 .context("serve source-service egress proxy"),
         }
     };
-    match control {
-        Some((listener, router)) => tokio::select! {
+    match scm {
+        Some((scm, (listener, router))) => tokio::select! {
             result = serve => result,
+            result = scm.serve() => result.context("serve SCM egress proxy"),
             result = axum::serve(listener, router) => result.context("serve proxy control listener"),
         },
         None => serve.await,
@@ -301,15 +312,19 @@ async fn run(path: &Path) -> Result<()> {
             let sandbox = job::Kube::in_cluster_layer(cfg.kubernetes.clone())
                 .await
                 .context("configure Layer Kubernetes sandbox client")?;
+            let mut scm_proxy_url = proxy_url
+                .clone()
+                .context("SCM synchronization requires the proxy")?;
+            scm_proxy_url
+                .set_port(Some(job::SCM_PROXY_PORT))
+                .map_err(|()| anyhow!("configure SCM session proxy address"))?;
             let layer = LayerSync::new(
                 config,
                 storage.clone(),
                 sandbox,
                 transfers.clone(),
                 cfg.scratch_dir.clone(),
-                proxy_url
-                    .clone()
-                    .context("Layer synchronization requires the proxy")?,
+                scm_proxy_url,
             )
             .await?;
             Some((layer, health.component("layer-sync")))

@@ -45,6 +45,8 @@ spec:
         ? variables.meta.labels['obsr.io/workload'] : 'source-service'
     - name: layer
       expression: variables.workload == 'layer-sync'
+    - name: bridge
+      expression: variables.layer && variables.service.command == ['/usr/bin/obsr-scm-bridge']
     - name: program
       expression: "variables.layer ? '' : variables.service.args[0]"
     - name: download
@@ -96,7 +98,7 @@ spec:
         variables.meta.labels['app.kubernetes.io/name'] == 'obsr-source-service-job' &&
         variables.meta.labels['app.kubernetes.io/instance'] == {{ $root.Release.Name | mustToJson }} &&
         variables.workload in {{ ternary (list "source-service" "layer-sync") (list "source-service") $layer | mustToJson }} &&
-        variables.meta.labels['obsr.io/network'] == ((variables.download || variables.layer) ? 'download' : 'offline')
+        variables.meta.labels['obsr.io/network'] == (variables.layer ? 'scm' : (variables.download ? 'download' : 'offline'))
       message: The sandbox identity and network access label must match the approved step.
     - expression: >-
         variables.pod.serviceAccountName == 'runner' &&
@@ -204,7 +206,7 @@ spec:
         size(variables.send.env) == 5 &&
         {{ include "obsr.serviceRunner.transferEnv" (dict "root" $root "container" "variables.receive") | nindent 8 | trim }} &&
         {{ include "obsr.serviceRunner.transferEnv" (dict "root" $root "container" "variables.send") | nindent 8 | trim }} &&
-        (!variables.layer || int(variables.send.env[3].value) <= 4) &&
+        (!variables.layer || variables.bridge || int(variables.send.env[3].value) <= 4) &&
         (!variables.recompress ||
           (variables.receive.env[5].name == 'OBSR_WORK_COPY' && variables.receive.env[5].value == '/work'))
       message: Transfer containers must use the pinned runner and its bounded file exchange commands.
@@ -231,11 +233,17 @@ spec:
     - expression: >-
         !variables.layer ||
         (variables.service.image == {{ $runner.layerSync.image | mustToJson }} &&
-         variables.service.command == ['/usr/bin/obsr-layer-fetch'] &&
          (!has(variables.service.args) || size(variables.service.args) == 0) &&
-         (!has(variables.service.env) || size(variables.service.env) == 0) &&
+         (variables.bridge
+           ? size(variables.service.env) == 2 &&
+             variables.service.env[0].name == 'OBSR_FILE_BYTES' &&
+             variables.service.env[0].value == variables.send.env[2].value &&
+             variables.service.env[1].name == 'OBSR_FILE_COUNT' &&
+             variables.service.env[1].value == variables.send.env[3].value
+           : variables.service.command == ['/usr/bin/obsr-layer-fetch'] &&
+             (!has(variables.service.env) || size(variables.service.env) == 0)) &&
          variables.service.workingDir == '/input')
-      message: Layer sync must use the pinned fetcher without command-line arguments or environment variables.
+      message: SCM sync must use a pinned fetcher with no arguments or credentials and matching transfer limits.
     {{- end }}
     - expression: >-
         size(variables.pod.volumes) == ((variables.recompress || variables.layer) ? 7 : 6) &&

@@ -25,7 +25,11 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 use uuid::Uuid;
 
-use crate::{Authority, Error, intercept::Scope};
+use crate::{
+    Authority, Error,
+    bridge::{BridgeRoute, Repository},
+    intercept::{RequestPolicy, Scope},
+};
 
 const TOKEN_BYTES: usize = 32;
 const MAX_SESSIONS: usize = 1024;
@@ -38,6 +42,22 @@ pub struct SessionSpec {
     /// Hosts at which the proxy terminates TLS and applies credential scopes.
     pub intercepts: Vec<InterceptRule>,
     /// Overrides for the address policy and trust roots of specific origins.
+    pub private_origins: Vec<PrivateOrigin>,
+    /// Time until the session is closed, including active connections.
+    pub lifetime: Duration,
+}
+
+/// Authorization for one HTTPS Git repository and explicitly approved asset origins.
+pub struct BridgeSessionSpec {
+    /// Exact HTTPS clone URL, without user information, query, or fragment.
+    pub repository: Url,
+    /// Upstream Authorization value for recognized repository operations, if needed.
+    pub authorization: Option<String>,
+    /// Permit downloads through the repository's Git LFS endpoint.
+    pub lfs: bool,
+    /// Exact HTTPS origins permitting unauthenticated GET and HEAD asset requests.
+    pub asset_origins: Vec<Url>,
+    /// Overrides for the address policy and trust roots of approved origins.
     pub private_origins: Vec<PrivateOrigin>,
     /// Time until the session is closed, including active connections.
     pub lifetime: Duration,
@@ -93,6 +113,7 @@ macro_rules! redacted_debug {
 
 redacted_debug!(
     SessionSpec,
+    BridgeSessionSpec,
     InterceptRule,
     PrivateOrigin,
     SessionGrant,
@@ -107,9 +128,31 @@ impl Sessions {
     /// Returns an error if the policy is invalid, there is insufficient capacity, or
     /// the session's token or TLS configuration cannot be generated.
     pub fn create(&self, spec: SessionSpec) -> Result<SessionGrant, Error> {
+        self.create_with(spec.lifetime, |provider, id| {
+            layer_routes(spec, provider, id)
+        })
+    }
+
+    /// Create a session that intercepts every bridge request, including asset downloads.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the policy is invalid, there is insufficient capacity, or
+    /// the session's token or TLS configuration cannot be generated.
+    pub fn create_bridge(&self, spec: BridgeSessionSpec) -> Result<SessionGrant, Error> {
+        self.create_with(spec.lifetime, |provider, id| {
+            bridge_routes(spec, provider, id)
+        })
+    }
+
+    fn create_with(
+        &self,
+        lifetime: Duration,
+        routes: impl FnOnce(&Arc<CryptoProvider>, &str) -> Result<SessionRoutes, Error>,
+    ) -> Result<SessionGrant, Error> {
         let deadline = Instant::now()
-            .checked_add(spec.lifetime)
-            .filter(|_| !spec.lifetime.is_zero())
+            .checked_add(lifetime)
+            .filter(|_| !lifetime.is_zero())
             .ok_or(Error::InvalidSession)?;
         let provider = provider();
         let mut random = [0; TOKEN_BYTES];
@@ -120,7 +163,7 @@ impl Sessions {
         let token = hex::encode(random);
         let token_hash = Sha256::digest(token.as_bytes()).into();
         let id = Uuid::new_v4().to_string();
-        let (routes, ca_pem) = routes(spec, &provider, &id)?;
+        let (routes, ca_pem) = routes(&provider, &id)?;
         let mut entries = self.entries.lock().expect("session registry lock poisoned");
         Self::expire(&mut entries);
         if entries.len() >= MAX_SESSIONS || deadline <= Instant::now() {
@@ -222,6 +265,10 @@ impl Origin {
         {
             return Err(Error::InvalidSession);
         }
+        Self::from_authority(url)
+    }
+
+    fn from_authority(url: &Url) -> Result<Self, Error> {
         let authority = Authority::from_url(url)?;
         Ok(Self {
             host: authority.host.to_owned(),
@@ -237,16 +284,18 @@ pub(crate) struct Route {
 }
 
 pub(crate) struct Interception {
-    pub(crate) scopes: Vec<Scope>,
+    pub(crate) requests: RequestPolicy,
     pub(crate) server: Arc<ServerConfig>,
     pub(crate) upstream: Arc<ClientConfig>,
 }
 
-fn routes(
+type SessionRoutes = (HashMap<Origin, Route>, Option<String>);
+
+fn layer_routes(
     spec: SessionSpec,
     provider: &Arc<CryptoProvider>,
     id: &str,
-) -> Result<(HashMap<Origin, Route>, Option<String>), Error> {
+) -> Result<SessionRoutes, Error> {
     let mut routes = HashMap::new();
     for url in spec.tunnels {
         routes.insert(Origin::new(&url)?, Route::default());
@@ -268,12 +317,62 @@ fn routes(
         }
         scopes.push(scope);
     }
+    let intercepts = intercepts
+        .into_iter()
+        .map(|(origin, mut scopes)| {
+            scopes.sort_unstable_by_key(|scope| std::cmp::Reverse(scope.prefix.len()));
+            (origin, RequestPolicy::Layer(scopes))
+        })
+        .collect();
+    finish_routes(
+        routes,
+        intercepts,
+        spec.private_origins,
+        spec.lifetime,
+        provider,
+        id,
+    )
+}
 
+fn bridge_routes(
+    spec: BridgeSessionSpec,
+    provider: &Arc<CryptoProvider>,
+    id: &str,
+) -> Result<SessionRoutes, Error> {
+    let repository = Repository::new(&spec.repository, spec.authorization, spec.lfs)?;
+    let origin = Origin::from_authority(&spec.repository)?;
+    let mut bridge = HashMap::<Origin, BridgeRoute>::new();
+    for url in spec.asset_origins {
+        bridge.entry(Origin::new(&url)?).or_default().assets = true;
+    }
+    bridge.entry(origin).or_default().repository = Some(repository);
+    let intercepts = bridge
+        .into_iter()
+        .map(|(origin, route)| (origin, RequestPolicy::Bridge(route)))
+        .collect();
+    finish_routes(
+        HashMap::new(),
+        intercepts,
+        spec.private_origins,
+        spec.lifetime,
+        provider,
+        id,
+    )
+}
+
+fn finish_routes(
+    mut routes: HashMap<Origin, Route>,
+    intercepts: HashMap<Origin, RequestPolicy>,
+    private_origins: Vec<PrivateOrigin>,
+    lifetime: Duration,
+    provider: &Arc<CryptoProvider>,
+    id: &str,
+) -> Result<SessionRoutes, Error> {
     if routes.is_empty() && intercepts.is_empty() {
         return Err(Error::EmptyAllowlist);
     }
     let mut private = HashMap::new();
-    for entry in spec.private_origins {
+    for entry in private_origins {
         let origin = Origin::new(&entry.origin)?;
         if entry.cidrs.is_empty()
             || !(routes.contains_key(&origin) || intercepts.contains_key(&origin))
@@ -296,11 +395,7 @@ fn routes(
     let now = OffsetDateTime::now_utc();
     let not_before = now - CLOCK_SKEW;
     let not_after = now
-        .checked_add(
-            spec.lifetime
-                .try_into()
-                .map_err(|_| Error::InvalidSession)?,
-        )
+        .checked_add(lifetime.try_into().map_err(|_| Error::InvalidSession)?)
         .ok_or(Error::InvalidSession)?;
     let mut ca = CertificateParams::default();
     ca.not_before = not_before;
@@ -336,8 +431,7 @@ fn routes(
         .pem();
     let issuer = Issuer::new(ca, issuer_key);
     let mut public_upstream = None;
-    for (origin, mut scopes) in intercepts {
-        scopes.sort_unstable_by_key(|scope| std::cmp::Reverse(scope.prefix.len()));
+    for (origin, requests) in intercepts {
         let mut leaf =
             CertificateParams::new(vec![origin.host.clone()]).map_err(|_| Error::SessionTls)?;
         leaf.not_before = not_before;
@@ -385,7 +479,7 @@ fn routes(
             Route {
                 cidrs,
                 intercept: Some(Interception {
-                    scopes,
+                    requests,
                     server: Arc::new(server),
                     upstream,
                 }),

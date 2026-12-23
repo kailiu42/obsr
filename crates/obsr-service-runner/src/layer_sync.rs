@@ -1,4 +1,4 @@
-//! Independent Layer synchronization slot and attempt lifecycle.
+//! Shared SCM queue consumer and per-attempt lease and sandbox lifecycles.
 
 mod upload;
 mod wire;
@@ -17,19 +17,24 @@ use obsr_model::{
 };
 use obsr_storage_client::v1::{
     layers::{MAX_LAYER_COMMIT_BYTES, MAX_LAYER_JSON_BYTES},
+    scmsync::ScmsyncRejection,
     services::ServiceFailure,
 };
 use obsr_telemetry::Readiness;
 use serde::Deserialize;
-use tokio::time::{self, Instant};
+use tokio::{
+    task::JoinSet,
+    time::{self, Instant},
+};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::{
     archive::ArchiveLimits,
-    job::{JobError, Kube, TransferTickets},
+    job::{JobError, Kube, SCM_OUTPUT_FILES, TransferTickets},
     proxy_control::{self, ControlClient, ControlError, Grant, SessionRequest},
-    storage::{LayerSourceError, Storage},
+    scmsync::{upload as bridge_upload, wire as bridge_wire},
+    storage::{LayerSourceError, ScmMode, ScmSource, Storage},
     transfer::{StepTransfer, Transfers},
 };
 
@@ -47,6 +52,7 @@ const MAX_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_FILE_BYTES: u64 = 128 * 1024 * 1024;
 const RESULT_BYTES: u64 = 1024;
 const REQUEST_BYTES: u64 = 128 * 1024;
+const PROJECT_PAYLOAD_BYTES: u64 = 24 * 1024 * 1024;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -59,6 +65,8 @@ pub(crate) struct LayerConfig {
     control_url: Url,
     control_token: PathBuf,
     control_ca: PathBuf,
+    concurrency: NonZeroU32,
+    project_finish_timeout: ConfigDuration,
 }
 
 pub(crate) struct LayerSync {
@@ -73,6 +81,8 @@ pub(crate) struct LayerSync {
     poll_interval: Duration,
     limits: FetchLimits,
     allowed_origins: Vec<Url>,
+    concurrency: usize,
+    project_finish_timeout: Duration,
 }
 
 impl LayerSync {
@@ -90,6 +100,9 @@ impl LayerSync {
                 && (1..=MAX_TOTAL_BYTES).contains(&config.limits.max_total_bytes)
                 && (1..=MAX_FILE_BYTES.min(config.limits.max_total_bytes))
                     .contains(&config.limits.max_file_bytes)
+                && config.concurrency.get() <= 16
+                && !config.project_finish_timeout.as_std().is_zero()
+                && config.project_finish_timeout.as_std() <= Duration::from_secs(900)
                 && config.allowed_origins.iter().all(proxy_control::origin),
             "invalid Layer synchronization limits or allowed origins"
         );
@@ -112,35 +125,54 @@ impl LayerSync {
             poll_interval: config.poll_interval.as_std(),
             limits: config.limits,
             allowed_origins: config.allowed_origins,
+            concurrency: config.concurrency.get() as usize,
+            project_finish_timeout: config.project_finish_timeout.as_std(),
         })
     }
 
-    pub(crate) async fn run(&self, ready: &Readiness, stop: CancellationToken) {
+    pub(crate) async fn run(self, ready: &Readiness, stop: CancellationToken) {
+        let this = Arc::new(self);
+        let mut attempts = JoinSet::new();
         while !stop.is_cancelled() {
-            let next = tokio::select! {
-                biased;
-                () = stop.cancelled() => break,
-                next = self.next() => next,
-            };
-            ready.set(next.is_ok());
-            if let Ok(Some(claim)) = next {
-                self.handle(&claim, &stop).await;
-            } else {
-                if next.is_err() {
-                    tracing::warn!("Layer synchronization queue or sandbox unavailable");
-                }
-                tokio::select! {
+            let available = this.concurrency - attempts.len();
+            if available != 0 {
+                let next = tokio::select! {
+                    biased;
                     () = stop.cancelled() => break,
-                    () = time::sleep(POLL) => {}
+                    next = this.next(available as u32, attempts.is_empty()) => next,
+                };
+                ready.set(next.is_ok());
+                match next {
+                    Ok(claims) if !claims.is_empty() => {
+                        for claim in claims {
+                            let (worker, stop) = (Arc::clone(&this), stop.clone());
+                            attempts.spawn(async move { worker.handle(&claim, &stop).await });
+                        }
+                        continue;
+                    }
+                    Ok(_) => {}
+                    Err(_) => tracing::warn!("SCM synchronization queue or sandbox unavailable"),
                 }
+            }
+            tokio::select! {
+                () = stop.cancelled() => break,
+                joined = attempts.join_next(), if !attempts.is_empty() => {
+                    if joined.is_some_and(|result| result.is_err()) {
+                        tracing::error!("SCM synchronization attempt task failed");
+                    }
+                },
+                () = time::sleep(POLL), if available != 0 => {}
             }
         }
         ready.set(false);
+        while attempts.join_next().await.is_some() {}
     }
 
-    async fn next(&self) -> Result<Option<ScmClaim>> {
-        self.sandbox.reap_orphans().await?;
-        self.sandbox.verify_isolation().await?;
+    async fn next(&self, slots: u32, idle: bool) -> Result<Vec<ScmClaim>> {
+        if idle {
+            self.sandbox.reap_orphans().await?;
+            self.sandbox.verify_isolation().await?;
+        }
         time::timeout(QUEUE_TIMEOUT, async {
             self.queue
                 .requeue_expired(&self.policy, SWEEP_BATCH)
@@ -148,10 +180,10 @@ impl LayerSync {
             self.queue
                 .enqueue_due(self.poll_interval, SWEEP_BATCH)
                 .await?;
-            self.storage.claim_layer(&self.queue).await
+            self.storage.claim_scm(&self.queue, slots).await
         })
         .await?
-        .context("claim Layer synchronization")
+        .context("claim SCM synchronization")
     }
 
     async fn handle(&self, claim: &ScmClaim, stop: &CancellationToken) {
@@ -164,7 +196,7 @@ impl LayerSync {
                     () = attempt.cancelled() => {}
                     result = time::timeout(QUEUE_TIMEOUT, self.queue.fail(claim, failure, &self.policy)) => {
                         if !result.is_ok_and(|result| result.is_ok()) {
-                            tracing::warn!(source_id = claim.id, "Layer synchronization failure settlement not confirmed");
+                            tracing::warn!(source_id = claim.id, "SCM synchronization failure settlement not confirmed");
                         }
                     }
                 }
@@ -179,14 +211,14 @@ impl LayerSync {
                     () = attempt.cancelled() => break,
                     _ = tick.tick() => {}
                 }
-                if !time::timeout(QUEUE_TIMEOUT, self.storage.renew_layer(&self.queue, claim))
+                if !time::timeout(QUEUE_TIMEOUT, self.storage.renew_scm(&self.queue, claim))
                     .await
                     .is_ok_and(|result| result.is_ok())
                 {
                     attempt.cancel();
                     tracing::warn!(
                         source_id = claim.id,
-                        "Layer synchronization lease no longer confirmed"
+                        "SCM synchronization lease no longer confirmed"
                     );
                     break;
                 }
@@ -203,16 +235,18 @@ impl LayerSync {
     async fn process(&self, claim: &ScmClaim, attempt: &CancellationToken) -> Attempt<()> {
         let source = while_live(
             attempt,
-            time::timeout(QUEUE_TIMEOUT, self.storage.layer_source(claim)),
+            time::timeout(QUEUE_TIMEOUT, self.storage.scm_source(claim)),
         )
         .await?
         .map_err(|_| ScmFailure::FetchFailed)??;
         let url = &claim.item.url;
-        let git_ref = url.git_ref().map(|reference| reference.as_str());
-        let fixed = git_ref.and_then(|reference| reference.parse::<CommitSha>().ok());
+        let bridge = !matches!(&source.mode, ScmMode::Layer);
+        let fixed = url
+            .git_ref()
+            .and_then(|reference| reference.as_str().parse::<CommitSha>().ok());
         if let Some(commit) = fixed
             .as_ref()
-            .filter(|commit| Some(*commit) == source.current.as_ref())
+            .filter(|commit| !bridge && Some(*commit) == source.current.as_ref())
         {
             return self.unchanged(claim, commit, attempt).await;
         }
@@ -230,20 +264,49 @@ impl LayerSync {
             &self.allowed_origins,
             origins.iter().map(|entry| &entry.origin),
         );
+        let asset_origins = bridge.then(|| {
+            let mut assets = self.allowed_origins.clone();
+            assets.extend(origins.iter().filter_map(|entry| {
+                Url::parse(&format!(
+                    "https://{}:{}",
+                    entry.origin.host(),
+                    entry.origin.port()
+                ))
+                .ok()
+            }));
+            assets.sort_unstable();
+            assets.dedup();
+            assets
+        });
         let session = self
             .control
             .create(&SessionRequest {
                 repository: url.as_str(),
                 credential: claim.item.credential_name.clone(),
                 allow_public,
+                asset_origins,
             })
             .await
             .map_err(|error| match error {
                 ControlError::Denied => ScmFailure::FetchRejected,
                 ControlError::Unavailable => ScmFailure::FetchFailed,
             })?;
+        if bridge {
+            return self.bridge(claim, source, &session, attempt).await;
+        }
+        let request = FetchRequest {
+            repository: url.repository_url().to_owned(),
+            git_ref: url.git_ref().map(|reference| reference.as_str().to_owned()),
+            current: source.current.clone(),
+            limits: self.limits,
+            proxy_url: self.proxy_url.clone(),
+            proxy_ca: self.control.ca_pem.clone(),
+            session_token: session.token.clone(),
+            origin_ca: session.origin_ca.clone(),
+            rewritten_ssh: rewritten_ssh(url),
+        };
         let transfer = self
-            .fetch(claim, source.current.clone(), &session, attempt)
+            .fetch(&request, false, &session, self.layer_output(), attempt)
             .await?;
         let limits = self.limits;
         let output = tokio::task::spawn_blocking(move || Output::read(transfer, &limits))
@@ -277,6 +340,96 @@ impl LayerSync {
         }
     }
 
+    async fn bridge(
+        &self,
+        claim: &ScmClaim,
+        source: ScmSource,
+        session: &Grant,
+        attempt: &CancellationToken,
+    ) -> Attempt<()> {
+        let (scope, projectscmsync) = match source.mode {
+            ScmMode::Package { projectscmsync } => {
+                (bridge_wire::BridgeScope::Package, projectscmsync)
+            }
+            ScmMode::Project => (bridge_wire::BridgeScope::Project, None),
+            ScmMode::Layer => unreachable!("Layer claims run the Layer fetcher"),
+        };
+        let url = &claim.item.url;
+        let project = matches!(scope, bridge_wire::BridgeScope::Project);
+        let request = bridge_wire::BridgeRequest {
+            repository: url.as_str().to_owned(),
+            scope,
+            projectscmsync,
+            max_file_bytes: self.limits.max_file_bytes,
+            proxy_url: self.proxy_url.clone(),
+            proxy_ca: self.control.ca_pem.clone(),
+            session_token: session.token.clone(),
+            origin_ca: session.origin_ca.clone(),
+            rewritten_ssh: rewritten_ssh(url),
+        };
+        let limits = ArchiveLimits {
+            bytes: if project {
+                self.limits.max_total_bytes.min(PROJECT_PAYLOAD_BYTES)
+            } else {
+                self.limits.max_total_bytes
+            },
+            files: (self.limits.max_files.min(SCM_OUTPUT_FILES - 1)) as usize,
+            allow_old: false,
+        };
+        let transfer = self
+            .fetch(
+                &request,
+                true,
+                session,
+                ArchiveLimits {
+                    bytes: limits.bytes + bridge_wire::RESULT_BYTES,
+                    files: limits.files + 1,
+                    allow_old: false,
+                },
+                attempt,
+            )
+            .await?;
+        let only_build = url.options().only_build().to_vec();
+        let max_file_bytes = self.limits.max_file_bytes;
+        let output = tokio::task::spawn_blocking(move || {
+            bridge_upload::Output::read(transfer, scope, &limits, max_file_bytes, &only_build)
+        })
+        .await
+        .map_err(|_| ScmFailure::InvalidResult)??;
+        let route = bridge_upload::Route {
+            shard: source.shard,
+            source: claim.id,
+            attempt: claim.attempt.number(),
+        };
+        match while_live(
+            attempt,
+            output.submit(self.storage.runner(), route, self.project_finish_timeout),
+        )
+        .await?
+        {
+            Ok(()) => Ok(()),
+            Err(bridge_upload::SubmitError::Ambiguous) => {
+                // Do not overwrite a success or replay a finish that may still be
+                // in flight. If it did not settle, the normal expiry path retries.
+                tracing::warn!(
+                    source_id = claim.id,
+                    "SCM synchronization settlement not confirmed"
+                );
+                Err(AttemptError::Abandon)
+            }
+            Err(bridge_upload::SubmitError::Storage) => Err(ScmFailure::Storage.into()),
+            Err(bridge_upload::SubmitError::Rejected(rejected)) => Err(match rejected {
+                ScmsyncRejection::LeaseLost => AttemptError::Abandon,
+                ScmsyncRejection::LimitExceeded => ScmFailure::LimitExceeded.into(),
+                ScmsyncRejection::ProjectLocked => ScmFailure::ProjectLocked.into(),
+                ScmsyncRejection::PackageLocked => ScmFailure::PackageLocked.into(),
+                ScmsyncRejection::UnsafePath => ScmFailure::UnsafePath.into(),
+                ScmsyncRejection::Storage => ScmFailure::Storage.into(),
+                _ => ScmFailure::InvalidResult.into(),
+            }),
+        }
+    }
+
     async fn unchanged(
         &self,
         claim: &ScmClaim,
@@ -294,12 +447,15 @@ impl LayerSync {
 
     async fn fetch(
         &self,
-        claim: &ScmClaim,
-        current: Option<CommitSha>,
+        request: &impl serde::Serialize,
+        bridge: bool,
         session: &Grant,
+        output: ArchiveLimits,
         attempt: &CancellationToken,
     ) -> Attempt<StepTransfer> {
-        let transfer = match self.prepare(claim, current, session, attempt) {
+        let output_bytes = output.bytes;
+        let output_files = output.files as u32;
+        let transfer = match self.prepare(request, output, attempt) {
             Ok(transfer) if !attempt.is_cancelled() => transfer,
             result => {
                 self.control.revoke(session).await;
@@ -307,12 +463,13 @@ impl LayerSync {
             }
         };
         let job = {
-            let run = self.sandbox.run_layer(
+            let run = self.sandbox.run_scm(
+                bridge,
                 TransferTickets {
                     input: transfer.input_ticket(),
                     output: transfer.output_ticket(),
-                    output_file_bytes: self.output_bytes(),
-                    output_file_count: 4,
+                    output_file_bytes: output_bytes,
+                    output_file_count: output_files,
                 },
                 attempt.cancelled(),
             );
@@ -343,32 +500,23 @@ impl LayerSync {
         Ok(transfer)
     }
 
-    fn output_bytes(&self) -> u64 {
-        self.limits.max_total_bytes
-            + (MAX_LAYER_JSON_BYTES + MAX_LAYER_COMMIT_BYTES) as u64
-            + RESULT_BYTES
+    fn layer_output(&self) -> ArchiveLimits {
+        ArchiveLimits {
+            bytes: self.limits.max_total_bytes
+                + (MAX_LAYER_JSON_BYTES + MAX_LAYER_COMMIT_BYTES) as u64
+                + RESULT_BYTES,
+            files: 4,
+            allow_old: false,
+        }
     }
 
     fn prepare(
         &self,
-        claim: &ScmClaim,
-        current: Option<CommitSha>,
-        session: &Grant,
+        request: &impl serde::Serialize,
+        output: ArchiveLimits,
         attempt: &CancellationToken,
     ) -> Attempt<StepTransfer> {
-        let url = &claim.item.url;
-        let request = FetchRequest {
-            repository: url.repository_url().to_owned(),
-            git_ref: url.git_ref().map(|reference| reference.as_str().to_owned()),
-            current,
-            limits: self.limits,
-            proxy_url: self.proxy_url.clone(),
-            proxy_ca: self.control.ca_pem.clone(),
-            session_token: session.token.clone(),
-            origin_ca: session.origin_ca.clone(),
-            rewritten_ssh: rewritten_ssh(url),
-        };
-        let payload = serde_json::to_vec(&request).map_err(|_| ScmFailure::FetchFailed)?;
+        let payload = serde_json::to_vec(request).map_err(|_| ScmFailure::FetchFailed)?;
         if payload.len() as u64 > REQUEST_BYTES {
             return Err(ScmFailure::FetchRejected.into());
         }
@@ -391,11 +539,7 @@ impl LayerSync {
                     files: 1,
                     allow_old: false,
                 },
-                ArchiveLimits {
-                    bytes: self.output_bytes(),
-                    files: 4,
-                    allow_old: false,
-                },
+                output,
                 attempt,
             )
             .map_err(|_| ScmFailure::FetchFailed.into())

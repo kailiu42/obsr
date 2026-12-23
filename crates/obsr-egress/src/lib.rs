@@ -1,6 +1,7 @@
 //! HTTPS CONNECT proxy for allowlisted downloads and authenticated egress sessions.
 
 mod address;
+mod bridge;
 mod intercept;
 mod session;
 #[cfg(test)]
@@ -20,7 +21,9 @@ use tokio::{
 use tokio_rustls::TlsAcceptor;
 use url::Url;
 
-pub use session::{InterceptRule, PrivateOrigin, SessionGrant, SessionSpec, Sessions};
+pub use session::{
+    BridgeSessionSpec, InterceptRule, PrivateOrigin, SessionGrant, SessionSpec, Sessions,
+};
 
 const MAX_CONNECTIONS: usize = 32;
 const MAX_DNS_LOOKUPS: usize = 8;

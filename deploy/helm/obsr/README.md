@@ -291,32 +291,42 @@ egress. The proxy can reach only DNS and public IPv4 addresses at the
 configured HTTPS ports when Layer sync is disabled. No other source service
 can use the proxy.
 
-### Layer Git synchronization
+### Git synchronization
 
-Layer synchronization runs in a separate sandbox slot and is off by default.
+Git synchronization shares one queue for Layer, Project and Package sources
+and is off by default. Source Services have a separate sandbox slot.
 Enable both `serviceRunner.layerSync.enabled` and `serviceRunner.proxy.enabled`.
 Pin `serviceRunner.layerSync.image` to a `source-services` image digest that
-includes `obsr-layer-fetch`. For public HTTPS Git, the controller combines the
-exact origins in `layerSync.allowedOrigins` with the administrator-managed
+includes `obsr-layer-fetch` and `obsr-scm-bridge`. For public HTTPS Git, the
+controller combines the exact origins in `layerSync.allowedOrigins` with the administrator-managed
 database allowlist before opening each session. Database changes apply to
 new sessions without a restart and cannot permit private IP ranges.
 Allowing an origin does not grant access to a credential, and configuring a
-credential does not allow its origin. These lists are independent of
-`proxy.allowedOrigins` for `download_files`. To run only Layer sync, leave
+credential does not allow its origin. Allowlist any additional HTTPS origins
+used by LFS downloads and assets. These lists are independent of
+`proxy.allowedOrigins` for `download_files`. To run only Git sync, leave
 `proxy.allowedOrigins` and `sandbox.downloadImage` empty. `layerSync.pollInterval`
 and `retryDelay` configure scheduling, with three attempts per queued sync.
-Set `layerSync.limits` to cap the file count, total bytes, and individual file
-size. Budget 3 GiB of controller scratch for the two independent slots.
+Set `layerSync.limits` to cap file count, total bytes, and individual file
+size. `layerSync.concurrency` limits simultaneous Git attempts (default 4).
+`layerSync.projectFinishTimeout` bounds submission of a Project result while
+its lease is renewed (default 5 minutes). The chart budgets 640 MiB of
+controller scratch per Git slot, in addition to 2 GiB for Source Services.
+As in OBS, Project-level `onlybuild` selects which packages the Project keeps;
+existing unlocked packages excluded by the selector are removed on sync.
 
-- The sandbox uses the proxy **data** Service (`<release>-service-runner-proxy`
-  on TCP 8444) through its fixed IPv4 hosts entry, not DNS. The controller
-  resolves the separate **control** Service
+- The sandbox uses the proxy **data** Service (`<release>-service-runner-proxy`)
+  through its fixed IPv4 hosts entry, not DNS. Only `download_files` Jobs
+  can reach the legacy download listener on TCP 8444. Only Git sync Jobs
+  can reach the session-authenticated listener on TCP 8446, which is present
+  when Git synchronization is enabled. The controller resolves the separate **control** Service
   (`<release>-service-runner-proxy-control` on TCP 8445) via cluster DNS.
   Neither Service is exposed outside the cluster. Both forward to the same
   proxy Pod. Verify that the CNI applies selectors after Service translation
-  and that only the controller can reach 8445. With chart-wide egress
+  and that each listener is reachable only by its intended workload.
+  With chart-wide egress
   isolation, keep DNS in the controller's `controllerEgress`.
-- The two HTTPS ports use the same `proxy.tlsSecret`. Include both rendered
+- All three HTTPS ports use the same `proxy.tlsSecret`. Include both rendered
   Service hostnames (in the proxy and control URLs, typically
   `<service>.<release-namespace>.svc`) as DNS SANs. The certificate must chain
   to `transfer.caBundle`. Provision `proxy.controlSecret` in the release
@@ -340,7 +350,8 @@ size. Budget 3 GiB of controller scratch for the two independent slots.
   and a matching proxy scope. Include every protected Pod,
   Service, node, control-plane, metadata, and other sensitive range in
   `proxy.protectedCIDRs`; an overlap with any private origin is rejected.
-  Job egress remains restricted to transfer and proxy data Services. Because
+  Git sync Job egress remains restricted to transfer and TCP 8446 on the
+  proxy data Service. Because
   Layer fetch sessions can authorize exact public origins on nonstandard
   ports, the proxy's public IPv4 rule uses the TCP port range `1–65535`,
   excluding protected, special-use, and private-origin CIDRs. The proxy

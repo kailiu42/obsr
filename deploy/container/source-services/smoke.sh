@@ -21,6 +21,24 @@ tmpfs=rw,nodev,nosuid,noexec,uid=10001,gid=10001,mode=0700
   --env NO_PROXY=127.0.0.1 --env no_proxy=127.0.0.1 \
   --entrypoint /bin/bash "$image" -euo pipefail -s <<'SMOKE'
 services=/usr/lib/obs/service
+share=/usr/share/obsr/source-services
+licenses=/usr/share/licenses/obsr/source-services
+
+[[ -x /usr/bin/obsr-scm-bridge ]]
+"$services/obs_scm_bridge" --help >/dev/null
+/usr/lib/build/download_assets --help >/dev/null
+git lfs version >/dev/null
+grep -Fq 'MIT License' "$licenses/git-lfs-MIT.txt"
+grep -Fq 'GNU GENERAL PUBLIC LICENSE' "$licenses/obs-scm-bridge-GPL-2.0.txt"
+grep -Fq 'Version 2, June 1991' "$licenses/obs-scm-bridge-GPL-2.0.txt"
+while IFS=$'\t' read -r package version _release license _binary_hash source source_hash _upstream _repository _arch; do
+  if [[ $package == obs-scm-bridge ]]; then
+    [[ $version == 0.8.2 && $license == GPL-2.0-or-later ]]
+    printf '%s  %s\n' "$source_hash" "$share/source/$source" | sha256sum --check --strict
+    break
+  fi
+done < "$share/rpms.tsv"
+[[ $package == obs-scm-bridge ]]
 
 service_program() {
   /usr/bin/obsr-source-service "$@"

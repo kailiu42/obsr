@@ -1,0 +1,4 @@
+repository	url	key_sha256	key_fingerprint
+tools-16.0	https://downloadcontent.opensuse.org/repositories/openSUSE:/Tools/16.0	cd995054b1ae0e9662b61ad41b7bb926d48e72a5acf38812160351f5606b5c23	FCADAFC81273B9E7F184F2B0826659A9013E5B65
+tools-16.1	https://downloadcontent.opensuse.org/repositories/openSUSE:/Tools/16.1	cd995054b1ae0e9662b61ad41b7bb926d48e72a5acf38812160351f5606b5c23	FCADAFC81273B9E7F184F2B0826659A9013E5B65
+backports-16.1	https://downloadcontent.opensuse.org/repositories/openSUSE:/Backports:/SLE-16.1/standard	a11ba11dc30c02f755e07d63d485130894d141e2897e78ca805d938bd8c6b920	BF3F9A67D3A2FF98A73F5E07488C583D287A0027

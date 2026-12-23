@@ -20,6 +20,8 @@ use tempfile::TempDir;
 
 #[path = "layer_sync/git_https.rs"]
 mod git_https;
+#[path = "scmsync/bridge.rs"]
+mod scmsync;
 
 use git_https::{GitHttps, Route, git};
 

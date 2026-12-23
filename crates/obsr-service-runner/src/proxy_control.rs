@@ -15,7 +15,7 @@ use axum::{
     routing::{delete, post},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use obsr_egress::{InterceptRule, PrivateOrigin, SessionSpec, Sessions};
+use obsr_egress::{BridgeSessionSpec, InterceptRule, PrivateOrigin, SessionSpec, Sessions};
 use obsr_model::scm::{CredentialName, CredentialScope, ScmUrl};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -27,7 +27,7 @@ use url::Url;
 use crate::transfer::Https;
 
 const CREDENTIAL_ROOT: &str = "/var/run/obsr/proxy-credentials";
-const MAX_CONTROL_BODY: usize = 16 * 1024;
+const MAX_CONTROL_BODY: usize = 128 * 1024;
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 const SESSION_LIFETIME: Duration = Duration::from_secs(330);
 
@@ -61,6 +61,7 @@ pub(crate) struct SessionRequest<'a> {
     pub(crate) repository: &'a str,
     pub(crate) credential: Option<CredentialName>,
     pub(crate) allow_public: bool,
+    pub(crate) asset_origins: Option<Vec<Url>>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -125,8 +126,8 @@ async fn create(
     if private.is_none() && !request.allow_public {
         return Err(StatusCode::FORBIDDEN);
     }
-    let (tunnels, intercepts) = match request.credential {
-        None => (vec![target], Vec::new()),
+    let authorization = match request.credential {
+        None => None,
         Some(name) => {
             if transport.path() == "/"
                 || !state
@@ -136,7 +137,35 @@ async fn create(
             {
                 return Err(StatusCode::FORBIDDEN);
             }
-            let authorization = credential_header(&name).await?;
+            Some(credential_header(&name).await?)
+        }
+    };
+    let session = if let Some(asset_origins) = request.asset_origins {
+        if !asset_origins.iter().all(origin) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let private_origins = state
+            .private_origins
+            .iter()
+            .filter(|private| {
+                let candidate = authority(&private.origin);
+                candidate == authority(&target)
+                    || asset_origins
+                        .iter()
+                        .any(|asset| authority(asset) == candidate)
+            })
+            .cloned()
+            .collect();
+        state.sessions.create_bridge(BridgeSessionSpec {
+            repository: transport,
+            authorization,
+            lfs: repository.lfs_enabled(),
+            asset_origins,
+            private_origins,
+            lifetime: SESSION_LIFETIME,
+        })
+    } else {
+        let (tunnels, intercepts) = if let Some(authorization) = authorization {
             (
                 Vec::new(),
                 vec![InterceptRule {
@@ -145,17 +174,17 @@ async fn create(
                     authorization,
                 }],
             )
-        }
-    };
-    let session = state
-        .sessions
-        .create(SessionSpec {
+        } else {
+            (vec![target], Vec::new())
+        };
+        state.sessions.create(SessionSpec {
             tunnels,
             intercepts,
             private_origins: private.cloned().into_iter().collect(),
             lifetime: SESSION_LIFETIME,
         })
-        .map_err(|_| StatusCode::FORBIDDEN)?;
+    }
+    .map_err(|_| StatusCode::FORBIDDEN)?;
     let origin_ca = session
         .ca_pem
         .or_else(|| private.map(|private| private.ca_bundle.clone()));
@@ -375,6 +404,7 @@ mod tests {
             repository: "https://git.example.test/team/repository.git",
             credential: None,
             allow_public: false,
+            asset_origins: None,
         };
         assert!(matches!(
             authorized.create(&request).await,
@@ -401,6 +431,28 @@ mod tests {
             "public tunnel does not replace upstream trust"
         );
         authorized.revoke(&grant).await;
+
+        request.asset_origins = Some(vec![
+            Url::parse("https://assets.example.test").expect("allowlisted asset origin"),
+        ]);
+        let grant = authorized
+            .create(&request)
+            .await
+            .ok()
+            .expect("public bridge session");
+        assert!(
+            grant.origin_ca.is_some(),
+            "even anonymous bridge fetches must go through the read-only interceptor"
+        );
+        authorized.revoke(&grant).await;
+
+        request.asset_origins = Some(vec![
+            Url::parse("https://assets.example.test/path").expect("not an origin"),
+        ]);
+        assert!(matches!(
+            authorized.create(&request).await,
+            Err(ControlError::Denied)
+        ));
         task.abort();
     }
 }

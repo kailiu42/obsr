@@ -83,24 +83,30 @@ spec:
 {{- range $runner.proxy.allowedOrigins }}
   {{- $ports = append $ports (int (include "obsr.serviceRunner.originPort" .)) }}
 {{- end }}
+{{- $listeners := list (dict "network" "download" "port" 8444) }}
+{{- if $layer.enabled }}
+  {{- $listeners = append $listeners (dict "network" "scm" "port" 8446) }}
+{{- end }}
+{{- range $listeners }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: download-proxy
+  name: {{ .network }}-proxy
   namespace: {{ $sandbox | quote }}
 spec:
   podSelector:
     matchLabels:
-      {{- include "obsr.serviceRunner.jobLabels" . | nindent 6 }}
-      obsr.io/network: download
+      {{- include "obsr.serviceRunner.jobLabels" $ | nindent 6 }}
+      obsr.io/network: {{ .network | quote }}
   policyTypes: [Egress]
   egress:
     - to:
         - {{ include "obsr.serviceRunner.trustedPeer" $proxy | indent 10 | trim }}
       ports:
         - protocol: TCP
-          port: 8444
+          port: {{ .port }}
+{{- end }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -113,11 +119,13 @@ spec:
       {{- include "obsr.selectorLabels" $proxy | nindent 6 }}
   policyTypes: [Ingress, Egress]
   ingress:
+    {{- range $listeners }}
     - from:
-        - {{ include "obsr.serviceRunner.sandboxPeer" (merge (dict "download" true) $proxy) | indent 10 | trim }}
+        - {{ include "obsr.serviceRunner.sandboxPeer" (merge (dict "network" .network) $proxy) | indent 10 | trim }}
       ports:
         - protocol: TCP
-          port: 8444
+          port: {{ .port }}
+    {{- end }}
     {{- if $layer.enabled }}
     - from:
         - {{ include "obsr.serviceRunner.trustedPeer" $controller | indent 10 | trim }}

@@ -28,6 +28,10 @@ use crate::{
     Authority, CONNECT_TIMEOUT, Error, MAX_HEADER_BYTES, MAX_TUNNEL_BYTES_PER_DIRECTION,
     PHASE_TIMEOUT,
     address::{AddressPolicy, Resolver},
+    bridge::{
+        BATCH_REQUEST_BYTES, BATCH_RESPONSE_BYTES, BridgeRequest, BridgeRoute, LFS_MEDIA_TYPE,
+        rebuild_batch, sanitize_batch_response,
+    },
     session::Interception,
 };
 
@@ -35,6 +39,11 @@ const REQUEST_BYTES: usize = 16 << 20;
 const RESPONSE_BYTES: usize = MAX_TUNNEL_BYTES_PER_DIRECTION as usize;
 
 type ResponseBody = UnsyncBoxBody<Bytes, Box<dyn std::error::Error + Send + Sync>>;
+
+pub(crate) enum RequestPolicy {
+    Layer(Vec<Scope>),
+    Bridge(BridgeRoute),
+}
 
 pub(crate) struct Scope {
     pub(crate) prefix: String,
@@ -127,42 +136,87 @@ impl Upstream<'_> {
         request: Request<Incoming>,
         intercept: &Interception,
     ) -> Result<Response<ResponseBody>, StatusCode> {
-        let scope = authorize(&request, self.authority, &intercept.scopes)?;
+        validate_request(&request, self.authority)?;
+        let (bridge, authorization) = match &intercept.requests {
+            RequestPolicy::Layer(scopes) => {
+                let scope = authorize_layer(&request, scopes)?;
+                (None, Some(&scope.authorization))
+            }
+            RequestPolicy::Bridge(route) => {
+                let (kind, authorization) = route
+                    .authorize(request.method(), request.uri())
+                    .ok_or(StatusCode::FORBIDDEN)?;
+                (Some(kind), authorization)
+            }
+        };
         let (mut parts, body) = request.into_parts();
+        let lfs_batch = bridge == Some(BridgeRequest::LfsBatch);
+        if lfs_batch
+            && !(valid_lfs_content_type(&parts.headers) && identity_encoded(&parts.headers))
+        {
+            return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        }
         if strip_connection_headers(&mut parts.headers) != Some(false) {
             return Err(StatusCode::BAD_REQUEST);
         }
         parts.headers.retain(|name, _| forward_request_header(name));
-        let body = if parts.method == Method::POST {
-            if body.size_hint().lower() > REQUEST_BYTES as u64 {
-                return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        if bridge == Some(BridgeRequest::Git) {
+            // Route upload-pack as Git RPC, not as form or other application input.
+            if parts.method == Method::POST {
+                parts.headers.insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/x-git-upload-pack-request"),
+                );
+            } else {
+                parts.headers.remove(header::CONTENT_TYPE);
+                parts.headers.remove(header::CONTENT_ENCODING);
             }
-            // Validate the whole body before sending headers or credentials upstream.
-            Limited::new(body, REQUEST_BYTES)
+        }
+        if matches!(
+            bridge,
+            Some(BridgeRequest::Asset | BridgeRequest::LfsObject)
+        ) {
+            for name in [
+                header::CONTENT_TYPE,
+                header::CONTENT_ENCODING,
+                HeaderName::from_static("git-protocol"),
+            ] {
+                parts.headers.remove(name);
+            }
+        }
+        // Validate the whole body before sending headers or credentials upstream.
+        let payload = if lfs_batch {
+            let payload = collect_request(body, BATCH_REQUEST_BYTES).await?.to_bytes();
+            parts.headers.clear();
+            parts.headers.insert(header::CONTENT_TYPE, LFS_MEDIA_TYPE);
+            parts.headers.insert(header::ACCEPT, LFS_MEDIA_TYPE);
+            parts.headers.insert(
+                header::ACCEPT_ENCODING,
+                HeaderValue::from_static("identity"),
+            );
+            Full::new(rebuild_batch(&payload)?)
                 .collect()
                 .await
-                .map_err(|err| {
-                    if err.is::<http_body_util::LengthLimitError>() {
-                        StatusCode::PAYLOAD_TOO_LARGE
-                    } else {
-                        StatusCode::BAD_REQUEST
-                    }
-                })?
-        } else {
-            if !body.is_end_stream() {
-                return Err(StatusCode::BAD_REQUEST);
-            }
+                .unwrap_or_else(|never| match never {})
+        } else if parts.method == Method::POST {
+            collect_request(body, REQUEST_BYTES).await?
+        } else if body.is_end_stream() {
             Collected::default()
+        } else {
+            return Err(StatusCode::BAD_REQUEST);
         };
+        // Aggregate without copying data buffers or exposing client trailers.
+        let body = Full::new(payload.aggregate());
         parts.headers.insert(header::HOST, self.authority.header());
-        parts
-            .headers
-            .insert(header::AUTHORIZATION, scope.authorization.clone());
+        if let Some(authorization) = authorization {
+            parts
+                .headers
+                .insert(header::AUTHORIZATION, authorization.clone());
+        }
         parts
             .headers
             .insert(header::CONNECTION, HeaderValue::from_static("close"));
-        // Aggregate without copying the data buffers or exposing client trailers.
-        let request = Request::from_parts(parts, Full::new(body.aggregate()));
+        let request = Request::from_parts(parts, body);
 
         let tls = timeout(CONNECT_TIMEOUT, async {
             let socket = self
@@ -195,15 +249,31 @@ impl Upstream<'_> {
             .send_request(request)
             .await
             .map_err(|_| StatusCode::BAD_GATEWAY)?;
-        sanitize_response(response)
+        if lfs_batch && response.status() == StatusCode::OK {
+            sanitize_lfs_response(response).await
+        } else {
+            sanitize_response(response)
+        }
     }
 }
 
-fn authorize<'a>(
+async fn collect_request(body: Incoming, limit: usize) -> Result<Collected<Bytes>, StatusCode> {
+    if body.size_hint().lower() > limit as u64 {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    Limited::new(body, limit).collect().await.map_err(|err| {
+        if err.is::<http_body_util::LengthLimitError>() {
+            StatusCode::PAYLOAD_TOO_LARGE
+        } else {
+            StatusCode::BAD_REQUEST
+        }
+    })
+}
+
+fn validate_request(
     request: &Request<Incoming>,
     authority: Authority<'_>,
-    scopes: &'a [Scope],
-) -> Result<&'a Scope, StatusCode> {
+) -> Result<(), StatusCode> {
     let method = request.method();
     if !matches!(*method, Method::GET | Method::HEAD | Method::POST) {
         return Err(StatusCode::METHOD_NOT_ALLOWED);
@@ -225,6 +295,14 @@ fn authorize<'a>(
     if !authority_matches || host.next().is_some() {
         return Err(StatusCode::FORBIDDEN);
     }
+    Ok(())
+}
+
+fn authorize_layer<'a>(
+    request: &Request<Incoming>,
+    scopes: &'a [Scope],
+) -> Result<&'a Scope, StatusCode> {
+    let uri = request.uri();
     let path = canonical_path(uri.path()).ok_or(StatusCode::FORBIDDEN)?;
     let scope = scopes
         .iter()
@@ -238,7 +316,7 @@ fn authorize<'a>(
     {
         return Err(StatusCode::FORBIDDEN);
     }
-    if method == Method::POST {
+    if request.method() == Method::POST {
         let upload = path
             .strip_suffix("/git-upload-pack")
             .is_some_and(|repo| repo == scope.prefix.trim_end_matches('/'));
@@ -265,7 +343,7 @@ fn within(prefix: &str, path: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
-fn canonical_path(path: &str) -> Option<Cow<'_, str>> {
+pub(crate) fn canonical_path(path: &str) -> Option<Cow<'_, str>> {
     if path == "/" {
         return Some(Cow::Borrowed(path));
     }
@@ -357,12 +435,61 @@ fn forward_request_header(name: &HeaderName) -> bool {
     )
 }
 
-fn sanitize_response(response: Response<Incoming>) -> Result<Response<ResponseBody>, StatusCode> {
-    let (mut parts, body) = response.into_parts();
-    if parts.status.is_informational() {
+fn valid_lfs_content_type(headers: &HeaderMap) -> bool {
+    let mut types = headers.get_all(header::CONTENT_TYPE).iter();
+    types.next().is_some_and(|value| {
+        value.to_str().is_ok_and(|value| {
+            let (media_type, parameter) = value.split_once(';').unwrap_or((value, ""));
+            media_type
+                .trim()
+                .eq_ignore_ascii_case("application/vnd.git-lfs+json")
+                && (parameter.trim().is_empty()
+                    || parameter.trim().eq_ignore_ascii_case("charset=utf-8"))
+        })
+    }) && types.next().is_none()
+}
+
+fn identity_encoded(headers: &HeaderMap) -> bool {
+    let mut encodings = headers.get_all(header::CONTENT_ENCODING).iter();
+    encodings
+        .next()
+        .is_none_or(|encoding| encoding.as_bytes().eq_ignore_ascii_case(b"identity"))
+        && encodings.next().is_none()
+}
+
+async fn sanitize_lfs_response(
+    response: Response<Incoming>,
+) -> Result<Response<ResponseBody>, StatusCode> {
+    if !identity_encoded(response.headers()) {
         return Err(StatusCode::BAD_GATEWAY);
     }
-    strip_connection_headers(&mut parts.headers).ok_or(StatusCode::BAD_GATEWAY)?;
+    let (mut parts, body) = response.into_parts();
+    sanitize_response_headers(parts.status, &mut parts.headers)?;
+    let body = Limited::new(body, BATCH_RESPONSE_BYTES)
+        .collect()
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?
+        .to_bytes();
+    let body = sanitize_batch_response(&body)?;
+    parts.headers.remove(header::CONTENT_LENGTH);
+    parts.headers.remove(header::CONTENT_ENCODING);
+    parts.headers.insert(header::CONTENT_TYPE, LFS_MEDIA_TYPE);
+    Ok(Response::from_parts(
+        parts,
+        Full::new(body)
+            .map_err(|never: Infallible| match never {})
+            .boxed_unsync(),
+    ))
+}
+
+fn sanitize_response_headers(
+    status: StatusCode,
+    headers: &mut HeaderMap,
+) -> Result<(), StatusCode> {
+    if status.is_informational() {
+        return Err(StatusCode::BAD_GATEWAY);
+    }
+    strip_connection_headers(headers).ok_or(StatusCode::BAD_GATEWAY)?;
     for name in [
         "authentication-info",
         "authorization",
@@ -371,8 +498,14 @@ fn sanitize_response(response: Response<Incoming>) -> Result<Response<ResponseBo
         "set-cookie2",
         "www-authenticate",
     ] {
-        parts.headers.remove(name);
+        headers.remove(name);
     }
+    Ok(())
+}
+
+fn sanitize_response(response: Response<Incoming>) -> Result<Response<ResponseBody>, StatusCode> {
+    let (mut parts, body) = response.into_parts();
+    sanitize_response_headers(parts.status, &mut parts.headers)?;
     if body.size_hint().lower() > RESPONSE_BYTES as u64 {
         return Err(StatusCode::BAD_GATEWAY);
     }
