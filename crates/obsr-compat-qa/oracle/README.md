@@ -35,18 +35,27 @@ and the public names and emails from the kind realm. The disposable MariaDB uses
 background job while the project is being deleted.
 
 The web process reads uncached state and runs configuration writes and project
-log inserts inline. This keeps visibility changes and teardown ordered with
-the HTTP requests. The backend exposes the development signer's global
-public key. `home:alice` has a signing key so restoring key enforcement
-after P2 does not introduce extra key revisions in P1 subprojects.
+log inserts inline. Clock and delayed jobs run outside the web process and can
+still insert logs concurrently. The project destroy transaction locks the
+project row before cleaning up associations so a late insert cannot recreate a
+log between cleanup and project deletion. The backend exposes the development
+signer's global public key. `home:alice` has a signing key so restoring key
+enforcement after P2 does not introduce extra key revisions in P1 subprojects.
 
 From the repository root:
 
 ```sh
 crates/obsr-compat-qa/oracle/up.sh
 # Run the compatibility harness against --target upstream.
+bash crates/obsr-compat-qa/oracle/check-project-delete.sh
 crates/obsr-compat-qa/oracle/down.sh
 ```
+
+The deletion check requires a running disposable oracle. It pauses a temporary
+project's DELETE before and after log cleanup, and verifies that an insert from
+a second database connection waits for the project lock and then fails the
+foreign key check. DELETE must return HTTP 200 and the deleted project must no
+longer be accessible. The check removes its triggers and fixtures on exit.
 
 Run `down.sh` even if startup fails. It removes the Compose project and
 its volumes. Service logging is disabled, the Rails log directory and the

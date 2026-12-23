@@ -141,6 +141,9 @@ async fn serve(
     if !endpoint.authorized(req.headers()) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    if let Some(case) = resource.strip_prefix("phase-status/") {
+        return phase_status_response(case, endpoint.bearer);
+    }
     let xml = |body: &str| {
         (
             [
@@ -238,6 +241,78 @@ async fn serve(
         }
         _ => StatusCode::NOT_FOUND.into_response(),
     }
+}
+
+const PHASE_SECRET: &str = "phase_secret_sentinel";
+
+fn phase_status_response(case: &str, fail: bool) -> Response {
+    if !fail {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    let (media_type, body) = match case {
+        "xml" => (
+            "application/xml",
+            format!(
+                r#"<status code="abcdefghijklmnopqrstuvwxyz0123456789_abcdefghijk"><summary>{PHASE_SECRET}</summary></status>"#
+            ),
+        ),
+        "html" => (
+            "text/html",
+            format!(
+                "<!DOCTYPE html><html><h1>ActiveRecord::InvalidForeignKey in SourceController</h1><pre>DELETE FROM {PHASE_SECRET}</pre></html>"
+            ),
+        ),
+        "deadlock" => (
+            "text/plain",
+            format!("ActiveRecord::Deadlocked: DELETE FROM {PHASE_SECRET}"),
+        ),
+        "lock-timeout" => (
+            "text/plain",
+            format!("(ActiveRecord::LockWaitTimeout) DELETE FROM {PHASE_SECRET}"),
+        ),
+        "nested" => (
+            "application/xml",
+            format!(r#"<error><status code="{PHASE_SECRET}"/></error>"#),
+        ),
+        "namespace" => (
+            "application/xml",
+            format!(r#"<status xmlns="urn:fixture" code="{PHASE_SECRET}"/>"#),
+        ),
+        "attribute-namespace" => (
+            "application/xml",
+            format!(r#"<status xmlns:err="urn:fixture" err:code="{PHASE_SECRET}"/>"#),
+        ),
+        "empty" => ("application/xml", r#"<status code=""/>"#.to_owned()),
+        "invalid" => (
+            "application/xml",
+            format!(r#"<status code="{PHASE_SECRET}!"/>"#),
+        ),
+        "long" => (
+            "application/xml",
+            format!(r#"<status code="{PHASE_SECRET}_abcdefghijklmnopqrstuvwxyza"/>"#),
+        ),
+        "bare-token" => (
+            "text/plain",
+            format!("{PHASE_SECRET}_abcdefghijklmnopqrstuvwxyz"),
+        ),
+        "unknown" => (
+            "text/plain",
+            format!(
+                "Unexpected ActiveRecord::InvalidForeignKeyExtra, NotActiveRecord::Deadlocked, and Other::ActiveRecord::LockWaitTimeout: {PHASE_SECRET}"
+            ),
+        ),
+        "malformed" => (
+            "application/xml",
+            format!(r#"<status code="{PHASE_SECRET}"></{PHASE_SECRET}>"#),
+        ),
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        [(header::CONTENT_TYPE, media_type)],
+        body,
+    )
+        .into_response()
 }
 
 fn cpio_body(resource: &str, candidate: bool) -> Vec<u8> {
@@ -964,6 +1039,216 @@ async fn diff_runs_and_cleans_up_the_right_side_after_left_setup_failure() -> Re
     assert!(output.contains("left target execution"), "{output}");
     assert_eq!(bearer.teardowns.load(Ordering::Relaxed), 1);
     assert_eq!(basic.teardowns.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
+const PHASE_STATUS_SUITE: &str = r#"
+id = "smoke/example"
+description = "Exercise setup and teardown status handling"
+
+[[steps]]
+kind = "http"
+name = "revision"
+identity = "member"
+request = { method = "GET", path = "/revision" }
+expect = { status = 200 }
+body = { kind = "ignore" }
+"#;
+
+fn assert_phase_status_report(root: &Path, output: &Output, details: &[&[&str]]) -> Result<()> {
+    let markdown = fs::read_to_string(root.join("report/report.md"))?;
+    let json = fs::read_to_string(root.join("report/report.json"))?;
+    let stdout = std::str::from_utf8(&output.stdout)?;
+    let stderr = std::str::from_utf8(&output.stderr)?;
+    for (source, text) in [
+        ("stdout", stdout),
+        ("stderr", stderr),
+        ("report.md", markdown.as_str()),
+        ("report.json", json.as_str()),
+    ] {
+        assert!(!text.contains(PHASE_SECRET), "leaked response in {source}");
+        assert_no_credentials(text.as_bytes());
+    }
+    let report: Value = serde_json::from_str(&json)?;
+    let steps = report["steps"].as_array().context("missing report steps")?;
+    assert_eq!(steps.len(), details.len(), "{report}");
+    for (step, expected) in steps.iter().zip(details) {
+        assert_eq!(step["status"], "error");
+        assert_eq!(step["details"], json!(expected));
+        for detail in *expected {
+            for text in [stdout, markdown.as_str()] {
+                assert!(text.lines().any(|line| line.trim() == *detail), "{text}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn setup_and_teardown_failures_report_only_safe_diagnostics() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let basic = spawn(&Endpoint::new(false)).await?;
+    let bearer = spawn(&Endpoint::new(true)).await?;
+    make_config(root, &basic, &bearer)?;
+    let scenario = root.join("scenarios/smoke/example.toml");
+    let mut suite = PHASE_STATUS_SUITE.to_owned();
+    let mut teardown = Vec::new();
+    for (case, suffix) in [
+        ("xml", " (abcdefghijklmnopqrstuvwxyz0123456789_abcdefghijk)"),
+        ("html", " (ActiveRecord::InvalidForeignKey)"),
+        ("deadlock", " (ActiveRecord::Deadlocked)"),
+        ("lock-timeout", " (ActiveRecord::LockWaitTimeout)"),
+        ("nested", ""),
+        ("namespace", ""),
+        ("attribute-namespace", ""),
+        ("empty", ""),
+        ("invalid", ""),
+        ("long", ""),
+        ("bare-token", ""),
+        ("unknown", ""),
+        ("malformed", ""),
+    ] {
+        suite.push_str(&format!(
+            r#"
+[[teardown]]
+kind = "http"
+name = "{case}"
+identity = "member"
+request = {{ method = "DELETE", path = "/phase-status/{case}" }}
+expect = {{ status = 204 }}
+body = {{ kind = "ignore" }}
+"#
+        ));
+        teardown.push(format!("step {case}: setup/teardown got HTTP 500{suffix}"));
+    }
+    let teardown = format!("teardown: {}", teardown.join("; "));
+    fs::write(&scenario, &suite)?;
+    let record = |target, code| {
+        cli(
+            root,
+            &[
+                "record",
+                "--target",
+                target,
+                "--suite",
+                "smoke",
+                "--out",
+                "recordings",
+            ],
+            code,
+        )
+    };
+    assert_phase_status_report(root, &record("bearer", 2)?, &[&[&teardown]])?;
+    record("basic", 0)?;
+    let replay = cli(
+        root,
+        &[
+            "replay",
+            "--target",
+            "bearer",
+            "--suite",
+            "smoke",
+            "--recordings",
+            "recordings",
+        ],
+        2,
+    )?;
+    assert_phase_status_report(root, &replay, &[&[&teardown]])?;
+
+    suite.push_str(
+        r#"
+[[setup]]
+kind = "http"
+name = "create"
+identity = "member"
+request = { method = "PUT", path = "/phase-status/xml" }
+body = { kind = "ignore" }
+"#,
+    );
+    fs::write(&scenario, suite)?;
+    let diff = cli(
+        root,
+        &[
+            "diff", "--left", "basic", "--right", "bearer", "--suite", "smoke",
+        ],
+        2,
+    )?;
+    assert_phase_status_report(
+        root,
+        &diff,
+        &[
+            &[
+                "right target execution",
+                "step create: setup/teardown got HTTP 500 (abcdefghijklmnopqrstuvwxyz0123456789_abcdefghijk)",
+            ],
+            &["right target execution", &teardown],
+        ],
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn accepted_setup_and_teardown_statuses_do_not_report_diagnostics() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let bearer = spawn(&Endpoint::new(true)).await?;
+    make_config(root, &bearer, &bearer)?;
+    let phase_steps = r#"
+[[setup]]
+kind = "http"
+name = "existing-cleanup"
+identity = "member"
+request = { method = "DELETE", path = "/missing" }
+expect = { allow_not_found = true }
+body = { kind = "ignore" }
+
+[[setup]]
+kind = "http"
+name = "create"
+identity = "member"
+request = { method = "PUT", path = "/phase-status/xml" }
+expect = { status = 500 }
+body = { kind = "ignore" }
+
+[[teardown]]
+kind = "http"
+name = "delete"
+identity = "member"
+request = { method = "DELETE", path = "/phase-status/html" }
+expect = { status = 500 }
+body = { kind = "ignore" }
+"#;
+    fs::write(
+        root.join("scenarios/smoke/example.toml"),
+        format!("{PHASE_STATUS_SUITE}{phase_steps}"),
+    )?;
+    let output = cli(
+        root,
+        &[
+            "record",
+            "--target",
+            "bearer",
+            "--suite",
+            "smoke",
+            "--out",
+            "recordings",
+        ],
+        0,
+    )?;
+    let stdout = std::str::from_utf8(&output.stdout)?;
+    let stderr = std::str::from_utf8(&output.stderr)?;
+    let markdown = fs::read_to_string(root.join("report/report.md"))?;
+    let json = fs::read_to_string(root.join("report/report.json"))?;
+    for text in [stdout, stderr, markdown.as_str(), json.as_str()] {
+        for value in [
+            "setup/teardown got HTTP",
+            "abcdefghijklmnopqrstuvwxyz0123456789_abcdefghijk",
+            "ActiveRecord::InvalidForeignKey",
+            PHASE_SECRET,
+        ] {
+            assert!(!text.contains(value), "unexpected diagnostic: {text}");
+        }
+    }
     Ok(())
 }
 

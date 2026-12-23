@@ -754,14 +754,14 @@ async fn request(
         crate::poll::execute(target, step, &scenario.directory, variables, tokens).await?;
     if !matches!(phase, Phase::Measure) {
         let status = response.status;
-        ensure!(
-            (step.expect.allow_not_found && status == 404)
-                || step
-                    .expect
-                    .status
-                    .map_or((200..300).contains(&status), |expected| expected == status),
-            "setup/teardown got HTTP {status}"
-        );
+        let accepted = (step.expect.allow_not_found && status == 404)
+            || step
+                .expect
+                .status
+                .map_or((200..300).contains(&status), |expected| expected == status);
+        if !accepted {
+            return Err(setup_teardown_status_error(&response));
+        }
     }
     for (key, selector) in &step.capture {
         let body = response
@@ -772,6 +772,59 @@ async fn request(
         variables.insert(key.clone(), value);
     }
     Ok(response)
+}
+
+fn setup_teardown_status_error(response: &Response) -> anyhow::Error {
+    // Report protocol codes, never long opaque values from the response.
+    const MAX_STATUS_CODE_LEN: usize = 48;
+    let status = response.status;
+    if let Some(body) = response
+        .body
+        .as_deref()
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+    {
+        if let Ok(document) = roxmltree::Document::parse(body) {
+            let root = document.root_element();
+            let tag = root.tag_name();
+            if tag.name() == "status"
+                && tag.namespace().is_none()
+                && let Some(code) = root
+                    .attributes()
+                    .find(|attr| attr.name() == "code" && attr.namespace().is_none())
+                    .map(|attr| attr.value())
+                && !code.is_empty()
+                && code.len() <= MAX_STATUS_CODE_LEN
+                && code
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            {
+                return anyhow::anyhow!("setup/teardown got HTTP {status} ({code})");
+            }
+        }
+        if let Some(exception) = [
+            "ActiveRecord::InvalidForeignKey",
+            "ActiveRecord::Deadlocked",
+            "ActiveRecord::LockWaitTimeout",
+        ]
+        .into_iter()
+        .find(|name| has_exception_name(body, name))
+        {
+            return anyhow::anyhow!("setup/teardown got HTTP {status} ({exception})");
+        }
+    }
+    anyhow::anyhow!("setup/teardown got HTTP {status}")
+}
+
+fn has_exception_name(body: &str, name: &str) -> bool {
+    let identifier_char = |c: char| c.is_alphanumeric() || c == '_';
+    body.match_indices(name).any(|(index, matched)| {
+        let before = &body[..index];
+        let after = &body[index + matched.len()..];
+        !before.ends_with(identifier_char)
+            && !before.ends_with("::")
+            && !after.starts_with(identifier_char)
+            && !after.starts_with("::")
+    })
 }
 
 #[cfg(test)]
