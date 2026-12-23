@@ -24,6 +24,7 @@ const TOKEN: &str = "mock-access-token";
 const ADMIN_TOKEN: &str = "mock-admin-token";
 const RPM: &str = "mock-1.0-1.x86_64.rpm";
 const SECOND_RPM: &str = "another-1.0-1.noarch.rpm";
+const MISSING_RPM_PATH: &str = "/mirror/missing.rpm";
 const SEED_PROJECT: &str = "quickstart-test:repo";
 const SEED_DOWNLOAD_URL: &str = "https://download.example.test/packages";
 const CLI_TIMEOUT: Duration = Duration::from_secs(10);
@@ -33,6 +34,7 @@ enum Mode {
     Success,
     FailUpload,
     Unresolvable,
+    MissingRpmAfterRedirect,
     SeedArchive,
     SeedFallback,
 }
@@ -50,6 +52,9 @@ struct Server {
 
 async fn respond(State(server): State<Server>, request: Request) -> Response {
     let path = request.uri().path();
+    if matches!(server.mode, Mode::MissingRpmAfterRedirect) && path == MISSING_RPM_PATH {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let rpm = if path.strip_prefix("/x86_64/") == Some(RPM) {
         Some("abc")
     } else if path.strip_prefix("/noarch/") == Some(SECOND_RPM) {
@@ -59,6 +64,14 @@ async fn respond(State(server): State<Server>, request: Request) -> Response {
     };
     if let Some(contents) = rpm {
         server.downloads.fetch_add(1, Ordering::SeqCst);
+        if matches!(server.mode, Mode::MissingRpmAfterRedirect) {
+            return (
+                StatusCode::FOUND,
+                [(header::LOCATION, MISSING_RPM_PATH)],
+                "",
+            )
+                .into_response();
+        }
         return if server.corrupt_download.load(Ordering::SeqCst) {
             "corrupt"
         } else {
@@ -687,6 +700,26 @@ async fn unresolvable_build_fails_with_last_result() -> Result<()> {
     for id in ["build.log", "build.binaries", "publish.wait"] {
         assert_eq!(status(&report, id), "skipped", "unexpected step: {id}");
     }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missing_rpm_after_redirect_reports_final_url_and_leaves_cache_empty() -> Result<()> {
+    let server = server(Mode::MissingRpmAfterRedirect).await?;
+    let fixture = Fixture::new()?;
+    fs::remove_file(fixture.cache.join(RPM))?;
+
+    assert_exit(&fixture.run(&server, false)?, 1);
+    let report = fixture.report()?;
+    let upload = step(&report, "base.upload");
+    assert_eq!(upload["status"], "fail", "unexpected step: {upload}");
+    let detail = upload["detail"].as_str().context("base.upload detail")?;
+    let final_url = format!("{}{MISSING_RPM_PATH}", server.origin);
+    assert!(
+        detail.contains(&final_url),
+        "expected final URL {final_url} in base.upload failure: {detail}"
+    );
+    assert_eq!(fs::read_dir(&fixture.cache)?.count(), 0);
     Ok(())
 }
 

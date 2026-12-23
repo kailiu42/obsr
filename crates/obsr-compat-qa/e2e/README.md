@@ -393,9 +393,13 @@ Exit codes are
 harness errors. An `xfail` is not evidence of a working build or installation.
 
 Only RPMs verified against the lock and signing keys are cached. Invalid entries
-are discarded and fetched again. To use a local mirror, set
+are discarded and fetched again. The default download source is the
+[openSUSE Leap 16.0 OSS CDN](https://downloadcontentcdn.opensuse.org/distribution/leap/16.0/repo/oss/).
+To use a local mirror, set
 `OBSR_E2E_BASE_REPOSITORY` to its Leap OSS root URL ending in `/`.
-On a missing locked RPM, run `bash crates/obsr-compat-qa/e2e/scripts/refresh-base-lock.sh`
-and review the resulting package and checksum changes before committing. Use
+On HTTP 404, the error reports the final URL. Check whether the locked RPM is
+still available on the CDN. Only if it has been removed there, run
+`bash crates/obsr-compat-qa/e2e/scripts/refresh-base-lock.sh` and review the
+resulting package and checksum changes before committing. Use
 `cargo test --locked -p obsr-compat-qa --test e2e_mock` for the offline CLI
 scenarios; they do not start kind or install packages.
