@@ -529,6 +529,7 @@ async fn commit(
                     outcome: BuildOutcome::Succeeded,
                     files,
                     telemetry: None,
+                    resolution: None,
                 })?))?,
         )
         .await?;

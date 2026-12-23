@@ -1,18 +1,30 @@
 use std::{error::Error, fmt};
 
-use obsr_model::types::{EffectivePolicy, FailureClass, ResourceGrant, ResourceVector};
+use obsr_model::types::{EffectivePolicy, FailureClass, ResourceGrant, ResourceVector, RetryState};
 
-use crate::{SizingParams, bounds};
+use crate::{
+    SizingParams, bounds,
+    jobs::{self, MILLICORES_PER_CORE},
+};
 
-/// Retry budget consumed by earlier attempts of the same job.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct RetryState {
-    /// Resource retries already taken (not including a race retry).
-    pub resource_retries: u8,
-    /// Whether a weak memory or disk classification already caused a retry.
-    pub weak_used: bool,
-    /// Whether a suspected race already caused a retry.
-    pub race_used: bool,
+/// Resource dimensions that retry decisions are allowed to change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetryDimensions {
+    /// Allow a memory quota increase.
+    pub memory: bool,
+    /// Allow a disk quota increase.
+    pub disk: bool,
+    /// Allow a lower job count and CPU limit.
+    pub jobs: bool,
+}
+
+impl RetryDimensions {
+    /// Allow adjustment of all resource dimensions.
+    pub const ALL: Self = Self {
+        memory: true,
+        disk: true,
+        jobs: true,
+    };
 }
 
 /// Inputs to quota escalation for an already classified failed attempt.
@@ -26,6 +38,8 @@ pub struct RetryInput<'a> {
     pub policy: &'a EffectivePolicy,
     /// Largest eligible worker's capacity, or a target worker's cap.
     pub worker_capacity: ResourceVector,
+    /// Adaptive dimensions; disabled dimensions retain their previous bounds.
+    pub dimensions: RetryDimensions,
     /// Prior retries of this job across attempts.
     pub state: RetryState,
     /// One-based number of the failed attempt.
@@ -57,20 +71,20 @@ pub enum RetryStop {
     WeakRetryUsed,
     /// A retry based on suspected race was already attempted.
     RaceRetryUsed,
-    /// The same job already failed with one build thread.
+    /// Parallelism is fixed or the same job already failed with one build thread.
     CannotReduceJobs,
-    /// Even a one-thread build was short of memory at the ceiling.
+    /// Neither memory nor parallelism can be adjusted after memory exhaustion.
     MemoryCeiling {
         /// Memory granted to the failing build, in bytes.
         previous_bytes: u64,
-        /// Maximum grant under current policy and worker capacity, in bytes.
+        /// Maximum grant allowed for the retry, in bytes.
         limit_bytes: u64,
     },
     /// The failed build cannot be retried with more disk.
     DiskCeiling {
         /// Disk granted to the failing build, in bytes.
         previous_bytes: u64,
-        /// Maximum grant under current policy and worker capacity, in bytes.
+        /// Maximum grant allowed for the retry, in bytes.
         limit_bytes: u64,
     },
     /// The current limits cannot host a build.
@@ -85,7 +99,7 @@ impl fmt::Display for RetryStop {
             Self::ResourceRetryLimit => f.write_str("resource retry limit reached"),
             Self::WeakRetryUsed => f.write_str("weak-evidence retry already used"),
             Self::RaceRetryUsed => f.write_str("parallelism retry already used"),
-            Self::CannotReduceJobs => f.write_str("cannot reduce parallelism below one job"),
+            Self::CannotReduceJobs => f.write_str("cannot reduce parallelism"),
             Self::MemoryCeiling {
                 previous_bytes,
                 limit_bytes,
@@ -110,8 +124,10 @@ impl Error for RetryStop {}
 /// Calculates the next grant without changing attempt state or evaluating failure evidence.
 ///
 /// Each successful decision either increases the dimension that failed or strictly lowers
-/// parallelism. Memory and disk grow at most to the effective cap; if a build exhausted
-/// memory at the cap, retry with half the parallelism. Disk exhaustion at the cap is final.
+/// parallelism. Memory and disk grow at most to the effective cap; exhaustion at the
+/// cap or in a fixed dimension is final unless fewer jobs can address memory exhaustion.
+/// Disabled dimensions are retained even if their hard limits change; the caller must
+/// apply current hard limits at dispatch.
 ///
 /// # Errors
 ///
@@ -122,6 +138,7 @@ pub fn retry(input: RetryInput<'_>, params: &SizingParams) -> Result<RetryGrant,
         failure,
         policy,
         worker_capacity,
+        dimensions,
         mut state,
         attempt,
         max_attempts,
@@ -149,44 +166,61 @@ pub fn retry(input: RetryInput<'_>, params: &SizingParams) -> Result<RetryGrant,
 
     let cap = bounds::limits(policy, worker_capacity);
     let cpu_limit = previous.cpu_limit_millis.min(cap.cpu_millis);
-    let mut jobs = previous
-        .jobs
-        .min(policy.max_jobs.unwrap_or(u32::MAX))
-        .min(u32::try_from((cpu_limit / 1000).max(1)).unwrap_or(u32::MAX));
-    if jobs == 0 || cpu_limit == 0 || cap.memory_bytes == 0 || cap.disk_bytes == 0 {
+    let job_ceiling = jobs::jobs_cap(cpu_limit, &[policy.max_jobs]);
+    if previous.jobs == 0 || job_ceiling == 0 || cap.memory_bytes == 0 || cap.disk_bytes == 0 {
         return Err(RetryStop::NoCapacity);
     }
-    let mut memory = previous.charged.memory_bytes.min(cap.memory_bytes);
-    let mut disk = previous.charged.disk_bytes.min(cap.disk_bytes);
+    let mut jobs = previous.jobs;
+    let mut charged = previous.charged;
+    if dimensions.jobs {
+        jobs = jobs.min(job_ceiling);
+    }
+    if dimensions.memory {
+        charged.memory_bytes = charged.memory_bytes.min(cap.memory_bytes);
+    }
+    if dimensions.disk {
+        charged.disk_bytes = charged.disk_bytes.min(cap.disk_bytes);
+    }
+    let reduce_jobs = || {
+        if dimensions.jobs {
+            lower_jobs(previous.jobs, job_ceiling)
+        } else {
+            None
+        }
+    };
     match failure {
         FailureClass::MemoryStrong | FailureClass::MemoryWeak => {
-            if previous.charged.memory_bytes < cap.memory_bytes {
+            if dimensions.memory && previous.charged.memory_bytes < cap.memory_bytes {
                 let percent = if weak {
                     params.weak_memory_retry_percent
                 } else {
                     params.strong_memory_retry_percent
                 };
-                memory = grow(memory, percent, cap.memory_bytes);
-            } else if let Some(lower) = lower_jobs(previous.jobs, jobs) {
+                charged.memory_bytes = grow(charged.memory_bytes, percent, cap.memory_bytes);
+            } else if let Some(lower) = reduce_jobs() {
                 jobs = lower;
             } else {
                 return Err(RetryStop::MemoryCeiling {
                     previous_bytes: previous.charged.memory_bytes,
-                    limit_bytes: cap.memory_bytes,
+                    limit_bytes: previous.charged.memory_bytes.min(cap.memory_bytes),
                 });
             }
         }
         FailureClass::DiskStrong | FailureClass::DiskWeak => {
-            if previous.charged.disk_bytes >= cap.disk_bytes {
+            if !dimensions.disk || previous.charged.disk_bytes >= cap.disk_bytes {
                 return Err(RetryStop::DiskCeiling {
                     previous_bytes: previous.charged.disk_bytes,
-                    limit_bytes: cap.disk_bytes,
+                    limit_bytes: previous.charged.disk_bytes.min(cap.disk_bytes),
                 });
             }
-            disk = grow(disk, params.disk_retry_percent, cap.disk_bytes);
+            charged.disk_bytes = grow(
+                charged.disk_bytes,
+                params.disk_retry_percent,
+                cap.disk_bytes,
+            );
         }
         FailureClass::SuspectedRace => {
-            jobs = lower_jobs(previous.jobs, jobs).ok_or(RetryStop::CannotReduceJobs)?;
+            jobs = reduce_jobs().ok_or(RetryStop::CannotReduceJobs)?;
         }
         FailureClass::Other => return Err(RetryStop::NotResourceFailure),
     }
@@ -197,16 +231,18 @@ pub fn retry(input: RetryInput<'_>, params: &SizingParams) -> Result<RetryGrant,
         state.weak_used |= weak;
     }
 
-    let cpu_limit_millis = cpu_limit.min(u64::from(jobs) * 1000);
+    let cpu_limit_millis = if dimensions.jobs {
+        let cpu_limit = cpu_limit.min(u64::from(jobs) * MILLICORES_PER_CORE);
+        charged.cpu_millis = charged.cpu_millis.min(cpu_limit);
+        cpu_limit
+    } else {
+        previous.cpu_limit_millis
+    };
     Ok(RetryGrant {
         grant: ResourceGrant {
             jobs,
             cpu_limit_millis,
-            charged: ResourceVector {
-                cpu_millis: previous.charged.cpu_millis.min(cpu_limit_millis),
-                memory_bytes: memory,
-                disk_bytes: disk,
-            },
+            charged,
         },
         state,
     })

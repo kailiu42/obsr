@@ -70,7 +70,7 @@ impl Fixture {
         self.start_replica(db, settings, None).await
     }
 
-    async fn start_replica(
+    pub async fn start_replica(
         &self,
         db: Db,
         settings: DispatcherSettings,

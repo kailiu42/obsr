@@ -1,4 +1,4 @@
-//! Static accounting and shadow quotes for the existing slot-based dispatcher.
+//! Pool rollout, dispatch quotes, and snapshots used by failure recovery.
 
 use std::{
     collections::BTreeMap,
@@ -7,25 +7,33 @@ use std::{
 };
 
 use anyhow::Context;
-use obsr_config::components::SizingSettings;
+use obsr_config::components::{SizingDimension, SizingSettings};
 use obsr_db::build::{
     BuildError,
     jobs::{PgBuildJobs, PricedCandidate},
-    profiles,
+    profiles, sizing_pools,
     workers::WorkerHello,
 };
 use obsr_model::types::{
-    ExecutionClass, GrantRecord, ResourceGrant, ResourceProfile, ResourceVector, SizingMode,
+    EffectivePolicy, ExecutionClass, GrantRecord, ResourceGrant, ResourceProfile, ResourceVector,
+    SizingMode,
 };
-use obsr_sizing::{ClusterLoad, ColdStart, MODEL_VERSION, PriceInput, SizingParams, price};
+use obsr_sizing::{
+    ClusterLoad, ColdStart, MODEL_VERSION, PriceInput, PricedGrant, RetryDimensions, SizingParams,
+    price,
+};
 use serde_json::{Value, json};
-use tokio::time::{self, Instant, MissedTickBehavior};
+use tokio::{
+    sync::Mutex,
+    time::{self, Instant, MissedTickBehavior},
+};
 
-use crate::{Gateway, maintenance, matching};
+use crate::{Gateway, maintenance, matching, wakeup::Hint};
 
 const LOAD_INTERVAL: Duration = Duration::from_secs(10);
 const LOAD_MAX_AGE: Duration = Duration::from_secs(20);
 const MEDIANS_INTERVAL: Duration = Duration::from_secs(300);
+const POOL_STATE_MAX_AGE: Duration = Duration::from_secs(30);
 
 type RecipeMedians = BTreeMap<String, ResourceProfile>;
 
@@ -45,26 +53,57 @@ pub(crate) struct Snapshot {
 struct Cache {
     load: Option<(Instant, Load)>,
     medians: Option<Arc<RecipeMedians>>,
+    workers: Option<(Instant, Arc<[WorkerHello]>)>,
+    pools: Option<(Instant, BTreeMap<String, bool>)>,
 }
 
 pub(crate) struct Sizing {
     pub(crate) params: SizingParams,
     cache: RwLock<Cache>,
+    pool_refresh: Mutex<()>,
 }
 
 impl Sizing {
     pub(crate) fn new(settings: &mut SizingSettings) -> anyhow::Result<Self> {
         let params = serde_json::from_value(Value::Object(std::mem::take(&mut settings.params)))
             .context("invalid dispatcher.sizing.params")?;
-        for (pool, settings) in &settings.pools {
-            if settings.mode == SizingMode::Enforce {
-                tracing::warn!(%pool, "sizing enforcement is not enabled; using shadow");
-            }
-        }
         Ok(Self {
             params,
             cache: RwLock::default(),
+            pool_refresh: Mutex::default(),
         })
+    }
+
+    pub(crate) fn mode(&self, settings: &SizingSettings, pool: &str, revision: u32) -> SizingMode {
+        match settings.mode_for_pool(pool) {
+            SizingMode::Enforce
+                if revision >= 2
+                    && enforcement_enabled(settings, pool)
+                    && self
+                        .cache
+                        .read()
+                        .expect("sizing cache poisoned")
+                        .pools
+                        .as_ref()
+                        .is_some_and(|(at, pools)| {
+                            at.elapsed() <= POOL_STATE_MAX_AGE && pools.get(pool) == Some(&false)
+                        }) =>
+            {
+                SizingMode::Enforce
+            }
+            SizingMode::Enforce => SizingMode::Shadow,
+            mode => mode,
+        }
+    }
+
+    pub(crate) fn online_workers(&self) -> Option<Arc<[WorkerHello]>> {
+        self.cache
+            .read()
+            .expect("sizing cache poisoned")
+            .workers
+            .as_ref()
+            .filter(|(at, _)| at.elapsed() <= LOAD_MAX_AGE)
+            .map(|(_, workers)| Arc::clone(workers))
     }
 
     pub(crate) fn snapshot(&self, mode: SizingMode) -> Snapshot {
@@ -86,6 +125,7 @@ impl Sizing {
         candidate: &PricedCandidate,
         worker: &WorkerHello,
         mode: SizingMode,
+        dimensions: RetryDimensions,
         snapshot: &Snapshot,
     ) -> GrantRecord {
         let actual = static_grant(&self.params, worker, candidate.recipe_max_jobs);
@@ -104,7 +144,8 @@ impl Sizing {
             return record;
         }
 
-        let worker_capacity = worker.effective_capacity().unwrap_or(actual.charged);
+        let advertised = worker.effective_capacity();
+        let worker_capacity = advertised.unwrap_or(actual.charged);
         let tail = candidate.tail_seconds.unwrap_or(0);
         let load = snapshot.load.unwrap_or(Load {
             cluster: ClusterLoad {
@@ -129,46 +170,129 @@ impl Sizing {
             maxjobs = Some(maxjobs.map_or(median_cap, |value| value.min(median_cap)));
         }
         let max_tail = load.max_tail.max(tail);
-        let proposed = price(
-            PriceInput {
-                job_id: candidate.id.get(),
-                profile: candidate.profile.as_ref(),
-                cold_start: ColdStart {
-                    same_package: candidate.sibling_profile.as_ref(),
-                    readable_source: None,
-                    recipe_median,
-                },
-                versrel: Some(&candidate.versrel),
-                load: load.cluster,
-                worker_capacity,
-                policy: &candidate.policy,
-                maxjobs,
-                tail_seconds: tail,
-                max_tail_seconds: max_tail,
-                critical: tail > 0 && tail == max_tail,
-                resource_floor: candidate.resource_floor.unwrap_or_default(),
-                retry_jobs_cap: None,
+        let input = PriceInput {
+            job_id: candidate.id.get(),
+            profile: candidate.profile.as_ref(),
+            cold_start: ColdStart {
+                same_package: candidate.sibling_profile.as_ref(),
+                readable_source: None,
+                recipe_median,
             },
-            &self.params,
-        );
-        if proposed.is_dispatchable() {
-            let mut decision = proposed.decision;
-            decision.inputs["prediction"] = json!({
-                "memory_bytes": proposed.prediction.memory_bytes,
-                "disk_bytes": proposed.prediction.disk_bytes,
-                "duration_ms": proposed.prediction.duration_ms,
+            versrel: Some(&candidate.versrel),
+            load: load.cluster,
+            worker_capacity,
+            policy: &candidate.policy,
+            maxjobs,
+            tail_seconds: tail,
+            max_tail_seconds: max_tail,
+            critical: tail > 0 && tail == max_tail,
+            resource_floor: candidate.resource_floor.unwrap_or_default(),
+            retry_jobs_cap: candidate.retry_jobs_cap,
+            fixed_jobs: None,
+        };
+        let fallback = advertised
+            .filter(|_| mode == SizingMode::Enforce)
+            .and_then(|capacity| {
+                bounded_static(
+                    actual,
+                    capacity,
+                    &candidate.policy,
+                    candidate.retry_jobs_cap,
+                )
             });
-            record.shadow = Some(proposed.grant);
-            record.decision = Some(decision);
+        let partial = fallback
+            .filter(|_| !(dimensions.memory && dimensions.disk && dimensions.jobs))
+            .map(|fallback| {
+                price(
+                    PriceInput {
+                        fixed_jobs: (!dimensions.jobs).then_some(fallback.jobs),
+                        maxjobs: if dimensions.jobs {
+                            input.maxjobs
+                        } else {
+                            candidate.recipe_max_jobs
+                        },
+                        worker_capacity: ResourceVector {
+                            memory_bytes: if dimensions.memory {
+                                worker_capacity.memory_bytes
+                            } else {
+                                fallback.charged.memory_bytes
+                            },
+                            disk_bytes: if dimensions.disk {
+                                worker_capacity.disk_bytes
+                            } else {
+                                fallback.charged.disk_bytes
+                            },
+                            ..worker_capacity
+                        },
+                        ..input.clone()
+                    },
+                    &self.params,
+                )
+            });
+        let proposed = price(input, &self.params);
+        if let Some(fallback) = fallback {
+            let applied = match partial {
+                None => proposed,
+                Some(partial) => {
+                    record.shadow = proposed.is_dispatchable().then_some(proposed.grant);
+                    partial
+                }
+            };
+            if applied.is_dispatchable() {
+                record.actual = applied.grant;
+                if !dimensions.memory {
+                    record.actual.charged.memory_bytes = fallback.charged.memory_bytes;
+                }
+                if !dimensions.disk {
+                    record.actual.charged.disk_bytes = fallback.charged.disk_bytes;
+                }
+                if !dimensions.jobs {
+                    record.actual.charged.cpu_millis = fallback
+                        .charged
+                        .cpu_millis
+                        .min(record.actual.cpu_limit_millis);
+                }
+                record.decision = Some(decision(applied));
+            } else {
+                record.actual = fallback;
+            }
+        } else {
+            record.mode = SizingMode::Shadow;
+            if proposed.is_dispatchable() {
+                record.shadow = Some(proposed.grant);
+                record.decision = Some(decision(proposed));
+            }
         }
         record
     }
 }
 
-pub(crate) fn mode(settings: &SizingSettings, pool: &str) -> SizingMode {
-    match settings.mode_for_pool(pool) {
-        SizingMode::Off => SizingMode::Off,
-        SizingMode::Shadow | SizingMode::Enforce => SizingMode::Shadow,
+fn decision(mut priced: PricedGrant) -> obsr_model::types::SizingDecision {
+    priced.decision.inputs["prediction"] = json!({
+        "jobs": priced.grant.jobs,
+        "memory_bytes": priced.prediction.memory_bytes,
+        "disk_bytes": priced.prediction.disk_bytes,
+        "duration_ms": priced.prediction.duration_ms,
+    });
+    priced.decision
+}
+
+pub(crate) fn enforcement_enabled(settings: &SizingSettings, pool: &str) -> bool {
+    settings
+        .pools
+        .get(pool)
+        .is_some_and(|config| config.mode == SizingMode::Enforce && !config.enforce.is_empty())
+}
+
+pub(crate) fn dimensions(settings: &SizingSettings, pool: &str) -> RetryDimensions {
+    let dimensions = settings
+        .pools
+        .get(pool)
+        .map_or(&[][..], |p| p.enforce.as_slice());
+    RetryDimensions {
+        memory: dimensions.contains(&SizingDimension::Memory),
+        disk: dimensions.contains(&SizingDimension::Disk),
+        jobs: dimensions.contains(&SizingDimension::Jobs),
     }
 }
 
@@ -227,15 +351,101 @@ fn static_grant(
     }
 }
 
+fn bounded_static(
+    static_grant: ResourceGrant,
+    capacity: ResourceVector,
+    policy: &EffectivePolicy,
+    retry_jobs_cap: Option<u32>,
+) -> Option<ResourceGrant> {
+    let cpu_ceiling = capacity.cpu_millis.min(policy.cap_cpu.unwrap_or(u64::MAX));
+    let jobs = static_grant
+        .jobs
+        .min(policy.max_jobs.unwrap_or(u32::MAX))
+        .min(retry_jobs_cap.unwrap_or(u32::MAX))
+        .min(u32::try_from((cpu_ceiling / 1_000).max(1)).unwrap_or(u32::MAX));
+    let cpu_limit_millis = cpu_ceiling.min(u64::from(jobs) * 1_000);
+    let charged = ResourceVector {
+        cpu_millis: static_grant.charged.cpu_millis.min(cpu_limit_millis),
+        memory_bytes: static_grant
+            .charged
+            .memory_bytes
+            .min(capacity.memory_bytes)
+            .min(policy.cap_memory.unwrap_or(u64::MAX)),
+        disk_bytes: static_grant
+            .charged
+            .disk_bytes
+            .min(capacity.disk_bytes)
+            .min(policy.cap_disk.unwrap_or(u64::MAX)),
+    };
+    (charged.cpu_millis > 0 && charged.memory_bytes > 0 && charged.disk_bytes > 0).then_some(
+        ResourceGrant {
+            jobs,
+            cpu_limit_millis,
+            charged,
+        },
+    )
+}
+
+pub(crate) async fn refresh_pools(g: &Gateway) -> Result<(), BuildError> {
+    if !g
+        .0
+        .settings
+        .sizing
+        .pools
+        .keys()
+        .any(|pool| enforcement_enabled(&g.0.settings.sizing, pool))
+    {
+        return Ok(());
+    }
+    let _refresh = g.0.sizing.pool_refresh.lock().await;
+    let mut conn = g.0.db.pool().acquire().await?;
+    let pools = sizing_pools::load(&mut conn).await?;
+    let current =
+        g.0.settings
+            .sizing
+            .pools
+            .keys()
+            .filter(|pool| enforcement_enabled(&g.0.settings.sizing, pool))
+            .filter_map(|pool| {
+                let index = pools.binary_search_by(|state| state.pool.cmp(pool)).ok();
+                let suspended = index.is_some_and(|i| pools[i].suspended_at.is_some());
+                metrics::gauge!("obsr_dispatcher_sizing_pool_suspended", "pool" => pool.clone())
+                    .set(if suspended { 1.0 } else { 0.0 });
+                index.map(|_| (pool.clone(), suspended))
+            })
+            .collect();
+    let mut cache = g.0.sizing.cache.write().expect("sizing cache poisoned");
+    let changed = cache
+        .pools
+        .as_ref()
+        .is_none_or(|(at, previous)| at.elapsed() > POOL_STATE_MAX_AGE || previous != &current);
+    cache.pools = Some((Instant::now(), current));
+    drop(cache);
+    if changed {
+        g.0.registry.publish(Hint::Resync);
+    }
+    Ok(())
+}
+
 pub(crate) async fn refresh(g: Gateway) {
     let mut load = time::interval(LOAD_INTERVAL);
     load.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut pools = time::interval(LOAD_INTERVAL);
+    pools.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut medians = time::interval(MEDIANS_INTERVAL);
     medians.set_missed_tick_behavior(MissedTickBehavior::Skip);
     // A slow full-profile scan must not hold up the cheap load snapshots.
     tokio::select! {
         biased;
         () = g.0.shutdown.cancelled() => {}
+        () = async {
+            loop {
+                pools.tick().await;
+                if let Err(error) = refresh_pools(&g).await {
+                    tracing::warn!(%error, "could not refresh sizing pool state");
+                }
+            }
+        } => {}
         () = async {
             loop {
                 load.tick().await;
@@ -265,7 +475,13 @@ async fn read_medians(g: &Gateway) -> Result<RecipeMedians, BuildError> {
 }
 
 async fn refresh_load(g: &Gateway) -> Result<(), BuildError> {
-    let Some(workers) = maintenance::online_workers(g).await? else {
+    let workers = maintenance::online_workers(g).await?;
+    g.0.sizing
+        .cache
+        .write()
+        .expect("sizing cache poisoned")
+        .workers = workers.map(|workers| (Instant::now(), workers.into()));
+    let Some(workers) = g.0.sizing.online_workers() else {
         return Ok(());
     };
     let mut conn = g.0.db.pool().acquire().await?;

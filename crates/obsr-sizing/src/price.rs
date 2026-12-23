@@ -51,6 +51,8 @@ pub struct PriceInput<'a> {
     pub policy: &'a EffectivePolicy,
     /// Recipe-imposed hard bound on parallelism.
     pub maxjobs: Option<u32>,
+    /// Static parallelism, subject to hard job and CPU limits instead of learned job limits.
+    pub fixed_jobs: Option<u32>,
     /// Estimated remaining dependency-chain length after this build.
     pub tail_seconds: u64,
     /// Longest remaining dependency chain in the current queue.
@@ -80,6 +82,8 @@ pub struct Prediction {
 pub enum BindingCondition {
     /// The duration and resource cost objective selected the rung.
     OptimizedCost,
+    /// Parallelism was configured instead of selected by the sizing model.
+    FixedJobs,
     /// Static parallelism was used because timing is unknown.
     StaticTiming,
     /// Static memory was used because no working set estimate exists.
@@ -128,6 +132,7 @@ impl BindingCondition {
     fn reason(self) -> &'static str {
         match self {
             Self::OptimizedCost => "balanced build duration and resource cost",
+            Self::FixedJobs => "configured static parallelism",
             Self::StaticTiming => "static parallelism without timing evidence",
             Self::StaticMemory => "static memory without working set evidence",
             Self::StaticDisk => "static disk without disk usage evidence",
@@ -332,7 +337,7 @@ fn runtime_cpu(jobs: u32, limit: u64) -> u64 {
     (u64::from(jobs) * MILLICORES_PER_CORE).min(limit)
 }
 
-/// Price a build at eligible parallelism rungs without I/O or process-global state.
+/// Price a build at fixed parallelism or across eligible rungs without I/O or global state.
 #[must_use]
 pub fn price(input: PriceInput<'_>, params: &SizingParams) -> PricedGrant {
     use BindingCondition as Bind;
@@ -348,13 +353,13 @@ pub fn price(input: PriceInput<'_>, params: &SizingParams) -> PricedGrant {
         profile,
         samples: OnceCell::new(),
     });
+    let timing_scope = if input.fixed_jobs.is_some() {
+        fit::TimingScope::Duration
+    } else {
+        fit::TimingScope::Price
+    };
     let timing = first_estimate(&sources, |candidate, profile| {
-        Timing::from_profile(
-            profile,
-            || candidate.samples(params),
-            params,
-            fit::TimingScope::Price,
-        )
+        Timing::from_profile(profile, || candidate.samples(params), params, timing_scope)
     });
     let memory = first_estimate(&sources, |candidate, profile| {
         let samples = candidate.samples(params);
@@ -392,17 +397,26 @@ pub fn price(input: PriceInput<'_>, params: &SizingParams) -> PricedGrant {
     });
     let disk_quota = disk_prediction.max(input.resource_floor.disk_bytes).max(1);
     let caps = bounds::limits(input.policy, input.worker_capacity);
-    let race_cap = input.profile.and_then(|p| p.race_cap);
-    let oom_cap = input
-        .profile
-        .and_then(|profile| fit::oom_jobs_cap(profile, caps.memory_bytes, params));
     let timing_model = timing.as_ref().map(|(_, (model, _))| *model);
-    let evidence = timing.as_ref().map(|(_, (_, evidence))| evidence);
-    let plateau = evidence.and_then(|ev| ev.plateau);
-    let verified_jobs = match &timing {
-        Some((Source::Current, (_, ev))) => ev.verified_jobs,
-        _ => fit::verified_jobs(sources[0].samples(params))
-            .or_else(|| evidence.and_then(|ev| ev.verified_jobs)),
+    let (race_cap, oom_cap, verified_jobs, plateau) = if input.fixed_jobs.is_some() {
+        (None, None, None, None)
+    } else {
+        let race_cap = input.profile.and_then(|p| p.race_cap);
+        let oom_cap = input
+            .profile
+            .and_then(|profile| fit::oom_jobs_cap(profile, caps.memory_bytes, params));
+        let evidence = timing.as_ref().map(|(_, (_, evidence))| evidence);
+        let verified_jobs = match &timing {
+            Some((Source::Current, (_, ev))) => ev.verified_jobs,
+            _ => fit::verified_jobs(sources[0].samples(params))
+                .or_else(|| evidence.and_then(|ev| ev.verified_jobs)),
+        };
+        (
+            race_cap,
+            oom_cap,
+            verified_jobs,
+            evidence.and_then(|ev| ev.plateau),
+        )
     };
     let verified_cap = verified_jobs.map(|j| j.saturating_mul(params.verified_multiplier));
     let job_limits = [
@@ -417,78 +431,83 @@ pub fn price(input: PriceInput<'_>, params: &SizingParams) -> PricedGrant {
     let cap = jobs::jobs_cap(caps.cpu_millis, &job_limits.map(|(_, cap)| cap));
     let cpu_pressure = pressure(input.load.cpu_pressure, params);
     let memory_pressure = pressure(input.load.memory_pressure, params);
-    let relative_tail = input.tail_seconds.min(input.max_tail_seconds) as f64
-        / input.max_tail_seconds.max(1) as f64;
-    let urgency = params.urgency_base + params.urgency_tail * relative_tail;
-    let cpu_price =
-        cpu_pressure / (input.load.capacity.cpu_millis.max(1) as f64 / MILLICORES_PER_CORE as f64);
-    let memory_price = memory_pressure / input.load.capacity.memory_bytes.max(1) as f64;
-    // A floor raises the grant after pricing; it cannot make a smaller rung
-    // fit better, because it applies at every rung.
-    let fits_memory = |jobs| memory.padded_quota(jobs) <= caps.memory_bytes;
-    let cpu_shortfall = |jobs| {
-        input
-            .resource_floor
-            .cpu_millis
-            .saturating_sub(runtime_cpu(jobs, caps.cpu_millis))
-    };
-
     let mut chosen = None::<(u32, u64, f64)>;
     let mut without_floor = None::<(u32, f64)>;
     let mut memory_blocked = None;
-    for rung in jobs::rungs(cap) {
-        if !fits_memory(rung) {
-            // The padded memory prediction is nondecreasing in the rung.
-            memory_blocked = Some(rung);
-            break;
+    let (optimal, explored) = if let Some(fixed_jobs) = input.fixed_jobs {
+        (fixed_jobs.min(cap), None)
+    } else {
+        let relative_tail = input.tail_seconds.min(input.max_tail_seconds) as f64
+            / input.max_tail_seconds.max(1) as f64;
+        let urgency = params.urgency_base + params.urgency_tail * relative_tail;
+        let cpu_price = cpu_pressure
+            / (input.load.capacity.cpu_millis.max(1) as f64 / MILLICORES_PER_CORE as f64);
+        let memory_price = memory_pressure / input.load.capacity.memory_bytes.max(1) as f64;
+        // A floor raises the grant after pricing; it cannot make a smaller rung
+        // fit better, because it applies at every rung.
+        let fits_memory = |jobs| memory.padded_quota(jobs) <= caps.memory_bytes;
+        let cpu_shortfall = |jobs| {
+            input
+                .resource_floor
+                .cpu_millis
+                .saturating_sub(runtime_cpu(jobs, caps.cpu_millis))
+        };
+
+        for rung in jobs::rungs(cap) {
+            if !fits_memory(rung) {
+                // The padded memory prediction is nondecreasing in the rung.
+                memory_blocked = Some(rung);
+                break;
+            }
+            let cost = timing_model.map_or_else(
+                || {
+                    if rung <= params.default_jobs {
+                        f64::from(params.default_jobs - rung)
+                    } else {
+                        f64::from(params.default_jobs) + f64::from(rung)
+                    }
+                },
+                |model| {
+                    let memory_cost = if memory_price == 0.0 {
+                        0.0
+                    } else {
+                        memory_price * memory.peak(rung)
+                    };
+                    let rate = urgency + cpu_price * f64::from(rung) + memory_cost;
+                    let duration = model.total_ms(rung);
+                    if duration == 0.0 || rate == 0.0 {
+                        0.0
+                    } else {
+                        duration * rate
+                    }
+                },
+            );
+            if without_floor.is_none_or(|(_, best_cost)| cost < best_cost) {
+                without_floor = Some((rung, cost));
+            }
+            let shortfall = cpu_shortfall(rung);
+            if chosen.is_none_or(|(_, best_shortfall, best_cost)| {
+                (shortfall, cost) < (best_shortfall, best_cost)
+            }) {
+                chosen = Some((rung, shortfall, cost));
+            }
         }
-        let cost = timing_model.map_or_else(
-            || {
-                if rung <= params.default_jobs {
-                    f64::from(params.default_jobs - rung)
-                } else {
-                    f64::from(params.default_jobs) + f64::from(rung)
-                }
-            },
-            |model| {
-                let memory_cost = if memory_price == 0.0 {
-                    0.0
-                } else {
-                    memory_price * memory.peak(rung)
-                };
-                let rate = urgency + cpu_price * f64::from(rung) + memory_cost;
-                let duration = model.total_ms(rung);
-                if duration == 0.0 || rate == 0.0 {
-                    0.0
-                } else {
-                    duration * rate
-                }
-            },
-        );
-        if without_floor.is_none_or(|(_, best_cost)| cost < best_cost) {
-            without_floor = Some((rung, cost));
-        }
-        let shortfall = cpu_shortfall(rung);
-        if chosen.is_none_or(|(_, best_shortfall, best_cost)| {
-            (shortfall, cost) < (best_shortfall, best_cost)
-        }) {
-            chosen = Some((rung, shortfall, cost));
-        }
-    }
-    let optimal = chosen.map_or(u32::from(cap > 0), |(jobs, _, _)| jobs);
-    let explored = chosen
-        .filter(|_| {
-            timing_model.is_some()
-                && !input.critical
-                && plateau.is_none()
-                && race_cap.is_none()
-                && cpu_pressure.max(memory_pressure) < params.exploration_pressure
-        })
-        .and_then(|(jobs, shortfall, _)| {
-            jobs::explore(jobs, cap, input.job_id, params.exploration_fraction, |j| {
-                fits_memory(j) && cpu_shortfall(j) <= shortfall
+        let optimal = chosen.map_or(u32::from(cap > 0), |(jobs, _, _)| jobs);
+        let explored = chosen
+            .filter(|_| {
+                timing_model.is_some()
+                    && !input.critical
+                    && plateau.is_none()
+                    && race_cap.is_none()
+                    && cpu_pressure.max(memory_pressure) < params.exploration_pressure
             })
-        });
+            .and_then(|(jobs, shortfall, _)| {
+                jobs::explore(jobs, cap, input.job_id, params.exploration_fraction, |j| {
+                    fits_memory(j) && cpu_shortfall(j) <= shortfall
+                })
+            });
+        (optimal, explored)
+    };
     let jobs = explored.unwrap_or(optimal);
     let at = jobs.max(1);
     let cpu_limit_millis = runtime_cpu(jobs, caps.cpu_millis);
@@ -533,7 +552,9 @@ pub fn price(input: PriceInput<'_>, params: &SizingParams) -> PricedGrant {
     };
 
     let mut conditions = Vec::new();
-    if timing_model.is_none() {
+    if input.fixed_jobs.is_some() {
+        conditions.push(Bind::FixedJobs);
+    } else if timing_model.is_none() {
         conditions.push(Bind::StaticTiming);
     } else if chosen.is_some() {
         conditions.push(Bind::OptimizedCost);
@@ -569,10 +590,10 @@ pub fn price(input: PriceInput<'_>, params: &SizingParams) -> PricedGrant {
     {
         conditions.push(Bind::ResourceFloor);
     }
-    let next = if optimal == 0 {
-        Some(1)
-    } else {
-        jobs::next_rung(optimal)
+    let next = match input.fixed_jobs {
+        Some(requested) => Some(requested),
+        None if optimal == 0 => Some(1),
+        None => jobs::next_rung(optimal),
     };
     if let Some(next) = next {
         for (reason, limit) in job_limits {
@@ -635,6 +656,7 @@ pub fn price(input: PriceInput<'_>, params: &SizingParams) -> PricedGrant {
                 },
                 "disk_prediction": disk_prediction,
                 "maxjobs": input.maxjobs,
+                "fixed_jobs": input.fixed_jobs,
                 "tail_seconds": input.tail_seconds,
                 "max_tail_seconds": input.max_tail_seconds,
                 "critical": input.critical,

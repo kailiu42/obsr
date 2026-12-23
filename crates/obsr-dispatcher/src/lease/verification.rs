@@ -4,10 +4,12 @@ use std::time::Duration;
 
 use obsr_db::build::jobs::{BADHOST_PENALTY, BuildJobState, CancelMode};
 use obsr_db::transitions::StateMachine;
+use obsr_model::types::ResourceVector;
 
 use super::{
     Event, PHASE_TRANSITIONS, Phase, backoff, badhost_deadline, badhost_excluded, credit, db_edges,
-    from_wire, matches, merge, model_cancel, not_after, reap_ready, renew_due, wire_cancel,
+    fits, from_wire, matches, merge, model_cancel, not_after, reap_ready, renew_due,
+    resource_credit, wire_cancel,
 };
 
 #[kani::proof]
@@ -166,6 +168,34 @@ fn credit_is_saturating() {
         credit(ready, pending),
         ready.checked_sub(pending).unwrap_or(0)
     );
+}
+
+#[kani::proof]
+fn resource_debits_cannot_increase_capacity_or_wrap() {
+    let (cpu_millis, memory_bytes, disk_bytes) = kani::any::<(u64, u64, u64)>();
+    let free = ResourceVector {
+        cpu_millis,
+        memory_bytes,
+        disk_bytes,
+    };
+    let (cpu_millis, memory_bytes, disk_bytes) = kani::any::<(u64, u64, u64)>();
+    let charge = ResourceVector {
+        cpu_millis,
+        memory_bytes,
+        disk_bytes,
+    };
+    let remaining = resource_credit(free, charge);
+    assert!(fits(remaining, free));
+    if fits(charge, free) {
+        assert_eq!(remaining.cpu_millis + charge.cpu_millis, free.cpu_millis);
+        assert_eq!(
+            remaining.memory_bytes + charge.memory_bytes,
+            free.memory_bytes
+        );
+        assert_eq!(remaining.disk_bytes + charge.disk_bytes, free.disk_bytes);
+    } else {
+        assert!(!super::has_resource_credit(remaining));
+    }
 }
 
 #[kani::proof]

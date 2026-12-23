@@ -895,6 +895,44 @@ Do not downgrade the dispatcher to a version that ignores isolation
 policies, or downgrade repostore while a newer dispatcher can send
 telemetry. Do not use an automatic rollback that would mix those versions.
 
+### Roll out adaptive build quotas
+
+Upgrade in this order before enabling `enforce`: database migrations,
+all repostore shards, then all dispatcher replicas. Older repostore
+shards reject commits that include a retry decision. Use revision 2
+workers for enforcement; revision 1 still runs with static quotas.
+
+Start a pool in `shadow` and review its sample count, memory coverage,
+and replay measurements before enabling any adaptive quota. Configure
+each pool under `dispatcher.config.dispatcher.sizing.pools` in Helm
+values, for example:
+
+```yaml
+dispatcher:
+  config:
+    dispatcher:
+      sizing:
+        pools:
+          build-kvm:
+            mode: enforce
+            enforce: [memory]
+```
+
+Enable memory, then disk, then `jobs` (`-j`) as separate rollout steps.
+Unlisted pools remain `off`; an empty `enforce` list acts as `shadow`.
+Switch a pool to `shadow` to stop applying quotas to new assignments.
+Builds already running retain their assigned quota.
+
+When memory or `jobs` is enforced, the dispatcher checks first-attempt
+OOMs once per minute. By default it suspends enforcement after at least
+5 OOMs and a rate strictly above 3% over the last 7 days. Override these
+limits in `sizing.params` with `suspension_min_oom_attempts`,
+`suspension_oom_percent`, and `suspension_window_seconds`. Alert on
+`max by (pool) (obsr_dispatcher_sizing_pool_suspended) == 1`. The shared
+suspension sends later assignments through `shadow`. To clear it after
+investigating, roll out `mode: shadow`, allow a health check to reconcile
+the change, and only then roll out `mode: enforce` again.
+
 ### Upgrade from `secure_sandboxes`
 
 Before upgrading the dispatcher, remove `dispatcher.config.dispatcher.secure_sandboxes`

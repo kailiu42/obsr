@@ -136,6 +136,7 @@ impl Build {
             outcome: BuildOutcome::Succeeded,
             files,
             telemetry: None,
+            resolution: None,
         };
         let manifest = RepoLayout::job_manifest(lease.job.id, lease.job.attempt)?;
         fs::write(

@@ -4,13 +4,13 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque, btree_map::Entry};
 
 use obsr_model::types::{
     BuildOutcome, EffectivePolicy, ExecutionClass, FailureClass, ProfileSample, ResourceGrant,
-    ResourceProfile, ResourceVector,
+    ResourceProfile, ResourceVector, RetryState,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ClusterLoad, ColdStart, PriceInput, RetryInput, RetryState, SizingParams, fit::fit_with_params,
-    packing::packing_score, price, retry,
+    ClusterLoad, ColdStart, PriceInput, RetryDimensions, RetryInput, SizingParams,
+    fit::fit_with_params, packing::packing_score, price, retry,
 };
 
 /// Input for a replay of one target pool; every job is offered to both modes.
@@ -396,6 +396,7 @@ impl<'workload, 'params> Simulation<'workload, 'params> {
                                     worker_capacity: worker.capacity,
                                     policy: &job.policy,
                                     maxjobs: job.maxjobs,
+                                    fixed_jobs: None,
                                     tail_seconds: 0,
                                     max_tail_seconds: 0,
                                     critical: false,
@@ -424,6 +425,7 @@ impl<'workload, 'params> Simulation<'workload, 'params> {
                             failure,
                             policy: &job.policy,
                             worker_capacity: worker.capacity,
+                            dimensions: RetryDimensions::ALL,
                             state,
                             attempt: completed,
                             max_attempts: self.workload.max_attempts,

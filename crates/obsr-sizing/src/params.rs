@@ -8,14 +8,14 @@ const GIB: u64 = 1 << 30;
 
 // Keep the defaults, Serde field names, and the validated representation in sync.
 macro_rules! sizing_params {
-    ($($field:ident : $ty:ty = $default:expr),* $(,)?) => {
+    ($($(#[$attr:meta])* $vis:vis $field:ident : $ty:ty = $default:expr),* $(,)?) => {
         /// Validated sizing constants. Partial deserialization overrides RFC-0004 defaults.
         ///
         /// Unknown settings and values outside the supported ranges are rejected.
         #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
         #[serde(try_from = "RawParams", into = "RawParams")]
         pub struct SizingParams {
-            $(pub(crate) $field: $ty,)*
+            $($(#[$attr])* $vis $field: $ty,)*
         }
 
         #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -55,40 +55,46 @@ macro_rules! sizing_params {
 }
 
 sizing_params! {
-    sample_window: usize = 20,
+    pub(crate) sample_window: usize = 20,
     // 2^(-1/5): weight of an observation one sample older.
-    sample_decay: f64 = 0.870_550_563_296_124_1,
-    prior_slope_bytes: u64 = 512 * MIB,
-    disk_multiplier: f64 = 1.3,
-    disk_padding_bytes: u64 = 2 * GIB,
-    floor_successes: usize = 5,
-    floor_decay: f64 = 0.85,
-    drift_samples: usize = 2,
-    drift_fraction: f64 = 0.4,
-    platform_fraction: f64 = 0.1,
-    race_confirmations: usize = 2,
-    default_resources: ResourceVector = ResourceVector {
+    pub(crate) sample_decay: f64 = 0.870_550_563_296_124_1,
+    pub(crate) prior_slope_bytes: u64 = 512 * MIB,
+    pub(crate) disk_multiplier: f64 = 1.3,
+    pub(crate) disk_padding_bytes: u64 = 2 * GIB,
+    pub(crate) floor_successes: usize = 5,
+    pub(crate) floor_decay: f64 = 0.85,
+    pub(crate) drift_samples: usize = 2,
+    pub(crate) drift_fraction: f64 = 0.4,
+    pub(crate) platform_fraction: f64 = 0.1,
+    pub(crate) race_confirmations: usize = 2,
+    pub(crate) default_resources: ResourceVector = ResourceVector {
         cpu_millis: 4_000,
         memory_bytes: 8 * GIB,
         disk_bytes: 20 * GIB,
     },
-    default_jobs: u32 = 4,
-    default_duration_seconds: u64 = 1200,
-    memory_sigma: f64 = 3.0,
-    memory_multiplier: f64 = 1.15,
-    memory_padding_bytes: u64 = 512 * MIB,
-    version_multiplier: f64 = 1.25,
-    pressure_min: f64 = 0.05,
-    pressure_max: f64 = 4.0,
-    urgency_base: f64 = 0.05,
-    urgency_tail: f64 = 0.5,
-    verified_multiplier: u32 = 2,
-    exploration_fraction: f64 = 0.05,
-    exploration_pressure: f64 = 0.5,
-    retry_limit: u8 = 3,
-    strong_memory_retry_percent: u32 = 150,
-    weak_memory_retry_percent: u32 = 200,
-    disk_retry_percent: u32 = 200,
+    pub(crate) default_jobs: u32 = 4,
+    pub(crate) default_duration_seconds: u64 = 1200,
+    pub(crate) memory_sigma: f64 = 3.0,
+    pub(crate) memory_multiplier: f64 = 1.15,
+    pub(crate) memory_padding_bytes: u64 = 512 * MIB,
+    pub(crate) version_multiplier: f64 = 1.25,
+    pub(crate) pressure_min: f64 = 0.05,
+    pub(crate) pressure_max: f64 = 4.0,
+    pub(crate) urgency_base: f64 = 0.05,
+    pub(crate) urgency_tail: f64 = 0.5,
+    pub(crate) verified_multiplier: u32 = 2,
+    pub(crate) exploration_fraction: f64 = 0.05,
+    pub(crate) exploration_pressure: f64 = 0.5,
+    pub(crate) retry_limit: u8 = 3,
+    pub(crate) strong_memory_retry_percent: u32 = 150,
+    pub(crate) weak_memory_retry_percent: u32 = 200,
+    pub(crate) disk_retry_percent: u32 = 200,
+    /// Lookback window for evaluating automatic suspension.
+    pub suspension_window_seconds: i64 = 604_800,
+    /// Minimum number of out-of-memory attempts required for suspension.
+    pub suspension_min_oom_attempts: i64 = 5,
+    /// Out-of-memory attempt percentage threshold for suspension.
+    pub suspension_oom_percent: i32 = 3,
 }
 
 /// The sizing setting whose value is unsupported or conflicts with other settings.
@@ -192,6 +198,18 @@ impl SizingParams {
                 self.weak_memory_retry_percent > 100,
             ),
             ("disk_retry_percent", self.disk_retry_percent > 100),
+            (
+                "suspension_window_seconds",
+                self.suspension_window_seconds > 0,
+            ),
+            (
+                "suspension_min_oom_attempts",
+                self.suspension_min_oom_attempts > 0,
+            ),
+            (
+                "suspension_oom_percent",
+                (1..=100).contains(&self.suspension_oom_percent),
+            ),
         ] {
             if !valid {
                 return Err(InvalidSizingParam(name));

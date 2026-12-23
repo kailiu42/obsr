@@ -141,7 +141,7 @@ impl ResultCommitter for PgDirectCommitter {
                 &result.outcome,
                 &manifest,
                 result.telemetry.clone(),
-                None,
+                result.resolution.clone(),
             )
             .await
             .map_err(|error| match error {
@@ -152,7 +152,8 @@ impl ResultCommitter for PgDirectCommitter {
             })?;
         tx.commit().await.map_err(unavailable)?;
         Ok(match status {
-            CommitStatus::Accepted | CommitStatus::Requeued => CommitResponse::Accepted,
+            CommitStatus::Accepted => CommitResponse::Accepted,
+            CommitStatus::Requeued => CommitResponse::Requeued,
             CommitStatus::AlreadyCommitted => CommitResponse::AlreadyCommitted,
         })
     }

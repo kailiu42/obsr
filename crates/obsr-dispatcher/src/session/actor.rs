@@ -12,13 +12,14 @@ use obsr_db::build::workers::{
 };
 use obsr_db::lease::Claim;
 use obsr_db::wakeup::{Topic, WakeupBus};
-use obsr_model::types::JobId;
+use obsr_model::types::{JobId, ResourceGrant, ResourceVector, SizingMode};
 use obsr_proto::RESOURCE_PROTOCOL_REVISION;
 use obsr_proto::worker::v1::session_request::Message as Request;
 use obsr_proto::worker::v1::session_response::Message as Response;
 use obsr_proto::worker::v1::{
-    AssignJob, CancelJob, Drain, Heartbeat, JobFinished, JobStarted, LeaseRenewed, RejectJob,
-    RejectReason, SessionRequest, SessionResponse, SlotState, Sysrq, UpgradeRequired, Welcome,
+    self as wire, AssignJob, CancelJob, Drain, Heartbeat, JobFinished, JobStarted, LeaseRenewed,
+    Ready, RejectJob, RejectReason, SessionRequest, SessionResponse, SlotState, Sysrq,
+    UpgradeRequired, Welcome,
 };
 use time::OffsetDateTime;
 use tokio::sync::{broadcast, mpsc, watch};
@@ -232,6 +233,7 @@ impl Connection {
             auth_until: self.identity.expires_at,
             assignments: HashMap::new(),
             credits: 0,
+            free: ResourceVector::default(),
             drained: false,
             registration_checked: gateway.0.clock.now(),
             build_heartbeat,
@@ -254,6 +256,7 @@ struct Actor<'session> {
     auth_until: OffsetDateTime,
     assignments: HashMap<JobId, Assignment>,
     credits: u32,
+    free: ResourceVector,
     drained: bool,
     registration_checked: OffsetDateTime,
     build_heartbeat: Option<watch::Sender<()>>,
@@ -265,6 +268,7 @@ struct Assignment {
     grants: capability::Grants,
     phase: Phase,
     sent_assign: bool,
+    charge: Option<ResourceVector>,
     cancel: Option<CancelMode>,
     last_seen: Option<i64>,
 }
@@ -318,13 +322,19 @@ impl Actor<'_> {
         match result {
             ClaimResult::Completed(Ok(result)) => {
                 self.claims.db_succeeded();
-                // Pause withdraws queued requests, but a scan already underway
-                // can still commit. Only Drain forbids delivering that claim.
-                if let Scan::Assigned(claim) = result {
-                    if self.drained {
+                // A scan already underway can commit after a Ready changes the
+                // budget. Keep slot-only delivery semantics, but don't pass a
+                // resource-priced claim that no longer fits the latest Ready.
+                if let Scan::Assigned(claim, admission) = result {
+                    if self.drained
+                        || admission.required().is_some_and(|required| {
+                            (self.can_claim() && self.credits == 0)
+                                || !lease::fits(required, self.free)
+                        })
+                    {
                         self.release(claim.item.lease, None).await?;
                     } else {
-                        self.assign(claim).await?;
+                        self.assign(claim, admission.grant()).await?;
                     }
                 }
             }
@@ -370,7 +380,7 @@ impl Actor<'_> {
             }
             let retry_at = self.claims.retry_at();
             let rescan_at = if retry_at.is_none() && self.credits > 0 && self.can_claim() {
-                self.claims.schedule(self.gateway);
+                self.claims.schedule(self.gateway, self.free);
                 self.claims.rescan_at()
             } else {
                 None
@@ -394,8 +404,7 @@ impl Actor<'_> {
                 message = stream.message() => {
                     let Some(message) = message? else { return Ok(()) };
                     match message.message {
-                        // This rollout does not send grants; only slots govern claims.
-                        Some(Request::Ready(ready)) => self.ready(ready.free_slots),
+                        Some(Request::Ready(ready)) => self.ready(ready),
                         Some(Request::JobStarted(started)) => self.started(started).await?,
                         Some(Request::JobFinished(finished)) => self.finished(finished).await?,
                         Some(Request::RejectJob(rejected))
@@ -473,29 +482,54 @@ impl Actor<'_> {
         !self.drained && Instant::now() < self.claim_until
     }
 
-    fn ready(&mut self, free_slots: u32) {
+    fn ready(&mut self, ready: Ready) {
         if !self.can_claim() {
             return;
         }
         self.claims.clear_ready_rejections();
-        let pending = self
+        let mut free = ready
+            .free
+            .map_or_else(ResourceVector::default, |free| ResourceVector {
+                cpu_millis: free.cpu_millis,
+                memory_bytes: free.memory_bytes,
+                disk_bytes: free.disk_bytes,
+            });
+        let mut pending = 0;
+        for assignment in self
             .assignments
             .values()
             .filter(|assignment| assignment.sent_assign && assignment.phase.is_pending())
-            .count();
+        {
+            pending += 1;
+            free = assignment
+                .charge
+                .map_or_else(ResourceVector::default, |charge| {
+                    lease::resource_credit(free, charge)
+                });
+        }
         let credit = available_credit(
             self.profile.slots,
             self.assignments.len(),
-            free_slots,
+            ready.free_slots,
             pending,
         );
-        if self.credits == 0 && credit > 0 {
+        let slots_opened = self.credits == 0 && credit > 0;
+        if slots_opened {
             self.claims.available_since(Instant::now());
         }
+        let enforce = self.gateway.0.sizing.mode(
+            &self.gateway.0.settings.sizing,
+            &self.profile.pool,
+            self.profile.protocol_revision,
+        ) == SizingMode::Enforce;
+        if enforce && !lease::fits(free, self.free) {
+            self.claims.restart_scan();
+        }
+        self.free = free;
         self.credits = credit;
         if credit == 0 {
             self.claims.pause();
-        } else {
+        } else if !enforce || slots_opened {
             self.claims.wake();
         }
     }
@@ -688,6 +722,7 @@ impl Actor<'_> {
             grants,
             phase,
             sent_assign: false,
+            charge: None,
             cancel: None,
             last_seen: None,
         }))
@@ -706,7 +741,11 @@ impl Actor<'_> {
             .ok()
     }
 
-    async fn assign(&mut self, claim: Claim<BuildAssignment>) -> Result<(), Status> {
+    async fn assign(
+        &mut self,
+        claim: Claim<BuildAssignment>,
+        resource_grant: Option<ResourceGrant>,
+    ) -> Result<(), Status> {
         let BuildAssignment {
             lease,
             job_name,
@@ -726,8 +765,17 @@ impl Actor<'_> {
             job_name,
             buildinfo: buildinfo.into_bytes(),
             capability_token,
-            grant: None,
+            grant: resource_grant.map(|grant| wire::ResourceGrant {
+                jobs: grant.jobs,
+                cpu_limit_millis: grant.cpu_limit_millis,
+                charged: Some(wire::ResourceVector {
+                    cpu_millis: grant.charged.cpu_millis,
+                    memory_bytes: grant.charged.memory_bytes,
+                    disk_bytes: grant.charged.disk_bytes,
+                }),
+            }),
         };
+        let charge = resource_grant.map(|grant| grant.charged);
         self.assignments.insert(
             lease.job.id,
             Assignment {
@@ -736,11 +784,17 @@ impl Actor<'_> {
                 grants,
                 phase: Phase::Assigned,
                 sent_assign: true,
+                charge,
                 cancel: None,
                 last_seen: None,
             },
         );
         self.credits = credit_after_assignment(self.credits);
+        // A static assignment has no reliable debit. Only a Ready received
+        // after it is acknowledged can establish a usable resource budget.
+        self.free = charge.map_or_else(ResourceVector::default, |charge| {
+            lease::resource_credit(self.free, charge)
+        });
         send(self.outbox, Response::AssignJob(message)).await
     }
 

@@ -46,7 +46,8 @@ use obsr_db::testing::{TestDb, expire_build_job_lease};
 use obsr_filestore::{Volume, VolumeIdentity, VolumeOptions, layout::RepoLayout};
 use obsr_model::events::{BuildFinishedV1, EventPayload as _};
 use obsr_model::types::{
-    BuildOutcome, FailureClass, JobId, MultibuildName, Prpa, ResourceTelemetry, RevSpec,
+    BuildOutcome, FailureClass, FailureResolution, JobId, MultibuildName, Prpa, ResourceTelemetry,
+    ResourceVector, RetryState, RevSpec,
 };
 use obsr_proto::capability::{CapabilityKeyring, CapabilitySigner, CapabilityToken};
 use obsr_proto::dataplane::{REPR_DIGEST, UPLOAD_CONTENT_TYPE, UPLOAD_OFFSET};
@@ -300,7 +301,14 @@ impl Fixture {
             )
             .await?;
         tx.commit().await?;
-        let lease = PgBuildJobQueue::new(db)
+        let lease = self.claim().await?;
+        assert_eq!(lease.job.id, id);
+        Ok(lease)
+    }
+
+    async fn claim(&self) -> anyhow::Result<JobLease> {
+        let arch = &self.target.arch;
+        Ok(PgBuildJobQueue::new(self.db())
             .claim(
                 &BuildJobSelector {
                     arch: arch.clone(),
@@ -315,9 +323,7 @@ impl Fixture {
             .pop()
             .expect("scheduled fixture job")
             .item
-            .lease;
-        assert_eq!(lease.job.id, id);
-        Ok(lease)
+            .lease)
     }
 
     async fn assert_provenance(
@@ -377,16 +383,17 @@ impl Fixture {
         outcome: BuildOutcome,
         files: Vec<CommitFile>,
     ) -> Response {
-        self.commit_with_telemetry(lease, outcome, files, None)
+        self.commit_with_resolution(lease, outcome, files, None, None)
             .await
     }
 
-    async fn commit_with_telemetry(
+    async fn commit_with_resolution(
         &self,
         lease: JobLease,
         outcome: BuildOutcome,
         files: Vec<CommitFile>,
         telemetry: Option<ResourceTelemetry>,
+        resolution: Option<FailureResolution>,
     ) -> Response {
         send(
             &self.app,
@@ -399,6 +406,7 @@ impl Fixture {
                 outcome,
                 files,
                 telemetry,
+                resolution,
             })
             .expect("encode commit"),
         )
@@ -637,7 +645,13 @@ async fn telemetry_is_archived_on_acceptance_but_excluded_from_the_seal() -> any
         (retry, CommitResponse::AlreadyCommitted),
     ] {
         let response = fixture
-            .commit_with_telemetry(lease, BuildOutcome::Failed, files.clone(), Some(telemetry))
+            .commit_with_resolution(
+                lease,
+                BuildOutcome::Failed,
+                files.clone(),
+                Some(telemetry),
+                None,
+            )
             .await;
         assert_eq!(settlement(response).await, expected);
     }
@@ -657,6 +671,103 @@ async fn telemetry_is_archived_on_acceptance_but_excluded_from_the_seal() -> any
     assert_eq!(row.outcome, BuildOutcome::Failed);
     assert_eq!(row.observations, first);
     drop(connection);
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn resource_retry_discards_the_seal_and_a_duplicate_finishes_interrupted_cleanup()
+-> anyhow::Result<()> {
+    let fixture = Fixture::start().await?;
+    let first = fixture.schedule().await?;
+    let files = fixture.stage(first, &[("logfile", FIRST_LOG)]).await;
+    let retry = FailureResolution::Retry {
+        state: RetryState {
+            resource_retries: 1,
+            ..RetryState::default()
+        },
+        floor: ResourceVector {
+            cpu_millis: 2_000,
+            memory_bytes: 4 << 30,
+            disk_bytes: 8 << 30,
+        },
+        jobs_cap: NonZeroU32::new(2).expect("nonzero jobs cap"),
+        reason: "increase memory".into(),
+    };
+    let response = fixture
+        .commit_with_resolution(
+            first,
+            BuildOutcome::Failed,
+            files.clone(),
+            None,
+            Some(retry.clone()),
+        )
+        .await;
+    assert_eq!(settlement(response).await, CommitResponse::Requeued);
+    assert_eq!(fixture.state(first).await?, BuildJobState::Scheduled);
+    let sealed = RepoLayout::job_attempt(first.job.id, first.job.attempt)?;
+    let sealed = fixture.dir.path().join(sealed.as_str());
+    let incoming = RepoLayout::incoming_attempt(first.job.id, first.job.attempt)?;
+    let incoming = fixture.dir.path().join(incoming.as_str());
+    assert!(!sealed.exists());
+    assert!(!incoming.exists());
+    assert!(!importer::import_one(&fixture.store.state).await?);
+
+    // Model an interruption after settlement but before removal of the sealed tree.
+    std::fs::create_dir_all(sealed.join("files"))?;
+    std::fs::write(sealed.join("files/logfile"), FIRST_LOG)?;
+    for _ in 0..2 {
+        assert_eq!(
+            settlement(
+                fixture
+                    .commit(first, BuildOutcome::Failed, files.clone())
+                    .await
+            )
+            .await,
+            CommitResponse::AlreadyCommitted,
+        );
+        assert!(!sealed.exists());
+        assert!(!incoming.exists());
+    }
+
+    let second = fixture.claim().await?;
+    assert_eq!(second.job.id, first.job.id);
+    assert_eq!(second.job.attempt.get(), first.job.attempt.get() + 1);
+    let stale = fixture.commit(first, BuildOutcome::Failed, files).await;
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&bytes(stale).await)?["error"],
+        "fenced"
+    );
+    let files = fixture.stage(second, &[("logfile", SECOND_LOG)]).await;
+    // The same retry decision cannot spend the already-consumed allowance again.
+    let response = fixture
+        .commit_with_resolution(
+            second,
+            BuildOutcome::Failed,
+            files.clone(),
+            None,
+            Some(retry),
+        )
+        .await;
+    assert_eq!(settlement(response).await, CommitResponse::Accepted);
+    assert_eq!(fixture.state(second).await?, BuildJobState::Finished);
+    assert_eq!(
+        settlement(
+            fixture
+                .commit(second, BuildOutcome::Failed, files.clone())
+                .await
+        )
+        .await,
+        CommitResponse::AlreadyCommitted,
+    );
+    let manifest = RepoLayout::job_manifest(second.job.id, second.job.attempt)?;
+    let manifest = std::fs::read(fixture.dir.path().join(manifest.as_str()))?;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&manifest)?,
+        serde_json::json!({"lease_id": second.lease_id, "outcome": "failed", "files": files}),
+    );
+    assert!(importer::import_one(&fixture.store.state).await?);
     fixture.close().await;
     Ok(())
 }
