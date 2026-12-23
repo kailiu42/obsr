@@ -136,6 +136,54 @@ async fn legacy_memory_admission_is_independent_of_rollout() {
 }
 
 #[tokio::test]
+async fn legacy_admission_honors_the_memory_floor_learned_from_a_previous_build() {
+    const PACKAGE: &str = "learned-oom";
+    let fixture = fixture(None).await;
+    train_profiles(&fixture, &[(PACKAGE, 4, 4 * GIB, 4)]).await;
+    let replica = fixture.replica(None).await;
+
+    let failed = fixture.jobs.enqueue_priced(PACKAGE, 4).await.unwrap();
+    let mut modern = worker("oom-rev2");
+    modern.hardware.as_mut().unwrap().memory = 16 * GIB; // 8 GiB per podman slot.
+    let (mut modern, _) = replica.connect(WORKER_BEARER, modern).await;
+    let assignment = assign(&mut modern).await;
+    assert_eq!(assignment.job_id, failed.get().cast_unsigned());
+    assert_eq!(
+        record(&fixture, &assignment)
+            .await
+            .actual
+            .charged
+            .memory_bytes,
+        8 * GIB
+    );
+    assert_eq!(
+        commit_oom(&fixture, &assignment, None).await,
+        CommitStatus::Accepted
+    );
+    drop(modern);
+    fold_profiles(&fixture, 1).await;
+
+    let learned = fixture.jobs.enqueue_ranked(PACKAGE, 4, 2.0).await.unwrap();
+    let fitting = fixture
+        .jobs
+        .enqueue_ranked("fits-at-eight", 4, 1.0)
+        .await
+        .unwrap();
+    let mut small = connect_legacy(&replica, legacy_hello("oom-capacity", 1, 4, 8, 32)).await;
+    let assignment = assert_legacy_assignment(&mut small, fitting, 1).await;
+    assert_legacy_unassigned(&fixture, learned, 0).await;
+    finish_success(&fixture, &assignment, None).await;
+
+    let mut larger = legacy_hello("learned-floor-capacity", 1, 4, 8, 32);
+    larger.hardware.as_mut().unwrap().memory += 1;
+    let mut larger = connect_legacy(&replica, larger).await;
+    let assignment = assert_legacy_assignment(&mut larger, learned, 1).await;
+    finish_success(&fixture, &assignment, None).await;
+    drop((small, larger, replica));
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn legacy_podman_checks_per_slot_limits_even_with_one_free_slot_or_unknown_hardware() {
     let fixture = fixture(None).await;
     train_profiles(
@@ -614,13 +662,17 @@ async fn train_profiles(fixture: &Fixture, samples: &[(&str, u32, u64, u64)]) {
         )
         .await;
     }
+    fold_profiles(fixture, samples.len() as u64).await;
+}
+
+async fn fold_profiles(fixture: &Fixture, expected: u64) {
     let (_leader, fence) = fixture.elect_reaper("legacy-profiles").await;
     let mut tx = fixture.db().pool().begin().await.unwrap();
     assert_eq!(
         profiles::fold_pending(&mut tx, &fence, 8, obsr_sizing::fit)
             .await
             .unwrap(),
-        samples.len() as u64
+        expected
     );
     tx.commit().await.unwrap();
 }

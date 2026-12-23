@@ -393,7 +393,12 @@ impl Sizing {
             );
             (priced.prediction.memory_bytes, priced.prediction.disk_bytes)
         };
-        memory <= capacity.memory_bytes && disk <= capacity.disk_bytes
+        // OOM evidence raises the demand floor without changing the fitted peak.
+        let learned_floor = input
+            .profile
+            .and_then(|profile| profile.mem_floor)
+            .unwrap_or(0);
+        memory.max(learned_floor) <= capacity.memory_bytes && disk <= capacity.disk_bytes
     }
 
     pub(crate) fn legacy_retry_fits(&self, worker: &WorkerHello, floor: ResourceVector) -> bool {
