@@ -426,6 +426,15 @@ impl WorkerRepository for PgWorkers {
             _ => error.into(),
         })?;
         if changed.rows_affected() != 0 {
+            sqlx::query!(
+                "DELETE FROM dispatch_reservations
+                 WHERE worker_id = $1 AND (pool <> $2 OR arch <> ALL($3))",
+                hello.worker_id,
+                hello.pool,
+                &build_arches as _,
+            )
+            .execute(&mut **tx)
+            .await?;
             return Ok(true);
         }
 

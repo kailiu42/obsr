@@ -627,8 +627,9 @@ async fn price_failure_leaves_reservation_and_claim_fences_grants_by_attempt() {
     .expect("create reservation owner");
     let mut tx = fixture.begin().await;
     sqlx::query(
-        "INSERT INTO dispatch_reservations (worker_id, job_id, reserved, starts_at, expires_at)
-         VALUES ('worker', $1, $2, clock_timestamp(), clock_timestamp() + interval '1 minute')",
+        "INSERT INTO dispatch_reservations (worker_id, job_id, pool, arch, reserved, starts_at, expires_at)
+         VALUES ('worker', $1, 'default', 'x86_64', $2, clock_timestamp(),
+                 clock_timestamp() + interval '1 minute')",
     )
     .bind(id.get())
     .bind(sqlx::types::Json(grant().actual.charged))

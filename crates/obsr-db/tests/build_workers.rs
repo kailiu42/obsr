@@ -3,12 +3,14 @@
 use std::time::Duration;
 
 use obsr_db::build::BuildError;
+use obsr_db::build::reservations::{self, ReservationRequest};
 use obsr_db::build::workers::{
     PgWorkers, WorkerAvailability, WorkerHardware, WorkerHello, WorkerLinux, WorkerRepository,
 };
 use obsr_db::testing::TestDb;
-use obsr_model::types::{ExecutionClass, ResourceVector};
+use obsr_model::types::{ExecutionClass, JobId, ResourceVector};
 use sqlx::{PgConnection, PgPool};
+use time::OffsetDateTime;
 use tokio::time::{sleep, timeout};
 
 const OWNER: &str = "principal:worker-pool";
@@ -65,6 +67,146 @@ async fn wait_for_blocker(pool: &PgPool, blocker: i32, blocked: i32) {
     })
     .await
     .expect("contender must wait for the first writer's transaction");
+}
+
+async fn worker_with_reservation() -> (TestDb, WorkerHello) {
+    let test = TestDb::start().await;
+    let mut worker = hello("builder:reserved");
+    worker.build_arches.push(worker.host_arch.clone());
+    let mut tx = test
+        .db()
+        .pool()
+        .begin()
+        .await
+        .expect("begin reservation setup");
+    PgWorkers
+        .register(&mut tx, &worker, OWNER)
+        .await
+        .expect("register worker");
+    let (job_id, now): (i64, OffsetDateTime) = sqlx::query_as(
+        "WITH s AS (
+             INSERT INTO storage_shards (kind, name, internal_url, external_url)
+             VALUES ('src', 'main', 'https://src.example', 'https://src.example'),
+                    ('repo', 'main', 'https://repo.example', 'https://repo.example')
+             RETURNING id, kind
+         ), p AS (
+             INSERT INTO projects (name, src_shard_id, repo_shard_id)
+             SELECT 'Build', src.id, repo.id FROM s src CROSS JOIN s repo
+             WHERE src.kind = 'src' AND repo.kind = 'repo'
+             RETURNING id, repo_shard_id
+         ), r AS (
+             INSERT INTO repositories (project_id, name)
+             SELECT id, 'standard' FROM p RETURNING id, project_id
+         )
+         INSERT INTO build_jobs (repository_id, arch, package_name, repo_shard_id,
+             job_name, srcmd5, versrel, bcnt, buildinfo, epoch)
+         SELECT r.id, 'x86_64', 'pkg', p.repo_shard_id, 'pkg', 'checksum', '1-1', 1, '<buildinfo/>', 1
+         FROM r JOIN p ON p.id = r.project_id
+         RETURNING id, statement_timestamp()",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .expect("seed scheduled job");
+    reservations::reserve(
+        &mut tx,
+        &ReservationRequest {
+            worker_id: &worker.worker_id,
+            job_id: JobId::new(job_id),
+            reserved: ResourceVector {
+                cpu_millis: 2_000,
+                memory_bytes: 8 << 30,
+                disk_bytes: 20 << 30,
+            },
+            starts_at: now + time::Duration::minutes(10),
+            expires_at: now + time::Duration::minutes(20),
+        },
+    )
+    .await
+    .expect("reserve worker for scheduled job")
+    .expect("worker and job were unreserved");
+    tx.commit().await.expect("commit worker reservation setup");
+    (test, worker)
+}
+
+async fn reservation_exists(pool: &PgPool, worker_id: &str) -> bool {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM dispatch_reservations WHERE worker_id = $1)")
+        .bind(worker_id)
+        .fetch_one(pool)
+        .await
+        .expect("check whether the reservation still exists")
+}
+
+#[tokio::test]
+async fn unchanged_and_compatible_registrations_preserve_reservation() {
+    let (test, mut worker) = worker_with_reservation().await;
+    let pool = test.db().pool();
+    let mut tx = pool.begin().await.expect("begin unchanged registration");
+    assert!(
+        !PgWorkers
+            .register(&mut tx, &worker, OWNER)
+            .await
+            .expect("accept unchanged registration")
+    );
+    tx.commit().await.expect("commit unchanged registration");
+    assert!(
+        reservation_exists(pool, &worker.worker_id).await,
+        "unchanged registration must preserve the reservation"
+    );
+
+    worker.build_arches.retain(|arch| arch == &worker.host_arch);
+    let mut tx = pool.begin().await.expect("begin compatible registration");
+    assert!(
+        PgWorkers
+            .register(&mut tx, &worker, OWNER)
+            .await
+            .expect("update supported architectures")
+    );
+    tx.commit().await.expect("commit compatible registration");
+    assert!(
+        reservation_exists(pool, &worker.worker_id).await,
+        "removing a different architecture must preserve the reservation"
+    );
+    test.close().await;
+}
+
+#[tokio::test]
+async fn moving_worker_to_another_pool_deletes_reservation() {
+    let (test, mut worker) = worker_with_reservation().await;
+    let pool = test.db().pool();
+    worker.pool = "other".to_owned();
+    let mut tx = pool.begin().await.expect("begin pool update");
+    assert!(
+        PgWorkers
+            .register(&mut tx, &worker, OWNER)
+            .await
+            .expect("update worker pool")
+    );
+    tx.commit().await.expect("commit worker pool update");
+    assert!(
+        !reservation_exists(pool, &worker.worker_id).await,
+        "moving pools must delete the reservation even when its architecture is still supported"
+    );
+    test.close().await;
+}
+
+#[tokio::test]
+async fn dropping_reserved_build_architecture_deletes_reservation() {
+    let (test, mut worker) = worker_with_reservation().await;
+    let pool = test.db().pool();
+    worker.build_arches.retain(|arch| arch != &worker.host_arch);
+    let mut tx = pool.begin().await.expect("begin architecture update");
+    assert!(
+        PgWorkers
+            .register(&mut tx, &worker, OWNER)
+            .await
+            .expect("update supported architectures")
+    );
+    tx.commit().await.expect("commit architecture update");
+    assert!(
+        !reservation_exists(pool, &worker.worker_id).await,
+        "dropping the reserved build architecture must delete the reservation"
+    );
+    test.close().await;
 }
 
 #[tokio::test]

@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use obsr_db::build::reservations::{self, ReservationRequest};
+use obsr_db::build::reservations::{self, ReservationRequest, WorkerReservation};
 use obsr_db::build::{BuildError, ReaperEpoch, Target, policies, profiles, telemetry};
 use obsr_db::leader::LeaderElector;
 use obsr_db::testing::TestDb;
@@ -1172,38 +1172,49 @@ async fn profile_refit_skips_concurrent_reset_without_resurrecting_its_profile()
     fixture.test.close().await;
 }
 
-#[tokio::test]
-async fn reservations_serialize_conflicts_and_expired_holds_cannot_release_replacements() {
-    let fixture = Fixture::start().await;
-    let pool = fixture.pool();
+async fn register_reservation_worker(pool: &PgPool, worker_id: &str, worker_pool: &str) {
     sqlx::query(
         "INSERT INTO workers (worker_id, auth_subject, pool, host_arch, build_arches, sandbox,
                              host_labels, worker_version, protocol_revision, slots)
-         SELECT worker_id, 'owner', 'default', 'x86_64', ARRAY['x86_64'], 'kvm', '{}', 'test', 2, 1
-         FROM (VALUES ('worker'), ('spare')) AS workers(worker_id)",
+         VALUES ($1, 'owner', $2, 'x86_64', ARRAY['x86_64', 'aarch64'], 'kvm', '{}', 'test', 2, 1)",
     )
+    .bind(worker_id)
+    .bind(worker_pool)
     .execute(pool)
     .await
-    .expect("register two workers");
-    let jobs: Vec<i64> = sqlx::query_scalar(
+    .expect("register reservation worker");
+}
+
+async fn seed_reservation_job(fixture: &Fixture, package: &str, arch: &str) -> JobId {
+    let id = sqlx::query_scalar(
         "INSERT INTO build_jobs (repository_id, arch, package_name, repo_shard_id,
              job_name, srcmd5, versrel, bcnt, buildinfo, epoch)
-         SELECT $1, 'x86_64', n, repo_shard_id, n, 'checksum', '1-1', 1, '<buildinfo/>', 1
-         FROM projects CROSS JOIN (VALUES ('one'), ('two')) names(n) WHERE projects.id = $2
+         SELECT $1, $2, $3, repo_shard_id, $3, 'checksum', '1-1', 1, '<buildinfo/>', 1
+         FROM projects WHERE id = $4
          RETURNING id",
     )
     .bind(fixture.target.repository_id)
+    .bind(arch)
+    .bind(package)
     .bind(fixture.project)
-    .fetch_all(pool)
+    .fetch_one(fixture.pool())
     .await
-    .expect("seed two scheduled jobs");
+    .expect("seed scheduled reservation job");
+    JobId::new(id)
+}
+
+async fn reservation_request<'a>(
+    pool: &PgPool,
+    worker_id: &'a str,
+    job_id: JobId,
+) -> ReservationRequest<'a> {
     let now: OffsetDateTime = sqlx::query_scalar("SELECT statement_timestamp()")
         .fetch_one(pool)
         .await
         .expect("read database time");
-    let request = ReservationRequest {
-        worker_id: "worker",
-        job_id: JobId::new(jobs[0]),
+    ReservationRequest {
+        worker_id,
+        job_id,
         reserved: ResourceVector {
             cpu_millis: 2000,
             memory_bytes: 8 << 30,
@@ -1211,105 +1222,92 @@ async fn reservations_serialize_conflicts_and_expired_holds_cannot_release_repla
         },
         starts_at: now + time::Duration::minutes(10),
         expires_at: now + time::Duration::minutes(20),
-    };
-    let mut tx = pool.begin().await.expect("begin original reservation");
-    let old = reservations::reserve(&mut tx, &request)
+    }
+}
+
+async fn hold_reservation(pool: &PgPool, request: &ReservationRequest<'_>) -> WorkerReservation {
+    let mut tx = pool.begin().await.expect("begin reservation");
+    let hold = reservations::reserve(&mut tx, request)
         .await
-        .expect("write original hold")
-        .expect("worker and job were unreserved");
-    tx.commit().await.expect("commit original hold");
-    sqlx::query(
-        "UPDATE dispatch_reservations SET starts_at = $1::timestamptz - interval '2 minutes',
-             expires_at = $1::timestamptz - interval '1 minute' WHERE worker_id = 'worker'",
+        .expect("write hold")
+        .expect("hold is eligible and does not conflict");
+    tx.commit().await.expect("commit hold");
+    hold
+}
+
+async fn expire_reservation(pool: &PgPool, worker_id: &str) {
+    let expired = sqlx::query(
+        "UPDATE dispatch_reservations SET starts_at = statement_timestamp() - interval '2 minutes',
+             expires_at = statement_timestamp() - interval '1 minute' WHERE worker_id = $1",
     )
-    .bind(now)
+    .bind(worker_id)
     .execute(pool)
     .await
-    .expect("expire the original hold without deleting it");
-    let mut conn = pool
-        .acquire()
-        .await
-        .expect("acquire reservation lookup connection");
-    assert!(
-        reservations::list_active(&mut conn)
-            .await
-            .expect("read active holds after expiry")
-            .is_empty()
-    );
-    let mut winner = pool
-        .begin()
-        .await
-        .expect("begin expiry cleanup and replacement");
-    let replacement = reservations::reserve(&mut winner, &request)
-        .await
-        .expect("reclaim expired worker")
-        .expect("expired hold did not block the same job and worker");
-    let mut loser = pool.begin().await.expect("begin competing reservation");
-    let (blocker, blocked) = (pid(&mut winner).await, pid(&mut loser).await);
-    let competing = ReservationRequest {
-        job_id: JobId::new(jobs[1]),
+    .expect("expire hold without deleting it");
+    assert_eq!(expired.rows_affected(), 1, "expire hold for {worker_id}");
+}
+
+#[tokio::test]
+async fn reservations_serialize_worker_and_job_conflicts_and_see_a_racing_assignment() {
+    let fixture = Fixture::start().await;
+    let pool = fixture.pool();
+    register_reservation_worker(pool, "worker", "default").await;
+    register_reservation_worker(pool, "spare", "other-pool").await;
+    let job = seed_reservation_job(&fixture, "one", "x86_64").await;
+    let other_job = seed_reservation_job(&fixture, "two", "aarch64").await;
+    let request = reservation_request(pool, "worker", job).await;
+    let same_worker = ReservationRequest {
+        job_id: other_job,
         ..request
     };
-    let (lost, ()) = tokio::join!(reservations::reserve(&mut loser, &competing), async {
-        wait_for_blocker(pool, blocker, blocked).await;
-        winner
-            .commit()
-            .await
-            .expect("commit expiry cleanup and replacement");
-    },);
-    assert!(
-        lost.expect("complete competing reservation").is_none(),
-        "one worker cannot be reserved for both jobs"
-    );
-    assert!(
-        !reservations::release(&mut loser, &old)
-            .await
-            .expect("try to release with old token"),
-        "an old token cannot release the same worker and job's new hold"
-    );
-    let alternate = ReservationRequest {
+    let same_job = ReservationRequest {
         worker_id: "spare",
         ..request
     };
+
+    let mut winner = pool.begin().await.expect("begin winning reservation");
+    reservations::reserve(&mut winner, &request)
+        .await
+        .expect("stage reservation")
+        .expect("worker, job and scope were unreserved");
+    let mut loser = pool.begin().await.expect("begin competing reservation");
+    let (blocker, blocked) = (pid(&mut winner).await, pid(&mut loser).await);
+    let (lost, ()) = tokio::join!(reservations::reserve(&mut loser, &same_worker), async {
+        wait_for_blocker(pool, blocker, blocked).await;
+        winner.commit().await.expect("commit winning reservation");
+    },);
     assert!(
-        reservations::reserve(&mut loser, &alternate)
+        lost.expect("complete competing reservation").is_none(),
+        "one worker cannot hold two different jobs, even across architectures"
+    );
+    loser.rollback().await.expect("end competing reservation");
+
+    let mut tx = pool.begin().await.expect("begin same-job reservation");
+    assert!(
+        reservations::reserve(&mut tx, &same_job)
             .await
             .expect("check whether the same job can hold another worker")
             .is_none(),
-        "one job cannot hold multiple workers"
+        "one job cannot hold two different workers, even across pools"
     );
-    loser.commit().await.expect("end competing reservation");
-    let active = reservations::list_active(&mut conn)
-        .await
-        .expect("read active replacement");
-    assert_eq!(active.len(), 1);
-    assert_eq!(active[0].job_id, replacement.job_id);
-    assert_eq!(active[0].reserved, replacement.reserved);
-    let mut tx = pool.begin().await.expect("begin release");
-    assert!(
-        reservations::release(&mut tx, &replacement)
-            .await
-            .expect("release with current token")
-    );
-    tx.commit().await.expect("commit release");
-    assert!(
-        reservations::list_active(&mut conn)
-            .await
-            .expect("read active reservations after release")
-            .is_empty()
-    );
+    tx.rollback().await.expect("end same-job reservation");
 
     let mut assign = pool.begin().await.expect("begin assignment");
     sqlx::query(
         "UPDATE build_jobs SET state = 'dispatched', attempt = 1, lease_id = 1,
              lease_expires_at = statement_timestamp() + interval '1 minute', session_id = 'session',
-             worker_id = 'worker', host_arch = 'x86_64', dispatched_at = statement_timestamp()
+             worker_id = 'spare', host_arch = 'x86_64', dispatched_at = statement_timestamp()
          WHERE id = $1",
     )
-    .bind(competing.job_id.get())
+    .bind(other_job.get())
     .execute(&mut *assign)
     .await
     .expect("stage assignment of the second job");
+    let competing = ReservationRequest {
+        worker_id: "spare",
+        job_id: other_job,
+        ..request
+    };
     let mut late = pool.begin().await.expect("begin late reservation");
     let (blocker, blocked) = (pid(&mut assign).await, pid(&mut late).await);
     let (late_result, ()) = tokio::join!(reservations::reserve(&mut late, &competing), async {
@@ -1321,6 +1319,392 @@ async fn reservations_serialize_conflicts_and_expired_holds_cannot_release_repla
         "a racing reservation cannot outlive assignment of its job"
     );
     late.rollback().await.expect("end late reservation");
+    fixture.test.close().await;
+}
+
+#[tokio::test]
+async fn reservations_serialize_same_scope_and_replace_expired_scope_holds() {
+    let fixture = Fixture::start().await;
+    let pool = fixture.pool();
+    register_reservation_worker(pool, "first", "default").await;
+    register_reservation_worker(pool, "second", "default").await;
+    register_reservation_worker(pool, "third", "default").await;
+    let first_job = seed_reservation_job(&fixture, "first", "x86_64").await;
+    let second_job = seed_reservation_job(&fixture, "second", "x86_64").await;
+    let third_job = seed_reservation_job(&fixture, "third", "x86_64").await;
+    let first = reservation_request(pool, "first", first_job).await;
+    let second = ReservationRequest {
+        worker_id: "second",
+        job_id: second_job,
+        ..first
+    };
+    let third = ReservationRequest {
+        worker_id: "third",
+        job_id: third_job,
+        ..first
+    };
+
+    let mut winner = pool.begin().await.expect("begin initial reservation");
+    reservations::reserve(&mut winner, &first)
+        .await
+        .expect("stage first hold")
+        .expect("scope was free");
+    let mut contender = pool.begin().await.expect("begin competing reservation");
+    let (blocker, blocked) = (pid(&mut winner).await, pid(&mut contender).await);
+    let (result, ()) = tokio::join!(reservations::reserve(&mut contender, &second), async {
+        wait_for_blocker(pool, blocker, blocked).await;
+        winner.rollback().await.expect("roll back initial hold");
+    },);
+    let hold = result
+        .expect("complete competing reservation")
+        .expect("rollback lets a different worker and job take the same scope");
+    assert_eq!(hold.job_id, second_job);
+    contender.commit().await.expect("commit competing hold");
+    expire_reservation(pool, "second").await;
+
+    let mut winner = pool.begin().await.expect("begin scope replacement");
+    reservations::reserve(&mut winner, &first)
+        .await
+        .expect("replace expired scope hold")
+        .expect("expired scope does not block a different worker and job");
+    let mut contender = pool.begin().await.expect("begin competing reservation");
+    let (blocker, blocked) = (pid(&mut winner).await, pid(&mut contender).await);
+    let (result, ()) = tokio::join!(reservations::reserve(&mut contender, &third), async {
+        wait_for_blocker(pool, blocker, blocked).await;
+        winner.commit().await.expect("commit scope replacement");
+    },);
+    assert!(
+        result.expect("complete competing reservation").is_none(),
+        "the committed scope blocks a different worker and job"
+    );
+    contender
+        .rollback()
+        .await
+        .expect("end competing reservation");
+
+    let mut conn = pool.acquire().await.expect("acquire reservation reader");
+    let active = reservations::list_active(&mut conn)
+        .await
+        .expect("read active scope replacement");
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].worker_id, "first");
+    assert_eq!(active[0].job_id, first_job);
     drop(conn);
+    fixture.test.close().await;
+}
+
+#[tokio::test]
+async fn reservation_scopes_use_worker_pool_and_job_architecture() {
+    let fixture = Fixture::start().await;
+    let pool = fixture.pool();
+    register_reservation_worker(pool, "base", "default").await;
+    register_reservation_worker(pool, "pool-peer", "other-pool").await;
+    register_reservation_worker(pool, "arch-peer", "default").await;
+    let base_job = seed_reservation_job(&fixture, "base", "x86_64").await;
+    let other_pool_job = seed_reservation_job(&fixture, "pool-peer", "x86_64").await;
+    let other_arch_job = seed_reservation_job(&fixture, "arch-peer", "aarch64").await;
+    let base = reservation_request(pool, "base", base_job).await;
+    let other_pool = ReservationRequest {
+        worker_id: "pool-peer",
+        job_id: other_pool_job,
+        ..base
+    };
+    let other_arch = ReservationRequest {
+        worker_id: "arch-peer",
+        job_id: other_arch_job,
+        ..base
+    };
+    hold_reservation(pool, &base).await;
+    hold_reservation(pool, &other_pool).await;
+    hold_reservation(pool, &other_arch).await;
+
+    let mut conn = pool.acquire().await.expect("acquire reservation reader");
+    let active = reservations::list_active(&mut conn)
+        .await
+        .expect("read three independent active scopes");
+    let scopes: BTreeSet<_> = active
+        .iter()
+        .map(|hold| (hold.worker_id.as_str(), hold.pool.as_str(), &hold.arch))
+        .collect();
+    let x86 = "x86_64".parse().expect("valid job architecture");
+    let arm = "aarch64".parse().expect("valid job architecture");
+    assert_eq!(
+        scopes,
+        BTreeSet::from([
+            ("base", "default", &x86),
+            ("pool-peer", "other-pool", &x86),
+            ("arch-peer", "default", &arm),
+        ]),
+        "all workers have an x86_64 host, but the arm job has its own scope"
+    );
+    let active = reservations::active_for_worker(&mut conn, "arch-peer")
+        .await
+        .expect("look up one worker among multiple active holds")
+        .expect("arch-peer has an active hold");
+    assert_eq!(
+        (active.worker_id.as_str(), active.job_id),
+        ("arch-peer", other_arch_job)
+    );
+    assert!(
+        reservations::active_for_worker(&mut conn, "unknown")
+            .await
+            .expect("look up unknown worker")
+            .is_none()
+    );
+    drop(conn);
+    fixture.test.close().await;
+}
+
+#[tokio::test]
+async fn a_reservation_reclaims_three_distinct_expired_conflicts() {
+    let fixture = Fixture::start().await;
+    let pool = fixture.pool();
+    for (worker_id, worker_pool) in [
+        ("same-worker", "default"),
+        ("same-job", "other-pool"),
+        ("same-scope", "default"),
+        ("unrelated", "other-pool"),
+    ] {
+        register_reservation_worker(pool, worker_id, worker_pool).await;
+    }
+    let worker_job = seed_reservation_job(&fixture, "worker-conflict", "aarch64").await;
+    let target_job = seed_reservation_job(&fixture, "target", "x86_64").await;
+    let scope_job = seed_reservation_job(&fixture, "scope-conflict", "x86_64").await;
+    let unrelated_job = seed_reservation_job(&fixture, "unrelated", "aarch64").await;
+    let base = reservation_request(pool, "same-worker", worker_job).await;
+    for (worker_id, job_id) in [
+        ("same-worker", worker_job),
+        ("same-job", target_job),
+        ("same-scope", scope_job),
+        ("unrelated", unrelated_job),
+    ] {
+        hold_reservation(
+            pool,
+            &ReservationRequest {
+                worker_id,
+                job_id,
+                ..base
+            },
+        )
+        .await;
+    }
+    for worker_id in ["same-worker", "same-job", "same-scope", "unrelated"] {
+        expire_reservation(pool, worker_id).await;
+    }
+    hold_reservation(
+        pool,
+        &ReservationRequest {
+            job_id: target_job,
+            ..base
+        },
+    )
+    .await;
+
+    let remaining: Vec<(String, i64)> =
+        sqlx::query_as("SELECT worker_id, job_id FROM dispatch_reservations ORDER BY worker_id")
+            .fetch_all(pool)
+            .await
+            .expect("inspect physical holds, including expired rows");
+    assert_eq!(
+        remaining,
+        [
+            ("same-worker".to_owned(), target_job.get()),
+            ("unrelated".to_owned(), unrelated_job.get()),
+        ],
+        "replacement removes the worker, job and scope conflicts but not unrelated expiry"
+    );
+    fixture.test.close().await;
+}
+
+async fn assert_stale_reservation_cannot_mutate(
+    pool: &PgPool,
+    stale: &WorkerReservation,
+    starts_at: OffsetDateTime,
+    expires_at: OffsetDateTime,
+) {
+    let mut tx = pool.begin().await.expect("begin stale renewal");
+    assert!(
+        reservations::renew(&mut tx, stale, starts_at, expires_at)
+            .await
+            .expect("try renewal with stale token")
+            .is_none(),
+        "a stale token cannot renew the current hold"
+    );
+    tx.commit().await.expect("end stale renewal");
+    let mut tx = pool.begin().await.expect("begin stale release");
+    assert!(
+        !reservations::release(&mut tx, stale)
+            .await
+            .expect("try release with stale token"),
+        "a stale token cannot release the current hold"
+    );
+    tx.commit().await.expect("end stale release");
+}
+
+#[tokio::test]
+async fn renewing_reservations_fences_old_tokens_and_rejects_expiry_and_cancellation() {
+    let fixture = Fixture::start().await;
+    let pool = fixture.pool();
+    register_reservation_worker(pool, "worker", "default").await;
+    let job = seed_reservation_job(&fixture, "one", "x86_64").await;
+    let request = reservation_request(pool, "worker", job).await;
+    let old = hold_reservation(pool, &request).await;
+    let mut conn = pool.acquire().await.expect("acquire reservation reader");
+    let active = reservations::active_for_worker(&mut conn, "worker")
+        .await
+        .expect("read hold for worker")
+        .expect("future start does not make a hold inactive");
+    assert_eq!((active.job_id, active.starts_at), (job, request.starts_at));
+    expire_reservation(pool, "worker").await;
+    assert!(
+        reservations::active_for_worker(&mut conn, "worker")
+            .await
+            .expect("look up expired hold")
+            .is_none()
+    );
+    assert!(
+        reservations::list_active(&mut conn)
+            .await
+            .expect("list active holds after expiry")
+            .is_empty()
+    );
+
+    let starts_at = request.starts_at + time::Duration::minutes(5);
+    let expires_at = request.expires_at + time::Duration::minutes(5);
+    let mut tx = pool.begin().await.expect("begin expired renewal");
+    assert!(
+        reservations::renew(&mut tx, &old, starts_at, expires_at)
+            .await
+            .expect("try renewal of expired hold")
+            .is_none(),
+        "the current token cannot revive an expired hold"
+    );
+    tx.commit().await.expect("end expired renewal");
+
+    let replacement = hold_reservation(pool, &request).await;
+    assert_stale_reservation_cannot_mutate(pool, &old, starts_at, expires_at).await;
+    let mut tx = pool.begin().await.expect("begin current renewal");
+    let renewed = reservations::renew(&mut tx, &replacement, starts_at, expires_at)
+        .await
+        .expect("renew the live hold")
+        .expect("the replacement token is current");
+    tx.commit().await.expect("commit renewal");
+    assert_stale_reservation_cannot_mutate(
+        pool,
+        &replacement,
+        starts_at + time::Duration::minutes(1),
+        expires_at + time::Duration::minutes(1),
+    )
+    .await;
+    let active = reservations::active_for_worker(&mut conn, "worker")
+        .await
+        .expect("read renewed hold")
+        .expect("stale operations leave the renewed hold active");
+    assert_eq!(active.job_id, job);
+    assert_eq!(active.reserved, request.reserved);
+    assert_eq!(
+        (active.starts_at, active.expires_at),
+        (starts_at, expires_at)
+    );
+
+    for (update, description) in [
+        (
+            "UPDATE build_jobs SET cancel_requested_at = statement_timestamp(), cancel_mode = 'kill'
+             WHERE id = $1",
+            "cancellation requested",
+        ),
+        (
+            "UPDATE build_jobs SET state = 'cancelled', cancel_requested_at = NULL,
+                 cancel_mode = NULL WHERE id = $1",
+            "cancelled job",
+        ),
+    ] {
+        sqlx::query(update)
+            .bind(job.get())
+            .execute(pool)
+            .await
+            .expect("mark held job for cancellation");
+        let mut tx = pool.begin().await.expect("begin renewal after cancellation");
+        assert!(
+            reservations::renew(
+                &mut tx,
+                &renewed,
+                starts_at + time::Duration::minutes(1),
+                expires_at + time::Duration::minutes(1),
+            )
+            .await
+            .expect("try renewal after cancellation")
+            .is_none(),
+            "the current hold must not renew: {description}"
+        );
+        tx.commit().await.expect("end renewal after cancellation");
+    }
+    let mut tx = pool.begin().await.expect("begin current release");
+    assert!(
+        reservations::release(&mut tx, &renewed)
+            .await
+            .expect("release with current token")
+    );
+    tx.commit().await.expect("commit release");
+    assert!(
+        reservations::active_for_worker(&mut conn, "worker")
+            .await
+            .expect("look up released hold")
+            .is_none()
+    );
+    drop(conn);
+    fixture.test.close().await;
+}
+
+#[tokio::test]
+async fn reservations_reject_badhosts_exhausted_attempts_and_unsupported_architectures() {
+    let fixture = Fixture::start().await;
+    let pool = fixture.pool();
+    register_reservation_worker(pool, "worker", "default").await;
+    let penalized = seed_reservation_job(&fixture, "penalized", "x86_64").await;
+    let exhausted = seed_reservation_job(&fixture, "exhausted", "x86_64").await;
+    let unsupported = seed_reservation_job(&fixture, "unsupported", "s390x").await;
+    sqlx::query(
+        "UPDATE build_jobs SET badhosts = jsonb_build_object(
+             'worker', statement_timestamp() + interval '1 hour') WHERE id = $1",
+    )
+    .bind(penalized.get())
+    .execute(pool)
+    .await
+    .expect("penalize worker for eligible job");
+    sqlx::query("UPDATE build_jobs SET attempt = max_attempts WHERE id = $1")
+        .bind(exhausted.get())
+        .execute(pool)
+        .await
+        .expect("exhaust scheduled job's attempts");
+    let request = reservation_request(pool, "worker", penalized).await;
+    for (job_id, reason) in [
+        (penalized, "worker has an active badhost penalty"),
+        (exhausted, "job has no attempts left"),
+        (
+            unsupported,
+            "job architecture is not supported by the worker",
+        ),
+    ] {
+        let mut tx = pool.begin().await.expect("begin ineligible reservation");
+        assert!(
+            reservations::reserve(&mut tx, &ReservationRequest { job_id, ..request })
+                .await
+                .expect("test reservation eligibility")
+                .is_none(),
+            "{reason}"
+        );
+        tx.commit().await.expect("end ineligible reservation");
+    }
+
+    sqlx::query(
+        "UPDATE build_jobs SET badhosts = jsonb_build_object(
+             'worker', statement_timestamp() - interval '1 minute') WHERE id = $1",
+    )
+    .bind(penalized.get())
+    .execute(pool)
+    .await
+    .expect("expire worker's badhost penalty");
+    hold_reservation(pool, &request).await;
     fixture.test.close().await;
 }
