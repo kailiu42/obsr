@@ -2,7 +2,13 @@ import type { Locator, Page } from "@playwright/test";
 import type { Schema } from "../src/api/client";
 import { authenticated } from "../src/test/fixtures";
 import { matrix, project } from "../src/test/fixtures/p1";
-import { admin, configuration, workers } from "./support/adminFixtures";
+import {
+  admin,
+  architectures,
+  configuration,
+  mockArchitectures,
+  workers,
+} from "./support/adminFixtures";
 import { expectHighlight } from "./support/editor";
 import { expect, test } from "./support/mockApi";
 import {
@@ -42,6 +48,7 @@ async function mockManagement(page: Page) {
   await page.route("/ui-api/v1/configuration", (route) =>
     route.fulfill({ json: configuration }),
   );
+  await mockArchitectures(page);
   await page.route("/ui-api/v1/workerstatus", (route) =>
     route.fulfill({ json: workers }),
   );
@@ -321,6 +328,17 @@ for (const visual of visualCases) {
         await expect(tab).toHaveAttribute("aria-selected", "true");
         const panel = page.getByRole("tabpanel", { name, exact: true });
         await expect(panel.getByText(content)).toBeVisible();
+        if (name === "Build & cleanup") {
+          const schedulers = panel.getByRole("group", {
+            name: "Enabled scheduler architectures",
+          });
+          await expect(schedulers.getByRole("checkbox")).toHaveCount(
+            architectures.length,
+          );
+          await expect(
+            schedulers.getByRole("checkbox", { name: "x86_64", exact: true }),
+          ).toBeChecked();
+        }
         await auditVisual(page, info, visual, surface);
       });
     }

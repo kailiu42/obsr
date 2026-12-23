@@ -90,7 +90,13 @@ export function useSaveConfiguration() {
     onError(error) {
       invalidatePermissions(error);
     },
-    async onSuccess(_result, _edit, _previous, { client }) {
+    async onSuccess(_result, edit, _previous, { client }) {
+      if (edit.schedulers) {
+        void client.invalidateQueries({
+          queryKey: keys.architectures(),
+          exact: true,
+        });
+      }
       await client.invalidateQueries({
         queryKey: keys.configuration(),
         exact: true,

@@ -1,7 +1,8 @@
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, type UseQueryResult } from "@tanstack/react-query";
 import { useEffect, useId, useRef, useState } from "react";
 import type { Schema } from "../../api/client";
 import { ProblemError } from "../../api/problem";
+import { architecturesOptions } from "../../api/queries/create";
 import {
   configurationOptions,
   configurationPath,
@@ -61,6 +62,7 @@ export function ConfigurationPage() {
 
 function ConfigurationSettings() {
   const configuration = useQuery(configurationOptions());
+  const architectures = useQuery(architecturesOptions());
   const save = useSaveConfiguration();
   const errorSummary = useRef<HTMLParagraphElement>(null);
   const tabScroller = useRef<HTMLDivElement>(null);
@@ -180,6 +182,7 @@ function ConfigurationSettings() {
         const patch = configurationPatch(
           original,
           new FormData(event.currentTarget),
+          architectures.data !== undefined,
         );
         if (Object.keys(patch).length === 0) {
           save.reset();
@@ -296,20 +299,31 @@ function ConfigurationSettings() {
                   {title ?? label}
                 </legend>
                 <div className="tw:grid tw:max-w-xl tw:gap-4">
-                  {fields.map((field) => (
-                    <Setting
-                      key={field.name}
-                      field={field}
-                      original={original}
-                      disabled={!canSave}
-                      errorId={
-                        invalid?.name === field.name
-                          ? invalidSummaryId
-                          : undefined
-                      }
-                      onEdit={clearFeedback}
-                    />
-                  ))}
+                  {fields.map((field) =>
+                    field.kind === "schedulers" ? (
+                      <SchedulerSetting
+                        key={field.name}
+                        field={field}
+                        catalog={architectures}
+                        selected={original.schedulers}
+                        disabled={!canSave}
+                        onEdit={() => clearFeedback(field.name)}
+                      />
+                    ) : (
+                      <Setting
+                        key={field.name}
+                        field={field}
+                        original={original}
+                        disabled={!canSave}
+                        errorId={
+                          invalid?.name === field.name
+                            ? invalidSummaryId
+                            : undefined
+                        }
+                        onEdit={clearFeedback}
+                      />
+                    ),
+                  )}
                 </div>
               </fieldset>
             )}
@@ -381,6 +395,90 @@ function AccountPolicy({
   );
 }
 
+function SchedulerSetting({
+  field,
+  catalog,
+  selected,
+  disabled,
+  onEdit,
+}: {
+  field: Extract<ConfigurationField, { kind: "schedulers" }>;
+  catalog: UseQueryResult<Schema["Architecture"][]>;
+  selected: string[];
+  disabled: boolean;
+  onEdit: () => void;
+}) {
+  const id = useId();
+  const helpId = `${id}-help`;
+  const checked = new Set(selected);
+  const names = new Set(catalog.data?.map(({ name }) => name));
+  for (const name of checked) names.add(name);
+
+  return (
+    <fieldset
+      aria-describedby={helpId}
+      className="tw:m-0! tw:grid tw:min-w-0 tw:gap-2 tw:border-0! tw:p-0!"
+    >
+      <legend className="tw:float-none! tw:mb-1! tw:w-auto! tw:text-sm tw:font-medium">
+        {field.label}
+      </legend>
+      <p className="tw:m-0! tw:text-xs tw:text-muted-foreground" id={helpId}>
+        {field.help}
+      </p>
+      {!catalog.data &&
+        (catalog.isError ? (
+          <AdminReadError
+            message="Could not load scheduler architectures."
+            busy={catalog.isFetching}
+            retry={() => void catalog.refetch()}
+          />
+        ) : (
+          <p
+            className="tw:m-0! tw:text-sm tw:text-muted-foreground"
+            role="status"
+          >
+            Loading scheduler architectures…
+          </p>
+        ))}
+      {names.size > 0 ? (
+        <div className="tw:grid tw:grid-cols-[repeat(auto-fit,minmax(min(100%,8rem),1fr))] tw:gap-x-3">
+          {[...names].map((name, index) => {
+            const controlId = `${id}-${index}`;
+            const labelId = `${controlId}-label`;
+            return (
+              <label
+                className="tw:flex tw:min-h-11 tw:min-w-0 tw:cursor-pointer tw:items-center tw:gap-2.5 tw:text-sm tw:has-aria-disabled:cursor-not-allowed tw:[@media(pointer:coarse)]:min-h-12"
+                htmlFor={controlId}
+                key={name}
+              >
+                <Checkbox
+                  className="tw:border-muted-foreground"
+                  id={controlId}
+                  name={field.name}
+                  value={name}
+                  aria-labelledby={labelId}
+                  defaultChecked={checked.has(name)}
+                  disabled={disabled || !catalog.data}
+                  onCheckedChange={onEdit}
+                />
+                <span className="tw:wrap-anywhere" id={labelId} translate="no">
+                  {name}
+                </span>
+              </label>
+            );
+          })}
+        </div>
+      ) : (
+        catalog.data && (
+          <p className="tw:m-0! tw:text-sm tw:text-muted-foreground">
+            No scheduler architectures are available.
+          </p>
+        )
+      )}
+    </fieldset>
+  );
+}
+
 function Setting({
   field,
   original,
@@ -388,7 +486,7 @@ function Setting({
   errorId,
   onEdit,
 }: {
-  field: ConfigurationField;
+  field: Exclude<ConfigurationField, { kind: "schedulers" }>;
   original: Schema["InstanceConfiguration"];
   disabled: boolean;
   errorId: string | undefined;
@@ -443,14 +541,7 @@ function Setting({
           </span>
         )}
       </label>
-      {kind === "schedulers" ? (
-        <Textarea
-          {...props}
-          className="tw:min-h-20 tw:font-mono"
-          defaultValue={original[name].join("\n")}
-          spellCheck={false}
-        />
-      ) : kind === "number" ? (
+      {kind === "number" ? (
         <Input
           {...props}
           type="number"

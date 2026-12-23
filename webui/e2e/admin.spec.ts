@@ -2,7 +2,13 @@ import { AxeBuilder } from "@axe-core/playwright";
 import { expect, type Page, test } from "@playwright/test";
 import type { Schema, Session } from "../src/api/client";
 import { anonymous, authenticated } from "../src/test/fixtures";
-import { admin, configuration, workers } from "./support/adminFixtures";
+import {
+  admin,
+  architecturesPath,
+  configuration,
+  mockArchitectures,
+  workers,
+} from "./support/adminFixtures";
 
 const sessionPath = "/ui-api/v1/session";
 const configurationPath = "/ui-api/v1/configuration";
@@ -23,6 +29,10 @@ async function expectAccessibleMain(page: Page) {
   ).toEqual([]);
 }
 
+test.beforeEach(async ({ page }) => {
+  await mockArchitectures(page);
+});
+
 for (const [visitor, session, message] of [
   ["anonymous", anonymous, "Sign in as a site administrator to continue."],
   ["ordinary", authenticated, "Only site administrators can access this page."],
@@ -32,7 +42,7 @@ for (const [visitor, session, message] of [
   }) => {
     const adminRequests: string[] = [];
     await mockSession(page, session);
-    for (const path of [configurationPath, workersPath]) {
+    for (const path of [configurationPath, architecturesPath, workersPath]) {
       await page.route(path, (route) => {
         adminRequests.push(path);
         return route.fulfill({ status: 403 });
@@ -231,6 +241,116 @@ test("configuration keeps edits across tabs and retries a failed refresh after s
     },
   ]);
   expect(await page.evaluate(() => window.cspViolations)).toEqual([]);
+});
+
+test("scheduler architecture edits survive tab switches and backend validation", async ({
+  page,
+}) => {
+  const missing = "sparcv9v";
+  let stored = { ...configuration, schedulers: ["x86_64", missing] };
+  const updates: { schedulers?: string[]; title?: string }[] = [];
+  await mockSession(page, admin);
+  await page.route(configurationPath, (route) => {
+    const request = route.request();
+    if (request.method() === "GET") return route.fulfill({ json: stored });
+
+    expect(request.method()).toBe("PUT");
+    const patch: (typeof updates)[number] = request.postDataJSON();
+    updates.push(patch);
+    if (patch.schedulers?.includes(missing)) {
+      return route.fulfill({
+        status: 400,
+        contentType: "application/problem+json",
+        json: {
+          type: "about:blank",
+          title: "Bad Request",
+          code: "unknown_architecture",
+          detail: "Architecture does not exist",
+          status: 400,
+        },
+      });
+    }
+
+    stored = { ...stored, ...patch };
+    return route.fulfill({ status: 204 });
+  });
+
+  await page.goto("/admin/configuration");
+  const build = page.getByRole("tab", { name: "Build & cleanup" });
+  const identity = page.getByRole("tab", { name: "Site identity" });
+  const group = page.getByRole("group", {
+    name: "Enabled scheduler architectures",
+  });
+  const checkbox = (name: string) =>
+    group.getByRole("checkbox", { name, exact: true });
+  const aarch64 = checkbox("aarch64");
+  const aarch64Label = group.getByText("aarch64", { exact: true });
+  const x86 = checkbox("x86_64");
+  const title = page.getByRole("textbox", { name: "Site title" });
+  const save = page.getByRole("button", { name: "Save changes" });
+  const status = page
+    .getByRole("form", { name: "Instance settings" })
+    .getByRole("status");
+
+  await build.click();
+  await expect(x86).toBeChecked();
+  await expect(checkbox(missing)).toBeChecked();
+  await expect(checkbox("i586")).not.toBeChecked();
+  await expect(aarch64).not.toBeChecked();
+
+  await aarch64Label.click();
+  await expect(aarch64).toBeChecked();
+  await aarch64Label.click();
+  await expect(aarch64).not.toBeChecked();
+  await x86.press("Space");
+  await expect(x86).not.toBeChecked();
+  await x86.press("Space");
+  await expect(x86).toBeChecked();
+  await identity.click();
+  await save.press("Enter");
+  await expect(status).toHaveText("No changes to save.");
+  expect(updates).toEqual([]);
+
+  await build.click();
+  await aarch64Label.click();
+  await x86.press("Space");
+  await identity.click();
+  await expect(group).toBeHidden();
+  await title.fill("Updated scheduler configuration");
+  await save.press("Enter");
+
+  const error = page.getByRole("alert").filter({
+    hasText: "Configuration was not saved.",
+  });
+  await expect(error).toContainText("Architecture does not exist");
+  await expect(error).toBeFocused();
+  expect(updates).toHaveLength(1);
+  expect(updates[0]?.schedulers).toHaveLength(2);
+  expect(updates[0]).toEqual({
+    title: "Updated scheduler configuration",
+    schedulers: expect.arrayContaining(["aarch64", missing]),
+  });
+  await expect(title).toHaveValue("Updated scheduler configuration");
+  await page.getByRole("button", { name: "Review Build & cleanup" }).click();
+  await expect(aarch64).toBeChecked();
+  await expect(x86).not.toBeChecked();
+  await expect(checkbox(missing)).toBeChecked();
+
+  await checkbox(missing).press("Space");
+  await identity.click();
+  await save.press("Enter");
+  await expect(status).toHaveText("Changes saved.");
+  expect(updates[1]).toEqual({
+    title: "Updated scheduler configuration",
+    schedulers: ["aarch64"],
+  });
+
+  await build.click();
+  await aarch64Label.click();
+  await identity.click();
+  await save.press("Enter");
+  await expect(status).toHaveText("Changes saved.");
+  expect(updates[2]).toEqual({ schedulers: [] });
 });
 
 test("configuration tabs are keyboard reachable at 320px and account policy is read-only", async ({

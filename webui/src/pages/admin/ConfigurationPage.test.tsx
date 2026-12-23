@@ -89,9 +89,11 @@ test("clears only the changed nullable settings and preserves false and an empty
   await user.clear(
     screen.getByRole("spinbutton", { name: "Cleanup after (days)" }),
   );
-  await user.clear(
-    screen.getByRole("textbox", { name: "Enabled scheduler architectures" }),
-  );
+  for (const name of configuration.schedulers) {
+    await user.click(
+      await screen.findByRole("checkbox", { name, checked: true }),
+    );
+  }
   await user.click(screen.getByRole("tab", { name: "Account policy" }));
   await user.click(screen.getByRole("button", { name: "Save changes" }));
 
@@ -108,6 +110,53 @@ test("clears only the changed nullable settings and preserves false and an empty
       schedulers: [],
     },
   ]);
+});
+
+test("does not clear schedulers when saving other settings while the catalog is unavailable", async () => {
+  signIn();
+  let stored = configuration;
+  let catalogUnavailable = true;
+  const updates: Partial<Schema["InstanceConfiguration"]>[] = [];
+  server.use(
+    http.get(configurationPath, () => HttpResponse.json(stored)),
+    http.put(configurationPath, async ({ request }) => {
+      const edit = (await request.json()) as Partial<typeof stored>;
+      updates.push(edit);
+      stored = { ...stored, ...edit };
+      return new HttpResponse(null, { status: 204 });
+    }),
+    http.get("/ui-api/v1/architectures", () =>
+      catalogUnavailable
+        ? new HttpResponse(null, { status: 503 })
+        : HttpResponse.json([
+            { name: "aarch64", available: true },
+            { name: "x86_64", available: true },
+            { name: "riscv64", available: false },
+          ]),
+    ),
+  );
+
+  const user = open();
+  const title = await screen.findByRole("textbox", { name: "Site title" });
+  await user.type(title, " updated");
+  await user.click(screen.getByRole("tab", { name: "Build & cleanup" }));
+  expect(
+    await screen.findByText("Could not load scheduler architectures."),
+  ).toBeVisible();
+  const x86 = () => screen.getByRole("checkbox", { name: "x86_64" });
+  expect(x86()).toBeChecked();
+  expect(x86()).toHaveAttribute("aria-disabled", "true");
+  await user.click(screen.getByRole("button", { name: "Save changes" }));
+
+  expect(await screen.findByText("Changes saved.")).toBeVisible();
+  expect(updates).toEqual([{ title: "Example OBS updated" }]);
+  catalogUnavailable = false;
+  await user.click(screen.getByRole("button", { name: "Try again" }));
+  expect(
+    await screen.findByRole("checkbox", { name: "riscv64" }),
+  ).not.toBeChecked();
+  expect(x86()).toBeChecked();
+  expect(x86()).not.toHaveAttribute("aria-disabled");
 });
 
 test("shows account policy as read-only and restores unsaved edits when returning to a tab", async () => {

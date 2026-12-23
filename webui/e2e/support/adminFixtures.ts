@@ -1,3 +1,4 @@
+import type { Page } from "@playwright/test";
 import type { Schema, Session } from "../../src/api/client";
 import { authenticated } from "../../src/test/fixtures";
 
@@ -26,6 +27,38 @@ export const configuration = {
   change_password: "off",
   schedulers: ["x86_64"],
 } satisfies Schema["InstanceConfiguration"];
+
+export const architecturesPath = "/ui-api/v1/architectures";
+
+export const architectures = [
+  "aarch64",
+  "aarch64_ilp32",
+  "armv5el",
+  "armv6l",
+  "armv7hl",
+  "armv7l",
+  "hppa",
+  "i586",
+  "ia64",
+  "loongarch64",
+  "m68k",
+  "mips64",
+  "ppc",
+  "ppc64le",
+  "riscv64",
+  "s390x",
+  "sparc64",
+  "x86_64",
+].map((name) => ({
+  name,
+  available: ["armv7l", "i586", "x86_64"].includes(name),
+})) satisfies Schema["Architecture"][];
+
+export function mockArchitectures(page: Page) {
+  return page.route(architecturesPath, (route) =>
+    route.fulfill({ json: architectures }),
+  );
+}
 
 export const workers = {
   workers: { online: 3, building: 2, available: 2, down: 1, dead: 1, away: 0 },
