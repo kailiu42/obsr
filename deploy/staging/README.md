@@ -44,7 +44,7 @@ normal releases run inside the cluster.
   `pkg-containers.githubusercontent.com` (TCP 443). The seven GHCR
   packages must be public. The bundle does not create these cluster-side
   policies, permissions, or the deployer ServiceAccount.
-- Before enabling the seeded deployer, update the cluster policy in
+- Before running the clean deployer, verify the cluster policy in
   `services/obsr/06-deployer-egress.yaml` for the same deployer Pod selector:
   allow `downloadcontentcdn.opensuse.org:443` for openSUSE RPMs and
   `sso.obsr-stag.jcsmt.com:443` for the Staging token endpoint, in addition to
@@ -93,7 +93,7 @@ or commit rendered Secret manifests.
 | `obsr-oidc` | `client-secret` | Shared by Keycloak and OBSR for `obsr-staging-webui` |
 | `obsr-oidc-introspection` | `client-secret` | Shared by Keycloak and OBSR for `obsr-staging-introspection` |
 | `obsr-staging-worker-oidc` | `client-secret` | Shared by Keycloak and the external `obsr-worker-staging-primary` instance |
-| `obsr-staging-seed-oidc` | `client-secret` | Shared by Keycloak and the deployer's `obsr-staging-seed` client |
+| `obsr-staging-seed-oidc` | `client-secret` | Shared by Keycloak and the clean Job's `obsr-staging-seed` client |
 | `obsr-api-session` | `keys` | Base64 of 32 random bytes per line, newest key first |
 | `obsr-signer-kek` | `kek` | Base64 of 32 random bytes; back it up with the database |
 | `obsr-capability-private` | `private.pem` | Dispatcher Ed25519 PKCS#8 private key |
@@ -194,7 +194,11 @@ clients in a maintenance window. Follow the chart's
 [capability key](../helm/obsr/README.md#worker-gateway) rotation procedures.
 Do not replace an established signer KEK in place.
 
-## 2. Start PostgreSQL and Valkey
+## 2. Maintain PostgreSQL and Valkey without wiping Staging
+
+For a fresh installation, go to [section 4](#4-install-or-reset-staging);
+the clean Job starts PostgreSQL, Valkey and Keycloak itself. Use the
+commands below only for targeted maintenance of those services.
 
 ```sh
 kubectl -n obsr-staging apply -f deploy/staging/postgresql.yaml -f deploy/staging/valkey.yaml
@@ -203,13 +207,11 @@ kubectl -n obsr-staging rollout status statefulset/obsr-valkey --timeout=5m
 ```
 
 To raise `max_connections` on an existing environment, use a maintenance
-window because PostgreSQL restarts. Suspend the release CronJob and wait
-for active Jobs, then apply `postgresql.yaml` and check the limit before
-releasing the chart:
+window because PostgreSQL restarts. Follow the
+[deployment coordination procedure](#coordinate-deployments), then apply
+`postgresql.yaml` and check the limit before releasing the chart:
 
 ```sh
-kubectl -n obsr-staging patch cronjob obsr-staging-deployer \
-  --type merge -p '{"spec":{"suspend":true}}'
 kubectl -n obsr-staging apply -f deploy/staging/postgresql.yaml
 kubectl -n obsr-staging rollout status statefulset/obsr-postgresql --timeout=5m
 kubectl -n obsr-staging exec obsr-postgresql-0 -- sh -c \
@@ -218,7 +220,7 @@ kubectl -n obsr-staging exec obsr-postgresql-0 -- sh -c \
 
 The last command must print `200`. After the chart release succeeds,
 remove any `database.config.database` overrides from `obsr-staging-site`
-and resume the schedule.
+and restore the prior nightly suspension setting.
 
 An initialized PostgreSQL PVC does not run the bootstrap again. If the
 `keycloak` database does not exist, back up first and connect with
@@ -235,12 +237,15 @@ REVOKE CONNECT ON DATABASE keycloak FROM PUBLIC;
 REVOKE CONNECT ON DATABASE obsr FROM PUBLIC;
 ```
 
-## 3. Initialize Keycloak
+## 3. Manage Keycloak
 
-Provision both the test-user and seed-client Secrets first. Keycloak uses
-`Recreate`, so applying the Deployment stops the old Pod before starting
-the new one. A missing Secret or key prevents the new Pod from starting;
-even with the Secrets in place, plan for a short sign-in outage.
+The clean Job starts Keycloak and imports the Staging realm from
+`keycloak.yaml`. Provision both the test-user and seed-client Secrets
+first. For targeted maintenance of an existing instance, use the
+commands below. Keycloak uses `Recreate`, so applying the Deployment
+stops the old Pod before starting the new one. A missing Secret or key
+prevents the new Pod from starting; even with the Secrets in place, plan
+for a short sign-in outage.
 
 ```sh
 kubectl -n obsr-staging apply -f deploy/staging/keycloak.yaml
@@ -265,8 +270,10 @@ administrators in `master`.
 | `obsr-staging-seed` | Client credentials with audiences `obsr-api` and `obsr-staging-introspection`. Its service account belongs to `/obsr-admins` so it can import the repository and create the examples. No user login flows. |
 
 The Gateway exposes only the Staging realm and shared login resources.
-Manage Keycloak inside the Pod. Replace the example names and emails;
-enter passwords at the prompts, not on the command line.
+Manage Keycloak inside the Pod. After a clean deployment, provision a
+permanent administrator and retire the bootstrap user again: the
+previous Keycloak database and its users are gone. Replace the example
+names and emails; enter passwords at the prompts, not on the command line.
 
 ```bash
 kubectl -n obsr-staging exec -it deploy/keycloak-obsr-staging -- bash
@@ -332,11 +339,12 @@ account to the Keycloak user ID.
 
 ### Add the seed client to an existing realm
 
-Startup import does not change an existing realm. When upgrading, generate
-the `obsr-staging-seed-oidc` value with `openssl rand -hex 32` as in section
-1, provision the Secret, and roll out `keycloak.yaml`. Before enabling the
-new deployer, sign in to `kc` in the Keycloak Pod as above and check whether
-the seed client already exists:
+Startup import does not change an existing realm. Use this procedure only
+for separately authorized seed recovery on an existing installation, not
+for routine nightlies or a clean deployment. If the Secret has not been
+provisioned, generate its value with `openssl rand -hex 32` as in section 1,
+provision the Secret, and roll out `keycloak.yaml`. Sign in to `kc` in the
+Keycloak Pod as above and check whether the seed client already exists:
 
 ```bash
 kc get clients -r obsr-staging -q clientId=obsr-staging-seed --fields id,clientId
@@ -379,8 +387,9 @@ kc get 'users/<service-account-id>/groups' -r obsr-staging --fields name,path
 
 The migration hook pre-creates the local `admin` account for project
 ownership without granting privileges. It does not modify an existing
-local account. Check the Keycloak `admin` UUID before the first seeded
-release: `kc get users -r obsr-staging -q username=admin -q exact=true --fields id,username`.
+local account. Before upgrading an existing release that predates this
+hook, check the Keycloak `admin` UUID:
+`kc get users -r obsr-staging -q username=admin -q exact=true --fields id,username`.
 If the UUID differs from `5b0f2f0e-6f0b-4c0e-9d61-0a4f5b7c1e01`,
 sign in to OBSR as that user successfully before upgrading so the hook
 preserves the existing binding.
@@ -421,34 +430,138 @@ to find the UUID. In a maintenance window run `kc create
 clients/UUID/client-secret -r obsr-staging > "$work/new-client-secret.json"`.
 Transfer the new value through the secret manager, not terminal output or
 CI logs. Update the matching Secret, restart affected API Pods or the
-external Worker if applicable, and verify the corresponding flow. For the
-seed client, suspend and drain the CronJob before rotating; a new Job reads
-the new Secret and should finish without importing anything on an
-initialized instance.
+external Worker if applicable, and verify the corresponding flow.
 Changing the realm ConfigMap or the Secret alone does not update existing
 Keycloak client state.
 
-## 4. Install OBSR with the first release Job
+For the seed client, finish any active clean Job before rotating and
+coordinate with operators so no one starts a clean Job or targeted seed
+recovery during the rotation. If still running the old seeded nightly,
+suspend and drain it first. Verify the client credentials flow without
+importing examples; do not launch a clean Job to test a rotation. The new
+nightly neither uses the seed Secret nor runs the import.
+
+## 4. Install or reset Staging
+
+**Full wipe.** The clean Job is for a fresh install or an explicitly
+approved Staging reset, never for a routine release. It uninstalls OBSR
+and deletes the data PVCs `data-obsr-postgresql-0`, `data-obsr-valkey-0`,
+`data-obsr-srcstore-main-0` and `data-obsr-repostore-main-0`. This erases
+the OBSR and Keycloak databases, Valkey data, stored sources and published
+repositories, including existing projects, artifacts and signing state.
+Keeping Helm history does not preserve any of this data. The site
+ConfigMap and existing Secrets, including the signer KEK, are retained.
+
+Get explicit approval for the wipe and reserve a maintenance window.
+Coordinate with other operators and quiesce writers, including external
+Workers. For an existing installation, take and verify restorable
+backups of both PostgreSQL databases, Valkey, source and repository
+storage, and the required Secrets and site configuration. Finish
+backup and restore preparations before creating the Job; it can start
+the wipe without another prompt.
+
+### Check existing deployer permissions
+
+Have an authorized operator with impersonation rights check the existing
+namespace permissions. `can-i` does not grant access. The checks below
+are for staging only; if required access is missing, stop and consult
+the namespace owner. Do not add cluster-wide or wildcard grants, widen
+Secret access, or change the ServiceAccount or network policy to bypass a
+denial. Existing chart lifecycle, Helm release Secret and readiness
+permissions still apply. The clean preflight also reads each required
+Secret referenced by the rendered chart and data-service manifests; if
+an approved site overlay references additional Secrets, check `get` on
+those specific names.
+
+```sh
+can_i() {
+  kubectl -n obsr-staging auth can-i --as=system:serviceaccount:obsr-staging:obsr-staging-deployer "$@"
+}
+can_i list jobs.batch
+can_i get jobs.batch
+can_i get configmaps/obsr-staging-deploy-lock
+# Kubernetes authorizes creation at collection scope, not by resource name.
+can_i create configmaps
+can_i delete configmaps/obsr-staging-deploy-lock
+can_i get cronjobs.batch/obsr-staging-deployer
+can_i patch cronjobs.batch/obsr-staging-deployer
+can_i get secrets/obsr-staging-seed-oidc
+for secret in obsr-postgresql-admin obsr-database obsr-keycloak-database obsr-redis \
+  obsr-valkey-auth obsr-keycloak-admin obsr-keycloak-test-users obsr-oidc \
+  obsr-oidc-introspection obsr-api-session obsr-signer-kek \
+  obsr-capability-private obsr-capability-public; do
+  can_i get "secrets/$secret"
+done
+
+# Apply the data-service and identity-provider manifests and wait for rollout.
+for resource in configmaps services statefulsets.apps deployments.apps httproutes.gateway.networking.k8s.io; do
+  for verb in get create patch; do can_i "$verb" "$resource"; done
+done
+# Delete and wait only for the named workloads, hooks and data claims.
+for resource in deployment.apps/keycloak-obsr-staging \
+  statefulset.apps/obsr-postgresql statefulset.apps/obsr-valkey \
+  job.batch/obsr-migrate job.batch/obsr-signer-key \
+  persistentvolumeclaim/data-obsr-postgresql-0 persistentvolumeclaim/data-obsr-valkey-0 \
+  persistentvolumeclaim/data-obsr-srcstore-main-0 persistentvolumeclaim/data-obsr-repostore-main-0; do
+  for verb in get delete list watch; do can_i "$verb" "$resource"; done
+done
+```
+
+### Install the Job templates
 
 Wait for `.github/workflows/images.yml` to publish all seven public images
-for a `main` commit containing these Staging manifests. Create the site
-ConfigMap, apply the suspended CronJob and start one manual release Job:
+for a `main` commit containing the Staging manifests and seed. When
+replacing the old seeded deployer, **suspend it and drain its Jobs and
+Pods before applying either manifest**, including Jobs manually created
+from the old template. Those Jobs do not participate in the new deploy
+lock, and replacing the CronJob does not update or stop existing Jobs.
+Follow [deployment coordination](#coordinate-deployments); do not rely
+on the new component labels to identify old Pods.
+
+Create `obsr-staging-site` on first install; on an existing installation
+keep the ConfigMap or update it through the existing site configuration
+workflow. The base nightly manifest enables its schedule. If you need to
+hold nightly during the maintenance window, apply a local copy of the
+nightly manifest with `spec.suspend: true` instead, then apply the base
+manifest when ready to enable it.
 
 ```sh
 kubectl -n obsr-staging create configmap obsr-staging-site --from-file=values.yaml=staging-site.yaml
-kubectl -n obsr-staging apply -f deploy/staging/deployer-cronjob.yaml
-kubectl -n obsr-staging create job obsr-staging-bootstrap --from=cronjob/obsr-staging-deployer
-kubectl -n obsr-staging logs -f job/obsr-staging-bootstrap
-kubectl -n obsr-staging wait --for=condition=complete job/obsr-staging-bootstrap --timeout=60m
+kubectl -n obsr-staging apply -f deploy/staging/deployer-cronjob.yaml \
+  -f deploy/staging/clean-deploy-cronjob.yaml
 ```
 
-The release Job checks image availability, checks out the chart from the
-same commit and pins its images by tag and digest. Helm runs the database
-migration and signer key hooks. After Helm succeeds, the Job runs the seed
-script from that commit. A missing seed script, a missing Secret, or a seed
-error fails the Job without rolling back the successful Helm release. Fix
-the reported cause and retry with a new Job, preserving the PVCs and
-existing Secrets. Check workload readiness and Gateway `Accepted` and
+### Start and verify the clean deployment
+
+**Never unsuspend `obsr-staging-clean-deploy`.** Its script refuses
+controller-scheduled Jobs even if the template is accidentally enabled.
+Record the current nightly
+`spec.suspend` value before launching clean, so it can be restored if the
+Job is interrupted. With the prerequisites and maintenance approval
+above, launch it once by creating a manual Job:
+
+```sh
+kubectl -n obsr-staging create job clean-$(date +%s) --from=cronjob/obsr-staging-clean-deploy
+```
+
+Use the returned Job name to follow its logs (`kubectl -n obsr-staging
+logs -f job/JOB_NAME`) and inspect its final status. It takes the shared
+deploy lock and suspends nightly while working, then restores the prior
+nightly suspension setting on normal exit. If a peer Job or lock was
+already active, the new Job can exit successfully without deploying;
+verify the log before treating `Complete` as a successful reset.
+
+Before deleting data, the clean Job selects a revision with all seven
+images and checks the site values, manifests, required Secrets and seed
+files. It recreates PostgreSQL, Valkey and Keycloak, then installs the
+chart from the selected commit with images pinned by tag and digest.
+Helm runs the migration and signer key hooks. Only after Helm succeeds
+does the Job run the bundled seed script from the same commit. A seed
+failure leaves the installed release and any partial imports in place;
+see [failure and recovery](#failure-and-recovery).
+
+Complete the Keycloak administrator setup in [section 3](#3-manage-keycloak).
+Check workload readiness and Gateway `Accepted` and
 `ResolvedRefs` for HTTP and gRPC routes. Verify browser sign-in at
 `obsr-stag.jcsmt.com`, XML API at `api.obsr-stag.jcsmt.com`, and downloads
 under `download.obsr-stag.jcsmt.com/repositories/`. The `srcstore` and
@@ -461,18 +574,17 @@ each report status, version, a 12-character commit and their crates.
 If an instance is unreachable, check the API Pod's DNS and TCP 9490/9491
 access under the cluster NetworkPolicies.
 
-## 5. Enable scheduled releases
+## 5. Run nightly and on-demand releases
 
-```sh
-kubectl -n obsr-staging patch cronjob obsr-staging-deployer \
-  --type merge -p '{"spec":{"suspend":false}}'
-```
-
-The Job runs at 04:00 Beijing time (`Asia/Shanghai`). For a weekly
-release, use `spec.schedule: "0 4 * * 1"` (Monday at 04:00). Reapplying
-the base manifest suspends the schedule; explicitly resume it after
-changes. Update site settings through `obsr-staging-site`. The chart
-references existing Secrets; it does not recreate them.
+`obsr-staging-deployer` is enabled by default and runs at 04:00 Beijing
+time (`Asia/Shanghai`). It upgrades an existing release without wiping
+data or running the seed. Helm can install the chart if the release is
+absent, but nightly does not provision data services or initialize the
+examples. Use the approved clean procedure to bootstrap a fresh instance.
+Reapplying the base nightly manifest enables the schedule, so do not
+reapply it unchanged while holding a maintenance suspension. Update
+site settings through `obsr-staging-site`. The chart references existing
+Secrets; it does not recreate them.
 
 The Job checks `main`'s first-parent history to verify the installed
 commit, even if it is more than 20 commits behind. It then checks only
@@ -483,11 +595,53 @@ installed SHA cannot be verified on `main`'s first-parent history, check
 for a history rewrite or a manual deployment before resuming. Do not
 edit the recorded SHA to bypass the guard.
 
-For an on-demand release, set `spec.suspend: true` and wait for active Jobs
-to finish before creating a uniquely named Job with `kubectl -n
-obsr-staging create job NAME --from=cronjob/obsr-staging-deployer`.
-`Forbid` does not serialize manual Jobs or manual Helm operations. Do not
-run them concurrently. Resume the schedule after checking the release.
+### Coordinate deployments
+
+`Forbid` only serializes scheduled Jobs of the same CronJob. The two new
+deployer Jobs also share a lock, but that lock is not used by manual Helm
+commands or the old deployer. Before an on-demand release, a manual Helm
+operation, or maintenance, agree on exclusive access with the other
+operators. Record the prior nightly suspension setting, suspend nightly,
+and check Jobs and Pods:
+
+```sh
+kubectl -n obsr-staging get cronjob obsr-staging-deployer -o jsonpath='{.spec.suspend}{"\n"}'
+kubectl -n obsr-staging patch cronjob obsr-staging-deployer \
+  --type merge -p '{"spec":{"suspend":true}}'
+kubectl -n obsr-staging get jobs
+kubectl -n obsr-staging get pods -l app.kubernetes.io/name=obsr-staging-deployer
+```
+
+Keep clean suspended and do not allow any other manual Jobs or Helm
+operations during maintenance. Identify all release Jobs, including
+manually named Jobs and Jobs whose Pods are still pending. Wait for
+them to reach `Complete` or `Failed` and for their Pods to stop, including
+any terminating Pods. For an on-demand **non-destructive** release,
+create a uniquely named Job only after draining:
+
+```sh
+kubectl -n obsr-staging create job release-$(date +%s) --from=cronjob/obsr-staging-deployer
+```
+
+After checking the release and confirming nothing is still running,
+restore nightly to its previous setting. If previously enabled:
+
+```sh
+kubectl -n obsr-staging patch cronjob obsr-staging-deployer \
+  --type merge -p '{"spec":{"suspend":false}}'
+```
+
+### Failure and recovery
+
+Check the Job logs and the release and data service status to identify
+where a clean Job stopped. If it failed after deletion began, don't
+assume the old data or a working release is still present. Keep deployment
+activity paused while the operator assesses the outage and chooses a
+backup restore or targeted repair. If Helm succeeded and the seed failed,
+**do not rerun the full clean Job**. Preserve the installed release, PVCs
+and partial imports; investigate and use separately authorized, targeted
+seed recovery against that installation. Nightly does not retry the seed,
+and only the clean Job bundles it.
 
 If Helm reports `pending-*`, keep the schedule suspended. Check active
 Jobs, `helm -n obsr-staging status obsr`, `helm -n obsr-staging history
@@ -497,23 +651,51 @@ checking which migrations ran. Do not blindly delete Helm release
 Secrets, uninstall, or roll back against an upgraded database. Fix the
 cause and advance to a compatible release.
 
+### Recover a stale deploy lock
+
+An interrupted Job can leave `obsr-staging-deploy-lock` behind. Before
+removing it, use [deployment coordination](#coordinate-deployments) to
+hold nightly suspended, block manual Jobs and Helm work, and drain all
+deployer Jobs and Pods. The ConfigMap's `.data.owner` is the owning Pod
+UID and `.data.job` is the Job name:
+
+```sh
+kubectl -n obsr-staging get configmap obsr-staging-deploy-lock \
+  -o jsonpath='{.data.owner}{"\t"}{.data.job}{"\n"}'
+kubectl -n obsr-staging get pods \
+  -o custom-columns='NAME:.metadata.name,UID:.metadata.uid,PHASE:.status.phase,DELETING:.metadata.deletionTimestamp'
+kubectl -n obsr-staging get job JOB_NAME -o yaml
+```
+
+Look up the returned Job name and compare the exact Pod UID, not just a
+Pod name. Only remove the lock if the owner Pod is absent or finished and
+the Job is absent or terminal with no live Pods. A pending or terminating
+Pod, an active Job or an API error is not evidence of a stale lock. If
+confirmed, recheck the lock owner and have the authorized operator run
+`kubectl -n obsr-staging delete configmap obsr-staging-deploy-lock`. Check
+Helm and workload state before restoring the pre-maintenance nightly
+suspension setting. If an interrupted clean Job left nightly suspended,
+use the setting recorded before that Job, not the leftover suspension.
+Never change the clean CronJob's suspension.
+
 ## Verify and maintain the Staging examples
 
 The seed fills `openSUSE:Leap:16.0/standard/x86_64` with the locked Leap
 16.0 RPM build root, creates `home:admin` and its signing key if missing,
 and imports `glibc`, `kernel` (`kernel-default`), `zlib`, `gawk`, and
-`hello`. Repeat Jobs preserve existing metadata, config revisions, signing
-keys, same-name RPMs (even at different versions), and packages with source
-history. If a run stops before a package's first revision is committed,
-the next run can finish the import. A deleted example will be recreated;
-refreshing the lock does not upgrade anything that is already installed.
+`hello`. The seed import itself preserves existing metadata, config
+revisions, signing keys, same-name RPMs (even at different versions),
+and packages with source history. That makes a separately authorized
+targeted seed retry possible after a partial import. It does not make
+the clean Job non-destructive. A nightly does not repair missing examples
+or upgrade seeded RPMs.
 
 To refresh `base.lock` and `sources.lock`, run `bash
 deploy/staging/seed/refresh-lock.sh` from the repository root with Docker
 or set `CONTAINER_ENGINE=podman`. The helper checks openSUSE signatures
 and selects the combined dependency closure for the five recipes. Review
-the lock diffs before committing; the deployer uses their pinned checksums
-and does not resolve versions at night.
+the lock diffs before committing; the clean Job uses their pinned
+checksums, not the latest available versions.
 
 The initial locks contain 211 binary RPMs (271 MB) and six source RPMs
 (238 MB). The first run downloads about 509 MB; the binary RPMs and their
@@ -523,8 +705,7 @@ volume and stream data instead of buffering RPMs in memory. The Job keeps
 its `100m` CPU and `512Mi` memory limits and one-hour deadline, including
 Helm. Imports use the existing `35Gi` source and `60Gi` repository PVCs.
 
-After the first release Job, run one more Job while scheduling is
-suspended and verify its log reports no changes. Use `osc results
+After a clean deployment, use `osc results
 home:admin -r standard -a x86_64` to check all five packages; none should
 report `unresolvable`. Running the builds and checking signatures also
 requires an online `x86_64` KVM Worker.

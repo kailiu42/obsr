@@ -360,8 +360,10 @@ validate_config() {
 
 staging_values=(--values "$chart_dir/values-staging.yaml")
 staging_dir="$chart_dir/../../staging"
+nightly_manifest="$staging_dir/deployer-cronjob.yaml"
+clean_manifest="$staging_dir/clean-deploy-cronjob.yaml"
 staging_manifests=("$staging_dir/postgresql.yaml" "$staging_dir/valkey.yaml"
-  "$staging_dir/keycloak.yaml" "$staging_dir/deployer-cronjob.yaml")
+  "$staging_dir/keycloak.yaml" "$nightly_manifest" "$clean_manifest")
 
 expect_version_error() {
   local version=$1 release=$2 namespace=$3 expected=$4
@@ -397,9 +399,13 @@ for version in 1.33.0 1.34.0 1.37.0; do
 
   if [[ "$version" == 1.33.0 ]]; then
     deploy_script="$tmp_dir/deploy.sh"
-    extract_config_map_file "$staging_dir/deployer-cronjob.yaml" obsr-staging-deployer deploy.sh > "$deploy_script"
-    "$tools_dir/bin/shellcheck" -x -P SCRIPTDIR "$deploy_script"
-    python3 "$chart_dir/tests/deployer_contract.py" "$deploy_script"
+    common_script="$tmp_dir/common.sh"
+    clean_script="$tmp_dir/clean-deploy.sh"
+    extract_config_map_file "$nightly_manifest" obsr-staging-deployer deploy.sh > "$deploy_script"
+    extract_config_map_file "$nightly_manifest" obsr-staging-deployer common.sh > "$common_script"
+    extract_config_map_file "$clean_manifest" obsr-staging-clean-deploy clean-deploy.sh > "$clean_script"
+    "$tools_dir/bin/shellcheck" -x -P SCRIPTDIR "$deploy_script" "$common_script" "$clean_script"
+    python3 "$chart_dir/tests/deployer_contract.py" "$deploy_script" "$clean_script"
     python3 "$chart_dir/tests/seed_contract.py"
   fi
 

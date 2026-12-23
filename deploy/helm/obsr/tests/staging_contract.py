@@ -19,6 +19,7 @@ APP_NAME = "app.kubernetes.io/name"
 KEYCLOAK = "keycloak-obsr-staging"
 SSO = f"sso.{DOMAIN}"
 DEPLOYER = "obsr-staging-deployer"
+CLEAN_DEPLOYER = "obsr-staging-clean-deploy"
 WEB_CLIENT = "obsr-staging-webui"
 INTROSPECTION_CLIENT = "obsr-staging-introspection"
 WORKER_CLIENT = "obsr-worker-staging-primary"
@@ -681,56 +682,118 @@ def check_migration_accounts(chart):
                 f"migrate: provisioning must share the migration {field}")
 
 
-def check_deployer(documents):
+def script_items(source, *keys):
+    items = source.get("items", [])
+    return (source.get("optional", False) is False and len(items) == len(keys) and
+            {(item.get("key"), item.get("path")) for item in items} == {(key, key) for key in keys})
+
+
+def check_deployer(documents, cronjob_name, component, entrypoint, *, clean):
     require(Counter(doc["kind"] for doc in documents) == {"CronJob": 1, "ConfigMap": 1},
-            "deployer: expected only the CronJob and script ConfigMap")
-    cronjob = find_object(documents, "CronJob", DEPLOYER)
-    script = find_object(documents, "ConfigMap", DEPLOYER)
-    require(bool(script.get("data", {}).get("deploy.sh", "").strip()), "deployer: missing deploy.sh")
+            f"{component}: expected only the CronJob and script ConfigMap")
+    cronjob = find_object(documents, "CronJob", cronjob_name)
+    script = find_object(documents, "ConfigMap", cronjob_name)
+    data = script.get("data", {})
+    keys = (entrypoint,) if clean else (entrypoint, "common.sh")
+    require(data.keys() == set(keys) and all(data[key].strip() for key in keys),
+            f"{component}: expected nonempty ConfigMap scripts {', '.join(keys)}")
     spec = cronjob["spec"]
     require(spec.get("schedule") == "0 4 * * *" and spec.get("timeZone") == "Asia/Shanghai",
-            "deployer: expected the approved daily schedule")
-    job = spec["jobTemplate"]["spec"]
+            f"{component}: expected the approved daily schedule")
+    if clean:
+        require(spec.get("suspend") is True, f"{component}: must set suspend: true")
+    else:
+        require(spec.get("suspend", False) is False, f"{component}: must remain unsuspended")
+    job_template = spec["jobTemplate"]
+    job = job_template["spec"]
     require(job.get("parallelism", 1) == 1 and job.get("completions", 1) == 1 and
             job.get("backoffLimit") == 0 and job.get("activeDeadlineSeconds") == 3600,
-            "deployer: expected a single run with no retry and a one-hour deadline")
+            f"{component}: expected a single run with no retry and a one-hour deadline")
     template = pod_template(cronjob)
     pod = template["spec"]
-    require(template["metadata"]["labels"].get(APP_NAME) == DEPLOYER and
-            pod.get("serviceAccountName") == DEPLOYER,
-            f"deployer: expected {APP_NAME} and service account {DEPLOYER}")
+    job_labels = job_template.get("metadata", {}).get("labels", {})
+    pod_labels = template.get("metadata", {}).get("labels", {})
+    require(all(labels.get(APP_NAME) == DEPLOYER and labels.get(COMPONENT) == component
+                for labels in (job_labels, pod_labels)),
+            f"{component}: expected {APP_NAME}={DEPLOYER} and {COMPONENT}={component} on Jobs and Pods")
+    require(pod.get("serviceAccountName") == DEPLOYER, f"{component}: expected service account {DEPLOYER}")
     require(pod.get("automountServiceAccountToken") is True,
-            "deployer: must automount its ServiceAccount token")
+            f"{component}: must automount its ServiceAccount token")
     require(pod.get("restartPolicy") == "Never" and len(pod["containers"]) == 1 and
-            not pod.get("initContainers"), "deployer: expected one container with restartPolicy Never")
+            not pod.get("initContainers"), f"{component}: expected one container with restartPolicy Never")
     container, = pod["containers"]
+    mounts = container.get("volumeMounts", [])
     token_path = "/var/run/secrets/kubernetes.io/serviceaccount"
     require(not any(mount["mountPath"].rstrip("/") == token_path or
                     token_path.startswith(mount["mountPath"].rstrip("/") + "/") or
                     mount["mountPath"].startswith(token_path + "/")
-                    for mount in container.get("volumeMounts", [])),
-            "deployer: a volume mount shadows the ServiceAccount token")
+                    for mount in mounts),
+            f"{component}: a volume mount shadows the ServiceAccount token")
+    script_dir = "/etc/obsr-deployer"
     require(container.get("command", []) + container.get("args", []) ==
-            ["/bin/bash", "/etc/obsr-deployer/deploy.sh"],
-            "deployer: expected to run the mounted deploy.sh")
-    check_no_literal_credentials(container.get("env", []), "deployer")
-    check_config_map_source(config_map_mount(pod, container, "/etc/obsr-deployer"), DEPLOYER, "deploy.sh")
+            ["/bin/bash", f"{script_dir}/{entrypoint}"],
+            f"{component}: expected to run the mounted {entrypoint}")
+    script_volume = mounted_volume(pod, container, script_dir, read_only=True)
+    if clean:
+        sources = script_volume.get("projected", {}).get("sources", [])
+        config_maps = {source["configMap"]["name"]: source["configMap"]
+                       for source in sources if source.keys() == {"configMap"}}
+        require(len(sources) == 2 and config_maps.keys() == {DEPLOYER, CLEAN_DEPLOYER} and
+                script_items(config_maps[DEPLOYER], "common.sh") and
+                script_items(config_maps[CLEAN_DEPLOYER], entrypoint),
+                f"{component}: expected to project common.sh and {entrypoint} from their ConfigMaps")
+    else:
+        source = script_volume.get("configMap", {})
+        require(source.get("name") == DEPLOYER and script_items(source, *keys),
+                f"{component}: expected {', '.join(keys)} from ConfigMap {DEPLOYER}")
     check_config_map_source(config_map_mount(pod, container, "/etc/obsr-site"), "obsr-staging-site", "values.yaml")
-    env = {item["name"]: item.get("value", "") for item in container.get("env", [])}
+
+    entries = container.get("env", [])
+    check_no_literal_credentials(entries, component)
+    env = {item["name"]: item for item in entries}
+    require(len(env) == len(entries), f"{component}: duplicate environment variables")
+    for variable, field in (("DEPLOY_JOB_NAME", "metadata.labels['batch.kubernetes.io/job-name']"),
+                            ("DEPLOY_POD_UID", "metadata.uid")):
+        entry = env.get(variable, {})
+        field_ref = entry.get("valueFrom", {}).get("fieldRef", {})
+        require("value" not in entry and field_ref.get("fieldPath") == field and
+                field_ref.get("apiVersion", "v1") == "v1",
+                f"{component}: {variable} must reference {field} via the Downward API")
+
+    home = env.get("HOME", {}).get("value", "")
     work_dir = container.get("workingDir")
-    require(env.get("HOME", "").startswith("/") and work_dir and work_dir.startswith("/") and
-            env.get("TMPDIR") == work_dir, "deployer: set HOME and a working directory used for temporary files")
-    for directory in (env["HOME"], work_dir):
+    require(home.startswith("/") and work_dir and work_dir.startswith("/") and
+            env.get("TMPDIR", {}).get("value") == work_dir,
+            f"{component}: set HOME and a working directory used for temporary files")
+    for directory in (home, work_dir):
         require("emptyDir" in mounted_volume(pod, container, directory, read_only=False),
-                "deployer: HOME and working directory must use emptyDir")
+                f"{component}: HOME and working directory must use emptyDir")
     work = mounted_volume(pod, container, work_dir, read_only=False)["emptyDir"]
-    require(quantity(work.get("sizeLimit", ""), "deployer work sizeLimit") == 2 * GIB,
-            "deployer: work volume must be limited to 2Gi")
-    seed_secret = mounted_volume(pod, container, "/etc/obsr-seed-oidc", read_only=True).get("secret", {})
-    require(seed_secret == {
-        "secretName": SEED_SECRET, "defaultMode": 0o440, "optional": True,
-        "items": [{"key": "client-secret", "path": "client-secret"}],
-    }, f"deployer: must project only the optional {SEED_SECRET}/client-secret as a read-only file")
+    require(quantity(work.get("sizeLimit", ""), f"{component} work sizeLimit") == 2 * GIB,
+            f"{component}: work volume must be limited to 2Gi")
+
+    seed_path = "/etc/obsr-seed-oidc"
+    seed_volumes = [volume for volume in pod.get("volumes", [])
+                    if volume.get("secret", {}).get("secretName") == SEED_SECRET or
+                    any(source.get("secret", {}).get("name") == SEED_SECRET
+                        for source in volume.get("projected", {}).get("sources", []))]
+    require(not any(entry.get("valueFrom", {}).get("secretKeyRef", {}).get("name") == SEED_SECRET
+                    for entry in entries) and
+            not any(source.get("secretRef", {}).get("name") == SEED_SECRET
+                    for source in container.get("envFrom", [])),
+            f"{component}: must not inject the seed credential into the environment")
+    if clean:
+        seed_volume = mounted_volume(pod, container, seed_path, read_only=True)
+        seed_secret = seed_volume.get("secret", {})
+        require(seed_volumes == [seed_volume] and
+                sum(mount["name"] == seed_volume.get("name") for mount in mounts) == 1 and
+                seed_secret.get("optional", False) is False and
+                seed_secret.get("defaultMode") == 0o440 and
+                seed_secret.get("items") == [{"key": "client-secret", "path": "client-secret"}],
+                f"{component}: must project only the required {SEED_SECRET}/client-secret as a read-only file")
+    else:
+        require(not seed_volumes and not any(mount["mountPath"].rstrip("/") == seed_path for mount in mounts),
+                f"{component}: must not mount the seed credential")
 
 
 def database_config(chart, pod, container, workload):
@@ -790,11 +853,13 @@ def check_database_connections(chart, postgresql, keycloak):
     return used, limit
 
 
-def check_bundle(chart, databases, keycloak, deployer):
+def check_bundle(chart, databases, keycloak, deployer, clean_deployer):
     services = {}
     compute = Counter()
     storage = 0
-    documents = [*chart, *databases[0], *databases[1], *keycloak, *deployer]
+    deploy_compute = {DEPLOYER: Counter(), CLEAN_DEPLOYER: Counter()}
+    deploy_storage = Counter()
+    documents = [*chart, *databases[0], *databases[1], *keycloak, *deployer, *clean_deployer]
     for index, doc in enumerate(documents):
         kind, meta = doc["kind"], doc["metadata"]
         workload = f"{kind}/{name(doc)}"
@@ -828,12 +893,18 @@ def check_bundle(chart, databases, keycloak, deployer):
         require(not any(pod.get(field) for field in ("resources", "runtimeClassName", "ephemeralContainers")),
                 f"{workload}: Staging quota must be computable from declared resources and Pod overhead")
         count = pod_count(doc)
+        scenario = name(doc) if kind == "CronJob" and name(doc) in deploy_compute else None
+        workload_compute = deploy_compute[scenario] if scenario else compute
         for scope, resource in COMPUTE_QUOTA:
-            compute[scope, resource] += count * pod_compute(pod, workload, scope, resource)
+            workload_compute[scope, resource] += count * pod_compute(pod, workload, scope, resource)
         for volume in pod.get("volumes", []):
             if "ephemeral" in volume:
                 claim = volume["ephemeral"]["volumeClaimTemplate"]["spec"]
-                storage += count * claim_storage(claim, f"{workload}/{volume['name']}")
+                amount = count * claim_storage(claim, f"{workload}/{volume['name']}")
+                if scenario:
+                    deploy_storage[scenario] += amount
+                else:
+                    storage += amount
         if kind == "StatefulSet":
             # Retained claims from previous releases are outside the rendered bundle.
             for claim in doc["spec"].get("volumeClaimTemplates", []):
@@ -844,15 +915,25 @@ def check_bundle(chart, databases, keycloak, deployer):
     workloads["Deployment", KEYCLOAK, None] = pod_template(keycloak_deployment)
     check_routes(documents, services, workloads)
     check_component_status(documents, services, workloads)
-    for (scope, resource), ceiling in COMPUTE_QUOTA.items():
-        used = compute[scope, resource]
-        require(used <= ceiling, f"quota exceeded: {scope}.{resource} = {used} > {ceiling}")
-    require(storage <= 150 * GIB, f"quota exceeded: requests.storage = {storage / GIB:g}Gi > 150Gi")
+    # Check the automatically scheduled nightly Job and a manually started clean
+    # Job separately; suspension must not hide the clean Job's resource demand.
+    peak_compute = Counter()
+    peak_storage = storage
+    for scenario, additional in deploy_compute.items():
+        for (scope, resource), ceiling in COMPUTE_QUOTA.items():
+            used = compute[scope, resource] + additional[scope, resource]
+            require(used <= ceiling, f"quota exceeded: {scope}.{resource} = {used} > {ceiling} ({scenario})")
+            peak_compute[scope, resource] = max(peak_compute[scope, resource], used)
+        used_storage = storage + deploy_storage[scenario]
+        require(used_storage <= 150 * GIB,
+                f"quota exceeded: requests.storage = {used_storage / GIB:g}Gi > 150Gi ({scenario})")
+        peak_storage = max(peak_storage, used_storage)
     check_keycloak(keycloak, keycloak_deployment)
     check_migration_accounts(chart)
-    check_deployer(deployer)
+    check_deployer(deployer, DEPLOYER, "nightly", "deploy.sh", clean=False)
+    check_deployer(clean_deployer, CLEAN_DEPLOYER, "clean-deploy", "clean-deploy.sh", clean=True)
     connections = check_database_connections(chart, databases[0], keycloak_deployment)
-    return compute, storage, connections
+    return peak_compute, peak_storage, connections
 
 
 def expect_rejection(bundle, expected):
@@ -865,8 +946,8 @@ def expect_rejection(bundle, expected):
     raise ContractError(f"expected rejection for {expected!r}, but Staging passed")
 
 
-def check_negative_cases(chart, databases, keycloak, deployer):
-    bundle = (chart, databases, keycloak, deployer)
+def check_negative_cases(chart, databases, keycloak, deployer, clean_deployer):
+    bundle = (chart, databases, keycloak, deployer, clean_deployer)
     api = next(doc for doc in chart if doc["kind"] == "Deployment"
                and doc["metadata"]["labels"][COMPONENT] == "api")
     pod = api["spec"]["template"]["spec"]
@@ -888,11 +969,11 @@ def check_negative_cases(chart, databases, keycloak, deployer):
         doc["kind"] == "HTTPRoute" and doc["spec"]["hostnames"] == [DOMAIN]
         and doc["spec"]["rules"][0]["matches"][0]["path"]["value"] == "/ui-api/"
     )]
-    expect_rejection((incomplete, databases, keycloak, deployer), "missing routes:")
+    expect_rejection((incomplete, *bundle[1:]), "missing routes:")
 
     status_service = find_object(chart, "Service", f"{RELEASE}-status-srcstore-main")
     incomplete = [doc for doc in chart if doc is not status_service]
-    expect_rejection((incomplete, databases, keycloak, deployer),
+    expect_rejection((incomplete, *bundle[1:]),
                      f"missing or reused status Service {name(status_service)}")
 
     changed = deepcopy(chart)
@@ -903,7 +984,7 @@ def check_negative_cases(chart, databases, keycloak, deployer):
     target = next(item for item in targets if item["id"] == "srcstore-1")
     target["origin"] = f"{target['origin'].rsplit(':', 1)[0]}:9491"
     binding["value"] = json.dumps(targets)
-    expect_rejection((changed, databases, keycloak, deployer),
+    expect_rejection((changed, *bundle[1:]),
                      "srcstore-1: expected a Staging status Service origin on port 9490")
 
     def database_case(config_map, mutate, expected):
@@ -913,7 +994,7 @@ def check_negative_cases(chart, databases, keycloak, deployer):
         config = yaml.safe_load(content)
         mutate(config["database"])
         data[key] = yaml.safe_dump(config)
-        expect_rejection((changed, databases, keycloak, deployer), expected)
+        expect_rejection((changed, *bundle[1:]), expected)
 
     database_case("migrate", lambda database: database.pop("ssl_mode"), "database.ssl_mode must be disable")
     database_case("repostore-main", lambda database: database.update(max_connections=4),
@@ -923,13 +1004,13 @@ def check_negative_cases(chart, databases, keycloak, deployer):
     default_postgresql = deepcopy(databases[0])
     postgres, = pod_template(find_object(default_postgresql, "StatefulSet"))["spec"]["containers"]
     del postgres["args"]
-    expect_rejection((chart, (default_postgresql, databases[1]), keycloak, deployer),
+    expect_rejection((chart, (default_postgresql, databases[1]), *bundle[2:]),
                      f"> {POSTGRES_DEFAULT_MAX_CONNECTIONS}")
 
     def keycloak_case(kind, mutate, expected):
         changed = deepcopy(keycloak)
         mutate(find_object(changed, kind))
-        expect_rejection((chart, databases, changed, deployer), expected)
+        expect_rejection((chart, databases, changed, deployer, clean_deployer), expected)
 
     keycloak_case("Deployment", lambda doc: doc["spec"].update(strategy={"type": "RollingUpdate"}),
                   "quota exceeded: limits.cpu")
@@ -991,23 +1072,38 @@ def check_negative_cases(chart, databases, keycloak, deployer):
     wrong_subject = deepcopy(chart)
     job = find_object(wrong_subject, "Job", f"{RELEASE}-migrate")
     pod_template(job)["spec"]["containers"][0]["args"][-1] = "wrong-subject"
-    expect_rejection((wrong_subject, databases, keycloak, deployer), "fixed subject")
+    expect_rejection((wrong_subject, *bundle[1:]), "fixed subject")
 
     changed = deepcopy(deployer)
     cronjob = find_object(changed, "CronJob", DEPLOYER)
     cronjob["spec"]["concurrencyPolicy"] = "Allow"
-    expect_rejection((chart, databases, keycloak, changed), "concurrencyPolicy must be Forbid")
+    expect_rejection((chart, databases, keycloak, changed, clean_deployer), "concurrencyPolicy must be Forbid")
     cronjob["spec"]["concurrencyPolicy"] = "Forbid"
     pod = pod_template(cronjob)["spec"]
-    seed_secret = next(volume["secret"] for volume in pod["volumes"] if volume["name"] == "seed-oidc")
-    seed_secret["optional"] = False
-    expect_rejection((chart, databases, keycloak, changed), "must project only the optional")
-    seed_secret["optional"] = True
     pod["volumes"].append({"name": "contract-wrong-token", "emptyDir": {}})
     pod["containers"][0]["volumeMounts"].append({
         "name": "contract-wrong-token", "mountPath": "/var/run/secrets/kubernetes.io/serviceaccount",
     })
-    expect_rejection((chart, databases, keycloak, changed), "volume mount shadows the ServiceAccount token")
+    expect_rejection((chart, databases, keycloak, changed, clean_deployer),
+                     "volume mount shadows the ServiceAccount token")
+
+    changed = deepcopy(clean_deployer)
+    cronjob = find_object(changed, "CronJob", CLEAN_DEPLOYER)
+    for unsuspended in (None, False):
+        if unsuspended is None:
+            del cronjob["spec"]["suspend"]
+        else:
+            cronjob["spec"]["suspend"] = unsuspended
+        expect_rejection((*bundle[:-1], changed), "clean-deploy: must set suspend: true")
+    cronjob["spec"]["suspend"] = True
+    pod = pod_template(cronjob)["spec"]
+    seed_secret = next(volume["secret"] for volume in pod["volumes"]
+                       if volume.get("secret", {}).get("secretName") == SEED_SECRET)
+    seed_secret["optional"] = True
+    expect_rejection((*bundle[:-1], changed), "must project only the required")
+    seed_secret["optional"] = False
+    pod["containers"][0]["resources"]["limits"]["cpu"] = "12"
+    expect_rejection((*bundle[:-1], changed), "quota exceeded: limits.cpu")
 
 
 def main():
@@ -1017,11 +1113,12 @@ def main():
     parser.add_argument("valkey")
     parser.add_argument("keycloak")
     parser.add_argument("deployer")
+    parser.add_argument("clean_deployer")
     parser.add_argument("--negative", action="store_true",
-                        help="exercise security, quota, route, component status, and database connection regressions")
+                        help="exercise deployment, security, quota, route, status, and database regressions")
     args = parser.parse_args()
     bundle = (load(args.chart), (load(args.postgresql), load(args.valkey)),
-              load(args.keycloak), load(args.deployer))
+              load(args.keycloak), load(args.deployer), load(args.clean_deployer))
     try:
         compute, storage, (connections, max_connections) = check_bundle(*bundle)
         summary = ", ".join(
