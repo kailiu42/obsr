@@ -582,6 +582,21 @@ async fn permanent_failures_save_diagnostics_and_only_rerun_on_request() -> Test
 
     for (failure, code, detail) in [
         (
+            ScmFailure::SshUnsupported,
+            "ssh_unsupported",
+            "SSH repository address is not available over HTTPS",
+        ),
+        (
+            ScmFailure::AccessDenied,
+            "access_denied",
+            "repository not found or access denied",
+        ),
+        (
+            ScmFailure::RefNotFound,
+            "ref_not_found",
+            "Git ref not found in the repository",
+        ),
+        (
             ScmFailure::Submodule,
             "submodule_unsupported",
             "repository contains unsupported submodules",
