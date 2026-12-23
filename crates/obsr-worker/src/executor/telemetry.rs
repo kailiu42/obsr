@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::{
-    Arc,
+    Arc, LazyLock,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::Duration;
@@ -13,6 +13,7 @@ use obsr_proto::{
     MAX_EVIDENCE_BYTES,
     worker::v1::{LogSignal, ResourceTelemetry},
 };
+use regex::bytes::Regex;
 use rustix::{
     fs::{Dir, FileType, Mode, OFlags, ResolveFlags, fstat, open, openat, openat2},
     io::{Errno, Result},
@@ -303,12 +304,27 @@ const ENOSPC: &[u8] = b"No space left on device";
 // Preserve enough of a long line to catch a signature straddling two windows.
 const LOG_OVERLAP: usize = CGROUP_OOM.len() - 1;
 
+// Match only file races or partial build outputs, not generic compiler failures.
+static PARALLEL_RACE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?-u)[Tt]ext file busy",
+        r"|: file (?:truncated|too short)",
+        r"|: no more archived files",
+        r"|truncated or malformed archive \(",
+        r"|smaller than an ELF header",
+        r"|, as it was replaced while being copied",
+        r"|cannot create regular file .*: File exists",
+    ))
+    .expect("parallel race signatures must be a valid regex")
+});
+
 #[derive(Default)]
 struct Log {
     partial: Vec<u8>,
     main: Option<Duration>,
     oom: Option<String>,
     no_space: Option<String>,
+    race: Option<String>,
 }
 
 impl Log {
@@ -331,7 +347,11 @@ impl Log {
     fn flush(&mut self, elapsed: Duration, overlap: usize) {
         let line = self.partial.trim_ascii();
         let contains = |token: &[u8]| line.windows(token.len()).any(|window| window == token);
-        if self.main.is_none() && contains(MAIN) {
+        if self.main.is_some() {
+            if self.race.is_none() && PARALLEL_RACE.is_match(line) {
+                self.race = Some(sanitize(line));
+            }
+        } else if contains(MAIN) {
             self.main = Some(elapsed);
         }
         if self.oom.is_none() && (contains(OOM) || contains(CGROUP_OOM)) {
@@ -354,6 +374,7 @@ impl Log {
         for (line, signal) in [
             (self.oom, LogSignal::KernelOom),
             (self.no_space, LogSignal::NoSpace),
+            (self.race, LogSignal::ParallelRace),
         ] {
             if let Some(line) = line {
                 signals.push(signal as i32);
@@ -513,6 +534,89 @@ mod tests {
         );
         assert!(!evidence.contains('\0'));
         assert!((MAX_EVIDENCE_BYTES - 3..=MAX_EVIDENCE_BYTES).contains(&evidence.len()));
+    }
+
+    #[test]
+    fn reports_each_parallel_race_signature_with_its_evidence_line() {
+        for line in [
+            "sh: ./gen: Text file busy",
+            "fork/exec ./gen: text file busy",
+            "ar: libpartial.a: file truncated",
+            "ld: libpartial.so: file too short",
+            "ld: libpartial.a: no more archived files",
+            "llvm-ar: error: truncated or malformed archive (remaining size too small)",
+            "ld.lld: error: partial.o is smaller than an ELF header",
+            "cp: skipping file 'generated.o', as it was replaced while being copied",
+            "install: cannot create regular file 'bin/gen': File exists",
+        ] {
+            let mut samples = Samples::new(VmType::Kvm);
+            samples.log(b"----- building demo.spec\n", Duration::ZERO);
+            samples.log(line.as_bytes(), Duration::ZERO);
+            let telemetry = samples.finish(&ObsStatistics::default());
+            assert_eq!(telemetry.log_signals, [LogSignal::ParallelRace as i32]);
+            assert_eq!(telemetry.evidence, line);
+        }
+    }
+
+    #[test]
+    fn ignores_setup_and_generic_failures_for_parallel_races() {
+        let mut log = Log::default();
+        log.ingest(
+            b"sh: ./setup: Text file busy\n\
+              ----- building demo.spec\n\
+              main.c: error: expected ';'\n\
+              fatal error: config.h: No such file or directory\n\
+              ld: undefined reference to 'main'\n\
+              FAIL: checksuite\n\
+              ld: file format not recognized\n\
+              mkdir: cannot create directory 'out': File exists\n\
+              install: cannot create regular file 'bin/gen': Permission denied\n\
+              sh: create 'other': File exists\n",
+            Duration::ZERO,
+        );
+        let (signals, evidence) = log.evidence(None);
+        assert!(signals.is_empty(), "{signals:?}");
+        assert!(evidence.is_empty(), "{evidence}");
+    }
+
+    #[test]
+    fn reports_parallel_race_split_across_ingests_and_long_line_windows() {
+        let mut log = Log::default();
+        log.ingest(b"----- building demo.spec\n", Duration::ZERO);
+        // The first window ends with "Text"; the next ingest starts mid-signature.
+        log.ingest(&vec![b'x'; MAX_EVIDENCE_BYTES - 4], Duration::ZERO);
+        log.ingest(b"Text fi", Duration::ZERO);
+        log.ingest(b"le busy\n", Duration::ZERO);
+        let (signals, evidence) = log.evidence(None);
+        assert_eq!(signals, [LogSignal::ParallelRace as i32]);
+        assert!(evidence.ends_with("Text file busy"), "{evidence}");
+    }
+
+    #[test]
+    fn keeps_first_race_evidence_after_oom_and_disk_signals() {
+        let mut log = Log::default();
+        log.ingest(
+            b"----- building demo.spec\n\
+              sh: ./gen: Text file busy\n\
+              ld: partial.o: file too short\n\
+              write: No space left on device\n\
+              Out of memory: Killed process 1\n",
+            Duration::ZERO,
+        );
+        let (signals, evidence) = log.evidence(None);
+        assert_eq!(
+            signals,
+            [
+                LogSignal::KernelOom as i32,
+                LogSignal::NoSpace as i32,
+                LogSignal::ParallelRace as i32,
+            ]
+        );
+        assert_eq!(
+            evidence,
+            "Out of memory: Killed process 1\nwrite: No space left on device\n\
+             sh: ./gen: Text file busy"
+        );
     }
 
     #[test]
