@@ -23,12 +23,12 @@ const CONTROL: &str = "obsr-sizing-control";
 const SHADOW_DISK: &str = "obsr-sizing-shadow-disk";
 const ANCHOR_PROJECT: &str = "obsr-e2e:sizing-tail";
 const ANCHOR: &str = "obsr-sizing-tail-base";
-const DEPENDENT: &str = "obsr-sizing-tail-dependent";
 pub(super) const PACKAGES: &[&str] = &[OOM, DISK, RACE, COMPILE, CONTROL, SHADOW_DISK];
 
 pub(super) const STEPS: &[(&str, &[&str])] = &[
     ("auth.token", &[]),
-    ("sizing.base", &["auth.token"]),
+    ("osc.whois", &["auth.token"]),
+    ("sizing.base", &["osc.whois"]),
     ("base.upload", &["sizing.base"]),
     ("base.ready", &["base.upload"]),
     ("sizing.project", &["base.ready"]),
@@ -47,7 +47,8 @@ pub(super) const STEPS: &[(&str, &[&str])] = &[
 
 pub(super) const LEGACY_STEPS: &[(&str, &[&str])] = &[
     ("auth.token", &[]),
-    ("sizing.base", &["auth.token"]),
+    ("osc.whois", &["auth.token"]),
+    ("sizing.base", &["osc.whois"]),
     ("base.upload", &["sizing.base"]),
     ("base.ready", &["base.upload"]),
     ("sizing.protocol", &["base.ready"]),
@@ -210,9 +211,8 @@ async fn submit(run: &Run, package: &str, probe: &str) -> Result<()> {
     Ok(())
 }
 
-// Exploration is disabled on the queue's longest critical path. An ineligible
-// two-package path leaves the race probe eligible for controlled exploration
-// without a competing build taking the only slot.
+// Exploration is disabled on the queue's longest critical path. Keep a cold,
+// VM-only control queued without competing for the only Podman slot.
 async fn prepare_race_anchor(run: &mut Run) -> Result<()> {
     run.login_admin().await?;
     run.reset_projects(&[ANCHOR_PROJECT]).await?;
@@ -228,31 +228,23 @@ async fn prepare_race_anchor(run: &mut Run) -> Result<()> {
         true,
     )
     .await?;
-    for (name, requires) in [(ANCHOR, ""), (DEPENDENT, ANCHOR)] {
-        let path = format!("/source/{ANCHOR_PROJECT}/{name}");
-        put(
-            run,
-            &format!("{path}/_meta"),
-            format!("<package project=\"{ANCHOR_PROJECT}\" name=\"{name}\"><title>{name}</title><description/></package>"),
-            false,
-        )
-        .await?;
-        let requires = if requires.is_empty() {
-            String::new()
-        } else {
-            format!("BuildRequires: {requires}")
-        };
-        let spec = format!(
-            "Name: {name}\nVersion: 1\nRelease: 0\nSummary: Queue control\nLicense: MIT\n{requires}\n\
+    let path = format!("/source/{ANCHOR_PROJECT}/{ANCHOR}");
+    put(
+        run,
+        &format!("{path}/_meta"),
+        format!("<package project=\"{ANCHOR_PROJECT}\" name=\"{ANCHOR}\"><title>{ANCHOR}</title><description/></package>"),
+        false,
+    )
+    .await?;
+    run.request(Method::PUT, &format!("{path}/{ANCHOR}.spec"))
+        .header("Content-Type", "application/octet-stream")
+        .body(format!(
+            "Name: {ANCHOR}\nVersion: 1\nRelease: 0\nSummary: Queue control\nLicense: MIT\n\
              %description\nControl for the sizing critical path.\n%files\n"
-        );
-        run.request(Method::PUT, &format!("{path}/{name}.spec"))
-            .header("Content-Type", "application/octet-stream")
-            .body(spec)
-            .send()
-            .await?
-            .error_for_status()?;
-    }
+        ))
+        .send()
+        .await?
+        .error_for_status()?;
     let deadline = Instant::now() + run.build_timeout;
     loop {
         let text = run.get(&format!("/build/{ANCHOR_PROJECT}/_result")).await?;
@@ -261,14 +253,11 @@ async fn prepare_race_anchor(run: &mut Run) -> Result<()> {
             run.scrub(&text),
         )?;
         let doc = roxmltree::Document::parse(&text)?;
-        let status = |package| {
-            doc.descendants()
-                .find(|node| {
-                    node.has_tag_name("status") && node.attribute("package") == Some(package)
-                })
-                .and_then(|node| node.attribute("code"))
-        };
-        if status(ANCHOR) == Some("scheduled") && status(DEPENDENT) == Some("blocked") {
+        if doc.descendants().any(|node| {
+            node.has_tag_name("status")
+                && node.attribute("package") == Some(ANCHOR)
+                && node.attribute("code") == Some("scheduled")
+        }) {
             return Ok(());
         }
         ensure!(
@@ -619,11 +608,32 @@ fn verify_retry(build: &Build, kind: &str) -> Result<()> {
         "retry did not use the expected resource adjustment: {first:?}, {retry:?}"
     );
     let actual = probe(&build.log)?;
+    let mut fields = actual.split_ascii_whitespace();
+    let jobs: u32 = fields.next().context("missing probed jobs")?.parse()?;
+    let memory: u64 = fields
+        .next()
+        .and_then(|s| s.strip_prefix("memory="))
+        .context("missing probed memory limit")?
+        .parse()?;
+    let (quota, period) = fields
+        .next()
+        .and_then(|s| s.strip_prefix("cpu="))
+        .and_then(|s| s.split_once('/'))
+        .context("missing probed CPU quota and period")?;
+    let quota: u64 = quota.parse()?;
+    let period: u64 = period.parse()?;
+    let page: u64 = fields
+        .next()
+        .and_then(|s| s.strip_prefix("page="))
+        .context("missing probed page size")?
+        .parse()?;
+    // Linux rounds memory.max down to a page boundary.
     ensure!(
-        actual.starts_with(&format!(
-            "{} memory={} ",
-            after.jobs, after.charged.memory_bytes
-        )),
+        jobs == after.jobs
+            && page.is_power_of_two()
+            && memory == after.charged.memory_bytes / page * page
+            && period != 0
+            && u128::from(quota) * 1_000 == u128::from(after.cpu_limit_millis) * u128::from(period),
         "retry did not execute with the reported grant: {actual}"
     );
     Ok(())
@@ -654,6 +664,9 @@ async fn recovery(run: &mut Run, package: &str, probe: &str, kind: &str) -> Resu
     let mut learned = profile(run, &browser, package, 2).await?;
     if package == RACE {
         ensure!(learned.race_cap.is_none(), "one pair must not set race_cap");
+        // Recompute the critical path from the folded duration rather than
+        // retaining the cold estimate cached by the scheduler before the build.
+        control(run, &["refresh-scheduler"]).await?;
         rebuild(run, package).await?;
         let confirmation = wait(run, &browser, package, "confirm", last, "succeeded").await?;
         verify_retry(&confirmation, kind)?;

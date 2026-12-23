@@ -74,7 +74,7 @@ in the `qa-sizing` test pool. Do not run it concurrently with any other
 `obsr-dev` cluster.
 
 The probes use the worker's real memory cgroup, a verified 64 MiB private
-`/dev/shm` for ENOSPC, a parallel file collision, and a compiler error. No
+tmpfs for ENOSPC, a parallel file collision, and a compiler error. No
 write targets the host disk to manufacture ENOSPC. The authenticated package
 resources API records the grant, classification, retry reason, and profile;
 RPM build logs report actual limits and parallelism. B12 uses real RPMs and

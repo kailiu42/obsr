@@ -88,7 +88,8 @@ record_pod() {
                 | .status.containerStatuses[]?
                 | select(.name == $name and .ready)
                 | {pod: $pod, configured: $configured, image, imageID}] |
-            select(length == 1 and .[0].configured == $image and (.[0].imageID | length > 0))
+            select(length > 0 and ($name != "worker" or length == 1)
+                and all(.[]; .configured == $image and (.imageID | length > 0)))
         ' >"$out"
 }
 
@@ -100,6 +101,7 @@ deploy_worker() {
         --set-string worker.image.pullPolicy=Never \
         --set-string worker.config.worker.pool=qa-sizing \
         --set worker.config.worker.slots=1 --set "worker.config.worker.jobs=$jobs" \
+        --set worker.config.cache.size=268435456 \
         "$@"
     kubectl -n obsr-workers rollout status daemonset/obsr-worker --timeout=300s
 }
@@ -140,7 +142,8 @@ restore_worker() {
     owned_cluster
     deploy_worker "$kind_script" smoke 1 \
         --set worker.config.capacity.cpu_millis=2000 \
-        --set worker.config.capacity.memory=1536
+        --set worker.config.capacity.memory=1536 \
+        --set worker.config.capacity.disk=2048
     record_pod obsr-workers worker obsr-worker:smoke "$report/restored-worker.json"
     "$engine" exec -i "$node" sh -se -- "$workspace" <<'SCRIPT'
 mountpoint -q -- "$1"

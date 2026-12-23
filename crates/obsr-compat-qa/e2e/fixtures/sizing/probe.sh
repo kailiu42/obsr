@@ -19,7 +19,7 @@ if [[ ! -r $cg/memory.max ]]; then
 fi
 memory=$(<"$cg/memory.max")
 read -r quota period <"$cg/cpu.max"
-echo "sizing-probe: jobs=$jobs memory=$memory cpu=$quota/$period"
+echo "sizing-probe: jobs=$jobs memory=$memory cpu=$quota/$period page=$(getconf PAGESIZE)"
 case $scenario in
     control) ;;
     oom)
@@ -29,29 +29,33 @@ case $scenario in
         ./probe memory || { rc=$?; sleep 3; exit "$rc"; }
         ;;
     disk)
-        [[ $(stat -f -c %T /dev/shm) == tmpfs ]]
-        [[ $(df -B1 --output=size /dev/shm | tail -1) -eq 67108864 ]]
-        trap 'rm -f /dev/shm/obsr-sizing-{ballast,payload} /tmp/obsr-sizing-disk-{ready,first,next}' EXIT
+        volume=/tmp/obsr-sizing-volume
+        mkdir -m 0755 -- "$volume"
+        trap 'rm -f "$volume"/obsr-sizing-{ballast,payload} /tmp/obsr-sizing-disk-{ready,first,next}' EXIT
         touch /tmp/obsr-sizing-disk-ready
         echo 'sizing-probe: disk ready'
         for ((i=0; i<90; i++)); do
             [[ ! -f /tmp/obsr-sizing-disk-first && ! -f /tmp/obsr-sizing-disk-next ]] || break
             sleep 1
         done
+        [[ -f /tmp/obsr-sizing-disk-first || -f /tmp/obsr-sizing-disk-next ]]
+        type=$(stat -f -c %T "$volume")
+        size=$(df -B1 --output=size "$volume" | tail -1)
+        echo "sizing-probe: disk backing $type $size"
+        [[ $type == tmpfs && $size -eq 67108864 ]]
         if [[ -f /tmp/obsr-sizing-disk-first ]]; then
             # This file is inside the scanned RPM build root (not the tmpfs).
             # Keep it present across a 30-second disk sampling interval.
             dd if=/dev/zero of=./obsr-sizing-sample bs=1M count=64 status=none
-            ./probe disk /dev/shm/obsr-sizing-ballast
+            ./probe disk "$volume/obsr-sizing-ballast"
             # A real ENOSPC must be observed by both the fixture and the worker.
             rc=0
-            ./probe disk /dev/shm/obsr-sizing-payload || rc=$?
+            ./probe disk "$volume/obsr-sizing-payload" || rc=$?
             [[ $rc == 28 ]]
             sleep 32
             exit 1
         fi
-        [[ -f /tmp/obsr-sizing-disk-next ]]
-        ./probe disk /dev/shm/obsr-sizing-payload
+        ./probe disk "$volume/obsr-sizing-payload"
         ;;
     race)
         if ((jobs > 1)); then
