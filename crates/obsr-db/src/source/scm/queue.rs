@@ -3,12 +3,14 @@
 use std::num::NonZeroU32;
 use std::time::Duration;
 
+use obsr_model::events::{EventPayload, SourceChange, SourceChangedV1};
 use obsr_model::scm::{CommitSha, CredentialName, ScmUrl};
 use obsr_model::types::ProjectName;
 use sqlx::{PgConnection, PgPool, PgTransaction, Row};
 use time::OffsetDateTime;
 
 use crate::dispatch::DispatchQueue;
+use crate::events::{self, NewEvent};
 use crate::lease::{Attempt, Claim, LeaseLost};
 use crate::pool::{self, Db};
 use crate::wakeup::{self, Topic};
@@ -91,6 +93,8 @@ pub enum ScmFailure {
     MissingLayout,
     /// Writes are disabled by the project's lock.
     ProjectLocked,
+    /// Writes are disabled by the package's lock.
+    PackageLocked,
 }
 
 impl ScmFailure {
@@ -142,6 +146,7 @@ impl ScmFailure {
                 false,
             ),
             Self::ProjectLocked => ("project_locked", "project is locked", false),
+            Self::PackageLocked => ("package_locked", "package is locked", false),
         }
     }
 }
@@ -197,7 +202,10 @@ impl PgScmQueue {
         }
     }
 
-    /// Schedules up to `limit` due checks; sources fixed to a SHA are never polled.
+    /// Schedules due checks for ordinary branches and retries stale failed managed packages.
+    ///
+    /// Managed packages have both a direct registration and a project-wide registration.
+    /// Only their stale failed checks can be scheduled when fixed to a commit.
     ///
     /// # Errors
     ///
@@ -218,8 +226,14 @@ impl PgScmQueue {
             "WITH due AS (
                  SELECT s.id FROM scm_sources s
                  JOIN projects p ON p.id = s.project_id AND p.deleted_at IS NULL
-                 LEFT JOIN packages k ON k.id = s.package_id AND k.deleted_at IS NULL
-                 WHERE s.state IN ('idle', 'failed') AND NOT s.fixed_ref
+                 LEFT JOIN packages k ON k.id = s.package_id AND k.project_id = s.project_id
+                                     AND k.deleted_at IS NULL
+                 WHERE s.state IN ('idle', 'failed') AND (NOT s.fixed_ref OR s.stale)
+                   AND CASE WHEN s.package_id IS NOT NULL AND EXISTS (
+                       SELECT 1 FROM scm_sources project_source
+                       WHERE project_source.project_id = s.project_id
+                         AND project_source.package_id IS NULL
+                   ) THEN s.state = 'failed' AND s.stale ELSE NOT s.fixed_ref END
                    AND (s.package_id IS NULL OR k.id IS NOT NULL)
                    AND s.checked_at <= statement_timestamp() - $1::bigint * interval '1 microsecond'
                  ORDER BY s.checked_at, s.id LIMIT $2 FOR NO KEY UPDATE OF s SKIP LOCKED
@@ -266,7 +280,8 @@ impl PgScmQueue {
             "WITH ready AS MATERIALIZED (
                  SELECT s.id, s.run_at FROM scm_sources s
                  JOIN projects p ON p.id = s.project_id AND p.deleted_at IS NULL
-                 LEFT JOIN packages k ON k.id = s.package_id AND k.deleted_at IS NULL
+                 LEFT JOIN packages k ON k.id = s.package_id AND k.project_id = s.project_id
+                                     AND k.deleted_at IS NULL
                  WHERE s.state = 'pending' AND s.run_at <= statement_timestamp()
                    AND (s.package_id IS NULL OR k.id IS NOT NULL)
                  ORDER BY s.run_at, s.id LIMIT $1 FOR NO KEY UPDATE OF s SKIP LOCKED
@@ -375,7 +390,7 @@ impl PgScmQueue {
     ) -> Result<(), ScmError> {
         let (code, detail, retryable) = failure.diagnostic();
         lock_claim(tx, claim).await?;
-        let pending: bool = sqlx::query_scalar(
+        let (pending, stale): (bool, bool) = sqlx::query_as(
             "UPDATE scm_sources
              SET state = CASE WHEN rerun OR ($2 AND failures + 1 < $3)
                               THEN 'pending' ELSE 'failed' END,
@@ -385,7 +400,8 @@ impl PgScmQueue {
                  failures = CASE WHEN rerun THEN 0 ELSE failures + 1 END, rerun = false,
                  lease_owner = NULL, lease_expires_at = NULL, checked_at = clock_timestamp(),
                  last_error_code = $5, last_error_detail = $6
-             WHERE id = $1 AND lease_expires_at > clock_timestamp() RETURNING state = 'pending'",
+             WHERE id = $1 AND lease_expires_at > clock_timestamp()
+             RETURNING state = 'pending', stale",
         )
         .bind(claim.id)
         .bind(retryable)
@@ -398,6 +414,8 @@ impl PgScmQueue {
         .ok_or_else(|| lost(claim))?;
         if pending {
             wake(tx).await?;
+        } else if stale {
+            notify_claim_package(tx, claim).await?;
         }
         Ok(())
     }
@@ -420,37 +438,51 @@ impl PgScmQueue {
         delay: i64,
         limit: u32,
     ) -> Result<u64, ScmError> {
-        let (count, pending): (i64, bool) = sqlx::query_as(
+        // Queue sweeps lock source rows only. Reading scope names must not take a
+        // project/package lock after the source lock: scope writers take them first.
+        let rows = sqlx::query(
             "WITH expired AS (
-                 SELECT s.id FROM scm_sources s
+                 SELECT s.id, p.name AS project, k.name AS package FROM scm_sources s
                  JOIN projects p ON p.id = s.project_id AND p.deleted_at IS NULL
-                 LEFT JOIN packages k ON k.id = s.package_id AND k.deleted_at IS NULL
+                 LEFT JOIN packages k ON k.id = s.package_id AND k.project_id = s.project_id
+                                     AND k.deleted_at IS NULL
                  WHERE s.state = 'running' AND s.lease_expires_at <= statement_timestamp()
                    AND (s.package_id IS NULL OR k.id IS NOT NULL)
                  ORDER BY s.lease_expires_at, s.id LIMIT $1 FOR NO KEY UPDATE OF s SKIP LOCKED
-             ), handled AS (
-                 UPDATE scm_sources s
-                 SET state = CASE WHEN rerun OR failures + 1 < $2
-                                  THEN 'pending' ELSE 'failed' END,
-                     run_at = CASE WHEN rerun THEN clock_timestamp()
-                                   WHEN failures + 1 < $2
-                                   THEN clock_timestamp() + $3::bigint * interval '1 microsecond' END,
-                     failures = CASE WHEN rerun THEN 0 ELSE failures + 1 END, rerun = false,
-                     lease_owner = NULL, lease_expires_at = NULL, checked_at = clock_timestamp(),
-                     last_error_code = 'lease_expired', last_error_detail = 'worker lease expired'
-                 FROM expired WHERE s.id = expired.id RETURNING s.state
              )
-             SELECT count(*), COALESCE(bool_or(state = 'pending'), false) FROM handled",
+             UPDATE scm_sources s
+             SET state = CASE WHEN rerun OR failures + 1 < $2
+                              THEN 'pending' ELSE 'failed' END,
+                 run_at = CASE WHEN rerun THEN clock_timestamp()
+                               WHEN failures + 1 < $2
+                               THEN clock_timestamp() + $3::bigint * interval '1 microsecond' END,
+                 failures = CASE WHEN rerun THEN 0 ELSE failures + 1 END, rerun = false,
+                 lease_owner = NULL, lease_expires_at = NULL, checked_at = clock_timestamp(),
+                 last_error_code = 'lease_expired', last_error_detail = 'worker lease expired'
+             FROM expired WHERE s.id = expired.id
+             RETURNING s.state = 'pending' AS pending,
+                       s.state = 'failed' AND s.stale AS stale_failure,
+                       expired.project, expired.package",
         )
         .bind(i64::from(limit))
         .bind(i64::from(max_attempts.get()))
         .bind(delay)
-        .fetch_one(&mut **tx)
+        .fetch_all(&mut **tx)
         .await?;
+        let count = rows.len() as u64;
+        let mut pending = false;
+        for row in rows {
+            pending |= row.try_get::<bool, _>("pending")?;
+            if row.try_get::<bool, _>("stale_failure")?
+                && let Some(package) = row.try_get::<Option<&str>, _>("package")?
+            {
+                notify_package(tx, row.try_get("project")?, package).await?;
+            }
+        }
         if pending {
             wake(tx).await?;
         }
-        Ok(count as u64)
+        Ok(count)
     }
 }
 
@@ -545,7 +577,8 @@ pub(crate) async fn lock_claim(tx: &mut PgConnection, claim: &ScmClaim) -> Resul
         "WITH locked AS MATERIALIZED (
              SELECT s.id, s.lease_expires_at FROM scm_sources s
              JOIN projects p ON p.id = s.project_id AND p.deleted_at IS NULL
-             LEFT JOIN packages k ON k.id = s.package_id AND k.deleted_at IS NULL
+             LEFT JOIN packages k ON k.id = s.package_id AND k.project_id = s.project_id
+                                 AND k.deleted_at IS NULL
              WHERE s.id = $1 AND s.attempt = $2 AND s.lease_owner = $3 AND s.state = 'running'
                AND s.project_id = $4 AND s.package_id IS NOT DISTINCT FROM $5 AND s.url = $6
                AND (s.package_id IS NULL OR k.id IS NOT NULL)
@@ -588,16 +621,20 @@ pub async fn finish(
     {
         return Err(ScmError::CommitMismatch);
     }
-    let pending: bool = sqlx::query_scalar(
-        "UPDATE scm_sources
-         SET state = CASE WHEN rerun THEN 'pending' ELSE 'idle' END,
-             run_at = CASE WHEN rerun THEN clock_timestamp() END,
+    // The claim is locked: the self-join exposes its pre-update staleness.
+    let (pending, stale_changed): (bool, bool) = sqlx::query_as(
+        "UPDATE scm_sources s
+         SET state = CASE WHEN s.rerun THEN 'pending' ELSE 'idle' END,
+             run_at = CASE WHEN s.rerun THEN clock_timestamp() END,
+             stale = s.stale AND s.rerun,
              rerun = false, failures = 0, lease_owner = NULL, lease_expires_at = NULL,
-             synced_at = CASE WHEN current_commit IS DISTINCT FROM $2 THEN statement_timestamp()
-                              ELSE synced_at END,
+             synced_at = CASE WHEN s.current_commit IS DISTINCT FROM $2 THEN statement_timestamp()
+                              ELSE s.synced_at END,
              current_commit = $2, checked_at = statement_timestamp(),
              last_error_code = NULL, last_error_detail = NULL
-         WHERE id = $1 AND lease_expires_at > clock_timestamp() RETURNING state = 'pending'",
+         FROM scm_sources old_source
+         WHERE s.id = $1 AND old_source.id = s.id AND s.lease_expires_at > clock_timestamp()
+         RETURNING s.state = 'pending', s.stale IS DISTINCT FROM old_source.stale",
     )
     .bind(claim.id)
     .bind(commit.as_str())
@@ -607,6 +644,50 @@ pub async fn finish(
     if pending {
         wake(tx).await?;
     }
+    if stale_changed {
+        notify_claim_package(tx, claim).await?;
+    }
+    Ok(())
+}
+
+async fn notify_claim_package(tx: &mut PgConnection, claim: &ScmClaim) -> Result<(), ScmError> {
+    let Some(package_id) = claim.item.package_id else {
+        return Ok(());
+    };
+    let names: Option<(String, String)> = sqlx::query_as(
+        "SELECT p.name, k.name FROM projects p
+         JOIN packages k ON k.project_id = p.id AND k.deleted_at IS NULL
+         WHERE p.id = $1 AND p.deleted_at IS NULL AND k.id = $2",
+    )
+    .bind(claim.item.project_id)
+    .bind(package_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some((project, package)) = names {
+        notify_package(tx, &project, &package).await?;
+    }
+    Ok(())
+}
+
+async fn notify_package(
+    tx: &mut PgConnection,
+    project: &str,
+    package: &str,
+) -> Result<(), ScmError> {
+    let payload = serde_json::json!(SourceChangedV1::new(
+        project.parse().map_err(|_| ScmError::InvalidSource)?,
+        package.parse().map_err(|_| ScmError::InvalidSource)?,
+        SourceChange::Commit,
+    ));
+    events::append(
+        tx,
+        &NewEvent {
+            kind: SourceChangedV1::TYPE,
+            version: SourceChangedV1::VERSION as i16,
+            payload: &payload,
+        },
+    )
+    .await?;
     Ok(())
 }
 

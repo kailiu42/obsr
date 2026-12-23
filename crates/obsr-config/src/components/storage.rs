@@ -1,4 +1,8 @@
-use std::{net::SocketAddr, num::NonZeroU64, path::PathBuf};
+use std::{
+    net::SocketAddr,
+    num::{NonZeroU32, NonZeroU64},
+    path::PathBuf,
+};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -37,6 +41,9 @@ pub struct SrcstoreConfig {
     /// Source service policy. Download egress is denied unless explicitly configured.
     #[serde(default)]
     pub source_service: SourceServicePolicy,
+    /// Limits for synchronizing sources from SCM.
+    #[serde(default)]
+    pub scmsync: ScmsyncConfig,
 }
 
 impl ComponentConfig for SrcstoreConfig {
@@ -73,6 +80,23 @@ impl Default for LayerLimitsConfig {
             max_files: NonZeroU64::new(100_000).expect("layer file count limit is nonzero"),
             max_total_bytes: NonZeroU64::new(2 * 1024 * 1024 * 1024).expect("2 GiB is nonzero"),
             max_file_bytes: NonZeroU64::new(128 * 1024 * 1024).expect("128 MiB is nonzero"),
+        }
+    }
+}
+
+/// Limits for synchronizing sources from SCM.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
+pub struct ScmsyncConfig {
+    /// Maximum number of packages in a project SCM sync.
+    pub max_packages: NonZeroU32,
+}
+
+impl Default for ScmsyncConfig {
+    fn default() -> Self {
+        Self {
+            max_packages: NonZeroU32::new(20_000).expect("package limit is nonzero"),
         }
     }
 }

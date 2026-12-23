@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT package.id, package.name, latest.rev AS \"rev?\", latest.vrev,\n                  latest.srcmd5 AS \"srcmd5?\", latest.version, latest.time AS \"time?\",\n                  EXISTS (\n                      SELECT FROM source_tree_entries\n                      WHERE package_id = package.id AND srcmd5 = latest.srcmd5 AND name = '_link'\n                  ) AS \"has_link!\"\n           FROM packages package\n           LEFT JOIN LATERAL (\n               SELECT rev, vrev, srcmd5, version, time FROM source_revisions\n               WHERE package_id = package.id ORDER BY rev DESC LIMIT 1\n           ) latest ON true\n           WHERE package.project_id = $1 AND package.deleted_at IS NULL\n           ORDER BY package.id",
+  "query": "SELECT package.id, package.name, latest.rev AS \"rev?\", latest.vrev,\n                  latest.srcmd5 AS \"srcmd5?\", latest.version, latest.time AS \"time?\",\n                  source.state AS \"source_state?\",\n                  EXISTS (\n                      SELECT FROM source_tree_entries\n                      WHERE package_id = package.id AND srcmd5 = latest.srcmd5 AND name = '_link'\n                  ) AS \"has_link!\"\n           FROM packages package\n           LEFT JOIN scm_sources source ON source.project_id = package.project_id\n               AND source.package_id = package.id AND source.stale\n           LEFT JOIN LATERAL (\n               SELECT rev, vrev, srcmd5, version, time FROM source_revisions\n               WHERE package_id = package.id ORDER BY rev DESC LIMIT 1\n           ) latest ON true\n           WHERE package.project_id = $1 AND package.deleted_at IS NULL\n           ORDER BY package.id",
   "describe": {
     "columns": [
       {
@@ -82,6 +82,17 @@
       },
       {
         "ordinal": 7,
+        "name": "source_state?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "scm_sources",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
         "name": "has_link!",
         "type_info": "Bool",
         "origin": "Expression"
@@ -95,13 +106,14 @@
     "nullable": [
       false,
       false,
-      false,
       true,
-      false,
       true,
-      false,
+      true,
+      true,
+      true,
+      true,
       null
     ]
   },
-  "hash": "c6128a7775efe64c29e4b566e873612b4620fce8430dc0a42744ea8a2d3c6f15"
+  "hash": "645413f5d7ef602470a32c686ec317c71cca2fc227df195e43bfd1ecdc665048"
 }

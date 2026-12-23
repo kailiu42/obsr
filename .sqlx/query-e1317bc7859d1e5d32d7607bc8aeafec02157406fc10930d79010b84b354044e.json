@@ -1,0 +1,53 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT assignment.package_id AS \"package_id!\", assignment.role, \"group\".title\n           FROM role_assignments assignment JOIN groups \"group\" ON \"group\".id = assignment.group_id\n           WHERE assignment.project_id = $1 AND assignment.package_id = ANY($2)\n           ORDER BY assignment.package_id, assignment.role, \"group\".title",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "package_id!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "role_assignments",
+            "name": "package_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "role",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "role_assignments",
+            "name": "role"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "title",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "groups",
+            "name": "title"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8Array"
+      ]
+    },
+    "nullable": [
+      true,
+      false,
+      false
+    ]
+  },
+  "hash": "e1317bc7859d1e5d32d7607bc8aeafec02157406fc10930d79010b84b354044e"
+}

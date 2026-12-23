@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT name, kind, src_shard_id FROM projects WHERE id = $1 AND deleted_at IS NULL",
+  "query": "SELECT project.name, project.kind, project.src_shard_id,\n                  EXISTS (\n                      SELECT FROM scm_sources source\n                      WHERE source.project_id = project.id AND source.package_id IS NULL\n                  ) AS \"project_scmsync!\"\n           FROM projects project WHERE project.id = $1 AND project.deleted_at IS NULL",
   "describe": {
     "columns": [
       {
@@ -35,6 +35,12 @@
             "name": "src_shard_id"
           }
         }
+      },
+      {
+        "ordinal": 3,
+        "name": "project_scmsync!",
+        "type_info": "Bool",
+        "origin": "Expression"
       }
     ],
     "parameters": {
@@ -45,8 +51,9 @@
     "nullable": [
       false,
       false,
-      false
+      false,
+      null
     ]
   },
-  "hash": "c4d6fa9ef6744ebeaf70f96f9b906815717210168881b67500fd2de3d54e7e9f"
+  "hash": "e46b0b2d87b8ccd4f6128c2b74523f46d2386dbce323c5b2cf3bf7c8c3d6f3b0"
 }

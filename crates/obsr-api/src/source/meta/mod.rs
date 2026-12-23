@@ -634,7 +634,7 @@ async fn write_package_spec(
     } = edit;
     let mut tx = write_lock(state, project).await?;
     let actor = state.authz.subject_uncached(principal).await?;
-    let (previous, project_id) = match state.authz.package(&actor, project, package).await {
+    let (mut previous, project_id) = match state.authz.package(&actor, project, package).await {
         Ok(_) if precondition == Precondition::CreateOnly => return Err(package_exists()),
         Ok(scope) => {
             let previous = package_update_spec(state, &scope).await?;
@@ -678,6 +678,10 @@ async fn write_package_spec(
         });
     protection::check_package_meta(&actor, current, &spec.children.flags)
         .map_err(package_meta_denial)?;
+    // Package XML cannot express a direct Git registration; leave it unchanged.
+    spec.scmsync = previous
+        .as_mut()
+        .and_then(|previous| previous.scmsync.take());
     spec::validate_package(state, &actor, project, package, &mut spec).await?;
     let xml = render_package_meta(project, package, &spec)?;
     let update = metadata_update(&spec, &xml, login, comment);

@@ -2,6 +2,7 @@
 
 use std::future::Future;
 
+use obsr_model::scm::ScmUrl;
 use obsr_model::types::{NameError, PackageName, ProjectName};
 use sqlx::{PgConnection, PgTransaction};
 use time::OffsetDateTime;
@@ -10,6 +11,7 @@ use super::Visibility;
 use super::meta::{self, MetaError, PackageMetaChildren};
 use super::projects::PageLimit;
 use super::references::{self, DevelReferrer, PackageRef};
+use super::scm::{self, queue::ScmError};
 use crate::error::constraint;
 
 /// A stored package; an ID never changes or identifies a recreated package.
@@ -96,6 +98,8 @@ pub struct PackageMetaSpec {
     pub fields: PackageFields,
     /// Flags and role assignments.
     pub children: PackageMetaChildren,
+    /// Direct package Git source; does not include the project-wide registration.
+    pub scmsync: Option<ScmUrl>,
 }
 
 /// Errors from package storage.
@@ -131,6 +135,12 @@ pub enum PackageError {
     /// Replacing or reading the normalized metadata failed.
     #[error(transparent)]
     Meta(#[from] MetaError),
+    /// Replacing the package's direct Git source failed.
+    #[error(transparent)]
+    Scm(#[from] ScmError),
+    /// A row contained invalid metadata.
+    #[error("invalid stored package metadata")]
+    InvalidMetadata,
     /// Other database errors.
     #[error(transparent)]
     Database(sqlx::Error),
@@ -218,6 +228,8 @@ pub trait PackageRepository: Sync {
     ///
     /// When updating `_meta`, also append its XML snapshot with
     /// [`super::meta_revisions::MetaRevisionRepository::commit`] in the same transaction.
+    /// A spec with a Git source requires a READ COMMITTED transaction. A spec
+    /// without a Git source removes only the direct package registration.
     fn replace_meta(
         &self,
         tx: &mut PgTransaction<'_>,
@@ -456,6 +468,11 @@ impl PackageRepository for PgPackages {
             None => None,
         };
         let package = self.lock(tx, id).await?;
+        if let Some(url) = &spec.scmsync {
+            scm::set_source(tx, package.project_id, Some(id), url).await?;
+        } else {
+            scm::remove_source(tx, package.project_id, Some(id)).await?;
+        }
         meta::replace_package_children(tx, package.project_id, id, &spec.children).await?;
         sqlx::query!(
             "UPDATE packages SET title = $2, description = $3, url = $4, releasename = $5,
@@ -481,23 +498,19 @@ impl PackageRepository for PgPackages {
     ) -> Result<PackageMetaSpec, PackageError> {
         let row = sqlx::query!(
             r#"SELECT p.project_id, p.title, p.description, p.url, p.releasename, p.bcntsynctag,
-                      dj.name AS "devel_project?", d.name AS "devel_package?"
+                      dj.name AS "devel_project?", d.name AS "devel_package?", s.url AS "scmsync?"
                FROM packages p JOIN projects j ON p.project_id = j.id
                LEFT JOIN packages d ON p.devel_package_id = d.id
                LEFT JOIN projects dj ON d.project_id = dj.id
+               LEFT JOIN scm_sources s ON s.project_id = p.project_id AND s.package_id = p.id
                WHERE p.id = $1 AND p.deleted_at IS NULL AND j.deleted_at IS NULL"#,
             id,
         )
         .fetch_optional(&mut *conn)
         .await?
         .ok_or(PackageError::NotFound)?;
-        let devel_package = match row.devel_project.zip(row.devel_package) {
-            Some((project, package)) => Some(DevelopmentPackage {
-                project: project.try_into()?,
-                package: package.try_into()?,
-            }),
-            None => None,
-        };
+        let devel_package = decode_devel(row.devel_project, row.devel_package)?;
+        let scmsync = decode_scmsync(row.scmsync.as_deref())?;
         let children = meta::load_package_children(conn, row.project_id, id).await?;
         Ok(PackageMetaSpec {
             fields: PackageFields {
@@ -509,6 +522,7 @@ impl PackageRepository for PgPackages {
                 devel_package,
             },
             children,
+            scmsync,
         })
     }
 
@@ -553,6 +567,27 @@ impl PackageRepository for PgPackages {
         }
         Ok(())
     }
+}
+
+pub(super) fn decode_devel(
+    project: Option<String>,
+    package: Option<String>,
+) -> Result<Option<DevelopmentPackage>, NameError> {
+    project
+        .zip(package)
+        .map(|(project, package)| {
+            Ok(DevelopmentPackage {
+                project: project.try_into()?,
+                package: package.try_into()?,
+            })
+        })
+        .transpose()
+}
+
+pub(super) fn decode_scmsync(url: Option<&str>) -> Result<Option<ScmUrl>, PackageError> {
+    url.map(ScmUrl::parse)
+        .transpose()
+        .map_err(|_| PackageError::InvalidMetadata)
 }
 
 pub(super) async fn lock_parent(

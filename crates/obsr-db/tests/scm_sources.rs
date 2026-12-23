@@ -735,18 +735,13 @@ async fn failed_checks_obey_retry_budget_rerun_and_polling_limits() -> TestResul
         .execute(pool)
         .await?;
     assert_eq!(queue.enqueue_due(INTERVAL, 1).await?, 1);
-    assert_eq!(queue.enqueue_due(INTERVAL, 3).await?, 1);
-    let due = queue.claim(3, LEASE, "worker").await?;
-    assert_eq!(due.len(), 2);
-    assert!(
-        due.iter()
-            .all(|claim| claim.item.package_id != Some(fixture.second))
-    );
-    let fresh = due
-        .iter()
-        .find(|claim| claim.id == project_source)
-        .ok_or("expected poll of failed project source")?;
-    queue.fail(fresh, ScmFailure::FetchFailed, &MAX_TWO).await?;
+    assert_eq!(queue.enqueue_due(INTERVAL, 3).await?, 0);
+    let fresh = claim_one(&queue, "worker").await?;
+    assert_eq!(fresh.id, project_source);
+    assert!(queue.claim(3, LEASE, "worker").await?.is_empty());
+    queue
+        .fail(&fresh, ScmFailure::FetchFailed, &MAX_TWO)
+        .await?;
     assert_eq!(fixture.find(pool).await?.state, ScmState::Pending);
     let recovered = claim_one(&queue, "worker").await?;
     finish(pool, &recovered, &sha).await?;

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT p.project_id, p.title, p.description, p.url, p.releasename, p.bcntsynctag,\n                      dj.name AS \"devel_project?\", d.name AS \"devel_package?\"\n               FROM packages p JOIN projects j ON p.project_id = j.id\n               LEFT JOIN packages d ON p.devel_package_id = d.id\n               LEFT JOIN projects dj ON d.project_id = dj.id\n               WHERE p.id = $1 AND p.deleted_at IS NULL AND j.deleted_at IS NULL",
+  "query": "SELECT p.project_id, p.title, p.description, p.url, p.releasename, p.bcntsynctag,\n                      dj.name AS \"devel_project?\", d.name AS \"devel_package?\", s.url AS \"scmsync?\"\n               FROM packages p JOIN projects j ON p.project_id = j.id\n               LEFT JOIN packages d ON p.devel_package_id = d.id\n               LEFT JOIN projects dj ON d.project_id = dj.id\n               LEFT JOIN scm_sources s ON s.project_id = p.project_id AND s.package_id = p.id\n               WHERE p.id = $1 AND p.deleted_at IS NULL AND j.deleted_at IS NULL",
   "describe": {
     "columns": [
       {
@@ -90,6 +90,17 @@
             "name": "name"
           }
         }
+      },
+      {
+        "ordinal": 8,
+        "name": "scmsync?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "scm_sources",
+            "name": "url"
+          }
+        }
       }
     ],
     "parameters": {
@@ -105,8 +116,9 @@
       true,
       true,
       false,
-      false
+      false,
+      true
     ]
   },
-  "hash": "3934ed951230c8da2035f4ade6dbe73d049d5caf9941d00d38c2d8fdf7301993"
+  "hash": "1fc700429371545d62856cf8e259ea0e66700cc1fe4cc5fb4e40ac9099bf5ae2"
 }

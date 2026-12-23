@@ -1,6 +1,8 @@
 //! Registered Git sources and durable synchronization.
 
 pub mod credentials;
+pub mod issues;
+pub mod projection;
 pub mod queue;
 
 use obsr_model::scm::{CommitSha, ScmUrl};
@@ -18,7 +20,7 @@ pub enum ScmState {
     Pending,
     /// Leased to a worker.
     Running,
-    /// Last check succeeded; eligible for periodic checks if not fixed to a commit.
+    /// Last check succeeded; eligible for periodic checks under the source's polling policy.
     Idle,
     /// Last check failed without another immediate retry.
     Failed,
@@ -63,6 +65,8 @@ pub struct ManagedSource {
     pub current_commit: Option<CommitSha>,
     /// Current synchronization state.
     pub state: ScmState,
+    /// The current check or a follow-up must bring the published source up to date.
+    pub stale: bool,
     /// Database time of the most recent successful or failed check.
     pub checked_at: Option<OffsetDateTime>,
     /// Database time when the current commit was first applied.
@@ -117,16 +121,22 @@ pub async fn set_source(
     let git_ref = url.git_ref().map(|value| value.as_str());
     let fixed_ref = git_ref.is_some_and(|value| value.parse::<CommitSha>().is_ok());
     let id = sqlx::query_scalar(
-        "INSERT INTO scm_sources (project_id, package_id, url, repository_url, git_ref, fixed_ref)
-         VALUES ($1, $2, $3, $4, $5, $6)
-         ON CONFLICT (project_id, package_id) DO UPDATE
-         SET url = EXCLUDED.url, repository_url = EXCLUDED.repository_url,
-             git_ref = EXCLUDED.git_ref, fixed_ref = EXCLUDED.fixed_ref, credential_name = NULL,
-             state = 'pending', rerun = false, failures = 0, run_at = clock_timestamp(),
-             lease_owner = NULL, lease_expires_at = NULL, current_commit = NULL, checked_at = NULL,
-             synced_at = NULL, last_error_code = NULL, last_error_detail = NULL
-         WHERE scm_sources.url <> EXCLUDED.url
-         RETURNING id",
+        "WITH configured AS (
+             INSERT INTO scm_sources (project_id, package_id, url, repository_url, git_ref, fixed_ref)
+             VALUES ($1, $2, $3, $4, $5, $6)
+             ON CONFLICT (project_id, package_id) DO UPDATE
+             SET url = EXCLUDED.url, repository_url = EXCLUDED.repository_url,
+                 git_ref = EXCLUDED.git_ref, fixed_ref = EXCLUDED.fixed_ref, credential_name = NULL,
+                 state = 'pending', stale = true, rerun = false, failures = 0,
+                 run_at = clock_timestamp(), lease_owner = NULL, lease_expires_at = NULL,
+                 current_commit = NULL, checked_at = NULL, synced_at = NULL,
+                 last_error_code = NULL, last_error_detail = NULL
+             WHERE scm_sources.url <> EXCLUDED.url
+             RETURNING id
+         ), cleared AS (
+             DELETE FROM scm_sync_issues i USING configured c WHERE i.source_id = c.id
+         )
+         SELECT id FROM configured",
     )
     .bind(project_id)
     .bind(package_id)
@@ -185,9 +195,35 @@ pub async fn request_sync(
     project_id: i64,
     package_id: Option<i64>,
 ) -> Result<(), ScmError> {
+    request(tx, project_id, package_id, false).await?;
+    Ok(())
+}
+
+/// Marks the exact registration stale and requests a check, coalescing like [`request_sync`].
+///
+/// Returns whether the request changed the source from fresh to stale. This does not append
+/// a `source.changed` event; the caller can append one in the same transaction if needed.
+///
+/// # Errors
+///
+/// Returns an error if the scope or registration is missing or the request cannot be recorded.
+pub async fn request_update(
+    tx: &mut PgTransaction<'_>,
+    project_id: i64,
+    package_id: Option<i64>,
+) -> Result<bool, ScmError> {
+    request(tx, project_id, package_id, true).await
+}
+
+async fn request(
+    tx: &mut PgTransaction<'_>,
+    project_id: i64,
+    package_id: Option<i64>,
+    mark_stale: bool,
+) -> Result<bool, ScmError> {
     lock_scope(tx, project_id, package_id).await?;
     let row = sqlx::query(
-        "SELECT id, state, rerun FROM scm_sources
+        "SELECT id, state, stale, rerun FROM scm_sources
          WHERE project_id = $1 AND package_id IS NOT DISTINCT FROM $2 FOR NO KEY UPDATE",
     )
     .bind(project_id)
@@ -196,12 +232,17 @@ pub async fn request_sync(
     .await?
     .ok_or(ScmError::NotFound)?;
     let id: i64 = row.try_get("id")?;
-    match parse_state(row.try_get("state")?)? {
-        ScmState::Pending => {}
-        ScmState::Running => {
-            if !row.try_get::<bool, _>("rerun")? {
-                sqlx::query("UPDATE scm_sources SET rerun = true WHERE id = $1")
+    let was_stale: bool = row.try_get("stale")?;
+    let updated = mark_stale && !was_stale;
+    let state = parse_state(row.try_get("state")?)?;
+    match state {
+        ScmState::Pending | ScmState::Running => {
+            let running = state == ScmState::Running;
+            if updated || (running && !row.try_get::<bool, _>("rerun")?) {
+                sqlx::query("UPDATE scm_sources SET rerun = $2, stale = $3 WHERE id = $1")
                     .bind(id)
+                    .bind(running)
+                    .bind(was_stale || mark_stale)
                     .execute(&mut **tx)
                     .await?;
             }
@@ -209,15 +250,16 @@ pub async fn request_sync(
         ScmState::Idle | ScmState::Failed => {
             sqlx::query(
                 "UPDATE scm_sources SET state = 'pending', failures = 0,
-                     run_at = clock_timestamp() WHERE id = $1",
+                     run_at = clock_timestamp(), stale = $2 WHERE id = $1",
             )
             .bind(id)
+            .bind(was_stale || mark_stale)
             .execute(&mut **tx)
             .await?;
             wake(tx).await?;
         }
     }
-    Ok(())
+    Ok(updated)
 }
 
 /// Finds the live scope's direct source, falling back to its project when no package source exists.
@@ -255,7 +297,7 @@ async fn find_source_in_scope(
     inherit: bool,
 ) -> Result<Option<ManagedSource>, ScmError> {
     sqlx::query(
-        "SELECT s.id, s.project_id, s.package_id, s.url, s.current_commit, s.state,
+        "SELECT s.id, s.project_id, s.package_id, s.url, s.current_commit, s.state, s.stale,
                 s.checked_at, s.synced_at, s.last_error_code, s.last_error_detail
          FROM scm_sources s JOIN projects p ON p.id = s.project_id
          WHERE s.project_id = $1 AND p.deleted_at IS NULL
@@ -291,6 +333,7 @@ async fn find_source_in_scope(
                 .transpose()
                 .map_err(|_| ScmError::InvalidSource)?,
             state: parse_state(row.try_get("state")?)?,
+            stale: row.try_get("stale")?,
             checked_at: row.try_get("checked_at")?,
             synced_at: row.try_get("synced_at")?,
             last_error,

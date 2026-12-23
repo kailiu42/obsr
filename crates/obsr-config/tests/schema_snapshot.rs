@@ -79,6 +79,26 @@ fn srcstore_schema_allows_partial_layer_limits_but_rejects_invalid_fields() {
 }
 
 #[test]
+fn srcstore_schema_allows_optional_scmsync_limits_and_rejects_invalid_fields() {
+    let validator =
+        jsonschema::validator_for(&schema(Component::Srcstore)).expect("compile srcstore schema");
+    let options = serde_saphyr::options! { strict_booleans: true };
+    let mut sample: Value =
+        serde_saphyr::from_str_with_options(include_str!("../samples/srcstore.yaml"), options)
+            .expect("parse srcstore sample");
+    assert!(validator.is_valid(&sample), "sample without scmsync limits");
+
+    for valid in [json!({}), json!({"max_packages": 50})] {
+        sample["scmsync"] = valid;
+        assert!(validator.is_valid(&sample), "{}", sample["scmsync"]);
+    }
+    for invalid in [json!({"max_packages": 0}), json!({"max_unknown": 1})] {
+        sample["scmsync"] = invalid;
+        assert!(!validator.is_valid(&sample), "{}", sample["scmsync"]);
+    }
+}
+
+#[test]
 fn dispatcher_schema_checks_sizing_settings() {
     let validator = jsonschema::validator_for(&schema(Component::Dispatcher))
         .expect("compile dispatcher schema");
