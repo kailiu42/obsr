@@ -47,6 +47,20 @@ stage of `Containerfile`. Review any key rotation separately; do not
 replace the trusted key digest just to make a build pass. Run the build
 and smoke commands above before submitting the pin update.
 
+The Base images workflow checks the `worker` and `source-services`
+openSUSE:Tools pins daily at 03:47 Asia/Shanghai. It downloads the pinned
+RPMs, source RPMs and repository keys, and reports which files are
+unavailable or no longer match their SHA-256 pins. Run the same check from
+the repository root:
+
+```sh
+bash deploy/container/rpm-pins.sh check
+```
+
+If a pin fails, follow the signature verification and pin update steps
+for the affected image. The daily check does not update pins or replace
+the build's RPM signature checks.
+
 To load the Docker-built admin image and exercise the migration Job in a
 restricted namespace, follow the [kind setup](../kind/README.md), then run:
 

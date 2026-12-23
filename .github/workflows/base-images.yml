@@ -10,6 +10,7 @@ on:
       - .github/workflows/base-images.yml
   schedule:
     - cron: '17 19 * * 3' # Thursday at 03:17 Asia/Shanghai
+    - cron: '47 19 * * *' # Daily at 03:47 Asia/Shanghai
   workflow_dispatch:
 
 permissions:
@@ -29,12 +30,24 @@ jobs:
           persist-credentials: false
       - run: bash deploy/container/bci-pins-test.sh
       - run: bash deploy/container/bci-pins.sh labels
+      - run: bash deploy/container/rpm-pins-test.sh
+      - run: bash deploy/container/rpm-pins.sh list
 
   freshness:
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && github.event.schedule != '47 19 * * *'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: bash deploy/container/bci-pins.sh freshness 14
+
+  rpm-pins:
+    if: github.event_name != 'pull_request' && github.event.schedule != '17 19 * * 3'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bash deploy/container/rpm-pins.sh check
