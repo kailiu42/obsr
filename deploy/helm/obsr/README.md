@@ -296,8 +296,12 @@ can use the proxy.
 Layer synchronization runs in a separate sandbox slot and is off by default.
 Enable both `serviceRunner.layerSync.enabled` and `serviceRunner.proxy.enabled`.
 Pin `serviceRunner.layerSync.image` to a `source-services` image digest that
-includes `obsr-layer-fetch`. Set `layerSync.allowedOrigins` to the exact HTTPS
-origins permitted for anonymous Git fetches. These are independent of
+includes `obsr-layer-fetch`. For public HTTPS Git, the controller combines the
+exact origins in `layerSync.allowedOrigins` with the administrator-managed
+database allowlist before opening each session. Database changes apply to
+new sessions without a restart and cannot permit private IP ranges.
+Allowing an origin does not grant access to a credential, and configuring a
+credential does not allow its origin. These lists are independent of
 `proxy.allowedOrigins` for `download_files`. To run only Layer sync, leave
 `proxy.allowedOrigins` and `sandbox.downloadImage` empty. `layerSync.pollInterval`
 and `retryDelay` configure scheduling, with three attempts per queued sync.
@@ -331,9 +335,9 @@ size. Budget 3 GiB of controller scratch for the two independent slots.
   Use a read-only credential; mounted credential updates apply to new sessions.
 - For private Git, separately list the exact `origin`, specific IPv4 `cidrs`,
   and the upstream public `caBundle` (PEM) in `proxy.privateOrigins`. This
-  makes those CIDRs reachable only on that origin's TCP port. It is not an
-  authorization grant: the origin also needs (as applicable) an anonymous
-  origin allowlist entry or a scoped credential. Include every protected Pod,
+  allows Layer sync to reach that origin only on its TCP port and only
+  within those CIDRs. Private credentials still require a project grant
+  and a matching proxy scope. Include every protected Pod,
   Service, node, control-plane, metadata, and other sensitive range in
   `proxy.protectedCIDRs`; an overlap with any private origin is rejected.
   Job egress remains restricted to transfer and proxy data Services. Because

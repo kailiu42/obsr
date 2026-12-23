@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, ensure};
+use obsr_db::egress::{self, EgressEntry};
 use obsr_db::lease::Claim;
 use obsr_db::pool::Db;
 use obsr_db::source::projects::{PgProjects, ProjectRepository};
@@ -151,6 +152,19 @@ impl Storage {
 
     pub(crate) fn scm_queue(&self) -> PgScmQueue {
         PgScmQueue::new(&self.0.db)
+    }
+
+    pub(crate) async fn egress_origins(&self) -> Result<Vec<EgressEntry>, LayerSourceError> {
+        let mut conn = self
+            .0
+            .db
+            .pool()
+            .acquire()
+            .await
+            .map_err(|_| LayerSourceError::Unavailable)?;
+        egress::list(&mut conn)
+            .await
+            .map_err(|_| LayerSourceError::Unavailable)
     }
 
     pub(crate) async fn claim_layer(

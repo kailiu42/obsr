@@ -11,7 +11,10 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use obsr_config::sections::Duration as ConfigDuration;
 use obsr_db::source::scm::queue::{PgScmQueue, RetryPolicy, ScmClaim, ScmFailure};
-use obsr_model::scm::CommitSha;
+use obsr_model::{
+    egress::EgressOrigin,
+    scm::{CommitSha, ScmUrl},
+};
 use obsr_storage_client::v1::{
     layers::{MAX_LAYER_COMMIT_BYTES, MAX_LAYER_JSON_BYTES},
     services::ServiceFailure,
@@ -214,10 +217,19 @@ impl LayerSync {
             return self.unchanged(claim, commit, attempt).await;
         }
 
-        let allow_public = self
-            .allowed_origins
-            .iter()
-            .any(|origin| proxy_control::authority(origin) == Some((url.host(), url.port())));
+        // Read on admission, not at startup: removals apply to the next session.
+        // The proxy still applies DNS/IP checks; this list only authorizes an origin.
+        let origins = while_live(
+            attempt,
+            time::timeout(QUEUE_TIMEOUT, self.storage.egress_origins()),
+        )
+        .await?
+        .map_err(|_| ScmFailure::Storage)??;
+        let allow_public = permits_public(
+            url,
+            &self.allowed_origins,
+            origins.iter().map(|entry| &entry.origin),
+        );
         let session = self
             .control
             .create(&SessionRequest {
@@ -354,10 +366,7 @@ impl LayerSync {
             proxy_ca: self.control.ca_pem.clone(),
             session_token: session.token.clone(),
             origin_ca: session.origin_ca.clone(),
-            rewritten_ssh: url
-                .as_str()
-                .split_once("://")
-                .is_none_or(|(scheme, _)| scheme.eq_ignore_ascii_case("ssh")),
+            rewritten_ssh: rewritten_ssh(url),
         };
         let payload = serde_json::to_vec(&request).map_err(|_| ScmFailure::FetchFailed)?;
         if payload.len() as u64 > REQUEST_BYTES {
@@ -393,6 +402,28 @@ impl LayerSync {
     }
 }
 
+fn permits_public<'a>(
+    url: &ScmUrl,
+    deployed: &[Url],
+    registered: impl IntoIterator<Item = &'a EgressOrigin>,
+) -> bool {
+    let target = (url.host(), url.port());
+    deployed
+        .iter()
+        .any(|origin| proxy_control::authority(origin) == Some(target))
+        || registered
+            .into_iter()
+            .any(|origin| (origin.host(), origin.port()) == target)
+}
+
+fn rewritten_ssh(url: &ScmUrl) -> bool {
+    let address = url.as_str();
+    address.starts_with("git@")
+        || address
+            .split_once("://")
+            .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("ssh"))
+}
+
 type Attempt<T> = Result<T, AttemptError>;
 
 enum AttemptError {
@@ -421,5 +452,53 @@ async fn while_live<T>(attempt: &CancellationToken, work: impl Future<Output = T
         biased;
         () = attempt.cancelled() => Err(AttemptError::Abandon),
         result = work => Ok(result),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn public_egress_is_an_exact_union_of_deployment_and_current_database_origins() {
+        let deployed = [Url::parse("https://static.example.test").expect("deployment origin")];
+        let registered =
+            EgressOrigin::new("managed.example.test".to_owned(), 8443).expect("registered origin");
+        let source = |url| ScmUrl::parse(url).expect("source URL");
+        let managed = source("https://managed.example.test:8443/layer.git#main");
+        assert!(permits_public(&managed, &deployed, [&registered]));
+        assert!(
+            !permits_public(&managed, &deployed, []),
+            "removed database entry"
+        );
+        for wrong in [
+            "https://managed.example.test/layer.git",
+            "https://sub.managed.example.test:8443/layer.git",
+        ] {
+            assert!(
+                !permits_public(&source(wrong), &deployed, [&registered]),
+                "{wrong}"
+            );
+        }
+        let configured = source("https://static.example.test/layer.git");
+        assert!(permits_public(&configured, &deployed, []));
+    }
+
+    #[test]
+    fn both_ssh_spellings_use_https_and_keep_the_ssh_diagnostic() {
+        for address in [
+            "git@git.example.test:team/repo.git#main",
+            "SSH://git@git.example.test/team/repo.git#main",
+        ] {
+            let url = ScmUrl::parse(address).expect("SSH source");
+            assert_eq!(
+                url.repository_url(),
+                "https://git.example.test/team/repo.git"
+            );
+            assert!(rewritten_ssh(&url));
+        }
+        let url =
+            ScmUrl::parse("git+https://git.example.test/team/repo.git").expect("HTTPS source");
+        assert!(!rewritten_ssh(&url));
     }
 }
