@@ -93,7 +93,8 @@ pub fn run_once(
             profile,
             cgroup: isolation::CGROUP,
             preflight: |budget, _: &mut dyn FnMut() -> Result<()>| {
-                isolation::preflight(root, objects, budget)
+                isolation::preflight(root, objects, budget)?;
+                Ok(guest::ToolLauncher::Direct)
             },
         },
     )
@@ -118,7 +119,10 @@ fn run_session(
     mut input: impl Read + Send + 'static,
     frame: Envelope,
     outputs: Outputs<'_>,
-    startup: StartContext<'_, impl FnOnce(Budget, &mut dyn FnMut() -> Result<()>) -> Result<()>>,
+    startup: StartContext<
+        '_,
+        impl FnOnce(Budget, &mut dyn FnMut() -> Result<()>) -> Result<guest::ToolLauncher>,
+    >,
 ) -> Result<()> {
     let StartContext {
         objects,
@@ -135,6 +139,7 @@ fn run_session(
     let spec = validate(&start, &frame.run_id, profile, object_bytes)?;
     let mut state = SessionState::default();
     let digest: [u8; 32] = start.spec_sha256.as_slice().try_into()?;
+    let start_bytes = start.spec;
     state.start(digest)?;
     let Outputs {
         control,
@@ -155,44 +160,128 @@ fn run_session(
         scratch: Vec::new(),
         data_scratch: Vec::new(),
         sequences: [control_seq, 0, 0],
+        digest,
     };
-    writer.send(Body::Accepted(Accepted {
-        spec_sha256: start.spec_sha256,
-    }))?;
     let limits = spec.spec().limits.as_ref().context("missing limits")?;
-    let wall = Duration::from_millis(limits.wall_timeout_ms);
+    let deadline = started
+        .checked_add(Duration::from_millis(limits.wall_timeout_ms))
+        .context("invalid build deadline")?;
     let heartbeat_interval =
         (Duration::from_millis(limits.heartbeat_timeout_ms) / 2).min(Duration::from_secs(1));
     let mut last_heartbeat = started;
-    if let Err(error) = preflight(spec.budget(), &mut || {
-        ensure!(
-            started.elapsed() < wall,
-            "build deadline exceeded during setup"
-        );
-        if last_heartbeat.elapsed() >= heartbeat_interval {
-            writer.send(Body::Heartbeat(Heartbeat {}))?;
-            last_heartbeat = Instant::now();
-        }
-        Ok(())
+    let cancellation = Arc::new(Cancellation::default());
+    let credits = Arc::new(Credits {
+        log_end: AtomicU64::new(0),
+        files: Mutex::new(HashMap::new()),
+        verified: AtomicU64::new(0),
+        inbox: Mutex::new(Inbox::Open(0)),
+        log_limit: limits.max_log_bytes,
+        file_limit: limits.max_output_files,
+        byte_limit: limits.max_output_bytes,
+    });
+    writer.accepted()?;
+    let run_id = frame.run_id.clone();
+    let control_stop = Arc::clone(&cancellation);
+    let control_credits = Arc::clone(&credits);
+    thread::Builder::new()
+        .name("builder-control".into())
+        .spawn(move || {
+            // This reader starts before preflight drops the KVM supervisor's
+            // bootstrap privileges. Capabilities and seccomp are per-thread.
+            let ready = !guest
+                || guest::restrict_control_reader()
+                    .inspect_err(|error| eprintln!("restrict guest control reader: {error:#}"))
+                    .is_ok();
+            let mut seq = input_seq;
+            loop {
+                let frame = ready.then(|| read_frame(&mut input)).transpose();
+                let mut inbox = control_credits
+                    .inbox
+                    .lock()
+                    .expect("control inbox poisoned");
+                let Inbox::Open(repeats) = &mut *inbox else {
+                    return;
+                };
+                if let Ok(Some(frame)) = frame
+                    && frame.run_id == run_id
+                    && frame.minor == minor
+                    && seq.checked_add(1) == Some(frame.seq)
+                {
+                    seq = frame.seq;
+                    match frame.body {
+                        Some(Body::WindowAck(value)) if control_credits.grant(&value) => continue,
+                        Some(Body::VerifiedAck(value))
+                            if value.manifest_seq != 0
+                                && control_credits
+                                    .verified
+                                    .compare_exchange(
+                                        0,
+                                        value.manifest_seq,
+                                        Ordering::Release,
+                                        Ordering::Relaxed,
+                                    )
+                                    .is_ok() =>
+                        {
+                            continue;
+                        }
+                        Some(Body::Cancel(value)) if value.reason() != StopReason::Unspecified => {
+                            control_stop.stop(value.reason());
+                            *inbox = Inbox::Closed;
+                            return;
+                        }
+                        Some(Body::Start(value))
+                            if value.spec_sha256.as_slice() == digest
+                                && value.spec == start_bytes =>
+                        {
+                            // Every checked sequence can request at most one reply.
+                            *repeats += 1;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                *inbox = Inbox::Malformed;
+                control_stop.stop(StopReason::Canceled);
+                return;
+            }
+        })?;
+    let mut progress = || {
+        writer.heartbeat(
+            &credits,
+            &cancellation,
+            deadline,
+            &mut last_heartbeat,
+            heartbeat_interval,
+        )
+    };
+    let launcher = match preflight(spec.budget(), &mut progress).and_then(|launcher| {
+        progress()?;
+        Ok(launcher)
     }) {
-        eprintln!("refusing isolation or capacity: {error:#}");
-        state.finish(Outcome::Capacity)?;
-        let mut report = BuildReport {
-            outcome: Outcome::Capacity as i32,
-            ..BuildReport::default()
-        };
-        if guest {
-            isolation::reap_children()?;
-            let mut sample = isolation::sample(cgroup, root, started, None, SampleKind::Final);
-            sample.root_used_peak_bytes = None;
-            writer.send(Body::Sample(sample))?;
-            report.observations.push(sample);
+        Ok(launcher) => launcher,
+        Err(error) => {
+            eprintln!("refusing isolation or capacity: {error:#}");
+            let mut report = BuildReport::default();
+            if guest {
+                isolation::reap_children()?;
+                let mut sample = isolation::sample(cgroup, root, started, None, SampleKind::Final);
+                sample.root_used_peak_bytes = None;
+                writer.send(Body::Sample(sample))?;
+                report.observations.push(sample);
+            }
+            report.outcome = writer.finish_run(
+                &mut state,
+                &credits,
+                &cancellation,
+                deadline,
+                Outcome::Capacity,
+            )? as i32;
+            writer.send(Body::Finished(Finished {
+                report: Some(report),
+            }))?;
+            return Ok(());
         }
-        writer.send(Body::Finished(Finished {
-            report: Some(report),
-        }))?;
-        return Ok(());
-    }
+    };
     // Distribution filesystem RPMs declare this directory, but the runtime
     // owns it because `/run` is a private mount, not an extraction target.
     let lock_dir = root.join("run/lock");
@@ -207,79 +296,12 @@ fn run_session(
         Err(error) => return Err(error).context("create runtime lock directory"),
     }
     set_dumpable_behavior(DumpableBehavior::NotDumpable)?;
-    let cancellation = Arc::new(Cancellation::default());
-    let credits = Arc::new(Credits {
-        log_end: AtomicU64::new(0),
-        files: Mutex::new(HashMap::new()),
-        verified: AtomicU64::new(0),
-        malformed: AtomicBool::new(false),
-        repeated_start: AtomicBool::new(false),
-        log_limit: limits.max_log_bytes,
-        file_limit: limits.max_output_files,
-        byte_limit: limits.max_output_bytes,
-    });
-    let run_id = frame.run_id.clone();
-    let control_stop = Arc::clone(&cancellation);
-    let control_credits = Arc::clone(&credits);
-    thread::Builder::new()
-        .name("builder-control".into())
-        .spawn(move || {
-            let mut seq = input_seq;
-            while let Ok(frame) = read_frame(&mut input) {
-                if frame.run_id != run_id
-                    || frame.minor != minor
-                    || seq.checked_add(1) != Some(frame.seq)
-                {
-                    break;
-                }
-                seq = frame.seq;
-                match frame.body {
-                    Some(Body::WindowAck(value)) if control_credits.grant(&value) => {}
-                    Some(Body::VerifiedAck(value))
-                        if value.manifest_seq != 0
-                            && control_credits
-                                .verified
-                                .compare_exchange(
-                                    0,
-                                    value.manifest_seq,
-                                    Ordering::Release,
-                                    Ordering::Relaxed,
-                                )
-                                .is_ok() => {}
-                    Some(Body::Cancel(value)) => {
-                        if let Ok(reason) = StopReason::try_from(value.reason)
-                            && reason != StopReason::Unspecified
-                        {
-                            control_stop.stop(reason);
-                            return;
-                        }
-                        break;
-                    }
-                    Some(Body::Start(value))
-                        if value.spec_sha256.as_slice() == digest
-                            && Sha256::digest(&value.spec).as_slice() == digest =>
-                    {
-                        control_credits
-                            .repeated_start
-                            .store(true, Ordering::Release);
-                    }
-                    _ => break,
-                }
-            }
-            control_credits.malformed.store(true, Ordering::Release);
-            control_stop.stop(StopReason::Canceled);
-        })?;
-    let (started, last_heartbeat) = if guest {
-        (started, last_heartbeat)
-    } else {
-        let now = Instant::now();
-        (now, now)
-    };
     let work = root.join(".obsr");
     let mut context = Context {
         spec: &spec,
         root,
         cgroup,
+        launcher,
         work: &work,
         objects,
         report: BuildReport::default(),
@@ -287,7 +309,7 @@ fn run_session(
         cancellation: &cancellation,
         credits: &credits,
         started,
-        wall,
+        deadline,
         idle: Duration::from_millis(limits.log_idle_timeout_ms),
         log_limit: limits.max_log_bytes,
         log_offset: 0,
@@ -296,7 +318,6 @@ fn run_session(
         peak_root: 0,
         last_heartbeat,
         heartbeat_interval,
-        digest,
     };
     let run = (|| {
         context.phase(Phase::Prepare)?;
@@ -312,29 +333,28 @@ fn run_session(
     })();
     isolation::reap_children()?;
     context.sample(SampleKind::Final)?;
-    if credits.malformed.load(Ordering::Acquire) {
-        state.disconnect();
-    } else if let Some(reason) = cancellation.reason() {
-        state.cancel(reason);
-        context.wire.send(Body::Stopping(Stopping {
-            reason: reason as i32,
-        }))?;
-    } else if let Err(error) = run {
+    let proposed = if let Err(error) = run {
         eprintln!("{error:#}");
-        if credits.log_end.load(Ordering::Acquire) != 0 && !context.data_failed {
-            context.log(format!("{error:#}\n").as_bytes())?;
+        if cancellation.reason().is_none()
+            && credits.log_end.load(Ordering::Acquire) != 0
+            && !context.data_failed
+        {
+            let logged = context.log(format!("{error:#}\n").as_bytes());
+            if cancellation.reason().is_none() {
+                logged?;
+            }
         }
-        let outcome = Outcome::try_from(context.report.outcome)
+        Outcome::try_from(context.report.outcome)
             .ok()
             .filter(|outcome| *outcome != Outcome::Unspecified)
-            .unwrap_or(Outcome::InfrastructureFailure);
-        state.finish(outcome)?;
-    } else if cancellation.seal() {
-        state.finish(Outcome::Success)?;
+            .unwrap_or(Outcome::InfrastructureFailure)
     } else {
-        state.cancel(cancellation.reason().context("missing reason for stop")?);
-    }
-    let outcome = state.outcome().context("run has no outcome")?;
+        Outcome::Success
+    };
+    let outcome =
+        context
+            .wire
+            .finish_run(&mut state, &credits, &cancellation, deadline, proposed)?;
     context.report.outcome = outcome as i32;
     if outcome != Outcome::Success {
         context.report.manifest = None;
@@ -346,12 +366,17 @@ fn run_session(
     Ok(())
 }
 
+enum Inbox {
+    Open(u64),
+    Malformed,
+    Closed,
+}
+
 struct Credits {
     log_end: AtomicU64,
     files: Mutex<HashMap<u64, u64>>,
     verified: AtomicU64,
-    malformed: AtomicBool,
-    repeated_start: AtomicBool,
+    inbox: Mutex<Inbox>,
     log_limit: u64,
     file_limit: u32,
     byte_limit: u64,
@@ -404,9 +429,89 @@ struct Wire<'a> {
     scratch: Vec<u8>,
     data_scratch: Vec<u8>,
     sequences: [u64; 3],
+    digest: [u8; 32],
 }
 
 impl Wire<'_> {
+    fn accepted(&mut self) -> Result<()> {
+        self.send(Body::Accepted(Accepted {
+            spec_sha256: self.digest.to_vec(),
+        }))?;
+        Ok(())
+    }
+
+    fn replay_starts(
+        &mut self,
+        repeats: u64,
+        deadline: Instant,
+        cancellation: &Cancellation,
+    ) -> Result<()> {
+        for _ in 0..repeats {
+            expire(deadline, cancellation);
+            if cancellation.reason().is_some() {
+                break;
+            }
+            self.accepted()?;
+        }
+        Ok(())
+    }
+
+    fn heartbeat(
+        &mut self,
+        credits: &Credits,
+        cancellation: &Cancellation,
+        deadline: Instant,
+        last_heartbeat: &mut Instant,
+        interval: Duration,
+    ) -> Result<()> {
+        let repeats = match &mut *credits.inbox.lock().expect("control inbox poisoned") {
+            Inbox::Open(repeats) => std::mem::take(repeats),
+            _ => 0,
+        };
+        self.replay_starts(repeats, deadline, cancellation)?;
+        expire(deadline, cancellation);
+        check_cancellation(cancellation)?;
+        if last_heartbeat.elapsed() >= interval {
+            self.send(Body::Heartbeat(Heartbeat {}))?;
+            *last_heartbeat = Instant::now();
+        }
+        Ok(())
+    }
+
+    fn finish_run(
+        &mut self,
+        state: &mut SessionState,
+        credits: &Credits,
+        cancellation: &Cancellation,
+        deadline: Instant,
+        proposed: Outcome,
+    ) -> Result<Outcome> {
+        // Close input under the same lock that applies control frames, so a
+        // mismatch already received by the state machine cannot race success.
+        let inbox = std::mem::replace(
+            &mut *credits.inbox.lock().expect("control inbox poisoned"),
+            Inbox::Closed,
+        );
+        if matches!(inbox, Inbox::Malformed) {
+            state.disconnect();
+        } else {
+            if let Inbox::Open(repeats) = inbox {
+                self.replay_starts(repeats, deadline, cancellation)?;
+            }
+            expire(deadline, cancellation);
+            if cancellation.seal() {
+                state.finish(proposed)?;
+            } else {
+                let reason = cancellation.reason().context("missing reason for stop")?;
+                state.cancel(reason);
+                self.send(Body::Stopping(Stopping {
+                    reason: reason as i32,
+                }))?;
+            }
+        }
+        state.outcome().context("run has no outcome")
+    }
+
     fn stream(body: &Body) -> usize {
         match body {
             Body::Log(_) => 1,
@@ -451,6 +556,7 @@ struct Context<'a> {
     spec: &'a ValidatedSpec,
     root: &'a Path,
     cgroup: &'static str,
+    launcher: guest::ToolLauncher,
     work: &'a Path,
     objects: &'a File,
     report: BuildReport,
@@ -458,7 +564,7 @@ struct Context<'a> {
     cancellation: &'a Cancellation,
     credits: &'a Credits,
     started: Instant,
-    wall: Duration,
+    deadline: Instant,
     idle: Duration,
     log_limit: u64,
     log_offset: u64,
@@ -467,12 +573,11 @@ struct Context<'a> {
     peak_root: u64,
     last_heartbeat: Instant,
     heartbeat_interval: Duration,
-    digest: [u8; 32],
 }
 
 impl Context<'_> {
     fn phase(&mut self, phase: Phase) -> Result<()> {
-        self.check_running()?;
+        self.heartbeat()?;
         self.end_phase()?;
         self.report.tool_status = None;
         self.current = Some(phase);
@@ -508,16 +613,13 @@ impl Context<'_> {
     }
 
     fn heartbeat(&mut self) -> Result<()> {
-        if self.credits.repeated_start.swap(false, Ordering::AcqRel) {
-            self.wire.send(Body::Accepted(Accepted {
-                spec_sha256: self.digest.to_vec(),
-            }))?;
-        }
-        if self.last_heartbeat.elapsed() >= self.heartbeat_interval {
-            self.wire.send(Body::Heartbeat(Heartbeat {}))?;
-            self.last_heartbeat = Instant::now();
-        }
-        Ok(())
+        self.wire.heartbeat(
+            self.credits,
+            self.cancellation,
+            self.deadline,
+            &mut self.last_heartbeat,
+            self.heartbeat_interval,
+        )
     }
 
     // Run work that can spend longer than one interval inside a parser or
@@ -546,7 +648,7 @@ impl Context<'_> {
                 let wait = self
                     .heartbeat_interval
                     .saturating_sub(self.last_heartbeat.elapsed())
-                    .min(self.wall.saturating_sub(self.started.elapsed()));
+                    .min(self.deadline.saturating_duration_since(Instant::now()));
                 match receiver.recv_timeout(wait) {
                     Ok(result) => {
                         self.check_running()?;
@@ -562,9 +664,7 @@ impl Context<'_> {
     }
 
     fn check_running(&self) -> Result<()> {
-        if self.started.elapsed() >= self.wall {
-            self.cancellation.stop(StopReason::Timeout);
-        }
+        expire(self.deadline, self.cancellation);
         check_cancellation(self.cancellation)
     }
 
@@ -652,6 +752,8 @@ impl Context<'_> {
             .get_envs()
             .map(|(name, value)| (name.to_owned(), value.map(ToOwned::to_owned)))
             .collect();
+        let mut helper = self.launcher.wrap(command);
+        let command = helper.as_mut().unwrap_or(command);
         command
             .env_clear()
             .env("LANG", "C.UTF-8")
@@ -664,12 +766,13 @@ impl Context<'_> {
             }
         }
         let mut child = command
-            .stdin(Stdio::null())
+            .stdin(self.launcher.stdin())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .with_context(|| format!("launch {}", command.get_program().to_string_lossy()))?;
         let result = (|| {
+            self.launcher.release(&mut child)?;
             let mut out = child.stdout.take().context("missing tool stdout")?;
             let mut err = child.stderr.take().context("missing tool stderr")?;
             for pipe in [&out as &dyn std::os::fd::AsFd, &err] {
@@ -922,6 +1025,12 @@ fn check_cancellation(cancellation: &Cancellation) -> Result<()> {
     Ok(())
 }
 
+fn expire(deadline: Instant, cancellation: &Cancellation) {
+    if Instant::now() >= deadline {
+        cancellation.stop(StopReason::Timeout);
+    }
+}
+
 enum Capture<'a> {
     Stdout(&'a mut Vec<u8>),
     Stderr(&'a mut Diagnostics),
@@ -984,5 +1093,137 @@ fn tool_status(status: ExitStatus) -> ToolStatus {
                     .and_then(|signal| u32::try_from(signal).ok())
                     .map(tool_status::Status::Signal)
             }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{os::unix::net::UnixStream, sync::mpsc, thread, time::Duration};
+
+    use anyhow::{Context as _, Result, bail, ensure};
+    use obsr_proto::builder::v1::{Accepted, BuildSpec, Outcome, Start, envelope::Body};
+    use prost::Message;
+
+    use super::{Outputs, StartContext, run_session};
+    use crate::{
+        core::tests::{RUN, profile, spec, start},
+        driver::{envelope, read_frame, write_frame},
+    };
+
+    fn exchange_starts(first: Start, different: Option<Start>) -> Result<Outcome> {
+        let (mut host, mut runner) = UnixStream::pair()?;
+        let timeout = Some(Duration::from_secs(2));
+        host.set_read_timeout(timeout)?;
+        host.set_write_timeout(timeout)?;
+        runner.set_write_timeout(timeout)?;
+        thread::scope(|scope| {
+            let (release, released) = mpsc::channel();
+            let runtime = scope.spawn(move || -> Result<()> {
+                let first = read_frame(&mut runner)?;
+                let objects = tempfile::tempfile()?;
+                let root = tempfile::tempdir()?;
+                run_session(
+                    runner.try_clone()?,
+                    first,
+                    Outputs {
+                        control: &mut runner,
+                        data: None,
+                        control_seq: 0,
+                    },
+                    StartContext {
+                        objects: &objects,
+                        object_bytes: 1,
+                        root: root.path(),
+                        profile: &profile(),
+                        cgroup: super::isolation::CGROUP,
+                        preflight: |_budget, progress: &mut dyn FnMut() -> Result<()>| loop {
+                            progress()?;
+                            match released.recv_timeout(Duration::from_millis(2)) {
+                                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                                _ => bail!("fixture stopped before launching any tools"),
+                            }
+                        },
+                    },
+                )
+            });
+            let result = (|| {
+                let mut scratch = Vec::new();
+                let expected = Some(Body::Accepted(Accepted {
+                    spec_sha256: first.spec_sha256.clone(),
+                }));
+                let mut outbound = |host: &mut UnixStream, seq, start| {
+                    write_frame(host, &mut scratch, &envelope(RUN, seq, Body::Start(start)))
+                };
+                let mut seq = 0;
+                let mut inbound = |host: &mut UnixStream| loop {
+                    let frame = read_frame(host)?;
+                    seq += 1;
+                    ensure!(
+                        frame.run_id == RUN && frame.seq == seq,
+                        "invalid reply envelope"
+                    );
+                    if !matches!(frame.body, Some(Body::Heartbeat(_))) {
+                        return Ok::<_, anyhow::Error>(frame.body);
+                    }
+                };
+                outbound(&mut host, 1, first.clone())?;
+                assert_eq!(inbound(&mut host)?, expected, "initial Start");
+                outbound(&mut host, 2, first.clone())?;
+                outbound(&mut host, 3, first)?;
+                assert_eq!(inbound(&mut host)?, expected, "first repeat");
+                assert_eq!(inbound(&mut host)?, expected, "second repeat");
+                if let Some(different) = different {
+                    outbound(&mut host, 4, different)?;
+                } else {
+                    release.send(())?;
+                }
+                let Some(Body::Finished(result)) = inbound(&mut host)? else {
+                    bail!("expected terminal report without another acceptance or any build phase");
+                };
+                Ok(result.report.context("missing terminal report")?.outcome())
+            })();
+            drop(release);
+            drop(host);
+            runtime.join().expect("builder runtime panicked")?;
+            result
+        })
+    }
+
+    fn candidate() -> BuildSpec {
+        let mut candidate = spec();
+        let limits = candidate.limits.as_mut().expect("test build limits");
+        limits.heartbeat_timeout_ms = 250;
+        limits.wall_timeout_ms = 2_000;
+        candidate
+    }
+
+    #[test]
+    fn repeated_start_returns_acceptance_during_the_same_setup() -> Result<()> {
+        let first = start(candidate().encode_to_vec());
+        assert_eq!(exchange_starts(first, None)?, Outcome::Capacity);
+        Ok(())
+    }
+
+    #[test]
+    fn changed_start_terminates_the_wire_session() -> Result<()> {
+        let mut changed_spec = candidate();
+        let first = start(changed_spec.encode_to_vec());
+        changed_spec
+            .limits
+            .as_mut()
+            .expect("test build limits")
+            .wall_timeout_ms = 1_900;
+        let different = start(changed_spec.encode_to_vec());
+        let inconsistent = Start {
+            spec_sha256: first.spec_sha256.clone(),
+            spec: different.spec.clone(),
+        };
+        for replay in [different, inconsistent] {
+            assert_eq!(
+                exchange_starts(first.clone(), Some(replay))?,
+                Outcome::InfrastructureFailure
+            );
+        }
+        Ok(())
     }
 }

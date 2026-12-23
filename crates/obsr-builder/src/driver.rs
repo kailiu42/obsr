@@ -205,6 +205,7 @@ fn supervise(
         transport,
         run_id,
         seq: prefix,
+        cancel_sent: false,
     };
     let result = receive_run(
         &mut control,
@@ -215,18 +216,14 @@ fn supervise(
         started,
         events,
     );
-    if let Some(reason) = cancellation
-        .reason()
-        .or_else(|| result.is_err().then_some(StopReason::Canceled))
+    if !control.cancel_sent
+        && let Some(reason) = cancellation
+            .reason()
+            .or_else(|| result.is_err().then_some(StopReason::Canceled))
     {
         // Never wait for a guest terminal report after closing the local result gate.
         // The launcher still has to confirm destruction, regardless of this send.
-        let _ = control.send(
-            Body::Cancel(Cancel {
-                reason: reason.into(),
-            }),
-            Instant::now() + Duration::from_millis(100),
-        );
+        let _ = control.cancel(reason);
     }
     result
 }
@@ -259,6 +256,9 @@ fn receive_run(
     loop {
         let now = Instant::now();
         if let Some(reason) = deadlines.stop(now, cancellation) {
+            if reason == StopReason::Canceled && receive.accepted {
+                stopped_sample(control, &mut receive, None, deadlines.wall, events);
+            }
             return Ok(stopped(reason));
         }
         let message = control
@@ -266,6 +266,12 @@ fn receive_run(
             .receive(deadlines.next().min(now + Duration::from_millis(25)));
         let now = Instant::now();
         if let Some(reason) = deadlines.stop(now, cancellation) {
+            if reason == StopReason::Canceled
+                && receive.accepted
+                && let Ok(frame) = message
+            {
+                stopped_sample(control, &mut receive, frame, deadlines.wall, events);
+            }
             return Ok(stopped(reason));
         }
         let Some(message) = message? else {
@@ -279,15 +285,22 @@ fn receive_run(
         );
         let body = message.body.context("empty runner frame")?;
         receive.sequence(&body, message.seq)?;
+        if let Body::Accepted(value) = &body {
+            ensure!(
+                value.spec_sha256.as_slice() == digest,
+                "acceptance with a different digest"
+            );
+            // A repeated acceptance only restates the original Start decision.
+            // It grants no credit and is not evidence of new liveness or progress.
+            if receive.accepted {
+                continue;
+            }
+        }
         if !matches!(body, Body::File(_) | Body::Log(_)) {
             deadlines.heartbeat = Some(after(now, limits.heartbeat_timeout_ms)?);
         }
         match body {
-            Body::Accepted(value) => {
-                ensure!(
-                    !receive.accepted && value.spec_sha256.as_slice() == digest,
-                    "duplicate acceptance or acceptance with a different digest"
-                );
+            Body::Accepted(_) => {
                 receive.accepted = true;
                 deadlines.idle = Some(after(now, limits.log_idle_timeout_ms)?);
                 // Across independent sockets, authorizing logs before acceptance
@@ -450,6 +463,54 @@ fn receive_run(
     }
 }
 
+fn stopped_sample(
+    control: &mut Control<'_, impl Transport>,
+    receive: &mut Receive,
+    mut pending: Option<Envelope>,
+    wall: Instant,
+    events: &mut impl FnMut(&Body),
+) {
+    if control.cancel(StopReason::Canceled).is_err() {
+        return;
+    }
+    // Publication was already closed. Give PID 1 a bounded chance to report
+    // the last measurement, without crediting or staging any more data.
+    let deadline = wall.min(Instant::now() + Duration::from_secs(1));
+    while Instant::now() < deadline {
+        let frame = match pending.take() {
+            Some(frame) => frame,
+            None => match control.transport.receive(deadline) {
+                Ok(Some(frame)) => frame,
+                _ => break,
+            },
+        };
+        if frame.run_id != control.run_id
+            || frame.major != PROTOCOL_MAJOR
+            || frame.minor != PROTOCOL_MINOR
+        {
+            break;
+        }
+        let Some(body) = frame.body else { break };
+        if receive.sequence(&body, frame.seq).is_err() {
+            break;
+        }
+        match &body {
+            Body::Sample(sample)
+                if sample.kind == SampleKind::Final as i32
+                    && valid_guest_sample(sample)
+                    && sample.phase.is_none_or(|phase| {
+                        receive.phase.is_some_and(|current| current as i32 == phase)
+                    }) =>
+            {
+                events(&body);
+                break;
+            }
+            Body::Stopping(_) | Body::Finished(_) => break,
+            _ => {}
+        }
+    }
+}
+
 fn valid_guest_sample(sample: &Sample) -> bool {
     sample.provenance == SampleProvenance::Guest as i32
         && SampleKind::try_from(sample.kind).is_ok_and(|kind| kind != SampleKind::Unspecified)
@@ -488,9 +549,20 @@ struct Control<'a, T> {
     transport: &'a mut T,
     run_id: &'a str,
     seq: u64,
+    cancel_sent: bool,
 }
 
 impl<T: Transport> Control<'_, T> {
+    fn cancel(&mut self, reason: StopReason) -> Result<()> {
+        self.cancel_sent = true;
+        self.send(
+            Body::Cancel(Cancel {
+                reason: reason.into(),
+            }),
+            Instant::now() + Duration::from_millis(100),
+        )
+    }
+
     fn send(&mut self, body: Body, deadline: Instant) -> Result<()> {
         self.seq = self
             .seq
@@ -717,6 +789,7 @@ mod tests {
         reaped: Cell<bool>,
         cancel: Cell<Option<StopReason>>,
         logs: Cell<usize>,
+        acceptances: Cell<usize>,
         prefix: u64,
         reap_failure: bool,
         lease_on_finish: bool,
@@ -753,6 +826,9 @@ mod tests {
                 thread::sleep(delay.saturating_sub(self.started.elapsed()));
                 if self.trace.lease_on_finish && matches!(message.body, Some(Body::Finished(_))) {
                     self.cancellation.stop(StopReason::LeaseExpired);
+                }
+                if matches!(message.body, Some(Body::Accepted(_))) {
+                    self.trace.acceptances.set(self.trace.acceptances.get() + 1);
                 }
                 return Ok(Some(message));
             }
@@ -802,6 +878,11 @@ mod tests {
             *sequence += 1;
             self.frames
                 .push_back((self.delay, envelope(RUN, *sequence, body)));
+        }
+
+        fn repeat_acceptance(&mut self) {
+            let body = self.frames[0].1.body.clone().expect("first acceptance");
+            self.push(body);
         }
 
         fn begin(&mut self, phase: v1::Phase) {
@@ -974,20 +1055,65 @@ mod tests {
     }
 
     #[test]
-    fn unsolicited_second_acceptance_signals_cancel_and_reaps() -> Result<()> {
+    fn repeated_acceptance_does_not_restart_the_run_or_grant_more_credit() -> Result<()> {
+        let staging = tempfile::tempdir()?;
+        let trace = Trace::default();
+        let result = execute_replay(staging.path(), &trace, |run| {
+            run.repeat_acceptance();
+            run.end(v1::Phase::Bootstrap);
+            let manifest = run.artifacts();
+            run.repeat_acceptance();
+            run.success(manifest);
+        })?;
+        assert_eq!(result.report.outcome(), v1::Outcome::Success);
+        assert!(result.artifacts.is_some());
+        // Start, one log grant, one file grant, and one verification ack.
+        assert_eq!(*trace.sent.borrow(), [1, 2, 3, 4]);
+        assert!(trace.reaped.get());
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_acceptance_with_a_different_digest_signals_cancel_and_reaps() -> Result<()> {
         let staging = tempfile::tempdir()?;
         let trace = Trace::default();
         let error = execute_replay(staging.path(), &trace, |run| {
-            let accepted = run.frames.front().and_then(|(_, frame)| frame.body.clone());
-            if let Some(accepted) = accepted {
-                run.push(accepted);
-            }
+            run.push(Body::Accepted(v1::Accepted {
+                spec_sha256: vec![0; 32],
+            }));
         })
-        .expect_err("an unsolicited repeat must not reset acceptance");
-        assert!(error.to_string().contains("duplicate acceptance"));
+        .expect_err("a mismatched acceptance must close the session");
+        assert!(error.to_string().contains("different digest"));
         assert!(!error.is::<ReapError>());
         assert_eq!(trace.cancel.get(), Some(StopReason::Canceled));
         assert!(trace.reaped.get());
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_acceptance_does_not_extend_heartbeat_or_log_idle_deadlines() -> Result<()> {
+        let staging = tempfile::tempdir()?;
+        for (repeat_at, late_report, heartbeat) in [(150, 425, false), (250, 575, true)] {
+            let trace = Trace::default();
+            let result = execute_replay(staging.path(), &trace, |run| {
+                run.delay = Duration::from_millis(repeat_at);
+                if heartbeat {
+                    run.push(Body::Heartbeat(v1::Heartbeat {}));
+                }
+                run.repeat_acceptance();
+                run.delay = Duration::from_millis(late_report);
+                run.push(Body::Finished(v1::Finished {
+                    report: Some(v1::BuildReport {
+                        outcome: v1::Outcome::InfrastructureFailure.into(),
+                        ..Default::default()
+                    }),
+                }));
+            })?;
+            assert_eq!(trace.acceptances.get(), 2, "the repeat was received");
+            assert_eq!(result.report.outcome(), v1::Outcome::Timeout);
+            assert_eq!(trace.cancel.get(), Some(StopReason::Timeout));
+            assert!(trace.reaped.get());
+        }
         Ok(())
     }
 

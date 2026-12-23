@@ -2,10 +2,13 @@
 
 use std::{
     fs::{self, File},
-    io::{Seek, SeekFrom},
-    os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt, symlink},
+    io::{Read, Seek, SeekFrom, Write},
+    os::unix::{
+        fs::{FileExt, FileTypeExt, MetadataExt, PermissionsExt, symlink},
+        process::CommandExt,
+    },
     path::Path,
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     thread,
     time::Duration,
 };
@@ -24,8 +27,8 @@ use rustix::{
     },
     io::{FdFlags, fcntl_getfd},
     mount::{
-        MountFlags, MountPropagationFlags, UnmountFlags, mount, mount_change, mount_remount,
-        unmount,
+        MountFlags, MountPropagationFlags, UnmountFlags, mount, mount_bind, mount_change,
+        mount_remount, unmount,
     },
     net::sockopt::{Timeout, set_socket_timeout},
     process::{geteuid, getuid},
@@ -41,6 +44,8 @@ use crate::{
 
 const ROOT: &str = "/buildroot";
 const BUILD_CGROUP: &str = "/sys/fs/cgroup/build";
+const TOOL_HELPER: &str = "--obsr-build-tool";
+const TOOL_READY: u8 = 1;
 const BOOT_IO_TIMEOUT: Duration = Duration::from_secs(10);
 const PRIVATE_FS: MountFlags = MountFlags::NOSUID
     .union(MountFlags::NODEV)
@@ -52,12 +57,17 @@ const PRIVATE_FS: MountFlags = MountFlags::NOSUID
 /// The guest is powered off after success or failure; it cannot accept another run.
 ///
 /// # Errors
-/// Returns an error if not running as root PID 1, or if poweroff fails.
+/// Returns an error if PID 1 lacks root privileges or if poweroff fails.
 pub fn run_guest(load_profile: impl FnOnce() -> Result<TrustedProfile>) -> Result<()> {
     ensure!(
-        std::process::id() == 1 && getuid().is_root() && geteuid().is_root(),
+        getuid().is_root() && geteuid().is_root(),
         "the KVM guest agent requires root PID 1"
     );
+    if std::process::id() != 1 {
+        let error = exec_build_tool().expect_err("exec cannot return success");
+        eprintln!("cannot launch guest build tool: {error:#}");
+        std::process::exit(125);
+    }
     let result = mount_boot_filesystems().and_then(|()| run_authenticated(&load_profile()?));
     if let Err(error) = result {
         eprintln!("guest run failed: {error:#}");
@@ -70,6 +80,74 @@ pub fn run_guest(load_profile: impl FnOnce() -> Result<TrustedProfile>) -> Resul
     }
     reboot(RebootCommand::PowerOff).context("power off KVM guest")?;
     bail!("guest poweroff unexpectedly returned")
+}
+
+pub(super) enum ToolLauncher {
+    Direct,
+    Guest(File),
+}
+
+impl ToolLauncher {
+    pub(super) fn wrap(&self, command: &Command) -> Option<Command> {
+        if matches!(self, Self::Direct) {
+            return None;
+        }
+        let mut helper = Command::new("/init");
+        helper.arg(TOOL_HELPER).arg(command.get_program());
+        helper.args(command.get_args());
+        if let Some(directory) = command.get_current_dir() {
+            helper.current_dir(directory);
+        }
+        Some(helper)
+    }
+
+    pub(super) fn stdin(&self) -> Stdio {
+        match self {
+            Self::Direct => Stdio::null(),
+            Self::Guest(_) => Stdio::piped(),
+        }
+    }
+
+    pub(super) fn release(&self, child: &mut Child) -> Result<()> {
+        let Self::Guest(procs) = self else {
+            return Ok(());
+        };
+        let pid = child.id().to_string();
+        procs
+            .write_all_at(pid.as_bytes(), 0)
+            .context("attach guest tool to the build cgroup")?;
+        child
+            .stdin
+            .take()
+            .context("missing guest tool start gate")?
+            .write_all(&[TOOL_READY])
+            .context("release guest tool start gate")
+    }
+}
+
+fn exec_build_tool() -> Result<std::convert::Infallible> {
+    let mut args = std::env::args_os().skip(1);
+    ensure!(
+        args.next().is_some_and(|arg| arg == TOOL_HELPER),
+        "expected the guest build tool mode"
+    );
+    let program = args.next().context("missing guest build tool path")?;
+    ensure!(
+        Path::new(&program).is_absolute(),
+        "expected an absolute tool path"
+    );
+    let mut gate = [0_u8];
+    std::io::stdin()
+        .read_exact(&mut gate)
+        .context("wait for guest build cgroup placement")?;
+    ensure!(gate == [TOOL_READY], "invalid guest tool start gate");
+    // No command or loader supplied to the helper runs before the gate opens.
+    // Replace the gate with /dev/null; the supervisor's other FDs are CLOEXEC.
+    Err(Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .exec()
+        .into())
 }
 
 fn mount_boot_filesystems() -> Result<()> {
@@ -229,8 +307,12 @@ fn open_block(path: &Path, access: OFlags) -> Result<(File, u64)> {
     Ok((file, bytes))
 }
 
-fn prepare(scratch: &Path, budget: Budget, progress: &mut dyn FnMut() -> Result<()>) -> Result<()> {
-    setup_cgroup(budget)?;
+fn prepare(
+    scratch: &Path,
+    budget: Budget,
+    progress: &mut dyn FnMut() -> Result<()>,
+) -> Result<ToolLauncher> {
+    let procs = setup_cgroup(budget)?;
     let (device, bytes) = open_block(scratch, OFlags::RDWR)?;
     ensure!(
         bytes >= budget.disk_bytes,
@@ -288,10 +370,11 @@ fn prepare(scratch: &Path, budget: Budget, progress: &mut dyn FnMut() -> Result<
         c"",
     )
     .context("make guest tooling mount read-only")?;
-    restrict_privileges()
+    restrict_privileges()?;
+    Ok(ToolLauncher::Guest(procs))
 }
 
-fn setup_cgroup(budget: Budget) -> Result<()> {
+fn setup_cgroup(budget: Budget) -> Result<File> {
     mount("cgroup2", isolation::CGROUP, "cgroup2", PRIVATE_FS, None)
         .context("mount guest cgroup v2")?;
     let parent = Path::new(isolation::CGROUP);
@@ -306,18 +389,27 @@ fn setup_cgroup(budget: Budget) -> Result<()> {
     fs::write(cgroup.join("cpu.max"), format!("{quota} 100000"))?;
     fs::write(cgroup.join("memory.max"), budget.memory_bytes.to_string())?;
     fs::write(cgroup.join("memory.swap.max"), "0")?;
+    // An OOM terminates the whole tool invocation, not the supervisor.
+    fs::write(cgroup.join("memory.oom.group"), "1")?;
     fs::write(cgroup.join("pids.max"), "4096")?;
-    fs::write(cgroup.join("cgroup.procs"), "1")?;
     ensure!(
-        fs::read_to_string("/proc/self/cgroup")?.trim() == "0::/build",
-        "guest build cgroup is not active"
+        fs::read_to_string("/proc/self/cgroup")?.trim() == "0::/",
+        "guest supervisor must stay outside the build cgroup"
     );
+    let procs = File::from(open(
+        cgroup.join("cgroup.procs"),
+        OFlags::WRONLY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?);
+    // Preserve a writable handle only in the supervisor. Bind an overmount
+    // so tools see a read-only hierarchy even before entering the chroot.
+    mount_bind(isolation::CGROUP, isolation::CGROUP)?;
     mount_remount(
         isolation::CGROUP,
         MountFlags::BIND | PRIVATE_FS | MountFlags::RDONLY,
         c"",
     )?;
-    Ok(())
+    Ok(procs)
 }
 
 fn format_ext4(scratch: &Path, progress: &mut dyn FnMut() -> Result<()>) -> Result<()> {
@@ -404,7 +496,7 @@ fn mount_devices(path: &str, build_root: bool) -> Result<()> {
 }
 
 fn restrict_privileges() -> Result<()> {
-    let tools: CapSet = [
+    let tools = [
         Cap::CHOWN,
         Cap::DAC_OVERRIDE,
         Cap::FOWNER,
@@ -415,17 +507,33 @@ fn restrict_privileges() -> Result<()> {
     ]
     .into_iter()
     .collect();
-    ambient::clear()?;
-    bounding::clear_unknown()?;
-    for cap in bounding::probe() - tools {
-        bounding::drop(cap)?;
-    }
+    restrict_bounding(tools)?;
     let mut supervisor = tools;
     // Poweroff stays available to this process but not to exec'd tools.
     supervisor.add(Cap::SYS_BOOT);
+    set_privileges(supervisor)
+}
+
+pub(super) fn restrict_control_reader() -> Result<()> {
+    // The control reader starts before privileged setup, and seccomp and the
+    // capabilities are thread-local. It never needs any of the setup caps.
+    restrict_bounding(CapSet::empty())?;
+    set_privileges(CapSet::empty())
+}
+
+fn restrict_bounding(keep: CapSet) -> Result<()> {
+    ambient::clear()?;
+    bounding::clear_unknown()?;
+    for cap in bounding::probe() - keep {
+        bounding::drop(cap)?;
+    }
+    Ok(())
+}
+
+fn set_privileges(caps: CapSet) -> Result<()> {
     CapState {
-        effective: supervisor,
-        permitted: supervisor,
+        effective: caps,
+        permitted: caps,
         inheritable: CapSet::empty(),
     }
     .set_current()?;
