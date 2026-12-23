@@ -46,15 +46,19 @@ prepare() (
     fi
     [[ $(git -C "$repo" rev-parse "$extension^") == "$revision" ]] ||
         die 'The pinned source must be the parent of the worker resource protocol change.'
-    local source target image
+    local source target image containerfile
     source=$(mktemp -d "$work/private/protocol-source.XXXXXXXX")
     trap 'rm -rf -- "$source"' EXIT
     git -C "$repo" archive "$revision" | tar -x -C "$source"
+    # Cargo's target cache includes generated protobuf code. The current and
+    # legacy builds use the same in-image paths and must not share that cache.
+    containerfile=$source/deploy/container/Containerfile
+    sed -i "s/id=cargo-target-/id=cargo-target-$tag-/g" "$containerfile"
     printf '%s\n' "$revision" >"$report/legacy-revision.txt"
     git -C "$repo" rev-parse HEAD >"$report/current-revision.txt"
     for target in admin backend api publisher worker; do
         image=obsr-$target:$tag
-        "$engine" build -f "$source/deploy/container/Containerfile" \
+        "$engine" build -f "$containerfile" \
             --build-arg "OBSR_GIT_COMMIT=${revision:0:12}" \
             --label "org.opencontainers.image.revision=$revision" \
             --target "$target" -t "$image" "$source"
