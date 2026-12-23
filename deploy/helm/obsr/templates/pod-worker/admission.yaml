@@ -52,7 +52,7 @@ spec:
     {{- else }}
     {{- if eq $kind "pod" }}
     - expression: >-
-        request.subResource == '' &&
+        (!has(request.subResource) || request.subResource == '') &&
         (request.operation != 'CREATE' ||
           (request.userInfo.username in ['system:serviceaccount:kube-system:job-controller', 'system:kube-controller-manager'] &&
             (!has(variables.pod.nodeName) || variables.pod.nodeName == ''))) &&
