@@ -53,6 +53,8 @@ migrations:
   enabled: true
   image: {}
   config: {}
+  # Local accounts to create after migrating, identified by their exact OIDC issuer and subject.
+  accounts: []
   resources: {}
   activeDeadlineSeconds: 300
   ttlSecondsAfterFinished: 86400

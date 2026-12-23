@@ -14,6 +14,7 @@ TARGETS = {name: f"sha256:{i:064x}" for i, name in enumerate(
     start=1,
 )}
 MARKER = Path("deploy/staging/deployer-cronjob.yaml")
+SEED = Path("deploy/staging/seed/seed.sh")
 
 # This stub records what the deployer would send to Helm or GHCR. Unknown
 # commands are errors, including Helm 3's --all (Helm 4 removed it).
@@ -27,7 +28,7 @@ import sys
 kind, args = Path(sys.argv[0]).name, sys.argv[1:]
 scenario = json.loads(os.environ["DEPLOYER_TEST_SCENARIO"])
 event = [kind, *args]
-if kind == "helm" and args[0] == "upgrade":
+if kind == "seed" or (kind == "helm" and args[0] == "upgrade"):
     event.append(subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip())
 with open(os.environ["DEPLOYER_TEST_LOG"], "a") as log:
     print(json.dumps(event), file=log)
@@ -53,6 +54,8 @@ elif kind == "helm" and args == [
     print(json.dumps({"api": {"image": {"tag": scenario["current_tag"]}}}))
 elif kind == "helm" and args[0] == "upgrade":
     sys.exit(scenario["upgrade_exit"])
+elif kind == "seed" and not args:
+    sys.exit(scenario["seed_exit"])
 else:
     sys.exit(f"unexpected command: {kind} {args}")
 """
@@ -68,7 +71,7 @@ class DeployerContract(unittest.TestCase):
         cls.repo.mkdir()
         cls.bin = cls.root / "bin"
         cls.bin.mkdir()
-        for name in ("helm", "registry"):
+        for name in ("helm", "registry", "seed"):
             command = cls.bin / name
             command.write_text(STUB, encoding="utf-8")
             command.chmod(0o755)
@@ -114,12 +117,16 @@ class DeployerContract(unittest.TestCase):
         git("checkout", "--quiet", "-b", "topic")
         cls.side_commit = commit("topic change")
         git("checkout", "--quiet", "main")
+        seed = cls.repo / SEED
+        seed.parent.mkdir()
+        seed.write_text("exec seed\n", encoding="utf-8")
+        git("add", SEED)
         cls.previous = commit("first-parent change")
         git("merge", "--quiet", "--no-ff", "--no-edit", "topic")
         cls.head = git("rev-parse", "HEAD")
         cls.candidates = [cls.head, cls.previous, cls.feature, *reversed(older_candidates[1:])]
 
-    def deploy(self, *, images=None, current=None, status=None, upgrade_exit=0):
+    def deploy(self, *, images=None, current=None, status=None, upgrade_exit=0, seed_exit=0):
         with tempfile.TemporaryDirectory(dir=self.root) as scratch:
             log = Path(scratch) / "calls.jsonl"
             result = subprocess.run(
@@ -140,6 +147,7 @@ class DeployerContract(unittest.TestCase):
                             for commit, targets in (images or {}).items()
                         },
                         "upgrade_exit": upgrade_exit,
+                        "seed_exit": seed_exit,
                     }),
                 },
                 capture_output=True,
@@ -155,6 +163,12 @@ class DeployerContract(unittest.TestCase):
 
     def assert_deployed(self, commit):
         self.assertEqual(self.result.returncode, 0, self.result.stdout + self.result.stderr)
+        self.assert_release_then_seed(commit)
+
+    def assert_release_then_seed(self, commit):
+        self.assertEqual(self.calls[-1], ["seed", commit])
+        self.assertEqual(sum(call[0] == "seed" for call in self.calls), 1)
+        self.assertEqual(self.calls[-2][:2], ["helm", "upgrade"])
         upgrades = [call[2:] for call in self.calls if call[:2] == ["helm", "upgrade"]]
         self.assertEqual(len(upgrades), 1)
         *args, checkout = upgrades[0]
@@ -276,7 +290,21 @@ class DeployerContract(unittest.TestCase):
     def test_helm_upgrade_failure_is_propagated(self):
         self.deploy(images={self.head: TARGETS}, upgrade_exit=23)
         self.assertEqual(self.result.returncode, 23)
+        self.assertEqual(self.calls[-1][:2], ["helm", "upgrade"])
+        self.assertFalse(any(call[0] == "seed" for call in self.calls))
         self.assert_checked(self.head)
+
+    def test_seed_failure_is_propagated_after_helm(self):
+        self.deploy(images={self.head: TARGETS}, seed_exit=37)
+        self.assertEqual(self.result.returncode, 37)
+        self.assertIn("Staging seed failed after deployment", self.result.stderr)
+        self.assert_release_then_seed(self.head)
+
+    def test_missing_seed_script_is_reported_after_helm(self):
+        self.deploy(images={self.feature: TARGETS}, current=self.feature)
+        self.assertNotEqual(self.result.returncode, 0)
+        self.assertIn(f"Deployed {self.feature}, but it does not contain {SEED}", self.result.stderr)
+        self.assertEqual(self.calls[-1][:2], ["helm", "upgrade"])
 
 
 if __name__ == "__main__":

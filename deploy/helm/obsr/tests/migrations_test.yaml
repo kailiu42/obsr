@@ -44,6 +44,9 @@ tests:
             command: [obsr-admin]
             args: [migrate, --config, /etc/obsr/admin.yaml]
         template: templates/migrate/job.yaml
+      - notExists:
+          path: spec.template.spec.initContainers
+        template: templates/migrate/job.yaml
       - contains:
           path: spec.template.spec.containers[0].volumeMounts
           content:
@@ -147,3 +150,64 @@ tests:
     asserts:
       - hasDocuments:
           count: 0
+
+  - it: migrates before provisioning accounts without adding concurrent container resources
+    values: [../ci/gateway-values.yaml]
+    set:
+      migrations.accounts:
+        - login: admin
+          issuer: https://sso.example.test/realms/obsr
+          subject: admin-id
+        - login: operator
+          issuer: https://sso.example.test/realms/obsr
+          subject: 'literal$(NOT_EXPANDED)'
+      migrations.resources:
+        requests: {cpu: 100m, memory: 64Mi}
+        limits: {cpu: 250m, memory: 256Mi}
+    asserts:
+      - lengthEqual:
+          path: spec.template.spec.initContainers
+          count: 1
+        template: templates/migrate/job.yaml
+      - lengthEqual:
+          path: spec.template.spec.containers
+          count: 1
+        template: templates/migrate/job.yaml
+      - isSubset:
+          path: spec.template.spec.initContainers[0]
+          content:
+            name: migrate
+            command: [obsr-admin]
+            args: [migrate, --config, /etc/obsr/admin.yaml]
+            resources:
+              requests: {cpu: 100m, memory: 64Mi}
+              limits: {cpu: 250m, memory: 256Mi}
+        template: templates/migrate/job.yaml
+      - isSubset:
+          path: spec.template.spec.containers[0]
+          content:
+            name: ensure-accounts
+            command: [/bin/sh, -ec]
+            resources:
+              requests: {cpu: 100m, memory: 64Mi}
+              limits: {cpu: 250m, memory: 256Mi}
+        template: templates/migrate/job.yaml
+      - equal:
+          path: spec.template.spec.containers[0].args[2]
+          value: admin
+        template: templates/migrate/job.yaml
+      - equal:
+          path: spec.template.spec.containers[0].args[4]
+          value: admin-id
+        template: templates/migrate/job.yaml
+      - equal:
+          path: spec.template.spec.containers[0].args[7]
+          value: 'literal$$(NOT_EXPANDED)'
+        template: templates/migrate/job.yaml
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: database
+            mountPath: /etc/obsr/secrets/database
+            readOnly: true
+        template: templates/migrate/job.yaml

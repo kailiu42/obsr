@@ -54,6 +54,10 @@ routing:
 
 migrations:
   enabled: true
+  accounts:
+    - login: admin
+      issuer: https://sso.obsr-stag.jcsmt.com/realms/obsr-staging
+      subject: 5b0f2f0e-6f0b-4c0e-9d61-0a4f5b7c1e01
   resources:
     requests: {cpu: 100m, memory: 64Mi}
     limits: {cpu: 250m, memory: 256Mi}

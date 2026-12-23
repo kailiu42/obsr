@@ -1,5 +1,7 @@
 {{- if .Values.migrations.enabled -}}
 {{- $context := dict "root" . "component" "migrate" "imageName" "admin" "dependencies" (list "database") -}}
+{{- $migrations := .Values.migrations -}}
+{{- $container := include "obsr.migrate.container" $context -}}
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -23,17 +25,45 @@ spec:
     spec:
       {{- include "obsr.podSecurity" $context | nindent 6 }}
       restartPolicy: Never
-      containers:
+      {{- if $migrations.accounts }}
+      initContainers:
         - name: migrate
-          image: {{ include "obsr.image" $context | quote }}
-          imagePullPolicy: {{ default "IfNotPresent" .Values.migrations.image.pullPolicy }}
           command: [obsr-admin]
           args: [migrate, --config, /etc/obsr/admin.yaml]
-          {{- include "obsr.containerSecurity" $context | nindent 10 }}
-          {{- include "obsr.volumeMounts" $context | nindent 10 }}
-          {{- with .Values.migrations.resources }}
-          resources:
-            {{- toYaml . | nindent 12 }}
-          {{- end }}
+          {{- $container | nindent 10 }}
+      containers:
+        - name: ensure-accounts
+          command: [/bin/sh, -ec]
+          args:
+            - |
+              while [ "$#" -gt 0 ]; do
+                obsr-admin user ensure --config /etc/obsr/admin.yaml --login="$1" --issuer="$2" --subject="$3"
+                shift 3
+              done
+            - ensure-accounts
+            {{- range $migrations.accounts }}
+            - {{ .login | replace "$" "$$" | quote }}
+            - {{ .issuer | replace "$" "$$" | quote }}
+            - {{ .subject | replace "$" "$$" | quote }}
+            {{- end }}
+          {{- $container | nindent 10 }}
+      {{- else }}
+      containers:
+        - name: migrate
+          command: [obsr-admin]
+          args: [migrate, --config, /etc/obsr/admin.yaml]
+          {{- $container | nindent 10 }}
+      {{- end }}
       {{- include "obsr.volumes" $context | nindent 6 }}
+{{- end }}
+
+{{- define "obsr.migrate.container" -}}
+image: {{ include "obsr.image" . | quote }}
+imagePullPolicy: {{ default "IfNotPresent" .root.Values.migrations.image.pullPolicy }}
+{{- include "obsr.containerSecurity" . | nindent 0 }}
+{{- include "obsr.volumeMounts" . | nindent 0 }}
+{{- with .root.Values.migrations.resources }}
+resources:
+  {{- toYaml . | nindent 2 }}
+{{- end }}
 {{- end }}

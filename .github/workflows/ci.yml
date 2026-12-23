@@ -48,7 +48,7 @@ jobs:
           persist-credentials: false
       - name: Install Helm check tools
         run: |
-          bash .github/scripts/apt-install.sh jq python3-yaml
+          bash .github/scripts/apt-install.sh cpio jq python3-yaml
           deploy/helm/obsr/hack/install-check-tools.sh "$RUNNER_TEMP/obsr-helm-check-tools"
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
