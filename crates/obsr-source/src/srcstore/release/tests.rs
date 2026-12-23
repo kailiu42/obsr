@@ -10,7 +10,11 @@ use obsr_db::build::transfers::{
 use obsr_db::source::meta::{ProjectMetaChildren, RepositorySpec};
 use obsr_db::source::packages::{PackageFields, PackageMetaSpec};
 use obsr_db::source::projects::ProjectMetaSpec;
+use obsr_db::source::scm;
+use obsr_db::yocto::projects as yocto_projects;
+use obsr_model::scm::ScmUrl;
 use obsr_model::types::{Arch, Login, Prp, Prpa, RepoName};
+use obsr_model::yocto::YoctoRole;
 use obsr_storage_client::v1::CommitTarget;
 use obsr_storage_client::v1::transfer::TransferAttempt;
 
@@ -277,8 +281,36 @@ async fn prepares_an_invisible_link_snapshot_and_fences_a_later_link_target_comm
             .unwrap()
             .is_none()
     );
-    assert!(revalidate(&mut tx, &transfer, &facts).await.is_ok());
+    revalidate(&mut tx, &transfer, &facts)
+        .await
+        .expect("unmanaged pending-create destination should still be releasable");
     tx.rollback().await.unwrap();
+
+    let url = ScmUrl::parse("https://git.example.test/destination.git#main").unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    scm::set_source(&mut tx, target.id, None, &url)
+        .await
+        .unwrap();
+    let result = revalidate(&mut tx, &transfer, &facts).await;
+    assert!(
+        matches!(result, Err(RevalidationError::ReadOnlyDestination)),
+        "project SCM registration should block pending package creation: {result:?}"
+    );
+    tx.rollback().await.unwrap();
+
+    // Test the roles without an SCM registration or either of the other mutations.
+    for role in [YoctoRole::Layer, YoctoRole::Bitbake] {
+        let mut tx = pool.begin().await.unwrap();
+        yocto_projects::install_role(&mut tx, target.id, role)
+            .await
+            .unwrap();
+        let result = revalidate(&mut tx, &transfer, &facts).await;
+        assert!(
+            matches!(result, Err(RevalidationError::ReadOnlyDestination)),
+            "{role:?} should block pending package creation even without SCM: {result:?}"
+        );
+        tx.rollback().await.unwrap();
+    }
 
     let changed = fixture
         .upload(
@@ -294,7 +326,7 @@ async fn prepares_an_invisible_link_snapshot_and_fences_a_later_link_target_comm
     let mut tx = pool.begin().await.unwrap();
     assert!(matches!(
         revalidate(&mut tx, &transfer, &facts).await,
-        Err(TransferError::Conflict)
+        Err(RevalidationError::Transfer(TransferError::Conflict))
     ));
     tx.rollback().await.unwrap();
     fixture.close().await;
