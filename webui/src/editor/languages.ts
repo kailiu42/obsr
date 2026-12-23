@@ -1,5 +1,6 @@
 import { xml } from "@codemirror/lang-xml";
 import { StreamLanguage } from "@codemirror/language";
+import { diff } from "@codemirror/legacy-modes/mode/diff";
 import { json } from "@codemirror/legacy-modes/mode/javascript";
 import { rpmSpec } from "@codemirror/legacy-modes/mode/rpm";
 import { shell } from "@codemirror/legacy-modes/mode/shell";
@@ -8,7 +9,8 @@ import { yaml } from "@codemirror/legacy-modes/mode/yaml";
 export const xmlSource = xml();
 const specSource = StreamLanguage.define(rpmSpec);
 const shellSource = StreamLanguage.define(shell);
-const yamlSource = StreamLanguage.define(yaml);
+export const yamlSource = StreamLanguage.define(yaml);
+export const diffSource = StreamLanguage.define(diff);
 const jsonSource = StreamLanguage.define(json);
 
 export const projectConfig = StreamLanguage.define({

@@ -4,6 +4,7 @@ import {
   ChevronDown,
   Gauge,
   House,
+  KeyRound,
   LogIn,
   LogOut,
   Settings2,
@@ -71,6 +72,10 @@ export function TopNavigation({
               <DropdownMenuItem render={<Link to="/admin/resources" />}>
                 <Gauge aria-hidden="true" />
                 Resource Sizing
+              </DropdownMenuItem>
+              <DropdownMenuItem render={<Link to="/admin/sources" />}>
+                <KeyRound aria-hidden="true" />
+                Source Access
               </DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenu>

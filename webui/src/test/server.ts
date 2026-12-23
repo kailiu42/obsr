@@ -51,6 +51,10 @@ export const server = setupServer(
     HttpResponse.json({ flags: [] }, { headers: { ETag: project.meta_etag } }),
   ),
   http.get(`${base}/packages`, () => HttpResponse.json(packages)),
+  http.get(`${base}/yocto`, () => HttpResponse.json({ role: null })),
+  http.get(`${base}/scmsync`, () =>
+    HttpResponse.json({ source: null, can_edit: false, can_sync: false }),
+  ),
   http.get(packagePath, () => HttpResponse.json(pkg)),
   http.get(`${packagePath}/files`, () => HttpResponse.json(files)),
   http.get(`${packagePath}/revisions`, () => HttpResponse.json(revisions)),

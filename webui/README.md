@@ -50,6 +50,26 @@ displayed result to a new revision. If the revision changed, review the
 new result before trying again. If an upload is pending, commit or discard
 it with `osc` before merging.
 
+### Browsing Yocto sources
+
+In a Layer Project, **Source** browses the directories of an immutable Git
+snapshot. The snapshot stays selected while you open directories and files.
+Large files and binary files are available to download instead of preview.
+In **Snapshots**, choose a base and a target to compare, then select a
+changed path to open its diff. Layer Packages are read-only: make changes in
+Git, not in the Web UI.
+
+Configure a Git source under **Meta**. Where syncing is enabled, the project
+**Overview** shows the source, last synced commit, and any error. **Sync now**
+queues a check; the displayed snapshot changes only after a successful sync.
+Removing a Layer's Git source keeps its last snapshot and does not make it
+editable.
+
+Composition Projects have a **Yocto Config** tab next to **Project Config**.
+Edit `_yocto` there, or browse its history to open a read-only revision.
+The editor and overview warn that the Yocto Project no longer maintains
+kirkstone.
+
 ## Managing projects and the site
 
 Use **Repositories** to set build flags for each repository and
@@ -68,6 +88,12 @@ refresh **Worker Monitor**, or check worker pool utilization and shadow
 rollout thresholds in **Resource Sizing**. The dashboard shows observations,
 not the current configuration, and does not switch pools to enforce mode.
 Account registration and password changes are managed by the identity provider.
+
+Under **Site Admin → Source Access**, administrators manage trust domains,
+credential scopes and grants, and public HTTPS egress origins. In a Yocto
+project's **Meta**, assign its trust domain. Register credential metadata
+with the same name as the deployment's credential; do not enter secrets in
+the Web UI. Private-network exceptions are deployment settings.
 
 ## Contracts and checks
 

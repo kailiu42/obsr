@@ -254,7 +254,12 @@ for (const theme of ["light", "dark"] as const) {
     for (const [triggerName, linkNames, otherItem] of [
       [
         "Site Admin",
-        ["Site Configuration", "Worker Monitor", "Resource Sizing"],
+        [
+          "Site Configuration",
+          "Worker Monitor",
+          "Resource Sizing",
+          "Source Access",
+        ],
         "Worker Monitor",
       ],
       [authenticated.user.login, ["Your Home Project"], "Log Out"],

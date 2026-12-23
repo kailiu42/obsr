@@ -7,6 +7,13 @@ const packages = `${project}/packages`;
 const pkg = `${packages}/{package}`;
 const log = `${pkg}/repositories/{repository}/{arch}/log`;
 const resources = `${pkg}/repositories/{repository}/{arch}/resources`;
+const layer = `${project}/layer`;
+const snapshots = `${layer}/snapshots`;
+const yocto = `${project}/yocto`;
+const scm = `${project}/scmsync`;
+const domains = "/ui-api/v1/yocto/domains";
+const credentials = "/ui-api/v1/scm/credentials";
+const origins = "/ui-api/v1/egress/origins";
 
 it.each([
   ["listArchitectures", "/ui-api/v1/architectures", "get"],
@@ -45,6 +52,49 @@ it.each([
   ["putPrjconf", `${project}/prjconf`, "put"],
   ["getPackageMeta", `${pkg}/meta`, "get"],
   ["putPackageMeta", `${pkg}/meta`, "put"],
+  ["listLayerSnapshots", snapshots, "get"],
+  ["getLayerTree", `${snapshots}/{id}/tree`, "get"],
+  ["getLayerFile", `${snapshots}/{id}/file`, "get"],
+  ["getLayerDiff", `${layer}/diff`, "get"],
+  ["getYoctoRole", yocto, "get"],
+  ["putYoctoRole", yocto, "put"],
+  ["getYoctoConfig", `${yocto}/config`, "get"],
+  ["putYoctoConfig", `${yocto}/config`, "put"],
+  ["listYoctoConfigRevisions", `${yocto}/config/revisions`, "get"],
+  ["putYoctoProjectDomain", `${yocto}/domain`, "put"],
+  ["getProjectScmsync", scm, "get"],
+  ["putProjectScmsync", scm, "put"],
+  ["syncProjectScmsync", `${scm}/sync`, "post"],
+  ["listYoctoDomains", domains, "get"],
+  ["createYoctoDomain", domains, "post"],
+  ["updateYoctoDomain", `${domains}/{name}`, "put"],
+  ["deleteYoctoDomain", `${domains}/{name}`, "delete"],
+  ["listScmCredentials", credentials, "get"],
+  ["registerScmCredential", credentials, "post"],
+  ["deleteScmCredential", `${credentials}/{name}`, "delete"],
+  [
+    "grantDomainScmCredential",
+    `${credentials}/{name}/grants/domains/{domain}`,
+    "put",
+  ],
+  [
+    "revokeDomainScmCredential",
+    `${credentials}/{name}/grants/domains/{domain}`,
+    "delete",
+  ],
+  [
+    "grantProjectScmCredential",
+    `${credentials}/{name}/grants/projects/{project}`,
+    "put",
+  ],
+  [
+    "revokeProjectScmCredential",
+    `${credentials}/{name}/grants/projects/{project}`,
+    "delete",
+  ],
+  ["listEgressOrigins", origins, "get"],
+  ["addEgressOrigin", origins, "post"],
+  ["removeEgressOrigin", origins, "delete"],
 ])("publishes %s at %s (%s)", (id, path, method) => {
   expect(paths).toHaveProperty([path, method, "operationId"], id);
 });

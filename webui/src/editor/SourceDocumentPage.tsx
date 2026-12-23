@@ -1,6 +1,6 @@
-import { useSuspenseQuery } from "@tanstack/react-query";
-import { useParams } from "@tanstack/react-router";
-import { useEffect, useRef, useState } from "react";
+import { useQuery, useSuspenseQuery } from "@tanstack/react-query";
+import { Link, useParams, useSearch } from "@tanstack/react-router";
+import { useEffect, useId, useRef, useState } from "react";
 import { ProblemError } from "../api/problem";
 import {
   documentOptions,
@@ -9,20 +9,30 @@ import {
 } from "../api/queries/meta";
 import { packageOptions } from "../api/queries/packages";
 import { projectOptions } from "../api/queries/projects";
+import { yoctoRoleOptions } from "../api/queries/yocto";
 import { Button } from "../components/ui/button";
+import { Textarea } from "../components/ui/textarea";
+import { isLayerProject } from "../pages/project/isLayerProject";
+import { isKirkstone, kirkstoneAdvisory } from "../pages/project/yoctoRelease";
+import { YoctoSettings } from "../pages/project/YoctoSettings";
+import { ScmsyncSettings } from "../scmsync/ScmsyncSettings";
 import { CodeEditor, type EditorHandle } from "./CodeEditor";
-import { projectConfig, xmlSource } from "./languages";
+import { projectConfig, xmlSource, yamlSource } from "./languages";
 
 type Props = {
   project: string;
   pkg?: string;
-  kind: "meta" | "prjconf";
+  kind: "meta" | "prjconf" | "yocto";
   canEdit: boolean;
+  rev?: string;
 };
 
-function SourceDocumentPage({ project, pkg, kind, canEdit }: Props) {
-  const source = useSuspenseQuery(documentOptions(project, pkg, kind));
+function SourceDocumentPage({ project, pkg, kind, canEdit, rev }: Props) {
+  const source = useSuspenseQuery(documentOptions(project, pkg, kind, rev));
   const save = useSaveDocument(project, pkg, kind);
+  const labelId = useId();
+  const commentId = useId();
+  const commentField = useRef<HTMLTextAreaElement>(null);
   const editor = useRef<EditorHandle>(null);
   const editButton = useRef<HTMLButtonElement>(null);
   const status = useRef<HTMLSpanElement>(null);
@@ -37,8 +47,10 @@ function SourceDocumentPage({ project, pkg, kind, canEdit }: Props) {
       ? (save.error.detail ?? save.error.message)
       : undefined;
   const busy = save.isPending || (conflict && source.isFetching);
-  const label =
-    kind === "prjconf"
+  const yocto = kind === "yocto";
+  const label = yocto
+    ? "Yocto configuration"
+    : kind === "prjconf"
       ? "Project configuration"
       : pkg
         ? "Package metadata"
@@ -63,7 +75,44 @@ function SourceDocumentPage({ project, pkg, kind, canEdit }: Props) {
 
   return (
     <section className="tw:grid tw:min-w-0 tw:gap-4 tw:text-foreground">
-      <h2 className="tw:m-0 tw:text-lg tw:font-semibold">{label}</h2>
+      <div className="core-header">
+        <h2 id={labelId} className="tw:m-0 tw:text-lg tw:font-semibold">
+          {label}
+        </h2>
+        {yocto && (
+          <div className="core-toolbar">
+            {rev !== undefined && (
+              <Link
+                className="body-link"
+                to="/projects/$project/yocto"
+                params={{ project }}
+              >
+                Current configuration
+              </Link>
+            )}
+            <Link
+              className="body-link"
+              to="/projects/$project/yocto/revisions"
+              params={{ project }}
+            >
+              Revision history
+            </Link>
+          </div>
+        )}
+      </div>
+      {yocto &&
+        (rev !== undefined ? (
+          <p className="core-muted tw:m-0">Revision {rev}</p>
+        ) : source.data.etag === '"0"' && !editing ? (
+          <p className="core-muted tw:m-0">
+            This project has no saved <code>_yocto</code> configuration.
+          </p>
+        ) : null)}
+      {yocto && isKirkstone(source.data.content) && (
+        <p className="core-panel browse-note browse-note-warning">
+          {kirkstoneAdvisory}
+        </p>
+      )}
       {conflict ? (
         <div className="tw:space-y-3 tw:rounded-lg tw:border tw:border-border tw:bg-muted tw:p-4 tw:text-sm">
           <div role="alert">
@@ -94,7 +143,24 @@ function SourceDocumentPage({ project, pkg, kind, canEdit }: Props) {
           {validationError ?? `Could not save changes: ${save.error.message}`}
         </div>
       ) : null}
-      <div className="tw:min-w-0 tw:rounded-lg tw:border tw:border-border tw:bg-card">
+      <form
+        aria-labelledby={labelId}
+        method="post"
+        className="tw:min-w-0 tw:rounded-lg tw:border tw:border-border tw:bg-card"
+        onSubmit={(event) => {
+          event.preventDefault();
+          if (!base || !editor.current || !canEdit || busy || conflict) return;
+          const comment = commentField.current?.value;
+          save.mutate(
+            {
+              content: editor.current.read(),
+              etag: base.etag,
+              comment: comment?.trim() ? comment : undefined,
+            },
+            { onSuccess: () => setBase(null) },
+          );
+        }}
+      >
         <div className="tw:flex tw:min-h-14 tw:flex-wrap tw:items-center tw:justify-between tw:gap-2 tw:px-3 tw:py-2">
           <span
             className="tw:text-sm tw:text-muted-foreground tw:focus-visible:outline-2 tw:focus-visible:outline-offset-2 tw:focus-visible:outline-focus"
@@ -114,16 +180,7 @@ function SourceDocumentPage({ project, pkg, kind, canEdit }: Props) {
             {base ? (
               <>
                 {canEdit && (
-                  <Button
-                    type="button"
-                    disabled={busy || conflict}
-                    onClick={() =>
-                      save.mutate(
-                        { content: editor.current!.read(), etag: base.etag },
-                        { onSuccess: () => setBase(null) },
-                      )
-                    }
-                  >
+                  <Button type="submit" disabled={busy || conflict}>
                     {save.isPending ? "Saving…" : "Save"}
                   </Button>
                 )}
@@ -140,7 +197,10 @@ function SourceDocumentPage({ project, pkg, kind, canEdit }: Props) {
               <Button
                 type="button"
                 ref={editButton}
-                onClick={() => {
+                onClick={(event) => {
+                  // Entering edit mode adds a submit button during the click.
+                  // It must not also save the unedited document.
+                  event.preventDefault();
                   save.reset();
                   setBase(source.data);
                 }}
@@ -154,13 +214,27 @@ function SourceDocumentPage({ project, pkg, kind, canEdit }: Props) {
           key={editing ? "draft" : "viewer"}
           ref={editor}
           label={label}
-          language={kind === "meta" ? xmlSource : projectConfig}
+          language={
+            yocto ? yamlSource : kind === "meta" ? xmlSource : projectConfig
+          }
           initialContent={(base ?? source.data).content}
           editable={canEdit && editing && !busy}
           validationError={validationError}
           documentTheme
         />
-      </div>
+        {yocto && editing && canEdit && (
+          <div className="tw:grid tw:gap-2 tw:border-t tw:border-border tw:p-3">
+            <label htmlFor={commentId}>Commit comment (optional)</label>
+            <Textarea
+              ref={commentField}
+              id={commentId}
+              name="comment"
+              rows={2}
+              disabled={busy}
+            />
+          </div>
+        )}
+      </form>
     </section>
   );
 }
@@ -168,12 +242,13 @@ function SourceDocumentPage({ project, pkg, kind, canEdit }: Props) {
 export function ProjectConfigPage() {
   const { project } = useParams({ from: "/projects/$project/prjconf" });
   const { data } = useSuspenseQuery(projectOptions(project));
+  const { data: role } = useQuery(yoctoRoleOptions(project));
   return (
     <SourceDocumentPage
       key={project}
       project={project}
       kind="prjconf"
-      canEdit={data.permissions.edit_prjconf}
+      canEdit={data.permissions.edit_prjconf && !isLayerProject(role?.role)}
     />
   );
 }
@@ -181,13 +256,17 @@ export function ProjectConfigPage() {
 export function ProjectMetaPage() {
   const { project } = useParams({ from: "/projects/$project/meta" });
   const { data } = useSuspenseQuery(projectOptions(project));
+  const { data: role } = useQuery(yoctoRoleOptions(project));
   return (
-    <SourceDocumentPage
-      key={project}
-      project={project}
-      kind="meta"
-      canEdit={data.permissions.edit_meta}
-    />
+    <div className="tw:grid tw:min-w-0 tw:gap-6" key={project}>
+      <SourceDocumentPage
+        project={project}
+        kind="meta"
+        canEdit={data.permissions.edit_meta && !isLayerProject(role?.role)}
+      />
+      <YoctoSettings project={project} canEdit={data.permissions.edit_meta} />
+      <ScmsyncSettings project={project} layer={isLayerProject(role?.role)} />
+    </div>
   );
 }
 
@@ -196,13 +275,35 @@ export function PackageMetaPage() {
     from: "/projects/$project/packages/$package/meta",
   });
   const { data } = useSuspenseQuery(packageOptions(project, pkg));
+  const { data: role } = useQuery(yoctoRoleOptions(project));
   return (
     <SourceDocumentPage
       key={`${project}/${pkg}`}
       project={project}
       pkg={pkg}
       kind="meta"
-      canEdit={data.permissions.edit_meta}
+      canEdit={data.permissions.edit_meta && !isLayerProject(role?.role)}
+    />
+  );
+}
+
+export function YoctoConfigPage() {
+  const { project } = useParams({ from: "/projects/$project/yocto" });
+  const { rev: revision } = useSearch({ from: "/projects/$project/yocto" });
+  const rev = revision?.toString();
+  const { data } = useSuspenseQuery(projectOptions(project));
+  const { data: role } = useSuspenseQuery(yoctoRoleOptions(project));
+  return (
+    <SourceDocumentPage
+      key={JSON.stringify([project, rev])}
+      project={project}
+      kind="yocto"
+      rev={rev}
+      canEdit={
+        rev === undefined &&
+        role.role === "composition" &&
+        data.permissions.edit_meta
+      }
     />
   );
 }

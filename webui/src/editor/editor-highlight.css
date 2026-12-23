@@ -11,7 +11,8 @@
 }
 
 .tok-string,
-.tok-string2 {
+.tok-string2,
+.tok-inserted {
   color: light-dark(#006b4f, #85dec0);
 }
 
@@ -28,7 +29,9 @@
   color: var(--muted-text);
 }
 
-.tok-invalid {
+.tok-invalid,
+.tok-deleted,
+.cm-editor .cm-content .cm-specialChar {
   color: light-dark(#a1262a, #ffa9a5);
 }
 

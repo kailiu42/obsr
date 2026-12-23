@@ -3,6 +3,7 @@ import {
   createRoute,
   createRouter,
   lazyRouteComponent,
+  redirect,
   useNavigate,
   useParams,
   useSearch,
@@ -30,6 +31,8 @@ import { binariesOptions } from "./api/queries/binaries";
 import { rolesOptions } from "./api/queries/assignments";
 import { logOptions } from "./api/queries/logs";
 import { documentOptions } from "./api/queries/meta";
+import { projectScmsyncOptions } from "./api/queries/scmsync";
+import { yoctoRoleOptions } from "./api/queries/yocto";
 import { AppShell } from "./layout/AppShell";
 import { places } from "./layout/places";
 import { HomePage } from "./pages/BuildPages";
@@ -50,6 +53,7 @@ import { PackageOverviewPage } from "./pages/package/PackageOverviewPage";
 import { PackageRevisionsPage } from "./pages/package/PackageRevisionsPage";
 import { LiveBuildLogPage } from "./pages/package/LiveBuildLogPage";
 import { withTabs } from "./components/ScrollableTabs";
+import { isLayerProject } from "./pages/project/isLayerProject";
 
 const rootRoute = createRootRoute({
   component: AppShell,
@@ -89,9 +93,17 @@ ResourcesRoute.preload = () => ResourcesPage.preload?.();
 const packageResources = withTabs(ResourcesRoute);
 
 async function loadPackage(params: { project: string; package: string }) {
-  await queryClient.ensureQueryData(
-    packageOptions(params.project, params.package),
-  );
+  const [data, role] = await Promise.all([
+    queryClient.ensureQueryData(packageOptions(params.project, params.package)),
+    loadYoctoRole(params.project),
+  ]);
+  return { data, role };
+}
+
+async function loadYoctoRole(project: string) {
+  const options = yoctoRoleOptions(project);
+  await queryClient.prefetchQuery(options);
+  return queryClient.getQueryData(options.queryKey)?.role;
 }
 function text(value: unknown) {
   return typeof value === "string" || typeof value === "number"
@@ -104,6 +116,24 @@ function revisionSearch(s: SearchSchemaInput & { rev?: number | string }): {
 } {
   return { rev: text(s.rev) };
 }
+
+function snapshotId(value: unknown) {
+  const id =
+    typeof value === "string" && /^\d+$/.test(value) ? Number(value) : value;
+  return typeof id === "number" && Number.isSafeInteger(id) && id > 0
+    ? id
+    : undefined;
+}
+
+function sourcePath(value: unknown) {
+  // Generated links preserve JSON-like names, but a hand-written URL
+  // such as ?path=true can already have been decoded as a primitive.
+  return typeof value === "boolean" || value === null
+    ? String(value)
+    : text(value);
+}
+
+type SourceAccessTab = "domains" | "credentials" | "egress";
 
 const routes = [
   createRoute({ getParentRoute, path: "/", component: HomePage }),
@@ -137,6 +167,20 @@ const routes = [
     component: lazyRouteComponent(
       () => import("./pages/admin/ResourceSizingPage"),
       "ResourceSizingPage",
+    ),
+  }),
+  createRoute({
+    getParentRoute,
+    path: "/admin/sources",
+    validateSearch: (s): { tab?: SourceAccessTab } => ({
+      tab:
+        s.tab === "credentials" || s.tab === "egress" || s.tab === "domains"
+          ? s.tab
+          : undefined,
+    }),
+    component: lazyRouteComponent(
+      () => import("./pages/admin/SourceAccessPage"),
+      "SourceAccessPage",
     ),
   }),
   createRoute({
@@ -223,6 +267,9 @@ const routes = [
     path: "/package/new/$project",
     component: withTabs(NewPackagePage),
     loader: async ({ params: { project } }) => {
+      if (isLayerProject(await loadYoctoRole(project))) {
+        throw redirect({ to: "/project/show/$project", params: { project } });
+      }
       await queryClient.ensureQueryData(projectOptions(project));
     },
   }),
@@ -230,7 +277,11 @@ const routes = [
     getParentRoute,
     path: "/projects/$project/packages/$package/files/new",
     component: withTabs(UploadFilesPage),
-    loader: ({ params }) => loadPackage(params),
+    loader: async ({ params }) => {
+      if (isLayerProject((await loadPackage(params)).role)) {
+        throw redirect({ to: "/package/show/$project/$package", params });
+      }
+    },
   }),
   createRoute({
     getParentRoute,
@@ -264,10 +315,19 @@ const routes = [
     path: "/project/show/$project",
     component: withTabs(ProjectOverviewPage),
     loader: async ({ params: { project } }) => {
-      await Promise.all([
+      const [, , , role] = await Promise.all([
         queryClient.ensureQueryData(projectOptions(project)),
         queryClient.ensureQueryData(packagesOptions(project)),
-        queryClient.ensureQueryData(resultsOptions(project)),
+        queryClient.prefetchQuery(projectScmsyncOptions(project)),
+        loadYoctoRole(project),
+      ]);
+      await Promise.all([
+        !isLayerProject(role) &&
+          queryClient.ensureQueryData(resultsOptions(project)),
+        role === "composition" &&
+          queryClient.prefetchQuery(
+            documentOptions(project, undefined, "yocto"),
+          ),
       ]);
     },
   }),
@@ -308,20 +368,15 @@ const routes = [
     component: withTabs(PackageOverviewPage),
     validateSearch: revisionSearch,
     loaderDeps: ({ search }) => ({ rev: search.rev }),
-    loader: async ({ params: { project, package: pkg }, deps }) => {
+    loader: async ({ params, deps }) => {
+      const { project, package: pkg } = params;
+      const { data, role } = await loadPackage(params);
       await Promise.all([
-        queryClient
-          .ensureQueryData(packageOptions(project, pkg))
-          .then(async (data) => {
-            if (
-              data.permissions.source_access &&
-              (data.current || deps.rev !== undefined)
-            )
-              await queryClient.ensureQueryData(
-                filesOptions(project, pkg, deps.rev),
-              );
-          }),
-        queryClient.ensureQueryData(resultsOptions(project, pkg)),
+        data.permissions.source_access &&
+          (role === "layer" || data.current || deps.rev !== undefined) &&
+          queryClient.ensureQueryData(filesOptions(project, pkg, deps.rev)),
+        !isLayerProject(role) &&
+          queryClient.ensureQueryData(resultsOptions(project, pkg)),
       ]);
     },
   }),
@@ -329,10 +384,15 @@ const routes = [
     getParentRoute,
     path: "/package/revisions/$project/$package",
     component: withTabs(PackageRevisionsPage),
-    loader: async ({ params: { project, package: pkg } }) => {
-      const data = await queryClient.ensureQueryData(
-        packageOptions(project, pkg),
-      );
+    loader: async ({ params }) => {
+      const { project, package: pkg } = params;
+      const { data, role } = await loadPackage(params);
+      if (isLayerProject(role)) {
+        throw redirect({
+          to: "/projects/$project/layer/snapshots",
+          params: { project },
+        });
+      }
       if (data.permissions.source_access)
         await queryClient.ensureInfiniteQueryData(
           revisionsOptions(project, pkg),
@@ -354,6 +414,7 @@ const routes = [
     loader: async ({ params: { project } }) => {
       await Promise.all([
         queryClient.ensureQueryData(projectOptions(project)),
+        loadYoctoRole(project),
         queryClient.ensureQueryData(
           documentOptions(project, undefined, "prjconf"),
         ),
@@ -362,11 +423,84 @@ const routes = [
   }),
   createRoute({
     getParentRoute,
+    path: "/projects/$project/layer",
+    validateSearch: (s): { snapshot?: number; path?: string } => ({
+      snapshot: snapshotId(s.snapshot),
+      path: sourcePath(s.path),
+    }),
+    loader: ({ params }) => loadYoctoRole(params.project),
+    component: withTabs(
+      lazyRouteComponent(
+        () => import("./pages/layer/LayerBrowserPage"),
+        "LayerBrowserPage",
+      ),
+    ),
+  }),
+  createRoute({
+    getParentRoute,
+    path: "/projects/$project/layer/snapshots",
+    loader: ({ params }) => loadYoctoRole(params.project),
+    component: withTabs(
+      lazyRouteComponent(
+        () => import("./pages/layer/LayerSnapshotsPage"),
+        "LayerSnapshotsPage",
+      ),
+    ),
+  }),
+  createRoute({
+    getParentRoute,
+    path: "/projects/$project/layer/diff",
+    validateSearch: (s): { from?: number; to?: number; path?: string } => ({
+      from: snapshotId(s.from),
+      to: snapshotId(s.to),
+      path: sourcePath(s.path),
+    }),
+    loader: ({ params }) => loadYoctoRole(params.project),
+    component: withTabs(
+      lazyRouteComponent(
+        () => import("./pages/layer/LayerDiffPage"),
+        "LayerDiffPage",
+      ),
+    ),
+  }),
+  createRoute({
+    getParentRoute,
+    path: "/projects/$project/yocto",
+    validateSearch: (s): { rev?: number | string } => ({
+      rev: snapshotId(s.rev) ?? sourcePath(s.rev),
+    }),
+    loaderDeps: ({ search }) => ({ rev: search.rev }),
+    loader: async ({ params: { project }, deps: { rev } }) => {
+      await Promise.all([
+        queryClient.ensureQueryData(projectOptions(project)),
+        loadYoctoRole(project),
+        queryClient.ensureQueryData(
+          documentOptions(project, undefined, "yocto", text(rev)),
+        ),
+      ]);
+    },
+    component: withTabs(lazyRouteComponent(editor, "YoctoConfigPage")),
+  }),
+  createRoute({
+    getParentRoute,
+    path: "/projects/$project/yocto/revisions",
+    loader: ({ params }) => loadYoctoRole(params.project),
+    component: withTabs(
+      lazyRouteComponent(
+        () => import("./pages/project/YoctoRevisionsPage"),
+        "YoctoRevisionsPage",
+      ),
+    ),
+  }),
+  createRoute({
+    getParentRoute,
     path: "/projects/$project/meta",
     component: withTabs(lazyRouteComponent(editor, "ProjectMetaPage")),
     loader: async ({ params: { project } }) => {
       await Promise.all([
         queryClient.ensureQueryData(projectOptions(project)),
+        loadYoctoRole(project),
+        queryClient.prefetchQuery(projectScmsyncOptions(project)),
         queryClient.ensureQueryData(
           documentOptions(project, undefined, "meta"),
         ),
@@ -379,7 +513,7 @@ const routes = [
     component: withTabs(lazyRouteComponent(editor, "PackageMetaPage")),
     loader: async ({ params: { project, package: pkg } }) => {
       await Promise.all([
-        queryClient.ensureQueryData(packageOptions(project, pkg)),
+        loadPackage({ project, package: pkg }),
         queryClient.ensureQueryData(documentOptions(project, pkg, "meta")),
       ]);
     },
