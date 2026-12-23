@@ -56,7 +56,7 @@ pub(super) enum GitOid {
 }
 
 impl GitOid {
-    fn as_bytes(&self) -> &[u8] {
+    pub(super) fn as_bytes(&self) -> &[u8] {
         match self {
             Self::Sha1(bytes) => bytes,
             Self::Sha256(bytes) => bytes,
@@ -80,7 +80,7 @@ impl ObjectFormat {
         }
     }
 
-    fn hash(self, kind: &[u8], payload: &[u8]) -> GitOid {
+    pub(super) fn hash(self, kind: &[u8], payload: &[u8]) -> GitOid {
         let mut hasher = ObjectHasher::new(self, kind, payload.len() as u64);
         hasher.update(payload);
         hasher.finish()
@@ -375,7 +375,20 @@ pub(super) fn verify_tree(
     manifest: &LayerManifest,
     blobs: &BTreeMap<Sha256, GitOid>,
 ) -> Result<(), LayerRejection> {
-    let format = commit.format();
+    let tree = tree_oid(commit.format(), manifest, |digest| {
+        blobs.get(digest).copied()
+    })?;
+    if tree != commit.tree {
+        return Err(LayerRejection::InvalidResult);
+    }
+    Ok(())
+}
+
+pub(super) fn tree_oid(
+    format: ObjectFormat,
+    manifest: &LayerManifest,
+    blob_oid: impl Fn(&Sha256) -> Option<GitOid>,
+) -> Result<GitOid, LayerRejection> {
     let mut stack = vec![Directory {
         name: "",
         entries: Vec::new(),
@@ -402,11 +415,11 @@ pub(super) fn verify_tree(
         let (mode, oid) = match &entry.kind {
             LayerEntryKind::File { sha256, .. } => (
                 &b"100644"[..],
-                *blobs.get(sha256).ok_or(LayerRejection::InvalidResult)?,
+                blob_oid(sha256).ok_or(LayerRejection::InvalidResult)?,
             ),
             LayerEntryKind::Exec { sha256, .. } => (
                 &b"100755"[..],
-                *blobs.get(sha256).ok_or(LayerRejection::InvalidResult)?,
+                blob_oid(sha256).ok_or(LayerRejection::InvalidResult)?,
             ),
             LayerEntryKind::Symlink { target } => {
                 (&b"120000"[..], format.hash(b"blob", target.as_bytes()))
@@ -423,10 +436,7 @@ pub(super) fn verify_tree(
     }
 
     let root = stack.pop().expect("root directory remains on the stack");
-    if format.hash(b"tree", &root.entries) != commit.tree {
-        return Err(LayerRejection::InvalidResult);
-    }
-    Ok(())
+    Ok(format.hash(b"tree", &root.entries))
 }
 
 fn close_directory(format: ObjectFormat, stack: &mut Vec<Directory<'_>>) {

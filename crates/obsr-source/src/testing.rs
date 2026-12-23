@@ -1,5 +1,7 @@
 //! Loopback source storage for tests that exercise the internal HTTP protocol.
 
+mod layers;
+
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -13,7 +15,8 @@ use obsr_db::storage::{
 use obsr_filestore::{Volume, VolumeIdentity, VolumeOptions};
 use obsr_proto::capability::CapabilityKeyring;
 use obsr_storage_client::server::auth::{
-    AuthError, CallerAuthenticator, ServiceTokenVerifier, Verification,
+    AuthError, CallerAuthenticator, RunnerTokenVerifier, RunnerVerification, ServiceTokenVerifier,
+    Verification,
 };
 use obsr_storage_client::{ShardCatalog, ShardId};
 use tempfile::TempDir;
@@ -23,12 +26,18 @@ use tokio::task::JoinHandle;
 use crate::placement::PgShardCatalog;
 use crate::srcstore::{SrcstoreState, router};
 
+pub use layers::{TestLayerCommit, TestLayerFile, TestLayerSnapshot};
+
 const SERVICE_TOKEN: &str = "source-loopback-fixture";
+const RUNNER_TOKEN: &str = "source-loopback-fixture-runner";
 const TOKEN_FILE: &str = "token";
+const RUNNER_TOKEN_FILE: &str = "runner-token";
+const RUNNER_OWNER: &str = "system:serviceaccount:test:obsr-service-runner";
 
 /// Runs a real srcstore on a loopback port against the test's PostgreSQL database.
 #[derive(Debug)]
 pub struct TestSrcstore {
+    db: Db,
     server: JoinHandle<()>,
     requests: Arc<Mutex<Vec<(Method, MatchedPath)>>>,
     temp: TempDir,
@@ -73,6 +82,8 @@ impl TestSrcstore {
         let volume_path = temp.path().join("volume");
         std::fs::create_dir(&volume_path).expect("create test source volume directory");
         std::fs::write(temp.path().join(TOKEN_FILE), SERVICE_TOKEN).expect("write fixture token");
+        std::fs::write(temp.path().join(RUNNER_TOKEN_FILE), RUNNER_TOKEN)
+            .expect("write fixture runner token");
         let volume = Volume::open(
             &volume_path,
             VolumeIdentity::new("src", shard.id),
@@ -88,8 +99,8 @@ impl TestSrcstore {
             .find(|endpoint| endpoint.id == ShardId(shard.id))
             .expect("source endpoint is in the shard catalog");
         let keyring = CapabilityKeyring::from_pem_entries(std::iter::empty::<(&str, &str)>())
-            .expect("empty keyring for service-only requests");
-        let auth = CallerAuthenticator::new(keyring, FixtureToken);
+            .expect("empty keyring for service and runner requests");
+        let auth = CallerAuthenticator::new(keyring, FixtureToken).with_runner(FixtureRunnerToken);
         let state = SrcstoreState::new(volume, &endpoint, db.clone(), auth)
             .expect("initialize test source shard");
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -108,6 +119,7 @@ impl TestSrcstore {
                 .expect("serve source fixture");
         });
         Self {
+            db: db.clone(),
             server,
             requests,
             temp,
@@ -130,7 +142,7 @@ impl TestSrcstore {
         self.shard
     }
 
-    /// Returns the projected token path for a storage client.
+    /// Returns the projected service token path for a storage client.
     pub fn token_path(&self) -> PathBuf {
         self.temp.path().join(TOKEN_FILE)
     }
@@ -151,6 +163,20 @@ impl ServiceTokenVerifier for FixtureToken {
                 Ok(())
             } else {
                 Err(AuthError::InvalidToken)
+            }
+        })
+    }
+}
+
+struct FixtureRunnerToken;
+
+impl RunnerTokenVerifier for FixtureRunnerToken {
+    fn verify_runner<'a>(&'a self, bearer: &'a str) -> RunnerVerification<'a> {
+        Box::pin(async move {
+            match bearer {
+                RUNNER_TOKEN => Ok(Arc::from(RUNNER_OWNER)),
+                SERVICE_TOKEN => Err(AuthError::Forbidden),
+                _ => Err(AuthError::InvalidToken),
             }
         })
     }

@@ -1,5 +1,7 @@
 //! Attempt-fenced, content-addressed Git snapshot uploads.
 
+#[cfg(feature = "testing")]
+mod fixture;
 mod gc;
 mod git;
 mod read;
@@ -37,6 +39,8 @@ use sha2::{Digest as _, Sha256 as Hasher};
 use super::routes::{invalid_path, lower_hex};
 use super::{BytesWritten, SrcstoreState};
 
+#[cfg(feature = "testing")]
+pub(crate) use fixture::LayerFixture;
 pub(super) use gc::sweep;
 
 type AttemptPath = Result<Path<(i64, i32)>, PathRejection>;
