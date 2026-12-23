@@ -1,4 +1,13 @@
 version: 2
+registries:
+  # Allow anonymous access to the SUSE registry and its token issuer.
+  suse:
+    type: docker-registry
+    url: https://registry.suse.com
+  suse-token:
+    type: docker-registry
+    url: https://scc.suse.com
+
 updates:
   - package-ecosystem: npm
     directory: /webui
@@ -16,6 +25,7 @@ updates:
 
   - package-ecosystem: docker
     directory: /deploy/container
+    registries: [suse, suse-token]
     schedule:
       interval: weekly
       day: monday
