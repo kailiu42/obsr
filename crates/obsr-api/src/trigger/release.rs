@@ -12,7 +12,7 @@ use obsr_backend::source::{
     release::{ReleaseAccess, ReleaseBuild, ReleaseDestination, ReleaseOptions, ReleasePreview},
 };
 use obsr_db::{
-    auth::trigger_tokens::TriggerToken,
+    auth::trigger_tokens::{TriggerTarget, TriggerToken},
     source::{
         attributes::{PgAttributes, Scope},
         packages::{PackageRepository, PgPackages},
@@ -53,14 +53,16 @@ impl Prepared {
             let ids = authorize_source(&mut conn, &owner, &options.source)
                 .await
                 .map_err(|error| {
-                    if matches!(error.kind, SourceErrorKind::NotFound) && token.package_id.is_none()
-                    {
+                    if matches!(error.kind, SourceErrorKind::NotFound) && token.binding.is_none() {
                         unknown_package()
                     } else {
                         api_error(error)
                     }
                 })?;
-            if token.package_id.is_some_and(|binding| binding != ids.1) {
+            if token
+                .binding
+                .is_some_and(|binding| binding != TriggerTarget::Package(ids.1))
+            {
                 return Err(target_missing());
             }
             let routes = selected_routes(&mut conn, ids.0, &options)

@@ -158,6 +158,7 @@ closed_enum!(
         Rebuild = "rebuild",
         Runservice = "runservice",
         Release = "release",
+        Scmsync = "scmsync",
     }
 );
 

@@ -34,10 +34,25 @@ pub struct ScmCredential {
     pub scope: CredentialScope,
 }
 
+/// Registered credential metadata and its named grant targets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ScmCredentialSummary {
+    /// Metadata without secret material.
+    pub credential: ScmCredential,
+    /// Names of live projects directly granted use, in name order.
+    pub project_grants: Vec<String>,
+    /// Names of exact domains directly granted use, in name order.
+    pub domain_grants: Vec<String>,
+}
+
 /// Failure to register, change, or resolve credential metadata.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum CredentialError {
+    /// The requested name is already registered.
+    #[error("scm credential name already exists")]
+    NameExists,
     /// A stored name or scope did not validate.
     #[error("invalid stored scm credential metadata")]
     InvalidStoredValue(#[from] ScmError),
@@ -60,14 +75,15 @@ impl PgScmCredentials {
     ///
     /// # Errors
     ///
-    /// Returns a database error for a duplicate name or a failed insert.
+    /// Returns [`CredentialError::NameExists`] for a duplicate name or a database error for
+    /// another failed insert.
     pub async fn register_credential(
         &self,
         conn: &mut PgConnection,
         name: &CredentialName,
         scope: &CredentialScope,
     ) -> Result<i64, CredentialError> {
-        Ok(sqlx::query_scalar(
+        sqlx::query_scalar(
             "INSERT INTO scm_credentials (name, host, port, path_prefix)
              VALUES ($1, $2, $3, $4) RETURNING id",
         )
@@ -76,7 +92,13 @@ impl PgScmCredentials {
         .bind(i32::from(scope.port()))
         .bind(scope.path_prefix())
         .fetch_one(conn)
-        .await?)
+        .await
+        .map_err(
+            |error| match error.as_database_error().and_then(|db| db.constraint()) {
+                Some("scm_credentials_name_key") => CredentialError::NameExists,
+                _ => CredentialError::Database(error),
+            },
+        )
     }
 
     /// Reads registered metadata without granting or authorizing its use.
@@ -97,6 +119,65 @@ impl PgScmCredentials {
         .await?
         .map(TryInto::try_into)
         .transpose()
+    }
+
+    /// Lists all credentials in name order, including those with no visible grants.
+    ///
+    /// Grants to archived projects are omitted.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if stored metadata is invalid or the read fails.
+    pub async fn list(
+        &self,
+        conn: &mut PgConnection,
+    ) -> Result<Vec<ScmCredentialSummary>, CredentialError> {
+        let mut rows = sqlx::query_as::<_, CredentialSummaryRow>(
+            "SELECT c.id, c.name, c.host, c.port, c.path_prefix,
+                    grants.project_grants, grants.domain_grants
+             FROM scm_credentials c
+             CROSS JOIN LATERAL (
+                 SELECT coalesce(array_agg(p.name ORDER BY p.name)
+                                 FILTER (WHERE p.id IS NOT NULL), '{}'::text[]) AS project_grants,
+                        coalesce(array_agg(d.name ORDER BY d.name)
+                                 FILTER (WHERE d.id IS NOT NULL), '{}'::text[]) AS domain_grants
+                 FROM scm_credential_grants g
+                 LEFT JOIN projects p ON p.id = g.project_id AND p.deleted_at IS NULL
+                 LEFT JOIN yocto_domains d ON d.id = g.domain_id
+                 WHERE g.credential_id = c.id
+             ) grants
+             ORDER BY c.name",
+        )
+        .fetch(conn);
+        let mut credentials = Vec::new();
+        while let Some(row) = rows.try_next().await? {
+            credentials.push(ScmCredentialSummary {
+                credential: row.credential.try_into()?,
+                project_grants: row.project_grants,
+                domain_grants: row.domain_grants,
+            });
+        }
+        Ok(credentials)
+    }
+
+    /// Deletes the credential metadata and all grants, returning whether it existed.
+    ///
+    /// This revokes subsequent selections without changing credentials already selected
+    /// by running claims. It does not remove secret material from the external secret store.
+    ///
+    /// # Errors
+    ///
+    /// Returns a database error if the delete fails.
+    pub async fn delete_credential(
+        &self,
+        conn: &mut PgConnection,
+        credential_id: i64,
+    ) -> Result<bool, CredentialError> {
+        let result = sqlx::query("DELETE FROM scm_credentials WHERE id = $1")
+            .bind(credential_id)
+            .execute(conn)
+            .await?;
+        Ok(result.rows_affected() != 0)
     }
 
     /// Grants use to a single project or domain. Repeating a grant is idempotent.
@@ -124,6 +205,8 @@ impl PgScmCredentials {
     }
 
     /// Revokes only the named credential's grant to the specified target.
+    ///
+    /// Running claims keep credentials already selected; later selections no longer use this grant.
     ///
     /// # Errors
     ///
@@ -211,6 +294,14 @@ async fn resolve(
         }
     }
     Ok(None)
+}
+
+#[derive(sqlx::FromRow)]
+struct CredentialSummaryRow {
+    #[sqlx(flatten)]
+    credential: CredentialRow,
+    project_grants: Vec<String>,
+    domain_grants: Vec<String>,
 }
 
 #[derive(sqlx::FromRow)]

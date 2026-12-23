@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use obsr_db::source::projects::{PageLimit, PgProjects, ProjectRepository};
 use obsr_db::testing::TestDb;
 use obsr_db::yocto::config::{self, ConfigError, NewYoctoConfig};
 use obsr_db::yocto::{domains, projects};
@@ -22,6 +23,7 @@ async fn revisions_preserve_original_yaml_history_and_publish_matching_events() 
     let test = setup().await;
     let pool = test.db().pool();
     let project = create_project(pool, "ConfigTest", YoctoRole::Composition).await;
+    let other = create_project(pool, "OtherConfig", YoctoRole::Composition).await;
     let alice = "alice".parse().expect("valid author");
     let bob = "bob".parse().expect("valid author");
     let edited = format!("# original comment: café\n{YAML}");
@@ -48,6 +50,17 @@ async fn revisions_preserve_original_yaml_history_and_publish_matching_events() 
     )
     .await
     .expect("write revision two");
+    let foreign = config::commit(
+        &mut tx,
+        other,
+        NewYoctoConfig {
+            content: &edited,
+            user_login: &alice,
+            comment: Some("Other project"),
+        },
+    )
+    .await
+    .expect("write a different composition's revision one");
     tx.commit().await.expect("publish config revisions");
 
     assert_eq!(first.rev, 1);
@@ -72,12 +85,47 @@ async fn revisions_preserve_original_yaml_history_and_publish_matching_events() 
             .expect("read the latest revision"),
         Some(second.clone())
     );
-    assert_eq!(
-        config::history(&mut conn, project)
-            .await
-            .expect("read history"),
-        [first, second]
-    );
+    let one = PageLimit::new(1).expect("valid page limit");
+    let two = PageLimit::new(2).expect("valid page limit");
+    let exact = config::revision_page(&mut conn, project, Some(i64::MAX), two)
+        .await
+        .expect("read both revisions below a cursor beyond the head");
+    assert_eq!(exact.items.len(), 2);
+    assert_eq!(exact.next_before, None);
+    for (summary, full) in exact.items.iter().zip([&second, &first]) {
+        assert_eq!(summary.rev, full.rev);
+        assert_eq!(summary.sha256, full.sha256);
+        assert_eq!(summary.time, full.time);
+        assert_eq!(summary.user_login, full.user_login);
+        assert_eq!(summary.comment, full.comment);
+    }
+
+    let head = config::revision_page(&mut conn, project, None, one)
+        .await
+        .expect("read the newest revision");
+    assert_eq!(head.items, exact.items[..1]);
+    assert_eq!(head.next_before, Some(second.rev));
+    let tail = config::revision_page(&mut conn, project, head.next_before, one)
+        .await
+        .expect("follow the exclusive revision cursor");
+    assert_eq!(tail.items, exact.items[1..]);
+    assert_eq!(tail.next_before, None);
+
+    let out_of_range = config::revision_page(&mut conn, project, Some(0), one)
+        .await
+        .expect("read below the first revision number");
+    assert!(out_of_range.items.is_empty());
+    assert_eq!(out_of_range.next_before, None);
+    let foreign_page = config::revision_page(&mut conn, other, None, two)
+        .await
+        .expect("read the other project's history");
+    let [item] = &foreign_page.items[..] else {
+        panic!("expected only the other project's revision: {foreign_page:?}");
+    };
+    assert_eq!(item.rev, foreign.rev);
+    assert_eq!(item.comment, foreign.comment);
+    assert_eq!(foreign_page.next_before, None);
+
     let emitted: Vec<(String, i64)> = sqlx::query_as(
         "SELECT payload ->> 'project', (payload ->> 'revision')::bigint
          FROM events WHERE kind = 'yocto.config.changed' ORDER BY id",
@@ -87,9 +135,24 @@ async fn revisions_preserve_original_yaml_history_and_publish_matching_events() 
     .expect("read composition outbox");
     assert_eq!(
         emitted,
-        [("ConfigTest".to_owned(), 1), ("ConfigTest".to_owned(), 2)]
+        [
+            ("ConfigTest".to_owned(), 1),
+            ("ConfigTest".to_owned(), 2),
+            ("OtherConfig".to_owned(), 1),
+        ]
     );
     drop(conn);
+    let mut tx = pool.begin().await.expect("begin composition archive");
+    PgProjects
+        .soft_delete(&mut tx, project)
+        .await
+        .expect("archive composition");
+    let archived = config::revision_page(&mut tx, project, None, two)
+        .await
+        .expect("read archive history");
+    assert!(archived.items.is_empty());
+    assert_eq!(archived.next_before, None);
+    tx.commit().await.expect("publish composition archive");
     test.close().await;
 }
 
@@ -130,12 +193,22 @@ async fn concurrent_composition_updates_allocate_distinct_revisions() {
     results.sort_unstable_by_key(|revision| revision.rev);
     assert_eq!(results.each_ref().map(|revision| revision.rev), [1, 2]);
     let mut conn = pool.acquire().await.expect("acquire a history reader");
+    let page = config::revision_page(
+        &mut conn,
+        project,
+        None,
+        PageLimit::new(2).expect("valid page limit"),
+    )
+    .await
+    .expect("load concurrent history");
     assert_eq!(
-        config::history(&mut conn, project)
-            .await
-            .expect("load concurrent history"),
-        results
+        page.items
+            .iter()
+            .map(|summary| (summary.rev, &summary.sha256))
+            .collect::<Vec<_>>(),
+        [&results[1], &results[0]].map(|revision| (revision.rev, &revision.sha256))
     );
+    assert_eq!(page.next_before, None);
     drop(conn);
     test.close().await;
 }
@@ -183,12 +256,16 @@ async fn rejects_invalid_yaml_wrong_roles_and_rolls_back_on_outbox_failure() {
         Err(ConfigError::Database(sqlx::Error::Database(error)))
             if error.message() == "injected config event failure"
     ));
-    assert!(
-        config::history(&mut tx, composition)
-            .await
-            .expect("load rolled-back history")
-            .is_empty()
-    );
+    let empty = config::revision_page(
+        &mut tx,
+        composition,
+        None,
+        PageLimit::new(1).expect("valid page limit"),
+    )
+    .await
+    .expect("load rolled-back history");
+    assert!(empty.items.is_empty());
+    assert_eq!(empty.next_before, None);
     sqlx::query("DROP FUNCTION reject_config_event() CASCADE")
         .execute(&mut *tx)
         .await

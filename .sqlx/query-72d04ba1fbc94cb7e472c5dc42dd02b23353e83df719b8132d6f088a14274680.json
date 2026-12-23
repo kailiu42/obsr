@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO egress_origins (host, port, created_by) VALUES ($1, $2, $3)\n         ON CONFLICT (host, port) DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int4",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "72d04ba1fbc94cb7e472c5dc42dd02b23353e83df719b8132d6f088a14274680"
+}

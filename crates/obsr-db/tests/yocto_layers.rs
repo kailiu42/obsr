@@ -8,7 +8,7 @@ use std::time::Duration;
 use obsr_db::source::packages::{
     DevelopmentPackage, PackageError, PackageFields, PackageMetaSpec, PackageRepository, PgPackages,
 };
-use obsr_db::source::projects::{PgProjects, ProjectRepository};
+use obsr_db::source::projects::{PageLimit, PgProjects, ProjectRepository};
 use obsr_db::source::references::PackageRef;
 use obsr_db::source::scm::queue::{self, PgScmQueue, ScmClaim};
 use obsr_db::source::scm::{self, ScmState};
@@ -52,6 +52,12 @@ async fn projection_preserves_all_versions_and_appends_and_rewind_reuses_snapsho
             "busybox",
             YoctoPackageKind::Append,
             Some("%"),
+        ),
+        entry(
+            "app/busybox_1.35.bbappend",
+            "busybox",
+            YoctoPackageKind::Append,
+            Some("1.35"),
         ),
         entry(
             "app/local_%.bbappend",
@@ -119,7 +125,67 @@ async fn projection_preserves_all_versions_and_appends_and_rewind_reuses_snapsho
         "reappearance must get a fresh row"
     );
 
+    let mut tx = pool.begin().await.expect("begin another layer setup");
+    let other = create_project(&mut tx, "OtherLayer").await;
+    projects::install_role(&mut tx, other, YoctoRole::Layer)
+        .await
+        .expect("install the other layer role");
+    tx.commit().await.expect("publish the other layer");
+
     let mut conn = pool.acquire().await.expect("read current snapshot");
+    let package = "busybox".parse().expect("valid package name");
+    assert_eq!(
+        layers::entries_for_package(&mut conn, project, first.snapshot.id, &package)
+            .await
+            .expect("read every busybox recipe and append"),
+        sorted[..4]
+    );
+    assert_eq!(
+        layers::entries_for_package(&mut conn, project, next.snapshot.id, &package)
+            .await
+            .expect("read busybox in a noncurrent snapshot"),
+        manifest[..1]
+    );
+    assert!(
+        layers::entries_for_package(&mut conn, other, first.snapshot.id, &package)
+            .await
+            .expect("query under another live project")
+            .is_empty()
+    );
+    let one = PageLimit::new(1).expect("valid page limit");
+    let two = PageLimit::new(2).expect("valid page limit");
+    let exact = layers::snapshot_page(&mut conn, project, Some(i64::MAX), two)
+        .await
+        .expect("read both snapshots below a cursor beyond the head");
+    let [newer, older] = &exact.items[..] else {
+        panic!("expected two snapshots: {exact:?}");
+    };
+    assert_eq!(newer, &next.snapshot);
+    assert_eq!(older, &first.snapshot);
+    assert_eq!(exact.next_before, None);
+
+    let head = layers::snapshot_page(&mut conn, project, None, one)
+        .await
+        .expect("read the newest snapshot by identity, not the current pointer");
+    assert_eq!(head.items, exact.items[..1]);
+    assert_eq!(head.next_before, Some(next.snapshot.id));
+    let tail = layers::snapshot_page(&mut conn, project, head.next_before, one)
+        .await
+        .expect("follow the exclusive snapshot cursor");
+    assert_eq!(tail.items, exact.items[1..]);
+    assert_eq!(tail.next_before, None);
+
+    let out_of_range = layers::snapshot_page(&mut conn, project, Some(0), one)
+        .await
+        .expect("read below the first snapshot identity");
+    assert!(out_of_range.items.is_empty());
+    assert_eq!(out_of_range.next_before, None);
+    let empty = layers::snapshot_page(&mut conn, other, None, two)
+        .await
+        .expect("read another layer's empty history");
+    assert!(empty.items.is_empty());
+    assert_eq!(empty.next_before, None);
+
     assert_eq!(
         layers::current(&mut conn, project)
             .await
@@ -579,9 +645,15 @@ async fn assert_atomic_rollback(trigger: &'static str) {
 
     let mut conn = pool.acquire().await.expect("read after the rejected scan");
     assert_eq!(
-        layers::history(&mut conn, project)
-            .await
-            .expect("history unchanged"),
+        layers::snapshot_page(
+            &mut conn,
+            project,
+            None,
+            PageLimit::new(2).expect("valid page limit"),
+        )
+        .await
+        .expect("history unchanged")
+        .items,
         std::slice::from_ref(&first.snapshot)
     );
     assert_eq!(
@@ -667,10 +739,16 @@ async fn claim_cannot_be_redirected_to_another_subdir() {
         Err(LayerError::Scm(_))
     ));
     assert!(
-        layers::history(&mut tx, project)
-            .await
-            .expect("read history")
-            .is_empty()
+        layers::snapshot_page(
+            &mut tx,
+            project,
+            None,
+            PageLimit::new(1).expect("valid page limit"),
+        )
+        .await
+        .expect("read history")
+        .items
+        .is_empty()
     );
     tx.commit().await.expect("commit the outer transaction");
     publish(pool, &claim, FIRST, DIGEST, &[]).await;
@@ -761,6 +839,16 @@ async fn snapshot_identity_includes_subdir_and_pointer_cannot_cross_projects() {
             .expect("look up snapshot under archived project")
             .is_none()
     );
+    let archived_page = layers::snapshot_page(
+        &mut tx,
+        project,
+        None,
+        PageLimit::new(1).expect("valid page limit"),
+    )
+    .await
+    .expect("read history under an archived project");
+    assert!(archived_page.items.is_empty());
+    assert_eq!(archived_page.next_before, None);
     tx.commit().await.expect("commit the project archive");
     test.close().await;
 }

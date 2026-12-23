@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 
+use obsr_model::scm::ScmUrl;
 use obsr_model::types::{Login, NameError, ProjectKind, ProjectName};
 use sqlx::{PgConnection, PgTransaction};
 use time::OffsetDateTime;
@@ -10,6 +11,7 @@ use time::OffsetDateTime;
 use super::Visibility;
 use super::meta::{self, MetaError, ProjectMetaChildren};
 use super::references::{self, DetachedReferrers, ProjectReferrers};
+use super::scm::{self, queue::ScmError};
 use crate::advisory;
 use crate::error::{constraint, sqlstate};
 use crate::storage::{ShardError, resolve_project_shards};
@@ -62,7 +64,7 @@ impl PageLimit {
         (1..=Self::MAX).contains(&limit).then_some(Self(limit))
     }
 
-    pub(super) fn get(self) -> u16 {
+    pub(crate) fn get(self) -> u16 {
         self.0
     }
 }
@@ -193,6 +195,8 @@ pub struct ProjectMetaSpec {
     pub links: Vec<ProjectLinkSpec>,
     /// Repositories, manual release targets, flags, and local role assignments.
     pub children: ProjectMetaChildren,
+    /// Direct project-wide Git source; package registrations are independent.
+    pub scmsync: Option<ScmUrl>,
 }
 
 /// Errors from project storage.
@@ -246,6 +250,9 @@ pub enum ProjectError {
     /// Replacing or reading the normalized metadata failed.
     #[error(transparent)]
     Meta(#[from] MetaError),
+    /// Replacing the project-wide source failed.
+    #[error(transparent)]
+    Scm(ScmError),
     /// Other database errors.
     #[error(transparent)]
     Database(sqlx::Error),
@@ -259,6 +266,16 @@ impl From<sqlx::Error> for ProjectError {
             Some("projects_immutable") => Self::Immutable,
             Some("projects_src_shard_fk" | "projects_repo_shard_fk") => Self::ShardKindMismatch,
             _ => Self::Database(error),
+        }
+    }
+}
+
+impl From<ScmError> for ProjectError {
+    fn from(error: ScmError) -> Self {
+        match error {
+            ScmError::Database(error) => Self::Database(error),
+            ScmError::NotFound => Self::NotFound,
+            other => Self::Scm(other),
         }
     }
 }
@@ -372,6 +389,9 @@ pub trait ProjectRepository: Sync {
     ) -> impl Future<Output = Result<Project, ProjectError>> + Send;
 
     /// Replaces project metadata atomically with the caller's transaction.
+    ///
+    /// Supplying a project SCM URL requires a READ COMMITTED transaction.
+    /// Omitting the URL removes the project-wide registration.
     ///
     /// When updating `_meta`, also append its XML snapshot with
     /// [`super::meta_revisions::MetaRevisionRepository::commit`] in the same transaction.
@@ -686,6 +706,11 @@ impl ProjectRepository for PgProjects {
             HashMap::new()
         };
         self.lock(tx, id).await?;
+        if let Some(url) = &spec.scmsync {
+            scm::set_source(tx, id, None, url).await?;
+        } else {
+            scm::remove_source(tx, id, None).await?;
+        }
         meta::replace_project_children(tx, id, &spec.children, &external_targets).await?;
         sqlx::query!("DELETE FROM project_links WHERE project_id = $1", id)
             .execute(&mut **tx)
@@ -724,8 +749,11 @@ impl ProjectRepository for PgProjects {
         id: i64,
     ) -> Result<ProjectMetaSpec, ProjectError> {
         let row = sqlx::query!(
-            r#"SELECT p.kind, p.title, p.description, p.url, d.name AS "devel_project?"
-               FROM projects p LEFT JOIN projects d ON p.devel_project_id = d.id
+            r#"SELECT p.kind, p.title, p.description, p.url, d.name AS "devel_project?",
+                      s.url AS "scmsync?"
+               FROM projects p
+               LEFT JOIN projects d ON p.devel_project_id = d.id
+               LEFT JOIN scm_sources s ON s.project_id = p.id AND s.package_id IS NULL
                WHERE p.id = $1 AND p.deleted_at IS NULL"#,
             id,
         )
@@ -745,6 +773,12 @@ impl ProjectRepository for PgProjects {
             url: row.url,
             devel_project: row.devel_project.map(ProjectName::try_from).transpose()?,
         };
+        let scmsync = row
+            .scmsync
+            .as_deref()
+            .map(ScmUrl::parse)
+            .transpose()
+            .map_err(|_| ProjectError::InvalidMetadata)?;
         let links = sqlx::query!(
             "SELECT p.name, l.vrevmode FROM project_links l
              JOIN projects p ON p.id = l.linked_project_id
@@ -771,6 +805,7 @@ impl ProjectRepository for PgProjects {
             fields,
             links,
             children,
+            scmsync,
         })
     }
 

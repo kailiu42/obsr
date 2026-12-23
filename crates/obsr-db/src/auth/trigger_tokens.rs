@@ -34,7 +34,7 @@ pub struct TokenSeal {
 pub struct NewTriggerToken<'a> {
     pub id: TriggerTokenId,
     pub owner_id: i64,
-    pub package_id: Option<i64>,
+    pub binding: Option<TriggerTarget>,
     pub operation: TriggerOperation,
     pub description: &'a str,
     pub digest: TokenDigest,
@@ -47,7 +47,7 @@ pub struct NewTriggerToken<'a> {
 pub struct TriggerToken {
     pub id: TriggerTokenId,
     pub owner_id: i64,
-    pub package_id: Option<i64>,
+    pub binding: Option<TriggerTarget>,
     pub operation: TriggerOperation,
     pub description: String,
     pub state: TokenState,
@@ -73,12 +73,21 @@ pub enum TokenChange<'a> {
     Describe(&'a str),
 }
 
-/// Stable identity of the single target recorded for an invocation.
+/// Stable identity of a token binding or invocation target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TriggerTarget {
-    /// Only unsigned rebuilds with an unbound token may target a whole project.
+    /// Only scmsync tokens may bind a project; unbound rebuilds may also target one.
     Project(i64),
     Package(i64),
+}
+
+impl TriggerTarget {
+    fn ids(self) -> (Option<i64>, Option<i64>) {
+        match self {
+            Self::Project(id) => (Some(id), None),
+            Self::Package(id) => (None, Some(id)),
+        }
+    }
 }
 
 /// Authenticated operation and requested scope, rechecked at admission.
@@ -293,6 +302,7 @@ pub trait TriggerTokenRepository: Sync {
 struct TokenRow {
     id: i64,
     owner_id: i64,
+    project_id: Option<i64>,
     package_id: Option<i64>,
     operation: String,
     description: String,
@@ -303,11 +313,23 @@ struct TokenRow {
 }
 
 fn operation(value: &str) -> Result<TriggerOperation, TriggerError> {
-    use TriggerOperation::{Rebuild, Release, Runservice};
-    [Rebuild, Release, Runservice]
+    use TriggerOperation::{Rebuild, Release, Runservice, Scmsync};
+    [Rebuild, Release, Runservice, Scmsync]
         .into_iter()
         .find(|op| op.as_str() == value)
         .ok_or(TriggerError::Storage)
+}
+
+fn binding(
+    project_id: Option<i64>,
+    package_id: Option<i64>,
+) -> Result<Option<TriggerTarget>, TriggerError> {
+    match (project_id, package_id) {
+        (Some(id), None) => Ok(Some(TriggerTarget::Project(id))),
+        (None, Some(id)) => Ok(Some(TriggerTarget::Package(id))),
+        (None, None) => Ok(None),
+        (Some(_), Some(_)) => Err(TriggerError::Storage),
+    }
 }
 
 impl TryFrom<TokenRow> for TriggerToken {
@@ -316,7 +338,7 @@ impl TryFrom<TokenRow> for TriggerToken {
         Ok(Self {
             id: row.id.try_into().map_err(|_| TriggerError::Storage)?,
             owner_id: row.owner_id,
-            package_id: row.package_id,
+            binding: binding(row.project_id, row.package_id)?,
             operation: operation(&row.operation)?,
             description: row.description,
             state: TokenState::from_db_str(&row.state).ok_or(TriggerError::Storage)?,
@@ -375,19 +397,21 @@ impl TriggerTokenRepository for PgTriggerTokens {
         tx: &mut PgTransaction<'_>,
         token: &NewTriggerToken<'_>,
     ) -> Result<(), TriggerError> {
-        lock_scope(
-            tx,
-            token.owner_id,
-            token.package_id.map(TriggerTarget::Package),
-        )
-        .await?;
+        if matches!(token.binding, Some(TriggerTarget::Project(_)))
+            && token.operation != TriggerOperation::Scmsync
+        {
+            return Err(TriggerError::Invalid);
+        }
+        lock_scope(tx, token.owner_id, token.binding).await?;
+        let (project_id, package_id) = token.binding.map_or((None, None), TriggerTarget::ids);
         sqlx::query!(
             "INSERT INTO trigger_tokens
-             (id, owner_id, package_id, operation, description, digest, ciphertext, nonce, key_id)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)",
+             (id, owner_id, project_id, package_id, operation, description, digest, ciphertext, nonce, key_id)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
             token.id.get(),
             token.owner_id,
-            token.package_id,
+            project_id,
+            package_id,
             token.operation.as_str(),
             token.description,
             &token.digest.0[..],
@@ -407,7 +431,7 @@ impl TriggerTokenRepository for PgTriggerTokens {
     ) -> Result<Vec<TriggerToken>, TriggerError> {
         sqlx::query_as!(
             TokenRow,
-            "SELECT id, owner_id, package_id, operation, description, state, version,
+            "SELECT id, owner_id, project_id, package_id, operation, description, state, version,
                     triggered_at, revoked_at
              FROM trigger_tokens WHERE owner_id = $1 AND state <> 'revoked' ORDER BY id",
             owner_id,
@@ -426,7 +450,7 @@ impl TriggerTokenRepository for PgTriggerTokens {
     ) -> Result<Option<TriggerToken>, TriggerError> {
         sqlx::query_as!(
             TokenRow,
-            "SELECT id, owner_id, package_id, operation, description, state, version,
+            "SELECT id, owner_id, project_id, package_id, operation, description, state, version,
                     triggered_at, revoked_at
              FROM trigger_tokens WHERE digest = $1 AND state <> 'revoked'",
             &digest.0[..],
@@ -443,7 +467,7 @@ impl TriggerTokenRepository for PgTriggerTokens {
         id: TriggerTokenId,
     ) -> Result<Option<SealedToken>, TriggerError> {
         let Some(row) = sqlx::query!(
-            r#"SELECT id, owner_id, package_id, operation, description, state, version,
+            r#"SELECT id, owner_id, project_id, package_id, operation, description, state, version,
                       triggered_at, revoked_at, ciphertext AS "ciphertext!",
                       nonce AS "nonce!", key_id AS "key_id!"
                FROM trigger_tokens WHERE id = $1 AND state <> 'revoked'"#,
@@ -458,6 +482,7 @@ impl TriggerTokenRepository for PgTriggerTokens {
             token: TokenRow {
                 id: row.id,
                 owner_id: row.owner_id,
+                project_id: row.project_id,
                 package_id: row.package_id,
                 operation: row.operation,
                 description: row.description,
@@ -564,7 +589,7 @@ impl TriggerTokenRepository for PgTriggerTokens {
         lock_scope(tx, request.owner_id, Some(request.target)).await?;
         let id = request.token_id.get();
         let row = sqlx::query!(
-            "SELECT state, version, operation, package_id FROM trigger_tokens
+            "SELECT state, version, operation, project_id, package_id FROM trigger_tokens
              WHERE id=$1 AND owner_id=$2 FOR UPDATE",
             id,
             request.owner_id,
@@ -577,22 +602,23 @@ impl TriggerTokenRepository for PgTriggerTokens {
             Some(TokenState::Disabled) => return Err(TriggerError::Disabled),
             _ => return Err(TriggerError::Invalid),
         }
+        let binding = binding(row.project_id, row.package_id)?;
         if row.version != request.version
             || row.operation != request.operation.as_str()
-            || row
-                .package_id
-                .is_some_and(|p| request.target != TriggerTarget::Package(p))
-            || (request.message_digest.is_some() && row.package_id.is_none())
+            || binding.is_some_and(|target| target != request.target)
+            || (request.message_digest.is_some() && binding.is_none())
         {
             return Err(TriggerError::Invalid);
         }
-        let (project_id, package_id) = match request.target {
-            TriggerTarget::Project(id) if request.operation == TriggerOperation::Rebuild => {
-                (Some(id), None)
-            }
-            TriggerTarget::Project(_) => return Err(TriggerError::Invalid),
-            TriggerTarget::Package(id) => (None, Some(id)),
-        };
+        if matches!(request.target, TriggerTarget::Project(_))
+            && !matches!(
+                request.operation,
+                TriggerOperation::Rebuild | TriggerOperation::Scmsync
+            )
+        {
+            return Err(TriggerError::Invalid);
+        }
+        let (project_id, package_id) = request.target.ids();
         // A separate statement after taking the lock sees the previous holder's commit.
         // Sample the clock once, not at transaction start or twice across a window edge.
         let digest = request.message_digest.as_ref().map(|d| &d.0[..]);

@@ -7,6 +7,7 @@ use std::error::Error;
 use std::num::NonZeroU32;
 use std::time::Duration;
 
+use obsr_db::source::projects::{PgProjects, ProjectError, ProjectMetaSpec, ProjectRepository};
 use obsr_db::source::scm::credentials::{CredentialError, GrantTarget, PgScmCredentials};
 use obsr_db::source::scm::queue::{self, PgScmQueue, RetryPolicy, ScmClaim, ScmError, ScmFailure};
 use obsr_db::source::scm::{self, ManagedSource, ScmState};
@@ -15,6 +16,7 @@ use obsr_db::transitions::StateMachine;
 use obsr_db::wakeup::{self, PgWakeupBus, Subscription, Topic, Wakeup, WakeupBus};
 use obsr_model::scm::{CommitSha, CredentialScope, ScmUrl};
 use sqlx::{PgPool, PgTransaction};
+use time::OffsetDateTime;
 
 use paused_runtime::run_with_paused_queue_cleanup;
 
@@ -221,6 +223,192 @@ async fn requests_coalesce_and_a_source_edit_revokes_a_live_claim() -> TestResul
     finish(pool, &current, &sha).await?;
     assert_eq!(fixture.find(pool).await?.state, ScmState::Idle);
     assert!(queue.claim(1, LEASE, "worker").await?.is_empty());
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn project_metadata_preserves_an_unchanged_registration_and_revokes_changed_leases()
+-> TestResult {
+    let db = TestDb::start().await;
+    let pool = db.db().pool();
+    let fixture = Fixture::create(pool).await?;
+    let mut spec = ProjectMetaSpec {
+        scmsync: Some(ScmUrl::parse(BRANCH)?),
+        ..Default::default()
+    };
+    let mut tx = pool.begin().await?;
+    PgProjects
+        .replace_meta(&mut tx, fixture.project, &spec)
+        .await?;
+    tx.commit().await?;
+    let registered = fixture.find(pool).await?;
+    assert_eq!(registered.state, ScmState::Pending);
+    assert_eq!(spec.scmsync.as_ref(), Some(&registered.url));
+
+    let mut tx = pool.begin().await?;
+    let schedule = "SELECT run_at FROM scm_sources WHERE id = $1";
+    let run_at: OffsetDateTime = sqlx::query_scalar(schedule)
+        .bind(registered.id)
+        .fetch_one(&mut *tx)
+        .await?;
+    PgProjects.lock(&mut tx, fixture.project).await?;
+    spec = PgProjects.load_meta(&mut tx, fixture.project).await?;
+    assert_eq!(spec.scmsync.as_ref(), Some(&registered.url));
+    spec.fields.title = "Renamed while pending".into();
+    PgProjects
+        .replace_meta(&mut tx, fixture.project, &spec)
+        .await?;
+    let after_edit: OffsetDateTime = sqlx::query_scalar(schedule)
+        .bind(registered.id)
+        .fetch_one(&mut *tx)
+        .await?;
+    assert_eq!(
+        run_at, after_edit,
+        "editing metadata must not reschedule work"
+    );
+    tx.commit().await?;
+
+    let queue = PgScmQueue::new(db.db());
+    let first = claim_one(&queue, "worker").await?;
+    let sha = SHA.parse()?;
+    finish(pool, &first, &sha).await?;
+    fixture.request(pool).await?;
+    let running = claim_one(&queue, "worker").await?;
+    fixture.request(pool).await?;
+    let before = fixture.find(pool).await?;
+    assert_eq!(before.current_commit.as_ref(), Some(&sha));
+
+    let mut tx = pool.begin().await?;
+    spec.fields.title = "Renamed while running".into();
+    PgProjects
+        .replace_meta(&mut tx, fixture.project, &spec)
+        .await?;
+    tx.commit().await?;
+    assert_eq!(fixture.find(pool).await?, before);
+    let mut conn = pool.acquire().await?;
+    let active = queue::find_claim(&mut conn, running.id, running.attempt, "worker").await?;
+    assert_eq!(active.claim, running);
+    finish(pool, &running, &sha).await?;
+    assert_eq!(
+        fixture.find(pool).await?.state,
+        ScmState::Pending,
+        "the queued follow-up check survives an unchanged URL"
+    );
+
+    let running = claim_one(&queue, "worker").await?;
+    spec.scmsync = Some(ScmUrl::parse("https://example.invalid/repo#next")?);
+    let mut tx = pool.begin().await?;
+    PgProjects
+        .replace_meta(&mut tx, fixture.project, &spec)
+        .await?;
+    tx.commit().await?;
+    let changed = fixture.find(pool).await?;
+    assert_eq!(changed.id, registered.id);
+    assert_eq!(spec.scmsync.as_ref(), Some(&changed.url));
+    assert_eq!(changed.state, ScmState::Pending);
+    assert_eq!(changed.current_commit, None);
+    assert!(matches!(
+        finish(pool, &running, &sha).await,
+        Err(ScmError::LeaseLost(_))
+    ));
+
+    let running = claim_one(&queue, "worker").await?;
+    let package_id = fixture.set(pool, Some(fixture.first), BRANCH).await?;
+    spec.scmsync = None;
+    let mut tx = pool.begin().await?;
+    PgProjects
+        .replace_meta(&mut tx, fixture.project, &spec)
+        .await?;
+    tx.commit().await?;
+    assert!(matches!(
+        finish(pool, &running, &sha).await,
+        Err(ScmError::LeaseLost(_))
+    ));
+    assert_eq!(
+        PgProjects.load_meta(&mut conn, fixture.project).await?,
+        spec
+    );
+    assert!(
+        scm::find_source(&mut conn, fixture.project, None)
+            .await?
+            .is_none()
+    );
+    assert_eq!(
+        scm::find_source(&mut conn, fixture.project, Some(fixture.first))
+            .await?
+            .map(|source| source.id),
+        Some(package_id)
+    );
+    drop(conn);
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn project_metadata_requires_read_committed_to_set_a_source() -> TestResult {
+    let db = TestDb::start().await;
+    let pool = db.db().pool();
+    let fixture = Fixture::create(pool).await?;
+    let spec = ProjectMetaSpec {
+        scmsync: Some(ScmUrl::parse(BRANCH)?),
+        ..Default::default()
+    };
+    let mut tx = pool
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        .await?;
+    assert!(matches!(
+        PgProjects
+            .replace_meta(&mut tx, fixture.project, &spec)
+            .await,
+        Err(ProjectError::Scm(ScmError::RequiresReadCommitted))
+    ));
+    tx.rollback().await?;
+
+    let mut snapshot = pool
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await?;
+    let before = PgProjects.load_meta(&mut snapshot, fixture.project).await?;
+    assert_eq!(before.scmsync, None);
+
+    let mut tx = pool
+        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+        .await?;
+    PgProjects
+        .replace_meta(&mut tx, fixture.project, &spec)
+        .await?;
+    tx.commit().await?;
+    assert_eq!(
+        PgProjects.load_meta(&mut snapshot, fixture.project).await?,
+        before
+    );
+    snapshot.commit().await?;
+    let mut conn = pool.acquire().await?;
+    assert_eq!(
+        PgProjects.load_meta(&mut conn, fixture.project).await?,
+        spec
+    );
+    drop(conn);
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_stored_project_scm_url_is_an_invalid_metadata_error() -> TestResult {
+    let db = TestDb::start().await;
+    let pool = db.db().pool();
+    let fixture = Fixture::create(pool).await?;
+    let id = fixture.set(pool, None, BRANCH).await?;
+    sqlx::query("UPDATE scm_sources SET url = 'invalid stored URL' WHERE id = $1")
+        .bind(id)
+        .execute(pool)
+        .await?;
+    let mut conn = pool.acquire().await?;
+    assert!(matches!(
+        PgProjects.load_meta(&mut conn, fixture.project).await,
+        Err(ProjectError::InvalidMetadata)
+    ));
+    drop(conn);
     db.close().await;
     Ok(())
 }

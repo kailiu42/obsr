@@ -29,7 +29,7 @@ use crate::{
     ui::events,
 };
 
-use super::{Selection, bad_request, binding, invalid, release, storage};
+use super::{Selection, bad_request, binding, invalid, package_binding, release, storage};
 
 enum Selected {
     Rebuild {
@@ -107,12 +107,16 @@ pub(crate) async fn invoke(
     if token.operation != TriggerOperation::Release && selection.has_release_selectors() {
         return Err(bad_request());
     }
+    let package_binding = package_binding(&token)?;
     let selection = match token.operation {
-        TriggerOperation::Rebuild => select_rebuild(state, token.package_id, selection).await?,
+        TriggerOperation::Rebuild => select_rebuild(state, package_binding, selection).await?,
         TriggerOperation::Runservice => {
-            select_runservice(state, token.package_id, selection).await?
+            select_runservice(state, package_binding, selection).await?
         }
-        TriggerOperation::Release => select_release(state, &token, selection).await?,
+        TriggerOperation::Release => {
+            select_release(state, &token, package_binding, selection).await?
+        }
+        TriggerOperation::Scmsync => return Err(bad_request()),
     };
     // Metadata writers take the same lock. Take it before opening the admission
     // transaction and keep it across the name-based backend dispatch.
@@ -208,6 +212,7 @@ async fn select_runservice(
 async fn select_release(
     state: &AppState,
     token: &TriggerToken,
+    package_binding: Option<i64>,
     selection: Selection,
 ) -> Result<Selected, ApiError> {
     if selection.setrelease.is_some() {
@@ -252,7 +257,7 @@ async fn select_release(
     } else {
         (None, None)
     };
-    let (project, package) = match token.package_id {
+    let (project, package) = match package_binding {
         Some(id) => bound_target(state, id, project.as_ref(), package.as_ref()).await?,
         None => (
             project.ok_or_else(|| missing_parameter("project"))?,
@@ -300,7 +305,7 @@ async fn admit(
     let missing: fn() -> ApiError = if matches!(
         &selection,
         Selected::Runservice { .. } | Selected::Release(_)
-    ) && token.package_id.is_none()
+    ) && token.binding.is_none()
     {
         unknown_package
     } else {
@@ -326,7 +331,8 @@ async fn admit(
     };
     let package_id = package.as_ref().map(|row| row.id);
     // A deleted binding cannot resolve to the new incarnation of the same name.
-    if token.package_id.is_some() && token.package_id != package_id {
+    let target = package_id.map_or(TriggerTarget::Project(project_id), TriggerTarget::Package);
+    if token.binding.is_some_and(|binding| binding != target) {
         return Err(target_missing());
     }
 
@@ -338,8 +344,7 @@ async fn admit(
                 owner_id: token.owner_id,
                 version: token.version,
                 operation: token.operation,
-                target: package_id
-                    .map_or(TriggerTarget::Project(project_id), TriggerTarget::Package),
+                target,
                 message_digest: digest,
             },
         )

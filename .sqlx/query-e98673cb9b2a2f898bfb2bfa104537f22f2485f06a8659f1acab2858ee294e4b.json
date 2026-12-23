@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT state, version, operation, package_id FROM trigger_tokens\n             WHERE id=$1 AND owner_id=$2 FOR UPDATE",
+  "query": "SELECT state, version, operation, project_id, package_id FROM trigger_tokens\n             WHERE id=$1 AND owner_id=$2 FOR UPDATE",
   "describe": {
     "columns": [
       {
@@ -38,6 +38,17 @@
       },
       {
         "ordinal": 3,
+        "name": "project_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "trigger_tokens",
+            "name": "project_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
         "name": "package_id",
         "type_info": "Int8",
         "origin": {
@@ -58,8 +69,9 @@
       false,
       false,
       false,
+      true,
       true
     ]
   },
-  "hash": "006b5e86932a5a7cc6091fd1de6ee66c798d10a06b50c30964f6b7ca81d065dd"
+  "hash": "e98673cb9b2a2f898bfb2bfa104537f22f2485f06a8659f1acab2858ee294e4b"
 }

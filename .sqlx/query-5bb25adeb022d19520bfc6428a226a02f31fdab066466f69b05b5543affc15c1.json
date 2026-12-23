@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, owner_id, package_id, operation, description, state, version,\n                    triggered_at, revoked_at\n             FROM trigger_tokens WHERE digest = $1 AND state <> 'revoked'",
+  "query": "SELECT id, owner_id, project_id, package_id, operation, description, state, version,\n                    triggered_at, revoked_at\n             FROM trigger_tokens WHERE digest = $1 AND state <> 'revoked'",
   "describe": {
     "columns": [
       {
@@ -27,6 +27,17 @@
       },
       {
         "ordinal": 2,
+        "name": "project_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "trigger_tokens",
+            "name": "project_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
         "name": "package_id",
         "type_info": "Int8",
         "origin": {
@@ -37,7 +48,7 @@
         }
       },
       {
-        "ordinal": 3,
+        "ordinal": 4,
         "name": "operation",
         "type_info": "Text",
         "origin": {
@@ -48,7 +59,7 @@
         }
       },
       {
-        "ordinal": 4,
+        "ordinal": 5,
         "name": "description",
         "type_info": "Text",
         "origin": {
@@ -59,7 +70,7 @@
         }
       },
       {
-        "ordinal": 5,
+        "ordinal": 6,
         "name": "state",
         "type_info": "Text",
         "origin": {
@@ -70,7 +81,7 @@
         }
       },
       {
-        "ordinal": 6,
+        "ordinal": 7,
         "name": "version",
         "type_info": "Int8",
         "origin": {
@@ -81,7 +92,7 @@
         }
       },
       {
-        "ordinal": 7,
+        "ordinal": 8,
         "name": "triggered_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -92,7 +103,7 @@
         }
       },
       {
-        "ordinal": 8,
+        "ordinal": 9,
         "name": "revoked_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -112,6 +123,7 @@
       false,
       false,
       true,
+      true,
       false,
       false,
       false,
@@ -120,5 +132,5 @@
       true
     ]
   },
-  "hash": "f94788d38e43d3f75806d20384bc88a83cc0a39c99b7d6b7073161e6335c3b4e"
+  "hash": "5bb25adeb022d19520bfc6428a226a02f31fdab066466f69b05b5543affc15c1"
 }

@@ -1,6 +1,7 @@
 #![cfg(feature = "testing")]
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use obsr_db::source::attributes::PgAttributes;
 use obsr_db::source::meta_revisions::{
@@ -9,9 +10,11 @@ use obsr_db::source::meta_revisions::{
 };
 use obsr_db::source::packages::{PackageFields, PackageMetaSpec, PackageRepository, PgPackages};
 use obsr_db::source::prjconf::{NewProjectConfig, PgProjectConfigs, ProjectConfigRepository};
-use obsr_db::source::projects::{PgProjects, ProjectRepository};
+use obsr_db::source::projects::{PgProjects, ProjectMetaSpec, ProjectRepository};
 use obsr_db::source::revisions::{NewRevision, PgSources, RevisionSelector, SourceRepository};
 use obsr_db::testing::TestDb;
+use obsr_db::wakeup::{self, PgWakeupBus, Subscription, Topic, Wakeup, WakeupBus};
+use obsr_model::scm::ScmUrl;
 use obsr_model::types::{Login, Rev, SrcMd5};
 use obsr_model::xml::{attribute::Namespace, from_str_strict};
 use sqlx::{PgConnection, PgTransaction};
@@ -460,6 +463,83 @@ async fn rollback_restores_normalized_metadata_and_snapshot() {
         [original.revision]
     );
     drop(conn);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn failed_project_history_write_rolls_back_scm_registration_and_wakeup() {
+    let (db, project, _) = fixture().await;
+    let pool = db.db().pool();
+    let owner = MetaOwner::Project(project);
+    let mut tx = pool.begin().await.expect("begin original project write");
+    let original = snapshot(&mut tx, owner, b"<project/>").await;
+    tx.commit().await.expect("persist original project history");
+
+    let bus = PgWakeupBus::connect(db.db())
+        .await
+        .expect("connect wakeup bus");
+    let mut subscription = bus
+        .subscribe(&[Topic::Tasks])
+        .await
+        .expect("listen for SCM work");
+    let mut spec = ProjectMetaSpec {
+        scmsync: Some(ScmUrl::parse("https://example.invalid/repo#main").expect("valid SCM URL")),
+        ..Default::default()
+    };
+    spec.fields.title = "Discarded".into();
+    let mut tx = pool.begin().await.expect("begin project metadata write");
+    PgProjects
+        .replace_meta(&mut tx, project, &spec)
+        .await
+        .expect("register SCM source in the metadata transaction");
+    assert!(matches!(
+        PgMetaRevisions
+            .commit(
+                &mut tx,
+                owner,
+                NewMetaRevision {
+                    meta: b"<project><title>Discarded</title></project>",
+                    user_login: &author(),
+                    comment: None,
+                    request_id: Some(u64::MAX),
+                },
+            )
+            .await,
+        Err(MetaRevisionError::NumberOutOfRange(_))
+    ));
+    tx.rollback().await.expect("discard failed metadata edit");
+
+    let mut barrier = pool.begin().await.expect("begin wakeup barrier");
+    wakeup::notify(&mut barrier, Topic::Tasks, "barrier")
+        .await
+        .expect("send wakeup barrier");
+    barrier.commit().await.expect("commit wakeup barrier");
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), subscription.recv())
+            .await
+            .expect("receive committed wakeup barrier"),
+        Some(Wakeup::Hint {
+            topic: Topic::Tasks,
+            hint: "barrier".to_owned(),
+        })
+    );
+    let mut conn = pool.acquire().await.expect("read after rollback");
+    assert_eq!(
+        PgProjects
+            .load_meta(&mut conn, project)
+            .await
+            .expect("read project metadata"),
+        ProjectMetaSpec::default()
+    );
+    assert_eq!(
+        PgMetaRevisions
+            .history(&mut conn, owner)
+            .await
+            .expect("read project history"),
+        [original.revision]
+    );
+    drop(conn);
+    drop(bus);
     db.close().await;
 }
 

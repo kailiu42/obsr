@@ -6,6 +6,7 @@ use std::str::FromStr;
 
 use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize, Serializer};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use url::Url;
 
@@ -344,10 +345,14 @@ impl ScmUrl {
     }
 }
 
-// The original and normalized paths can contain information not intended for logs.
 impl Debug for ScmUrl {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ScmUrl").finish_non_exhaustive()
+        // Metadata fingerprints must distinguish inputs without writing the URL to logs.
+        f.write_str("ScmUrl { sha256: ")?;
+        for byte in Sha256::digest(self.original.as_bytes()) {
+            write!(f, "{byte:02x}")?;
+        }
+        f.write_str(" }")
     }
 }
 

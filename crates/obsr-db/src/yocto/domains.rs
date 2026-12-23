@@ -17,6 +17,21 @@ pub struct YoctoDomain {
     pub quota_bytes: Option<i64>,
 }
 
+/// A domain with its immediate parent name and direct project counts.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+#[non_exhaustive]
+pub struct DomainSummary {
+    /// Registered domain.
+    #[sqlx(flatten)]
+    pub domain: YoctoDomain,
+    /// Immediate parent's name, if assigned.
+    pub parent_name: Option<String>,
+    /// Number of active projects assigned directly to this domain.
+    pub active_project_count: i64,
+    /// Number of archived projects assigned directly to this domain.
+    pub archived_project_count: i64,
+}
+
 /// Failure to read or change a Yocto domain.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -24,6 +39,15 @@ pub enum DomainError {
     /// The specified domain does not exist.
     #[error("yocto domain not found")]
     NotFound,
+    /// The requested name is already registered.
+    #[error("yocto domain name already exists")]
+    NameExists,
+    /// An explicit quota must be positive.
+    #[error("yocto domain quota must be positive")]
+    InvalidQuota,
+    /// A foreign key still references the domain.
+    #[error("yocto domain is in use")]
+    InUse,
     /// An attempted edit would create a cycle, or an existing cycle was encountered.
     #[error("yocto domain ancestry contains a cycle")]
     Cycle,
@@ -39,20 +63,22 @@ pub enum DomainError {
 ///
 /// # Errors
 ///
-/// Returns a database error for a duplicate name, a nonpositive quota, or a failed write.
+/// Returns [`DomainError::NameExists`] for a duplicate name, [`DomainError::InvalidQuota`]
+/// for a nonpositive quota, or a database error for another failed write.
 pub async fn create_domain(
     conn: &mut PgConnection,
     name: &str,
     quota_bytes: Option<i64>,
 ) -> Result<YoctoDomain, DomainError> {
-    Ok(sqlx::query_as(
+    sqlx::query_as(
         "INSERT INTO yocto_domains (name, quota_bytes) VALUES ($1, $2)
          RETURNING id, name, parent_id, quota_bytes",
     )
     .bind(name)
     .bind(quota_bytes)
     .fetch_one(conn)
-    .await?)
+    .await
+    .map_err(domain_write_error)
 }
 
 /// Looks up an explicitly registered domain by its unique name.
@@ -72,6 +98,91 @@ pub async fn domain_by_name(
         .fetch_optional(conn)
         .await?,
     )
+}
+
+/// Lists all domains in name order, with parent names and direct project counts.
+///
+/// # Errors
+///
+/// Returns a database error if the read fails.
+pub async fn list(conn: &mut PgConnection) -> Result<Vec<DomainSummary>, DomainError> {
+    Ok(sqlx::query_as(
+        "SELECT d.id, d.name, d.parent_id, d.quota_bytes, parent.name AS parent_name,
+                coalesce(counts.active, 0) AS active_project_count,
+                coalesce(counts.archived, 0) AS archived_project_count
+         FROM yocto_domains d
+         LEFT JOIN yocto_domains parent ON parent.id = d.parent_id
+         LEFT JOIN (
+             SELECT y.domain_id,
+                    count(*) FILTER (WHERE p.deleted_at IS NULL) AS active,
+                    count(*) FILTER (WHERE p.deleted_at IS NOT NULL) AS archived
+             FROM yocto_projects y JOIN projects p ON p.id = y.project_id
+             WHERE y.domain_id IS NOT NULL
+             GROUP BY y.domain_id
+         ) counts ON counts.domain_id = d.id
+         ORDER BY d.name",
+    )
+    .fetch_all(conn)
+    .await?)
+}
+
+/// Sets the explicit storage quota, or clears it when given `None`.
+///
+/// # Errors
+///
+/// Returns [`DomainError::InvalidQuota`] for a nonpositive quota,
+/// [`DomainError::NotFound`] for an unknown domain, or a database error for a failed write.
+pub async fn set_quota(
+    conn: &mut PgConnection,
+    domain_id: i64,
+    quota_bytes: Option<i64>,
+) -> Result<(), DomainError> {
+    let result = sqlx::query("UPDATE yocto_domains SET quota_bytes = $2 WHERE id = $1")
+        .bind(domain_id)
+        .bind(quota_bytes)
+        .execute(conn)
+        .await
+        .map_err(domain_write_error)?;
+    if result.rows_affected() == 0 {
+        return Err(DomainError::NotFound);
+    }
+    Ok(())
+}
+
+/// Deletes a domain and its SCM credential grants.
+///
+/// # Errors
+///
+/// Returns [`DomainError::InUse`] if a child domain, active or archived project,
+/// or another foreign key prevents deletion, [`DomainError::NotFound`] for an
+/// unknown domain, or a database error for another failed write.
+pub async fn delete(conn: &mut PgConnection, domain_id: i64) -> Result<(), DomainError> {
+    let result = sqlx::query("DELETE FROM yocto_domains WHERE id = $1")
+        .bind(domain_id)
+        .execute(conn)
+        .await
+        .map_err(|error| {
+            if error
+                .as_database_error()
+                .is_some_and(|db| db.is_foreign_key_violation())
+            {
+                DomainError::InUse
+            } else {
+                DomainError::Database(error)
+            }
+        })?;
+    if result.rows_affected() == 0 {
+        return Err(DomainError::NotFound);
+    }
+    Ok(())
+}
+
+fn domain_write_error(error: sqlx::Error) -> DomainError {
+    match error.as_database_error().and_then(|db| db.constraint()) {
+        Some("yocto_domains_name_key") => DomainError::NameExists,
+        Some("yocto_domains_quota_ck") => DomainError::InvalidQuota,
+        _ => DomainError::Database(error),
+    }
 }
 
 /// Assigns or clears the immediate parent under a transaction-wide graph lock.
