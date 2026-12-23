@@ -2006,7 +2006,6 @@ async fn signing_repository_obeys_the_transition_matrix() {
                     bcnt: 1,
                     reason: None,
                     buildinfo: "<buildinfo/>",
-                    constraints: None,
                     sign: true,
                     dispatch_score: 0.0,
                 },

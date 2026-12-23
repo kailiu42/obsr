@@ -214,7 +214,6 @@ async fn grants_and_retry_history_have_separate_admin_and_log_visibility() {
                 bcnt: 1,
                 reason: None,
                 buildinfo: "<buildinfo/>",
-                constraints: None,
                 sign: false,
                 dispatch_score: 0.0,
             },

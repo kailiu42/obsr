@@ -480,7 +480,6 @@ async fn commit(
                 } else {
                     "<buildinfo><buildtime>1700000011</buildtime></buildinfo>"
                 },
-                constraints: None,
                 sign: true,
                 dispatch_score: 0.0,
             },

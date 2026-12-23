@@ -885,6 +885,29 @@ Do not downgrade the dispatcher to a version that ignores isolation
 policies, or downgrade repostore while a newer dispatcher can send
 telemetry. Do not use an automatic rollback that would mix those versions.
 
+### Upgrade from `secure_sandboxes`
+
+Before upgrading the dispatcher, remove `dispatcher.config.dispatcher.secure_sandboxes`
+from Helm values (including any reused release values), `dispatcher.secure_sandboxes`
+from any standalone dispatcher YAML, and `OBSR__DISPATCHER__SECURE_SANDBOXES`
+from the dispatcher environment. The new dispatcher rejects the old
+field as unknown and will not start, even if the list is empty.
+
+Earlier dispatcher versions fall back to `[kvm, xen, zvm]` when the
+setting is removed. The scheduler never populated the legacy job
+constraints that used this list. Use project or package `isolation_policy`
+to set isolation requirements.
+
+Before rollout, validate the rendered dispatcher configuration with the
+new `obsr-admin`, using the same environment overrides as the dispatcher:
+
+```sh
+obsr-admin config validate --component dispatcher --file ./dispatcher.yaml
+```
+
+Add `--skip-secret-files` only if the Secret files are not mounted where
+you run the validation.
+
 ### Traffic policies
 
 Ingress is denied by default for the release's Pods. Declare allowed

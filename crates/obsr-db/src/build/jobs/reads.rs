@@ -129,7 +129,7 @@ impl PgBuildJobQueue {
     ///
     /// Unlike [`Self::claim_matching`], this unlocked snapshot counts rows
     /// locked by another transaction (`FOR UPDATE`) and ignores worker-specific
-    /// badhost penalties and `_constraints`, even if no worker matches.
+    /// badhost penalties and matching criteria, even if no worker matches.
     /// A `false` result applies only to this snapshot; later commits that
     /// schedule jobs send dispatch notifications.
     ///

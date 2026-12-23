@@ -674,7 +674,6 @@ pub(crate) mod fixtures {
                         buildinfo: "<buildinfo><file>source.spec</file></buildinfo>",
                         meta: META,
                         meta_md5: &meta_md5(META),
-                        constraints: None,
                         sign: false,
                         dispatch_score: 0.0,
                     },

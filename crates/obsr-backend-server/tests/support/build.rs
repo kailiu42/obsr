@@ -93,7 +93,6 @@ impl Build {
                     bcnt: 1,
                     reason: None,
                     buildinfo: "<buildinfo><buildtime>1700000000</buildtime></buildinfo>",
-                    constraints: None,
                     sign,
                     dispatch_score: 0.0,
                 },

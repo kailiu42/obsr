@@ -152,8 +152,6 @@ pub struct NewBuildJob<'data> {
     pub meta: &'data str,
     /// Checksum of `meta` as computed by [`meta_md5`].
     pub meta_md5: &'data Md5,
-    /// Merged `_constraints` XML, if any.
-    pub constraints: Option<&'data str>,
     /// Whether successful results must be signed before import.
     pub sign: bool,
     /// Higher scores dispatch first.
@@ -1519,10 +1517,10 @@ async fn create_job(
     let id = sqlx::query_scalar!(
         "INSERT INTO build_jobs
              (repository_id, arch, package_name, repo_shard_id, job_name, srcmd5,
-              verifymd5, rev, versrel, bcnt, reason, buildinfo, constraints, sign, epoch,
+              verifymd5, rev, versrel, bcnt, reason, buildinfo, sign, epoch,
               dispatch_score, meta, meta_md5, recipe_type, recipe_max_jobs)
          SELECT r.id, $2, $3, p.repo_shard_id, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
-                $14, $15, $16, $17, $18, $19
+                $14, $15, $16, $17, $18
          FROM repositories r JOIN projects p ON p.id = r.project_id
          WHERE r.id = $1 AND p.deleted_at IS NULL
          RETURNING id",
@@ -1537,7 +1535,6 @@ async fn create_job(
         job.bcnt,
         job.reason,
         job.buildinfo,
-        job.constraints,
         job.sign,
         epoch.epoch,
         job.dispatch_score,
@@ -1780,7 +1777,7 @@ pub struct BuildJobSelector {
     pub session_id: String,
 }
 
-/// Lightweight job data available to a constraints matcher without loading buildinfo.
+/// Lightweight job data available to a matcher without loading buildinfo.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Candidate {
     /// Job ID.
@@ -1789,8 +1786,6 @@ pub struct Candidate {
     pub repository_id: i64,
     /// Source package, with its flavor if applicable.
     pub package_name: MultibuildName,
-    /// Merged `_constraints` XML.
-    pub constraints: Option<String>,
 }
 
 /// Inputs for pricing a scheduled job without loading its buildinfo.
@@ -1838,10 +1833,10 @@ pub struct BuildAssignment {
     pub buildinfo: String,
 }
 
-/// Position in a bounded constraints scan.
+/// Position in a bounded candidate scan.
 ///
-/// Keep one cursor per worker and selector while its constraints do not change.
-/// Start a new scan with [`Self::default`] after changing the selector or constraints.
+/// Keep one cursor per worker and selector while its eligibility criteria do not change.
+/// Start a new scan with [`Self::default`] after changing the selector or criteria.
 #[derive(Debug, Default)]
 pub struct MatchCursor(Option<(f64, i64)>);
 
@@ -1952,7 +1947,6 @@ async fn matching_in_tx(
                 id: JobId::new(row.id),
                 repository_id: row.repository_id,
                 package_name: row.package_name.try_into()?,
-                constraints: row.constraints,
             };
             if matches(&candidate) {
                 matched.push(row.id);
@@ -2027,7 +2021,6 @@ struct CandidateRow {
     id: i64,
     repository_id: i64,
     package_name: String,
-    constraints: Option<String>,
     versrel: String,
     recipe_type: Option<String>,
     recipe_max_jobs: Option<i32>,
@@ -2051,7 +2044,6 @@ async fn candidate_page(
         CandidateRow,
         r#"WITH tied AS MATERIALIZED (
                SELECT id, repository_id, package_name,
-                   CASE WHEN NOT $6 THEN constraints END AS constraints,
                    CASE WHEN $6 THEN versrel ELSE '' END AS versrel,
                    CASE WHEN $6 THEN recipe_type END AS recipe_type,
                    CASE WHEN $6 THEN recipe_max_jobs END AS recipe_max_jobs,
@@ -2064,7 +2056,6 @@ async fn candidate_page(
                ORDER BY id LIMIT $4 FOR UPDATE SKIP LOCKED
            ), lower AS (
                SELECT id, repository_id, package_name,
-                   CASE WHEN NOT $6 THEN constraints END AS constraints,
                    CASE WHEN $6 THEN versrel ELSE '' END AS versrel,
                    CASE WHEN $6 THEN recipe_type END AS recipe_type,
                    CASE WHEN $6 THEN recipe_max_jobs END AS recipe_max_jobs,
@@ -2078,7 +2069,7 @@ async fn candidate_page(
                LIMIT ($4 - (SELECT count(*) FROM tied)) FOR UPDATE SKIP LOCKED
            )
            SELECT id AS "id!", repository_id AS "repository_id!",
-               package_name AS "package_name!", constraints, versrel AS "versrel!", recipe_type,
+               package_name AS "package_name!", versrel AS "versrel!", recipe_type,
                recipe_max_jobs, dispatch_score AS "dispatch_score!",
                ready_at AS "ready_at!", tail_seconds, resource_retries AS "resource_retries!",
                resource_floor AS "resource_floor: Json<ResourceVector>"

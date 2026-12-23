@@ -1,0 +1,98 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH tied AS MATERIALIZED (\n               SELECT id, repository_id, package_name,\n                   CASE WHEN $6 THEN versrel ELSE '' END AS versrel,\n                   CASE WHEN $6 THEN recipe_type END AS recipe_type,\n                   CASE WHEN $6 THEN recipe_max_jobs END AS recipe_max_jobs,\n                   dispatch_score, ready_at, tail_seconds, resource_retries,\n                   CASE WHEN $6 THEN resource_floor END AS resource_floor\n               FROM build_jobs\n               WHERE arch = $1 AND state = 'scheduled' AND dispatch_score = $2 AND id > $3\n                   AND attempt < max_attempts\n                   AND ((badhosts ->> $5::text)::timestamptz > clock_timestamp()) IS NOT TRUE\n               ORDER BY id LIMIT $4 FOR UPDATE SKIP LOCKED\n           ), lower AS (\n               SELECT id, repository_id, package_name,\n                   CASE WHEN $6 THEN versrel ELSE '' END AS versrel,\n                   CASE WHEN $6 THEN recipe_type END AS recipe_type,\n                   CASE WHEN $6 THEN recipe_max_jobs END AS recipe_max_jobs,\n                   dispatch_score, ready_at, tail_seconds, resource_retries,\n                   CASE WHEN $6 THEN resource_floor END AS resource_floor\n               FROM build_jobs\n               WHERE arch = $1 AND state = 'scheduled' AND dispatch_score < $2\n                   AND attempt < max_attempts\n                   AND ((badhosts ->> $5::text)::timestamptz > clock_timestamp()) IS NOT TRUE\n               ORDER BY dispatch_score DESC, id\n               LIMIT ($4 - (SELECT count(*) FROM tied)) FOR UPDATE SKIP LOCKED\n           )\n           SELECT id AS \"id!\", repository_id AS \"repository_id!\",\n               package_name AS \"package_name!\", versrel AS \"versrel!\", recipe_type,\n               recipe_max_jobs, dispatch_score AS \"dispatch_score!\",\n               ready_at AS \"ready_at!\", tail_seconds, resource_retries AS \"resource_retries!\",\n               resource_floor AS \"resource_floor: Json<ResourceVector>\"\n           FROM tied\n           UNION ALL SELECT * FROM lower\n           ORDER BY \"dispatch_score!\" DESC, \"id!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "repository_id!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "package_name!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "versrel!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "recipe_type",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "recipe_max_jobs",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "dispatch_score!",
+        "type_info": "Float8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "ready_at!",
+        "type_info": "Timestamptz",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 8,
+        "name": "tail_seconds",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 9,
+        "name": "resource_retries!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 10,
+        "name": "resource_floor: Json<ResourceVector>",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Float8",
+        "Int8",
+        "Int8",
+        "Text",
+        "Bool"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "8ef5dee0904c489cb3b519334cce2a95ed6f91727582576b194efdb3a56667fe"
+}

@@ -137,13 +137,10 @@ uses `heartbeat_ttl / 3` as the heartbeat interval (`15s` by default).
 `lease_duration` defaults to `300s` and must be at least twice
 `heartbeat_ttl` and no more than `23h`, inclusive.
 
-`dispatcher.secure_sandboxes` lists worker sandbox types that satisfy
-`sandbox=secure`. It defaults to `[kvm, xen, zvm]`. Each explicit list replaces
-the previous list: `OBSR__DISPATCHER__SECURE_SANDBOXES='[kvm]'` trusts only
-`kvm`, and `[]` leaves no eligible workers for secure jobs. Names must be
-unique lowercase DNS labels (1–63 letters, digits or internal hyphens) and
-match exactly. Upgrade the dispatcher binary before adding this field:
-older versions reject unknown fields.
+The dispatcher rejects the removed `dispatcher.secure_sandboxes` setting
+and its `OBSR__DISPATCHER__SECURE_SANDBOXES` environment override. Remove
+both before upgrading. Use project or package `isolation_policy` to set
+worker isolation requirements.
 
 `dispatcher.sizing.telemetry_retention_days` defaults to `90` and must be a
 positive integer no larger than `2147483647`.
