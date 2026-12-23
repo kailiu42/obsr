@@ -605,19 +605,19 @@ impl<'workload, 'params> Simulation<'workload, 'params> {
                     .position(|pending| pending.job == hold.job)
                     .expect("the reserved job stays ready until dispatch or failure");
                 let pending = &self.ready[index];
-                let mut admissible = false;
-                let placement = (0..self.free.len())
-                    .filter_map(|worker| {
-                        let quote = self.quote(pending, worker, pricing)?;
-                        admissible = true;
-                        Some((self.score(quote)?, quote))
-                    })
-                    .reduce(|best, next| if next.0 > best.0 { next } else { best });
-                if let Some((_, placement)) = placement {
+                let placement = self.quote(pending, hold.worker, pricing);
+                if let Some(placement) = placement
+                    && fits(placement.grant.charged, self.free[hold.worker])
+                {
                     self.start_queued(now, index, placement);
                     continue;
                 }
-                if !admissible {
+                // Check placement even if the held job has fallen outside the candidate page.
+                if placement.is_none()
+                    && !(0..self.free.len()).any(|worker| {
+                        worker != hold.worker && self.quote(pending, worker, pricing).is_some()
+                    })
+                {
                     let pending = self.remove_queued(now, index);
                     self.finish(pending.job, now, Some(pending.failure()));
                     continue;
@@ -628,15 +628,21 @@ impl<'workload, 'params> Simulation<'workload, 'params> {
                 menu.clear();
             }
             for (index, pending) in self.ready.iter().take(CANDIDATE_LIMIT).enumerate() {
-                if self.hold.is_some_and(|hold| hold.job == pending.job) {
-                    continue;
-                }
+                let held_worker = self
+                    .hold
+                    .filter(|hold| hold.job == pending.job)
+                    .map(|hold| hold.worker);
                 quotes.clear();
                 quotes.extend(
-                    (0..self.free.len()).filter_map(|worker| self.quote(pending, worker, pricing)),
+                    (0..self.free.len())
+                        .filter(|&worker| Some(worker) != held_worker)
+                        .filter_map(|worker| self.quote(pending, worker, pricing)),
                 );
                 if quotes.is_empty() {
-                    unplaceable.push(index);
+                    // The held job may only be compatible with the worker checked above.
+                    if held_worker.is_none() {
+                        unplaceable.push(index);
+                    }
                     continue;
                 }
                 // An idle-compatible worker must not reserve a job that can already run

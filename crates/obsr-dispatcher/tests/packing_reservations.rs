@@ -349,6 +349,167 @@ async fn aged_job_waits_for_drain_and_two_replicas_do_not_overcommit() {
 }
 
 #[tokio::test]
+async fn kvm_reservation_survives_overhead_until_both_vms_finish() {
+    let fixture = setup().await;
+    let cap = Resources {
+        memory_bytes: 16 * GIB,
+        ..CAPACITY
+    };
+    let mut profile = worker_hello("kvm-drain", 2);
+    profile.execution_class = ExecutionClass::Kvm.into();
+    profile.sandbox = "kvm".into();
+    profile.capacity = Some(vector(cap));
+    let hardware = profile.hardware.as_mut().unwrap();
+    hardware.memory = cap.memory_bytes;
+    hardware.disk = 16 * GIB;
+    for package in ["vm-first", "vm-second", "long-candidate"] {
+        fixture
+            .jobs
+            .set_new_package_policy(
+                package,
+                &ResourcePolicy {
+                    cap_memory: Some(4 * GIB),
+                    ..ResourcePolicy::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let replica = fixture.replica_with(fixture.db().clone(), config()).await;
+    let (mut training, _) = replica.connect(WORKER_BEARER, profile.clone()).await;
+    fixture
+        .jobs
+        .enqueue_priced("long-candidate", 1)
+        .await
+        .unwrap();
+    ready(&training, cap).await;
+    let sample = assigned(&mut training).await;
+    let lease = JobLease::from_wire(sample.job_id, sample.attempt, sample.lease_id).unwrap();
+    let (leader, fence) = fixture.elect_reaper("kvm-profile").await;
+    let mut tx = fixture.db().pool().begin().await.unwrap();
+    PgBuildJobs
+        .commit_result_with_telemetry(
+            &mut tx,
+            lease,
+            &BuildOutcome::Succeeded,
+            &[],
+            Some(ResourceTelemetry {
+                main_wall_ms: Some(120_000),
+                main_cpu_ms: Some(120_000),
+                ..ResourceTelemetry::default()
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    profiles::fold_pending(&mut tx, &fence, 8, obsr_sizing::fit)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    drop((training, leader));
+    let (mut worker, _) = replica.connect(WORKER_BEARER, profile).await;
+
+    let id = fixture.jobs.enqueue_priced("vm-first", 1).await.unwrap();
+    ready(&worker, cap).await;
+    let first = assigned(&mut worker).await;
+    assert_eq!(first.job_id, id.get().cast_unsigned());
+    started(&worker, &first).await;
+    let id = fixture.jobs.enqueue_priced("vm-second", 1).await.unwrap();
+    // Hello already excludes the overhead of the next VM; an active VM
+    // costs another 1 GiB on top of its stored grant.
+    let one_running = Resources {
+        cpu_millis: 3_000,
+        memory_bytes: 11 * GIB,
+        disk_bytes: 80 * GIB,
+    };
+    ready(&worker, one_running).await;
+    let second = assigned(&mut worker).await;
+    assert_eq!(second.job_id, id.get().cast_unsigned());
+    worker
+        .send(Message::JobStarted(JobStarted {
+            job_id: second.job_id,
+            attempt: second.attempt,
+            slot: 1,
+        }))
+        .await
+        .unwrap();
+    for assignment in [&first, &second] {
+        assert_eq!(
+            assignment
+                .grant
+                .as_ref()
+                .unwrap()
+                .charged
+                .as_ref()
+                .unwrap()
+                .memory_bytes,
+            4 * GIB
+        );
+    }
+
+    let large = fixture
+        .jobs
+        .enqueue_ranked("vm-large", 1, 2.0)
+        .await
+        .unwrap();
+    let long = fixture
+        .jobs
+        .enqueue_ranked("long-candidate", 1, 1.0)
+        .await
+        .unwrap();
+    let elapsed: Duration = (OffsetDateTime::now_utc() - fixture.clock.now())
+        .try_into()
+        .unwrap_or_default();
+    fixture.clock.advance(elapsed + Duration::from_secs(2));
+    let hooks = lane_hooks(&replica.gateway);
+    let (_, batches) = hooks.batch_counts();
+    ready(
+        &worker,
+        Resources {
+            cpu_millis: 2_000,
+            memory_bytes: 6 * GIB,
+            disk_bytes: 64 * GIB,
+        },
+    )
+    .await;
+    timeout(DEADLINE, hooks.wait_for_batches(batches + 1))
+        .await
+        .unwrap();
+    let mut conn = fixture.db().pool().acquire().await.unwrap();
+    let hold = reservations::active_for_worker(&mut conn, "kvm-drain")
+        .await
+        .unwrap()
+        .expect("hold despite unreported overhead");
+    assert_eq!(hold.job_id, large);
+    assert_eq!(hold.reserved.memory_bytes, cap.memory_bytes);
+    assert_eq!(fixture.location(long).await.state, BuildJobState::Scheduled);
+
+    // One build finishing is not enough: the long job fits, but would push
+    // the reserved build beyond its predicted start.
+    commit(&replica, &first).await.unwrap();
+    let (_, batches) = hooks.batch_counts();
+    ready(&worker, one_running).await;
+    timeout(DEADLINE, hooks.wait_for_batches(batches + 1))
+        .await
+        .unwrap();
+    assert_eq!(fixture.location(long).await.state, BuildJobState::Scheduled);
+    commit(&replica, &second).await.unwrap();
+    ready(&worker, cap).await;
+    assert_eq!(
+        assigned(&mut worker).await.job_id,
+        large.get().cast_unsigned()
+    );
+    assert!(
+        reservations::active_for_worker(&mut conn, "kvm-drain")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    drop((conn, worker, replica));
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn only_a_short_profiled_job_backfills_a_hold() {
     let fixture = setup().await;
     let replica = fixture.replica_with(fixture.db().clone(), config()).await;
