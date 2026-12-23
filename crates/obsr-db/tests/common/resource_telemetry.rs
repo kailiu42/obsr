@@ -82,6 +82,7 @@ async fn observations_commit_with_result_once_and_preserve_unknowns() {
                 &BuildOutcome::Failed,
                 &[],
                 Some(observations.clone()),
+                None,
             )
             .await
             .expect("accept result in caller transaction"),
@@ -120,6 +121,7 @@ async fn observations_commit_with_result_once_and_preserve_unknowns() {
                     &BuildOutcome::Failed,
                     &[],
                     Some(observations),
+                    None,
                 )
                 .await
                 .expect("submit same build result"),
@@ -188,6 +190,7 @@ async fn commit_observation(fixture: &Fixture, lease: JobLease) -> CommitStatus 
                 working_set_peak: Some(64),
                 ..ResourceTelemetry::default()
             }),
+            None,
         )
         .await
         .expect("submit a result with telemetry");
@@ -359,6 +362,7 @@ async fn repository_delete_can_wait_on_a_result_commit_without_leaking_telemetry
                             &BuildOutcome::Succeeded,
                             &[],
                             Some(ResourceTelemetry::default()),
+                            None,
                         )
                         .await
                         .expect("commit without locking the repository"),

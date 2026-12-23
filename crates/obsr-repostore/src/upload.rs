@@ -444,7 +444,7 @@ async fn commit_locked(
                 discard_seal(volume, &sealed, &temporary).await?;
             }
             Ok(match status {
-                CommitStatus::Accepted => CommitResponse::Accepted,
+                CommitStatus::Accepted | CommitStatus::Requeued => CommitResponse::Accepted,
                 CommitStatus::AlreadyCommitted => CommitResponse::AlreadyCommitted,
             })
         }
@@ -484,7 +484,7 @@ async fn settle(
         .collect::<Vec<_>>();
     let mut tx = state.db.pool().begin().await?;
     let status = PgBuildJobs
-        .commit_result_with_telemetry(&mut tx, lease, outcome, &manifest, telemetry)
+        .commit_result_with_telemetry(&mut tx, lease, outcome, &manifest, telemetry, None)
         .await?;
     tx.commit().await?;
     Ok(status)

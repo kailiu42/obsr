@@ -505,17 +505,26 @@ async fn status_combines_live_jobs_publication_and_latest_history() -> Result<()
     let fence = ReaperEpoch {
         epoch: reaper.epoch(),
     };
-    PgBuildJobQueue::new(fixture.db.db())
-        .refresh_wait_reasons(&fence, None, 1, |_| Some(WaitReason::Isolation))
-        .await?;
-    let result = status(&fixture, &query).await?;
-    assert_eq!(
-        package_status(&result, PACKAGE)?,
+    let queue = PgBuildJobQueue::new(fixture.db.db());
+    for (reason, detail) in [
         (
-            PackageCode::Scheduled,
-            &["no worker meets the isolation policy".to_owned()][..]
-        )
-    );
+            WaitReason::Isolation,
+            "no worker meets the isolation policy",
+        ),
+        (
+            WaitReason::Capacity,
+            "no worker has enough capacity for this build",
+        ),
+    ] {
+        queue
+            .refresh_wait_reasons(&fence, None, 1, |_| Some(reason))
+            .await?;
+        let result = status(&fixture, &query).await?;
+        assert_eq!(
+            package_status(&result, PACKAGE)?,
+            (PackageCode::Scheduled, &[detail.to_owned()][..])
+        );
+    }
     drop(reaper);
 
     let lease = claim(&fixture).await?;

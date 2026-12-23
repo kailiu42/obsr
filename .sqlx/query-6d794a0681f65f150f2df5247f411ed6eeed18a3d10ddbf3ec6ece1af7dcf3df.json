@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, attempt, arch, repository_id, package_name\n         FROM build_jobs\n         WHERE id > $1 AND state = 'scheduled' AND attempt < max_attempts\n         ORDER BY id LIMIT $2",
+  "query": "SELECT id, attempt, arch, repository_id, package_name,\n                resource_floor AS \"resource_floor: Json<ResourceVector>\", retry_jobs_cap\n         FROM build_jobs\n         WHERE id > $1 AND state = 'scheduled' AND attempt < max_attempts\n         ORDER BY id LIMIT $2",
   "describe": {
     "columns": [
       {
@@ -57,6 +57,28 @@
             "name": "package_name"
           }
         }
+      },
+      {
+        "ordinal": 5,
+        "name": "resource_floor: Json<ResourceVector>",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "resource_floor"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "retry_jobs_cap",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "retry_jobs_cap"
+          }
+        }
       }
     ],
     "parameters": {
@@ -70,8 +92,10 @@
       false,
       false,
       false,
-      false
+      false,
+      true,
+      true
     ]
   },
-  "hash": "12473ca6a760feb3af050fdab1f714b0dc7e4c5e6567172d67c22bfa7aa0c68c"
+  "hash": "6d794a0681f65f150f2df5247f411ed6eeed18a3d10ddbf3ec6ece1af7dcf3df"
 }

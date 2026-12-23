@@ -293,6 +293,7 @@ pub(super) async fn record_commit(
     attempt: i32,
     outcome: &str,
     observations: &ResourceTelemetry,
+    reason: Option<&str>,
 ) -> Result<(), BuildError> {
     sqlx::query!(
         "INSERT INTO build_resource_telemetry (
@@ -307,7 +308,13 @@ pub(super) async fn record_commit(
              coalesce(g.record ->> 'recipe_type', o.recipe_type),
              coalesce(g.record ->> 'execution_class', o.execution_class), j.worker_id,
              nullif(g.record -> 'actual', 'null'), nullif(g.record -> 'shadow', 'null'),
-             nullif(g.record -> 'decision', 'null'),
+             CASE WHEN $5::text IS NULL THEN d.decision
+                  ELSE jsonb_set(
+                      coalesce(d.decision, '{\"inputs\":null}'::jsonb),
+                      '{reasons}',
+                      coalesce(d.decision -> 'reasons', '[]'::jsonb) || jsonb_build_array($5::text)
+                  )
+             END,
              $3, o.failure_class, o.evidence, o.main_wall_ms, o.main_cpu_ms, o.setup_ms, o.post_ms,
              o.working_set_peak, o.memory_peak, o.disk_peak, o.oom_kills, o.quality, o.metadata,
              g.record ->> 'pool', g.record ->> 'mode'
@@ -316,6 +323,7 @@ pub(super) async fn record_commit(
              SELECT CASE WHEN j.resource_grant -> 'attempt' = to_jsonb(j.attempt)
                          THEN j.resource_grant END AS record
          ) g
+         CROSS JOIN LATERAL (SELECT nullif(g.record -> 'decision', 'null') AS decision) d
          CROSS JOIN jsonb_to_record($4::jsonb) o(
              recipe_type text, execution_class text, failure_class text, evidence text,
              main_wall_ms bigint, main_cpu_ms bigint, setup_ms bigint, post_ms bigint,
@@ -327,6 +335,7 @@ pub(super) async fn record_commit(
         attempt,
         outcome,
         Json(observations) as _,
+        reason,
     )
     .execute(&mut **tx)
     .await?;

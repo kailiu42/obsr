@@ -1,0 +1,79 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH unhealthy AS (\n               SELECT p.pool, counts.first_attempts, counts.oom_attempts\n               FROM sizing_pool_states p\n               CROSS JOIN LATERAL (\n                   SELECT count(*) AS first_attempts,\n                          count(*) FILTER (\n                              WHERE t.failure_class IN ('memory_strong', 'memory_weak')\n                          ) AS oom_attempts\n                   FROM build_resource_telemetry t\n                   WHERE t.worker_pool = p.pool AND t.sizing_mode = 'enforce'\n                     AND t.attempt = 1 AND t.outcome <> 'badhost'\n                     AND t.finished_at >= p.enforced_since\n                     AND t.finished_at >= statement_timestamp()\n                         - make_interval(secs => $2::bigint::double precision)\n               ) counts\n               WHERE p.pool = ANY($1::text[]) AND p.suspended_at IS NULL\n                 AND counts.oom_attempts >= $3\n                 AND counts.oom_attempts::numeric * 100\n                     > counts.first_attempts::numeric * $4::integer\n           )\n           UPDATE sizing_pool_states p\n           SET suspended_at = statement_timestamp(),\n               first_attempts = h.first_attempts,\n               oom_attempts = h.oom_attempts\n           FROM unhealthy h\n           WHERE p.pool = h.pool AND p.suspended_at IS NULL\n           RETURNING p.pool AS \"pool!\", p.enforced_since AS \"enforced_since!\",\n                     p.suspended_at AS \"suspended_at?\", p.first_attempts AS \"first_attempts?\",\n                     p.oom_attempts AS \"oom_attempts?\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "pool!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sizing_pool_states",
+            "name": "pool"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "enforced_since!",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "sizing_pool_states",
+            "name": "enforced_since"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "suspended_at?",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "sizing_pool_states",
+            "name": "suspended_at"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "first_attempts?",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "sizing_pool_states",
+            "name": "first_attempts"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "oom_attempts?",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "sizing_pool_states",
+            "name": "oom_attempts"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "Int8",
+        "Int8",
+        "Int4"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "dc0c68810883861d037d3e68fa70871b07143ddb7d4074caffa1f7d503fe5dba"
+}

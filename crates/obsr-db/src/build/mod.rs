@@ -11,6 +11,7 @@ pub mod provenance;
 pub mod prpa_state;
 pub mod reservations;
 pub mod scheduling;
+pub mod sizing_pools;
 pub mod success_meta;
 pub mod telemetry;
 pub mod transfers;

@@ -1,7 +1,8 @@
 //! Fenced classification of scheduled jobs without blocking dispatch.
 
-use obsr_model::types::{Arch, EffectivePolicy, JobId, MultibuildName, WaitReason};
+use obsr_model::types::{Arch, EffectivePolicy, JobId, MultibuildName, ResourceVector, WaitReason};
 use sqlx::PgTransaction;
+use sqlx::types::Json;
 
 use super::{BuildError, PgBuildJobQueue, ReaperEpoch, job_write, policies, pool};
 
@@ -17,6 +18,10 @@ pub struct WaitingJob {
     pub repository_id: i64,
     /// Source package, with its flavor if applicable.
     pub package_name: MultibuildName,
+    /// Bounds from resource failures of this job, if any.
+    pub resource_floor: Option<ResourceVector>,
+    /// Parallelism ceiling on the next retry, if any.
+    pub retry_jobs_cap: Option<u32>,
     /// Effective control-plane policy for the destination package.
     pub policy: EffectivePolicy,
 }
@@ -57,10 +62,11 @@ async fn refresh_in_tx(
 ) -> Result<Option<JobId>, BuildError> {
     fence.fence(tx).await?;
     let rows = sqlx::query!(
-        "SELECT id, attempt, arch, repository_id, package_name
+        r#"SELECT id, attempt, arch, repository_id, package_name,
+                resource_floor AS "resource_floor: Json<ResourceVector>", retry_jobs_cap
          FROM build_jobs
          WHERE id > $1 AND state = 'scheduled' AND attempt < max_attempts
-         ORDER BY id LIMIT $2",
+         ORDER BY id LIMIT $2"#,
         after.map_or(0, JobId::get),
         i64::from(limit),
     )
@@ -94,6 +100,12 @@ async fn refresh_in_tx(
             arch: row.arch.try_into()?,
             repository_id: row.repository_id,
             package_name,
+            resource_floor: row.resource_floor.map(|value| value.0),
+            retry_jobs_cap: row
+                .retry_jobs_cap
+                .map(u32::try_from)
+                .transpose()
+                .map_err(|_| BuildError::InvalidInput)?,
             policy,
         };
         ids.push(row.id);

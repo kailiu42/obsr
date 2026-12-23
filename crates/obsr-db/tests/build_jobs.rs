@@ -12,6 +12,8 @@ mod build_dispatch_reads;
 mod build_job_transitions;
 #[path = "common/build_score_refresh.rs"]
 mod build_score_refresh;
+#[path = "common/failure_retry.rs"]
+mod failure_retry;
 #[path = "common/paused_runtime.rs"]
 mod paused_runtime;
 #[path = "common/pricing_inputs.rs"]
