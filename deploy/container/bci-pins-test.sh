@@ -39,83 +39,226 @@ assert_pin_rejected 'malformed digest' "$base" "${micro/"$micro_digest"/not-a-di
 assert_pin_rejected 'extra SUSE FROM' "$base" "$micro" 'FROM registry.suse.com/bci/bci-init:16.1 AS extra'
 printf 'BCI pin fixtures: 6 passed.\n'
 
-# Freeze the cutoff and serve different child images for the pin and the
-# current index so testing the wrong digest changes the CLI result.
+# Freeze only the clock; cutoff and timestamp parsing still use GNU date.
 date() {
-  if [[ $* == '-u -d 14 days ago +%s' ]]; then
-    command date -u -d '2026-01-15T00:00:00Z' +%s
+  if [[ $# == 2 && $1 == -u && $2 == '+%Y-%m-%dT%H:%M:%S.%NZ' ]]; then
+    printf '%s\n' '2026-01-29T00:00:00.123456789Z'
   else
     command date "$@"
   fi
 }
 
 mock_index() {
-  printf '{"manifests":[{"platform":{"os":"linux","architecture":"amd64"},"digest":"sha256:%064d"},' "$1"
+  printf '{'
+  if [[ $# == 3 ]]; then
+    printf '"digest":"sha256:%s",' "$3"
+  fi
+  printf '"manifests":[{"platform":{"os":"linux","architecture":"amd64"},"digest":"sha256:%064d"},' "$1"
   printf '{"platform":{"os":"linux","architecture":"arm64"},"digest":"sha256:%064d"}]}\n' "$2"
 }
 
+mock_config() {
+  local kind=$1 version=$2 created=$3 separator=
+  printf '{"created":"1970-01-01T00:00:00Z","config":{"Labels":{'
+  if [[ -n $version ]]; then
+    printf '"com.suse.bci.%s.version":"%s"' "$kind" "$version"
+    separator=,
+  fi
+  if [[ -n $created ]]; then
+    printf '%s"com.suse.bci.%s.created":"%s"' "$separator" "$kind" "$created"
+  fi
+  printf '}}}\n'
+}
+
 docker() {
+  if [[ ${*: -1} == "$docker_failure" ]]; then
+    printf 'Registry inspect failed.\n' >&2
+    return 2
+  fi
   case "$*" in
     "buildx imagetools inspect --format {{json .Manifest}} $base_ref")
-      printf '{"digest":"sha256:%s","manifests":[]}\n' "$registry_base_digest"
+      if [[ $registry_base_digest == "$base_digest" ]]; then
+        mock_index 6 7 "$registry_base_digest"
+      else
+        mock_index 4 5 "$registry_base_digest"
+      fi
       ;;
     "buildx imagetools inspect --format {{json .Manifest}} $micro_ref")
-      printf '{"digest":"sha256:%s","manifests":[]}\n' "$micro_digest"
+      if [[ $registry_micro_digest == "$micro_digest" ]]; then
+        mock_index 12 13 "$registry_micro_digest"
+      else
+        mock_index 14 15 "$registry_micro_digest"
+      fi
       ;;
-    "buildx imagetools inspect --raw $base_ref@sha256:$base_digest") mock_index 6 7 ;;
-    "buildx imagetools inspect --raw $base_ref@sha256:$current_digest") mock_index 4 5 ;;
-    "buildx imagetools inspect --format {{json .Image}} $base_ref@sha256:$amd64_digest")
-      printf '{"created":"2026-01-29T00:00:00Z"}\n'
+    "buildx imagetools inspect --raw $base_repo@sha256:$base_digest") mock_index 6 7 ;;
+    "buildx imagetools inspect --raw $base_repo:16.1-19.10") mock_index 8 7 ;;
+    "buildx imagetools inspect --raw $base_repo:16.1-19.11") mock_index 10 11 ;;
+    "buildx imagetools inspect --raw $base_repo:16.1-19.20") mock_index 4 5 ;;
+    "buildx imagetools inspect --raw $micro_repo@sha256:$micro_digest") mock_index 12 13 ;;
+    "buildx imagetools inspect --raw $micro_repo:16.1-21.5") mock_index 14 15 ;;
+    "buildx imagetools inspect --format {{json .Image}} $base_repo@sha256:$latest_amd64" | \
+    "buildx imagetools inspect --format {{json .Image}} $base_repo@sha256:$latest_arm64")
+      mock_config base 16.1-19.20 2026-01-28T18:00:00Z
       ;;
-    "buildx imagetools inspect --format {{json .Image}} $base_ref@sha256:$arm64_digest")
-      printf '{"created":"%s"}\n' "$arm64_created"
+    "buildx imagetools inspect --format {{json .Image}} $base_repo@sha256:$pinned_amd64")
+      mock_config base "$pinned_version" "$pinned_created"
       ;;
-    "buildx imagetools inspect --format {{json .Image}} $base_ref@sha256:$old_amd64_digest" | \
-    "buildx imagetools inspect --format {{json .Image}} $base_ref@sha256:$old_arm64_digest")
-      printf '{"created":"2025-12-01T00:00:00Z"}\n'
+    "buildx imagetools inspect --format {{json .Image}} $base_repo@sha256:$pinned_arm64")
+      mock_config base 16.1-19.10 2025-12-02T00:00:00Z
+      ;;
+    "buildx imagetools inspect --format {{json .Image}} $base_repo@sha256:$next_amd64")
+      mock_config base 16.1-19.10 "$amd64_created"
+      ;;
+    "buildx imagetools inspect --format {{json .Image}} $base_repo@sha256:$later_amd64")
+      mock_config base 16.1-19.11 2026-01-27T00:00:00Z
+      ;;
+    "buildx imagetools inspect --format {{json .Image}} $base_repo@sha256:$next_arm64")
+      mock_config base 16.1-19.11 "$arm64_created"
+      ;;
+    "buildx imagetools inspect --format {{json .Image}} $micro_repo@sha256:$micro_pinned_amd64" | \
+    "buildx imagetools inspect --format {{json .Image}} $micro_repo@sha256:$micro_pinned_arm64")
+      mock_config micro 16.1-21.1 2025-12-01T00:00:00Z
+      ;;
+    "buildx imagetools inspect --format {{json .Image}} $micro_repo@sha256:$micro_next_amd64" | \
+    "buildx imagetools inspect --format {{json .Image}} $micro_repo@sha256:$micro_next_arm64")
+      mock_config micro 16.1-21.5 2026-01-28T00:00:00Z
       ;;
     *) printf 'Unexpected Docker command: %s\n' "$*" >&2; return 2 ;;
   esac
 }
 
-base_ref=registry.suse.com/bci/bci-base:16.1
-micro_ref=registry.suse.com/bci/bci-micro:16.1
-printf -v current_digest '%064d' 3
-printf -v amd64_digest '%064d' 4
-printf -v arm64_digest '%064d' 5
-printf -v old_amd64_digest '%064d' 6
-printf -v old_arm64_digest '%064d' 7
-export base_ref micro_ref base_digest micro_digest current_digest
-export amd64_digest arm64_digest old_amd64_digest old_arm64_digest
-export -f date mock_index docker
+skopeo() {
+  printf '%s\n' "$*" >> "$list_log"
+  case "$*" in
+    "list-tags docker://$base_repo")
+      [[ $skopeo_failure == 0 ]] || return 2
+      printf '%s\n' "$base_tags"
+      ;;
+    "list-tags docker://$micro_repo")
+      printf '%s\n' '{"Tags":["16.1-21.5","16.1-21.1","16.1"]}'
+      ;;
+    *) printf 'Unexpected skopeo command: %s\n' "$*" >&2; return 2 ;;
+  esac
+}
+
+base_repo=registry.suse.com/bci/bci-base
+micro_repo=registry.suse.com/bci/bci-micro
+base_ref=$base_repo:16.1
+micro_ref=$micro_repo:16.1
+printf -v registry_base_digest '%064d' 3
+printf -v latest_amd64 '%064d' 4
+printf -v latest_arm64 '%064d' 5
+printf -v pinned_amd64 '%064d' 6
+printf -v pinned_arm64 '%064d' 7
+printf -v next_amd64 '%064d' 8
+printf -v micro_current_digest '%064d' 9
+printf -v later_amd64 '%064d' 10
+printf -v next_arm64 '%064d' 11
+printf -v micro_pinned_amd64 '%064d' 12
+printf -v micro_pinned_arm64 '%064d' 13
+printf -v micro_next_amd64 '%064d' 14
+printf -v micro_next_arm64 '%064d' 15
+export base_repo micro_repo base_ref micro_ref base_digest micro_digest registry_base_digest
+export latest_amd64 latest_arm64 pinned_amd64 pinned_arm64 next_amd64 later_amd64 next_arm64
+export micro_pinned_amd64 micro_pinned_arm64 micro_next_amd64 micro_next_arm64
+export registry_micro_digest=$micro_digest
+export pinned_version=16.1-19.9 pinned_created=2025-12-01T00:00:00Z
+export amd64_created=2026-01-26T00:00:00Z arm64_created=2026-01-28T00:00:00Z
+export base_tags='{"Tags":["16.1-19.20","16.1-19.9.sig","16_1-19.10","16.1-19.11","16.1","16x1-19.10","16.1-19.9","16.1-19.10"]}'
+export docker_failure='' skopeo_failure=0 list_log=$fixture/list-tags
+export -f date mock_index mock_config docker skopeo
+
+freshness_count=0
+assert_freshness() {
+  local name=$1 status=0 output part
+  shift
+  : > "$list_log"
+  output=$(bash "$fixture/bci-pins.sh" freshness 14 2>"$fixture/error") || status=$?
+  error=$(<"$fixture/error")
+  if [[ $# == 0 ]]; then
+    if [[ $status == 0 && ! -s $fixture/error &&
+      $output == *"$base_ref: pinned=sha256:$base_digest current=sha256:$registry_base_digest"* &&
+      $output == *"$micro_ref: pinned=sha256:$micro_digest current=sha256:$registry_micro_digest"* ]]; then
+      freshness_count=$((freshness_count + 1))
+      return
+    fi
+  elif [[ $status == 1 && $error == *'::error::'* ]]; then
+    for part; do
+      [[ $error == *"$part"* ]] || break
+      shift
+    done
+    if [[ $# == 0 ]]; then
+      freshness_count=$((freshness_count + 1))
+      return
+    fi
+  fi
+  printf 'Unexpected freshness result: %s (exit %s)\n%s\n%s\n' "$name" "$status" "$output" "$error" >&2
+  exit 1
+}
+
+assert_listed() {
+  local actual
+  actual=$(<"$list_log")
+  if [[ $actual == "$1" ]]; then
+    return
+  fi
+  printf 'Unexpected tag listing calls:\n%s\n' "$actual" >&2
+  exit 1
+}
+
+assert_overdue() {
+  local arch=$1 version=$2 created=$3 expected
+  expected="::error::$base_ref linux/$arch: pin sha256:$base_digest is behind current index sha256:$registry_base_digest;"
+  expected+=" first newer version $version was built $created (more than 14 days ago)."
+  assert_freshness "only $arch overdue (first newer version $version)" "$expected"
+  if [[ $error != "$expected" ]]; then
+    printf 'Expected exactly one freshness error:\n%s\n' "$error" >&2
+    exit 1
+  fi
+}
 
 write_fixture "$base" "$micro"
-export registry_base_digest=$current_digest
-export arm64_created=2026-01-28T00:00:00Z
-summary="$base_ref: pinned=sha256:$base_digest current=sha256:$current_digest"
-if ! output=$(bash "$fixture/bci-pins.sh" freshness 14 2>"$fixture/error") ||
-  [[ $output != *"$summary"* || -s $fixture/error ]]; then
-  printf 'Expected a newly published index to pass despite an old pin.\n%s\n' "$output" >&2
-  cat "$fixture/error" >&2
-  exit 1
-fi
+registry_base_digest=$base_digest assert_freshness 'both pins match the current index'
+assert_listed ''
 
-arm64_created=2026-01-14T23:59:59Z
-status=0
-bash "$fixture/bci-pins.sh" freshness 14 > /dev/null 2>"$fixture/error" || status=$?
-error=$(<"$fixture/error")
-if [[ $status -ne 1 ||
-  $error != "::error::$base_ref linux/arm64:"*"sha256:$base_digest"*"sha256:$current_digest"*"$arm64_created"* ||
-  $error == *$'\n'* ]]; then
-  printf 'Expected one freshness error for the overdue arm64 image (exit %s).\n%s\n' "$status" "$error" >&2
-  exit 1
-fi
+assert_freshness 'first newer versions are fresh even though the pin is old'
+assert_listed "list-tags docker://$base_repo"
+registry_micro_digest=$micro_current_digest assert_freshness 'both repositories have fresh successors'
+printf -v both_listed 'list-tags docker://%s\nlist-tags docker://%s' "$base_repo" "$micro_repo"
+assert_listed "$both_listed"
 
-registry_base_digest=$base_digest
-if ! bash "$fixture/bci-pins.sh" freshness 14 > /dev/null 2>"$fixture/error" ||
-  [[ -s $fixture/error ]]; then
-  printf 'Expected matching pins to pass regardless of image age.\n' >&2
-  cat "$fixture/error" >&2
-  exit 1
-fi
-printf 'BCI freshness fixtures: 3 passed.\n'
+cutoff=2026-01-15T00:00:00.123456789Z
+before_cutoff=2026-01-15T00:00:00.123456788Z
+amd64_created=$cutoff arm64_created=$cutoff assert_freshness 'successors are exactly 14 days old'
+amd64_created=$cutoff arm64_created=$before_cutoff assert_overdue arm64 16.1-19.11 "$before_cutoff"
+amd64_created=$before_cutoff assert_overdue amd64 16.1-19.10 "$before_cutoff"
+
+pinned_version='' assert_freshness 'missing pin version label' \
+  'Missing linux/amd64 version label' "$base_repo"
+pinned_version=16.1-19.8 assert_freshness 'pin version absent from tags' \
+  'No successor tag for linux/amd64 pinned version 16.1-19.8' "$base_repo"
+base_tags='{"Tags":["16.1-19.10","16_1-19.11","16.1-19.9","16x1-19.11","16.1-19.10.sig"]}' \
+  assert_freshness 'only nonliteral or suffixed successor tags for arm64' \
+    'No successor tag for linux/arm64 pinned version 16.1-19.10' "$base_repo"
+
+pinned_created='' assert_freshness 'missing pin creation label' \
+  'Invalid linux/amd64 creation time label' "$base_repo"
+for invalid in '' 'not a timestamp' 2026-02-30T00:00:00Z 2026-01-28T00:00:00+00:00 1970-01-01T00:00:00Z; do
+  arm64_created=$invalid assert_freshness "invalid arm64 successor creation label: ${invalid:-missing}" \
+    'Invalid linux/arm64 creation time label' "$base_repo"
+done
+pinned_created=1970-01-01T00:00:00Z assert_freshness 'epoch pin creation label' \
+  'Invalid linux/amd64 creation time label' "$base_repo"
+for untrustworthy in 2025-11-30T00:00:00Z "$pinned_created" 2026-01-29T00:00:00.123456790Z; do
+  amd64_created=$untrustworthy assert_freshness "untrustworthy successor creation time: $untrustworthy" \
+    'Untrustworthy linux/amd64 creation time' "$base_repo"
+done
+
+for ref in "$base_ref" "$base_repo@sha256:$base_digest" "$base_repo:16.1-19.10" "$base_repo@sha256:$next_amd64"; do
+  docker_failure=$ref assert_freshness "cannot inspect $ref" 'Could not inspect' "$base_repo"
+done
+skopeo_failure=1 assert_freshness 'cannot list tags' 'Could not list tags' "$base_repo"
+base_tags='not JSON' assert_freshness 'malformed tag list JSON' 'Could not parse version tags' "$base_repo"
+base_tags='{"Tags":"16.1-19.9"}' assert_freshness 'tag list is not an array' 'Could not parse version tags' "$base_repo"
+
+printf 'BCI freshness fixtures: %s passed.\n' "$freshness_count"

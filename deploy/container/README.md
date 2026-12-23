@@ -135,10 +135,13 @@ the same origin; `obsr-webui` only serves static content.
   labels from the `bci-micro` pin. Plain local builds omit these labels.
 
 The weekly Base images workflow flags a pin only if it differs from the
-registry's current index and at least one of that index's Linux amd64 or
-arm64 images was built more than 14 days ago. The age of the pinned image
-does not count toward the 14-day window. If a refresh PR is missing, look
-up both current indexes and update the two `FROM` pins in
+registry's current index and, for Linux amd64 or arm64, more than 14 days
+have passed since the first upstream version after the pinned version was
+built. Later rebuilds do not restart the window. The check fails if it
+cannot determine a trustworthy build time from the SUSE BCI image labels.
+Running `freshness` locally also requires `skopeo` to list the upstream
+version tags. If a refresh PR is missing, look up both current indexes
+and update the two `FROM` pins in
 `deploy/container/Containerfile` in the same PR:
 
 ```sh
