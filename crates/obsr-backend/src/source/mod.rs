@@ -37,6 +37,7 @@ pub use candidate::{
 };
 pub use deletion::{DeleteMode, DeleteOptions, MetaRenderer};
 pub use error::{SourceErrorKind, SourceServiceError};
+pub use metadata::render_package_meta;
 pub use service::BackendSourceService;
 
 /// One source operation, borrowing its arguments until completion.

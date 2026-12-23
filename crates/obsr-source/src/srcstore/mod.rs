@@ -18,6 +18,8 @@ mod services;
 mod snapshot;
 mod state;
 
+#[cfg(feature = "testing")]
+pub(crate) use layers::LayerFixture;
 pub use routes::router;
 pub use search::SourceProjectionError;
 pub use state::{InvalidSourceShard, SrcstoreState};

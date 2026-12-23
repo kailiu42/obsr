@@ -176,6 +176,110 @@ fn assert_requests(shard: &TestSrcstore, expected: &[(Method, &str)]) {
 }
 
 #[tokio::test]
+async fn republishing_layer_uploads_only_missing_content() {
+    use obsr_db::source::projects::{PgProjects, ProjectRepository};
+    use obsr_db::source::scm;
+    use obsr_db::yocto::{layers, projects as yocto_projects};
+    use obsr_model::scm::ScmUrl;
+    use obsr_model::yocto::YoctoRole;
+    use obsr_source::testing::{TestLayerCommit, TestLayerFile};
+    use obsr_storage_client::routes::{LAYER_FINISH_PATH, LAYER_NEGOTIATE_PATH, LAYER_UPLOAD_PATH};
+    use time::OffsetDateTime;
+
+    let fixture = TestDb::start().await;
+    let db = fixture.db();
+    let shard = TestSrcstore::start(db).await;
+    register_other_shards(db).await;
+    let project = "LayerPublish".parse().expect("layer project name");
+    let mut tx = db.pool().begin().await.expect("begin layer project setup");
+    let project_id = PgProjects
+        .create(&mut tx, &project)
+        .await
+        .expect("create layer project")
+        .id;
+    yocto_projects::install_role(&mut tx, project_id, YoctoRole::Layer)
+        .await
+        .expect("install layer role");
+    scm::set_source(
+        &mut tx,
+        project_id,
+        None,
+        &ScmUrl::parse("https://git.example.invalid/meta.git?subdir=meta#main")
+            .expect("layer SCM URL"),
+    )
+    .await
+    .expect("register layer SCM source");
+    tx.commit().await.expect("commit layer project setup");
+
+    let config = TestLayerFile {
+        path: "meta/conf/layer.conf",
+        content: b"BBFILE_COLLECTIONS += 'example'\n",
+        executable: false,
+    };
+    let recipe = TestLayerFile {
+        path: "meta/recipes-example/example/example_1.bb",
+        content: b"SUMMARY = 'original recipe'\n",
+        executable: false,
+    };
+    let timestamp = OffsetDateTime::UNIX_EPOCH;
+    let author = "Fixture <fixture@example.invalid>";
+    let first = shard
+        .publish_layer(
+            &project,
+            &[config, recipe],
+            TestLayerCommit {
+                author,
+                authored_at: timestamp,
+                message: "Publish initial recipe",
+            },
+        )
+        .await;
+
+    shard.clear_requests();
+    let updated = b"SUMMARY = 'updated recipe'\n";
+    let second = shard
+        .publish_layer(
+            &project,
+            &[
+                TestLayerFile {
+                    content: updated,
+                    ..recipe
+                },
+                TestLayerFile {
+                    path: "meta/docs/recipe.txt",
+                    content: updated,
+                    executable: true,
+                },
+                config,
+            ],
+            TestLayerCommit {
+                author,
+                authored_at: timestamp,
+                message: "Update recipe",
+            },
+        )
+        .await;
+    assert_requests(
+        &shard,
+        &[
+            (Method::POST, LAYER_NEGOTIATE_PATH),
+            (Method::PUT, LAYER_UPLOAD_PATH),
+            (Method::POST, LAYER_FINISH_PATH),
+        ],
+    );
+    assert_ne!(second.id, first.id);
+    let mut conn = db.pool().acquire().await.expect("snapshot connection");
+    let current = layers::current(&mut conn, project_id)
+        .await
+        .expect("load current layer snapshot")
+        .expect("current layer snapshot exists");
+    assert_eq!((current.id, current.commit_sha), (second.id, second.commit));
+    drop(conn);
+    drop(shard);
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn build_source_error_uses_committed_links_and_prefers_local_diagnostics() {
     const MISSING_LINK: &[u8] = br#"<link package="absent"/>"#;
     const EXPANSION_ERROR: &str = "BuildSourceError/absent: package 'absent' does not exist\n";
