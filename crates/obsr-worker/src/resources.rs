@@ -1,10 +1,11 @@
 //! Host capacity and resource accounting for worker slot assignments.
 
-use std::{fs, io, os::unix::fs::MetadataExt, path::Path, thread};
+use std::{fs, io, os::unix::fs::MetadataExt, path::Path};
 
 use anyhow::{Context, Result, anyhow, ensure};
 use obsr_proto::worker::v1::{RejectReason, ResourceGrant, ResourceVector};
 use rustix::fs::statvfs;
+use rustix::thread::{self, CpuSet};
 
 use crate::{cgroup, config::WorkerConfig, executor::VmType, hostinfo};
 
@@ -32,9 +33,8 @@ impl Resources {
             Err(_) if !delegated => Limits::default(),
             Err(error) => return Err(error).context("reading worker cgroup capacity"),
         };
-        let cpu_millis = (thread::available_parallelism()?.get() as u64)
-            .saturating_mul(1000)
-            .min(limits.cpu_millis);
+        // available_parallelism folds in the cgroup quota at whole-CPU precision.
+        let affinity = thread::sched_getaffinity(None).context("reading worker CPU affinity")?;
         let memory_budget = memory.min(limits.memory_bytes);
         let default_memory = memory
             .saturating_sub(SUPERVISOR_MEMORY.max(memory / 20))
@@ -50,12 +50,10 @@ impl Resources {
         let disk_budget = available.saturating_sub(cache_growth);
         let explicit = config.capacity.as_ref();
         let capacity = ResourceVector {
-            cpu_millis: configured(
-                "cpu_millis",
+            cpu_millis: cpu_capacity(
+                &affinity,
+                limits.cpu_millis,
                 explicit.and_then(|cfg| cfg.cpu_millis),
-                1,
-                cpu_millis,
-                cpu_millis,
             )?,
             memory_bytes: configured(
                 "memory",
@@ -209,6 +207,11 @@ fn configured(name: &str, value: Option<u64>, unit: u64, limit: u64, default: u6
     Ok(value * unit)
 }
 
+fn cpu_capacity(affinity: &CpuSet, quota_millis: u64, explicit: Option<u64>) -> Result<u64> {
+    let limit = (u64::from(affinity.count()) * 1000).min(quota_millis);
+    configured("cpu_millis", explicit, 1, limit, limit)
+}
+
 struct Limits {
     cpu_millis: u64,
     memory_bytes: u64,
@@ -323,15 +326,32 @@ mod tests {
     }
 
     #[test]
-    fn fractional_cpu_limits_and_explicit_capacity_bound() {
-        let quota = cpu_limit("55000 100000\n").unwrap();
-        assert_eq!(quota, 550);
-        assert_eq!(cpu_limit("max 100000\n").unwrap(), u64::MAX);
-        assert!(configured("cpu_millis", Some(551), 1, quota, quota).is_err());
+    fn fractional_cpu_limits_and_explicit_capacity_bound() -> Result<()> {
+        let mut affinity = CpuSet::new();
+        for cpu in [0, 2, 4, 6] {
+            affinity.set(cpu);
+        }
+        let quota = cpu_limit("350000 100000\n")?;
+        assert_eq!(cpu_capacity(&affinity, quota, None)?, 3500);
+        assert_eq!(cpu_capacity(&affinity, quota, Some(3500))?, 3500);
         assert_eq!(
-            configured("cpu_millis", Some(550), 1, quota, quota).unwrap(),
-            550
+            cpu_capacity(&affinity, quota, Some(3501))
+                .unwrap_err()
+                .to_string(),
+            "capacity.cpu_millis=3501 exceeds available capacity (3500)"
         );
+        assert_eq!(
+            cpu_capacity(&affinity, cpu_limit("max 100000\n")?, None)?,
+            4000
+        );
+        affinity.unset(6);
+        assert_eq!(cpu_capacity(&affinity, quota, None)?, 3000);
+        assert_eq!(cpu_limit("55000 100000\n")?, 550);
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_memory_cannot_overflow_bytes() {
         assert!(configured("memory", Some(u64::MAX), MIB, u64::MAX, 0).is_err());
     }
 

@@ -81,7 +81,7 @@ pub async fn run(path: &Path) -> Result<()> {
         let plane = config.plane()?;
         let gateway = gateway::Gateway::new(&config).await?;
         let vm = config.build.vm_type;
-        let cgroups = match cgroup::Cgroups::setup(vm) {
+        let cgroups = match cgroup::Cgroups::setup(vm, &config.build.root_dir).await {
             Ok(cgroups) => Some(cgroups),
             Err(error) => {
                 let error = error
