@@ -6,8 +6,8 @@ use std::time::Duration;
 use obsr_db::build::Target;
 use obsr_db::build::jobs::{BuildJobState, CancelMode, JobAttempt};
 use obsr_db::build::scheduling::{
-    database_time, list_scheduled_for_scoring, list_scheduling_targets, list_target_jobs,
-    load_package_publication_flags, load_project_build_inputs, recent_builds,
+    SourceUpdateState, database_time, list_scheduled_for_scoring, list_scheduling_targets,
+    list_target_jobs, load_package_publication_flags, load_project_build_inputs, recent_builds,
 };
 use obsr_db::source::meta::{FlagSpec, RepositoryPathKind};
 use obsr_db::source::projects::LinkRevisionMode;
@@ -82,6 +82,159 @@ async fn bulk_reads_preserve_scheduler_inputs_and_filter_each_scope() {
     check_jobs(&mut tx, &fixture, &arch, &jobs).await;
     check_history(&mut tx, &arch).await;
     tx.rollback().await.expect("close read snapshot");
+    db.close().await;
+}
+
+#[tokio::test]
+async fn package_source_updates_require_a_stale_registration_in_an_active_or_failed_state() {
+    let db = TestDb::start().await;
+    let mut conn = db.db().pool().acquire().await.expect("acquire connection");
+    let fixture = seed_targets(&mut conn).await;
+    sqlx::query(
+        "WITH specs AS (
+             SELECT state, stale, state || CASE WHEN stale THEN '-stale' ELSE '-fresh' END AS name
+             FROM (VALUES ('pending'), ('running'), ('idle'), ('failed')) states(state)
+             CROSS JOIN (VALUES (true), (false)) freshness(stale)
+         ), new_packages AS (
+             INSERT INTO packages (project_id, name)
+             SELECT $1::bigint, name FROM specs
+             UNION ALL SELECT $1, 'no-source'
+             RETURNING id, name
+         )
+         INSERT INTO scm_sources (
+             project_id, package_id, url, repository_url, fixed_ref, state, stale, run_at,
+             attempt, lease_owner, lease_expires_at, checked_at, last_error_code, last_error_detail
+         )
+         SELECT $1, package.id, 'https://git.example/repo', 'https://git.example/repo',
+                false, specs.state, specs.stale,
+                CASE WHEN specs.state = 'pending' THEN now() END,
+                CASE WHEN specs.state = 'running' THEN 1 ELSE 0 END,
+                CASE WHEN specs.state = 'running' THEN 'worker' END,
+                CASE WHEN specs.state = 'running' THEN now() + interval '1 hour' END,
+                CASE WHEN specs.state IN ('failed', 'idle') THEN now() END,
+                CASE WHEN specs.state = 'failed' THEN 'fetch_failed' END,
+                CASE WHEN specs.state = 'failed' THEN 'fetch failed' END
+         FROM new_packages package JOIN specs USING (name)",
+    )
+    .bind(fixture.project)
+    .execute(&mut *conn)
+    .await
+    .expect("seed each SCM state and freshness combination");
+
+    let inputs = load_project_build_inputs(&mut conn, fixture.project)
+        .await
+        .expect("load scheduler inputs")
+        .expect("live project");
+    assert!(
+        !inputs.project_scmsync,
+        "package registrations don't configure project-level scmsync"
+    );
+    let updates: BTreeMap<_, _> = inputs
+        .packages
+        .iter()
+        .map(|input| (input.package.as_str(), input.source_update))
+        .collect();
+    use SourceUpdateState::{Failed, Pending};
+    assert_eq!(
+        updates,
+        BTreeMap::from([
+            ("pending-stale", Some(Pending)),
+            ("pending-fresh", None),
+            ("running-stale", Some(Pending)),
+            ("running-fresh", None),
+            ("idle-stale", None),
+            ("idle-fresh", None),
+            ("failed-stale", Some(Failed)),
+            ("failed-fresh", None),
+            ("no-source", None),
+        ])
+    );
+    drop(conn);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn scm_update_inputs_use_the_callers_repeatable_read_snapshot() {
+    let db = TestDb::start().await;
+    let pool = db.db().pool();
+    let mut writer = pool.acquire().await.expect("acquire fixture connection");
+    let fixture = seed_targets(&mut writer).await;
+    let packages = seed_project_inputs(&mut writer, &fixture).await;
+    let package_id = fixture_id(&packages, "linked");
+    sqlx::query(
+        "INSERT INTO scm_sources (project_id, package_id, url, repository_url, fixed_ref)
+         VALUES ($1, $2, 'https://git.example/package', 'https://git.example/package', false)",
+    )
+    .bind(fixture.project)
+    .bind(package_id)
+    .execute(&mut *writer)
+    .await
+    .expect("register a package source");
+
+    let mut snapshot = pool.begin().await.expect("begin scheduler snapshot");
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *snapshot)
+        .await
+        .expect("configure a consistent read snapshot");
+    let before = load_project_build_inputs(&mut snapshot, fixture.project)
+        .await
+        .expect("load scheduler inputs before the update")
+        .expect("live project");
+    assert!(!before.project_scmsync);
+    let linked = before
+        .packages
+        .iter()
+        .find(|input| input.package_id == package_id)
+        .expect("linked package");
+    assert_eq!(linked.source_update, Some(SourceUpdateState::Pending));
+    let revision = linked.revision.as_ref().expect("package has a revision");
+
+    let mut update = writer.begin().await.expect("begin concurrent update");
+    sqlx::query(
+        "UPDATE scm_sources SET state = 'idle', stale = false, run_at = NULL, checked_at = now()
+         WHERE project_id = $1 AND package_id = $2",
+    )
+    .bind(fixture.project)
+    .bind(package_id)
+    .execute(&mut *update)
+    .await
+    .expect("finish package source update");
+    sqlx::query(
+        "INSERT INTO scm_sources (project_id, url, repository_url, fixed_ref)
+         VALUES ($1, 'https://git.example/project', 'https://git.example/project', false)",
+    )
+    .bind(fixture.project)
+    .execute(&mut *update)
+    .await
+    .expect("register a project source");
+    update.commit().await.expect("commit concurrent update");
+
+    let unchanged = load_project_build_inputs(&mut snapshot, fixture.project)
+        .await
+        .expect("load scheduler inputs within the established snapshot")
+        .expect("live project");
+    assert_eq!(unchanged, before);
+    snapshot.rollback().await.expect("close the read snapshot");
+
+    let after = load_project_build_inputs(&mut writer, fixture.project)
+        .await
+        .expect("load scheduler inputs after the update")
+        .expect("live project");
+    assert!(after.project_scmsync);
+    assert!(
+        after
+            .packages
+            .iter()
+            .all(|input| input.source_update.is_none()),
+        "the project registration doesn't set any package's update state"
+    );
+    let linked = after
+        .packages
+        .iter()
+        .find(|input| input.package_id == package_id)
+        .expect("linked package");
+    assert_eq!(linked.revision.as_ref(), Some(revision));
+    drop(writer);
     db.close().await;
 }
 

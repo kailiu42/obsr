@@ -10,6 +10,7 @@ use obsr_db::source::meta_revisions::MetaOwner;
 use obsr_db::source::packages::DevelopmentPackage;
 use obsr_db::source::project_services::NewProjectService;
 use obsr_db::source::projects::{PgProjects, ProjectLinkSpec, ProjectRepository};
+use obsr_model::scm::ScmUrl;
 use obsr_model::types::{LocalRole, ProjectKind};
 use obsr_model::xml::attribute::{Attribute, Attributes, Definition, Namespace};
 
@@ -26,6 +27,56 @@ const LATE: &[u8] = b"later content\n";
 const SERVICE: &[u8] = br#"<services><service name="set_version" mode="buildtime"/></services>"#;
 const SERVER_DOWNLOAD: &[u8] =
     br#"<services><service name="download_files" mode="serveronly"/></services>"#;
+
+#[tokio::test]
+async fn branch_and_copy_do_not_adopt_a_package_scm_source() -> anyhow::Result<()> {
+    let f = Fixture::start().await?;
+    let source = address("Origin", "pkg");
+    let copy_target = address("Destination", "copy");
+    f.project(&source.project, &ProjectMetaSpec::default())
+        .await?;
+    f.project(&copy_target.project, &ProjectMetaSpec::default())
+        .await?;
+    f.package(&source, &PackageMetaSpec::default()).await?;
+    f.put(&source, "file.txt", EARLY, UploadTarget::Commit)
+        .await?;
+    let url = ScmUrl::parse("https://example.invalid/source#main")?;
+    let source_id = f.package_id(&source).await?;
+    let mut tx = f.db.db().pool().begin().await?;
+    let mut spec = PgPackages.load_meta(&mut tx, source_id).await?;
+    spec.scmsync = Some(url.clone());
+    PgPackages.replace_meta(&mut tx, source_id, &spec).await?;
+    tx.commit().await?;
+
+    let branched = f
+        .service
+        .branch_sources(branch(&source), commit(&f.user), &Renderer, &Gate::Allow)
+        .await?;
+    f.service
+        .copy_sources(
+            copy(&source, &copy_target),
+            commit(&f.user),
+            &Renderer,
+            &Gate::Allow,
+        )
+        .await?;
+
+    let rows: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT package_id, url FROM scm_sources WHERE package_id = ANY($1) ORDER BY package_id",
+    )
+    .bind(
+        &[
+            source_id,
+            f.package_id(&branched.target).await?,
+            f.package_id(&copy_target).await?,
+        ][..],
+    )
+    .fetch_all(f.db.db().pool())
+    .await?;
+    assert_eq!(rows, [(source_id, url.as_str().to_owned())]);
+    f.close().await;
+    Ok(())
+}
 
 #[tokio::test]
 async fn copy_pins_requested_source_revision() -> anyhow::Result<()> {

@@ -227,6 +227,20 @@
       ],
       "type": "object"
     },
+    "ScmsyncConfig": {
+      "additionalProperties": false,
+      "description": "Limits for synchronizing sources from SCM.",
+      "properties": {
+        "max_packages": {
+          "default": 20000,
+          "description": "Maximum number of packages in a project SCM sync.",
+          "format": "uint32",
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
     "Secret": {
       "description": "Sensitive text whose debug and display representations never reveal its value.",
       "type": "string"
@@ -553,6 +567,13 @@
         }
       ],
       "description": "Redis settings for daemon status reporting only. If omitted, this role\ndoes not appear in workerstatus's `<partition>` output."
+    },
+    "scmsync": {
+      "$ref": "#/$defs/ScmsyncConfig",
+      "default": {
+        "max_packages": 20000
+      },
+      "description": "Limits for synchronizing sources from SCM."
     },
     "source_service": {
       "$ref": "#/$defs/SourceServicePolicy",

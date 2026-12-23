@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, hash_map::Entry};
 use std::num::TryFromIntError;
 
+use futures_util::TryStreamExt as _;
 use obsr_model::types::{
     Arch, BlockMode, FlagKind, FlagState, GroupTitle, LinkedBuildMode, LocalRole, Login, NameError,
     ProjectName, Prp, RebuildMode, RepoName,
@@ -639,12 +640,7 @@ async fn load_assignments(
     .fetch_all(&mut *conn)
     .await?
     .into_iter()
-    .map(|row| {
-        Ok(PersonSpec {
-            login: row.login.try_into()?,
-            role: serde_json::from_value(row.role.into())?,
-        })
-    })
+    .map(|row| decode_person(row.login, row.role))
     .collect::<Result<_, MetaError>>()?;
 
     let groups = sqlx::query!(
@@ -658,18 +654,86 @@ async fn load_assignments(
     .fetch_all(conn)
     .await?
     .into_iter()
-    .map(|row| {
-        Ok(GroupSpec {
-            title: row.title.try_into()?,
-            role: serde_json::from_value(row.role.into())?,
-        })
-    })
+    .map(|row| decode_group(row.title, row.role))
     .collect::<Result<_, MetaError>>()?;
 
     Ok(PackageMetaChildren {
         flags,
         people,
         groups,
+    })
+}
+
+pub(super) async fn load_package_children_batch(
+    conn: &mut PgConnection,
+    project_id: i64,
+    ids: &[i64],
+) -> Result<HashMap<i64, PackageMetaChildren>, MetaError> {
+    let mut children: HashMap<i64, PackageMetaChildren> = HashMap::new();
+    {
+        let mut rows = sqlx::query!(
+            r#"SELECT package_id AS "package_id!", kind, state, repository, arch FROM flags
+               WHERE project_id = $1 AND package_id = ANY($2) ORDER BY package_id, position"#,
+            project_id,
+            ids,
+        )
+        .fetch(&mut *conn);
+        while let Some(row) = rows.try_next().await? {
+            children
+                .entry(row.package_id)
+                .or_default()
+                .flags
+                .push(decode_flag(row.kind, row.state, row.repository, row.arch)?);
+        }
+    }
+    {
+        let mut rows = sqlx::query!(
+            r#"SELECT assignment.package_id AS "package_id!", assignment.role, account.login
+               FROM role_assignments assignment JOIN users account ON account.id = assignment.user_id
+               WHERE assignment.project_id = $1 AND assignment.package_id = ANY($2)
+               ORDER BY assignment.package_id, assignment.role, account.login"#,
+            project_id,
+            ids,
+        )
+        .fetch(&mut *conn);
+        while let Some(row) = rows.try_next().await? {
+            children
+                .entry(row.package_id)
+                .or_default()
+                .people
+                .push(decode_person(row.login, row.role)?);
+        }
+    }
+    let mut rows = sqlx::query!(
+        r#"SELECT assignment.package_id AS "package_id!", assignment.role, "group".title
+           FROM role_assignments assignment JOIN groups "group" ON "group".id = assignment.group_id
+           WHERE assignment.project_id = $1 AND assignment.package_id = ANY($2)
+           ORDER BY assignment.package_id, assignment.role, "group".title"#,
+        project_id,
+        ids,
+    )
+    .fetch(conn);
+    while let Some(row) = rows.try_next().await? {
+        children
+            .entry(row.package_id)
+            .or_default()
+            .groups
+            .push(decode_group(row.title, row.role)?);
+    }
+    Ok(children)
+}
+
+fn decode_person(login: String, role: String) -> Result<PersonSpec, MetaError> {
+    Ok(PersonSpec {
+        login: login.try_into()?,
+        role: serde_json::from_value(role.into())?,
+    })
+}
+
+fn decode_group(title: String, role: String) -> Result<GroupSpec, MetaError> {
+    Ok(GroupSpec {
+        title: title.try_into()?,
+        role: serde_json::from_value(role.into())?,
     })
 }
 

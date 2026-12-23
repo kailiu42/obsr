@@ -1,15 +1,32 @@
 #![cfg(feature = "testing")]
 
+use std::time::Duration;
+
 use obsr_db::source::meta::{
     FlagSpec, GroupSpec, MetaError, PackageMetaChildren, PersonSpec, ProjectMetaChildren,
     RepositoryPathKind, RepositoryPathSpec, RepositorySpec,
 };
-use obsr_db::source::packages::{PackageMetaSpec, PackageRepository, PgPackages};
+use obsr_db::source::packages::{
+    PackageError, PackageFields, PackageMetaSpec, PackageRepository, PgPackages,
+};
 use obsr_db::source::projects::{PgProjects, ProjectError, ProjectMetaSpec, ProjectRepository};
+use obsr_db::source::scm;
+use obsr_db::source::scm::queue::{self, PgScmQueue, ScmError};
 use obsr_db::testing::TestDb;
+use obsr_model::scm::{CommitSha, ScmUrl};
 use obsr_model::types::{
     BlockMode, FlagKind, FlagState, LinkedBuildMode, LocalRole, Prp, RebuildMode,
 };
+use sqlx::PgPool;
+use time::OffsetDateTime;
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+type SourceSchedule = (
+    Option<OffsetDateTime>,
+    Option<String>,
+    Option<String>,
+    Option<OffsetDateTime>,
+);
 
 async fn fixture() -> TestDb {
     let fixture = TestDb::start().await;
@@ -71,6 +88,193 @@ async fn load_project(db: &TestDb, id: i64) -> ProjectMetaChildren {
         .await
         .expect("load project metadata")
         .children
+}
+
+#[tokio::test]
+async fn package_meta_replaces_only_its_exact_scm_registration() -> TestResult {
+    let db = fixture().await;
+    let pool = db.db().pool();
+    let project = create_project(&db, "Scm").await;
+    let mut tx = pool.begin().await?;
+    let package = PgPackages.create(&mut tx, project, &"pkg".parse()?).await?;
+    let url = ScmUrl::parse("https://example.invalid/pkg#main")?;
+    let spec = PackageMetaSpec {
+        scmsync: Some(url),
+        ..PackageMetaSpec::default()
+    };
+    PgPackages.replace_meta(&mut tx, package.id, &spec).await?;
+    tx.commit().await?;
+
+    let id = scm::find_source(&mut *pool.acquire().await?, project, Some(package.id))
+        .await?
+        .expect("metadata registered a source")
+        .id;
+    let pending = source_schedule(pool, id).await?;
+    assert!(pending.0.is_some(), "new registration must be scheduled");
+    let mut tx = pool.begin().await?;
+    let mut amended = PgPackages.load_meta(&mut tx, package.id).await?;
+    assert_eq!(amended, spec);
+    amended.fields.title = "Amended".into();
+    PgPackages
+        .replace_meta(&mut tx, package.id, &amended)
+        .await?;
+    tx.commit().await?;
+    assert_eq!(source_schedule(pool, id).await?, pending);
+
+    let queue = PgScmQueue::new(db.db());
+    let lease = Duration::from_secs(60);
+    let worker = "metadata-test";
+    let commit: CommitSha = "0123456789abcdef0123456789abcdef01234567".parse()?;
+    let claimed = queue
+        .claim(1, lease, worker)
+        .await?
+        .pop()
+        .expect("claim package");
+    let mut tx = pool.begin().await?;
+    queue::finish(&mut tx, &claimed, &commit).await?;
+    scm::request_sync(&mut tx, project, Some(package.id)).await?;
+    tx.commit().await?;
+    let claimed = queue
+        .claim(1, lease, worker)
+        .await?
+        .pop()
+        .expect("reclaim package");
+    let running = source_schedule(pool, id).await?;
+    assert_eq!(running.1.as_deref(), Some(commit.as_str()));
+    assert_eq!(running.2.as_deref(), Some(worker));
+    assert!(running.3.is_some());
+
+    let mut tx = pool.begin().await?;
+    PgPackages
+        .replace_meta(&mut tx, package.id, &amended)
+        .await?;
+    tx.commit().await?;
+    assert_eq!(source_schedule(pool, id).await?, running);
+    assert_eq!(
+        queue::find_claim(&mut *pool.acquire().await?, id, claimed.attempt, worker)
+            .await?
+            .claim,
+        claimed
+    );
+
+    let mut tx = pool.begin().await?;
+    amended.scmsync = Some(ScmUrl::parse("https://example.invalid/other#main")?);
+    PgPackages
+        .replace_meta(&mut tx, package.id, &amended)
+        .await?;
+    tx.commit().await?;
+    assert_claim_lost(pool, &claimed, worker).await;
+    assert_eq!(
+        PgPackages
+            .load_meta(&mut *pool.acquire().await?, package.id)
+            .await?,
+        amended
+    );
+    let claimed = queue
+        .claim(1, lease, worker)
+        .await?
+        .pop()
+        .expect("claim new URL");
+
+    let mut tx = pool.begin().await?;
+    let project_source = ScmUrl::parse("https://example.invalid/project#main")?;
+    scm::set_source(&mut tx, project, None, &project_source).await?;
+    amended.scmsync = None;
+    PgPackages
+        .replace_meta(&mut tx, package.id, &amended)
+        .await?;
+    tx.commit().await?;
+    assert_claim_lost(pool, &claimed, worker).await;
+    let mut conn = pool.acquire().await?;
+    assert_eq!(PgPackages.load_meta(&mut conn, package.id).await?, amended);
+    assert!(
+        scm::find_source(&mut conn, project, Some(package.id))
+            .await?
+            .is_none()
+    );
+    assert_eq!(
+        scm::find_managing_source(&mut conn, project, Some(package.id))
+            .await?
+            .expect("project registration was not removed")
+            .url,
+        project_source
+    );
+    drop(conn);
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn package_scm_change_rolls_back_with_invalid_metadata_children() -> TestResult {
+    let db = fixture().await;
+    let pool = db.db().pool();
+    let project = create_project(&db, "Scm").await;
+    let mut tx = pool.begin().await?;
+    let package = PgPackages.create(&mut tx, project, &"pkg".parse()?).await?;
+    let original = PackageMetaSpec {
+        fields: PackageFields {
+            title: "Original".into(),
+            ..Default::default()
+        },
+        scmsync: Some(ScmUrl::parse("https://example.invalid/original#main")?),
+        ..PackageMetaSpec::default()
+    };
+    PgPackages
+        .replace_meta(&mut tx, package.id, &original)
+        .await?;
+    tx.commit().await?;
+
+    let mut tx = pool.begin().await?;
+    let mut invalid = original.clone();
+    invalid.fields.title = "Rejected".into();
+    invalid.scmsync = Some(ScmUrl::parse("https://example.invalid/rejected#main")?);
+    invalid.children.flags.push(FlagSpec {
+        kind: FlagKind::Build,
+        state: FlagState::Enable,
+        repository: None,
+        arch: Some("unknown_arch".parse()?),
+    });
+    assert!(matches!(
+        PgPackages.replace_meta(&mut tx, package.id, &invalid).await,
+        Err(PackageError::Meta(MetaError::UnknownArch(_)))
+    ));
+    tx.rollback().await?;
+    assert_eq!(
+        PgPackages
+            .load_meta(&mut *pool.acquire().await?, package.id)
+            .await?,
+        original
+    );
+
+    let mut tx = pool.begin().await?;
+    sqlx::query("UPDATE scm_sources SET url = 'not a git url' WHERE package_id = $1")
+        .bind(package.id)
+        .execute(&mut *tx)
+        .await?;
+    assert!(matches!(
+        PgPackages.load_meta(&mut tx, package.id).await,
+        Err(PackageError::InvalidMetadata)
+    ));
+    tx.rollback().await?;
+    db.close().await;
+    Ok(())
+}
+
+async fn source_schedule(pool: &PgPool, id: i64) -> Result<SourceSchedule, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT run_at, current_commit, lease_owner, lease_expires_at FROM scm_sources WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+}
+
+async fn assert_claim_lost(pool: &PgPool, claim: &queue::ScmClaim, worker: &str) {
+    let mut conn = pool.acquire().await.expect("acquire claim reader");
+    assert!(matches!(
+        queue::find_claim(&mut conn, claim.id, claim.attempt, worker).await,
+        Err(ScmError::LeaseLost(_))
+    ));
 }
 
 fn repository(name: &str) -> RepositorySpec {

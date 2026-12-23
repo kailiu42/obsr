@@ -244,6 +244,36 @@ fn layer_limits_reject_zero_and_unknown_fields() {
 }
 
 #[test]
+fn scmsync_package_limit_defaults_and_accepts_file_and_environment_overrides() {
+    for yaml in [CONFIG.to_owned(), format!("{CONFIG}scmsync: {{}}\n")] {
+        let config =
+            load_storage_config::<SrcstoreConfig>(&yaml, &[]).expect("load default scmsync limit");
+        assert_eq!(config.scmsync.max_packages.get(), 20_000);
+    }
+
+    let yaml = format!("{CONFIG}scmsync: {{max_packages: 50}}\n");
+    let config = load_storage_config::<SrcstoreConfig>(&yaml, &[])
+        .expect("load scmsync limit from the file");
+    assert_eq!(config.scmsync.max_packages.get(), 50);
+
+    let config =
+        load_storage_config::<SrcstoreConfig>(&yaml, &[("OBSR__SCMSYNC__MAX_PACKAGES", "75")])
+            .expect("load scmsync limit from the environment");
+    assert_eq!(config.scmsync.max_packages.get(), 75);
+}
+
+#[test]
+fn scmsync_package_limit_rejects_zero() {
+    let yaml = format!("{CONFIG}scmsync: {{max_packages: 0}}\n");
+    assert_invalid(Component::Srcstore, &yaml, "scmsync.max_packages");
+
+    let error =
+        load_storage_config::<SrcstoreConfig>(CONFIG, &[("OBSR__SCMSYNC__MAX_PACKAGES", "0")])
+            .expect_err("zero environment override should be rejected");
+    assert_eq!(error.issues()[0].path(), "scmsync.max_packages");
+}
+
+#[test]
 fn capability_public_keys_require_valid_unique_ids_and_nonempty_paths() {
     let longest = "K".repeat(64);
     let too_long = "K".repeat(65);

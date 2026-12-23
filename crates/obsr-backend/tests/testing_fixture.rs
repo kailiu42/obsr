@@ -80,6 +80,7 @@ fn package_metadata_matches_the_canonical_source_renderer() {
             }])
             .collect(),
         },
+        ..PackageMetaSpec::default()
     };
     for spec in [PackageMetaSpec::default(), rich] {
         assert_eq!(

@@ -79,6 +79,8 @@ pub struct ProjectBuildInputs {
     pub project_kind: ProjectKind,
     /// Source storage shard of the project.
     pub src_shard_id: i64,
+    /// Whether the project itself has an SCM source registration.
+    pub project_scmsync: bool,
     /// Linked projects in declaration order.
     pub links: Vec<SchedulingProjectLink>,
     /// Latest configuration revision; empty content records a deletion.
@@ -111,8 +113,19 @@ pub struct PackageBuildInput {
     pub package: PackageName,
     /// Latest committed revision, absent for a package without source history.
     pub revision: Option<PackageBuildRevision>,
+    /// Pending or failed update of this package's own SCM source, if stale.
+    pub source_update: Option<SourceUpdateState>,
     /// Unevaluated package-level scheduling flags in declaration order.
     pub flags: Vec<FlagSpec>,
+}
+
+/// The status of an outstanding update to a package's SCM source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceUpdateState {
+    /// The update is queued or running.
+    Pending,
+    /// The update failed.
+    Failed,
 }
 
 /// The latest committed source revision of a package.
@@ -297,7 +310,12 @@ pub async fn load_project_build_inputs(
     project_id: i64,
 ) -> Result<Option<ProjectBuildInputs>, BuildError> {
     let Some(project) = sqlx::query!(
-        "SELECT name, kind, src_shard_id FROM projects WHERE id = $1 AND deleted_at IS NULL",
+        r#"SELECT project.name, project.kind, project.src_shard_id,
+                  EXISTS (
+                      SELECT FROM scm_sources source
+                      WHERE source.project_id = project.id AND source.package_id IS NULL
+                  ) AS "project_scmsync!"
+           FROM projects project WHERE project.id = $1 AND project.deleted_at IS NULL"#,
         project_id,
     )
     .fetch_optional(&mut *conn)
@@ -323,6 +341,7 @@ pub async fn load_project_build_inputs(
         project: project.name.try_into()?,
         project_kind: serde_json::from_value(project.kind.into())?,
         src_shard_id: project.src_shard_id,
+        project_scmsync: project.project_scmsync,
         links,
         prjconf,
         flags,
@@ -425,11 +444,14 @@ async fn load_packages_and_flags(
     let packages = sqlx::query!(
         r#"SELECT package.id, package.name, latest.rev AS "rev?", latest.vrev,
                   latest.srcmd5 AS "srcmd5?", latest.version, latest.time AS "time?",
+                  source.state AS "source_state?",
                   EXISTS (
                       SELECT FROM source_tree_entries
                       WHERE package_id = package.id AND srcmd5 = latest.srcmd5 AND name = '_link'
                   ) AS "has_link!"
            FROM packages package
+           LEFT JOIN scm_sources source ON source.project_id = package.project_id
+               AND source.package_id = package.id AND source.stale
            LEFT JOIN LATERAL (
                SELECT rev, vrev, srcmd5, version, time FROM source_revisions
                WHERE package_id = package.id ORDER BY rev DESC LIMIT 1
@@ -494,6 +516,11 @@ async fn load_packages_and_flags(
                 package_id: row.id,
                 package: row.name.try_into()?,
                 revision,
+                source_update: match row.source_state.as_deref() {
+                    Some("pending" | "running") => Some(SourceUpdateState::Pending),
+                    Some("failed") => Some(SourceUpdateState::Failed),
+                    _ => None,
+                },
                 flags: package_flags,
             })
         })

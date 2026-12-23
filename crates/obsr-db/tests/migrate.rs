@@ -1081,6 +1081,79 @@ async fn scm_fetch_failure_codes_upgrade_expands_only_the_error_code_constraint(
 }
 
 #[tokio::test]
+async fn scm_source_updates_backfill_stale_without_changing_existing_rows() {
+    static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+    const BEFORE: i64 = 20261223001000;
+    const EXPAND: i64 = 20261223001100;
+    const VALIDATE: i64 = 20261223001101;
+    const READ_ROWS: &str = "SELECT to_jsonb(s) - 'stale' FROM scm_sources s ORDER BY id";
+
+    let fixture = TestDb::empty().await;
+    let pool = fixture.db().pool();
+    MIGRATOR.run_to(BEFORE, pool).await.expect("old SCM schema");
+    sqlx::query(
+        "WITH shards AS (
+             INSERT INTO storage_shards (kind, name, internal_url, external_url)
+             VALUES ('src', 'source', 'https://src.test', 'https://src.test'),
+                    ('repo', 'results', 'https://repo.test', 'https://repo.test')
+             RETURNING id, kind
+         ), owners AS (
+             INSERT INTO projects (name, src_shard_id, repo_shard_id)
+             SELECT n.name, s.id, r.id FROM shards s, shards r,
+                 (VALUES ('HasCommit'), ('NoCommit')) AS n(name)
+             WHERE s.kind = 'src' AND r.kind = 'repo'
+             RETURNING id, name
+         )
+         INSERT INTO scm_sources (project_id, url, repository_url, fixed_ref, current_commit, synced_at)
+         SELECT id, 'https://git.test/sources', 'https://git.test/sources', false,
+                CASE WHEN name = 'HasCommit' THEN repeat('a', 40) END,
+                CASE WHEN name = 'HasCommit' THEN now() END
+         FROM owners",
+    )
+    .execute(pool)
+    .await
+    .expect("seed registrations with and without a current commit");
+    let before: Vec<serde_json::Value> = sqlx::query_scalar(READ_ROWS)
+        .fetch_all(pool)
+        .await
+        .expect("snapshot old registrations");
+
+    for (version, validated) in [(EXPAND, false), (VALIDATE, true)] {
+        MIGRATOR
+            .run_to(version, pool)
+            .await
+            .expect("upgrade the SCM schema");
+        let actual: Vec<(String, bool)> = sqlx::query_as(
+            "SELECT p.name, s.stale FROM scm_sources s JOIN projects p ON p.id = s.project_id
+             ORDER BY p.name",
+        )
+        .fetch_all(pool)
+        .await
+        .expect("read backfilled stale flags");
+        assert_eq!(
+            actual,
+            vec![("HasCommit".into(), false), ("NoCommit".into(), true)]
+        );
+        let unchanged: Vec<serde_json::Value> = sqlx::query_scalar(READ_ROWS)
+            .fetch_all(pool)
+            .await
+            .expect("read all other registration fields");
+        assert_eq!(unchanged, before);
+
+        let constraints: Vec<bool> = sqlx::query_scalar(
+            "SELECT convalidated FROM pg_constraint WHERE
+              (conrelid = 'scm_sources'::regclass AND conname = 'scm_sources_error_code_check')
+              OR (conrelid = 'scm_sync_issues'::regclass AND contype = 'c')",
+        )
+        .fetch_all(pool)
+        .await
+        .expect("read SCM check validation status");
+        assert_eq!(constraints, vec![validated; 4]);
+    }
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn trigger_token_migration_preserves_scope_revocation_and_audit() {
     static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
     const BEFORE_TRIGGER_TOKENS: i64 = 20261214120100;

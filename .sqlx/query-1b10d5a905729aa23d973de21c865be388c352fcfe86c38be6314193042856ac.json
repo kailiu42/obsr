@@ -1,0 +1,191 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT p.id AS \"id!\", p.name AS \"name!\", p.deleted_at IS NOT NULL AS \"archived!\",\n                  p.title AS \"title!\", p.description AS \"description!\", p.url, p.releasename,\n                  p.bcntsynctag, dj.name AS \"devel_project?\", d.name AS \"devel_package?\",\n                  s.url AS \"scmsync?\", head.rev AS \"rev?\", head.srcmd5 AS \"srcmd5?\", head.comment,\n                  link.md5 AS \"link_md5?\"\n           FROM (\n               SELECT DISTINCT ON (p.name) p.*\n               FROM packages p JOIN projects j ON j.id = p.project_id\n               WHERE p.project_id = $1 AND j.deleted_at IS NULL\n               ORDER BY p.name, p.deleted_at DESC NULLS FIRST, p.id DESC\n           ) p\n           LEFT JOIN packages d ON p.devel_package_id = d.id\n           LEFT JOIN projects dj ON d.project_id = dj.id\n           LEFT JOIN scm_sources s ON s.project_id = p.project_id AND s.package_id = p.id\n           LEFT JOIN LATERAL (\n               SELECT rev, srcmd5, comment FROM source_revisions\n               WHERE package_id = p.id ORDER BY rev DESC LIMIT 1\n           ) head ON true\n           LEFT JOIN source_tree_entries link\n               ON link.package_id = p.id AND link.srcmd5 = head.srcmd5 AND link.name = '_link'\n              AND NOT EXISTS (\n                  SELECT 1 FROM source_tree_entries other\n                  WHERE other.package_id = link.package_id AND other.srcmd5 = link.srcmd5\n                    AND other.name <> '_link'\n              )\n           ORDER BY p.name",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "packages",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "name!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "packages",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "archived!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "title!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "packages",
+            "name": "title"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "description!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "packages",
+            "name": "description"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "url",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "packages",
+            "name": "url"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "releasename",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "packages",
+            "name": "releasename"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "bcntsynctag",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "packages",
+            "name": "bcntsynctag"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "devel_project?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "projects",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "devel_package?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "packages",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "scmsync?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "scm_sources",
+            "name": "url"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "rev?",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "source_revisions",
+            "name": "rev"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "srcmd5?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "source_revisions",
+            "name": "srcmd5"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "comment",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "source_revisions",
+            "name": "comment"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "link_md5?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "source_tree_entries",
+            "name": "md5"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      null,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "1b10d5a905729aa23d973de21c865be388c352fcfe86c38be6314193042856ac"
+}
