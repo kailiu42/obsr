@@ -448,6 +448,9 @@ impl Pool {
 
     /// Update a binary cache, preserving IDs for entries with unchanged path and storage identity.
     ///
+    /// As with BSSolv, the relative order of tied APK requirements after serialization
+    /// can depend on the cache's update history. Callers should not treat it as canonical.
+    ///
     /// # Errors
     ///
     /// Returns an error for the wrong pool, an unsupported repository, or an invalid binary.

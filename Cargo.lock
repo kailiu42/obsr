@@ -4362,6 +4362,7 @@ dependencies = [
 name = "obsr-solv"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "obsr-solv-sys",
  "proptest",
  "serde",
