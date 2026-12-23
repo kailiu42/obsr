@@ -4,6 +4,10 @@ use obsr_db::build::workers::{WorkerHardware, WorkerHello, WorkerLinux};
 use obsr_model::types::{Arch, ExecutionClass, ResourceVector};
 use obsr_proto::worker::v1::{self as wire, Hello};
 
+use crate::telemetry::MAX_BYTES;
+
+const MAX_JOBS: u32 = 65_536;
+
 /// Validates a worker's hello and converts its durable matching capabilities.
 ///
 /// The native architecture is first if advertised, followed by the remaining
@@ -48,8 +52,8 @@ pub fn profile(hello: &Hello) -> Option<WorkerHello> {
             .filter(|_| revision_two)
             .map(|raw| ResourceVector {
                 cpu_millis: raw.cpu_millis,
-                memory_bytes: raw.memory_bytes,
-                disk_bytes: raw.disk_bytes,
+                memory_bytes: known_bytes(raw.memory_bytes),
+                disk_bytes: known_bytes(raw.disk_bytes),
             }),
         execution_class,
         capabilities: hello
@@ -65,10 +69,14 @@ pub fn profile(hello: &Hello) -> Option<WorkerHello> {
         hardware: hello.hardware.as_ref().map(|hardware| WorkerHardware {
             cpu_flags: hardware.cpu_flags.clone(),
             processors: hardware.processors,
-            jobs: hardware.jobs,
-            memory: hardware.memory,
-            swap: hardware.swap,
-            disk: hardware.disk,
+            jobs: if hardware.jobs <= MAX_JOBS {
+                hardware.jobs
+            } else {
+                0
+            },
+            memory: known_bytes(hardware.memory),
+            swap: known_bytes(hardware.swap),
+            disk: known_bytes(hardware.disk),
             nativeonly: hardware.nativeonly,
         }),
         sandbox: hello.sandbox.clone(),
@@ -81,6 +89,11 @@ pub fn profile(hello: &Hello) -> Option<WorkerHello> {
         protocol_revision: hello.protocol_revision,
         slots: hello.slots,
     })
+}
+
+// Sizing treats zero as unknown; don't turn implausible reports into real capacity.
+fn known_bytes(bytes: u64) -> u64 {
+    if bytes <= MAX_BYTES { bytes } else { 0 }
 }
 
 fn valid_worker_id(id: &str) -> bool {

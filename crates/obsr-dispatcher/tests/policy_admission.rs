@@ -3,17 +3,20 @@
 
 mod common;
 
+use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Duration;
 
 use obsr_db::build::scheduling::list_target_jobs;
 use obsr_db::testing::TestRedis;
 use obsr_dispatcher::{
     reaper,
-    testing::{WORKER_BEARER, hello},
+    testing::{FaultLiveness, WORKER_BEARER, gateway, hello, settings},
 };
 use obsr_model::types::WaitReason;
 use obsr_proto::worker::v1::{ExecutionClass, Heartbeat, Ready, session_request::Message};
 use tokio::time::{sleep, timeout};
+use tokio_util::sync::CancellationToken;
 
 use common::{DEADLINE, Fixture, assign};
 
@@ -88,4 +91,56 @@ async fn vm_job_waits_for_a_vm_and_clears_its_reason_when_claimed() {
     leader.await.unwrap();
     redis.close().await;
     fixture.close().await;
+}
+
+#[tokio::test]
+async fn reaper_classifies_wait_reasons_across_multiple_batches() {
+    // Two full 256-job batches and one job in the final partial batch.
+    const JOB_COUNT: usize = 2 * 256 + 1;
+    let fixture = Fixture::start().await;
+    let mut seeded = HashSet::with_capacity(JOB_COUNT);
+    for index in 0..JOB_COUNT {
+        seeded.insert(fixture.enqueue(&format!("no-worker-{index}")).await);
+    }
+
+    let shutdown = CancellationToken::new();
+    let gateway = gateway(
+        fixture.db().clone(),
+        None,
+        settings(),
+        fixture.clock.clone(),
+        Arc::new(FaultLiveness::new()),
+        shutdown.clone(),
+    )
+    .await
+    .expect("start dispatcher gateway without workers");
+    let leader = tokio::spawn(reaper::run(gateway));
+
+    let mut classified = 0;
+    let result = timeout(DEADLINE, async {
+        let mut conn = fixture.db().pool().acquire().await.unwrap();
+        loop {
+            classified = list_target_jobs(&mut conn, &fixture.jobs.target)
+                .await
+                .unwrap()
+                .iter()
+                .filter(|job| {
+                    seeded.contains(&job.job.id) && job.wait_reason == Some(WaitReason::NoWorker)
+                })
+                .count();
+            if classified == JOB_COUNT {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+
+    shutdown.cancel();
+    leader.await.unwrap();
+    fixture.close().await;
+    assert!(
+        result.is_ok(),
+        "only {classified} of {JOB_COUNT} seeded jobs had a NoWorker wait reason before the deadline"
+    );
 }

@@ -11,7 +11,10 @@ use obsr_db::testing::TestRedis;
 use obsr_dispatcher::reaper;
 use obsr_dispatcher::testing::{WORKER_BEARER, hello, rpc_request};
 use obsr_model::types::{BuildOutcome, FailureClass, TelemetryLogFeatures};
-use obsr_proto::worker::v1::{CommitResultStatus, ExecutionClass, LogSignal, ResourceTelemetry};
+use obsr_proto::worker::v1::{
+    CommitResultRequest, CommitResultStatus, ExecutionClass, JobOutcome, LogSignal,
+    ResourceTelemetry,
+};
 use tokio::time::{sleep, timeout};
 
 #[tokio::test]
@@ -53,7 +56,7 @@ async fn malformed_values_do_not_block_commit_or_replace_accepted_evidence() -> 
     for (request, expected) in [
         (submit, CommitResultStatus::Accepted),
         (
-            obsr_proto::worker::v1::CommitResultRequest {
+            CommitResultRequest {
                 telemetry: Some(ResourceTelemetry {
                     oom_kills: Some(1),
                     evidence: "different retry evidence".into(),
@@ -137,5 +140,116 @@ async fn malformed_values_do_not_block_commit_or_replace_accepted_evidence() -> 
     leader.await?;
     fixture.close().await;
     redis.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn oversized_worker_memory_does_not_block_profile_batch() -> anyhow::Result<()> {
+    const OOM_PACKAGE: &str = "oom-build";
+    const VALID_PACKAGE: &str = "valid-build";
+    const MAX_MEM_FLOOR: u64 = (1 << 50) + 1;
+
+    let fixture = Fixture::start().await;
+    let replica = fixture.replica(None).await;
+    let mut oversized = hello("oversized-memory-worker", 1);
+    oversized
+        .hardware
+        .as_mut()
+        .expect("fixture hardware")
+        .memory = u64::MAX;
+
+    let mut client = replica.rpc();
+    for (package, hello, outcome, telemetry) in [
+        (
+            OOM_PACKAGE,
+            oversized,
+            JobOutcome::Failed,
+            ResourceTelemetry {
+                oom_kills: Some(1),
+                ..ResourceTelemetry::default()
+            },
+        ),
+        (
+            VALID_PACKAGE,
+            hello("valid-memory-worker", 1),
+            JobOutcome::Succeeded,
+            ResourceTelemetry {
+                main_wall_ms: Some(1_000),
+                ..ResourceTelemetry::default()
+            },
+        ),
+    ] {
+        let id = fixture.jobs.enqueue_priced(package, 1).await?;
+        let (mut worker, _) = replica.connect(WORKER_BEARER, hello).await;
+        let job = assign(&mut worker).await;
+        assert_eq!(job.job_id, u64::try_from(id.get())?);
+
+        let request = rpc_request(
+            CommitResultRequest {
+                outcome: outcome as i32,
+                telemetry: Some(telemetry),
+                ..failed_result(&job)
+            },
+            WORKER_BEARER,
+            Some(&job.capability_token),
+        )?;
+        let result = timeout(DEADLINE, client.commit_result(request))
+            .await??
+            .into_inner();
+        assert_eq!(result.status, CommitResultStatus::Accepted as i32);
+    }
+
+    let mut connection = fixture.db().pool().acquire().await?;
+    let oom_package = OOM_PACKAGE.parse()?;
+    let valid_package = VALID_PACKAGE.parse()?;
+    let target = &fixture.jobs.target;
+    let keys = [
+        (target.repository_id, &oom_package),
+        (target.repository_id, &valid_package),
+    ];
+    assert_eq!(
+        load_batch(&mut connection, &target.arch, &keys).await?,
+        [None, None]
+    );
+
+    // Both commits are pending when leadership starts, so one failing fit
+    // would roll back both profiles.
+    let leader = tokio::spawn(reaper::run(replica.gateway.clone()));
+    let (oom, valid) = timeout(DEADLINE, async {
+        loop {
+            let [oom, valid] = load_batch(&mut connection, &target.arch, &keys)
+                .await?
+                .try_into()
+                .expect("one profile entry per package");
+            if let (Some(oom), Some(valid)) = (oom, valid) {
+                break Ok::<_, obsr_db::build::BuildError>((oom, valid));
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+
+    let [attempt] = oom.samples.as_slice() else {
+        panic!("expected one OOM attempt, got {:?}", oom.samples);
+    };
+    assert_eq!(attempt.outcome, BuildOutcome::Failed);
+    assert_eq!(attempt.failure_class, Some(FailureClass::MemoryStrong));
+    let floor = oom.mem_floor.expect("OOM attempt yields a memory floor");
+    assert!(
+        floor <= MAX_MEM_FLOOR,
+        "unbounded OOM memory floor: {floor}"
+    );
+
+    let [attempt] = valid.samples.as_slice() else {
+        panic!("expected one successful attempt, got {:?}", valid.samples);
+    };
+    assert_eq!(attempt.outcome, BuildOutcome::Succeeded);
+    assert_eq!(attempt.main_wall_ms, Some(1_000));
+
+    drop(connection);
+    drop(client);
+    drop(replica);
+    leader.await?;
+    fixture.close().await;
     Ok(())
 }
