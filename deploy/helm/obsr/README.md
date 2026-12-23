@@ -652,7 +652,7 @@ For KVM, enable virtualization on the selected nodes and, when using a
 device plugin, request its resource under `worker.resources.limits` (for
 example `devices.example.net/kvm: 1`, with the name and number matching the
 plugin). Set CPU, memory and ephemeral-storage resources for the configured
-slots; root and cache are separate directories in a shared node-local
+slots. Root and cache are separate directories in a shared node-local
 `emptyDir`, and are lost when the Pod is replaced. To retain them, set
 `worker.workspace.hostPath` to an existing root-owned directory dedicated
 to a single worker on each selected node. Do not share this path with
@@ -666,6 +666,48 @@ creates no Service or route for the worker; liveness, readiness and metrics
 stay on internal Pod port 9464. A Gateway or Ingress fronting storage must
 allow **8 MiB PATCH request bodies** and **long-running GET requests**;
 the WorkerGateway gRPC listener must allow long-lived HTTP/2 streams.
+
+### Build capacity and cgroup delegation
+
+Set `worker.config.capacity` to budget resources across builds. Each field
+is optional:
+
+```yaml
+worker:
+  config:
+    capacity:
+      cpu_millis: 4000
+      memory: 8192  # MiB
+      disk: 65536   # MiB
+```
+
+The chart turns an explicit `cpu_millis` into a container CPU limit (here
+`4000m`) and an explicit `memory` into a memory limit with 1 GiB for the
+worker itself (here `9216Mi`). Do not also set the corresponding
+`worker.resources.limits.cpu` or `worker.resources.limits.memory`; the
+chart rejects that conflict. Requests and all other limits, including
+device limits, are preserved. `capacity.disk` is a build budget, not a
+Kubernetes ephemeral-storage limit. Dimensions omitted from `capacity`
+are inferred by the worker at startup.
+
+`worker.config.worker.slots` is still the maximum build count. Builds with
+grants may run at lower concurrency if their total resources do not fit.
+Allow for `worker.config.build.vm.overhead` (512 MiB by default) and twice
+the VM swap size per KVM build when sizing the budget. Builds without
+grants retain static sizes and slot-only admission. See [worker capacity
+and upgrade guidance](../../worker/README.md#build-capacity-and-cgroup-delegation)
+for the inference rules and static sizing.
+
+Before enabling Podman capacity on a DaemonSet, verify that the node's
+container runtime provides a writable cgroup v2 subtree for the worker
+with the `cpu`, `memory` and `pids` controllers. A privileged Pod alone
+does not guarantee delegation. Do not mount the host cgroup hierarchy or
+broaden permissions to supply it. Without delegation, Podman uses
+revision 1 and fixed specs only if `worker.config.capacity` is omitted
+entirely; with an explicit capacity block it refuses to start. KVM stays
+on revision 2 but loses cgroup measurement and enforcement. Check
+existing Podman resource limits before upgrading: delegated build
+containers now run under their worker container's limits.
 
 ## OBS-compatible API
 

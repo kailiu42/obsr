@@ -12,15 +12,15 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
-use obsr_proto::capability::CapabilityToken;
 use obsr_proto::worker::v1::{
     AssignJob, CancelJob, CancelMode, Heartbeat, Hello, JobFinished, JobOutcome, JobStarted,
-    LeaseRenewed, Ready, ResumeJob, SessionRequest, SessionResponse, SlotState, SlotStatus,
-    Welcome,
+    LeaseRenewed, Ready, RejectJob, RejectReason, ResourceVector, ResumeJob, SessionRequest,
+    SessionResponse, SlotState, SlotStatus, Welcome,
 };
 use obsr_proto::worker::v1::{
     session_request::Message as Outgoing, session_response::Message as Incoming,
 };
+use obsr_proto::{RESOURCE_PROTOCOL_REVISION, capability::CapabilityToken};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::mpsc;
 use tokio::time::{self, Instant, MissedTickBehavior};
@@ -28,6 +28,7 @@ use tokio_stream::{StreamExt, wrappers::ReceiverStream};
 use tonic::Streaming;
 
 use crate::gateway::Gateway;
+use crate::resources::{self, Resources};
 use crate::{Runtime, slot};
 
 const RETRY_MIN: Duration = Duration::from_millis(250);
@@ -69,8 +70,14 @@ pub(crate) async fn run(runtime: Arc<Runtime>, hello: Hello) -> Result<()> {
                     ..
                 } = connection;
                 drop(outbox);
+                let mut released = false;
                 while let Ok(report) = reports.try_recv() {
-                    supervisor.slots.reported(report);
+                    released |= supervisor.slots.reported(report);
+                }
+                if released {
+                    supervisor
+                        .slots
+                        .update_metrics(&supervisor.runtime.resources);
                 }
                 supervisor.disconnected();
                 match result {
@@ -116,6 +123,18 @@ fn jitter(delay: Duration) -> Duration {
 
 type Outbox = mpsc::Sender<Frame>;
 
+#[derive(Clone, Copy)]
+struct SessionSink<'a> {
+    outbox: &'a Outbox,
+    revision: u32,
+}
+
+impl SessionSink<'_> {
+    fn sends_resources(self) -> bool {
+        self.revision >= RESOURCE_PROTOCOL_REVISION
+    }
+}
+
 struct Frame {
     body: SessionRequest,
     receipt: Option<(u64, u32)>,
@@ -144,6 +163,7 @@ struct Connection {
     stream: Streaming<SessionResponse>,
     heartbeat: Duration,
     token_expires: Instant,
+    revision: u32,
 }
 
 async fn open(gateway: &Gateway, hello: Hello) -> Result<Connection, HandshakeError> {
@@ -189,6 +209,7 @@ async fn open(gateway: &Gateway, hello: Hello) -> Result<Connection, HandshakeEr
                     stream,
                     heartbeat: Duration::from_secs(u64::from(heartbeat_interval)),
                     token_expires,
+                    revision: protocol_revision,
                 });
             }
             Incoming::UpgradeRequired(required) => {
@@ -249,9 +270,11 @@ struct Supervisor {
 impl Supervisor {
     fn new(runtime: Arc<Runtime>, slots: u32) -> Self {
         let (events_tx, events) = mpsc::unbounded_channel();
+        let slots = Slots::new(slots);
+        slots.update_metrics(&runtime.resources);
         Self {
             runtime,
-            slots: Slots::new(slots),
+            slots,
             events_tx,
             events,
             mode: Mode::Accepting,
@@ -301,7 +324,12 @@ impl Supervisor {
             reports,
             heartbeat,
             token_expires,
+            revision,
         } = connection;
+        let sink = SessionSink {
+            outbox,
+            revision: *revision,
+        };
         let (heartbeat, token_expires) = (*heartbeat, *token_expires);
         let now = Instant::now();
         if now >= token_expires {
@@ -311,13 +339,14 @@ impl Supervisor {
         let mut ticks = time::interval_at(now + heartbeat, heartbeat);
         ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
         if self.mode == Mode::Accepting {
-            self.slots.advertise(outbox, self.mode)?;
+            self.slots
+                .advertise(sink, &self.runtime.resources, self.mode)?;
             self.runtime.ready.send_replace(true);
         }
         loop {
             self.advance_shutdown();
             self.slots.expire(resume_deadline, Instant::now());
-            self.slots.report(outbox)?;
+            self.slots.report(sink.outbox)?;
             if self.exit() {
                 return Ok(());
             }
@@ -336,34 +365,41 @@ impl Supervisor {
                 _ = terminate.recv() => self.terminate(),
                 Some(report) = reports.recv() => {
                     if self.slots.reported(report) {
-                        self.slots.advertise(outbox, self.mode)?;
+                        self.slots.update_metrics(&self.runtime.resources);
+                        self.slots.advertise(sink, &self.runtime.resources, self.mode)?;
                     }
                 }
                 Some(event) = self.events.recv() => self.event(event),
-                _ = ticks.tick() => send(outbox, Outgoing::Heartbeat(self.slots.heartbeat()))?,
+                _ = ticks.tick() => send(sink.outbox, Outgoing::Heartbeat(self.slots.heartbeat()))?,
                 message = receive_message(stream) => {
                     let message = message?.context("worker session stream ended")?;
-                    self.control(outbox, message)?;
+                    self.control(sink, message)?;
                 }
             }
         }
     }
 
-    fn control(&mut self, outbox: &Outbox, message: Incoming) -> Result<()> {
+    fn control(&mut self, sink: SessionSink<'_>, message: Incoming) -> Result<()> {
         match message {
             Incoming::AssignJob(assign) => {
-                self.slots
-                    .assign(outbox, self.mode, assign, |index, assign, token| {
+                self.slots.assign(
+                    sink,
+                    &self.runtime.resources,
+                    self.mode,
+                    assign,
+                    |index, assign, token| {
                         slot::spawn(
                             self.runtime.clone(),
                             index,
                             assign,
                             token,
+                            sink.revision,
                             self.events_tx.clone(),
                         )
-                    })?;
+                    },
+                )?;
             }
-            Incoming::LeaseRenewed(renewed) => self.slots.renew(renewed),
+            Incoming::LeaseRenewed(renewed) => self.slots.renew(renewed, sink.revision),
             Incoming::CancelJob(cancel) => self.slots.cancel(cancel),
             Incoming::Sysrq(sysrq) => {
                 if let Some(assignment) = self.slots.find(sysrq.job_id, sysrq.attempt)
@@ -509,6 +545,14 @@ impl Slots {
         self.entries.iter().filter(|slot| slot.is_none()).count() as u32
     }
 
+    fn remaining(&self, resources: &Resources) -> ResourceVector {
+        resources.remaining(self.entries.iter().flatten().map(|slot| slot.charge))
+    }
+
+    fn update_metrics(&self, resources: &Resources) {
+        resources.metrics(self.remaining(resources));
+    }
+
     fn find(&mut self, job_id: u64, attempt: u32) -> Option<&mut Assignment> {
         self.entries
             .iter_mut()
@@ -518,12 +562,13 @@ impl Slots {
 
     fn assign(
         &mut self,
-        outbox: &Outbox,
+        sink: SessionSink<'_>,
+        resources: &Resources,
         mode: Mode,
         mut assign: AssignJob,
         spawn: impl FnOnce(u32, AssignJob, CapabilityToken) -> slot::Handle,
     ) -> Result<()> {
-        let grant = Grant {
+        let lease = Grant {
             id: assign.lease_id,
             expires_at: assign.lease_expires_at,
             token: mem::take(&mut assign.capability_token),
@@ -531,62 +576,116 @@ impl Slots {
         if let Some(assignment) = self.find(assign.job_id, assign.attempt) {
             // A duplicate is not a second assignment, even while draining.
             // Only a newer generation can confirm resume via AssignJob.
-            if grant.id > assignment.generation {
-                assignment.renew(grant);
+            if lease.id > assignment.generation {
+                assignment.renew(lease, sink.revision);
             }
             return Ok(());
         }
 
-        let idle = self
-            .entries
-            .iter_mut()
-            .enumerate()
-            .find(|(_, slot)| slot.is_none());
-        if mode == Mode::Accepting
-            && assign.job_id != 0
-            && assign.attempt != 0
-            && let Some((index, entry)) = idle
-            && let Some((expiry, token)) = grant.validate()
+        let idle = self.entries.iter().position(Option::is_none);
+        if mode != Mode::Accepting
+            || assign.job_id == 0
+            || assign.attempt == 0
+            || (!sink.sends_resources() && idle.is_none())
         {
-            let index = index as u32;
-            let started = JobStarted {
+            return self.refuse(sink, resources, mode, &assign);
+        }
+        let Some((expiry, token)) = lease.validate() else {
+            return self.refuse(sink, resources, mode, &assign);
+        };
+        if !sink.sends_resources() {
+            assign.grant = None;
+        }
+        let charge = match assign
+            .grant
+            .as_ref()
+            .map(|grant| resources.charge(grant))
+            .transpose()
+        {
+            Ok(charge) => charge,
+            Err(reason) => return self.reject(sink, resources, &assign, reason),
+        };
+        let Some(index) = idle.filter(|_| {
+            charge.is_none_or(|charge| resources::fits(charge, self.remaining(resources)))
+        }) else {
+            return self.reject(
+                sink,
+                resources,
+                &assign,
+                RejectReason::InsufficientResources,
+            );
+        };
+        let started = JobStarted {
+            job_id: assign.job_id,
+            attempt: assign.attempt,
+            slot: index as u32,
+        };
+        send(sink.outbox, Outgoing::JobStarted(started))?;
+        self.entries[index] = Some(Assignment {
+            job_id: assign.job_id,
+            attempt: assign.attempt,
+            generation: assign.lease_id,
+            lease: Lease::Held(expiry),
+            charge: charge.unwrap_or_else(|| resources.static_charge()),
+            work: Work::Running(spawn(index as u32, assign, token)),
+        });
+        self.update_metrics(resources);
+        Ok(())
+    }
+
+    fn refuse(
+        &self,
+        sink: SessionSink<'_>,
+        resources: &Resources,
+        mode: Mode,
+        assign: &AssignJob,
+    ) -> Result<()> {
+        // W6: a refused assignment never reaches a slot or sends JobStarted.
+        send(
+            sink.outbox,
+            Outgoing::JobFinished(JobFinished {
                 job_id: assign.job_id,
                 attempt: assign.attempt,
-                slot: index,
-            };
-            send(outbox, Outgoing::JobStarted(started))?;
-            *entry = Some(Assignment {
-                job_id: assign.job_id,
-                attempt: assign.attempt,
-                generation: assign.lease_id,
-                lease: Lease::Held(expiry),
-                work: Work::Running(spawn(index, assign, token)),
-            });
-        } else {
-            // W6: a refused assignment never reaches a slot or sends JobStarted.
-            send(
-                outbox,
-                Outgoing::JobFinished(JobFinished {
-                    job_id: assign.job_id,
-                    attempt: assign.attempt,
-                    outcome: JobOutcome::Badhost.into(),
-                    committed: false,
-                }),
-            )?;
-            if mode == Mode::Accepting && self.free() != 0 {
-                self.advertise(outbox, mode)?;
-            }
+                outcome: JobOutcome::Badhost.into(),
+                committed: false,
+            }),
+        )?;
+        if mode == Mode::Accepting && self.free() != 0 {
+            self.advertise(sink, resources, mode)?;
         }
         Ok(())
     }
 
-    fn advertise(&self, outbox: &Outbox, mode: Mode) -> Result<()> {
+    fn reject(
+        &self,
+        sink: SessionSink<'_>,
+        resources: &Resources,
+        assign: &AssignJob,
+        reason: RejectReason,
+    ) -> Result<()> {
+        metrics::counter!("obsr_worker_resource_rejections_total", "reason" => reason.as_str_name())
+            .increment(1);
+        send(
+            sink.outbox,
+            Outgoing::RejectJob(RejectJob {
+                job_id: assign.job_id,
+                attempt: assign.attempt,
+                lease_id: assign.lease_id,
+                reason: reason.into(),
+            }),
+        )?;
+        self.advertise(sink, resources, Mode::Accepting)
+    }
+
+    fn advertise(&self, sink: SessionSink<'_>, resources: &Resources, mode: Mode) -> Result<()> {
         if mode == Mode::Accepting {
             send(
-                outbox,
+                sink.outbox,
                 Outgoing::Ready(Ready {
                     free_slots: self.free(),
-                    free: None,
+                    free: sink
+                        .sends_resources()
+                        .then(|| resources.advertised(self.remaining(resources))),
                 }),
             )?;
         }
@@ -642,15 +741,18 @@ impl Slots {
         }
     }
 
-    fn renew(&mut self, renewed: LeaseRenewed) {
+    fn renew(&mut self, renewed: LeaseRenewed, revision: u32) {
         // W10: v1 doesn't yet carry cancellation in LeaseRenewed. Any cancel
         // supplied alongside a renewal follows the same `cancel` path.
         if let Some(assignment) = self.find(renewed.job_id, renewed.attempt) {
-            assignment.renew(Grant {
-                id: renewed.lease_id,
-                expires_at: renewed.lease_expires_at,
-                token: renewed.capability_token,
-            });
+            assignment.renew(
+                Grant {
+                    id: renewed.lease_id,
+                    expires_at: renewed.lease_expires_at,
+                    token: renewed.capability_token,
+                },
+                revision,
+            );
         }
     }
 
@@ -741,6 +843,7 @@ struct Assignment {
     attempt: u32,
     generation: u64,
     lease: Lease,
+    charge: ResourceVector,
     work: Work,
 }
 
@@ -794,7 +897,7 @@ impl Assignment {
         }
     }
 
-    fn renew(&mut self, grant: Grant) {
+    fn renew(&mut self, grant: Grant, revision: u32) {
         let id = grant.id;
         match &self.lease {
             Lease::Rejected => return,
@@ -817,11 +920,7 @@ impl Assignment {
             return;
         };
         if let Work::Running(handle) = &self.work {
-            if id > self.generation {
-                handle.lease.send_replace(None);
-            }
-            handle.cap.send_replace(token);
-            handle.lease.send_replace(Some(id));
+            handle.resume(slot::LeaseConnection { id, revision }, token);
         }
         self.generation = id;
         self.lease = Lease::Held(expiry);
@@ -845,6 +944,7 @@ impl Assignment {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use obsr_proto::worker::v1::ResourceGrant;
     use tokio::sync::watch;
 
     const JOB: u64 = 27;
@@ -854,13 +954,16 @@ mod tests {
     const RENEWED: &str = "obsrcap.fixture.renewed";
 
     struct Observe {
-        lease: watch::Receiver<Option<u64>>,
+        lease: watch::Receiver<Option<slot::LeaseConnection>>,
         cap: watch::Receiver<CapabilityToken>,
         cancel: watch::Receiver<CancelMode>,
     }
 
     fn fixture() -> Result<(Slots, Observe)> {
-        let (lease_tx, lease) = watch::channel(Some(GENERATION));
+        let (lease_tx, lease) = watch::channel(Some(slot::LeaseConnection {
+            id: GENERATION,
+            revision: 1,
+        }));
         let (cap_tx, cap) = watch::channel(CapabilityToken::try_from(TOKEN.to_owned())?);
         let (cancel_tx, cancel) = watch::channel(CancelMode::Unspecified);
         let (sysrq, _) = mpsc::channel(1);
@@ -873,6 +976,7 @@ mod tests {
             attempt: ATTEMPT,
             generation: GENERATION,
             lease: Lease::Held(expiry),
+            charge: vector(1),
             work: Work::Running(slot::Handle {
                 lease: lease_tx,
                 cap: cap_tx,
@@ -881,6 +985,25 @@ mod tests {
             }),
         });
         Ok((slots, Observe { lease, cap, cancel }))
+    }
+
+    fn vector(cpus: u64) -> ResourceVector {
+        ResourceVector {
+            cpu_millis: cpus * 1_000,
+            memory_bytes: cpus * resources::MIB,
+            disk_bytes: cpus * resources::MIB,
+        }
+    }
+
+    fn resource_fixture() -> Resources {
+        Resources::fixture(vector(2), vector(1))
+    }
+
+    fn legacy(outbox: &Outbox) -> SessionSink<'_> {
+        SessionSink {
+            outbox,
+            revision: 1,
+        }
     }
 
     fn grant(id: u64, token: &str) -> Grant {
@@ -973,7 +1096,7 @@ mod tests {
         );
         assert_eq!(slots.free(), 0);
 
-        slots.renew(renewed(GENERATION + 1, RENEWED));
+        slots.renew(renewed(GENERATION + 1, RENEWED), 1);
         slots.report(&send)?;
         let frame = receive.try_recv()?;
         assert_eq!(frame.body, request(Outgoing::JobFinished(finished(true))));
@@ -987,16 +1110,22 @@ mod tests {
     fn w2_stale_renewal_cannot_resume_but_same_generation_can_rotate_live_capability() -> Result<()>
     {
         let (mut slots, observed) = fixture()?;
-        slots.renew(renewed(GENERATION, RENEWED));
+        slots.renew(renewed(GENERATION, RENEWED), 1);
         assert_eq!(observed.cap.borrow().as_str(), RENEWED);
 
         slots.disconnected();
-        slots.renew(renewed(GENERATION, TOKEN));
+        slots.renew(renewed(GENERATION, TOKEN), RESOURCE_PROTOCOL_REVISION);
         assert_eq!(*observed.lease.borrow(), None);
         assert_eq!(observed.cap.borrow().as_str(), RENEWED);
 
-        slots.renew(renewed(GENERATION + 1, TOKEN));
-        assert_eq!(*observed.lease.borrow(), Some(GENERATION + 1));
+        slots.renew(renewed(GENERATION + 1, TOKEN), RESOURCE_PROTOCOL_REVISION);
+        assert_eq!(
+            *observed.lease.borrow(),
+            Some(slot::LeaseConnection {
+                id: GENERATION + 1,
+                revision: RESOURCE_PROTOCOL_REVISION,
+            })
+        );
         assert_eq!(observed.cap.borrow().as_str(), TOKEN);
         Ok(())
     }
@@ -1011,7 +1140,7 @@ mod tests {
         slots.expire(deadline, now);
         assert_eq!(*observed.cancel.borrow(), CancelMode::Unspecified);
         slots.expire(deadline, deadline);
-        slots.renew(renewed(GENERATION + 1, RENEWED));
+        slots.renew(renewed(GENERATION + 1, RENEWED), 1);
 
         assert_eq!(*observed.cancel.borrow(), CancelMode::Discard);
         assert_eq!(*observed.lease.borrow(), None);
@@ -1023,24 +1152,40 @@ mod tests {
     fn w2_only_a_newer_assignment_can_resume_an_existing_slot_while_draining() -> Result<()> {
         let (mut slots, observed) = fixture()?;
         let (send, mut receive) = mpsc::channel(1);
+        let resources = resource_fixture();
+        let sink = SessionSink {
+            outbox: &send,
+            revision: RESOURCE_PROTOCOL_REVISION,
+        };
+        let mut duplicate = assign(JOB, GENERATION + 1, RENEWED);
+        duplicate.grant = Some(ResourceGrant::default());
         slots.disconnected();
 
         slots.assign(
-            &send,
+            sink,
+            &resources,
             Mode::Draining,
             assign(JOB, GENERATION, RENEWED),
             unexpected_start,
         )?;
         assert_eq!(*observed.lease.borrow(), None);
         slots.assign(
-            &send,
+            sink,
+            &resources,
             Mode::Draining,
-            assign(JOB, GENERATION + 1, RENEWED),
+            duplicate,
             unexpected_start,
         )?;
 
-        assert_eq!(*observed.lease.borrow(), Some(GENERATION + 1));
+        assert_eq!(
+            *observed.lease.borrow(),
+            Some(slot::LeaseConnection {
+                id: GENERATION + 1,
+                revision: RESOURCE_PROTOCOL_REVISION,
+            })
+        );
         assert_eq!(observed.cap.borrow().as_str(), RENEWED);
+        assert_eq!(slots.remaining(&resources), vector(1));
         assert!(
             receive.try_recv().is_err(),
             "resume must not report a second JobStarted"
@@ -1062,7 +1207,7 @@ mod tests {
 
         slots.cancel(cancel(ATTEMPT, CancelMode::Discard));
         slots.cancel(cancel(ATTEMPT, CancelMode::Kill));
-        slots.renew(renewed(GENERATION + 1, RENEWED));
+        slots.renew(renewed(GENERATION + 1, RENEWED), 1);
         assert_eq!(*observed.cancel.borrow(), CancelMode::Discard);
         assert_eq!(*observed.lease.borrow(), None);
 
@@ -1080,6 +1225,7 @@ mod tests {
     fn w6_refuses_excess_draining_and_malformed_assignments_without_starting() -> Result<()> {
         let (occupied, _) = fixture()?;
         let known_job = JOB + 1;
+        let resources = resource_fixture();
         for (mut slots, mode, token, expected_ready) in [
             (occupied, Mode::Accepting, TOKEN, false),
             (Slots::new(1), Mode::Draining, TOKEN, false),
@@ -1087,7 +1233,8 @@ mod tests {
         ] {
             let (send, mut receive) = mpsc::channel(2);
             slots.assign(
-                &send,
+                legacy(&send),
+                &resources,
                 mode,
                 assign(known_job, GENERATION + 1, token),
                 unexpected_start,
@@ -1118,17 +1265,140 @@ mod tests {
     }
 
     #[test]
+    fn rev2_rejects_before_start_with_lease_checks_first_and_retains_only_admitted_jobs()
+    -> Result<()> {
+        let (mut slots, _) = fixture()?;
+        let resources = resource_fixture();
+        let (send, mut receive) = mpsc::channel(2);
+        let sink = SessionSink {
+            outbox: &send,
+            revision: RESOURCE_PROTOCOL_REVISION,
+        };
+        let job = JOB + 1;
+        let lease = GENERATION + 1;
+        for (charge, token, mode, reason) in [
+            (
+                None,
+                TOKEN,
+                Mode::Accepting,
+                Some(RejectReason::InvalidGrant),
+            ),
+            (
+                Some(vector(3)),
+                TOKEN,
+                Mode::Accepting,
+                Some(RejectReason::ExceedsCapacity),
+            ),
+            (
+                Some(vector(1)),
+                TOKEN,
+                Mode::Accepting,
+                Some(RejectReason::InsufficientResources),
+            ),
+            (None, "", Mode::Accepting, None),
+            (None, TOKEN, Mode::Draining, None),
+        ] {
+            let mut new = assign(job, lease, token);
+            new.grant = Some(ResourceGrant {
+                charged: charge,
+                jobs: 1,
+                cpu_limit_millis: 1_000,
+            });
+            slots.assign(sink, &resources, mode, new, unexpected_start)?;
+            let expected = match reason {
+                Some(reason) => Outgoing::RejectJob(RejectJob {
+                    job_id: job,
+                    attempt: ATTEMPT,
+                    lease_id: lease,
+                    reason: reason.into(),
+                }),
+                None => Outgoing::JobFinished(JobFinished {
+                    job_id: job,
+                    ..finished(false)
+                }),
+            };
+            assert_eq!(receive.try_recv()?.body, request(expected));
+            if reason.is_some() {
+                assert_eq!(
+                    receive.try_recv()?.body,
+                    request(Outgoing::Ready(Ready {
+                        free_slots: 0,
+                        free: Some(vector(1)),
+                    }))
+                );
+            }
+            assert!(receive.try_recv().is_err());
+            assert_eq!(
+                slots.resume(),
+                [ResumeJob {
+                    job_id: JOB,
+                    attempt: ATTEMPT,
+                    lease_id: GENERATION,
+                }]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_assignment_ignores_grant_and_retains_static_charge_until_transport_receipt()
+    -> Result<()> {
+        let (mut slots, _) = fixture()?;
+        let mut new = assign(JOB, GENERATION, TOKEN);
+        new.grant = Some(ResourceGrant::default());
+        let resources = resource_fixture();
+        let (send, mut receive) = mpsc::channel(2);
+        let Work::Running(handle) = slots.entries[0]
+            .take()
+            .context("missing fixture slot")?
+            .work
+        else {
+            panic!("fixture job must be running");
+        };
+        slots.assign(
+            legacy(&send),
+            &resources,
+            Mode::Accepting,
+            new,
+            |_, request, _| {
+                assert!(request.grant.is_none());
+                handle
+            },
+        )?;
+        assert_eq!(
+            receive.try_recv()?.body,
+            request(Outgoing::JobStarted(JobStarted {
+                job_id: JOB,
+                attempt: ATTEMPT,
+                slot: 0
+            }))
+        );
+        slots.finished(0, finished(false));
+        slots.report(&send)?;
+        assert_eq!(slots.remaining(&resources), vector(1));
+        let receipt = receive
+            .try_recv()?
+            .receipt
+            .context("completion frame lacks receipt")?;
+        assert!(slots.reported(receipt));
+        assert!(!slots.reported(receipt));
+        assert_eq!(slots.remaining(&resources), vector(2));
+        Ok(())
+    }
+
+    #[test]
     fn w9_drain_still_reports_completion_but_never_readvertises_the_slot() -> Result<()> {
         let (mut slots, observed) = fixture()?;
         let (send, mut receive) = mpsc::channel(2);
-        slots.advertise(&send, Mode::Draining)?;
+        let resources = resource_fixture();
+        slots.advertise(legacy(&send), &resources, Mode::Draining)?;
         slots.finished(0, finished(true));
         slots.report(&send)?;
 
         let frame = receive.try_recv()?;
         assert_eq!(frame.body, request(Outgoing::JobFinished(finished(true))));
         assert!(slots.reported(frame.receipt.context("completion frame lacks receipt")?));
-        slots.advertise(&send, Mode::Draining)?;
+        slots.advertise(legacy(&send), &resources, Mode::Draining)?;
         assert!(receive.try_recv().is_err());
         assert_eq!(*observed.cancel.borrow(), CancelMode::Unspecified);
         Ok(())
@@ -1144,7 +1414,7 @@ mod tests {
 
         slots.disconnected();
         assert_eq!(slots.resume()[0].lease_id, GENERATION);
-        slots.renew(renewed(GENERATION + 1, RENEWED));
+        slots.renew(renewed(GENERATION + 1, RENEWED), 1);
         let (send, mut receive) = mpsc::channel(1);
         slots.report(&send)?;
         assert_eq!(

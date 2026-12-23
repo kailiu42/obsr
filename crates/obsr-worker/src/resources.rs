@@ -1,0 +1,379 @@
+//! Host capacity and resource accounting for worker slot assignments.
+
+use std::{fs, io, os::unix::fs::MetadataExt, path::Path, thread};
+
+use anyhow::{Context, Result, anyhow, ensure};
+use obsr_proto::worker::v1::{RejectReason, ResourceGrant, ResourceVector};
+use rustix::fs::statvfs;
+
+use crate::{cgroup, config::WorkerConfig, executor::VmType, hostinfo};
+
+pub(crate) const MIB: u64 = 1024 * 1024;
+const SUPERVISOR_MEMORY: u64 = 1024 * MIB;
+
+pub(crate) struct Resources {
+    capacity: ResourceVector,
+    overhead: ResourceVector,
+    static_charge: ResourceVector,
+    vm: VmType,
+    delegated: bool,
+}
+
+impl Resources {
+    pub(crate) fn discover(
+        config: &WorkerConfig,
+        cache_growth: u64,
+        delegated: bool,
+    ) -> Result<Self> {
+        let build = &config.build;
+        let (memory, _) = hostinfo::physical_memory()?;
+        let limits = match cgroup::current_path() {
+            Ok(path) => cgroup_limits(&path)?,
+            Err(_) if !delegated => Limits::default(),
+            Err(error) => return Err(error).context("reading worker cgroup capacity"),
+        };
+        let cpu_millis = (thread::available_parallelism()?.get() as u64)
+            .saturating_mul(1000)
+            .min(limits.cpu_millis);
+        let memory_budget = memory.min(limits.memory_bytes);
+        let default_memory = memory
+            .saturating_sub(SUPERVISOR_MEMORY.max(memory / 20))
+            .min(limits.memory_bytes.saturating_sub(SUPERVISOR_MEMORY));
+        let disk = statvfs(&build.root_dir).context("reading available build disk space")?;
+        let available = disk.f_bavail.saturating_mul(disk.f_frsize);
+        let cache_growth =
+            if fs::metadata(&build.root_dir)?.dev() == fs::metadata(&config.cache.dir)?.dev() {
+                cache_growth
+            } else {
+                0
+            };
+        let disk_budget = available.saturating_sub(cache_growth);
+        let explicit = config.capacity.as_ref();
+        let capacity = ResourceVector {
+            cpu_millis: configured(
+                "cpu_millis",
+                explicit.and_then(|cfg| cfg.cpu_millis),
+                1,
+                cpu_millis,
+                cpu_millis,
+            )?,
+            memory_bytes: configured(
+                "memory",
+                explicit.and_then(|cfg| cfg.memory),
+                MIB,
+                memory_budget,
+                default_memory,
+            )?,
+            disk_bytes: configured(
+                "disk",
+                explicit.and_then(|cfg| cfg.disk),
+                MIB,
+                disk_budget,
+                disk_budget.saturating_sub(available / 20),
+            )?,
+        };
+        let mut static_charge = ResourceVector {
+            cpu_millis: u64::from(config.worker.jobs.max(config.worker.threads)) * 1000,
+            // Podman has no enforceable legacy memory or disk limit. Don't offer
+            // that capacity to new grants while an unbounded build is present.
+            memory_bytes: capacity.memory_bytes,
+            disk_bytes: capacity.disk_bytes,
+        };
+        let mut overhead = ResourceVector::default();
+        if build.vm_type == VmType::Kvm {
+            overhead.memory_bytes = u64::from(build.vm.overhead) * MIB;
+            overhead.disk_bytes = 2 * u64::from(build.vm.swap) * MIB;
+            static_charge.memory_bytes = u64::from(build.vm.memory) * MIB + overhead.memory_bytes;
+            static_charge.disk_bytes = u64::from(build.vm.disk) * MIB + overhead.disk_bytes;
+        }
+        let slots = u128::from(config.worker.slots);
+        if slots * u128::from(static_charge.cpu_millis) > u128::from(capacity.cpu_millis)
+            || slots * u128::from(static_charge.memory_bytes) > u128::from(capacity.memory_bytes)
+            || slots * u128::from(static_charge.disk_bytes) > u128::from(capacity.disk_bytes)
+        {
+            tracing::warn!(
+                slots,
+                ?capacity,
+                ?static_charge,
+                "configured slots at static sizing exceed the resource budget; grants may reduce usable concurrency"
+            );
+        }
+        Ok(Self {
+            capacity,
+            overhead,
+            static_charge,
+            vm: build.vm_type,
+            delegated,
+        })
+    }
+
+    pub(crate) fn static_charge(&self) -> ResourceVector {
+        self.static_charge
+    }
+
+    pub(crate) fn charge(&self, grant: &ResourceGrant) -> Result<ResourceVector, RejectReason> {
+        let Some(mut charge) = grant.charged else {
+            return Err(RejectReason::InvalidGrant);
+        };
+        let minimum_bytes = if self.vm == VmType::Kvm { MIB } else { 1 };
+        if grant.jobs == 0
+            || grant.cpu_limit_millis == 0
+            || grant.cpu_limit_millis > u64::MAX / 1000
+            || charge.cpu_millis == 0
+            || charge.memory_bytes < minimum_bytes
+            || charge.disk_bytes < minimum_bytes
+        {
+            return Err(RejectReason::InvalidGrant);
+        }
+        if self.vm == VmType::Kvm
+            && !self.delegated
+            && grant.cpu_limit_millis < u64::from(grant.jobs) * 1000
+        {
+            // Without CPU delegation --jobs is the only enforceable CPU cap.
+            return Err(RejectReason::ExceedsCapacity);
+        }
+        if !fits(charge, self.advertised(self.capacity)) {
+            return Err(RejectReason::ExceedsCapacity);
+        }
+        charge.memory_bytes += self.overhead.memory_bytes;
+        charge.disk_bytes += self.overhead.disk_bytes;
+        Ok(charge)
+    }
+
+    pub(crate) fn remaining(
+        &self,
+        used: impl IntoIterator<Item = ResourceVector>,
+    ) -> ResourceVector {
+        used.into_iter().fold(self.capacity, subtract)
+    }
+
+    pub(crate) fn advertised(&self, remaining: ResourceVector) -> ResourceVector {
+        // Wire quantities are the largest grant we can still accept, excluding
+        // the overhead that would be added when accepting that next grant.
+        subtract(remaining, self.overhead)
+    }
+
+    pub(crate) fn metrics(&self, available: ResourceVector) {
+        let used = subtract(self.capacity, available);
+        for (dimension, capacity, occupied) in [
+            ("cpu_millis", self.capacity.cpu_millis, used.cpu_millis),
+            (
+                "memory_bytes",
+                self.capacity.memory_bytes,
+                used.memory_bytes,
+            ),
+            ("disk_bytes", self.capacity.disk_bytes, used.disk_bytes),
+        ] {
+            metrics::gauge!("obsr_worker_resource_capacity", "dimension" => dimension)
+                .set(capacity as f64);
+            metrics::gauge!("obsr_worker_resource_occupied", "dimension" => dimension)
+                .set(occupied as f64);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture(capacity: ResourceVector, static_charge: ResourceVector) -> Self {
+        Self {
+            capacity,
+            overhead: ResourceVector::default(),
+            static_charge,
+            vm: VmType::Podman,
+            delegated: true,
+        }
+    }
+}
+
+pub(crate) const fn fits(charge: ResourceVector, available: ResourceVector) -> bool {
+    charge.cpu_millis <= available.cpu_millis
+        && charge.memory_bytes <= available.memory_bytes
+        && charge.disk_bytes <= available.disk_bytes
+}
+
+fn subtract(start: ResourceVector, used: ResourceVector) -> ResourceVector {
+    ResourceVector {
+        cpu_millis: start.cpu_millis.saturating_sub(used.cpu_millis),
+        memory_bytes: start.memory_bytes.saturating_sub(used.memory_bytes),
+        disk_bytes: start.disk_bytes.saturating_sub(used.disk_bytes),
+    }
+}
+
+fn configured(name: &str, value: Option<u64>, unit: u64, limit: u64, default: u64) -> Result<u64> {
+    let Some(value) = value else {
+        return Ok(default);
+    };
+    ensure!(
+        value <= limit / unit,
+        "capacity.{name}={value} exceeds available capacity ({})",
+        limit / unit,
+    );
+    Ok(value * unit)
+}
+
+struct Limits {
+    cpu_millis: u64,
+    memory_bytes: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            cpu_millis: u64::MAX,
+            memory_bytes: u64::MAX,
+        }
+    }
+}
+
+fn cgroup_limits(worker: &Path) -> Result<Limits> {
+    let mut limits = Limits::default();
+    for group in worker
+        .ancestors()
+        .take_while(|dir| dir.starts_with("/sys/fs/cgroup"))
+    {
+        if let Some(value) = controller(&group.join("cpu.max"))? {
+            limits.cpu_millis = limits.cpu_millis.min(cpu_limit(&value)?);
+        }
+        if let Some(value) = controller(&group.join("memory.max"))?
+            && value.trim() != "max"
+        {
+            limits.memory_bytes = limits
+                .memory_bytes
+                .min(value.trim().parse().context("invalid cgroup memory.max")?);
+        }
+    }
+    Ok(limits)
+}
+
+fn controller(path: &Path) -> Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+fn cpu_limit(value: &str) -> Result<u64> {
+    let mut words = value.split_ascii_whitespace();
+    match (words.next(), words.next()) {
+        (Some("max"), Some(_)) => Ok(u64::MAX),
+        (Some(quota), Some(period)) => {
+            let quota = quota
+                .parse::<u64>()
+                .context("invalid cgroup cpu.max quota")?;
+            let period = period
+                .parse::<u64>()
+                .context("invalid cgroup cpu.max period")?;
+            ensure!(period > 0, "cgroup cpu.max period must be positive");
+            Ok(u64::try_from(u128::from(quota) * 1000 / u128::from(period)).unwrap_or(u64::MAX))
+        }
+        _ => Err(anyhow!("invalid cgroup cpu.max")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn vector(cpu_millis: u64, memory_bytes: u64, disk_bytes: u64) -> ResourceVector {
+        ResourceVector {
+            cpu_millis,
+            memory_bytes,
+            disk_bytes,
+        }
+    }
+
+    #[test]
+    fn kvm_accounts_for_guest_memory_overhead_and_both_swap_copies() {
+        let capacity = vector(8000, 2048 * MIB, 4096 * MIB);
+        let overhead = vector(0, 512 * MIB, 2048 * MIB);
+        let resources = Resources {
+            overhead,
+            vm: VmType::Kvm,
+            ..Resources::fixture(capacity, ResourceVector::default())
+        };
+        let advertised = resources.advertised(capacity);
+        assert_eq!(advertised, vector(8000, 1536 * MIB, 2048 * MIB));
+        let mut grant = ResourceGrant {
+            charged: Some(advertised),
+            jobs: 8,
+            cpu_limit_millis: 8000,
+        };
+        assert_eq!(resources.charge(&grant), Ok(capacity));
+        grant.charged = Some(vector(1, u64::MAX, 2048 * MIB));
+        assert_eq!(resources.charge(&grant), Err(RejectReason::ExceedsCapacity));
+        grant.charged = Some(vector(1, MIB, MIB - 1));
+        assert_eq!(resources.charge(&grant), Err(RejectReason::InvalidGrant));
+    }
+
+    #[test]
+    fn kvm_without_delegation_does_not_admit_unenforceable_cpu_cap() {
+        let resources = Resources {
+            delegated: false,
+            vm: VmType::Kvm,
+            ..Resources::fixture(vector(2000, 2 * MIB, 2 * MIB), ResourceVector::default())
+        };
+        let mut grant = ResourceGrant {
+            charged: Some(vector(1000, MIB, MIB)),
+            jobs: 2,
+            cpu_limit_millis: 1500,
+        };
+        assert_eq!(resources.charge(&grant), Err(RejectReason::ExceedsCapacity));
+        grant.cpu_limit_millis = 2000;
+        assert_eq!(resources.charge(&grant), Ok(vector(1000, MIB, MIB)));
+    }
+
+    #[test]
+    fn fractional_cpu_limits_and_explicit_capacity_bound() {
+        let quota = cpu_limit("55000 100000\n").unwrap();
+        assert_eq!(quota, 550);
+        assert_eq!(cpu_limit("max 100000\n").unwrap(), u64::MAX);
+        assert!(configured("cpu_millis", Some(551), 1, quota, quota).is_err());
+        assert_eq!(
+            configured("cpu_millis", Some(550), 1, quota, quota).unwrap(),
+            550
+        );
+        assert!(configured("memory", Some(u64::MAX), MIB, u64::MAX, 0).is_err());
+    }
+
+    proptest! {
+        #[test]
+        fn resource_ledger_reduces_only_for_live_assignments(
+            events in prop::collection::vec((0u8..5, 0usize..8, any::<u64>(), 1u64..200, 1u64..200), 0..128)
+        ) {
+            let capacity = vector(200, 200, 200);
+            let resources = Resources::fixture(capacity, vector(200, 200, 200));
+            let mut live = [None; 8];
+            for (event, slot, cpu, memory, disk) in events {
+                match event {
+                    0 if live[slot].is_none() => {
+                        let grant = ResourceGrant {
+                            charged: Some(vector(cpu % 210, memory, disk)),
+                            jobs: 1,
+                            cpu_limit_millis: 1000,
+                        };
+                        let free = resources.remaining(live.iter().copied().flatten());
+                        if let Ok(charge) = resources.charge(&grant)
+                            && fits(charge, free)
+                        {
+                            live[slot] = Some(charge);
+                        }
+                    }
+                    1 => live[slot] = None, // Completion or cancellation acknowledged.
+                    4 => live.fill(None), // Process restart after cleanup.
+                    _ => {} // Disconnect, renewal or duplicate assignment retain the charge.
+                }
+                let mut occupied = vector(0, 0, 0);
+                for charge in live.iter().flatten() {
+                    occupied.cpu_millis += charge.cpu_millis;
+                    occupied.memory_bytes += charge.memory_bytes;
+                    occupied.disk_bytes += charge.disk_bytes;
+                }
+                prop_assert!(fits(occupied, capacity));
+                prop_assert_eq!(
+                    resources.remaining(live.iter().copied().flatten()),
+                    vector(200 - occupied.cpu_millis, 200 - occupied.memory_bytes, 200 - occupied.disk_bytes),
+                );
+            }
+        }
+    }
+}

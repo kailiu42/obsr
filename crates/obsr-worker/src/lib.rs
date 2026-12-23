@@ -7,19 +7,22 @@
 
 mod auth;
 mod cache;
+mod cgroup;
 mod config;
 mod executor;
 mod gateway;
 mod hostinfo;
 mod inputs;
 mod logs;
+mod resources;
 mod session;
 mod slot;
 mod upload;
 
-use std::{path::Path, sync::Arc};
+use std::{collections::BTreeSet, ffi::OsStr, path::Path, sync::Arc};
 
 use anyhow::{Result, ensure};
+use obsr_proto::{RESOURCE_PROTOCOL_REVISION, worker::v1::ExecutionClass};
 use obsr_storage_client::worker::WorkerDataPlane;
 use obsr_telemetry::{
     Health, LogFormat, LogOptions, admin_router, init_logging, install_metrics, serve_admin,
@@ -37,6 +40,8 @@ struct Runtime {
     gateway: gateway::Gateway,
     plane: WorkerDataPlane,
     cache: cache::BinaryCache,
+    resources: resources::Resources,
+    cgroups: Option<cgroup::Cgroups>,
     ready: watch::Sender<bool>,
 }
 
@@ -73,10 +78,29 @@ pub async fn run(path: &Path) -> Result<()> {
         // daemons pointing at the same build roots.
         let roots = std::fs::File::open(&config.build.root_dir)?;
         roots.try_lock()?;
-        let hello = hostinfo::hello(&config)?;
         let plane = config.plane()?;
         let gateway = gateway::Gateway::new(&config).await?;
-        for slot in 0..config.worker.slots {
+        let vm = config.build.vm_type;
+        let cgroups = match cgroup::Cgroups::setup(vm) {
+            Ok(cgroups) => Some(cgroups),
+            Err(error) => {
+                let error = error
+                    .context("build cgroup v2 delegation unavailable (systemd needs Delegate=yes)");
+                match vm {
+                    executor::VmType::Podman if config.capacity.is_some() => return Err(error),
+                    executor::VmType::Podman => tracing::warn!(
+                        error = %format_args!("{error:#}"),
+                        "Podman is using static sizing and worker protocol revision 1"
+                    ),
+                    executor::VmType::Kvm => tracing::warn!(
+                        error = %format_args!("{error:#}"),
+                        "KVM cgroup metrics and CPU caps below guest vCPU count are unavailable"
+                    ),
+                }
+                None
+            }
+        };
+        for slot in stale_slots(&config, cgroups.as_ref())? {
             let root = config.build.root_dir.join(slot.to_string());
             if root.try_exists()? {
                 ensure!(
@@ -85,8 +109,26 @@ pub async fn run(path: &Path) -> Result<()> {
                     "refusing cleanup of an unmanaged slot directory"
                 );
             }
-            executor::cleanup(&config, slot).await?;
+            executor::cleanup(&config, slot, cgroups.as_ref()).await?;
+            if let Some(groups) = &cgroups {
+                groups.cleanup(slot, config.build.kill_grace).await?;
+            }
             executor::clear_root(&root).await?;
+        }
+        let resources = resources::Resources::discover(
+            &config,
+            cache.remaining_growth().await,
+            cgroups.is_some(),
+        )?;
+        let mut hello = hostinfo::hello(&config)?;
+        if vm == executor::VmType::Kvm || cgroups.is_some() {
+            hello.protocol_revision = RESOURCE_PROTOCOL_REVISION;
+            hello.capacity = Some(resources.advertised(resources.remaining([])));
+            hello.execution_class = match vm {
+                executor::VmType::Kvm => ExecutionClass::Kvm,
+                executor::VmType::Podman => ExecutionClass::Container,
+            } as i32;
+            hello.capabilities.clone_from(&config.worker.capabilities);
         }
         session::run(
             Arc::new(Runtime {
@@ -94,6 +136,8 @@ pub async fn run(path: &Path) -> Result<()> {
                 gateway,
                 plane,
                 cache,
+                resources,
+                cgroups,
                 ready,
             }),
             hello,
@@ -113,4 +157,34 @@ pub async fn run(path: &Path) -> Result<()> {
         result = supervise => result,
         () = monitor => unreachable!(),
     }
+}
+
+fn stale_slots(config: &WorkerConfig, cgroups: Option<&cgroup::Cgroups>) -> Result<BTreeSet<u32>> {
+    let mut slots = BTreeSet::new();
+    if let Some(cgroups) = cgroups {
+        slots.extend(cgroups.slots()?);
+    }
+    for entry in std::fs::read_dir(&config.build.root_dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(slot) = name.to_str().and_then(|name| name.parse::<u32>().ok()) else {
+            continue;
+        };
+        if name != OsStr::new(&slot.to_string()) {
+            continue;
+        }
+        // Also recover an old managed root when the configured slot count was
+        // reduced. Don't inspect unrelated roots outside the configured range.
+        if slot < config.worker.slots
+            || (entry.file_type()?.is_dir()
+                && entry
+                    .path()
+                    .join(slot::OWNER)
+                    .symlink_metadata()
+                    .is_ok_and(|meta| meta.is_file()))
+        {
+            slots.insert(slot);
+        }
+    }
+    Ok(slots)
 }

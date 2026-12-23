@@ -8,7 +8,7 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use obsr_proto::{
     capability::CapabilityToken,
-    worker::v1::{AssignJob, CancelMode, JobFinished, JobOutcome},
+    worker::v1::{AssignJob, CancelMode, JobFinished, JobOutcome, ResourceGrant},
 };
 use tokio::{
     sync::{mpsc, watch},
@@ -26,8 +26,8 @@ pub(crate) enum Event {
 }
 
 pub(crate) struct Handle {
-    pub cap: watch::Sender<CapabilityToken>,
-    pub lease: watch::Sender<Option<u64>>,
+    pub(super) cap: watch::Sender<CapabilityToken>,
+    pub(super) lease: watch::Sender<Option<LeaseConnection>>,
     pub cancel: watch::Sender<CancelMode>,
     pub sysrq: mpsc::Sender<String>,
 }
@@ -37,6 +37,21 @@ impl Handle {
         self.cancel
             .send_if_modified(|current| state::strengthen(current, mode));
     }
+
+    pub fn resume(&self, connection: LeaseConnection, token: CapabilityToken) {
+        // The RPC-side reader holds this lock while constructing both the body
+        // and authorization metadata. Update the data-plane token under it too.
+        self.lease.send_modify(|current| {
+            self.cap.send_replace(token);
+            *current = Some(connection);
+        });
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LeaseConnection {
+    pub id: u64,
+    pub revision: u32,
 }
 
 pub(crate) fn spawn(
@@ -44,15 +59,21 @@ pub(crate) fn spawn(
     slot: u32,
     assign: AssignJob,
     cap: CapabilityToken,
+    revision: u32,
     events: mpsc::UnboundedSender<Event>,
 ) -> Handle {
     let (cap, cap_rx) = watch::channel(cap);
-    let (lease, lease_rx) = watch::channel(Some(assign.lease_id));
+    let (lease, lease_rx) = watch::channel(Some(LeaseConnection {
+        id: assign.lease_id,
+        revision,
+    }));
     let (cancel, cancel_rx) = watch::channel(CancelMode::Unspecified);
     let (sysrq, sysrq_rx) = mpsc::channel(8);
     let job = Job {
         id: assign.job_id,
         attempt: assign.attempt,
+        slot,
+        grant: assign.grant,
         root: runtime.config.build.root_dir.join(slot.to_string()),
         runtime,
         cap: cap_rx,
@@ -97,10 +118,12 @@ pub(crate) fn spawn(
 pub(crate) struct Job {
     pub id: u64,
     pub attempt: u32,
+    slot: u32,
+    grant: Option<ResourceGrant>,
     pub root: PathBuf,
     pub runtime: Arc<Runtime>,
     pub cap: watch::Receiver<CapabilityToken>,
-    pub lease: watch::Receiver<Option<u64>>,
+    lease: watch::Receiver<Option<LeaseConnection>>,
     pub cancel: watch::Receiver<CancelMode>,
 }
 
@@ -112,20 +135,18 @@ pub(crate) enum Failure {
 }
 
 impl Job {
-    pub async fn connected(&self) -> Result<u64, Failure> {
+    pub async fn connected(&self) -> Result<(), Failure> {
         let mut lease = self.lease.clone();
-        let current = lease
+        lease
             .wait_for(Option::is_some)
             .await
-            .map_err(|_| Failure::Fenced)?;
-        current.ok_or(Failure::Fenced)
+            .map(drop)
+            .map_err(|_| Failure::Fenced)
     }
 
-    // The supervisor publishes None before changing generation and installs the
-    // new capability before the grant. Snapshot both under the generation lock.
     pub async fn rpc<B, T, F>(
         &self,
-        body: impl FnOnce(u64) -> Result<B, Failure>,
+        body: impl FnOnce(LeaseConnection) -> Result<B, Failure>,
         send: impl FnOnce(gateway::Client, Request<B>) -> F,
     ) -> Result<T, Failure>
     where
@@ -144,12 +165,12 @@ impl Job {
             .client()
             .await
             .map_err(|_| Failure::Retry)?;
-        let (generation, req) = {
+        let (connection, req) = {
             let lease = self.lease.borrow();
-            let id = lease.ok_or(Failure::Retry)?;
-            let request =
-                gateway::job_request(body(id)?, &self.cap.borrow()).map_err(|_| Failure::Fenced)?;
-            (id, request)
+            let connection = lease.ok_or(Failure::Retry)?;
+            let request = gateway::job_request(body(connection)?, &self.cap.borrow())
+                .map_err(|_| Failure::Fenced)?;
+            (connection, request)
         };
         // The longest live-log segment lasts sixty seconds.
         let response = timeout(Duration::from_secs(75), send(client, req))
@@ -157,7 +178,7 @@ impl Job {
             .map_err(|_| Failure::Retry)?;
         match response {
             Ok(response) => Ok(response.into_inner()),
-            Err(_) if *self.lease.borrow() != Some(generation) => Err(Failure::Retry),
+            Err(_) if *self.lease.borrow() != Some(connection) => Err(Failure::Retry),
             Err(status) => Err(match status.code() {
                 Code::FailedPrecondition | Code::PermissionDenied => Failure::Fenced,
                 Code::Unavailable

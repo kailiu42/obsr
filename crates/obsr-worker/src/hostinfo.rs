@@ -10,9 +10,7 @@ use anyhow::{Context, Result, bail};
 use obsr_proto::worker::v1::{CrateVersion, ExecutionClass, Hardware, Hello, Linux};
 use rustix::{fs::statvfs, io::Errno};
 
-use crate::{component, config::WorkerConfig, executor::VmType};
-
-const MIB: u64 = 1024 * 1024;
+use crate::{component, config::WorkerConfig, executor::VmType, resources::MIB};
 
 /// Probe the host and assemble the initial worker advertisement. The session adds resume entries.
 pub(crate) fn hello(config: &WorkerConfig) -> Result<Hello> {
@@ -29,8 +27,7 @@ pub(crate) fn hello(config: &WorkerConfig) -> Result<Hello> {
             u64::from(build.vm.disk) * MIB,
         ),
         VmType::Podman => {
-            let meminfo = fs::read_to_string("/proc/meminfo").context("reading /proc/meminfo")?;
-            let (memory, swap) = parse_meminfo(&meminfo)?;
+            let (memory, swap) = physical_memory()?;
             (memory, swap, disk_capacity(&build.root_dir)?)
         }
     };
@@ -67,6 +64,11 @@ pub(crate) fn hello(config: &WorkerConfig) -> Result<Hello> {
         execution_class: ExecutionClass::Unspecified as i32,
         capabilities: Vec::new(),
     })
+}
+
+pub(crate) fn physical_memory() -> Result<(u64, u64)> {
+    let meminfo = fs::read_to_string("/proc/meminfo").context("reading /proc/meminfo")?;
+    parse_meminfo(&meminfo)
 }
 
 /// Return a personality helper if the host can build the architecture but needs one.

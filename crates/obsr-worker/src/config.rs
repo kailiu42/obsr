@@ -29,8 +29,23 @@ pub(crate) struct WorkerConfig {
     storage: Storage,
     pub(crate) build: Build,
     pub(crate) cache: Cache,
+    pub(crate) capacity: Option<Capacity>,
     #[serde(default)]
     pub(crate) telemetry: Telemetry,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Capacity {
+    /// CPU capacity in millicores; omitted dimensions are inferred at startup.
+    #[schemars(range(min = 1))]
+    pub(crate) cpu_millis: Option<u64>,
+    /// Build memory capacity in MiB, including executor overhead.
+    #[schemars(range(min = 1))]
+    pub(crate) memory: Option<u64>,
+    /// Build disk capacity in MiB, including executor overhead.
+    #[schemars(range(min = 1))]
+    pub(crate) disk: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -45,6 +60,9 @@ pub(crate) struct Worker {
     pub(crate) hostarch: String,
     #[serde(default)]
     pub(crate) hostlabels: Vec<String>,
+    /// Administrator-assigned resource policy labels.
+    #[serde(default)]
+    pub(crate) capabilities: Vec<String>,
     #[serde(default = "one")]
     #[schemars(range(min = 1))]
     pub(crate) slots: u32,
@@ -149,6 +167,8 @@ pub(crate) struct Vm {
     pub(crate) disk: u32,
     /// VM swap in MiB; the swap image also carries KVM build results.
     pub(crate) swap: u32,
+    /// Reserved host memory per KVM build in MiB.
+    pub(crate) overhead: u32,
     pub(crate) filesystem: String,
 }
 
@@ -208,6 +228,7 @@ impl Default for Vm {
             memory: 2048,
             disk: 16 * 1024,
             swap: 1024,
+            overhead: 512,
             filesystem: "ext4".to_owned(),
         }
     }
@@ -300,6 +321,28 @@ impl WorkerConfig {
                 .all(|label| !label.trim().is_empty() && !label.chars().any(char::is_control)),
             "worker.hostlabels must not contain empty labels or control characters"
         );
+        ensure!(
+            self.worker
+                .capabilities
+                .iter()
+                .all(|label| !label.is_empty()
+                    && !label
+                        .chars()
+                        .any(|ch| ch.is_whitespace() || ch.is_control())),
+            "worker.capabilities must not contain empty labels, whitespace or control characters"
+        );
+        if let Some(capacity) = &self.capacity {
+            ensure!(
+                capacity.cpu_millis != Some(0),
+                "capacity.cpu_millis must be positive"
+            );
+            for (field, value) in [("memory", capacity.memory), ("disk", capacity.disk)] {
+                ensure!(
+                    value.is_none_or(|mib| (1..=u64::MAX / crate::resources::MIB).contains(&mib)),
+                    "capacity.{field} must be positive and representable in bytes"
+                );
+            }
+        }
         ensure!(
             !self.oidc.scope.trim().is_empty() && !self.oidc.scope.chars().any(char::is_control),
             "oidc.scope must be nonempty and contain no control characters"

@@ -7,7 +7,8 @@ chosen backend. The only supported `build.vm_type` values are `kvm` for
 production and `podman` for development and end-to-end testing. For KVM,
 enable host virtualization, make `/dev/kvm` available, and install native
 QEMU and the filesystem tools for the configured VM disk format. For
-Podman, install rootful Podman and an OCI runtime.
+Podman, install rootful Podman and an OCI runtime. Per-build cgroups also
+require `unshare` and `mount` from util-linux.
 
 Provide a WorkerGateway URL, an OIDC client authorized for workers and
 the HTTPS origins serving source inputs, binary inputs and result uploads.
@@ -31,6 +32,41 @@ sudo /path/to/new/obsr-worker config validate --config /etc/obsr/worker.yaml
 ```
 
 For an instance unit, pass its `/etc/obsr/worker-<instance>.yaml` instead.
+
+## Build capacity and cgroup delegation
+
+The optional `capacity` block sets the worker's total build budget:
+`cpu_millis` (1000 per CPU), `memory` (MiB), and `disk` (MiB). Omit any
+dimension to infer it at startup. Inference uses host CPU and memory,
+reserves at least 1 GiB or 5% of host memory (whichever is larger), and
+budgets disk from the space available after startup cleanup, minus 5% and
+any remaining cache growth on the same filesystem. The worker also
+respects its own cgroup CPU and memory limits; allow at least 1 GiB above
+the build budget when setting `MemoryMax`. Startup rejects explicit
+capacity that exceeds available resources.
+
+`worker.slots` remains the maximum number of concurrent builds, but builds
+with a resource grant must also fit the remaining budget. When sizing a
+KVM worker for full concurrency, add `build.vm.overhead` (default 512 MiB)
+to each guest's memory, and twice `build.vm.swap` to each build's disk.
+For static builds, use `build.vm.memory` and `build.vm.disk` as the
+guest sizes. If the configured static builds cannot all fit, the worker
+warns at startup. Builds without a grant still use the static arguments
+and are admitted by slot count. Set `worker.capabilities` to the list of
+capabilities the worker should advertise to the dispatcher.
+
+When upgrading, install the updated systemd unit (both variants now set
+`Delegate=yes`), run `systemctl daemon-reload`, and restart the drained
+worker. Delegation lets the worker create per-build cgroups. On cgroup v2,
+Podman needs writable delegation with the `cpu`, `memory` and `pids`
+controllers. Without it, Podman falls back to revision 1 and fixed build
+specs **only if the entire `capacity` block is omitted**; otherwise startup
+fails. KVM stays on revision 2 without delegation and still applies guest
+specs through QEMU, but loses cgroup measurement and enforcement.
+
+Podman builds in delegated cgroups are subject to the worker's service
+limits, including `MemoryMax`. Check the limits before upgrading if past
+builds relied on running outside them.
 
 ## Single worker
 
@@ -222,8 +258,10 @@ need to be configured separately. Both instances share `/dev/kvm`.
 
 `worker.slots` is per instance; the example permits two concurrent builds
 on the host. Budget CPU, memory and disk for the sum of all instances'
-slots (including guest memory, disk and swap per slot), caches and host
-overhead. To control CPU, memory and I/O on a cgroup v2 host, use
+slots (including KVM overhead and swap), caches and host overhead.
+Inferred budgets do not reserve resources for other worker instances.
+Set per-instance capacity and cgroup limits when sharing a host. To
+control CPU, memory and I/O on a cgroup v2 host, use
 `sudo systemctl edit obsr-worker@staging.service` (or the other instance) and
 set `CPUQuota`, `MemoryMax` or `IOWeight` in a `[Service]` drop-in. The
 template has commented examples; no budgets are enabled by default.

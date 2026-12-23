@@ -6,6 +6,7 @@ After=network-online.target
 [Service]
 Type=exec
 User=root
+Delegate=yes
 StateDirectory=obsr-worker-%i
 CacheDirectory=obsr-worker-%i
 ExecStartPre=/usr/bin/obsr-worker config validate --config /etc/obsr/worker-%i.yaml
