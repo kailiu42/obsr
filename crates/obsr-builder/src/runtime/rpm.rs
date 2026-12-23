@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+mod check_files;
 mod header;
 mod order;
 mod recipe;
@@ -17,8 +18,10 @@ use obsr_proto::builder::v1::{
 };
 use rpm::CompressionType;
 
-use super::{Context, archive, tool_status};
 use order::Package;
+
+use super::{Context, WorkerControl, archive, tool_status};
+use crate::core::ValidatedSpec;
 
 pub(super) const RPM_TOPDIR: &str = "/obsr-build";
 pub(super) const RPM_SOURCES: &str = "obsr-build/SOURCES";
@@ -33,36 +36,14 @@ pub(super) fn run(context: &mut Context<'_>) -> Result<()> {
     context.phase(Phase::Bootstrap)?;
     let spec = context.spec;
     let wire = spec.spec();
-    let packages = package_metadata(context)?;
-    let installed: Vec<_> = packages.iter().map(|package| package.install).collect();
-    let order = spec.order(&order::prerequisites(&packages, &installed)?)?;
-    let bootstrap = spec.bootstrap();
-    let vm = wire.profile.as_ref().is_some_and(|profile| {
-        matches!(
-            v1::IsolationClass::try_from(profile.isolation),
-            Ok(v1::IsolationClass::Kvm | v1::IsolationClass::Kata),
-        )
-    });
-    let mut bootstrap_ids: BTreeSet<_> = bootstrap.preinstall.iter().copied().collect();
-    if vm {
-        bootstrap_ids.extend(bootstrap.vminstall.iter().copied());
-    }
-    let scripts: BTreeSet<_> = bootstrap.runscripts.iter().copied().collect();
-    let payloads: Vec<_> = packages
-        .iter()
-        .map(|package| bootstrap_ids.contains(&package.id))
-        .collect();
-    let bootstrap_order: Vec<_> = spec
-        .order(&order::prerequisites(&packages, &payloads)?)?
-        .into_iter()
-        .filter(|&index| payloads[index])
-        .collect();
-
-    let root = File::open(context.root)?;
-    for &index in &bootstrap_order {
-        context.check_running()?;
-        unpack_bootstrap(context, &root, &packages[index])?;
-    }
+    let root = context.root;
+    let work = context.work;
+    let BootstrapOrder {
+        packages,
+        transaction: order,
+        payloads: bootstrap_order,
+    } = context.with_heartbeat(|control| bootstrap(spec, root, work, control))?;
+    let scripts: BTreeSet<_> = spec.bootstrap().runscripts.iter().copied().collect();
     let mut rpmdb = outer_rpm(context.root);
     rpmdb.arg("--initdb");
     checked(context, &mut rpmdb, "initialize RPM database")?;
@@ -146,9 +127,72 @@ pub(super) fn run(context: &mut Context<'_>) -> Result<()> {
     run_checks(context)
 }
 
-fn package_metadata(context: &Context<'_>) -> Result<Vec<Package>> {
-    let dependencies = context
-        .spec
+struct BootstrapOrder {
+    packages: Vec<Package>,
+    transaction: Vec<usize>,
+    payloads: Vec<usize>,
+}
+
+fn bootstrap(
+    spec: &ValidatedSpec,
+    root: &Path,
+    work: &Path,
+    control: &WorkerControl<'_>,
+) -> Result<BootstrapOrder> {
+    let check_running = || control.check_running();
+    let packages = package_metadata(spec, work, &check_running)?;
+    let installed: Vec<_> = packages.iter().map(|package| package.install).collect();
+    let transaction = spec.order(&order::prerequisites(
+        &packages,
+        &installed,
+        &check_running,
+    )?)?;
+    check_running()?;
+
+    let bootstrap = spec.bootstrap();
+    let vm = spec.spec().profile.as_ref().is_some_and(|profile| {
+        matches!(
+            v1::IsolationClass::try_from(profile.isolation),
+            Ok(v1::IsolationClass::Kvm | v1::IsolationClass::Kata),
+        )
+    });
+    let mut bootstrap_ids: BTreeSet<_> = bootstrap.preinstall.iter().copied().collect();
+    if vm {
+        bootstrap_ids.extend(bootstrap.vminstall.iter().copied());
+    }
+    let payloads: Vec<_> = packages
+        .iter()
+        .map(|package| bootstrap_ids.contains(&package.id))
+        .collect();
+    let payloads: Vec<_> = spec
+        .order(&order::prerequisites(&packages, &payloads, &check_running)?)?
+        .into_iter()
+        .filter(|&index| payloads[index])
+        .collect();
+
+    let root = File::open(root)?;
+    let mut archive_limits = archive::ArchiveLimits {
+        bytes: spec.budget().disk_bytes,
+        files: 250_000,
+    };
+    for &index in &payloads {
+        check_running()?;
+        unpack_bootstrap(&root, &packages[index], &mut archive_limits, control)?;
+    }
+    check_running()?;
+    Ok(BootstrapOrder {
+        packages,
+        transaction,
+        payloads,
+    })
+}
+
+fn package_metadata(
+    spec: &ValidatedSpec,
+    work: &Path,
+    check_running: &impl Fn() -> Result<()>,
+) -> Result<Vec<Package>> {
+    let dependencies = spec
         .spec()
         .inputs
         .as_ref()
@@ -157,15 +201,17 @@ fn package_metadata(context: &Context<'_>) -> Result<Vec<Package>> {
     dependencies
         .iter()
         .map(|dependency| {
-            context.check_running()?;
-            load_dependency(context, dependency)
+            check_running()?;
+            load_dependency(work, dependency)
                 .with_context(|| format!("read RPM dependency object {}", dependency.object_id))
         })
         .collect()
 }
 
-fn load_dependency(context: &Context<'_>, dependency: &v1::Dependency) -> Result<Package> {
-    let path = object_path(context, dependency.object_id);
+fn load_dependency(work: &Path, dependency: &v1::Dependency) -> Result<Package> {
+    let path = work
+        .join("objects")
+        .join(format!("{}.rpm", dependency.object_id));
     let metadata = header::read(&mut File::open(&path)?)?;
     header::verify_nevra(
         &metadata,
@@ -193,17 +239,23 @@ fn load_dependency(context: &Context<'_>, dependency: &v1::Dependency) -> Result
     })
 }
 
-fn object_path(context: &Context<'_>, id: u64) -> PathBuf {
-    context.work.join("objects").join(format!("{id}.rpm"))
-}
-
-fn unpack_bootstrap(context: &mut Context<'_>, root: &File, package: &Package) -> Result<()> {
+fn unpack_bootstrap(
+    root: &File,
+    package: &Package,
+    archive_limits: &mut archive::ArchiveLimits,
+    control: &WorkerControl<'_>,
+) -> Result<()> {
     let mut file = File::open(&package.path)?;
     // The object was already authenticated and its metadata was bounded and
     // parsed before this phase. Do not spool the expanded package to disk.
     let compressor = header::read(&mut file)?.get_payload_compressor()?;
-    let input = BufReader::new(file);
-    let input: Box<dyn Read> = match compressor {
+    // Check both compressed input and decoded output: either side can make
+    // progress for many reads before the other side needs another buffer.
+    let input = BufReader::new(Interruptible {
+        inner: file,
+        control,
+    });
+    let input: Box<dyn Read + '_> = match compressor {
         CompressionType::None => Box::new(input),
         CompressionType::Gzip => Box::new(flate2::bufread::GzDecoder::new(input)),
         CompressionType::Bzip2 => Box::new(bzip2::bufread::BzDecoder::new(input)),
@@ -214,32 +266,28 @@ fn unpack_bootstrap(context: &mut Context<'_>, root: &File, package: &Package) -
             ruzstd::decoding::StreamingDecoder::new_with_max_window_size(input, 64 * 1024 * 1024)?,
         ),
     };
-    // Give extraction a local copy; it is the only mutable state being
-    // updated, so reads can still consult deadline/cancellation in Context.
-    let mut remaining = context.archive_limits;
     let input = Interruptible {
         inner: input,
-        context,
+        control,
     };
     archive::extract_cpio_preserving_mounts(
         input,
         root,
-        &mut remaining,
+        archive_limits,
         &["proc", "run", "dev/pts", "dev/shm"],
     )
     .with_context(|| format!("extract RPM bootstrap dependency object {}", package.id))?;
-    context.archive_limits = remaining;
     Ok(())
 }
 
-struct Interruptible<'a, 'context> {
-    inner: Box<dyn Read>,
-    context: &'a Context<'context>,
+struct Interruptible<'a, 'run, R> {
+    inner: R,
+    control: &'a WorkerControl<'run>,
 }
 
-impl Read for Interruptible<'_, '_> {
+impl<R: Read> Read for Interruptible<'_, '_, R> {
     fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
-        self.context.check_running().map_err(io::Error::other)?;
+        self.control.check_running().map_err(io::Error::other)?;
         self.inner.read(output)
     }
 }
@@ -535,22 +583,8 @@ fn validate_files(context: &Context<'_>) -> Result<()> {
                 path.display()
             );
             if !source {
-                for tag in [
-                    rpm::IndexTag::RPMTAG_FILEUSERNAME,
-                    rpm::IndexTag::RPMTAG_FILEGROUPNAME,
-                ] {
-                    match metadata.header.get_entry_data_as_string_array(tag) {
-                        Ok(owners) => ensure!(
-                            !owners
-                                .iter()
-                                .any(|&owner| matches!(owner, "abuild" | "399")),
-                            "build user owns a file in {}",
-                            path.display()
-                        ),
-                        Err(rpm::Error::TagNotFound(_)) => {}
-                        Err(error) => return Err(error.into()),
-                    }
-                }
+                check_files::validate(&metadata.header)
+                    .with_context(|| format!("validate {}", path.display()))?;
             }
         }
     }

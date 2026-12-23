@@ -17,13 +17,19 @@ pub(super) struct Package {
     pub provides: Vec<Dependency>,
 }
 
-pub(super) fn prerequisites(packages: &[Package], selected: &[bool]) -> Result<Vec<Vec<usize>>> {
+pub(super) fn prerequisites(
+    packages: &[Package],
+    selected: &[bool],
+    check_running: &impl Fn() -> Result<()>,
+) -> Result<Vec<Vec<usize>>> {
     let mut files = BTreeMap::<_, BTreeMap<_, Vec<usize>>>::new();
     let mut capabilities = BTreeMap::<_, Vec<_>>::new();
     let compare = Sense::LESS | Sense::EQUAL | Sense::GREATER;
     for (package, &included) in packages.iter().zip(selected) {
+        check_running()?;
         if included {
             for requirement in &package.requirements {
+                check_running()?;
                 if let Some((parent, basename)) = requirement.name.rsplit_once('/')
                     && requirement.name.starts_with('/')
                     && !requirement.flags.intersects(compare)
@@ -38,10 +44,12 @@ pub(super) fn prerequisites(packages: &[Package], selected: &[bool]) -> Result<V
         }
     }
     for (index, (package, &included)) in packages.iter().zip(selected).enumerate() {
+        check_running()?;
         if !included {
             continue;
         }
         for provide in &package.provides {
+            check_running()?;
             capabilities
                 .entry(provide.name.as_str())
                 .or_default()
@@ -50,6 +58,7 @@ pub(super) fn prerequisites(packages: &[Package], selected: &[bool]) -> Result<V
         if !files.is_empty() {
             let metadata = super::header::read(&mut File::open(&package.path)?)?;
             for (directory, basename) in metadata.get_file_paths_split()? {
+                check_running()?;
                 if let Some(providers) = files
                     .get_mut(directory)
                     .and_then(|names| names.get_mut(basename))
@@ -62,11 +71,13 @@ pub(super) fn prerequisites(packages: &[Package], selected: &[bool]) -> Result<V
 
     let mut result = vec![Vec::new(); packages.len()];
     for (index, (package, &included)) in packages.iter().zip(selected).enumerate() {
+        check_running()?;
         if !included {
             continue;
         }
         let mut prerequisites = BTreeSet::new();
         for requirement in &package.requirements {
+            check_running()?;
             // Leave rich expressions and rpmlib capabilities to the native
             // transaction. This graph only orders the already selected set.
             if requirement.name.starts_with('(') || requirement.flags.contains(Sense::RPMLIB) {
@@ -76,7 +87,7 @@ pub(super) fn prerequisites(packages: &[Package], selected: &[bool]) -> Result<V
                 .get(requirement.name.as_str())
                 .into_iter()
                 .flatten()
-                .filter_map(|&(index, provide)| matches(requirement, provide).then_some(index));
+                .map(|&(index, provide)| (index, Some(provide)));
             let file_providers = requirement
                 .name
                 .rsplit_once('/')
@@ -88,9 +99,13 @@ pub(super) fn prerequisites(packages: &[Package], selected: &[bool]) -> Result<V
                 .filter(|_| !requirement.flags.intersects(compare))
                 .into_iter()
                 .flatten()
-                .copied();
+                .map(|&index| (index, None));
             let mut chosen = None;
-            for candidate in providers.chain(file_providers) {
+            for (candidate, provide) in providers.chain(file_providers) {
+                check_running()?;
+                if provide.is_some_and(|provide| !matches(requirement, provide)) {
+                    continue;
+                }
                 if index == candidate {
                     chosen = None;
                     break;

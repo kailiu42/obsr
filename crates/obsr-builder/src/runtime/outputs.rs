@@ -120,9 +120,10 @@ pub(super) fn collect(context: &mut Context<'_>, credits: &super::Credits) -> Re
     Ok(manifest)
 }
 
-pub(super) fn wait_for(context: &Context<'_>, ready: impl Fn() -> bool) -> Result<()> {
+pub(super) fn wait_for(context: &mut Context<'_>, ready: impl Fn() -> bool) -> Result<()> {
     while !ready() {
         context.check_running()?;
+        context.heartbeat()?;
         std::thread::sleep(Duration::from_millis(10));
     }
     context.check_running()

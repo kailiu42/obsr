@@ -9,10 +9,10 @@ use sha2::{Digest, Sha256};
 
 use super::*;
 
-const RUN: &str = "run-native-rpm";
+pub(crate) const RUN: &str = "run-native-rpm";
 const BOOTSTRAP_HASH: [u8; 32] = [7; 32];
 
-fn profile() -> TrustedProfile {
+pub(crate) fn profile() -> TrustedProfile {
     TrustedProfile {
         id: "native".into(),
         bootstrap_id: "leap".into(),
@@ -38,7 +38,7 @@ fn object(id: u64) -> v1::Blob {
     }
 }
 
-fn spec() -> v1::BuildSpec {
+pub(crate) fn spec() -> v1::BuildSpec {
     v1::BuildSpec {
         run_id: RUN.into(),
         identity: Some(v1::build_spec::Identity::Local(v1::LocalIdentity {
@@ -105,7 +105,7 @@ fn spec() -> v1::BuildSpec {
     }
 }
 
-fn start(bytes: Vec<u8>) -> v1::Start {
+pub(crate) fn start(bytes: Vec<u8>) -> v1::Start {
     v1::Start {
         spec_sha256: Sha256::digest(&bytes).to_vec(),
         spec: bytes,

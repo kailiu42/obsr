@@ -15,6 +15,7 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc::{self, RecvTimeoutError},
     },
     thread,
     time::{Duration, Instant},
@@ -181,15 +182,10 @@ pub fn run_once(
         log_limit: limits.max_log_bytes,
         log_offset: 0,
         current: None,
-        archive_limits: archive::ArchiveLimits {
-            bytes: spec.budget().disk_bytes,
-            files: 250_000,
-        },
         peak_root: 0,
         last_heartbeat: started,
-        heartbeat_interval: Duration::from_millis(
-            (limits.heartbeat_timeout_ms / 2).clamp(1, 1_000),
-        ),
+        heartbeat_interval: (Duration::from_millis(limits.heartbeat_timeout_ms) / 2)
+            .min(Duration::from_secs(1)),
         digest,
     };
     let run = (|| {
@@ -333,7 +329,6 @@ struct Context<'a> {
     log_limit: u64,
     log_offset: u64,
     current: Option<Phase>,
-    archive_limits: archive::ArchiveLimits,
     peak_root: u64,
     last_heartbeat: Instant,
     heartbeat_interval: Duration,
@@ -389,12 +384,52 @@ impl Context<'_> {
         Ok(())
     }
 
+    // Run work that can spend longer than one interval inside a parser or
+    // decoder. Only this thread owns Wire; the worker never waits for it.
+    fn with_heartbeat<T: Send>(
+        &mut self,
+        work: impl FnOnce(&WorkerControl<'_>) -> Result<T> + Send,
+    ) -> Result<T> {
+        self.check_running()?;
+        let control = WorkerControl {
+            cancellation: self.cancellation,
+            output_failed: AtomicBool::new(false),
+        };
+        thread::scope(|scope| {
+            let (sender, receiver) = mpsc::sync_channel(1);
+            let control = &control;
+            let _worker = thread::Builder::new()
+                .name("builder-bootstrap".into())
+                .spawn_scoped(scope, move || drop(sender.send(work(control))))?;
+            loop {
+                self.check_running()?;
+                if let Err(error) = self.heartbeat() {
+                    control.output_failed.store(true, Ordering::Release);
+                    return Err(error);
+                }
+                let wait = self
+                    .heartbeat_interval
+                    .saturating_sub(self.last_heartbeat.elapsed())
+                    .min(self.wall.saturating_sub(self.started.elapsed()));
+                match receiver.recv_timeout(wait) {
+                    Ok(result) => {
+                        self.check_running()?;
+                        return result;
+                    }
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => {
+                        anyhow::bail!("bootstrap worker exited without a result");
+                    }
+                }
+            }
+        })
+    }
+
     fn check_running(&self) -> Result<()> {
         if self.started.elapsed() >= self.wall {
             self.cancellation.stop(StopReason::Timeout);
         }
-        ensure!(self.cancellation.reason().is_none(), "build was stopped");
-        Ok(())
+        check_cancellation(self.cancellation)
     }
 
     fn log(&mut self, bytes: &[u8]) -> Result<()> {
@@ -403,9 +438,9 @@ impl Context<'_> {
             if len == 0 {
                 break;
             }
-            outputs::wait_for(self, || {
-                self.credits.log_end.load(Ordering::Acquire) >= self.log_offset + len as u64
-            })?;
+            let credit = &self.credits.log_end;
+            let end = self.log_offset + len as u64;
+            outputs::wait_for(self, || credit.load(Ordering::Acquire) >= end)?;
             self.wire.send(Body::Log(Log {
                 offset: self.log_offset,
                 data: chunk[..len].to_vec(),
@@ -694,6 +729,26 @@ impl Context<'_> {
         }
         Ok(())
     }
+}
+
+struct WorkerControl<'a> {
+    cancellation: &'a Cancellation,
+    output_failed: AtomicBool,
+}
+
+impl WorkerControl<'_> {
+    fn check_running(&self) -> Result<()> {
+        ensure!(
+            !self.output_failed.load(Ordering::Acquire),
+            "bootstrap output failed"
+        );
+        check_cancellation(self.cancellation)
+    }
+}
+
+fn check_cancellation(cancellation: &Cancellation) -> Result<()> {
+    ensure!(cancellation.reason().is_none(), "build was stopped");
+    Ok(())
 }
 
 enum Capture<'a> {

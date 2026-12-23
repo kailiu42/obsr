@@ -12,6 +12,8 @@
 //! Leap 16 OSS zypper transaction for rpm-build, gcc, make, ed, patch, tar,
 //! gzip, xz, diffutils, coreutils, findutils, grep, sed, gawk, and glibc-devel
 //! (`--no-recommends --download-only`). Replay does not run a resolver.
+//! The separate inspection lock supplies `getcap` for offline installation
+//! verification; it is not part of the build transaction.
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
@@ -49,6 +51,10 @@ use tempfile::{TempDir, tempdir};
 
 const IMAGE: &str = "registry.opensuse.org/opensuse/leap@sha256:613e8f412410c9e4ea2b11da08ecb27d8e87a05d7fb5d3805ba1366a469075f3";
 const LOCK: &str = include_str!("fixtures/leap_patch/rpms.lock");
+const INSPECTION_LOCK: &str = include_str!("fixtures/leap_patch/inspection-rpms.lock");
+const ATTRIBUTE_RECIPE: &str = include_str!("fixtures/leap_patch/file-attributes.spec");
+const ATTRIBUTE_PACKAGE: &str = "obsr-file-attributes";
+const ATTRIBUTE_SPEC: &str = "file-attributes.spec";
 const ARCH: &str = "x86_64";
 const PROFILE: &str = "leap16-offline-fixture";
 const BOOTSTRAP: &str = "leap16-rpm-v1";
@@ -63,6 +69,8 @@ const DYNAMIC_REQUIREMENT: &str = "obsr-fixture-no-such-package";
 enum Variant {
     Official,
     Capacity,
+    FileAttributes,
+    InvalidFileOwner,
     RecipeFailure,
     DynamicRequirement,
     Cancel,
@@ -72,7 +80,10 @@ enum Variant {
 impl Variant {
     fn recipe(self, input: &str) -> Cow<'_, str> {
         let variant = match self {
-            Self::Official | Self::Capacity => return Cow::Borrowed(input),
+            Self::Official | Self::Capacity | Self::FileAttributes => return Cow::Borrowed(input),
+            Self::InvalidFileOwner => {
+                input.replace("%attr(0751,root,root)", "%attr(0751,root,obsrbuild)")
+            }
             Self::RecipeFailure => input.replacen(
                 "\n%build\n",
                 &format!("\n%build\necho {FAILURE_MARKER}\nexit 42\n"),
@@ -102,10 +113,41 @@ struct LockedRpm<'a> {
     arch: &'a str,
 }
 
-impl LockedRpm<'_> {
+impl<'a> LockedRpm<'a> {
     fn filename(&self, arch: &str) -> String {
         format!("{}-{}-{}.{arch}.rpm", self.name, self.version, self.release)
     }
+
+    fn parse(row: &'a str) -> Result<Self> {
+        let mut fields = row.split_ascii_whitespace();
+        let [
+            Some(sha256),
+            Some(name),
+            Some(epoch),
+            Some(version),
+            Some(release),
+            Some(arch),
+            None,
+        ] = std::array::from_fn(|_| fields.next())
+        else {
+            return Err(anyhow!("malformed lock row: {row}"));
+        };
+        Ok(Self {
+            sha256,
+            name,
+            epoch,
+            version,
+            release,
+            arch,
+        })
+    }
+}
+
+fn fixture_cache() -> Result<PathBuf> {
+    Ok(PathBuf::from(
+        env::var_os("OBSR_LEAP_PATCH_FIXTURE")
+            .context("run tests/fixtures/leap_patch/prepare.sh and set OBSR_LEAP_PATCH_FIXTURE")?,
+    ))
 }
 
 struct Fixture {
@@ -120,10 +162,11 @@ struct Fixture {
 
 impl Fixture {
     fn prepare() -> Result<Self> {
-        let cache =
-            PathBuf::from(env::var_os("OBSR_LEAP_PATCH_FIXTURE").context(
-                "run tests/fixtures/leap_patch/prepare.sh and set OBSR_LEAP_PATCH_FIXTURE",
-            )?);
+        Self::prepare_with_recipe(false)
+    }
+
+    fn prepare_with_recipe(attributes: bool) -> Result<Self> {
+        let cache = fixture_cache()?;
         let work = tempdir()?;
         let runner = work.path().join("runner");
         fs::copy(env!("CARGO_BIN_EXE_obsr-builder-runner"), &runner)?;
@@ -145,21 +188,13 @@ impl Fixture {
         let mut deps = Vec::new();
         let mut source = None;
         for row in LOCK.lines() {
-            let entries: Vec<_> = row.split_ascii_whitespace().collect();
-            let &[sha256, name, epoch, version, release, arch] = entries.as_slice() else {
-                return Err(anyhow!("malformed lock row: {row}"));
-            };
-            let rpm = LockedRpm {
-                sha256,
-                name,
-                epoch,
-                version,
-                release,
-                arch,
-            };
+            let rpm = LockedRpm::parse(row)?;
             let filename = rpm.filename(rpm.arch);
             let path = cache.join(&filename);
             if rpm.arch == "src" {
+                if attributes {
+                    continue;
+                }
                 let bytes = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
                 ensure!(
                     hex::encode(Sha256::digest(&bytes)) == rpm.sha256,
@@ -195,6 +230,18 @@ impl Fixture {
             inputs.objects.push(blob);
         }
         inputs.dependencies = Some(DependencyList { entries: deps });
+        if attributes {
+            inputs.sources = Some(SourceList::default());
+            return Ok(Self {
+                work,
+                runner,
+                store,
+                inputs,
+                recipe: ATTRIBUTE_RECIPE.into(),
+                binary: format!("{ATTRIBUTE_PACKAGE}-1-1.{ARCH}.rpm"),
+                source_rpm: format!("{ATTRIBUTE_PACKAGE}-1-1.src.rpm"),
+            });
+        }
         let source = source.context("no source RPM in lock")?;
         let source_rpm = source.filename("src");
         let binary = source.filename(ARCH);
@@ -243,6 +290,12 @@ impl Fixture {
 
     fn spec(&mut self, variant: Variant, run_id: &str) -> Result<BuildSpec> {
         let mut inputs = self.inputs.clone();
+        let (package, recipe_name) =
+            if matches!(variant, Variant::FileAttributes | Variant::InvalidFileOwner) {
+                (ATTRIBUTE_PACKAGE, ATTRIBUTE_SPEC)
+            } else {
+                ("patch", "patch.spec")
+            };
         if matches!(variant, Variant::Official) {
             // Leap's filesystem RPM exercises native payload bootstrap,
             // including merged-/usr links, and an early Lua scriptlet.
@@ -277,7 +330,7 @@ impl Fixture {
             .entries
             .push(Source {
                 object_id: blob.id,
-                name: "patch.spec".into(),
+                name: recipe_name.into(),
                 origin: (!matches!(variant, Variant::Official | Variant::Capacity)).then(|| {
                     InputOrigin {
                         kind: InputOriginKind::Local.into(),
@@ -295,13 +348,13 @@ impl Fixture {
             target: Some(BuildTarget {
                 project: "openSUSE:Leap:16.0".into(),
                 repository: "standard".into(),
-                package: "patch".into(),
+                package: package.into(),
                 flavor: None,
             }),
             build_arch: ARCH.into(),
             target_arch: ARCH.into(),
             format: RecipeFormat::Rpm.into(),
-            recipe: "patch.spec".into(),
+            recipe: recipe_name.into(),
             inputs: Some(inputs),
             options: Some(BuildOptions {
                 buildtime: Some(1_735_689_600),
@@ -884,6 +937,87 @@ fn install_and_apply(package: &Path) -> Result<()> {
         result.stdout == b"Hello from the rebuilt Leap RPM!\n",
         "installed patch produced incorrect content: {:?}",
         String::from_utf8_lossy(&result.stdout)
+    );
+    Ok(())
+}
+
+fn verify_file_attributes(main: &Path, helper: &Path) -> Result<()> {
+    let tool = LockedRpm::parse(INSPECTION_LOCK.trim_end())?;
+    let tool_path = fixture_cache()?.join(tool.filename(tool.arch));
+    let bytes = fs::read(&tool_path).with_context(|| format!("read {}", tool_path.display()))?;
+    ensure!(
+        hex::encode(Sha256::digest(&bytes)) == tool.sha256,
+        "incorrect getcap RPM digest"
+    );
+    let mut container = docker();
+    mount_readonly(&mut container, main, "/main.rpm")?;
+    mount_readonly(&mut container, helper, "/helper.rpm")?;
+    mount_readonly(&mut container, &tool_path, "/inspection.rpm")?;
+    let result = container
+        .args([
+            "--entrypoint",
+            "/usr/bin/sh",
+            IMAGE,
+            "-exc",
+            r#"export LC_ALL=C
+               format='[%{FILENAMES}:%{FILEMODES:octal}:%{FILEUSERNAME}:%{FILEGROUPNAME}:%{FILECAPS}\n]'
+               test "$(rpm -qp --qf "$format" /main.rpm)" = \
+                   '/usr/share/obsr-file-attributes-note:100640:root:root:(none)'
+               test "$(rpm -qp --qf "$format" /helper.rpm)" = \
+                   '/usr/bin/obsr-file-attributes-helper:100751:root:root:cap_net_bind_service=ep'
+               rpm -U /inspection.rpm /main.rpm /helper.rpm
+               rpm -V obsr-file-attributes obsr-file-attributes-helper
+               note=/usr/share/obsr-file-attributes-note
+               helper=/usr/bin/obsr-file-attributes-helper
+               test "$(stat -c '%a:%U:%G' "$note")" = '640:root:root'
+               test "$(stat -c '%a:%U:%G' "$helper")" = '751:root:root'
+               test -z "$(/usr/sbin/getcap "$note")"
+               test "$(/usr/sbin/getcap "$helper")" = "$helper cap_net_bind_service=ep""#,
+        ])
+        .output()?;
+    ensure!(
+        result.status.success(),
+        "offline RPM attribute verification failed:\n{}\n{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires explicit Leap RPM fixture setup, Docker, and cgroup v2"]
+fn leap_patch_offline_file_attributes() -> Result<()> {
+    let mut fixture = Fixture::prepare_with_recipe(true)?;
+    let built = run(&mut fixture, Variant::FileAttributes)?;
+    expect_outcome(&built, Outcome::Success)?;
+    ensure!(
+        built.report.checks.iter().any(|check| {
+            check.name == "file_validation" && check.outcome == i32::from(CheckOutcome::Passed)
+        }),
+        "runner did not pass file validation: {:?}",
+        built.report.checks
+    );
+    artifact(&built, &fixture.source_rpm, FileRole::SourcePackage)?;
+    verify_file_attributes(
+        &artifact(&built, &fixture.binary, FileRole::MainPackage)?,
+        &artifact(
+            &built,
+            &format!("{ATTRIBUTE_PACKAGE}-helper-1-1.{ARCH}.rpm"),
+            FileRole::Package,
+        )?,
+    )?;
+
+    let invalid = run(&mut fixture, Variant::InvalidFileOwner)?;
+    expect_outcome(&invalid, Outcome::RecipeFailure)?;
+    ensure!(
+        invalid.report.failure_stage == Some(Phase::Check.into())
+            && invalid.report.checks.iter().any(|check| {
+                check.name == "file_validation" && check.outcome == i32::from(CheckOutcome::Failed)
+            })
+            && String::from_utf8_lossy(&invalid.log)
+                .contains("build user or group owns RPM file obsr-file-attributes-helper"),
+        "subpackage with the build group was not rejected by the fatal file check:\n{}",
+        log_tail(&invalid.log)
     );
     Ok(())
 }
