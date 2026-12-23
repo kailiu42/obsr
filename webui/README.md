@@ -55,9 +55,10 @@ it with `osc` before merging.
 In a Layer Project, **Source** browses the directories of an immutable Git
 snapshot. The snapshot stays selected while you open directories and files.
 Large files and binary files are available to download instead of preview.
-In **Snapshots**, choose a base and a target to compare, then select a
-changed path to open its diff. Layer Packages are read-only: make changes in
-Git, not in the Web UI.
+In **Snapshots**, compare an older snapshot with the newest one. To compare
+any two snapshots, open **Compare** and enter the two snapshot IDs. Select
+a changed path to open its diff. Edit Layer source files in Git, not in the
+Web UI.
 
 Configure a Git source under **Meta**. Where syncing is enabled, the project
 **Overview** shows the source, last synced commit, and any error. **Sync now**

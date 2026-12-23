@@ -11,26 +11,39 @@ import { PageHeading } from "../pages/PageHeading";
 import { isLayerProject } from "../pages/project/isLayerProject";
 
 const metaTab = ["/projects/$project/meta", "Meta"] as const;
+const projectRolesTab = ["/project/roles/$project", "Users & Roles"] as const;
+const packageOverviewTab = [
+  "/package/show/$project/$package",
+  "Overview",
+] as const;
+const packageManagementTabs = [
+  ["/package/roles/$project/$package", "Users & Roles"],
+  ["/projects/$project/packages/$package/meta", "Meta"],
+] as const;
 const projectTabs = [
   ["/project/show/$project", "Overview"],
   ["/project/monitor/$project", "Monitor"],
   ["/repositories/$project", "Repositories"],
-  ["/project/roles/$project", "Users & Roles"],
+  projectRolesTab,
   ["/project/key/$project", "Signing Key"],
   ["/projects/$project/prjconf", "Project Config"],
 ] as const;
 const standardTabs = [...projectTabs, metaTab] as const;
 const packageTabs = [
-  ["/package/show/$project/$package", "Overview"],
+  packageOverviewTab,
   ["/package/resources/$project/$package", "Resources"],
   ["/package/revisions/$project/$package", "Revisions"],
-  ["/package/roles/$project/$package", "Users & Roles"],
-  ["/projects/$project/packages/$package/meta", "Meta"],
+  ...packageManagementTabs,
+] as const;
+const layerPackageTabs = [
+  packageOverviewTab,
+  ...packageManagementTabs,
 ] as const;
 const layerTabs = [
   ["/project/show/$project", "Overview"],
   ["/projects/$project/layer", "Source"],
   ["/projects/$project/layer/snapshots", "Snapshots"],
+  projectRolesTab,
   metaTab,
 ] as const;
 const compositionTabs = [
@@ -69,34 +82,28 @@ export function withTabs(Page: RouteComponent): RouteComponent {
       <>
         <PageHeading title={name ?? project} />
         <nav className="resource-tabs" aria-label={pkg ? "Package" : "Project"}>
-          {pkg && layer ? (
+          {pkg ? (
             <>
-              <Link
-                to="/package/show/$project/$package"
-                params={{ project, package: pkg }}
-                activeOptions={{ exact: true, includeSearch: false }}
-              >
-                Overview
-              </Link>
-              <Link
-                to="/projects/$project/layer/snapshots"
-                params={{ project }}
-              >
-                Snapshots
-              </Link>
+              {(layer ? layerPackageTabs : packageTabs).map(([to, label]) => (
+                <Link
+                  key={to}
+                  to={to}
+                  params={{ project, package: pkg }}
+                  aria-current={route === to ? "page" : undefined}
+                  activeOptions={{ includeSearch: false }}
+                >
+                  {label}
+                </Link>
+              ))}
+              {layer && (
+                <Link
+                  to="/projects/$project/layer/snapshots"
+                  params={{ project }}
+                >
+                  Snapshots
+                </Link>
+              )}
             </>
-          ) : pkg ? (
-            packageTabs.map(([to, label]) => (
-              <Link
-                key={to}
-                to={to}
-                params={{ project, package: pkg }}
-                aria-current={route === to ? "page" : undefined}
-                activeOptions={{ includeSearch: false }}
-              >
-                {label}
-              </Link>
-            ))
           ) : (
             tabs.map(([to, label]) => (
               <Link
