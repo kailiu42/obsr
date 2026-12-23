@@ -11,7 +11,7 @@ use obsr_db::build::scheduling::list_target_jobs;
 use obsr_db::testing::TestRedis;
 use obsr_dispatcher::{
     reaper,
-    testing::{FaultLiveness, WORKER_BEARER, gateway, hello, settings},
+    testing::{FaultLiveness, WORKER_BEARER, gateway, hello, lane_hooks, settings},
 };
 use obsr_model::types::WaitReason;
 use obsr_proto::worker::v1::{ExecutionClass, Heartbeat, Ready, session_request::Message};
@@ -34,13 +34,6 @@ async fn vm_job_waits_for_a_vm_and_clears_its_reason_when_claimed() {
     let (mut container, _) = replica.connect(WORKER_BEARER, podman).await;
     container
         .send(Message::Heartbeat(Heartbeat::default()))
-        .await
-        .unwrap();
-    container
-        .send(Message::Ready(Ready {
-            free_slots: 1,
-            free: None,
-        }))
         .await
         .unwrap();
     timeout(DEADLINE, async {
@@ -70,6 +63,21 @@ async fn vm_job_waits_for_a_vm_and_clears_its_reason_when_claimed() {
     })
     .await
     .expect("leader classifies the unmatched VM job");
+
+    // A claim scan can lock the row even when policy rejects the worker.
+    // Offer credit only after maintenance has classified the unlocked row.
+    let hooks = lane_hooks(&replica.gateway);
+    container
+        .send(Message::Ready(Ready {
+            free_slots: 1,
+            free: None,
+        }))
+        .await
+        .unwrap();
+    timeout(DEADLINE, hooks.wait_for_batches(1))
+        .await
+        .expect("container completed a claim batch");
+    assert_eq!(fixture.location(id).await.job.attempt.get(), 0);
 
     let (mut vm, welcome) = replica.connect(WORKER_BEARER, hello("legacy-kvm", 1)).await;
     assert_eq!(welcome.protocol_revision, 1);
