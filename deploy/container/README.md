@@ -130,7 +130,10 @@ the same origin; `obsr-webui` only serves static content.
 - Dependabot groups `bci-base` and `bci-micro` digest updates for the
   current tag in one PR. Review both pins; if only one index was rebuilt,
   the other digest stays unchanged. The image build rejects different
-  glibc versions in the builder and runtime rootfs.
+  glibc versions in the builder and runtime rootfs. The Docker update job
+  declares `registry.suse.com` and its anonymous token issuer `scc.suse.com`
+  in `.github/dependabot.yml` so the Dependabot proxy allows both hosts.
+  Update those declarations if the registry or token issuer changes.
 - CI adds the OCI `org.opencontainers.image.base.name` and `base.digest`
   labels from the `bci-micro` pin. Plain local builds omit these labels.
 
@@ -140,8 +143,9 @@ have passed since the first upstream version after the pinned version was
 built. Later rebuilds do not restart the window. The check fails if it
 cannot determine a trustworthy build time from the SUSE BCI image labels.
 Running `freshness` locally also requires `skopeo` to list the upstream
-version tags. If a refresh PR is missing, look up both current indexes
-and update the two `FROM` pins in
+version tags. If a refresh PR is missing, first check the Dependabot job
+log for `egress not allowlisted`. To refresh the pins manually, look up
+both current indexes and update the two `FROM` pins in
 `deploy/container/Containerfile` in the same PR:
 
 ```sh

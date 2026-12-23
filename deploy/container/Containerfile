@@ -1,8 +1,8 @@
 # syntax=docker/dockerfile:1
 
 # The Dependabot bci group updates these indexes together so glibc agrees.
-FROM registry.suse.com/bci/bci-micro:16.1@sha256:19585a0ead0982c591cc7d2e65f221789a9df59b00773f927e49c1475f9d5537 AS micro
-FROM registry.suse.com/bci/bci-base:16.1@sha256:ecc6c60b50fb5a18fa939de4360f0e70750abd48f2755dc64df6718761e59766 AS bci-base
+FROM registry.suse.com/bci/bci-micro:16.1@sha256:bb5b2ba7a30ebb22788cb4dbb850b54b1518d1465d00955b3b9e65edbcd22c3e AS micro
+FROM registry.suse.com/bci/bci-base:16.1@sha256:fed23011e595418cdaeec77d697a04d738905eb8703d4eea5ad2d265c9da4755 AS bci-base
 
 FROM bci-base AS webui-assets
 RUN zypper --non-interactive install --no-recommends --download-as-needed nodejs24 npm24 \
