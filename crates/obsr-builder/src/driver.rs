@@ -137,7 +137,45 @@ pub struct RunRequest<'a> {
 pub fn execute<T: Transport>(
     request: RunRequest<'_>,
     launch: impl FnOnce(&FsFile, &ValidatedSpec) -> Result<T>,
+    events: impl FnMut(&Body),
+) -> Result<RunResult> {
+    execute_plan(request, launch, events, RunPlan::Service)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunPlan {
+    Service,
+    #[cfg(target_os = "linux")]
+    Install,
+    #[cfg(target_os = "linux")]
+    BuildOnRoot,
+}
+
+impl RunPlan {
+    #[cfg(target_os = "linux")]
+    const fn installs_only(self) -> bool {
+        matches!(self, Self::Install)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    const fn installs_only(self) -> bool {
+        false
+    }
+
+    const fn next_phase(self, previous: i32) -> i32 {
+        #[cfg(target_os = "linux")]
+        if matches!(self, Self::BuildOnRoot) && previous == Phase::Prepare as i32 {
+            return Phase::Build as i32;
+        }
+        previous + 1
+    }
+}
+
+pub(crate) fn execute_plan<T: Transport>(
+    request: RunRequest<'_>,
+    launch: impl FnOnce(&FsFile, &ValidatedSpec) -> Result<T>,
     mut events: impl FnMut(&Body),
+    plan: RunPlan,
 ) -> Result<RunResult> {
     let RunRequest {
         run_id,
@@ -152,7 +190,15 @@ pub fn execute<T: Transport>(
         meta.is_file(),
         "object table must be an immutable regular file"
     );
-    let spec = validate(&start, run_id, profile, meta.len())?;
+    #[cfg(target_os = "linux")]
+    let verify = if plan.installs_only() {
+        crate::core::validate_install_start
+    } else {
+        validate
+    };
+    #[cfg(not(target_os = "linux"))]
+    let verify = validate;
+    let spec = verify(&start, run_id, profile, meta.len())?;
     if let Some(reason) = cancellation.reason() {
         return Ok(stopped(reason));
     }
@@ -170,7 +216,7 @@ pub fn execute<T: Transport>(
         &mut transport,
         start,
         &spec,
-        staging,
+        (staging, plan),
         cancellation,
         started,
         &mut events,
@@ -194,7 +240,7 @@ fn supervise(
     transport: &mut impl Transport,
     start: Start,
     spec: &ValidatedSpec,
-    staging: &Path,
+    (staging, plan): (&Path, RunPlan),
     cancellation: &Cancellation,
     started: Instant,
     events: &mut impl FnMut(&Body),
@@ -211,7 +257,7 @@ fn supervise(
         &mut control,
         start,
         spec,
-        staging,
+        (staging, plan),
         cancellation,
         started,
         events,
@@ -232,7 +278,7 @@ fn receive_run(
     control: &mut Control<'_, impl Transport>,
     start: Start,
     spec: &ValidatedSpec,
-    staging: &Path,
+    (staging, plan): (&Path, RunPlan),
     cancellation: &Cancellation,
     started: Instant,
     events: &mut impl FnMut(&Body),
@@ -314,7 +360,9 @@ fn receive_run(
             _ if !receive.accepted => anyhow::bail!("runner event before acceptance"),
             Body::Manifest(manifest) => {
                 ensure!(
-                    receive.phase == Some(Phase::Collect) && receive.stage.is_none(),
+                    !plan.installs_only()
+                        && receive.phase == Some(Phase::Collect)
+                        && receive.stage.is_none(),
                     "unexpected output manifest"
                 );
                 validate_manifest(&manifest, limits.max_output_bytes, limits.max_output_files)?;
@@ -369,7 +417,15 @@ fn receive_run(
                             })),
                     "invalid dynamic build requirements in terminal report"
                 );
-                let artifacts = if outcome == Outcome::Success {
+                let artifacts = if outcome == Outcome::Success && plan.installs_only() {
+                    ensure!(
+                        report.manifest.is_none()
+                            && receive.phase.is_none()
+                            && receive.ended == Phase::Install as i32,
+                        "success without completed clean installation"
+                    );
+                    None
+                } else if outcome == Outcome::Success {
                     let stage = receive.stage.context("success without output manifest")?;
                     ensure!(
                         stage.files.is_empty()
@@ -411,7 +467,9 @@ fn receive_run(
             }
             Body::PhaseStarted(ref value) => {
                 ensure!(
-                    receive.phase.is_none() && value.phase == receive.ended + 1,
+                    receive.phase.is_none()
+                        && value.phase == plan.next_phase(receive.ended)
+                        && (!plan.installs_only() || value.phase <= Phase::Install as i32),
                     "out-of-order phase start"
                 );
                 receive.phase = Some(Phase::try_from(value.phase)?);

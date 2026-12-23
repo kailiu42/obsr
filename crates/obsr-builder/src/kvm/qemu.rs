@@ -17,19 +17,23 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, bail, ensure};
-use obsr_proto::builder::v1::{Envelope, StopReason, envelope::Body};
-use rustix::fs::{FallocateFlags, MemfdFlags, SealFlags, fallocate, fcntl_add_seals, memfd_create};
+use obsr_proto::builder::v1::{Envelope, Outcome, StopReason, envelope::Body};
+use rustix::fs::{
+    FallocateFlags, MemfdFlags, OFlags, SealFlags, fallocate, fcntl_add_seals, fcntl_getfl,
+    memfd_create,
+};
 use serde_json::json;
 use tempfile::TempDir;
 
 use super::{
     Bundle,
     bundle::{BLOCK_DEVICE, CPU, VSOCK_DEVICE},
-    vsock::{self, Lanes, Listeners, SECRET_LEN, Secret},
+    vsock::{self, Boot, Lanes, Listeners, SECRET_LEN, Secret},
 };
 use crate::{
     core::{Budget, ValidatedSpec},
     driver::{self, Cancellation, ReapError, RunRequest, RunResult, Transport},
+    local::{LocalMode, LocalStart},
 };
 
 const MIB: u64 = 1024 * 1024;
@@ -153,25 +157,16 @@ fn launch<'a>(
         verify_cpu_quota(group, spec.budget().cpu_limit_millis)?;
     }
     let budget = budget.enforce(spec.budget(), group.is_some())?;
-    let object_bytes = objects.metadata()?.len();
-    ensure!(
-        object_bytes >= SECTOR && object_bytes.is_multiple_of(SECTOR),
-        "KVM object disk must be padded to whole sectors"
-    );
+    validate_objects(objects)?;
     let limits = spec
         .spec()
         .limits
         .as_ref()
         .context("missing KVM build limits")?;
-    let start = Instant::now();
-    let wall = start
-        .checked_add(Duration::from_millis(limits.wall_timeout_ms))
-        .context("invalid KVM wall deadline")?;
-    let deadline = start
-        .checked_add(Duration::from_millis(
-            limits.handshake_timeout_ms.min(limits.wall_timeout_ms),
-        ))
-        .context("invalid KVM boot deadline")?;
+    let deadlines = Deadlines::new(
+        Duration::from_millis(limits.wall_timeout_ms),
+        Duration::from_millis(limits.handshake_timeout_ms),
+    )?;
     let directory = tempfile::Builder::new()
         .prefix("native-kvm-")
         .tempdir_in(run_dir)?;
@@ -183,24 +178,190 @@ fn launch<'a>(
         .open(directory.path().join("scratch.raw"))?;
     fallocate(&scratch, FallocateFlags::empty(), 0, budget.root_bytes)
         .context("reserve the entire writable KVM disk")?;
+    launch_vm(
+        bundle,
+        budget,
+        cancellation,
+        Launch {
+            group,
+            directory: RunDirectory::Scratch(directory),
+            objects: Some(objects),
+            root: &scratch,
+            boot: Boot::Service(spec),
+            deadlines,
+        },
+    )
+}
 
+/// Boot an authenticated local VM over the caller's already prepared root inode.
+///
+/// The caller reserves and locks the exact root capacity before launching. For
+/// Install, the inode must be new and zeroed; other modes preserve its contents.
+/// The launcher never assumes ownership of the root path.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit local boot inputs and deadlines"
+)]
+pub(crate) fn launch_local<'a>(
+    bundle: &Bundle,
+    budget: VmBudget,
+    run_dir: &Path,
+    cancellation: &'a Cancellation,
+    objects: Option<&File>,
+    root: &File,
+    start: LocalStart,
+    run_id: &str,
+    timeout: Duration,
+    handshake: Duration,
+) -> Result<LocalVm<'a>> {
+    ensure!(vsock::valid_run_id(run_id), "invalid local KVM boot run ID");
+    ensure!(
+        budget.root_bytes == start.stamp.root_bytes,
+        "local KVM root stamp does not match the assigned capacity"
+    );
+    validate_local_root(root, budget.root_bytes)?;
+    let budget = budget.enforce(start.budget, false)?;
+    if let Some(objects) = objects {
+        validate_objects(objects)?;
+    } else {
+        ensure!(
+            start.mode == LocalMode::Enter,
+            "local KVM install/build requires an object disk"
+        );
+    }
+    let vm = launch_vm(
+        bundle,
+        budget,
+        cancellation,
+        Launch {
+            group: None,
+            directory: RunDirectory::Caller(run_dir),
+            objects,
+            root,
+            boot: Boot::Local {
+                start,
+                run_id,
+                architecture: &bundle.profile().architecture,
+            },
+            deadlines: Deadlines::new(timeout, handshake)?,
+        },
+    )?;
+    Ok(LocalVm {
+        vm,
+        completed: false,
+    })
+}
+
+fn validate_objects(objects: &File) -> Result<()> {
+    let metadata = objects.metadata()?;
+    ensure!(
+        metadata.is_file() && metadata.len() >= SECTOR && metadata.len().is_multiple_of(SECTOR),
+        "KVM object disk must be a regular file padded to whole sectors"
+    );
+    Ok(())
+}
+
+fn validate_local_root(root: &File, bytes: u64) -> Result<()> {
+    let metadata = root.metadata()?;
+    ensure!(
+        metadata.is_file()
+            && metadata.len() == bytes
+            && bytes.is_multiple_of(SECTOR)
+            && fcntl_getfl(root)?.intersection(OFlags::ACCMODE) == OFlags::RDWR,
+        "local KVM root disk must be a read-write regular file of the assigned sector-aligned capacity"
+    );
+    Ok(())
+}
+
+struct Deadlines {
+    wall: Instant,
+    boot: Instant,
+}
+
+impl Deadlines {
+    fn new(timeout: Duration, handshake: Duration) -> Result<Self> {
+        let start = Instant::now();
+        Ok(Self {
+            wall: start
+                .checked_add(timeout)
+                .context("invalid KVM wall deadline")?,
+            boot: start
+                .checked_add(handshake.min(timeout))
+                .context("invalid KVM boot deadline")?,
+        })
+    }
+}
+
+enum RunDirectory<'a> {
+    Scratch(TempDir),
+    Caller(&'a Path),
+}
+
+impl RunDirectory<'_> {
+    fn configure(self, command: &mut Command) -> Option<TempDir> {
+        match self {
+            Self::Scratch(directory) => {
+                command.arg("-no-reboot");
+                Some(directory)
+            }
+            Self::Caller(run_dir) => {
+                // Do not translate a guest reboot into a successful exit.
+                command.current_dir(run_dir);
+                None
+            }
+        }
+    }
+}
+
+struct Launch<'a> {
+    group: Option<&'a Path>,
+    directory: RunDirectory<'a>,
+    objects: Option<&'a File>,
+    root: &'a File,
+    boot: Boot<'a>,
+    deadlines: Deadlines,
+}
+
+fn launch_vm<'a>(
+    bundle: &Bundle,
+    budget: VmBudget,
+    cancellation: &'a Cancellation,
+    launch: Launch<'_>,
+) -> Result<Vm<'a>> {
+    let Launch {
+        group,
+        directory,
+        objects,
+        root,
+        boot,
+        deadlines,
+    } = launch;
     let mut secret = Secret::new([0; SECRET_LEN]);
     vsock::random(secret.as_mut())?;
     let auth = credential_disk(&secret)?;
     let listener = Listeners::bind().context("listen on three private AF_VSOCK ports")?;
     let ports = listener.ports()?;
     let cid = guest_cid()?;
-    let run_id = &spec.spec().run_id;
+    let run_id = boot.run_id();
     let console = match bundle.profile().architecture.as_str() {
         "aarch64" => "ttyAMA0",
         _ => "ttyS0",
     };
-    let boot_args = format!(
-        "rdinit=/init panic=1 noresume quiet loglevel=3 console={console} obsr.run={run_id} obsr.vsock={},{},{}",
+    let mode = boot.mode();
+    // Wait for the host to stop a panicking local guest instead of rebooting
+    // into a signed init that would power off after its boot handshake fails.
+    let panic = if mode.is_some() { 0 } else { 1 };
+    let mut boot_args = format!(
+        "rdinit=/init panic={panic} noresume quiet loglevel=3 console={console} obsr.run={run_id} obsr.vsock={},{},{}",
         ports[0], ports[1], ports[2]
     );
+    if let Some(mode) = mode {
+        boot_args.push_str(" obsr.local=");
+        boot_args.push_str(mode.as_str());
+    }
     ensure!(cancellation.reason().is_none(), "KVM boot canceled");
     let mut command = native_command(bundle, group, cid, budget.memory_bytes, budget.jobs);
+    let directory = directory.configure(&mut command);
     command.args([
         "-append",
         &boot_args,
@@ -209,19 +370,21 @@ fn launch<'a>(
         "-serial",
         "chardev:boot",
     ]);
-    disk(&mut command, "obsr-root", &scratch, false);
-    disk(&mut command, "obsr-objects", objects, true);
+    disk(&mut command, "obsr-root", root, false);
+    if let Some(objects) = objects {
+        disk(&mut command, "obsr-objects", objects, true);
+    }
     disk(&mut command, "obsr-auth", &auth, true);
-    let mut process = Process::spawn(&mut command, Some(directory))?;
-    let lanes = listener.authenticate(cid, spec, &secret, deadline, || {
-        boot_alive(&mut process, cancellation, deadline)
+    let mut process = Process::spawn(&mut command, directory)?;
+    let lanes = listener.authenticate(cid, boot, &secret, deadlines.boot, || {
+        boot_alive(&mut process, cancellation, deadlines.boot)
     });
     match lanes {
         Ok(lanes) => Ok(Vm {
             lanes,
             process,
             cancellation,
-            wall,
+            wall: deadlines.wall,
             cancel_forwarded: false,
         }),
         Err(boot_error) => {
@@ -315,7 +478,6 @@ fn native_command(
         .args([
             "-no-user-config",
             "-nodefaults",
-            "-no-reboot",
             "-display",
             "none",
             "-monitor",
@@ -375,7 +537,9 @@ pub(super) fn probe(bundle: &Bundle) -> Result<()> {
     let listeners = Listeners::bind().context("probe AF_VSOCK host listeners")?;
     listeners.ports()?;
     let mut command = native_command(bundle, None, guest_cid()?, 256 * MIB, 1);
-    command.args(["-S", "-qmp", "stdio"]).stdin(Stdio::piped());
+    command
+        .args(["-no-reboot", "-S", "-qmp", "stdio"])
+        .stdin(Stdio::piped());
     let mut process = Process::spawn(&mut command, None)?;
     let result = (|| {
         let mut control = process
@@ -453,6 +617,62 @@ impl Vm<'_> {
         if Instant::now() >= self.wall {
             self.cancellation.stop(StopReason::Timeout);
         }
+    }
+}
+
+/// Authenticated local VM with caller-owned storage and an explicit poweroff result.
+pub(crate) struct LocalVm<'a> {
+    vm: Vm<'a>,
+    completed: bool,
+}
+
+impl LocalVm<'_> {
+    /// Borrow the nonblocking bidirectional control lane for the local shell.
+    pub(crate) fn pty(&mut self) -> &mut File {
+        self.vm.lanes.control()
+    }
+
+    /// Require a successful guest poweroff after completion, otherwise force shutdown.
+    pub(crate) fn finish(self, completed: bool) -> Result<()> {
+        let Vm {
+            lanes, mut process, ..
+        } = self.vm;
+        if completed {
+            let result = process.poweroff(REAP_TIMEOUT);
+            drop(lanes);
+            result
+        } else {
+            // EOF lets the guest close the session and reap jobs before forced stop.
+            drop(lanes);
+            process.stop(CANCEL_GRACE)
+        }
+    }
+}
+
+impl Transport for LocalVm<'_> {
+    fn control_prefix(&self) -> u64 {
+        self.vm.control_prefix()
+    }
+
+    fn send(&mut self, envelope: Envelope, deadline: Instant) -> Result<()> {
+        self.vm.send(envelope, deadline)
+    }
+
+    fn receive(&mut self, deadline: Instant) -> Result<Option<Envelope>> {
+        let message = self.vm.receive(deadline)?;
+        if let Some(Body::Finished(finished)) = message.as_ref().and_then(|e| e.body.as_ref()) {
+            self.completed = finished
+                .report
+                .as_ref()
+                .is_some_and(|report| report.outcome == Outcome::Success as i32);
+        }
+        Ok(message)
+    }
+
+    fn reap(self) -> Result<()> {
+        let completed =
+            self.completed && !self.vm.cancel_forwarded && self.vm.cancellation.reason().is_none();
+        self.finish(completed)
     }
 }
 
@@ -540,6 +760,20 @@ impl Process {
         }
         Ok(())
     }
+
+    fn poweroff(&mut self, grace: Duration) -> Result<()> {
+        let exited = self.until(Instant::now() + grace);
+        // Run the same cleanup on failure, but forced termination is never
+        // accepted as proof of poweroff.
+        self.stop(Duration::ZERO)?;
+        let status = exited?.context("guest did not power off after successful completion")?;
+        ensure!(
+            status.success(),
+            "QEMU failed after successful guest completion: {status}; {}",
+            self.diagnostic()
+        );
+        Ok(())
+    }
 }
 
 impl Drop for Process {
@@ -552,6 +786,8 @@ impl Drop for Process {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::FileExt as _;
+
     use super::*;
 
     #[test]
@@ -592,6 +828,64 @@ mod tests {
         assert!(verify_cpu_quota(group.path(), 1499).is_err());
         fs::write(control, "max 100000\n")?;
         assert!(verify_cpu_quota(group.path(), 1500).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn local_root_requires_an_exact_read_write_regular_inode() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("root.raw");
+        let root = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        root.set_len(2 * SECTOR)?;
+        root.write_all_at(b"saved", 0)?;
+
+        validate_local_root(&root, 2 * SECTOR)?;
+        assert!(validate_local_root(&root, SECTOR).is_err());
+        assert!(validate_local_root(&File::open(&path)?, 2 * SECTOR).is_err());
+        let write_only = OpenOptions::new().write(true).open(&path)?;
+        assert!(validate_local_root(&write_only, 2 * SECTOR).is_err());
+        let dir = File::open(directory.path())?;
+        assert!(validate_local_root(&dir, dir.metadata()?.len()).is_err());
+        let mut saved = [0; 5];
+        root.read_exact_at(&mut saved, 0)?;
+        assert_eq!(&saved, b"saved");
+        Ok(())
+    }
+
+    #[test]
+    fn process_cleanup_preserves_caller_disk_but_removes_service_scratch() -> Result<()> {
+        let caller = tempfile::tempdir()?;
+        let caller_root = caller.path().join("root.raw");
+        fs::write(&caller_root, b"saved local root")?;
+        let mut command = Command::new("/bin/cat");
+        command.stdin(Stdio::piped());
+        let directory = RunDirectory::Caller(caller.path()).configure(&mut command);
+        let mut process = Process::spawn(&mut command, directory)?;
+        assert!(process.poweroff(Duration::ZERO).is_err());
+        assert_eq!(fs::read(caller_root)?, b"saved local root");
+
+        let scratch = tempfile::tempdir()?;
+        let scratch_root = scratch.path().join("scratch.raw");
+        fs::write(&scratch_root, b"disposable service root")?;
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "exec /bin/cat"]).stdin(Stdio::piped());
+        let directory = RunDirectory::Scratch(scratch).configure(&mut command);
+        let mut process = Process::spawn(&mut command, directory)?;
+        process.stop(Duration::ZERO)?;
+        assert!(!scratch_root.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn local_poweroff_requires_a_successful_process_exit() -> Result<()> {
+        let mut process = Process::spawn(&mut Command::new("/bin/true"), None)?;
+        process.poweroff(REAP_TIMEOUT)?;
+        let mut process = Process::spawn(&mut Command::new("/bin/false"), None)?;
+        assert!(process.poweroff(REAP_TIMEOUT).is_err());
         Ok(())
     }
 }

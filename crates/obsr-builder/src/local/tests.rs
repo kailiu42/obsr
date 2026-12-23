@@ -1,0 +1,213 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+use std::{
+    cell::Cell,
+    fs::{self, File},
+    path::Path,
+    rc::Rc,
+    time::Duration,
+};
+
+use anyhow::Result;
+use sha2::{Digest, Sha256};
+
+use super::*;
+
+fn budget() -> LocalBudget {
+    LocalBudget {
+        cpu_millis: 1_000,
+        jobs: 1,
+        memory_bytes: 16 << 20,
+        disk_bytes: 16 << 20,
+        root_bytes: 16 << 20,
+        wall_timeout: Duration::from_secs(10),
+        handshake_timeout: Duration::from_secs(1),
+        heartbeat_timeout: Duration::from_secs(1),
+        log_idle_timeout: Duration::from_secs(2),
+        max_log_bytes: 16_384,
+        max_output_bytes: 16_384,
+        max_output_files: 4,
+    }
+}
+
+fn profile(mapping: u8) -> LocalProfile {
+    LocalProfile::container(
+        "test".into(),
+        "rpm".into(),
+        [1; 32],
+        "x86_64".into(),
+        [mapping; 32],
+    )
+}
+
+fn object(path: &Path, expected: &[u8]) -> Result<InputObject> {
+    Ok(InputObject {
+        file: File::open(path)?,
+        size_bytes: expected.len() as u64,
+        sha256: Sha256::digest(expected).into(),
+    })
+}
+
+fn public_inputs(path: &Path, expected: &[u8]) -> Result<PublicInputs> {
+    Ok(PublicInputs {
+        local_id: "local-test".into(),
+        project: "Public".into(),
+        package: "patch".into(),
+        repository: "leap".into(),
+        flavor: None,
+        architecture: "x86_64".into(),
+        recipe: "patch.spec".into(),
+        config: None,
+        sources: vec![Source {
+            name: "patch.spec".into(),
+            object: object(path, expected)?,
+            md5: None,
+        }],
+        dependencies: Vec::new(),
+    })
+}
+
+struct MustNotLaunch;
+
+impl ContainerLauncher for MustNotLaunch {
+    fn launch(&mut self, request: ContainerLaunch<'_>) -> Result<ContainerConnection> {
+        panic!("invalid local input reached the launcher: {request:?}");
+    }
+}
+
+#[test]
+fn build_rejects_mutated_input_before_launch_without_modifying_the_work_root() -> Result<()> {
+    let staging = tempfile::tempdir()?;
+    let baseline = staging.path().join("baseline");
+    let work = staging.path().join("work");
+    fs::create_dir(&baseline)?;
+    fs::create_dir(&work)?;
+    fs::write(work.join("marker"), b"unchanged")?;
+    let source = staging.path().join("recipe");
+    fs::write(&source, b"expected")?;
+    let profile = profile(1);
+    let run = LocalRun::new(
+        public_inputs(&source, b"expected")?,
+        profile.clone(),
+        budget(),
+    )?;
+    let identity =
+        FreshRoot::directory(&baseline).prepare(&profile, budget(), run.install_key())?;
+    fs::write(&source, b"tampered")?;
+    let error = run
+        .build(
+            WorkRoot::directory(&work, identity),
+            Session {
+                backend: Backend::Container(&mut MustNotLaunch),
+                cancellation: &LocalCancellation::default(),
+                events: &mut |_| {},
+                staging: staging.path(),
+            },
+        )
+        .expect_err("modified recipe must not be admitted");
+    assert!(error.to_string().contains("SHA-256 changed"));
+    assert_eq!(fs::read(work.join("marker"))?, b"unchanged");
+    assert_eq!(fs::read_dir(work)?.count(), 1);
+    Ok(())
+}
+
+#[test]
+fn root_identity_rejects_baseline_alias_and_wrong_mapping() -> Result<()> {
+    let staging = tempfile::tempdir()?;
+    let base = staging.path().join("base");
+    let work = staging.path().join("work");
+    fs::create_dir(&base)?;
+    fs::create_dir(&work)?;
+    let identity = FreshRoot::directory(&base).prepare(&profile(1), budget(), [0; 32])?;
+    let restored = RootIdentity::from_bytes(&identity.to_bytes())?;
+    let disguised_baseline = staging.path().join("moved");
+    fs::rename(base, &disguised_baseline)?;
+    assert!(
+        WorkRoot::directory(&disguised_baseline, restored)
+            .check(&profile(1), budget())
+            .expect_err("renaming baseline cannot give it a writable role")
+            .to_string()
+            .contains("clean baseline")
+    );
+    assert!(
+        WorkRoot::directory(&work, restored)
+            .check(&profile(2), budget())
+            .expect_err("different user namespace mapping must not reuse a root")
+            .to_string()
+            .contains("profile or capacity mismatch")
+    );
+    Ok(())
+}
+
+#[test]
+fn source_changes_reuse_install_key_but_configuration_changes_do_not() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let original = fixture.path().join("original");
+    let edited = fixture.path().join("edited");
+    fs::write(&original, b"initial")?;
+    fs::write(&edited, b"new source")?;
+    let profile = profile(1);
+    let original = LocalRun::new(
+        public_inputs(&original, b"initial")?,
+        profile.clone(),
+        budget(),
+    )?;
+    let mut inputs = public_inputs(&edited, b"new source")?;
+    let new_source = LocalRun::new(
+        public_inputs(&edited, b"new source")?,
+        profile.clone(),
+        budget(),
+    )?;
+    let config = fixture.path().join("config");
+    fs::write(&config, b"new config")?;
+    inputs.config = Some(object(&config, b"new config")?);
+    let changed_installation = LocalRun::new(inputs, profile, budget())?;
+    assert_eq!(original.install_key(), new_source.install_key());
+    assert_ne!(original.install_key(), changed_installation.install_key());
+    Ok(())
+}
+
+struct DisconnectedRunner(Rc<Cell<bool>>);
+
+impl ContainerLauncher for DisconnectedRunner {
+    fn launch(&mut self, _: ContainerLaunch<'_>) -> Result<ContainerConnection> {
+        let (input, child_input) = std::io::pipe()?;
+        let (child_output, output) = std::io::pipe()?;
+        drop((input, output));
+        let reaped = Rc::clone(&self.0);
+        Ok(ContainerConnection::new(
+            File::from(std::os::fd::OwnedFd::from(child_input)),
+            File::from(std::os::fd::OwnedFd::from(child_output)),
+            move |clean| {
+                assert!(!clean, "a disconnected session is never a clean install");
+                reaped.set(true);
+                anyhow::bail!("runner could not be reaped")
+            },
+        ))
+    }
+}
+
+#[test]
+fn install_disconnect_reports_failed_reap_instead_of_clean_credential() -> Result<()> {
+    let staging = tempfile::tempdir()?;
+    let target = tempfile::tempdir()?;
+    let source = staging.path().join("recipe");
+    fs::write(&source, b"expected")?;
+    let run = LocalRun::new(public_inputs(&source, b"expected")?, profile(1), budget())?;
+    let reaped = Rc::new(Cell::new(false));
+    let error = run
+        .install(
+            FreshRoot::directory(target.path()),
+            Session {
+                backend: Backend::Container(&mut DisconnectedRunner(Rc::clone(&reaped))),
+                cancellation: &LocalCancellation::default(),
+                events: &mut |_| {},
+                staging: staging.path(),
+            },
+        )
+        .expect_err("lost transport must prevent a clean install");
+    assert!(reaped.get());
+    assert!(error.is::<ReapError>());
+    assert!(fs::read_dir(target.path())?.next().is_none());
+    Ok(())
+}

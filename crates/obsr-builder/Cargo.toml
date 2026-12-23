@@ -24,9 +24,10 @@ flate2.workspace = true
 hmac.workspace = true
 libc.workspace = true
 lzma-rust2.workspace = true
+prost.workspace = true
 rpm.workspace = true
 rpm-version.workspace = true
-rustix = { workspace = true, features = ["event", "net"] }
+rustix = { workspace = true, features = ["event", "net", "pty", "termios"] }
 ruzstd.workspace = true
 seccompiler.workspace = true
 serde.workspace = true

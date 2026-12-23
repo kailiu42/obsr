@@ -163,6 +163,21 @@ fn exact_bytes_are_checked_before_decoding() {
     ));
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn dependency_only_start_cannot_be_used_as_a_service_start() {
+    let mut install = spec();
+    install.recipe.clear();
+    let inputs = install.inputs.as_mut().unwrap();
+    inputs.sources = None;
+    inputs.objects.clear();
+    let install_start = start(install.encode_to_vec());
+    assert!(validate_install_start(&install_start, RUN, &profile(), 0).is_ok());
+    assert!(validate(&install_start, RUN, &profile(), 0).is_err());
+    let build_start = start(spec().encode_to_vec());
+    assert!(validate_install_start(&build_start, RUN, &profile(), 32).is_err());
+}
+
 #[test]
 fn required_feature_and_profile_cannot_be_spoofed() {
     let mut spec = spec();

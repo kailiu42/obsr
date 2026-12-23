@@ -21,7 +21,10 @@ use rustix::{
     process::{Pid, PidfdFlags, Signal, WaitOptions, pidfd_open, pidfd_send_signal, wait},
 };
 
-use crate::core::Budget;
+use crate::{
+    core::Budget,
+    local::{LocalMode, LocalStart},
+};
 
 pub(super) const CGROUP: &str = "/sys/fs/cgroup";
 pub(super) const DEVICES: [(&str, u32, u32); 5] = [
@@ -32,7 +35,12 @@ pub(super) const DEVICES: [(&str, u32, u32); 5] = [
     ("tty", 5, 0),
 ];
 
-pub(super) fn preflight(root: &Path, objects: &File, budget: Budget) -> Result<()> {
+pub(super) fn preflight(
+    root: &Path,
+    objects: Option<&File>,
+    budget: Budget,
+    local: Option<LocalStart>,
+) -> Result<()> {
     ensure!(
         root == Path::new("/buildroot") && std::process::id() == 1,
         "runner requires a dedicated PID namespace and fixed root"
@@ -57,11 +65,13 @@ pub(super) fn preflight(root: &Path, objects: &File, budget: Budget) -> Result<(
             "unexpected runner capability in {key}"
         );
     }
-    ensure!(
-        fcntl_getfl(objects)?.intersection(OFlags::ACCMODE) == OFlags::RDONLY
-            && fcntl_getfd(objects)?.contains(FdFlags::CLOEXEC),
-        "object file must be read-only and close-on-exec"
-    );
+    if let Some(objects) = objects {
+        ensure!(
+            fcntl_getfl(objects)?.intersection(OFlags::ACCMODE) == OFlags::RDONLY
+                && fcntl_getfd(objects)?.contains(FdFlags::CLOEXEC),
+            "object file must be read-only and close-on-exec"
+        );
+    }
     // Collect paths, not DirEntry values: they retain the directory FD on Linux.
     let fd_paths = fs::read_dir("/proc/self/fd")?
         .map(|entry| entry.map(|entry| entry.path()))
@@ -74,7 +84,7 @@ pub(super) fn preflight(root: &Path, objects: &File, budget: Budget) -> Result<(
             .parse()?;
         ensure!(
             fd <= 2
-                || fd == objects.as_raw_fd()
+                || objects.is_some_and(|objects| fd == objects.as_raw_fd())
                 || fs::read_link(path).is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound),
             "unexpected inherited descriptor {fd}"
         );
@@ -141,13 +151,16 @@ pub(super) fn preflight(root: &Path, objects: &File, budget: Budget) -> Result<(
             .context("missing filesystem type")?;
         match *path {
             "/" => outer_mount = has("ro"),
-            "/objects" => object_mount = has("ro"),
+            "/objects" => {
+                ensure!(objects.is_some() && has("ro"), "unexpected object mount");
+                object_mount = true;
+            }
             "/sys/fs/cgroup" => ensure!(
                 has("ro") && fs_type == "cgroup2",
                 "writable or non-v2 cgroup mount"
             ),
             "/buildroot" => {
-                root_mount = fs_type == "tmpfs"
+                root_mount = (local.is_some() || fs_type == "tmpfs")
                     && has("rw")
                     && has("nosuid")
                     && has("nodev")
@@ -203,7 +216,7 @@ pub(super) fn preflight(root: &Path, objects: &File, budget: Budget) -> Result<(
     ensure!(
         outer_mount
             && root_mount
-            && object_mount
+            && object_mount == objects.is_some()
             && proc_mount
             && private_pty
             && temporary_mounts == 2,
@@ -215,12 +228,20 @@ pub(super) fn preflight(root: &Path, objects: &File, budget: Budget) -> Result<(
             && fs::read_link("/buildroot/proc/1/ns/pid")? == pid_namespace,
         "proc mounts do not expose the runner PID namespace"
     );
-    for entry in fs::read_dir(root)? {
-        let entry = entry?;
+    if local.is_none_or(|start| start.mode == LocalMode::Install) {
+        require_fresh_root(root)?;
+    }
+    if let Some(local) = local {
         ensure!(
-            entry.file_type()?.is_dir()
-                && matches!(entry.file_name().to_str(), Some("proc" | "dev" | "run")),
-            "buildroot is not fresh"
+            local.stamp.root_bytes == budget.disk_bytes,
+            "local container root size disagrees with the build budget"
+        );
+        let meta = fs::symlink_metadata(root)?;
+        ensure!(
+            meta.is_dir()
+                && meta.uid() == rustix::process::geteuid().as_raw()
+                && meta.mode() & 0o022 == 0,
+            "local container root must have trusted directory ownership"
         );
     }
     ensure!(
@@ -238,6 +259,18 @@ pub(super) fn preflight(root: &Path, objects: &File, budget: Budget) -> Result<(
         capacity.f_blocks.checked_mul(capacity.f_frsize) == Some(budget.disk_bytes),
         "buildroot capacity does not match build budget"
     );
+    Ok(())
+}
+
+pub(super) fn require_fresh_root(root: &Path) -> Result<()> {
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        ensure!(
+            entry.file_type()?.is_dir()
+                && matches!(entry.file_name().to_str(), Some("proc" | "dev" | "run")),
+            "buildroot is not fresh"
+        );
+    }
     Ok(())
 }
 

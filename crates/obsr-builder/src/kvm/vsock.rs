@@ -29,6 +29,7 @@ use zeroize::Zeroizing;
 use crate::{
     core::{SUPPORTED_FEATURES, ValidatedSpec},
     driver::envelope,
+    local::{LocalMode, LocalStart},
 };
 
 const HOST_CID: u32 = 2;
@@ -39,6 +40,7 @@ const DISK_DISCOVERY: Duration = Duration::from_secs(2);
 const PREFIX_LEN: usize = size_of::<u32>();
 pub(super) const SECRET_LEN: usize = 32;
 pub(super) type Secret = Zeroizing<[u8; SECRET_LEN]>;
+const LOCAL_ROOT_FEATURE: &str = "local-root-v1";
 
 /// Authenticated, independently sequenced guest protocol lanes.
 #[derive(Debug)]
@@ -67,6 +69,7 @@ pub struct GuestConnection {
 pub fn guest_connect() -> Result<GuestConnection> {
     let cmdline = fs::read_to_string("/proc/cmdline").context("read guest boot parameters")?;
     let (run_id, ports) = boot_parameters(&cmdline)?;
+    let local = local_mode(&cmdline)?;
     let mut secret = Secret::new([0; SECRET_LEN]);
     File::open(guest_disk("obsr-auth")?)?.read_exact(secret.as_mut())?;
 
@@ -89,7 +92,9 @@ pub fn guest_connect() -> Result<GuestConnection> {
             .to_vec(),
         supported_features: SUPPORTED_FEATURES
             .iter()
-            .map(|name| (*name).into())
+            .copied()
+            .chain(local.map(|_| LOCAL_ROOT_FEATURE))
+            .map(str::to_owned)
             .collect(),
         architecture: std::env::consts::ARCH.into(),
     };
@@ -143,6 +148,27 @@ fn boot_parameters(cmdline: &str) -> Result<(&str, [u32; 3])> {
     Ok((run_id, ports))
 }
 
+pub(crate) fn boot_local_mode() -> Result<Option<LocalMode>> {
+    let cmdline = fs::read_to_string("/proc/cmdline").context("read guest boot parameters")?;
+    local_mode(&cmdline)
+}
+
+fn local_mode(cmdline: &str) -> Result<Option<LocalMode>> {
+    let mut mode = None;
+    for token in cmdline.split_ascii_whitespace() {
+        ensure!(token != "obsr.local", "missing KVM local mode value");
+        if let Some(value) = token.strip_prefix("obsr.local=") {
+            ensure!(mode.is_none(), "duplicate KVM local mode");
+            mode = Some(
+                value
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("invalid KVM local mode"))?,
+            );
+        }
+    }
+    Ok(mode)
+}
+
 pub(super) fn valid_run_id(run_id: &str) -> bool {
     !run_id.is_empty()
         && run_id.len() <= 255
@@ -193,6 +219,31 @@ pub(super) fn random(output: &mut [u8]) -> Result<()> {
 
 pub(super) struct Listeners([Socket; 3]);
 
+pub(super) enum Boot<'a> {
+    Service(&'a ValidatedSpec),
+    Local {
+        start: LocalStart,
+        run_id: &'a str,
+        architecture: &'a str,
+    },
+}
+
+impl Boot<'_> {
+    pub(super) fn run_id(&self) -> &str {
+        match self {
+            Self::Service(spec) => &spec.spec().run_id,
+            Self::Local { run_id, .. } => run_id,
+        }
+    }
+
+    pub(super) fn mode(&self) -> Option<LocalMode> {
+        match self {
+            Self::Service(_) => None,
+            Self::Local { start, .. } => Some(start.mode),
+        }
+    }
+}
+
 impl Listeners {
     pub(super) fn bind() -> Result<Self> {
         let one = || -> Result<Socket> {
@@ -221,13 +272,12 @@ impl Listeners {
     pub(super) fn authenticate(
         self,
         cid: u32,
-        spec: &ValidatedSpec,
+        session: Boot<'_>,
         secret: &Secret,
         deadline: Instant,
         heartbeat: impl FnMut() -> Result<()>,
     ) -> Result<Lanes> {
-        let spec = spec.spec();
-        let run_id = &spec.run_id;
+        let run_id = session.run_id();
         let mut boot = BootWait::new(deadline, heartbeat);
         let [control, log, artifact] = self.0;
         let mut control = host_lane(control, cid, 0, run_id, secret, &mut boot)?;
@@ -255,16 +305,35 @@ impl Listeners {
         response(secret, run_id, &challenge)
             .verify_slice(&capabilities.challenge_response)
             .map_err(|_| anyhow::anyhow!("invalid guest challenge proof"))?;
+        let architecture = match &session {
+            Boot::Service(spec) => spec.spec().build_arch.as_str(),
+            Boot::Local { architecture, .. } => architecture,
+        };
         ensure!(
-            capabilities.architecture == spec.build_arch,
+            capabilities.architecture == architecture,
             "guest architecture mismatch"
         );
-        ensure!(
-            spec.required_features
+        let has_feature = |name: &str| {
+            capabilities
+                .supported_features
                 .iter()
-                .all(|feature| capabilities.supported_features.contains(feature)),
+                .any(|feature| feature == name)
+        };
+        ensure!(
+            match &session {
+                Boot::Service(spec) => spec.spec().required_features.iter().all(|f| has_feature(f)),
+                Boot::Local { .. } => {
+                    has_feature(LOCAL_ROOT_FEATURE)
+                        && SUPPORTED_FEATURES.iter().copied().all(has_feature)
+                }
+            },
             "guest does not support the required builder features"
         );
+        if let Boot::Local { start, .. } = session {
+            encoded.clear();
+            start.write(&mut encoded)?;
+            boot.write(&mut control, &encoded)?;
+        }
         Ok(Lanes {
             files: [control, logs, artifacts],
             frames: std::array::from_fn(|_| Frame::default()),
@@ -494,6 +563,10 @@ pub(super) struct Lanes {
 }
 
 impl Lanes {
+    pub(super) fn control(&mut self) -> &mut File {
+        &mut self.files[0]
+    }
+
     pub(super) fn send(&mut self, envelope: &Envelope, deadline: Instant) -> Result<()> {
         ensure!(
             !matches!(envelope.body, Some(Body::Log(_) | Body::File(_))),
@@ -575,14 +648,14 @@ impl Lanes {
 }
 
 #[derive(Default)]
-struct Frame {
+pub(crate) struct Frame {
     prefix: [u8; PREFIX_LEN],
     bytes: usize,
     wire: Vec<u8>,
 }
 
 impl Frame {
-    fn read(&mut self, input: &mut impl Read) -> Result<Poll<Option<Envelope>>> {
+    pub(crate) fn read(&mut self, input: &mut impl Read) -> Result<Poll<Option<Envelope>>> {
         if self.bytes < PREFIX_LEN {
             match input.read(&mut self.prefix[self.bytes..]) {
                 Ok(0) if self.bytes == 0 => return Ok(Poll::Ready(None)),
@@ -621,6 +694,24 @@ mod tests {
     use obsr_proto::builder::v1::{Accepted, Finished, Heartbeat, Log};
 
     use super::*;
+
+    #[test]
+    fn local_mode_is_explicit_and_unambiguous() -> Result<()> {
+        assert_eq!(local_mode("rdinit=/init obsr.run=service")?, None);
+        assert_eq!(local_mode("obsr.local=install")?, Some(LocalMode::Install));
+        assert_eq!(local_mode("obsr.local=build")?, Some(LocalMode::Build));
+        assert_eq!(local_mode("obsr.local=enter")?, Some(LocalMode::Enter));
+        for invalid in [
+            "obsr.local",
+            "obsr.local=",
+            "obsr.local=service",
+            "obsr.local=enter obsr.local=enter",
+            "obsr.local=enter obsr.local=build",
+        ] {
+            assert!(local_mode(invalid).is_err(), "{invalid}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn lane_proof_is_not_valid_for_another_lane_role_or_run() {

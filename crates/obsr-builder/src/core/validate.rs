@@ -52,7 +52,7 @@ pub struct ValidatedSpec {
     spec: v1::BuildSpec,
     budget: Budget,
     sources: Vec<ValidatedSource>,
-    recipe_index: usize,
+    recipe_index: Option<usize>,
     bootstrap: Bootstrap,
 }
 
@@ -78,7 +78,10 @@ impl ValidatedSpec {
     /// Return the recipe's staging basename, not its prefixed OBS name.
     #[must_use]
     pub fn recipe(&self) -> &str {
-        &self.sources[self.recipe_index].name
+        &self.sources[self
+            .recipe_index
+            .expect("build validation requires a recipe")]
+        .name
     }
 
     /// Return the effective bootstrap directive values.
@@ -154,6 +157,26 @@ pub fn validate(
     profile: &TrustedProfile,
     object_len: u64,
 ) -> Result<ValidatedSpec, ValidationError> {
+    validate_start(start, run_id, profile, object_len, false)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn validate_install_start(
+    start: &v1::Start,
+    run_id: &str,
+    profile: &TrustedProfile,
+    object_len: u64,
+) -> Result<ValidatedSpec, ValidationError> {
+    validate_start(start, run_id, profile, object_len, true)
+}
+
+fn validate_start(
+    start: &v1::Start,
+    run_id: &str,
+    profile: &TrustedProfile,
+    object_len: u64,
+    install_only: bool,
+) -> Result<ValidatedSpec, ValidationError> {
     if !frame_len_allowed(start.spec.len()) {
         return Err(ValidationError::SpecTooLarge);
     }
@@ -185,7 +208,22 @@ pub fn validate(
     )?;
     revision(inputs.srcmd5.as_deref())?;
     revision(inputs.verifymd5.as_deref())?;
-    let (sources, recipe_index) = validate_sources(inputs, &spec.recipe, local, &objects)?;
+    let (sources, recipe_index) = if install_only {
+        if !local
+            || !spec.recipe.is_empty()
+            || inputs.sources.is_some()
+            || inputs.srcmd5.is_some()
+            || inputs.verifymd5.is_some()
+        {
+            return Err(ValidationError::Invalid(
+                "local dependency-only installation",
+            ));
+        }
+        (Vec::new(), None)
+    } else {
+        let (sources, recipe_index) = validate_sources(inputs, &spec.recipe, local, &objects)?;
+        (sources, Some(recipe_index))
+    };
     verify_source_manifest(inputs)?;
     let bootstrap = validate_install(inputs, profile, local, &objects)?;
     Ok(ValidatedSpec {
