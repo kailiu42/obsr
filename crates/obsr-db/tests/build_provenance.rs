@@ -486,7 +486,7 @@ async fn upgrade_preserves_legacy_binaries_without_attributing_them() {
         .await
         .expect("schedule without a producer ID on the old schema"),
     );
-    let lease = sqlx::query_scalar::<_, i64>(
+    let lease_id = sqlx::query_scalar::<_, i64>(
         "UPDATE build_jobs SET state = 'dispatched', attempt = 1,
              lease_id = nextval('build_job_lease_seq'), lease_expires_at = now() + interval '1 minute',
              session_id = 'provenance-worker-session', worker_id = 'worker', host_arch = arch,
@@ -500,13 +500,31 @@ async fn upgrade_preserves_legacy_binaries_without_attributing_them() {
     let lease = JobLease::from_wire(
         id.get().try_into().expect("positive job ID"),
         1,
-        lease.try_into().expect("positive lease ID"),
+        lease_id.try_into().expect("positive lease ID"),
     )
     .expect("legacy assignment token");
     let staged = worker_file(RPM);
-    let job = fixture.submit_result(lease, &staged).await;
-    let file = binary_file(job, &staged.name, staged.sha256, staged.size);
+    let job = lease.job;
     let mut tx = fixture.begin().await;
+    // The current commit path requires retry state, which this schema predates.
+    let finished = sqlx::query(
+        "UPDATE build_jobs
+         SET state = 'finished', result = 'succeeded', manifest = $3,
+             manifest_digest = sha256(convert_to(
+                 jsonb_build_array('succeeded'::text, $3::jsonb)::text, 'UTF8')),
+             committed_lease_id = lease_id, committed_at = statement_timestamp(),
+             finished_at = statement_timestamp(), updated_at = statement_timestamp(),
+             lease_id = NULL, session_id = NULL, lease_expires_at = NULL
+         WHERE id = $1 AND lease_id = $2",
+    )
+    .bind(id.get())
+    .bind(lease_id)
+    .bind(serde_json::json!([staged]))
+    .execute(&mut *tx)
+    .await
+    .expect("finish the build on the old schema");
+    assert_eq!(finished.rows_affected(), 1);
+    let file = binary_file(job, &staged.name, staged.sha256, staged.size);
     let legacy = fixture.replace(&mut tx, &producer, &file).await;
     tx.commit()
         .await

@@ -7,8 +7,9 @@ use std::time::Duration;
 
 use obsr_model::events::{BuildCancelledV1, EventPayload};
 use obsr_model::types::{
-    Arch, Attempt, BuildOutcome, EffectivePolicy, GrantRecord, JobId, LeaseId, Md5, MultibuildName,
-    Prpa, ResourceProfile, ResourceTelemetry, ResourceVector, RevSpec, Sha256, SrcMd5,
+    Arch, Attempt, BuildOutcome, EffectivePolicy, FailureResolution, GrantRecord, JobId, LeaseId,
+    Md5, MultibuildName, Prpa, ResourceProfile, ResourceTelemetry, ResourceVector, RetryState,
+    RevSpec, Sha256, SrcMd5,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::PgConnection;
@@ -32,9 +33,11 @@ use crate::transitions::StateMachine;
 use crate::wakeup::{self, Topic};
 
 mod reads;
+mod retry;
 mod sysrq;
 mod waiting;
 pub use reads::{ActiveJob, BuildingJob, DispatchInputs, ExpiredLease, QueueStats, WorkerGrants};
+pub use retry::RetryContext;
 pub use sysrq::{SysrqHint, notify_sysrq};
 pub use waiting::WaitingJob;
 
@@ -347,6 +350,8 @@ pub struct ResultFile {
 pub enum CommitStatus {
     /// The submission settled the live lease.
     Accepted,
+    /// The submission settled the live lease and requeued the job for self-healing.
+    Requeued,
     /// The same result was already committed with that lease.
     AlreadyCommitted,
 }
@@ -826,6 +831,8 @@ impl PgBuildJobs {
     ///
     /// Only the accepted submission writes telemetry. An identical result retry
     /// may carry different observations without conflicting with the stored result.
+    /// A failure resolution is advisory: a retry that no longer matches the
+    /// locked job's state settles as a normal failure.
     ///
     /// # Errors
     ///
@@ -838,6 +845,7 @@ impl PgBuildJobs {
         outcome: &BuildOutcome,
         manifest: &[ResultFile],
         mut observations: Option<ResourceTelemetry>,
+        mut resolution: Option<FailureResolution>,
     ) -> Result<CommitStatus, BuildError> {
         let (id, attempt, lease_id) = lease.db()?;
         let outcome = match outcome {
@@ -859,6 +867,7 @@ impl PgBuildJobs {
         let manifest = serde_json::to_value(&ordered)?;
         let row = sqlx::query!(
             r#"SELECT sign, arch, repo_shard_id, cancel_mode, committed_lease_id, manifest_digest, max_attempts,
+                   resource_retries, weak_retry_used, race_retry_used,
                    sha256(convert_to(jsonb_build_array($4::text, $5::jsonb)::text, 'UTF8')) AS "digest!"
                FROM build_jobs WHERE id = $1 AND attempt = $2
                    AND (lease_id = $3 OR committed_lease_id = $3)
@@ -885,11 +894,32 @@ impl PgBuildJobs {
         ) {
             return Err(BuildError::Fenced);
         }
-        let (state, result) = match outcome {
-            "badhost" => ("scheduled", None),
-            "succeeded" if row.sign => ("signing", Some(outcome)),
+        let uncancelled_failure = outcome == "failed" && row.cancel_mode.is_none();
+        let retry = match &resolution {
+            Some(FailureResolution::Retry {
+                state,
+                floor,
+                jobs_cap,
+                ..
+            }) if uncancelled_failure && attempt < row.max_attempts => {
+                let current = RetryState {
+                    resource_retries: u8::try_from(row.resource_retries)
+                        .map_err(|_| BuildError::InvalidInput)?,
+                    weak_used: row.weak_retry_used,
+                    race_used: row.race_retry_used,
+                };
+                retry::advances_retry(current, *state).then_some((state, floor, jobs_cap))
+            }
+            _ => None,
+        };
+        let (state, result) = match (outcome, retry.is_some()) {
+            ("badhost", _) | (_, true) => ("scheduled", None),
+            ("succeeded", _) if row.sign => ("signing", Some(outcome)),
             _ => ("finished", Some(outcome)),
         };
+        let penalty = (outcome == "badhost")
+            .then(|| lease_micros(BADHOST_PENALTY))
+            .transpose()?;
         // Enqueue first if necessary, but bind both writes to the same post-lock lease check.
         let updated = sqlx::query!(
             "WITH live AS MATERIALIZED (
@@ -904,9 +934,14 @@ impl PgBuildJobs {
              )
              UPDATE build_jobs j SET state = $4, result = $5, manifest = $6, manifest_digest = $7,
                  committed_lease_id = $3, committed_at = live.checked_at,
-                 badhosts = CASE WHEN $4 = 'scheduled' THEN j.badhosts || jsonb_build_object(
+                 badhosts = CASE WHEN $8::bigint IS NOT NULL THEN j.badhosts || jsonb_build_object(
                      j.worker_id, live.checked_at + $8::bigint * interval '1 microsecond')
                      ELSE j.badhosts END,
+                 resource_retries = coalesce($9, j.resource_retries),
+                 weak_retry_used = coalesce($10, j.weak_retry_used),
+                 race_retry_used = coalesce($11, j.race_retry_used),
+                 resource_floor = coalesce($12, j.resource_floor),
+                 retry_jobs_cap = coalesce($13, j.retry_jobs_cap),
                  finished_at = CASE WHEN $4 <> 'scheduled' THEN live.checked_at END,
                  updated_at = live.checked_at, lease_id = NULL, session_id = NULL,
                  lease_expires_at = NULL, cancel_requested_at = NULL, cancel_mode = NULL
@@ -919,22 +954,45 @@ impl PgBuildJobs {
             result,
             manifest,
             row.digest,
-            lease_micros(BADHOST_PENALTY)?,
+            penalty,
+            retry.map(|(state, _, _)| i32::from(state.resource_retries)),
+            retry.map(|(state, _, _)| state.weak_used),
+            retry.map(|(state, _, _)| state.race_used),
+            retry.map(|(_, floor, _)| Json(floor)) as _,
+            retry.map(|(_, _, cap)| i32::try_from(cap.get()).unwrap_or(i32::MAX)),
         )
         .execute(&mut **tx)
         .await
         .map_err(job_write)?;
         fence_updated(updated.rows_affected())?;
+        let requeued = retry.is_some();
         if let Some(observations) = &mut observations {
             observations.normalize();
-            telemetry::record_commit(tx, id, attempt, outcome, observations).await?;
+            let reason = resolution.as_mut().and_then(|resolution| {
+                let applied = match resolution {
+                    FailureResolution::Retry { .. } => requeued,
+                    FailureResolution::Stop { .. } => uncancelled_failure,
+                };
+                if !applied {
+                    return None;
+                }
+                resolution.normalize();
+                let (FailureResolution::Retry { reason, .. } | FailureResolution::Stop { reason }) =
+                    resolution;
+                (!reason.is_empty()).then_some(reason.as_str())
+            });
+            telemetry::record_commit(tx, id, attempt, outcome, observations, reason).await?;
         }
         match state {
             "scheduled" => notify_job(tx, &row.arch, attempt >= row.max_attempts).await?,
             "signing" => notify_shard(tx, "sign", row.repo_shard_id).await?,
             _ => notify_shard(tx, "import", row.repo_shard_id).await?,
         }
-        Ok(CommitStatus::Accepted)
+        Ok(if requeued {
+            CommitStatus::Requeued
+        } else {
+            CommitStatus::Accepted
+        })
     }
 
     /// Finishes a claimed import and records the exact indexed files for a bound success.
@@ -1331,7 +1389,7 @@ impl BuildJobRepository for PgBuildJobs {
         outcome: &BuildOutcome,
         manifest: &[ResultFile],
     ) -> Result<CommitStatus, BuildError> {
-        self.commit_result_with_telemetry(tx, lease, outcome, manifest, None)
+        self.commit_result_with_telemetry(tx, lease, outcome, manifest, None, None)
             .await
     }
 
@@ -1814,6 +1872,8 @@ pub struct PricedCandidate {
     pub resource_retries: u32,
     /// Bounds from resource failures of this job, if any.
     pub resource_floor: Option<ResourceVector>,
+    /// Parallelism ceiling on the next retry, if any.
+    pub retry_jobs_cap: Option<u32>,
     /// Effective control-plane policy for the destination package.
     pub policy: EffectivePolicy,
     /// Most recent folded profile of the destination package flavor.
@@ -2029,6 +2089,7 @@ struct CandidateRow {
     tail_seconds: Option<i64>,
     resource_retries: i32,
     resource_floor: Option<Json<ResourceVector>>,
+    retry_jobs_cap: Option<i32>,
 }
 
 async fn candidate_page(
@@ -2048,7 +2109,8 @@ async fn candidate_page(
                    CASE WHEN $6 THEN recipe_type END AS recipe_type,
                    CASE WHEN $6 THEN recipe_max_jobs END AS recipe_max_jobs,
                    dispatch_score, ready_at, tail_seconds, resource_retries,
-                   CASE WHEN $6 THEN resource_floor END AS resource_floor
+                   CASE WHEN $6 THEN resource_floor END AS resource_floor,
+                   CASE WHEN $6 THEN retry_jobs_cap END AS retry_jobs_cap
                FROM build_jobs
                WHERE arch = $1 AND state = 'scheduled' AND dispatch_score = $2 AND id > $3
                    AND attempt < max_attempts
@@ -2060,7 +2122,8 @@ async fn candidate_page(
                    CASE WHEN $6 THEN recipe_type END AS recipe_type,
                    CASE WHEN $6 THEN recipe_max_jobs END AS recipe_max_jobs,
                    dispatch_score, ready_at, tail_seconds, resource_retries,
-                   CASE WHEN $6 THEN resource_floor END AS resource_floor
+                   CASE WHEN $6 THEN resource_floor END AS resource_floor,
+                   CASE WHEN $6 THEN retry_jobs_cap END AS retry_jobs_cap
                FROM build_jobs
                WHERE arch = $1 AND state = 'scheduled' AND dispatch_score < $2
                    AND attempt < max_attempts
@@ -2072,7 +2135,7 @@ async fn candidate_page(
                package_name AS "package_name!", versrel AS "versrel!", recipe_type,
                recipe_max_jobs, dispatch_score AS "dispatch_score!",
                ready_at AS "ready_at!", tail_seconds, resource_retries AS "resource_retries!",
-               resource_floor AS "resource_floor: Json<ResourceVector>"
+               resource_floor AS "resource_floor: Json<ResourceVector>", retry_jobs_cap
            FROM tied
            UNION ALL SELECT * FROM lower
            ORDER BY "dispatch_score!" DESC, "id!""#,
@@ -2131,6 +2194,11 @@ async fn priced_page(
                     resource_retries: u32::try_from(row.resource_retries)
                         .map_err(|_| BuildError::InvalidInput)?,
                     resource_floor: row.resource_floor.map(|value| value.0),
+                    retry_jobs_cap: row
+                        .retry_jobs_cap
+                        .map(u32::try_from)
+                        .transpose()
+                        .map_err(|_| BuildError::InvalidInput)?,
                     policy,
                     profile,
                     sibling_profile,

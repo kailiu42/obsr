@@ -22,10 +22,11 @@ pub use name::{
 pub use producer::Producer;
 pub use prpa::{Prp, Prpa};
 pub use resources::{
-    EffectivePolicy, ExecutionClass, FailureClass, GrantRecord, InvalidExecutionClass,
-    InvalidFailureClass, InvalidIsolationPolicy, InvalidWaitReason, IsolationPolicy, ProfileSample,
-    ResourceGrant, ResourcePolicy, ResourceProfile, ResourceTelemetry, ResourceVector,
-    SizingDecision, SizingMode, TelemetryLogFeatures, TelemetryMetadata, WaitReason,
+    EffectivePolicy, ExecutionClass, FailureClass, FailureResolution, GrantRecord,
+    InvalidExecutionClass, InvalidFailureClass, InvalidIsolationPolicy, InvalidWaitReason,
+    IsolationPolicy, ProfileSample, ResourceGrant, ResourcePolicy, ResourceProfile,
+    ResourceTelemetry, ResourceVector, RetryState, SizingDecision, SizingMode,
+    TelemetryLogFeatures, TelemetryMetadata, WaitReason,
 };
 pub use rev::{
     Attempt, InvalidId, JobId, LeaseId, LinkRev, PublicationGeneration, RepositoryId, Rev, RevSpec,

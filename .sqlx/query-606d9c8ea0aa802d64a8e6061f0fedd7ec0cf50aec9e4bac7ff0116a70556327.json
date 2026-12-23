@@ -1,0 +1,74 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT pool, enforced_since, suspended_at, first_attempts, oom_attempts\n         FROM sizing_pool_states ORDER BY pool",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "pool",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sizing_pool_states",
+            "name": "pool"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "enforced_since",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "sizing_pool_states",
+            "name": "enforced_since"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "suspended_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "sizing_pool_states",
+            "name": "suspended_at"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "first_attempts",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "sizing_pool_states",
+            "name": "first_attempts"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "oom_attempts",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "sizing_pool_states",
+            "name": "oom_attempts"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "606d9c8ea0aa802d64a8e6061f0fedd7ec0cf50aec9e4bac7ff0116a70556327"
+}

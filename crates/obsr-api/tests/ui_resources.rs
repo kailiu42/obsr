@@ -132,7 +132,7 @@ async fn finish(
 ) {
     let mut tx = api.db().pool().begin().await.expect("begin result commit");
     PgBuildJobs
-        .commit_result_with_telemetry(&mut tx, lease, outcome, &[], Some(observations))
+        .commit_result_with_telemetry(&mut tx, lease, outcome, &[], Some(observations), None)
         .await
         .expect("commit observations with fenced result");
     tx.commit().await.expect("publish attempt telemetry");

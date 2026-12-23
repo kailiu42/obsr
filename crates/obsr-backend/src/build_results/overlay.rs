@@ -22,6 +22,7 @@ pub(super) fn job(status: &mut PackageStatus, job: &TargetJob) {
                     WaitReason::Isolation => "no worker meets the isolation policy",
                     WaitReason::WorkerPool => "no worker available in the required pool",
                     WaitReason::Capabilities => "no worker provides the required capabilities",
+                    WaitReason::Capacity => "no worker has enough capacity for this build",
                     WaitReason::Combined => "no worker meets all policy requirements",
                 };
                 status.details = Some(detail.to_owned());

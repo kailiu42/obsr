@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH newly_enforced AS (\n             INSERT INTO sizing_pool_states (pool)\n             SELECT pool FROM unnest($1::text[]) AS desired(pool)\n             ON CONFLICT (pool) DO NOTHING\n         )\n         DELETE FROM sizing_pool_states WHERE NOT (pool = ANY($1::text[]))",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2ad06fe0bf9dab4271c6c52118592679f862cd37affd7fcf003e8ef41af81166"
+}

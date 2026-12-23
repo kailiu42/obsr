@@ -1,6 +1,6 @@
 //! Resource accounting, isolation policy, and telemetry shared by build services.
 
-use std::{collections::BTreeSet, fmt, str::FromStr};
+use std::{collections::BTreeSet, fmt, num::NonZeroU32, str::FromStr};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -83,6 +83,8 @@ pub enum WaitReason {
     WorkerPool,
     /// No worker provides the required capabilities.
     Capabilities,
+    /// No worker has enough capacity for this build.
+    Capacity,
     /// Each requirement is met separately, but no single worker meets them all.
     Combined,
 }
@@ -96,6 +98,7 @@ impl WaitReason {
             Self::Isolation => "isolation",
             Self::WorkerPool => "worker_pool",
             Self::Capabilities => "capabilities",
+            Self::Capacity => "capacity",
             Self::Combined => "combined",
         }
     }
@@ -115,6 +118,7 @@ impl FromStr for WaitReason {
             "isolation" => Ok(Self::Isolation),
             "worker_pool" => Ok(Self::WorkerPool),
             "capabilities" => Ok(Self::Capabilities),
+            "capacity" => Ok(Self::Capacity),
             "combined" => Ok(Self::Combined),
             _ => Err(InvalidWaitReason),
         }
@@ -227,6 +231,57 @@ impl FromStr for FailureClass {
             "other" => Ok(Self::Other),
             _ => Err(InvalidFailureClass),
         }
+    }
+}
+
+/// Retry budget consumed across attempts of the same job.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RetryState {
+    /// Resource retries already taken, excluding a race retry.
+    pub resource_retries: u8,
+    /// Whether weak evidence has already triggered a resource retry.
+    pub weak_used: bool,
+    /// Whether a suspected race has already triggered a retry.
+    pub race_used: bool,
+}
+
+/// The decision made after a failed build attempt.
+///
+/// Reasons are visible to project readers. Do not include raw build logs,
+/// telemetry evidence, worker identifiers, or other project or package names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum FailureResolution {
+    /// Requeue the build with revised resource bounds.
+    Retry {
+        /// Budget consumed, including this retry.
+        state: RetryState,
+        /// Minimum resources for the next attempt.
+        floor: ResourceVector,
+        /// Maximum build parallelism for the next attempt.
+        jobs_cap: NonZeroU32,
+        /// Reader-safe explanation for retrying.
+        reason: String,
+    },
+    /// Accept the failed result without a resource retry.
+    Stop {
+        /// Reader-safe explanation for stopping.
+        reason: String,
+    },
+}
+
+impl FailureResolution {
+    /// Upper bound on a reason in bytes, after NUL removal.
+    pub const MAX_REASON_BYTES: usize = 256;
+
+    /// Removes NULs and truncates the reason at a UTF-8 boundary before storage.
+    ///
+    /// This does not redact confidential content.
+    pub fn normalize(&mut self) {
+        let reason = match self {
+            Self::Retry { reason, .. } | Self::Stop { reason } => reason,
+        };
+        normalize_text(reason, Self::MAX_REASON_BYTES);
     }
 }
 
@@ -578,6 +633,7 @@ mod tests {
             (WaitReason::Isolation, "isolation"),
             (WaitReason::WorkerPool, "worker_pool"),
             (WaitReason::Capabilities, "capabilities"),
+            (WaitReason::Capacity, "capacity"),
             (WaitReason::Combined, "combined"),
         ] {
             assert_eq!(reason.as_str(), value);
@@ -587,6 +643,29 @@ mod tests {
             assert_eq!(serde_json::from_str::<WaitReason>(&json).unwrap(), reason);
         }
         assert_eq!("unknown".parse::<WaitReason>(), Err(InvalidWaitReason));
+    }
+
+    #[test]
+    fn failure_resolution_normalizes_reasons_and_requires_nonzero_jobs_cap() {
+        let reason = format!("\0{}é", "a".repeat(255));
+        let mut retry = FailureResolution::Retry {
+            state: RetryState::default(),
+            floor: ResourceVector::default(),
+            jobs_cap: NonZeroU32::MIN,
+            reason: reason.clone(),
+        };
+        let mut stop = FailureResolution::Stop { reason };
+        retry.normalize();
+        stop.normalize();
+        let mut retry = serde_json::to_value(retry).unwrap();
+        assert_eq!(retry["action"], "retry");
+        assert_eq!(retry["reason"], "a".repeat(255));
+        assert_eq!(
+            serde_json::to_value(stop).unwrap(),
+            serde_json::json!({"action": "stop", "reason": "a".repeat(255)})
+        );
+        retry["jobs_cap"] = 0.into();
+        assert!(serde_json::from_value::<FailureResolution>(retry).is_err());
     }
 
     #[test]
