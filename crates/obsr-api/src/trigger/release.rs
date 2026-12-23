@@ -174,7 +174,14 @@ impl ReleaseAccess for Access<'_> {
             if owner.login() != Some(actor) {
                 return Err(policy_error(Denial::InactiveUser));
             }
-            authorize(tx, &owner, preview).await
+            authorize(tx, &owner, preview).await.map_err(|error| {
+                // Admission already established that the destinations were writable.
+                if error.kind == SourceErrorKind::Forbidden && error.code == "scmsync_read_only" {
+                    stale()
+                } else {
+                    error
+                }
+            })
         })
     }
 }

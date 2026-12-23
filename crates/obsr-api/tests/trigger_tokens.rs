@@ -50,6 +50,7 @@ const BOUND: &str = "?operation=rebuild&project=Example&package=pkg";
 const BOUND_SERVICE: &str = "?operation=runservice&project=Example&package=pkg";
 const SYNC: &str = "?operation=scmsync";
 const BOUND_SYNC: &str = "?operation=scmsync&project=Sync";
+const BOUND_PACKAGE_SYNC: &str = "?operation=scmsync&project=Example&package=pkg";
 const SCM_TRIGGER: &str = "/trigger/scmsync";
 const GIT_URL: &str = "https://git.example.test/source.git";
 const SERVICE_TRIGGER: &str = "/trigger/runservice";
@@ -426,7 +427,6 @@ async fn scmsync_lists_mixed_bindings_and_admits_project_checks() {
     let f = Fixture::start().await;
     f.create_sync_project().await;
     for query in [
-        "?operation=scmsync&project=Example&package=pkg",
         "?operation=scmsync&package=pkg",
         "?operation=rebuild&project=Sync",
     ] {
@@ -444,13 +444,15 @@ async fn scmsync_lists_mixed_bindings_and_admits_project_checks() {
     let global = f.issue(SYNC).await;
     let package = f.issue(BOUND).await;
     let bound = f.issue(BOUND_SYNC).await;
+    let package_sync = f.issue(BOUND_PACKAGE_SYNC).await;
     let response = manage(&f.router, Method::GET, ALICE_TOKENS, ALICE, "").await;
     let list = token_list(&response, &bound);
-    assert_eq!(list.root_element().attribute("count"), Some("3"));
+    assert_eq!(list.root_element().attribute("count"), Some("4"));
     for (token, operation, project, package_name) in [
         (&global, "scmsync", None, None),
         (&package, "rebuild", Some("Example"), Some("pkg")),
         (&bound, "scmsync", Some("Sync"), None),
+        (&package_sync, "scmsync", Some("Example"), Some("pkg")),
     ] {
         assert_redacted(&response, &token.value);
         let id = token.id.to_string();
@@ -663,6 +665,177 @@ async fn assert_hidden_sync_binding(router: &Router, token: &Issued) {
     assert_eq!(entry.attribute("id"), Some(token.id.to_string().as_str()));
     assert_eq!(entry.attribute("project"), None);
     assert_eq!(entry.attribute("package"), None);
+}
+
+#[tokio::test]
+async fn package_scmsync_requires_an_exact_source_and_rechecks_the_package_owner() {
+    let f = Fixture::start().await;
+    let token = f.issue(BOUND_PACKAGE_SYNC).await;
+    let unbound = f.issue(SYNC).await;
+    let package_id = f.metadata(&token).await.1.expect("bound package");
+    let project_id: i64 = sqlx::query_scalar("SELECT project_id FROM packages WHERE id = $1")
+        .bind(package_id)
+        .fetch_one(f.pool())
+        .await
+        .expect("resolve package's project");
+    let body = b"refresh this package";
+    let exact_selector = "/trigger/scmsync?project=Example&package=pkg";
+
+    f.put_project("").await;
+    trigger_error(
+        &token.signed(&f.router, SCM_TRIGGER, SIGNATURE, body).await,
+        StatusCode::FORBIDDEN,
+        "permission_denied",
+    );
+    SourceApi::call_on(
+        &f.router,
+        Method::PUT,
+        "/source/Example/pkg/_meta",
+        Some(ADMIN),
+        format!("<package>{MAINTAINER}<lock><enable/></lock></package>"),
+    )
+    .await
+    .assert_ok();
+    trigger_error(
+        &token.signed(&f.router, SCM_TRIGGER, SIGNATURE, body).await,
+        StatusCode::FORBIDDEN,
+        "locked",
+    );
+    SourceApi::call_on(
+        &f.router,
+        Method::POST,
+        "/source/Example/pkg?cmd=unlock&comment=sync",
+        Some(ADMIN),
+        "",
+    )
+    .await
+    .assert_ok();
+
+    trigger_error(
+        &token.signed(&f.router, SCM_TRIGGER, SIGNATURE, body).await,
+        StatusCode::BAD_REQUEST,
+        "no_scm_source",
+    );
+    let queue = PgScmQueue::new(f.source.db());
+    let url = GIT_URL.parse().expect("valid fixture SCM URL");
+    let mut tx = f.pool().begin().await.expect("begin project registration");
+    let project_source = scm::set_source(&mut tx, project_id, None, &url)
+        .await
+        .expect("register project-wide source");
+    tx.commit().await.expect("commit project registration");
+    let claims = queue
+        .claim(1, Duration::from_secs(60), "trigger-test")
+        .await
+        .expect("claim project check");
+    assert_eq!(claims[0].id, project_source);
+    trigger_error(
+        &token.signed(&f.router, SCM_TRIGGER, SIGNATURE, body).await,
+        StatusCode::BAD_REQUEST,
+        "no_scm_source",
+    );
+    f.assert_unused(&token).await;
+
+    let mut tx = f.pool().begin().await.expect("begin package registration");
+    let package_source = scm::set_source(&mut tx, project_id, Some(package_id), &url)
+        .await
+        .expect("register exact package source");
+    tx.commit().await.expect("commit package registration");
+    let claims = queue
+        .claim(1, Duration::from_secs(60), "trigger-test")
+        .await
+        .expect("claim package check");
+    assert_eq!(claims[0].id, package_source);
+    trigger_error(
+        &token.signed(&f.router, SCM_TRIGGER, SIGNATURE, body).await,
+        StatusCode::BAD_REQUEST,
+        "no_scm_source",
+    );
+    let reruns: Vec<bool> =
+        sqlx::query_scalar("SELECT rerun FROM scm_sources WHERE id IN ($1, $2) ORDER BY id")
+            .bind(project_source)
+            .bind(package_source)
+            .fetch_all(f.pool())
+            .await
+            .expect("read inherited project and package follow-up state");
+    assert_eq!(
+        reruns,
+        [false, false],
+        "project-owned sources must not rerun"
+    );
+
+    let mut tx = f
+        .pool()
+        .begin()
+        .await
+        .expect("begin removing project source");
+    assert!(
+        scm::remove_source(&mut tx, project_id, None)
+            .await
+            .expect("remove the project SCM registration")
+    );
+    tx.commit().await.expect("commit removal");
+
+    trigger_error(
+        &token
+            .trigger(&f.router, "/trigger/scmsync?project=Example&package=other")
+            .await,
+        StatusCode::FORBIDDEN,
+        "invalid_token",
+    );
+    let signed_selector = format!("{exact_selector}&id={}", token.id);
+    trigger_error(
+        &invoke(
+            &f.router,
+            &signed_selector,
+            &[(SIGNATURE, &token.signature(body))],
+            body,
+        )
+        .await,
+        StatusCode::FORBIDDEN,
+        "invalid_token",
+    );
+    trigger_error(
+        &unbound
+            .signed(&f.router, SCM_TRIGGER, SIGNATURE, body)
+            .await,
+        StatusCode::FORBIDDEN,
+        "invalid_token",
+    );
+    f.assert_unused(&token).await;
+    f.assert_unused(&unbound).await;
+
+    token
+        .signed(&f.router, SCM_TRIGGER, SIGNATURE, body)
+        .await
+        .assert_ok();
+    trigger_error(
+        &token.signed(&f.router, WEBHOOK, HUB, body).await,
+        StatusCode::CONFLICT,
+        "duplicate_trigger",
+    );
+    token.trigger(&f.router, exact_selector).await.assert_ok();
+    unbound.trigger(&f.router, exact_selector).await.assert_ok();
+    let audit = f.audit(&token).await;
+    let unbound_audit = f.audit(&unbound).await;
+    assert_eq!(audit.len(), 2);
+    assert_eq!(unbound_audit.len(), 1);
+    let digest: [u8; 32] = Sha256::digest(body).into();
+    assert_eq!(audit[0].message_digest.as_deref(), Some(&digest[..]));
+    assert_eq!(audit[1].message_digest, None);
+    for call in audit.into_iter().chain(unbound_audit) {
+        assert_eq!(call.project_id, None);
+        assert_eq!(call.package_id, Some(package_id));
+        assert_eq!(call.result, "succeeded");
+        assert!(call.finished_at.is_some());
+    }
+
+    let rerun: bool = sqlx::query_scalar("SELECT rerun FROM scm_sources WHERE id = $1")
+        .bind(package_source)
+        .fetch_one(f.pool())
+        .await
+        .expect("read package follow-up state");
+    assert!(rerun, "an independent package registration should rerun");
+    f.close().await;
 }
 
 #[tokio::test]
@@ -1801,6 +1974,11 @@ async fn replacing_the_package_before_admission_cannot_rebuild_its_new_identity(
 #[tokio::test]
 async fn replacing_the_package_before_admission_cannot_runservice_on_its_new_identity() {
     package_replacement_cannot_redirect(BOUND_SERVICE, SERVICE_TRIGGER).await;
+}
+
+#[tokio::test]
+async fn replacing_the_package_before_admission_cannot_sync_its_new_identity() {
+    package_replacement_cannot_redirect(BOUND_PACKAGE_SYNC, SCM_TRIGGER).await;
 }
 
 async fn package_replacement_cannot_redirect(query: &str, route: &str) {

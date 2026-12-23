@@ -643,7 +643,9 @@ async fn package_command(
             command,
             PackageWriteCommand::RunService | PackageWriteCommand::MergeService { .. }
         );
-        let lock = if service_write {
+        // Discarding an upload does not run the commit policy callback.
+        // Keep SCM registration stable between authorization and the discard.
+        let mut lock = if service_write || matches!(command, PackageWriteCommand::DeleteUploadRev) {
             Some(meta::write_lock(&state, &project).await?)
         } else {
             None
@@ -652,7 +654,11 @@ async fn package_command(
         let authorized = authorize_package_update(&state, &subject, &project, &package).await?;
         if !service_write {
             let target = authorized.target();
-            scm::ensure_writable(&state, target.project_id, Some(target.id)).await?;
+            if let Some(tx) = &mut lock {
+                scm::ensure_writable_in(tx, target.project_id, Some(target.id)).await?;
+            } else {
+                scm::ensure_writable(&state, target.project_id, Some(target.id)).await?;
+            }
         }
         let (uri, body) = if matches!(command, PackageWriteCommand::CommitFileList) {
             let uri = request.uri().clone();

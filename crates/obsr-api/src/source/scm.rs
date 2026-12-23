@@ -1,14 +1,17 @@
-//! Source-write admission and project synchronization requests.
+//! Source-write admission and exact-scoped synchronization requests.
 
 use axum::http::StatusCode;
 use obsr_backend::source::{SourceErrorKind, SourceServiceError};
 use obsr_db::{source::scm, yocto::projects};
-use obsr_model::{types::ProjectName, yocto::YoctoRole};
+use obsr_model::{
+    types::{PackageName, ProjectName},
+    yocto::YoctoRole,
+};
 use sqlx::{PgConnection, PgTransaction};
 
 use crate::{app::AppState, auth::Principal, authz::LockMode, error::ApiError};
 
-use super::meta::write_lock;
+use super::meta::{PackageScmsync, package_scmsync, write_lock};
 
 fn check_error(error: impl std::fmt::Display) -> SourceServiceError {
     tracing::error!(%error, "SCM source policy lookup failed");
@@ -83,22 +86,35 @@ pub(crate) async fn ensure_writable_in(
     Ok(())
 }
 
-/// Queue the exact project registration after checking current authorization.
-pub(crate) async fn queue_project_sync(
+/// Queue only the exact registration after the caller has checked authorization.
+pub(crate) async fn queue_sync(
     tx: &mut PgTransaction<'_>,
     project_id: i64,
+    package_id: Option<i64>,
 ) -> Result<(), ApiError> {
     let missing = || {
         ApiError::new(
             StatusCode::BAD_REQUEST,
             "no_scm_source",
-            "The project has no synchronizable SCM source",
+            if package_id.is_some() {
+                "The package has no synchronizable SCM source"
+            } else {
+                "The project has no synchronizable SCM source"
+            },
         )
     };
-    if project_role(tx, project_id).await? == Some(YoctoRole::Composition) {
+    let role = project_role(tx, project_id).await?;
+    if package_id.is_some() {
+        if !matches!(
+            package_scmsync(tx, project_id, role).await?,
+            PackageScmsync::Writable
+        ) {
+            return Err(missing());
+        }
+    } else if role == Some(YoctoRole::Composition) {
         return Err(missing());
     }
-    scm::request_sync(tx, project_id, None)
+    scm::request_sync(tx, project_id, package_id)
         .await
         .map_err(|error| match error {
             scm::queue::ScmError::NotFound => missing(),
@@ -106,17 +122,44 @@ pub(crate) async fn queue_project_sync(
         })
 }
 
-/// Queue an interactive request using fresh policy under the project write lock.
+/// Queue an interactive project request using fresh policy under the metadata lock.
 pub(crate) async fn sync_project(
     state: &AppState,
     actor: &Principal,
     project: &ProjectName,
 ) -> Result<(), ApiError> {
+    sync(state, actor, project, None).await
+}
+
+/// Queue an interactive package request without falling back to the project source.
+pub(crate) async fn sync_package(
+    state: &AppState,
+    actor: &Principal,
+    project: &ProjectName,
+    package: &PackageName,
+) -> Result<(), ApiError> {
+    sync(state, actor, project, Some(package)).await
+}
+
+async fn sync(
+    state: &AppState,
+    actor: &Principal,
+    project: &ProjectName,
+    package: Option<&PackageName>,
+) -> Result<(), ApiError> {
     let mut tx = write_lock(state, project).await?;
     let subject = state.authz.subject_uncached(actor).await?;
-    let scope = state.authz.project(&subject, project).await?;
-    let authorized = scope.modify(LockMode::Enforce)?;
-    queue_project_sync(&mut tx, authorized.target().id).await?;
+    let (project_id, package_id) = if let Some(package) = package {
+        let scope = state.authz.package(&subject, project, package).await?;
+        let authorized = scope.modify(LockMode::Enforce)?;
+        let target = authorized.target();
+        (target.project_id, Some(target.id))
+    } else {
+        let scope = state.authz.project(&subject, project).await?;
+        let authorized = scope.modify(LockMode::Enforce)?;
+        (authorized.target().id, None)
+    };
+    queue_sync(&mut tx, project_id, package_id).await?;
     tx.commit().await.map_err(ApiError::internal)?;
     Ok(())
 }

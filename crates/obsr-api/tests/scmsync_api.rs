@@ -18,7 +18,7 @@ use obsr_db::source::{
 };
 use obsr_model::{
     scm::ScmUrl,
-    xml::{self, ProjectMeta, project::ProjectChild},
+    xml::{self, PackageMeta, ProjectMeta, package::PackageChild, project::ProjectChild},
 };
 use serde_json::{Value, json};
 use support::{ADMIN, ALICE, BOB, SourceApi, TestResponse};
@@ -30,6 +30,10 @@ const PACKAGE: &str = "/source/Layer/example";
 const UI: &str = "/ui-api/v1/projects/Layer";
 const URL: &str = "git@git.example.invalid:layers/meta.git?subdir=meta#main";
 const RECIPE: &[u8] = b"SUMMARY = 'test recipe'\n";
+const ORDINARY_URL: &str = concat!(
+    "https://example.invalid/src.git?subdir=src&lfs=0&arch=x86_64&onlybuild=widget",
+    "&trackingbranch=next&buildtype=spec&noobsinfo#main"
+);
 
 struct Browser {
     cookie: String,
@@ -387,6 +391,416 @@ async fn scmsync_meta_round_trips_and_ui_tracks_manual_sync() {
     api.close().await;
 }
 
+#[tokio::test]
+async fn ordinary_project_scmsync_registers_from_full_xml_and_is_editable_in_the_ui() {
+    const META: &str = "/source/home:alice:sync/_meta";
+    const STATUS: &str = "/ui-api/v1/projects/home:alice:sync/scmsync";
+    const SYNC: &str = "/ui-api/v1/projects/home:alice:sync/scmsync/sync";
+    let api = SourceApi::start().await;
+    let alice = Browser::login(&api, ALICE).await;
+    let url = ORDINARY_URL.replace('&', "&amp;");
+    api.call(
+        Method::PUT,
+        META,
+        Some(ALICE),
+        format!(
+            r#"<project><title>Sources</title><description>Metadata</description><repository name="test"/><scmsync>{url}</scmsync><url>https://example.invalid</url></project>"#
+        ),
+    )
+    .await
+    .assert_ok();
+    let xml = api.call(Method::GET, META, Some(ALICE), "").await;
+    xml.assert_api_xml(StatusCode::OK, "project.rng");
+    assert!(xml.text().contains(&format!("<scmsync>{url}</scmsync>")));
+    let status = send(&api, alice.request(Method::GET, STATUS), None).await;
+    let status = document(&status, StatusCode::OK);
+    assert_eq!(status["source"]["url"], ORDINARY_URL);
+    assert_eq!(status["source"]["state"], "pending");
+    assert_eq!(status["can_edit"], true);
+    assert_eq!(status["can_sync"], true);
+    send(&api, alice.request(Method::POST, SYNC), None)
+        .await
+        .assert_status(StatusCode::ACCEPTED);
+
+    for invalid in [
+        format!("<scmsync>{url}</scmsync><scmsync>{url}</scmsync>"),
+        "<scmsync>https://do-not-reflect.invalid/repo?keepmeta</scmsync>".to_owned(),
+    ] {
+        let rejected = api
+            .call(
+                Method::PUT,
+                META,
+                Some(ALICE),
+                format!("<project><title>Rejected</title>{invalid}</project>"),
+            )
+            .await;
+        rejected.assert_error(StatusCode::BAD_REQUEST, "validation_failed");
+        assert!(!rejected.text().contains("do-not-reflect.invalid"));
+        let after = api.call(Method::GET, META, Some(ALICE), "").await;
+        assert_eq!(after.body, xml.body);
+    }
+    api.call(
+        Method::PUT,
+        META,
+        Some(ALICE),
+        "<project><title>Unmanaged</title></project>",
+    )
+    .await
+    .assert_ok();
+    let removed = send(&api, alice.request(Method::GET, STATUS), None).await;
+    assert_eq!(
+        document(&removed, StatusCode::OK),
+        json!({"source":null,"can_edit":true,"can_sync":false})
+    );
+    let restored = send(
+        &api,
+        alice.request(Method::PUT, STATUS),
+        Some(json!({"url":ORDINARY_URL})),
+    )
+    .await;
+    let restored = document(&restored, StatusCode::OK);
+    assert_eq!(restored["source"]["url"], ORDINARY_URL);
+    assert_eq!(restored["source"]["state"], "pending");
+    assert_eq!(restored["can_edit"], true);
+    api.close().await;
+}
+
+#[tokio::test]
+async fn package_scmsync_is_direct_and_respects_project_ownership() {
+    const PROJECT_META: &str = "/source/home:alice:scm/_meta";
+    const PACKAGE: &str = "/source/home:alice:scm/widget";
+    const META: &str = "/source/home:alice:scm/widget/_meta";
+    const FILE: &str = "/source/home:alice:scm/widget/widget.spec";
+    const STATUS: &str = "/ui-api/v1/projects/home:alice:scm/packages/widget/scmsync";
+    const SIBLING: &str = "/ui-api/v1/projects/home:alice:scm/packages/sibling/scmsync";
+    const SYNC: &str = "/ui-api/v1/projects/home:alice:scm/packages/widget/scmsync/sync";
+    const FLAGS: &str = "/ui-api/v1/projects/home:alice:scm/packages/widget/flags";
+    const PIN: &str = "0123456789abcdef0123456789abcdef01234567";
+    let api = SourceApi::start().await;
+    let alice = Browser::login(&api, ALICE).await;
+    let bob = Browser::login(&api, BOB).await;
+    for (path, xml) in [(PROJECT_META, "<project/>"), (META, "<package/>")] {
+        api.call(Method::PUT, path, Some(ALICE), xml)
+            .await
+            .assert_ok();
+    }
+    api.call(
+        Method::PUT,
+        &format!("{FILE}?rev=upload"),
+        Some(ALICE),
+        "original source",
+    )
+    .await
+    .assert_status(StatusCode::OK);
+    api.call(
+        Method::POST,
+        &format!("{PACKAGE}?cmd=commit"),
+        Some(ALICE),
+        "",
+    )
+    .await
+    .assert_backend_wire_xml(StatusCode::OK);
+    let empty = send(&api, alice.request(Method::GET, STATUS), None).await;
+    assert_eq!(
+        document(&empty, StatusCode::OK),
+        json!({"source":null,"can_edit":true,"can_sync":false})
+    );
+    send(
+        &api,
+        bob.request(Method::PUT, STATUS),
+        Some(json!({"url":ORDINARY_URL})),
+    )
+    .await
+    .assert_status(StatusCode::FORBIDDEN);
+
+    let pinned = ORDINARY_URL.replace("#main", &format!("#{PIN}"));
+    let escaped = pinned.replace('&', "&amp;");
+    let xml = format!(
+        "<package><scmsync>{escaped}</scmsync><title>Recipe &amp; docs</title><description>Package notes</description></package>"
+    );
+    api.call(Method::PUT, META, Some(ALICE), xml)
+        .await
+        .assert_ok();
+    let meta = api.call(Method::GET, META, Some(ALICE), "").await;
+    meta.assert_api_xml(StatusCode::OK, "package.rng");
+    assert!(
+        meta.text()
+            .contains(&format!("<scmsync>{escaped}</scmsync>"))
+    );
+    let parsed: PackageMeta = xml::from_str_strict(meta.text()).expect("canonical package XML");
+    assert!(
+        parsed
+            .children
+            .iter()
+            .any(|child| matches!(child, PackageChild::ScmSync(url) if url == &pinned))
+    );
+    api.call(
+        Method::PUT,
+        META,
+        Some(ALICE),
+        format!("<package><scmsync>{escaped}</scmsync><scmsync>{escaped}</scmsync></package>"),
+    )
+    .await
+    .assert_error(StatusCode::BAD_REQUEST, "validation_failed");
+
+    let queue = PgScmQueue::new(api.db());
+    let claim = queue
+        .claim(1, Duration::from_secs(60), "scmsync-package-test")
+        .await
+        .expect("claim package source")
+        .pop()
+        .expect("queued package source");
+    api.call(
+        Method::POST,
+        &format!("{PACKAGE}?cmd=lock"),
+        Some(ALICE),
+        "",
+    )
+    .await
+    .assert_ok();
+    queue
+        .fail(
+            &claim,
+            ScmFailure::PackageLocked,
+            &RetryPolicy {
+                max_attempts: NonZeroU32::MIN,
+                delay: Duration::ZERO,
+            },
+        )
+        .await
+        .expect("settle locked package failure");
+    let locked = send(&api, alice.request(Method::GET, STATUS), None).await;
+    let locked = document(&locked, StatusCode::OK);
+    assert_eq!(locked["can_edit"], false);
+    assert_eq!(locked["can_sync"], false);
+    assert_eq!(locked["source"]["sync_required_after_unlock"], true);
+    assert_eq!(
+        locked["source"]["last_error"],
+        json!({"code":"package_locked","detail":"package is locked"})
+    );
+    assert!(locked["source"].get("credential_name").is_none());
+    send(&api, alice.request(Method::POST, SYNC), None)
+        .await
+        .assert_status(StatusCode::FORBIDDEN);
+    send(
+        &api,
+        alice.request(Method::PUT, STATUS),
+        Some(json!({"url":null})),
+    )
+    .await
+    .assert_status(StatusCode::FORBIDDEN);
+    api.call(
+        Method::POST,
+        &format!("{PACKAGE}?cmd=unlock&comment=resume"),
+        Some(ALICE),
+        "",
+    )
+    .await
+    .assert_ok();
+
+    let alias = pinned.replace("https://example.invalid", "git+https://EXAMPLE.invalid:443");
+    let unchanged = send(
+        &api,
+        alice.request(Method::PUT, STATUS),
+        Some(json!({"url":alias})),
+    )
+    .await;
+    let unchanged = document(&unchanged, StatusCode::OK);
+    assert_eq!(unchanged["source"], locked["source"]);
+    assert_eq!(unchanged["can_edit"], true);
+    assert_eq!(unchanged["can_sync"], true);
+
+    let flags = send(&api, alice.request(Method::GET, FLAGS), None).await;
+    flags.assert_status(StatusCode::OK);
+    send(
+        &api,
+        alice
+            .request(Method::PUT, FLAGS)
+            .header(header::IF_MATCH, &flags.headers[header::ETAG]),
+        Some(json!({"flags":[{"kind":"publish","state":"disable"}]})),
+    )
+    .await
+    .assert_status(StatusCode::OK);
+    let visible = send(&api, Request::get(STATUS), None).await;
+    let visible = document(&visible, StatusCode::OK);
+    assert_eq!(visible["source"], unchanged["source"]);
+    assert_eq!(visible["can_edit"], false);
+    assert_eq!(visible["can_sync"], false);
+
+    let invalid = send(
+        &api,
+        alice.request(Method::PUT, STATUS),
+        Some(json!({"url":"https://do-not-reflect.invalid/?keepmeta"})),
+    )
+    .await;
+    assert_eq!(
+        document(&invalid, StatusCode::BAD_REQUEST)["code"],
+        "validation_failed"
+    );
+    assert!(!invalid.text().contains("do-not-reflect.invalid"));
+    let unchanged_after_invalid = send(&api, alice.request(Method::GET, STATUS), None).await;
+    assert_eq!(
+        document(&unchanged_after_invalid, StatusCode::OK),
+        unchanged
+    );
+    send(&api, alice.request(Method::POST, SYNC), None)
+        .await
+        .assert_status(StatusCode::ACCEPTED);
+    let pending = send(&api, alice.request(Method::GET, STATUS), None).await;
+    assert_eq!(
+        document(&pending, StatusCode::OK)["source"]["state"],
+        "pending"
+    );
+
+    api.call(
+        Method::PUT,
+        PROJECT_META,
+        Some(ALICE),
+        format!("<project><scmsync>{URL}</scmsync></project>"),
+    )
+    .await
+    .assert_ok();
+    let blocked = send(&api, alice.request(Method::GET, STATUS), None).await;
+    let blocked = document(&blocked, StatusCode::OK);
+    assert_eq!(blocked["source"]["url"], pinned);
+    assert_eq!(blocked["can_edit"], false);
+    assert_eq!(blocked["can_sync"], false);
+    send(
+        &api,
+        alice.request(Method::PUT, STATUS),
+        Some(json!({"url":null})),
+    )
+    .await
+    .assert_status(StatusCode::FORBIDDEN);
+    let inherited_sync = send(&api, alice.request(Method::POST, SYNC), None).await;
+    assert_eq!(
+        document(&inherited_sync, StatusCode::BAD_REQUEST)["code"],
+        "no_scm_source"
+    );
+    api.call(
+        Method::PUT,
+        META,
+        Some(ALICE),
+        format!("<package><scmsync>{URL}</scmsync></package>"),
+    )
+    .await
+    .assert_error(StatusCode::FORBIDDEN, "scmsync_read_only");
+    api.call(
+        Method::PUT,
+        META,
+        Some(ALICE),
+        "<package><title>Amended</title></package>",
+    )
+    .await
+    .assert_ok();
+    let inherited = api.call(Method::GET, META, Some(ALICE), "").await;
+    assert!(
+        inherited
+            .text()
+            .contains(&format!("<scmsync>{escaped}</scmsync>"))
+    );
+    assert!(inherited.text().contains("<title>Amended</title>"));
+
+    api.call(Method::PUT, PROJECT_META, Some(ALICE), "<project/>")
+        .await
+        .assert_ok();
+    let change = send(
+        &api,
+        alice.request(Method::PUT, STATUS),
+        Some(json!({"url":ORDINARY_URL})),
+    )
+    .await;
+    let changed = document(&change, StatusCode::OK);
+    assert_eq!(changed["source"]["state"], "pending");
+    assert_eq!(changed["source"]["last_error"], Value::Null);
+    assert_eq!(changed["source"]["url"], ORDINARY_URL);
+    api.call(Method::PUT, FILE, Some(ALICE), "blocked")
+        .await
+        .assert_error(StatusCode::FORBIDDEN, "scmsync_read_only");
+
+    let cleared = send(
+        &api,
+        alice.request(Method::PUT, STATUS),
+        Some(json!({"url":null})),
+    )
+    .await;
+    assert_eq!(
+        document(&cleared, StatusCode::OK),
+        json!({"source":null,"can_edit":true,"can_sync":false})
+    );
+    let file = api.call(Method::GET, FILE, Some(ALICE), "").await;
+    file.assert_status(StatusCode::OK);
+    assert_eq!(file.text(), "original source");
+    api.call(Method::PUT, FILE, Some(ALICE), "editable again")
+        .await
+        .assert_status(StatusCode::OK);
+
+    send(
+        &api,
+        alice.request(Method::PUT, STATUS),
+        Some(json!({"url":ORDINARY_URL})),
+    )
+    .await
+    .assert_status(StatusCode::OK);
+    api.call(Method::PUT, META, Some(ALICE), "<package/>")
+        .await
+        .assert_ok();
+    let omitted = send(&api, alice.request(Method::GET, STATUS), None).await;
+    assert_eq!(
+        document(&omitted, StatusCode::OK),
+        document(&empty, StatusCode::OK)
+    );
+
+    api.call(
+        Method::PUT,
+        "/source/home:alice:scm/sibling/_meta",
+        Some(ALICE),
+        "<package/>",
+    )
+    .await
+    .assert_ok();
+    api.call(
+        Method::PUT,
+        PROJECT_META,
+        Some(ALICE),
+        format!("<project><scmsync>{URL}</scmsync></project>"),
+    )
+    .await
+    .assert_ok();
+    let inherited = send(&api, alice.request(Method::GET, SIBLING), None).await;
+    assert_eq!(
+        document(&inherited, StatusCode::OK),
+        json!({"source":null,"can_edit":false,"can_sync":false})
+    );
+
+    api.call(
+        Method::PUT,
+        PROJECT_META,
+        Some(ADMIN),
+        "<project><access><disable/></access></project>",
+    )
+    .await
+    .assert_ok();
+    for (method, path, body) in [
+        (Method::GET, STATUS, None),
+        (Method::PUT, STATUS, Some(json!({"url":ORDINARY_URL}))),
+        (Method::POST, SYNC, None),
+    ] {
+        send(&api, bob.request(method, path), body)
+            .await
+            .assert_status(StatusCode::NOT_FOUND);
+    }
+    api.call(
+        Method::PUT,
+        META,
+        Some(BOB),
+        format!("<package><scmsync>{URL}</scmsync></package>"),
+    )
+    .await
+    .assert_error(StatusCode::NOT_FOUND, "unknown_project");
+    api.close().await;
+}
+
 async fn writes(api: &SourceApi) -> (i64, i64, i64) {
     sqlx::query_as(
         "SELECT (SELECT count(*) FROM packages WHERE deleted_at IS NULL),
@@ -422,6 +836,23 @@ async fn layer_source_mutations_are_blocked_without_changing_packages_revisions_
     .assert_status(StatusCode::OK);
     let alice = Browser::login(&api, ALICE).await;
     let before = writes(&api).await;
+    let package_scmsync = format!("{UI}/packages/example/scmsync");
+    let status = send(&api, alice.request(Method::GET, &package_scmsync), None).await;
+    assert_eq!(
+        document(&status, StatusCode::OK),
+        json!({"source":null,"can_edit":false,"can_sync":false})
+    );
+    let remove = send(
+        &api,
+        alice.request(Method::PUT, &package_scmsync),
+        Some(json!({"url":null})),
+    )
+    .await;
+    assert_eq!(
+        document(&remove, StatusCode::FORBIDDEN)["code"],
+        "scmsync_read_only"
+    );
+    assert_eq!(writes(&api).await, before);
     for (method, path, body) in [
         (
             Method::PUT,
@@ -666,6 +1097,7 @@ async fn scm_registration_protects_only_its_scope_without_a_yocto_role() {
 #[tokio::test]
 async fn bitbake_accepts_scmsync_and_composition_does_not() {
     let api = SourceApi::start().await;
+    let alice = Browser::login(&api, ALICE).await;
     for (name, role) in [("engine", "bitbake"), ("image", "composition")] {
         let project = format!("/source/home:alice:{name}");
         let meta = format!("{project}/_meta");
@@ -680,6 +1112,12 @@ async fn bitbake_accepts_scmsync_and_composition_does_not() {
         )
         .await
         .assert_ok();
+        let status = format!("/ui-api/v1/projects/home:alice:{name}/scmsync");
+        let current = send(&api, alice.request(Method::GET, &status), None).await;
+        assert_eq!(
+            document(&current, StatusCode::OK)["can_edit"],
+            role == "bitbake"
+        );
         let scmsync = format!("<project><scmsync>{URL}</scmsync></project>");
         let set = api.call(Method::PUT, &meta, Some(ALICE), scmsync).await;
         let sync = || async {
@@ -710,6 +1148,16 @@ async fn bitbake_accepts_scmsync_and_composition_does_not() {
             .assert_error(StatusCode::FORBIDDEN, "scmsync_read_only");
         } else {
             set.assert_error(StatusCode::BAD_REQUEST, "unsupported");
+            let rejected = send(
+                &api,
+                alice.request(Method::PUT, &status),
+                Some(json!({"url":URL})),
+            )
+            .await;
+            assert_eq!(
+                document(&rejected, StatusCode::BAD_REQUEST)["code"],
+                "unsupported"
+            );
             sync()
                 .await
                 .assert_error(StatusCode::BAD_REQUEST, "no_scm_source");

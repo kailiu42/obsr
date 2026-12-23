@@ -27,7 +27,7 @@ use crate::{
     routes::build::rebuild_selection,
     source::{
         meta::write_lock,
-        scm::{ensure_writable_in, queue_project_sync},
+        scm::{ensure_writable_in, queue_sync},
         services, unsupported,
     },
     ui::events,
@@ -45,7 +45,10 @@ enum Selected {
         package: PackageName,
     },
     Release(Box<release::Prepared>),
-    Scmsync(ProjectName),
+    Scmsync {
+        project: ProjectName,
+        package: Option<PackageName>,
+    },
 }
 
 impl Selected {
@@ -57,7 +60,7 @@ impl Selected {
                 let source = &prepared.options.source;
                 (&source.project, Some(&source.package))
             }
-            Self::Scmsync(project) => (project, None),
+            Self::Scmsync { project, package } => (project, package.as_ref()),
         }
     }
 }
@@ -227,12 +230,16 @@ async fn select_scmsync(
     binding: Option<TriggerTarget>,
     selection: Selection,
 ) -> Result<Selected, ApiError> {
-    if selection.package.is_some() || selection.repository.is_some() || selection.arch.is_some() {
+    if selection.repository.is_some() || selection.arch.is_some() {
         return Err(bad_request());
     }
-    let project = selector::<ProjectName>(selection.project)?;
-    let project = match binding {
+    let project = selector(selection.project)?;
+    let package = selector(selection.package)?;
+    let (project, package) = match binding {
         Some(TriggerTarget::Project(id)) => {
+            if package.is_some() {
+                return Err(bad_request());
+            }
             let mut conn = state.pool.acquire().await.map_err(database)?;
             let bound = project_binding(&mut conn, id)
                 .await?
@@ -240,12 +247,19 @@ async fn select_scmsync(
             if project.is_some_and(|project| project != bound) {
                 return Err(invalid());
             }
-            bound
+            (bound, None)
         }
-        Some(TriggerTarget::Package(_)) => return Err(bad_request()),
-        None => project.ok_or_else(|| missing_parameter("project"))?,
+        Some(TriggerTarget::Package(id)) => {
+            let (project, package) =
+                bound_target(state, id, project.as_ref(), package.as_ref()).await?;
+            (project, Some(package))
+        }
+        None => (
+            project.ok_or_else(|| missing_parameter("project"))?,
+            package,
+        ),
     };
-    Ok(Selected::Scmsync(project))
+    Ok(Selected::Scmsync { project, package })
 }
 
 async fn select_release(
@@ -433,13 +447,20 @@ async fn admit(
             prepared.admit(tx, &owner).await?;
             Dispatch::Release { owner, prepared }
         }
-        Selected::Scmsync(_) => {
+        Selected::Scmsync { .. } => {
             let (scope, _) = owner
                 .project_in(tx, project)
                 .await
                 .map_err(project_denial)?;
-            let project = scope.modify(LockMode::Enforce).map_err(admission_denial)?;
-            queue_project_sync(tx, project.target().id).await?;
+            let (project_id, package_id) = if let Some(package) = package {
+                let authorized = authorize_package(tx, scope, package).await?;
+                let target = authorized.target();
+                (target.project_id, Some(target.id))
+            } else {
+                let project = scope.modify(LockMode::Enforce).map_err(admission_denial)?;
+                (project.target().id, None)
+            };
+            queue_sync(tx, project_id, package_id).await?;
             PgTriggerTokens
                 .finish(tx, id, TriggerResult::Succeeded)
                 .await

@@ -327,3 +327,55 @@ fn source_service_contract_describes_acceptance_and_conditional_merge() {
     let stream = &paths[format!("{base}/events")]["get"]["responses"]["200"];
     assert!(stream["content"]["text/event-stream"].is_object());
 }
+
+#[test]
+fn package_scmsync_reuses_status_and_requires_browser_guards_for_writes() {
+    let api = contract();
+    let path = "/ui-api/v1/projects/{project}/packages/{package}/scmsync";
+    let operations = &api["paths"][path];
+    let post = &api["paths"][format!("{path}/sync")]["post"];
+    for (op, id) in [
+        (&operations["get"], "getPackageScmsync"),
+        (&operations["put"], "putPackageScmsync"),
+        (post, "syncPackageScmsync"),
+    ] {
+        assert_eq!(op["operationId"], id);
+        let params = op["parameters"].as_array().expect("route parameters");
+        for name in ["project", "package"] {
+            assert!(
+                params
+                    .iter()
+                    .any(|p| { p["name"] == name && p["in"] == "path" && p["required"] == true })
+            );
+        }
+    }
+    for op in [&operations["get"], &operations["put"]] {
+        assert_eq!(
+            op["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/ScmsyncStatus"
+        );
+    }
+    assert_eq!(
+        operations["get"]["security"],
+        json!([{}, {"sessionCookie":[]}])
+    );
+    for op in [&operations["put"], post] {
+        assert_eq!(op["security"], json!([{"sessionCookie":[]}]));
+        let params = op["parameters"].as_array().expect("route parameters");
+        assert!(params.iter().any(|p| {
+            p["name"] == "X-CSRF-Token" && p["in"] == "header" && p["required"] == true
+        }));
+    }
+    assert_eq!(
+        operations["put"]["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/ScmsyncUpdate"
+    );
+    assert!(post["responses"]["202"].is_object());
+    assert!(post["responses"]["202"].get("content").is_none());
+    let update = &api["components"]["schemas"]["ScmsyncUpdate"];
+    assert_eq!(update["required"], json!(["url"]));
+    assert_eq!(
+        update["properties"]["url"]["type"],
+        json!(["string", "null"])
+    );
+}

@@ -161,7 +161,7 @@ fn package_canonical_xml() {
 "#;
     let project = "home:alice".parse().unwrap();
     let package = "widget".parse().unwrap();
-    let spec = spec::package(
+    let (spec, _) = spec::package(
         &project,
         &package,
         parse_xml(input, Schema::Package).unwrap(),
