@@ -56,6 +56,29 @@ fn api_schema_allows_partial_owner_search_limits_but_rejects_invalid_fields() {
 }
 
 #[test]
+fn srcstore_schema_allows_partial_layer_limits_but_rejects_invalid_fields() {
+    let validator =
+        jsonschema::validator_for(&schema(Component::Srcstore)).expect("compile srcstore schema");
+    let options = serde_saphyr::options! { strict_booleans: true };
+    let mut sample: Value =
+        serde_saphyr::from_str_with_options(include_str!("../samples/srcstore.yaml"), options)
+            .expect("parse srcstore sample");
+    assert!(validator.is_valid(&sample), "sample without layer limits");
+
+    sample["layers"] = json!({"max_files": 1});
+    assert!(validator.is_valid(&sample), "partial layer limits");
+    for invalid in [
+        json!({"max_files": 0}),
+        json!({"max_total_bytes": 0}),
+        json!({"max_file_bytes": 0}),
+        json!({"max_unknown": 1}),
+    ] {
+        sample["layers"] = invalid;
+        assert!(!validator.is_valid(&sample), "{}", sample["layers"]);
+    }
+}
+
+#[test]
 fn dispatcher_schema_allows_empty_but_not_invalid_secure_sandboxes() {
     let schema = schema(Component::Dispatcher);
     let list = &schema["$defs"]["DispatcherSettings"]["properties"]["secure_sandboxes"];

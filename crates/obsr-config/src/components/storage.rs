@@ -1,7 +1,7 @@
 use std::{net::SocketAddr, num::NonZeroU64, path::PathBuf};
 
 use schemars::JsonSchema;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::{
@@ -31,6 +31,9 @@ pub struct SrcstoreConfig {
     pub redis: Option<RedisConfig>,
     /// Source shard settings.
     pub storage: StorageConfig,
+    /// Limits for materializing source layers.
+    #[serde(default)]
+    pub layers: LayerLimitsConfig,
     /// Source service policy. Download egress is denied unless explicitly configured.
     #[serde(default)]
     pub source_service: SourceServicePolicy,
@@ -48,6 +51,29 @@ impl Validate for SrcstoreConfig {
         }
         self.storage.validate(issues);
         self.source_service.validate(issues);
+    }
+}
+
+/// Limits for materializing a source layer.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
+pub struct LayerLimitsConfig {
+    /// Maximum number of files in a layer.
+    pub max_files: NonZeroU64,
+    /// Maximum combined size of a layer's files in bytes.
+    pub max_total_bytes: NonZeroU64,
+    /// Maximum size of a single layer file in bytes.
+    pub max_file_bytes: NonZeroU64,
+}
+
+impl Default for LayerLimitsConfig {
+    fn default() -> Self {
+        Self {
+            max_files: NonZeroU64::new(100_000).expect("layer file count limit is nonzero"),
+            max_total_bytes: NonZeroU64::new(2 * 1024 * 1024 * 1024).expect("2 GiB is nonzero"),
+            max_file_bytes: NonZeroU64::new(128 * 1024 * 1024).expect("128 MiB is nonzero"),
+        }
     }
 }
 

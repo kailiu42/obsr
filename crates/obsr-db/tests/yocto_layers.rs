@@ -10,7 +10,7 @@ use obsr_db::source::packages::{
 };
 use obsr_db::source::projects::{PgProjects, ProjectRepository};
 use obsr_db::source::references::PackageRef;
-use obsr_db::source::scm::queue::{PgScmQueue, ScmClaim};
+use obsr_db::source::scm::queue::{self, PgScmQueue, ScmClaim};
 use obsr_db::source::scm::{self, ScmState};
 use obsr_db::testing::TestDb;
 use obsr_db::yocto::layers::{self, LayerCommit, LayerEntry, LayerError, NewLayerSnapshot};
@@ -60,7 +60,16 @@ async fn projection_preserves_all_versions_and_appends_and_rewind_reuses_snapsho
             Some("%"),
         ),
     ];
-    let first = publish(pool, &claim, FIRST, DIGEST, &manifest).await;
+    let mut tx = pool.begin().await.expect("begin first layer projection");
+    let active = queue::find_claim(&mut tx, claim.id, claim.attempt, &claim.item.owner)
+        .await
+        .expect("recover the project claim");
+    let sha = FIRST.parse().expect("commit SHA");
+    let digest = DIGEST.parse().expect("manifest SHA");
+    let first = layers::commit(&mut tx, &active.claim, scan(&sha, &digest, &manifest))
+        .await
+        .expect("commit projection with the recovered claim");
+    tx.commit().await.expect("publish first layer projection");
     let original_packages = live_packages(pool, project).await;
     assert_eq!(
         original_packages
@@ -122,7 +131,7 @@ async fn projection_preserves_all_versions_and_appends_and_rewind_reuses_snapsho
             &mut conn,
             project,
             &first.snapshot.commit_sha,
-            claim.item.url.subdir(),
+            active.claim.item.url.subdir(),
         )
         .await
         .expect("resolve commit pin"),
@@ -696,8 +705,22 @@ async fn snapshot_identity_includes_subdir_and_pointer_cannot_cross_projects() {
 
     let second = publish(pool, &claim_next(&test).await, FIRST, OTHER_DIGEST, &[]).await;
     assert_ne!(first.snapshot.id, second.snapshot.id);
+    let first_id = first.snapshot.id;
     let mut conn = pool.acquire().await.expect("read subdir-specific pins");
+    assert!(
+        layers::by_id(&mut conn, other, first_id)
+            .await
+            .expect("look up snapshot under another live project")
+            .is_none()
+    );
     for snapshot in [first.snapshot, second.snapshot] {
+        assert_eq!(
+            layers::by_id(&mut conn, project, snapshot.id)
+                .await
+                .expect("look up live snapshot by ID")
+                .as_ref(),
+            Some(&snapshot)
+        );
         assert_eq!(
             layers::by_commit(
                 &mut conn,
@@ -727,6 +750,127 @@ async fn snapshot_identity_includes_subdir_and_pointer_cannot_cross_projects() {
         Err(sqlx::Error::Database(error)) if error.is_foreign_key_violation()
     ));
     drop(conn);
+    let mut tx = pool.begin().await.expect("begin project archive");
+    PgProjects
+        .soft_delete(&mut tx, project)
+        .await
+        .expect("archive the snapshot's project");
+    assert!(
+        layers::by_id(&mut tx, project, first_id)
+            .await
+            .expect("look up snapshot under archived project")
+            .is_none()
+    );
+    tx.commit().await.expect("commit the project archive");
+    test.close().await;
+}
+
+#[tokio::test]
+async fn referenced_manifests_include_history_and_archives_only_on_the_requested_shard() {
+    const ARCHIVED_DIGEST: &str =
+        "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    const REMOTE_DIGEST: &str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+
+    let (test, project) = setup(YoctoRole::Layer, URL).await;
+    let pool = test.db().pool();
+    let mut tx = pool.begin().await.expect("begin shard fixture");
+    let local_shard: i64 = sqlx::query_scalar("SELECT src_shard_id FROM projects WHERE id = $1")
+        .bind(project)
+        .fetch_one(&mut *tx)
+        .await
+        .expect("find local source shard");
+    let remote_shard: i64 = sqlx::query_scalar(
+        "INSERT INTO storage_shards (kind, name, internal_url, external_url)
+         VALUES ('src', 'remote', 'https://remote.invalid', 'https://remote.invalid')
+         RETURNING id",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .expect("register remote source shard");
+    assert!(
+        layers::referenced_manifests(&mut tx, local_shard)
+            .await
+            .expect("list references before the first scan")
+            .is_empty()
+    );
+    let archived = create_project(&mut tx, "ArchivedLayer").await;
+    let remote: i64 = sqlx::query_scalar(
+        "INSERT INTO projects (name, src_shard_id, repo_shard_id)
+         SELECT 'RemoteLayer', $2, repo_shard_id FROM projects WHERE id = $1 RETURNING id",
+    )
+    .bind(project)
+    .bind(remote_shard)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("create layer project on remote shard");
+    for layer in [archived, remote] {
+        projects::install_role(&mut tx, layer, YoctoRole::Layer)
+            .await
+            .expect("install fixture layer role");
+    }
+    sqlx::query(
+        "INSERT INTO yocto_layer_snapshots (project_id, commit_sha, subdir, manifest_sha256)
+         VALUES ($1, $3, '', $5), ($1, $4, '', $6), ($2, $3, '', $7)",
+    )
+    .bind(archived)
+    .bind(remote)
+    .bind(FIRST)
+    .bind(NEXT)
+    .bind(ARCHIVED_DIGEST)
+    .bind(DIGEST)
+    .bind(REMOTE_DIGEST)
+    .execute(&mut *tx)
+    .await
+    .expect("store snapshots in the archived and remote fixtures");
+    PgProjects
+        .soft_delete(&mut tx, archived)
+        .await
+        .expect("archive the local fixture project");
+    tx.commit().await.expect("commit shard fixture");
+
+    publish(pool, &claim_next(&test).await, FIRST, OTHER_DIGEST, &[]).await;
+    request_sync(pool, project).await;
+    publish(pool, &claim_next(&test).await, NEXT, DIGEST, &[]).await;
+
+    let mut tx = pool.begin().await.expect("read manifest references");
+    assert_eq!(
+        layers::referenced_manifests(&mut tx, local_shard)
+            .await
+            .expect("read sorted, distinct local manifest digests"),
+        [DIGEST, OTHER_DIGEST, ARCHIVED_DIGEST]
+            .map(|digest| digest.parse::<Sha256>().expect("valid fixture digest"))
+    );
+    assert_eq!(
+        layers::referenced_manifests(&mut tx, remote_shard)
+            .await
+            .expect("read remote manifest digests without local references"),
+        [REMOTE_DIGEST
+            .parse::<Sha256>()
+            .expect("valid remote digest")]
+    );
+
+    // Simulate corrupt stored data while preserving the valid references.
+    sqlx::query(
+        "ALTER TABLE yocto_layer_snapshots
+         DROP CONSTRAINT yocto_layer_snapshots_manifest_sha256_check",
+    )
+    .execute(&mut *tx)
+    .await
+    .expect("allow corruption in this transaction");
+    sqlx::query(
+        "INSERT INTO yocto_layer_snapshots (project_id, commit_sha, subdir, manifest_sha256)
+         VALUES ($1, $2, 'other', 'not-a-digest')",
+    )
+    .bind(project)
+    .bind(FIRST)
+    .execute(&mut *tx)
+    .await
+    .expect("store an invalid digest with valid local digests present");
+    assert!(matches!(
+        layers::referenced_manifests(&mut tx, local_shard).await,
+        Err(LayerError::InvalidStoredValue)
+    ));
+    tx.rollback().await.expect("discard the corrupt fixture");
     test.close().await;
 }
 

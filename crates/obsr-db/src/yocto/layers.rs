@@ -1,5 +1,6 @@
 //! Immutable layer and BitBake snapshots and the live package projection.
 
+use futures_util::TryStreamExt as _;
 use obsr_model::events::{EventPayload, LayerSyncedV1};
 use obsr_model::scm::CommitSha;
 use obsr_model::types::{PackageName, Sha256};
@@ -520,6 +521,29 @@ pub async fn current(
     .transpose()
 }
 
+/// Reads a snapshot by ID only if it belongs to the specified live project.
+///
+/// # Errors
+///
+/// Returns an error on database failure or invalid stored data.
+pub async fn by_id(
+    conn: &mut PgConnection,
+    project_id: i64,
+    snapshot_id: i64,
+) -> Result<Option<LayerSnapshot>, LayerError> {
+    sqlx::query_as::<_, SnapshotRow>(
+        "SELECT s.* FROM yocto_layer_snapshots s
+         JOIN projects p ON p.id = s.project_id AND p.deleted_at IS NULL
+         WHERE s.project_id = $1 AND s.id = $2",
+    )
+    .bind(project_id)
+    .bind(snapshot_id)
+    .fetch_optional(conn)
+    .await?
+    .map(LayerSnapshot::try_from)
+    .transpose()
+}
+
 /// Resolves a commit pin in the subdir of the project's configured source.
 ///
 /// # Errors
@@ -565,6 +589,37 @@ pub async fn history(
     .into_iter()
     .map(LayerSnapshot::try_from)
     .collect()
+}
+
+/// Lists distinct manifest digests, sorted by digest, for all snapshots on a source shard.
+///
+/// Includes historical snapshots and snapshots of archived projects. Callers
+/// must pass the registered ID of the local source shard.
+///
+/// # Errors
+///
+/// Returns an error on database failure or any invalid stored digest. Callers
+/// must abort garbage collection on error.
+pub async fn referenced_manifests(
+    conn: &mut PgConnection,
+    src_shard_id: i64,
+) -> Result<Vec<Sha256>, LayerError> {
+    let mut rows = sqlx::query_scalar::<_, String>(
+        "SELECT DISTINCT s.manifest_sha256 FROM yocto_layer_snapshots s
+         JOIN projects p ON p.id = s.project_id
+         WHERE p.src_shard_id = $1 ORDER BY s.manifest_sha256",
+    )
+    .bind(src_shard_id)
+    .fetch(conn);
+    let mut digests = Vec::new();
+    while let Some(digest) = rows.try_next().await? {
+        digests.push(
+            digest
+                .try_into()
+                .map_err(|_| LayerError::InvalidStoredValue)?,
+        );
+    }
+    Ok(digests)
 }
 
 /// Reads entries of a live project's snapshot in path order.

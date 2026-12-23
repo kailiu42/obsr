@@ -4,6 +4,7 @@ use std::num::NonZeroU32;
 use std::time::Duration;
 
 use obsr_model::scm::{CommitSha, CredentialName, ScmUrl};
+use obsr_model::types::ProjectName;
 use sqlx::{PgConnection, PgPool, PgTransaction, Row};
 use time::OffsetDateTime;
 
@@ -37,6 +38,18 @@ pub struct ScmSource {
 /// A leased SCM synchronization attempt.
 pub type ScmClaim = Claim<ScmSource>;
 
+/// A currently leased SCM attempt with its owning project's storage location.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ActiveScmClaim {
+    /// The current lease and registered source.
+    pub claim: ScmClaim,
+    /// Name of the project that owns the source.
+    pub project: ProjectName,
+    /// Source storage shard assigned to the project.
+    pub src_shard_id: i64,
+}
+
 /// Limits consecutive attempts for a single scheduled check.
 #[derive(Debug, Clone, Copy)]
 pub struct RetryPolicy {
@@ -60,6 +73,18 @@ pub enum ScmFailure {
     InvalidResult,
     /// The worker could not obtain a required resource lock.
     Lock,
+    /// The repository contains unsupported submodules.
+    Submodule,
+    /// The repository contains unsupported Git LFS files.
+    Lfs,
+    /// The repository contains an unsafe path or symbolic link.
+    UnsafePath,
+    /// The repository exceeds the configured limits.
+    LimitExceeded,
+    /// The repository is missing the required layer or BitBake layout.
+    MissingLayout,
+    /// Writes are disabled by the project's lock.
+    ProjectLocked,
 }
 
 impl ScmFailure {
@@ -70,6 +95,32 @@ impl ScmFailure {
             Self::Storage => ("storage", "could not store synchronization output", true),
             Self::InvalidResult => ("invalid_result", "invalid synchronization output", false),
             Self::Lock => ("lock", "could not obtain synchronization lock", true),
+            Self::Submodule => (
+                "submodule_unsupported",
+                "repository contains unsupported submodules",
+                false,
+            ),
+            Self::Lfs => (
+                "lfs_unsupported",
+                "repository contains unsupported Git LFS files",
+                false,
+            ),
+            Self::UnsafePath => (
+                "unsafe_path",
+                "repository contains an unsafe path or symbolic link",
+                false,
+            ),
+            Self::LimitExceeded => (
+                "limit_exceeded",
+                "repository exceeds the configured limits",
+                false,
+            ),
+            Self::MissingLayout => (
+                "missing_layout",
+                "conf/layer.conf or bin/bitbake not found",
+                false,
+            ),
+            Self::ProjectLocked => ("project_locked", "project is locked", false),
         }
     }
 }
@@ -406,6 +457,65 @@ impl DispatchQueue for PgScmQueue {
     async fn requeue_expired(&self, policy: &RetryPolicy, limit: u32) -> Result<u64, ScmError> {
         PgScmQueue::requeue_expired(self, policy, limit).await
     }
+}
+
+/// Reads a current SCM claim and its live project without taking row locks.
+///
+/// This lookup does not authorize writes. A writing transaction must lock its
+/// target scope and recheck the claim before changing output.
+///
+/// # Errors
+///
+/// Returns [`ScmError::LeaseLost`] if the lease or its owning scope is not live
+/// or the worker and attempt do not match. Invalid stored data and database
+/// failures are reported separately.
+pub async fn find_claim(
+    conn: &mut PgConnection,
+    id: i64,
+    attempt: Attempt,
+    owner: &str,
+) -> Result<ActiveScmClaim, ScmError> {
+    let row = sqlx::query(
+        "SELECT s.project_id, s.package_id, s.url, s.credential_name, s.lease_expires_at,
+                p.name, p.src_shard_id
+         FROM scm_sources s
+         JOIN projects p ON p.id = s.project_id AND p.deleted_at IS NULL
+         LEFT JOIN packages k ON k.id = s.package_id AND k.project_id = p.id
+                             AND k.deleted_at IS NULL
+         WHERE s.id = $1 AND s.attempt = $2 AND s.lease_owner = $3
+           AND s.state = 'running' AND s.lease_expires_at > clock_timestamp()
+           AND (s.package_id IS NULL OR k.id IS NOT NULL)",
+    )
+    .bind(id)
+    .bind(attempt.number())
+    .bind(owner)
+    .fetch_optional(conn)
+    .await?
+    .ok_or(LeaseLost { id, attempt })?;
+
+    Ok(ActiveScmClaim {
+        claim: Claim {
+            id,
+            attempt,
+            lease_expires_at: row.try_get("lease_expires_at")?,
+            item: ScmSource {
+                project_id: row.try_get("project_id")?,
+                package_id: row.try_get("package_id")?,
+                url: parse_url(row.try_get("url")?)?,
+                credential_name: row
+                    .try_get::<Option<&str>, _>("credential_name")?
+                    .map(str::parse)
+                    .transpose()
+                    .map_err(|_| ScmError::InvalidSource)?,
+                owner: owner.to_owned(),
+            },
+        },
+        project: row
+            .try_get::<&str, _>("name")?
+            .parse()
+            .map_err(|_| ScmError::InvalidSource)?,
+        src_shard_id: row.try_get("src_shard_id")?,
+    })
 }
 
 /// Locks the live, matching claim in the caller's transaction.
