@@ -550,6 +550,26 @@ fn chunk_boundary_is_inclusive_for_log_and_file() {
 }
 
 #[test]
+fn oversized_chunk_declarations_are_rejected_before_reading_data() {
+    for bytes in [
+        // The outer frame and Log/File submessage are complete. Only data
+        // claims bytes beyond the submessage, and none of those bytes exist.
+        // Include future optional fields at both levels before the data tag.
+        "00000013 0801 1a0172 2001 f20100 820106 7801 12818010",
+        "00000013 0801 1a0172 2001 f20100 a20106 7801 1a818010",
+    ] {
+        assert!(matches!(
+            decode_frame(&hex(bytes)),
+            Err(CodecError::ChunkTooLarge)
+        ));
+    }
+    assert!(matches!(
+        decode_frame(&hex("0000000e 0801 1a0172 2001 820104 12808010")),
+        Err(CodecError::Decode(_))
+    ));
+}
+
+#[test]
 fn chunk_and_window_offsets_must_not_wrap() {
     for bytes in [
         "00000016 0801 1a0172 82010e 08ffffffffffffffffff01 120178",

@@ -4,6 +4,7 @@
 //! and the lifecycle of the run. The codec does not authorize a build or commit.
 
 use prost::Message;
+use prost::encoding::{DecodeContext, WireType, decode_key, decode_varint, skip_field};
 use thiserror::Error;
 
 use self::v1::{BuildSpec, Envelope, Outcome, Start, envelope::Body};
@@ -98,9 +99,41 @@ pub fn decode_frame(input: &[u8]) -> Result<(Envelope, &[u8]), CodecError> {
     let (body, rest) = input[PREFIX_BYTES..]
         .split_at_checked(len)
         .ok_or(CodecError::TruncatedBody)?;
+    check_wire_chunk_lengths(body)?;
     let envelope = Envelope::decode(body)?;
     validate_envelope(&envelope)?;
     Ok((envelope, rest))
+}
+
+// Inspect every Log/File occurrence, including ones a later oneof field would
+// replace. Prost would still allocate their bytes while decoding the envelope.
+fn check_wire_chunk_lengths(mut envelope: &[u8]) -> Result<(), CodecError> {
+    while !envelope.is_empty() {
+        let (tag, wire_type) = decode_key(&mut envelope)?;
+        let field = envelope;
+        skip_field(wire_type, tag, &mut envelope, DecodeContext::default())?;
+        let data_tag = match (tag, wire_type) {
+            (16, WireType::LengthDelimited) => 2, // Envelope.log / Log.data
+            (20, WireType::LengthDelimited) => 3, // Envelope.file / File.data
+            _ => continue,
+        };
+
+        // Bound the scan to this submessage, not adjacent envelope fields.
+        let mut chunk = &field[..field.len() - envelope.len()];
+        decode_varint(&mut chunk)?;
+        while !chunk.is_empty() {
+            let (tag, wire_type) = decode_key(&mut chunk)?;
+            if tag == data_tag && wire_type == WireType::LengthDelimited {
+                let mut length_prefix = chunk;
+                let declared_len = decode_varint(&mut length_prefix)?;
+                if declared_len > MAX_CHUNK_BYTES as u64 {
+                    return Err(CodecError::ChunkTooLarge);
+                }
+            }
+            skip_field(wire_type, tag, &mut chunk, DecodeContext::default())?;
+        }
+    }
+    Ok(())
 }
 
 /// Append an envelope with its big-endian u32 length prefix.
