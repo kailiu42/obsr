@@ -14,7 +14,8 @@ use obsr_model::types::{
     ResourcePolicy, ResourceTelemetry, ResourceVector as ModelResources, RetryState, SizingMode,
 };
 use obsr_proto::worker::v1::{
-    AssignJob, ExecutionClass, Hello, JobStarted, Ready, ResourceVector, session_request::Message,
+    AssignJob, ExecutionClass, Hello, JobStarted, Ready, RejectJob, RejectReason, ResourceVector,
+    session_request::Message,
 };
 use tokio::time::timeout;
 
@@ -82,25 +83,20 @@ async fn legacy_workers_empty_rollouts_and_suspended_or_unreconciled_pools_use_s
 }
 
 #[tokio::test]
-async fn consumes_resource_credit_before_ack_and_does_not_reuse_a_stale_ready() {
+async fn charged_assignment_requires_a_fresh_ready_after_start() {
     let fixture = fixture(None).await;
     enable_pool(&fixture).await;
     let replica = fixture
         .replica_with(fixture.db().clone(), configure(&["memory"]))
         .await;
-    let known_free = ResourceVector {
-        memory_bytes: 8 * GIB,
-        ..CAPACITY
-    };
-    for (name, capacity, free) in [
-        ("known", CAPACITY, known_free),
+    for (name, capacity) in [
+        ("known", CAPACITY),
         (
             "unknown",
             ResourceVector {
                 memory_bytes: 0,
                 ..CAPACITY
             },
-            CAPACITY,
         ),
     ] {
         let first = fixture
@@ -122,25 +118,76 @@ async fn consumes_resource_credit_before_ack_and_does_not_reuse_a_stale_ready() 
                 },
             )
             .await;
-        ready(&mut worker, Some(free)).await;
+        // Both jobs would fit the initial snapshot; only one may be assigned.
+        ready(&mut worker, Some(CAPACITY)).await;
         let assignment = assigned(&mut worker).await;
         assert_eq!(assignment.job_id, first.get().cast_unsigned());
         assert_eq!(assignment.grant.is_some(), name == "known");
         assert_waiting(&fixture, &mut worker, second, 0).await;
 
         // This snapshot still comes from before the worker saw the first assignment.
-        ready(&mut worker, Some(free)).await;
+        ready(&mut worker, Some(CAPACITY)).await;
         assert_waiting(&fixture, &mut worker, second, 0).await;
         started(&mut worker, &assignment).await;
         assert_waiting(&fixture, &mut worker, second, 0).await;
 
         // Same advertised bytes, now net of the acknowledged assignment.
-        ready(&mut worker, Some(free)).await;
+        ready(&mut worker, Some(CAPACITY)).await;
         let assignment = assigned(&mut worker).await;
         assert_eq!(assignment.job_id, second.get().cast_unsigned());
         assert_eq!(assignment.grant.is_some(), name == "known");
     }
     drop(replica);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn charged_assignment_requires_a_fresh_ready_after_reject_and_retries_only_once() {
+    let fixture = fixture(None).await;
+    enable_pool(&fixture).await;
+    let replica = fixture
+        .replica_with(fixture.db().clone(), configure(&["memory"]))
+        .await;
+    let rejected = fixture.jobs.enqueue_priced("rejected", 1).await.unwrap();
+    let (mut worker, _) = replica.connect(WORKER_BEARER, worker("rejecting")).await;
+    ready(&mut worker, Some(CAPACITY)).await;
+    let mut assignment = assigned(&mut worker).await;
+    let first_attempt = assignment.attempt;
+    let second_attempt = first_attempt + 1;
+
+    let fitting = fixture.jobs.enqueue_priced("fitting", 1).await.unwrap();
+    for attempt in [first_attempt, second_attempt] {
+        if attempt == second_attempt {
+            ready(&mut worker, Some(CAPACITY)).await;
+            assignment = assigned(&mut worker).await;
+        }
+        assert_eq!(assignment.job_id, rejected.get().cast_unsigned());
+        assert_eq!(assignment.attempt, attempt);
+        assert!(assignment.grant.is_some());
+
+        // Ready sent ahead of the rejection cannot admit the fitting job.
+        ready(&mut worker, Some(CAPACITY)).await;
+        worker
+            .send(Message::RejectJob(RejectJob {
+                job_id: assignment.job_id,
+                attempt: assignment.attempt,
+                lease_id: assignment.lease_id,
+                reason: RejectReason::InsufficientResources.into(),
+            }))
+            .await
+            .unwrap();
+        assert_waiting(&fixture, &mut worker, rejected, attempt).await;
+        assert_eq!(fixture.location(fitting).await.job.attempt.get(), 0);
+    }
+
+    ready(&mut worker, Some(CAPACITY)).await;
+    let assignment = assigned(&mut worker).await;
+    assert_eq!(assignment.job_id, fitting.get().cast_unsigned());
+    started(&mut worker, &assignment).await;
+    ready(&mut worker, Some(CAPACITY)).await;
+    assert_waiting(&fixture, &mut worker, rejected, second_attempt).await;
+
+    drop((worker, replica));
     fixture.close().await;
 }
 

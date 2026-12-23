@@ -17,6 +17,7 @@ mod logs;
 mod maintenance;
 pub mod matching;
 pub mod reaper;
+mod reservations;
 pub mod server;
 mod service;
 mod session;

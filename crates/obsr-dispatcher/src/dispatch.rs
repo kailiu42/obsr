@@ -8,15 +8,21 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use obsr_db::build::BuildError;
-use obsr_db::build::jobs::{BuildAssignment, BuildJobSelector, MatchCursor, PgBuildJobQueue};
+use obsr_db::build::jobs::{
+    BuildAssignment, BuildJobSelector, MatchCursor, PgBuildJobQueue, PricedCandidate, ReservedClaim,
+};
+use obsr_db::build::reservations::{self as stored_reservations, WorkerReservation};
 use obsr_db::build::workers::WorkerHello;
 use obsr_db::lease::Claim;
-use obsr_model::types::{Arch, JobId, ResourceGrant, ResourceVector, SizingMode};
+use obsr_model::types::{Arch, GrantRecord, JobId, ResourceGrant, ResourceVector, SizingMode};
+use obsr_sizing::RetryDimensions;
+use obsr_sizing::packing::{self, Candidate, Selection, Window};
+use time::OffsetDateTime;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::{Gateway, lease, matching, sizing};
+use crate::{Gateway, lease, matching, reservations, sizing};
 
 const DB_BACKOFF_BASE_MS: u64 = 1_000;
 const DB_BACKOFF_LIMIT_MS: u64 = 30_000;
@@ -210,8 +216,16 @@ async fn run_lane(
                 });
                 continue;
             }
-            let dimensions = sizing::dimensions(&settings.sizing, &request.profile.pool);
-            let snapshot = sizing.snapshot(mode);
+            let round = Round {
+                gateway: &request.gateway,
+                profile: &request.profile,
+                selector: &request.selector,
+                rejections: &request.rejections,
+                free: request.free,
+                mode,
+                dimensions: sizing::dimensions(&settings.sizing, &request.profile.pool),
+            };
+            let cursor = &mut request.cursor;
             // Pause and cutoff only prevent starting a scan. Cancelling a running
             // scan could lose a claim whose transaction has already committed.
             let completed = tokio::select! {
@@ -221,51 +235,7 @@ async fn run_lane(
                 result = async {
                     #[cfg(feature = "testing")]
                     test_hooks.record_scan();
-                    let mut admission = Admission::Slot;
-                    let claim = queue.claim_priced(
-                        &request.selector,
-                        settings.lease_duration.as_std(),
-                        &request.profile.worker_id,
-                        &mut request.cursor,
-                        |candidates| {
-                            candidates.iter().find_map(|candidate| {
-                                if request.rejections.lock().expect("rejections poisoned")
-                                    .contains(candidate.id)
-                                    || matching::admit(&candidate.policy, &request.profile).is_err()
-                                {
-                                    return None;
-                                }
-                                let floor = candidate.resource_floor
-                                    .filter(|_| mode == SizingMode::Enforce)
-                                    .map(|floor| matching::retry_floor(&candidate.policy, floor));
-                                if floor.is_some_and(|floor| {
-                                    !matching::has_retry_capacity(&request.profile, floor)
-                                        || !lease::fits(floor, request.free)
-                                }) {
-                                    return None;
-                                }
-                                let record = sizing.grant(
-                                    candidate, &request.profile, mode, dimensions, &snapshot,
-                                );
-                                if mode == SizingMode::Enforce {
-                                    if !lease::fits(record.actual.charged, request.free)
-                                        || floor.is_some_and(|floor| {
-                                            !lease::fits(floor, record.actual.charged)
-                                        })
-                                    {
-                                        return None;
-                                    }
-                                    admission = if record.mode == SizingMode::Enforce {
-                                        Admission::Granted(record.actual)
-                                    } else {
-                                        Admission::StaticFallback(record.actual.charged)
-                                    };
-                                }
-                                Some((candidate.id, record))
-                            })
-                        },
-                    ).await?;
-                    if let Some(claim) = claim {
+                    if let Some((claim, admission)) = claim(&queue, &round, cursor).await? {
                         #[cfg(feature = "testing")]
                         test_hooks.after_claim().await;
                         return Ok(Scan::Assigned(claim, admission));
@@ -295,6 +265,281 @@ async fn run_lane(
     }
 }
 
+type Assignment = (Claim<BuildAssignment>, Admission);
+
+struct Round<'a> {
+    gateway: &'a Gateway,
+    profile: &'a WorkerHello,
+    selector: &'a BuildJobSelector,
+    rejections: &'a Mutex<Rejections>,
+    free: ResourceVector,
+    mode: SizingMode,
+    dimensions: RetryDimensions,
+}
+
+impl Round<'_> {
+    fn quote(
+        &self,
+        candidate: &PricedCandidate,
+        snapshot: &sizing::PageSnapshot<'_>,
+    ) -> Option<(GrantRecord, Option<u64>)> {
+        if self
+            .rejections
+            .lock()
+            .expect("rejections poisoned")
+            .contains(candidate.id)
+            || matching::admit(&candidate.policy, self.profile).is_err()
+        {
+            return None;
+        }
+        let floor = candidate
+            .resource_floor
+            .filter(|_| self.mode == SizingMode::Enforce)
+            .map(|floor| matching::retry_floor(&candidate.policy, floor));
+        if floor.is_some_and(|floor| !matching::has_retry_capacity(self.profile, floor)) {
+            return None;
+        }
+        let quote = self.gateway.0.sizing.grant(
+            candidate,
+            self.profile,
+            self.mode,
+            self.dimensions,
+            snapshot,
+        );
+        if floor.is_some_and(|floor| !lease::fits(floor, quote.0.actual.charged)) {
+            return None;
+        }
+        Some(quote)
+    }
+
+    fn fits_now(&self, record: &GrantRecord) -> bool {
+        self.mode != SizingMode::Enforce || lease::fits(record.actual.charged, self.free)
+    }
+
+    fn admission(&self, record: &GrantRecord) -> Admission {
+        match (self.mode, record.mode) {
+            (SizingMode::Enforce, SizingMode::Enforce) => Admission::Granted(record.actual),
+            (SizingMode::Enforce, _) => Admission::StaticFallback(record.actual.charged),
+            _ => Admission::Slot,
+        }
+    }
+
+    async fn reserved(
+        &self,
+        queue: &PgBuildJobQueue,
+        hold: &WorkerReservation,
+    ) -> Result<(ReservedClaim, Admission), BuildError> {
+        let worker = &self.profile.worker_id;
+        // The worker's hold takes precedence even if it belongs to a different
+        // architecture than the current lane, including before native backfill.
+        let selector = BuildJobSelector {
+            arch: hold.arch.clone(),
+            host_arch: self.selector.host_arch.clone(),
+            session_id: self.selector.session_id.clone(),
+        };
+        let snapshot = self.gateway.0.sizing.snapshot(self.mode, &selector.arch);
+        let mut admission = Admission::Slot;
+        let claim = queue
+            .claim_reserved(
+                &selector,
+                self.gateway.0.settings.lease_duration.as_std(),
+                worker,
+                |_, candidate| {
+                    let snapshot = snapshot.for_page(
+                        std::slice::from_ref(candidate),
+                        &self.gateway.0.sizing.params,
+                    );
+                    let (record, _) = self.quote(candidate, &snapshot)?;
+                    if !self.fits_now(&record) {
+                        return None;
+                    }
+                    admission = self.admission(&record);
+                    Some(record)
+                },
+            )
+            .await?;
+        Ok((claim, admission))
+    }
+}
+
+async fn claim(
+    queue: &PgBuildJobQueue,
+    round: &Round<'_>,
+    cursor: &mut MatchCursor,
+) -> Result<Option<Assignment>, BuildError> {
+    let sizing = &round.gateway.0.sizing;
+    let capacity = if round.mode == SizingMode::Enforce {
+        round.profile.effective_capacity()
+    } else {
+        None
+    };
+    let snapshot = sizing.snapshot(round.mode, &round.selector.arch);
+    let mut allow_create = true;
+    let mut packer = Packer::default();
+    loop {
+        let holds = if capacity.is_some() {
+            let mut conn = round.gateway.0.db.pool().acquire().await?;
+            stored_reservations::list_active(&mut conn).await?
+        } else {
+            Vec::new()
+        };
+        let hold = if let Some(hold) = holds
+            .iter()
+            .find(|hold| hold.worker_id == round.profile.worker_id)
+        {
+            let (reserved, admission) = round.reserved(queue, hold).await?;
+            match reserved {
+                ReservedClaim::None => None,
+                ReservedClaim::Held(hold) => Some(hold),
+                ReservedClaim::Claimed(claim) => {
+                    reservations::record(&round.profile.pool, "dispatched");
+                    *cursor = MatchCursor::default();
+                    return Ok(Some((claim, admission)));
+                }
+            }
+        } else {
+            None
+        };
+        let mut window = match &hold {
+            Some(hold) => Window::BackfillUntil(unix_ms(hold.starts_at)),
+            None if allow_create
+                && !holds.iter().any(|hold| {
+                    hold.pool == round.profile.pool && hold.arch == round.selector.arch
+                }) =>
+            {
+                Window::Open
+            }
+            None => Window::NoReservation,
+        };
+        if let Window::BackfillUntil(start) = window
+            && start <= unix_ms(round.gateway.0.clock.now())
+        {
+            return Ok(None);
+        }
+        let mut requested = None;
+        let mut admission = Admission::Slot;
+        let claim = queue
+            .claim_priced(
+                round.selector,
+                round.gateway.0.settings.lease_duration.as_std(),
+                &round.profile.worker_id,
+                cursor,
+                |page| {
+                    if requested.is_some() {
+                        return None;
+                    }
+                    let snapshot = snapshot.for_page(page, &sizing.params);
+                    let Some(capacity) = capacity else {
+                        return page.iter().find_map(|candidate| {
+                            let (record, _) = round.quote(candidate, &snapshot)?;
+                            if !round.fits_now(&record) {
+                                return None;
+                            }
+                            admission = round.admission(&record);
+                            Some((candidate.id, record))
+                        });
+                    };
+                    match packer.choose(page, round, &snapshot, capacity, &mut window) {
+                        Selection::Dispatch(index) => {
+                            let (id, record) = packer.records.swap_remove(index);
+                            admission = round.admission(&record);
+                            Some((id, record))
+                        }
+                        Selection::Reserve(index) => {
+                            requested =
+                                Some((packer.records[index].0, packer.candidates[index].demand));
+                            None
+                        }
+                        Selection::None => None,
+                    }
+                },
+            )
+            .await?;
+        if let Some(claim) = claim {
+            if let Some(hold) = holds.iter().find(|hold| hold.job_id.get() == claim.id) {
+                reservations::record(&hold.pool, "dispatched");
+            }
+            return Ok(Some((claim, admission)));
+        }
+        let (Some(capacity), Some((id, demand))) = (capacity, requested) else {
+            return Ok(None);
+        };
+        reservations::create(
+            round.gateway,
+            round.profile,
+            id,
+            round.free,
+            capacity,
+            demand,
+        )
+        .await?;
+        // Start at the head again: no job was selected while creating the hold.
+        *cursor = MatchCursor::default();
+        allow_create = false;
+    }
+}
+
+#[derive(Default)]
+struct Packer {
+    candidates: Vec<Candidate>,
+    records: Vec<(JobId, GrantRecord)>,
+}
+
+impl Packer {
+    fn choose(
+        &mut self,
+        page: &[PricedCandidate],
+        round: &Round<'_>,
+        snapshot: &sizing::PageSnapshot<'_>,
+        capacity: ResourceVector,
+        window: &mut Window,
+    ) -> Selection {
+        let now_ms = unix_ms(round.gateway.0.clock.now());
+        for tier in page.chunk_by(|a, b| {
+            packing::fairness_tier(a.dispatch_score) == packing::fairness_tier(b.dispatch_score)
+        }) {
+            self.candidates.clear();
+            self.records.clear();
+            for candidate in tier {
+                let Some((record, duration_ms)) = round.quote(candidate, snapshot) else {
+                    continue;
+                };
+                if !lease::fits(record.actual.charged, capacity) {
+                    continue;
+                }
+                self.candidates.push(Candidate {
+                    tier: packing::fairness_tier(candidate.dispatch_score),
+                    ready_ms: unix_ms(candidate.ready_at),
+                    tail_seconds: candidate.tail_seconds.unwrap_or_default(),
+                    demand: record.actual.charged,
+                    duration_ms,
+                });
+                self.records.push((candidate.id, record));
+            }
+            match packing::select(
+                &self.candidates,
+                round.free,
+                capacity,
+                now_ms,
+                *window,
+                &round.gateway.0.sizing.params,
+            ) {
+                selected @ (Selection::Dispatch(_) | Selection::Reserve(_)) => return selected,
+                Selection::None => {
+                    if !self.candidates.is_empty() && matches!(*window, Window::Open) {
+                        *window = Window::NoReservation;
+                    }
+                }
+            }
+        }
+        Selection::None
+    }
+}
+
+fn unix_ms(time: OffsetDateTime) -> u64 {
+    u64::try_from(time.unix_timestamp_nanos().div_euclid(1_000_000)).unwrap_or_default()
+}
+
 struct Slot {
     lane: Arc<Lane>,
     selector: Arc<BuildJobSelector>,
@@ -313,6 +558,7 @@ struct InFlight {
 struct Rejections {
     temporary: HashSet<JobId>,
     permanent: HashSet<JobId>,
+    insufficient: HashSet<JobId>,
 }
 
 impl Rejections {
@@ -412,7 +658,7 @@ impl SessionClaims {
 
     pub(crate) fn reject(&mut self, job: JobId, until_ready: bool) {
         let mut rejections = self.rejections.lock().expect("rejections poisoned");
-        if until_ready {
+        if until_ready && rejections.insufficient.insert(job) {
             rejections.temporary.insert(job);
         } else {
             rejections.permanent.insert(job);

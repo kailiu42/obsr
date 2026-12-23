@@ -7,7 +7,7 @@ mod bounds;
 mod classify;
 mod fit;
 mod jobs;
-mod packing;
+pub mod packing;
 mod params;
 mod price;
 mod retry;

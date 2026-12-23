@@ -7,12 +7,13 @@ use obsr_db::build::jobs::{
     BuildAssignment, BuildJobRepository, BuildJobState, CancelMode, JobAttempt, JobLease,
     PgBuildJobs,
 };
+use obsr_db::build::reservations;
 use obsr_db::build::workers::{
     PgWorkers, Worker, WorkerHello, WorkerRepository, next_component_registration,
 };
 use obsr_db::lease::Claim;
 use obsr_db::wakeup::{Topic, WakeupBus};
-use obsr_model::types::{JobId, ResourceGrant, ResourceVector, SizingMode};
+use obsr_model::types::{JobId, ResourceVector, SizingMode};
 use obsr_proto::RESOURCE_PROTOCOL_REVISION;
 use obsr_proto::worker::v1::session_request::Message as Request;
 use obsr_proto::worker::v1::session_response::Message as Response;
@@ -30,7 +31,7 @@ use tonic::{Status, Streaming};
 use uuid::Uuid;
 
 use crate::auth::Identity;
-use crate::dispatch::{ClaimResult, Scan, SessionClaims};
+use crate::dispatch::{Admission, ClaimResult, Scan, SessionClaims};
 use crate::lease::resume::Action;
 use crate::lease::{self, Event, Phase};
 use crate::wakeup::{self, Hint};
@@ -234,6 +235,7 @@ impl Connection {
             assignments: HashMap::new(),
             credits: 0,
             free: ResourceVector::default(),
+            awaiting_resolution: None,
             drained: false,
             registration_checked: gateway.0.clock.now(),
             build_heartbeat,
@@ -257,6 +259,8 @@ struct Actor<'session> {
     assignments: HashMap<JobId, Assignment>,
     credits: u32,
     free: ResourceVector,
+    // Credit stays at zero until a Ready follows this assignment's resolution.
+    awaiting_resolution: Option<JobId>,
     drained: bool,
     registration_checked: OffsetDateTime,
     build_heartbeat: Option<watch::Sender<()>>,
@@ -268,7 +272,6 @@ struct Assignment {
     grants: capability::Grants,
     phase: Phase,
     sent_assign: bool,
-    charge: Option<ResourceVector>,
     cancel: Option<CancelMode>,
     last_seen: Option<i64>,
 }
@@ -334,7 +337,7 @@ impl Actor<'_> {
                     {
                         self.release(claim.item.lease, None).await?;
                     } else {
-                        self.assign(claim, admission.grant()).await?;
+                        self.assign(claim, admission).await?;
                     }
                 }
             }
@@ -483,30 +486,26 @@ impl Actor<'_> {
     }
 
     fn ready(&mut self, ready: Ready) {
-        if !self.can_claim() {
+        // A Ready preceding the response to an enforced assignment may have
+        // been generated before the worker accounted for it.
+        if !self.can_claim() || self.awaiting_resolution.is_some() {
             return;
         }
         self.claims.clear_ready_rejections();
-        let mut free = ready
-            .free
-            .map_or_else(ResourceVector::default, |free| ResourceVector {
-                cpu_millis: free.cpu_millis,
-                memory_bytes: free.memory_bytes,
-                disk_bytes: free.disk_bytes,
-            });
-        let mut pending = 0;
-        for assignment in self
+        let pending = self
             .assignments
             .values()
             .filter(|assignment| assignment.sent_assign && assignment.phase.is_pending())
-        {
-            pending += 1;
-            free = assignment
-                .charge
-                .map_or_else(ResourceVector::default, |charge| {
-                    lease::resource_credit(free, charge)
-                });
-        }
+            .count();
+        // Unacknowledged slot-only assignments have no reliable debit.
+        let free = match ready.free {
+            Some(free) if pending == 0 => ResourceVector {
+                cpu_millis: free.cpu_millis,
+                memory_bytes: free.memory_bytes,
+                disk_bytes: free.disk_bytes,
+            },
+            _ => ResourceVector::default(),
+        };
         let credit = available_credit(
             self.profile.slots,
             self.assignments.len(),
@@ -722,7 +721,6 @@ impl Actor<'_> {
             grants,
             phase,
             sent_assign: false,
-            charge: None,
             cancel: None,
             last_seen: None,
         }))
@@ -744,7 +742,7 @@ impl Actor<'_> {
     async fn assign(
         &mut self,
         claim: Claim<BuildAssignment>,
-        resource_grant: Option<ResourceGrant>,
+        admission: Admission,
     ) -> Result<(), Status> {
         let BuildAssignment {
             lease,
@@ -757,6 +755,7 @@ impl Actor<'_> {
             return Ok(());
         };
         let capability_token = grants.issue(self.gateway)?;
+        let resource_grant = admission.grant();
         let message = AssignJob {
             job_id: wire_id(lease.job.id),
             attempt: lease.job.attempt.get(),
@@ -775,7 +774,6 @@ impl Actor<'_> {
                 }),
             }),
         };
-        let charge = resource_grant.map(|grant| grant.charged);
         self.assignments.insert(
             lease.job.id,
             Assignment {
@@ -784,18 +782,27 @@ impl Actor<'_> {
                 grants,
                 phase: Phase::Assigned,
                 sent_assign: true,
-                charge,
                 cancel: None,
                 last_seen: None,
             },
         );
-        self.credits = credit_after_assignment(self.credits);
-        // A static assignment has no reliable debit. Only a Ready received
-        // after it is acknowledged can establish a usable resource budget.
-        self.free = charge.map_or_else(ResourceVector::default, |charge| {
-            lease::resource_credit(self.free, charge)
+        self.free = resource_grant.map_or_else(ResourceVector::default, |grant| {
+            lease::resource_credit(self.free, grant.charged)
         });
+        if admission.required().is_some() {
+            self.awaiting_resolution = Some(lease.job.id);
+            self.credits = 0;
+            self.claims.pause();
+        } else {
+            self.credits = credit_after_assignment(self.credits);
+        }
         send(self.outbox, Response::AssignJob(message)).await
+    }
+
+    fn resolved(&mut self, id: JobId) {
+        if self.awaiting_resolution == Some(id) {
+            self.awaiting_resolution = None;
+        }
     }
 
     async fn started(&mut self, message: JobStarted) -> Result<(), Status> {
@@ -831,6 +838,7 @@ impl Actor<'_> {
             Err(error) => return Err(unavailable(error)),
         }
         assignment.phase = phase;
+        self.resolved(id);
         Ok(())
     }
 
@@ -847,7 +855,9 @@ impl Actor<'_> {
         };
         let lease = assignment.lease;
         self.assignments.remove(&id);
-        if !message.committed && !self.release(lease, None).await? {
+        let released = message.committed || self.release(lease, None).await?;
+        self.resolved(id);
+        if !released {
             // A newer generation may still be serving logs for this attempt.
             return Ok(());
         }
@@ -868,7 +878,9 @@ impl Actor<'_> {
         }
         self.assignments.remove(&id);
         let reason = RejectReason::try_from(message.reason).unwrap_or(RejectReason::Unspecified);
-        if self.release(lease, Some(reason)).await? {
+        let released = self.release(lease, Some(reason)).await?;
+        self.resolved(id);
+        if released {
             let label = match reason {
                 RejectReason::InsufficientResources => "insufficient_resources",
                 RejectReason::ExceedsCapacity => "exceeds_capacity",
@@ -900,13 +912,27 @@ impl Actor<'_> {
             Err(BuildError::Fenced) => return Ok(false),
             Err(error) => return Err(unavailable(error)),
         }
+        let mut released_hold = None;
         if let Some(reason) = rejection {
+            if let Some(hold) = reservations::active_for_worker(&mut tx, &self.profile.worker_id)
+                .await
+                .map_err(unavailable)?
+                .filter(|hold| hold.job_id == lease.job.id)
+                && reservations::release(&mut tx, &hold)
+                    .await
+                    .map_err(unavailable)?
+            {
+                released_hold = Some(hold);
+            }
             // The lane may be scanning concurrently. Block this ID before the
             // transaction makes it visible as scheduled again.
             self.claims
                 .reject(lease.job.id, reason == RejectReason::InsufficientResources);
         }
         tx.commit().await.map_err(unavailable)?;
+        if let Some(hold) = released_hold {
+            crate::reservations::record(&hold.pool, "released");
+        }
         Ok(true)
     }
 

@@ -985,6 +985,28 @@ Unlisted pools remain `off`; an empty `enforce` list acts as `shadow`.
 Switch a pool to `shadow` to stop applying quotas to new assignments.
 Builds already running retain their assigned quota.
 
+In `enforce`, workers with known capacity can pack multiple builds
+without exceeding their available CPU, memory, or disk. Pricing uses
+backlog and active quotas for workers that can build the requested
+architecture, including queued builds for other architectures that
+share those workers.
+
+When a build has waited long enough and fits a worker's total capacity
+but not its currently free capacity, the dispatcher can reserve
+capacity for it. Other builds can run in the meantime only if their
+known predicted duration would let them finish before the reserved
+start. The defaults in `sizing.params` are:
+
+| Parameter | Default | Meaning |
+| --- | --- | --- |
+| `starvation_wait_seconds` | `300` | Minimum queue age for a capacity reservation and maximum age difference when passing another build of the same priority. |
+| `reservation_grace_seconds` | `600` | How long a reservation remains valid after its planned start. |
+| `packing_tail_ratio` | `0.5` | Minimum relative critical-path tail for a later fitting build to pass the first fitting build of the same priority. |
+
+Track `obsr_dispatcher_reservations_total` by `pool` and `result`:
+`created`, `dispatched`, `released`, or `expired`. Cleanup reports
+expirations with `pool="unknown"`.
+
 When memory or `jobs` is enforced, the dispatcher checks first-attempt
 OOMs once per minute. By default it suspends enforcement after at least
 5 OOMs and a rate strictly above 3% over the last 7 days. Override these

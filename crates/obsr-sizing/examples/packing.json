@@ -1,0 +1,75 @@
+{
+  "pool": "synthetic",
+  "workers": [
+    {
+      "capacity": {"cpu_millis": 2000, "memory_bytes": 17179869184, "disk_bytes": 42949672960},
+      "execution_class": "kvm"
+    }
+  ],
+  "jobs": [
+    {
+      "job_id": 1,
+      "package": "long-cold-build",
+      "recipe_type": "spec",
+      "arrival_ms": 0,
+      "maxjobs": 1,
+      "static_grant": {"charged": {"cpu_millis": 1000, "memory_bytes": 4294967296, "disk_bytes": 4294967296}, "jobs": 1, "cpu_limit_millis": 1000},
+      "curve": {"memory_base_bytes": 1073741824, "memory_per_job_bytes": 0, "disk_base_bytes": 1073741824, "disk_per_job_bytes": 0, "serial_ms": 1300000, "parallel_ms": 0}
+    },
+    {
+      "job_id": 2,
+      "package": "known-short-build",
+      "recipe_type": "spec",
+      "arrival_ms": 0,
+      "maxjobs": 1,
+      "static_grant": {"charged": {"cpu_millis": 1000, "memory_bytes": 4294967296, "disk_bytes": 4294967296}, "jobs": 1, "cpu_limit_millis": 1000},
+      "curve": {"memory_base_bytes": 1073741824, "memory_per_job_bytes": 0, "disk_base_bytes": 1073741824, "disk_per_job_bytes": 0, "serial_ms": 1000, "parallel_ms": 0}
+    },
+    {
+      "job_id": 3,
+      "package": "wide-build",
+      "recipe_type": "spec",
+      "arrival_ms": 1,
+      "tail_seconds": 100,
+      "static_grant": {"charged": {"cpu_millis": 2000, "memory_bytes": 4294967296, "disk_bytes": 4294967296}, "jobs": 2, "cpu_limit_millis": 2000},
+      "curve": {"memory_base_bytes": 1073741824, "memory_per_job_bytes": 0, "disk_base_bytes": 1073741824, "disk_per_job_bytes": 0, "serial_ms": 1000, "parallel_ms": 0}
+    },
+    {
+      "job_id": 4,
+      "package": "unknown-short-build",
+      "recipe_type": "spec",
+      "arrival_ms": 350000,
+      "maxjobs": 1,
+      "static_grant": {"charged": {"cpu_millis": 1000, "memory_bytes": 4294967296, "disk_bytes": 4294967296}, "jobs": 1, "cpu_limit_millis": 1000},
+      "curve": {"memory_base_bytes": 1073741824, "memory_per_job_bytes": 0, "disk_base_bytes": 1073741824, "disk_per_job_bytes": 0, "serial_ms": 1000, "parallel_ms": 0}
+    },
+    {
+      "job_id": 5,
+      "package": "known-short-build",
+      "recipe_type": "spec",
+      "arrival_ms": 351000,
+      "maxjobs": 1,
+      "static_grant": {"charged": {"cpu_millis": 1000, "memory_bytes": 4294967296, "disk_bytes": 4294967296}, "jobs": 1, "cpu_limit_millis": 1000},
+      "curve": {"memory_base_bytes": 1073741824, "memory_per_job_bytes": 0, "disk_base_bytes": 1073741824, "disk_per_job_bytes": 0, "serial_ms": 1000, "parallel_ms": 0}
+    },
+    {
+      "job_id": 6,
+      "package": "known-short-build",
+      "recipe_type": "spec",
+      "arrival_ms": 1199000,
+      "maxjobs": 1,
+      "static_grant": {"charged": {"cpu_millis": 1000, "memory_bytes": 4294967296, "disk_bytes": 4294967296}, "jobs": 1, "cpu_limit_millis": 1000},
+      "curve": {"memory_base_bytes": 1073741824, "memory_per_job_bytes": 0, "disk_base_bytes": 1073741824, "disk_per_job_bytes": 0, "serial_ms": 1000, "parallel_ms": 0}
+    },
+    {
+      "job_id": 7,
+      "package": "high-tier-build",
+      "recipe_type": "spec",
+      "arrival_ms": 1299999,
+      "tier": 1,
+      "maxjobs": 1,
+      "static_grant": {"charged": {"cpu_millis": 1000, "memory_bytes": 4294967296, "disk_bytes": 4294967296}, "jobs": 1, "cpu_limit_millis": 1000},
+      "curve": {"memory_base_bytes": 1073741824, "memory_per_job_bytes": 0, "disk_base_bytes": 1073741824, "disk_per_job_bytes": 0, "serial_ms": 1000, "parallel_ms": 0}
+    }
+  ]
+}
