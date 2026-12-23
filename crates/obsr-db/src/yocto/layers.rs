@@ -9,6 +9,7 @@ use time::OffsetDateTime;
 
 use super::projects::{self, YoctoProjectError};
 use crate::events::{self, NewEvent};
+use crate::source::references::{self, PackageRef};
 use crate::source::scm::queue::{self, ScmClaim, ScmError};
 
 /// One recipe or append recorded by a layer scan.
@@ -73,6 +74,10 @@ pub struct LayerCommit {
     pub snapshot: LayerSnapshot,
     /// Live packages absent from the scan but retained because they are locked.
     pub kept_locked: Vec<PackageName>,
+    /// Live packages whose development references were cleared, in package ID order.
+    /// The caller must record their metadata history and `source.changed` events
+    /// in the same transaction.
+    pub detached_referrers: Vec<PackageRef>,
 }
 
 /// Failure to commit or read a Yocto source snapshot.
@@ -242,6 +247,7 @@ impl<'a> Manifest<'a> {
 ///
 /// Requires READ COMMITTED and a current project-level SCM claim. Rejects
 /// locked projects, invalid manifests, and conflicts with immutable history.
+/// On deadlock (SQLSTATE `40P01`), retry the entire caller transaction.
 pub async fn commit(
     tx: &mut PgTransaction<'_>,
     claim: &ScmClaim,
@@ -318,10 +324,50 @@ async fn commit_locked(
     .bind(project_id)
     .execute(&mut **tx)
     .await?;
+
+    let (archive, locked_names): (Vec<i64>, Vec<String>) = sqlx::query_as(
+        "WITH absent AS (
+             SELECT p.id, p.name, EXISTS (
+                 SELECT 1 FROM flags f WHERE f.package_id = p.id
+                   AND f.project_id = p.project_id AND kind = 'lock' AND state = 'enable'
+             ) AS locked
+             FROM packages p WHERE p.project_id = $1 AND p.deleted_at IS NULL
+               AND NOT EXISTS (
+                   SELECT FROM unnest($2::text[]) AS desired(name)
+                   WHERE desired.name COLLATE \"C\" = p.name
+               )
+         )
+         SELECT COALESCE(array_agg(id) FILTER (WHERE NOT locked), '{}'),
+                COALESCE(array_agg(name ORDER BY name) FILTER (WHERE locked), '{}')
+         FROM absent",
+    )
+    .bind(project_id)
+    .bind(manifest.packages.as_slice())
+    .fetch_one(&mut **tx)
+    .await?;
+    let kept_locked = locked_names
+        .into_iter()
+        .map(|name| name.try_into().map_err(|_| LayerError::InvalidStoredValue))
+        .collect::<Result<_, _>>()?;
+    if !archive.is_empty() {
+        // Block new development references before taking a fresh look at owners.
+        sqlx::query("SELECT FROM packages WHERE id = ANY($1) ORDER BY id FOR UPDATE")
+            .bind(&archive)
+            .execute(&mut **tx)
+            .await?;
+        references::lock_devel_referrers(tx, &archive).await?;
+    }
     queue::lock_claim(tx, claim).await?;
 
     let snapshot = store_snapshot(tx, project_id, scan, subdir, manifest).await?;
-    let kept_locked = project_packages(tx, project_id, &manifest.packages).await?;
+    project_packages(tx, project_id, &manifest.packages, &archive).await?;
+    let detached_referrers = if archive.is_empty() {
+        Vec::new()
+    } else {
+        // Archive first so owners archived in this scan are not reported as live.
+        references::package_refs(references::clear_devel_referrers(tx, &archive).await?)
+            .map_err(|_| LayerError::InvalidStoredValue)?
+    };
     sqlx::query("UPDATE yocto_projects SET current_snapshot_id = $2 WHERE project_id = $1")
         .bind(project_id)
         .bind(snapshot.id)
@@ -347,6 +393,7 @@ async fn commit_locked(
     Ok(LayerCommit {
         snapshot,
         kept_locked,
+        detached_referrers,
     })
 }
 
@@ -424,38 +471,31 @@ async fn project_packages(
     conn: &mut PgConnection,
     project_id: i64,
     packages: &[&str],
-) -> Result<Vec<PackageName>, LayerError> {
-    // Both writes use the prior live set. They are disjoint: an archived
-    // package is absent from desired, and an inserted package is present in it.
-    sqlx::query_scalar::<_, String>(
-        "WITH desired AS MATERIALIZED (
+    archive: &[i64],
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "WITH desired AS (
              SELECT DISTINCT name COLLATE \"C\" AS name FROM unnest($2::text[]) AS names(name)
-         ), inserted AS (
-             INSERT INTO packages (project_id, name)
-             SELECT $1, desired.name FROM desired WHERE NOT EXISTS (
-                 SELECT 1 FROM packages p
-                 WHERE p.project_id = $1 AND p.name = desired.name AND p.deleted_at IS NULL
-             )
-         ), absent AS MATERIALIZED (
-             SELECT p.id, p.name, EXISTS (
-                 SELECT 1 FROM flags f WHERE f.package_id = p.id
-                   AND f.project_id = p.project_id AND kind = 'lock' AND state = 'enable'
-             ) AS locked
-             FROM packages p WHERE p.project_id = $1 AND p.deleted_at IS NULL
-               AND NOT EXISTS (SELECT 1 FROM desired WHERE desired.name = p.name)
-         ), archived AS (
-             UPDATE packages SET deleted_at = now(), updated_at = now()
-             WHERE id IN (SELECT id FROM absent WHERE NOT locked)
          )
-         SELECT name FROM absent WHERE locked ORDER BY name",
+         INSERT INTO packages (project_id, name)
+         SELECT $1, desired.name FROM desired WHERE NOT EXISTS (
+             SELECT 1 FROM packages p
+             WHERE p.project_id = $1 AND p.name = desired.name AND p.deleted_at IS NULL
+         )",
     )
     .bind(project_id)
     .bind(packages)
-    .fetch_all(conn)
-    .await?
-    .into_iter()
-    .map(|name| name.try_into().map_err(|_| LayerError::InvalidStoredValue))
-    .collect()
+    .execute(&mut *conn)
+    .await?;
+    if !archive.is_empty() {
+        sqlx::query(
+            "UPDATE packages SET deleted_at = now(), updated_at = now() WHERE id = ANY($1)",
+        )
+        .bind(archive)
+        .execute(conn)
+        .await?;
+    }
+    Ok(())
 }
 
 /// Reads the current snapshot of a live layer or BitBake project.

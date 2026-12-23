@@ -1,7 +1,15 @@
 #![cfg(feature = "testing")]
 
+use std::fmt::Debug;
+use std::future::Future;
+use std::pin::pin;
 use std::time::Duration;
 
+use obsr_db::source::packages::{
+    DevelopmentPackage, PackageError, PackageFields, PackageMetaSpec, PackageRepository, PgPackages,
+};
+use obsr_db::source::projects::{PgProjects, ProjectRepository};
+use obsr_db::source::references::PackageRef;
 use obsr_db::source::scm::queue::{PgScmQueue, ScmClaim};
 use obsr_db::source::scm::{self, ScmState};
 use obsr_db::testing::TestDb;
@@ -10,13 +18,16 @@ use obsr_db::yocto::projects::{self, YoctoProjectError};
 use obsr_model::scm::{CommitSha, ScmUrl};
 use obsr_model::types::Sha256;
 use obsr_model::yocto::{YoctoPackageKind, YoctoRole};
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool, PgTransaction};
+use tokio::time::timeout;
 
 const FIRST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const NEXT: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const DIGEST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const OTHER_DIGEST: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const URL: &str = "https://git.example.org/meta.git?subdir=layers/meta#main";
+const LAYER_PROJECT: &str = "LayerTest";
+const LOCK_DEADLINE: Duration = Duration::from_secs(5);
 
 #[tokio::test]
 async fn projection_preserves_all_versions_and_appends_and_rewind_reuses_snapshot() {
@@ -278,6 +289,222 @@ async fn project_lock_blocks_sync_and_absent_locked_packages_keep_rows_and_flags
 }
 
 #[tokio::test]
+async fn disappearing_recipe_detaches_cross_project_devel_and_round_trips_metadata() {
+    let (test, claim, foo_zlib) = prepare_zlib_removal().await;
+    let pool = test.db().pool();
+    let mut spec = devel_meta("zlib");
+    spec.fields.title = "Foo's zlib".to_owned();
+    spec.fields.description = "Local zlib packaging".to_owned();
+    let mut tx = pool.begin().await.expect("begin Foo/zlib metadata setup");
+    PgPackages
+        .replace_meta(&mut tx, foo_zlib, &spec)
+        .await
+        .expect("point Foo/zlib to the projected zlib");
+    tx.commit().await.expect("commit the development reference");
+    let mut conn = pool.acquire().await.expect("read Foo/zlib metadata");
+    assert_eq!(load_package(&mut conn, foo_zlib).await, spec);
+    drop(conn);
+
+    let removed = publish(pool, &claim, NEXT, OTHER_DIGEST, &[]).await;
+    assert_eq!(removed.detached_referrers, [package_ref("Foo", "zlib")]);
+    assert!(live_packages(pool, claim.item.project_id).await.is_empty());
+
+    let mut tx = pool.begin().await.expect("begin metadata round trip");
+    let loaded = load_package(&mut tx, foo_zlib).await;
+    spec.fields.devel_package = None;
+    assert_eq!(
+        loaded, spec,
+        "only the removed development reference changes"
+    );
+    PgPackages
+        .replace_meta(&mut tx, foo_zlib, &loaded)
+        .await
+        .expect("save loaded metadata after the target disappears");
+    tx.commit().await.expect("commit the metadata round trip");
+    let mut conn = pool.acquire().await.expect("reload Foo/zlib metadata");
+    assert_eq!(load_package(&mut conn, foo_zlib).await, spec);
+    drop(conn);
+    test.close().await;
+}
+
+#[tokio::test]
+async fn projection_detaches_multiple_targets_but_only_reports_live_referrers() {
+    let (test, project) = setup(YoctoRole::Layer, URL).await;
+    let pool = test.db().pool();
+    let manifest = [
+        entry("app/gone-a.bb", "gone-a", YoctoPackageKind::Recipe, None),
+        entry("app/gone-z.bb", "gone-z", YoctoPackageKind::Recipe, None),
+        entry("app/locked.bb", "locked", YoctoPackageKind::Recipe, None),
+        entry("app/present.bb", "present", YoctoPackageKind::Recipe, None),
+    ];
+    let retained = &manifest[3..];
+    publish(pool, &claim_next(&test).await, FIRST, DIGEST, &manifest).await;
+
+    let mut tx = pool.begin().await.expect("begin batch referrer setup");
+    let same_batch = projected_package_id(&mut tx, project, "gone-a").await;
+    let locked = projected_package_id(&mut tx, project, "locked").await;
+    let present_id = projected_package_id(&mut tx, project, "present").await;
+    set_devel(&mut tx, same_batch, "gone-z").await;
+    sqlx::query(
+        "INSERT INTO flags (project_id, package_id, kind, state, position)
+         VALUES ($1, $2, 'lock', 'enable', 0)",
+    )
+    .bind(project)
+    .bind(locked)
+    .execute(&mut *tx)
+    .await
+    .expect("lock a package absent from the next manifest");
+
+    let foo = create_project(&mut tx, "Foo").await;
+    // Creation order differs from both name order and target grouping.
+    let live_referrers = [
+        create_referrer(&mut tx, foo, "z-first", "gone-z").await,
+        create_referrer(&mut tx, foo, "a-second", "gone-a").await,
+        create_referrer(&mut tx, foo, "b-third", "gone-z").await,
+    ];
+    let for_present = create_referrer(&mut tx, foo, "for-present", "present").await;
+    let for_locked = create_referrer(&mut tx, foo, "for-locked", "locked").await;
+    let archived_package = create_referrer(&mut tx, foo, "archived", "gone-a").await;
+    PgPackages
+        .soft_delete(&mut tx, archived_package)
+        .await
+        .expect("archive a referrer before projection");
+    let archived_project = create_project(&mut tx, "Archived").await;
+    let archived_owner = create_referrer(&mut tx, archived_project, "live-row", "gone-z").await;
+    PgProjects
+        .soft_delete(&mut tx, archived_project)
+        .await
+        .expect("archive a referrer's project before projection");
+    // Isolate project liveness from package liveness.
+    sqlx::query(
+        "UPDATE packages SET deleted_at = NULL, deleted_with_project = false WHERE id = $1",
+    )
+    .bind(archived_owner)
+    .execute(&mut *tx)
+    .await
+    .expect("seed a live package row under an archived project");
+    tx.commit().await.expect("commit batch referrer setup");
+
+    request_sync(pool, project).await;
+    let removed = publish(pool, &claim_next(&test).await, NEXT, OTHER_DIGEST, retained).await;
+    assert_eq!(
+        removed.detached_referrers,
+        [
+            package_ref("Foo", "z-first"),
+            package_ref("Foo", "a-second"),
+            package_ref("Foo", "b-third"),
+        ],
+    );
+    assert_eq!(
+        live_packages(pool, project).await,
+        [
+            ("locked".to_owned(), locked),
+            ("present".to_owned(), present_id)
+        ]
+    );
+
+    let mut tx = pool
+        .begin()
+        .await
+        .expect("begin restoring hidden referrers");
+    PgProjects
+        .undelete(&mut tx, archived_project)
+        .await
+        .expect("restore the archived owning project");
+    for id in [same_batch, archived_package] {
+        PgPackages
+            .undelete(&mut tx, id)
+            .await
+            .expect("restore an archived referrer");
+    }
+    for id in live_referrers
+        .into_iter()
+        .chain([same_batch, archived_package, archived_owner])
+    {
+        assert_eq!(
+            load_package(&mut tx, id).await.fields.devel_package,
+            None,
+            "package {id} retained a reference to a removed target"
+        );
+    }
+    for (id, target) in [(for_present, "present"), (for_locked, "locked")] {
+        assert_eq!(
+            load_package(&mut tx, id).await.fields.devel_package,
+            devel_meta(target).fields.devel_package,
+            "the reference to retained package {target} changed"
+        );
+    }
+    tx.rollback().await.expect("discard diagnostic restores");
+    test.close().await;
+}
+
+#[tokio::test]
+async fn replace_meta_waits_for_projection_and_rejects_archived_target() {
+    let (test, claim, foo_zlib) = prepare_zlib_removal().await;
+    let pool = test.db().pool();
+    let mut projection = pool.begin().await.expect("begin projection");
+    let sha = NEXT.parse().expect("commit SHA");
+    let digest = OTHER_DIGEST.parse().expect("manifest SHA");
+    let archived = layers::commit(&mut projection, &claim, scan(&sha, &digest, &[]))
+        .await
+        .expect("remove zlib but hold the projection transaction open");
+    assert!(archived.detached_referrers.is_empty());
+
+    let mut writer = pool.begin().await.expect("begin metadata replacement");
+    let writer_pid = backend_pid(&mut writer).await;
+    let spec = devel_meta("zlib");
+    let result = finish_after_blocker_commits(
+        projection,
+        writer_pid,
+        PgPackages.replace_meta(&mut writer, foo_zlib, &spec),
+    )
+    .await;
+    assert!(
+        matches!(&result, Err(PackageError::UnknownDevelopmentPackage { project, package })
+            if project.as_str() == LAYER_PROJECT && package.as_str() == "zlib"),
+        "expected the archived zlib target to be rejected: {result:?}"
+    );
+    writer
+        .rollback()
+        .await
+        .expect("release the rejected writer");
+    test.close().await;
+}
+
+#[tokio::test]
+async fn projection_waits_for_replace_meta_then_clears_and_reports_the_new_reference() {
+    let (test, claim, foo_zlib) = prepare_zlib_removal().await;
+    let pool = test.db().pool();
+    let mut writer = pool.begin().await.expect("begin metadata replacement");
+    set_devel(&mut writer, foo_zlib, "zlib").await;
+
+    let mut projection = pool.begin().await.expect("begin projection");
+    let projection_pid = backend_pid(&mut projection).await;
+    let sha = NEXT.parse().expect("commit SHA");
+    let digest = OTHER_DIGEST.parse().expect("manifest SHA");
+    let removed = finish_after_blocker_commits(
+        writer,
+        projection_pid,
+        layers::commit(&mut projection, &claim, scan(&sha, &digest, &[])),
+    )
+    .await
+    .expect("project the removal after the metadata replacement");
+    projection.commit().await.expect("publish the removal");
+    assert_eq!(removed.detached_referrers, [package_ref("Foo", "zlib")]);
+    let mut conn = pool
+        .acquire()
+        .await
+        .expect("read committed package metadata");
+    assert_eq!(
+        load_package(&mut conn, foo_zlib).await.fields.devel_package,
+        None,
+        "the reference committed before projection survived"
+    );
+    drop(conn);
+    test.close().await;
+}
+
+#[tokio::test]
 async fn rollback_at_pointer_leaves_projection_and_claim_unchanged() {
     assert_atomic_rollback(
         "CREATE TRIGGER fail_projection BEFORE UPDATE OF current_snapshot_id ON yocto_projects
@@ -306,6 +533,10 @@ async fn assert_atomic_rollback(trigger: &'static str) {
     )];
     let first = publish(pool, &claim_next(&test).await, FIRST, DIGEST, &old).await;
     let original = live_packages(pool, project).await;
+    let mut tx = pool.begin().await.expect("begin referrer setup");
+    let consumer_project = create_project(&mut tx, "Foo").await;
+    let referrer = create_referrer(&mut tx, consumer_project, "consumer", "old").await;
+    tx.commit().await.expect("commit the referrer setup");
     request_sync(pool, project).await;
     let claim = claim_next(&test).await;
     let mut tx = pool.begin().await.expect("begin an injected failure");
@@ -362,12 +593,24 @@ async fn assert_atomic_rollback(trigger: &'static str) {
         .expect("count successful projection events");
     assert_eq!(events, 1);
     assert_eq!(live_packages(pool, project).await, original);
+    assert_eq!(
+        load_package(&mut conn, referrer).await,
+        devel_meta("old"),
+        "the rejected scan must not detach the referrer"
+    );
     drop(conn);
     sqlx::query("DROP FUNCTION reject_projection() CASCADE")
         .execute(pool)
         .await
         .expect("disable failure injection");
-    publish(pool, &claim, NEXT, OTHER_DIGEST, &next).await;
+    let retried = publish(pool, &claim, NEXT, OTHER_DIGEST, &next).await;
+    assert_eq!(retried.detached_referrers, [package_ref("Foo", "consumer")]);
+    let mut conn = pool.acquire().await.expect("read metadata after retry");
+    assert_eq!(
+        load_package(&mut conn, referrer).await.fields.devel_package,
+        None
+    );
+    drop(conn);
     test.close().await;
 }
 
@@ -604,6 +847,141 @@ async fn live_packages(pool: &PgPool, project: i64) -> Vec<(String, i64)> {
     .expect("read live package projection")
 }
 
+async fn prepare_zlib_removal() -> (TestDb, ScmClaim, i64) {
+    let (test, project) = setup(YoctoRole::Layer, URL).await;
+    let pool = test.db().pool();
+    let manifest = [entry("app/zlib.bb", "zlib", YoctoPackageKind::Recipe, None)];
+    publish(pool, &claim_next(&test).await, FIRST, DIGEST, &manifest).await;
+    let mut tx = pool.begin().await.expect("begin Foo/zlib setup");
+    let consumer_project = create_project(&mut tx, "Foo").await;
+    let foo_zlib = create_package(&mut tx, consumer_project, "zlib").await;
+    tx.commit().await.expect("commit Foo/zlib setup");
+    request_sync(pool, project).await;
+    let claim = claim_next(&test).await;
+    (test, claim, foo_zlib)
+}
+
+async fn backend_pid(tx: &mut PgTransaction<'_>) -> i32 {
+    sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut **tx)
+        .await
+        .expect("read transaction backend ID")
+}
+
+async fn finish_after_blocker_commits<T: Debug>(
+    mut blocker: PgTransaction<'_>,
+    waiter_pid: i32,
+    operation: impl Future<Output = T>,
+) -> T {
+    timeout(LOCK_DEADLINE, async {
+        let blocker_pid = backend_pid(&mut blocker).await;
+        let mut operation = pin!(operation);
+        tokio::select! {
+            result = operation.as_mut() => {
+                panic!("transaction {waiter_pid} finished without waiting for {blocker_pid}: {result:?}");
+            }
+            () = async {
+                while !sqlx::query_scalar::<_, bool>("SELECT $1 = ANY(pg_blocking_pids($2))")
+                    .bind(blocker_pid)
+                    .bind(waiter_pid)
+                    .fetch_one(&mut *blocker)
+                    .await
+                    .expect("inspect projection lock wait")
+                {
+                    // Each query yields so the waiting operation can drive its connection.
+                }
+            } => {}
+        }
+        blocker
+            .commit()
+            .await
+            .expect("commit the blocking transaction");
+        operation.await
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!("transaction {waiter_pid} must wait for the blocker and resume after it commits")
+    })
+}
+
+async fn create_project(tx: &mut PgTransaction<'_>, name: &str) -> i64 {
+    PgProjects
+        .create(tx, &name.parse().expect("valid fixture project name"))
+        .await
+        .expect("create fixture project")
+        .id
+}
+
+async fn create_package(tx: &mut PgTransaction<'_>, project: i64, name: &str) -> i64 {
+    PgPackages
+        .create(
+            tx,
+            project,
+            &name.parse().expect("valid fixture package name"),
+        )
+        .await
+        .expect("create fixture package")
+        .id
+}
+
+async fn create_referrer(
+    tx: &mut PgTransaction<'_>,
+    project: i64,
+    name: &str,
+    target: &str,
+) -> i64 {
+    let id = create_package(tx, project, name).await;
+    set_devel(tx, id, target).await;
+    id
+}
+
+async fn projected_package_id(conn: &mut PgConnection, project: i64, name: &str) -> i64 {
+    PgPackages
+        .get_by_name(
+            conn,
+            project,
+            &name.parse().expect("valid projected package name"),
+        )
+        .await
+        .expect("read projected package")
+        .expect("projected package is live")
+        .id
+}
+
+fn package_ref(project: &str, package: &str) -> PackageRef {
+    PackageRef {
+        project: project.parse().expect("valid referrer project name"),
+        package: package.parse().expect("valid referrer package name"),
+    }
+}
+
+fn devel_meta(target: &str) -> PackageMetaSpec {
+    PackageMetaSpec {
+        fields: PackageFields {
+            devel_package: Some(DevelopmentPackage {
+                project: LAYER_PROJECT.parse().expect("valid development project"),
+                package: target.parse().expect("valid development package"),
+            }),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+async fn set_devel(tx: &mut PgTransaction<'_>, id: i64, target: &str) {
+    PgPackages
+        .replace_meta(tx, id, &devel_meta(target))
+        .await
+        .expect("set the projected development target");
+}
+
+async fn load_package(conn: &mut PgConnection, id: i64) -> PackageMetaSpec {
+    PgPackages
+        .load_meta(conn, id)
+        .await
+        .expect("load package metadata")
+}
+
 async fn setup(role: YoctoRole, url: &str) -> (TestDb, i64) {
     let (test, project) = setup_project().await;
     let mut tx = test.db().pool().begin().await.expect("begin source setup");
@@ -624,22 +1002,16 @@ async fn setup(role: YoctoRole, url: &str) -> (TestDb, i64) {
 
 async fn setup_project() -> (TestDb, i64) {
     let test = TestDb::start().await;
-    let pool = test.db().pool();
+    let mut tx = test.db().pool().begin().await.expect("begin fixture setup");
     sqlx::query(
-        "INSERT INTO storage_shards (kind, name, internal_url, external_url) VALUES
-         ('src', 'source', 'https://src.invalid', 'https://src.invalid'),
-         ('repo', 'repo', 'https://repo.invalid', 'https://repo.invalid')",
+        "INSERT INTO storage_shards (kind, name, internal_url, external_url, is_default) VALUES
+         ('src', 'source', 'https://src.invalid', 'https://src.invalid', true),
+         ('repo', 'repo', 'https://repo.invalid', 'https://repo.invalid', true)",
     )
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .expect("create fixture shards");
-    let project = sqlx::query_scalar(
-        "INSERT INTO projects (name, src_shard_id, repo_shard_id)
-         VALUES ('LayerTest', (SELECT id FROM storage_shards WHERE kind = 'src'),
-                 (SELECT id FROM storage_shards WHERE kind = 'repo')) RETURNING id",
-    )
-    .fetch_one(pool)
-    .await
-    .expect("create fixture project");
+    let project = create_project(&mut tx, LAYER_PROJECT).await;
+    tx.commit().await.expect("commit fixture setup");
     (test, project)
 }
