@@ -1,0 +1,45 @@
+{{- if .Values.podWorker.enabled -}}
+{{- $kube := .Values.podWorker.config.kubernetes -}}
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ $kube.namespace | quote }}
+  annotations:
+    helm.sh/resource-policy: keep
+  labels:
+    # Pod Security Admission cannot express the narrow build capability
+    # exceptions. The Job and Pod admission policies enforce them instead.
+    pod-security.kubernetes.io/enforce: privileged
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: obsr-build-default-deny
+  namespace: {{ $kube.namespace | quote }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress: []
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: obsr-build-storage
+  namespace: {{ $kube.namespace | quote }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: obsr-build
+      obsr.build/owner: {{ $kube.owner | quote }}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - ipBlock:
+            cidr: {{ printf "%s/32" $kube.storage_ip | quote }}
+      ports:
+        - protocol: TCP
+          port: 443
+{{- end }}

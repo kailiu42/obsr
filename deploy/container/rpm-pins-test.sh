@@ -70,7 +70,7 @@ changed_digest=$(digest 'changed source RPM')
 write_worker() {
   local row continuation=" \\"
   {
-    printf '%s\n' 'FROM bci-base AS worker' "RUN set -eu;$continuation"
+    printf '%s\n' 'FROM bci-base AS worker-obs-build' "RUN set -eu;$continuation"
     printf '    repo=%s;%s\n' "$worker_repo" "$continuation"
     printf '    version=%s;%s\n' "$worker_version" "$continuation"
     cat <<'EOF'

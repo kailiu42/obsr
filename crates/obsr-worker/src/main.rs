@@ -19,6 +19,9 @@ enum Cli {
     /// Inspect or validate worker configuration.
     #[command(subcommand)]
     Config(Config),
+    /// Run one Kubernetes worker container phase.
+    #[command(subcommand)]
+    Pod(obsr_worker::pod::Phase),
 }
 
 #[derive(clap::Subcommand)]
@@ -34,6 +37,7 @@ enum Config {
 async fn main() -> anyhow::Result<()> {
     match Cli::parse() {
         Cli::Run { config } => obsr_worker::run(&config).await,
+        Cli::Pod(phase) => obsr_worker::pod::run(phase).await,
         Cli::Config(Config::Validate { config }) => obsr_worker::validate(&config).await,
         Cli::Config(Config::Schema) => {
             println!("{}", serde_json::to_string_pretty(&obsr_worker::schema())?);

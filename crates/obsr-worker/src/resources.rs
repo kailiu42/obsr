@@ -39,6 +39,33 @@ impl Resources {
         cache_growth: u64,
         delegated: bool,
     ) -> Result<Self> {
+        if let Some(kube) = &config.kubernetes {
+            let explicit = config
+                .capacity
+                .as_ref()
+                .context("missing Kubernetes capacity")?;
+            let capacity = ResourceVector {
+                cpu_millis: explicit
+                    .cpu_millis
+                    .context("missing Kubernetes CPU capacity")?,
+                memory_bytes: explicit
+                    .memory
+                    .context("missing Kubernetes memory capacity")?
+                    * MIB,
+                disk_bytes: explicit.disk.context("missing Kubernetes disk capacity")? * MIB,
+            };
+            return Ok(Self {
+                capacity,
+                overhead: ResourceVector {
+                    disk_bytes: kube.disk_overhead_mib * MIB,
+                    ..Default::default()
+                },
+                static_charge: capacity,
+                native: None,
+                vm: VmType::Kube,
+                delegated: false,
+            });
+        }
         let build = &config.build;
         let (memory, _) = hostinfo::physical_memory()?;
         let limits = match cgroup::current_path() {
@@ -180,6 +207,10 @@ impl Resources {
             || charge.cpu_millis == 0
             || charge.memory_bytes < minimum_bytes
             || charge.disk_bytes < minimum_bytes
+            || (self.vm == VmType::Kube
+                && (charge.cpu_millis > grant.cpu_limit_millis
+                    || charge.memory_bytes > i64::MAX as u64
+                    || charge.disk_bytes > i64::MAX as u64 - self.overhead.disk_bytes))
         {
             return Err(RejectReason::InvalidGrant);
         }
@@ -202,9 +233,13 @@ impl Resources {
             },
             ..self.overhead
         };
-        if !fits(charge, subtract(self.capacity, overhead)) {
+        let available = subtract(self.capacity, overhead);
+        if !fits(charge, available)
+            || (self.vm == VmType::Kube && grant.cpu_limit_millis > available.cpu_millis)
+        {
             return Err(RejectReason::ExceedsCapacity);
         }
+        charge.cpu_millis += overhead.cpu_millis;
         charge.memory_bytes += overhead.memory_bytes;
         charge.disk_bytes += overhead.disk_bytes;
         Ok(charge)
@@ -251,6 +286,16 @@ impl Resources {
             metrics::gauge!("obsr_worker_resource_occupied", "dimension" => dimension)
                 .set(occupied as f64);
         }
+    }
+
+    pub(crate) fn include_runtime_overhead(&mut self, overhead: ResourceVector) -> Result<()> {
+        self.overhead.cpu_millis = overhead.cpu_millis;
+        self.overhead.memory_bytes = overhead.memory_bytes;
+        ensure!(
+            fits(self.overhead, self.capacity),
+            "Kubernetes overhead exceeds worker capacity"
+        );
+        Ok(())
     }
 
     #[cfg(test)]
@@ -454,6 +499,31 @@ mod tests {
         assert!(!fits(legacy, resources.remaining([static_native])));
         assert_eq!(resources.advertised(capacity).disk_bytes, 20 * MIB);
         assert_eq!(resources.remaining([]), capacity);
+    }
+
+    #[test]
+    fn kube_charges_pod_overhead_and_checks_the_cpu_limit_against_capacity() -> Result<()> {
+        let capacity = vector(2000, 4 * MIB, 8 * MIB);
+        let mut resources = Resources {
+            vm: VmType::Kube,
+            overhead: vector(0, 0, MIB),
+            ..Resources::fixture(capacity, capacity)
+        };
+        resources.include_runtime_overhead(vector(250, MIB, 0))?;
+        let available = resources.advertised(capacity);
+        assert_eq!(available, vector(1750, 3 * MIB, 7 * MIB));
+        let mut grant = ResourceGrant {
+            charged: Some(available),
+            jobs: 1,
+            cpu_limit_millis: 1750,
+        };
+        assert_eq!(resources.charge(&grant, Execution::Legacy), Ok(capacity));
+        grant.cpu_limit_millis = 1751;
+        assert_eq!(
+            resources.charge(&grant, Execution::Legacy),
+            Err(RejectReason::ExceedsCapacity)
+        );
+        Ok(())
     }
 
     #[test]

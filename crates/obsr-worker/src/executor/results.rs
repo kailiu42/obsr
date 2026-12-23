@@ -12,8 +12,10 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{Context, Result, bail, ensure};
 use md5::{Digest, Md5};
 use obsr_buildrecipe::recipe::RecipeType;
+use obsr_model::xml::BuildInfo;
 use obsr_proto::dataplane::validate_result_name;
 use obsr_proto::worker::v1::JobOutcome;
+use obsr_storage_client::v1::MAX_RESULT_FILES;
 use rustix::fs::{
     AtFlags, Dir, FileType, Mode, OFlags, ResolveFlags, Stat, fstat, open, openat, openat2,
     readlinkat, renameat, statat,
@@ -29,6 +31,7 @@ use super::{
 };
 
 const RESULT_DIR: &str = ".build.packages";
+pub(crate) const STAGED_RESULTS: &str = ".results";
 const GENERATED: &CStr = c"_generated_buildreqs";
 const MARKER: &CStr = c"same_result_marker";
 const BUILDENV: &CStr = c"_buildenv";
@@ -47,7 +50,7 @@ const CONFINED: ResolveFlags = ResolveFlags::BENEATH
     .union(ResolveFlags::NO_SYMLINKS)
     .union(ResolveFlags::NO_XDEV);
 
-pub(super) async fn collect(
+pub(crate) async fn collect(
     root: &Path,
     vm: VmType,
     layout: Layout,
@@ -56,7 +59,47 @@ pub(super) async fn collect(
     package_error: bool,
     samples: Samples,
 ) -> Result<BuildResult> {
-    let info = metadata.info;
+    collect_inner(
+        root,
+        vm,
+        layout,
+        metadata.info,
+        Some(metadata),
+        (code, package_error),
+        samples,
+    )
+    .await
+}
+
+pub(crate) async fn collect_pod(
+    root: &Path,
+    layout: Layout,
+    info: &BuildInfo,
+    code: Option<i32>,
+    package_error: bool,
+    samples: Samples,
+) -> Result<BuildResult> {
+    collect_inner(
+        root,
+        VmType::Kube,
+        layout,
+        info,
+        None,
+        (code, package_error),
+        samples,
+    )
+    .await
+}
+
+async fn collect_inner(
+    root: &Path,
+    vm: VmType,
+    layout: Layout,
+    info: &BuildInfo,
+    metadata: Option<Metadata<'_>>,
+    (code, package_error): (Option<i32>, bool),
+    samples: Samples,
+) -> Result<BuildResult> {
     let counter_sync = info.reason.as_deref() == Some("rebuild counter sync");
     let mut result = exit_result(code, package_error);
     if counter_sync && result.outcome == JobOutcome::Unchanged {
@@ -83,7 +126,9 @@ pub(super) async fn collect(
         if result.outcome == JobOutcome::Succeeded && layout.is_debian() {
             debian::verify(&result.files, &source_links).await?;
         }
-        metadata.write(root, &mut result, &mut stats).await?;
+        if let Some(metadata) = metadata {
+            metadata.write(root, &mut result, &mut stats).await?;
+        }
         Ok::<_, anyhow::Error>((result, stats))
     }
     .await;
@@ -119,7 +164,7 @@ async fn attach_telemetry(
         result.outcome,
         JobOutcome::Succeeded | JobOutcome::Unchanged | JobOutcome::Failed
     ) {
-        if vm == VmType::Podman {
+        if matches!(vm, VmType::Podman | VmType::Kube) {
             samples.finish_disk(&vm::build_root(root)).await;
         }
         result.telemetry = Some(samples.finish(stats));
@@ -142,7 +187,7 @@ fn exit_result(code: Option<i32>, package_error: bool) -> BuildResult {
 
 /// Result directories and primary package format for the selected build.
 #[derive(Debug, Clone, Copy)]
-pub(super) enum Layout {
+pub(crate) enum Layout {
     Rpm,
     NativeDeb,
     Debbuild,
@@ -282,7 +327,7 @@ fn collect_files(
         (Some(other), JobOutcome::Succeeded | JobOutcome::Unchanged) => read_statistics(other)?,
         // Timings can still be useful on failed container builds, but a missing
         // or unusable optional file must not change an already failed outcome.
-        (Some(other), JobOutcome::Failed) if vm == VmType::Podman => {
+        (Some(other), JobOutcome::Failed) if matches!(vm, VmType::Podman | VmType::Kube) => {
             read_statistics(other).ok().flatten()
         }
         _ => None,
@@ -437,7 +482,7 @@ struct Stage {
 
 impl Stage {
     fn new(root: &Path, layout: Layout) -> Result<Self> {
-        let path = root.join(".results");
+        let path = root.join(STAGED_RESULTS);
         fs::DirBuilder::new().mode(0o700).create(&path)?;
         let dir = open(&path, DIR_FLAGS, Mode::empty())?;
         Ok(Self {
@@ -473,6 +518,10 @@ impl Stage {
         ensure!(
             !self.files.contains_key(name),
             "duplicate build result basename {name}"
+        );
+        ensure!(
+            self.files.len() < MAX_RESULT_FILES - 4,
+            "too many result artifacts"
         );
 
         ensure!(

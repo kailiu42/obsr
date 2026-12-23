@@ -160,6 +160,11 @@ service_runner_values=("${storage_values[@]}" --values "$fixtures/service-runner
 layer_sync_values=("${service_runner_values[@]}" --set serviceRunner.layerSync.enabled=true \
   --set serviceRunner.proxy.enabled=true --set networkPolicy.egress.enabled=true \
   --set-json 'serviceRunner.controllerEgress=[{"to":[{"podSelector":{"matchLabels":{"app":"ci-dependency"}}}],"ports":[{"protocol":"TCP","port":443}]}]')
+pod_worker_values=(--values "$fixtures/pod-worker-values.yaml")
+expect_schema_error_args /podWorker/image --set podWorker.enabled=true
+expect_schema_error_args /podWorker/config/capacity "${pod_worker_values[@]}" --set podWorker.config.capacity.disk=null
+expect_schema_error_args /podWorker/config/kubernetes/apparmor_profile "${pod_worker_values[@]}" \
+  --set-string podWorker.config.kubernetes.apparmor_profile=unreviewed
 expect_schema_error_args /signer/kek/existingSecret --set signer.enabled=true
 expect_schema_error_args /signer/globalKey/userId "${signer_values[@]}" --set signer.globalKey.enabled=true
 expect_schema_error_args /routing/routes/sign/component "${signer_values[@]}" \
@@ -386,6 +391,8 @@ expect_version_error 1.32.0 obsr obsr-staging '^Error: .*requires kubeVersion: >
 # Use the same complete fixture that must render successfully on 1.34 below.
 expect_version_error 1.33.0 check obsr '^Error: .*: serviceRunner requires Kubernetes 1\.34 or newer$' \
   "${service_runner_values[@]}"
+expect_version_error 1.35.0 check obsr '^Error: .*: podWorker requires Kubernetes 1\.36 or newer$' \
+  "${pod_worker_values[@]}"
 
 for version in 1.33.0 1.34.0 1.37.0; do
   printf '\n==> Helm Staging (Kubernetes %s)\n' "$version"
@@ -481,6 +488,14 @@ for version in 1.34.0 1.37.0; do
     --set worker.config.build.vm_type=kvm \
     --set-json 'worker.config.capacity={"cpu_millis":3500,"memory":8192,"disk":65536}' \
     --set-json 'worker.resources.limits={"devices.example.net/kvm":1}'
+  if [[ "$version" == 1.37.0 ]]; then
+    render_case "$version" "$render_dir" pod-worker "${pod_worker_values[@]}"
+    render_case "$version" "$render_dir" pod-worker-kata "${pod_worker_values[@]}" \
+      --set-string podWorker.config.kubernetes.runtime_class=kata-build \
+      --set-string podWorker.config.kubernetes.apparmor_profile=
+    python3 "$chart_dir/tests/pod_worker_contract.py" "$render_dir/default.yaml" \
+      "$render_dir/pod-worker.yaml" "$render_dir/pod-worker-kata.yaml"
+  fi
   validate_signer_policy_selector "$render_dir/dev.yaml" "$signer_policy"
   cp "$signer_policy" "$render_dir/"
 

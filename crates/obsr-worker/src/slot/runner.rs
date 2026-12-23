@@ -17,7 +17,7 @@ use crate::{
     executor::{
         self, BuildAttempt, BuildClock, BuildPlan, BuildResult, Executor, ObsBuildExecutor, native,
     },
-    inputs, logs,
+    inputs, kube, logs,
     resources::Execution,
     upload,
 };
@@ -26,6 +26,11 @@ const RETRY: Duration = Duration::from_millis(250);
 const MAX_PUBLICATION_DELAY: Duration = Duration::from_secs(10);
 struct Superseded;
 
+pub(super) enum Disposition {
+    Finished(JobOutcome, bool),
+    Unschedulable,
+}
+
 impl Job {
     pub(super) async fn run(
         &self,
@@ -33,11 +38,44 @@ impl Job {
         stop: watch::Sender<CancelMode>,
         sysrq: mpsc::Receiver<String>,
         events: mpsc::UnboundedSender<super::Event>,
-    ) -> (JobOutcome, bool) {
+    ) -> Disposition {
+        if let Some(controller) = &self.runtime.kube {
+            // Recovery tasks wait for the lease before touching persisted jobs.
+            // Discard on resume still cleans up the remote execution.
+            let mut cancel = self.cancel.clone();
+            let active = tokio::select! {
+                result = async { cancel.wait_for(|mode| *mode == CancelMode::Discard).await.map(drop) } => result.is_ok(),
+                result = self.connected() => result.is_ok(),
+            };
+            if !active {
+                return std::future::pending().await;
+            }
+            let (done, finished) = watch::channel(false);
+            let follow = logs::stream(self, finished, &stop);
+            tokio::pin!(follow);
+            let execute = controller.execute(self, &xml, &events);
+            tokio::pin!(execute);
+            let result = tokio::select! {
+                result = &mut execute => {
+                    done.send_replace(true);
+                    if matches!(&result, kube::Completion::Report(_)) {
+                        let _ = timeout(Duration::from_secs(3), follow).await;
+                    }
+                    result
+                }
+                () = &mut follow => execute.await,
+            };
+            let (outcome, committed) = match result {
+                kube::Completion::Discard => (JobOutcome::Failed, false),
+                kube::Completion::Unschedulable => return Disposition::Unschedulable,
+                kube::Completion::Report(report) => self.publish_kube(report).await,
+            };
+            return Disposition::Finished(outcome, committed);
+        }
         if self.initialize().await.is_err() {
             tracing::error!(job_id = self.id, "could not create private job directory");
             let _ = events.send(super::Event::Drain);
-            return (JobOutcome::Badhost, false);
+            return Disposition::Finished(JobOutcome::Badhost, false);
         }
         let result = self.follow_build(xml, &stop, sysrq).await;
         let report = match result {
@@ -46,7 +84,8 @@ impl Job {
                     let _ = events.send(super::Event::Drain);
                     // The tool may have left a VM running. Retain its control
                     // files for startup cleanup instead of deleting a live root.
-                    return self.publish(result).await;
+                    let (outcome, committed) = self.publish(result).await;
+                    return Disposition::Finished(outcome, committed);
                 }
                 self.publish(result).await
             }
@@ -56,7 +95,7 @@ impl Job {
             tracing::error!(job_id = self.id, "slot cleanup failed; draining host");
             let _ = events.send(super::Event::Drain);
         }
-        report
+        Disposition::Finished(report.0, report.1)
     }
 
     async fn follow_build(
@@ -262,6 +301,29 @@ impl Job {
     }
 
     async fn publish(&self, result: BuildResult) -> (JobOutcome, bool) {
+        self.publish_result(result, &[]).await
+    }
+
+    async fn publish_kube(&self, report: kube::Report) -> (JobOutcome, bool) {
+        let outcome = JobOutcome::try_from(report.outcome).unwrap_or(JobOutcome::Badhost);
+        let files = crate::pod::metadata_paths(&self.root);
+        self.publish_result(
+            BuildResult {
+                outcome,
+                files,
+                drain: false,
+                telemetry: report.telemetry.map(|sample| *sample),
+            },
+            &report.files,
+        )
+        .await
+    }
+
+    async fn publish_result(
+        &self,
+        result: BuildResult,
+        staged: &[obsr_proto::worker::v1::ResultFile],
+    ) -> (JobOutcome, bool) {
         let mut state = Publication::new(result.outcome);
         let mut cancel = self.cancel.clone();
         let mut manifest = Vec::new();
@@ -278,6 +340,9 @@ impl Job {
                     _ = cancel.changed() => continue,
                     result = upload::stage(self, outcome, &result.files) => result.map(|files| {
                         manifest = files;
+                        if matches!(outcome, JobOutcome::Succeeded | JobOutcome::Genbuildreqs | JobOutcome::Unchanged) {
+                            manifest.extend_from_slice(staged);
+                        }
                         Event::Staged
                     }),
                 },

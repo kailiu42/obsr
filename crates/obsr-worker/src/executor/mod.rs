@@ -1,15 +1,15 @@
 //! Prepare and supervise the executor selected at slot admission.
 
-mod args;
+pub(crate) mod args;
 pub(crate) mod meta;
 pub(crate) mod native;
 mod native_inputs;
 mod process;
-mod result_metadata;
-mod results;
-mod rpmlist;
-mod telemetry;
-mod vm;
+pub(crate) mod result_metadata;
+pub(crate) mod results;
+pub(crate) mod rpmlist;
+pub(crate) mod telemetry;
+pub(crate) mod vm;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -25,11 +25,11 @@ use crate::config::WorkerConfig;
 use crate::inputs;
 
 pub(crate) use args::{BuildPlan, validate};
-pub(crate) use process::note;
+pub(crate) use process::{LOG_TAIL, note, package_fault};
 pub(crate) use result_metadata::BuildClock;
 pub(crate) use vm::{VmType, clear_root};
 
-const MAX_RECIPE_BYTES: u64 = 16 * 1024 * 1024;
+pub(crate) const MAX_RECIPE_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug)]
 pub(crate) struct BuildResult {
@@ -40,7 +40,7 @@ pub(crate) struct BuildResult {
 }
 
 impl BuildResult {
-    fn empty(outcome: JobOutcome) -> Self {
+    pub(crate) fn empty(outcome: JobOutcome) -> Self {
         Self {
             outcome,
             files: BTreeMap::new(),

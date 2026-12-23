@@ -30,6 +30,7 @@ pub(crate) struct WorkerConfig {
     pub(crate) build: Build,
     pub(crate) cache: Cache,
     pub(crate) capacity: Option<Capacity>,
+    pub(crate) kubernetes: Option<crate::kube::Kubernetes>,
     #[serde(default)]
     pub(crate) telemetry: Telemetry,
 }
@@ -466,6 +467,26 @@ impl WorkerConfig {
         );
         validate_https("oidc.issuer", &self.oidc.issuer)?;
         self.storage.trusted()?;
+        match (&self.kubernetes, self.build.vm_type) {
+            (Some(kube), VmType::Kube) => {
+                ensure!(
+                    self.storage.client_identity_file.is_none(),
+                    "Kubernetes workers cannot use storage.client_identity_file"
+                );
+                ensure!(
+                    self.capacity
+                        .as_ref()
+                        .is_some_and(|capacity| capacity.cpu_millis.is_some()
+                            && capacity.memory.is_some()
+                            && capacity.disk.is_some()),
+                    "Kubernetes requires explicit CPU, memory and disk capacity"
+                );
+                kube.validate(&self.storage.trusted_origins)?;
+            }
+            (None, VmType::Kube) => bail!("Kubernetes workers require a kubernetes section"),
+            (Some(_), _) => bail!("the kubernetes section requires build.vm_type: kube"),
+            (None, _) => {}
+        }
         ensure!(
             self.gateway.cert_file.is_some() == self.gateway.key_file.is_some(),
             "gateway.cert_file and gateway.key_file must be configured together"
@@ -497,11 +518,13 @@ impl WorkerConfig {
                     .with_context(|| format!("invalid {field}"))?;
             }
         }
-        let executable = regular_file("build.obs_build", &self.build.obs_build)?;
-        ensure!(
-            executable.permissions().mode() & 0o111 != 0,
-            "build.obs_build must be executable"
-        );
+        if self.kubernetes.is_none() {
+            let executable = regular_file("build.obs_build", &self.build.obs_build)?;
+            ensure!(
+                executable.permissions().mode() & 0o111 != 0,
+                "build.obs_build must be executable"
+            );
+        }
         let root = prospective_directory("build.root_dir", &self.build.root_dir)?;
         let cache = prospective_directory("cache.dir", &self.cache.dir)?;
         ensure!(
@@ -509,6 +532,18 @@ impl WorkerConfig {
             "build.root_dir and cache.dir must be separate, non-overlapping directories"
         );
         Ok(())
+    }
+
+    /// Returns storage trust settings that can be passed to a build Pod.
+    pub(crate) fn pod_storage(&self) -> Result<(Vec<String>, Option<String>)> {
+        let ca = self
+            .storage
+            .ca_file
+            .as_deref()
+            .map(fs::read_to_string)
+            .transpose()
+            .context("reading storage.ca_file")?;
+        Ok((self.storage.trusted_origins.clone(), ca))
     }
 
     /// Build the job transfer client with its own HTTPS trust and optional client identity.
@@ -813,7 +848,10 @@ cache: {dir: /var/cache/obsr-worker}
             )?;
             let error = format!("{:#}", WorkerConfig::load(&path).unwrap_err());
             assert!(error.contains("at line 6, column "), "{error}");
-            assert!(error.contains("expected one of: kvm, podman"), "{error}");
+            assert!(
+                error.contains("expected one of: kvm, podman, kube"),
+                "{error}"
+            );
             assert!(!error.contains(unsupported), "{error}");
         }
 
@@ -822,7 +860,10 @@ cache: {dir: /var/cache/obsr-worker}
             .replace("vm_type: podman", "vm_type: *backend");
         fs::write(&path, aliased)?;
         let error = format!("{:#}", WorkerConfig::load(&path).unwrap_err());
-        assert!(error.contains("expected one of: kvm, podman"), "{error}");
+        assert!(
+            error.contains("expected one of: kvm, podman, kube"),
+            "{error}"
+        );
         assert!(!error.contains("chroot"), "{error}");
         Ok(())
     }

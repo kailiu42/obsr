@@ -16,7 +16,11 @@ use crate::{config::WorkerConfig, hostinfo, resources::MIB};
 
 /// Rejects unsupported jobs before resolving or downloading their inputs.
 pub(crate) fn validate<'a>(cfg: &WorkerConfig, info: &'a BuildInfo) -> Result<BuildPlan<'a>> {
-    validate_job(&cfg.worker.hostarch, info)?;
+    validate_for_arch(&cfg.worker.hostarch, info)
+}
+
+pub(crate) fn validate_for_arch<'a>(hostarch: &str, info: &'a BuildInfo) -> Result<BuildPlan<'a>> {
+    validate_job(hostarch, info)?;
     BuildPlan::new(info)
 }
 
@@ -143,6 +147,16 @@ impl<'a> BuildPlan<'a> {
             dependencies,
         })
     }
+
+    pub(crate) fn effective_config(&self) -> Cow<'a, [u8]> {
+        let config = self.info.config.as_deref().unwrap_or_default().as_bytes();
+        // Normalize the OBSR alias without appending inside an open Macros: block.
+        if self.config.recipe_type == "deb" {
+            Cow::Owned(prjconf::combine_configs(&[config, b"Type: dsc\n"]).into())
+        } else {
+            Cow::Borrowed(config)
+        }
+    }
 }
 
 fn check_format(kind: RecipeType, config: &BuildConfig) -> Result<RecipeType> {
@@ -206,7 +220,9 @@ pub(super) fn root_args(cfg: &WorkerConfig, root: &Path) -> Vec<OsString> {
 
 fn push_vm_root_args(args: &mut Vec<OsString>, vm: VmType, root: &Path) {
     push_option(args, "--root", vm::build_root(root));
-    push_option(args, "--vm-type", vm.as_str());
+    if vm != VmType::Kube {
+        push_option(args, "--vm-type", vm.as_str());
+    }
     if vm == VmType::Kvm {
         push_option(args, "--vm-disk", root.join(".vm-disk"));
         push_option(args, "--vm-swap", root.join(".vm-swap"));
@@ -215,12 +231,40 @@ fn push_vm_root_args(args: &mut Vec<OsString>, vm: VmType, root: &Path) {
 
 /// The command and whether it exposes uninstalled package archives to the build.
 #[derive(Debug)]
-pub(super) struct Invocation<'a> {
-    pub(super) argv: Vec<OsString>,
-    pub(super) jobs: u32,
-    pub(super) exposes_binary_archives: bool,
-    pub(super) layout: results::Layout,
-    pub(super) config: Cow<'a, [u8]>,
+pub(crate) struct Invocation<'a> {
+    pub(crate) argv: Vec<OsString>,
+    pub(crate) jobs: u32,
+    pub(crate) exposes_binary_archives: bool,
+    pub(crate) layout: results::Layout,
+    pub(crate) config: Cow<'a, [u8]>,
+}
+
+pub(crate) const POD_OBS_BUILD: &str = "/usr/lib/build/build";
+
+pub(crate) fn pod_build<'a>(
+    hostarch: &str,
+    jobs: u32,
+    root: &Path,
+    plan: &BuildPlan<'a>,
+    recipe: &[u8],
+) -> Result<Invocation<'a>> {
+    render(
+        &Settings {
+            hostarch,
+            jobs,
+            threads: 0,
+            obs_build: Path::new(POD_OBS_BUILD),
+            vm_type: VmType::Kube,
+            memory: 0,
+            disk: 0,
+            swap: 0,
+            filesystem: "",
+            grant: None,
+        },
+        root,
+        plan,
+        recipe,
+    )
 }
 
 /// Inspects the recipe and renders argv, including the tool or cando helper at index zero.
@@ -270,7 +314,6 @@ struct CommandInfo<'a> {
     arch: &'a str,
     helper_arch: &'a str,
     srcmd5: &'a str,
-    config: &'a str,
 }
 
 impl<'a> CommandInfo<'a> {
@@ -300,10 +343,6 @@ impl<'a> CommandInfo<'a> {
                 .or(info.verifymd5.as_ref())
                 .context("buildinfo has no source checksum")?
                 .as_ref(),
-            config: info
-                .config
-                .as_deref()
-                .context("buildinfo has no project configuration")?,
         })
     }
 
@@ -325,13 +364,7 @@ fn render<'a>(
     let prjconf = &plan.config;
     let kind = plan.kind;
     let engine = effective_engine(kind, prjconf);
-    // Normalize the OBSR alias without changing the stored project config
-    // or appending directives inside an open Macros: block.
-    let config = if prjconf.recipe_type == "deb" {
-        Cow::Owned(prjconf::combine_configs(&[job.config.as_bytes(), b"Type: dsc\n"]).into())
-    } else {
-        Cow::Borrowed(job.config.as_bytes())
-    };
+    let config = plan.effective_config();
     let enabled = |flag: &[u8]| prjconf.buildflag(flag).filter(|value| value.is_truthy());
 
     let mut args = Vec::with_capacity(52);
@@ -377,7 +410,13 @@ fn render<'a>(
     ]);
     push_option(&mut args, "--dist", root.join(".build.config"));
     push_option(&mut args, "--rpmlist", root.join(".build.rpmlist"));
-    push_option(&mut args, "--logfile", root.join(".build.log"));
+    if settings.vm_type == VmType::Kube {
+        // The wrapper captures stdout/stderr without letting obs-build replace it.
+        args.push("--norootforbuild".into());
+        push_option(&mut args, "--cachedir", root.join(".build-cache"));
+    } else {
+        push_option(&mut args, "--logfile", root.join(".build.log"));
+    }
     if let Some(release) = &info.release {
         push_option(&mut args, "--release", release.as_str());
     }

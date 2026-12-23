@@ -1,17 +1,21 @@
 use std::io::ErrorKind;
 use std::sync::Arc;
+use std::time::Duration;
 
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, KeyUsagePurpose};
 use rustls::{ServerConfig, pki_types::PrivatePkcs8KeyDer};
 use serde_json::json;
 use tempfile::TempDir;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
-use tokio::time::timeout;
+use tokio::time::{self, timeout};
 use tokio_rustls::TlsAcceptor;
 
-use super::{API_TIMEOUT, Client, Error, MAX_API_BYTES, METADATA_LIST, StatusCode};
+use super::{
+    API_TIMEOUT, Client, Error, MAX_API_BYTES, METADATA_LIST, Method, PodLogs, StatusCode, decode,
+};
 
 const PATH: &str = "/api/v1/pods";
 const FIRST_PAGE: &str = r#"{"kind":"PartialObjectMetadataList","metadata":{"continue":"next+/="},"items":[{"metadata":{"name":"first"}}]}"#;
@@ -22,6 +26,7 @@ struct Reply {
     status: &'static str,
     headers: String,
     body: String,
+    tail: Option<(oneshot::Receiver<()>, &'static str)>,
 }
 
 impl Reply {
@@ -30,7 +35,15 @@ impl Reply {
             status: "200 OK",
             headers: String::new(),
             body: body.into(),
+            tail: None,
         }
+    }
+
+    fn split(first: &'static str, rest: &'static str) -> (Self, oneshot::Sender<()>) {
+        let (release, wait) = oneshot::channel();
+        let mut reply = Self::json(first);
+        reply.tail = Some((wait, rest));
+        (reply, release)
     }
 }
 
@@ -93,12 +106,28 @@ impl Fixture {
                         "connection ended before request headers"
                     );
                 }
+                let body_len = headers
+                    .lines()
+                    .skip(1)
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(name, _)| name.eq_ignore_ascii_case("Content-Length"))
+                    .map_or(0, |(_, length)| {
+                        length.trim().parse().expect("parse request length")
+                    });
+                if body_len > 0 {
+                    let mut body = vec![0; body_len];
+                    request
+                        .read_exact(&mut body)
+                        .await
+                        .expect("read request body");
+                    headers.push_str(std::str::from_utf8(&body).expect("decode request body"));
+                }
                 requests.push(headers);
+                let response_len =
+                    reply.body.len() + reply.tail.as_ref().map_or(0, |(_, tail)| tail.len());
                 let response = format!(
                     "HTTP/1.1 {}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{}\r\n",
-                    reply.status,
-                    reply.body.len(),
-                    reply.headers
+                    reply.status, response_len, reply.headers
                 );
                 let stream = request.get_mut();
                 stream
@@ -110,6 +139,15 @@ impl Fixture {
                     .await
                     .expect("write response body");
                 stream.flush().await.expect("flush response");
+                if let Some((wait, tail)) = reply.tail
+                    && wait.await.is_ok()
+                {
+                    stream
+                        .write_all(tail.as_bytes())
+                        .await
+                        .expect("write response tail");
+                    stream.flush().await.expect("flush response tail");
+                }
             }
             requests
         });
@@ -141,7 +179,7 @@ async fn rejects_a_mismatched_namespace_before_reading_the_ca() {
     tokio::fs::write(root.path().join("namespace"), "controller\n")
         .await
         .expect("write projected namespace");
-    let address = ([127, 0, 0, 1], 443).into();
+    let address = ([192, 0, 2, 1], 443).into();
     for (expected, error) in [
         ("wrong", Error::InvalidConfig),
         ("controller", Error::Environment),
@@ -151,6 +189,19 @@ async fn rejects_a_mismatched_namespace_before_reading_the_ca() {
                 .await
                 .expect_err("namespace rejected or CA missing"),
             error
+        );
+    }
+}
+
+#[tokio::test]
+async fn rejects_invalid_api_addresses_before_reading_the_projection() {
+    let root = tempfile::tempdir().expect("create empty service account directory");
+    for address in [([127, 0, 0, 1], 443), ([192, 0, 2, 1], 0)] {
+        assert_eq!(
+            Client::from_projected_account(address.into(), root.path(), |_| true)
+                .await
+                .expect_err("reject invalid address without reading missing files"),
+            Error::InvalidConfig
         );
     }
 }
@@ -203,6 +254,7 @@ async fn rejects_redirect_without_contacting_target() {
             target.local_addr().expect("get redirect target address")
         ),
         body: String::new(),
+        tail: None,
     }])
     .await;
     assert_eq!(
@@ -227,6 +279,157 @@ async fn rejects_valid_json_over_the_body_limit() {
     let fixture = Fixture::start([Reply::json(body)]).await;
     assert_eq!(fixture.client.get(PATH).await, Err(Error::Response));
     fixture.requests().await;
+}
+
+#[tokio::test]
+async fn json_body_retains_the_total_request_deadline() {
+    let (reply, release) = Reply::split("{", "}");
+    let fixture = Fixture::start([reply]).await;
+    let response = fixture
+        .client
+        .request(Method::GET, PATH, &[], None, None)
+        .await
+        .expect("open JSON response while its body is incomplete");
+
+    elapse_api_deadline().await;
+    assert_eq!(
+        timeout(API_TIMEOUT, decode(response))
+            .await
+            .expect("JSON response reaches its own deadline"),
+        Err(Error::Response)
+    );
+    drop(release);
+    fixture.requests().await;
+}
+
+#[tokio::test]
+async fn sends_a_merge_patch_with_the_patch_media_type() {
+    let fixture = Fixture::start([Reply::json(r#"{"metadata":{"name":"worker"}}"#)]).await;
+    let patch = json!({"metadata":{"annotations":{"obsr.build/finished":null}}});
+    let updated = fixture
+        .client
+        .merge_patch("/apis/batch/v1/namespaces/controller/jobs/worker", &patch)
+        .await
+        .expect("apply merge patch");
+    assert_eq!(updated, json!({"metadata":{"name":"worker"}}));
+
+    let requests = fixture.requests().await;
+    let (head, body) = requests[0]
+        .split_once("\r\n\r\n")
+        .expect("separate patch headers and body");
+    assert!(
+        head.starts_with("PATCH /apis/batch/v1/namespaces/controller/jobs/worker HTTP/1.1\r\n")
+    );
+    assert!(has_header(
+        head,
+        "content-type",
+        "application/merge-patch+json"
+    ));
+    assert!(has_header(head, "authorization", "Bearer first-token"));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(body).expect("decode transmitted patch"),
+        patch
+    );
+}
+
+#[tokio::test]
+async fn follows_pod_logs_incrementally_beyond_the_json_deadline() {
+    let (reply, release) = Reply::split("started\n", "finished\n");
+    let fixture = Fixture::start([reply]).await;
+    let mut logs = timeout(
+        API_TIMEOUT,
+        fixture
+            .client
+            .follow_pod_logs("controller", "worker", "build"),
+    )
+    .await
+    .expect("open logs before the server sends the whole body")
+    .expect("follow pod logs");
+    read_log_bytes(&mut logs, b"started\n").await;
+
+    elapse_api_deadline().await;
+    release.send(()).expect("release remaining logs");
+    read_log_bytes(&mut logs, b"finished\n").await;
+    assert!(
+        timeout(API_TIMEOUT, logs.chunk())
+            .await
+            .expect("logs end")
+            .expect("read EOF")
+            .is_none()
+    );
+    let requests = fixture.requests().await;
+    assert!(requests[0].starts_with(
+        "GET /api/v1/namespaces/controller/pods/worker/log?container=build&follow=true HTTP/1.1\r\n"
+    ));
+    assert!(has_header(
+        &requests[0],
+        "authorization",
+        "Bearer first-token"
+    ));
+}
+
+#[tokio::test]
+async fn snapshots_pod_logs_without_following() {
+    let fixture = Fixture::start([Reply::json("finished\n")]).await;
+    let mut logs = fixture
+        .client
+        .snapshot_pod_logs("controller", "worker", "transfer")
+        .await
+        .expect("open pod log snapshot");
+    read_log_bytes(&mut logs, b"finished\n").await;
+    let requests = fixture.requests().await;
+    assert!(requests[0].starts_with(
+        "GET /api/v1/namespaces/controller/pods/worker/log?container=transfer&follow=false HTTP/1.1\r\n"
+    ));
+}
+
+#[tokio::test]
+async fn pod_logs_return_status_without_reading_or_exposing_the_error_body() {
+    let (mut reply, release) = Reply::split("untrusted error details", "\n");
+    reply.status = "403 Forbidden";
+    let fixture = Fixture::start([reply]).await;
+    let error = timeout(
+        API_TIMEOUT,
+        fixture
+            .client
+            .follow_pod_logs("controller", "worker", "build"),
+    )
+    .await
+    .expect("reject status before reading its incomplete body")
+    .expect_err("reject non-success response");
+    assert_eq!(error, Error::Status(StatusCode::FORBIDDEN));
+    assert_eq!(
+        error.to_string(),
+        "Kubernetes API returned HTTP 403 Forbidden"
+    );
+    drop(release);
+    fixture.requests().await;
+}
+
+async fn elapse_api_deadline() {
+    time::pause();
+    time::sleep(API_TIMEOUT + Duration::from_secs(1)).await;
+    time::resume();
+}
+
+async fn read_log_bytes(logs: &mut PodLogs, mut expected: &[u8]) {
+    timeout(API_TIMEOUT, async {
+        while !expected.is_empty() {
+            let chunk = logs
+                .chunk()
+                .await
+                .expect("read log chunk")
+                .expect("more log bytes");
+            let bytes = chunk.as_ref();
+            assert!(
+                expected.starts_with(bytes),
+                "unexpected log bytes: {bytes:?}"
+            );
+            expected = &expected[bytes.len()..];
+        }
+    })
+    .await
+    .expect("read available log bytes without waiting for the rest of the stream");
 }
 
 #[tokio::test]

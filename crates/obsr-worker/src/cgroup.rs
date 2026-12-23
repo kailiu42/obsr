@@ -88,6 +88,7 @@ impl Cgroups {
         let needed: &[&str] = match vm {
             VmType::Kvm => &["cpu"],
             VmType::Podman => &["cpu", "memory", "pids"],
+            VmType::Kube => anyhow::bail!("Kubernetes jobs do not use host cgroup setup"),
         };
         for controller in needed {
             ensure!(
@@ -109,6 +110,7 @@ impl Cgroups {
             }
             VmType::Kvm => "+cpu",
             VmType::Podman => "+cpu +memory +pids",
+            VmType::Kube => unreachable!("Kubernetes does not use host cgroup setup"),
         };
         write_control(root, "cgroup.subtree_control", enable)?;
         let jobs = root.join(JOBS);

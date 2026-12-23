@@ -60,8 +60,8 @@ read_worker() {
 
   while IFS= read -r line || [[ -n $line ]]; do
     if [[ $line =~ $from ]]; then
-      if [[ $line == 'FROM bci-base AS worker' ]]; then
-        [[ $state == outside ]] || fail 'worker: duplicate worker stage in Containerfile'
+      if [[ $line == 'FROM bci-base AS worker-obs-build' ]]; then
+        [[ $state == outside ]] || fail 'worker: duplicate worker-obs-build stage in Containerfile'
         state=repo
       elif [[ $state == repo || $state == downloads || $state == checksums ]]; then
         fail 'worker: incomplete RPM pin block in Containerfile'

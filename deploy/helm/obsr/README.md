@@ -4,10 +4,12 @@ This chart supplies the deployment conventions for OBSR and runs the
 OBS-compatible API, browser UI, source and repository storage shards,
 dispatcher, signer, repository publisher, and build workers.
 Kubernetes 1.33 or newer and Helm 3.18 or newer are required. The optional
-service runner still requires Kubernetes 1.34 or newer. See the
+service runner requires Kubernetes 1.34 or newer, and the Kubernetes build
+worker requires 1.36 or newer. See the
 [kind guide](../../kind/) for local use, the [Staging guide](../../staging/)
 for the restricted `obsr-staging` release, or the [RKE2 example](docs/rke2.md)
-for production.
+for production. See [K3s Pod build workers](docs/k3s-pod-worker.md) for
+the isolated worker setup.
 
 ## Values and component conventions
 
@@ -676,6 +678,13 @@ repostore. The dispatcher uses a projected `storageAuth.audience` token to
 commit results to repostore.
 
 ## Build workers
+
+Use `worker` for the existing DaemonSet described below. The opt-in
+`podWorker` component instead runs one controller with a durable claim
+in the release namespace and creates one Job per build attempt in a
+dedicated namespace. It does not change existing workers, worker pools,
+or project isolation defaults. See the [Pod worker guide](docs/k3s-pod-worker.md)
+for runtime prerequisites, policy, and verification.
 
 Run the worker chart in a separate namespace where the cluster administrator
 allows privileged Pods. Use a dedicated, labelled build node pool, preferably

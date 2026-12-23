@@ -30,6 +30,20 @@ pub(crate) fn hello(config: &WorkerConfig) -> Result<Hello> {
             let (memory, swap) = physical_memory()?;
             (memory, swap, disk_capacity(&build.root_dir)?)
         }
+        VmType::Kube => {
+            let capacity = config
+                .capacity
+                .as_ref()
+                .context("missing Kubernetes capacity")?;
+            (
+                capacity
+                    .memory
+                    .context("missing Kubernetes memory capacity")?
+                    * MIB,
+                0,
+                capacity.disk.context("missing Kubernetes disk capacity")? * MIB,
+            )
+        }
     };
     Ok(Hello {
         worker_id: worker.id.clone(),

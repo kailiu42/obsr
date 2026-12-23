@@ -20,6 +20,10 @@ streams over HTTP/2.
 
 ## Worker isolation
 
+For the opt-in Kubernetes Job backend (`kube`), use the
+[Pod worker deployment guide](../helm/obsr/docs/k3s-pod-worker.md) instead
+of the host and DaemonSet deployment examples below.
+
 Projects without an explicit isolation policy require a VM (`vm`).
 KVM workers satisfy the default, including revision 1 workers reporting
 `kvm` as their sandbox. Ordinary Podman workers do not. If no worker

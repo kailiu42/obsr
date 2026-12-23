@@ -29,7 +29,7 @@ use super::vm::{self, PodmanRecipe};
 
 const LOGFILE: &str = ".build.log";
 const LOG_POLL: Duration = Duration::from_millis(250);
-const LOG_TAIL: usize = 10_240;
+pub(crate) const LOG_TAIL: usize = 10_240;
 const KERNEL_LOG_TAIL: usize = 250;
 const LOG_SCAN_PER_POLL: u64 = 256 * 1024;
 
@@ -859,7 +859,7 @@ fn kernel_fault(tail: &[u8]) -> bool {
     })
 }
 
-fn package_fault(tail: &[u8]) -> bool {
+pub(crate) fn package_fault(tail: &[u8]) -> bool {
     tail.split(|&byte| byte == b'\n').any(|line| {
         let line = strip_timestamp(line);
         let line = line.strip_prefix(b"run-init: ").unwrap_or(line);

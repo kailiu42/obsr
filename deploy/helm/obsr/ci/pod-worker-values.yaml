@@ -1,0 +1,31 @@
+migrations:
+  enabled: false
+routing:
+  mode: none
+podWorker:
+  enabled: true
+  image:
+    digest: sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+  oidc:
+    existingSecret: build-controller-oidc
+  config:
+    worker:
+      pool: ci-pod-build
+    gateway:
+      url: https://worker.example.test
+    oidc:
+      issuer: https://id.example.test/realms/obsr
+    storage:
+      trusted_origins: [https://storage-build.example.test]
+    capacity:
+      cpu_millis: 4000
+      memory: 8192
+      disk: 65536
+    kubernetes:
+      namespace: ci-build-jobs
+      owner: ci-pod-build
+      apparmor_profile: obsr-pod-build
+      storage_ip: 192.0.2.17
+      storage_hostname: storage-build.example.test
+      node_selector:
+        obsr.io.node-restriction.kubernetes.io/build: userns
