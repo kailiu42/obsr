@@ -34,7 +34,7 @@ fi
 license=$("$engine" image inspect --format '{{index .Config.Labels "org.opencontainers.image.licenses"}}' "$image")
 expected_license=GPL-3.0-or-later
 if [[ $target == obsr-source-services ]]; then
-  expected_license='GPL-2.0-or-later AND MIT'
+  expected_license='GPL-2.0-or-later AND GPL-2.0-only AND MIT'
 fi
 if [[ $license != "$expected_license" ]]; then
   printf 'Expected OCI license %s, got %s\n' "$expected_license" "$license" >&2

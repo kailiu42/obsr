@@ -68,7 +68,7 @@ rpmkeys --root "$target" --import "$work/tools.key"
 # and set_version's Python version-conversion support.
 zypper --non-interactive --installroot "$target" install --no-recommends --download-as-needed \
   "${rpms[@]}" bash bzip2 ca-certificates-mozilla coreutils-single cpio diffutils findutils \
-  grep gzip perl-YAML-LibYAML python313-packaging sed tar unzip xz zstd
+  git-core grep gzip perl-YAML-LibYAML python313-packaging sed tar unzip xz zstd
 zypper --installroot "$target" clean --all
 # The RPM posttransaction CA hook expects /proc/self/fd, unavailable in
 # installroot during the build. Install the pinned BCI builder's public roots.

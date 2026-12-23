@@ -61,6 +61,8 @@ futures-util = "0.3"
 governor = "0.10.4"
 hex = "0.4.3"
 http-body-util = "0.1"
+hyper = "1.13.1"
+hyper-util = "0.1.22"
 ipnet = { version = "2.12", features = ["serde", "schemars1"] }
 jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
 jsonschema = { version = "0.65", default-features = false }
@@ -110,6 +112,7 @@ sha2 = "0.11"
 shell-words = "1"
 similar = "3"
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "macros", "migrate", "json", "time", "tls-rustls-ring-webpki"] }
+subtle = "2.6.1"
 syn = { version = "3", features = ["full"] }
 tar = { version = "0.4.47", default-features = false }
 tempfile = "3"
@@ -132,6 +135,7 @@ url = { version = "2.5", features = ["serde"] }
 utoipa = { version = "6", features = ["axum_extras"] }
 utoipa-axum = "0.3"
 uuid = { version = "1.29", features = ["v4"] }
+webpki-roots = "1.0.12"
 windows-native-keyring-store = "1"
 wiremock = "0.6"
 zbus-secret-service-keyring-store = { version = "1", features = ["rt-tokio-crypto-rust"] }

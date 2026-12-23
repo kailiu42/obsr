@@ -1,5 +1,6 @@
 {{- if .Values.serviceRunner.enabled -}}
 {{- $runner := .Values.serviceRunner -}}
+{{- $layer := $runner.layerSync | default dict -}}
 {{- $sandbox := $runner.sandbox.namespace -}}
 {{- $controller := dict "root" . "component" "serviceRunner" -}}
 {{- $proxy := dict "root" . "component" "service-runner-proxy" -}}
@@ -62,20 +63,25 @@ spec:
       ports:
         - protocol: TCP
           port: {{ include "obsr.storagePort" . }}
+    {{- if $layer.enabled }}
+    - to:
+        - {{ include "obsr.serviceRunner.trustedPeer" $proxy | indent 10 | trim }}
+      ports:
+        - protocol: TCP
+          port: 8445
+    {{- end }}
     {{- toYaml $runner.controllerEgress | nindent 4 }}
   {{- end }}
 {{- if $runner.proxy.enabled }}
+{{- $privateCIDRs := list }}
+{{- if $layer.enabled }}
+  {{- range $runner.proxy.privateOrigins }}
+    {{- $privateCIDRs = concat $privateCIDRs .cidrs }}
+  {{- end }}
+{{- end }}
 {{- $ports := list }}
-{{- range $origin := $runner.proxy.allowedOrigins }}
-  {{- $host := (urlParse $origin).host }}
-  {{- $port := 443 }}
-  {{- if contains ":" $host }}
-    {{- $port = int (last (splitList ":" $host)) }}
-  {{- end }}
-  {{- if gt $port 65535 }}
-    {{- fail (printf "invalid port in serviceRunner.proxy.allowedOrigins origin %q" $origin) }}
-  {{- end }}
-  {{- $ports = append $ports $port }}
+{{- range $runner.proxy.allowedOrigins }}
+  {{- $ports = append $ports (int (include "obsr.serviceRunner.originPort" .)) }}
 {{- end }}
 ---
 apiVersion: networking.k8s.io/v1
@@ -112,6 +118,13 @@ spec:
       ports:
         - protocol: TCP
           port: 8444
+    {{- if $layer.enabled }}
+    - from:
+        - {{ include "obsr.serviceRunner.trustedPeer" $controller | indent 10 | trim }}
+      ports:
+        - protocol: TCP
+          port: 8445
+    {{- end }}
   egress:
     - to:
         - namespaceSelector:
@@ -129,14 +142,34 @@ spec:
         - ipBlock:
             cidr: 0.0.0.0/0
             except:
-              {{- $nonPublic := list "0.0.0.0/8" "10.0.0.0/8" "100.64.0.0/10" "127.0.0.0/8" "169.254.0.0/16"
-                  "172.16.0.0/12" "192.0.0.0/24" "192.0.2.0/24" "192.88.99.0/24" "192.168.0.0/16"
-                  "198.18.0.0/15" "198.51.100.0/24" "203.0.113.0/24" "224.0.0.0/4" "240.0.0.0/4" }}
-              {{- toYaml (concat $nonPublic $runner.proxy.protectedCIDRs | mustUniq) | nindent 14 }}
+              {{- $nonPublic := include "obsr.serviceRunner.nonPublicCIDRs" . | fromJsonArray }}
+              {{- if $layer.enabled }}
+                {{- $nonPublic = concat $nonPublic (include "obsr.serviceRunner.metadataCIDRs" . | fromJsonArray) }}
+              {{- end }}
+              {{- toYaml (concat $nonPublic $runner.proxy.protectedCIDRs $privateCIDRs | mustUniq) | nindent 14 }}
       ports:
+        {{- if $layer.enabled }}
+        # Layer admissions can authorize exact public origins on any TCP port.
+        - protocol: TCP
+          port: 1
+          endPort: 65535
+        {{- else }}
         {{- range mustUniq $ports }}
         - protocol: TCP
           port: {{ . }}
         {{- end }}
+        {{- end }}
+    {{- if $layer.enabled }}
+    {{- range $runner.proxy.privateOrigins }}
+    - to:
+        {{- range .cidrs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ include "obsr.serviceRunner.originPort" .origin }}
+    {{- end }}
+    {{- end }}
 {{- end }}
 {{- end }}

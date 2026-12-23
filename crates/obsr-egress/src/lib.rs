@@ -1,13 +1,15 @@
-//! HTTPS CONNECT proxy for a fixed allowlist of outbound origins.
+//! HTTPS CONNECT proxy for allowlisted downloads and authenticated egress sessions.
 
-use std::{
-    fmt, io,
-    net::{IpAddr, SocketAddr, ToSocketAddrs},
-    str,
-    sync::Arc,
-    time::Duration,
-};
+mod address;
+mod intercept;
+mod session;
+#[cfg(test)]
+mod session_tests;
 
+use std::{fmt, io, net::SocketAddr, str, sync::Arc, time::Duration};
+
+use address::{AddressPolicy, Resolver};
+use hyper::header::HeaderValue;
 use rustls::server::Acceptor;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -17,6 +19,8 @@ use tokio::{
 };
 use tokio_rustls::TlsAcceptor;
 use url::Url;
+
+pub use session::{InterceptRule, PrivateOrigin, SessionGrant, SessionSpec, Sessions};
 
 const MAX_CONNECTIONS: usize = 32;
 const MAX_DNS_LOOKUPS: usize = 8;
@@ -28,6 +32,7 @@ const PHASE_TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const ADDRESS_TIMEOUT: Duration = Duration::from_secs(2);
 const CONNECTION_LIFETIME: Duration = Duration::from_secs(300);
+const SESSION_REAP_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Failure to configure, bind, or serve the HTTPS egress proxy.
 #[derive(Debug, thiserror::Error)]
@@ -42,6 +47,12 @@ pub enum Error {
     /// No origins were allowlisted.
     #[error("egress allowlist cannot be empty")]
     EmptyAllowlist,
+    /// A session policy is invalid, expired, or has no registry capacity.
+    #[error("invalid egress session or registry at capacity")]
+    InvalidSession,
+    /// A token or ephemeral TLS configuration could not be generated.
+    #[error("could not initialize egress session security")]
+    SessionTls,
     /// The proxy listener could not bind.
     #[error("binding HTTPS egress proxy")]
     Bind(#[source] io::Error),
@@ -55,6 +66,8 @@ pub struct Proxy {
     listener: TcpListener,
     tls: TlsAcceptor,
     origins: Arc<[(String, u16)]>,
+    sessions: Option<Sessions>,
+    resolver: Resolver,
 }
 
 impl fmt::Debug for Proxy {
@@ -77,12 +90,55 @@ impl Proxy {
         allowed_origins: impl IntoIterator<Item = &'a Url>,
     ) -> Result<Self, Error> {
         let origins = allowed_authorities(allowed_origins)?;
+        if origins.is_empty() {
+            return Err(Error::EmptyAllowlist);
+        }
+        Self::bind_listener(bind, tls, origins, None).await
+    }
+
+    /// Bind a proxy that additionally accepts authenticated session CONNECT requests.
+    ///
+    /// Anonymous CONNECT is disabled when the legacy allowlist is empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if an allowlisted authority is invalid or binding fails.
+    pub async fn bind_with_sessions<'a>(
+        bind: SocketAddr,
+        tls: TlsAcceptor,
+        allowed_origins: impl IntoIterator<Item = &'a Url>,
+        sessions: Sessions,
+    ) -> Result<Self, Error> {
+        let origins = allowed_authorities(allowed_origins)?;
+        Self::bind_listener(bind, tls, origins, Some(sessions)).await
+    }
+
+    async fn bind_listener(
+        bind: SocketAddr,
+        tls: TlsAcceptor,
+        origins: Arc<[(String, u16)]>,
+        sessions: Option<Sessions>,
+    ) -> Result<Self, Error> {
         let listener = TcpListener::bind(bind).await.map_err(Error::Bind)?;
         Ok(Self {
             listener,
             tls,
             origins,
+            sessions,
+            resolver: Resolver::default(),
         })
+    }
+
+    /// Resolve fixture names and redirect checked logical addresses to local test listeners.
+    #[cfg(any(test, feature = "testing"))]
+    #[must_use]
+    pub fn with_test_resolver(
+        mut self,
+        resolve: impl Fn(&str, u16) -> io::Result<Vec<SocketAddr>> + Send + Sync + 'static,
+        connect_overrides: Vec<(SocketAddr, SocketAddr)>,
+    ) -> Self {
+        self.resolver = Resolver::fixture(resolve, connect_overrides);
+        self
     }
 
     /// Return the bound address of the TLS traffic listener.
@@ -103,9 +159,19 @@ impl Proxy {
     pub async fn serve(self) -> Result<(), Error> {
         let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
         let dns = Arc::new(Semaphore::new(MAX_DNS_LOOKUPS));
+        let mut reap = tokio::time::interval(SESSION_REAP_INTERVAL);
 
         loop {
-            let client = match self.listener.accept().await {
+            let accepted = tokio::select! {
+                _ = reap.tick(), if self.sessions.is_some() => {
+                    if let Some(sessions) = &self.sessions {
+                        sessions.reap();
+                    }
+                    continue;
+                }
+                result = self.listener.accept() => result,
+            };
+            let client = match accepted {
                 Ok((client, _)) => client,
                 Err(err)
                     if matches!(
@@ -122,11 +188,17 @@ impl Proxy {
             };
             let tls = self.tls.clone();
             let origins = Arc::clone(&self.origins);
+            let sessions = self.sessions.clone();
+            let resolver = self.resolver.clone();
             let dns = Arc::clone(&dns);
             tokio::spawn(async move {
                 let _permit = permit;
                 // Do not log client input, destinations, or per-connection errors.
-                let _ = timeout(CONNECTION_LIFETIME, session(client, tls, &origins, &dns)).await;
+                let _ = timeout(
+                    CONNECTION_LIFETIME,
+                    handle_connection(client, tls, &origins, sessions.as_ref(), &resolver, &dns),
+                )
+                .await;
             });
         }
     }
@@ -138,40 +210,75 @@ fn allowed_authorities<'a>(
     let origins = allowed_origins
         .into_iter()
         .map(|url| {
-            let host = url
-                .host_str()
-                .filter(|host| valid_hostname(host))
-                .ok_or(Error::InvalidHostname)?;
-            let port = url
-                .port_or_known_default()
-                .filter(|&port| port != 0)
-                .ok_or(Error::InvalidPort)?;
-            Ok((host.to_owned(), port))
+            let authority = Authority::from_url(url)?;
+            Ok((authority.host.to_owned(), authority.port))
         })
         .collect::<Result<Vec<_>, Error>>()?;
-    if origins.is_empty() {
-        return Err(Error::EmptyAllowlist);
-    }
     Ok(origins.into())
 }
 
-async fn session(
+async fn handle_connection(
     socket: TcpStream,
     tls: TlsAcceptor,
     origins: &[(String, u16)],
+    sessions: Option<&Sessions>,
+    resolver: &Resolver,
     dns: &Arc<Semaphore>,
 ) -> io::Result<()> {
     let mut client = timeout(PHASE_TIMEOUT, tls.accept(socket)).await??;
     let mut header = [0; MAX_HEADER_BYTES];
     let request = match timeout(PHASE_TIMEOUT, read_header(&mut client, &mut header)).await {
-        Ok(Ok(bytes)) => authorize(bytes, origins),
+        Ok(Ok(bytes)) => parse_connect(bytes),
         _ => Err(Rejection::BadRequest),
     };
-    let authority = match request {
-        Ok(authority) => authority,
+    let Connect {
+        authority,
+        authorization,
+    } = match request {
+        Ok(connect) => connect,
         Err(rejection) => return reject(&mut client, rejection).await,
     };
-    let Some(mut target) = timeout(CONNECT_TIMEOUT, connect(authority, dns))
+    let Some(auth) = authorization else {
+        if let Err(rejection) = authorize_legacy(authority, origins) {
+            return reject(&mut client, rejection).await;
+        }
+        return tunnel(client, authority, AddressPolicy::Legacy, resolver, dns).await;
+    };
+    let Some(sessions) = sessions else {
+        return reject(&mut client, Rejection::BadRequest).await;
+    };
+    let Some(session) = sessions.lookup(auth) else {
+        return reject(&mut client, Rejection::Forbidden).await;
+    };
+    let Some(route) = session.route(authority) else {
+        return reject(&mut client, Rejection::Forbidden).await;
+    };
+    let policy = route
+        .cidrs
+        .as_deref()
+        .map_or(AddressPolicy::Public, AddressPolicy::Private);
+    tokio::select! {
+        biased;
+        () = session.ended() => Ok(()),
+        result = async {
+            if let Some(intercept) = &route.intercept {
+                timeout(PHASE_TIMEOUT, established(&mut client)).await??;
+                intercept::serve(client, authority, intercept, policy, resolver, dns).await
+            } else {
+                tunnel(client, authority, policy, resolver, dns).await
+            }
+        } => result,
+    }
+}
+
+async fn tunnel(
+    mut client: impl AsyncRead + AsyncWrite + Unpin,
+    authority: Authority<'_>,
+    policy: AddressPolicy<'_>,
+    resolver: &Resolver,
+    dns: &Arc<Semaphore>,
+) -> io::Result<()> {
+    let Some(mut target) = timeout(CONNECT_TIMEOUT, resolver.connect(authority, policy, dns))
         .await
         .ok()
         .flatten()
@@ -180,10 +287,7 @@ async fn session(
     };
 
     timeout(PHASE_TIMEOUT, async {
-        client
-            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-            .await?;
-        client.flush().await?;
+        established(&mut client).await?;
         let hello = read_matching_client_hello(&mut client, authority.host).await?;
         target.write_all(&hello).await
     })
@@ -196,6 +300,13 @@ async fn session(
         copy_capped(target_reader, client_writer),
     )?;
     Ok(())
+}
+
+async fn established(client: &mut (impl AsyncWrite + Unpin)) -> io::Result<()> {
+    client
+        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        .await?;
+    client.flush().await
 }
 
 async fn read_header<'a>(
@@ -232,6 +343,18 @@ struct Authority<'a> {
 }
 
 impl<'a> Authority<'a> {
+    fn from_url(url: &'a Url) -> Result<Self, Error> {
+        let host = url
+            .host_str()
+            .filter(|host| valid_hostname(host))
+            .ok_or(Error::InvalidHostname)?;
+        let port = url
+            .port_or_known_default()
+            .filter(|&port| port != 0)
+            .ok_or(Error::InvalidPort)?;
+        Ok(Self { host, port })
+    }
+
     fn parse(input: &'a str) -> Option<Self> {
         let (host, port) = input.split_once(':')?;
         if !valid_hostname(host)
@@ -247,6 +370,26 @@ impl<'a> Authority<'a> {
 
     fn matches(self, host: &str, port: u16) -> bool {
         self.port == port && self.host.eq_ignore_ascii_case(host)
+    }
+
+    fn parse_host(input: &'a str) -> Option<Self> {
+        if input.contains(':') {
+            Self::parse(input)
+        } else {
+            valid_hostname(input).then_some(Self {
+                host: input,
+                port: 443,
+            })
+        }
+    }
+
+    fn header(self) -> HeaderValue {
+        let value = if self.port == 443 {
+            HeaderValue::from_str(self.host)
+        } else {
+            HeaderValue::try_from(format!("{}:{}", self.host, self.port))
+        };
+        value.expect("validated DNS authority is a valid header value")
     }
 }
 
@@ -283,7 +426,12 @@ enum Rejection {
     BadGateway,
 }
 
-fn authorize<'a>(header: &'a [u8], origins: &[(String, u16)]) -> Result<Authority<'a>, Rejection> {
+struct Connect<'a> {
+    authority: Authority<'a>,
+    authorization: Option<&'a str>,
+}
+
+fn parse_connect(header: &[u8]) -> Result<Connect<'_>, Rejection> {
     let text = str::from_utf8(header).map_err(|_| Rejection::BadRequest)?;
     let text = text.strip_suffix("\r\n\r\n").ok_or(Rejection::BadRequest)?;
     let mut lines = text.split("\r\n");
@@ -301,6 +449,7 @@ fn authorize<'a>(header: &'a [u8], origins: &[(String, u16)]) -> Result<Authorit
     }
 
     let mut host_seen = false;
+    let mut authorization = None;
     for line in lines {
         let (name, value) = line.split_once(':').ok_or(Rejection::BadRequest)?;
         if name.is_empty()
@@ -308,14 +457,9 @@ fn authorize<'a>(header: &'a [u8], origins: &[(String, u16)]) -> Result<Authorit
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
             || !value.bytes().all(|b| matches!(b, b'\t' | b' '..=b'~'))
-            || [
-                "content-length",
-                "transfer-encoding",
-                "upgrade",
-                "proxy-authorization",
-            ]
-            .iter()
-            .any(|&blocked| name.eq_ignore_ascii_case(blocked))
+            || ["content-length", "transfer-encoding", "upgrade"]
+                .iter()
+                .any(|&blocked| name.eq_ignore_ascii_case(blocked))
         {
             return Err(Rejection::BadRequest);
         }
@@ -327,17 +471,31 @@ fn authorize<'a>(header: &'a [u8], origins: &[(String, u16)]) -> Result<Authorit
             }
             host_seen = true;
         }
+        if name.eq_ignore_ascii_case("proxy-authorization")
+            && authorization
+                .replace(value.trim_matches([' ', '\t']))
+                .is_some()
+        {
+            return Err(Rejection::BadRequest);
+        }
     }
     if version == "HTTP/1.1" && !host_seen {
         return Err(Rejection::BadRequest);
     }
+    Ok(Connect {
+        authority,
+        authorization,
+    })
+}
+
+fn authorize_legacy(authority: Authority<'_>, origins: &[(String, u16)]) -> Result<(), Rejection> {
     if !origins
         .iter()
         .any(|(host, port)| authority.matches(host, *port))
     {
         return Err(Rejection::Forbidden);
     }
-    Ok(authority)
+    Ok(())
 }
 
 async fn reject(stream: &mut (impl AsyncWrite + Unpin), rejection: Rejection) -> io::Result<()> {
@@ -355,72 +513,6 @@ async fn reject(stream: &mut (impl AsyncWrite + Unpin), rejection: Rejection) ->
         stream.shutdown().await
     })
     .await?
-}
-
-async fn connect(authority: Authority<'_>, dns: &Arc<Semaphore>) -> Option<TcpStream> {
-    let permit = Arc::clone(dns).try_acquire_owned().ok()?;
-    // No DNS search suffixes. The semaphore permit stays with the blocking resolver even
-    // if the client disconnects or the async deadline expires before it returns.
-    let host = format!("{}.", authority.host);
-    let port = authority.port;
-    let addresses = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        ipv4_destinations((host.as_str(), port).to_socket_addrs().ok()?)
-    })
-    .await
-    .ok()??;
-    for address in addresses {
-        // Do not resolve again: the connect target is an exact checked socket address.
-        if let Ok(Ok(stream)) = timeout(ADDRESS_TIMEOUT, TcpStream::connect(address)).await {
-            return Some(stream);
-        }
-    }
-    None
-}
-
-fn ipv4_destinations(addresses: impl IntoIterator<Item = SocketAddr>) -> Option<Vec<SocketAddr>> {
-    let mut candidates = Vec::new();
-    for (index, address) in addresses.into_iter().enumerate() {
-        if index == MAX_DNS_ANSWERS || !public_ip(address.ip()) {
-            return None;
-        }
-        // curl's -4 cannot direct the DNS lookup inside an HTTPS proxy. Use IPv4
-        // upstream for all Jobs to honor it; nevertheless check the entire DNS answer set.
-        if address.is_ipv4() && !candidates.contains(&address) {
-            candidates.push(address);
-        }
-    }
-    (!candidates.is_empty()).then_some(candidates)
-}
-
-fn public_ip(ip: IpAddr) -> bool {
-    // IANA special-purpose registries; also exclude multicast/reserved space and
-    // translation/transition prefixes rather than treating them as public unicast.
-    match ip {
-        IpAddr::V4(ip) => !matches!(
-            ip.octets(),
-            [0 | 10 | 127 | 224..=255, ..]
-                | [100, 64..=127, ..]
-                | [169, 254, ..]
-                | [172, 16..=31, ..]
-                | [192, 0, 0 | 2, _]
-                | [192, 88, 99, _]
-                | [192, 168, ..]
-                | [198, 18 | 19, ..]
-                | [198, 51, 100, _]
-                | [203, 0, 113, _]
-        ),
-        IpAddr::V6(ip) => {
-            let segments = ip.segments();
-            matches!(segments[0], 0x2000..=0x3fff)
-                && !matches!(
-                    segments,
-                    [0x2001, 0x0000..=0x01ff | 0x0db8, ..]
-                        | [0x2002, ..]
-                        | [0x3fff, 0x0000..=0x0fff, ..]
-                )
-        }
-    }
 }
 
 async fn read_matching_client_hello(
@@ -475,6 +567,21 @@ async fn copy_capped(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::address::destinations;
+
+    fn authorize(header: &[u8], origins: &[(String, u16)]) -> Result<(), Rejection> {
+        let request = parse_connect(header)?;
+        if request.authorization.is_some() {
+            return Err(Rejection::BadRequest);
+        }
+        authorize_legacy(request.authority, origins)
+    }
+
+    fn ipv4_destinations(
+        addresses: impl IntoIterator<Item = SocketAddr>,
+    ) -> Option<Vec<SocketAddr>> {
+        destinations(addresses, AddressPolicy::Legacy)
+    }
 
     #[test]
     fn accepts_only_a_dns_authority_with_an_explicit_port() {
@@ -521,10 +628,7 @@ mod tests {
             let request = format!(
                 "CONNECT {destination} HTTP/1.1\r\nHost: {destination}\r\nProxy-Connection: Keep-Alive\r\n\r\n"
             );
-            assert_eq!(
-                authorize(request.as_bytes(), &allowed).map(|_| ()),
-                expected
-            );
+            assert_eq!(authorize(request.as_bytes(), &allowed), expected);
         }
     }
 
@@ -635,5 +739,15 @@ mod tests {
             .await
             .is_err()
         );
+    }
+}
+
+/// Policy probes for fixture and property tests; not available in production.
+#[cfg(feature = "testing")]
+pub mod testing {
+    /// Check a path against the same segment-boundary policy used by interception.
+    #[must_use]
+    pub fn allows_path(prefix: &str, path: &str) -> bool {
+        super::intercept::allows_path(prefix, path)
     }
 }

@@ -1,6 +1,8 @@
 {{- if .Values.serviceRunner.enabled -}}
 {{- $root := . -}}
 {{- $runner := .Values.serviceRunner -}}
+{{- $layer := default false ($runner.layerSync | default dict).enabled -}}
+{{- $download := and $runner.proxy.enabled $runner.proxy.allowedOrigins -}}
 {{- $namespace := $runner.sandbox.namespace -}}
 {{- $transferHost := include "obsr.serviceRunner.host" (dict "root" . "component" "serviceRunner") -}}
 {{- $proxyHost := include "obsr.serviceRunner.host" (dict "root" . "component" "service-runner-proxy") -}}
@@ -37,8 +39,14 @@ spec:
       expression: variables.pod.initContainers[1]
     - name: send
       expression: variables.pod.containers[0]
+    - name: workload
+      expression: >-
+        'obsr.io/workload' in variables.meta.labels
+        ? variables.meta.labels['obsr.io/workload'] : 'source-service'
+    - name: layer
+      expression: variables.workload == 'layer-sync'
     - name: program
-      expression: variables.service.args[0]
+      expression: "variables.layer ? '' : variables.service.args[0]"
     - name: download
       expression: variables.program == 'download_files'
     - name: recompress
@@ -64,7 +72,11 @@ spec:
         (!has(object.metadata.ownerReferences) || size(object.metadata.ownerReferences) == 0) &&
         object.metadata.labels['app.kubernetes.io/name'] == 'obsr-source-service-job' &&
         object.metadata.labels['app.kubernetes.io/instance'] == {{ $root.Release.Name | mustToJson }} &&
-        object.metadata.labels['obsr.io/network'] == variables.meta.labels['obsr.io/network']
+        object.metadata.labels['obsr.io/network'] == variables.meta.labels['obsr.io/network'] &&
+        (('obsr.io/workload' in object.metadata.labels)
+          ? ('obsr.io/workload' in variables.meta.labels &&
+             object.metadata.labels['obsr.io/workload'] == variables.workload)
+          : !('obsr.io/workload' in variables.meta.labels))
       message: Sandbox Jobs must use the controller labels without annotations or owner references.
     {{- else }}
     - expression: >-
@@ -83,7 +95,8 @@ spec:
         (!has(variables.meta.annotations) || size(variables.meta.annotations) == 0) &&
         variables.meta.labels['app.kubernetes.io/name'] == 'obsr-source-service-job' &&
         variables.meta.labels['app.kubernetes.io/instance'] == {{ $root.Release.Name | mustToJson }} &&
-        variables.meta.labels['obsr.io/network'] == (variables.download ? 'download' : 'offline')
+        variables.workload in {{ ternary (list "source-service" "layer-sync") (list "source-service") $layer | mustToJson }} &&
+        variables.meta.labels['obsr.io/network'] == ((variables.download || variables.layer) ? 'download' : 'offline')
       message: The sandbox identity and network access label must match the approved step.
     - expression: >-
         variables.pod.serviceAccountName == 'runner' &&
@@ -127,13 +140,13 @@ spec:
         variables.pod.hostAliases[0].ip == {{ $runner.transfer.clusterIP | mustToJson }} &&
         variables.pod.hostAliases[0].hostnames == [{{ $transferHost | mustToJson }}] &&
         {{- if $runner.proxy.enabled }}
-        (variables.download
+        ((variables.download || variables.layer)
           ? size(variables.pod.hostAliases) == 2 &&
             variables.pod.hostAliases[1].ip == {{ $runner.proxy.clusterIP | mustToJson }} &&
             variables.pod.hostAliases[1].hostnames == [{{ $proxyHost | mustToJson }}]
           : size(variables.pod.hostAliases) == 1)
         {{- else }}
-        !variables.download && size(variables.pod.hostAliases) == 1
+        !variables.download && !variables.layer && size(variables.pod.hostAliases) == 1
         {{- end }}
       message: No DNS is available in the sandbox; only pinned transfer and approved proxy aliases are allowed.
     - expression: >-
@@ -177,7 +190,7 @@ spec:
           c.resources.requests['memory'] == '64Mi' && c.resources.limits['memory'] == '512Mi' &&
           c.resources.requests['ephemeral-storage'] == '16Mi' && c.resources.limits['ephemeral-storage'] == '2Gi' &&
           (!has(c.resources.claims) || size(c.resources.claims) == 0) &&
-          c.env.all(e, !has(e.valueFrom)))
+          (!has(c.env) || c.env.all(e, !has(e.valueFrom))))
       message: Only the three restricted containers with fixed resource budgets and no injected credentials may run.
     {{- end }}
     - expression: >-
@@ -191,12 +204,13 @@ spec:
         size(variables.send.env) == 5 &&
         {{ include "obsr.serviceRunner.transferEnv" (dict "root" $root "container" "variables.receive") | nindent 8 | trim }} &&
         {{ include "obsr.serviceRunner.transferEnv" (dict "root" $root "container" "variables.send") | nindent 8 | trim }} &&
+        (!variables.layer || int(variables.send.env[3].value) <= 4) &&
         (!variables.recompress ||
           (variables.receive.env[5].name == 'OBSR_WORK_COPY' && variables.receive.env[5].value == '/work'))
       message: Transfer containers must use the pinned runner and its bounded file exchange commands.
     - expression: >-
-        (variables.download
-          {{- if $runner.proxy.enabled }}
+        variables.layer || ((variables.download
+          {{- if $download }}
           ? variables.service.image == {{ $runner.sandbox.downloadImage | mustToJson }} &&
             size(variables.service.env) == 3 && variables.service.env[2].name == 'HTTPS_PROXY' &&
             variables.service.env[2].value == {{ include "obsr.serviceRunner.proxyURL" $root | mustToJson }}
@@ -211,15 +225,25 @@ spec:
         variables.service.env[1].name == 'CURL_HOME' && variables.service.env[1].value == '/etc/obsr/source-services' &&
         variables.service.workingDir == (variables.recompress ? '/work' : '/input') &&
         size(variables.service.args) >= 3 &&
-        variables.service.args[1] == '--outdir' && variables.service.args[2] == '/output'
+        variables.service.args[1] == '--outdir' && variables.service.args[2] == '/output')
       message: The source service uses a fixed executable and image, direct arguments, and the matching network mode.
+    {{- if $layer }}
     - expression: >-
-        size(variables.pod.volumes) == (variables.recompress ? 7 : 6) &&
+        !variables.layer ||
+        (variables.service.image == {{ $runner.layerSync.image | mustToJson }} &&
+         variables.service.command == ['/usr/bin/obsr-layer-fetch'] &&
+         (!has(variables.service.args) || size(variables.service.args) == 0) &&
+         (!has(variables.service.env) || size(variables.service.env) == 0) &&
+         variables.service.workingDir == '/input')
+      message: Layer sync must use the pinned fetcher without command-line arguments or environment variables.
+    {{- end }}
+    - expression: >-
+        size(variables.pod.volumes) == ((variables.recompress || variables.layer) ? 7 : 6) &&
         variables.pod.volumes.all(v,
           (v.name in ['input', 'output', 'tmp', 'work'] && has(v.emptyDir) &&
             (!has(v.emptyDir.medium) || v.emptyDir.medium == '') &&
             v.emptyDir.sizeLimit == (v.name == 'tmp' ? '128Mi' : (v.name == 'output' ? '896Mi' : '512Mi')) &&
-            (v.name != 'work' || variables.recompress))
+            (v.name != 'work' || variables.recompress || variables.layer))
           || (v.name == 'transfer-ca' && has(v.configMap) &&
             v.configMap.name == 'source-service-transfer-ca' && v.configMap.defaultMode == 292 &&
             (!has(v.configMap.optional) || !v.configMap.optional) &&
@@ -244,15 +268,16 @@ spec:
         {{ include "obsr.serviceRunner.mount" (dict "container" "variables.send" "name" "transfer-ca" "path" "/trust" "readOnly" true) | nindent 8 | trim }}
       message: The one-shot tickets must only be mounted by the corresponding transfer containers.
     - expression: >-
-        size(variables.service.volumeMounts) == (variables.recompress ? 5 : (variables.download ? 4 : 3)) &&
+        size(variables.service.volumeMounts) == (variables.recompress ? 5 : ((variables.download || variables.layer) ? 4 : 3)) &&
         {{ include "obsr.serviceRunner.mount" (dict "container" "variables.service" "name" "input" "path" "/input" "readOnly" true) | nindent 8 | trim }} &&
         {{ include "obsr.serviceRunner.mount" (dict "container" "variables.service" "name" "output" "path" "/output") | nindent 8 | trim }} &&
         {{ include "obsr.serviceRunner.mount" (dict "container" "variables.service" "name" "tmp" "path" "/tmp") | nindent 8 | trim }} &&
         (!variables.download ||
           {{ include "obsr.serviceRunner.mount" (dict "container" "variables.service" "name" "transfer-ca" "path" "/trust" "readOnly" true) | nindent 10 | trim }}) &&
+        (!(variables.recompress || variables.layer) ||
+          {{ include "obsr.serviceRunner.mount" (dict "container" "variables.service" "name" "work" "path" "/work") | nindent 10 | trim }}) &&
         (!variables.recompress ||
-          ({{ include "obsr.serviceRunner.mount" (dict "container" "variables.service" "name" "work" "path" "/work") | nindent 11 | trim }} &&
-           {{ include "obsr.serviceRunner.mount" (dict "container" "variables.service" "name" "input" "path" "/work/.old" "old" true "readOnly" true) | nindent 11 | trim }}))
+          {{ include "obsr.serviceRunner.mount" (dict "container" "variables.service" "name" "input" "path" "/work/.old" "old" true "readOnly" true) | nindent 10 | trim }})
       message: The source service must not mount transfer tickets or other credentials.
 ---
 apiVersion: admissionregistration.k8s.io/v1

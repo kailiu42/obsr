@@ -1,3 +1,6 @@
+{{- if and (.Values.serviceRunner.layerSync | default dict).enabled (not .Values.serviceRunner.enabled) -}}
+  {{- fail "serviceRunner.layerSync.enabled requires serviceRunner.enabled" -}}
+{{- end -}}
 {{- if .Values.serviceRunner.enabled -}}
 {{- include "obsr.serviceRunner.validate" . -}}
 {{- $namespace := .Values.serviceRunner.sandbox.namespace -}}

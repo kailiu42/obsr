@@ -1,4 +1,4 @@
-"""Check enabled and disabled source runner isolation in rendered manifests."""
+"""Check rendered source service and Layer sync isolation."""
 
 import json
 import re
@@ -66,7 +66,7 @@ def check_transfer_limits(policy, kube, policy_name):
                 assert admitted == expected, f"{context}: {value!r} expected admitted={expected}"
 
 
-def check_runner(manifests, with_proxy):
+def check_runner(manifests, with_proxy, layer=False, legacy_download=True):
     controller = "check-service-runner"
     proxy = "check-service-runner-proxy"
     release_ns, sandbox = "obsr", "ci-source-services"
@@ -88,6 +88,12 @@ def check_runner(manifests, with_proxy):
     assert admin_port == int(config["admin_bind"].rsplit(":", 1)[1]) == 8081
     assert urlparse(config["kubernetes"]["transfer_url"]).hostname == f"{controller}.{release_ns}.svc"
     volumes = {volume["name"]: volume for volume in pod["volumes"]}
+    assert volumes["scratch"]["emptyDir"]["sizeLimit"] == ("3Gi" if layer else "2Gi")
+    assert ("layer_sync" in config) == layer
+    assert ("proxy-control" in volumes) == layer
+    if not layer:
+        assert config["kubernetes"]["layer_image"] is None
+        assert ("Service", release_ns, f"{proxy}-control") not in manifests
     api_volume = volumes["kube-api"]["projected"]["sources"]
     assert "audience" not in api_volume[0]["serviceAccountToken"]
     storage_token_sources = volumes["storage-client-token"]["projected"]["sources"]
@@ -141,11 +147,28 @@ def check_runner(manifests, with_proxy):
             "matchLabels": {"kubernetes.io/metadata.name": sandbox}
         }
         check_transfer_limits(policy, config["kubernetes"], name)
+        # The controller's startup dry-run probes exercise full admission;
+        # check chart wiring and the presence of both sides of the feature gate.
+        rules = "\n".join(rule["expression"] for rule in policy["validations"])
+        assert ('variables.workload in ["source-service","layer-sync"]' in rules) == layer
+        assert ("'/usr/bin/obsr-layer-fetch'" in rules) == layer
+        assert ("variables.service.image == \"registry.example.test/source-services-download@" in rules) == (
+            with_proxy and legacy_download
+        )
+        if layer:
+            assert json.dumps(config["kubernetes"]["layer_image"]) in rules
 
     if with_proxy:
         egress_config = json.loads(manifests["ConfigMap", release_ns, f"{proxy}-config"]["data"]["egress.json"])
-        assert egress_config == config["source_service"]["download_egress"]
+        legacy = {name: egress_config[name] for name in ("allowed_origins", "proxy_url")}
+        if legacy_download:
+            assert legacy == config["source_service"]["download_egress"]
+        else:
+            assert not legacy["allowed_origins"]
+            assert config["kubernetes"]["download_image"] == ""
+            assert "download_egress" not in config["source_service"]
         proxy_service = manifests["Service", release_ns, proxy]["spec"]
+        assert proxy_service["ports"] == [{"name": "https", **tcp(8444), "targetPort": 8444}]
         downloader = service_policy(manifests, sandbox, "download-proxy")
         job_labels = transfer["podSelector"]["matchLabels"]
         assert downloader["podSelector"]["matchLabels"] == {**job_labels, "obsr.io/network": "download"}
@@ -153,23 +176,105 @@ def check_runner(manifests, with_proxy):
             {"to": [sandbox_peer(release_ns, proxy_service["selector"])], "ports": [tcp(8444)]}
         ]
         proxy_rules = service_policy(manifests, release_ns, proxy)
-        assert proxy_rules["ingress"] == [
+        ingress = [
             {"from": [sandbox_peer(sandbox, downloader["podSelector"]["matchLabels"])], "ports": [tcp(8444)]}
         ]
-        dns, public = proxy_rules["egress"]
+        if layer:
+            ingress.append({"from": [sandbox_peer(release_ns, transfer_service["selector"])], "ports": [tcp(8445)]})
+            controller_policy = service_policy(manifests, release_ns, controller)
+            assert {"to": [sandbox_peer(release_ns, proxy_service["selector"])], "ports": [tcp(8445)]} in (
+                controller_policy["egress"]
+            )
+        assert proxy_rules["ingress"] == ingress
+        dns, public, *private = proxy_rules["egress"]
         assert dns["to"] == [sandbox_peer("kube-system", {"k8s-app": "kube-dns"})]
         assert dns["ports"] == [{"protocol": "UDP", "port": 53}, tcp(53)]
-        assert public["ports"] == [tcp(443), tcp(8443)]
+        assert public["ports"] == ([{**tcp(1), "endPort": 65535}] if layer else [tcp(443), tcp(8443)])
         assert len(public["to"]) == 1 and {
             "10.0.0.0/8", "169.254.0.0/16", "198.51.0.0/16"
         } <= set(public["to"][0]["ipBlock"]["except"])
+        assert public["to"][0]["ipBlock"]["cidr"] == "0.0.0.0/0"
+        if layer:
+            check_layer(manifests, release_ns, controller, proxy, config["layer_sync"], egress_config,
+                        private, public["to"][0]["ipBlock"]["except"])
+        else:
+            assert not private and "control" not in egress_config
+            assert egress_config == legacy
     else:
         assert ("Deployment", release_ns, proxy) not in manifests
         assert "download_egress" not in config["source_service"]
 
 
+def check_layer(manifests, ns, controller, proxy, layer, egress, private, public_exclusions):
+    token_path = "/var/run/obsr/proxy-control/token"
+    ca_path = "/var/run/obsr/proxy-control/ca.crt"
+    control_secret = "ci-service-proxy-control"
+    repo_secret = "ci-git-robot"
+    control = egress["control"]
+    assert layer["control_token"] == control["token"] == token_path
+    assert layer["control_ca"] == ca_path
+    assert control["bind"] == "0.0.0.0:8445"
+    assert layer["allowed_origins"] == ["https://git.example.test"]
+    assert not set(layer["allowed_origins"]) & set(egress["allowed_origins"])
+    assert layer["limits"] == {"max_files": 100000, "max_total_bytes": 536870912, "max_file_bytes": 134217728}
+    assert (layer["poll_interval"], layer["retry_delay"], layer["max_attempts"]) == ("15m", "1m", 3)
+    assert control["credentials"] == [
+        {"name": repo_secret, "origin": "https://git.private.example.test:9443", "path_prefix": "/team"}
+    ]
+    private_origin, = control["private_origins"]
+    assert private_origin["origin"] == "https://git.private.example.test:9443"
+    assert private_origin["cidrs"] == ["10.40.0.0/24", "10.40.1.12/32"]
+    assert private == [{"to": [{"ipBlock": {"cidr": cidr}} for cidr in private_origin["cidrs"]],
+                        "ports": [tcp(9443)]}]
+    assert {"168.63.129.16/32", *private_origin["cidrs"]} <= set(public_exclusions)
+    control_svc = manifests["Service", ns, f"{proxy}-control"]["spec"]
+    assert control_svc["type"] == "ClusterIP"
+    assert control_svc["selector"] == manifests["Service", ns, proxy]["spec"]["selector"]
+    assert control_svc["ports"] == [{"name": "https", **tcp(8445), "targetPort": 8445}]
+    assert urlparse(layer["control_url"]).hostname == f"{proxy}-control.{ns}.svc"
+    assert urlparse(layer["control_url"]).port == 8445
+
+    deployment = manifests["Deployment", ns, proxy]["spec"]
+    assert deployment["strategy"] == {"type": "Recreate"}
+    proxy_pod = deployment["template"]["spec"]
+    assert proxy_pod["automountServiceAccountToken"] is False
+    controller_pod = manifests["Deployment", ns, controller]["spec"]["template"]["spec"]
+    controller_volumes = {volume["name"]: volume for volume in controller_pod["volumes"]}
+    ctrl_projection = controller_volumes["proxy-control"]["projected"]
+    token_items = [{"key": "token", "path": "token"}]
+    assert ctrl_projection == {
+        "defaultMode": 0o440,
+        "sources": [{"secret": {"name": control_secret, "items": token_items}},
+                    {"configMap": {"name": f"{controller}-config",
+                                   "items": [{"key": "proxy-ca.crt", "path": "ca.crt"}]}}],
+    }
+    assert manifests["ConfigMap", ns, f"{controller}-config"]["data"]["proxy-ca.crt"].startswith(
+        "-----BEGIN CERTIFICATE-----"
+    )
+    proxy_volumes = {volume["name"]: volume for volume in proxy_pod["volumes"]}
+    assert proxy_volumes["proxy-control"]["secret"] == {
+        "secretName": control_secret, "defaultMode": 0o440, "items": token_items
+    }
+    assert proxy_volumes["repo-credential-0"]["secret"] == {
+        "secretName": repo_secret, "defaultMode": 0o440,
+        "items": [{"key": name, "path": name} for name in ("username", "password")],
+    }
+    for pod in (proxy_pod, controller_pod):
+        container, = pod["containers"]
+        assert {"name": "proxy-control", "mountPath": "/var/run/obsr/proxy-control", "readOnly": True} in (
+            container["volumeMounts"]
+        )
+        assert repo_secret not in json.dumps((container["args"], container.get("env")))
+    assert {"name": "repo-credential-0", "mountPath": f"/var/run/obsr/proxy-credentials/{repo_secret}",
+            "readOnly": True} in proxy_pod["containers"][0]["volumeMounts"]
+    credential_refs = {resource for resource, doc in manifests.items() if repo_secret in json.dumps(doc)}
+    assert credential_refs == {("Deployment", ns, proxy), ("ConfigMap", ns, f"{proxy}-config")}
+    control_refs = {resource for resource, doc in manifests.items() if control_secret in json.dumps(doc)}
+    assert control_refs == {("Deployment", ns, proxy), ("Deployment", ns, controller)}
+
+
 def main(args):
-    disabled, offline, proxy = map(load, args)
+    disabled, offline, proxy, layer, layer_only = map(load, args)
     assert not any(
         kind in {"ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding"} or
         ns == "ci-source-services" or name.startswith("check-service-runner")
@@ -177,6 +282,12 @@ def main(args):
     )
     check_runner(offline, with_proxy=False)
     check_runner(proxy, with_proxy=True)
+    check_runner(layer, with_proxy=True, layer=True)
+    check_runner(layer_only, with_proxy=True, layer=True, legacy_download=False)
+    rbac_kinds = {"Role", "RoleBinding", "ClusterRole", "ClusterRoleBinding"}
+    assert {resource: doc for resource, doc in layer.items() if resource[0] in rbac_kinds} == {
+        resource: doc for resource, doc in proxy.items() if resource[0] in rbac_kinds
+    }
 
 
 if __name__ == "__main__":

@@ -14,6 +14,7 @@ chmod 644 "$fixture/key.pem" "$fixture/cert.pem"
 tmpfs=rw,nodev,nosuid,noexec,uid=10001,gid=10001,mode=0700
 "$engine" run --rm -i --read-only --cap-drop=ALL --security-opt=no-new-privileges \
   --network=none --tmpfs "/input:$tmpfs" --tmpfs "/output:$tmpfs" --tmpfs "/tmp:$tmpfs" \
+  --tmpfs "/work:$tmpfs" \
   --volume "$fixture:/fixture:ro" --workdir /input \
   --volume "$fixture/cert.pem:/trust/ca.crt:ro" \
   --env HOME=/nonexistent --env TMPDIR=/tmp --env CURL_CA_BUNDLE=/fixture/cert.pem \
@@ -37,15 +38,55 @@ printf 'Version: 2.5\n' > /tmp/archive/nested/payload.txt
 tar -C /tmp/archive -cf /tmp/source.tar nested/payload.txt
 read -r checksum _ < <(sha256sum /tmp/source.tar)
 
+# A real SHA-256 repository exercises the packaged Git plumbing and HTTPS helper.
+git init -q --bare --object-format=sha256 /tmp/layer.git
+tree=$(git --git-dir=/tmp/layer.git mktree </dev/null)
+commit=$(printf 'fixture\n' | git --git-dir=/tmp/layer.git \
+  -c user.name=Fixture -c user.email=fixture@example.test commit-tree "$tree")
+git --git-dir=/tmp/layer.git symbolic-ref HEAD refs/heads/main
+git --git-dir=/tmp/layer.git update-ref refs/heads/main "$commit"
+
 # Serve real HTTPS bytes on loopback; network=none prevents all external access.
 coproc FIXTURE {
   exec /usr/bin/python3.13 -u - <<'PY'
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 import ssl
+import subprocess
 
 
 class Fixture(BaseHTTPRequestHandler):
+    def git_backend(self):
+        path, _, query = self.path.partition("?")
+        env = {
+            "PATH": "/usr/bin:/bin",
+            "GIT_PROJECT_ROOT": "/tmp",
+            "GIT_HTTP_EXPORT_ALL": "1",
+            "HTTP_GIT_PROTOCOL": self.headers.get("Git-Protocol", ""),
+            "PATH_INFO": path,
+            "QUERY_STRING": query,
+            "REQUEST_METHOD": self.command,
+            "CONTENT_TYPE": self.headers.get("Content-Type", ""),
+            "CONTENT_LENGTH": self.headers.get("Content-Length", "0"),
+        }
+        body = self.rfile.read(int(env["CONTENT_LENGTH"]))
+        cgi = subprocess.run(["/usr/bin/git", "http-backend"], env=env,
+                             input=body, capture_output=True, check=True).stdout
+        headers, payload = cgi.split(b"\r\n\r\n", 1)
+        self.send_response(200)
+        for line in headers.decode("ascii").splitlines():
+            key, value = line.split(": ", 1)
+            self.send_header(key, value)
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def do_POST(self):
+        if self.path == "/layer.git/git-upload-pack":
+            self.git_backend()
+        else:
+            self.send_error(404)
+
     def do_GET(self):
         redirects = {
             "/redirect.tar": "/source.tar",
@@ -64,6 +105,8 @@ class Fixture(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
             self.wfile.write(payload)
+        elif self.path.partition("?")[0] == "/layer.git/info/refs":
+            self.git_backend()
         else:
             self.send_error(404)
 
@@ -87,6 +130,17 @@ spec() {
 # Run the same prefixed-file chain as OBS: download → verify → recompress →
 # extract, then use the extracted file to choose the new .spec version.
 host=127.0.0.1:$port
+# Fetching a known pin must not need the proxy or write the blob artifacts.
+printf '{"repository":"https://%s/layer.git","git_ref":"%s","current":"%s","limits":{"max_files":1,"max_total_bytes":1,"max_file_bytes":1},"proxy_url":"https://proxy.invalid","proxy_ca":"","session_token":"","origin_ca":null,"rewritten_ssh":false}\n' \
+  "$host" "$commit" "$commit" > request.json
+/usr/bin/obsr-layer-fetch
+grep -Fx "{\"unchanged\":{\"commit\":\"$commit\"}}" /output/result.json
+for artifact in commit manifest.json blobs; do
+  [[ ! -e /output/$artifact ]]
+done
+[[ $(git -c http.sslCAInfo=/fixture/cert.pem ls-remote "https://$host/layer.git" refs/heads/main) \
+   == "$commit"$'\t'refs/heads/main ]]
+
 spec "https://$host/redirect.tar"
 log=$(service_program download_files --outdir /output/download 2>&1)
 [[ -z $log ]]

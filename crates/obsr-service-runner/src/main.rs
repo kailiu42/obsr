@@ -6,7 +6,9 @@
 mod archive;
 mod controller;
 mod job;
+mod layer_sync;
 mod outputs;
+mod proxy_control;
 mod storage;
 mod tls;
 mod transfer;
@@ -22,15 +24,13 @@ use anyhow::{Context, Result, anyhow, ensure};
 use clap::{Parser, Subcommand};
 use obsr_config::{
     Secret,
-    sections::{
-        DatabaseConfig, RedisConfig, SourceServiceEgress, SourceServiceLimits, SourceServicePolicy,
-    },
+    sections::{DatabaseConfig, RedisConfig, SourceServiceLimits, SourceServicePolicy},
 };
 use obsr_db::{
     pool::{Db, DbOptions},
     redis::{DaemonHeartbeat, DaemonKind, DaemonState, Redis, RedisConnection, RedisOptions},
 };
-use obsr_egress::Proxy;
+use obsr_egress::{Proxy, Sessions};
 use obsr_storage_client::ServiceToken;
 use obsr_telemetry::{
     ComponentStatus, Health, LogFormat, LogOptions, MetricsHandle, bind_status_listener,
@@ -41,7 +41,13 @@ use tokio::{net::TcpListener, task::JoinSet, time};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::{controller::Controller, job::KubeConfig, storage::Storage, transfer::Transfers};
+use crate::{
+    controller::Controller,
+    job::KubeConfig,
+    layer_sync::{LayerConfig, LayerSync},
+    storage::Storage,
+    transfer::Transfers,
+};
 
 mod build {
     include!(concat!(env!("OUT_DIR"), "/component.rs"));
@@ -118,6 +124,15 @@ struct Config {
     tls_key: PathBuf,
     transfer_bind: SocketAddr,
     admin_bind: SocketAddr,
+    layer_sync: Option<LayerConfig>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProxyConfig {
+    proxy_url: url::Url,
+    allowed_origins: Vec<url::Url>,
+    control: Option<proxy_control::ControlConfig>,
 }
 
 #[tokio::main]
@@ -175,18 +190,46 @@ async fn run_proxy(
     addr: SocketAddr,
     admin_addr: Option<SocketAddr>,
 ) -> Result<()> {
-    let policy: SourceServiceEgress = config(path)?;
-    let proxy = Proxy::bind(addr, tls::acceptor(cert, key)?, policy.allowed_origins()).await?;
-    let Some(admin_addr) = admin_addr else {
-        return proxy
-            .serve()
-            .await
-            .context("serve source-service egress proxy");
+    let policy: ProxyConfig = config(path)?;
+    ensure!(
+        proxy_control::origin(&policy.proxy_url)
+            && policy.allowed_origins.iter().all(proxy_control::origin),
+        "invalid proxy endpoint or allowed origins"
+    );
+    let tls = tls::acceptor(cert, key)?;
+    let (proxy, control) = if let Some(control) = policy.control {
+        let sessions = Sessions::default();
+        let proxy =
+            Proxy::bind_with_sessions(addr, tls.clone(), &policy.allowed_origins, sessions.clone())
+                .await?;
+        (
+            proxy,
+            Some(proxy_control::bind(control, sessions, tls).await?),
+        )
+    } else {
+        (Proxy::bind(addr, tls, &policy.allowed_origins).await?, None)
     };
-    let admin = TcpListener::bind(admin_addr)
-        .await
-        .context("bind source-service egress proxy status listener")?;
-    serve_proxy_with_status(proxy, admin).await
+    let serve = async {
+        match admin_addr {
+            Some(admin_addr) => {
+                let admin = TcpListener::bind(admin_addr)
+                    .await
+                    .context("bind source-service egress proxy status listener")?;
+                serve_proxy_with_status(proxy, admin).await
+            }
+            None => proxy
+                .serve()
+                .await
+                .context("serve source-service egress proxy"),
+        }
+    };
+    match control {
+        Some((listener, router)) => tokio::select! {
+            result = serve => result,
+            result = axum::serve(listener, router) => result.context("serve proxy control listener"),
+        },
+        None => serve.await,
+    }
 }
 
 async fn serve_proxy_with_status(proxy: Proxy, status_listener: TcpListener) -> Result<()> {
@@ -253,6 +296,27 @@ async fn run(path: &Path) -> Result<()> {
         .map(|proxy| url::Url::parse(&proxy.url))
         .transpose()
         .context("configure source service proxy address")?;
+    let layer = match cfg.layer_sync {
+        Some(config) => {
+            let sandbox = job::Kube::in_cluster_layer(cfg.kubernetes.clone())
+                .await
+                .context("configure Layer Kubernetes sandbox client")?;
+            let layer = LayerSync::new(
+                config,
+                storage.clone(),
+                sandbox,
+                transfers.clone(),
+                cfg.scratch_dir.clone(),
+                proxy_url
+                    .clone()
+                    .context("Layer synchronization requires the proxy")?,
+            )
+            .await?;
+            Some((layer, health.component("layer-sync")))
+        }
+        None => None,
+    };
+    let proxy_url = proxy_url.filter(|_| !cfg.kubernetes.download_image.is_empty());
     let sandbox = job::Kube::in_cluster(cfg.kubernetes)
         .await
         .context("configure Kubernetes sandbox client")?;
@@ -286,19 +350,24 @@ async fn run(path: &Path) -> Result<()> {
         Some(metrics),
         shutdown.clone(),
     ));
+    let mut workers = JoinSet::new();
     let controller_stop = shutdown.clone();
-    let mut task = tokio::spawn(async move { controller.run(&readiness, controller_stop).await });
+    workers.spawn(async move { controller.run(&readiness, controller_stop).await });
+    if let Some((layer, readiness)) = layer {
+        let stop = shutdown.clone();
+        workers.spawn(async move { layer.run(&readiness, stop).await });
+    }
     let heartbeat = tokio::spawn(heartbeat(redis, shutdown.clone()));
     let signal = shutdown_signal();
     tokio::pin!(signal);
     let status = tokio::select! {
         result = &mut signal => result,
-        _ = &mut task => Err(anyhow!("source service controller stopped unexpectedly")),
+        _ = workers.join_next() => Err(anyhow!("source service controller stopped unexpectedly")),
         _ = servers.join_next() => Err(anyhow!("source service listener stopped unexpectedly")),
     };
     shutdown.cancel();
-    if !task.is_finished() {
-        task.await.context("join source service controller")?;
+    while let Some(result) = workers.join_next().await {
+        result.context("join source service controller")?;
     }
     heartbeat.await.context("join source service heartbeat")?;
     servers.shutdown().await;
@@ -437,13 +506,13 @@ mod tests {
             .with_safe_default_protocol_versions()?
             .with_no_client_auth()
             .with_cert_resolver(Arc::new(rustls::server::ResolvesServerCertUsingSni::new()));
-        let policy: SourceServiceEgress = serde_json::from_str(
+        let policy: ProxyConfig = serde_json::from_str(
             r#"{"proxy_url":"https://proxy.example:8444","allowed_origins":["https://allowed.example"]}"#,
         )?;
         let proxy = Proxy::bind(
             "127.0.0.1:0".parse()?,
             Arc::new(tls).into(),
-            policy.allowed_origins(),
+            &policy.allowed_origins,
         )
         .await?;
         let traffic = proxy.local_addr()?;

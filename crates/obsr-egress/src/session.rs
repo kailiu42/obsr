@@ -1,0 +1,428 @@
+use std::{
+    collections::{HashMap, hash_map::Entry},
+    fmt,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+use hyper::header::HeaderValue;
+use ipnet::IpNet;
+use rcgen::{
+    BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose,
+    GeneralSubtree, IsCa, Issuer, KeyPair, KeyUsagePurpose, NameConstraints,
+};
+use rustls::{
+    ClientConfig, RootCertStore, ServerConfig,
+    crypto::CryptoProvider,
+    pki_types::{CertificateDer, PrivatePkcs8KeyDer, pem::PemObject},
+};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use time::OffsetDateTime;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+use url::Url;
+use uuid::Uuid;
+
+use crate::{Authority, Error, intercept::Scope};
+
+const TOKEN_BYTES: usize = 32;
+const MAX_SESSIONS: usize = 1024;
+const CLOCK_SKEW: Duration = Duration::from_secs(60);
+
+/// An authenticated lease on a set of exact HTTPS origins.
+pub struct SessionSpec {
+    /// Origins reached by opaque TLS tunnels.
+    pub tunnels: Vec<Url>,
+    /// Hosts at which the proxy terminates TLS and applies credential scopes.
+    pub intercepts: Vec<InterceptRule>,
+    /// Overrides for the address policy and trust roots of specific origins.
+    pub private_origins: Vec<PrivateOrigin>,
+    /// Time until the session is closed, including active connections.
+    pub lifetime: Duration,
+}
+
+/// Authorization for read-only Git HTTP requests inside one path scope.
+pub struct InterceptRule {
+    /// Exact HTTPS origin, without a repository path.
+    pub origin: Url,
+    /// Absolute path prefix, matched on segment boundaries.
+    pub path_prefix: String,
+    /// Complete upstream Authorization header value.
+    pub authorization: String,
+}
+
+/// An exact origin with administrator-approved address ranges and trust roots.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrivateOrigin {
+    /// Exact HTTPS origin, without a repository path.
+    pub origin: Url,
+    /// Every resolved address must be in these networks and pass proxy address policy.
+    pub cidrs: Vec<IpNet>,
+    /// PEM-encoded certificates to trust for this origin, instead of public roots.
+    pub ca_bundle: String,
+}
+
+/// One-time client material returned when a session is created.
+pub struct SessionGrant {
+    /// Identifier used to revoke the session.
+    pub id: String,
+    /// Password for CONNECT Basic authentication with username `obsr`.
+    pub token: String,
+    /// Session-only CA certificate, present when TLS interception is configured.
+    pub ca_pem: Option<String>,
+}
+
+/// Shared registry of independently authorized and revocable proxy sessions.
+#[derive(Clone, Default)]
+pub struct Sessions {
+    entries: Arc<Mutex<HashMap<[u8; TOKEN_BYTES], Arc<Session>>>>,
+}
+
+macro_rules! redacted_debug {
+    ($($ty:ty),+ $(,)?) => {$(
+        impl fmt::Debug for $ty {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.debug_struct(stringify!($ty)).finish_non_exhaustive()
+            }
+        }
+    )+};
+}
+
+redacted_debug!(
+    SessionSpec,
+    InterceptRule,
+    PrivateOrigin,
+    SessionGrant,
+    Sessions
+);
+
+impl Sessions {
+    /// Create a session that fails closed on ambiguous policy or invalid trust material.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the policy is invalid, there is insufficient capacity, or
+    /// the session's token or TLS configuration cannot be generated.
+    pub fn create(&self, spec: SessionSpec) -> Result<SessionGrant, Error> {
+        let deadline = Instant::now()
+            .checked_add(spec.lifetime)
+            .filter(|_| !spec.lifetime.is_zero())
+            .ok_or(Error::InvalidSession)?;
+        let provider = provider();
+        let mut random = [0; TOKEN_BYTES];
+        provider
+            .secure_random
+            .fill(&mut random)
+            .map_err(|_| Error::SessionTls)?;
+        let token = hex::encode(random);
+        let token_hash = Sha256::digest(token.as_bytes()).into();
+        let id = Uuid::new_v4().to_string();
+        let (routes, ca_pem) = routes(spec, &provider, &id)?;
+        let mut entries = self.entries.lock().expect("session registry lock poisoned");
+        Self::expire(&mut entries);
+        if entries.len() >= MAX_SESSIONS || deadline <= Instant::now() {
+            return Err(Error::InvalidSession);
+        }
+        let Entry::Vacant(entry) = entries.entry(token_hash) else {
+            return Err(Error::SessionTls);
+        };
+        entry.insert(Arc::new(Session {
+            id: id.clone(),
+            deadline,
+            revoked: CancellationToken::new(),
+            routes: routes.into_iter().collect(),
+        }));
+        Ok(SessionGrant { id, token, ca_pem })
+    }
+
+    /// End a session immediately, closing active connections and rejecting new ones.
+    pub fn revoke(&self, id: &str) {
+        self.entries
+            .lock()
+            .expect("session registry lock poisoned")
+            .retain(|_, session| {
+                if session.id == id {
+                    session.revoked.cancel();
+                    false
+                } else {
+                    true
+                }
+            });
+    }
+
+    pub(crate) fn lookup(&self, header: &str) -> Option<Arc<Session>> {
+        let (scheme, encoded) = header.split_once(' ')?;
+        // "obsr:" followed by a lowercase hex-encoded 256-bit token.
+        let mut decoded = [0; 5 + TOKEN_BYTES * 2];
+        if !scheme.eq_ignore_ascii_case("basic")
+            || STANDARD.decode_slice(encoded, &mut decoded).ok()? != decoded.len()
+        {
+            return None;
+        }
+        let token = decoded.strip_prefix(b"obsr:")?;
+        let token_hash: [u8; TOKEN_BYTES] = Sha256::digest(token).into();
+        let entries = self.entries.lock().expect("session registry lock poisoned");
+        entries
+            .get(&token_hash)
+            .filter(|session| session.deadline > Instant::now())
+            .cloned()
+    }
+
+    pub(crate) fn reap(&self) {
+        Self::expire(&mut self.entries.lock().expect("session registry lock poisoned"));
+    }
+
+    fn expire(entries: &mut HashMap<[u8; TOKEN_BYTES], Arc<Session>>) {
+        let now = Instant::now();
+        entries.retain(|_, session| session.deadline > now);
+    }
+}
+
+pub(crate) struct Session {
+    id: String,
+    deadline: Instant,
+    revoked: CancellationToken,
+    routes: Vec<(Origin, Route)>,
+}
+
+impl Session {
+    pub(crate) fn route(&self, authority: Authority<'_>) -> Option<&Route> {
+        self.routes.iter().find_map(|(origin, route)| {
+            authority
+                .matches(&origin.host, origin.port)
+                .then_some(route)
+        })
+    }
+
+    pub(crate) async fn ended(&self) {
+        tokio::select! {
+            _ = self.revoked.cancelled() => (),
+            _ = tokio::time::sleep_until(self.deadline) => (),
+        }
+    }
+}
+
+#[derive(Hash, Eq, PartialEq)]
+struct Origin {
+    host: String,
+    port: u16,
+}
+
+impl Origin {
+    fn new(url: &Url) -> Result<Self, Error> {
+        if url.scheme() != "https"
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.path() != "/"
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(Error::InvalidSession);
+        }
+        let authority = Authority::from_url(url)?;
+        Ok(Self {
+            host: authority.host.to_owned(),
+            port: authority.port,
+        })
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Route {
+    pub(crate) cidrs: Option<Vec<IpNet>>,
+    pub(crate) intercept: Option<Interception>,
+}
+
+pub(crate) struct Interception {
+    pub(crate) scopes: Vec<Scope>,
+    pub(crate) server: Arc<ServerConfig>,
+    pub(crate) upstream: Arc<ClientConfig>,
+}
+
+fn routes(
+    spec: SessionSpec,
+    provider: &Arc<CryptoProvider>,
+    id: &str,
+) -> Result<(HashMap<Origin, Route>, Option<String>), Error> {
+    let mut routes = HashMap::new();
+    for url in spec.tunnels {
+        routes.insert(Origin::new(&url)?, Route::default());
+    }
+
+    let mut intercepts = HashMap::<Origin, Vec<Scope>>::new();
+    for rule in spec.intercepts {
+        let origin = Origin::new(&rule.origin)?;
+        if routes.contains_key(&origin) {
+            return Err(Error::InvalidSession);
+        }
+        let mut authorization =
+            HeaderValue::try_from(rule.authorization).map_err(|_| Error::InvalidSession)?;
+        authorization.set_sensitive(true);
+        let scope = Scope::new(&rule.path_prefix, authorization)?;
+        let scopes = intercepts.entry(origin).or_default();
+        if scopes.iter().any(|other| other.prefix == scope.prefix) {
+            return Err(Error::InvalidSession);
+        }
+        scopes.push(scope);
+    }
+
+    if routes.is_empty() && intercepts.is_empty() {
+        return Err(Error::EmptyAllowlist);
+    }
+    let mut private = HashMap::new();
+    for entry in spec.private_origins {
+        let origin = Origin::new(&entry.origin)?;
+        if entry.cidrs.is_empty()
+            || !(routes.contains_key(&origin) || intercepts.contains_key(&origin))
+        {
+            return Err(Error::InvalidSession);
+        }
+        let roots = private_roots(&entry.ca_bundle)?;
+        if private.insert(origin, (entry.cidrs, roots)).is_some() {
+            return Err(Error::InvalidSession);
+        }
+    }
+    for (origin, route) in &mut routes {
+        route.cidrs = private.remove(origin).map(|(cidrs, _)| cidrs);
+    }
+    if intercepts.is_empty() {
+        return Ok((routes, None));
+    }
+
+    let issuer_key = KeyPair::generate().map_err(|_| Error::SessionTls)?;
+    let now = OffsetDateTime::now_utc();
+    let not_before = now - CLOCK_SKEW;
+    let not_after = now
+        .checked_add(
+            spec.lifetime
+                .try_into()
+                .map_err(|_| Error::InvalidSession)?,
+        )
+        .ok_or(Error::InvalidSession)?;
+    let mut ca = CertificateParams::default();
+    ca.not_before = not_before;
+    ca.not_after = not_after;
+    ca.distinguished_name = DistinguishedName::new();
+    ca.distinguished_name
+        .push(DnType::CommonName, format!("OBSR {id}"));
+    ca.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    ca.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+    ca.name_constraints = Some(NameConstraints {
+        permitted_subtrees: intercepts
+            .keys()
+            .map(|origin| GeneralSubtree::DnsName(origin.host.clone()))
+            .collect(),
+        // A DNS constraint on a host also permits its subdomains. Exclude
+        // those unless a separate requested host is in that same subtree.
+        excluded_subtrees: intercepts
+            .keys()
+            .filter(|origin| {
+                !intercepts.keys().any(|other| {
+                    other
+                        .host
+                        .strip_suffix(&origin.host)
+                        .is_some_and(|prefix| prefix.ends_with('.'))
+                })
+            })
+            .map(|origin| GeneralSubtree::DnsName(format!(".{}", origin.host)))
+            .collect(),
+    });
+    let ca_pem = ca
+        .self_signed(&issuer_key)
+        .map_err(|_| Error::SessionTls)?
+        .pem();
+    let issuer = Issuer::new(ca, issuer_key);
+    let mut public_upstream = None;
+    for (origin, mut scopes) in intercepts {
+        scopes.sort_unstable_by_key(|scope| std::cmp::Reverse(scope.prefix.len()));
+        let mut leaf =
+            CertificateParams::new(vec![origin.host.clone()]).map_err(|_| Error::SessionTls)?;
+        leaf.not_before = not_before;
+        leaf.not_after = not_after;
+        leaf.distinguished_name = DistinguishedName::new();
+        leaf.distinguished_name
+            .push(DnType::CommonName, origin.host.as_str());
+        leaf.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        leaf.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let key = KeyPair::generate().map_err(|_| Error::SessionTls)?;
+        let cert = leaf
+            .signed_by(&key, &issuer)
+            .map_err(|_| Error::SessionTls)?;
+        let mut server = ServerConfig::builder_with_provider(Arc::clone(provider))
+            .with_safe_default_protocol_versions()
+            .map_err(|_| Error::SessionTls)?
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+            )
+            .map_err(|_| Error::SessionTls)?;
+        server.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let (cidrs, upstream) = match private.remove(&origin) {
+            Some((cidrs, roots)) => (Some(cidrs), tls_client(provider, roots)?),
+            None => {
+                let upstream = match &public_upstream {
+                    Some(upstream) => Arc::clone(upstream),
+                    None => {
+                        let upstream = tls_client(
+                            provider,
+                            RootCertStore {
+                                roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+                            },
+                        )?;
+                        public_upstream = Some(Arc::clone(&upstream));
+                        upstream
+                    }
+                };
+                (None, upstream)
+            }
+        };
+        routes.insert(
+            origin,
+            Route {
+                cidrs,
+                intercept: Some(Interception {
+                    scopes,
+                    server: Arc::new(server),
+                    upstream,
+                }),
+            },
+        );
+    }
+    // Discard the CA signing key after issuing the exact-host leaves.
+    Ok((routes, Some(ca_pem)))
+}
+
+fn private_roots(pem: &str) -> Result<RootCertStore, Error> {
+    let mut roots = RootCertStore::empty();
+    for cert in CertificateDer::pem_slice_iter(pem.as_bytes()) {
+        roots
+            .add(cert.map_err(|_| Error::InvalidSession)?)
+            .map_err(|_| Error::InvalidSession)?;
+    }
+    if roots.is_empty() {
+        return Err(Error::InvalidSession);
+    }
+    Ok(roots)
+}
+
+fn tls_client(
+    provider: &Arc<CryptoProvider>,
+    roots: RootCertStore,
+) -> Result<Arc<ClientConfig>, Error> {
+    let mut config = ClientConfig::builder_with_provider(Arc::clone(provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|_| Error::SessionTls)?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(Arc::new(config))
+}
+
+pub(crate) fn provider() -> Arc<CryptoProvider> {
+    #[expect(deprecated, reason = "Explicitly select the workspace's ring provider")]
+    Arc::new(rustls::crypto::ring::default_provider())
+}

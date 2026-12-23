@@ -1,6 +1,7 @@
 //! One-shot, direction-scoped archive exchange with the trusted job containers.
 
 use std::{
+    collections::HashMap,
     future::Future,
     io,
     net::SocketAddr,
@@ -51,7 +52,18 @@ const INPUT: &str = "/v1/input";
 const OUTPUT: &str = "/v1/output";
 
 #[derive(Clone, Default)]
-pub(crate) struct Transfers(Arc<Mutex<Option<Arc<Exchange>>>>);
+pub(crate) struct Transfers(Arc<Mutex<HashMap<[u8; 32], Ticket>>>);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Direction {
+    Input,
+    Output,
+}
+
+struct Ticket {
+    direction: Direction,
+    exchange: Arc<Exchange>,
+}
 
 pub(crate) struct StepTransfer {
     transfers: Transfers,
@@ -66,8 +78,6 @@ struct Exchange {
     output_path: PathBuf,
     input_limits: ArchiveLimits,
     output_limits: ArchiveLimits,
-    input_key: Mutex<Option<[u8; 32]>>,
-    output_key: Mutex<Option<[u8; 32]>>,
     done: AtomicBool,
     failure: Mutex<Option<ServiceFailure>>,
     cancel: CancellationToken,
@@ -91,15 +101,31 @@ impl Transfers {
             _workspace: workspace,
             input_limits,
             output_limits,
-            input_key: Mutex::new(Some(key(&input))),
-            output_key: Mutex::new(Some(key(&output))),
             done: AtomicBool::new(false),
             failure: Mutex::new(None),
             cancel: attempt.child_token(),
         });
+        let input_key = key(&input);
+        let output_key = key(&output);
         let mut active = self.0.lock().expect("transfer registry lock poisoned");
-        ensure!(active.is_none(), "an exchange is already active");
-        *active = Some(exchange.clone());
+        ensure!(
+            input_key != output_key
+                && !active.contains_key(&input_key)
+                && !active.contains_key(&output_key),
+            "transfer credential collision"
+        );
+        for (key, direction) in [
+            (input_key, Direction::Input),
+            (output_key, Direction::Output),
+        ] {
+            active.insert(
+                key,
+                Ticket {
+                    direction,
+                    exchange: exchange.clone(),
+                },
+            );
+        }
         Ok(StepTransfer {
             transfers: self.clone(),
             exchange,
@@ -114,14 +140,8 @@ impl Transfers {
         acceptor: TlsAcceptor,
         stop: CancellationToken,
     ) -> Result<()> {
-        let listener = Https {
-            tcp,
-            acceptor,
-            pending: JoinSet::new(),
-            capacity: Arc::new(Semaphore::new(CONNECTION_LIMIT)),
-        };
         axum::serve(
-            listener,
+            Https::new(tcp, acceptor),
             Router::new()
                 .route(INPUT, on(MethodFilter::GET, get_input))
                 .route(OUTPUT, put(put_output))
@@ -144,6 +164,22 @@ impl StepTransfer {
 
     pub(crate) fn revoke(&self) {
         self.exchange.cancel.cancel();
+        let mut active = self
+            .transfers
+            .0
+            .lock()
+            .expect("transfer registry lock poisoned");
+        for secret in [&self.input, &self.output] {
+            let key = key(secret);
+            // A consumed key is absent; don't affect a different exchange even if
+            // it generated the same credential after the first was consumed.
+            if active
+                .get(&key)
+                .is_some_and(|ticket| Arc::ptr_eq(&ticket.exchange, &self.exchange))
+            {
+                active.remove(&key);
+            }
+        }
     }
 
     pub(crate) fn output_path(&self) -> &Path {
@@ -166,11 +202,6 @@ impl StepTransfer {
 impl Drop for StepTransfer {
     fn drop(&mut self) {
         self.revoke();
-        self.transfers
-            .0
-            .lock()
-            .expect("transfer registry lock poisoned")
-            .take();
     }
 }
 
@@ -181,7 +212,7 @@ fn key(ticket: &str) -> [u8; 32] {
 fn authorize(
     transfers: &Transfers,
     headers: &HeaderMap,
-    direction: fn(&Exchange) -> &Mutex<Option<[u8; 32]>>,
+    direction: Direction,
 ) -> Option<Arc<Exchange>> {
     let ticket = headers
         .get(header::AUTHORIZATION)?
@@ -191,23 +222,17 @@ fn authorize(
     if ticket.len() != 32 {
         return None;
     }
-    let exchange = transfers
-        .0
-        .lock()
-        .expect("transfer registry lock poisoned")
-        .as_ref()?
-        .clone();
-    let mut expected = direction(&exchange).lock().expect("ticket lock poisoned");
-    if exchange.cancel.is_cancelled() || *expected != Some(key(ticket)) {
+    let key = key(ticket);
+    let mut active = transfers.0.lock().expect("transfer registry lock poisoned");
+    let reserved = active.get(&key)?;
+    if reserved.direction != direction || reserved.exchange.cancel.is_cancelled() {
         return None;
     }
-    expected.take();
-    drop(expected);
-    Some(exchange)
+    active.remove(&key).map(|ticket| ticket.exchange)
 }
 
 async fn get_input(State(transfers): State<Transfers>, headers: HeaderMap) -> Response {
-    let Some(exchange) = authorize(&transfers, &headers, |exchange| &exchange.input_key) else {
+    let Some(exchange) = authorize(&transfers, &headers, Direction::Input) else {
         return StatusCode::FORBIDDEN.into_response();
     };
     let (reader, pack) = packing(exchange.input_path.clone(), exchange.input_limits);
@@ -245,7 +270,7 @@ async fn put_output(
     headers: HeaderMap,
     body: Body,
 ) -> StatusCode {
-    let Some(exchange) = authorize(&transfers, &headers, |exchange| &exchange.output_key) else {
+    let Some(exchange) = authorize(&transfers, &headers, Direction::Output) else {
         return StatusCode::FORBIDDEN;
     };
     let result = unpacking(
@@ -459,11 +484,23 @@ impl ContainerTransfer {
     }
 }
 
-struct Https {
+/// Accept TLS with bounded concurrent connections, handshakes and connection lifetimes.
+pub(crate) struct Https {
     tcp: TcpListener,
     acceptor: TlsAcceptor,
     pending: JoinSet<Option<(BoundedTls, SocketAddr)>>,
     capacity: Arc<Semaphore>,
+}
+
+impl Https {
+    pub(crate) fn new(tcp: TcpListener, acceptor: TlsAcceptor) -> Self {
+        Self {
+            tcp,
+            acceptor,
+            pending: JoinSet::new(),
+            capacity: Arc::new(Semaphore::new(CONNECTION_LIMIT)),
+        }
+    }
 }
 
 impl axum::serve::Listener for Https {
@@ -499,7 +536,7 @@ impl axum::serve::Listener for Https {
     }
 }
 
-struct BoundedTls {
+pub(crate) struct BoundedTls {
     stream: TlsStream<TcpStream>,
     deadline: Pin<Box<Sleep>>,
     _permit: OwnedSemaphorePermit,
@@ -568,19 +605,62 @@ mod tests {
             header::AUTHORIZATION,
             format!("Bearer {}", first.output_ticket()).parse()?,
         );
-        assert!(authorize(&transfers, &headers, |e| &e.input_key).is_none());
-        assert!(authorize(&transfers, &headers, |e| &e.output_key).is_some());
-        assert!(authorize(&transfers, &headers, |e| &e.output_key).is_none());
+        assert!(authorize(&transfers, &headers, Direction::Input).is_none());
+        assert!(authorize(&transfers, &headers, Direction::Output).is_some());
+        assert!(authorize(&transfers, &headers, Direction::Output).is_none());
         headers.insert(
             header::AUTHORIZATION,
             format!("Bearer {}", first.input_ticket()).parse()?,
         );
         first.revoke();
-        assert!(authorize(&transfers, &headers, |e| &e.input_key).is_none());
+        assert!(authorize(&transfers, &headers, Direction::Input).is_none());
         drop(first);
         std::fs::remove_dir(temp.path().join("output"))?;
         let _second = transfers.step(temp, limits, limits, &attempt)?;
-        assert!(authorize(&transfers, &headers, |e| &e.input_key).is_none());
+        assert!(authorize(&transfers, &headers, Direction::Input).is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn simultaneous_exchanges_deliver_only_their_own_output() -> Result<()> {
+        let transfers = Transfers::default();
+        let attempt = CancellationToken::new();
+        let limits = ArchiveLimits {
+            bytes: 32,
+            files: 1,
+            allow_old: false,
+        };
+        let first = transfers.step(Arc::new(tempfile::tempdir()?), limits, limits, &attempt)?;
+        let second = transfers.step(Arc::new(tempfile::tempdir()?), limits, limits, &attempt)?;
+        let first_output = first.output_path().to_owned();
+        first.revoke();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {}", first.output_ticket()).parse()?,
+        );
+        assert_eq!(
+            put_output(State(transfers.clone()), headers, Body::empty()).await,
+            StatusCode::FORBIDDEN
+        );
+        let source = tempfile::tempdir()?;
+        std::fs::write(source.path().join("result.json"), b"second")?;
+        let mut body = Vec::new();
+        archive::pack(source.path(), &mut body, limits)?;
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {}", second.output_ticket()).parse()?,
+        );
+        assert_eq!(
+            put_output(State(transfers), headers, Body::from(body)).await,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            std::fs::read(second.output_path().join("result.json"))?,
+            b"second"
+        );
+        assert!(!first_output.join("result.json").exists());
         Ok(())
     }
 

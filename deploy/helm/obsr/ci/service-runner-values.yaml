@@ -16,7 +16,7 @@ serviceRunner:
     clusterIP: 10.96.40.10
     tlsSecret: ci-service-runner-tls
     # Public certificate for Helm rendering only; the private key was discarded.
-    caBundle: |
+    caBundle: &fixturePublicCA |
       -----BEGIN CERTIFICATE-----
       MIIBTDCB/6ADAgECAhRzMvGau+UDghhY1cHlqEqBvnhN7jAFBgMrZXAwHDEaMBgG
       A1UEAwwRT0JTUiBIZWxtIFRlc3QgQ0EwHhcNMjYxMjE1MTAwMzAzWhcNMzYxMjEy
@@ -28,10 +28,22 @@ serviceRunner:
       -----END CERTIFICATE-----
   sourceService:
     disabledPrograms: [extract_file]
+  layerSync:
+    image: registry.example.test/source-services-git@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+    allowedOrigins: [https://git.example.test]
   proxy:
     clusterIP: 10.96.40.11
     tlsSecret: ci-service-proxy-tls
     allowedOrigins: [https://files.example.test, https://mirror.example.test:8443]
+    controlSecret: ci-service-proxy-control
+    credentials:
+      - name: ci-git-robot
+        origin: https://git.private.example.test:9443
+        pathPrefix: /team
+    privateOrigins:
+      - origin: https://git.private.example.test:9443
+        cidrs: [10.40.0.0/24, 10.40.1.12/32]
+        caBundle: *fixturePublicCA
     dns:
       namespace: kube-system
       serviceIP: 10.96.0.10

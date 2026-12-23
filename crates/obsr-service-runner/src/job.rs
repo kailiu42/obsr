@@ -1,4 +1,4 @@
-//! The controller's Kubernetes isolation policy and fixed source-service Job template.
+//! Kubernetes isolation policy and fixed templates for sandbox workloads.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -20,6 +20,7 @@ const APP: &str = "obsr-source-service-job";
 const INSTANCE: &str = "app.kubernetes.io/instance";
 const NAME: &str = "app.kubernetes.io/name";
 const NETWORK: &str = "obsr.io/network";
+const WORKLOAD: &str = "obsr.io/workload";
 const NODE_LABEL: &str = "obsr.io.node-restriction.kubernetes.io/source-service";
 const PIDS_ATTESTATION: &str = "obsr.io/pod-pids-limit";
 const TICKET_CA: &str = "source-service-transfer-ca";
@@ -28,12 +29,14 @@ const CREATE: &[(&str, &str)] = &[("fieldValidation", "Strict")];
 const DRY_RUN: &[(&str, &str)] = &[("fieldValidation", "Strict"), ("dryRun", "All")];
 const RUNNER: &str = "/usr/bin/obsr-service-runner";
 const SERVICE_WRAPPER: &str = "/usr/bin/obsr-source-service";
+const LAYER_FETCH: &str = "/usr/bin/obsr-layer-fetch";
 const GRACE: u64 = 5;
 const TTL: u64 = 60;
 const POLL: Duration = Duration::from_secs(1);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(25);
 const INPUT_BYTES: u64 = 512 * 1024 * 1024;
 const OUTPUT_BYTES: u64 = 896 * 1024 * 1024;
+const LAYER_OUTPUT_FILES: u32 = 4;
 const MAX_DEADLINE_SECONDS: u32 = 300;
 const MAX_PIDS: u16 = 128;
 const EXIT_TRANSFER_LIMIT: u64 = 42;
@@ -41,7 +44,7 @@ const EXIT_TRANSFER_VERIFICATION: u64 = 43;
 const MAX_ARG_BYTES: usize = 64 * 1024;
 
 /// Trusted deployment settings, independent of the package's service definition.
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct KubeConfig {
     pub(crate) namespace: String,
@@ -55,14 +58,15 @@ pub(crate) struct KubeConfig {
     pub(crate) runner_image: String,
     pub(crate) offline_image: String,
     pub(crate) download_image: String,
+    pub(crate) layer_image: Option<String>,
     pub(crate) proxy: Option<DownloadProxy>,
     pub(crate) file_bytes: u64,
     pub(crate) file_count: u32,
     pub(crate) deadline_seconds: u32,
 }
 
-/// The only extra network destination permitted for a download step.
-#[derive(Deserialize)]
+/// The only extra network destination permitted for downloads or Layer fetches.
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DownloadProxy {
     pub(crate) service: String,
@@ -152,12 +156,42 @@ impl From<Error> for JobError {
 
 type Result<T> = std::result::Result<T, JobError>;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Workload {
+    SourceService,
+    LayerSync,
+}
+
+impl Workload {
+    fn label(self) -> &'static str {
+        match self {
+            Self::SourceService => "source-service",
+            Self::LayerSync => "layer-sync",
+        }
+    }
+}
+
+enum Work {
+    SourceService(JobStep),
+    LayerSync,
+}
+
+impl Work {
+    fn workload(&self) -> Workload {
+        match self {
+            Self::SourceService(_) => Workload::SourceService,
+            Self::LayerSync => Workload::LayerSync,
+        }
+    }
+}
+
 /// Sandbox policy and Job lifecycle for the configured Kubernetes namespace.
 pub(crate) struct Kube {
     client: Client,
     config: KubeConfig,
     transfer_host: String,
     proxy_host: Option<String>,
+    workload: Workload,
     // A dropped future or interrupted cleanup leaves this dirty until the next sweep.
     dirty: Mutex<bool>,
 }
@@ -165,6 +199,18 @@ pub(crate) struct Kube {
 impl Kube {
     /// Connect only to the in-cluster service IP, using its projected trust roots.
     pub(crate) async fn in_cluster(config: KubeConfig) -> Result<Self> {
+        Self::connect(config, Workload::SourceService).await
+    }
+
+    /// Use a separate execution slot and orphan sweep for Layer Git synchronization.
+    pub(crate) async fn in_cluster_layer(config: KubeConfig) -> Result<Self> {
+        if config.layer_image.is_none() {
+            return Err(JobError::Policy);
+        }
+        Self::connect(config, Workload::LayerSync).await
+    }
+
+    async fn connect(config: KubeConfig, workload: Workload) -> Result<Self> {
         let (transfer_host, proxy_host) = config.validate()?;
         let client =
             Client::in_cluster(|namespace| namespace == config.controller_namespace).await?;
@@ -173,6 +219,7 @@ impl Kube {
             config,
             transfer_host,
             proxy_host,
+            workload,
             dirty: Mutex::new(true),
         })
     }
@@ -225,68 +272,77 @@ impl Kube {
         // chain. Negative probes are valid Kubernetes Jobs but violate our admission
         // contract, independently of Pod Security admission and Kubernetes schema checks.
         let name = new_job_name();
-        for program in [
-            ServiceProgram::VerifyFile,
-            ServiceProgram::Recompress,
-            ServiceProgram::DownloadFiles,
-        ] {
-            let (args, output_bytes, output_count) = match program {
-                // A full input tree can leave no room for the output of an
-                // intermediate step. The real admission probe must allow
-                // this verification-only Job before the controller claims.
-                ServiceProgram::VerifyFile => (
-                    vec![
-                        "--file".to_owned(),
-                        "probe".to_owned(),
-                        "--checksum".to_owned(),
-                        "0".repeat(64),
-                    ],
-                    0,
-                    0,
-                ),
-                ServiceProgram::Recompress => (
+        let probe = match self.workload {
+            Workload::LayerSync => {
+                self.template(&name, Work::LayerSync, OUTPUT_BYTES, LAYER_OUTPUT_FILES)?
+            }
+            Workload::SourceService => {
+                let recompress = JobStep::new(
+                    ServiceProgram::Recompress,
                     ["--file", "probe", "--compression", "gz"]
                         .map(str::to_owned)
                         .to_vec(),
-                    1,
-                    1,
-                ),
-                ServiceProgram::DownloadFiles if self.proxy_host.is_some() => (Vec::new(), 1, 1),
-                _ => continue,
-            };
-            let job = self.template(
-                &name,
-                JobStep::new(program, args)?,
-                output_bytes,
-                output_count,
-            )?;
-            let admitted = self
-                .client
-                .request(Method::POST, &self.jobs(), DRY_RUN, Some(&job), None)
-                .await?;
-            verify_admitted_job(&job, decode(admitted).await?)?;
-            if program == ServiceProgram::VerifyFile {
-                let mut wrong_account = job.clone();
-                wrong_account["spec"]["template"]["spec"]["serviceAccountName"] = json!("default");
-                let mut wrong_parallelism = job;
-                wrong_parallelism["spec"]["parallelism"] = json!(2);
-                for rejected in [&wrong_account, &wrong_parallelism] {
-                    match self
-                        .client
-                        .request(Method::POST, &self.jobs(), DRY_RUN, Some(rejected), None)
-                        .await
-                    {
-                        Err(Error::Status(
-                            StatusCode::FORBIDDEN | StatusCode::UNPROCESSABLE_ENTITY,
-                        )) => {}
-                        Err(error) => return Err(error.into()),
-                        Ok(_) => return Err(JobError::Policy),
-                    }
+                )?;
+                self.dry_run(&self.template(&name, Work::SourceService(recompress), 1, 1)?)
+                    .await?;
+                if self.proxy_host.is_some() && !self.config.download_image.is_empty() {
+                    let download = JobStep::new(ServiceProgram::DownloadFiles, Vec::new())?;
+                    self.dry_run(&self.template(&name, Work::SourceService(download), 1, 1)?)
+                        .await?;
                 }
+                // A verification-only Job must be admitted with an exhausted output budget.
+                let verify = JobStep::new(
+                    ServiceProgram::VerifyFile,
+                    vec![
+                        "--file".into(),
+                        "probe".into(),
+                        "--checksum".into(),
+                        "0".repeat(64),
+                    ],
+                )?;
+                self.template(&name, Work::SourceService(verify), 0, 0)?
             }
+        };
+        self.dry_run(&probe).await?;
+        let mut wrong_account = probe.clone();
+        wrong_account["spec"]["template"]["spec"]["serviceAccountName"] = json!("default");
+        self.reject_dry_run(&wrong_account).await?;
+        let mut wrong_parallelism = probe.clone();
+        wrong_parallelism["spec"]["parallelism"] = json!(2);
+        self.reject_dry_run(&wrong_parallelism).await?;
+        if self.workload == Workload::LayerSync {
+            let mut wrong_args = probe.clone();
+            wrong_args["spec"]["template"]["spec"]["initContainers"][1]["args"] = json!(["probe"]);
+            self.reject_dry_run(&wrong_args).await?;
+            let mut wrong_mount = probe;
+            append(
+                &mut wrong_mount["spec"]["template"]["spec"]["initContainers"][1]["volumeMounts"],
+                mount("input-ticket", "/ticket", true),
+            );
+            self.reject_dry_run(&wrong_mount).await?;
         }
 
         self.check_permissions().await
+    }
+
+    async fn dry_run(&self, job: &Value) -> Result<()> {
+        let admitted = self
+            .client
+            .request(Method::POST, &self.jobs(), DRY_RUN, Some(job), None)
+            .await?;
+        verify_admitted_job(job, decode(admitted).await?)
+    }
+
+    async fn reject_dry_run(&self, job: &Value) -> Result<()> {
+        match self
+            .client
+            .request(Method::POST, &self.jobs(), DRY_RUN, Some(job), None)
+            .await
+        {
+            Err(Error::Status(StatusCode::FORBIDDEN | StatusCode::UNPROCESSABLE_ENTITY)) => Ok(()),
+            Err(error) => Err(error.into()),
+            Ok(_) => Err(JobError::Policy),
+        }
     }
 
     /// Remove no-longer-owned work before claims resume. Only the singleton controller
@@ -308,6 +364,25 @@ impl Kube {
     pub(crate) async fn run(
         &self,
         step: JobStep,
+        tickets: TransferTickets<'_>,
+        cancelled: impl Future<Output = ()>,
+    ) -> Result<()> {
+        self.run_work(Work::SourceService(step), tickets, cancelled)
+            .await
+    }
+
+    /// Execute one Layer fetch and wait for deletion before releasing the Layer slot.
+    pub(crate) async fn run_layer(
+        &self,
+        tickets: TransferTickets<'_>,
+        cancelled: impl Future<Output = ()>,
+    ) -> Result<()> {
+        self.run_work(Work::LayerSync, tickets, cancelled).await
+    }
+
+    async fn run_work(
+        &self,
+        work: Work,
         tickets: TransferTickets<'_>,
         cancelled: impl Future<Output = ()>,
     ) -> Result<()> {
@@ -333,9 +408,9 @@ impl Kube {
         let name = new_job_name();
         let job = self.template(
             &name,
-            step,
-            tickets.output_file_bytes.min(OUTPUT_BYTES),
-            tickets.output_file_count.min(self.config.file_count),
+            work,
+            tickets.output_file_bytes,
+            tickets.output_file_count,
         )?;
         if cancellation_ready(cancelled.as_mut()).await {
             return Err(JobError::Cancelled);
@@ -403,8 +478,14 @@ impl Kube {
         )
     }
 
-    fn selector(&self) -> String {
-        format!("{NAME}={APP},{INSTANCE}={}", self.config.release)
+    fn selectors(&self) -> impl Iterator<Item = String> + '_ {
+        let labels = format!("{NAME}={APP},{INSTANCE}={}", self.config.release);
+        let current = format!("{labels},{WORKLOAD}={}", self.workload.label());
+        // Missing and unknown workload labels differ: only unlabeled source resources
+        // from older releases belong to a migration sweep.
+        let legacy =
+            (self.workload == Workload::SourceService).then(|| format!("{labels},!{WORKLOAD}"));
+        std::iter::once(current).chain(legacy)
     }
 
     async fn check_permissions(&self) -> Result<()> {
@@ -604,18 +685,21 @@ impl Kube {
     fn template(
         &self,
         name: &str,
-        step: JobStep,
+        work: Work,
         output_bytes: u64,
         output_count: u32,
     ) -> Result<Value> {
-        let download = step.program == ServiceProgram::DownloadFiles;
-        if download && self.proxy_host.is_none() {
+        if work.workload() != self.workload {
             return Err(JobError::Policy);
         }
-        let work_copy = step.program == ServiceProgram::Recompress;
+        let networked = match &work {
+            Work::SourceService(step) => step.program == ServiceProgram::DownloadFiles,
+            Work::LayerSync => true,
+        };
         let labels = json!({
             (NAME): APP, (INSTANCE): self.config.release,
-            (NETWORK): if download { "download" } else { "offline" },
+            (NETWORK): if networked { "download" } else { "offline" },
+            (WORKLOAD): self.workload.label(),
         });
         let mut volumes = vec![
             empty_dir("input", "512Mi"),
@@ -633,62 +717,57 @@ impl Kube {
             self.config.file_bytes,
             self.config.file_count,
         );
-        let mut service = container(
-            "service",
-            if download {
-                &self.config.download_image
-            } else {
-                &self.config.offline_image
-            },
-            SERVICE_WRAPPER,
-        );
-        service["args"] = json!(
-            [
-                step.program.name().to_owned(),
-                "--outdir".to_owned(),
-                "/output".to_owned()
-            ]
-            .into_iter()
-            // The kubelet expands $(VAR) even without a shell. Escape dollars
-            // before submission to preserve the already validated literal argv.
-            .chain(
-                step.args()
-                    .iter()
-                    .map(|argument| argument.replace('$', "$$"))
-            )
-            .collect::<Vec<_>>()
-        );
+        let mut aliases = vec![host_alias(&self.transfer_host, self.config.transfer_ip)];
+        if networked {
+            let proxy = self.config.proxy.as_ref().ok_or(JobError::Policy)?;
+            let host = self.proxy_host.as_deref().ok_or(JobError::Policy)?;
+            aliases.push(host_alias(host, proxy.ip));
+        }
+        let (mut service, output_count, work_copy) = match work {
+            Work::SourceService(step) => (
+                self.source_container(&step, networked)?,
+                output_count.min(self.config.file_count),
+                step.program == ServiceProgram::Recompress,
+            ),
+            Work::LayerSync => (
+                container(
+                    "service",
+                    self.config.layer_image.as_deref().ok_or(JobError::Policy)?,
+                    LAYER_FETCH,
+                ),
+                output_count.min(LAYER_OUTPUT_FILES),
+                false,
+            ),
+        };
         service["workingDir"] = json!(if work_copy { "/work" } else { "/input" });
-        service["env"] = json!([
-            env("HOME", "/nonexistent"),
-            env("CURL_HOME", "/etc/obsr/source-services")
-        ]);
         service["volumeMounts"] = json!([
             mount("input", "/input", true),
             mount("output", "/output", false),
             mount("tmp", "/tmp", false)
         ]);
-        if work_copy {
+        if work_copy || self.workload == Workload::LayerSync {
             volumes.push(empty_dir("work", "512Mi"));
+            append(&mut service["volumeMounts"], mount("work", "/work", false));
+        }
+        if work_copy {
             append(&mut receive["env"], env("OBSR_WORK_COPY", "/work"));
             append(&mut receive["volumeMounts"], mount("work", "/work", false));
-            append(&mut service["volumeMounts"], mount("work", "/work", false));
             let mut old = mount("input", "/work/.old", true);
             old["subPath"] = json!(".old");
             append(&mut service["volumeMounts"], old);
         }
-        let mut aliases = vec![host_alias(&self.transfer_host, self.config.transfer_ip)];
-        if download {
-            let proxy = self.config.proxy.as_ref().ok_or(JobError::Policy)?;
-            let host = self.proxy_host.as_deref().ok_or(JobError::Policy)?;
-            aliases.push(host_alias(host, proxy.ip));
-            append(&mut service["env"], env("HTTPS_PROXY", &proxy.url));
+        if networked && self.workload == Workload::SourceService {
             append(
                 &mut service["volumeMounts"],
                 mount("transfer-ca", "/trust", true),
             );
         }
-        let send = self.transfer_container("send", "output", output_bytes, output_count);
+        let send = self.transfer_container(
+            "send",
+            "output",
+            output_bytes.min(OUTPUT_BYTES),
+            output_count,
+        );
         Ok(json!({
             "apiVersion": "batch/v1", "kind": "Job",
             "metadata": {"namespace": self.config.namespace, "name": name, "labels": labels},
@@ -719,6 +798,42 @@ impl Kube {
                 }
             }
         }))
+    }
+
+    fn source_container(&self, step: &JobStep, download: bool) -> Result<Value> {
+        let image = if download {
+            if self.config.download_image.is_empty() {
+                return Err(JobError::Policy);
+            }
+            &self.config.download_image
+        } else {
+            &self.config.offline_image
+        };
+        let mut service = container("service", image, SERVICE_WRAPPER);
+        service["args"] = json!(
+            [
+                step.program.name().to_owned(),
+                "--outdir".to_owned(),
+                "/output".to_owned()
+            ]
+            .into_iter()
+            // Kubelet expands $(VAR) even without a shell; preserve literal argv.
+            .chain(
+                step.args()
+                    .iter()
+                    .map(|argument| argument.replace('$', "$$"))
+            )
+            .collect::<Vec<_>>()
+        );
+        service["env"] = json!([
+            env("HOME", "/nonexistent"),
+            env("CURL_HOME", "/etc/obsr/source-services")
+        ]);
+        if download {
+            let proxy = self.config.proxy.as_ref().ok_or(JobError::Policy)?;
+            append(&mut service["env"], env("HTTPS_PROXY", &proxy.url));
+        }
+        Ok(service)
     }
 
     fn transfer_container(&self, verb: &str, data: &str, bytes: u64, count: u32) -> Value {
@@ -860,12 +975,18 @@ impl Kube {
     }
 
     async fn sweep(&self) -> Result<()> {
-        let selector = self.selector();
+        for selector in self.selectors() {
+            self.sweep_selected(&selector).await?;
+        }
+        Ok(())
+    }
+
+    async fn sweep_selected(&self, selector: &str) -> Result<()> {
         let jobs = self
             .client
             .list(
                 &self.jobs(),
-                &[("labelSelector", &selector)],
+                &[("labelSelector", selector)],
                 Some(METADATA_LIST),
             )
             .await?;
@@ -880,7 +1001,7 @@ impl Kube {
             .client
             .list(
                 &self.core("secrets"),
-                &[("labelSelector", &selector)],
+                &[("labelSelector", selector)],
                 Some(METADATA_LIST),
             )
             .await?;
@@ -927,13 +1048,19 @@ impl Kube {
 
     fn has_labels(&self, object: &Value) -> bool {
         let metadata = &object["metadata"];
+        let labels = &metadata["labels"];
         metadata["namespace"] == self.config.namespace
-            && metadata["labels"][NAME] == APP
-            && metadata["labels"][INSTANCE] == self.config.release
-            && matches!(
-                metadata["labels"][NETWORK].as_str(),
-                Some("offline" | "download")
-            )
+            && labels[NAME] == APP
+            && labels[INSTANCE] == self.config.release
+            && match self.workload {
+                Workload::SourceService => {
+                    (labels[WORKLOAD] == self.workload.label() || labels.get(WORKLOAD).is_none())
+                        && matches!(labels[NETWORK].as_str(), Some("offline" | "download"))
+                }
+                Workload::LayerSync => {
+                    labels[WORKLOAD] == self.workload.label() && labels[NETWORK] == "download"
+                }
+            }
     }
 }
 
@@ -950,8 +1077,13 @@ impl KubeConfig {
             || !dns_label(&self.runtime_handler)
             || !digest_reference(&self.runner_image)
             || !digest_reference(&self.offline_image)
-            || (self.proxy.is_some() || !self.download_image.is_empty())
+            || (self.proxy.is_some() && self.layer_image.is_none()
+                || !self.download_image.is_empty())
                 && !digest_reference(&self.download_image)
+            || self
+                .layer_image
+                .as_deref()
+                .is_some_and(|image| self.proxy.is_none() || !digest_reference(image))
             || self.file_bytes == 0
             || self.file_bytes > INPUT_BYTES
             || self.file_count == 0

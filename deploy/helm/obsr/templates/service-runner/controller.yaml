@@ -1,5 +1,7 @@
 {{- if .Values.serviceRunner.enabled -}}
 {{- $runner := .Values.serviceRunner -}}
+{{- $layer := $runner.layerSync | default dict -}}
+{{- $layerEnabled := default false $layer.enabled -}}
 {{- $context := dict "root" . "component" "serviceRunner" "dependencies" (list "database" "redis") -}}
 {{- $proxy := dict "root" . "component" "service-runner-proxy" -}}
 {{- $name := include "obsr.componentFullname" $context -}}
@@ -19,7 +21,8 @@
     "transfer_service" $name
     "runner_image" $image
     "offline_image" $runner.sandbox.offlineImage
-    "download_image" $runner.sandbox.downloadImage
+    "download_image" (ternary $runner.sandbox.downloadImage "" (and $runner.proxy.enabled (not (empty $runner.proxy.allowedOrigins))))
+    "layer_image" (ternary $layer.image nil $layerEnabled)
     "file_bytes" $runner.sandbox.fileBytes
     "file_count" $runner.sandbox.fileCount
     "deadline_seconds" $runner.sandbox.deadlineSeconds -}}
@@ -32,7 +35,7 @@
       "port" 8444
       "ip" $runner.proxy.clusterIP) -}}
 {{- end -}}
-{{- $config := mustToPrettyJson (merge (dict
+{{- $settings := merge (dict
     "kubernetes" $kube
     "owner" (include "obsr.serviceRunner.identity" .)
     "storage_token" (include "obsr.storageClientTokenPath" $context)
@@ -41,7 +44,21 @@
     "tls_cert" "/tls/tls.crt"
     "tls_key" "/tls/tls.key"
     "admin_bind" "0.0.0.0:8081"
-    "transfer_bind" "0.0.0.0:8443") (pick $shared "database" "redis")) -}}
+    "transfer_bind" "0.0.0.0:8443") (pick $shared "database" "redis") -}}
+{{- if $layer.enabled -}}
+  {{- $_ := set $settings "layer_sync" (dict
+      "poll_interval" $layer.pollInterval
+      "max_attempts" $layer.maxAttempts
+      "retry_delay" $layer.retryDelay
+      "limits" (dict "max_files" $layer.limits.maxFiles
+                     "max_total_bytes" $layer.limits.maxTotalBytes
+                     "max_file_bytes" $layer.limits.maxFileBytes)
+      "allowed_origins" $layer.allowedOrigins
+      "control_url" (include "obsr.serviceRunner.controlURL" .)
+      "control_token" "/var/run/obsr/proxy-control/token"
+      "control_ca" "/var/run/obsr/proxy-control/ca.crt") -}}
+{{- end -}}
+{{- $config := mustToPrettyJson $settings -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -52,6 +69,10 @@ metadata:
 data:
   config.json: |
     {{- $config | nindent 4 }}
+  {{- if $layer.enabled }}
+  proxy-ca.crt: |
+    {{- $runner.transfer.caBundle | nindent 4 }}
+  {{- end }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -72,7 +93,7 @@ spec:
       labels:
         {{- include "obsr.labels" $context | nindent 8 }}
       annotations:
-        checksum/config: {{ sha256sum $config }}
+        checksum/config: {{ sha256sum (print $config (ternary $runner.transfer.caBundle "" $layerEnabled)) }}
     spec:
       {{- include "obsr.podSecurity" $context | nindent 6 }}
       serviceAccountName: {{ include "obsr.serviceRunner.account" . }}
@@ -100,6 +121,11 @@ spec:
             - name: tls
               mountPath: /tls
               readOnly: true
+            {{- if $layer.enabled }}
+            - name: proxy-control
+              mountPath: /var/run/obsr/proxy-control
+              readOnly: true
+            {{- end }}
             - name: scratch
               mountPath: /var/lib/obsr-runner
             - name: kube-api
@@ -122,9 +148,25 @@ spec:
           {{- end }}
       {{- include "obsr.volumes" $context | nindent 6 }}
         {{- include "obsr.serviceRunner.tlsVolume" $runner.transfer.tlsSecret | nindent 8 }}
+        {{- if $layer.enabled }}
+        - name: proxy-control
+          projected:
+            defaultMode: 288 # 0440
+            sources:
+              - secret:
+                  name: {{ $runner.proxy.controlSecret | quote }}
+                  items:
+                    - key: token
+                      path: token
+              - configMap:
+                  name: {{ include "obsr.configName" $context }}
+                  items:
+                    - key: proxy-ca.crt
+                      path: ca.crt
+        {{- end }}
         - name: scratch
           emptyDir:
-            sizeLimit: 2Gi
+            sizeLimit: {{ ternary "3Gi" "2Gi" $layerEnabled }}
         - name: storage-client-token
           projected:
             defaultMode: 288 # 0440

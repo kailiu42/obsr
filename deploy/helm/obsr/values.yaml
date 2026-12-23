@@ -342,6 +342,19 @@ serviceRunner:
     caBundle: ""
   sourceService:
     disabledPrograms: []
+  layerSync:
+    enabled: false
+    # Full digest-pinned source-services image with obsr-layer-fetch.
+    image: ""
+    # Exact HTTPS Git origins permitted without repository credentials.
+    allowedOrigins: []
+    pollInterval: 15m
+    maxAttempts: 3
+    retryDelay: 1m
+    limits:
+      maxFiles: 100000
+      maxTotalBytes: 536870912
+      maxFileBytes: 134217728
   # With networkPolicy.egress.enabled, allow the controller to reach DNS,
   # the Kubernetes API, PostgreSQL and Valkey (if configured). The chart
   # allows the controller to reach source storage separately.
@@ -354,8 +367,14 @@ serviceRunner:
     # <release>-service-runner-proxy.<release-namespace>.svc DNS SAN, trusted
     # by transfer.caBundle.
     tlsSecret: ""
-    # Exact HTTPS origins, optionally including a port, not host patterns.
+    # Exact HTTPS origins for download_files, optionally including a port.
     allowedOrigins: []
+    # Existing Secret with a token key, required only for layer sync.
+    controlSecret: ""
+    # Entries: name (existing kubernetes.io/basic-auth Secret), origin, pathPrefix.
+    credentials: []
+    # Entries: origin, cidrs (IPv4), caBundle (PEM server trust roots).
+    privateOrigins: []
     # Explicit trusted DNS Service IP plus its serving Pod selector.
     dns:
       serviceIP: ""
