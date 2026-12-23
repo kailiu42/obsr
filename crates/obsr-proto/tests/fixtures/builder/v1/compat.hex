@@ -1,0 +1,19 @@
+# Old minor: Sample memory_peak_bytes absent
+00 00 00 0e 08 01 1a 05 72 75 6e 2d 31 20 01 8a 01 00
+
+# Old minor: Sample memory_peak_bytes explicitly zero
+00 00 00 10 08 01 1a 05 72 75 6e 2d 31 20 02 8a 01 02 08 00
+
+# Future minor: Sample with no known measurement and unknown optional field 15
+00 00 00 12 08 01 10 11 1a 05 72 75 6e 2d 31 20 03 8a 01 02 78 09
+
+# Future minor: Sample explicit zero plus unknown optional field 15
+00 00 00 14 08 01 10 11 1a 05 72 75 6e 2d 31 20 04 8a 01 04 08 00 78 09
+
+# Future minor: Log with wide seq and offset
+00 00 00 1f 08 01 10 11 1a 05 72 75 6e 2d 31 20 81 80 80 80 10 82 01 0b 08 82 80 80 80 10 12 03
+6c 6f 67
+
+# Future minor: File with wide seq, ID and offset
+00 00 00 26 08 01 10 11 1a 05 72 75 6e 2d 31 20 82 80 80 80 10 a2 01 12 08 83 80 80 80 10 10 84
+80 80 80 10 1a 04 66 69 6c 65

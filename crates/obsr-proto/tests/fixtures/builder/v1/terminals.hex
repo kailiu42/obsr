@@ -1,0 +1,19 @@
+# Cancellation branch after the shared Hello/Capabilities/Start/Accepted prelude.
+# Host control 3: Cancel (canceled)
+00 00 00 10 08 01 1a 05 72 75 6e 2d 31 20 03 ba 01 02 08 01
+
+# Guest control 3: Stopping (canceled)
+00 00 00 10 08 01 1a 05 72 75 6e 2d 31 20 03 c2 01 02 08 01
+
+# Guest control 4: Finished canceled, no manifest
+00 00 00 12 08 01 1a 05 72 75 6e 2d 31 20 04 ca 01 04 0a 02 08 06
+
+# Recipe failure branch after the same prelude.
+# Guest control 3: PhaseStarted build
+00 00 00 0f 08 01 1a 05 72 75 6e 2d 31 20 03 72 02 08 04
+
+# Guest control 4: PhaseEnded build, exit status 2
+00 00 00 13 08 01 1a 05 72 75 6e 2d 31 20 04 7a 06 08 04 12 02 08 02
+
+# Guest control 5: Finished recipe failure, no manifest
+00 00 00 18 08 01 1a 05 72 75 6e 2d 31 20 05 ca 01 0a 0a 08 08 03 10 04 1a 02 08 02

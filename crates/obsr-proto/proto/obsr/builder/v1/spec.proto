@@ -1,0 +1,309 @@
+syntax = "proto3";
+
+package obsr.builder.v1;
+
+// An immutable snapshot of one build. It carries neither lease authority nor
+// credentials. The protocol digest covers the exact transmitted bytes, not a
+// re-encoding of this message or the canonical fields used for a cache key.
+message BuildSpec {
+  // Unique protocol run identifier, including for primary and shadow runs.
+  string run_id = 1;
+  oneof identity {
+    ServerIdentity server = 2;
+    LocalIdentity local = 3;
+  }
+  BuildTarget target = 4;
+  string build_arch = 5;
+  string target_arch = 6;
+  RecipeFormat format = 7;
+  // Relative name in the materialized source tree, not a host path.
+  string recipe = 8;
+  BuildInputs inputs = 9;
+  BuildOptions options = 10;
+  CheckPolicy checks = 11;
+  ExecutionProfile profile = 12;
+  BuildLimits limits = 13;
+  // A receiver must reject a feature it does not understand. New fields in v1
+  // are optional; new required semantics must also declare a feature here.
+  repeated string required_features = 14;
+}
+
+message ServerIdentity {
+  uint64 job_id = 1;
+  // Attempt numbering starts at 1.
+  uint32 attempt = 2;
+  // Identifies the assignment generation; only the worker decides lease validity.
+  uint64 lease_generation = 3;
+  BuildLane lane = 4;
+}
+
+message LocalIdentity {
+  // Independent local build ID, not a synthetic server job or lease.
+  string local_id = 1;
+}
+
+enum BuildLane {
+  BUILD_LANE_UNSPECIFIED = 0;
+  BUILD_LANE_PRIMARY = 1;
+  BUILD_LANE_SHADOW = 2;
+}
+
+message BuildTarget {
+  string project = 1;
+  string repository = 2;
+  string package = 3;
+  optional string flavor = 4;
+}
+
+enum RecipeFormat {
+  RECIPE_FORMAT_UNSPECIFIED = 0;
+  RECIPE_FORMAT_RPM = 1;
+  RECIPE_FORMAT_DEBIAN = 2;
+  RECIPE_FORMAT_ARCH = 3;
+  RECIPE_FORMAT_ALPINE = 4;
+}
+
+message BuildInputs {
+  SourceList sources = 1;
+  optional uint64 expanded_config_object_id = 2;
+  DependencyList dependencies = 3;
+  repeated Blob objects = 4;
+  // OBS source revision and manifest verification pins. These identifiers can
+  // also be SCM object IDs; they are not the binary file hashes in Blob.
+  optional string srcmd5 = 5;
+  optional string verifymd5 = 6;
+  InstallPlan install = 7;
+  // Origin of the source snapshot, including when it has no file entries.
+  InputOrigin source_origin = 8;
+}
+
+message Blob {
+  // Nonzero and unique within this run's read-only object table.
+  uint64 id = 1;
+  // Byte offset on the read-only object disk, not a location to fetch.
+  uint64 disk_offset = 2;
+  uint64 size_bytes = 3;
+  // Raw 32-byte SHA-256 of the entire object.
+  bytes sha256 = 4;
+}
+
+message SourceList {
+  repeated Source entries = 1;
+}
+
+message Source {
+  uint64 object_id = 1;
+  // Relative source name.
+  string name = 2;
+  // Raw 16-byte file MD5 used by OBS source manifests, if available.
+  optional bytes md5 = 3;
+  // Per-file origin when it differs from the snapshot origin.
+  InputOrigin origin = 4;
+}
+
+message DependencyList {
+  // Resolved dependencies in original order. Installation may order this set,
+  // but it may not select different versions or fetch more packages.
+  repeated Dependency entries = 1;
+}
+
+message Dependency {
+  uint64 object_id = 1;
+  Nevra nevra = 2;
+  // Binary package filename, when available.
+  optional string binary = 3;
+  // Raw 16-byte OBS header MD5. Not a digest of the archive in Blob.
+  optional bytes hdrmd5 = 4;
+  InputOrigin origin = 5;
+  DependencyFlags flags = 6;
+  // Source revision pin, when supplied for this input.
+  optional string srcmd5 = 7;
+}
+
+message Nevra {
+  string name = 1;
+  // Keep the package format's epoch spelling and distinguish absent metadata.
+  optional string epoch = 2;
+  optional string version = 3;
+  optional string release = 4;
+  optional string arch = 5;
+}
+
+// Logical provenance only, never a download URL, filesystem path or authority.
+message InputOrigin {
+  InputOriginKind kind = 1;
+  optional string project = 2;
+  optional string repository = 3;
+  optional string package = 4;
+  optional string flavor = 5;
+  optional string repository_arch = 6;
+}
+
+enum InputOriginKind {
+  INPUT_ORIGIN_KIND_UNSPECIFIED = 0;
+  INPUT_ORIGIN_KIND_INTERNAL_OBS = 1;
+  // Publicly sourced inputs do not acquire internal pins by being built locally.
+  INPUT_ORIGIN_KIND_PUBLIC_OBS = 2;
+  INPUT_ORIGIN_KIND_LOCAL = 3;
+}
+
+message DependencyFlags {
+  optional bool preinstall = 1;
+  optional bool vminstall = 2;
+  optional bool runscripts = 3;
+  optional bool noinstall = 4;
+  optional bool installonly = 5;
+  optional bool notmeta = 6;
+  // Preserve cross-build flags for compatibility; enabling them is unsupported in v1.
+  optional bool sysroot = 7;
+  optional bool cbpreinstall = 8;
+  optional bool cbinstall = 9;
+}
+
+message InstallPlan {
+  InstallOrderBasis order_basis = 1;
+  BootstrapProfile bootstrap_profile = 2;
+  // An absent directive uses its profile fallback; present with no entries
+  // explicitly selects none. In particular, only absent runscripts defaults
+  // to preinstall.
+  BootstrapList preinstall = 3;
+  BootstrapList vminstall = 4;
+  BootstrapList runscripts = 5;
+}
+
+enum InstallOrderBasis {
+  INSTALL_ORDER_BASIS_UNSPECIFIED = 0;
+  // Stable topological order from package metadata, tied by dependency order.
+  INSTALL_ORDER_BASIS_PACKAGE_METADATA = 1;
+}
+
+message BootstrapProfile {
+  // Selects a trusted bootstrap profile, not a path or an executable.
+  string profile_id = 1;
+  // Raw 32-byte SHA-256 identifying the selected profile contents.
+  bytes sha256 = 2;
+}
+
+message BootstrapList {
+  // References the already resolved dependencies by their object IDs.
+  repeated uint64 object_ids = 1;
+}
+
+message BuildOptions {
+  optional string release = 1;
+  // Reproducible build timestamp in seconds since the Unix epoch.
+  optional uint64 buildtime = 2;
+  // Package provenance metadata; never dereferenced.
+  optional string disturl = 3;
+  // Package provenance metadata; not a source fetch instruction.
+  optional string vcs = 4;
+  optional string reason = 5;
+  repeated MacroDefinition macros = 6;
+  optional bool debug = 7;
+  optional bool changelog = 8;
+  optional bool baselibs = 9;
+  BuildToolConfig tools = 10;
+}
+
+message MacroDefinition {
+  // Passed as a recipe macro within isolation, not expanded by the host.
+  string name = 1;
+  string value = 2;
+}
+
+// The trusted executor constructs argv and the build environment from typed
+// options; no command, host environment or raw tool arguments are accepted.
+message BuildToolConfig {
+  // Effective project parallelism cap. Absent means no additional cap.
+  optional uint32 max_jobs = 1;
+  DebianToolConfig debian = 2;
+}
+
+message DebianToolConfig {
+  // Debian profile identifiers, not a free-form environment assignment.
+  repeated string build_profiles = 1;
+  repeated DebianBuildOption build_options = 2;
+}
+
+enum DebianBuildOption {
+  DEBIAN_BUILD_OPTION_UNSPECIFIED = 0;
+  DEBIAN_BUILD_OPTION_NOOPT = 1;
+  DEBIAN_BUILD_OPTION_TERSE = 2;
+}
+
+message CheckPolicy {
+  // Controls the recipe's own check phase, not post-build validation.
+  optional bool recipe_checks = 1;
+  // Apply in order. brp already runs as part of RPM packaging.
+  repeated CheckRule post_checks = 2;
+}
+
+message CheckRule {
+  CheckKind kind = 1;
+  CheckSeverity severity = 2;
+}
+
+enum CheckKind {
+  CHECK_KIND_UNSPECIFIED = 0;
+  CHECK_KIND_POSTCHECK = 1;
+  CHECK_KIND_RPMLINT = 2;
+  CHECK_KIND_FILE_VALIDATION = 3;
+}
+
+enum CheckSeverity {
+  CHECK_SEVERITY_UNSPECIFIED = 0;
+  CHECK_SEVERITY_WARN = 1;
+  CHECK_SEVERITY_FATAL = 2;
+}
+
+message ExecutionProfile {
+  // Selected by the trusted caller. Neither the recipe nor its options may
+  // select a different profile or weaken isolation.
+  string profile_id = 1;
+  IsolationClass isolation = 2;
+}
+
+enum IsolationClass {
+  ISOLATION_CLASS_UNSPECIFIED = 0;
+  ISOLATION_CLASS_KVM = 1;
+  ISOLATION_CLASS_KATA = 2;
+  ISOLATION_CLASS_CONTAINER = 3;
+}
+
+message BuildLimits {
+  oneof budget {
+    ResourceGrant grant = 1;
+    // Admission without a scheduler grant still needs an explicit budget.
+    StaticBudget static_budget = 2;
+  }
+  uint64 wall_timeout_ms = 3;
+  uint64 log_idle_timeout_ms = 4;
+  uint64 max_log_bytes = 5;
+  // Aggregate cap across all output files.
+  uint64 max_output_bytes = 6;
+  uint32 max_output_files = 7;
+  // The host uses its own copy of this limit before sending Start.
+  uint64 handshake_timeout_ms = 8;
+  uint64 heartbeat_timeout_ms = 9;
+}
+
+message ResourceGrant {
+  ResourceVector charged = 1;
+  uint32 jobs = 2;
+  // Runtime CPU ceiling, in thousandths of a core; it may exceed the charge.
+  uint64 cpu_limit_millis = 3;
+}
+
+message ResourceVector {
+  uint64 cpu_millis = 1;
+  uint64 memory_bytes = 2;
+  uint64 disk_bytes = 3;
+}
+
+message StaticBudget {
+  uint64 memory_bytes = 1;
+  uint64 disk_bytes = 2;
+  uint32 jobs = 3;
+  // Runtime CPU ceiling in thousandths of a core.
+  uint64 cpu_limit_millis = 4;
+}

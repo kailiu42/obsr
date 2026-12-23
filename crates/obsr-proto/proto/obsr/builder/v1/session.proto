@@ -1,0 +1,282 @@
+syntax = "proto3";
+
+package obsr.builder.v1;
+
+// Private host/guest protocol. Each frame is a big-endian u32 length followed
+// by exactly that many Envelope bytes. The length is at most 1 MiB and is
+// checked before allocation or decoding. Log and File data are at most 256 KiB
+// per frame; the run's byte and file limits also apply.
+//
+// Control, log, and file use separate streams. Sequence numbers start at 1
+// independently per stream and direction, increment by one per frame, and
+// must not wrap.
+// Only Log travels on the log stream and only File on the file stream. All
+// other bodies use control, which must remain usable when data is backpressured.
+//
+// An invalid frame, wrong run/version, missing or unrecognized body, wrong
+// stream/sequence/phase, or data gap/overrun fails the session closed. An
+// additive minor version must remain compatible with the v1 baseline; new
+// required behavior must be negotiated before use. Never reuse removed field
+// or enum names and numbers; reserve both.
+message Envelope {
+  uint32 major = 1;
+  // Hello and Capabilities advertise the sender's maximum compatible minor.
+  // After the handshake, use the lower of the two advertised minors.
+  uint32 minor = 2;
+  string run_id = 3;
+  uint64 seq = 4;
+
+  reserved 5 to 9;
+
+  oneof body {
+    Hello hello = 10;
+    Capabilities capabilities = 11;
+    Start start = 12;
+    Accepted accepted = 13;
+    PhaseStarted phase_started = 14;
+    PhaseEnded phase_ended = 15;
+    Log log = 16;
+    Sample sample = 17;
+    Heartbeat heartbeat = 18;
+    Manifest manifest = 19;
+    File file = 20;
+    WindowAck window_ack = 21;
+    VerifiedAck verified_ack = 22;
+    Cancel cancel = 23;
+    Stopping stopping = 24;
+    Finished finished = 25;
+  }
+}
+
+// Host to guest: fresh, short-lived, single-use challenge for this run.
+message Hello {
+  bytes challenge = 1;
+}
+
+// Guest to host: reply to Hello. Neither message carries the boot credential,
+// which is delivered separately to guest PID 1. The host verifies the peer
+// and the proof bound to the run and challenge, not the CID alone.
+message Capabilities {
+  bytes challenge_response = 1;
+  // Missing required features prevent Start from being accepted.
+  repeated string supported_features = 2;
+  // Native guest architecture (for example "x86_64" or "aarch64").
+  // Guest declarations do not establish trusted host or bundle capabilities.
+  string architecture = 3;
+}
+
+// Host to guest, after authentication and capability negotiation. A repeat
+// Start with the same run and digest returns current state without restarting
+// the build; a different digest fails the session.
+message Start {
+  // Exact serialized BuildSpec, including limits and the read-only object table.
+  bytes spec = 1;
+  // Raw 32-byte SHA-256 of spec, not of a decoded and re-encoded message.
+  bytes spec_sha256 = 2;
+}
+
+// Guest to host: acceptance of the specific Start, before build phases begin.
+message Accepted {
+  // The raw 32-byte SHA-256 from Start.
+  bytes spec_sha256 = 1;
+}
+
+enum Phase {
+  PHASE_UNSPECIFIED = 0;
+  PHASE_PREPARE = 1;
+  PHASE_BOOTSTRAP = 2;
+  PHASE_INSTALL = 3;
+  PHASE_BUILD = 4;
+  PHASE_CHECK = 5;
+  PHASE_COLLECT = 6;
+  PHASE_FINISH = 7;
+}
+
+// Guest to host. Started/ended pairs follow build phase order unless the build
+// terminates during a phase.
+message PhaseStarted {
+  Phase phase = 1;
+}
+
+message PhaseEnded {
+  Phase phase = 1;
+  ToolStatus tool_status = 2;
+}
+
+// Guest to host. Offsets advance without gaps from zero.
+message Log {
+  uint64 offset = 1;
+  bytes data = 2;
+}
+
+enum SampleProvenance {
+  SAMPLE_PROVENANCE_UNSPECIFIED = 0;
+  SAMPLE_PROVENANCE_GUEST = 1;
+  SAMPLE_PROVENANCE_HOST_QEMU = 2;
+}
+
+enum SampleKind {
+  SAMPLE_KIND_UNSPECIFIED = 0;
+  SAMPLE_KIND_PERIODIC = 1;
+  SAMPLE_KIND_PHASE_BOUNDARY = 2;
+  SAMPLE_KIND_FINAL = 3;
+}
+
+// Cumulative pressure stall time in microseconds.
+message Pressure {
+  optional uint64 some_usec = 1;
+  optional uint64 full_usec = 2;
+}
+
+message PressureStall {
+  Pressure cpu = 1;
+  Pressure memory = 2;
+  Pressure io = 3;
+}
+
+// Guest to host while running and before cleanup. Missing measurements are
+// unknown, not zero. Guest messages use GUEST provenance. Only the host records
+// HOST_QEMU samples; guest measurements are never used for authentication.
+message Sample {
+  optional uint64 memory_peak_bytes = 1;
+  optional uint64 memory_working_set_bytes = 2;
+  // Delta of the memory.events oom counter since the run started.
+  optional uint64 oom_events = 3;
+  optional uint64 cpu_usage_usec = 4; // Cumulative CPU time since run start.
+  PressureStall psi = 5;
+  optional uint64 root_used_peak_bytes = 6;
+  SampleProvenance provenance = 7;
+  // Monotonic time since the observer's start of the run, not a wall clock.
+  optional uint64 elapsed_millis = 8;
+  SampleKind kind = 9;
+  optional Phase phase = 10;
+}
+
+// Guest liveness on the control stream, independent of data progress or lease.
+message Heartbeat {}
+
+enum FileRole {
+  FILE_ROLE_UNSPECIFIED = 0;
+  FILE_ROLE_MAIN_PACKAGE = 1;
+  FILE_ROLE_PACKAGE = 2;
+  FILE_ROLE_SOURCE_PACKAGE = 3;
+  FILE_ROLE_AUXILIARY = 4;
+}
+
+message FileEntry {
+  uint64 id = 1;
+  string relative_name = 2;
+  uint64 size_bytes = 3;
+  bytes sha256 = 4; // Raw 32-byte whole-file digest.
+  bytes md5 = 5; // Raw 16-byte whole-file digest for OBS compatibility.
+  FileRole role = 6;
+}
+
+// Guest to host on control after freezing the outputs, before any File data.
+// File IDs and relative names are unique within the run's manifest.
+message Manifest {
+  repeated FileEntry files = 1;
+}
+
+// Guest to host on the file stream. Offsets advance from zero independently
+// for each manifest entry; neither gaps nor bytes past the entry size are valid.
+message File {
+  uint64 id = 1;
+  uint64 offset = 2;
+  bytes data = 3;
+}
+
+// Host to guest on control. Acknowledges all bytes below next_offset and
+// authorizes bytes below next_offset + window_bytes for the selected stream.
+// Reject a regressing offset, offset beyond bytes sent, or overflowing bound.
+// The bound must not decrease: an earlier grant may already be in flight.
+// A zero window grants no more bytes. An initial grant has next_offset 0;
+// no data may be sent before a grant. This is flow control, not verification.
+message WindowAck {
+  message LogStream {}
+
+  uint64 next_offset = 1;
+  uint64 window_bytes = 2;
+  oneof stream {
+    LogStream log = 3;
+    uint64 file_id = 4;
+  }
+}
+
+// Host to guest only after receiving and verifying the entire frozen manifest
+// and its staged files. Does not authorize publication.
+message VerifiedAck {
+  // The guest control-stream sequence of the verified Manifest in this run.
+  uint64 manifest_seq = 1;
+}
+
+enum StopReason {
+  STOP_REASON_UNSPECIFIED = 0;
+  STOP_REASON_CANCELED = 1;
+  STOP_REASON_LEASE_EXPIRED = 2;
+  STOP_REASON_TIMEOUT = 3;
+}
+
+// Host to guest; the host closes the result submission gate before sending it.
+message Cancel {
+  StopReason reason = 1;
+}
+
+// Guest to host: termination is in progress, not proof of cleanup.
+message Stopping {
+  StopReason reason = 1;
+}
+
+enum Outcome {
+  OUTCOME_UNSPECIFIED = 0;
+  OUTCOME_SUCCESS = 1;
+  OUTCOME_UNCHANGED = 2;
+  OUTCOME_RECIPE_FAILURE = 3;
+  OUTCOME_INFRASTRUCTURE_FAILURE = 4;
+  OUTCOME_CAPACITY = 5;
+  OUTCOME_CANCELED = 6;
+  OUTCOME_TIMEOUT = 7;
+}
+
+// Raw tool result, separate from the normalized outcome.
+message ToolStatus {
+  oneof status {
+    int32 exit_code = 1;
+    uint32 signal = 2;
+  }
+}
+
+enum CheckOutcome {
+  CHECK_OUTCOME_UNSPECIFIED = 0;
+  CHECK_OUTCOME_PASSED = 1;
+  CHECK_OUTCOME_WARNING = 2;
+  CHECK_OUTCOME_FAILED = 3;
+  CHECK_OUTCOME_SKIPPED = 4;
+}
+
+message CheckResult {
+  string name = 1;
+  CheckOutcome outcome = 2;
+  ToolStatus tool_status = 3;
+}
+
+message BuildReport {
+  Outcome outcome = 1;
+  optional Phase failure_stage = 2;
+  ToolStatus tool_status = 3;
+  // Results in the order prescribed by the check profile.
+  repeated CheckResult checks = 4;
+  // Native dependency expressions to return to the caller, not resolve online.
+  repeated string unmet_dynamic_requirements = 5;
+  // For success, the same ordered entries and values as the verified manifest.
+  Manifest manifest = 6;
+  repeated Sample observations = 7;
+}
+
+// Guest terminal report. Failure can bypass file transfer; success requires
+// VerifiedAck for the complete manifest. A late Finished never overrides cancel
+// or lease expiry. Reaped is a host-only lifecycle event after cleanup and has
+// no guest wire representation.
+message Finished {
+  BuildReport report = 1;
+}
