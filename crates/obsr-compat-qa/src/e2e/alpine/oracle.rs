@@ -373,6 +373,22 @@ fn publication_path(file: &str) -> String {
     format!("/published/{PROJECT}/{REPO}/{ARCH}/{file}")
 }
 
+fn upstream_key_path(key: &str) -> Result<String> {
+    // OBS uses the project mailbox in the basename, including its namespace colon.
+    ensure!(
+        key.ends_with(".rsa.pub")
+            && key
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphanumeric)
+            && key
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b".:@_+-".contains(&byte)),
+        "unsafe upstream APK signing key name"
+    );
+    Ok(publication_path(key))
+}
+
 fn config(text: &str) -> Result<String> {
     for directive in ["Type: apk", "Binarytype: apk", "Repotype: apk"] {
         ensure!(
@@ -408,18 +424,7 @@ async fn index(
             )
             .await?;
         let key = key.trim();
-        ensure!(
-            key.ends_with(".rsa.pub")
-                && key
-                    .as_bytes()
-                    .first()
-                    .is_some_and(u8::is_ascii_alphanumeric)
-                && key
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b".@_+-".contains(&byte)),
-            "unsafe upstream APK signing key name"
-        );
-        let pem = upstream_text(run, &publication_path(key)).await?;
+        let pem = upstream_text(run, &upstream_key_path(key)?).await?;
         fs::write(directory.join(key), pem)?;
     }
     // OBSR's bytes come from install-v1, where the real apk client authenticated
@@ -689,6 +694,27 @@ impl Run {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upstream_key_path_keeps_namespaced_key_in_publication_directory() -> Result<()> {
+        let key = "obsr-e2e:alpine@private-6b2b015d.rsa.pub";
+        assert_eq!(
+            upstream_key_path(key)?,
+            format!("/published/{PROJECT}/{REPO}/{ARCH}/{key}")
+        );
+        for unsafe_key in [
+            "../key.rsa.pub",
+            "obsr-e2e:/alpine.rsa.pub",
+            r"obsr-e2e:\alpine.rsa.pub",
+            "key%2fother.rsa.pub",
+            "key?other.rsa.pub",
+            "key#other.rsa.pub",
+            "key.pem",
+        ] {
+            assert!(upstream_key_path(unsafe_key).is_err(), "{unsafe_key}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn normalizes_only_hashes_bound_to_each_reference_artifact() -> Result<()> {
