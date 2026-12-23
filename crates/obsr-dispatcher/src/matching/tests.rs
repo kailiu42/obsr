@@ -1,4 +1,7 @@
-use obsr_model::types::{EffectivePolicy, ExecutionClass, IsolationPolicy, WaitReason};
+use obsr_db::build::workers::WorkerHardware;
+use obsr_model::types::{
+    EffectivePolicy, ExecutionClass, IsolationPolicy, ResourceVector, WaitReason,
+};
 use obsr_proto::worker::v1::{self as wire, Hello};
 use proptest::prelude::*;
 
@@ -29,6 +32,99 @@ fn hello_orders_distinct_advertised_build_arches() {
         .map(|arch| arch.as_str())
         .collect();
     assert_eq!(arches, ["aarch64", "aarch64_ilp32", "armv7l"]);
+}
+
+#[test]
+fn hello_treats_oversized_resource_bytes_as_unknown() {
+    const LIMIT: u64 = 1 << 50;
+
+    let mut hello = Hello {
+        protocol_revision: 2,
+        execution_class: wire::ExecutionClass::Kvm as i32,
+        hardware: Some(wire::Hardware {
+            cpu_flags: vec!["aes".into()],
+            processors: 8,
+            jobs: 4,
+            nativeonly: true,
+            ..wire::Hardware::default()
+        }),
+        capacity: Some(wire::ResourceVector {
+            cpu_millis: 6_000,
+            ..wire::ResourceVector::default()
+        }),
+        ..worker()
+    };
+    for (bytes, expected) in [(LIMIT, LIMIT), (LIMIT + 1, 0), (u64::MAX, 0)] {
+        let hardware = hello.hardware.as_mut().expect("fixture hardware");
+        hardware.memory = bytes;
+        hardware.swap = bytes;
+        hardware.disk = bytes;
+        let capacity = hello.capacity.as_mut().expect("fixture capacity");
+        capacity.memory_bytes = bytes;
+        capacity.disk_bytes = bytes;
+
+        let actual = profile(&hello).expect("worker remains eligible");
+        assert_eq!(
+            actual.hardware,
+            Some(WorkerHardware {
+                cpu_flags: vec!["aes".into()],
+                processors: 8,
+                jobs: 4,
+                memory: expected,
+                swap: expected,
+                disk: expected,
+                nativeonly: true,
+            }),
+            "hardware bytes {bytes}"
+        );
+        assert_eq!(
+            actual.capacity,
+            Some(ResourceVector {
+                cpu_millis: 6_000,
+                memory_bytes: expected,
+                disk_bytes: expected,
+            }),
+            "capacity bytes {bytes}"
+        );
+        assert_eq!(actual.execution_class, Some(ExecutionClass::Kvm));
+    }
+}
+
+#[test]
+fn hello_treats_oversized_hardware_jobs_as_unknown() {
+    const LIMIT: u32 = 65_536;
+
+    let mut hello = Hello {
+        slots: 2,
+        hardware: Some(wire::Hardware {
+            cpu_flags: vec!["aes".into()],
+            processors: 8,
+            memory: 8 << 30,
+            swap: 2 << 30,
+            disk: 32 << 30,
+            nativeonly: true,
+            ..wire::Hardware::default()
+        }),
+        ..worker()
+    };
+    for (jobs, expected) in [(LIMIT, LIMIT), (LIMIT + 1, 0), (u32::MAX, 0)] {
+        hello.hardware.as_mut().expect("fixture hardware").jobs = jobs;
+        let actual = profile(&hello).expect("worker remains eligible");
+        assert_eq!(
+            actual.hardware,
+            Some(WorkerHardware {
+                cpu_flags: vec!["aes".into()],
+                processors: 8,
+                jobs: expected,
+                memory: 8 << 30,
+                swap: 2 << 30,
+                disk: 32 << 30,
+                nativeonly: true,
+            }),
+            "hardware jobs {jobs}"
+        );
+        assert_eq!(actual.slots, 2);
+    }
 }
 
 #[test]

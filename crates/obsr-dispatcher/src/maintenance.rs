@@ -99,25 +99,36 @@ async fn partitions(g: &Gateway) {
 
 async fn wait_reasons(g: &Gateway, fence: &ReaperEpoch) {
     let queue = PgBuildJobQueue::new(&g.0.db);
-    let mut after = None;
     let mut timer = interval(15);
     loop {
         timer.tick().await;
-        let result = async {
-            let Some(workers) = online_workers(g).await? else {
-                return Ok(after);
-            };
-            queue
+        let workers = match online_workers(g).await {
+            Ok(Some(workers)) => workers,
+            Ok(None) => continue,
+            Err(error) => {
+                tracing::warn!(%error, "scheduled job wait reason snapshot failed");
+                continue;
+            }
+        };
+        let mut after = None;
+        loop {
+            let result = queue
                 .refresh_wait_reasons(fence, after, WAIT_LIMIT, |job| {
                     matching::wait_reason(job, &workers)
                 })
-                .await
-        }
-        .await;
-        match result {
-            Ok(next) => after = next,
-            Err(BuildError::Fenced) => return,
-            Err(error) => tracing::warn!(%error, "scheduled job wait reason refresh failed"),
+                .await;
+            match result {
+                Ok(Some(next)) => {
+                    after = Some(next);
+                    tokio::task::yield_now().await;
+                }
+                Ok(None) => break,
+                Err(BuildError::Fenced) => return,
+                Err(error) => {
+                    tracing::warn!(%error, "scheduled job wait reason refresh failed");
+                    break;
+                }
+            }
         }
     }
 }

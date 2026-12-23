@@ -7,7 +7,7 @@ use obsr_model::types::{
 use obsr_proto::worker::v1::{LogSignal, ResourceTelemetry as WorkerTelemetry};
 
 const MAX_STAGE_MS: u64 = 30 * 24 * 60 * 60 * 1000;
-const MAX_BYTES: u64 = 1 << 50;
+pub(crate) const MAX_BYTES: u64 = 1 << 50;
 
 pub(crate) fn cleanse(raw: WorkerTelemetry) -> ResourceTelemetry {
     let duration = |value: Option<u64>| value.filter(|&value| value <= MAX_STAGE_MS);
