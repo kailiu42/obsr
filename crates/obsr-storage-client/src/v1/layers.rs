@@ -169,7 +169,8 @@ impl LayerManifest {
             return Err(LayerRejection::InvalidResult);
         }
 
-        let mut leaves = HashMap::with_capacity(self.entries.len());
+        let mut prefixes: Vec<&str> = Vec::new();
+        let mut symlinks = HashMap::new();
         let mut sizes = HashMap::new();
         let mut previous = None;
         for LayerEntry { path, kind } in &self.entries {
@@ -182,9 +183,13 @@ impl LayerManifest {
                     return Err(LayerRejection::InvalidResult);
                 }
             }
-            if path
-                .match_indices('/')
-                .any(|(end, _)| leaves.contains_key(&path[..end]))
+            // Sorted paths sharing a prefix are contiguous. Each failed prefix
+            // comparison pops a leaf, and each path has at most one successful
+            // comparison. The scan below visits at most one leaf per byte offset.
+            while prefixes.pop_if(|leaf| !path.starts_with(*leaf)).is_some() {}
+            if prefixes
+                .iter()
+                .any(|leaf| path.as_bytes()[leaf.len()] == b'/')
             {
                 return Err(LayerRejection::UnsafePath);
             }
@@ -195,16 +200,19 @@ impl LayerManifest {
             }
             match kind {
                 LayerEntryKind::Gitlink => return Err(LayerRejection::Submodule),
-                LayerEntryKind::Symlink { target } => validate_target(target)?,
+                LayerEntryKind::Symlink { target } => {
+                    validate_target(target)?;
+                    symlinks.insert(path, target.as_str());
+                }
                 LayerEntryKind::File { .. } | LayerEntryKind::Exec { .. } => {}
             }
-            leaves.insert(path, kind);
+            prefixes.push(path);
             previous = Some(path);
         }
 
         for LayerEntry { path, kind } in &self.entries {
             if let LayerEntryKind::Symlink { target } = kind {
-                validate_link(path.as_str(), target, &leaves, &mut budget)?;
+                validate_link(path.as_str(), target, &symlinks, &mut budget)?;
             }
         }
         Ok(())
@@ -236,7 +244,7 @@ fn validate_target(target: &str) -> Result<(), LayerRejection> {
 fn validate_link<'a>(
     link: &str,
     target: &'a str,
-    leaves: &HashMap<&str, &'a LayerEntryKind>,
+    symlinks: &HashMap<&str, &'a str>,
     budget: &mut usize,
 ) -> Result<(), LayerRejection> {
     charge(budget, link.len())?;
@@ -270,7 +278,7 @@ fn validate_link<'a>(
                 if resolved.len() > MAX_PATH_BYTES {
                     return Err(LayerRejection::UnsafePath);
                 }
-                if let Some(LayerEntryKind::Symlink { target }) = leaves.get(resolved.as_str()) {
+                if let Some(&target) = symlinks.get(resolved.as_str()) {
                     hops += 1;
                     if hops > MAX_SYMLINK_HOPS {
                         return Err(LayerRejection::UnsafePath);
