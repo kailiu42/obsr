@@ -1,3 +1,57 @@
+{{- define "obsr.componentStatus.enabled" -}}
+{{- if or .Values.networkPolicy.enabled .Values.componentStatus.enabled -}}true{{- end -}}
+{{- end -}}
+
+{{- define "obsr.componentStatus.roles" -}}
+{{- $roles := list -}}
+{{- range $component := list "srcstore" "repostore" "scheduler" "dispatcher" "signer" "serviceRunner" -}}
+  {{- if (get $.Values $component).enabled -}}
+    {{- $roles = append $roles (dict "component" $component) -}}
+  {{- end -}}
+{{- end -}}
+{{- if and .Values.repostore.enabled .Values.publisher.enabled -}}
+  {{- $roles = append $roles (dict "component" "publisher" "podComponent" "repostore") -}}
+{{- end -}}
+{{- if and .Values.serviceRunner.enabled .Values.serviceRunner.proxy.enabled -}}
+  {{- $roles = append $roles (dict "component" "service-runner-proxy") -}}
+{{- end -}}
+{{- toYaml $roles -}}
+{{- end -}}
+
+{{- define "obsr.componentStatus.instances" -}}
+{{- $instances := list -}}
+{{- range (include "obsr.componentStatus.roles" . | fromYamlArray) -}}
+  {{- $role := . -}}
+  {{- $podComponent := default .component .podComponent -}}
+  {{- if include "obsr.isStorage" $podComponent -}}
+    {{- range (get $.Values $podComponent).shards -}}
+      {{- $instances = append $instances (merge (dict "shard" (dict "name" .name)) $role) -}}
+    {{- end -}}
+  {{- else if eq .component "scheduler" -}}
+    {{- range $.Values.scheduler.arches -}}
+      {{- $instances = append $instances (merge (dict "arch" .) $role) -}}
+    {{- end -}}
+  {{- else -}}
+    {{- $instances = append $instances $role -}}
+  {{- end -}}
+{{- end -}}
+{{- toYaml $instances -}}
+{{- end -}}
+
+{{- define "obsr.componentStatus.targets" -}}
+{{- $targets := list -}}
+{{- $counts := dict -}}
+{{- range (include "obsr.componentStatus.instances" . | fromYamlArray) -}}
+  {{- $role := include "obsr.componentName" . -}}
+  {{- $ordinal := add1 (get $counts $role) -}}
+  {{- $_ := set $counts $role $ordinal -}}
+  {{- $ctx := merge (dict "root" $) . -}}
+  {{- $origin := printf "http://%s.%s.svc:%s" (include "obsr.componentStatus.serviceName" $ctx) $.Release.Namespace (include "obsr.componentStatus.port" $ctx) -}}
+  {{- $targets = append $targets (dict "id" (printf "%s-%d" $role $ordinal) "role" $role "origin" $origin) -}}
+{{- end -}}
+{{- if $targets -}}{{- toJson $targets -}}{{- end -}}
+{{- end -}}
+
 {{- define "obsr.componentStatus.port" -}}
 {{- ternary "9491" "9490" (eq .component "publisher") -}}
 {{- end -}}
@@ -26,18 +80,22 @@
   protocol: TCP
 {{- end -}}
 
-{{- define "obsr.componentStatus.service" -}}
+{{- define "obsr.componentStatus.serviceName" -}}
 {{- $suffix := include "obsr.componentName" . -}}
 {{- if .shard -}}
   {{- $suffix = printf "%s-%s" $suffix .shard.name -}}
 {{- else if .arch -}}
   {{- $suffix = include "obsr.scheduler.nameSuffix" .arch -}}
 {{- end -}}
+{{- include "obsr.suffixedName" (dict "root" .root "suffix" (printf "status-%s" $suffix)) -}}
+{{- end -}}
+
+{{- define "obsr.componentStatus.service" -}}
 {{- $pod := merge (dict "component" (default .component .podComponent)) . -}}
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ include "obsr.suffixedName" (dict "root" .root "suffix" (printf "status-%s" $suffix)) }}
+  name: {{ include "obsr.componentStatus.serviceName" . }}
   labels:
     {{- include "obsr.labels" . | nindent 4 }}
 spec:

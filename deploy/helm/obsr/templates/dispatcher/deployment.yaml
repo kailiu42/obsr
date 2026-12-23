@@ -2,6 +2,7 @@
 {{- $context := dict "root" . "component" "dispatcher" "imageName" "backend" "dependencies" (list "database" "redis") -}}
 {{- $_ := set $context "configData" (include "obsr.dispatcher.configData" $context) -}}
 {{- $dispatcher := .Values.dispatcher -}}
+{{- $status := include "obsr.componentStatus.enabled" . -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -59,7 +60,7 @@ spec:
             - name: grpc
               containerPort: {{ include "obsr.dispatcher.port" $context }}
             {{- include "obsr.adminContainerPort" $context | nindent 12 }}
-            {{- if .Values.networkPolicy.enabled }}
+            {{- if $status }}
             {{- include "obsr.componentStatus.containerPort" $context | nindent 12 }}
             {{- end }}
           {{- include "obsr.containerSecurity" $context | nindent 10 }}
@@ -75,12 +76,12 @@ spec:
               mountPath: {{ include "obsr.dispatcher.tlsDirectory" $context }}
               readOnly: true
             {{- end }}
-          {{- if or $dispatcher.extraEnv .Values.networkPolicy.enabled }}
+          {{- if or $dispatcher.extraEnv $status }}
           env:
             {{- with $dispatcher.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
-            {{- if .Values.networkPolicy.enabled }}
+            {{- if $status }}
             {{- include "obsr.componentStatus.env" $context | nindent 12 }}
             {{- end }}
           {{- end }}

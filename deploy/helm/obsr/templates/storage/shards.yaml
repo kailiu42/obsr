@@ -1,4 +1,5 @@
 {{- $root := . -}}
+{{- $status := include "obsr.componentStatus.enabled" . -}}
 {{- if and .Values.publisher.enabled (not .Values.repostore.enabled) -}}
   {{- fail "publisher.enabled requires repostore.enabled" -}}
 {{- end -}}
@@ -105,17 +106,17 @@ spec:
             - name: http
               containerPort: {{ include "obsr.storagePort" $context }}
             {{- include "obsr.adminContainerPort" $context | nindent 12 }}
-            {{- if $root.Values.networkPolicy.enabled }}
+            {{- if $status }}
             {{- include "obsr.componentStatus.containerPort" $context | nindent 12 }}
             {{- end }}
           {{- include "obsr.adminProbes" $context | nindent 10 }}
           {{- include "obsr.storageVolumeMounts" $context | nindent 10 }}
-          {{- if or $role.extraEnv $root.Values.networkPolicy.enabled }}
+          {{- if or $role.extraEnv $status }}
           env:
             {{- with $role.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
-            {{- if $root.Values.networkPolicy.enabled }}
+            {{- if $status }}
             {{- include "obsr.componentStatus.env" $context | nindent 12 }}
             {{- end }}
           {{- end }}
@@ -132,17 +133,17 @@ spec:
           {{- include "obsr.containerSecurity" . | nindent 10 }}
           ports:
             {{- include "obsr.adminContainerPort" . | nindent 12 }}
-            {{- if $root.Values.networkPolicy.enabled }}
+            {{- if $status }}
             {{- include "obsr.componentStatus.containerPort" . | nindent 12 }}
             {{- end }}
           {{- include "obsr.adminProbes" . | nindent 10 }}
           {{- include "obsr.storageVolumeMounts" . | nindent 10 }}
-          {{- if or $root.Values.publisher.extraEnv $root.Values.networkPolicy.enabled }}
+          {{- if or $root.Values.publisher.extraEnv $status }}
           env:
             {{- with $root.Values.publisher.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
-            {{- if $root.Values.networkPolicy.enabled }}
+            {{- if $status }}
             {{- include "obsr.componentStatus.env" . | nindent 12 }}
             {{- end }}
           {{- end }}

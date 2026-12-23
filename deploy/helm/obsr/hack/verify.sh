@@ -125,6 +125,7 @@ expect_schema_error() {
   expect_schema_error_args "$path" "${args[@]}"
 }
 expect_schema_error /routing/mode routing.mode=unsupported
+expect_schema_error /componentStatus/enabled componentStatus.enabled=unsupported
 expect_schema_error /database database.uriKey=uri
 expect_schema_error /database/url 'database.url=https://db.example.test/obsr'
 expect_schema_error /database/url 'database.url=postgres://obsr:bad-example@db.example.test/obsr'
@@ -250,6 +251,11 @@ done
 gateway_schemas="$tmp_dir/schemas/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json"
 kubernetes_schemas='https://raw.githubusercontent.com/yannh/kubernetes-json-schema/8f3a9bddccbbf525cf0ec3580f752659011e1fa8/{{.NormalizedKubernetesVersion}}-standalone{{.StrictSuffix}}/{{.ResourceKind}}{{.KindSuffix}}.json'
 gateway_values=(--values "$fixtures/gateway-values.yaml")
+external_status_values=("${gateway_values[@]}" "${scheduler_values[@]}" "${signer_values[@]}"
+  --values "$fixtures/networkpolicy-off-values.yaml" --set publisher.enabled=true --set componentStatus.enabled=true)
+status_targets_override='[ {"id":"signer-7","role":"signer","origin":"http://signer-status.example.test:9490"} ]'
+status_override_env=$(jq -cn --arg value "$status_targets_override" \
+  '[{name: "OBSR_COMPONENT_TARGETS", value: $value}]')
 dev_values=(--values "$chart_dir/../../kind/values-dev.yaml")
 dev_storage_values=("${dev_values[@]}" --values "$chart_dir/../../kind/values-storage.yaml")
 image_digest=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
@@ -412,8 +418,12 @@ for version in 1.34.0 1.37.0; do
     "${signer_values[@]}" "${service_runner_values[@]}" \
     --set publisher.enabled=true --set serviceRunner.proxy.enabled=true \
     --set-json 'serviceRunner.controllerEgress=[{"to":[{"podSelector":{"matchLabels":{"app":"ci-dependency"}}}],"ports":[{"protocol":"TCP","port":443}]}]'
+  render_case "$version" "$render_dir" component-status-external "${external_status_values[@]}"
+  render_case "$version" "$render_dir" component-status-override "${external_status_values[@]}" \
+    --set-json "api.extraEnv=$status_override_env"
   python3 "$chart_dir/tests/component_status_contract.py" "$render_dir/component-status.yaml" \
-    "$render_dir/networkpolicy-off.yaml"
+    "$render_dir/networkpolicy-off.yaml" "$render_dir/component-status-external.yaml" \
+    "$render_dir/component-status-override.yaml" "$status_targets_override"
   render_case "$version" "$render_dir" dev "${dev_values[@]}"
   render_case "$version" "$render_dir" dev-storage "${dev_storage_values[@]}"
   render_case "$version" "$render_dir" dev-build "${dev_storage_values[@]}" \

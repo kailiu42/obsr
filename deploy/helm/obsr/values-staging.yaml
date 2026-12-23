@@ -7,6 +7,8 @@ rbac:
   create: false
 networkPolicy:
   enabled: false
+componentStatus:
+  enabled: true
 worker:
   enabled: false
 serviceRunner:

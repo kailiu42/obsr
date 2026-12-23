@@ -109,8 +109,12 @@ routing:
       backend:
         port: 8080
 
+componentStatus:
+  # With networkPolicy.enabled=false, enable only after external policies
+  # restrict the unauthenticated TCP 9490/9491 listeners to the API Pods.
+  enabled: false
+
 networkPolicy:
-  # Required for the chart to provision dedicated API-only status listeners.
   enabled: true
   gatewayFrom:
     namespaceSelector:

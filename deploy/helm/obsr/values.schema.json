@@ -187,6 +187,13 @@
         }
       }
     },
+    "componentStatus": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" }
+      }
+    },
     "networkPolicy": {
       "type": "object",
       "additionalProperties": false,

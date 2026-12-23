@@ -1,36 +1,18 @@
+{{- if include "obsr.componentStatus.enabled" . -}}
+{{- range (include "obsr.componentStatus.instances" . | fromYamlArray) }}
+---
+{{ include "obsr.componentStatus.service" (merge (dict "root" $) .) }}
+{{- end -}}
+{{- end -}}
+
 {{- if .Values.networkPolicy.enabled -}}
 {{- $api := dict "root" . "component" "api" -}}
-{{- $roles := list -}}
-{{- range $role := list "srcstore" "repostore" "scheduler" "dispatcher" "signer" "serviceRunner" -}}
-  {{- if (get $.Values $role).enabled -}}
-    {{- $roles = append $roles (dict "root" $ "component" $role) -}}
-  {{- end -}}
-{{- end -}}
-{{- if and .Values.repostore.enabled .Values.publisher.enabled -}}
-  {{- $roles = append $roles (dict "root" . "component" "publisher" "podComponent" "repostore") -}}
-{{- end -}}
-{{- if and .Values.serviceRunner.enabled .Values.serviceRunner.proxy.enabled -}}
-  {{- $roles = append $roles (dict "root" . "component" "service-runner-proxy") -}}
-{{- end -}}
 {{- $egress := dict -}}
-{{- range $role := $roles -}}
-  {{- $podComponent := default .component .podComponent -}}
+{{- range (include "obsr.componentStatus.roles" . | fromYamlArray) -}}
+  {{- $role := merge (dict "root" $) . -}}
+  {{- $podComponent := default $role.component $role.podComponent -}}
   {{- $pod := dict "root" $ "component" $podComponent -}}
-  {{- if include "obsr.isStorage" $podComponent -}}
-    {{- range (get $.Values $podComponent).shards }}
----
-{{ include "obsr.componentStatus.service" (merge (dict "shard" .) $role) }}
-    {{- end -}}
-  {{- else if eq .component "scheduler" -}}
-    {{- range $.Values.scheduler.arches }}
----
-{{ include "obsr.componentStatus.service" (merge (dict "arch" .) $role) }}
-    {{- end -}}
-  {{- else }}
----
-{{ include "obsr.componentStatus.service" $role }}
-  {{- end -}}
-  {{- $port := include "obsr.componentStatus.port" . -}}
+  {{- $port := include "obsr.componentStatus.port" $role -}}
   {{- $allow := get $.Values.networkPolicy.allow $podComponent | default dict -}}
   {{- range $allow.ports -}}
     {{- if eq (toString .) $port -}}
@@ -44,9 +26,9 @@
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: {{ include "obsr.suffixedName" (dict "root" $ "suffix" (printf "allow-status-%s" (include "obsr.componentName" .))) }}
+  name: {{ include "obsr.suffixedName" (dict "root" $ "suffix" (printf "allow-status-%s" (include "obsr.componentName" $role))) }}
   labels:
-    {{- include "obsr.labels" . | nindent 4 }}
+    {{- include "obsr.labels" $role | nindent 4 }}
 spec:
   podSelector:
     {{- toYaml $peer.podSelector | nindent 4 }}

@@ -25,6 +25,12 @@ normal releases run inside the cluster.
   and dispatcher access to the public HTTPS issuer. The data services do
   not use TLS here. Restrict TCP 5432 to OBSR and Keycloak and TCP 6379 to
   OBSR; do not expose these Services publicly.
+- The Staging chart enables component status with externally managed
+  NetworkPolicies. Allow API Pods to reach srcstore, repostore, scheduler,
+  dispatcher and signer Pods on TCP 9490, and repostore Pods on TCP 9491
+  for the publisher sidecar. These unauthenticated listeners must be
+  reachable only by the API Pods in `obsr-staging`, never by the Gateway
+  or other namespaces. The chart does not create the policies.
 - `values-staging.yaml` sets `ssl_mode: disable` for this plaintext
   PostgreSQL only; the chart default remains `verify-full`. Its pools of 6
   need up to 178 connections during a rollout, within the
@@ -375,6 +381,13 @@ when retrying. Check workload readiness and Gateway `Accepted` and
 `obsr-stag.jcsmt.com`, XML API at `api.obsr-stag.jcsmt.com`, and downloads
 under `download.obsr-stag.jcsmt.com/repositories/`. The `srcstore` and
 `repostore` routes expose only Worker storage prefixes.
+
+Open **Components** in the Web UI or request
+`https://obsr-stag.jcsmt.com/ui-api/v1/components`. Verify that srcstore,
+repostore, publisher, both scheduler architectures, dispatcher and signer
+each report status, version, a 12-character commit and their crates.
+If an instance is unreachable, check the API Pod's DNS and TCP 9490/9491
+access under the cluster NetworkPolicies.
 
 ## 5. Enable scheduled releases
 

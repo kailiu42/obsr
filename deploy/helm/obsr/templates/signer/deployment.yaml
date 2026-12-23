@@ -1,6 +1,6 @@
 {{- if .Values.signer.enabled -}}
 {{- $dependencies := include "obsr.signer.dependencies" (dict "root" .) | fromYamlArray -}}
-{{- $context := dict "root" . "component" "signer" "imageName" "backend" "dependencies" $dependencies "status" .Values.networkPolicy.enabled -}}
+{{- $context := dict "root" . "component" "signer" "imageName" "backend" "dependencies" $dependencies "status" (include "obsr.componentStatus.enabled" .) -}}
 {{- $_ := set $context "configData" (include "obsr.signer.configData" $context) -}}
 apiVersion: apps/v1
 kind: Deployment
