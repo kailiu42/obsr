@@ -420,6 +420,7 @@ async fn commit_can_return_unlisted_staged_files_beyond_the_normal_metadata_limi
             sha256: SHA256.parse().expect("sha256"),
         }],
         telemetry: None,
+        resolution: None,
     };
     Mock::given(method("POST"))
         .and(path("/v1/jobs/45/2/commit"))

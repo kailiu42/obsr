@@ -2,11 +2,11 @@ use std::time::Duration;
 
 use obsr_model::types::{
     BuildOutcome, EffectivePolicy, ExecutionClass, FailureClass, ProfileSample, ResourceGrant,
-    ResourceProfile, ResourceVector,
+    ResourceProfile, ResourceVector, RetryState,
 };
 use obsr_sizing::{
-    BindingCondition, ClusterLoad, ColdStart, PriceInput, RetryInput, RetryState, SizingParams,
-    expected_duration, fit, price, retry,
+    BindingCondition, ClusterLoad, ColdStart, PriceInput, RetryDimensions, RetryInput,
+    SizingParams, expected_duration, fit, price, retry,
 };
 use proptest::prelude::*;
 
@@ -34,6 +34,7 @@ fn input(policy: &EffectivePolicy) -> PriceInput<'_> {
         worker_capacity: resources(32_000, 128, 250),
         policy,
         maxjobs: None,
+        fixed_jobs: None,
         tail_seconds: 0,
         max_tail_seconds: 100,
         critical: false,
@@ -302,6 +303,7 @@ fn capped_oom_retry_preserves_halved_parallelism_and_allows_later_parallel_build
             failure: FailureClass::MemoryStrong,
             policy: &policy,
             worker_capacity: request.worker_capacity,
+            dimensions: RetryDimensions::ALL,
             state: RetryState::default(),
             attempt: 1,
             max_attempts: 4,
@@ -621,6 +623,107 @@ fn respects_in_between_zero_and_fractional_caps() {
     assert_eq!(quote.grant.charged.disk_bytes, GIB);
     assert!(quote.conditions.contains(&BindingCondition::CpuLimit));
     assert!(quote.conditions.contains(&BindingCondition::DiskLimit));
+}
+
+#[test]
+fn fixed_jobs_predicts_at_the_selected_level_instead_of_an_adaptive_rung() {
+    let policy = EffectivePolicy::default();
+    let params: SizingParams = serde_json::from_str(r#"{"exploration_fraction":1.0}"#)
+        .expect("configure sampling of every eligible adaptive job");
+    let mut profile = fit(&[sample(1, 2, 230_000, 440_000)]);
+    profile.serial_ms = Some(20_000.0);
+    profile.parallel_ms = Some(420_000.0);
+    profile.mem_base = Some(0.0);
+    profile.mem_per_job = Some(GIB as f64);
+
+    for (jobs, duration_ms) in [(1, 560_000), (5, 224_000), (7, 200_000)] {
+        let mut request = input(&policy);
+        request.profile = Some(&profile);
+        request.fixed_jobs = Some(jobs);
+        request.load.cpu_pressure = 0.1;
+        request.load.memory_pressure = 0.1;
+        let quote = price(request, &params);
+        assert_eq!(quote.grant.jobs, jobs);
+        assert_eq!(quote.grant.cpu_limit_millis, u64::from(jobs) * 1000);
+        assert_eq!(quote.prediction.memory_bytes, u64::from(jobs) * GIB);
+        assert_eq!(quote.prediction.duration_ms, Some(duration_ms));
+        assert!(quote.conditions.contains(&BindingCondition::FixedJobs));
+        assert!(!quote.conditions.contains(&BindingCondition::OptimizedCost));
+        assert!(!quote.conditions.contains(&BindingCondition::Exploration));
+        assert!(
+            !quote
+                .conditions
+                .contains(&BindingCondition::VerifiedJobsCap)
+        );
+    }
+}
+
+#[test]
+fn fixed_jobs_ignores_learned_limits_but_respects_hard_ceilings() {
+    use BindingCondition as Bind;
+
+    let mut oom = sample(3, 4, 0, 0);
+    oom.outcome = BuildOutcome::Failed;
+    oom.failure_class = Some(FailureClass::MemoryStrong);
+    let mut profile = fit(&[
+        sample(1, 1, 600_000, 570_000),
+        sample(2, 2, 600_000, 570_000),
+        oom,
+    ]);
+    profile.race_cap = Some(2);
+    profile.mem_base = Some(0.0);
+    profile.mem_per_job = Some(GIB as f64);
+    profile.disk_bound = Some((30 * GIB) as f64);
+
+    for (policy_jobs, cpu_millis, recipe_jobs, retry_jobs, expected, binding) in [
+        (None, 16_000, None, None, 11, None),
+        (Some(9), 16_000, None, None, 9, Some(Bind::PolicyJobsCap)),
+        (None, 16_000, Some(7), None, 7, Some(Bind::RecipeJobsCap)),
+        (None, 16_000, None, Some(5), 5, Some(Bind::RetryJobsCap)),
+        (None, 16_000, None, Some(0), 0, Some(Bind::RetryJobsCap)),
+        (None, 3_500, None, None, 3, Some(Bind::CpuLimit)),
+        (None, 450, None, None, 1, Some(Bind::CpuLimit)),
+        (None, 0, None, None, 0, Some(Bind::CpuLimit)),
+    ] {
+        let policy = EffectivePolicy {
+            max_jobs: policy_jobs,
+            cap_memory: Some(GIB),
+            ..EffectivePolicy::default()
+        };
+        let quote = price(
+            PriceInput {
+                profile: Some(&profile),
+                worker_capacity: resources(cpu_millis, 128, 10),
+                maxjobs: recipe_jobs,
+                retry_jobs_cap: retry_jobs,
+                fixed_jobs: Some(11),
+                ..input(&policy)
+            },
+            &SizingParams::default(),
+        );
+        assert_eq!(quote.grant.jobs, expected);
+        assert_eq!(
+            quote.grant.cpu_limit_millis,
+            (u64::from(expected) * 1000).min(cpu_millis)
+        );
+        assert_eq!(quote.is_dispatchable(), expected > 0);
+        assert_eq!(quote.grant.charged.memory_bytes, GIB);
+        assert_eq!(quote.grant.charged.disk_bytes, 10 * GIB);
+        if expected > 0 {
+            assert_eq!(quote.prediction.memory_bytes, u64::from(expected) * GIB);
+        }
+        for ignored in [
+            Bind::RaceCap,
+            Bind::MemoryFailureJobsCap,
+            Bind::TimingPlateau,
+            Bind::VerifiedJobsCap,
+        ] {
+            assert!(!quote.conditions.contains(&ignored));
+        }
+        if let Some(binding) = binding {
+            assert!(quote.conditions.contains(&binding), "{binding:?}");
+        }
+    }
 }
 
 #[test]

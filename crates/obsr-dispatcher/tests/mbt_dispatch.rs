@@ -9,7 +9,7 @@ use obsr_db::build::jobs::{
     PgBuildJobQueue, PgBuildJobs,
 };
 use obsr_db::build::workers::{PgWorkers, WorkerAvailability, WorkerRepository};
-use obsr_db::build::{BuildError, ReaperEpoch, SchedulerEpoch};
+use obsr_db::build::{BuildError, ReaperEpoch, SchedulerEpoch, sizing_pools, telemetry};
 use obsr_db::dispatch::DispatchQueue;
 use obsr_db::leader::{LeaderElector, Leadership};
 use obsr_db::lease::Claim;
@@ -22,7 +22,7 @@ use obsr_db::transitions::StateMachine;
 use obsr_dispatcher::liveness::{Heartbeat, Liveness};
 use obsr_dispatcher::testing::{self, FakeWorker, FaultLiveness, JobFixture, Loopback};
 use obsr_dispatcher::{Clock, Gateway, ManualClock, reaper};
-use obsr_model::types::JobId;
+use obsr_model::types::{FailureClass, JobId};
 use obsr_proto::worker::v1;
 use obsr_proto::worker::v1::session_request::Message as ToGateway;
 use obsr_proto::worker::v1::session_response::Message as ToWorker;
@@ -38,6 +38,10 @@ use tokio_util::sync::CancellationToken;
 const WORKERS: [&str; 2] = ["mbt-1", "mbt-2"];
 const JOBS: std::ops::RangeInclusive<usize> = 1..=2;
 const PACKAGE: &str = "dispatch-mbt";
+const POOL: &str = "dispatch-mbt";
+const RESOURCE_PROTOCOL: u32 = 2;
+// At most five accepted attempts for each of the two revisions of PACKAGE.
+const ATTEMPT_HISTORY: u32 = 10;
 const STEP_TIMEOUT: Duration = Duration::from_secs(5);
 const LEASE: Duration = Duration::from_secs(30 * 60);
 const TICK: Duration = Duration::from_secs(2);
@@ -62,6 +66,7 @@ fn dispatch_regressions() -> Result<()> {
         ("staleFinishInit", 8),
         ("supersedeInit", 7),
         ("reapCancelledInit", 8),
+        ("resourceRetryInit", 13),
     ] {
         replay("dispatch_mbt_regress", init, 1, steps, "0x1".into())?;
     }
@@ -145,7 +150,12 @@ impl Driver for Replay<'_> {
     fn step(&mut self, step: &Step) -> Result<()> {
         let init = matches!(
             step.action_taken.as_str(),
-            "replayInit" | "init" | "staleFinishInit" | "supersedeInit" | "reapCancelledInit"
+            "replayInit"
+                | "init"
+                | "staleFinishInit"
+                | "supersedeInit"
+                | "reapCancelledInit"
+                | "resourceRetryInit"
         );
         if init {
             self.history.clear();
@@ -192,6 +202,7 @@ struct Durable {
     worker: usize,
     cancel: String,
     committed: bool,
+    resource_retries: u32,
 }
 
 #[derive(Deserialize)]
@@ -204,6 +215,7 @@ struct ModelRow {
     worker: usize,
     cancel: String,
     committed: String,
+    resource_retries: u32,
 }
 
 impl From<ModelRow> for Durable {
@@ -217,6 +229,7 @@ impl From<ModelRow> for Durable {
             worker: if active { row.worker } else { 0 },
             cancel: row.cancel,
             committed: !row.committed.is_empty(),
+            resource_retries: row.resource_retries,
         }
     }
 }
@@ -303,6 +316,19 @@ struct Message {
     payload: String,
 }
 
+#[derive(Clone, Copy)]
+enum Delivery {
+    Take,
+    Keep,
+    ResourceRetry { keep: bool },
+}
+
+#[derive(Clone, Copy)]
+struct Commit {
+    outcome: v1::JobOutcome,
+    oom: bool,
+}
+
 struct Assignment {
     lease: JobLease,
     capability: String,
@@ -352,7 +378,7 @@ struct Trace {
     jobs: BTreeMap<usize, Job>,
     replicas: [Replica; 2],
     assignments: Vec<Assignment>,
-    commits: HashMap<usize, String>,
+    commits: HashMap<usize, Commit>,
     signing: HashMap<JobId, Claim<SignTask>>,
     clock: Arc<ReplayClock>,
     live: Arc<RecordingLiveness>,
@@ -379,10 +405,29 @@ impl Trace {
         });
         let fixture = JobFixture::seed(pg.db()).await?;
         let leader = elect(&pg, ReaperEpoch::ELECTION_NAME).await?;
+        // Test gateways do not run background maintenance. Seed the enforced
+        // interval before either replica loads the durable pool state.
+        let mut tx = pg.db().pool().begin().await?;
+        let fence = ReaperEpoch {
+            epoch: leader.epoch(),
+        };
+        sizing_pools::reconcile(&mut tx, &fence, &[POOL.to_owned()]).await?;
+        tx.commit().await?;
         let replica = async || {
             let mut settings = testing::settings();
             settings.lease_duration = serde_json::from_str("\"30m\"")?;
             settings.heartbeat_ttl = serde_json::from_str("\"4s\"")?;
+            settings.sizing.pools.insert(
+                POOL.into(),
+                serde_json::from_value(serde_json::json!({
+                    "mode": "enforce",
+                    "enforce": ["memory"],
+                }))?,
+            );
+            settings
+                .sizing
+                .params
+                .insert("retry_limit".into(), 3.into());
             let gateway = testing::gateway(
                 pg.db().clone(),
                 Some(redis.redis().clone()),
@@ -451,8 +496,11 @@ impl Trace {
                 }
             }
             Drain(w: usize) => self.drain(w).await?,
-            ReplayDeliver(j: usize, m: Message) => self.deliver(j, m, false).await?,
-            ReplayDuplicate(j: usize, m: Message) => self.deliver(j, m, true).await?,
+            ReplayDeliver(j: usize, m: Message) => self.deliver(j, m, Delivery::Take).await?,
+            ReplayDuplicate(j: usize, m: Message) => self.deliver(j, m, Delivery::Keep).await?,
+            ReplayResourceRetry(j: usize, m: Message, keep: bool) => {
+                self.deliver(j, m, Delivery::ResourceRetry { keep }).await?;
+            }
             DropMessage(j: usize, m: Message) => {
                 ensure!(self.job_mut(j).pending.remove(&m), "dropped unknown message");
             }
@@ -491,6 +539,7 @@ impl Trace {
                             worker: 0,
                             cancel: String::new(),
                             committed: false,
+                            resource_retries: 0,
                         },
                         accepted: false,
                         informed: String::new(),
@@ -525,6 +574,36 @@ impl Trace {
             } else {
                 0
             };
+            let resource_retries = if is_active(location.state) {
+                u32::from(
+                    PgBuildJobs
+                        .retry_context(&mut pg, location.job)
+                        .await?
+                        .context("active job is missing its retry context")?
+                        .state
+                        .resource_retries,
+                )
+            } else {
+                // The retry context only exposes active jobs. In this driver,
+                // every accepted OOM observation represents a resource requeue.
+                let history = telemetry::package_history(
+                    &mut pg,
+                    &location.target,
+                    &location.package_name,
+                    ATTEMPT_HISTORY,
+                )
+                .await?;
+                u32::try_from(
+                    history
+                        .iter()
+                        .filter(|row| {
+                            row.job.id == id
+                                && row.observations.failure_class
+                                    == Some(FailureClass::MemoryStrong)
+                        })
+                        .count(),
+                )?
+            };
             jobs.insert(
                 j,
                 JobView {
@@ -536,6 +615,7 @@ impl Trace {
                         worker,
                         cancel: cancel_name(location.cancel_mode).into(),
                         committed: location.committed_lease_id.is_some(),
+                        resource_retries,
                     },
                     accepted: job.accepted,
                     informed: cancel_name(job.informed).into(),
@@ -599,6 +679,12 @@ impl Trace {
         let worker = &mut self.workers[w - 1];
         worker.connection = None;
         let mut hello = testing::hello(WORKERS[w - 1], 1);
+        hello.pool = POOL.into();
+        hello.protocol_revision = RESOURCE_PROTOCOL;
+        // Kata meets the default VM policy and can report executor OOM kills.
+        hello.sandbox = "kata".into();
+        hello.execution_class = v1::ExecutionClass::Kata.into();
+        hello.capacity = Some(worker_capacity());
         if let Some(lease) = resume {
             hello.resume.push(v1::ResumeJob {
                 job_id: u64::try_from(lease.job.id.get())?,
@@ -612,7 +698,7 @@ impl Trace {
         ensure!(
             matches!(
                 timeout(STEP_TIMEOUT, connection.recv()).await??,
-                Some(ToWorker::Welcome(_))
+                Some(ToWorker::Welcome(welcome)) if welcome.protocol_revision == RESOURCE_PROTOCOL
             ),
             "worker {w} did not receive Welcome"
         );
@@ -626,7 +712,7 @@ impl Trace {
         self.connection(w)?
             .send(ToGateway::Ready(v1::Ready {
                 free_slots: 1,
-                free: None,
+                free: Some(worker_capacity()),
             }))
             .await?;
         let ToWorker::AssignJob(assign) = self.recv(w).await? else {
@@ -881,7 +967,7 @@ impl Trace {
         Ok(())
     }
 
-    async fn deliver(&mut self, j: usize, message: Message, keep: bool) -> Result<()> {
+    async fn deliver(&mut self, j: usize, message: Message, delivery: Delivery) -> Result<()> {
         let a = self
             .assignments
             .get(message.token.lease - 1)
@@ -891,6 +977,10 @@ impl Trace {
             "wire token mismatch"
         );
         let original_stream = self.held_by_stream(a);
+        let keep = matches!(
+            delivery,
+            Delivery::Keep | Delivery::ResourceRetry { keep: true }
+        );
         {
             let job = self.job_mut(j);
             let existed = if keep {
@@ -901,7 +991,14 @@ impl Trace {
             ensure!(existed, "delivered unknown wire message");
         }
         match message.kind {
-            MessageKind::Commit => self.commit(j, &message).await?,
+            MessageKind::Commit => {
+                self.commit(
+                    j,
+                    &message,
+                    matches!(delivery, Delivery::ResourceRetry { .. }),
+                )
+                .await?;
+            }
             MessageKind::Finish => {
                 // A stale frame from a closed stream cannot be sent using its replacement.
                 if original_stream {
@@ -963,15 +1060,23 @@ impl Trace {
         self.heartbeat(w, None, HeartbeatStep::Barrier).await
     }
 
-    async fn commit(&mut self, j: usize, message: &Message) -> Result<()> {
+    async fn commit(&mut self, j: usize, message: &Message, resource_retry: bool) -> Result<()> {
         let a = &self.assignments[message.token.lease - 1];
         let lease = a.lease;
         let w = a.token.worker;
         let location = self.locate(j).await?;
         let job = &self.jobs[&j];
-        let expected = if location.committed_lease_id == Some(lease.lease_id)
-            && self.commits.get(&message.token.lease) == Some(&message.payload)
-        {
+        let outcome = match message.payload.as_str() {
+            "succeeded" => v1::JobOutcome::Succeeded,
+            "failed" => v1::JobOutcome::Failed,
+            "badhost" => v1::JobOutcome::Badhost,
+            _ => bail!("unexpected commit outcome"),
+        };
+        let prior = self
+            .commits
+            .get(&message.token.lease)
+            .filter(|commit| commit.outcome == outcome);
+        let expected = if location.committed_lease_id == Some(lease.lease_id) && prior.is_some() {
             Some(v1::CommitResultStatus::AlreadyCommitted)
         } else if job.last_lease == message.token.lease
             && job.lease_ticks > 0
@@ -987,12 +1092,8 @@ impl Trace {
         } else {
             None
         };
-        let outcome = match message.payload.as_str() {
-            "succeeded" => v1::JobOutcome::Succeeded,
-            "failed" => v1::JobOutcome::Failed,
-            "badhost" => v1::JobOutcome::Badhost,
-            _ => bail!("unexpected commit outcome"),
-        };
+        // Repeat the exact telemetry on duplicate and delayed deliveries.
+        let oom = resource_retry || prior.is_some_and(|commit| commit.oom);
         let request = testing::rpc_request(
             v1::CommitResultRequest {
                 job_id: u64::try_from(lease.job.id.get())?,
@@ -1000,7 +1101,10 @@ impl Trace {
                 lease_id: lease.lease_id.get(),
                 outcome: outcome.into(),
                 files: Vec::new(),
-                telemetry: None,
+                telemetry: oom.then(|| v1::ResourceTelemetry {
+                    oom_kills: Some(1),
+                    ..v1::ResourceTelemetry::default()
+                }),
             },
             testing::WORKER_BEARER,
             Some(&a.capability),
@@ -1017,7 +1121,7 @@ impl Trace {
             );
             if expected == v1::CommitResultStatus::Accepted {
                 self.commits
-                    .insert(message.token.lease, message.payload.clone());
+                    .insert(message.token.lease, Commit { outcome, oom });
                 self.job_mut(j).retire();
                 if outcome == v1::JobOutcome::Badhost {
                     self.job_mut(j).badhosts[w - 1] = BADHOST_TICKS;
@@ -1197,6 +1301,15 @@ struct Barrier<'liveness>(&'liveness AtomicBool);
 impl Drop for Barrier<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Relaxed);
+    }
+}
+
+fn worker_capacity() -> v1::ResourceVector {
+    // Leave room for three successive increases in the default memory grant.
+    v1::ResourceVector {
+        cpu_millis: 4_000,
+        memory_bytes: 64 << 30,
+        disk_bytes: 128 << 30,
     }
 }
 

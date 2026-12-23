@@ -30,14 +30,12 @@ async fn shadow_and_off_send_the_same_static_assignment() {
         .expect("no profile is needed for a static quote");
     assert!(quote.jobs <= 2);
     assert!(quote.charged.memory_bytes > 0);
+}
 
-    let (assignment, record) = claim(SizingMode::Enforce, Some(1)).await;
+#[tokio::test]
+async fn shadow_records_a_tight_cpu_cap_without_applying_it() {
+    let (assignment, record) = claim(SizingMode::Shadow, Some(1)).await;
     assert!(assignment.grant.is_none());
-    assert_eq!(
-        record.mode,
-        SizingMode::Shadow,
-        "enforcement is not enabled yet"
-    );
     let quote = record
         .shadow
         .expect("a tiny cap does not prevent recording the quote");

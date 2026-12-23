@@ -5,13 +5,13 @@ use std::time::Duration;
 use obsr_db::build::{
     BuildError, ReaperEpoch,
     jobs::PgBuildJobQueue,
-    profiles, telemetry,
+    profiles, sizing_pools, telemetry,
     workers::{PgWorkers, WorkerHello, WorkerRepository},
 };
 use obsr_sizing::{MODEL_VERSION, fit_with_params};
 use tokio::time::{self, Interval, MissedTickBehavior};
 
-use crate::{Gateway, liveness::Heartbeat, matching};
+use crate::{Gateway, liveness::Heartbeat, matching, sizing};
 
 const FOLD_LIMIT: u32 = 64;
 const REFIT_LIMIT: u32 = 32;
@@ -29,6 +29,63 @@ pub(crate) async fn run(g: &Gateway, fence: &ReaperEpoch) {
         () = refit(g, fence) => {}
         () = wait_reasons(g, fence) => {}
         () = partitions(g) => {}
+        () = pool_health(g, fence) => {}
+    }
+}
+
+async fn pool_health(g: &Gateway, fence: &ReaperEpoch) {
+    let settings = &g.0.settings.sizing;
+    let enforced = settings
+        .pools
+        .keys()
+        .filter(|pool| sizing::enforcement_enabled(settings, pool))
+        .cloned()
+        .collect::<Vec<_>>();
+    let monitored = enforced
+        .iter()
+        .filter(|pool| {
+            let dimensions = sizing::dimensions(settings, pool);
+            dimensions.memory || dimensions.jobs
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    let params = &g.0.sizing.params;
+    let limits = sizing_pools::SuspensionLimits {
+        window_seconds: params.suspension_window_seconds,
+        min_oom_attempts: params.suspension_min_oom_attempts,
+        oom_percent: params.suspension_oom_percent,
+    };
+    let mut timer = interval(60);
+    loop {
+        timer.tick().await;
+        let result = async {
+            let mut tx = g.0.db.pool().begin().await?;
+            sizing_pools::reconcile(&mut tx, fence, &enforced).await?;
+            let suspended =
+                sizing_pools::suspend_unhealthy(&mut tx, fence, &monitored, limits).await?;
+            tx.commit().await?;
+            Ok(suspended)
+        }
+        .await;
+        match result {
+            Ok(suspended) => {
+                for state in suspended {
+                    tracing::error!(
+                        pool = %state.pool,
+                        first_attempts = ?state.first_attempts,
+                        oom_attempts = ?state.oom_attempts,
+                        "first-attempt OOM rate exceeded limit; sizing suspended"
+                    );
+                    metrics::counter!("obsr_dispatcher_sizing_pool_suspensions_total", "pool" => state.pool)
+                        .increment(1);
+                }
+                if let Err(error) = sizing::refresh_pools(g).await {
+                    tracing::warn!(%error, "could not refresh reconciled sizing pool state");
+                }
+            }
+            Err(BuildError::Fenced) => return,
+            Err(error) => tracing::warn!(%error, "sizing pool health check failed"),
+        }
     }
 }
 
@@ -114,7 +171,7 @@ async fn wait_reasons(g: &Gateway, fence: &ReaperEpoch) {
         loop {
             let result = queue
                 .refresh_wait_reasons(fence, after, WAIT_LIMIT, |job| {
-                    matching::wait_reason(job, &workers)
+                    matching::wait_reason(job, &workers, g)
                 })
                 .await;
             match result {

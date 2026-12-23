@@ -7,5 +7,5 @@ mod tests;
 #[cfg(kani)]
 mod verification;
 
-pub(crate) use policy::{admit, execution_class, wait_reason};
+pub(crate) use policy::{admit, execution_class, has_retry_capacity, retry_floor, wait_reason};
 pub use profile::profile;

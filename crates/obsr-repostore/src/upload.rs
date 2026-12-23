@@ -15,7 +15,7 @@ use obsr_db::build::jobs::{
 };
 use obsr_filestore::layout::RepoLayout;
 use obsr_filestore::{AppendOutcome, ObjectInfo, StoreError, Volume, VolumePath};
-use obsr_model::types::{Attempt, BuildOutcome, JobId, ResourceTelemetry};
+use obsr_model::types::{Attempt, BuildOutcome, FailureResolution, JobId, ResourceTelemetry};
 use obsr_proto::capability::{StorageAccess, VerifiedCapability};
 use obsr_proto::dataplane::{UPLOAD_CONTENT_TYPE, UPLOAD_OFFSET, validate_result_name};
 use obsr_storage_client::routes::{COMMIT_PATH, WORKER_UPLOAD_PATH};
@@ -362,9 +362,10 @@ async fn commit_locked(
     lease: JobLease,
     mut request: CommitRequest,
 ) -> Result<CommitResponse, ApiError> {
-    // Keep the sealed manifest byte-compatible with older peers. Telemetry may
-    // differ on retry, including when a seal survived a failed transaction.
+    // Keep the sealed manifest byte-compatible with older peers. Telemetry and
+    // the advisory resolution may differ when a seal survives a failed transaction.
     let telemetry = request.telemetry.take();
+    let resolution = request.resolution.take();
     let job = lease.job;
     let lock = state.attempt_lock(job.id, job.attempt);
     let _guard = lock.write().await;
@@ -438,13 +439,24 @@ async fn commit_locked(
     }
 
     let CommitRequest { outcome, files, .. } = request;
-    match settle(&state, lease, &outcome, files, telemetry).await {
+    match settle(&state, lease, &outcome, files, telemetry, resolution).await {
         Ok(status) => {
-            if outcome == BuildOutcome::BadHost {
+            // A duplicate can encounter a seal left behind after the DB committed.
+            // Use the stored state, not the new advisory decision, to clean it up.
+            let requeued = matches!(
+                (status, location.state),
+                (CommitStatus::Requeued, _)
+                    | (
+                        CommitStatus::AlreadyCommitted,
+                        BuildJobState::Scheduled | BuildJobState::Cancelled
+                    )
+            );
+            if outcome == BuildOutcome::BadHost || requeued {
                 discard_seal(volume, &sealed, &temporary).await?;
             }
             Ok(match status {
-                CommitStatus::Accepted | CommitStatus::Requeued => CommitResponse::Accepted,
+                CommitStatus::Accepted => CommitResponse::Accepted,
+                CommitStatus::Requeued => CommitResponse::Requeued,
                 CommitStatus::AlreadyCommitted => CommitResponse::AlreadyCommitted,
             })
         }
@@ -465,6 +477,7 @@ async fn settle(
     outcome: &BuildOutcome,
     files: Vec<CommitFile>,
     telemetry: Option<ResourceTelemetry>,
+    resolution: Option<FailureResolution>,
 ) -> Result<CommitStatus, BuildError> {
     let manifest = files
         .into_iter()
@@ -484,7 +497,7 @@ async fn settle(
         .collect::<Vec<_>>();
     let mut tx = state.db.pool().begin().await?;
     let status = PgBuildJobs
-        .commit_result_with_telemetry(&mut tx, lease, outcome, &manifest, telemetry, None)
+        .commit_result_with_telemetry(&mut tx, lease, outcome, &manifest, telemetry, resolution)
         .await?;
     tx.commit().await?;
     Ok(status)

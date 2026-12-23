@@ -73,17 +73,22 @@ The fixtures use Docker unless `OBSR_TEST_DATABASE_URL` (a role with
 entrypoint uses M1's actions within a bounded schedule that can be driven
 over gRPC and compares durable job state after every step.
 
-For OBSR-340, `ReplayResourceRetry` maps to a `CommitResult(FAILED)` request
-with qualifying resource evidence. Configure the MBT resource retry cap to
-3 (the production ceiling; production allows only 1 retry for weak
-evidence). Expect `Accepted` and a `scheduled` row, and compare the model's
-`resourceRetries` with `build_jobs.resource_retries`. An ordinary
-`ReplayDeliver` of `FAILED` carries no resource evidence and, for a live,
-uncancelled current attempt, commits to `finished` instead. A replay of the
-same committed result must not increment the counter again, and an expired,
-stale-attempt or superseded-lease token must not change durable state.
-The `ReplayResourceRetry` wrapper is defined but excluded from `replayStep`
-until OBSR-340 implements and enables this path.
+`ReplayResourceRetry` uses the model's `ResourceRetry` transition when a
+retry destination is available. It submits `CommitResult(FAILED)` with
+an executor-observed OOM kill from a revision-2 worker in a memory-enforced
+pool. The driver expects `Accepted` and a `scheduled` row. It checks the
+model's `resourceRetries` against the durable counter on active attempts
+and against accepted OOM history on inactive rows. The driver uses the
+production resource retry ceiling of 3 and does not exercise the separate
+weak-evidence limit or race retry. A first ordinary delivery of `FAILED`
+carries no telemetry and, for a live, uncancelled current attempt, commits
+to `finished` instead.
+
+The fixed `resourceRetryInit` regression requeues a failed result,
+replays it read-only, then claims the same job on a new lease and checks
+that the old result is fenced. It finally commits an ordinary failure on
+the new attempt to verify that a prior resource retry does not make it
+retryable.
 
 The dispatch transition drift test also runs without the `mbt` feature:
 `cargo test -p obsr-dispatcher --test transitions_drift`. `ResourceRetry`

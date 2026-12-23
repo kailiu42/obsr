@@ -86,17 +86,14 @@ pub(crate) fn record_accepted(arch: &Arch, grant: GrantRecord, sample: Option<&R
         metrics::histogram!("obsr_dispatcher_disk_grant_to_usage_ratio", &labels)
             .record(grant.actual.charged.disk_bytes as f64 / usage);
     }
-    // Both predictions were computed at the shadow grant's parallelism.
-    if grant
-        .shadow
-        .is_none_or(|shadow| shadow.jobs != grant.actual.jobs)
-    {
-        return;
-    }
     let Some(decision) = grant.decision else {
         return;
     };
     let prediction = &decision.inputs["prediction"];
+    // A shadow quote need not describe the executor's actual parallelism.
+    if prediction["jobs"].as_u64() != Some(u64::from(grant.actual.jobs)) {
+        return;
+    }
     if let (Some(predicted), Some(actual)) = (
         prediction["memory_bytes"]
             .as_f64()

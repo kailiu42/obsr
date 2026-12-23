@@ -11,12 +11,12 @@ use obsr_db::build::BuildError;
 use obsr_db::build::jobs::{BuildAssignment, BuildJobSelector, MatchCursor, PgBuildJobQueue};
 use obsr_db::build::workers::WorkerHello;
 use obsr_db::lease::Claim;
-use obsr_model::types::{Arch, JobId};
+use obsr_model::types::{Arch, JobId, ResourceGrant, ResourceVector, SizingMode};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::{Gateway, lease, matching};
+use crate::{Gateway, lease, matching, sizing};
 
 const DB_BACKOFF_BASE_MS: u64 = 1_000;
 const DB_BACKOFF_LIMIT_MS: u64 = 30_000;
@@ -46,6 +46,7 @@ struct Request {
     cursor: MatchCursor,
     idle_since: Instant,
     claim_until: Instant,
+    free: ResourceVector,
     withdrawn: CancellationToken,
     rejections: Arc<Mutex<Rejections>>,
     reply: oneshot::Sender<Answer>,
@@ -61,10 +62,34 @@ pub(crate) enum ClaimResult {
 }
 
 pub(crate) enum Scan {
-    Assigned(Claim<BuildAssignment>),
+    Assigned(Claim<BuildAssignment>, Admission),
     Empty,
     /// Rows are scheduled, but may be locked or ineligible for this worker.
     CandidatesRemain,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Admission {
+    Slot,
+    StaticFallback(ResourceVector),
+    Granted(ResourceGrant),
+}
+
+impl Admission {
+    pub(crate) fn required(self) -> Option<ResourceVector> {
+        match self {
+            Self::Slot => None,
+            Self::StaticFallback(charge) => Some(charge),
+            Self::Granted(grant) => Some(grant.charged),
+        }
+    }
+
+    pub(crate) fn grant(self) -> Option<ResourceGrant> {
+        match self {
+            Self::Granted(grant) => Some(grant),
+            Self::Slot | Self::StaticFallback(_) => None,
+        }
+    }
 }
 
 struct Answer {
@@ -173,7 +198,19 @@ async fn run_lane(
 
             let settings = &request.gateway.0.settings;
             let sizing = &request.gateway.0.sizing;
-            let mode = crate::sizing::mode(&settings.sizing, &request.profile.pool);
+            let mode = sizing.mode(
+                &settings.sizing,
+                &request.profile.pool,
+                request.profile.protocol_revision,
+            );
+            if mode == SizingMode::Enforce && !lease::has_resource_credit(request.free) {
+                let _ = request.reply.send(Answer {
+                    cursor: request.cursor,
+                    result: ClaimResult::Skipped,
+                });
+                continue;
+            }
+            let dimensions = sizing::dimensions(&settings.sizing, &request.profile.pool);
             let snapshot = sizing.snapshot(mode);
             // Pause and cutoff only prevent starting a scan. Cancelling a running
             // scan could lose a claim whose transaction has already committed.
@@ -184,27 +221,54 @@ async fn run_lane(
                 result = async {
                     #[cfg(feature = "testing")]
                     test_hooks.record_scan();
+                    let mut admission = Admission::Slot;
                     let claim = queue.claim_priced(
                         &request.selector,
                         settings.lease_duration.as_std(),
                         &request.profile.worker_id,
                         &mut request.cursor,
                         |candidates| {
-                            let rejections = request.rejections.lock().expect("rejections poisoned");
-                            let candidate = candidates.iter().find(|candidate| {
-                                !rejections.contains(candidate.id)
-                                    && matching::admit(&candidate.policy, &request.profile).is_ok()
-                            });
-                            drop(rejections);
-                            candidate.map(|candidate| (candidate.id, sizing.grant(
-                                candidate, &request.profile, mode, &snapshot,
-                            )))
+                            candidates.iter().find_map(|candidate| {
+                                if request.rejections.lock().expect("rejections poisoned")
+                                    .contains(candidate.id)
+                                    || matching::admit(&candidate.policy, &request.profile).is_err()
+                                {
+                                    return None;
+                                }
+                                let floor = candidate.resource_floor
+                                    .filter(|_| mode == SizingMode::Enforce)
+                                    .map(|floor| matching::retry_floor(&candidate.policy, floor));
+                                if floor.is_some_and(|floor| {
+                                    !matching::has_retry_capacity(&request.profile, floor)
+                                        || !lease::fits(floor, request.free)
+                                }) {
+                                    return None;
+                                }
+                                let record = sizing.grant(
+                                    candidate, &request.profile, mode, dimensions, &snapshot,
+                                );
+                                if mode == SizingMode::Enforce {
+                                    if !lease::fits(record.actual.charged, request.free)
+                                        || floor.is_some_and(|floor| {
+                                            !lease::fits(floor, record.actual.charged)
+                                        })
+                                    {
+                                        return None;
+                                    }
+                                    admission = if record.mode == SizingMode::Enforce {
+                                        Admission::Granted(record.actual)
+                                    } else {
+                                        Admission::StaticFallback(record.actual.charged)
+                                    };
+                                }
+                                Some((candidate.id, record))
+                            })
                         },
                     ).await?;
                     if let Some(claim) = claim {
                         #[cfg(feature = "testing")]
                         test_hooks.after_claim().await;
-                        return Ok(Scan::Assigned(claim));
+                        return Ok(Scan::Assigned(claim, admission));
                     }
                     // A worker-specific miss or SKIP LOCKED does not
                     // establish that the next worker will find nothing.
@@ -363,13 +427,26 @@ impl SessionClaims {
             }
             rejections.temporary.clear();
         }
+        self.reset_cursors();
+        self.wake();
+    }
+
+    pub(crate) fn restart_scan(&mut self) {
+        self.reset_cursors();
+        if let Some(in_flight) = &self.in_flight {
+            in_flight.withdrawn.cancel();
+        }
+        self.order.stop();
+        self.wake();
+    }
+
+    fn reset_cursors(&mut self) {
         for slot in &mut self.slots {
             slot.cursor = MatchCursor::default();
         }
         if let Some(in_flight) = &mut self.in_flight {
             in_flight.discard_cursor = true;
         }
-        self.wake();
     }
 
     pub(crate) fn wake(&mut self) {
@@ -439,7 +516,7 @@ impl SessionClaims {
         self.order.next()
     }
 
-    pub(crate) fn schedule(&mut self, gateway: &Gateway) {
+    pub(crate) fn schedule(&mut self, gateway: &Gateway, free: ResourceVector) {
         if self.in_flight.is_some()
             || self.retry_at().is_some()
             || Instant::now() >= self.claim_until
@@ -460,6 +537,7 @@ impl SessionClaims {
             cursor: std::mem::take(&mut slot.cursor),
             idle_since: slot.idle_since,
             claim_until: self.claim_until,
+            free,
             withdrawn: withdrawn.clone(),
             rejections: self.rejections.clone(),
             reply,
@@ -495,7 +573,7 @@ impl SessionClaims {
         if let ClaimResult::Completed(result) = &answer.result {
             slot.idle_since = Instant::now();
             match result {
-                Ok(Scan::Assigned(_)) => {
+                Ok(Scan::Assigned(..)) => {
                     self.order.stop();
                     self.wake();
                 }

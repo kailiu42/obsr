@@ -60,18 +60,20 @@ module dispatch_mbt {
     nondet m = job(j).messages.filter(m => deliverable(j, m)).oneOf()
     duplicateAt(j, m)
   }
-  // The implementation driver only replays ordinary FAILED commits today.
-  // Resource retry is modeled separately so those traces keep their meaning.
+  // Replay supplies an eligible retry destination: the reporting worker is
+  // not drained and belongs to the online snapshot, or is the outage fallback.
   action ReplayResourceRetry = {
     nondet j = JOBS.oneOf()
-    nondet m = job(j).messages.filter(m => mayResourceRetry(job(j), m)).oneOf()
+    nondet m = job(j).messages.filter(m => mayResourceRetry(job(j), m)
+      and not(worker(m.token.worker).draining)
+      and (not(state.redis) or job(j).heartbeat > 0)).oneOf()
     nondet keep = Bool.oneOf()
     resourceRetryAt(j, m, keep)
   }
 
   action replayStep = any {
     ReplayEnqueue, ReplayClaim, Start, Heartbeat, Renew, ReplayCommit, Finish,
-    ReplayCancel, ReplaySupersede, Drain, ReplayDeliver, DropMessage, ReplayDuplicate,
+    ReplayCancel, ReplaySupersede, Drain, ReplayDeliver, ReplayResourceRetry, DropMessage, ReplayDuplicate,
     ReplayReap, ReplayGiveUp, SignSettle, Import, ImportFail, WorkerCrash,
     SessionDrop, ReplayConnect, Reconnect, LeaderFailover, RedisLoss, RedisRecover,
     Tick, Idle

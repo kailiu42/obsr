@@ -9,6 +9,7 @@ pub mod auth;
 pub mod capability;
 mod clock;
 mod dispatch;
+mod healing;
 mod inputs;
 pub mod lease;
 pub mod liveness;
@@ -127,6 +128,9 @@ impl Gateway {
         }));
         wakeup::start(&gateway).await?;
         if sizing::enabled(&gateway.0.settings.sizing) {
+            if let Err(error) = sizing::refresh_pools(&gateway).await {
+                tracing::warn!(%error, "could not load initial sizing pool state");
+            }
             tokio::spawn(sizing::refresh(gateway.clone()));
         }
         Ok(gateway)

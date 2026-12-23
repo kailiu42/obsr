@@ -21,4 +21,4 @@ pub use params::{InvalidSizingParam, SizingParams};
 pub use price::{
     BindingCondition, ClusterLoad, ColdStart, Prediction, PriceInput, PricedGrant, price,
 };
-pub use retry::{RetryGrant, RetryInput, RetryState, RetryStop, retry};
+pub use retry::{RetryDimensions, RetryGrant, RetryInput, RetryStop, retry};
