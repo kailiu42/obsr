@@ -93,6 +93,7 @@ impl Job {
             outcome,
             files: BTreeMap::new(),
             drain: false,
+            telemetry: None,
         };
         if executor::note(&self.root, reason).await.is_err() {
             result.outcome = JobOutcome::Badhost;
@@ -162,6 +163,9 @@ impl Job {
                         jobid: self.id,
                         clock,
                         inputs: &inputs,
+                        grant: self.grant.as_ref(),
+                        cgroups: self.runtime.cgroups.as_ref(),
+                        slot: self.slot,
                     },
                     self.cancel.clone(),
                     sysrq,
@@ -236,7 +240,7 @@ impl Job {
                 },
                 Effect::Commit(_) => {
                     // Check cancellation at dispatch; never abort an issued commit.
-                    upload::commit(self, outcome, &manifest)
+                    upload::commit(self, outcome, &manifest, result.telemetry.as_ref())
                         .await
                         .map(|status| match status {
                             CommitResultStatus::Accepted | CommitResultStatus::AlreadyCommitted => {

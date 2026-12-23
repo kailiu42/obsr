@@ -43,9 +43,14 @@ impl Session {
     }
 
     pub(crate) async fn welcome(&self) {
+        self.welcome_revision(1).await;
+    }
+
+    pub(crate) async fn welcome_revision(&self, revision: u32) {
+        assert!(revision <= self.hello.protocol_revision);
         self.send(ToWorker::Welcome(Welcome {
             session_id: "fixture-session".into(),
-            protocol_revision: self.hello.protocol_revision,
+            protocol_revision: revision,
             heartbeat_interval: 1,
         }))
         .await;
@@ -93,6 +98,9 @@ impl Session {
                     FromWorker::JobStarted(started) if started.job_id == id => return started,
                     FromWorker::JobFinished(finished) if finished.job_id == id => {
                         panic!("job finished before it was started: {finished:?}");
+                    }
+                    FromWorker::RejectJob(rejected) if rejected.job_id == id => {
+                        panic!("job was rejected instead of starting: {rejected:?}");
                     }
                     _ => {}
                 }

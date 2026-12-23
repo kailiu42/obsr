@@ -6,17 +6,19 @@ mod process;
 mod result_metadata;
 mod results;
 mod rpmlist;
+mod telemetry;
 mod vm;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use obsr_proto::worker::v1::{CancelMode, JobOutcome};
+use obsr_proto::worker::v1::{CancelMode, JobOutcome, ResourceGrant, ResourceTelemetry};
 use tokio::fs;
 use tokio::io::AsyncReadExt;
 use tokio::sync::{mpsc, watch};
 
+use crate::cgroup::Cgroups;
 use crate::config::WorkerConfig;
 use crate::inputs;
 
@@ -32,6 +34,7 @@ pub(crate) struct BuildResult {
     pub(crate) outcome: JobOutcome,
     pub(crate) files: BTreeMap<String, PathBuf>,
     pub(crate) drain: bool,
+    pub(crate) telemetry: Option<ResourceTelemetry>,
 }
 
 impl BuildResult {
@@ -40,6 +43,7 @@ impl BuildResult {
             outcome,
             files: BTreeMap::new(),
             drain: false,
+            telemetry: None,
         }
     }
 }
@@ -49,6 +53,9 @@ pub(crate) struct BuildAttempt<'a> {
     pub(crate) jobid: u64,
     pub(crate) clock: BuildClock,
     pub(crate) inputs: &'a inputs::PreparedInputs,
+    pub(crate) grant: Option<&'a ResourceGrant>,
+    pub(crate) cgroups: Option<&'a Cgroups>,
+    pub(crate) slot: u32,
 }
 
 pub(crate) trait Executor {
@@ -80,6 +87,9 @@ impl Executor for ObsBuildExecutor {
             jobid,
             clock,
             inputs,
+            grant,
+            cgroups,
+            slot,
         } = attempt;
         let info = plan.info;
         let recipe = plan.name;
@@ -102,10 +112,11 @@ impl Executor for ObsBuildExecutor {
         }
         let args::Invocation {
             mut argv,
+            jobs,
             exposes_binary_archives,
             layout,
             config,
-        } = match args::build(cfg, root, plan, &recipe_bytes) {
+        } = match args::build(cfg, root, plan, &recipe_bytes, grant) {
             Ok(invocation) => invocation,
             Err(error) => return failed(root, &error).await,
         };
@@ -156,9 +167,50 @@ impl Executor for ObsBuildExecutor {
             None
         };
 
-        let report =
-            process::run(cfg, root, info, &argv, podman_recipe.as_ref(), stop, sysrq).await;
-        if let Err(error) = vm::detach_mounts(root).await {
+        let group = if let Some(cgroups) = cgroups {
+            let cpu = grant
+                .map(|grant| grant.cpu_limit_millis)
+                .filter(|&limit| vm_type == VmType::Podman || limit < u64::from(jobs) * 1000);
+            let memory = if vm_type == VmType::Podman {
+                grant
+                    .and_then(|g| g.charged.as_ref())
+                    .map(|r| r.memory_bytes)
+            } else {
+                None
+            };
+            match cgroups.create(slot, cpu, memory) {
+                Ok(group) => Some(group),
+                Err(error) => {
+                    note(root, &format!("could not create build cgroup: {error:#}")).await?;
+                    return Ok(BuildResult {
+                        drain: true,
+                        ..BuildResult::empty(JobOutcome::Badhost)
+                    });
+                }
+            }
+        } else {
+            None
+        };
+        let mut samples = telemetry::Samples::new(vm_type);
+        let report = process::run(
+            cfg,
+            root,
+            info,
+            process::Launch {
+                argv: &argv,
+                podman: podman_recipe.as_ref(),
+                group: group.as_ref(),
+            },
+            stop,
+            sysrq,
+            &mut samples,
+        )
+        .await;
+        // Retain Podman's namespace handles together with an unreaped root:
+        // the next worker must be able to remove the container in that namespace.
+        if !matches!(report, Ok(process::End::Unreaped))
+            && let Err(error) = vm::detach_mounts(root).await
+        {
             note(root, &format!("could not release build mounts: {error:#}")).await?;
             return Ok(BuildResult {
                 drain: true,
@@ -180,7 +232,16 @@ impl Executor for ObsBuildExecutor {
                     recipe,
                     clock,
                 };
-                results::collect(root, vm_type, layout, metadata, code, package_error).await
+                results::collect(
+                    root,
+                    vm_type,
+                    layout,
+                    metadata,
+                    code,
+                    package_error,
+                    samples,
+                )
+                .await
             }
             process::End::Stopped(outcome) => Ok(BuildResult::empty(outcome)),
             process::End::Unreaped => Ok(BuildResult {
@@ -191,7 +252,11 @@ impl Executor for ObsBuildExecutor {
     }
 }
 
-pub(crate) async fn cleanup(cfg: &WorkerConfig, slot: u32) -> Result<()> {
+pub(crate) async fn cleanup(
+    cfg: &WorkerConfig,
+    slot: u32,
+    cgroups: Option<&Cgroups>,
+) -> Result<()> {
     let root = cfg.build.root_dir.join(slot.to_string());
     let mount = vm::build_root(&root);
     if vm::directory_exists(&root).await? && vm::directory_exists(&mount).await? {
@@ -200,9 +265,13 @@ pub(crate) async fn cleanup(cfg: &WorkerConfig, slot: u32) -> Result<()> {
         } else {
             None
         };
-        process::kill_stale(cfg, &root, podman.as_ref()).await?;
+        let group = match cgroups {
+            Some(cgroups) => cgroups.job(slot)?,
+            None => None,
+        };
+        process::kill_stale(cfg, &root, podman.as_ref(), group.as_ref()).await?;
     }
-    vm::detach_mounts(&root).await
+    Ok(())
 }
 
 async fn failed(root: &Path, error: &anyhow::Error) -> Result<BuildResult> {

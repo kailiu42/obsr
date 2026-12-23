@@ -10,11 +10,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::http::Method;
 use obsr_model::xml::{self, BuildInfo};
+use obsr_proto::RESOURCE_PROTOCOL_REVISION;
 use obsr_proto::worker::v1::session_request::Message as FromWorker;
 use obsr_proto::worker::v1::session_response::Message as ToWorker;
 use obsr_proto::worker::v1::{
-    AssignJob, CancelMode, Drain, JobFinished, JobOutcome, ResumeJob, SlotState, Sysrq,
-    UpgradeRequired,
+    AssignJob, CancelMode, Drain, ExecutionClass, JobFinished, JobOutcome, Ready, RejectJob,
+    RejectReason, ResourceGrant, ResourceVector, ResumeJob, SlotState, Sysrq, UpgradeRequired,
 };
 use serde::Deserialize;
 use tokio::sync::oneshot;
@@ -60,7 +61,13 @@ async fn ready(worker: &mut Worker, slots: u32) -> Session {
         "unexpected outstanding job"
     );
     session.welcome().await;
-    assert_eq!(session.ready().await.free_slots, slots);
+    assert_eq!(
+        session.ready().await,
+        Ready {
+            free_slots: slots,
+            free: None
+        }
+    );
     session
 }
 
@@ -303,8 +310,25 @@ fn alpine_replay_log_checks_report_only_the_channel_and_length() {
 
 async fn real_obs_build(scenario: Scenario) {
     let job = 1;
-    let (mut worker, job_assignment) = scenario.launch(job, LEASE).await;
-    let mut session = ready(&mut worker, 1).await;
+    let (mut worker, mut job_assignment) = scenario.launch(job, LEASE).await;
+    let mut session = worker.connect().await;
+    assert_eq!(session.hello.execution_class(), ExecutionClass::Container);
+    session.welcome_revision(RESOURCE_PROTOCOL_REVISION).await;
+    let available = session.ready().await;
+    assert_eq!(available.free_slots, 1);
+    let free = available
+        .free
+        .expect("ready capacity from delegated Podman");
+    assert!(free.memory_bytes >= 1536 * 1024 * 1024);
+    job_assignment.grant = Some(ResourceGrant {
+        charged: Some(ResourceVector {
+            cpu_millis: 1000,
+            memory_bytes: 1536 * 1024 * 1024,
+            disk_bytes: 2048 * 1024 * 1024,
+        }),
+        jobs: 2,
+        cpu_limit_millis: 2000,
+    });
     let dispatched: BuildInfo = xml::from_str(
         str::from_utf8(&job_assignment.buildinfo).expect("replay buildinfo is UTF-8"),
     )
@@ -336,6 +360,10 @@ async fn real_obs_build(scenario: Scenario) {
     let names = scenario.expected_results();
     worker.gateway.check_publication(job, 1, |calls| {
         let commit = calls[0];
+        let usage = commit.request.telemetry.as_ref().expect("resource telemetry");
+        assert!(usage.oom_kills.is_some(), "missing Podman cgroup OOM counter");
+        assert!(usage.setup_cpu_ms.is_some(), "missing Podman CPU usage");
+        assert!(usage.disk_peak_bytes.is_some_and(|bytes| bytes > 0));
         manifest(commit, JobOutcome::Succeeded, names);
         let buildtype = match scenario {
             Scenario::Dsc | Scenario::Control => Some("dsc"),
@@ -462,6 +490,7 @@ async fn mtls_handshake_heartbeat_and_successful_publication() {
     outcome(&session.finished(job).await, JobOutcome::Succeeded, true);
     worker.gateway.check_publication(job, 1, |calls| {
         manifest(calls[0], JobOutcome::Succeeded, SPEC_SUCCESS);
+        assert_eq!(calls[0].request.telemetry, None);
         let (document, _) = replay::uploaded_xml(&worker, calls[0], "_statistics");
         let stats = observation.statistics(&document, job);
         assert!(
@@ -565,8 +594,12 @@ async fn result_metadata_is_worker_owned_and_follows_final_outcome() {
                 let (document, _) = replay::uploaded_xml(&worker, commit, "_statistics");
                 let stats = observation.statistics(&document, job);
                 assert!(
-                    stats.disk.is_none() && stats.memory.is_none() && stats.times.main.is_none(),
-                    "Podman statistics unexpectedly came from the guest"
+                    stats.disk.is_none() && stats.memory.is_none(),
+                    "Podman statistics included host disk or memory usage"
+                );
+                assert_eq!(
+                    stats.times.main.expect("Podman main build time").time.value,
+                    7
                 );
             }
         });
@@ -578,6 +611,227 @@ async fn result_metadata_is_worker_owned_and_follows_final_outcome() {
             );
         }
     }
+}
+
+fn vector(cpu_millis: u64, memory_mib: u64, disk_mib: u64) -> ResourceVector {
+    const MIB: u64 = 1024 * 1024;
+    ResourceVector {
+        cpu_millis,
+        memory_bytes: memory_mib * MIB,
+        disk_bytes: disk_mib * MIB,
+    }
+}
+
+fn sized_assignment(job: u64, lease: u64) -> AssignJob {
+    AssignJob {
+        grant: Some(ResourceGrant {
+            charged: Some(vector(400, 80, 80)),
+            jobs: 1,
+            cpu_limit_millis: 1_000,
+        }),
+        ..assign(job, lease)
+    }
+}
+
+async fn control_frame(session: &mut Session) -> FromWorker {
+    within("non-heartbeat control frame", async {
+        loop {
+            let frame = session.next().await;
+            if !matches!(frame, FromWorker::Heartbeat(_)) {
+                return frame;
+            }
+        }
+    })
+    .await
+}
+
+async fn assert_free(session: &mut Session, slots: u32, free: ResourceVector) {
+    assert_eq!(
+        control_frame(session).await,
+        FromWorker::Ready(Ready {
+            free_slots: slots,
+            free: Some(free)
+        })
+    );
+}
+
+async fn assert_rejected(session: &mut Session, job_id: u64, reason: RejectReason) {
+    assert_eq!(
+        control_frame(session).await,
+        FromWorker::RejectJob(RejectJob {
+            job_id,
+            attempt: 1,
+            lease_id: LEASE,
+            reason: reason.into(),
+        })
+    );
+}
+
+#[tokio::test]
+async fn rev2_grants_hold_capacity_through_cancellation_reconnect_and_restart() {
+    let mut worker = Worker::with_resources(2, "30s").await;
+    let mut session = worker.connect().await;
+    let capacity = vector(1_000, 120, 124);
+    let occupied = vector(600, 32, 40);
+    assert_eq!(session.hello.protocol_revision, 2);
+    assert_eq!(session.hello.capacity, Some(capacity));
+    assert_eq!(session.hello.execution_class(), ExecutionClass::Kvm);
+    assert_eq!(session.hello.capabilities, ["fixture-resource"]);
+    session.welcome_revision(2).await;
+    assert_free(&mut session, 2, capacity).await;
+
+    session
+        .send(ToWorker::AssignJob(sized_assignment(1, LEASE)))
+        .await;
+    session
+        .send(ToWorker::AssignJob(sized_assignment(2, LEASE)))
+        .await;
+    let started = session.started(1).await;
+    assert_rejected(&mut session, 2, RejectReason::InsufficientResources).await;
+    assert_free(&mut session, 1, occupied).await;
+    let build = worker.wait_build(started.slot).await;
+    session.cut().await;
+
+    let mut session = worker.connect().await;
+    assert_eq!(
+        session.hello.resume,
+        [ResumeJob {
+            job_id: 1,
+            attempt: 1,
+            lease_id: LEASE
+        }]
+    );
+    session.welcome_revision(2).await;
+    assert_free(&mut session, 1, occupied).await;
+    // The replacement lease does not re-admit the job or adjust its charge.
+    let mut resume = sized_assignment(1, RENEWED);
+    resume.grant = Some(ResourceGrant::default());
+    session.send(ToWorker::AssignJob(resume)).await;
+    worker.hold_kills();
+    session
+        .send(ToWorker::CancelJob(cancel(1, CancelMode::Kill)))
+        .await;
+    build.wait_for_kill().await;
+    session
+        .send(ToWorker::AssignJob(sized_assignment(3, LEASE)))
+        .await;
+    assert_rejected(&mut session, 3, RejectReason::InsufficientResources).await;
+    assert_free(&mut session, 1, occupied).await;
+    build.release_kill();
+    outcome(&session.finished(1).await, JobOutcome::Failed, true);
+    worker.gateway.check_publication(1, 1, |calls| {
+        assert_eq!(calls[0].request.lease_id, RENEWED);
+        assert_eq!(calls[0].request.telemetry, None);
+    });
+    assert_free(&mut session, 2, capacity).await;
+
+    session
+        .send(ToWorker::AssignJob(sized_assignment(4, LEASE)))
+        .await;
+    let started = session.started(4).await;
+    worker.wait_build(started.slot).await;
+    // Startup must be able to kill the stale fixture without its normal gate.
+    worker.allow_kills();
+    worker.restart().await;
+    let mut session = worker.connect().await;
+    assert!(session.hello.resume.is_empty());
+    session.welcome_revision(2).await;
+    assert_free(&mut session, 2, capacity).await;
+}
+
+#[tokio::test]
+async fn rev2_fields_follow_the_resumed_lease_across_revision_changes() {
+    let mut worker = Worker::with_resources(1, "30s").await;
+    let mut session = worker.connect().await;
+    let capacity = vector(1_000, 120, 124);
+    session.welcome_revision(2).await;
+    assert_free(&mut session, 1, capacity).await;
+    session
+        .send(ToWorker::AssignJob(sized_assignment(1, LEASE)))
+        .await;
+    let started = session.started(1).await;
+    let build = worker.wait_build(started.slot).await;
+    session.cut().await;
+
+    let mut session = worker.connect().await;
+    session.welcome().await;
+    assert_eq!(
+        control_frame(&mut session).await,
+        FromWorker::Ready(Ready {
+            free_slots: 0,
+            free: None,
+        })
+    );
+    session
+        .send(ToWorker::LeaseRenewed(renew(1, RENEWED)))
+        .await;
+    build.finish();
+    outcome(&session.finished(1).await, JobOutcome::Succeeded, true);
+    worker.gateway.check_publication(1, 1, |calls| {
+        assert_eq!(calls[0].request.lease_id, RENEWED);
+        assert_eq!(calls[0].request.telemetry, None);
+    });
+    assert_eq!(
+        session.ready().await,
+        Ready {
+            free_slots: 1,
+            free: None
+        }
+    );
+
+    // The invalid grant is ignored on rev1, even though Hello advertised rev2.
+    let mut failed = assign(2, LEASE);
+    failed.grant = Some(ResourceGrant::default());
+    let mut xml = String::from_utf8(failed.buildinfo).expect("fixture UTF-8");
+    xml = xml.replace("Type: spec", "Type: spec\n# fixture-result: failed");
+    failed.buildinfo = xml.into_bytes();
+    session.send(ToWorker::AssignJob(failed)).await;
+    let started = session.started(2).await;
+    let build = worker.wait_build(started.slot).await;
+    session.cut().await;
+
+    let mut session = worker.connect().await;
+    session.welcome_revision(2).await;
+    assert_free(&mut session, 0, vector(0, 96, 88)).await;
+    session
+        .send(ToWorker::LeaseRenewed(renew(2, RENEWED)))
+        .await;
+    build.finish();
+    outcome(&session.finished(2).await, JobOutcome::Failed, true);
+    worker.gateway.check_publication(2, 1, |calls| {
+        let commit = calls[0];
+        assert_eq!(commit.request.lease_id, RENEWED);
+        assert_eq!(commit.capability_generation, RENEWED);
+        assert!(
+            commit.request.telemetry.is_some(),
+            "ordinary failure lost its telemetry"
+        );
+    });
+    assert_free(&mut session, 1, capacity).await;
+    let invalid = AssignJob {
+        grant: Some(ResourceGrant::default()),
+        ..assign(3, LEASE)
+    };
+    session.send(ToWorker::AssignJob(invalid)).await;
+    assert_rejected(&mut session, 3, RejectReason::InvalidGrant).await;
+    assert_free(&mut session, 1, capacity).await;
+}
+
+#[tokio::test]
+async fn rev2_timeout_commit_omits_resource_telemetry() {
+    let mut worker = Worker::with_resources(1, "3s").await;
+    let mut session = worker.connect().await;
+    session.welcome_revision(2).await;
+    assert_free(&mut session, 1, vector(1_000, 120, 124)).await;
+    session
+        .send(ToWorker::AssignJob(sized_assignment(1, LEASE)))
+        .await;
+    let started = session.started(1).await;
+    let _build = worker.wait_build(started.slot).await;
+    outcome(&session.finished(1).await, JobOutcome::Failed, true);
+    worker
+        .gateway
+        .check_publication(1, 1, |calls| assert_eq!(calls[0].request.telemetry, None));
 }
 
 /// W4: every cancellation mode has its own publication contract.

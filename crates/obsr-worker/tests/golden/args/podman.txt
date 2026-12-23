@@ -4,6 +4,7 @@ linux32
 /jobs/0/.mount
 --vm-type
 podman
+--statistics
 --clean
 --changelog
 --baselibs-internal

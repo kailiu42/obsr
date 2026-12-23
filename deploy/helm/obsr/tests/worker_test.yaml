@@ -96,6 +96,90 @@ tests:
             name: podman
             emptyDir: {}
 
+  - it: generates CPU and memory limits without replacing requests or device limits
+    values: [../../../kind/values-worker.yaml]
+    set:
+      worker.config.build.vm_type: kvm
+      worker.config.capacity:
+        cpu_millis: 3500
+        memory: 8192
+        disk: 65536
+      worker.resources:
+        requests:
+          cpu: 1500m
+          memory: 2Gi
+        limits:
+          devices.example.net/kvm: 1
+          ephemeral-storage: 80Gi
+    template: templates/worker/daemonset.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].resources
+          value:
+            requests:
+              cpu: 1500m
+              memory: 2Gi
+            limits:
+              cpu: 3500m
+              memory: 9216Mi
+              devices.example.net/kvm: 1
+              ephemeral-storage: 80Gi
+
+  - it: allows a manual memory limit when only CPU capacity is set
+    values: [../../../kind/values-worker.yaml]
+    set:
+      worker.config.capacity.cpu_millis: 500
+      worker.resources.limits.memory: 4Gi
+    template: templates/worker/daemonset.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].resources.limits
+          value:
+            cpu: 500m
+            memory: 4Gi
+
+  - it: allows a manual CPU limit when only memory capacity is set
+    values: [../../../kind/values-worker.yaml]
+    set:
+      worker.config.capacity.memory: 3072
+      worker.resources.limits.cpu: 2
+    template: templates/worker/daemonset.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].resources.limits
+          value:
+            cpu: 2
+            memory: 4096Mi
+
+  - it: does not turn a disk-only budget into container limits
+    values: [../../../kind/values-worker.yaml]
+    set:
+      worker.config.capacity.disk: 65536
+    template: templates/worker/daemonset.yaml
+    asserts:
+      - notExists:
+          path: spec.template.spec.containers[0].resources
+
+  - it: rejects a manual CPU limit when CPU capacity already sets it
+    values: [../../../kind/values-worker.yaml]
+    set:
+      worker.config.capacity.cpu_millis: 2000
+      worker.resources.limits.cpu: 2
+    asserts:
+      - failedTemplate:
+          errorPattern: worker.config.capacity.cpu_millis conflicts with worker.resources.limits.cpu
+        template: templates/worker/daemonset.yaml
+
+  - it: rejects a manual memory limit when memory capacity already sets it
+    values: [../../../kind/values-worker.yaml]
+    set:
+      worker.config.capacity.memory: 3072
+      worker.resources.limits.memory: 4Gi
+    asserts:
+      - failedTemplate:
+          errorPattern: worker.config.capacity.memory conflicts with worker.resources.limits.memory
+        template: templates/worker/daemonset.yaml
+
   - it: can retain the cache and build roots in a pre-provisioned host directory
     values: [../../../kind/values-worker.yaml]
     set:

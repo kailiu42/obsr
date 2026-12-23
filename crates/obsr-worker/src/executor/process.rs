@@ -19,16 +19,19 @@ use tokio::signal::unix::{self, SignalKind};
 use tokio::sync::{mpsc, watch};
 use tokio::time::{self, Instant, MissedTickBehavior};
 
+use crate::cgroup::JobCgroup;
 use crate::config::WorkerConfig;
 
 use super::VmType;
 use super::args;
-use super::vm::PodmanRecipe;
+use super::telemetry::{SAMPLE_INTERVAL, Samples};
+use super::vm::{self, PodmanRecipe};
 
 const LOGFILE: &str = ".build.log";
 const LOG_POLL: Duration = Duration::from_millis(250);
 const LOG_TAIL: usize = 10_240;
 const KERNEL_LOG_TAIL: usize = 250;
+const LOG_SCAN_PER_POLL: u64 = 256 * 1024;
 
 pub(super) enum End {
     Exited {
@@ -45,12 +48,82 @@ enum Completion {
     Unreaped,
 }
 
+pub(super) struct Launch<'a> {
+    pub argv: &'a [OsString],
+    pub podman: Option<&'a PodmanRecipe>,
+    pub group: Option<&'a JobCgroup>,
+}
+
 pub(super) async fn run(
     cfg: &WorkerConfig,
     root: &Path,
     info: &BuildInfo,
-    argv: &[OsString],
-    podman: Option<&PodmanRecipe>,
+    launch: Launch<'_>,
+    stop: watch::Receiver<CancelMode>,
+    sysrq: mpsc::Receiver<String>,
+    samples: &mut Samples,
+) -> Result<End> {
+    let mut monitor = Monitor {
+        cfg,
+        root,
+        info,
+        launch,
+        samples,
+        started: Instant::now(),
+        build_root: vm::build_root(root),
+        log: LogWatch::new(root),
+    };
+    let end = run_inner(&mut monitor, stop, sysrq).await;
+    if let Some(group) = monitor.launch.group {
+        let cleanup = async {
+            // Reap backend state before cgroup.kill, including on an error
+            // path or a normal exit with descendants left in the slot.
+            let backend = if group.populated()? {
+                kill(
+                    cfg,
+                    root,
+                    monitor.launch.podman,
+                    Some(group),
+                    cfg.build.kill_grace,
+                )
+                .await
+            } else {
+                Ok(())
+            };
+            // On failed teardown leave the cgroup directory for startup to
+            // retry backend cleanup with the persisted namespace handles.
+            if backend.is_err() || matches!(end, Ok(End::Unreaped)) {
+                group.reap(cfg.build.kill_grace).await?;
+                backend
+            } else {
+                group.cleanup(cfg.build.kill_grace).await
+            }
+        };
+        if let Err(error) = cleanup.await {
+            if let Err(log_error) =
+                note(root, &format!("could not reap build cgroup: {error:#}")).await
+            {
+                tracing::warn!(%log_error, "could not write cgroup cleanup diagnostic");
+            }
+            return Ok(End::Unreaped);
+        }
+    }
+    end
+}
+
+struct Monitor<'a> {
+    cfg: &'a WorkerConfig,
+    root: &'a Path,
+    info: &'a BuildInfo,
+    launch: Launch<'a>,
+    samples: &'a mut Samples,
+    started: Instant,
+    build_root: std::path::PathBuf,
+    log: LogWatch,
+}
+
+async fn run_inner(
+    monitor: &mut Monitor<'_>,
     stop: watch::Receiver<CancelMode>,
     sysrq: mpsc::Receiver<String>,
 ) -> Result<End> {
@@ -59,12 +132,34 @@ pub(super) async fn run(
         return Ok(End::Stopped(cancelled(mode)));
     }
 
-    let (program, args) = argv.split_first().context("empty obs-build command")?;
-    let mut command = command(program, root);
+    let Monitor {
+        cfg, root, info, ..
+    } = *monitor;
+    let (program, args) = monitor
+        .launch
+        .argv
+        .split_first()
+        .context("empty obs-build command")?;
+    let mut command = if let Some(group) = monitor.launch.group {
+        let prefix = group.launcher(root)?;
+        let mut cmd = command(&prefix[0], root);
+        cmd.args(&prefix[1..]).arg(program);
+        cmd
+    } else {
+        command(program, root)
+    };
+    let podman_config = match monitor.launch.group {
+        Some(group) => group.podman_config(root)?,
+        None => None,
+    };
+    if let Some(config) = &podman_config {
+        command.env("CONTAINERS_CONF_OVERRIDE", config.path());
+    }
     command
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    monitor.started = Instant::now();
     let mut child = Group::spawn(&mut command).context("launching obs-build")?;
     let stdout = child
         .child
@@ -88,17 +183,23 @@ pub(super) async fn run(
             )
         };
         tokio::pin!(capture);
-        let monitor = supervise(cfg, root, info, podman, &mut child, stop, sysrq);
-        tokio::pin!(monitor);
-        let (completion, captured) = tokio::select! {
-            end = &mut monitor => (end?, None),
-            captured = &mut capture => (monitor.await?, Some(captured)),
+        let (completion, captured) = {
+            let supervise = supervise(monitor, &mut child, stop, sysrq);
+            tokio::pin!(supervise);
+            tokio::select! {
+                end = &mut supervise => (end?, None),
+                captured = &mut capture => (supervise.await?, Some(captured)),
+            }
         };
         match completion {
             Completion::Stopped(outcome) => return Ok(End::Stopped(outcome)),
             Completion::Unreaped => return Ok(End::Unreaped),
             Completion::Exited => {}
         }
+        monitor
+            .samples
+            .observe(monitor.launch.group, None, monitor.started.elapsed())
+            .await;
         match captured {
             Some(captured) => Some(captured),
             None => time::timeout(cfg.build.kill_grace, capture).await.ok(),
@@ -107,13 +208,20 @@ pub(super) async fn run(
 
     // Descendants can keep stdout or stderr open after the leader exits.
     // Kill the group regardless, but keep the leader's observed exit status.
-    let code = match child.kill_and_wait().await {
+    let mut code = match child.kill_and_wait().await {
         Ok(status) => status.code(),
         Err(error) => {
             note(root, &format!("could not reap obs-build: {error:#}")).await?;
             return Ok(End::Unreaped);
         }
     };
+    let setup_failed = monitor
+        .launch
+        .group
+        .is_some_and(|group| !group.launch_ready(root));
+    if setup_failed {
+        code = Some(3);
+    }
     let pipes_open = output
         .transpose()
         .context("reading obs-build diagnostics")?
@@ -130,18 +238,32 @@ pub(super) async fn run(
         log = read_log(&path)?;
     }
     let mut package_error = false;
-    if let Some((file, meta)) = log {
+    if let Some((mut file, meta)) = log {
         let limits = Limits::new(cfg, info);
         let host_error = matches!(code, Some(3 | 4));
-        if host_error {
-            package_error = package_fault(&read_tail(file, meta.len(), LOG_TAIL).await?);
+        if host_error && !setup_failed {
+            package_error = package_fault(&read_tail(&mut file, meta.len(), LOG_TAIL).await?);
         }
         if limits.size_exceeded(meta.len()) {
             truncate(root, limits.size).await?;
             if !host_error {
                 return Ok(End::Stopped(JobOutcome::Failed));
             }
+        } else {
+            monitor
+                .log
+                .observe(
+                    &mut file,
+                    &meta,
+                    monitor.samples,
+                    monitor.started,
+                    meta.len(),
+                )
+                .await;
         }
+    }
+    if setup_failed {
+        note(root, "could not enter the Podman build cgroup namespace").await?;
     }
     if pipes_open {
         note(root, "obs-build exited but left its output pipes open").await?;
@@ -153,20 +275,21 @@ pub(super) async fn run(
 }
 
 async fn supervise(
-    cfg: &WorkerConfig,
-    root: &Path,
-    info: &BuildInfo,
-    podman: Option<&PodmanRecipe>,
+    monitor: &mut Monitor<'_>,
     child: &mut Group,
     mut stop: watch::Receiver<CancelMode>,
     mut sysrq: mpsc::Receiver<String>,
 ) -> Result<Completion> {
+    let Monitor {
+        cfg, root, info, ..
+    } = *monitor;
     let limits = Limits::new(cfg, info);
     let mut poll = time::interval(LOG_POLL);
     poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut sample = time::interval(SAMPLE_INTERVAL);
+    sample.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let timeout = time::sleep(cfg.build.timeout);
     tokio::pin!(timeout);
-    let mut log = LogWatch::new(root);
     let supports_sysrq = cfg.build.vm_type.supports_sysrq();
     let mut sysrq_open = true;
     let mut sysrq_child = None;
@@ -190,7 +313,7 @@ async fn supervise(
             }
             () = &mut timeout => break StopReason::Timeout,
             _ = poll.tick() => {
-                match log.check(limits).await {
+                match monitor.log.check(limits, monitor.samples, monitor.started).await {
                     // The leader may have exited during the logfile read.
                     Ok(Some(StopReason::Kernel)) => match child.has_exited() {
                         Ok(true) => return Ok(Completion::Exited),
@@ -202,11 +325,16 @@ async fn supervise(
                     Err(error) => break StopReason::Monitor(error),
                 }
             }
+            _ = sample.tick() => {
+                monitor.samples.observe(
+                    monitor.launch.group, Some(&monitor.build_root), monitor.started.elapsed(),
+                ).await;
+            }
             key = sysrq.recv(), if sysrq_open && sysrq_child.is_none() => {
                 match key {
                     Some(_) if !supports_sysrq => tracing::debug!("isolation backend does not support sysrq"),
                     Some(key) if valid_sysrq(&key) => {
-                        let mut cmd = control(cfg, root, podman);
+                        let mut cmd = control(cfg, root, monitor.launch.podman, None);
                         cmd.args(["--sysrq", key.as_str()]);
                         match Group::spawn(&mut cmd) {
                             Ok(child) => sysrq_child = Some((child, Instant::now())),
@@ -227,7 +355,7 @@ async fn supervise(
     };
     drop(sysrq_child);
 
-    if let Err(error) = stop_build(cfg, root, podman, child).await {
+    if let Err(error) = stop_build(cfg, root, &monitor.launch, child).await {
         note(root, &format!("could not reap obs-build: {error:#}")).await?;
         return Ok(Completion::Unreaped);
     }
@@ -290,23 +418,25 @@ pub(super) async fn kill_stale(
     cfg: &WorkerConfig,
     root: &Path,
     podman: Option<&PodmanRecipe>,
+    group: Option<&JobCgroup>,
 ) -> Result<()> {
     if cfg.build.vm_type == VmType::Podman && podman.is_none() {
         // No valid persisted name means this slot never launched a container.
         return Ok(());
     }
-    kill(cfg, root, podman, cfg.build.kill_grace).await
+    kill(cfg, root, podman, group, cfg.build.kill_grace).await
 }
 
 async fn stop_build(
     cfg: &WorkerConfig,
     root: &Path,
-    podman: Option<&PodmanRecipe>,
+    launch: &Launch<'_>,
     child: &mut Group,
 ) -> Result<()> {
     let grace = cfg.build.kill_grace;
     let start = Instant::now();
-    match kill(cfg, root, podman, grace).await {
+    let backend = kill(cfg, root, launch.podman, launch.group, grace).await;
+    match &backend {
         Ok(()) => {
             let left = grace.saturating_sub(start.elapsed());
             if let Ok(Err(error)) = time::timeout(left, child.exited()).await {
@@ -319,6 +449,9 @@ async fn stop_build(
     time::timeout(grace, child.kill_and_wait())
         .await
         .context("waiting for killed obs-build")??;
+    if launch.group.is_some() && cfg.build.vm_type == VmType::Podman {
+        backend?;
+    }
     Ok(())
 }
 
@@ -326,13 +459,65 @@ async fn kill(
     cfg: &WorkerConfig,
     root: &Path,
     podman: Option<&PodmanRecipe>,
+    group: Option<&JobCgroup>,
     grace: Duration,
 ) -> Result<()> {
-    let mut cmd = control(cfg, root, podman);
+    let namespace = group.and_then(|group| group.namespace_prefix(root));
+    let mut cmd = control(cfg, root, podman, namespace.as_deref());
+    let podman_config = match group {
+        Some(group) => group.podman_config(root)?,
+        None => None,
+    };
+    if let Some(config) = &podman_config {
+        cmd.env("CONTAINERS_CONF_OVERRIDE", config.path());
+    }
     cmd.arg("--kill");
-    let mut child = Group::spawn(&mut cmd).context("launching obs-build --kill")?;
+    let backend = async {
+        let mut child = Group::spawn(&mut cmd).context("launching obs-build --kill")?;
+        let status = child.wait_bounded(grace).await?;
+        ensure!(status.success(), "obs-build --kill exited with {status}");
+        Ok(())
+    };
+    let status = backend.await;
+    if let (Some(group), Some(recipe), Some(namespace), Some(config)) =
+        (group, podman, namespace, podman_config)
+    {
+        // obs-build's Podman --kill stops the container but suppresses errors.
+        // Explicitly remove its known name so detached or interrupted Podman
+        // clients cannot leave the container registered as running.
+        if let Err(error) = status {
+            tracing::warn!(%error, "obs-build --kill failed; removing its Podman container");
+        }
+        let remove = || {
+            let mut cmd = command(&namespace[0], &cfg.build.root_dir);
+            cmd.args(&namespace[1..])
+                .args(["podman", "rm", "--force", "--ignore", "--time", "0", "--"])
+                .arg(podman_name(recipe))
+                .env("CONTAINERS_CONF_OVERRIDE", config.path());
+            cmd
+        };
+        if let Err(error) = remove_podman(remove(), grace).await {
+            tracing::warn!(%error, "Podman removal did not complete; reaping the build cgroup");
+            group.reap(grace).await?;
+            remove_podman(remove(), grace).await?;
+        }
+        Ok(())
+    } else {
+        status
+    }
+}
+
+fn podman_name(recipe: &PodmanRecipe) -> String {
+    format!("build_{}", recipe.as_str().replace(':', "-"))
+}
+
+async fn remove_podman(mut command: Command, grace: Duration) -> Result<()> {
+    let mut child = Group::spawn(&mut command).context("launching Podman container removal")?;
     let status = child.wait_bounded(grace).await?;
-    ensure!(status.success(), "obs-build --kill exited with {status}");
+    ensure!(
+        status.success(),
+        "Podman container removal exited with {status}"
+    );
     Ok(())
 }
 
@@ -350,8 +535,20 @@ fn command(program: &OsStr, cwd: &Path) -> Command {
     cmd
 }
 
-fn control(cfg: &WorkerConfig, root: &Path, podman: Option<&PodmanRecipe>) -> Command {
-    let mut cmd = command(cfg.build.obs_build.as_os_str(), &cfg.build.root_dir);
+fn control(
+    cfg: &WorkerConfig,
+    root: &Path,
+    podman: Option<&PodmanRecipe>,
+    namespace: Option<&[OsString]>,
+) -> Command {
+    let program = cfg.build.obs_build.as_os_str();
+    let mut cmd = if let Some((entry, args)) = namespace.and_then(<[OsString]>::split_first) {
+        let mut cmd = command(entry, &cfg.build.root_dir);
+        cmd.args(args).arg(program);
+        cmd
+    } else {
+        command(program, &cfg.build.root_dir)
+    };
     cmd.args(args::root_args(cfg, root));
     if let Some(recipe) = podman {
         // obs-build handles --kill before consuming positional recipe arguments.
@@ -481,6 +678,7 @@ struct LogWatch {
     path: std::path::PathBuf,
     seen: Option<(u64, u64, SystemTime)>,
     last_write: Instant,
+    scanned: Option<(u64, u64, u64)>,
 }
 
 impl LogWatch {
@@ -489,11 +687,17 @@ impl LogWatch {
             path: root.join(LOGFILE),
             seen: None,
             last_write: Instant::now(),
+            scanned: None,
         }
     }
 
-    async fn check(&mut self, limits: Limits) -> Result<Option<StopReason>> {
-        if let Some((file, meta)) = read_log(&self.path)? {
+    async fn check(
+        &mut self,
+        limits: Limits,
+        samples: &mut Samples,
+        started: Instant,
+    ) -> Result<Option<StopReason>> {
+        if let Some((mut file, meta)) = read_log(&self.path)? {
             let len = meta.len();
             if limits.size_exceeded(len) {
                 return Ok(Some(StopReason::Size));
@@ -503,16 +707,60 @@ impl LogWatch {
                 self.seen = Some(fingerprint);
                 self.last_write = Instant::now();
                 if len > KERNEL_LOG_TAIL as u64
-                    && kernel_fault(&read_tail(file, len, KERNEL_LOG_TAIL).await?)
+                    && kernel_fault(&read_tail(&mut file, len, KERNEL_LOG_TAIL).await?)
                 {
                     return Ok(Some(StopReason::Kernel));
                 }
             }
+            self.observe(&mut file, &meta, samples, started, LOG_SCAN_PER_POLL)
+                .await;
         }
         if self.last_write.elapsed() >= limits.idle {
             return Ok(Some(StopReason::Idle));
         }
         Ok(None)
+    }
+
+    async fn observe(
+        &mut self,
+        file: &mut File,
+        meta: &Metadata,
+        samples: &mut Samples,
+        started: Instant,
+        budget: u64,
+    ) {
+        let (dev, ino, len) = (meta.dev(), meta.ino(), meta.len());
+        let mut offset = match self.scanned {
+            Some((prev_dev, prev_ino, offset))
+                if (dev, ino) == (prev_dev, prev_ino) && offset <= len =>
+            {
+                offset
+            }
+            _ => 0,
+        };
+        let mut left = (len - offset).min(budget);
+        if left == 0 {
+            return;
+        }
+        let scan = async {
+            file.seek(SeekFrom::Start(offset)).await?;
+            let mut buffer = [0_u8; 8192];
+            while left > 0 {
+                let max = left.min(buffer.len() as u64) as usize;
+                let count = file.read(&mut buffer[..max]).await?;
+                if count == 0 {
+                    break;
+                }
+                samples.log(&buffer[..count], started.elapsed());
+                offset += count as u64;
+                left -= count as u64;
+            }
+            io::Result::Ok(())
+        };
+        if let Err(error) = scan.await {
+            tracing::debug!(%error, "could not scan build log for resource telemetry");
+        }
+        self.scanned = Some((dev, ino, offset));
     }
 }
 
@@ -536,7 +784,7 @@ fn read_log(path: &Path) -> Result<Option<(File, Metadata)>> {
     }
 }
 
-async fn read_tail(mut file: File, len: u64, limit: usize) -> Result<Vec<u8>> {
+async fn read_tail(file: &mut File, len: u64, limit: usize) -> Result<Vec<u8>> {
     let start = len.saturating_sub(limit as u64);
     file.seek(SeekFrom::Start(start)).await?;
     let mut tail = Vec::with_capacity((len - start) as usize);
@@ -645,9 +893,17 @@ fn strip_timestamp(line: &[u8]) -> &[u8] {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use crate::cgroup::Cgroups;
+    use crate::resources::MIB;
+
+    use super::super::result_metadata::ObsStatistics;
     use super::*;
 
     const NULL_DEREFERENCE: &str = "BUG: unable to handle kernel NULL pointer dereference at";
+    const REAL_TEST: &str = "executor::process::tests::real_delegated_podman";
+    const CASE: &str = "OBSR_TEST_PODMAN_CGROUP_CASE";
 
     #[test]
     fn distinguishes_guest_faults_from_broken_packages() {
@@ -729,15 +985,227 @@ mod tests {
             idle: Duration::from_secs(30),
         };
         let stale = format!("{NULL_DEREFERENCE}\n{}", "x".repeat(250));
+        let started = Instant::now();
+        let mut samples = Samples::new(VmType::Kvm);
         tokio::fs::write(&log.path, &stale).await?;
-        assert!(log.check(limits).await?.is_none());
+        assert!(log.check(limits, &mut samples, started).await?.is_none());
         tokio::fs::write(&log.path, format!("{stale}\n{NULL_DEREFERENCE}\n")).await?;
-        assert!(matches!(log.check(limits).await?, Some(StopReason::Kernel)));
+        assert!(matches!(
+            log.check(limits, &mut samples, started).await?,
+            Some(StopReason::Kernel)
+        ));
         Ok(())
     }
 
-    async fn run_shell(root: &Path, args: &[&str]) -> Result<End> {
-        let cfg: WorkerConfig = serde_saphyr::from_str_with_options(
+    #[tokio::test]
+    #[ignore = "requires a disposable privileged worker container with a writable private cgroup v2 and alpine:3.22 loaded in Podman's vfs store"]
+    async fn real_delegated_podman() -> Result<()> {
+        let mut args = std::env::args_os();
+        if let Some(case) = std::env::var_os(CASE) {
+            // Passed via env separately from the arguments understood by libtest.
+            let root =
+                Path::new(&std::env::var_os("OBSR_TEST_PODMAN_ROOT").context("test slot root")?)
+                    .to_owned();
+            return real_podman_case(case.as_os_str(), &root).await;
+        }
+        let exe = args.next().context("test executable")?;
+        let groups = Cgroups::setup(VmType::Podman)?;
+        let work = tempfile::tempdir()?;
+        let fixture = work.path().join("obs-build");
+        std::fs::write(
+            &fixture,
+            include_bytes!("../../tests/fixtures/podman-obs-build"),
+        )?;
+        std::fs::set_permissions(&fixture, std::fs::Permissions::from_mode(0o700))?;
+        let delegated = groups.create(1, None, None)?;
+        for case in ["builds", "leave-stale", "restart"] {
+            run_test_child(&exe, delegated.path(), work.path(), case).await?;
+        }
+        delegated.cleanup(Duration::from_secs(1)).await?;
+
+        let partial = groups.create(2, None, None)?;
+        let path = partial.path().join("tool");
+        // Expose only cpu and memory to the child, without weakening the
+        // current worker/test harness's own delegation.
+        std::fs::write(
+            partial.path().join("cgroup.subtree_control"),
+            "+cpu +memory",
+        )?;
+        run_test_child(&exe, &path, work.path(), "missing-pids").await?;
+        partial.cleanup(Duration::from_secs(1)).await
+    }
+
+    async fn run_test_child(exe: &OsStr, group: &Path, root: &Path, case: &str) -> Result<()> {
+        let status = Command::new("/bin/sh")
+            .args([
+                "-ec",
+                r#"group=$1; shift
+                   if [ -d "$group/obsr-supervisor" ]; then group="$group/obsr-supervisor"; fi
+                   printf '%s\n' "$$" > "$group/cgroup.procs"
+                   exec "$@""#,
+                "delegated-test",
+            ])
+            .arg(group)
+            .arg(exe)
+            .args(["--ignored", "--exact", REAL_TEST, "--nocapture"])
+            .env(CASE, case)
+            .env("OBSR_TEST_PODMAN_ROOT", root)
+            .status()
+            .await?;
+        ensure!(status.success(), "delegated Podman test case {case} failed");
+        Ok(())
+    }
+
+    async fn real_podman_case(case: &OsStr, work: &Path) -> Result<()> {
+        if case == "missing-pids" {
+            let error = Cgroups::setup(VmType::Podman).expect_err("pids is not delegated");
+            assert!(
+                format!("{error:#}").contains("missing pids controller"),
+                "{error:#}"
+            );
+            return Ok(());
+        }
+        let groups = Cgroups::setup(VmType::Podman)?;
+        let cfg = config(work, &work.join("obs-build"), Duration::from_secs(4))?;
+        if case == "builds" {
+            for (slot, workload) in [(3, "oom"), (4, "cpu"), (5, "cancel")] {
+                let root = work.join(slot.to_string());
+                std::fs::create_dir(&root)?;
+                let group = groups.create(slot, Some(500), Some(96 * MIB))?;
+                let recipe = PodmanRecipe::new(&root, "test")?;
+                let argv = [
+                    cfg.build.obs_build.as_os_str().to_owned(),
+                    workload.into(),
+                    recipe.as_str().into(),
+                ];
+                let (cancel, stop) = watch::channel(CancelMode::Unspecified);
+                let (_tx, sysrq) = mpsc::channel(1);
+                let mut samples = Samples::new(VmType::Podman);
+                let info = BuildInfo::default();
+                let build = run(
+                    &cfg,
+                    &root,
+                    &info,
+                    Launch {
+                        argv: &argv,
+                        podman: Some(&recipe),
+                        group: Some(&group),
+                    },
+                    stop,
+                    sysrq,
+                    &mut samples,
+                );
+                let end = if workload == "cancel" {
+                    let wait_ready = async {
+                        loop {
+                            if tokio::fs::read_to_string(root.join(LOGFILE))
+                                .await
+                                .is_ok_and(|text| text.lines().any(|line| line == "ready"))
+                            {
+                                break;
+                            }
+                            time::sleep(Duration::from_millis(25)).await;
+                        }
+                        cancel.send(CancelMode::Kill)?;
+                        Result::<()>::Ok(())
+                    };
+                    let (end, ()) = time::timeout(Duration::from_secs(15), async {
+                        tokio::try_join!(build, wait_ready)
+                    })
+                    .await??;
+                    end
+                } else {
+                    time::timeout(Duration::from_secs(15), build).await??
+                };
+                vm::detach_mounts(&root).await?;
+                assert!(
+                    groups.job(slot)?.is_none(),
+                    "cgroup remains after {workload}"
+                );
+                assert_container_removed(&recipe).await?;
+                if workload == "cancel" {
+                    assert!(matches!(end, End::Stopped(JobOutcome::Failed)));
+                    continue;
+                }
+                let log = std::fs::read_to_string(root.join(LOGFILE)).unwrap_or_default();
+                assert!(
+                    matches!(end, End::Exited { code: Some(0), .. }),
+                    "{workload}: {log}"
+                );
+                let telemetry = samples.finish(&ObsStatistics::default());
+                if workload == "oom" {
+                    assert!(
+                        telemetry.oom_kills.is_some_and(|count| count >= 1),
+                        "{telemetry:?}"
+                    );
+                } else {
+                    // Two runnable tasks for three seconds, at half a CPU, plus
+                    // startup overhead. An unenforced container exceeds this.
+                    assert!(
+                        telemetry
+                            .setup_cpu_ms
+                            .is_some_and(|ms| (1000..2600).contains(&ms)),
+                        "{telemetry:?}"
+                    );
+                }
+            }
+        } else if case == "leave-stale" {
+            let root = work.join("19");
+            std::fs::create_dir(&root)?;
+            let group = groups.create(19, Some(500), Some(96 * MIB))?;
+            let recipe = PodmanRecipe::new(&root, "test")?;
+            let prefix = group.launcher(&root)?;
+            let config = group
+                .podman_config(&root)?
+                .context("missing Podman config")?;
+            let status = command(&prefix[0], &root)
+                .args(&prefix[1..])
+                .arg(&cfg.build.obs_build)
+                .args(["stale", recipe.as_str()])
+                .env("CONTAINERS_CONF_OVERRIDE", config.path())
+                .status()
+                .await?;
+            ensure!(
+                status.success() && group.populated()?,
+                "stale container did not start"
+            );
+        } else if case == "restart" {
+            let root = work.join("19");
+            let recipe = PodmanRecipe::new(&root, "test")?;
+            let group = groups.job(19)?.context("stale cgroup missing on restart")?;
+            assert!(group.populated()?);
+            kill_stale(&cfg, &root, Some(&recipe), Some(&group)).await?;
+            vm::detach_mounts(&root).await?;
+            groups.cleanup(19, cfg.build.kill_grace).await?;
+            assert!(groups.job(19)?.is_none());
+            assert_container_removed(&recipe).await?;
+        } else {
+            anyhow::bail!("unexpected test case {case:?}");
+        }
+        Ok(())
+    }
+
+    async fn assert_container_removed(recipe: &PodmanRecipe) -> Result<()> {
+        let status = Command::new("podman")
+            .args([
+                "--storage-driver=vfs",
+                "container",
+                "exists",
+                &podman_name(recipe),
+            ])
+            .status()
+            .await?;
+        assert_eq!(
+            status.code(),
+            Some(1),
+            "container remains: {}",
+            recipe.as_str()
+        );
+        Ok(())
+    }
+
+    fn config(root: &Path, obs_build: &Path, grace: Duration) -> Result<WorkerConfig> {
+        let mut cfg: WorkerConfig = serde_saphyr::from_str_with_options(
             r#"
 worker: {pool: test}
 gateway: {url: 'https://gateway.example'}
@@ -748,6 +1216,14 @@ cache: {dir: /unused}
 "#,
             serde_saphyr::options! { strict_booleans: true, },
         )?;
+        cfg.build.obs_build = obs_build.to_owned();
+        cfg.build.root_dir = root.to_owned();
+        cfg.build.kill_grace = grace;
+        Ok(cfg)
+    }
+
+    async fn run_shell(root: &Path, args: &[&str]) -> Result<End> {
+        let cfg = config(root, Path::new("/bin/true"), Duration::from_millis(50))?;
         let argv = ["/bin/sh", "-c"]
             .into_iter()
             .chain(args.iter().copied())
@@ -755,9 +1231,22 @@ cache: {dir: /unused}
             .collect::<Vec<_>>();
         let (_stop, stop) = watch::channel(CancelMode::Unspecified);
         let (_sysrq, sysrq) = mpsc::channel(1);
+        let mut samples = Samples::new(cfg.build.vm_type);
         time::timeout(
             Duration::from_secs(2),
-            run(&cfg, root, &BuildInfo::default(), &argv, None, stop, sysrq),
+            run(
+                &cfg,
+                root,
+                &BuildInfo::default(),
+                Launch {
+                    argv: &argv,
+                    podman: None,
+                    group: None,
+                },
+                stop,
+                sysrq,
+                &mut samples,
+            ),
         )
         .await?
     }

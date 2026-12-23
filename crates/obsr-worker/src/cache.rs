@@ -136,6 +136,13 @@ impl BinaryCache {
         })
     }
 
+    /// Bytes that can still be added to the indexed cache after startup trim.
+    pub(crate) async fn remaining_growth(&self) -> u64 {
+        let bytes = self.index.lock().await.bytes;
+        self.limit
+            .saturating_sub(u64::try_from(bytes).unwrap_or(u64::MAX))
+    }
+
     /// Uses an entry only after verifying its SHA-256, or fetches it through the data plane.
     ///
     /// The destination must be a fresh path in the caller's private staging directory.

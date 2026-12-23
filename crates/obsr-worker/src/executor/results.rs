@@ -21,7 +21,12 @@ use rustix::fs::{
 use rustix::io::Errno;
 
 use super::{BuildResult, VmType};
-use super::{process, result_metadata::Metadata, vm};
+use super::{
+    process,
+    result_metadata::{Metadata, ObsStatistics},
+    telemetry::Samples,
+    vm,
+};
 
 const RESULT_DIR: &str = ".build.packages";
 const GENERATED: &CStr = c"_generated_buildreqs";
@@ -49,6 +54,7 @@ pub(super) async fn collect(
     metadata: Metadata<'_>,
     code: Option<i32>,
     package_error: bool,
+    samples: Samples,
 ) -> Result<BuildResult> {
     let info = metadata.info;
     let counter_sync = info.reason.as_deref() == Some("rebuild counter sync");
@@ -57,7 +63,7 @@ pub(super) async fn collect(
         result.outcome = JobOutcome::Succeeded;
     }
     if matches!(code, Some(3 | 4)) {
-        return Ok(result);
+        return Ok(attach_telemetry(root, vm, result, samples, &ObsStatistics::default()).await);
     }
     let expected = info
         .genbuildreqs
@@ -65,46 +71,60 @@ pub(super) async fn collect(
         .and_then(|md5| u128::from_str_radix(md5.as_str(), 16).ok());
     let mount = vm::build_root(root);
     let collected = tokio::task::spawn_blocking(move || {
-        collect_files(
-            &mount,
-            layout,
-            expected,
-            counter_sync,
-            matches!(vm, VmType::Kvm),
-            result,
-        )
+        collect_files(&mount, layout, expected, counter_sync, vm, result)
     })
     .await?;
     let verified = async {
         let Collected {
             mut result,
             source_links,
-            vm_stats,
+            mut stats,
         } = collected?;
         if result.outcome == JobOutcome::Succeeded && layout.is_debian() {
             debian::verify(&result.files, &source_links).await?;
         }
-        metadata
-            .write(root, &mut result, vm_stats.as_deref())
-            .await?;
-        Ok::<_, anyhow::Error>(result)
+        metadata.write(root, &mut result, &mut stats).await?;
+        Ok::<_, anyhow::Error>((result, stats))
     }
     .await;
-    match verified {
-        Ok(result) => Ok(result),
+    let (result, stats) = match verified {
+        Ok(collected) => collected,
         Err(error) => {
             process::note(root, &format!("invalid build results: {error:#}")).await?;
             // Invalid layout and output are job errors. A failed disk operation
             // rather than an invalid file is a host error.
             let host = error.downcast_ref::<std::io::Error>().is_some()
                 || error.downcast_ref::<Errno>().is_some();
-            Ok(BuildResult::empty(if host {
-                JobOutcome::Badhost
-            } else {
-                JobOutcome::Failed
-            }))
+            (
+                BuildResult::empty(if host {
+                    JobOutcome::Badhost
+                } else {
+                    JobOutcome::Failed
+                }),
+                ObsStatistics::default(),
+            )
         }
+    };
+    Ok(attach_telemetry(root, vm, result, samples, &stats).await)
+}
+
+async fn attach_telemetry(
+    root: &Path,
+    vm: VmType,
+    mut result: BuildResult,
+    mut samples: Samples,
+    stats: &ObsStatistics,
+) -> BuildResult {
+    if matches!(
+        result.outcome,
+        JobOutcome::Succeeded | JobOutcome::Unchanged | JobOutcome::Failed
+    ) {
+        if vm == VmType::Podman {
+            samples.finish_disk(&vm::build_root(root)).await;
+        }
+        result.telemetry = Some(samples.finish(stats));
     }
+    result
 }
 
 fn exit_result(code: Option<i32>, package_error: bool) -> BuildResult {
@@ -182,7 +202,7 @@ impl Layout {
 struct Collected {
     result: BuildResult,
     source_links: BTreeSet<String>,
-    vm_stats: Option<String>,
+    stats: ObsStatistics,
 }
 
 fn collect_files(
@@ -190,7 +210,7 @@ fn collect_files(
     layout: Layout,
     expected: Option<u128>,
     counter_sync: bool,
-    read_vm_statistics: bool,
+    vm: VmType,
     mut result: BuildResult,
 ) -> Result<Collected> {
     let Some(dir) = result_dir(mount)? else {
@@ -201,7 +221,7 @@ fn collect_files(
         return Ok(Collected {
             result,
             source_links: BTreeSet::new(),
-            vm_stats: None,
+            stats: ObsStatistics::default(),
         });
     };
     // obs-build's APK recipe does not generate an unchanged marker.
@@ -258,22 +278,22 @@ fn collect_files(
         }
         _ => {}
     }
-    let vm_stats = if read_vm_statistics
-        && matches!(
-            result.outcome,
-            JobOutcome::Succeeded | JobOutcome::Unchanged
-        )
-        && let Some(other) = &other
-    {
-        read_statistics(other)?
-    } else {
-        None
+    let stats = match (&other, result.outcome) {
+        (Some(other), JobOutcome::Succeeded | JobOutcome::Unchanged) => read_statistics(other)?,
+        // Timings can still be useful on failed container builds, but a missing
+        // or unusable optional file must not change an already failed outcome.
+        (Some(other), JobOutcome::Failed) if vm == VmType::Podman => {
+            read_statistics(other).ok().flatten()
+        }
+        _ => None,
     };
     result.files = staged.files;
     Ok(Collected {
         result,
         source_links: staged.source_links,
-        vm_stats,
+        stats: stats.map_or_else(ObsStatistics::default, |text| {
+            ObsStatistics::parse(&text, vm)
+        }),
     })
 }
 
@@ -693,6 +713,7 @@ mod tests {
             test_metadata(&BuildInfo::default()),
             Some(0),
             false,
+            Samples::new(VmType::Podman),
         )
         .await
     }
@@ -721,6 +742,7 @@ mod tests {
             test_metadata(&BuildInfo::default()),
             Some(2),
             false,
+            Samples::new(VmType::Podman),
         )
         .await?;
         assert_eq!(result.outcome, JobOutcome::Unchanged);
@@ -744,7 +766,12 @@ mod tests {
             if unsafe_link {
                 symlink(slot.path().join("untrusted-target"), topdir.join(stats))?;
             } else {
-                write_result(&topdir, stats, b"TIME_main_build: 321")?;
+                write_result(
+                    &topdir,
+                    stats,
+                    b"TIME_main_build: 321\nTIME_cpusteal: 1\nTIME_total: 999\n\
+                      MAX_mb_used_memory: 41\nMAX_mb_used_on_disk: 42\nIO_sectors_read: 9\n",
+                )?;
             }
             let result = collect_success(slot.path(), Layout::Rpm).await?;
             if unsafe_link {
@@ -753,7 +780,11 @@ mod tests {
             } else {
                 assert_eq!(result.outcome, JobOutcome::Succeeded);
                 assert!(fs::read_to_string(&result.files["_buildenv"])?.contains("<buildinfo"));
-                assert!(!fs::read_to_string(&result.files["_statistics"])?.contains("<main>"));
+                let published = fs::read_to_string(&result.files["_statistics"])?;
+                assert!(published.contains("<main>\n      <time unit=\"s\">321</time>"));
+                for rejected in ["<memory>", "<disk>", "<cpusteal>", ">999<"] {
+                    assert!(!published.contains(rejected), "reported {rejected}");
+                }
             }
         }
         Ok(())
@@ -780,6 +811,7 @@ mod tests {
                 test_metadata(&BuildInfo::default()),
                 Some(0),
                 false,
+                Samples::new(VmType::Kvm),
             )
             .await?;
             assert_eq!(result.outcome, JobOutcome::Succeeded);
@@ -996,6 +1028,7 @@ mod tests {
                     test_metadata(&BuildInfo::default()),
                     Some(0),
                     false,
+                    Samples::new(vm),
                 )
                 .await?;
                 if attack == "none" {
@@ -1147,7 +1180,7 @@ mod tests {
             fs::write(dir.join("same.rpm"), arch)?;
         }
         let result = exit_result(Some(0), false);
-        let error = collect_files(&mount, Layout::Rpm, None, false, false, result)
+        let error = collect_files(&mount, Layout::Rpm, None, false, VmType::Podman, result)
             .expect_err("duplicate result basenames must not overwrite each other");
         assert!(
             error
@@ -1181,7 +1214,7 @@ mod tests {
                 Layout::Rpm,
                 expected,
                 false,
-                false,
+                VmType::Podman,
                 exit_result(Some(0), false),
             );
             assert_eq!(
@@ -1253,6 +1286,7 @@ mod tests {
                 test_metadata(&info),
                 code,
                 false,
+                Samples::new(VmType::Podman),
             )
             .await?;
             assert_eq!(result.outcome, expected, "{code:?} {reason:?}");

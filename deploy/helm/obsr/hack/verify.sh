@@ -134,6 +134,8 @@ expect_schema_error /api/session/key 'api.session.key=bad/key'
 expect_schema_error_args /dispatcher/capability/existingSecret --set dispatcher.enabled=true
 expect_schema_error /dispatcher/tls/existingSecret dispatcher.tls.clientCaKey=clients.pem
 expect_schema_error_args /routing/routes/worker/backend/port --set routing.routes.worker.backend.port=8080
+expect_schema_error /worker/config/capacity/cpu_millis worker.config.capacity.cpu_millis=500m
+expect_schema_error_args /worker/config/capacity/memory --set worker.config.capacity.memory=0
 
 expect_schema_error /redis redis.uriKey=uri
 expect_schema_error /redis/url 'redis.url=https://cache.example.test'
@@ -417,6 +419,11 @@ for version in 1.34.0 1.37.0; do
   render_case "$version" "$render_dir" dev-build "${dev_storage_values[@]}" \
     --values "$chart_dir/../../kind/values-build.yaml"
   render_case "$version" "$render_dir" dev-worker --values "$chart_dir/../../kind/values-worker.yaml"
+  render_case "$version" "$render_dir" dev-worker-capacity \
+    --values "$chart_dir/../../kind/values-worker.yaml" \
+    --set worker.config.build.vm_type=kvm \
+    --set-json 'worker.config.capacity={"cpu_millis":3500,"memory":8192,"disk":65536}' \
+    --set-json 'worker.resources.limits={"devices.example.net/kvm":1}'
   validate_signer_policy_selector "$render_dir/dev.yaml" "$signer_policy"
   cp "$signer_policy" "$render_dir/"
 

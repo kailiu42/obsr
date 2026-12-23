@@ -1,0 +1,46 @@
+#!/bin/sh
+set -eu
+
+podman() {
+    command podman --storage-driver=vfs "$@"
+}
+
+for arg do
+    if [ "$arg" = --kill ]; then
+        name="build_$(printf '%s' "$RECIPEFILE" | tr : -)"
+        podman stop -t 1 "$name" || true
+        exit 0
+    fi
+done
+name="build_$(printf '%s' "$2" | tr : -)"
+
+case "$1" in
+    oom)
+        podman run --runtime=runc --rm --name "$name" docker.io/library/alpine:3.22 /bin/sh -ec '
+            if awk '"'"'BEGIN { for (i=0; i<100000; ++i) a[i]=sprintf("%04096d",i) }'"'"'; then
+                exit 1
+            else
+                test "$?" -eq 137
+            fi'
+        ;;
+    cpu)
+        podman run --runtime=runc --rm --name "$name" docker.io/library/alpine:3.22 /bin/sh -ec '
+            while :; do :; done &
+            first=$!
+            while :; do :; done &
+            second=$!
+            sleep 3
+            kill "$first" "$second"'
+        ;;
+    cancel)
+        podman run --runtime=runc --stop-timeout=1 --rm --name "$name" docker.io/library/alpine:3.22 /bin/sh -ec '
+            echo ready
+            exec sleep 90' > .build.log 2>&1
+        ;;
+    stale)
+        podman run --runtime=runc --stop-timeout=1 --detach --name "$name" docker.io/library/alpine:3.22 sleep 90
+        ;;
+    *)
+        exit 3
+        ;;
+esac

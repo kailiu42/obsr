@@ -1,6 +1,25 @@
 {{- if .Values.worker.enabled }}
 {{- $worker := .Values.worker }}
 {{- $ctx := dict "root" . "component" "worker" "configData" (include "obsr.workerConfig" .) }}
+{{- $capacity := $worker.config.capacity | default dict }}
+{{- $resources := $worker.resources | default dict }}
+{{- if or (hasKey $capacity "cpu_millis") (hasKey $capacity "memory") }}
+  {{- $resources = deepCopy $resources }}
+  {{- $limits := $resources.limits | default dict }}
+  {{- if hasKey $capacity "cpu_millis" }}
+    {{- if hasKey $limits "cpu" }}
+      {{- fail "worker.config.capacity.cpu_millis conflicts with worker.resources.limits.cpu" }}
+    {{- end }}
+    {{- $_ := set $limits "cpu" (printf "%dm" (int64 $capacity.cpu_millis)) }}
+  {{- end }}
+  {{- if hasKey $capacity "memory" }}
+    {{- if hasKey $limits "memory" }}
+      {{- fail "worker.config.capacity.memory conflicts with worker.resources.limits.memory" }}
+    {{- end }}
+    {{- $_ := set $limits "memory" (printf "%dMi" (add $capacity.memory 1024)) }}
+  {{- end }}
+  {{- $_ := set $resources "limits" $limits }}
+{{- end }}
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -52,7 +71,7 @@ spec:
           ports:
             {{- include "obsr.adminContainerPort" $ctx | nindent 12 }}
           {{- include "obsr.adminProbes" $ctx | nindent 10 }}
-          {{- with $worker.resources }}
+          {{- with $resources }}
           resources:
             {{- toYaml . | nindent 12 }}
           {{- end }}

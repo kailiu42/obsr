@@ -13,7 +13,7 @@ use obsr_model::xml::{self, BuildInfo, buildinfo::BuildDependency};
 use obsr_proto::worker::v1::JobOutcome;
 use serde::Serialize;
 
-use super::BuildResult;
+use super::{BuildResult, VmType};
 
 const BUILDENV: &str = "_buildenv";
 const STATISTICS: &str = "_statistics";
@@ -73,7 +73,7 @@ impl Metadata<'_> {
         self,
         root: &Path,
         result: &mut BuildResult,
-        vm_stats: Option<&str>,
+        stats: &mut ObsStatistics,
     ) -> Result<()> {
         let succeeded = match result.outcome {
             JobOutcome::Succeeded => true,
@@ -81,7 +81,7 @@ impl Metadata<'_> {
             _ => return Ok(()),
         };
         let times = self.clock.finish().context("reading worker build times")?;
-        let statistics = self.statistics_xml(times, vm_stats)?;
+        let statistics = self.statistics_xml(times, stats)?;
         let buildenv = succeeded.then(|| self.buildenv_xml()).transpose()?;
 
         let dir = root.join(".result-metadata");
@@ -126,19 +126,13 @@ impl Metadata<'_> {
         .context("serializing worker build environment")
     }
 
-    fn statistics_xml(&self, times: BuildTimes, vm_stats: Option<&str>) -> Result<String> {
+    fn statistics_xml(&self, times: BuildTimes, stats: &mut ObsStatistics) -> Result<String> {
         let info = self.info;
-        let VmStatistics {
-            disk_size,
-            memory_size,
-            requests,
-            sectors,
-            times: phases,
-        } = VmStatistics::parse(vm_stats.unwrap_or_default(), times.elapsed);
+        stats.times.total = Phase::seconds(times.elapsed);
         let usage = DiskUsage {
-            size: disk_size.map(Measurement::megabytes),
-            io_requests: requests.and_then(|sum| u64::try_from(sum).ok()),
-            io_sectors: sectors.and_then(|sum| u64::try_from(sum).ok()),
+            size: stats.disk_size.map(Measurement::megabytes),
+            io_requests: stats.requests.and_then(|sum| u64::try_from(sum).ok()),
+            io_sectors: stats.sectors.and_then(|sum| u64::try_from(sum).ok()),
         };
         let disk =
             (usage.size.is_some() || usage.io_requests.is_some() || usage.io_sectors.is_some())
@@ -146,12 +140,12 @@ impl Metadata<'_> {
 
         xml::to_string(&BuildStatistics {
             disk,
-            memory: memory_size.map(|size| Resource {
+            memory: stats.memory_size.map(|size| Resource {
                 usage: MemoryUsage {
                     size: Measurement::megabytes(size),
                 },
             }),
-            times: phases,
+            times: &stats.times,
             info: ResultInfo {
                 workerid: self.workerid,
                 hostarch: self.hostarch,
@@ -231,7 +225,7 @@ struct BuildStatistics<'a> {
     disk: Option<Resource<DiskUsage>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     memory: Option<Resource<MemoryUsage>>,
-    times: PhaseTimes,
+    times: &'a PhaseTimes,
     info: ResultInfo<'a>,
 }
 
@@ -276,7 +270,7 @@ struct MemoryUsage {
     size: Measurement,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 struct Measurement {
     #[serde(rename = "@unit")]
     unit: &'static str,
@@ -290,9 +284,15 @@ impl Measurement {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 struct Phase {
     time: Measurement,
+}
+
+impl Default for Phase {
+    fn default() -> Self {
+        Self::seconds(0)
+    }
 }
 
 impl Phase {
@@ -303,7 +303,7 @@ impl Phase {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Default, Serialize)]
 struct PhaseTimes {
     total: Phase,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -324,35 +324,28 @@ struct PhaseTimes {
     cpusteal: Option<Phase>,
 }
 
-struct VmStatistics {
-    disk_size: Option<u64>,
-    memory_size: Option<u64>,
+#[derive(Debug, Default)]
+pub(super) struct ObsStatistics {
+    pub(super) disk_size: Option<u64>,
+    pub(super) memory_size: Option<u64>,
     // Sum read and write entries without wrapping before checking the output range.
     requests: Option<u128>,
     sectors: Option<u128>,
     times: PhaseTimes,
 }
 
-impl VmStatistics {
-    fn parse(text: &str, elapsed: u64) -> Self {
-        let mut stats = Self {
-            disk_size: None,
-            memory_size: None,
-            requests: None,
-            sectors: None,
-            times: PhaseTimes {
-                total: Phase::seconds(elapsed),
-                preinstall: None,
-                install: None,
-                main: None,
-                postchecks: None,
-                rpmlint: None,
-                buildcmp: None,
-                deltarpms: None,
-                cpusteal: None,
-            },
-        };
+impl ObsStatistics {
+    pub(super) fn main_seconds(&self) -> Option<u64> {
+        self.times.main.as_ref().map(|main| main.time.value)
+    }
+
+    pub(super) fn parse(text: &str, vm: VmType) -> Self {
+        let mut stats = Self::default();
         for (key, value) in text.lines().filter_map(|line| line.split_once(": ")) {
+            // The Podman build tool observes host memory and disk, not container usage.
+            if vm == VmType::Podman && (!key.starts_with("TIME_") || key == "TIME_cpusteal") {
+                continue;
+            }
             let value = value.trim_ascii();
             if !value.as_bytes().iter().all(u8::is_ascii_digit) {
                 continue;
@@ -461,7 +454,7 @@ mod tests {
                     end: 1_700_000_004,
                     elapsed: 9,
                 },
-                Some(
+                &mut ObsStatistics::parse(
                     "MAX_mb_used_on_disk: 1005\nMAX_mb_used_memory: 288\n\
                      IO_requests_read: 12\nIO_requests_write: 3\n\
                      IO_sectors_read: 18446744073709551615\nIO_sectors_write: 1\n\
@@ -470,6 +463,7 @@ mod tests {
                      TIME_deltarpms: 18446744073709551616\nTIME_cpusteal: 1\n\
                      TIME_total: 999\nTIME_download: 999\nworkerid: 999\njobid: 999\n\
                      endtime: 999\nMAX_mb_used_memory: <spoofed/>\n",
+                    VmType::Kvm,
                 ),
             )
             .unwrap();

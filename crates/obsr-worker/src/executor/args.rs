@@ -9,9 +9,10 @@ use anyhow::{Context, Result, bail, ensure};
 use obsr_buildrecipe::prjconf::{self, BuildConfig, FlagValue};
 use obsr_buildrecipe::recipe::RecipeType;
 use obsr_model::{types::FileName, xml::BuildInfo};
+use obsr_proto::worker::v1::ResourceGrant;
 
 use super::{VmType, results, rpmlist, vm};
-use crate::{config::WorkerConfig, hostinfo};
+use crate::{config::WorkerConfig, hostinfo, resources::MIB};
 
 /// Rejects unsupported jobs before resolving or downloading their inputs.
 pub(crate) fn validate<'a>(cfg: &WorkerConfig, info: &'a BuildInfo) -> Result<BuildPlan<'a>> {
@@ -216,6 +217,7 @@ fn push_vm_root_args(args: &mut Vec<OsString>, vm: VmType, root: &Path) {
 #[derive(Debug)]
 pub(super) struct Invocation<'a> {
     pub(super) argv: Vec<OsString>,
+    pub(super) jobs: u32,
     pub(super) exposes_binary_archives: bool,
     pub(super) layout: results::Layout,
     pub(super) config: Cow<'a, [u8]>,
@@ -227,6 +229,7 @@ pub(super) fn build<'a>(
     root: &Path,
     plan: &BuildPlan<'a>,
     recipe: &[u8],
+    grant: Option<&ResourceGrant>,
 ) -> Result<Invocation<'a>> {
     render(
         &Settings {
@@ -239,6 +242,7 @@ pub(super) fn build<'a>(
             disk: cfg.build.vm.disk,
             swap: cfg.build.vm.swap,
             filesystem: &cfg.build.vm.filesystem,
+            grant,
         },
         root,
         plan,
@@ -256,6 +260,7 @@ struct Settings<'a> {
     disk: u32,
     swap: u32,
     filesystem: &'a str,
+    grant: Option<&'a ResourceGrant>,
 }
 
 struct CommandInfo<'a> {
@@ -335,11 +340,18 @@ fn render<'a>(
     }
     args.push(settings.obs_build.into());
     push_vm_root_args(&mut args, settings.vm_type, root);
+    args.push("--statistics".into());
     if settings.vm_type == VmType::Kvm {
-        args.extend(["--statistics".into(), "--vm-watchdog".into()]);
-        push_nonzero(&mut args, "--memory", settings.memory);
-        push_nonzero(&mut args, "--vmdisk-rootsize", settings.disk);
-        push_nonzero(&mut args, "--vmdisk-swapsize", settings.swap);
+        args.push("--vm-watchdog".into());
+        let (memory, disk) = if let Some(grant) = settings.grant {
+            let charged = grant.charged.as_ref().context("missing resource charge")?;
+            (charged.memory_bytes / MIB, charged.disk_bytes / MIB)
+        } else {
+            (u64::from(settings.memory), u64::from(settings.disk))
+        };
+        push_nonzero(&mut args, "--memory", memory);
+        push_nonzero(&mut args, "--vmdisk-rootsize", disk);
+        push_nonzero(&mut args, "--vmdisk-swapsize", u64::from(settings.swap));
         let filesystem =
             enabled(b"vmfstype").map_or(settings.filesystem.as_bytes(), FlagValue::as_bytes);
         if !filesystem.is_empty() {
@@ -381,9 +393,12 @@ fn render<'a>(
                 .ok()
         })
         .filter(|max| *max != 0);
-    let jobs = max_jobs.map_or(settings.jobs, |max| settings.jobs.min(max));
-    push_nonzero(&mut args, "--jobs", jobs);
-    push_nonzero(&mut args, "--threads", settings.threads);
+    let jobs = settings.grant.map_or(settings.jobs, |grant| grant.jobs);
+    let jobs = max_jobs.map_or(jobs, |max| jobs.min(max));
+    push_nonzero(&mut args, "--jobs", u64::from(jobs));
+    if settings.grant.is_none() {
+        push_nonzero(&mut args, "--threads", u64::from(settings.threads));
+    }
     push_option(
         &mut args,
         "--reason",
@@ -423,6 +438,7 @@ fn render<'a>(
     );
     Ok(Invocation {
         argv: args,
+        jobs,
         config,
         layout: results::Layout::for_recipe(kind, engine),
         exposes_binary_archives: features.needs_binaries
@@ -497,7 +513,7 @@ fn push_option(args: &mut Vec<OsString>, key: &'static str, value: impl Into<OsS
     args.push(value.into());
 }
 
-fn push_nonzero(args: &mut Vec<OsString>, key: &'static str, value: u32) {
+fn push_nonzero(args: &mut Vec<OsString>, key: &'static str, value: u64) {
     if value != 0 {
         push_option(args, key, value.to_string());
     }
@@ -552,6 +568,51 @@ mod tests {
             disk: 10240,
             swap: 1024,
             filesystem: "xfs",
+            grant: None,
+        }
+    }
+
+    #[test]
+    fn golden_granted_argv() {
+        use obsr_proto::worker::v1::ResourceVector;
+
+        let grant = ResourceGrant {
+            charged: Some(ResourceVector {
+                memory_bytes: 3072 * MIB + 7,
+                disk_bytes: 4096 * MIB + MIB - 1,
+                cpu_millis: 1500,
+            }),
+            jobs: 3,
+            cpu_limit_millis: 1500,
+        };
+        let mut info = job();
+        for (vm_type, golden, jobs) in [
+            (
+                VmType::Kvm,
+                include_str!("../../tests/golden/args/kvm-grant.txt"),
+                2,
+            ),
+            (
+                VmType::Podman,
+                include_str!("../../tests/golden/args/podman-grant.txt"),
+                3,
+            ),
+        ] {
+            if vm_type == VmType::Podman {
+                info.config = Some("BuildFlags: setvcs nodisturl\n".into());
+            }
+            let settings = Settings {
+                grant: Some(&grant),
+                ..settings(vm_type)
+            };
+            let invocation = invocation(&settings, Path::new("/jobs/0"), &info, b"@OBS_PACKAGE@")
+                .expect("render granted command");
+            assert_eq!(invocation.jobs, jobs, "{vm_type:?}");
+            assert_eq!(
+                invocation.argv,
+                golden.lines().map(OsString::from).collect::<Vec<_>>(),
+                "{vm_type:?}"
+            );
         }
     }
 

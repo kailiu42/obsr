@@ -4,8 +4,10 @@ use crate::{
     inputs,
     slot::{Failure, Job},
 };
+use obsr_proto::RESOURCE_PROTOCOL_REVISION;
 use obsr_proto::worker::v1::{
-    BeginUploadRequest, CommitResultRequest, CommitResultStatus, JobOutcome, ResultFile,
+    BeginUploadRequest, CancelMode, CommitResultRequest, CommitResultStatus, JobOutcome,
+    ResourceTelemetry, ResultFile,
 };
 use obsr_storage_client::worker::{DataPlaneError, UploadTarget};
 use std::{
@@ -101,20 +103,28 @@ pub(crate) async fn commit(
     job: &Job,
     outcome: JobOutcome,
     files: &[ResultFile],
+    telemetry: Option<&ResourceTelemetry>,
 ) -> Result<CommitResultStatus, Failure> {
     let response = job
         .rpc(
-            |lease_id| {
-                if !crate::slot::allowed(*job.cancel.borrow(), outcome) {
+            |connection| {
+                let cancel = *job.cancel.borrow();
+                if !crate::slot::allowed(cancel, outcome) {
                     return Err(Failure::Fenced);
                 }
                 Ok(CommitResultRequest {
                     job_id: job.id,
                     attempt: job.attempt,
-                    lease_id,
+                    lease_id: connection.id,
                     outcome: outcome.into(),
                     files: files.to_vec(),
-                    telemetry: None,
+                    telemetry: if connection.revision >= RESOURCE_PROTOCOL_REVISION
+                        && cancel == CancelMode::Unspecified
+                    {
+                        telemetry.cloned()
+                    } else {
+                        None
+                    },
                 })
             },
             |mut client, req| async move { client.commit_result(req).await },

@@ -4,7 +4,14 @@ worker:
   slots: 1
   jobs: 2
   threads: 1
+  capabilities: []
   shutdown_grace: 5m
+
+# Optional build budget. Omit any dimension to infer it at startup.
+# capacity:
+#   cpu_millis: 4000
+#   memory: 8192  # MiB, including per-build KVM overhead
+#   disk: 65536   # MiB
 
 gateway:
   url: https://worker.example.net
@@ -28,6 +35,8 @@ build:
   root_dir: /var/lib/obsr-worker/roots
   # Supported backends: kvm for production, podman for development and end-to-end testing.
   vm_type: kvm
+  vm:
+    overhead: 512  # MiB reserved per KVM build for QEMU
 
 cache:
   dir: /var/cache/obsr-worker

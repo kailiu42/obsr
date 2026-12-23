@@ -11,6 +11,7 @@ use std::io::Write as _;
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
+use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -41,6 +42,7 @@ const DEADLINE: Duration = Duration::from_secs(10);
 pub(crate) struct Worker {
     child: Child,
     root: TempDir,
+    replay_group: Option<PathBuf>,
     pub(crate) gateway: GatewayServer,
     pub(crate) storage: StoreServer,
     idp: Idp,
@@ -48,6 +50,7 @@ pub(crate) struct Worker {
 
 enum BuildRunner {
     Fixture,
+    Resources { timeout: &'static str },
     ObsBuild,
 }
 
@@ -58,6 +61,10 @@ impl Worker {
 
     pub(crate) async fn with_sandbox(slots: u32, token_ttl: u64, sandbox: &str) -> Self {
         Self::launch(slots, token_ttl, sandbox, BuildRunner::Fixture, None).await
+    }
+
+    pub(crate) async fn with_resources(slots: u32, timeout: &'static str) -> Self {
+        Self::launch(slots, 120, "kvm", BuildRunner::Resources { timeout }, None).await
     }
 
     async fn launch(
@@ -79,14 +86,33 @@ impl Worker {
         let config = root.path().join("worker.yaml");
         let (build, build_timeout, idle_timeout) = match runner {
             BuildRunner::ObsBuild => (PathBuf::from("/usr/bin/build"), "20m", "5m"),
-            BuildRunner::Fixture => {
+            BuildRunner::Fixture | BuildRunner::Resources { .. } => {
                 let build = root.path().join("fake-obs-build");
                 fs::create_dir(root.path().join("control")).expect("create build controls");
                 fs::write(&build, FIXTURE).expect("write fake build executable");
                 fs::set_permissions(&build, fs::Permissions::from_mode(0o700))
                     .expect("make fixture executable");
-                (build, "30s", "25s")
+                let timeout = match runner {
+                    BuildRunner::Resources { timeout } => timeout,
+                    _ => "30s",
+                };
+                (build, timeout, "25s")
             }
+        };
+        let (capacity, capabilities, vm, cache_size) = match runner {
+            BuildRunner::Resources { .. } => (
+                "capacity: {cpu_millis: 1000, memory: 128, disk: 128}",
+                "  capabilities: [fixture-resource]",
+                "  vm: {memory: 16, disk: 32, swap: 2, overhead: 8}",
+                "  size: 1048576",
+            ),
+            BuildRunner::ObsBuild => (
+                "capacity: {cpu_millis: 1000, memory: 2048, disk: 2048}",
+                "",
+                "",
+                "  size: 1073741824",
+            ),
+            BuildRunner::Fixture => ("", "", "", ""),
         };
         let roots = root.path().join("roots");
         let cache = root.path().join("cache");
@@ -100,12 +126,14 @@ impl Worker {
             &config,
             format!(
                 r#"
+{capacity}
 worker:
   id: integration-worker
   pool: integration
   hostarch: x86_64
   slots: {slots}
   shutdown_grace: 3s
+{capabilities}
 gateway:
   url: "{gateway_url}"
   ca_file: "{ca}"
@@ -129,8 +157,10 @@ build:
   timeout: {build_timeout}
   logidlelimit: {idle_timeout}
   kill_grace: 3s
+{vm}
 cache:
   dir: "{cache}"
+{cache_size}
 telemetry:
   listen: "127.0.0.1:0"
 "#,
@@ -147,11 +177,39 @@ telemetry:
             ),
         )
         .expect("write worker settings");
-        let stdout = File::create(root.path().join("worker.log")).expect("capture worker output");
-        let stderr = File::create(root.path().join("worker.err")).expect("capture worker errors");
-        let child = Command::new(env!("CARGO_BIN_EXE_obsr-worker"))
+        let replay_group =
+            matches!(runner, BuildRunner::ObsBuild).then(|| replay_group(root.path()));
+        let child = Self::spawn(root.path(), replay_group.as_deref());
+        Self {
+            child,
+            root,
+            replay_group,
+            gateway,
+            storage,
+            idp,
+        }
+    }
+
+    fn spawn(root: &Path, replay_group: Option<&Path>) -> Child {
+        let stdout = File::create(root.join("worker.log")).expect("capture worker output");
+        let stderr = File::create(root.join("worker.err")).expect("capture worker errors");
+        let mut command = if let Some(group) = replay_group {
+            let mut shell = Command::new("/bin/sh");
+            shell
+                .args([
+                    "-ec",
+                    "printf '%s\\n' \"$$\" > \"$1/cgroup.procs\"; shift; exec \"$@\"",
+                    "replay-worker",
+                ])
+                .arg(group)
+                .arg(env!("CARGO_BIN_EXE_obsr-worker"));
+            shell
+        } else {
+            Command::new(env!("CARGO_BIN_EXE_obsr-worker"))
+        };
+        command
             .args(["run", "--config"])
-            .arg(&config)
+            .arg(root.join("worker.yaml"))
             .env("OBSR_TEST_OUTSIDE_ENV", "not-for-builds")
             .env("TOKIO_WORKER_THREADS", "2")
             .env("RUST_LOG", "info")
@@ -161,14 +219,12 @@ telemetry:
             .stderr(stderr)
             .kill_on_drop(true)
             .spawn()
-            .expect("launch obsr-worker");
-        Self {
-            child,
-            root,
-            gateway,
-            storage,
-            idp,
-        }
+            .expect("launch obsr-worker")
+    }
+
+    pub(crate) async fn restart(&mut self) {
+        self.child.kill().await.expect("kill old worker");
+        self.child = Self::spawn(self.root.path(), self.replay_group.as_deref());
     }
 
     pub(crate) async fn connect(&mut self) -> Session {
@@ -212,6 +268,11 @@ telemetry:
 
     pub(crate) fn hold_kills(&self) {
         fs::write(self.root.path().join("control/hold-kills"), []).expect("hold fake build kills");
+    }
+
+    pub(crate) fn allow_kills(&self) {
+        fs::remove_file(self.root.path().join("control/hold-kills"))
+            .expect("allow fake build kills");
     }
 
     pub(crate) fn cache_file(&self) -> PathBuf {
@@ -349,6 +410,34 @@ pub(crate) fn renew(job_id: u64, lease_id: u64) -> LeaseRenewed {
         lease_expires_at: unix_after(90),
         capability_token: capability(job_id, lease_id),
     }
+}
+
+fn replay_group(root: &Path) -> PathBuf {
+    static DELEGATION: OnceLock<()> = OnceLock::new();
+    let delegated = Path::new("/sys/fs/cgroup");
+    DELEGATION.get_or_init(|| {
+        // Never enable controllers at the host hierarchy root.
+        assert_eq!(
+            std::process::id(),
+            1,
+            "run the real replay binary as container PID 1"
+        );
+        assert!(
+            delegated.join("cgroup.type").is_file(),
+            "real replays require a private cgroup namespace"
+        );
+        let harness = delegated.join("replay-harness");
+        fs::create_dir(&harness).expect("create replay harness cgroup");
+        fs::write(harness.join("cgroup.procs"), "1").expect("move harness into its own cgroup");
+        fs::write(
+            delegated.join("cgroup.subtree_control"),
+            "+cpu +memory +pids",
+        )
+        .expect("enable controllers in the private container cgroup");
+    });
+    let slot = delegated.join(root.file_name().expect("temporary replay directory name"));
+    fs::create_dir(&slot).expect("delegate a cgroup to the replay worker");
+    slot
 }
 
 pub(crate) fn cancel(job_id: u64, mode: CancelMode) -> CancelJob {

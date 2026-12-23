@@ -74,6 +74,7 @@ trap 'exit 1' TERM
 trap 'rm -f "$pidfile"' EXIT
 printf '%s\n' "$$" >"$pidfile"
 printf '%s\n' 'fixture build has started and is awaiting release' >>"$log"
+printf '%s\n' '----- building fixture recipe' >>"$log"
 slot="${root%/*}"
 slot="${slot##*/}"
 : >"$control/running.$slot.$$"

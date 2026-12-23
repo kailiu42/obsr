@@ -9,7 +9,7 @@
 # SHA256 bytes filename package flags relative-url
 81d8cfa06cbcc431487cb57da3a5a1d8d0221ecebbb2c3062b0137d105b6fd9f 80759 abuild-3.15.0-r1.apk abuild - main/x86_64/abuild-3.15.0-r1.apk
 5e726ae4d90386e88271ccd2f9caf21d6d3972d4e1306b32ab8fe5bd6206aec8 4496 abuild-sudo-3.15.0-r1.apk abuild-sudo - main/x86_64/abuild-sudo-3.15.0-r1.apk
-83c35935dcc0d592f65bc4626cec243b2c5f1a0a3d3e1361f10c4bb221a941f1 14379 acl-libs-2.3.2-r1.apk acl-libs - main/x86_64/acl-libs-2.3.2-r1.apk
+83c35935dcc0d592f65bc4626cec243b2c5f1a0a3d3e1361f10c4bb221a941f1 14379 acl-libs-2.3.2-r1.apk acl-libs vminstall main/x86_64/acl-libs-2.3.2-r1.apk
 610c9c4627c27d2ee8def1847f0c29bbbb770ab264ff8bb0f875ccfba53cc33c 8237 alpine-baselayout-3.7.0-r0.apk alpine-baselayout preinstall main/x86_64/alpine-baselayout-3.7.0-r0.apk
 49a9c9b4ff386c3022a52c999f3becdce680ae3b1ee716b041c499d75e07c68c 10788 alpine-baselayout-data-3.7.0-r0.apk alpine-baselayout-data preinstall main/x86_64/alpine-baselayout-data-3.7.0-r0.apk
 b68cd0a6e8dd9f0ba7f59ca4759052faf632a3225c90f663a664f37818c4e54f 34570 apk-tools-2.14.14-r0.apk apk-tools preinstall main/x86_64/apk-tools-2.14.14-r0.apk
@@ -34,7 +34,7 @@ ecd11e4446097ff62b49e6ab8f552b438a304634a8f8e2db713fcbbe62f04c61 885961 isl26-0.
 7fde81421482507163410715a7ef7d7df6a091870edab855c24e8f6fc84e3e2d 48760 jansson-2.14.1-r0.apk jansson - main/x86_64/jansson-2.14.1-r0.apk
 75bde930be8afbf39a70ca48ccdf36a081e2bbf2d347903df5e0d53ad7039854 89534 libapk2-2.14.14-r0.apk libapk2 preinstall main/x86_64/libapk2-2.14.14-r0.apk
 e9a884f8a63f614b722dd5191ede154a6b6b81d99457af610bc6f544a6d2d7bc 10198 libatomic-14.2.0-r6.apk libatomic - main/x86_64/libatomic-14.2.0-r6.apk
-1e2331a0e828bd5c61dd45b321ae2b88b9eceae5732100fd95270fe9981bff21 7987 libattr-2.5.2-r2.apk libattr - main/x86_64/libattr-2.5.2-r2.apk
+1e2331a0e828bd5c61dd45b321ae2b88b9eceae5732100fd95270fe9981bff21 7987 libattr-2.5.2-r2.apk libattr vminstall main/x86_64/libattr-2.5.2-r2.apk
 0c98810f9332bf1bb1b0acc64eaac4b101036689bffba9ea621416b4b3c190cd 32847 libbz2-1.0.8-r6.apk libbz2 - main/x86_64/libbz2-1.0.8-r6.apk
 b4327814dcbf4e74348e2be1cafa629b86a430e3e3b1447e1c6995c2f739ad4b 4338 libcap-getcap-2.78-r0.apk libcap-getcap - main/x86_64/libcap-getcap-2.78-r0.apk
 9850759bbb16f1ff6d1a49dc99947ef1401e1c10e5ca24f8380e69ba19f077c9 21674 libcap2-2.78-r0.apk libcap2 - main/x86_64/libcap2-2.78-r0.apk
@@ -62,9 +62,9 @@ bb6e25b2a8f34852a90ebd066e99e21722486add8272eb3d625783baec9f0654 9712465 perl-5.
 520fa586c689144928191bee13e2c85ff4e170ad87d1471ec48e3e97611673d8 120574 readline-8.2.13-r1.apk readline preinstall main/x86_64/readline-8.2.13-r1.apk
 8763270cf55b2a38dae0cea774e8dcab547b710fa59e03054924d61a5eba609e 32500 scanelf-1.3.8-r1.apk scanelf - main/x86_64/scanelf-1.3.8-r1.apk
 002438a3fbc5598d6fd25208678b6ac127ed058c8d5564da0a017e0067dad607 71731 sed-4.9-r2.apk sed preinstall main/x86_64/sed-4.9-r2.apk
-b00cb52d7c9c1309b2c2a11b654162ebabd728cf61898326aeffb39f2a27240a 78874 skalibs-libs-2.14.4.0-r0.apk skalibs-libs - main/x86_64/skalibs-libs-2.14.4.0-r0.apk
+b00cb52d7c9c1309b2c2a11b654162ebabd728cf61898326aeffb39f2a27240a 78874 skalibs-libs-2.14.4.0-r0.apk skalibs-libs vminstall main/x86_64/skalibs-libs-2.14.4.0-r0.apk
 3d24ab37673b49eb45f3be3c69966150d36edc0d3973ab293be32aaf4cfe716d 4690 ssl_client-1.37.0-r24.apk ssl_client - main/x86_64/ssl_client-1.37.0-r24.apk
 ec5ec961e7f584397f29cbf5621e390a2431216e4f260a4773f9f037b3057073 211859 tar-1.35-r3.apk tar - main/x86_64/tar-1.35-r3.apk
-3d1b9714c720828355c2b231fa188791f2b3e5dc26999681765d5adbbf951989 5239 utmps-libs-0.1.3.1-r0.apk utmps-libs - main/x86_64/utmps-libs-0.1.3.1-r0.apk
+3d1b9714c720828355c2b231fa188791f2b3e5dc26999681765d5adbbf951989 5239 utmps-libs-0.1.3.1-r0.apk utmps-libs vminstall main/x86_64/utmps-libs-0.1.3.1-r0.apk
 a271d6491037f7037010ac98b40f7d2b81c733f425b20294ee771b6ed7571038 56274 zlib-1.4-r0.apk zlib preinstall main/x86_64/zlib-1.4-r0.apk
 104620bbdad7095d3849b79c6b3acdff656c4699b83a6fba79adbe26e1cc65b6 347800 zstd-libs-1.6.0-r1.apk zstd-libs - main/x86_64/zstd-libs-1.6.0-r1.apk

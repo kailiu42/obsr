@@ -284,6 +284,12 @@ worker:
   # OBSR worker YAML settings, independent of global.config. The chart
   # supplies node identity, mounted credential paths, and the admin listener.
   config:
+    # Optional dimensions. Explicit CPU/memory values generate container limits;
+    # the generated memory limit also reserves 1 GiB for the worker.
+    # capacity:
+    #   cpu_millis: 4000
+    #   memory: 8192  # MiB
+    #   disk: 65536   # MiB
     worker:
       pool: default
     gateway:
