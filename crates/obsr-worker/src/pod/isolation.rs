@@ -129,13 +129,8 @@ pub(super) async fn verify(net: u64, mount: u64, preflight: bool) -> Result<()> 
         loopback_only(&fs::read_to_string("/proc/net/dev")?),
         "the private build network has unexpected interfaces"
     );
-    let routes = fs::read_to_string("/proc/net/route")?;
     ensure!(
-        routes
-            .lines()
-            .next()
-            .is_some_and(|header| header.starts_with("Iface"))
-            && routes.lines().skip(1).all(|line| line.trim().is_empty()),
+        no_ipv4_routes(&fs::read_to_string("/proc/net/route")?),
         "the private build network has unexpected routes"
     );
     for path in [
@@ -197,6 +192,14 @@ fn loopback_only(text: &str) -> bool {
         line.split_once(':')
             .is_some_and(|(name, _)| name.trim() == "lo")
     }) && interfaces.all(|line| line.trim().is_empty())
+}
+
+fn no_ipv4_routes(text: &str) -> bool {
+    let mut rows = text.lines();
+    // The kernel emits no header until the namespace has a main routing table.
+    rows.next().is_none_or(|header| {
+        header.starts_with("Iface\t") && rows.all(|line| line.trim().is_empty())
+    })
 }
 
 async fn positive_preflight() -> Result<()> {
@@ -279,6 +282,15 @@ mod tests {
         assert!(loopback_only(&format!("{empty} lo: 0 0\n")));
         assert!(!loopback_only(empty));
         assert!(!loopback_only(&format!("{empty} lo: 0 0\n eth0: 0 0\n")));
+    }
+
+    #[test]
+    fn a_fresh_routing_table_can_be_empty_without_a_header() {
+        assert!(no_ipv4_routes(""));
+        assert!(no_ipv4_routes("Iface\tDestination\tGateway\n"));
+        assert!(!no_ipv4_routes(
+            "Iface\tDestination\tGateway\neth0\t00000000\t0100000A\n"
+        ));
     }
 
     #[test]
