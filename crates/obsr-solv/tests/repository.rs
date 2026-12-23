@@ -1,7 +1,10 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
+use std::io::Write as _;
 use std::path::Path;
 
+use flate2::Compression;
+use flate2::write::GzEncoder;
 use obsr_solv::expander::{ExpandProblem, ExpandRequest, Expander};
 use obsr_solv::{BinRef, BinaryInfo, DistType, Pool, PrpNotReady, RepoOrder, SolvError};
 
@@ -540,6 +543,112 @@ fn apk_v2_ingestion_rejects_bad_control_and_keeps_repository_on_failed_update() 
             pool.pkg(original_id).expect("retained binary").build_id(),
             Some("original")
         );
+    }
+}
+
+fn apk_header_fixture(name: &str, requirements: &[&str]) -> Vec<u8> {
+    let mut pkginfo = format!("pkgname = {name}\npkgver = 1-r0\narch = noarch\n");
+    for requirement in requirements {
+        writeln!(pkginfo, "depend = {requirement}").expect("format APK requirement");
+    }
+
+    let mut header = [0_u8; 512];
+    header[..8].copy_from_slice(b".PKGINFO");
+    header[100..108].copy_from_slice(b"0000644\0");
+    header[124..136].copy_from_slice(format!("{:011o}\0", pkginfo.len()).as_bytes());
+    header[148..156].fill(b' ');
+    header[156] = b'0';
+    header[257..265].copy_from_slice(b"ustar\x0000");
+    let checksum: u32 = header.iter().map(|&byte| u32::from(byte)).sum();
+    header[148..156].copy_from_slice(format!("{checksum:06o}\0 ").as_bytes());
+
+    // Header ingestion skips the first gzip member and reads only the control member.
+    let signatures = GzEncoder::new(Vec::new(), Compression::fast());
+    let bytes = signatures.finish().expect("finish empty signature member");
+    let mut control = GzEncoder::new(bytes, Compression::fast());
+    control.write_all(&header).expect("write APK tar header");
+    control
+        .write_all(pkginfo.as_bytes())
+        .expect("write .PKGINFO");
+    let padding = (512 - pkginfo.len() % 512) % 512;
+    control
+        .write_all(&[0; 512][..padding])
+        .expect("pad tar entry");
+    control.finish().expect("finish APK control member")
+}
+
+#[test]
+fn apk_requirement_order_follows_bssolv_update_history() {
+    let fixtures = FixtureDirectory::new();
+    let dir = &fixtures.0;
+    let [consumer, alpha, zeta] = [
+        (
+            "consumer",
+            "consumer-1-r0.apk",
+            &["zeta=1-r0", "alpha=1-r0", "zeta=1-r0"][..],
+        ),
+        ("alpha", "alpha-1-r0.apk", &[]),
+        ("zeta", "zeta-1-r0.apk", &[]),
+    ]
+    .map(|(name, filename, requirements)| {
+        let path = Path::new(filename);
+        std::fs::write(dir.join(path), apk_header_fixture(name, requirements))
+            .expect("write APK header fixture");
+        BinRef { path, id: name }
+    });
+
+    let mut initial = Pool::new();
+    initial.set_disttype(DistType::Apk);
+    let repo = initial.repo_from_bins("apk", dir, &[]).expect("empty repo");
+    let empty = initial.solv_bytes(repo).expect("empty APK cache");
+    let config = Default::default();
+
+    for (history, bins, snapshot_sizes, expected) in [
+        (
+            "consumer first, one update",
+            [consumer, alpha, zeta],
+            &[3][..],
+            ["consumer", "zeta", "alpha"],
+        ),
+        (
+            "consumer first, three updates",
+            [consumer, alpha, zeta],
+            &[1, 2, 3],
+            ["consumer", "alpha", "zeta"],
+        ),
+        (
+            "alpha first, one update",
+            [alpha, consumer, zeta],
+            &[3],
+            ["consumer", "alpha", "zeta"],
+        ),
+    ] {
+        // Each update gets a fresh pool, just like reopening a persisted :full cache.
+        let mut cache = None;
+        for &size in snapshot_sizes {
+            let mut pool = Pool::new();
+            pool.set_disttype(DistType::Apk);
+            let repo = pool
+                .repo_from_solv("apk", cache.as_deref().unwrap_or(&empty))
+                .expect("load APK cache");
+            pool.update_from_bins(repo, dir, &bins[..size])
+                .expect("update APK cache");
+            cache = Some(pool.solv_bytes(repo).expect("persist APK cache"));
+        }
+
+        let mut reader = Pool::new();
+        reader.set_disttype(DistType::Apk);
+        reader
+            .repo_from_solv("apk", &cache.expect("updated APK cache"))
+            .expect("load final APK cache");
+        reader
+            .create_whatprovides(RepoOrder::Ordered)
+            .expect("index APK providers");
+        let expander = Expander::new(&mut reader, &config);
+        let result = expander
+            .expand(&mut reader, &ExpandRequest::from_args(["consumer"]))
+            .expect("expand APK requirements");
+        assert_eq!(result.packages, expected, "{history}");
     }
 }
 
