@@ -12,10 +12,18 @@ use obsr_dispatcher::reaper;
 use obsr_dispatcher::testing::{WORKER_BEARER, hello, rpc_request};
 use obsr_model::types::{BuildOutcome, FailureClass, TelemetryLogFeatures};
 use obsr_proto::worker::v1::{
-    CommitResultRequest, CommitResultStatus, ExecutionClass, JobOutcome, LogSignal,
+    CommitResultRequest, CommitResultStatus, ExecutionClass, Hello, JobOutcome, LogSignal,
     ResourceTelemetry,
 };
 use tokio::time::{sleep, timeout};
+
+fn kata_worker(id: &str) -> Hello {
+    let mut worker = hello(id, 1);
+    worker.protocol_revision = 2;
+    worker.execution_class = ExecutionClass::Kata.into();
+    worker.sandbox = "kata".into();
+    worker
+}
 
 #[tokio::test]
 async fn malformed_values_do_not_block_commit_or_replace_accepted_evidence() -> anyhow::Result<()> {
@@ -23,10 +31,10 @@ async fn malformed_values_do_not_block_commit_or_replace_accepted_evidence() -> 
     let redis = TestRedis::start().await;
     let replica = fixture.replica(Some(redis.redis().clone())).await;
     let id = fixture.jobs.enqueue_priced("telemetry", 1).await?;
-    let mut hello = hello("telemetry-worker", 1);
-    hello.protocol_revision = 2;
-    hello.execution_class = ExecutionClass::Kvm.into();
-    let (mut worker, welcome) = replica.connect(WORKER_BEARER, hello).await;
+    // Pod eviction is strong evidence; KVM can only report guest log signals.
+    let (mut worker, welcome) = replica
+        .connect(WORKER_BEARER, kata_worker("telemetry-worker"))
+        .await;
     assert_eq!(welcome.protocol_revision, 2);
     let job = assign(&mut worker).await;
 
@@ -151,7 +159,7 @@ async fn oversized_worker_memory_does_not_block_profile_batch() -> anyhow::Resul
 
     let fixture = Fixture::start().await;
     let replica = fixture.replica(None).await;
-    let mut oversized = hello("oversized-memory-worker", 1);
+    let mut oversized = kata_worker("oversized-memory-worker");
     oversized
         .hardware
         .as_mut()
@@ -171,7 +179,7 @@ async fn oversized_worker_memory_does_not_block_profile_batch() -> anyhow::Resul
         ),
         (
             VALID_PACKAGE,
-            hello("valid-memory-worker", 1),
+            kata_worker("valid-memory-worker"),
             JobOutcome::Succeeded,
             ResourceTelemetry {
                 main_wall_ms: Some(1_000),
