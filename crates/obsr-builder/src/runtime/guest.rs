@@ -10,7 +10,7 @@ use std::{
     path::Path,
     process::{Child, Command, Stdio},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -23,7 +23,7 @@ use obsr_proto::builder::v1::IsolationClass;
 use rustix::{
     fs::{
         CWD, FileType, Mode, OFlags, fcntl_getfl, fcntl_setfl, major, makedev, minor, mknodat,
-        open, statvfs,
+        open, statvfs, syncfs,
     },
     io::{FdFlags, fcntl_getfd},
     mount::{
@@ -31,20 +31,25 @@ use rustix::{
         mount_remount, unmount,
     },
     net::sockopt::{Timeout, set_socket_timeout},
-    process::{geteuid, getuid},
+    process::{geteuid, getuid, setsid},
     system::{RebootCommand, reboot},
 };
 
-use super::{Outputs, StartContext, isolation, run_session};
+use super::{
+    Outputs, StartContext, isolation, read_local_start, run_session, terminal, terminal_deadline,
+    terminal_exit,
+};
 use crate::{
     core::{Budget, TrustedProfile},
     driver::read_frame,
-    kvm::{GuestConnection, guest_connect, guest_disk},
+    kvm::{GuestConnection, boot_local_mode, guest_connect, guest_disk},
+    local::{LocalMode, LocalStart},
 };
 
 const ROOT: &str = "/buildroot";
 const BUILD_CGROUP: &str = "/sys/fs/cgroup/build";
 const TOOL_HELPER: &str = "--obsr-build-tool";
+pub(super) const PTY_HELPER: &str = "--obsr-build-pty";
 const TOOL_READY: u8 = 1;
 const BOOT_IO_TIMEOUT: Duration = Duration::from_secs(10);
 const PRIVATE_FS: MountFlags = MountFlags::NOSUID
@@ -89,16 +94,28 @@ pub(super) enum ToolLauncher {
 
 impl ToolLauncher {
     pub(super) fn wrap(&self, command: &Command) -> Option<Command> {
-        if matches!(self, Self::Direct) {
-            return None;
+        match self {
+            Self::Direct => None,
+            Self::Guest(_) => Some(Self::wrap_as("/init", command, TOOL_HELPER)),
         }
-        let mut helper = Command::new("/init");
-        helper.arg(TOOL_HELPER).arg(command.get_program());
+    }
+
+    pub(super) fn wrap_pty(&self, command: &Command) -> Command {
+        let helper = match self {
+            Self::Direct => "/proc/self/exe",
+            Self::Guest(_) => "/init",
+        };
+        Self::wrap_as(helper, command, PTY_HELPER)
+    }
+
+    fn wrap_as(helper: &str, command: &Command, mode: &str) -> Command {
+        let mut helper = Command::new(helper);
+        helper.arg(mode).arg(command.get_program());
         helper.args(command.get_args());
         if let Some(directory) = command.get_current_dir() {
             helper.current_dir(directory);
         }
-        Some(helper)
+        helper
     }
 
     pub(super) fn stdin(&self) -> Stdio {
@@ -127,9 +144,10 @@ impl ToolLauncher {
 
 fn exec_build_tool() -> Result<std::convert::Infallible> {
     let mut args = std::env::args_os().skip(1);
+    let mode = args.next().context("expected the guest build tool mode")?;
     ensure!(
-        args.next().is_some_and(|arg| arg == TOOL_HELPER),
-        "expected the guest build tool mode"
+        mode == TOOL_HELPER || mode == PTY_HELPER,
+        "invalid helper mode"
     );
     let program = args.next().context("missing guest build tool path")?;
     ensure!(
@@ -142,12 +160,33 @@ fn exec_build_tool() -> Result<std::convert::Infallible> {
         .context("wait for guest build cgroup placement")?;
     ensure!(gate == [TOOL_READY], "invalid guest tool start gate");
     // No command or loader supplied to the helper runs before the gate opens.
-    // Replace the gate with /dev/null; the supervisor's other FDs are CLOEXEC.
-    Err(Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .exec()
-        .into())
+    // Replace the gate with the terminal or /dev/null. The supervisor's
+    // other FDs are CLOEXEC.
+    let mut command = Command::new(program);
+    command.args(args);
+    if mode == PTY_HELPER {
+        exec_pty(command)
+    } else {
+        Err(command.stdin(Stdio::null()).exec().into())
+    }
+}
+
+pub(super) fn exec_pty(mut command: Command) -> Result<std::convert::Infallible> {
+    ensure!(std::process::id() != 1, "PTY tool cannot run as PID 1");
+    ensure!(
+        Path::new(command.get_program()).is_absolute(),
+        "expected an absolute tool path"
+    );
+    setsid().context("create terminal session")?;
+    // Opening the PTY slave as a session leader without O_NOCTTY makes it
+    // the controlling terminal. This also replaces the guest's cgroup gate.
+    let terminal = open(
+        "/proc/self/fd/1",
+        OFlags::RDWR | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .context("open controlling terminal")?;
+    Err(command.stdin(File::from(terminal)).exec().into())
 }
 
 fn mount_boot_filesystems() -> Result<()> {
@@ -234,6 +273,7 @@ fn run_authenticated(profile: &TrustedProfile) -> Result<()> {
         profile.isolation == IsolationClass::Kvm && profile.architecture == std::env::consts::ARCH,
         "signed profile must match KVM and the guest architecture"
     );
+    let mode = boot_local_mode()?;
     let GuestConnection {
         mut control,
         logs,
@@ -248,10 +288,17 @@ fn run_authenticated(profile: &TrustedProfile) -> Result<()> {
             "guest transport descriptor must be close-on-exec"
         );
     }
-    let (objects, object_bytes) = open_block(&guest_disk("obsr-objects")?, OFlags::RDONLY)?;
     let scratch = guest_disk("obsr-root")?;
     set_socket_timeout(&control, Timeout::Send, Some(BOOT_IO_TIMEOUT))?;
     set_socket_timeout(&control, Timeout::Recv, Some(BOOT_IO_TIMEOUT))?;
+    let local = mode
+        .map(|mode| read_local_start(&mut control, mode))
+        .transpose()?;
+    if let Some(local) = local.filter(|start| start.mode == LocalMode::Enter) {
+        set_socket_timeout(&control, Timeout::Recv, None)?;
+        return run_local_terminal(control, &scratch, profile, local);
+    }
+    let (objects, object_bytes) = open_block(&guest_disk("obsr-objects")?, OFlags::RDONLY)?;
     let start = read_frame(&mut control)?;
     ensure!(
         start.run_id == run_id && start.minor == minor && start.seq == 2,
@@ -276,11 +323,42 @@ fn run_authenticated(profile: &TrustedProfile) -> Result<()> {
             root: Path::new(ROOT),
             profile,
             cgroup: BUILD_CGROUP,
+            local,
             preflight: |budget, progress: &mut dyn FnMut() -> Result<()>| {
-                prepare(&scratch, budget, progress)
+                prepare(&scratch, budget, local, progress)
             },
         },
     )
+}
+
+fn run_local_terminal(
+    control: File,
+    scratch: &Path,
+    profile: &TrustedProfile,
+    local: LocalStart,
+) -> Result<()> {
+    let deadline = terminal_deadline(local)?;
+    let result = (|| {
+        let launcher = prepare(scratch, local.budget, Some(local), &mut || {
+            ensure!(
+                Instant::now() < deadline,
+                "guest terminal deadline exceeded"
+            );
+            Ok(())
+        })?;
+        terminal(
+            control.try_clone()?,
+            control.try_clone()?,
+            Path::new(ROOT),
+            profile,
+            local.stamp,
+            &launcher,
+            deadline,
+        )
+    })();
+    isolation::reap_children()?;
+    teardown()?;
+    terminal_exit(&control, result?)
 }
 
 fn open_block(path: &Path, access: OFlags) -> Result<(File, u64)> {
@@ -310,6 +388,7 @@ fn open_block(path: &Path, access: OFlags) -> Result<(File, u64)> {
 fn prepare(
     scratch: &Path,
     budget: Budget,
+    local: Option<LocalStart>,
     progress: &mut dyn FnMut() -> Result<()>,
 ) -> Result<ToolLauncher> {
     let procs = setup_cgroup(budget)?;
@@ -318,8 +397,17 @@ fn prepare(
         bytes >= budget.disk_bytes,
         "scratch block capacity cannot cover the usable build budget"
     );
+    if let Some(local) = local {
+        ensure!(
+            bytes == local.stamp.root_bytes,
+            "guest block capacity disagrees with the local root stamp"
+        );
+    }
     drop(device);
-    format_ext4(scratch, progress)?;
+    let fresh = local.is_none_or(|start| start.mode == LocalMode::Install);
+    if fresh {
+        format_ext4(scratch, progress)?;
+    }
     mount(
         scratch,
         ROOT,
@@ -335,14 +423,23 @@ fn prepare(
             .is_some_and(|size| size > 0 && size <= bytes),
         "ext4 capacity exceeds its backing device"
     );
-    ensure!(
-        fs.f_bavail
-            .checked_mul(fs.f_frsize)
-            .is_some_and(|usable| usable >= budget.disk_bytes),
-        "ext4 overhead leaves less than the usable build budget"
-    );
+    if fresh {
+        ensure!(
+            fs.f_bavail
+                .checked_mul(fs.f_frsize)
+                .is_some_and(|usable| usable >= budget.disk_bytes),
+            "ext4 overhead leaves less than the usable build budget"
+        );
+    }
     for path in ["/buildroot/proc", "/buildroot/dev", "/buildroot/run"] {
-        fs::create_dir(path)?;
+        if fresh {
+            fs::create_dir(path)?;
+        } else {
+            ensure!(
+                fs::symlink_metadata(path)?.is_dir(),
+                "invalid mount target {path}"
+            );
+        }
     }
     mount(
         "proc",
@@ -370,8 +467,45 @@ fn prepare(
         c"",
     )
     .context("make guest tooling mount read-only")?;
-    restrict_privileges()?;
+    restrict_privileges(local.is_some())?;
     Ok(ToolLauncher::Guest(procs))
+}
+
+pub(super) fn teardown() -> Result<()> {
+    let previous = CapState::get_current()?;
+    let mut caps = previous;
+    // This capability was removed from the bounding set. It can only be
+    // recovered by the supervisor, never by the helper or an exec'd tool.
+    caps.effective.add(Cap::SYS_ADMIN);
+    caps.set_current()?;
+    let result = unmount_root();
+    previous.set_current()?;
+    result
+}
+
+fn unmount_root() -> Result<()> {
+    let mounts = fs::read_to_string("/proc/self/mountinfo")?;
+    let mounted = |path| {
+        mounts
+            .lines()
+            .any(|line| line.split_ascii_whitespace().nth(4) == Some(path))
+    };
+    for path in [
+        "/buildroot/dev/pts",
+        "/buildroot/dev/shm",
+        "/buildroot/dev",
+        "/buildroot/proc",
+        "/buildroot/run",
+    ] {
+        if mounted(path) {
+            unmount(path, UnmountFlags::empty()).with_context(|| format!("unmount {path}"))?;
+        }
+    }
+    if mounted(ROOT) {
+        syncfs(File::open(ROOT)?).context("flush guest buildroot")?;
+        unmount(ROOT, UnmountFlags::empty()).context("cleanly unmount guest buildroot")?;
+    }
+    Ok(())
 }
 
 fn setup_cgroup(budget: Budget) -> Result<File> {
@@ -495,7 +629,7 @@ fn mount_devices(path: &str, build_root: bool) -> Result<()> {
     Ok(())
 }
 
-fn restrict_privileges() -> Result<()> {
+fn restrict_privileges(local: bool) -> Result<()> {
     let tools = [
         Cap::CHOWN,
         Cap::DAC_OVERRIDE,
@@ -511,14 +645,19 @@ fn restrict_privileges() -> Result<()> {
     let mut supervisor = tools;
     // Poweroff stays available to this process but not to exec'd tools.
     supervisor.add(Cap::SYS_BOOT);
-    set_privileges(supervisor)
+    let mut permitted = supervisor;
+    if local {
+        // Teardown needs mount privileges only after descendants are gone.
+        permitted.add(Cap::SYS_ADMIN);
+    }
+    set_privileges(supervisor, permitted)
 }
 
 pub(super) fn restrict_control_reader() -> Result<()> {
     // The control reader starts before privileged setup, and seccomp and the
     // capabilities are thread-local. It never needs any of the setup caps.
     restrict_bounding(CapSet::empty())?;
-    set_privileges(CapSet::empty())
+    set_privileges(CapSet::empty(), CapSet::empty())
 }
 
 fn restrict_bounding(keep: CapSet) -> Result<()> {
@@ -530,10 +669,10 @@ fn restrict_bounding(keep: CapSet) -> Result<()> {
     Ok(())
 }
 
-fn set_privileges(caps: CapSet) -> Result<()> {
+fn set_privileges(effective: CapSet, permitted: CapSet) -> Result<()> {
     CapState {
-        effective: caps,
-        permitted: caps,
+        effective,
+        permitted,
         inheritable: CapSet::empty(),
     }
     .set_current()?;

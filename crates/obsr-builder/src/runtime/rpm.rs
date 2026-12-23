@@ -33,10 +33,9 @@ const RPM: &str = "/usr/bin/rpm";
 const RPMBUILD: &str = "/usr/bin/rpmbuild";
 const DYNAMIC_EXIT: i32 = 11;
 
-pub(super) fn run(context: &mut Context<'_>) -> Result<()> {
+pub(super) fn install(context: &mut Context<'_>) -> Result<()> {
     context.phase(Phase::Bootstrap)?;
     let spec = context.spec;
-    let wire = spec.spec();
     let root = context.root;
     let work = context.work;
     let BootstrapOrder {
@@ -83,8 +82,12 @@ pub(super) fn run(context: &mut Context<'_>) -> Result<()> {
             "install offline RPM dependencies",
         )?;
     }
-    drop(packages);
+    Ok(())
+}
 
+pub(super) fn build(context: &mut Context<'_>) -> Result<()> {
+    let spec = context.spec;
+    let wire = spec.spec();
     context.prepare_identity()?;
     context.phase(Phase::Build)?;
     let inside_recipe = format!("/{RPM_SOURCES}/{}", spec.recipe());

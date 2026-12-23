@@ -16,6 +16,8 @@ pub(crate) mod tests;
 pub use limits::{Budget, checked_chunk_end, checked_span};
 pub use manifest::{validate_manifest, validate_output_name};
 pub use session::{SessionError, SessionState, StartDisposition};
+#[cfg(target_os = "linux")]
+pub(crate) use validate::validate_install_start;
 pub use validate::{SUPPORTED_FEATURES, TrustedProfile, ValidatedSource, ValidatedSpec, validate};
 
 use obsr_proto::builder::CodecError;

@@ -7,7 +7,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     os::unix::{
-        fs::{DirBuilderExt, FileExt, OpenOptionsExt},
+        fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt},
         process::ExitStatusExt,
     },
     path::Path,
@@ -26,20 +26,22 @@ use md5::Md5;
 use obsr_proto::builder::{
     MAX_CHUNK_BYTES, PROTOCOL_MINOR, encode_frame,
     v1::{
-        Accepted, BuildReport, Envelope, Finished, Heartbeat, Log, Outcome, Phase, PhaseEnded,
-        PhaseStarted, SampleKind, StopReason, Stopping, ToolStatus, WindowAck, envelope::Body,
-        tool_status, window_ack,
+        Accepted, BuildReport, Envelope, Finished, Heartbeat, IsolationClass, Log, Outcome, Phase,
+        PhaseEnded, PhaseStarted, SampleKind, StopReason, Stopping, ToolStatus, WindowAck,
+        build_spec::Identity, envelope::Body, tool_status, window_ack,
     },
 };
 use rustix::{
-    fs::{Gid, Mode, OFlags, Uid, chown, fcntl_getfl, fcntl_setfl, open, openat},
+    fs::{Gid, Mode, OFlags, Uid, chown, fcntl_getfl, fcntl_setfl, open, openat, syncfs},
+    io::fcntl_dupfd_cloexec,
     process::{DumpableBehavior, set_dumpable_behavior},
 };
 use sha2::{Digest, Sha256};
 
 use crate::{
-    core::{Budget, SessionState, TrustedProfile, ValidatedSpec, validate},
+    core::{Budget, SessionState, TrustedProfile, ValidatedSpec, validate, validate_install_start},
     driver::{Cancellation, envelope, read_frame, write_frame},
+    local::{LocalMode, LocalStart, RootStamp},
 };
 
 #[doc(hidden)]
@@ -47,6 +49,7 @@ pub mod archive;
 mod guest;
 mod isolation;
 mod outputs;
+mod pty;
 mod rpm;
 
 pub use guest::run_guest;
@@ -55,6 +58,7 @@ pub use rpm::verify_rpm_artifacts;
 const BUILD_UID: u32 = 399;
 const BUILD_GID: u32 = 399;
 const IO_BUFFER: usize = 32 * 1024;
+const ROOT_STAMP: &str = ".obsr-installed-root";
 
 /// Execute a single framed Start as PID 1 in a disposable OCI container.
 ///
@@ -92,12 +96,138 @@ pub fn run_once(
             root,
             profile,
             cgroup: isolation::CGROUP,
+            local: None,
             preflight: |budget, _: &mut dyn FnMut() -> Result<()>| {
-                isolation::preflight(root, objects, budget)?;
+                isolation::preflight(root, Some(objects), budget, None)?;
                 Ok(guest::ToolLauncher::Direct)
             },
         },
     )
+}
+
+/// Run a local install, build, or terminal session in a private OCI container.
+///
+/// The launcher must provide piped stdio, the standard isolation mounts and
+/// ceilings, and a caller-owned, size-capped filesystem at `/buildroot`.
+/// `/objects` is a read-only bind mount for install and build only.
+///
+/// # Errors
+/// Rejects a mismatched launch mode, root, profile, budget or control stream.
+#[doc(hidden)]
+pub fn run_local_container(mode: &str, profile: &TrustedProfile) -> Result<()> {
+    let mode = mode.parse()?;
+    ensure!(
+        profile.isolation == IsolationClass::Container,
+        "local container requires a container profile"
+    );
+    let local = {
+        // A buffered stdin reader could consume terminal bytes beyond the prefix.
+        let mut input = File::from(fcntl_dupfd_cloexec(io::stdin(), 3)?);
+        read_local_start(&mut input, mode)?
+    };
+    let root = Path::new("/buildroot");
+    if mode == LocalMode::Enter {
+        isolation::preflight(root, None, local.budget, Some(local))?;
+        let input = File::from(fcntl_dupfd_cloexec(io::stdin(), 3)?);
+        let output = File::from(fcntl_dupfd_cloexec(io::stdout(), 3)?);
+        let result = terminal(
+            input,
+            output.try_clone()?,
+            root,
+            profile,
+            local.stamp,
+            &guest::ToolLauncher::Direct,
+            terminal_deadline(local)?,
+        );
+        isolation::reap_children()?;
+        let exit = result?;
+        syncfs(File::open(root)?).context("flush local container root")?;
+        return terminal_exit(&output, exit);
+    }
+
+    let objects = File::from(open(
+        "/objects",
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+        Mode::empty(),
+    )?);
+    let meta = objects.metadata()?;
+    ensure!(meta.is_file(), "invalid object table file");
+    let mut input = io::stdin();
+    let frame = read_frame(&mut input)?;
+    ensure!(
+        frame.seq == 1 && frame.minor == PROTOCOL_MINOR,
+        "unexpected Start frame"
+    );
+    run_session(
+        input,
+        frame,
+        Outputs {
+            control: &mut io::stdout().lock(),
+            data: None,
+            control_seq: 0,
+        },
+        StartContext {
+            objects: &objects,
+            object_bytes: meta.len(),
+            root,
+            profile,
+            cgroup: isolation::CGROUP,
+            local: Some(local),
+            preflight: |budget, _: &mut dyn FnMut() -> Result<()>| {
+                isolation::preflight(root, Some(&objects), budget, Some(local))?;
+                Ok(guest::ToolLauncher::Direct)
+            },
+        },
+    )
+}
+
+/// Dispatch the container's private child helper for a controlling terminal.
+///
+/// # Errors
+/// Returns an error if the terminal or command cannot be started.
+#[doc(hidden)]
+pub fn dispatch_container_tool() -> Result<()> {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|arg| arg == guest::PTY_HELPER) {
+        let program = args.next().context("missing terminal tool path")?;
+        let mut command = Command::new(program);
+        command.args(args);
+        return guest::exec_pty(command).map(|never| match never {});
+    }
+    Ok(())
+}
+
+fn read_local_start(input: &mut dyn Read, mode: LocalMode) -> Result<LocalStart> {
+    let local = LocalStart::read(input)?;
+    ensure!(
+        local.mode == mode,
+        "local mode disagrees with trusted launch"
+    );
+    Ok(local)
+}
+
+fn terminal_deadline(local: LocalStart) -> Result<Instant> {
+    Instant::now()
+        .checked_add(Duration::from_millis(local.wall_timeout_ms))
+        .context("invalid terminal deadline")
+}
+
+fn terminal_exit(output: &File, exit: crate::local::ShellExit) -> Result<()> {
+    pty::write_exit(output, exit, Instant::now() + Duration::from_secs(2))
+}
+
+fn terminal(
+    input: File,
+    output: File,
+    root: &Path,
+    profile: &TrustedProfile,
+    stamp: RootStamp,
+    launcher: &guest::ToolLauncher,
+    deadline: Instant,
+) -> Result<crate::local::ShellExit> {
+    set_dumpable_behavior(DumpableBehavior::NotDumpable)?;
+    check_stamp(root, profile, stamp)?;
+    pty::run(input, output, root, launcher, deadline)
 }
 
 struct Outputs<'a> {
@@ -112,7 +242,40 @@ struct StartContext<'a, F> {
     root: &'a Path,
     profile: &'a TrustedProfile,
     cgroup: &'static str,
+    local: Option<LocalStart>,
     preflight: F,
+}
+
+fn validate_start(
+    start: &obsr_proto::builder::v1::Start,
+    run_id: &str,
+    profile: &TrustedProfile,
+    object_bytes: u64,
+    local: Option<LocalStart>,
+) -> Result<ValidatedSpec> {
+    let install = local.is_some_and(|start| start.mode == LocalMode::Install);
+    let spec = if install {
+        validate_install_start(start, run_id, profile, object_bytes)?
+    } else {
+        validate(start, run_id, profile, object_bytes)?
+    };
+    if let Some(local) = local {
+        ensure!(
+            matches!(spec.spec().identity, Some(Identity::Local(_))),
+            "local runtime requires a local Start identity"
+        );
+        ensure!(
+            spec.budget() == local.budget
+                && spec
+                    .spec()
+                    .limits
+                    .as_ref()
+                    .map(|limits| limits.wall_timeout_ms)
+                    == Some(local.wall_timeout_ms),
+            "local Start budget disagrees with the launch header"
+        );
+    }
+    Ok(spec)
 }
 
 fn run_session(
@@ -130,13 +293,15 @@ fn run_session(
         root,
         profile,
         cgroup,
+        local,
         preflight,
     } = startup;
     let started = Instant::now();
     let Some(Body::Start(start)) = frame.body else {
         anyhow::bail!("expected Start");
     };
-    let spec = validate(&start, &frame.run_id, profile, object_bytes)?;
+    let spec = validate_start(&start, &frame.run_id, profile, object_bytes, local)?;
+    let mode = local.map(|start| start.mode);
     let mut state = SessionState::default();
     let digest: [u8; 32] = start.spec_sha256.as_slice().try_into()?;
     let start_bytes = start.spec;
@@ -269,33 +434,17 @@ fn run_session(
                 writer.send(Body::Sample(sample))?;
                 report.observations.push(sample);
             }
-            report.outcome = writer.finish_run(
-                &mut state,
-                &credits,
-                &cancellation,
-                deadline,
-                Outcome::Capacity,
-            )? as i32;
+            if guest && local.is_some() {
+                guest::teardown()?;
+            }
+            let end = writer.seal_run(&credits, &cancellation, deadline)?;
+            report.outcome = writer.finish_run(&mut state, end, Outcome::Capacity)? as i32;
             writer.send(Body::Finished(Finished {
                 report: Some(report),
             }))?;
             return Ok(());
         }
     };
-    // Distribution filesystem RPMs declare this directory, but the runtime
-    // owns it because `/run` is a private mount, not an extraction target.
-    let lock_dir = root.join("run/lock");
-    match fs::create_dir(&lock_dir) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            ensure!(
-                fs::symlink_metadata(lock_dir)?.is_dir(),
-                "invalid runtime lock directory"
-            );
-        }
-        Err(error) => return Err(error).context("create runtime lock directory"),
-    }
-    set_dumpable_behavior(DumpableBehavior::NotDumpable)?;
     let work = root.join(".obsr");
     let mut context = Context {
         spec: &spec,
@@ -321,8 +470,31 @@ fn run_session(
     };
     let run = (|| {
         context.phase(Phase::Prepare)?;
-        context.materialize()?;
-        rpm::run(&mut context)?;
+        set_dumpable_behavior(DumpableBehavior::NotDumpable)?;
+        if let Some(local) = local.filter(|start| start.mode == LocalMode::Build) {
+            check_stamp(root, profile, local.stamp)?;
+        }
+        // `/run` is owned by the runtime rather than RPM payload extraction.
+        let lock_dir = root.join("run/lock");
+        match fs::create_dir(&lock_dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                ensure!(
+                    fs::symlink_metadata(lock_dir)?.is_dir(),
+                    "invalid runtime lock directory"
+                );
+            }
+            Err(error) => return Err(error).context("create runtime lock directory"),
+        }
+        context.materialize(mode)?;
+        if mode != Some(LocalMode::Build) {
+            rpm::install(&mut context)?;
+        }
+        if mode == Some(LocalMode::Install) {
+            context.prepare_identity()?;
+            return context.end_phase();
+        }
+        rpm::build(&mut context)?;
         context.phase(Phase::Collect)?;
         let manifest = outputs::collect(&mut context, &credits)?;
         state.verified()?;
@@ -351,10 +523,39 @@ fn run_session(
     } else {
         Outcome::Success
     };
-    let outcome =
-        context
-            .wire
-            .finish_run(&mut state, &credits, &cancellation, deadline, proposed)?;
+    let end = context.wire.seal_run(&credits, &cancellation, deadline)?;
+    let installing = local.filter(|start| start.mode == LocalMode::Install);
+    let successful = matches!(end, RunEnd::Ready) && proposed == Outcome::Success;
+    let stamp = if successful {
+        installing.map(|start| start.stamp)
+    } else {
+        None
+    };
+    let persist = if installing.is_some() {
+        complete_install(root, &work, profile, stamp)
+    } else {
+        Ok(())
+    };
+    let cleanup = if guest && local.is_some() {
+        guest::teardown()
+    } else if local.is_some() && successful && persist.is_ok() {
+        File::open(root)
+            .context("open local root for flush")
+            .and_then(|root| syncfs(root).context("flush local container root"))
+    } else {
+        Ok(())
+    };
+    if let Err(error) = cleanup {
+        if stamp.is_some() && persist.is_ok() {
+            fs::remove_file(root.join(ROOT_STAMP)).context("roll back installed-root stamp")?;
+        }
+        return Err(error);
+    }
+    persist?;
+    if stamp.is_some() {
+        state.verified()?;
+    }
+    let outcome = context.wire.finish_run(&mut state, end, proposed)?;
     context.report.outcome = outcome as i32;
     if outcome != Outcome::Success {
         context.report.manifest = None;
@@ -366,10 +567,104 @@ fn run_session(
     Ok(())
 }
 
+fn complete_install(
+    root: &Path,
+    work: &Path,
+    profile: &TrustedProfile,
+    stamp: Option<RootStamp>,
+) -> Result<()> {
+    // The directory is runtime scratch, never part of an installed root.
+    match fs::remove_dir_all(work) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("remove dependency scratch"),
+    }
+    if let Some(stamp) = stamp {
+        write_stamp(root, profile, stamp)?;
+    }
+    Ok(())
+}
+
+fn stamp_bytes(profile: &TrustedProfile, stamp: RootStamp) -> [u8; 88] {
+    let mut digest = Sha256::new();
+    digest.update(b"obsr local root profile v1");
+    for field in [&profile.id, &profile.bootstrap_id, &profile.architecture] {
+        digest.update((field.len() as u64).to_le_bytes());
+        digest.update(field.as_bytes());
+    }
+    digest.update(profile.bootstrap_sha256);
+    digest.update((profile.isolation as i32).to_le_bytes());
+    let mut bytes = [0; 88];
+    bytes[..56].copy_from_slice(&stamp.encode());
+    bytes[56..].copy_from_slice(&digest.finalize());
+    bytes
+}
+
+fn check_stamp(root: &Path, profile: &TrustedProfile, stamp: RootStamp) -> Result<()> {
+    check_root_owner(root)?;
+    let mut marker = File::from(open(
+        root.join(ROOT_STAMP),
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+        Mode::empty(),
+    )?);
+    let expected = stamp_bytes(profile, stamp);
+    let meta = marker.metadata()?;
+    ensure!(
+        meta.is_file()
+            && meta.len() == expected.len() as u64
+            && meta.mode() & 0o777 == 0o600
+            && meta.uid() == rustix::process::geteuid().as_raw()
+            && meta.nlink() == 1,
+        "invalid installed-root stamp"
+    );
+    let mut bytes = [0; 88];
+    marker.read_exact(&mut bytes)?;
+    ensure!(
+        bytes == expected,
+        "installed-root stamp does not match launch"
+    );
+    Ok(())
+}
+
+fn write_stamp(root: &Path, profile: &TrustedProfile, stamp: RootStamp) -> Result<()> {
+    check_root_owner(root)?;
+    let path = root.join(ROOT_STAMP);
+    let mut marker = OpenOptions::new()
+        .mode(0o600)
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
+    let result = marker
+        .write_all(&stamp_bytes(profile, stamp))
+        .and_then(|()| marker.sync_all())
+        .and_then(|()| File::open(root)?.sync_all());
+    if result.is_err() {
+        fs::remove_file(path)?;
+    }
+    result.context("persist installed-root stamp")
+}
+
+fn check_root_owner(root: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(root)?;
+    ensure!(
+        meta.is_dir()
+            && meta.uid() == rustix::process::geteuid().as_raw()
+            && meta.mode() & 0o022 == 0,
+        "local root must be writable only by its trusted owner"
+    );
+    Ok(())
+}
+
 enum Inbox {
     Open(u64),
     Malformed,
     Closed,
+}
+
+enum RunEnd {
+    Ready,
+    Malformed,
+    Stopped(StopReason),
 }
 
 struct Credits {
@@ -478,14 +773,12 @@ impl Wire<'_> {
         Ok(())
     }
 
-    fn finish_run(
+    fn seal_run(
         &mut self,
-        state: &mut SessionState,
         credits: &Credits,
         cancellation: &Cancellation,
         deadline: Instant,
-        proposed: Outcome,
-    ) -> Result<Outcome> {
+    ) -> Result<RunEnd> {
         // Close input under the same lock that applies control frames, so a
         // mismatch already received by the state machine cannot race success.
         let inbox = std::mem::replace(
@@ -493,16 +786,33 @@ impl Wire<'_> {
             Inbox::Closed,
         );
         if matches!(inbox, Inbox::Malformed) {
-            state.disconnect();
+            return Ok(RunEnd::Malformed);
+        }
+        if let Inbox::Open(repeats) = inbox {
+            self.replay_starts(repeats, deadline, cancellation)?;
+        }
+        expire(deadline, cancellation);
+        if cancellation.seal() {
+            Ok(RunEnd::Ready)
         } else {
-            if let Inbox::Open(repeats) = inbox {
-                self.replay_starts(repeats, deadline, cancellation)?;
+            Ok(RunEnd::Stopped(
+                cancellation.reason().context("missing reason for stop")?,
+            ))
+        }
+    }
+
+    fn finish_run(
+        &mut self,
+        state: &mut SessionState,
+        end: RunEnd,
+        proposed: Outcome,
+    ) -> Result<Outcome> {
+        match end {
+            RunEnd::Malformed => {
+                state.disconnect();
             }
-            expire(deadline, cancellation);
-            if cancellation.seal() {
-                state.finish(proposed)?;
-            } else {
-                let reason = cancellation.reason().context("missing reason for stop")?;
+            RunEnd::Ready => state.finish(proposed)?,
+            RunEnd::Stopped(reason) => {
                 state.cancel(reason);
                 self.send(Body::Stopping(Stopping {
                     reason: reason as i32,
@@ -849,26 +1159,30 @@ impl Context<'_> {
         result
     }
 
-    fn materialize(&mut self) -> Result<()> {
+    fn materialize(&mut self, mode: Option<LocalMode>) -> Result<()> {
         let spec = self.spec;
         let inputs = spec.spec().inputs.as_ref().context("missing inputs")?;
-        fs::DirBuilder::new().mode(0o700).create(self.work)?;
-        fs::create_dir(self.work.join("objects"))?;
         let top = self.root.join(rpm::RPM_TOPDIR.trim_start_matches('/'));
-        fs::create_dir(&top)?;
-        chown(
-            &top,
-            Some(Uid::from_raw(BUILD_UID)),
-            Some(Gid::from_raw(BUILD_GID)),
-        )?;
-        for directory in ["SOURCES", "SPECS", "RPMS", "SRPMS", "BUILD", "BUILDROOT"] {
-            let path = top.join(directory);
-            fs::create_dir(&path)?;
+        if mode != Some(LocalMode::Build) {
+            fs::DirBuilder::new().mode(0o700).create(self.work)?;
+            fs::create_dir(self.work.join("objects"))?;
+        }
+        if mode != Some(LocalMode::Install) {
+            fs::create_dir(&top)?;
             chown(
-                &path,
+                &top,
                 Some(Uid::from_raw(BUILD_UID)),
                 Some(Gid::from_raw(BUILD_GID)),
             )?;
+            for directory in ["SOURCES", "SPECS", "RPMS", "SRPMS", "BUILD", "BUILDROOT"] {
+                let path = top.join(directory);
+                fs::create_dir(&path)?;
+                chown(
+                    &path,
+                    Some(Uid::from_raw(BUILD_UID)),
+                    Some(Gid::from_raw(BUILD_GID)),
+                )?;
+            }
         }
         let deps = inputs
             .dependencies
@@ -890,18 +1204,22 @@ impl Context<'_> {
             seen.insert(source.object_id);
         }
         for dep in deps {
-            self.copy_object(
-                by_id[&dep.object_id],
-                &self
-                    .work
-                    .join("objects")
-                    .join(format!("{}.rpm", dep.object_id)),
-                None,
-            )?;
+            if mode != Some(LocalMode::Build) {
+                self.copy_object(
+                    by_id[&dep.object_id],
+                    &self
+                        .work
+                        .join("objects")
+                        .join(format!("{}.rpm", dep.object_id)),
+                    None,
+                )?;
+            }
             seen.insert(dep.object_id);
         }
         if let Some(id) = inputs.expanded_config_object_id {
-            self.copy_object(by_id[&id], &self.work.join("expanded-config"), None)?;
+            if mode != Some(LocalMode::Build) {
+                self.copy_object(by_id[&id], &self.work.join("expanded-config"), None)?;
+            }
             seen.insert(id);
         }
         ensure!(seen.len() == inputs.objects.len(), "unreferenced objects");
@@ -1098,16 +1416,30 @@ fn tool_status(status: ExitStatus) -> ToolStatus {
 
 #[cfg(test)]
 mod tests {
-    use std::{os::unix::net::UnixStream, sync::mpsc, thread, time::Duration};
+    use std::{
+        fs,
+        io::Cursor,
+        os::unix::{fs::symlink, net::UnixStream},
+        sync::mpsc,
+        thread,
+        time::Duration,
+    };
 
     use anyhow::{Context as _, Result, bail, ensure};
-    use obsr_proto::builder::v1::{Accepted, BuildSpec, Outcome, Start, envelope::Body};
+    use obsr_proto::builder::v1::{
+        Accepted, BuildLane, BuildSpec, Outcome, ServerIdentity, Start, build_spec::Identity,
+        envelope::Body,
+    };
     use prost::Message;
 
-    use super::{Outputs, StartContext, run_session};
+    use super::{
+        Outputs, ROOT_STAMP, StartContext, check_stamp, complete_install, read_local_start,
+        run_once, run_session, validate_start,
+    };
     use crate::{
         core::tests::{RUN, profile, spec, start},
         driver::{envelope, read_frame, write_frame},
+        local::{LocalMode, LocalStart, RootStamp},
     };
 
     fn exchange_starts(first: Start, different: Option<Start>) -> Result<Outcome> {
@@ -1136,6 +1468,7 @@ mod tests {
                         root: root.path(),
                         profile: &profile(),
                         cgroup: super::isolation::CGROUP,
+                        local: None,
                         preflight: |_budget, progress: &mut dyn FnMut() -> Result<()>| loop {
                             progress()?;
                             match released.recv_timeout(Duration::from_millis(2)) {
@@ -1195,6 +1528,127 @@ mod tests {
         limits.heartbeat_timeout_ms = 250;
         limits.wall_timeout_ms = 2_000;
         candidate
+    }
+
+    fn local_build_header(recipe: &BuildSpec) -> Result<LocalStart> {
+        let request = start(recipe.encode_to_vec());
+        let budget = validate_start(&request, RUN, &profile(), 1, None)?.budget();
+        Ok(LocalStart {
+            mode: LocalMode::Build,
+            stamp: RootStamp {
+                key: [10; 32],
+                nonce: [21; 16],
+                root_bytes: budget.disk_bytes,
+            },
+            budget,
+            wall_timeout_ms: recipe
+                .limits
+                .as_ref()
+                .context("test limits")?
+                .wall_timeout_ms,
+        })
+    }
+
+    #[test]
+    fn lifecycle_prefix_does_not_change_the_trusted_runner_mode() -> Result<()> {
+        let header = local_build_header(&candidate())?;
+        let mut bytes = Vec::new();
+        header.write(&mut bytes)?;
+        assert!(read_local_start(&mut bytes.as_slice(), LocalMode::Install).is_err());
+        let objects = tempfile::tempfile()?;
+        let root = tempfile::tempdir()?;
+        let mut output = Vec::new();
+        assert!(
+            run_once(
+                Cursor::new(bytes),
+                &mut output,
+                &objects,
+                root.path(),
+                &profile()
+            )
+            .is_err()
+        );
+        assert!(
+            output.is_empty(),
+            "service emitted a response to a local prefix"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn local_build_and_dependency_only_install_require_different_start_inputs() -> Result<()> {
+        let mut recipe = candidate();
+        let build = local_build_header(&recipe)?;
+        let install = LocalStart {
+            mode: LocalMode::Install,
+            ..build
+        };
+        let with_recipe = start(recipe.encode_to_vec());
+        assert!(validate_start(&with_recipe, RUN, &profile(), 1, Some(install)).is_err());
+        validate_start(&with_recipe, RUN, &profile(), 1, Some(build))?;
+        let wrong_budget = LocalStart {
+            wall_timeout_ms: build.wall_timeout_ms + 1,
+            ..build
+        };
+        assert!(validate_start(&with_recipe, RUN, &profile(), 1, Some(wrong_budget)).is_err());
+        recipe.recipe.clear();
+        let inputs = recipe.inputs.as_mut().context("test inputs")?;
+        inputs.sources = None;
+        inputs.objects.clear();
+        let no_recipe = start(recipe.encode_to_vec());
+        assert!(validate_start(&no_recipe, RUN, &profile(), 0, Some(build)).is_err());
+        validate_start(&no_recipe, RUN, &profile(), 0, Some(install))?;
+        Ok(())
+    }
+
+    #[test]
+    fn local_runner_rejects_a_valid_server_start() -> Result<()> {
+        let mut recipe = candidate();
+        let build = local_build_header(&recipe)?;
+        recipe.identity = Some(Identity::Server(ServerIdentity {
+            job_id: 1,
+            attempt: 1,
+            lease_generation: 1,
+            lane: BuildLane::Primary as i32,
+        }));
+        let request = start(recipe.encode_to_vec());
+        validate_start(&request, RUN, &profile(), 1, None)?;
+        assert!(validate_start(&request, RUN, &profile(), 1, Some(build)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_install_removes_dependency_scratch_without_stamping_root() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let work = root.path().join(".obsr");
+        fs::create_dir_all(work.join("objects"))?;
+        fs::write(work.join("objects/1.rpm"), b"partial data")?;
+        let stamp = local_build_header(&candidate())?.stamp;
+        complete_install(root.path(), &work, &profile(), None)?;
+        assert!(!work.exists(), "dependency scratch survived cancellation");
+        assert!(check_stamp(root.path(), &profile(), stamp).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn installed_root_is_bound_to_its_profile_and_instance() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let work = root.path().join(".obsr");
+        let stamp = local_build_header(&candidate())?.stamp;
+        complete_install(root.path(), &work, &profile(), Some(stamp))?;
+        check_stamp(root.path(), &profile(), stamp)?;
+        let mut other_profile = profile();
+        other_profile.bootstrap_sha256[0] ^= 1;
+        assert!(check_stamp(root.path(), &other_profile, stamp).is_err());
+        let mut other_stamp = stamp;
+        other_stamp.nonce[0] ^= 1;
+        assert!(check_stamp(root.path(), &profile(), other_stamp).is_err());
+        let marker = root.path().join(ROOT_STAMP);
+        let moved = root.path().join("other-root-marker");
+        fs::rename(&marker, &moved)?;
+        symlink(moved, marker)?;
+        assert!(check_stamp(root.path(), &profile(), stamp).is_err());
+        Ok(())
     }
 
     #[test]

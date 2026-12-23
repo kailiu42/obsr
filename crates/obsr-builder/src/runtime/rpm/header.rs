@@ -7,6 +7,8 @@ use std::io::{Read, Seek};
 use anyhow::{Context as _, Result, ensure};
 use rpm::{IndexSignatureTag, IndexTag, PackageMetadata};
 
+use super::super::ROOT_STAMP;
+
 const INDEX_SIZE: usize = 16;
 const MAX_STORE: usize = 32 * 1024 * 1024;
 const MAX_STRINGS: usize = 1 << 19;
@@ -133,8 +135,9 @@ fn verify_path_components<'a>(components: impl IntoIterator<Item = &'a str>) -> 
         .filter(|part| !matches!(*part, "" | "."));
     if let Some(first) = components.next() {
         ensure!(
-            !matches!(first, ".." | ".obsr" | "obsr-build") && components.all(|part| part != ".."),
-            "RPM payload path crosses a reserved build directory or uses traversal"
+            !matches!(first, ".." | ".obsr" | "obsr-build" | ROOT_STAMP)
+                && components.all(|part| part != ".."),
+            "RPM payload path crosses a reserved build path or uses traversal"
         );
     }
     Ok(())
