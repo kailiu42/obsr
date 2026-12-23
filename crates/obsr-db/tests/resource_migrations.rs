@@ -707,9 +707,9 @@ async fn legacy_create(pool: &PgPool, repository: i64, shard: i64, package: &str
     sqlx::query_scalar(
         "INSERT INTO build_jobs (
              repository_id, arch, package_name, repo_shard_id, job_name, srcmd5,
-             versrel, bcnt, buildinfo, epoch, constraints
+             versrel, bcnt, buildinfo, epoch
          ) VALUES ($1, 'x86_64', $3, $2, $3, '0123456789abcdef0123456789abcdef',
-                   '1-1', 1, '<buildinfo/>', 1, '<constraints/>')
+                   '1-1', 1, '<buildinfo/>', 1)
          RETURNING id",
     )
     .bind(repository)
