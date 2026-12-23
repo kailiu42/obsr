@@ -1372,64 +1372,79 @@ async fn sha256_git_trees_and_historical_projection_are_verified_and_reused() {
         sha256: sha256(files[4].1),
         size: files[4].1.len() as u64,
     };
-    let mut upload = repo.commit("ordinary Git commit", entries);
-    let ordinary = upload.clone();
+    let ordinary = repo.commit("ordinary Git commit", entries);
     // Git's object plumbing supplies the independent ID for non-UTF-8 display metadata.
-    let tree_header = upload
+    let tree_header = ordinary
         .commit
         .split_inclusive(|&byte| byte == b'\n')
         .next()
         .expect("ordinary Git commit has a tree header");
-    let mut raw = tree_header.to_vec();
-    raw.extend_from_slice(
-        b"author Al\xff\0ice <alice@example.invalid> 9223372036854775807 +0000\n\
-                            committer Fixture <fixture@example.invalid> 1700000000 +0000\n\
-                            \nSubject \xff\0text\n",
-    );
-    repo.file(".git/raw-fixture", &raw);
-    upload.commit_sha = String::from_utf8(repo.git(&[
-        "hash-object",
-        "-w",
-        "-t",
-        "commit",
-        "--literally",
-        ".git/raw-fixture",
-    ]))
-    .expect("Git prints the raw commit object ID as UTF-8")
-    .trim()
-    .to_owned();
-    upload.commit = raw;
-
     let claim = fixture.claim().await;
     for (_, bytes) in files {
         fixture.upload(&claim, bytes).await;
     }
-    let validated = fixture.finish(&claim, &upload).await.snapshot_id;
-    let snapshot = fixture.snapshot(validated).await;
-    assert_eq!(snapshot.commit_sha.as_str(), upload.commit_sha);
-    assert_eq!(
-        snapshot.commit_author.as_deref(),
-        Some("Al\u{fffd}ice <alice@example.invalid>")
-    );
-    assert_eq!(
-        snapshot.commit_subject.as_deref(),
-        Some("Subject \u{fffd}text")
-    );
-    assert!(snapshot.commit_time.is_none());
-
-    // Seed a prior scan using the immutable storage contract, but with the
-    // name a previous scanner assigned to the same recipe path.
-    let claim = fixture.schedule().await;
+    let mut upload = ordinary.clone();
+    let mut claim = claim;
     let digest = sha256(
         &ordinary
             .manifest
             .canonical_bytes()
             .expect("encode manifest for legacy snapshot"),
     );
-    assert_eq!(
-        snapshot.manifest_sha256, digest,
-        "these commits have the same tree"
-    );
+    let mut last_snapshot = None;
+    for (seconds, expected) in [
+        (i64::MAX, None),
+        (-300_000_000_000, None),
+        (-210_866_803_201, None),
+        (-210_866_803_200, Some(-210_866_803_200)),
+    ] {
+        let mut raw = tree_header.to_vec();
+        raw.extend_from_slice(b"author Al\xff\0ice <alice@example.invalid> ");
+        raw.extend_from_slice(seconds.to_string().as_bytes());
+        raw.extend_from_slice(
+            b" +0000\ncommitter Fixture <fixture@example.invalid> 1700000000 +0000\n\
+              \nSubject \xff\0text\n",
+        );
+        repo.file(".git/raw-fixture", &raw);
+        upload.commit_sha = String::from_utf8(repo.git(&[
+            "hash-object",
+            "-w",
+            "-t",
+            "commit",
+            "--literally",
+            ".git/raw-fixture",
+        ]))
+        .expect("Git prints the raw commit object ID as UTF-8")
+        .trim()
+        .to_owned();
+        upload.commit = raw;
+        let validated = fixture.finish(&claim, &upload).await.snapshot_id;
+        let snapshot = fixture.snapshot(validated).await;
+        assert_eq!(
+            snapshot.manifest_sha256, digest,
+            "these commits have the same tree"
+        );
+        assert_eq!(snapshot.commit_sha.as_str(), upload.commit_sha);
+        assert_eq!(
+            snapshot.commit_author.as_deref(),
+            Some("Al\u{fffd}ice <alice@example.invalid>")
+        );
+        assert_eq!(
+            snapshot.commit_subject.as_deref(),
+            Some("Subject \u{fffd}text")
+        );
+        assert_eq!(
+            snapshot
+                .commit_time
+                .map(time::OffsetDateTime::unix_timestamp),
+            expected
+        );
+        claim = fixture.schedule().await;
+        last_snapshot = Some(validated);
+    }
+
+    // Seed a prior scan using the immutable storage contract, but with the
+    // name a previous scanner assigned to the same recipe path.
     let mut tx = fixture
         .pool()
         .begin()
@@ -1463,7 +1478,10 @@ async fn sha256_git_trees_and_historical_projection_are_verified_and_reused() {
     .id;
     tx.commit().await.expect("publish legacy snapshot");
     let claim = fixture.schedule().await;
-    assert_eq!(fixture.finish(&claim, &upload).await.snapshot_id, validated);
+    assert_eq!(
+        fixture.finish(&claim, &upload).await.snapshot_id,
+        last_snapshot.expect("validated snapshot to restore"),
+    );
     assert_eq!(names(&fixture.live_packages().await), ["pkg"]);
     let claim = fixture.schedule().await;
     assert_eq!(fixture.finish(&claim, &ordinary).await.snapshot_id, legacy);

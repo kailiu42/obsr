@@ -28,6 +28,9 @@ pub const UNSAFE_LAYER_PATH_MESSAGE: &str = "unsafe layer path";
 const MAX_COMPONENT_BYTES: usize = 255;
 const MAX_PATH_BYTES: usize = 4095;
 const MAX_SYMLINK_HOPS: usize = 40;
+// Bound expanded path work independently of the number of links and the
+// compressed representation of their shared targets in the manifest.
+const MAX_SYMLINK_WORK: usize = 64 * 1024 * 1024;
 
 /// A nonempty, repository-relative UTF-8 pathname using Unix separators.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -155,7 +158,13 @@ impl LayerManifest {
     /// # Errors
     ///
     /// Rejects unsupported versions or entries and noncanonical or unsafe trees.
+    /// Returns [`LayerRejection::LimitExceeded`] if symlink resolution exceeds
+    /// the manifest-wide work budget.
     pub fn validate(&self) -> Result<(), LayerRejection> {
+        self.validate_with_symlink_budget(MAX_SYMLINK_WORK)
+    }
+
+    fn validate_with_symlink_budget(&self, mut budget: usize) -> Result<(), LayerRejection> {
         if self.version != LAYER_MANIFEST_VERSION {
             return Err(LayerRejection::InvalidResult);
         }
@@ -195,7 +204,7 @@ impl LayerManifest {
 
         for LayerEntry { path, kind } in &self.entries {
             if let LayerEntryKind::Symlink { target } = kind {
-                validate_link(path.as_str(), target, &leaves)?;
+                validate_link(path.as_str(), target, &leaves, &mut budget)?;
             }
         }
         Ok(())
@@ -228,7 +237,9 @@ fn validate_link<'a>(
     link: &str,
     target: &'a str,
     leaves: &HashMap<&str, &'a LayerEntryKind>,
+    budget: &mut usize,
 ) -> Result<(), LayerRejection> {
+    charge(budget, link.len())?;
     let parent = link.rsplit_once('/').map_or("", |(parent, _)| parent);
     let mut resolved = String::from(parent);
     // Each iterator is the unconsumed suffix where a symlink was encountered.
@@ -240,8 +251,9 @@ fn validate_link<'a>(
             None => {
                 pending.pop();
             }
-            Some("" | ".") => {}
+            Some("" | ".") => charge(budget, 1)?,
             Some("..") => {
+                charge(budget, resolved.len() + 1)?;
                 if resolved.is_empty() {
                     return Err(LayerRejection::UnsafePath);
                 }
@@ -249,6 +261,8 @@ fn validate_link<'a>(
             }
             Some(part) => {
                 let parent_len = resolved.len();
+                // Hashing a candidate reads its whole path, not just the new segment.
+                charge(budget, parent_len + part.len() + 1)?;
                 if parent_len != 0 {
                     resolved.push('/');
                 }
@@ -268,6 +282,53 @@ fn validate_link<'a>(
         }
     }
     Ok(())
+}
+
+fn charge(budget: &mut usize, work: usize) -> Result<(), LayerRejection> {
+    *budget = budget
+        .checked_sub(work)
+        .ok_or(LayerRejection::LimitExceeded)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn symlink_work_budget_is_shared_across_links() {
+        fn link(path: &str, target: &str) -> LayerEntry {
+            LayerEntry {
+                path: TreePath::parse(path).expect("valid path"),
+                kind: LayerEntryKind::Symlink {
+                    target: target.to_owned(),
+                },
+            }
+        }
+
+        let mut manifest = LayerManifest {
+            version: LAYER_MANIFEST_VERSION,
+            entries: vec![
+                link("alias", "shared"),
+                link("shared", "nested/link"),
+                link("nested/link", "../missing"),
+            ],
+        };
+        manifest
+            .entries
+            .sort_unstable_by(|left, right| left.path.cmp(&right.path));
+        assert_eq!(manifest.validate_with_symlink_budget(256), Ok(()));
+        for alias in 0..32 {
+            manifest
+                .entries
+                .push(link(&format!("shortcut-{alias:02}"), "shared"));
+        }
+        assert_eq!(manifest.validate(), Ok(()));
+        assert_eq!(
+            manifest.validate_with_symlink_budget(256),
+            Err(LayerRejection::LimitExceeded)
+        );
+    }
 }
 
 /// Stable layer upload rejection classes safe to return to a runner.

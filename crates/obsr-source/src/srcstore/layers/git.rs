@@ -227,7 +227,12 @@ fn parse_author(line: &[u8]) -> (Option<String>, Option<OffsetDateTime>) {
         .next()
         .and_then(|word| std::str::from_utf8(word).ok())
         .and_then(|word| word.parse().ok());
-    let authored_at = seconds.and_then(|value| OffsetDateTime::from_unix_timestamp(value).ok());
+    // PostgreSQL's finite timestamptz starts at Julian day zero; its upper
+    // bound is beyond the range of OffsetDateTime.
+    const PG_MIN_UNIX_SECONDS: i64 = -2_440_588 * 86_400;
+    let authored_at = seconds
+        .filter(|&value| value >= PG_MIN_UNIX_SECONDS)
+        .and_then(|value| OffsetDateTime::from_unix_timestamp(value).ok());
     (author, authored_at)
 }
 

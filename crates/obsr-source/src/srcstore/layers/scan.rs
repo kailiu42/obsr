@@ -67,9 +67,6 @@ pub(super) fn project(
             };
             relative
         };
-        if entry.kind.blob().is_none() {
-            continue;
-        }
         if path
             .split_once('/')
             .is_some_and(|(dir, _)| matches!(dir, "conf" | "lib") || dir.starts_with("classes"))
@@ -80,7 +77,11 @@ pub(super) fn project(
         let Some((stem, kind)) = recipe_stem(filename) else {
             continue;
         };
-        let Some(package) = layer_entry(path, stem, kind) else {
+        let Some(package) = entry
+            .kind
+            .blob()
+            .and_then(|_| layer_entry(path, stem, kind))
+        else {
             skipped.push(entry.path.clone());
             continue;
         };
@@ -142,7 +143,7 @@ mod tests {
 
     #[test]
     fn projects_only_recipes_in_the_layer_and_reports_unrepresentable_paths() {
-        let manifest = manifest(&[
+        let mut manifest = manifest(&[
             "conf/layer.conf",
             "meta-else/foo.bb",
             "meta/classes-recipe/sample.bb",
@@ -156,8 +157,17 @@ mod tests {
             "meta/recipes/foo_.bb",
             "meta/recipes/linux-yocto%.bbappend",
             "meta/recipes/path\\ambiguous/good.bb",
+            "meta/recipes/symlink.bbappend",
             "other.bb",
         ]);
+        manifest
+            .entries
+            .iter_mut()
+            .find(|entry| entry.path.as_str() == "meta/recipes/symlink.bbappend")
+            .expect("test recipe symlink")
+            .kind = LayerEntryKind::Symlink {
+            target: "busybox_%.bbappend".to_owned(),
+        };
         let (entries, skipped) = project(&manifest, "meta", YoctoRole::Layer).expect("layer scan");
         assert_eq!(
             entries
@@ -201,7 +211,8 @@ mod tests {
             skipped.iter().map(TreePath::as_str).collect::<Vec<_>>(),
             [
                 "meta/recipes/-invalid.bb",
-                "meta/recipes/path\\ambiguous/good.bb"
+                "meta/recipes/path\\ambiguous/good.bb",
+                "meta/recipes/symlink.bbappend",
             ]
         );
     }
