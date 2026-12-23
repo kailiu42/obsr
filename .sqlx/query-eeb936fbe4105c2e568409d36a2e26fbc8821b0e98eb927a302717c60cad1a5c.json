@@ -1,0 +1,162 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, repository_id, package_name, versrel, recipe_type, recipe_max_jobs,\n                  dispatch_score, ready_at, tail_seconds, resource_retries,\n                  resource_floor AS \"resource_floor: Json<ResourceVector>\", retry_jobs_cap\n           FROM build_jobs\n           WHERE id = $1 AND arch = $2 AND state = 'scheduled' AND attempt < max_attempts\n               AND cancel_requested_at IS NULL\n               AND ((badhosts ->> $3::text)::timestamptz > clock_timestamp()) IS NOT TRUE\n           FOR UPDATE SKIP LOCKED",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "repository_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "repository_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "package_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "package_name"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "versrel",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "versrel"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "recipe_type",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "recipe_type"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "recipe_max_jobs",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "recipe_max_jobs"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "dispatch_score",
+        "type_info": "Float8",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "dispatch_score"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "ready_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "ready_at"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "tail_seconds",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "tail_seconds"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "resource_retries",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "resource_retries"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "resource_floor: Json<ResourceVector>",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "resource_floor"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "retry_jobs_cap",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "retry_jobs_cap"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      false,
+      false,
+      true,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "eeb936fbe4105c2e568409d36a2e26fbc8821b0e98eb927a302717c60cad1a5c"
+}

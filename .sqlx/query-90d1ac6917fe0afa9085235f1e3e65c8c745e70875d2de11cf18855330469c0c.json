@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM dispatch_reservations\n                 WHERE worker_id = $1 AND (pool <> $2 OR arch <> ALL($3))",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "90d1ac6917fe0afa9085235f1e3e65c8c745e70875d2de11cf18855330469c0c"
+}

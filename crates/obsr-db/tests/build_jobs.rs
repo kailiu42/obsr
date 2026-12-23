@@ -18,6 +18,8 @@ mod failure_retry;
 mod paused_runtime;
 #[path = "common/pricing_inputs.rs"]
 mod pricing_inputs;
+#[path = "common/reserved_claims.rs"]
+mod reserved_claims;
 #[path = "common/resource_telemetry.rs"]
 mod resource_telemetry;
 #[path = "common/transitions.rs"]

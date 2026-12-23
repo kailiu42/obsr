@@ -19,6 +19,7 @@ use time::OffsetDateTime;
 
 use super::binaries::BinaryFile;
 use super::meta::meta_md5;
+use super::reservations::{self, WorkerReservation};
 use super::{
     BuildError, ReaperEpoch, SchedulerEpoch, Target, history, policies, profiles, provenance,
     telemetry,
@@ -1893,6 +1894,17 @@ pub struct BuildAssignment {
     pub buildinfo: String,
 }
 
+/// Result of checking a worker's reservation before scanning the ordinary queue.
+#[derive(Debug, Clone)]
+pub enum ReservedClaim {
+    /// The worker has no unexpired reservation.
+    None,
+    /// The hold is active, but the job was not eligible or pricing declined it.
+    Held(WorkerReservation),
+    /// The reserved job was assigned and the hold was cleared.
+    Claimed(Claim<BuildAssignment>),
+}
+
 /// Position in a bounded candidate scan.
 ///
 /// Keep one cursor per worker and selector while its eligibility criteria do not change.
@@ -1974,6 +1986,76 @@ impl PgBuildJobQueue {
         *cursor = next_cursor;
         Ok(claim)
     }
+
+    /// Prices the worker's reserved job directly, without scanning the queue.
+    ///
+    /// An active hold is returned even for a different slot architecture or a
+    /// temporarily locked job, so normal backfill can respect its start time.
+    /// The callback decides admission and grant under the job row lock; it
+    /// must not block or perform database work.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if dispatch parameters are invalid or storage fails.
+    /// The method awaits rollback before returning a transaction error.
+    pub async fn claim_reserved(
+        &self,
+        selector: &BuildJobSelector,
+        lease: Duration,
+        worker: &str,
+        price: impl FnOnce(&WorkerReservation, &PricedCandidate) -> Option<GrantRecord> + Send,
+    ) -> Result<ReservedClaim, BuildError> {
+        let micros = assignment_args(selector, lease, worker)?;
+        let mut tx = self.db.pool().begin().await?;
+        let result = reserved_in_tx(&mut tx, selector, micros, worker, price).await;
+        pool::finish(tx, result).await
+    }
+}
+
+async fn reserved_in_tx(
+    tx: &mut PgTransaction<'_>,
+    selector: &BuildJobSelector,
+    micros: i64,
+    worker: &str,
+    price: impl FnOnce(&WorkerReservation, &PricedCandidate) -> Option<GrantRecord> + Send,
+) -> Result<ReservedClaim, BuildError> {
+    // Don't lock the reservation before the job: assignment takes those locks
+    // in the opposite order. Eligibility is rechecked under the job row lock.
+    let Some(reservation) = reservations::active_for_worker(tx, worker).await? else {
+        return Ok(ReservedClaim::None);
+    };
+    if reservation.arch != selector.arch {
+        return Ok(ReservedClaim::Held(reservation));
+    }
+    let id = reservation.job_id.get();
+    let row = sqlx::query_as!(
+        CandidateRow,
+        r#"SELECT id, repository_id, package_name, versrel, recipe_type, recipe_max_jobs,
+                  dispatch_score, ready_at, tail_seconds, resource_retries,
+                  resource_floor AS "resource_floor: Json<ResourceVector>", retry_jobs_cap
+           FROM build_jobs
+           WHERE id = $1 AND arch = $2 AND state = 'scheduled' AND attempt < max_attempts
+               AND cancel_requested_at IS NULL
+               AND ((badhosts ->> $3::text)::timestamptz > clock_timestamp()) IS NOT TRUE
+           FOR UPDATE SKIP LOCKED"#,
+        id,
+        selector.arch.as_str(),
+        worker,
+    )
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some(row) = row else {
+        return Ok(ReservedClaim::Held(reservation));
+    };
+    let mut priced = priced_page(tx, &selector.arch, [row]).await?;
+    let candidate = priced.pop().ok_or(BuildError::Fenced)?;
+    let Some(grant) = price(&reservation, &candidate) else {
+        return Ok(ReservedClaim::Held(reservation));
+    };
+    let mut claimed = assign(tx, selector, 1, micros, worker, Some(&[id]), Some(&grant)).await?;
+    Ok(ReservedClaim::Claimed(
+        claimed.pop().ok_or(BuildError::Fenced)?,
+    ))
 }
 
 async fn matching_in_tx(
@@ -2153,7 +2235,7 @@ async fn candidate_page(
 async fn priced_page(
     connection: &mut PgConnection,
     arch: &Arch,
-    page: Vec<CandidateRow>,
+    page: impl IntoIterator<Item = CandidateRow>,
 ) -> Result<Vec<PricedCandidate>, BuildError> {
     let rows = page
         .into_iter()
