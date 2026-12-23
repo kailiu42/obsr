@@ -14,7 +14,10 @@ use axum::{
 use build_control::{Call, FakeBuildControl};
 use futures_util::future::BoxFuture;
 use obsr_api::{Api, BuildCommands};
-use obsr_backend::{BackendError, BuildControlQuery};
+use obsr_backend::{
+    BackendError, BuildControlQuery,
+    testing::{TestLayerCommit, TestLayerFile},
+};
 use obsr_db::{
     advisory,
     auth::{
@@ -665,7 +668,15 @@ async fn assert_hidden_sync_binding(router: &Router, token: &Issued) {
 #[tokio::test]
 async fn package_scmsync_does_not_satisfy_project_tokens_and_blocks_source_writes() {
     let f = Fixture::start().await;
-    f.put_service().await;
+    SourceApi::call_on(
+        &f.router,
+        Method::PUT,
+        "/source/Example/pkg/payload",
+        Some(ADMIN),
+        "release source\n",
+    )
+    .await
+    .assert_status(StatusCode::OK);
     let sync = f.issue("?operation=scmsync&project=Example").await;
     let service = f.issue(BOUND_SERVICE).await;
     let release = f
@@ -689,16 +700,88 @@ async fn package_scmsync_does_not_satisfy_project_tokens_and_blocks_source_write
         "no_scm_source",
     );
     let revisions = f.revisions(package_id).await;
-    for (token, route) in [(&service, SERVICE_TRIGGER), (&release, "/trigger/release")] {
-        trigger_error(
-            &token.trigger(&f.router, route).await,
-            StatusCode::FORBIDDEN,
-            "scmsync_read_only",
-        );
+    trigger_error(
+        &service.trigger(&f.router, SERVICE_TRIGGER).await,
+        StatusCode::FORBIDDEN,
+        "scmsync_read_only",
+    );
+    trigger_error(
+        &release.trigger(&f.router, "/trigger/release").await,
+        StatusCode::NOT_FOUND,
+        "no_release_target_found",
+    );
+    for token in [&sync, &service, &release] {
         f.assert_unused(token).await;
     }
     assert_eq!(f.revisions(package_id).await, revisions);
-    f.assert_unused(&sync).await;
+    f.close().await;
+}
+
+#[tokio::test]
+async fn release_rejects_layer_package_sources_before_admission() {
+    let f = Fixture::start().await;
+    SourceApi::call_on(
+        &f.router,
+        Method::PUT,
+        "/source/Layer/_meta",
+        Some(ADMIN),
+        format!("<project>{MAINTAINER}</project>"),
+    )
+    .await
+    .assert_ok();
+    SourceApi::call_on(
+        &f.router,
+        Method::POST,
+        "/source/Layer/_yocto?cmd=setrole&role=layer",
+        Some(ALICE),
+        "",
+    )
+    .await
+    .assert_ok();
+    SourceApi::call_on(
+        &f.router,
+        Method::PUT,
+        "/source/Layer/_meta",
+        Some(ALICE),
+        format!(
+            "<project>{MAINTAINER}<repository name=\"layer\"/>\
+             <scmsync>{GIT_URL}?subdir=meta</scmsync></project>"
+        ),
+    )
+    .await
+    .assert_ok();
+    f.source
+        .store()
+        .publish_layer(
+            &"Layer".parse().expect("project name"),
+            &[
+                TestLayerFile {
+                    path: "meta/conf/layer.conf",
+                    content: b"BBFILE_COLLECTIONS += 'example'\n",
+                    executable: false,
+                },
+                TestLayerFile {
+                    path: "meta/recipes-example/example/example_1.bb",
+                    content: b"SUMMARY = \"Example recipe\"\n",
+                    executable: false,
+                },
+            ],
+            TestLayerCommit {
+                author: "Fixture <fixture@example.invalid>",
+                authored_at: OffsetDateTime::UNIX_EPOCH,
+                message: "Initial layer snapshot",
+            },
+        )
+        .await;
+    let release = f
+        .issue("?operation=release&project=Layer&package=example")
+        .await;
+    trigger_error(
+        &release.trigger(&f.router, "/trigger/release").await,
+        StatusCode::BAD_REQUEST,
+        "unsupported",
+    );
+    f.assert_unused(&release).await;
     f.close().await;
 }
 

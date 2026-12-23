@@ -19,14 +19,17 @@ use obsr_db::{
         projects::{PgProjects, ProjectError, ProjectRepository},
     },
 };
-use obsr_model::types::{Login, PackageName, ProjectName, Prp, RepoName};
+use obsr_model::{
+    types::{Login, PackageName, ProjectName, Prp, RepoName},
+    yocto::YoctoRole,
+};
 use sqlx::{PgConnection, PgTransaction};
 
 use crate::{
     app::AppState,
     authz::{Denial, LockMode, Subject},
     error::ApiError,
-    source::{scm::ensure_writable_in, services},
+    source::{scm, services},
 };
 
 use super::admission::{admission_denial, target_missing, unknown_package};
@@ -65,7 +68,6 @@ impl Prepared {
             {
                 return Err(target_missing());
             }
-            ensure_writable_in(&mut conn, ids.0, Some(ids.1)).await?;
             let routes = selected_routes(&mut conn, ids.0, &options)
                 .await
                 .map_err(api_error)?;
@@ -244,6 +246,13 @@ async fn authorize_source(
         .map_err(policy_error)?;
     scope.source_access().map_err(policy_error)?;
     let authorized = scope.modify(LockMode::Enforce).map_err(policy_error)?;
+    if scm::project_role(conn, project_id).await? == Some(YoctoRole::Layer) {
+        return Err(SourceServiceError::new(
+            SourceErrorKind::Unsupported,
+            "unsupported",
+            "Unsupported: releasing a Layer package",
+        ));
+    }
     Ok((project_id, authorized.target().id))
 }
 
@@ -257,12 +266,6 @@ async fn authorize(
     {
         return Err(stale());
     }
-    ensure_writable_in(
-        tx,
-        preview.source_project_id,
-        Some(preview.source_package_id),
-    )
-    .await?;
     for dependency in &preview.read {
         if let Some(package) = &dependency.package {
             if (&dependency.project, package) != (&preview.source.project, &preview.source.package)
@@ -330,7 +333,7 @@ async fn authorize_destination(
         project.check_create_package().map_err(policy_error)?;
     }
 
-    ensure_writable_in(tx, target.project_id, target.package_id).await?;
+    scm::ensure_writable_in(tx, target.project_id, target.package_id).await?;
     check_limit(tx, target.project_id, None, source).await?;
     if let Some(id) = target.package_id {
         check_limit(tx, target.project_id, Some(id), source).await?;
