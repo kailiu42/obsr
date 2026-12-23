@@ -8,7 +8,9 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, ensure};
 use axum::Router;
-use obsr_config::components::{LayerLimitsConfig, RepostoreConfig, SrcstoreConfig, StorageConfig};
+use obsr_config::components::{
+    LayerLimitsConfig, RepostoreConfig, ScmsyncConfig, SrcstoreConfig, StorageConfig,
+};
 use obsr_config::sections::{
     CapabilityPublicKeyConfig, DatabaseConfig, LogConfig, LogFormat as ConfigLogFormat,
     ProbesConfig, RedisConfig, ServiceAuthConfig, SourceServicePolicy,
@@ -60,7 +62,7 @@ struct Config {
 }
 
 enum StorageRole {
-    Source(SourceServicePolicy, LayerLimitsConfig),
+    Source(SourceServicePolicy, LayerLimitsConfig, ScmsyncConfig),
     Repository(SignClient),
 }
 
@@ -83,7 +85,7 @@ impl Config {
             ShardKind::Source => {
                 let config = load::<SrcstoreConfig>(&options)?;
                 Self {
-                    role: StorageRole::Source(config.source_service, config.layers),
+                    role: StorageRole::Source(config.source_service, config.layers, config.scmsync),
                     log: config.log,
                     probes: config.probes,
                     database: config.database,
@@ -449,7 +451,7 @@ async fn initialize(
         external_url: storage.external_url,
     };
     let (router, repository, source) = match role {
-        StorageRole::Source(policy, limits) => {
+        StorageRole::Source(policy, limits, scmsync) => {
             let peers = StorageClient::new(
                 ShardRouter::new(Arc::new(PgShardCatalog::new(db.clone()))),
                 ServiceToken::default(),
@@ -460,6 +462,7 @@ async fn initialize(
                 .context("configure source storage routes")?
                 .with_service_policy(policy)
                 .with_layer_limits(limits)
+                .with_scmsync_limits(scmsync)
                 .with_peer_storage(peers);
             state
                 .recover_service_staging()

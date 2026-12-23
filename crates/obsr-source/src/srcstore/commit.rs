@@ -21,7 +21,7 @@ use obsr_filestore::StoreError;
 use obsr_model::events::{EventPayload, SourceChange, SourceChangedV1};
 use obsr_model::service::ServiceMark;
 use obsr_model::types::{
-    FileName, PackageName, ProjectName, Rev, Sha256 as Fingerprint, SrcMd5, VRev,
+    FileName, Login, PackageName, ProjectName, Rev, Sha256 as Fingerprint, SrcMd5, VRev,
 };
 use obsr_storage_client::server::auth::ServiceCaller;
 use obsr_storage_client::server::response::ApiError;
@@ -1403,22 +1403,8 @@ impl Commit<'_> {
     }
 
     async fn floor_expansion(&self, digest: &SrcMd5) -> Expansion {
-        // OBS permits replacing a broken link even when it cannot be expanded.
-        let result = expand_tree(
-            self.state,
-            self.project,
-            self.package,
-            ExpandRequest {
-                srcmd5: digest.clone(),
-                linkrev: None,
-            },
-        )
-        .await
-        .ok();
         Expansion {
-            floor: result
-                .filter(|r| r.verifymd5.is_some())
-                .and_then(|r| r.vrev),
+            floor: linked_vrev_floor(self.state, self.project, self.package, digest).await,
             entries: Vec::new(),
         }
     }
@@ -1572,44 +1558,22 @@ impl Commit<'_> {
             .map_err(source_error)?;
         let link = register_expansion(tx, package_id, expanded.as_ref()).await?;
 
-        let version = info.version.as_deref();
-        let vrev = if let Some(version) = version {
-            let matching = PgSources
-                .last_revision_with_version(tx, package_id, version)
-                .await
-                .map_err(source_error)?;
-            let previous = head.filter(|head| {
-                head.version
-                    .as_deref()
-                    .is_some_and(|old| (old == "unknown") != (version == "unknown"))
-            });
-            Some(next_vrev(
-                matching.as_ref().and_then(|rev| rev.vrev.as_ref()),
-                info.release.as_deref(),
-                previous.and_then(|rev| rev.vrev.as_ref()),
-                previous.and(floor.as_ref()).map(VRev::as_str),
-            ))
-        } else {
-            None
-        };
-        let rev = next_revision(previous)?;
-        let revision = PgSources
-            .insert_revision(
-                tx,
-                package_id,
-                NewRevision {
-                    rev,
-                    vrev: vrev.as_ref(),
-                    srcmd5: &srcmd5,
-                    version,
-                    user_login: &self.request.user,
-                    comment,
-                    request_id: self.request.request_id,
-                },
-                None,
-            )
-            .await
-            .map_err(source_error)?;
+        let revision = insert_revision(
+            tx,
+            package_id,
+            RevisionDraft {
+                head,
+                srcmd5: &srcmd5,
+                version: info.version.as_deref(),
+                release: info.release.as_deref(),
+                floor: floor.as_ref(),
+                author: &self.request.user,
+                comment,
+                request_id: self.request.request_id,
+            },
+        )
+        .await
+        .map_err(RevisionError::into_api)?;
         if let Some((service, mark)) = active.zip(mark.as_ref()) {
             let linked = expanded
                 .as_ref()
@@ -1630,25 +1594,9 @@ impl Commit<'_> {
             .await
             .map_err(database_error)?;
         }
-        let mut payload = SourceChangedV1::new(
-            self.project.clone(),
-            self.package.clone(),
-            SourceChange::Commit,
-        );
-        payload.rev = Some(rev);
-        payload.srcmd5 = Some(srcmd5);
-        let payload = serde_json::to_value(payload).map_err(database_error)?;
-        events::append(
-            tx,
-            &NewEvent {
-                kind: SourceChangedV1::TYPE,
-                version: i16::try_from(SourceChangedV1::VERSION)
-                    .expect("source event schema version fits i16"),
-                payload: &payload,
-            },
-        )
-        .await
-        .map_err(database_error)?;
+        append_commit_event(tx, self.project, self.package, &revision)
+            .await
+            .map_err(RevisionError::into_api)?;
         Ok((revision, link))
     }
 
@@ -1707,6 +1655,125 @@ impl Commit<'_> {
         }
         Ok(())
     }
+}
+
+/// An expanded link can raise the release floor; a broken link can still be replaced.
+pub(super) async fn linked_vrev_floor(
+    state: &SrcstoreState,
+    project: &ProjectName,
+    package: &PackageName,
+    digest: &SrcMd5,
+) -> Option<VRev> {
+    expand_tree(
+        state,
+        project,
+        package,
+        ExpandRequest {
+            srcmd5: digest.clone(),
+            linkrev: None,
+        },
+    )
+    .await
+    .ok()
+    .filter(|result| result.verifymd5.is_some())
+    .and_then(|result| result.vrev)
+}
+
+pub(super) struct RevisionDraft<'a> {
+    pub head: Option<&'a SourceRevision>,
+    pub srcmd5: &'a SrcMd5,
+    pub version: Option<&'a str>,
+    pub release: Option<&'a str>,
+    pub floor: Option<&'a VRev>,
+    pub author: &'a Login,
+    pub comment: Option<&'a str>,
+    pub request_id: Option<u64>,
+}
+
+pub(super) enum RevisionError {
+    Api(ApiError),
+    Source(SourceError),
+    Database(sqlx::Error),
+}
+
+impl RevisionError {
+    fn into_api(self) -> ApiError {
+        match self {
+            Self::Api(error) => error,
+            Self::Source(error) => source_error(error),
+            Self::Database(error) => database_error(error),
+        }
+    }
+}
+
+/// Registers a revision of a persisted tree while holding the package write lock.
+pub(super) async fn insert_revision(
+    tx: &mut PgTransaction<'_>,
+    package_id: i64,
+    draft: RevisionDraft<'_>,
+) -> Result<SourceRevision, RevisionError> {
+    let vrev = if let Some(version) = draft.version {
+        let matching = PgSources
+            .last_revision_with_version(tx, package_id, version)
+            .await
+            .map_err(RevisionError::Source)?;
+        let previous = draft.head.filter(|head| {
+            head.version
+                .as_deref()
+                .is_some_and(|old| (old == "unknown") != (version == "unknown"))
+        });
+        Some(next_vrev(
+            matching.as_ref().and_then(|rev| rev.vrev.as_ref()),
+            draft.release,
+            previous.and_then(|rev| rev.vrev.as_ref()),
+            previous.and(draft.floor).map(VRev::as_str),
+        ))
+    } else {
+        None
+    };
+    let rev = next_revision(draft.head.map(|head| head.rev)).map_err(RevisionError::Api)?;
+    PgSources
+        .insert_revision(
+            tx,
+            package_id,
+            NewRevision {
+                rev,
+                vrev: vrev.as_ref(),
+                srcmd5: draft.srcmd5,
+                version: draft.version,
+                user_login: draft.author,
+                comment: draft.comment,
+                request_id: draft.request_id,
+            },
+            None,
+        )
+        .await
+        .map_err(RevisionError::Source)
+}
+
+pub(super) async fn append_commit_event(
+    tx: &mut PgTransaction<'_>,
+    project: &ProjectName,
+    package: &PackageName,
+    revision: &SourceRevision,
+) -> Result<(), RevisionError> {
+    let mut payload = SourceChangedV1::new(project.clone(), package.clone(), SourceChange::Commit);
+    payload.rev = Some(revision.rev);
+    payload.srcmd5 = Some(revision.srcmd5.clone());
+    let payload =
+        serde_json::to_value(payload).map_err(|error| RevisionError::Api(database_error(error)))?;
+    events::append(
+        tx,
+        &NewEvent {
+            kind: SourceChangedV1::TYPE,
+            version: i16::try_from(SourceChangedV1::VERSION)
+                .expect("source event schema version fits i16"),
+            payload: &payload,
+        },
+    )
+    .await
+    .map_err(RevisionError::Database)?;
+    Ok(())
 }
 
 /// The invisible files and frozen inputs required to register one collaboration commit.

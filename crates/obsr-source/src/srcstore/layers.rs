@@ -417,7 +417,12 @@ async fn project_once(
         },
     )
     .await?;
-    crate::package_meta::record_detached(&mut tx, result.detached_referrers).await?;
+    crate::package_meta::record_detached(
+        &mut tx,
+        result.detached_referrers,
+        "Development package removed by Layer synchronization",
+    )
+    .await?;
     tx.commit().await?;
     Ok(result.snapshot.id)
 }

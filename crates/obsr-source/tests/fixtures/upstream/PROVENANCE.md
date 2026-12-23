@@ -60,3 +60,13 @@ Spec input over the parser budget, or a version containing NUL or invalid UTF-8,
 is treated as unparsed; the upstream oracle does not enforce those limits.
 OBSR compares vrev tails as exact decimal strings rather than reproducing
 Perl's possible floating-point rounding for numbers greater than 2^53.
+
+## SCM sync revisions
+
+`scmsync_pg.rs` pins the tree digests emitted by the upstream OBS backend image
+`registry.opensuse.org/obs/server/unstable/containers/containers/openbuildservice/backend@sha256:5402041cd9d6d9c086de29dacc2736302d75bbb837263bce93988cfbc073c7b7`.
+In that image, run Perl with `-I/usr/lib/obs/server`. Hash the literal source
+bytes from `package_sync_publishes_ordinary_history` with `Digest::MD5::md5_hex`
+and pass the name-to-digest map to `BSSrcrep::calcsrcmd5`. For the project link,
+serialize `{package => "stable"}` with `BSUtil::toxml` and `$BSXML::link`, then
+hash that representation as a single `_link` entry using the same function.

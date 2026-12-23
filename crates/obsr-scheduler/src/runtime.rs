@@ -232,7 +232,9 @@ impl Scheduler {
                                 }
                             }
                             state.set_state(id, checked.state);
-                            state.replace_links(id, checked.links, checked.link_projects);
+                            if !checked.preserve_links {
+                                state.replace_links(id, checked.links, checked.link_projects);
+                            }
                             if policy_changed {
                                 let mut conn = pool.acquire().await?;
                                 state.reload(&mut conn, &epoch.arch).await.context("reload stale publication inputs")?;
