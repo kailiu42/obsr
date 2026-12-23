@@ -2,6 +2,7 @@
 
 const WAIT_BITS: u32 = 17;
 const TAIL_BITS: u32 = 10;
+const _: () = assert!(WAIT_BITS + TAIL_BITS == obsr_sizing::packing::FAIRNESS_SHIFT);
 const FRACTION_BITS: u32 = 4;
 const TAIL_MAX: u64 = (1 << TAIL_BITS) - 1;
 const WAIT_MAX: u64 = (1 << WAIT_BITS) - 1;

@@ -10,8 +10,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     ClusterLoad, ColdStart, PriceInput, RetryDimensions, RetryInput, SizingParams,
-    fit::fit_with_params, packing::packing_score, price, retry,
+    fit::fit_with_params,
+    packing::{self, Candidate, Selection, Window, packing_score},
+    price, retry,
 };
+
+const CANDIDATE_LIMIT: usize = 64;
+const OVERDUE_REMAINING_MS: u64 = 60_000;
 
 /// Input for a replay of one target pool; every job is offered to both modes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,6 +62,12 @@ pub struct Job {
     pub versrel: Option<String>,
     /// Arrival relative to the workload epoch, in milliseconds.
     pub arrival_ms: u64,
+    /// Scheduler fairness tier; higher tiers dispatch first in adaptive mode.
+    #[serde(default)]
+    pub tier: u64,
+    /// Estimated remaining dependency-chain length used by adaptive sizing and packing.
+    #[serde(default)]
+    pub tail_seconds: u64,
     /// Baseline grant before hard policy limits. Also proxies unpriced queue demand in both modes.
     pub static_grant: ResourceGrant,
     /// Restrictions shared by both modes.
@@ -131,6 +142,9 @@ pub struct Metrics {
     pub median_memory_ratio: Option<f64>,
     /// Milliseconds from the first arrival to the last terminal outcome; unknown for an empty workload.
     pub makespan_ms: Option<u128>,
+    /// Longest continuous ready-queue wait, including retries, in milliseconds.
+    #[serde(default)]
+    pub longest_queued_ms: u128,
     /// First attempts which exhausted their memory limit.
     pub first_attempt_ooms: usize,
     /// Synthetic OOMs are known strong events; the denominator is `sampled_builds`.
@@ -185,8 +199,9 @@ pub struct Attempt {
 
 /// Compare two runs without using I/O, a clock, or any external source of randomness.
 ///
-/// Both modes use the same FIFO/backfill order, worker packing, and input curves.
-/// Adaptive profiles start empty and only learn from completed attempts in their own run.
+/// Static sizing uses FIFO with opportunistic backfill. Adaptive sizing uses fairness tiers,
+/// packing and one starvation reservation per pool, with profiles learned from completed attempts.
+/// Both modes use the same input curves to determine actual outcomes and completion times.
 #[must_use]
 pub fn replay(workload: &Workload, params: &SizingParams) -> Comparison {
     let mut arrivals: Vec<_> = (0..workload.jobs.len()).collect();
@@ -234,18 +249,39 @@ enum NextAttempt {
 struct Pending {
     job: usize,
     next: NextAttempt,
+    ready_ms: u128,
 }
 
+#[derive(Clone, Copy)]
 struct Placement {
     worker: usize,
     grant: ResourceGrant,
     retry_state: RetryState,
+    duration_ms: Option<u64>,
 }
 
 enum Search {
     Ready(Placement),
     Blocked,
     Failed(JobFailure),
+}
+
+#[derive(Clone, Copy)]
+struct Hold {
+    job: usize,
+    worker: usize,
+    starts_at: u128,
+    expires_at: u128,
+}
+
+enum Decision {
+    Dispatch(Placement),
+    Reserve(Hold),
+}
+
+struct RunningAttempt {
+    retry_state: RetryState,
+    predicted_duration_ms: Option<u64>,
 }
 
 struct Simulation<'workload, 'params> {
@@ -258,9 +294,12 @@ struct Simulation<'workload, 'params> {
     requested: Totals,
     profiles: BTreeMap<&'workload str, ResourceProfile>,
     ready: VecDeque<Pending>,
-    completions: BTreeMap<(u128, usize), RetryState>,
+    ready_tails: BTreeMap<u64, usize>,
+    hold: Option<Hold>,
+    completions: BTreeMap<(u128, usize), RunningAttempt>,
     attempts: Vec<Attempt>,
     results: Vec<Option<JobResult>>,
+    longest_queued_ms: u128,
 }
 
 impl<'workload, 'params> Simulation<'workload, 'params> {
@@ -284,14 +323,18 @@ impl<'workload, 'params> Simulation<'workload, 'params> {
             requested: Totals::default(),
             profiles: BTreeMap::new(),
             ready: VecDeque::new(),
+            ready_tails: BTreeMap::new(),
+            hold: None,
             completions: BTreeMap::new(),
             attempts: Vec::with_capacity(workload.jobs.len()),
             results: vec![None; workload.jobs.len()],
+            longest_queued_ms: 0,
         }
     }
 
     fn run(mut self, arrivals: &[usize]) -> Run {
         let mut arrivals = arrivals.iter().copied().peekable();
+        let mut now = 0;
         loop {
             let arrival = arrivals
                 .peek()
@@ -300,19 +343,25 @@ impl<'workload, 'params> Simulation<'workload, 'params> {
                 .completions
                 .first_key_value()
                 .map(|(&(time, _), _)| time);
-            let Some(now) = arrival.into_iter().chain(completion).min() else {
+            let Some(next) = arrival
+                .into_iter()
+                .chain(completion)
+                .chain(self.next_packing_event(now))
+                .min()
+            else {
                 break;
             };
+            now = next;
 
             // Release all grants and learn all completed samples before pricing at this time.
             while let Some((&(time, _), _)) = self.completions.first_key_value()
                 && time == now
             {
-                let ((_, index), state) = self
+                let ((_, index), running) = self
                     .completions
                     .pop_first()
                     .expect("completion queue has an event at the current time");
-                self.complete(index, state);
+                self.complete(index, running.retry_state);
             }
             while let Some(job) =
                 arrivals.next_if(|&i| u128::from(self.workload.jobs[i].arrival_ms) == now)
@@ -320,9 +369,13 @@ impl<'workload, 'params> Simulation<'workload, 'params> {
                 self.enqueue(Pending {
                     job,
                     next: NextAttempt::First,
+                    ready_ms: now,
                 });
             }
-            self.dispatch(now);
+            match self.mode {
+                Mode::Static => self.dispatch_static(now),
+                Mode::Adaptive => self.dispatch_adaptive(now),
+            }
         }
 
         let jobs: Vec<_> = self
@@ -331,7 +384,7 @@ impl<'workload, 'params> Simulation<'workload, 'params> {
             .map(|job| job.expect("replay must terminate every offered job"))
             .collect();
         Run {
-            metrics: metrics(self.workload, &self.attempts, &jobs),
+            metrics: metrics(self.workload, &self.attempts, &jobs, self.longest_queued_ms),
             jobs,
             attempts: self.attempts,
         }
@@ -339,7 +392,34 @@ impl<'workload, 'params> Simulation<'workload, 'params> {
 
     fn enqueue(&mut self, pending: Pending) {
         self.requested.add(self.demand(&pending));
-        self.ready.push_back(pending);
+        match self.mode {
+            Mode::Static => self.ready.push_back(pending),
+            Mode::Adaptive => {
+                let job = &self.workload.jobs[pending.job];
+                *self.ready_tails.entry(job.tail_seconds).or_default() += 1;
+                let index = self
+                    .ready
+                    .partition_point(|queued| self.workload.jobs[queued.job].tier >= job.tier);
+                self.ready.insert(index, pending);
+            }
+        }
+    }
+
+    fn dequeue(&mut self, now: u128, pending: &Pending) {
+        self.requested.remove(self.demand(pending));
+        self.longest_queued_ms = self.longest_queued_ms.max(now - pending.ready_ms);
+        if matches!(self.mode, Mode::Adaptive) {
+            let tail = self.workload.jobs[pending.job].tail_seconds;
+            if let Entry::Occupied(mut count) = self.ready_tails.entry(tail) {
+                *count.get_mut() -= 1;
+                if *count.get() == 0 {
+                    count.remove();
+                }
+            }
+            if self.hold.is_some_and(|hold| hold.job == pending.job) {
+                self.hold = None;
+            }
+        }
     }
 
     fn demand(&self, pending: &Pending) -> ResourceVector {
@@ -349,118 +429,45 @@ impl<'workload, 'params> Simulation<'workload, 'params> {
         }
     }
 
-    fn dispatch(&mut self, now: u128) {
+    fn dispatch_static(&mut self, now: u128) {
         // Try each ready job once. A blocked job keeps its position ahead of later arrivals,
         // but does not prevent another job from using resources that would otherwise sit idle.
         for _ in 0..self.ready.len() {
             let Some(pending) = self.ready.pop_front() else {
                 break;
             };
-            match self.place(&pending) {
+            match self.place_static(&pending) {
                 Search::Ready(placement) => {
-                    self.requested.remove(self.demand(&pending));
+                    self.dequeue(now, &pending);
                     self.start(now, pending, placement);
                 }
                 Search::Blocked => self.ready.push_back(pending),
                 Search::Failed(failure) => {
-                    self.requested.remove(self.demand(&pending));
+                    self.dequeue(now, &pending);
                     self.finish(pending.job, now, Some(failure));
                 }
             }
         }
     }
 
-    fn place(&self, pending: &Pending) -> Search {
-        let job = &self.workload.jobs[pending.job];
-        let load = self.installed.load(self.running, self.requested);
+    fn place_static(&self, pending: &Pending) -> Search {
         let mut best = None;
         let mut fits_when_idle = false;
         for (worker_idx, (worker, &free)) in
             self.workload.workers.iter().zip(&self.free).enumerate()
         {
-            if !admits(self.workload, worker, &job.policy) {
+            let Some(placement) = self.quote(pending, worker_idx, None) else {
                 continue;
-            }
-            let (grant, retry_state) = match pending.next {
-                NextAttempt::First => {
-                    let grant = match self.mode {
-                        Mode::Static => static_grant(job),
-                        Mode::Adaptive => {
-                            let priced = price(
-                                PriceInput {
-                                    job_id: job.job_id,
-                                    profile: self.profiles.get(job.package.as_str()),
-                                    cold_start: ColdStart::default(),
-                                    versrel: job.versrel.as_deref(),
-                                    load,
-                                    worker_capacity: worker.capacity,
-                                    policy: &job.policy,
-                                    maxjobs: job.maxjobs,
-                                    fixed_jobs: None,
-                                    tail_seconds: 0,
-                                    max_tail_seconds: 0,
-                                    critical: false,
-                                    resource_floor: ResourceVector::default(),
-                                    retry_jobs_cap: None,
-                                },
-                                self.params,
-                            );
-                            if !priced.is_dispatchable() {
-                                continue;
-                            }
-                            priced.grant
-                        }
-                    };
-                    (grant, RetryState::default())
-                }
-                NextAttempt::Retry {
-                    previous,
-                    failure,
-                    state,
-                    completed,
-                } => {
-                    let Ok(retried) = retry(
-                        RetryInput {
-                            previous,
-                            failure,
-                            policy: &job.policy,
-                            worker_capacity: worker.capacity,
-                            dimensions: RetryDimensions::ALL,
-                            state,
-                            attempt: completed,
-                            max_attempts: self.workload.max_attempts,
-                        },
-                        self.params,
-                    ) else {
-                        continue;
-                    };
-                    (retried.grant, retried.state)
-                }
             };
-            if grant.jobs == 0
-                || grant.cpu_limit_millis == 0
-                || grant.charged.cpu_millis == 0
-                || grant.charged.memory_bytes == 0
-                || grant.charged.disk_bytes == 0
-            {
-                continue;
-            }
-            let Some(score) = packing_score(grant.charged, free, worker.capacity) else {
-                fits_when_idle |= fits(grant.charged, worker.capacity);
+            let Some(score) = packing_score(placement.grant.charged, free, worker.capacity) else {
+                fits_when_idle = true;
                 continue;
             };
             if best
                 .as_ref()
                 .is_none_or(|(best_score, _)| score > *best_score)
             {
-                best = Some((
-                    score,
-                    Placement {
-                        worker: worker_idx,
-                        grant,
-                        retry_state,
-                    },
-                ));
+                best = Some((score, placement));
             }
         }
         if let Some((_, placement)) = best {
@@ -470,12 +477,328 @@ impl<'workload, 'params> Simulation<'workload, 'params> {
             // At least one otherwise eligible worker is busy and will generate a completion event.
             return Search::Blocked;
         }
-        match pending.next {
-            NextAttempt::First => Search::Failed(JobFailure::Unplaceable),
-            NextAttempt::Retry { failure, .. } => {
-                Search::Failed(JobFailure::AttemptFailed(failure))
+        Search::Failed(pending.failure())
+    }
+
+    fn quote(
+        &self,
+        pending: &Pending,
+        worker: usize,
+        pricing: Option<(ClusterLoad, u64)>,
+    ) -> Option<Placement> {
+        let job = &self.workload.jobs[pending.job];
+        let target = &self.workload.workers[worker];
+        if !admits(self.workload, target, &job.policy) {
+            return None;
+        }
+        let (grant, retry_state, duration_ms) = match (pending.next, pricing) {
+            (NextAttempt::First, None) => (static_grant(job), RetryState::default(), None),
+            (NextAttempt::First, Some((load, max_tail_seconds))) => {
+                let priced = price(
+                    PriceInput {
+                        job_id: job.job_id,
+                        profile: self.profiles.get(job.package.as_str()),
+                        cold_start: ColdStart::default(),
+                        versrel: job.versrel.as_deref(),
+                        load,
+                        worker_capacity: target.capacity,
+                        policy: &job.policy,
+                        maxjobs: job.maxjobs,
+                        fixed_jobs: None,
+                        tail_seconds: job.tail_seconds,
+                        max_tail_seconds,
+                        critical: job.tail_seconds > 0 && job.tail_seconds == max_tail_seconds,
+                        resource_floor: ResourceVector::default(),
+                        retry_jobs_cap: None,
+                    },
+                    self.params,
+                );
+                if !priced.is_dispatchable() {
+                    return None;
+                }
+                (
+                    priced.grant,
+                    RetryState::default(),
+                    priced.prediction.duration_ms,
+                )
+            }
+            (
+                NextAttempt::Retry {
+                    previous,
+                    failure,
+                    state,
+                    completed,
+                },
+                _,
+            ) => {
+                let retried = retry(
+                    RetryInput {
+                        previous,
+                        failure,
+                        policy: &job.policy,
+                        worker_capacity: target.capacity,
+                        dimensions: RetryDimensions::ALL,
+                        state,
+                        attempt: completed,
+                        max_attempts: self.workload.max_attempts,
+                    },
+                    self.params,
+                )
+                .ok()?;
+                // A retry uses the retry kernel's grant, rather than a fresh priced prediction.
+                (retried.grant, retried.state, None)
+            }
+        };
+        (grant.jobs != 0
+            && grant.cpu_limit_millis != 0
+            && grant.charged.cpu_millis != 0
+            && grant.charged.memory_bytes != 0
+            && grant.charged.disk_bytes != 0
+            && fits(grant.charged, target.capacity))
+        .then_some(Placement {
+            worker,
+            grant,
+            retry_state,
+            duration_ms,
+        })
+    }
+
+    fn next_packing_event(&self, now: u128) -> Option<u128> {
+        if matches!(self.mode, Mode::Static) {
+            return None;
+        }
+        if let Some(hold) = self.hold {
+            return Some(hold.expires_at);
+        }
+        let wait_ms = u128::from(self.params.starvation_wait_seconds) * 1000;
+        self.ready
+            .iter()
+            .take(CANDIDATE_LIMIT)
+            .map(|pending| pending.ready_ms + wait_ms)
+            .filter(|&eligible_at| eligible_at > now)
+            .min()
+    }
+
+    fn dispatch_adaptive(&mut self, now: u128) {
+        if self.ready.is_empty() {
+            return;
+        }
+        let expired = self.hold.filter(|hold| hold.expires_at <= now);
+        if expired.is_some() {
+            self.hold = None;
+        }
+        let mut menus = vec![Vec::new(); self.free.len()];
+        let mut quotes = Vec::with_capacity(self.free.len());
+        let mut candidates = Vec::new();
+        let mut unplaceable = Vec::new();
+        while !self.ready.is_empty() {
+            let load = self.installed.load(self.running, self.requested);
+            let max_tail = self
+                .ready_tails
+                .last_key_value()
+                .map_or(0, |(&tail, _)| tail);
+            let pricing = Some((load, max_tail));
+            if let Some(hold) = self.hold {
+                let index = self
+                    .ready
+                    .iter()
+                    .position(|pending| pending.job == hold.job)
+                    .expect("the reserved job stays ready until dispatch or failure");
+                let pending = &self.ready[index];
+                let mut admissible = false;
+                let placement = (0..self.free.len())
+                    .filter_map(|worker| {
+                        let quote = self.quote(pending, worker, pricing)?;
+                        admissible = true;
+                        Some((self.score(quote)?, quote))
+                    })
+                    .reduce(|best, next| if next.0 > best.0 { next } else { best });
+                if let Some((_, placement)) = placement {
+                    self.start_queued(now, index, placement);
+                    continue;
+                }
+                if !admissible {
+                    let pending = self.remove_queued(now, index);
+                    self.finish(pending.job, now, Some(pending.failure()));
+                    continue;
+                }
+            }
+
+            for menu in &mut menus {
+                menu.clear();
+            }
+            for (index, pending) in self.ready.iter().take(CANDIDATE_LIMIT).enumerate() {
+                if self.hold.is_some_and(|hold| hold.job == pending.job) {
+                    continue;
+                }
+                quotes.clear();
+                quotes.extend(
+                    (0..self.free.len()).filter_map(|worker| self.quote(pending, worker, pricing)),
+                );
+                if quotes.is_empty() {
+                    unplaceable.push(index);
+                    continue;
+                }
+                // An idle-compatible worker must not reserve a job that can already run
+                // elsewhere. With a hold, the kernel handles the backfill fence instead.
+                let fits_somewhere = self.hold.is_none()
+                    && quotes.len() > 1
+                    && quotes
+                        .iter()
+                        .any(|quote| fits(quote.grant.charged, self.free[quote.worker]));
+                for &quote in &quotes {
+                    if !fits_somewhere || fits(quote.grant.charged, self.free[quote.worker]) {
+                        menus[quote.worker].push((index, quote));
+                    }
+                }
+            }
+            if !unplaceable.is_empty() {
+                for index in unplaceable.drain(..).rev() {
+                    let pending = self.remove_queued(now, index);
+                    self.finish(pending.job, now, Some(pending.failure()));
+                }
+                continue;
+            }
+
+            let mut best = None;
+            for (worker, menu) in menus
+                .iter()
+                .enumerate()
+                .filter(|(_, menu)| !menu.is_empty())
+            {
+                let (kernel_now, window) = match self.hold {
+                    Some(hold) if hold.worker == worker => {
+                        let remaining = narrow(hold.starts_at.saturating_sub(now));
+                        let kernel_now = narrow(now).min(u64::MAX - remaining);
+                        (kernel_now, Window::BackfillUntil(kernel_now + remaining))
+                    }
+                    Some(_) => (narrow(now), Window::NoReservation),
+                    None => (narrow(now), Window::Open),
+                };
+                candidates.clear();
+                candidates.extend(menu.iter().map(|&(index, quote)| {
+                    let pending = &self.ready[index];
+                    let job = &self.workload.jobs[pending.job];
+                    Candidate {
+                        tier: job.tier,
+                        ready_ms: kernel_now.saturating_sub(narrow(now - pending.ready_ms)),
+                        tail_seconds: job.tail_seconds,
+                        demand: quote.grant.charged,
+                        duration_ms: quote.duration_ms,
+                    }
+                }));
+                let capacity = self.workload.workers[worker].capacity;
+                let free = self.free[worker];
+                let mut selection =
+                    packing::select(&candidates, free, capacity, kernel_now, window, self.params);
+                if let Selection::Reserve(i) = selection
+                    && expired.is_some_and(|hold| hold.job == self.ready[menu[i].0].job)
+                {
+                    // An elapsed lease does not become a fresh fence in the same scan.
+                    selection = packing::select(
+                        &candidates,
+                        free,
+                        capacity,
+                        kernel_now,
+                        Window::NoReservation,
+                        self.params,
+                    );
+                }
+                let (index, preference, decision) = match selection {
+                    Selection::Dispatch(i) => {
+                        let (index, quote) = menu[i];
+                        let score = self.score(quote).expect("kernel chose a fitting grant");
+                        (
+                            index,
+                            u128::MAX - u128::from(score),
+                            Decision::Dispatch(quote),
+                        )
+                    }
+                    Selection::Reserve(i) => {
+                        let (index, quote) = menu[i];
+                        let Some(starts_at) = self.reservation_start(now, quote) else {
+                            continue;
+                        };
+                        let hold = Hold {
+                            job: self.ready[index].job,
+                            worker,
+                            starts_at,
+                            expires_at: starts_at
+                                + (u128::from(self.params.reservation_grace_seconds) * 1000)
+                                    .max(starts_at - now),
+                        };
+                        (index, starts_at, Decision::Reserve(hold))
+                    }
+                    Selection::None => continue,
+                };
+                if best
+                    .as_ref()
+                    .is_none_or(|&(best_index, best_preference, _)| {
+                        (index, preference) < (best_index, best_preference)
+                    })
+                {
+                    best = Some((index, preference, decision));
+                }
+            }
+            match best {
+                Some((index, _, Decision::Dispatch(quote))) => self.start_queued(now, index, quote),
+                Some((_, _, Decision::Reserve(hold))) => self.hold = Some(hold),
+                None => break,
             }
         }
+    }
+
+    fn score(&self, placement: Placement) -> Option<u64> {
+        packing_score(
+            placement.grant.charged,
+            self.free[placement.worker],
+            self.workload.workers[placement.worker].capacity,
+        )
+    }
+
+    fn reservation_start(&self, now: u128, placement: Placement) -> Option<u128> {
+        // Completion events follow the hidden build curves, but reservation projections see
+        // only each running grant's original prediction, just as they do in dispatch.
+        let mut releases: Vec<_> = self
+            .completions
+            .iter()
+            .filter_map(|(&(_, index), running)| {
+                let attempt = self.attempts[index];
+                (attempt.worker == placement.worker).then(|| {
+                    let duration = running.predicted_duration_ms.unwrap_or_else(|| {
+                        self.params.default_duration_seconds().saturating_mul(1000)
+                    });
+                    let end = attempt.started_ms + u128::from(duration);
+                    let remaining = if end > now {
+                        narrow(end - now)
+                    } else {
+                        OVERDUE_REMAINING_MS
+                    };
+                    (remaining, attempt.grant.charged)
+                })
+            })
+            .collect();
+        packing::earliest_start(
+            self.free[placement.worker],
+            placement.grant.charged,
+            self.workload.workers[placement.worker].capacity,
+            &mut releases,
+        )
+        .map(|remaining| now + u128::from(remaining))
+    }
+
+    fn remove_queued(&mut self, now: u128, index: usize) -> Pending {
+        let pending = self
+            .ready
+            .remove(index)
+            .expect("selected job is still queued");
+        self.dequeue(now, &pending);
+        pending
+    }
+
+    fn start_queued(&mut self, now: u128, index: usize, placement: Placement) {
+        let pending = self.remove_queued(now, index);
+        self.start(now, pending, placement);
     }
 
     fn start(&mut self, now: u128, pending: Pending, placement: Placement) {
@@ -483,6 +806,7 @@ impl<'workload, 'params> Simulation<'workload, 'params> {
             worker,
             grant,
             retry_state,
+            duration_ms,
         } = placement;
         let curve = self.workload.jobs[pending.job].curve;
         let capacity = self.workload.workers[worker].capacity;
@@ -523,7 +847,13 @@ impl<'workload, 'params> Simulation<'workload, 'params> {
             true_memory_bytes: memory,
             true_disk_bytes: disk,
         });
-        self.completions.insert((finished_ms, index), retry_state);
+        self.completions.insert(
+            (finished_ms, index),
+            RunningAttempt {
+                retry_state,
+                predicted_duration_ms: duration_ms,
+            },
+        );
     }
 
     fn complete(&mut self, index: usize, state: RetryState) {
@@ -542,6 +872,7 @@ impl<'workload, 'params> Simulation<'workload, 'params> {
             {
                 self.enqueue(Pending {
                     job: attempt.job,
+                    ready_ms: attempt.finished_ms,
                     next: NextAttempt::Retry {
                         previous: attempt.grant,
                         failure,
@@ -615,6 +946,15 @@ impl<'workload, 'params> Simulation<'workload, 'params> {
             finished_ms: now,
             failure,
         });
+    }
+}
+
+impl Pending {
+    fn failure(&self) -> JobFailure {
+        match self.next {
+            NextAttempt::First => JobFailure::Unplaceable,
+            NextAttempt::Retry { failure, .. } => JobFailure::AttemptFailed(failure),
+        }
     }
 }
 
@@ -713,7 +1053,12 @@ fn narrow(value: u128) -> u64 {
     u64::try_from(value).unwrap_or(u64::MAX)
 }
 
-fn metrics(workload: &Workload, attempts: &[Attempt], jobs: &[JobResult]) -> Metrics {
+fn metrics(
+    workload: &Workload,
+    attempts: &[Attempt],
+    jobs: &[JobResult],
+    longest_queued_ms: u128,
+) -> Metrics {
     fn rate(count: usize, total: usize) -> Option<f64> {
         (total != 0).then(|| count as f64 / total as f64)
     }
@@ -765,6 +1110,7 @@ fn metrics(workload: &Workload, attempts: &[Attempt], jobs: &[JobResult]) -> Met
         makespan_ms: last_finish
             .zip(first_arrival)
             .map(|(last, first)| last - first),
+        longest_queued_ms,
         first_attempt_ooms,
         first_attempt_oom_rate: rate(first_attempt_ooms, sampled_builds),
         succeeded_jobs: jobs.iter().filter(|job| job.failure.is_none()).count(),

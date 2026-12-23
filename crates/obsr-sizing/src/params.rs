@@ -95,6 +95,12 @@ sizing_params! {
     pub suspension_min_oom_attempts: i64 = 5,
     /// Out-of-memory attempt percentage threshold for suspension.
     pub suspension_oom_percent: i32 = 3,
+    /// Wait before an eligible queue head can reserve capacity.
+    pub starvation_wait_seconds: u64 = 300,
+    /// Minimum lifetime after the expected start of a held job.
+    pub reservation_grace_seconds: u64 = 600,
+    /// Minimum fraction of the first fitting job's tail needed to overtake it.
+    pub packing_tail_ratio: f64 = 0.5,
 }
 
 /// The sizing setting whose value is unsupported or conflicts with other settings.
@@ -210,6 +216,15 @@ impl SizingParams {
                 "suspension_oom_percent",
                 (1..=100).contains(&self.suspension_oom_percent),
             ),
+            (
+                "starvation_wait_seconds",
+                (1..=86_400).contains(&self.starvation_wait_seconds),
+            ),
+            (
+                "reservation_grace_seconds",
+                (1..=86_400).contains(&self.reservation_grace_seconds),
+            ),
+            ("packing_tail_ratio", probability(self.packing_tail_ratio)),
         ] {
             if !valid {
                 return Err(InvalidSizingParam(name));

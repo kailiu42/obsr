@@ -11,11 +11,12 @@ use obsr_db::build::{
 use obsr_sizing::{MODEL_VERSION, fit_with_params};
 use tokio::time::{self, Interval, MissedTickBehavior};
 
-use crate::{Gateway, liveness::Heartbeat, matching, sizing};
+use crate::{Gateway, liveness::Heartbeat, matching, reservations, sizing};
 
 const FOLD_LIMIT: u32 = 64;
 const REFIT_LIMIT: u32 = 32;
 const WAIT_LIMIT: u32 = 256;
+const RESERVATION_INTERVAL_SECONDS: u64 = 15;
 
 fn interval(seconds: u64) -> Interval {
     let mut interval = time::interval(Duration::from_secs(seconds));
@@ -30,6 +31,21 @@ pub(crate) async fn run(g: &Gateway, fence: &ReaperEpoch) {
         () = wait_reasons(g, fence) => {}
         () = partitions(g) => {}
         () = pool_health(g, fence) => {}
+        () = dispatch_reservations(g, fence) => {}
+    }
+}
+
+async fn dispatch_reservations(g: &Gateway, fence: &ReaperEpoch) {
+    let mut timer = interval(RESERVATION_INTERVAL_SECONDS);
+    loop {
+        timer.tick().await;
+        match reservations::maintain(g, fence, Duration::from_secs(RESERVATION_INTERVAL_SECONDS))
+            .await
+        {
+            Ok(()) => {}
+            Err(BuildError::Fenced) => return,
+            Err(error) => tracing::warn!(%error, "dispatch reservation maintenance failed"),
+        }
     }
 }
 

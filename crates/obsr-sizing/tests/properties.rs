@@ -2,6 +2,7 @@ use obsr_model::types::{
     BuildOutcome, EffectivePolicy, ExecutionClass, FailureClass, ProfileSample, ResourceGrant,
     ResourceVector, RetryState,
 };
+use obsr_sizing::packing::{Candidate, Selection, Window, earliest_start, fairness_tier, select};
 use obsr_sizing::{RetryDimensions, RetryInput, SizingParams, fit, packing_score, retry};
 use proptest::prelude::*;
 
@@ -12,6 +13,19 @@ fn vector() -> impl Strategy<Value = ResourceVector> {
         memory_bytes,
         disk_bytes,
     })
+}
+
+fn candidate(cpu_millis: u64) -> Candidate {
+    Candidate {
+        tier: 2,
+        ready_ms: 1_000,
+        tail_seconds: 0,
+        demand: ResourceVector {
+            cpu_millis,
+            ..ResourceVector::default()
+        },
+        duration_ms: Some(1),
+    }
 }
 
 fn failure() -> impl Strategy<Value = FailureClass> {
@@ -149,4 +163,148 @@ proptest! {
             prop_assert!(score <= 3_000_000_000_000);
         }
     }
+
+    #[test]
+    fn fairness_tier_ignores_tail_and_wait(
+        tier in 0..(1_u64 << 25),
+        tail in 0..(1_u64 << 10),
+        wait in 0..(1_u64 << 17),
+    ) {
+        let score = (((tier << 10) | tail) << 17) | wait;
+        prop_assert_eq!(fairness_tier(score as f64), tier);
+    }
+
+    #[test]
+    fn packing_overtake_preserves_tier_tail_age_and_queue_order(
+        half_tail in 1..1_500_u64,
+        tail_delta in -1..=1_i64,
+        age_delta in -1..=1_i64,
+    ) {
+        let first = Candidate {
+            tail_seconds: 2 * half_tail,
+            ..candidate(1)
+        };
+        let better = Candidate {
+            tail_seconds: half_tail.saturating_add_signed(tail_delta),
+            ready_ms: (first.ready_ms + 300_000).saturating_add_signed(age_delta),
+            ..candidate(3)
+        };
+        let lower = Candidate {
+            tier: first.tier - 1,
+            tail_seconds: first.tail_seconds,
+            ..candidate(4)
+        };
+        let capacity = candidate(4).demand;
+        let decision = select(
+            &[first, better, better, lower],
+            capacity,
+            capacity,
+            500_000,
+            Window::Open,
+            &SizingParams::default(),
+        );
+        let expected = usize::from(tail_delta >= 0 && age_delta <= 0);
+        prop_assert_eq!(decision, Selection::Dispatch(expected));
+    }
+
+    #[test]
+    fn earliest_start_matches_cumulative_releases(
+        free in vector(),
+        demand in vector(),
+        capacity in vector(),
+        releases in prop::collection::vec((0..6_u64, vector()), 0..12),
+    ) {
+        let dims = |v: ResourceVector| [v.cpu_millis, v.memory_bytes, v.disk_bytes].map(u128::from);
+        let initial = dims(free);
+        let limits = dims(capacity);
+        let needed = dims(demand);
+        // Linear time search over the small timestamp domain, independent of event order.
+        let expected = (0..6).find(|&time| {
+            let mut available = initial;
+            for &(_, released) in releases.iter().filter(|(at, _)| *at <= time) {
+                for (amount, delta) in available.iter_mut().zip(dims(released)) {
+                    *amount += delta;
+                }
+            }
+            (0..3).all(|dim| needed[dim] <= available[dim].min(limits[dim]))
+        });
+        let mut completions = releases;
+        prop_assert_eq!(earliest_start(free, demand, capacity, &mut completions), expected);
+    }
+}
+
+#[test]
+fn only_the_first_physically_feasible_queue_head_can_reserve() {
+    let params = SizingParams::default();
+    let capacity = candidate(4).demand;
+    let free = candidate(2).demand;
+    let impossible = candidate(5);
+    let head = candidate(4);
+    let older = Candidate {
+        ready_ms: 0,
+        ..candidate(3)
+    };
+    let fitting = Candidate {
+        tier: 1,
+        ..candidate(2)
+    };
+    let queue = [impossible, head, older, fitting];
+    let at_threshold = head.ready_ms + params.starvation_wait_seconds * 1_000;
+    assert_eq!(
+        select(
+            &queue,
+            free,
+            capacity,
+            at_threshold - 1,
+            Window::Open,
+            &params,
+        ),
+        Selection::Dispatch(3),
+    );
+    assert_eq!(
+        select(&queue, free, capacity, at_threshold, Window::Open, &params),
+        Selection::Reserve(1),
+    );
+    assert_eq!(
+        select(
+            &queue,
+            free,
+            capacity,
+            at_threshold,
+            Window::NoReservation,
+            &params,
+        ),
+        Selection::Dispatch(3),
+    );
+}
+
+#[test]
+fn backfill_rejects_unknown_exact_and_overflowing_finish_times() {
+    let candidate = candidate(4);
+    let queue = [
+        Candidate {
+            duration_ms: None,
+            ..candidate
+        },
+        Candidate {
+            duration_ms: Some(2),
+            ..candidate
+        },
+        Candidate {
+            duration_ms: Some(3),
+            ..candidate
+        },
+        candidate,
+    ];
+    assert_eq!(
+        select(
+            &queue,
+            candidate.demand,
+            candidate.demand,
+            u64::MAX - 2,
+            Window::BackfillUntil(u64::MAX),
+            &SizingParams::default(),
+        ),
+        Selection::Dispatch(3),
+    );
 }

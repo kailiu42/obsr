@@ -14,7 +14,7 @@ use obsr_db::auth::users::{OidcIdentity, PgUsers, UserProfile, UserRepository};
 use obsr_db::build::jobs::{
     BuildJobRepository, CommitStatus, JobAttempt, JobLease, NewBuildJob, PgBuildJobs, ResultFile,
 };
-use obsr_db::build::{BuildError, SchedulerEpoch, Target, policies, resolve_target};
+use obsr_db::build::{BuildError, ReaperEpoch, SchedulerEpoch, Target, policies, resolve_target};
 use obsr_db::leader::{LeaderElector, Leadership};
 use obsr_db::pool::Db;
 use obsr_db::redis::Redis;
@@ -238,6 +238,17 @@ pub async fn gateway(
         live,
     };
     Gateway::new(settings, db, redis, dependencies, shutdown).await
+}
+
+/// Runs one leader reservation pass without waiting for its timer.
+///
+/// # Errors
+/// Returns a repository error or a fenced leadership token.
+pub async fn maintain_reservations(
+    gateway: &Gateway,
+    fence: &ReaperEpoch,
+) -> Result<(), BuildError> {
+    crate::reservations::maintain(gateway, fence, Duration::from_secs(15)).await
 }
 
 /// Drops cancel notifications on a fixture without changing the database or heartbeat path.
@@ -654,8 +665,22 @@ impl JobFixture {
     /// # Errors
     /// Returns an error if the package name or maxjobs is invalid, or scheduling fails.
     pub async fn enqueue_priced(&self, package: &str, maxjobs: u32) -> anyhow::Result<JobId> {
+        self.enqueue_ranked(package, maxjobs, 0.0).await
+    }
+
+    /// Enqueues a priced job with a caller-supplied scheduler score.
+    ///
+    /// # Errors
+    /// Returns an error if the fixture cannot schedule the job.
+    pub async fn enqueue_ranked(
+        &self,
+        package: &str,
+        maxjobs: u32,
+        score: f64,
+    ) -> anyhow::Result<JobId> {
         let maxjobs = NonZeroU32::new(maxjobs).context("test recipe maxjobs must be positive")?;
-        self.enqueue_minimal(package, false, Some(maxjobs)).await
+        self.enqueue_minimal_ranked(package, false, Some(maxjobs), score)
+            .await
     }
 
     async fn enqueue_minimal(
@@ -664,10 +689,21 @@ impl JobFixture {
         sign: bool,
         spec_max_jobs: Option<NonZeroU32>,
     ) -> anyhow::Result<JobId> {
+        self.enqueue_minimal_ranked(package, sign, spec_max_jobs, 0.0)
+            .await
+    }
+
+    async fn enqueue_minimal_ranked(
+        &self,
+        package: &str,
+        sign: bool,
+        spec_max_jobs: Option<NonZeroU32>,
+        score: f64,
+    ) -> anyhow::Result<JobId> {
         let buildinfo = format!(
             r#"<buildinfo project="{PROJECT}" repository="{REPOSITORY}" package="{package}"><arch>{ARCH}</arch><srcmd5>{SRCMD5}</srcmd5></buildinfo>"#
         );
-        self.enqueue_job(package, sign, &buildinfo, spec_max_jobs)
+        self.enqueue_job(package, sign, &buildinfo, spec_max_jobs, score)
             .await
     }
 
@@ -681,7 +717,7 @@ impl JobFixture {
         sign: bool,
         buildinfo: &str,
     ) -> anyhow::Result<JobId> {
-        self.enqueue_job(package, sign, buildinfo, None).await
+        self.enqueue_job(package, sign, buildinfo, None, 0.0).await
     }
 
     async fn enqueue_job(
@@ -690,6 +726,7 @@ impl JobFixture {
         sign: bool,
         buildinfo: &str,
         spec_max_jobs: Option<NonZeroU32>,
+        score: f64,
     ) -> anyhow::Result<JobId> {
         let package: MultibuildName = package.parse()?;
         let mut tx = self.db.pool().begin().await?;
@@ -713,7 +750,7 @@ impl JobFixture {
                     reason: None,
                     buildinfo,
                     sign,
-                    dispatch_score: 0.0,
+                    dispatch_score: score,
                 },
             )
             .await?;

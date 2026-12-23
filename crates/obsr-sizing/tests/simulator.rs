@@ -31,6 +31,8 @@ fn job(job_id: i64, arrival_ms: u64, memory_gib: u64) -> Job {
         recipe_type: "spec".to_owned(),
         versrel: None,
         arrival_ms,
+        tier: 0,
+        tail_seconds: 0,
         static_grant: ResourceGrant {
             charged: resources(1, 4, 4),
             jobs: 1,
@@ -143,6 +145,7 @@ fn first_attempt_metrics_use_true_memory_and_exclude_zero_from_ratio() {
     assert_eq!(measured.sampled_builds, 3);
     assert_eq!(measured.sample_span_ms, Some(200));
     assert_eq!(measured.makespan_ms, Some(300));
+    assert_eq!(measured.longest_queued_ms, 100);
     assert_eq!(measured.memory_samples, 3);
     assert_eq!(measured.memory_covered, 2);
     assert_eq!(measured.memory_coverage, Some(2.0 / 3.0));
@@ -274,4 +277,149 @@ fn virtual_completion_time_can_exceed_u64_without_wrapping() {
     let decoded: Comparison =
         serde_json::from_str(&encoded).expect("deserialize large virtual times");
     assert_eq!(comparison, decoded);
+}
+
+#[test]
+fn reserved_job_runs_first_and_only_known_early_jobs_backfill() {
+    let workload: Workload = serde_json::from_str(include_str!("../examples/packing.json"))
+        .expect("packing workload must be valid JSON");
+    let comparison = replay(&workload, &SizingParams::default());
+    let start = |job_id| {
+        comparison
+            .adaptive
+            .attempts
+            .iter()
+            .find(|attempt| workload.jobs[attempt.job].job_id == job_id)
+            .expect("fixture job must be dispatched")
+            .started_ms
+    };
+    assert_eq!(start(5), 351_000, "learned short job should backfill");
+    assert_eq!(start(3), 1_300_000, "hold waits for actual free capacity");
+    for (job_id, reason) in [
+        (4, "unknown duration"),
+        (6, "predicted finish equals reservation start"),
+        (7, "higher-tier arrival cannot displace a reserved job"),
+    ] {
+        assert!(start(job_id) > start(3), "job {job_id}: {reason}");
+    }
+    assert_eq!(comparison.adaptive.metrics.longest_queued_ms, 1_299_999);
+    assert_capacity(&workload, &comparison.adaptive);
+}
+
+#[test]
+fn queue_tier_and_tail_control_overtaking_only_in_adaptive_mode() {
+    let mut head = job(1, 0, 1);
+    head.tail_seconds = 100;
+    let mut wider = job(2, 0, 1);
+    wider.policy.max_jobs = Some(2);
+    let mut workload = Workload {
+        pool: None,
+        workers: vec![worker(4, 16, 40)],
+        jobs: vec![head, wider],
+        max_attempts: 1,
+    };
+    let params = SizingParams::default();
+    for (tier, tail, expected) in [(0, 49, 0), (0, 50, 1), (1, 0, 1)] {
+        workload.jobs[1].tier = tier;
+        workload.jobs[1].tail_seconds = tail;
+        let comparison = replay(&workload, &params);
+        assert_eq!(comparison.baseline.attempts[0].job, 0);
+        assert_eq!(
+            comparison.adaptive.attempts[0].job, expected,
+            "tier={tier}, tail={tail}",
+        );
+    }
+}
+
+#[test]
+fn expired_hold_releases_unknown_backfill() {
+    let params: SizingParams = serde_json::from_str(
+        r#"{"starvation_wait_seconds":1,"reservation_grace_seconds":1,"default_duration_seconds":4}"#,
+    )
+    .expect("short replay timings are valid");
+    let mut blocker = job(1, 0, 1);
+    blocker.curve.serial_ms = 10_000;
+    let mut reserved = job(2, 1, 1);
+    reserved.policy.max_jobs = Some(2);
+    let workload = Workload {
+        pool: None,
+        workers: vec![worker(2, 16, 40)],
+        jobs: vec![blocker, reserved, job(3, 1500, 1)],
+        max_attempts: 1,
+    };
+    let adaptive = replay(&workload, &params).adaptive;
+    let backfill = adaptive
+        .attempts
+        .iter()
+        .find(|attempt| attempt.job == 2)
+        .expect("the small job fits after the hold expires");
+    assert_eq!(backfill.started_ms, 6_999);
+    assert_capacity(&workload, &adaptive);
+}
+
+#[test]
+fn reservation_bounds_wait_under_randomized_staggered_load() {
+    let params: SizingParams = serde_json::from_str(r#"{"starvation_wait_seconds":1}"#)
+        .expect("short starvation wait is valid");
+    let mut seed = 0x7bb2_ef93_08c4_21ddu64;
+    let mut jitter = |upper| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % upper
+    };
+    for case in 0..16 {
+        let mut first = job(1, 0, 1);
+        first.curve.serial_ms = 4000 + jitter(1000);
+        let mut second = job(2, 1000, 1);
+        second.curve.serial_ms = 4000 + jitter(1000);
+        let both_finish = first
+            .curve
+            .serial_ms
+            .max(second.arrival_ms + second.curve.serial_ms);
+
+        let mut large = job(3, 1500, 1);
+        large.static_grant.charged.cpu_millis = 2000;
+        large.static_grant.cpu_limit_millis = 2000;
+        large.static_grant.jobs = 2;
+        large.policy.max_jobs = Some(2);
+        large.tail_seconds = 100;
+
+        let mut jobs = vec![first, second, large];
+        let mut arrival = 2000;
+        for id in 4..84 {
+            let mut small = job(id, arrival, 1);
+            small.curve.serial_ms = 4000 + jitter(1000);
+            small.tail_seconds = jitter(200);
+            jobs.push(small);
+            arrival += 100 + jitter(500);
+        }
+        let workload = Workload {
+            pool: None,
+            workers: vec![worker(2, 16, 40)],
+            jobs,
+            max_attempts: 1,
+        };
+        let Comparison {
+            baseline, adaptive, ..
+        } = replay(&workload, &params);
+        let large_start = |run: &Run| {
+            run.attempts
+                .iter()
+                .find(|attempt| attempt.job == 2)
+                .expect("large job fits the idle worker")
+                .started_ms
+        };
+        assert_eq!(
+            large_start(&adaptive),
+            u128::from(both_finish),
+            "case {case}: the reservation drains both staggered slots",
+        );
+        assert!(
+            large_start(&baseline) > large_start(&adaptive),
+            "case {case}: unrestricted backfill keeps the static job waiting",
+        );
+        assert_eq!(adaptive.metrics.succeeded_jobs, workload.jobs.len());
+        assert_capacity(&workload, &adaptive);
+    }
 }
