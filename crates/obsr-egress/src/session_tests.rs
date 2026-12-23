@@ -34,8 +34,9 @@ use tokio_rustls::{TlsAcceptor, TlsConnector, client::TlsStream};
 use url::Url;
 
 use crate::{
-    InterceptRule, PrivateOrigin, Proxy, SessionGrant, SessionSpec, Sessions,
+    BridgeSessionSpec, InterceptRule, PrivateOrigin, Proxy, SessionGrant, SessionSpec, Sessions,
     address::{AddressPolicy, destinations},
+    bridge::BATCH_REQUEST_BYTES,
     intercept::allows_path,
     session::provider,
 };
@@ -43,6 +44,8 @@ use crate::{
 const GIT_HOST: &str = "git.example";
 const PROXY_HOST: &str = "proxy.example";
 const AUTHORIZATION: &str = "Basic dXBzdHJlYW06Zml4dHVyZQ==";
+const ASSET_HOST: &str = "assets.example";
+const LFS_OID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const LIFETIME: Duration = Duration::from_secs(90);
 const DEADLINE: Duration = Duration::from_secs(2);
 
@@ -142,6 +145,7 @@ fn intercept_grant(sessions: &Sessions, ca: Option<&str>) -> SessionGrant {
 
 struct Observed {
     path: String,
+    query: Option<String>,
     headers: HeaderMap,
     body: Bytes,
 }
@@ -194,10 +198,33 @@ async fn observe(
         "/repo.git/other-host-redirect" => Response::builder()
             .status(302)
             .header("Location", "https://other.example/repo.git/info/refs"),
+        "/release/redirect" => Response::builder()
+            .status(302)
+            .header("Location", "/other.git/info/refs?service=git-upload-pack"),
         _ => Response::builder().status(200),
+    };
+    let payload = if path == "/repo.git/info/lfs/objects/batch" {
+        Bytes::from(
+            serde_json::json!({
+                "objects": [{
+                    "oid": LFS_OID,
+                    "size": 7,
+                    "actions": {
+                        "download": {
+                            "href": "https://assets.example/lfs/content.tar?signature=fixture",
+                            "header": { "Authorization": AUTHORIZATION }
+                        }
+                    }
+                }]
+            })
+            .to_string(),
+        )
+    } else {
+        Bytes::from_static(b"fixture")
     };
     tx.send(Observed {
         path,
+        query: parts.uri.query().map(str::to_owned),
         headers: parts.headers,
         body: body
             .collect()
@@ -211,7 +238,7 @@ async fn observe(
         .header("WWW-Authenticate", "Basic realm=\"private\"")
         .header("Connection", "X-Private")
         .header("X-Private", "not forwarded")
-        .body(Full::new(Bytes::from_static(b"fixture")))
+        .body(Full::new(payload))
         .expect("fixture response"))
 }
 
@@ -234,16 +261,27 @@ async fn proxy(
 }
 
 async fn request(proxy: SocketAddr, ca: &str, grant: &SessionGrant, request: &str) -> String {
-    let (status, stream) =
-        connect(proxy, ca, "git.example:443", Some(("obsr", &grant.token))).await;
-    assert!(status.starts_with("HTTP/1.1 200 "));
-    let mut stream = tls_client(
-        stream,
-        GIT_HOST,
-        grant.ca_pem.as_deref().expect("session CA"),
+    request_to(proxy, ca, grant, GIT_HOST, request).await
+}
+
+async fn request_to(
+    proxy: SocketAddr,
+    ca: &str,
+    grant: &SessionGrant,
+    host: &str,
+    request: &str,
+) -> String {
+    let (status, stream) = connect(
+        proxy,
+        ca,
+        &format!("{host}:443"),
+        Some(("obsr", &grant.token)),
     )
-    .await
-    .expect("session TLS");
+    .await;
+    assert!(status.starts_with("HTTP/1.1 200 "));
+    let mut stream = tls_client(stream, host, grant.ca_pem.as_deref().expect("session CA"))
+        .await
+        .expect("session TLS");
     stream
         .write_all(request.as_bytes())
         .await
@@ -254,6 +292,241 @@ async fn request(proxy: SocketAddr, ca: &str, grant: &SessionGrant, request: &st
         .expect("HTTP response deadline")
         .expect("HTTP response");
     response
+}
+
+fn bridge_private(host: &str, root: String) -> PrivateOrigin {
+    PrivateOrigin {
+        origin: Url::parse(&format!("https://{host}")).expect("test origin"),
+        cidrs: vec!["10.42.0.0/16".parse().expect("fixture CIDR")],
+        ca_bundle: root,
+    }
+}
+
+#[tokio::test]
+async fn bridge_limits_git_to_one_repository_and_reauthorizes_asset_redirects() {
+    let mut tasks = JoinSet::new();
+    let (origin, root, mut observed) = upstream(&mut tasks, GIT_HOST).await;
+    let sessions = Sessions::default();
+    let grants = [None, Some(AUTHORIZATION)].map(|authorization| {
+        sessions
+            .create_bridge(BridgeSessionSpec {
+                repository: Url::parse("https://git.example/repo.git").unwrap(),
+                authorization: authorization.map(str::to_owned),
+                lfs: false,
+                asset_origins: vec![Url::parse("https://git.example").unwrap()],
+                private_origins: vec![bridge_private(GIT_HOST, root.clone())],
+                lifetime: LIFETIME,
+            })
+            .expect("bridge session")
+    });
+    let logical = SocketAddr::from(([10, 42, 0, 2], 443));
+    let (proxy, ca) = proxy(
+        &mut tasks,
+        sessions,
+        move |_, _| Ok(vec![logical]),
+        vec![(logical, origin)],
+    )
+    .await;
+
+    for (grant, authorization) in grants.iter().zip([None, Some(AUTHORIZATION)]) {
+        let response = request(
+            proxy,
+            &ca,
+            grant,
+            "GET /repo.git/info/refs?service=git-upload-pack HTTP/1.1\r\n\
+             Host: git.example\r\nAuthorization: ignored\r\n\r\n",
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+        let git = observed.try_recv().expect("observed discovery");
+        assert_eq!(
+            git.headers
+                .get("authorization")
+                .and_then(|value| value.to_str().ok()),
+            authorization
+        );
+    }
+
+    let grant = &grants[1];
+    let response = request(
+        proxy,
+        &ca,
+        grant,
+        "POST /repo.git/git-upload-pack HTTP/1.1\r\nHost: git.example\r\n\
+         Content-Type: application/x-git-upload-pack-request\r\nContent-Length: 4\r\n\r\n0000",
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+    let upload_pack = observed.try_recv().expect("observed upload-pack");
+    assert_eq!(upload_pack.body.as_ref(), b"0000");
+    assert_eq!(upload_pack.headers["authorization"], AUTHORIZATION);
+
+    let response = request(
+        proxy,
+        &ca,
+        grant,
+        "GET /release/redirect HTTP/1.1\r\nHost: git.example\r\n\
+         Authorization: not-an-asset-credential\r\nCookie: secret=hidden\r\n\r\n",
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 302 "), "{response}");
+    assert!(response.contains("location: /other.git/info/refs?service=git-upload-pack\r\n"));
+    let asset = observed.try_recv().expect("observed asset redirect");
+    assert!(!asset.headers.contains_key("authorization"));
+    assert!(!asset.headers.contains_key("cookie"));
+
+    for (method, path) in [
+        ("GET", "/other.git/info/refs?service=git-upload-pack"),
+        ("GET", "/repo.git/info/refs?service=git-receive-pack"),
+        ("POST", "/repo.git/git-receive-pack"),
+        ("POST", "/repo.git/info/lfs/objects/batch"),
+        ("POST", "/release/redirect"),
+    ] {
+        let response = request(
+            proxy,
+            &ca,
+            grant,
+            &format!("{method} {path} HTTP/1.1\r\nHost: git.example\r\n\r\n"),
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 403 "), "{path}: {response}");
+    }
+    assert!(
+        observed.try_recv().is_err(),
+        "denials did not reach upstream"
+    );
+}
+
+#[tokio::test]
+async fn bridge_rebuilds_lfs_batches_and_limits_credentials_to_the_repository() {
+    let mut tasks = JoinSet::new();
+    let (git, root, mut observed) = upstream(&mut tasks, GIT_HOST).await;
+    let (asset, asset_root, mut assets_seen) = upstream(&mut tasks, ASSET_HOST).await;
+    let sessions = Sessions::default();
+    let grant = sessions
+        .create_bridge(BridgeSessionSpec {
+            repository: Url::parse("https://git.example/repo").unwrap(),
+            authorization: Some(AUTHORIZATION.into()),
+            lfs: true,
+            asset_origins: vec![Url::parse("https://assets.example").unwrap()],
+            private_origins: vec![
+                bridge_private(GIT_HOST, root),
+                bridge_private(ASSET_HOST, asset_root),
+            ],
+            lifetime: LIFETIME,
+        })
+        .expect("bridge LFS session");
+    let git_ip = SocketAddr::from(([10, 42, 0, 2], 443));
+    let asset_ip = SocketAddr::from(([10, 42, 0, 3], 443));
+    let (proxy, ca) = proxy(
+        &mut tasks,
+        sessions,
+        move |host, _| Ok(vec![if host == GIT_HOST { git_ip } else { asset_ip }]),
+        vec![(git_ip, git), (asset_ip, asset)],
+    )
+    .await;
+
+    let batch = |body: &str| {
+        format!(
+            "POST /repo.git/info/lfs/objects/batch HTTP/1.1\r\nHost: git.example\r\n\
+             Content-Type: application/vnd.git-lfs+json; charset=utf-8\r\n\
+             Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    };
+    let object = serde_json::json!([{ "oid": LFS_OID, "size": 7 }]);
+    let body = serde_json::json!({
+        "operation": "download",
+        "transfers": ["basic", "lfs-standalone-file"],
+        "ref": { "name": "refs/heads/main" },
+        "objects": object,
+    });
+    let response = request(proxy, &ca, &grant, &batch(&body.to_string())).await;
+    assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+    let rebuilt = observed.try_recv().expect("observed LFS batch");
+    assert_eq!(rebuilt.headers["authorization"], AUTHORIZATION);
+    assert_eq!(
+        rebuilt.headers["content-type"],
+        "application/vnd.git-lfs+json"
+    );
+    let rebuilt_body: serde_json::Value = serde_json::from_slice(&rebuilt.body).unwrap();
+    assert_eq!(
+        rebuilt_body,
+        serde_json::json!({
+            "operation": "download",
+            "transfers": ["basic"],
+            "ref": { "name": "refs/heads/main" },
+            "hash_algo": "sha256",
+            "objects": object,
+        })
+    );
+    let json: serde_json::Value =
+        serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+    let download = &json["objects"][0]["actions"]["download"];
+    assert!(download.get("header").is_none(), "{response}");
+    assert_eq!(
+        download["href"],
+        "https://assets.example/lfs/content.tar?signature=fixture"
+    );
+
+    let response = request_to(
+        proxy,
+        &ca,
+        &grant,
+        ASSET_HOST,
+        "GET /lfs/content.tar?signature=fixture HTTP/1.1\r\nHost: assets.example\r\n\
+         Authorization: do-not-forward\r\nRange: bytes=0-6\r\n\r\n",
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+    let asset = assets_seen.try_recv().expect("observed LFS asset");
+    assert!(!asset.headers.contains_key("authorization"));
+    assert_eq!(asset.headers["range"], "bytes=0-6");
+    assert_eq!(asset.query.as_deref(), Some("signature=fixture"));
+
+    let response = request(
+        proxy,
+        &ca,
+        &grant,
+        &format!(
+            "GET /repo.git/gitlab-lfs/objects/{LFS_OID} HTTP/1.1\r\nHost: git.example\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+    assert_eq!(
+        observed.try_recv().expect("observed LFS object").headers["authorization"],
+        AUTHORIZATION
+    );
+
+    for body in [
+        format!(r#"{{"operation":"upload","objects":{object}}}"#),
+        format!(r#"{{"operation":"download","operation":"download","objects":{object}}}"#),
+        format!(r#"{{"operation":"download","custom":true,"objects":{object}}}"#),
+        format!(r#"{{"operation":"download","objects":[["{LFS_OID}",7]]}}"#),
+    ] {
+        let response = request(proxy, &ca, &grant, &batch(&body)).await;
+        assert!(response.starts_with("HTTP/1.1 400 "), "{response}");
+    }
+    let oversized = format!(
+        "POST /repo.git/info/lfs/objects/batch HTTP/1.1\r\nHost: git.example\r\n\
+         Content-Type: application/vnd.git-lfs+json\r\nContent-Length: {}\r\n\r\n",
+        BATCH_REQUEST_BYTES + 1
+    );
+    let response = request(proxy, &ca, &grant, &oversized).await;
+    assert!(response.starts_with("HTTP/1.1 413 "), "{response}");
+    assert!(
+        observed.try_recv().is_err(),
+        "invalid batches did not reach upstream"
+    );
+    let (status, _) = connect(
+        proxy,
+        &ca,
+        "other.example:443",
+        Some(("obsr", &grant.token)),
+    )
+    .await;
+    assert!(status.starts_with("HTTP/1.1 403 "), "{status}");
 }
 
 #[tokio::test]

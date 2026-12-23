@@ -50,6 +50,8 @@
       "poll_interval" $layer.pollInterval
       "max_attempts" $layer.maxAttempts
       "retry_delay" $layer.retryDelay
+      "concurrency" $layer.concurrency
+      "project_finish_timeout" $layer.projectFinishTimeout
       "limits" (dict "max_files" $layer.limits.maxFiles
                      "max_total_bytes" $layer.limits.maxTotalBytes
                      "max_file_bytes" $layer.limits.maxFileBytes)
@@ -166,7 +168,7 @@ spec:
         {{- end }}
         - name: scratch
           emptyDir:
-            sizeLimit: {{ ternary "3Gi" "2Gi" $layerEnabled }}
+            sizeLimit: {{ ternary (printf "%dMi" (add 2048 (mul (int64 $layer.concurrency) 640))) "2Gi" $layerEnabled }}
         - name: storage-client-token
           projected:
             defaultMode: 288 # 0440

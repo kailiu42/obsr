@@ -588,6 +588,8 @@
             "pollInterval": { "$ref": "#/$defs/runnerDuration" },
             "maxAttempts": { "const": 3 },
             "retryDelay": { "$ref": "#/$defs/runnerDuration" },
+            "concurrency": { "type": "integer", "minimum": 1, "maximum": 16 },
+            "projectFinishTimeout": { "$ref": "#/$defs/runnerDuration" },
             "limits": {
               "type": "object",
               "additionalProperties": false,

@@ -5,6 +5,7 @@ use std::fmt;
 use std::future::{Future, ready};
 use std::net::IpAddr;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use obsr_kube::{Client, Error, METADATA, METADATA_LIST, ca_certificates, decode, usable_ip};
@@ -12,7 +13,7 @@ use obsr_model::service::ServiceProgram;
 use reqwest::{Method, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
+use tokio::sync::RwLock;
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 
@@ -30,6 +31,7 @@ const DRY_RUN: &[(&str, &str)] = &[("fieldValidation", "Strict"), ("dryRun", "Al
 const RUNNER: &str = "/usr/bin/obsr-service-runner";
 const SERVICE_WRAPPER: &str = "/usr/bin/obsr-source-service";
 const LAYER_FETCH: &str = "/usr/bin/obsr-layer-fetch";
+const SCM_BRIDGE: &str = "/usr/bin/obsr-scm-bridge";
 const GRACE: u64 = 5;
 const TTL: u64 = 60;
 const POLL: Duration = Duration::from_secs(1);
@@ -37,6 +39,8 @@ const CLEANUP_TIMEOUT: Duration = Duration::from_secs(25);
 const INPUT_BYTES: u64 = 512 * 1024 * 1024;
 const OUTPUT_BYTES: u64 = 896 * 1024 * 1024;
 const LAYER_OUTPUT_FILES: u32 = 4;
+pub(crate) const SCM_OUTPUT_FILES: u32 = 4096;
+pub(crate) const SCM_PROXY_PORT: u16 = 8446;
 const MAX_DEADLINE_SECONDS: u32 = 300;
 const MAX_PIDS: u16 = 128;
 const EXIT_TRANSFER_LIMIT: u64 = 42;
@@ -174,13 +178,30 @@ impl Workload {
 enum Work {
     SourceService(JobStep),
     LayerSync,
+    ScmBridge,
+}
+
+struct PossibleOrphan<'a>(Option<&'a AtomicBool>);
+
+impl PossibleOrphan<'_> {
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for PossibleOrphan<'_> {
+    fn drop(&mut self) {
+        if let Some(dirty) = self.0 {
+            dirty.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 impl Work {
     fn workload(&self) -> Workload {
         match self {
             Self::SourceService(_) => Workload::SourceService,
-            Self::LayerSync => Workload::LayerSync,
+            Self::LayerSync | Self::ScmBridge => Workload::LayerSync,
         }
     }
 }
@@ -192,8 +213,9 @@ pub(crate) struct Kube {
     transfer_host: String,
     proxy_host: Option<String>,
     workload: Workload,
-    // A dropped future or interrupted cleanup leaves this dirty until the next sweep.
-    dirty: Mutex<bool>,
+    // Sweeps must wait for every foreground Job, not just the one that failed.
+    active: RwLock<()>,
+    dirty: AtomicBool,
 }
 
 impl Kube {
@@ -220,7 +242,8 @@ impl Kube {
             transfer_host,
             proxy_host,
             workload,
-            dirty: Mutex::new(true),
+            active: RwLock::new(()),
+            dirty: AtomicBool::new(true),
         })
     }
 
@@ -274,6 +297,21 @@ impl Kube {
         let name = new_job_name();
         let probe = match self.workload {
             Workload::LayerSync => {
+                let bridge = self.template(&name, Work::ScmBridge, OUTPUT_BYTES, 1)?;
+                self.dry_run(&bridge).await?;
+                let mut wrong_network = bridge.clone();
+                wrong_network["metadata"]["labels"][NETWORK] = json!("download");
+                wrong_network["spec"]["template"]["metadata"]["labels"][NETWORK] =
+                    json!("download");
+                self.reject_dry_run(&wrong_network).await?;
+                let mut wrong_limits = bridge.clone();
+                wrong_limits["spec"]["template"]["spec"]["initContainers"][1]["env"][1]["value"] =
+                    json!("2");
+                self.reject_dry_run(&wrong_limits).await?;
+                let mut wrong_command = bridge;
+                wrong_command["spec"]["template"]["spec"]["initContainers"][1]["command"] =
+                    json!(["/usr/bin/obs_scm_bridge"]);
+                self.reject_dry_run(&wrong_command).await?;
                 self.template(&name, Work::LayerSync, OUTPUT_BYTES, LAYER_OUTPUT_FILES)?
             }
             Workload::SourceService => {
@@ -346,14 +384,18 @@ impl Kube {
     }
 
     /// Remove no-longer-owned work before claims resume. Only the singleton controller
-    /// may call this; the in-process lock excludes concurrent Job execution.
+    /// may call this; the in-process writer excludes all concurrent Job execution.
     pub(crate) async fn reap_orphans(&self) -> Result<()> {
-        let mut dirty = self.dirty.lock().await;
-        *dirty = true;
+        let _guard = self.active.write().await;
+        self.sweep_exclusive().await
+    }
+
+    async fn sweep_exclusive(&self) -> Result<()> {
+        self.dirty.store(true, Ordering::Relaxed);
         timeout(CLEANUP_TIMEOUT, self.sweep())
             .await
             .map_err(|_| JobError::Infrastructure)??;
-        *dirty = false;
+        self.dirty.store(false, Ordering::Relaxed);
         Ok(())
     }
 
@@ -371,13 +413,19 @@ impl Kube {
             .await
     }
 
-    /// Execute one Layer fetch and wait for deletion before releasing the Layer slot.
-    pub(crate) async fn run_layer(
+    /// Execute one SCM fetch and wait for foreground deletion of its Job.
+    pub(crate) async fn run_scm(
         &self,
+        bridge: bool,
         tickets: TransferTickets<'_>,
         cancelled: impl Future<Output = ()>,
     ) -> Result<()> {
-        self.run_work(Work::LayerSync, tickets, cancelled).await
+        let work = if bridge {
+            Work::ScmBridge
+        } else {
+            Work::LayerSync
+        };
+        self.run_work(work, tickets, cancelled).await
     }
 
     async fn run_work(
@@ -387,18 +435,24 @@ impl Kube {
         cancelled: impl Future<Output = ()>,
     ) -> Result<()> {
         tokio::pin!(cancelled);
-        let mut dirty = tokio::select! {
+        let _active = tokio::select! {
             biased;
             () = &mut cancelled => return Err(JobError::Cancelled),
-            lock = self.dirty.lock() => lock,
+            guard = async {
+                loop {
+                    let guard = self.active.read().await;
+                    if !self.dirty.load(Ordering::Relaxed) {
+                        break Ok::<_, JobError>(guard);
+                    }
+                    drop(guard);
+                    let _exclusive = self.active.write().await;
+                    if self.dirty.load(Ordering::Relaxed) {
+                        self.verify_isolation().await?;
+                        self.sweep_exclusive().await?;
+                    }
+                }
+            } => guard?,
         };
-        if *dirty {
-            timeout(CLEANUP_TIMEOUT, self.sweep())
-                .await
-                .map_err(|_| JobError::Infrastructure)??;
-            self.verify_isolation().await?;
-            *dirty = false;
-        }
         if tickets.input == tickets.output
             || !valid_ticket(tickets.input)
             || !valid_ticket(tickets.output)
@@ -415,7 +469,7 @@ impl Kube {
         if cancellation_ready(cancelled.as_mut()).await {
             return Err(JobError::Cancelled);
         }
-        *dirty = true;
+        let uncertainty = PossibleOrphan(Some(&self.dirty));
         let admitted = self.create_job(&job).await;
         let mut uid = None;
         let result = async {
@@ -450,7 +504,7 @@ impl Kube {
         // An unknown create result cannot prove absence when its HTTP request
         // timed out; keep the orphan sweep armed before accepting new work.
         if uid.is_some() {
-            *dirty = false;
+            uncertainty.disarm();
         }
         result
     }
@@ -526,14 +580,18 @@ impl Kube {
     }
 
     fn verify_network_policies(&self, policies: Vec<Value>) -> Result<()> {
-        let expected = if self.proxy_host.is_some() { 3 } else { 2 };
+        let expected = 2
+            + usize::from(self.proxy_host.is_some())
+            + usize::from(self.config.layer_image.is_some());
         if policies.len() != expected {
             return Err(JobError::Policy);
         }
         let jobs = json!({"matchLabels": {(NAME): APP, (INSTANCE): self.config.release}});
         let mut download_jobs = jobs.clone();
         download_jobs["matchLabels"][NETWORK] = json!("download");
-        let mut seen = [false; 3];
+        let mut scm_jobs = jobs.clone();
+        scm_jobs["matchLabels"][NETWORK] = json!("scm");
+        let mut seen = [false; 4];
         for policy in policies {
             let spec = &policy["spec"];
             let (index, matches) = match policy["metadata"]["name"].as_str() {
@@ -568,6 +626,19 @@ impl Kube {
                             ),
                     )
                 }
+                Some("scm-proxy") if self.config.layer_image.is_some() => {
+                    let proxy = self.config.proxy.as_ref().ok_or(JobError::Policy)?;
+                    (
+                        3,
+                        spec["podSelector"] == scm_jobs
+                            && verify_egress(
+                                spec,
+                                &proxy.namespace,
+                                &json!(proxy.pod_selector),
+                                SCM_PROXY_PORT,
+                            ),
+                    )
+                }
                 _ => return Err(JobError::Policy),
             };
             if !matches || seen[index] || !policy["metadata"]["deletionTimestamp"].is_null() {
@@ -584,7 +655,7 @@ impl Kube {
             &self.config.transfer_service,
             self.config.transfer_ip,
             &self.config.service_selector("service-runner"),
-            8443,
+            &[8443],
         )
         .await?;
         if let Some(proxy) = &self.config.proxy {
@@ -593,7 +664,11 @@ impl Kube {
                 &proxy.service,
                 proxy.ip,
                 &json!(proxy.pod_selector),
-                proxy.port,
+                if self.config.layer_image.is_some() {
+                    &[8444, SCM_PROXY_PORT]
+                } else {
+                    &[8444]
+                },
             )
             .await?;
         }
@@ -606,7 +681,7 @@ impl Kube {
         name: &str,
         ip: IpAddr,
         selector: &Value,
-        port: u16,
+        expected_ports: &[u16],
     ) -> Result<()> {
         let object = self
             .client
@@ -619,10 +694,15 @@ impl Kube {
             || spec["type"] != "ClusterIP"
             || !is_empty_array(&spec["externalIPs"])
             || &spec["selector"] != selector
-            || ports.len() != 1
-            || ports[0]["port"] != port
-            || ports[0]["protocol"] != "TCP"
-            || !(ports[0]["targetPort"] == port || ports[0]["targetPort"] == "https")
+            || ports.len() != expected_ports.len()
+            || expected_ports.iter().any(|&port| {
+                !ports.iter().any(|entry| {
+                    entry["port"] == port
+                        && entry["protocol"] == "TCP"
+                        && (entry["targetPort"] == port
+                            || (port != SCM_PROXY_PORT && entry["targetPort"] == "https"))
+                })
+            })
         {
             return Err(JobError::Policy);
         }
@@ -694,11 +774,15 @@ impl Kube {
         }
         let networked = match &work {
             Work::SourceService(step) => step.program == ServiceProgram::DownloadFiles,
-            Work::LayerSync => true,
+            Work::LayerSync | Work::ScmBridge => true,
         };
         let labels = json!({
             (NAME): APP, (INSTANCE): self.config.release,
-            (NETWORK): if networked { "download" } else { "offline" },
+            (NETWORK): match self.workload {
+                Workload::LayerSync => "scm",
+                Workload::SourceService if networked => "download",
+                Workload::SourceService => "offline",
+            },
             (WORKLOAD): self.workload.label(),
         });
         let mut volumes = vec![
@@ -723,23 +807,35 @@ impl Kube {
             let host = self.proxy_host.as_deref().ok_or(JobError::Policy)?;
             aliases.push(host_alias(host, proxy.ip));
         }
+        let is_bridge = matches!(&work, Work::ScmBridge);
         let (mut service, output_count, work_copy) = match work {
             Work::SourceService(step) => (
                 self.source_container(&step, networked)?,
                 output_count.min(self.config.file_count),
                 step.program == ServiceProgram::Recompress,
             ),
-            Work::LayerSync => (
+            Work::LayerSync | Work::ScmBridge => (
                 container(
                     "service",
                     self.config.layer_image.as_deref().ok_or(JobError::Policy)?,
-                    LAYER_FETCH,
+                    if is_bridge { SCM_BRIDGE } else { LAYER_FETCH },
                 ),
-                output_count.min(LAYER_OUTPUT_FILES),
+                if is_bridge {
+                    output_count.min(SCM_OUTPUT_FILES)
+                } else {
+                    output_count.min(LAYER_OUTPUT_FILES)
+                },
                 false,
             ),
         };
         service["workingDir"] = json!(if work_copy { "/work" } else { "/input" });
+        let output_bytes = output_bytes.min(OUTPUT_BYTES);
+        if is_bridge {
+            service["env"] = json!([
+                env("OBSR_FILE_BYTES", &output_bytes.to_string()),
+                env("OBSR_FILE_COUNT", &output_count.to_string()),
+            ]);
+        }
         service["volumeMounts"] = json!([
             mount("input", "/input", true),
             mount("output", "/output", false),
@@ -762,12 +858,7 @@ impl Kube {
                 mount("transfer-ca", "/trust", true),
             );
         }
-        let send = self.transfer_container(
-            "send",
-            "output",
-            output_bytes.min(OUTPUT_BYTES),
-            output_count,
-        );
+        let send = self.transfer_container("send", "output", output_bytes, output_count);
         Ok(json!({
             "apiVersion": "batch/v1", "kind": "Job",
             "metadata": {"namespace": self.config.namespace, "name": name, "labels": labels},
@@ -1058,7 +1149,10 @@ impl Kube {
                         && matches!(labels[NETWORK].as_str(), Some("offline" | "download"))
                 }
                 Workload::LayerSync => {
-                    labels[WORKLOAD] == self.workload.label() && labels[NETWORK] == "download"
+                    // Also recognize jobs and tickets from before the dedicated
+                    // authenticated listener so an upgrade can clean them up.
+                    labels[WORKLOAD] == self.workload.label()
+                        && matches!(labels[NETWORK].as_str(), Some("scm" | "download"))
                 }
             }
     }

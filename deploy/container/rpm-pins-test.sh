@@ -18,7 +18,10 @@ export PATH="$fixture/bin:$PATH"
 export LC_ALL=C
 
 worker_repo=https://fixture-worker.opensuse.org/repositories/openSUSE:/Tools/16.1
-source_repo=https://fixture-services.opensuse.org/repositories/openSUSE:/Tools/16.0
+source_base=https://fixture-services.opensuse.org/repositories/openSUSE:/Tools
+source_repo=$source_base/16.0
+bridge_repo=$source_base/16.1
+lfs_repo=https://fixture-services.opensuse.org/repositories/openSUSE:/Backports:/SLE-16.1/standard
 worker_version=20261221-bp161.1.1
 source_version=20261221
 source_release=bp160.1.1
@@ -32,6 +35,15 @@ source_key_url=$source_repo/repodata/repomd.xml.key
 source_build_url=$source_repo/noarch/build-$source_nvr.noarch.rpm
 source_mkbaselibs_url=$source_repo/noarch/build-mkbaselibs-$source_nvr.noarch.rpm
 source_rpm_url=$source_repo/src/$source_rpm
+bridge_key_url=$bridge_repo/repodata/repomd.xml.key
+bridge_nvr=obs-scm-bridge-0.8.2-bp161.1.1
+bridge_binary_url=$bridge_repo/noarch/$bridge_nvr.noarch.rpm
+bridge_source_url=$bridge_repo/src/$bridge_nvr.src.rpm
+lfs_key_url=$lfs_repo/repodata/repomd.xml.key
+lfs_nvr=git-lfs-3.7.1-bp161.1.4
+lfs_arm_url=$lfs_repo/aarch64/$lfs_nvr.aarch64.rpm
+lfs_x86_url=$lfs_repo/x86_64/$lfs_nvr.x86_64.rpm
+lfs_source_url=$lfs_repo/src/$lfs_nvr.src.rpm
 worker_mirror_url=https://mirror.invalid/missing/build.rpm
 source_mirror_url=https://mirror.invalid/changed/build.src.rpm
 
@@ -47,6 +59,12 @@ worker_mkbaselibs_digest=$(digest 'worker build-mkbaselibs')
 source_build_digest=$(digest 'services build')
 source_mkbaselibs_digest=$(digest 'services build-mkbaselibs')
 source_digest=$(digest 'shared source RPM')
+bridge_binary_digest=$(digest 'bridge binary')
+bridge_source_digest=$(digest 'bridge source')
+lfs_key_digest=$(digest 'backports repository key')
+lfs_arm_digest=$(digest 'LFS arm64 binary')
+lfs_x86_digest=$(digest 'LFS amd64 binary')
+lfs_source_digest=$(digest 'LFS source')
 changed_digest=$(digest 'changed source RPM')
 
 write_worker() {
@@ -84,20 +102,31 @@ worker_rows=(
   "$worker_build_digest  build.rpm"
   "$worker_mkbaselibs_digest  build-mkbaselibs.rpm"
 )
-header=$'package\tversion\trelease\tlicense\tbinary_sha256\tsource_rpm\tsource_sha256\tupstream'
+header=$'package\tversion\trelease\tlicense\tbinary_sha256\tsource_rpm\tsource_sha256\tupstream\trepository\tarch'
 inventory_row() {
-  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s' \
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s' \
     "$1" "$source_version" "$source_release" 'GPL-2.0-only OR GPL-3.0-only' \
-    "$2" "$source_rpm" "$3" 'https://example.invalid/obs-build'
+    "$2" "$source_rpm" "$3" 'https://example.invalid/obs-build' tools-16.0 noarch
 }
 build_row=$(inventory_row build "$source_build_digest" "$source_digest")
 mkbaselibs_row=$(inventory_row build-mkbaselibs "$source_mkbaselibs_digest" "$source_digest")
+bridge_row=$(printf 'obs-scm-bridge\t0.8.2\tbp161.1.1\tGPL-2.0-or-later\t%s\t%s\t%s\t%s\ttools-16.1\tnoarch' \
+  "$bridge_binary_digest" "$bridge_nvr.src.rpm" "$bridge_source_digest" 'https://example.invalid/obs-scm-bridge')
+
+lfs_row() {
+  printf 'git-lfs\t3.7.1\tbp161.1.4\tMIT\t%s\t%s\t%s\thttps://example.invalid/git-lfs\tbackports-16.1\t%s' \
+    "$1" "$lfs_nvr.src.rpm" "$lfs_source_digest" "$2"
+}
+lfs_arm_row=$(lfs_row "$lfs_arm_digest" aarch64)
+lfs_x86_row=$(lfs_row "$lfs_x86_digest" x86_64)
 
 {
-  printf '#!/usr/bin/env bash\nset -euo pipefail\nrepo=%s\nkey_sha256=%s\n' "$source_repo" "$key_digest"
-  # shellcheck disable=SC2016
-  printf '%s\n' 'fetch repodata/repomd.xml.key "$key_sha256" "$work/tools.key"'
-} > "$fixture/source-services/install.sh"
+  printf 'repository\turl\tkey_sha256\tkey_fingerprint\n'
+  printf '%s\t%s\t%s\t%s\n' \
+    tools-16.0 "$source_repo" "$key_digest" FCADAFC81273B9E7F184F2B0826659A9013E5B65 \
+    tools-16.1 "$bridge_repo" "$key_digest" FCADAFC81273B9E7F184F2B0826659A9013E5B65 \
+    backports-16.1 "$lfs_repo" "$lfs_key_digest" BF3F9A67D3A2FF98A73F5E07488C583D287A0027
+} > "$fixture/source-services/repositories.tsv"
 
 curl() {
   local output='' format='' url body effective
@@ -117,7 +146,13 @@ curl() {
   printf '%s\n' "$url" >> "$curl_log"
   effective=$url
   case $url in
-    "$worker_key_url"|"$source_key_url") body='repository key' ;;
+    "$worker_key_url"|"$source_key_url"|"$bridge_key_url") body='repository key' ;;
+    "$bridge_binary_url") body='bridge binary' ;;
+    "$bridge_source_url") body='bridge source' ;;
+    "$lfs_key_url") body='backports repository key' ;;
+    "$lfs_arm_url") body='LFS arm64 binary' ;;
+    "$lfs_x86_url") body='LFS amd64 binary' ;;
+    "$lfs_source_url") body='LFS source' ;;
     "$worker_build_url")
       if [[ $curl_scenario == unavailable-and-changed ]]; then
         printf '404 %s' "$worker_mirror_url"
@@ -152,6 +187,8 @@ curl() {
 export curl_log="$fixture/curl.log" curl_scenario=valid
 export worker_key_url worker_build_url worker_mkbaselibs_url
 export source_key_url source_build_url source_mkbaselibs_url source_rpm_url
+export bridge_key_url bridge_binary_url bridge_source_url
+export lfs_key_url lfs_arm_url lfs_x86_url lfs_source_url
 export worker_mirror_url source_mirror_url
 export -f curl
 
@@ -192,7 +229,7 @@ assert_rejected() {
 }
 
 write_worker "${worker_rows[@]}"
-write_inventory "$header" "$build_row" "$mkbaselibs_row"
+write_inventory "$header" "$build_row" "$mkbaselibs_row" "$bridge_row" "$lfs_arm_row" "$lfs_x86_row"
 {
   printf 'worker\t%s\t%s\n' \
     "$key_digest" "$worker_key_url" \
@@ -202,7 +239,14 @@ write_inventory "$header" "$build_row" "$mkbaselibs_row"
     "$key_digest" "$source_key_url" \
     "$source_build_digest" "$source_build_url" \
     "$source_mkbaselibs_digest" "$source_mkbaselibs_url" \
-    "$source_digest" "$source_rpm_url"
+    "$source_digest" "$source_rpm_url" \
+    "$key_digest" "$bridge_key_url" \
+    "$bridge_binary_digest" "$bridge_binary_url" \
+    "$bridge_source_digest" "$bridge_source_url" \
+    "$lfs_key_digest" "$lfs_key_url" \
+    "$lfs_arm_digest" "$lfs_arm_url" \
+    "$lfs_x86_digest" "$lfs_x86_url" \
+    "$lfs_source_digest" "$lfs_source_url"
 } | sort > "$fixture/expected"
 cut -f3 "$fixture/expected" | sort > "$fixture/expected-urls"
 
@@ -257,5 +301,9 @@ write_inventory "$header" "${build_row%$'\t'*}"
 assert_rejected list 'a truncated inventory row'
 write_inventory "$header" "${build_row/"$source_digest"/not-a-digest}"
 assert_rejected list 'an invalid source digest'
+write_inventory "$header" "${bridge_row/tools-16.1/unknown}"
+assert_rejected list 'an unknown repository'
+write_inventory "$header" "${lfs_arm_row%$'\t'*}"$'\t../aarch64'
+assert_rejected list 'an invalid RPM architecture'
 
 printf 'RPM pin fixtures passed.\n'

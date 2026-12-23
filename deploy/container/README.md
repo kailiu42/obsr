@@ -2,8 +2,9 @@
 
 Build from the repository root with a running Docker daemon and Buildx, or
 with Podman using Buildah 1.38 or newer. Cold builds need registry and package
-repository access (Docker Hub, SUSE, Rust, plus npm for `webui` and
-openSUSE:Tools for `worker` and `source-services`). Node.js 24 and pnpm
+repository access (Docker Hub, SUSE, Rust, plus npm for `webui`,
+openSUSE:Tools for `worker` and `source-services`, and openSUSE Backports for
+`source-services`). Node.js 24 and pnpm
 12.29.0 are installed inside the asset build stage; no host Node.js, pnpm,
 or prebuilt frontend assets are needed.
 
@@ -127,6 +128,8 @@ the same origin; `obsr-webui` only serves static content.
   corresponding source are shipped under `/usr/share/licenses/obsr/source-services`
   and `/usr/share/obsr/source-services`. Layer synchronization uses
   `obsr-layer-fetch` and the distribution's `git-core` from the same image.
+  SCM synchronization uses `obsr-scm-bridge`, the pinned upstream
+  `obs_scm_bridge`, and Git LFS from this image.
   The image smoke test uses local HTTPS fixtures and requires `openssl` on the
   build host.
 - Dependabot groups `bci-base` and `bci-micro` digest updates for the
@@ -162,10 +165,12 @@ To add an image, include its binary in the build and add a final target named
 after the binary suffix. Add the target to the image workflow and smoke-test it.
 Install any component-specific runtime tools only in the image that uses them.
 
-For `source-services` updates, use the approved openSUSE:Tools 16.0 RPM
-versions and matching source RPMs. Update [`rpms.tsv`](source-services/rpms.tsv)
-after checking signatures against the trusted project key and computing both
-SHA-256 digests. Treat key rotation as a separate trust decision.
+For `source-services` updates, use the approved openSUSE:Tools and Backports
+repositories in [`repositories.tsv`](source-services/repositories.tsv).
+Update [`rpms.tsv`](source-services/rpms.tsv) with the matching binary and
+source RPM digests after checking signatures against the pinned project key.
+For architecture-specific packages, pin both amd64 and arm64 builds. Treat
+key rotation as a separate trust decision.
 
 ## GHCR publication
 

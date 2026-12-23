@@ -22,7 +22,10 @@ case "$mode:$#" in
   *) fail 'Usage: rpm-pins.sh list | check' ;;
 esac
 
-repo_pattern='^https://([a-z0-9-]+\.)*opensuse\.org/repositories/openSUSE:/Tools/[0-9]+(\.[0-9]+)+$'
+repo_base_pattern='https://([a-z0-9-]+\.)*opensuse\.org/repositories/openSUSE:/Tools'
+distribution_pattern='[0-9]+(\.[0-9]+)+'
+repo_pattern="^$repo_base_pattern/$distribution_pattern$"
+backports_pattern="^https://([a-z0-9-]+\.)*opensuse\.org/repositories/openSUSE:/Backports:/SLE-$distribution_pattern/standard$"
 component='[A-Za-z0-9_+~^][A-Za-z0-9._+~^-]*'
 digest='[0-9a-f]{64}'
 declare -A hashes images
@@ -134,56 +137,60 @@ read_worker() {
 
 read_source_services() {
   local source_dir=$dir/source-services
-  local line repo='' key_hash='' key_path='' package version release binary_hash source source_hash
-  # shellcheck disable=SC2016
-  local key_fetch='^fetch (repodata/repomd\.xml\.key) "\$key_sha256" "\$work/tools\.key"$'
-  local header=$'package\tversion\trelease\tlicense\tbinary_sha256\tsource_rpm\tsource_sha256\tupstream'
-  local field=$'([^\t]+)' tab=$'\t' row line_number=1
-  local -A packages=()
-  row="^$field$tab$field$tab$field$tab$field$tab$field$tab$field$tab$field$tab$field$"
+  local line repo repository key_hash fingerprint package version release binary_hash source source_hash arch
+  local header=$'package\tversion\trelease\tlicense\tbinary_sha256\tsource_rpm\tsource_sha256\tupstream\trepository\tarch'
+  local field=$'([^\t\r]+)' tab=$'\t' row line_number=1
+  local -A packages=() repositories=() key_hashes=()
+  row="^$field$tab$field$tab$field$tab$field$"
 
-  while IFS= read -r line || [[ -n $line ]]; do
-    case "$line" in
-      repo=*)
-        [[ -z $repo && ${line#repo=} =~ $repo_pattern ]] ||
-          fail 'source-services: invalid or duplicate repo in install.sh'
-        repo=${line#repo=}
-        ;;
-      key_sha256=*)
-        [[ -z $key_hash && ${line#key_sha256=} =~ ^$digest$ ]] ||
-          fail 'source-services: invalid or duplicate key_sha256 in install.sh'
-        key_hash=${line#key_sha256=}
-        ;;
-    esac
-    if [[ $line =~ $key_fetch ]]; then
-      [[ -z $key_path ]] || fail 'source-services: duplicate key download in install.sh'
-      key_path=${BASH_REMATCH[1]}
-    fi
-  done < "$source_dir/install.sh"
-  [[ -n $repo && -n $key_hash && -n $key_path ]] ||
-    fail 'source-services: missing repository or signing key pin in install.sh'
-  add_pin source-services "$key_hash" "$repo/$key_path"
+  {
+    IFS= read -r line || fail 'source-services: repositories.tsv is empty'
+    [[ $line == $'repository\turl\tkey_sha256\tkey_fingerprint' ]] ||
+      fail 'source-services: invalid repositories.tsv header'
+    while IFS= read -r line || [[ -n $line ]]; do
+      [[ $line =~ $row ]] || fail 'source-services: invalid repository row'
+      repository=${BASH_REMATCH[1]}
+      repo=${BASH_REMATCH[2]}
+      key_hash=${BASH_REMATCH[3]}
+      fingerprint=${BASH_REMATCH[4]}
+      [[ $repository =~ ^$component$ && ! ${repositories[$repository]+present} &&
+        $key_hash =~ ^$digest$ && $fingerprint =~ ^[A-F0-9]{40}$ ]] ||
+        fail "source-services: invalid or duplicate repository pin: $repository"
+      [[ $repo =~ $repo_pattern || $repo =~ $backports_pattern ]] ||
+        fail "source-services: unsupported repository URL: $repo"
+      repositories[$repository]=$repo
+      key_hashes[$repository]=$key_hash
+    done
+  } < "$source_dir/repositories.tsv"
 
+  row="^$field$tab$field$tab$field$tab$field$tab$field$tab$field$tab$field$tab$field$tab$field$tab$field$"
   {
     IFS= read -r line || fail 'source-services: rpms.tsv is empty'
     [[ $line == "$header" ]] || fail 'source-services: invalid rpms.tsv header'
     while IFS= read -r line || [[ -n $line ]]; do
       line_number=$((line_number + 1))
-      [[ $line =~ $row && $line != *$'\r'* ]] ||
-        fail "source-services: expected 8 nonempty fields at rpms.tsv:$line_number"
+      [[ $line =~ $row ]] || fail "source-services: expected 10 nonempty fields at rpms.tsv:$line_number"
       package=${BASH_REMATCH[1]}
       version=${BASH_REMATCH[2]}
       release=${BASH_REMATCH[3]}
       binary_hash=${BASH_REMATCH[5]}
       source=${BASH_REMATCH[6]}
       source_hash=${BASH_REMATCH[7]}
+      repository=${BASH_REMATCH[9]}
+      arch=${BASH_REMATCH[10]}
+      [[ $repository =~ ^$component$ && ${repositories[$repository]+present} ]] ||
+        fail "source-services: unknown repository at rpms.tsv:$line_number"
+      [[ $arch =~ ^(noarch|x86_64|aarch64)$ ]] ||
+        fail "source-services: invalid architecture at rpms.tsv:$line_number"
       [[ $package =~ ^$component$ && $version =~ ^$component$ &&
         $release =~ ^$component$ && $source =~ ^$component\.src\.rpm$ ]] ||
         fail "source-services: invalid RPM name at rpms.tsv:$line_number"
-      [[ ! ${packages[$package]+present} ]] ||
-        fail "source-services: duplicate package $package at rpms.tsv:$line_number"
-      packages[$package]=1
-      add_pin source-services "$binary_hash" "$repo/noarch/$package-$version-$release.noarch.rpm"
+      [[ ! ${packages[$package:$arch]+present} ]] ||
+        fail "source-services: duplicate package $package ($arch) at rpms.tsv:$line_number"
+      packages[$package:$arch]=1
+      repo=${repositories[$repository]}
+      add_pin source-services "${key_hashes[$repository]}" "$repo/repodata/repomd.xml.key"
+      add_pin source-services "$binary_hash" "$repo/$arch/$package-$version-$release.$arch.rpm"
       add_pin source-services "$source_hash" "$repo/src/$source"
     done
   } < "$source_dir/rpms.tsv"

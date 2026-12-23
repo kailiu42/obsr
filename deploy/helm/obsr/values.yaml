@@ -346,13 +346,15 @@ serviceRunner:
     disabledPrograms: []
   layerSync:
     enabled: false
-    # Full digest-pinned source-services image with obsr-layer-fetch.
+    # Digest-pinned source-services image with obsr-layer-fetch and obsr-scm-bridge.
     image: ""
     # Exact HTTPS Git origins permitted without repository credentials.
     allowedOrigins: []
     pollInterval: 15m
     maxAttempts: 3
     retryDelay: 1m
+    concurrency: 4
+    projectFinishTimeout: 5m
     limits:
       maxFiles: 100000
       maxTotalBytes: 536870912
