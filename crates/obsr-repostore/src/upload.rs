@@ -15,7 +15,7 @@ use obsr_db::build::jobs::{
 };
 use obsr_filestore::layout::RepoLayout;
 use obsr_filestore::{AppendOutcome, ObjectInfo, StoreError, Volume, VolumePath};
-use obsr_model::types::{Attempt, BuildOutcome, JobId};
+use obsr_model::types::{Attempt, BuildOutcome, JobId, ResourceTelemetry};
 use obsr_proto::capability::{StorageAccess, VerifiedCapability};
 use obsr_proto::dataplane::{UPLOAD_CONTENT_TYPE, UPLOAD_OFFSET, validate_result_name};
 use obsr_storage_client::routes::{COMMIT_PATH, WORKER_UPLOAD_PATH};
@@ -360,8 +360,11 @@ fn validate_manifest(request: &mut CommitRequest) -> Result<(), ApiError> {
 async fn commit_locked(
     state: RepostoreHandle,
     lease: JobLease,
-    request: CommitRequest,
+    mut request: CommitRequest,
 ) -> Result<CommitResponse, ApiError> {
+    // Keep the sealed manifest byte-compatible with older peers. Telemetry may
+    // differ on retry, including when a seal survived a failed transaction.
+    let telemetry = request.telemetry.take();
     let job = lease.job;
     let lock = state.attempt_lock(job.id, job.attempt);
     let _guard = lock.write().await;
@@ -435,7 +438,7 @@ async fn commit_locked(
     }
 
     let CommitRequest { outcome, files, .. } = request;
-    match settle(&state, lease, &outcome, files).await {
+    match settle(&state, lease, &outcome, files, telemetry).await {
         Ok(status) => {
             if outcome == BuildOutcome::BadHost {
                 discard_seal(volume, &sealed, &temporary).await?;
@@ -461,6 +464,7 @@ async fn settle(
     lease: JobLease,
     outcome: &BuildOutcome,
     files: Vec<CommitFile>,
+    telemetry: Option<ResourceTelemetry>,
 ) -> Result<CommitStatus, BuildError> {
     let manifest = files
         .into_iter()
@@ -480,7 +484,7 @@ async fn settle(
         .collect::<Vec<_>>();
     let mut tx = state.db.pool().begin().await?;
     let status = PgBuildJobs
-        .commit_result(&mut tx, lease, outcome, &manifest)
+        .commit_result_with_telemetry(&mut tx, lease, outcome, &manifest, telemetry)
         .await?;
     tx.commit().await?;
     Ok(status)

@@ -13,11 +13,12 @@ use obsr_db::build::workers::{
 use obsr_db::lease::Claim;
 use obsr_db::wakeup::{Topic, WakeupBus};
 use obsr_model::types::JobId;
+use obsr_proto::RESOURCE_PROTOCOL_REVISION;
 use obsr_proto::worker::v1::session_request::Message as Request;
 use obsr_proto::worker::v1::session_response::Message as Response;
 use obsr_proto::worker::v1::{
-    AssignJob, CancelJob, Drain, Heartbeat, JobFinished, JobStarted, LeaseRenewed, SessionRequest,
-    SessionResponse, SlotState, Sysrq, UpgradeRequired, Welcome,
+    AssignJob, CancelJob, Drain, Heartbeat, JobFinished, JobStarted, LeaseRenewed, RejectJob,
+    RejectReason, SessionRequest, SessionResponse, SlotState, Sysrq, UpgradeRequired, Welcome,
 };
 use time::OffsetDateTime;
 use tokio::sync::{broadcast, mpsc, watch};
@@ -36,7 +37,7 @@ use crate::{Gateway, capability, logs, matching, unavailable};
 
 use super::worker_build;
 
-const PROTOCOL_REVISION: u32 = 1;
+const PROTOCOL_REVISION: u32 = RESOURCE_PROTOCOL_REVISION;
 const HELLO_TIMEOUT: Duration = Duration::from_secs(15);
 const REGISTRATION_INTERVAL: Duration = Duration::from_secs(60);
 const IDLE_POLL: Duration = Duration::from_secs(30);
@@ -136,7 +137,7 @@ impl Connection {
         let first = timer::timeout(HELLO_TIMEOUT, self.stream.message())
             .await
             .map_err(|_| Status::deadline_exceeded("worker did not send Hello"))??;
-        let Some(Request::Hello(hello)) = first.and_then(|message| message.message) else {
+        let Some(Request::Hello(mut hello)) = first.and_then(|message| message.message) else {
             return Err(Status::invalid_argument(
                 "expected Hello as the first worker message",
             ));
@@ -151,6 +152,7 @@ impl Connection {
             )
             .await;
         }
+        hello.protocol_revision = PROTOCOL_REVISION.min(hello.protocol_revision);
         let profile = Arc::new(
             matching::profile(&hello)
                 .ok_or_else(|| Status::invalid_argument("invalid worker Hello"))?,
@@ -210,7 +212,7 @@ impl Connection {
             outbox,
             Response::Welcome(Welcome {
                 session_id: session_id.clone(),
-                protocol_revision: PROTOCOL_REVISION.min(hello.protocol_revision),
+                protocol_revision: profile.protocol_revision,
                 heartbeat_interval: u32::try_from(
                     gateway.0.settings.heartbeat_interval().as_secs(),
                 )
@@ -320,7 +322,7 @@ impl Actor<'_> {
                 // can still commit. Only Drain forbids delivering that claim.
                 if let Scan::Assigned(claim) = result {
                     if self.drained {
-                        self.release(claim.item.lease).await?;
+                        self.release(claim.item.lease, None).await?;
                     } else {
                         self.assign(claim).await?;
                     }
@@ -392,9 +394,15 @@ impl Actor<'_> {
                 message = stream.message() => {
                     let Some(message) = message? else { return Ok(()) };
                     match message.message {
+                        // This rollout does not send grants; only slots govern claims.
                         Some(Request::Ready(ready)) => self.ready(ready.free_slots),
                         Some(Request::JobStarted(started)) => self.started(started).await?,
                         Some(Request::JobFinished(finished)) => self.finished(finished).await?,
+                        Some(Request::RejectJob(rejected))
+                            if self.profile.protocol_revision >= RESOURCE_PROTOCOL_REVISION =>
+                        {
+                            self.rejected(rejected).await?;
+                        }
                         Some(Request::Heartbeat(heartbeat)) => {
                             // A decoded heartbeat (even from an idle worker) is a
                             // status sighting independent of lease maintenance.
@@ -469,6 +477,7 @@ impl Actor<'_> {
         if !self.can_claim() {
             return;
         }
+        self.claims.clear_ready_rejections();
         let pending = self
             .assignments
             .values()
@@ -705,7 +714,7 @@ impl Actor<'_> {
         } = claim.item;
         let deadline = claim.lease_expires_at;
         let Some(grants) = self.grants(lease, deadline, &buildinfo) else {
-            self.release(lease).await?;
+            self.release(lease, None).await?;
             return Ok(());
         };
         let capability_token = grants.issue(self.gateway)?;
@@ -784,7 +793,7 @@ impl Actor<'_> {
         };
         let lease = assignment.lease;
         self.assignments.remove(&id);
-        if !message.committed && !self.release(lease).await? {
+        if !message.committed && !self.release(lease, None).await? {
             // A newer generation may still be serving logs for this attempt.
             return Ok(());
         }
@@ -792,7 +801,38 @@ impl Actor<'_> {
         Ok(())
     }
 
-    async fn release(&self, lease: JobLease) -> Result<bool, Status> {
+    async fn rejected(&mut self, message: RejectJob) -> Result<(), Status> {
+        let Some(lease) = lease::from_wire(message.job_id, message.attempt, message.lease_id)
+        else {
+            return Ok(());
+        };
+        let id = lease.job.id;
+        if !self.assignments.get(&id).is_some_and(|assignment| {
+            assignment.phase.is_pending() && lease::matches(assignment.lease, lease)
+        }) {
+            return Ok(());
+        }
+        self.assignments.remove(&id);
+        let reason = RejectReason::try_from(message.reason).unwrap_or(RejectReason::Unspecified);
+        if self.release(lease, Some(reason)).await? {
+            let label = match reason {
+                RejectReason::InsufficientResources => "insufficient_resources",
+                RejectReason::ExceedsCapacity => "exceeds_capacity",
+                RejectReason::InvalidGrant => "invalid_grant",
+                RejectReason::Unspecified => "unknown",
+            };
+            metrics::counter!("obsr_dispatcher_rejected_jobs_total", "reason" => label)
+                .increment(1);
+            logs::finish(self.gateway, lease.job).await;
+        }
+        Ok(())
+    }
+
+    async fn release(
+        &mut self,
+        lease: JobLease,
+        rejection: Option<RejectReason>,
+    ) -> Result<bool, Status> {
         let mut tx = self
             .gateway
             .0
@@ -802,10 +842,17 @@ impl Actor<'_> {
             .await
             .map_err(unavailable)?;
         match PgBuildJobs.release(&mut tx, lease).await {
-            Ok(()) => tx.commit().await.map_err(unavailable)?,
+            Ok(()) => {}
             Err(BuildError::Fenced) => return Ok(false),
             Err(error) => return Err(unavailable(error)),
         }
+        if let Some(reason) = rejection {
+            // The lane may be scanning concurrently. Block this ID before the
+            // transaction makes it visible as scheduled again.
+            self.claims
+                .reject(lease.job.id, reason == RejectReason::InsufficientResources);
+        }
+        tx.commit().await.map_err(unavailable)?;
         Ok(true)
     }
 

@@ -11,7 +11,9 @@ source access on the existing Debian project (an admin-only change). The machine
 identity runs `whois`, package and source operations, and publication checks.
 It does not receive Admin privileges. Never install this overlay on
 a shared cluster. The worker uses nested Podman in a privileged pod; the
-storage shards use the kind local-path provisioner.
+storage shards use the kind local-path provisioner. Build projects default
+to VM isolation, so the harness explicitly opts its build fixtures into
+container execution after creating them on its own kind cluster.
 
 For a developer environment with the Web UI and without the test identity,
 use the [Quickstart](../../../docs/quickstart.md). Do not run both at once:

@@ -102,8 +102,6 @@ pub struct PreparedPackage {
     pub verifymd5: Option<SrcMd5>,
     /// Effective version revision after source and project link handling.
     pub vrev: Option<VRev>,
-    /// Checksum of the expanded tree's `_constraints` file.
-    pub constraintsmd5: Option<Md5>,
     /// Selected filename, even when parsing fails.
     pub selected_file: Option<FileName>,
     /// Selected recipe, after parsing against this target's project config.
@@ -783,7 +781,6 @@ impl Sources {
                 srcmd5: None,
                 verifymd5: None,
                 vrev: None,
-                constraintsmd5: None,
                 selected_file: None,
                 recipe: Some(PreparedRecipe {
                     kind,
@@ -978,7 +975,6 @@ impl Sources {
                 srcmd5: None,
                 verifymd5: None,
                 vrev: None,
-                constraintsmd5: None,
                 selected_file: None,
                 recipe: None,
                 aggregate: None,
@@ -1098,12 +1094,6 @@ impl Sources {
             Some(tree) => tree,
             None => self.inner.source.tree(pool, package_id, &srcmd5).await?,
         };
-        output.constraintsmd5 = tree.iter().find_map(|entry| match entry {
-            TreeEntry::File { name, md5, .. } if name.as_str() == "_constraints" => {
-                Some(md5.clone())
-            }
-            _ => None,
-        });
         if tree.iter().any(|file| file.name() == "_serviceerror") {
             output.source_error = Some(SourceError::ServiceFailed);
         } else if let Some(TreeEntry::File {

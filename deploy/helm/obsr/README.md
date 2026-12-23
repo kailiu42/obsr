@@ -590,6 +590,11 @@ worker ID is the node name, not the ephemeral Pod name.
 
 The only supported `worker.config.build.vm_type` values are `kvm` for
 production and `podman` for development and end-to-end testing.
+Projects default to VM isolation (`vm`), which excludes ordinary Podman
+workers. When no suitable worker matches the effective policy, the build
+stays `scheduled` and the build result's `details` explains why. See
+[Upgrade for worker isolation](#upgrade-for-worker-isolation) for the
+administrator procedure and rollout order.
 
 ### Upgrade from a removed backend
 
@@ -808,6 +813,37 @@ Migrations must keep running replicas compatible with the schema during
 an upgrade (expand/contract). Keep the database migration advisory lock
 enabled. For runtime database settings, `global.config` overrides chart
 defaults and `migrations.config` overrides both for the migration Job.
+
+### Upgrade for worker isolation
+
+Roll out this upgrade in stages. Keep component image tags unchanged
+until their turn and wait for each rollout to finish before proceeding:
+
+1. Run the database migrations with the new migration image.
+2. Upgrade every repostore shard. An older repostore rejects result
+   commits that include the new telemetry field.
+3. Upgrade the scheduler for each architecture.
+4. Upgrade the dispatcher. Before starting this step, set the policy
+   for any projects intentionally built in a Podman-only environment.
+   Do not rely on isolation policies until all old dispatcher replicas
+   have exited; they do not enforce the policies.
+5. Upgrade workers. Existing revision 1 KVM workers can continue to
+   build VM-isolated jobs while waiting for the worker upgrade.
+
+Outside disposable kind, an administrator with a browser session can
+`GET /ui-api/v1/projects/{project}/resource-policy` and then `PUT` the
+replacement at the same URL. Keep the other stored policy fields
+unchanged, set `"isolation_policy": "any"` only for projects that should
+allow ordinary containers, and send the GET response's `ETag` as
+`If-Match` and the session's CSRF token as `X-CSRF-Token`. Package-level
+restrictions may still require stronger isolation. Do not relax policy
+for projects that require VM isolation.
+
+Do not downgrade the dispatcher to a version that ignores isolation
+policies, or downgrade repostore while a newer dispatcher can send
+telemetry. Do not use an automatic rollback that would mix those versions.
+
+### Traffic policies
 
 Ingress is denied by default for the release's Pods. Declare allowed
 component, Gateway and metrics sources in `networkPolicy.allow` and

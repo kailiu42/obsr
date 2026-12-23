@@ -4,6 +4,7 @@
 //! This crate does not collect telemetry, apply admission rules, or mutate jobs.
 
 mod bounds;
+mod classify;
 mod fit;
 mod jobs;
 mod packing;
@@ -12,6 +13,7 @@ mod price;
 mod retry;
 pub mod sim;
 
+pub use classify::{ClassifyInput, classify};
 pub use fit::{MODEL_VERSION, fit, fit_with_params};
 pub use jobs::expected_duration;
 pub use packing::packing_score;

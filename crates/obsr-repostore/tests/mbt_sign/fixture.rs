@@ -529,6 +529,7 @@ async fn commit(
                     lease_id: lease.lease_id,
                     outcome: BuildOutcome::Succeeded,
                     files,
+                    telemetry: None,
                 })?))?,
         )
         .await?;

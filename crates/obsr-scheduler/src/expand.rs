@@ -560,13 +560,7 @@ pub(crate) fn expand_buildinfo(
         } else {
             match solve_buildinfo(input, &options, recipe, &mut info) {
                 Ok(subpackages) => {
-                    match JobInfo::set_recipe_fields(
-                        &mut info,
-                        &input.config,
-                        package,
-                        recipe,
-                        options.view(),
-                    ) {
+                    match JobInfo::set_recipe_fields(&mut info, recipe, options.view()) {
                         Ok(()) => info.subpackages = subpackages,
                         Err(error) => info.error = Some(error),
                     }

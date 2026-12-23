@@ -93,6 +93,7 @@ pub async fn run(g: Gateway) {
             biased;
             () = g.0.shutdown.cancelled() => return,
             () = leadership.lost() => {}
+            () = crate::maintenance::run(&g, &fence) => {}
             () = async {
                 loop {
                     match tick(&g, &fence).await {

@@ -52,6 +52,17 @@ impl Run {
         self.kind_token("reader-login").await
     }
 
+    pub(super) async fn allow_containers(&self, projects: &[&str]) -> Result<()> {
+        self.exec(
+            Command::new(self.root.join("e2e/env.sh"))
+                .args(["allow-containers", &self.api])
+                .args(projects),
+        )
+        .await
+        .context("allowing the fixture projects to build with the kind worker")?;
+        Ok(())
+    }
+
     async fn kind_token(&self, login: &str) -> Result<String> {
         // Never send the login helper's output through the command log.
         let output = timeout(

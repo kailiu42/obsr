@@ -112,6 +112,21 @@ kind_login() {
     esac
 }
 
+allow_containers() {
+    local api=$1 kind_domain
+    shift
+    if ! owned_cluster || [[ ! -s $state/kubeconfig || ! -s $state/domain ]]; then
+        printf '%s\n' 'Refusing to change policy outside an e2e-owned kind cluster.' >&2
+        return 1
+    fi
+    kind_domain=$(<"$state/domain")
+    if [[ $api != "https://api.$kind_domain:8443" ]]; then
+        printf '%s\n' 'The e2e API does not match the managed kind cluster.' >&2
+        return 1
+    fi
+    "$kind_script" allow-containers "$@"
+}
+
 p2_source_url() {
     sed -n 's/^Source0: //p' "$here/../scenarios/p2-source/data/services/chain.spec"
 }
@@ -209,6 +224,7 @@ collect() {
 
 case ${1:-} in
     admin-login|writer-login|reader-login) kind_login "$2" "$1" ;;
+    allow-containers) shift; allow_containers "$@" ;;
     tools|images|up|deploy) "$1" ;;
     p2-source-url) p2_source_url ;;
     collect) shift; collect "$@" ;;
@@ -220,5 +236,5 @@ case ${1:-} in
             printf '%s\n' 'No e2e-owned cluster to remove.' >&2
         fi
         ;;
-    *) printf 'Usage: %s {tools|images|up|deploy|p2-source-url|collect [DIR]|down}\n' "$0" >&2; exit 2 ;;
+    *) printf 'Usage: %s {tools|images|up|deploy|allow-containers API PROJECT...|p2-source-url|collect [DIR]|down}\n' "$0" >&2; exit 2 ;;
 esac

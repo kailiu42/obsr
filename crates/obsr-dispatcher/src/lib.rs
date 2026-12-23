@@ -13,11 +13,14 @@ mod inputs;
 pub mod lease;
 pub mod liveness;
 mod logs;
+mod maintenance;
 pub mod matching;
 pub mod reaper;
 pub mod server;
 mod service;
 mod session;
+mod sizing;
+mod telemetry;
 #[cfg(feature = "testing")]
 pub mod testing;
 pub mod upload;
@@ -54,6 +57,7 @@ struct Inner {
     bus: PgWakeupBus,
     registry: session::Registry,
     claims: dispatch::Coordinator,
+    sizing: sizing::Sizing,
 }
 
 /// External services and key material used by a dispatcher replica.
@@ -95,14 +99,15 @@ impl Gateway {
     /// Start listening for dispatch events without starting the reaper.
     ///
     /// # Errors
-    /// Returns an error if the dedicated PG listener cannot connect or subscribe.
+    /// Returns an error for invalid sizing parameters or a PG listener failure.
     pub async fn new(
-        settings: DispatcherSettings,
+        mut settings: DispatcherSettings,
         db: Db,
         redis: Option<Redis>,
         dependencies: GatewayDependencies,
         shutdown: CancellationToken,
     ) -> anyhow::Result<Self> {
+        let sizing = sizing::Sizing::new(&mut settings.sizing)?;
         let bus = PgWakeupBus::connect(&db).await?;
         let gateway = Self(Arc::new(Inner {
             db,
@@ -118,8 +123,12 @@ impl Gateway {
             bus,
             registry: session::Registry::default(),
             claims: dispatch::Coordinator::default(),
+            sizing,
         }));
         wakeup::start(&gateway).await?;
+        if sizing::enabled(&gateway.0.settings.sizing) {
+            tokio::spawn(sizing::refresh(gateway.clone()));
+        }
         Ok(gateway)
     }
 }

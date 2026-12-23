@@ -1,8 +1,8 @@
 use std::collections::HashSet;
 
 use obsr_db::build::workers::{WorkerHardware, WorkerHello, WorkerLinux};
-use obsr_model::types::Arch;
-use obsr_proto::worker::v1::Hello;
+use obsr_model::types::{Arch, ExecutionClass, ResourceVector};
+use obsr_proto::worker::v1::{self as wire, Hello};
 
 /// Validates a worker's hello and converts its durable matching capabilities.
 ///
@@ -30,10 +30,34 @@ pub fn profile(hello: &Hello) -> Option<WorkerHello> {
     }
     // The worker has already accounted for nativeonly when advertising its
     // build arches; a non-host arch can still run without a personality helper.
+    let revision_two = hello.protocol_revision >= 2;
+    let execution_class = revision_two
+        .then(
+            || match wire::ExecutionClass::try_from(hello.execution_class) {
+                Ok(wire::ExecutionClass::Kvm) => Some(ExecutionClass::Kvm),
+                Ok(wire::ExecutionClass::Kata) => Some(ExecutionClass::Kata),
+                Ok(wire::ExecutionClass::Container) => Some(ExecutionClass::Container),
+                _ => None,
+            },
+        )
+        .flatten();
     Some(WorkerHello {
-        capacity: None,
-        execution_class: None,
-        capabilities: Default::default(),
+        capacity: hello
+            .capacity
+            .as_ref()
+            .filter(|_| revision_two)
+            .map(|raw| ResourceVector {
+                cpu_millis: raw.cpu_millis,
+                memory_bytes: raw.memory_bytes,
+                disk_bytes: raw.disk_bytes,
+            }),
+        execution_class,
+        capabilities: hello
+            .capabilities
+            .iter()
+            .filter(|_| revision_two)
+            .cloned()
+            .collect(),
         worker_id: hello.worker_id.clone(),
         pool: hello.pool.clone(),
         host_arch,
@@ -67,23 +91,4 @@ fn valid_worker_id(id: &str) -> bool {
             .next()
             .is_some_and(|byte| byte.is_ascii_alphanumeric())
         && bytes.all(|byte| byte.is_ascii_alphanumeric() || b"._:/-".contains(&byte))
-}
-
-#[derive(Debug)]
-pub(super) struct WorkerProfile<'worker> {
-    pub labels: &'worker [String],
-    pub sandbox: &'worker str,
-    pub linux: Option<&'worker WorkerLinux>,
-    pub hardware: Option<&'worker WorkerHardware>,
-}
-
-impl<'worker> From<&'worker WorkerHello> for WorkerProfile<'worker> {
-    fn from(worker: &'worker WorkerHello) -> Self {
-        Self {
-            labels: &worker.host_labels,
-            sandbox: &worker.sandbox,
-            linux: worker.linux.as_ref(),
-            hardware: worker.hardware.as_ref(),
-        }
-    }
 }

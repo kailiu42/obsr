@@ -4002,6 +4002,7 @@ dependencies = [
  "obsr-model",
  "obsr-oidc",
  "obsr-proto",
+ "obsr-sizing",
  "obsr-storage-client",
  "proptest",
  "proptest-state-machine",

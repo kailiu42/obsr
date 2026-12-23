@@ -29,6 +29,7 @@ use obsr_db::build::jobs::{
 };
 use obsr_db::build::meta::{BuildMetaContents, BuildMetaRepository as _, PgBuildMeta, meta_md5};
 use obsr_db::build::provenance::{BinaryEvidence, PgBinaryProvenance, ProvenanceMatch};
+use obsr_db::build::telemetry::package_history;
 use obsr_db::build::{SchedulerEpoch, Target, resolve_target};
 use obsr_db::dispatch::DispatchQueue as _;
 use obsr_db::events::{EventBatch, EventConsumer};
@@ -44,7 +45,9 @@ use obsr_db::storage::{
 use obsr_db::testing::{TestDb, expire_build_job_lease};
 use obsr_filestore::{Volume, VolumeIdentity, VolumeOptions, layout::RepoLayout};
 use obsr_model::events::{BuildFinishedV1, EventPayload as _};
-use obsr_model::types::{BuildOutcome, JobId, MultibuildName, Prpa, RevSpec};
+use obsr_model::types::{
+    BuildOutcome, FailureClass, JobId, MultibuildName, Prpa, ResourceTelemetry, RevSpec,
+};
 use obsr_proto::capability::{CapabilityKeyring, CapabilitySigner, CapabilityToken};
 use obsr_proto::dataplane::{REPR_DIGEST, UPLOAD_CONTENT_TYPE, UPLOAD_OFFSET};
 use obsr_proto::worker::v1::{BinaryGrant, CapabilityClaims};
@@ -375,6 +378,17 @@ impl Fixture {
         outcome: BuildOutcome,
         files: Vec<CommitFile>,
     ) -> Response {
+        self.commit_with_telemetry(lease, outcome, files, None)
+            .await
+    }
+
+    async fn commit_with_telemetry(
+        &self,
+        lease: JobLease,
+        outcome: BuildOutcome,
+        files: Vec<CommitFile>,
+        telemetry: Option<ResourceTelemetry>,
+    ) -> Response {
         send(
             &self.app,
             Method::POST,
@@ -385,6 +399,7 @@ impl Fixture {
                 lease_id: lease.lease_id,
                 outcome,
                 files,
+                telemetry,
             })
             .expect("encode commit"),
         )
@@ -600,6 +615,51 @@ async fn bytes(response: Response) -> Bytes {
 async fn settlement(response: Response) -> CommitResponse {
     assert_eq!(response.status(), StatusCode::OK);
     serde_json::from_slice(&bytes(response).await).expect("commit response")
+}
+
+#[tokio::test]
+async fn telemetry_is_archived_on_acceptance_but_excluded_from_the_seal() -> anyhow::Result<()> {
+    let fixture = Fixture::start().await?;
+    let lease = fixture.schedule().await?;
+    let files = fixture.stage(lease, &[("logfile", FIRST_LOG)]).await;
+    let first = ResourceTelemetry {
+        main_wall_ms: Some(75),
+        failure_class: Some(FailureClass::DiskStrong),
+        evidence: Some("first observation".into()),
+        ..ResourceTelemetry::default()
+    };
+    let retry = ResourceTelemetry {
+        main_wall_ms: Some(100),
+        evidence: Some("retry observation".into()),
+        ..ResourceTelemetry::default()
+    };
+    for (telemetry, expected) in [
+        (first.clone(), CommitResponse::Accepted),
+        (retry, CommitResponse::AlreadyCommitted),
+    ] {
+        let response = fixture
+            .commit_with_telemetry(lease, BuildOutcome::Failed, files.clone(), Some(telemetry))
+            .await;
+        assert_eq!(settlement(response).await, expected);
+    }
+    let manifest_path = RepoLayout::job_manifest(lease.job.id, lease.job.attempt)?;
+    let manifest = std::fs::read(fixture.dir.path().join(manifest_path.as_str()))?;
+    let manifest: serde_json::Value = serde_json::from_slice(&manifest)?;
+    assert_eq!(
+        manifest,
+        serde_json::json!({"lease_id": lease.lease_id, "outcome": "failed", "files": files}),
+    );
+    let mut connection = fixture.db().pool().acquire().await?;
+    let rows = package_history(&mut connection, &fixture.target, &fixture.package, 10).await?;
+    let [row] = rows.as_slice() else {
+        panic!("expected one observation for the accepted attempt, got {rows:?}");
+    };
+    assert_eq!(row.job, lease.job);
+    assert_eq!(row.outcome, BuildOutcome::Failed);
+    assert_eq!(row.observations, first);
+    drop(connection);
+    fixture.close().await;
+    Ok(())
 }
 
 #[tokio::test]

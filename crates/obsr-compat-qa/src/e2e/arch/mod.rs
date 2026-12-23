@@ -40,6 +40,7 @@ impl Run {
         // The child inherits the base configuration along its sole repository path.
         self.project_meta("prj", PROJECT, "arch/project.xml")
             .await?;
+        self.allow_containers(&[PROJECT]).await?;
         self.exec(
             Command::new("sha256sum")
                 .current_dir(self.root.join("e2e/fixtures/arch"))

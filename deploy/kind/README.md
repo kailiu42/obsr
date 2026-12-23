@@ -265,6 +265,28 @@ build queue, storage shards and signer. Override `worker.config.gateway.url` and
 Use the same kind provider for all commands, and do not enable privileged
 workloads on a shared cluster.
 
+Projects with no explicit isolation policy require a VM (`vm`). The kind
+Podman worker cannot run those builds. After creating your test projects,
+allow containers for them before submitting sources:
+
+```sh
+deploy/kind/obsr-kind.sh allow-containers home:alice
+```
+
+The command requires a migrated kind database and the development `admin`
+user (sign in as `admin` if it has not been created yet). It accepts one or
+more existing project names and sets only their project-level isolation to
+`any`. Package restrictions still apply. If no worker matches the effective
+policy, the build remains `scheduled`; read `details` in `osc results --xml`
+for the reason. Outside the managed kind cluster, use the
+[administrator UI API](../helm/obsr/README.md#upgrade-for-worker-isolation)
+instead of editing the database.
+
+For an existing Podman-only kind cluster, apply migrations and run the
+command for each intended project before replacing the dispatcher. Follow
+the [component upgrade order](../helm/obsr/README.md#upgrade-for-worker-isolation)
+when keeping an existing database.
+
 ## Deploy and tear down
 
 ```sh

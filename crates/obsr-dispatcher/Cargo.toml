@@ -20,6 +20,7 @@ obsr-db = { workspace = true, features = ["redis"] }
 obsr-model.workspace = true
 obsr-oidc.workspace = true
 obsr-proto.workspace = true
+obsr-sizing.workspace = true
 obsr-storage-client.workspace = true
 rustls.workspace = true
 serde.workspace = true

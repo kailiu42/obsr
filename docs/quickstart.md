@@ -126,7 +126,7 @@ account, sign out of Keycloak in that browser and repeat with `osc login --force
 ## Submit the hello package
 
 Create Alice's project with a `standard` repository that uses the seeded
-build root, create a package, and generate the project signing key:
+build root:
 
 ```bash
 osc meta prj home:alice -F - <<'XML'
@@ -140,7 +140,19 @@ osc meta prj home:alice -F - <<'XML'
   </repository>
 </project>
 XML
+```
 
+Projects require VM isolation by default. The local kind worker uses Podman,
+so explicitly allow it to build this trusted example. This command is only
+for the managed development cluster.
+
+```bash
+deploy/kind/obsr-kind.sh allow-containers home:alice
+```
+
+Create a package and generate the project signing key:
+
+```bash
 osc meta pkg home:alice obsr-e2e-hello -F - <<'XML'
 <package name="obsr-e2e-hello" project="home:alice">
   <title>OBSR hello</title>
@@ -282,6 +294,10 @@ profile) and remove any `/etc/hosts` entries you added for this cluster.
 
   If startup failed before you set `state`, use
   `state="$PWD/deploy/kind/.state"` from the repository root.
+- **Build stays `scheduled`:** Check `osc results --xml home:alice
+  obsr-e2e-hello` for a `details` message about worker isolation or other
+  policy requirements. If the project still requires VM isolation,
+  run the `allow-containers home:alice` step above.
 - **Build stays `unresolvable`:** Inspect the package status details and
   check that Alice's `standard` repository links to `obsr-quickstart:base`
   with the correct architecture. The base binary listing should contain the
