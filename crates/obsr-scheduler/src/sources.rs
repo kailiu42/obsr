@@ -23,7 +23,7 @@ use obsr_buildrecipe::spec::MAX_INPUT_BYTES;
 use obsr_db::advisory;
 use obsr_db::build::scheduling::{
     PackageBuildInput, PackageBuildRevision, ProjectBuildInputs, SchedulingTarget,
-    load_project_build_inputs,
+    SourceUpdateState, load_project_build_inputs,
 };
 use obsr_db::source::meta::{FlagSpec, RepositoryPathKind};
 use obsr_db::source::packages::{PackageRepository as _, PgPackages};
@@ -36,7 +36,7 @@ use obsr_db::source::revisions::{
 };
 use obsr_model::types::{
     Arch, FileName, KNOWN_ARCHS, LinkedBuildMode, Md5, MultibuildName, PackageName, ProjectName,
-    Prp, Prpa, RepoName, Rev, Sha256, SrcMd5, VRev,
+    Prp, Prpa, RebuildMode, RepoName, Rev, Sha256, SrcMd5, VRev,
 };
 use obsr_model::xml::{self, Link};
 use obsr_storage_client::{
@@ -648,6 +648,7 @@ impl Sources {
     /// Prepares configuration, source packages and repository snapshots.
     ///
     /// The caller supplies a resolved search path beginning with `target`.
+    /// Returns no inputs while a local-rebuild SCM project has a pending package update.
     ///
     /// # Errors
     ///
@@ -658,14 +659,29 @@ impl Sources {
         pool: &PgPool,
         target: &SchedulingTarget,
         path: &[SchedulingTarget],
-    ) -> Result<Prepared> {
+    ) -> Result<Option<Prepared>> {
         check_target(target)?;
         let tx = pool
             .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .await?;
         let snapshot = ProjectSnapshot::load(tx, target, path, PackageSelection::All).await?;
+        // Decide from the same snapshot as package revisions and SCM state,
+        // before any access to source trees or solver repositories.
+        let project = snapshot.projects.get(&target.project_id);
+        if target.rebuild == Some(RebuildMode::Local)
+            && project.is_some_and(|project| {
+                project.project_scmsync
+                    && project
+                        .packages
+                        .iter()
+                        .any(|package| package.source_update == Some(SourceUpdateState::Pending))
+            })
+        {
+            return Ok(None);
+        }
         self.prepare_stored(pool, target, path, snapshot, None)
             .await
+            .map(Some)
     }
 
     /// Prepares only the requested package, using scheduling's project-link precedence.
@@ -963,6 +979,10 @@ impl Sources {
         mut links: Option<&mut BTreeSet<(ProjectName, PackageName)>>,
     ) -> Result<ResolvedSource> {
         let package_id = package.package_id;
+        let source_error = package.source_update.map(|state| match state {
+            SourceUpdateState::Pending => SourceError::ServicePending,
+            SourceUpdateState::Failed => SourceError::ServiceFailed,
+        });
         let mut resolved = ResolvedSource {
             base: package.package,
             tree: Vec::new(),
@@ -971,7 +991,13 @@ impl Sources {
                 origin_project: origin.project.clone(),
                 origin: origin.origin,
                 flags: package.flags,
-                revision: package.revision,
+                // An SCM update controls buildability even before the first
+                // revision exists. Never resolve an earlier tree while stale.
+                revision: if source_error.is_none() {
+                    package.revision
+                } else {
+                    None
+                },
                 srcmd5: None,
                 verifymd5: None,
                 vrev: None,
@@ -983,7 +1009,7 @@ impl Sources {
                     package: package_id,
                 }),
                 expansion: None,
-                source_error: None,
+                source_error,
                 error: None,
             },
         };

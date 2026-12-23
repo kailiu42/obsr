@@ -61,6 +61,14 @@ pub const LAYER_NEGOTIATE_PATH: &str = "/v1/runner/layers/{source}/{attempt}/neg
 pub const LAYER_UPLOAD_PATH: &str = "/v1/runner/layers/{source}/{attempt}/blobs/{sha256}";
 /// Runner-only settlement of a claimed layer attempt.
 pub const LAYER_FINISH_PATH: &str = "/v1/runner/layers/{source}/{attempt}/finish";
+/// Runner-only negotiation of missing source files for a package SCM attempt.
+pub const SCMSYNC_NEGOTIATE_PATH: &str = "/v1/runner/scmsync/{source}/{attempt}/negotiate";
+/// Runner-only transfer of a package SCM output blob.
+pub const SCMSYNC_UPLOAD_PATH: &str = "/v1/runner/scmsync/{source}/{attempt}/files/{md5}/{name}";
+/// Runner-only settlement of a package SCM attempt.
+pub const SCMSYNC_FINISH_PATH: &str = "/v1/runner/scmsync/{source}/{attempt}/finish";
+/// Runner-only settlement of a project SCM attempt and its package projection.
+pub const SCMSYNC_PROJECT_PATH: &str = "/v1/runner/scmsync/{source}/{attempt}/project";
 /// Complete repository manifest for an immutable snapshot.
 pub const LAYER_MANIFEST_PATH: &str = "/v1/layers/{project}/{snapshot}/manifest";
 /// Blob scoped to an immutable snapshot.
@@ -143,6 +151,26 @@ pub(crate) fn layer_runner_url<const N: usize>(
             "v1",
             "runner",
             "layers",
+            &source.to_string(),
+            &attempt.to_string(),
+        ]
+        .into_iter()
+        .chain(tail),
+    )
+}
+
+pub(crate) fn scmsync_runner_url<const N: usize>(
+    base: &Url,
+    source: i64,
+    attempt: i32,
+    tail: [&str; N],
+) -> Result<Url, RouteError> {
+    append(
+        base,
+        [
+            "v1",
+            "runner",
+            "scmsync",
             &source.to_string(),
             &attempt.to_string(),
         ]

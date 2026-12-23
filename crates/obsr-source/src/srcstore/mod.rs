@@ -13,6 +13,7 @@ mod multibuild;
 mod plan;
 pub mod release;
 pub(crate) mod routes;
+mod scmsync;
 mod search;
 mod services;
 mod snapshot;

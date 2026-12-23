@@ -77,6 +77,8 @@ pub struct Checked {
     pub state: PrpaStateUpdate,
     pub links: Vec<(ProjectName, PackageName)>,
     pub link_projects: Vec<ProjectName>,
+    /// A deferred package check has no new link inventory.
+    pub(crate) preserve_links: bool,
     pub created: usize,
 }
 
@@ -635,15 +637,17 @@ impl Checker {
             .map(|((name, _), tail)| (name.clone(), tail))
             .collect())
     }
-    async fn broken(
+    async fn store_without_package_check(
         &self,
         epoch: &SchedulerEpoch,
         target: &SchedulingTarget,
         previous: Option<&PrpaStateUpdate>,
+        code: RepoStateCode,
         details: String,
     ) -> Result<Checked> {
+        let preserve_links = code == RepoStateCode::Blocked;
         let state = PrpaStateUpdate {
-            state: RepoStateCode::Broken,
+            state: code,
             details: Some(details),
             dirty: false,
             packstatus: previous.map(|s| s.packstatus.clone()).unwrap_or_else(|| {
@@ -664,6 +668,7 @@ impl Checker {
             state,
             links: vec![],
             link_projects: vec![],
+            preserve_links,
             created: 0,
         })
     }
@@ -685,7 +690,17 @@ impl Checker {
         let previous_policy = policy::checkpoint(previous)?;
         let path = match search_path(id, targets) {
             Ok(path) => path,
-            Err(e) => return self.broken(epoch, target, old, e.to_string()).await,
+            Err(e) => {
+                return self
+                    .store_without_package_check(
+                        epoch,
+                        target,
+                        old,
+                        RepoStateCode::Broken,
+                        e.to_string(),
+                    )
+                    .await;
+            }
         };
         // Read jobs before solv: an import atomically changes :full, retires
         // the job and emits BuildFinished. A later import therefore leaves its
@@ -698,9 +713,28 @@ impl Checker {
             (jobs, key)
         };
         let mut prepared = match self.sources.prepare(&self.pool, target, &path).await {
-            Ok(v) => v,
+            Ok(Some(prepared)) => prepared,
+            Ok(None) => {
+                return self
+                    .store_without_package_check(
+                        epoch,
+                        target,
+                        old,
+                        RepoStateCode::Blocked,
+                        "source update running".into(),
+                    )
+                    .await;
+            }
             Err(e) if e.is::<SetupError>() => {
-                return self.broken(epoch, target, old, e.to_string()).await;
+                return self
+                    .store_without_package_check(
+                        epoch,
+                        target,
+                        old,
+                        RepoStateCode::Broken,
+                        e.to_string(),
+                    )
+                    .await;
             }
             Err(e) => return Err(e),
         };
@@ -726,7 +760,17 @@ impl Checker {
         .await?;
         let mut expanded = match expanded {
             Ok(v) => v,
-            Err(e) => return self.broken(epoch, target, old, e.to_string()).await,
+            Err(e) => {
+                return self
+                    .store_without_package_check(
+                        epoch,
+                        target,
+                        old,
+                        RepoStateCode::Broken,
+                        e.to_string(),
+                    )
+                    .await;
+            }
         };
         let mut imports = aggregate::evaluate(
             &self.pool,
@@ -1277,6 +1321,7 @@ impl Checker {
             state,
             links: prepared.links,
             link_projects: prepared.link_projects,
+            preserve_links: false,
             created,
         })
     }

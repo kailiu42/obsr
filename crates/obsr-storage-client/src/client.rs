@@ -33,10 +33,12 @@ use crate::{
 mod collaboration;
 mod layers;
 mod runner;
+mod scmsync;
 mod transfer;
 
 pub use layers::LayerUploadError;
 pub use runner::RunnerClient;
+pub use scmsync::ScmsyncUploadError;
 
 // Error documents, shard descriptions, and blob upload metadata have a smaller limit.
 const MAX_RESPONSE_JSON_BYTES: usize = 8 * 1024;

@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use axum::extract::FromRef;
 use axum::http::StatusCode;
-use obsr_config::components::LayerLimitsConfig;
+use obsr_config::components::{LayerLimitsConfig, ScmsyncConfig};
 use obsr_config::sections::SourceServicePolicy;
 use obsr_db::pool::Db;
 use obsr_db::source::packages::{PackageRepository, PgPackages};
@@ -44,6 +44,7 @@ pub struct SrcstoreState(
     Arc<SourceServicePolicy>,
     Option<StorageClient>,
     LayerLimitsConfig,
+    ScmsyncConfig,
 );
 
 struct Inner {
@@ -101,6 +102,7 @@ impl SrcstoreState {
             Arc::default(),
             None,
             LayerLimitsConfig::default(),
+            ScmsyncConfig::default(),
         ))
     }
 
@@ -137,6 +139,17 @@ impl SrcstoreState {
         self.4
     }
 
+    /// Applies the shard's limits to ordinary project SCM synchronization.
+    #[must_use]
+    pub fn with_scmsync_limits(mut self, limits: ScmsyncConfig) -> Self {
+        self.5 = limits;
+        self
+    }
+
+    pub(super) fn scmsync_limits(&self) -> ScmsyncConfig {
+        self.5
+    }
+
     pub(super) fn layer_manifests(&self) -> &Mutex<super::layers::ManifestCache> {
         &self.0.layer_manifests
     }
@@ -165,14 +178,9 @@ impl SrcstoreState {
     /// Uses the real spec parser independently of its production rollout gate.
     #[cfg(any(test, feature = "testing"))]
     #[must_use]
-    pub fn with_ungated_spec_recipes(self) -> Self {
-        Self(
-            self.0,
-            Arc::new(crate::commitinfo::UngatedSpec),
-            self.2,
-            self.3,
-            self.4,
-        )
+    pub fn with_ungated_spec_recipes(mut self) -> Self {
+        self.1 = Arc::new(crate::commitinfo::UngatedSpec);
+        self
     }
 
     pub(crate) fn recipes(&self) -> &Arc<dyn RecipeBackend> {

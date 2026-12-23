@@ -16,9 +16,10 @@ use obsr_db::sign::{NewSigningKey, PgSigningKeys, SigningKeyRepository, WrappedS
 use obsr_db::source::{
     packages::{PackageRepository as _, PgPackages},
     revisions::{NewRevision, PgSources, SourceRepository as _},
+    scm,
 };
 use obsr_model::{
-    types::{MultibuildName, PackageCode, Rev, SrcMd5},
+    types::{MultibuildName, PackageCode, RepoStateCode, Rev, SrcMd5},
     xml::{self, BuildInfo, buildinfo::BuildDependency},
 };
 use obsr_scheduler::conflict::{CheckConflict, ConflictCause};
@@ -651,6 +652,183 @@ projects:
         "build information is unavailable",
     );
     f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_scm_updates_preempt_source_resolution_but_fresh_polls_allow_builds() -> Result<()> {
+    const PROJECT: &str = "ScmUpdates";
+    let mut f = Fixture::start_inline(
+        r#"
+projects:
+  ScmUpdates:
+    config: "Type: spec"
+    packages:
+      initial: { no_revision: true }
+      unavailable: { unavailable_tree: true }
+      app:
+        files:
+          app.spec: "Name: app\nVersion: 1\nRelease: 1\n"
+"#,
+    )
+    .await?;
+    register_scm(&f, PROJECT, None).await?;
+    let initial = register_scm(&f, PROJECT, Some("initial")).await?;
+    let unavailable = register_scm(&f, PROJECT, Some("unavailable")).await?;
+    let app = register_scm(&f, PROJECT, Some(APP)).await?;
+    fail_scm(&f, unavailable, true).await?;
+    sqlx::query("UPDATE scm_sources SET stale = false WHERE id = $1")
+        .bind(app)
+        .execute(f.pool())
+        .await?;
+
+    let checked = f.check(PROJECT).await?;
+    assert_eq!(
+        checked.created, 1,
+        "a nonlocal rebuild does not wait on peers"
+    );
+    let statuses = &checked.state.packstatus.packages;
+    for (name, code, details) in [
+        (
+            "initial",
+            PackageCode::Blocked,
+            Some("source update running"),
+        ),
+        (
+            "unavailable",
+            PackageCode::Broken,
+            Some("source update failed"),
+        ),
+        (APP, PackageCode::Scheduled, None),
+    ] {
+        let status = &statuses[&name.parse::<MultibuildName>()?];
+        assert_eq!(status.code, code, "{name}");
+        assert_eq!(status.details.as_deref(), details, "{name}");
+    }
+    assert_status(
+        f.checker.buildinfo(get(PROJECT, "initial")).await,
+        Code::InvalidArgument,
+        "source service in progress",
+    );
+    assert_status(
+        f.checker.buildinfo(get(PROJECT, "unavailable")).await,
+        Code::InvalidArgument,
+        "source service failed",
+    );
+
+    fail_scm(&f, initial, true).await?;
+    fail_scm(&f, app, false).await?;
+    let checked = f.check(PROJECT).await?;
+    let statuses = &checked.state.packstatus.packages;
+    let initial = &statuses[&"initial".parse::<MultibuildName>()?];
+    assert_eq!(initial.code, PackageCode::Broken);
+    assert_eq!(initial.details.as_deref(), Some("source update failed"));
+    assert_eq!(
+        statuses[&APP.parse::<MultibuildName>()?].code,
+        PackageCode::Scheduled
+    );
+    let info = f.checker.buildinfo(get(PROJECT, APP)).await?;
+    assert_eq!(info.srcmd5, Some(OLD_SOURCE.parse()?));
+    assert_eq!(f.job_count(PROJECT).await?, 1);
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_scm_repository_preserves_packstatus_until_pending_updates_settle() -> Result<()> {
+    const PROJECT: &str = "LocalScm";
+    let mut f = Fixture::start_inline(
+        r#"
+projects:
+  LocalScm:
+    config: "Type: spec"
+    rebuild: local
+    packages:
+      updating: { no_revision: true }
+      app: { no_revision: true }
+"#,
+    )
+    .await?;
+    let updating = register_scm(&f, PROJECT, Some("updating")).await?;
+    let before = f.check(PROJECT).await?.state;
+    assert_eq!(
+        before.packstatus.packages[&"updating".parse::<MultibuildName>()?].code,
+        PackageCode::Blocked,
+        "a package registration alone does not defer a local repository check"
+    );
+    assert_eq!(
+        before.packstatus.packages[&APP.parse::<MultibuildName>()?].code,
+        PackageCode::Broken
+    );
+
+    register_scm(&f, PROJECT, None).await?;
+    f.replace_source(
+        PROJECT,
+        APP,
+        1,
+        NEW_SOURCE,
+        &[("app.spec", "Name: app\nVersion: 1\nRelease: 1\n")],
+    )
+    .await?;
+    let blocked = f.check(PROJECT).await?;
+    assert_eq!(blocked.state.state, RepoStateCode::Blocked);
+    assert_eq!(blocked.state.packstatus, before.packstatus);
+    assert_eq!(blocked.state.lastcheck, before.lastcheck);
+    assert_eq!(
+        f.job_count(PROJECT).await?,
+        0,
+        "the ready peer must not queue"
+    );
+
+    fail_scm(&f, updating, true).await?;
+    let resumed = f.check(PROJECT).await?;
+    assert_eq!(resumed.state.state, RepoStateCode::Building);
+    let statuses = &resumed.state.packstatus.packages;
+    assert_eq!(
+        statuses[&"updating".parse::<MultibuildName>()?].code,
+        PackageCode::Broken
+    );
+    assert_eq!(
+        statuses[&APP.parse::<MultibuildName>()?].code,
+        PackageCode::Scheduled
+    );
+    let source: String = sqlx::query_scalar("SELECT srcmd5 FROM build_jobs")
+        .fetch_one(f.pool())
+        .await?;
+    assert_eq!(source, NEW_SOURCE);
+    f.close().await;
+    Ok(())
+}
+
+async fn register_scm(f: &Fixture, project: &str, package: Option<&str>) -> Result<i64> {
+    let project = f.target(project).project_id;
+    let mut tx = f.pool().begin().await?;
+    let package = match package {
+        Some(name) => Some(
+            sqlx::query_scalar("SELECT id FROM packages WHERE project_id = $1 AND name = $2")
+                .bind(project)
+                .bind(name)
+                .fetch_one(&mut *tx)
+                .await?,
+        ),
+        None => None,
+    };
+    let url = "https://git.example/sources#main".parse()?;
+    let id = scm::set_source(&mut tx, project, package, &url).await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
+async fn fail_scm(f: &Fixture, source: i64, stale: bool) -> Result<()> {
+    sqlx::query(
+        "UPDATE scm_sources SET state = 'failed', stale = $2, run_at = NULL, checked_at = now(),
+             last_error_code = 'fetch_failed', last_error_detail = 'private runner detail'
+         WHERE id = $1",
+    )
+    .bind(source)
+    .bind(stale)
+    .execute(f.pool())
+    .await?;
     Ok(())
 }
 

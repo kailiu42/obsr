@@ -18,6 +18,7 @@ use url::Url;
 
 pub mod collaboration;
 pub mod layers;
+pub mod scmsync;
 pub mod services;
 pub mod transfer;
 
