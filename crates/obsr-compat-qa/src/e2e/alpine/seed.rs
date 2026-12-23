@@ -15,9 +15,8 @@ use crate::e2e::{Run, exec};
 const FIXTURE: &str = "e2e/fixtures/alpine";
 const RELEASE: &str = "https://dl-cdn.alpinelinux.org/alpine/v3.22/";
 const CACHE: &str = "alpine-3.22-x86_64";
-// gcc alone exceeds 50 MiB. Reserve padding and the trailer for GNU cpio.
-const MAX_BATCH_BYTES: u64 = 64 * 1024 * 1024;
-const CPIO_END_RESERVE: u64 = 1024;
+// gcc alone exceeds 50 MiB.
+const MAX_PACKAGE_BYTES: u64 = 64 * 1024 * 1024;
 const READY_TIMEOUT: Duration = Duration::from_secs(300);
 const VERIFY: &str = r#"
 apk --version >&2
@@ -84,10 +83,10 @@ impl<'a> Package<'a> {
         );
         let size: u64 = size.parse().context("invalid Alpine package size")?;
         ensure!(
-            (1..MAX_BATCH_BYTES).contains(&size),
+            (1..MAX_PACKAGE_BYTES).contains(&size),
             "invalid Alpine package size: {size}"
         );
-        let package = Self {
+        Ok(Self {
             path,
             filename,
             name,
@@ -95,16 +94,7 @@ impl<'a> Package<'a> {
             arch,
             size,
             sha256,
-        };
-        ensure!(
-            package.cpio_size() <= MAX_BATCH_BYTES - CPIO_END_RESERVE,
-            "Alpine package too large for CPIO upload: {filename}"
-        );
-        Ok(package)
-    }
-
-    fn cpio_size(&self) -> u64 {
-        (110 + self.filename.len() as u64 + 1).next_multiple_of(4) + self.size.next_multiple_of(4)
+        })
     }
 
     async fn verify_bytes(&self, path: &Path, private: &Path) -> Result<()> {
@@ -318,41 +308,14 @@ impl Run {
         staging: &Path,
         packages: &[Package<'_>],
     ) -> Result<()> {
-        let mut remaining = packages;
-        for batch in 1.. {
-            if remaining.is_empty() {
-                break;
-            }
-            let mut budget = MAX_BATCH_BYTES - CPIO_END_RESERVE;
-            let count = remaining
-                .iter()
-                .take_while(|p| {
-                    budget.checked_sub(p.cpio_size()).is_some_and(|next| {
-                        budget = next;
-                        true
-                    })
-                })
-                .count();
-            let (packages, rest) = remaining.split_at(count);
-            let mut names = tempfile::NamedTempFile::new_in(&self.private)?;
-            for package in packages {
-                writeln!(names, "{}", package.filename)?;
-            }
-            let archive = tempfile::NamedTempFile::new_in(&self.private)?;
-            self.exec(
-                Command::new("sh")
-                    .args(["-c", "cpio -o -H newc < \"$1\" > \"$2\"", "sh"])
-                    .arg(names.path())
-                    .arg(archive.path())
-                    .current_dir(staging),
-            )
-            .await?;
-            let wipe = if batch == 1 { "?wipe=1" } else { "" };
-            let upload = format!("{path}/seed-{batch}.cpio{wipe}");
+        // Match the oracle's lock-ordered, per-package update history for libsolv tie ordering.
+        for (index, package) in packages.iter().enumerate() {
+            let wipe = if index == 0 { "?wipe=1" } else { "" };
+            let upload = format!("{path}/{}{wipe}", package.filename);
             let response = self
                 .admin_request(Method::PUT, &upload)
-                .header("Content-Type", "application/x-cpio")
-                .body(fs::read(archive.path())?)
+                .header("Content-Type", "application/octet-stream")
+                .body(fs::read(staging.join(package.filename))?)
                 .send()
                 .await
                 .with_context(|| format!("uploading {upload}"))?;
@@ -363,7 +326,6 @@ impl Run {
                     self.scrub(&response.text().await?)
                 );
             }
-            remaining = rest;
         }
         Ok(())
     }
