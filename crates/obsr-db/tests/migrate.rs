@@ -948,6 +948,139 @@ async fn scm_failure_codes_upgrade_preserves_failed_sources_and_enforces_constra
 }
 
 #[tokio::test]
+async fn scm_fetch_failure_codes_upgrade_expands_only_the_error_code_constraint() {
+    static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+    const BEFORE: i64 = 20261223000601;
+    const EXPAND: i64 = 20261223000900;
+    const VALIDATE: i64 = 20261223000901;
+    const NEW_CODES: [&str; 3] = ["ssh_unsupported", "access_denied", "ref_not_found"];
+    const SET_CODE: &str = "UPDATE scm_sources SET last_error_code = $1 WHERE id = $2";
+    const READ_FAILURE: &str =
+        "SELECT state, failures, attempt, checked_at, last_error_code, last_error_detail
+         FROM scm_sources WHERE id = $1";
+    const ERROR_CODE_CHECK: &str = "scm_sources_error_code_check";
+    type StoredFailure = (String, i64, i32, ::time::OffsetDateTime, String, String);
+
+    let fixture = TestDb::empty().await;
+    let pool = fixture.db().pool();
+    MIGRATOR
+        .run_to(BEFORE, pool)
+        .await
+        .expect("migrate to the existing SCM failure code constraint");
+    let source_id: i64 = sqlx::query_scalar(
+        "WITH shards AS (
+             INSERT INTO storage_shards (kind, name, internal_url, external_url)
+             VALUES ('src', 'source', 'https://src.test', 'https://src.test'),
+                    ('repo', 'results', 'https://repo.test', 'https://repo.test')
+             RETURNING id, kind
+         ), project AS (
+             INSERT INTO projects (name, src_shard_id, repo_shard_id)
+             SELECT 'Test', s.id, r.id FROM shards s, shards r WHERE s.kind = 'src' AND r.kind = 'repo'
+             RETURNING id
+         )
+         INSERT INTO scm_sources (
+             project_id, url, repository_url, fixed_ref, state, failures, attempt,
+             run_at, checked_at, last_error_code, last_error_detail
+         )
+         SELECT id, 'https://git.test/layer', 'https://git.test/layer', false, 'failed',
+                2, 3, NULL, now(), 'fetch_failed', 'legacy fetch failure'
+         FROM project RETURNING id",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("seed an SCM source with a legacy failure");
+
+    let legacy: StoredFailure = sqlx::query_as(READ_FAILURE)
+        .bind(source_id)
+        .fetch_one(pool)
+        .await
+        .expect("read the legacy failure before upgrading");
+    for code in NEW_CODES {
+        let error = sqlx::query(SET_CODE)
+            .bind(code)
+            .bind(source_id)
+            .execute(pool)
+            .await
+            .expect_err("the old allowlist must reject new failure codes");
+        assert_eq!(
+            error.as_database_error().and_then(|db| db.constraint()),
+            Some(ERROR_CODE_CHECK),
+            "{code}: {error}"
+        );
+    }
+
+    for (version, validated) in [(EXPAND, false), (VALIDATE, true)] {
+        MIGRATOR
+            .run_to(version, pool)
+            .await
+            .unwrap_or_else(|error| panic!("apply SCM migration {version}: {error}"));
+        let (code_validated, shape_validated): (bool, bool) = sqlx::query_as(
+            "SELECT code.convalidated, shape.convalidated
+             FROM pg_constraint code JOIN pg_constraint shape USING (conrelid)
+             WHERE code.conrelid = 'scm_sources'::regclass
+               AND code.conname = $1 AND shape.conname = 'scm_sources_shape_check'",
+        )
+        .bind(ERROR_CODE_CHECK)
+        .fetch_one(pool)
+        .await
+        .expect("read SCM constraint validation status");
+        assert_eq!((code_validated, shape_validated), (validated, true));
+
+        let error = sqlx::query(SET_CODE)
+            .bind("unknown")
+            .bind(source_id)
+            .execute(pool)
+            .await
+            .expect_err("the expanded allowlist must still reject unknown codes");
+        assert_eq!(
+            error.as_database_error().and_then(|db| db.constraint()),
+            Some(ERROR_CODE_CHECK),
+            "migration {version}: {error}"
+        );
+
+        if version == EXPAND {
+            // Exercise writes before validation without replacing the legacy fixture.
+            let mut tx = pool.begin().await.expect("begin failure code writes");
+            for code in [
+                "fetch_rejected",
+                "fetch_failed",
+                "storage",
+                "invalid_result",
+                "lock",
+                "lease_expired",
+                "submodule_unsupported",
+                "lfs_unsupported",
+                "unsafe_path",
+                "limit_exceeded",
+                "missing_layout",
+                "project_locked",
+            ]
+            .into_iter()
+            .chain(NEW_CODES)
+            {
+                sqlx::query(SET_CODE)
+                    .bind(code)
+                    .bind(source_id)
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap_or_else(|error| {
+                        panic!("SCM failure code {code} was rejected: {error}")
+                    });
+            }
+            tx.rollback().await.expect("restore the legacy failure");
+        }
+    }
+
+    let upgraded: StoredFailure = sqlx::query_as(READ_FAILURE)
+        .bind(source_id)
+        .fetch_one(pool)
+        .await
+        .expect("read the legacy failure after upgrading");
+    assert_eq!(legacy, upgraded);
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn trigger_token_migration_preserves_scope_revocation_and_audit() {
     static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
     const BEFORE_TRIGGER_TOKENS: i64 = 20261214120100;

@@ -63,10 +63,16 @@ pub struct RetryPolicy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ScmFailure {
-    /// The fetch was rejected by source policy.
+    /// The fetch was rejected by OBSR's source policy.
     FetchRejected,
     /// The repository could not be fetched.
     FetchFailed,
+    /// The original SSH repository address is not available over HTTPS.
+    SshUnsupported,
+    /// The upstream repository was not found or denied access.
+    AccessDenied,
+    /// The requested Git ref does not exist in the repository.
+    RefNotFound,
     /// Storage could not persist synchronization output.
     Storage,
     /// The source did not produce a valid synchronization result.
@@ -92,6 +98,21 @@ impl ScmFailure {
         match self {
             Self::FetchRejected => ("fetch_rejected", "repository fetch rejected", false),
             Self::FetchFailed => ("fetch_failed", "repository fetch failed", true),
+            Self::SshUnsupported => (
+                "ssh_unsupported",
+                "SSH repository address is not available over HTTPS",
+                false,
+            ),
+            Self::AccessDenied => (
+                "access_denied",
+                "repository not found or access denied",
+                false,
+            ),
+            Self::RefNotFound => (
+                "ref_not_found",
+                "Git ref not found in the repository",
+                false,
+            ),
             Self::Storage => ("storage", "could not store synchronization output", true),
             Self::InvalidResult => ("invalid_result", "invalid synchronization output", false),
             Self::Lock => ("lock", "could not obtain synchronization lock", true),
