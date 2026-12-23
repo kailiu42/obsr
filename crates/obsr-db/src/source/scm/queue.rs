@@ -9,7 +9,7 @@ use time::OffsetDateTime;
 
 use crate::dispatch::DispatchQueue;
 use crate::lease::{Attempt, Claim, LeaseLost};
-use crate::pool::Db;
+use crate::pool::{self, Db};
 use crate::wakeup::{self, Topic};
 
 use super::credentials::{self, CredentialError};
@@ -133,6 +133,15 @@ impl PgScmQueue {
     pub async fn enqueue_due(&self, interval: Duration, limit: u32) -> Result<u64, ScmError> {
         let interval = positive_micros(interval)?;
         let mut tx = self.pool.begin().await?;
+        let result = Self::enqueue_due_in_tx(&mut tx, interval, limit).await;
+        pool::finish(tx, result).await
+    }
+
+    async fn enqueue_due_in_tx(
+        tx: &mut PgTransaction<'_>,
+        interval: i64,
+        limit: u32,
+    ) -> Result<u64, ScmError> {
         let result = sqlx::query(
             "WITH due AS (
                  SELECT s.id FROM scm_sources s
@@ -148,13 +157,12 @@ impl PgScmQueue {
         )
         .bind(interval)
         .bind(i64::from(limit))
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
         let scheduled = result.rows_affected();
         if scheduled != 0 {
-            wake(&mut tx).await?;
+            wake(tx).await?;
         }
-        tx.commit().await?;
         Ok(scheduled)
     }
 
@@ -172,6 +180,16 @@ impl PgScmQueue {
     ) -> Result<Vec<ScmClaim>, ScmError> {
         let lease = positive_micros(lease)?;
         let mut tx = self.pool.begin().await?;
+        let result = Self::claim_in_tx(&mut tx, limit, lease, owner).await;
+        pool::finish(tx, result).await
+    }
+
+    async fn claim_in_tx(
+        tx: &mut PgTransaction<'_>,
+        limit: u32,
+        lease: i64,
+        owner: &str,
+    ) -> Result<Vec<ScmClaim>, ScmError> {
         let rows = sqlx::query(
             "WITH ready AS MATERIALIZED (
                  SELECT s.id, s.run_at FROM scm_sources s
@@ -193,21 +211,20 @@ impl PgScmQueue {
         .bind(i64::from(limit))
         .bind(owner)
         .bind(lease)
-        .fetch_all(&mut *tx)
+        .fetch_all(&mut **tx)
         .await?;
         let mut claims = Vec::with_capacity(rows.len());
         for row in rows {
             let id: i64 = row.try_get("id")?;
             let project_id = row.try_get("project_id")?;
             let url = parse_url(row.try_get("url")?)?;
-            let credential_name =
-                credentials::credential_for_project(&mut tx, project_id, &url).await?;
+            let credential_name = credentials::credential_for_project(tx, project_id, &url).await?;
             let selected = credential_name.as_ref().map(CredentialName::as_str);
             if row.try_get::<Option<&str>, _>("credential_name")? != selected {
                 sqlx::query("UPDATE scm_sources SET credential_name = $2 WHERE id = $1")
                     .bind(id)
                     .bind(selected)
-                    .execute(&mut *tx)
+                    .execute(&mut **tx)
                     .await?;
             }
             claims.push(Claim {
@@ -223,7 +240,6 @@ impl PgScmQueue {
                 },
             });
         }
-        tx.commit().await?;
         Ok(claims)
     }
 
@@ -239,19 +255,26 @@ impl PgScmQueue {
     ) -> Result<OffsetDateTime, ScmError> {
         let lease = positive_micros(lease)?;
         let mut tx = self.pool.begin().await?;
-        lock_claim(&mut tx, claim).await?;
-        let expiration = sqlx::query_scalar(
+        let result = Self::renew_in_tx(&mut tx, claim, lease).await;
+        pool::finish(tx, result).await
+    }
+
+    async fn renew_in_tx(
+        tx: &mut PgTransaction<'_>,
+        claim: &ScmClaim,
+        lease: i64,
+    ) -> Result<OffsetDateTime, ScmError> {
+        lock_claim(tx, claim).await?;
+        sqlx::query_scalar(
             "UPDATE scm_sources
              SET lease_expires_at = clock_timestamp() + $2::bigint * interval '1 microsecond'
              WHERE id = $1 AND lease_expires_at > clock_timestamp() RETURNING lease_expires_at",
         )
         .bind(claim.id)
         .bind(lease)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?
-        .ok_or_else(|| lost(claim))?;
-        tx.commit().await?;
-        Ok(expiration)
+        .ok_or_else(|| lost(claim))
     }
 
     /// Settles a failure, prioritizing an explicit follow-up request over retries.
@@ -266,9 +289,20 @@ impl PgScmQueue {
         policy: &RetryPolicy,
     ) -> Result<(), ScmError> {
         let delay = micros(policy.delay)?;
-        let (code, detail, retryable) = failure.diagnostic();
         let mut tx = self.pool.begin().await?;
-        lock_claim(&mut tx, claim).await?;
+        let result = Self::fail_in_tx(&mut tx, claim, failure, policy.max_attempts, delay).await;
+        pool::finish(tx, result).await
+    }
+
+    async fn fail_in_tx(
+        tx: &mut PgTransaction<'_>,
+        claim: &ScmClaim,
+        failure: ScmFailure,
+        max_attempts: NonZeroU32,
+        delay: i64,
+    ) -> Result<(), ScmError> {
+        let (code, detail, retryable) = failure.diagnostic();
+        lock_claim(tx, claim).await?;
         let pending: bool = sqlx::query_scalar(
             "UPDATE scm_sources
              SET state = CASE WHEN rerun OR ($2 AND failures + 1 < $3)
@@ -283,17 +317,16 @@ impl PgScmQueue {
         )
         .bind(claim.id)
         .bind(retryable)
-        .bind(i64::from(policy.max_attempts.get()))
+        .bind(i64::from(max_attempts.get()))
         .bind(delay)
         .bind(code)
         .bind(detail)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?
         .ok_or_else(|| lost(claim))?;
         if pending {
-            wake(&mut tx).await?;
+            wake(tx).await?;
         }
-        tx.commit().await?;
         Ok(())
     }
 
@@ -305,6 +338,16 @@ impl PgScmQueue {
     pub async fn requeue_expired(&self, policy: &RetryPolicy, limit: u32) -> Result<u64, ScmError> {
         let delay = micros(policy.delay)?;
         let mut tx = self.pool.begin().await?;
+        let result = Self::requeue_expired_in_tx(&mut tx, policy.max_attempts, delay, limit).await;
+        pool::finish(tx, result).await
+    }
+
+    async fn requeue_expired_in_tx(
+        tx: &mut PgTransaction<'_>,
+        max_attempts: NonZeroU32,
+        delay: i64,
+        limit: u32,
+    ) -> Result<u64, ScmError> {
         let (count, pending): (i64, bool) = sqlx::query_as(
             "WITH expired AS (
                  SELECT s.id FROM scm_sources s
@@ -328,14 +371,13 @@ impl PgScmQueue {
              SELECT count(*), COALESCE(bool_or(state = 'pending'), false) FROM handled",
         )
         .bind(i64::from(limit))
-        .bind(i64::from(policy.max_attempts.get()))
+        .bind(i64::from(max_attempts.get()))
         .bind(delay)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await?;
         if pending {
-            wake(&mut tx).await?;
+            wake(tx).await?;
         }
-        tx.commit().await?;
         Ok(count as u64)
     }
 }

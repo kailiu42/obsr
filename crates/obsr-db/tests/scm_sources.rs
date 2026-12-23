@@ -1,10 +1,13 @@
 #![cfg(feature = "testing")]
 
+#[path = "common/paused_runtime.rs"]
+mod paused_runtime;
+
 use std::error::Error;
 use std::num::NonZeroU32;
 use std::time::Duration;
 
-use obsr_db::source::scm::credentials::{GrantTarget, PgScmCredentials};
+use obsr_db::source::scm::credentials::{CredentialError, GrantTarget, PgScmCredentials};
 use obsr_db::source::scm::queue::{self, PgScmQueue, RetryPolicy, ScmClaim, ScmError, ScmFailure};
 use obsr_db::source::scm::{self, ManagedSource, ScmState};
 use obsr_db::testing::TestDb;
@@ -12,6 +15,8 @@ use obsr_db::transitions::StateMachine;
 use obsr_db::wakeup::{self, PgWakeupBus, Subscription, Topic, Wakeup, WakeupBus};
 use obsr_model::scm::{CommitSha, CredentialScope, ScmUrl};
 use sqlx::{PgPool, PgTransaction};
+
+use paused_runtime::run_with_paused_queue_cleanup;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -165,6 +170,61 @@ async fn each_claim_observes_current_credentials_and_preserves_url_scope_evidenc
 }
 
 #[tokio::test]
+async fn rejected_claim_releases_source_before_retry() -> TestResult {
+    let db = TestDb::start().await;
+    let pool = db.db().pool();
+    let fixture = Fixture::create(pool).await?;
+    let source = fixture.set(pool, None, BRANCH).await?;
+    let credential = {
+        let mut conn = pool.acquire().await?;
+        let name = "repo-access".parse()?;
+        let scope = CredentialScope::new("example.invalid", 443, "/repo")?;
+        let id = PgScmCredentials
+            .register_credential(&mut conn, &name, &scope)
+            .await?;
+        PgScmCredentials
+            .grant_credential(&mut conn, id, GrantTarget::Project(fixture.project))
+            .await?;
+        id
+    };
+    let update_prefix = "UPDATE scm_credentials SET path_prefix = $2 WHERE id = $1";
+    sqlx::query(update_prefix)
+        .bind(credential)
+        .bind("repo")
+        .execute(pool)
+        .await?;
+
+    let (paused_runtime, rejected) = run_with_paused_queue_cleanup(&db, |db| async move {
+        PgScmQueue::new(&db).claim(1, LEASE, "worker").await
+    })
+    .await;
+    assert!(
+        matches!(
+            rejected,
+            Err(ScmError::Credential(CredentialError::InvalidStoredValue(_)))
+        ),
+        "claim must return the invalid credential error, got {rejected:?}"
+    );
+
+    sqlx::query(update_prefix)
+        .bind(credential)
+        .bind("/repo")
+        .execute(pool)
+        .await?;
+    let retry = claim_one(&PgScmQueue::new(db.db()), "retry").await?;
+    assert_eq!(retry.id, source);
+    assert_eq!(
+        retry.attempt.number(),
+        1,
+        "the rejected claim must roll back"
+    );
+
+    drop(paused_runtime);
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn only_committed_new_work_emits_an_scm_task_hint() -> TestResult {
     let db = TestDb::start().await;
     let pool = db.db().pool();
@@ -257,6 +317,46 @@ async fn lease_expiry_and_takeover_fence_owner_and_attempt_even_when_owner_is_re
     let good_sha = OTHER_SHA.parse()?;
     finish(pool, &takeover, &good_sha).await?;
     assert_eq!(fixture.find(pool).await?.current_commit, Some(good_sha));
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejected_expired_operations_release_source_before_requeue() -> TestResult {
+    let db = TestDb::start().await;
+    let pool = db.db().pool();
+    let fixture = Fixture::create(pool).await?;
+    let id = fixture.set(pool, None, BRANCH).await?;
+    let queue = PgScmQueue::new(db.db());
+
+    for renew in [true, false] {
+        let operation = if renew { "renew" } else { "fail" };
+        let claim = claim_one(&queue, "worker").await?;
+        sqlx::query("UPDATE scm_sources SET lease_expires_at = clock_timestamp() WHERE id = $1")
+            .bind(id)
+            .execute(pool)
+            .await?;
+
+        let (paused_runtime, rejected) = run_with_paused_queue_cleanup(&db, move |db| async move {
+            let queue = PgScmQueue::new(&db);
+            if renew {
+                queue.renew(&claim, LEASE).await.map(|_| ())
+            } else {
+                queue.fail(&claim, ScmFailure::FetchFailed, &MAX_TWO).await
+            }
+        })
+        .await;
+        assert!(
+            matches!(rejected, Err(ScmError::LeaseLost(_))),
+            "{operation} must return LeaseLost for the expired source, got {rejected:?}"
+        );
+        assert_eq!(
+            queue.requeue_expired(&MAX_TWO, 1).await?,
+            1,
+            "the reaper must not skip the source after {operation} was rejected"
+        );
+        drop(paused_runtime);
+    }
     db.close().await;
     Ok(())
 }
