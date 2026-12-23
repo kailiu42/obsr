@@ -359,7 +359,20 @@ impl Fixture {
         copy_tree(&source.join("e2e"), &root.join("e2e"))?;
         executable(
             &root.join("e2e/env.sh"),
-            "#!/bin/sh\n[ \"$#\" -eq 2 ] && [ \"$1\" = admin-login ] && [ \"$2\" = \"$MOCK_API\" ] || exit 1\nprintf '%s\\n' mock-admin-token\n",
+            r#"#!/bin/sh
+[ "$2" = "$MOCK_API" ] || exit 1
+case "$1" in
+  admin-login)
+    [ "$#" -eq 2 ] || exit 1
+    printf '%s\n' mock-admin-token
+    ;;
+  allow-containers)
+    [ "$#" -eq 3 ] && [ "$3" = 'obsr-e2e:hello' ] || exit 1
+    : > "$MOCK_CONTAINER_POLICY"
+    ;;
+  *) exit 1 ;;
+esac
+"#,
         )?;
         let base = root.join("e2e/fixtures/base");
         fs::write(
@@ -390,7 +403,10 @@ case "$0" in
 esac
 case " $* " in
   *" whois "*) echo obsr-e2e; echo "${OSC_OIDC_CLIENT_SECRET:-} mock-access-token" >&2; [ "${MOCK_FAIL_WHOIS:-0}" != 1 ] ;;
-  *" co "*|*" checkout "*) mkdir -p 'obsr-e2e:hello/obsr-e2e-hello' ;;
+  *" co "*|*" checkout "*)
+    [ -f "$MOCK_CONTAINER_POLICY" ] || exit 1
+    mkdir -p 'obsr-e2e:hello/obsr-e2e-hello'
+    ;;
   *" status "*) if [ ! -f "$HOME/.mock-committed" ]; then printf 'A    hello.sh\nA    obsr-e2e-hello.spec\n'; fi ;;
   *" diff "*) echo 'obsr-e2e-hello.spec changed' ;;
   *" ci "*|*" commit "*) touch "$HOME/.mock-committed" ;;
@@ -501,6 +517,10 @@ esac
             self.bin.display(),
             std::env::var("PATH").unwrap_or_default()
         );
+        let container_policy = self.root.join("container-policy");
+        if container_policy.exists() {
+            fs::remove_file(&container_policy)?;
+        }
         let output = Command::new(env!("CARGO_BIN_EXE_obsr-compat-qa"))
             .args(["--root"])
             .arg(&self.root)
@@ -531,6 +551,7 @@ esac
             .env("MOCK_FAIL_WHOIS", if fail_whois { "1" } else { "0" })
             .env("MOCK_BAD_SIGNATURE", self.root.join("bad-signature"))
             .env("MOCK_API", &server.origin)
+            .env("MOCK_CONTAINER_POLICY", container_policy)
             .env("OBSR_E2E_BASE_REPOSITORY", format!("{}/", server.origin))
             .env_remove("OSC_ACCESS_TOKEN")
             .env_remove("OSC_OIDC_CLIENT_SECRET")
