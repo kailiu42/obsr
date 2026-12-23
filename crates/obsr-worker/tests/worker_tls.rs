@@ -622,10 +622,10 @@ fn vector(cpu_millis: u64, memory_mib: u64, disk_mib: u64) -> ResourceVector {
     }
 }
 
-fn sized_assignment(job: u64, lease: u64) -> AssignJob {
+fn sized_assignment(job: u64, lease: u64, charged: ResourceVector) -> AssignJob {
     AssignJob {
         grant: Some(ResourceGrant {
-            charged: Some(vector(400, 80, 80)),
+            charged: Some(charged),
             jobs: 1,
             cpu_limit_millis: 1_000,
         }),
@@ -643,6 +643,16 @@ async fn control_frame(session: &mut Session) -> FromWorker {
         }
     })
     .await
+}
+
+async fn assert_started(session: &mut Session, job: u64) -> u32 {
+    let frame = control_frame(session).await;
+    let FromWorker::JobStarted(started) = frame else {
+        panic!("expected JobStarted for {job} before Ready, got {frame:?}");
+    };
+    assert_eq!(started.job_id, job);
+    assert_eq!(started.attempt, 1);
+    started.slot
 }
 
 async fn assert_free(session: &mut Session, slots: u32, free: ResourceVector) {
@@ -668,11 +678,84 @@ async fn assert_rejected(session: &mut Session, job_id: u64, reason: RejectReaso
 }
 
 #[tokio::test]
+async fn rev2_advertises_capacity_after_each_start_until_draining() {
+    let mut worker = Worker::with_resources(2, "30s").await;
+    let mut session = worker.connect().await;
+    assert_eq!(session.hello.execution_class(), ExecutionClass::Kvm);
+    session.welcome_revision(RESOURCE_PROTOCOL_REVISION).await;
+    assert_free(&mut session, 2, vector(1_000, 120, 124)).await;
+
+    let charge = vector(400, 40, 40);
+    session
+        .send(ToWorker::AssignJob(sized_assignment(1, LEASE, charge)))
+        .await;
+    let first_slot = assert_started(&mut session, 1).await;
+    // Each active KVM job also consumes 8 MiB of memory and 4 MiB of disk.
+    assert_free(&mut session, 1, vector(600, 72, 80)).await;
+
+    session
+        .send(ToWorker::AssignJob(sized_assignment(2, LEASE, charge)))
+        .await;
+    let second_slot = assert_started(&mut session, 2).await;
+    assert_free(&mut session, 0, vector(200, 24, 36)).await;
+    let first = worker.wait_build(first_slot).await;
+    let second = worker.wait_build(second_slot).await;
+
+    session
+        .send(ToWorker::Drain(Drain {
+            reason: "fixture drain".into(),
+        }))
+        .await;
+    session
+        .send(ToWorker::AssignJob(sized_assignment(3, LEASE, charge)))
+        .await;
+    assert_eq!(
+        control_frame(&mut session).await,
+        FromWorker::JobFinished(JobFinished {
+            job_id: 3,
+            attempt: 1,
+            outcome: JobOutcome::Badhost.into(),
+            committed: false,
+        })
+    );
+    for (job, build) in [(1, first), (2, second)] {
+        build.finish();
+        assert_eq!(
+            control_frame(&mut session).await,
+            FromWorker::JobFinished(JobFinished {
+                job_id: job,
+                attempt: 1,
+                outcome: JobOutcome::Succeeded.into(),
+                committed: true,
+            })
+        );
+    }
+    within("idle heartbeat after draining", async {
+        loop {
+            match session.next().await {
+                FromWorker::Heartbeat(heartbeat) => {
+                    if heartbeat
+                        .slots
+                        .iter()
+                        .all(|slot| slot.state() == SlotState::Idle)
+                    {
+                        break;
+                    }
+                }
+                frame => panic!("unexpected control frame after draining: {frame:?}"),
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn rev2_grants_hold_capacity_through_cancellation_reconnect_and_restart() {
     let mut worker = Worker::with_resources(2, "30s").await;
     let mut session = worker.connect().await;
     let capacity = vector(1_000, 120, 124);
     let occupied = vector(600, 32, 40);
+    let charge = vector(400, 80, 80);
     assert_eq!(session.hello.protocol_revision, 2);
     assert_eq!(session.hello.capacity, Some(capacity));
     assert_eq!(session.hello.execution_class(), ExecutionClass::Kvm);
@@ -681,15 +764,16 @@ async fn rev2_grants_hold_capacity_through_cancellation_reconnect_and_restart() 
     assert_free(&mut session, 2, capacity).await;
 
     session
-        .send(ToWorker::AssignJob(sized_assignment(1, LEASE)))
+        .send(ToWorker::AssignJob(sized_assignment(1, LEASE, charge)))
         .await;
     session
-        .send(ToWorker::AssignJob(sized_assignment(2, LEASE)))
+        .send(ToWorker::AssignJob(sized_assignment(2, LEASE, charge)))
         .await;
-    let started = session.started(1).await;
+    let slot = assert_started(&mut session, 1).await;
+    assert_free(&mut session, 1, occupied).await;
     assert_rejected(&mut session, 2, RejectReason::InsufficientResources).await;
     assert_free(&mut session, 1, occupied).await;
-    let build = worker.wait_build(started.slot).await;
+    let build = worker.wait_build(slot).await;
     session.cut().await;
 
     let mut session = worker.connect().await;
@@ -704,7 +788,7 @@ async fn rev2_grants_hold_capacity_through_cancellation_reconnect_and_restart() 
     session.welcome_revision(2).await;
     assert_free(&mut session, 1, occupied).await;
     // The replacement lease does not re-admit the job or adjust its charge.
-    let mut resume = sized_assignment(1, RENEWED);
+    let mut resume = sized_assignment(1, RENEWED, charge);
     resume.grant = Some(ResourceGrant::default());
     session.send(ToWorker::AssignJob(resume)).await;
     worker.hold_kills();
@@ -713,7 +797,7 @@ async fn rev2_grants_hold_capacity_through_cancellation_reconnect_and_restart() 
         .await;
     build.wait_for_kill().await;
     session
-        .send(ToWorker::AssignJob(sized_assignment(3, LEASE)))
+        .send(ToWorker::AssignJob(sized_assignment(3, LEASE, charge)))
         .await;
     assert_rejected(&mut session, 3, RejectReason::InsufficientResources).await;
     assert_free(&mut session, 1, occupied).await;
@@ -726,7 +810,7 @@ async fn rev2_grants_hold_capacity_through_cancellation_reconnect_and_restart() 
     assert_free(&mut session, 2, capacity).await;
 
     session
-        .send(ToWorker::AssignJob(sized_assignment(4, LEASE)))
+        .send(ToWorker::AssignJob(sized_assignment(4, LEASE, charge)))
         .await;
     let started = session.started(4).await;
     worker.wait_build(started.slot).await;
@@ -746,8 +830,9 @@ async fn rev2_fields_follow_the_resumed_lease_across_revision_changes() {
     let capacity = vector(1_000, 120, 124);
     session.welcome_revision(2).await;
     assert_free(&mut session, 1, capacity).await;
+    let charge = vector(400, 80, 80);
     session
-        .send(ToWorker::AssignJob(sized_assignment(1, LEASE)))
+        .send(ToWorker::AssignJob(sized_assignment(1, LEASE, charge)))
         .await;
     let started = session.started(1).await;
     let build = worker.wait_build(started.slot).await;
@@ -823,8 +908,9 @@ async fn rev2_timeout_commit_omits_resource_telemetry() {
     let mut session = worker.connect().await;
     session.welcome_revision(2).await;
     assert_free(&mut session, 1, vector(1_000, 120, 124)).await;
+    let charge = vector(400, 80, 80);
     session
-        .send(ToWorker::AssignJob(sized_assignment(1, LEASE)))
+        .send(ToWorker::AssignJob(sized_assignment(1, LEASE, charge)))
         .await;
     let started = session.started(1).await;
     let _build = worker.wait_build(started.slot).await;

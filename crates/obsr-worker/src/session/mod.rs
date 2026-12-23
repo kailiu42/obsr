@@ -174,7 +174,7 @@ async fn open(gateway: &Gateway, hello: Hello) -> Result<Connection, HandshakeEr
         .context("worker session authentication unavailable")?;
     // Leave room for simultaneous reports from every slot without letting a
     // stalled controller accumulate an unbounded number of control messages.
-    let (outbox, receive) = mpsc::channel(2 * hello.slots as usize + 16);
+    let (outbox, receive) = mpsc::channel(3 * hello.slots as usize + 16);
     send(&outbox, Outgoing::Hello(hello))?;
     let (reported, reports) = mpsc::unbounded_channel();
     // There is no gateway acknowledgment for JobFinished. Treat it as sent
@@ -630,6 +630,9 @@ impl Slots {
             work: Work::Running(spawn(index as u32, assign, token)),
         });
         self.update_metrics(resources);
+        if sink.sends_resources() {
+            self.advertise(sink, resources, mode)?;
+        }
         Ok(())
     }
 
@@ -1376,10 +1379,9 @@ mod tests {
         slots.finished(0, finished(false));
         slots.report(&send)?;
         assert_eq!(slots.remaining(&resources), vector(1));
-        let receipt = receive
-            .try_recv()?
-            .receipt
-            .context("completion frame lacks receipt")?;
+        let frame = receive.try_recv()?;
+        assert_eq!(frame.body, request(Outgoing::JobFinished(finished(false))));
+        let receipt = frame.receipt.context("completion frame lacks receipt")?;
         assert!(slots.reported(receipt));
         assert!(!slots.reported(receipt));
         assert_eq!(slots.remaining(&resources), vector(2));
