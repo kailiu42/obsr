@@ -122,6 +122,14 @@ fn rejects_noncanonical_and_inconsistent_entries() {
             LayerRejection::UnsafePath,
         ),
         (
+            vec![file("a"), file("a.b"), file("a/c")],
+            LayerRejection::UnsafePath,
+        ),
+        (
+            vec![file("a/b"), file("a/b-c"), file("a/b.d/x"), file("a/b/c")],
+            LayerRejection::UnsafePath,
+        ),
+        (
             vec![entry("submodule", LayerEntryKind::Gitlink)],
             LayerRejection::Submodule,
         ),
@@ -141,6 +149,14 @@ fn rejects_noncanonical_and_inconsistent_entries() {
     ] {
         assert_eq!(manifest(entries).validate(), Err(reason));
     }
+}
+
+#[test]
+fn accepts_byte_prefixes_that_are_not_ancestors() {
+    assert_eq!(
+        manifest([file("a"), file("a.b/c"), file("a0/c")]).validate(),
+        Ok(())
+    );
 }
 
 #[test]
@@ -185,6 +201,18 @@ fn symlink_hop_limit_counts_the_original_link() {
 }
 
 proptest! {
+    #[test]
+    fn ancestor_conflicts_match_pairwise_check(
+        paths in proptest::collection::btree_set("[a0-]{1,3}(/[a0-]{1,3}){0,3}", 0..40),
+    ) {
+        let conflict = paths.iter().any(|leaf| {
+            let prefix = format!("{leaf}/");
+            paths.iter().any(|path| path.starts_with(&prefix))
+        });
+        let expected = if conflict { Err(LayerRejection::UnsafePath) } else { Ok(()) };
+        prop_assert_eq!(manifest(paths.iter().map(|path| file(path))).validate(), expected);
+    }
+
     #[test]
     fn manifest_and_path_accept_untrusted_input_without_panicking(
         bytes in proptest::collection::vec(any::<u8>(), 0..4096),
