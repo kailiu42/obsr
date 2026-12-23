@@ -90,7 +90,6 @@ pub(super) async fn run(run: &mut Run) -> Result<()> {
     let constraints_path = format!("{SOURCE}/_constraints");
     let spec_digest = lowercase_hex(&Md5::digest(SPEC));
     let mut baseline = None;
-    let mut previous_build = None;
     for (case, content) in [
         ("no-file", None),
         ("malformed-xml", Some(&b"<constraints></broken>"[..])),
@@ -140,7 +139,7 @@ pub(super) async fn run(run: &mut Run) -> Result<()> {
             );
         }
 
-        previous_build = Some(build(run, case, md5, previous_build).await?);
+        build(run, case, md5).await?;
         let log = run.get(&format!("{BUILD}/_log?nostream=1")).await?;
         save_text(run, &format!("{case}-build.log"), &log)?;
         let spec = effective_spec(&log).context(case)?;
@@ -269,7 +268,7 @@ fn source_revision<'a>(
     Ok((revision, digest))
 }
 
-async fn build(run: &mut Run, case: &str, md5: &str, previous: Option<u64>) -> Result<u64> {
+async fn build(run: &mut Run, case: &str, md5: &str) -> Result<()> {
     timeout(run.build_timeout, async {
         loop {
             run.refresh().await?;
@@ -283,14 +282,6 @@ async fn build(run: &mut Run, case: &str, md5: &str, previous: Option<u64>) -> R
                     && n.attribute("package") == Some(PACKAGE)
                     && n.attribute("srcmd5") == Some(md5)
             }) {
-                let count = job
-                    .attribute("bcnt")
-                    .context("missing build count")?
-                    .parse()?;
-                ensure!(
-                    previous.is_none_or(|old| count > old),
-                    "{case}: build count did not advance"
-                );
                 let code = job.attribute("code").context("missing build outcome")?;
                 if code != "succeeded" {
                     let log = run
@@ -302,7 +293,9 @@ async fn build(run: &mut Run, case: &str, md5: &str, previous: Option<u64>) -> R
                     save_text(run, &format!("{case}-build.log"), &log)?;
                 }
                 ensure!(code == "succeeded", "{case}: job for {md5} ended in {code}");
-                return Ok(count);
+                // A source change starts its own build count. The distinct
+                // source digest above binds this result to the submitted revision.
+                return Ok(());
             }
             sleep(run.poll).await;
         }
