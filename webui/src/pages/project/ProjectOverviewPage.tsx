@@ -111,10 +111,11 @@ export function ProjectOverviewPage() {
     delete: canDelete,
   } = data.permissions;
   const signedIn = Boolean(session?.user);
+  const canCreatePackage = !layer && create_package;
+  const canRebuild = !layer && rebuild;
   const showActions =
     signedIn &&
-    !layer &&
-    (create_package || create_subproject || rebuild || canDelete);
+    (canCreatePackage || create_subproject || canRebuild || canDelete);
   const root = useRef<HTMLDivElement>(null);
   useCreationReturnFocus(root, "overview");
   return (
@@ -149,7 +150,7 @@ export function ProjectOverviewPage() {
       <ScmsyncStatus key={project} project={project} />
       {showActions && (
         <div className="core-toolbar">
-          {create_package && (
+          {canCreatePackage && (
             <Link
               className={buttonVariants()}
               data-slot="button"
@@ -176,7 +177,7 @@ export function ProjectOverviewPage() {
           <RebuildButton
             key={`rebuild/${project}`}
             project={project}
-            canRebuild={rebuild ?? false}
+            canRebuild={canRebuild ?? false}
           />
           <DeleteResourceDialog
             key={`delete/${project}`}

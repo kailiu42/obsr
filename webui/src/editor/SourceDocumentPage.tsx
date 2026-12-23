@@ -262,7 +262,7 @@ export function ProjectMetaPage() {
       <SourceDocumentPage
         project={project}
         kind="meta"
-        canEdit={data.permissions.edit_meta && !isLayerProject(role?.role)}
+        canEdit={data.permissions.edit_meta}
       />
       <YoctoSettings project={project} canEdit={data.permissions.edit_meta} />
       <ScmsyncSettings project={project} layer={isLayerProject(role?.role)} />
@@ -275,14 +275,13 @@ export function PackageMetaPage() {
     from: "/projects/$project/packages/$package/meta",
   });
   const { data } = useSuspenseQuery(packageOptions(project, pkg));
-  const { data: role } = useQuery(yoctoRoleOptions(project));
   return (
     <SourceDocumentPage
       key={`${project}/${pkg}`}
       project={project}
       pkg={pkg}
       kind="meta"
-      canEdit={data.permissions.edit_meta && !isLayerProject(role?.role)}
+      canEdit={data.permissions.edit_meta}
     />
   );
 }

@@ -54,6 +54,10 @@ export function YoctoSettings({
       await client.cancelQueries({ queryKey: options.queryKey, exact: true });
       setConfirming(false);
       client.setQueryData(options.queryKey, saved);
+      await client.invalidateQueries({
+        queryKey: keys.document(project, undefined, "meta"),
+        exact: true,
+      });
       void client.invalidateQueries({ queryKey: keys.project(project) });
       void client.invalidateQueries({
         queryKey: projectScmsyncOptions(project).queryKey,
