@@ -14,10 +14,14 @@ mod build_job_transitions;
 mod build_score_refresh;
 #[path = "common/paused_runtime.rs"]
 mod paused_runtime;
+#[path = "common/pricing_inputs.rs"]
+mod pricing_inputs;
 #[path = "common/resource_telemetry.rs"]
 mod resource_telemetry;
 #[path = "common/transitions.rs"]
 mod transitions;
+#[path = "common/wait_reasons.rs"]
+mod wait_reasons;
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -2007,6 +2011,8 @@ impl Fixture {
         meta_md5: &'data Md5,
     ) -> NewBuildJob<'data> {
         NewBuildJob {
+            recipe_type: None,
+            recipe_max_jobs: None,
             target: &self.target,
             package_name: package,
             job_name: package.as_str(),

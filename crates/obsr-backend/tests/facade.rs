@@ -638,6 +638,8 @@ impl Fixture {
                     &mut tx,
                     &epoch,
                     NewBuildJob {
+                        recipe_type: None,
+                        recipe_max_jobs: None,
                         target: &self.target,
                         package_name: package,
                         job_name: package.as_str(),

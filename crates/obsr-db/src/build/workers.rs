@@ -1,8 +1,8 @@
 //! Persistent worker registration and administrative state, independent of sessions.
 
-use std::future::Future;
+use std::{collections::BTreeSet, future::Future};
 
-use obsr_model::types::Arch;
+use obsr_model::types::{Arch, ExecutionClass, ResourceVector};
 use serde::{Deserialize, Serialize};
 use sqlx::types::Json;
 use sqlx::{PgConnection, PgTransaction};
@@ -64,6 +64,40 @@ pub struct WorkerHello {
     pub protocol_revision: u32,
     /// Number of advertised build slots.
     pub slots: u32,
+    /// Explicit total worker capacity, if reported.
+    pub capacity: Option<ResourceVector>,
+    /// Advertised execution technology, if recognized.
+    pub execution_class: Option<ExecutionClass>,
+    /// Advertised capability names.
+    pub capabilities: BTreeSet<String>,
+}
+
+impl WorkerHello {
+    /// Returns complete advertised capacity.
+    ///
+    /// Legacy hardware is used only when explicit capacity is absent.
+    #[must_use]
+    pub fn effective_capacity(&self) -> Option<ResourceVector> {
+        let capacity = match self.capacity {
+            Some(capacity) => capacity,
+            None => {
+                let hardware = self.hardware.as_ref()?;
+                // KVM reports guest RAM/disk per slot; podman reports host-wide capacity.
+                let scale = match self.sandbox.as_str() {
+                    "kvm" => u64::from(self.slots),
+                    "podman" => 1,
+                    _ => return None,
+                };
+                ResourceVector {
+                    cpu_millis: u64::from(hardware.processors) * 1_000,
+                    memory_bytes: hardware.memory.saturating_mul(scale),
+                    disk_bytes: hardware.disk.saturating_mul(scale),
+                }
+            }
+        };
+        (capacity.cpu_millis != 0 && capacity.memory_bytes != 0 && capacity.disk_bytes != 0)
+            .then_some(capacity)
+    }
 }
 
 /// Stored registration for a worker, not evidence that it is online.
@@ -263,6 +297,9 @@ struct WorkerRow {
     worker_version: String,
     protocol_revision: i64,
     slots: i64,
+    capacity: Option<Json<ResourceVector>>,
+    execution_class: Option<String>,
+    capabilities: Vec<String>,
     disabled_at: Option<OffsetDateTime>,
     disabled_reason: Option<String>,
     first_seen_at: OffsetDateTime,
@@ -295,6 +332,9 @@ impl TryFrom<WorkerRow> for Worker {
                 protocol_revision: u32::try_from(row.protocol_revision)
                     .map_err(|_| BuildError::InvalidInput)?,
                 slots: u32::try_from(row.slots).map_err(|_| BuildError::InvalidInput)?,
+                capacity: row.capacity.map(|capacity| capacity.0),
+                execution_class: row.execution_class.and_then(|class| class.parse().ok()),
+                capabilities: row.capabilities.into_iter().collect(),
             },
             auth_subject: row.auth_subject,
             disabled_at: row.disabled_at,
@@ -323,6 +363,10 @@ impl WorkerRepository for PgWorkers {
         .any(|value| value.contains('\0'))
             || hello.host_labels.iter().any(|label| label.contains('\0'))
             || hello
+                .capabilities
+                .iter()
+                .any(|capability| capability.contains('\0'))
+            || hello
                 .hardware
                 .as_ref()
                 .is_some_and(|hardware| hardware.cpu_flags.iter().any(|flag| flag.contains('\0')))
@@ -334,25 +378,31 @@ impl WorkerRepository for PgWorkers {
             return Err(BuildError::InvalidInput);
         }
         let build_arches: Vec<_> = hello.build_arches.iter().map(Arch::as_str).collect();
+        let capabilities: Vec<_> = hello.capabilities.iter().map(String::as_str).collect();
         let changed = sqlx::query!(
             "INSERT INTO workers
                  (worker_id, auth_subject, pool, host_arch, build_arches, hardware, sandbox,
-                  host_labels, linux, worker_version, protocol_revision, slots)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                  host_labels, linux, worker_version, protocol_revision, slots, capacity,
+                  execution_class, capabilities)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
              ON CONFLICT (worker_id) DO UPDATE
              SET pool = EXCLUDED.pool, host_arch = EXCLUDED.host_arch,
                  build_arches = EXCLUDED.build_arches, hardware = EXCLUDED.hardware,
                  sandbox = EXCLUDED.sandbox, host_labels = EXCLUDED.host_labels,
                  linux = EXCLUDED.linux, worker_version = EXCLUDED.worker_version,
                  protocol_revision = EXCLUDED.protocol_revision, slots = EXCLUDED.slots,
+                 capacity = EXCLUDED.capacity, execution_class = EXCLUDED.execution_class,
+                 capabilities = EXCLUDED.capabilities,
                  registered_at = clock_timestamp()
              WHERE workers.auth_subject = EXCLUDED.auth_subject AND
                    (workers.pool, workers.host_arch, workers.build_arches, workers.hardware,
                     workers.sandbox, workers.host_labels, workers.linux, workers.worker_version,
-                    workers.protocol_revision, workers.slots) IS DISTINCT FROM
+                    workers.protocol_revision, workers.slots, workers.capacity,
+                    workers.execution_class, workers.capabilities) IS DISTINCT FROM
                    (EXCLUDED.pool, EXCLUDED.host_arch, EXCLUDED.build_arches, EXCLUDED.hardware,
                     EXCLUDED.sandbox, EXCLUDED.host_labels, EXCLUDED.linux, EXCLUDED.worker_version,
-                    EXCLUDED.protocol_revision, EXCLUDED.slots)",
+                    EXCLUDED.protocol_revision, EXCLUDED.slots, EXCLUDED.capacity,
+                    EXCLUDED.execution_class, EXCLUDED.capabilities)",
             hello.worker_id,
             subject,
             hello.pool,
@@ -365,6 +415,9 @@ impl WorkerRepository for PgWorkers {
             hello.worker_version,
             i64::from(hello.protocol_revision),
             i64::from(hello.slots),
+            hello.capacity.map(Json) as _,
+            hello.execution_class.map(ExecutionClass::as_str),
+            &capabilities as _,
         )
         .execute(&mut **tx)
         .await
@@ -403,7 +456,8 @@ impl WorkerRepository for PgWorkers {
             r#"SELECT worker_id, auth_subject, pool, host_arch, build_arches,
                       hardware AS "hardware: Json<WorkerHardware>", sandbox, host_labels,
                       linux AS "linux: Json<WorkerLinux>", worker_version, protocol_revision,
-                      slots, disabled_at, disabled_reason, first_seen_at, registered_at
+                      slots, capacity AS "capacity: Json<ResourceVector>", execution_class,
+                      capabilities, disabled_at, disabled_reason, first_seen_at, registered_at
                FROM workers WHERE worker_id = $1"#,
             worker_id,
         )
@@ -419,7 +473,8 @@ impl WorkerRepository for PgWorkers {
             r#"SELECT worker_id, auth_subject, pool, host_arch, build_arches,
                       hardware AS "hardware: Json<WorkerHardware>", sandbox, host_labels,
                       linux AS "linux: Json<WorkerLinux>", worker_version, protocol_revision,
-                      slots, disabled_at, disabled_reason, first_seen_at, registered_at
+                      slots, capacity AS "capacity: Json<ResourceVector>", execution_class,
+                      capabilities, disabled_at, disabled_reason, first_seen_at, registered_at
                FROM workers ORDER BY worker_id"#,
         )
         .fetch_all(conn)
@@ -455,5 +510,130 @@ impl WorkerRepository for PgWorkers {
         .execute(&mut **tx)
         .await?;
         Ok(changed.rows_affected() != 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EXPLICIT: ResourceVector = ResourceVector {
+        cpu_millis: 250,
+        memory_bytes: 512,
+        disk_bytes: 2_048,
+    };
+
+    fn hello(sandbox: &str, hardware: Option<WorkerHardware>) -> WorkerHello {
+        WorkerHello {
+            worker_id: "worker".into(),
+            pool: "pool".into(),
+            host_arch: "x86_64".parse().unwrap(),
+            build_arches: vec![],
+            hardware,
+            sandbox: sandbox.into(),
+            host_labels: vec![],
+            linux: None,
+            worker_version: String::new(),
+            protocol_revision: 1,
+            slots: 3,
+            capacity: None,
+            execution_class: None,
+            capabilities: BTreeSet::new(),
+        }
+    }
+
+    fn hardware() -> WorkerHardware {
+        WorkerHardware {
+            processors: 8,
+            memory: 2_048,
+            disk: 1_024,
+            ..WorkerHardware::default()
+        }
+    }
+
+    #[test]
+    fn capacity_prefers_explicit_capacity_over_legacy_hardware() {
+        let mut worker = hello("kvm", Some(hardware()));
+        worker.capacity = Some(EXPLICIT);
+        assert_eq!(worker.effective_capacity(), Some(EXPLICIT));
+
+        let mut worker = hello("other", None);
+        worker.capacity = Some(EXPLICIT);
+        assert_eq!(worker.effective_capacity(), Some(EXPLICIT));
+    }
+
+    #[test]
+    fn incomplete_explicit_capacity_does_not_fall_back() {
+        let mut worker = hello("kvm", Some(hardware()));
+        for capacity in [
+            ResourceVector {
+                cpu_millis: 0,
+                ..EXPLICIT
+            },
+            ResourceVector {
+                memory_bytes: 0,
+                ..EXPLICIT
+            },
+            ResourceVector {
+                disk_bytes: 0,
+                ..EXPLICIT
+            },
+        ] {
+            worker.capacity = Some(capacity);
+            assert_eq!(worker.effective_capacity(), None, "{capacity:?}");
+        }
+    }
+
+    #[test]
+    fn legacy_capacity_scales_guest_resources_but_not_host_resources() {
+        let hardware = WorkerHardware {
+            memory: u64::MAX,
+            ..hardware()
+        };
+        let guest = hello("kvm", Some(hardware.clone())).effective_capacity();
+        let host = hello("podman", Some(hardware)).effective_capacity();
+        assert_eq!(
+            guest,
+            Some(ResourceVector {
+                cpu_millis: 8_000,
+                memory_bytes: u64::MAX,
+                disk_bytes: 3_072,
+            })
+        );
+        assert_eq!(
+            host,
+            Some(ResourceVector {
+                cpu_millis: 8_000,
+                memory_bytes: u64::MAX,
+                disk_bytes: 1_024,
+            })
+        );
+    }
+
+    #[test]
+    fn legacy_capacity_needs_all_dimensions_and_a_supported_sandbox() {
+        let complete = hardware();
+        assert!(hello("podman", None).effective_capacity().is_none());
+        assert!(
+            hello("other", Some(complete.clone()))
+                .effective_capacity()
+                .is_none()
+        );
+        for hardware in [
+            WorkerHardware {
+                processors: 0,
+                ..complete.clone()
+            },
+            WorkerHardware {
+                memory: 0,
+                ..complete.clone()
+            },
+            WorkerHardware {
+                disk: 0,
+                ..complete
+            },
+        ] {
+            assert!(hello("kvm", Some(hardware)).effective_capacity().is_none());
+        }
     }
 }

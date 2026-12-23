@@ -1083,6 +1083,8 @@ impl Lead {
                 &mut tx,
                 &self.epoch,
                 NewBuildJob {
+                    recipe_type: None,
+                    recipe_max_jobs: None,
                     target: &fixture.target,
                     package_name: package,
                     job_name: &format!("{package}-{bcnt}"),

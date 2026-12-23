@@ -350,3 +350,31 @@ pub(super) async fn scheduled_counts(
     })
     .collect()
 }
+
+/// Site-wide dispatch-eligible queue depth and longest known critical path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct QueueStats {
+    /// Number of scheduled jobs with attempts remaining.
+    pub scheduled_jobs: u64,
+    /// Maximum estimated critical-path duration, in seconds, if any job has an estimate.
+    pub max_tail_seconds: Option<u64>,
+}
+
+pub(super) async fn queue_stats(connection: &mut PgConnection) -> Result<QueueStats, BuildError> {
+    let row = sqlx::query!(
+        r#"SELECT count(*) AS "scheduled_jobs!", max(tail_seconds) AS "max_tail_seconds?"
+           FROM build_jobs
+           WHERE state = 'scheduled' AND attempt < max_attempts"#,
+    )
+    .fetch_one(connection)
+    .await?;
+    Ok(QueueStats {
+        scheduled_jobs: u64::try_from(row.scheduled_jobs).map_err(|_| BuildError::InvalidInput)?,
+        max_tail_seconds: row
+            .max_tail_seconds
+            .map(u64::try_from)
+            .transpose()
+            .map_err(|_| BuildError::InvalidInput)?,
+    })
+}

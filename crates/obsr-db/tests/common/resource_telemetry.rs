@@ -153,6 +153,9 @@ async fn observations_commit_with_result_once_and_preserve_unknowns() {
 async fn register_in_pool(fixture: &Fixture, pool: &str) {
     let arch = &fixture.target.arch;
     let hello = WorkerHello {
+        capacity: None,
+        execution_class: None,
+        capabilities: Default::default(),
         worker_id: "worker".into(),
         pool: pool.into(),
         host_arch: arch.clone(),

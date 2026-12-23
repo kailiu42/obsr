@@ -743,6 +743,8 @@ async fn create_job(fixture: &Fixture, tx: &mut PgTransaction<'_>, package: &str
             tx,
             &fixture.epoch,
             NewBuildJob {
+                recipe_type: None,
+                recipe_max_jobs: None,
                 target: &fixture.target,
                 package_name: &package.parse().expect("valid package"),
                 job_name: &format!("{package}-job"),

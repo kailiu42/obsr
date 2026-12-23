@@ -1,6 +1,6 @@
 #![cfg(feature = "testing")]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use obsr_db::build::reservations::{self, ReservationRequest};
@@ -776,6 +776,84 @@ async fn profile_fold_is_fenced_atomic_and_keeps_latest_distinct_attempts() {
 }
 
 const REFIT_VERSION: i32 = 2;
+
+#[tokio::test]
+async fn recipe_medians_use_latest_sample_and_filter_coefficients_independently() {
+    let fixture = Fixture::start().await;
+    sqlx::query(
+        "WITH sample(data) AS (
+             SELECT jsonb_build_object('job_id', 1, 'attempt', 1, 'finished_at_micros', 0,
+                                       'recipe_type', 'previous', 'execution_class', 'kvm',
+                                       'outcome', 'succeeded')
+         ), cases(name, recipe, version, serial, parallel, base, per_job, disk, overrides, history) AS (
+             VALUES ('one', 'spec', 2, 10::float8, 5::float8, NULL::float8, NULL::float8,
+                     0::float8, '{}'::jsonb, NULL::jsonb),
+                    ('two', 'spec', 2, 30, 9, -1, '-Infinity', 8, '{}', NULL),
+                    ('three', 'spec', 2, 'NaN', 15, 6, -1, 16, '{}', NULL),
+                    ('four', 'spec', 2, NULL, 'Infinity', 'NaN', 'NaN', 24, '{}', NULL),
+                    ('future', 'future_recipe', 2, 40, NULL, NULL, 2, NULL, '{}', NULL),
+                    ('old-version', 'spec', 1, 1000, 1000, 1000, 1000, 1000, '{}', NULL),
+                    ('unknown', 'unknown', 2, 1000, 1000, 1000, 1000, 1000, '{}', NULL),
+                    ('empty', '', 2, 1000, 1000, 1000, 1000, 1000, '{}', NULL),
+                    ('null-recipe', NULL, 2, 1000, 1000, 1000, 1000, 1000, '{}', NULL),
+                    ('no-samples', 'spec', 2, 1000, 1000, 1000, 1000, 1000, '{}', '[]'),
+                    ('not-array', 'spec', 2, 1000, 1000, 1000, 1000, 1000, '{}',
+                     '{\"recipe_type\":\"spec\"}'),
+                    ('null-sample', 'spec', 2, 1000, 1000, 1000, 1000, 1000, '{}', '[null]'),
+                    ('bad-sample', 'spec', 2, 1000, 1000, 1000, 1000, 1000,
+                     '{\"job_id\":\"invalid\"}', NULL)
+         )
+         INSERT INTO package_resource_profiles (
+             repository_id, arch, package_name, model_version, samples, serial_ms, parallel_ms,
+             mem_base, mem_per_job, disk_bound, mem_floor, race_cap, confidence
+         )
+         SELECT $1, $2, name, version,
+                COALESCE(history, jsonb_build_array(data, data || jsonb_build_object(
+                    'recipe_type', recipe, 'job_id', 2, 'finished_at_micros', 1
+                ) || overrides)),
+                serial, parallel, base, per_job, disk, 100, 4, 0.5
+         FROM cases CROSS JOIN sample",
+    )
+    .bind(fixture.target.repository_id)
+    .bind(fixture.target.arch.as_str())
+    .execute(fixture.pool())
+    .await
+    .expect("seed profile coefficients and sample histories");
+
+    let mut conn = fixture.pool().acquire().await.expect("acquire connection");
+    let medians = profiles::recipe_medians(&mut conn, REFIT_VERSION)
+        .await
+        .expect("load recipe medians");
+    let spec = ResourceProfile {
+        model_version: REFIT_VERSION,
+        samples: Vec::new(),
+        serial_ms: Some(20.0),
+        parallel_ms: Some(9.0),
+        mem_base: Some(6.0),
+        mem_per_job: None,
+        disk_bound: Some(12.0),
+        mem_floor: None,
+        race_cap: None,
+        confidence: None,
+    };
+    let future = ResourceProfile {
+        serial_ms: Some(40.0),
+        parallel_ms: None,
+        mem_base: None,
+        mem_per_job: Some(2.0),
+        disk_bound: None,
+        ..spec.clone()
+    };
+    assert_eq!(
+        medians,
+        BTreeMap::from([
+            ("future_recipe".to_owned(), future),
+            ("spec".to_owned(), spec)
+        ])
+    );
+    drop(conn);
+    fixture.test.close().await;
+}
 
 fn refit(samples: &[ProfileSample]) -> ResourceProfile {
     ResourceProfile {

@@ -272,6 +272,8 @@ impl Fixture {
                     epoch: self.leader.epoch(),
                 },
                 NewBuildJob {
+                    recipe_type: None,
+                    recipe_max_jobs: None,
                     target: &target,
                     package_name: &producer,
                     job_name: BUILD_FLAVOR,

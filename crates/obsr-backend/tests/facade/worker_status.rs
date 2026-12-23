@@ -70,6 +70,9 @@ async fn component_status_fences_previous_sessions_and_degrades_without_valkey()
     )?;
     let backend = backend(&db, redis.clone())?;
     let mut hello = WorkerHello {
+        capacity: None,
+        execution_class: None,
+        capabilities: Default::default(),
         worker_id: "first".into(),
         pool: "default".into(),
         host_arch: "x86_64".parse()?,
@@ -195,6 +198,9 @@ async fn worker_status_counts_building_and_idle_entries_and_keeps_jobs_without_a
             .register(
                 &mut tx,
                 &WorkerHello {
+                    capacity: None,
+                    execution_class: None,
+                    capabilities: Default::default(),
                     worker_id: worker_id.to_owned(),
                     pool: "default".to_owned(),
                     host_arch: fixture.prpa.arch().clone(),

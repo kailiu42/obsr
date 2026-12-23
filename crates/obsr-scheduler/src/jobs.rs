@@ -95,6 +95,8 @@ impl Writer<'_> {
                 tx,
                 self.epoch,
                 NewBuildJob {
+                    recipe_type: None,
+                    recipe_max_jobs: None,
                     target: self.target,
                     package_name: name,
                     job_name: &job,

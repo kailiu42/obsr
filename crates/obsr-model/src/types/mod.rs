@@ -23,9 +23,9 @@ pub use producer::Producer;
 pub use prpa::{Prp, Prpa};
 pub use resources::{
     EffectivePolicy, ExecutionClass, FailureClass, GrantRecord, InvalidExecutionClass,
-    InvalidFailureClass, InvalidIsolationPolicy, IsolationPolicy, ProfileSample, ResourceGrant,
-    ResourcePolicy, ResourceProfile, ResourceTelemetry, ResourceVector, SizingDecision, SizingMode,
-    TelemetryLogFeatures, TelemetryMetadata,
+    InvalidFailureClass, InvalidIsolationPolicy, InvalidWaitReason, IsolationPolicy, ProfileSample,
+    ResourceGrant, ResourcePolicy, ResourceProfile, ResourceTelemetry, ResourceVector,
+    SizingDecision, SizingMode, TelemetryLogFeatures, TelemetryMetadata, WaitReason,
 };
 pub use rev::{
     Attempt, InvalidId, JobId, LeaseId, LinkRev, PublicationGeneration, RepositoryId, Rev, RevSpec,

@@ -1992,6 +1992,8 @@ async fn signing_repository_obeys_the_transition_matrix() {
                 &mut tx,
                 &epoch,
                 NewBuildJob {
+                    recipe_type: None,
+                    recipe_max_jobs: None,
                     target: &target,
                     package_name: &name.parse().expect("valid package name"),
                     job_name: name,

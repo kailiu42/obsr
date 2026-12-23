@@ -427,6 +427,9 @@ async fn register_worker(
         .parse::<obsr_model::types::Arch>()
         .expect("fixture arch");
     let hello = WorkerHello {
+        capacity: None,
+        execution_class: None,
+        capabilities: Default::default(),
         worker_id: worker.to_owned(),
         pool: "private-worker-pool".to_owned(),
         host_labels: vec!["private-worker-label".to_owned()],

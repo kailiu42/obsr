@@ -76,7 +76,7 @@ fn dispatcher_schema_allows_empty_but_not_invalid_secure_sandboxes() {
 }
 
 #[test]
-fn dispatcher_schema_checks_pool_modes_and_enforcement_dimensions() {
+fn dispatcher_schema_checks_sizing_settings() {
     let validator = jsonschema::validator_for(&schema(Component::Dispatcher))
         .expect("compile dispatcher schema");
     let options = serde_saphyr::options! { strict_booleans: true };
@@ -84,12 +84,17 @@ fn dispatcher_schema_checks_pool_modes_and_enforcement_dimensions() {
         serde_saphyr::from_str_with_options(include_str!("../samples/dispatcher.yaml"), options)
             .expect("parse dispatcher sample");
     assert!(validator.is_valid(&sample));
-    sample["dispatcher"]["sizing"] =
-        json!({"pools": {"canary": {"mode": "enforce", "enforce": ["memory", "disk", "jobs"]}}});
+    sample["dispatcher"]["sizing"] = json!({
+        "params": {"Nested": [1.5, "7", false, null, {"extra": true}]},
+        "pools": {"canary": {"mode": "enforce", "enforce": ["memory", "disk", "jobs"]}},
+    });
     assert!(validator.is_valid(&sample));
     for invalid in [
         json!({"telemetry_retention_days": 0}),
         json!({"telemetry_retention_days": 2147483648_u64}),
+        json!({"params": null}),
+        json!({"params": [1, 2]}),
+        json!({"params": "text"}),
         json!({"pools": {"canary": {"mode": "enforcing"}}}),
         json!({"pools": {"canary": {"mode": "enforce", "enforce": ["cpu"]}}}),
         json!({"pools": {"canary": {"mode": "enforce", "enforce": ["memory", "memory"]}}}),

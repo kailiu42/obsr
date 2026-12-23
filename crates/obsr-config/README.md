@@ -147,6 +147,14 @@ older versions reject unknown fields.
 
 `dispatcher.sizing.telemetry_retention_days` defaults to `90` and must be a
 positive integer no larger than `2147483647`.
+`dispatcher.sizing.params` is a mapping that defaults to `{}`. The config
+loader accepts the mapping as-is; the later dispatcher sizing integration
+will decode and validate individual parameters. Until then, these parameters
+do not affect dispatch. Upgrade the dispatcher binary before adding `params`:
+older versions reject this unknown field. To override it, set
+`OBSR__DISPATCHER__SIZING__PARAMS` to a YAML flow mapping. This replaces the
+entire YAML mapping instead of merging it; use `'{}'` to clear it.
+
 `dispatcher.sizing.pools` maps exact worker pool names to their rollout
 settings; an unlisted pool uses `off`. In `off`, workers use static grants
 and telemetry can still be collected. In `shadow`, recommendations are

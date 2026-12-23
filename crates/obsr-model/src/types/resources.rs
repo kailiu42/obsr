@@ -71,6 +71,56 @@ impl FromStr for ExecutionClass {
     }
 }
 
+/// Why no worker matches a scheduled job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitReason {
+    /// No worker is available for the job's architecture.
+    NoWorker,
+    /// No worker meets the minimum isolation policy.
+    Isolation,
+    /// No worker is in the required pool.
+    WorkerPool,
+    /// No worker provides the required capabilities.
+    Capabilities,
+    /// Each requirement is met separately, but no single worker meets them all.
+    Combined,
+}
+
+impl WaitReason {
+    /// Returns the exact spelling used on the wire.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NoWorker => "no_worker",
+            Self::Isolation => "isolation",
+            Self::WorkerPool => "worker_pool",
+            Self::Capabilities => "capabilities",
+            Self::Combined => "combined",
+        }
+    }
+}
+
+/// The supplied wait reason is not a supported wire value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error("invalid build wait reason")]
+pub struct InvalidWaitReason;
+
+impl FromStr for WaitReason {
+    type Err = InvalidWaitReason;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "no_worker" => Ok(Self::NoWorker),
+            "isolation" => Ok(Self::Isolation),
+            "worker_pool" => Ok(Self::WorkerPool),
+            "capabilities" => Ok(Self::Capabilities),
+            "combined" => Ok(Self::Combined),
+            _ => Err(InvalidWaitReason),
+        }
+    }
+}
+
 /// Minimum isolation, ordered from least to most restrictive.
 #[derive(
     Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
@@ -520,6 +570,24 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+
+    #[test]
+    fn wait_reason_wire_roundtrip() {
+        for (reason, value) in [
+            (WaitReason::NoWorker, "no_worker"),
+            (WaitReason::Isolation, "isolation"),
+            (WaitReason::WorkerPool, "worker_pool"),
+            (WaitReason::Capabilities, "capabilities"),
+            (WaitReason::Combined, "combined"),
+        ] {
+            assert_eq!(reason.as_str(), value);
+            assert_eq!(value.parse::<WaitReason>(), Ok(reason));
+            let json = serde_json::to_string(&reason).unwrap();
+            assert_eq!(json, format!("\"{value}\""));
+            assert_eq!(serde_json::from_str::<WaitReason>(&json).unwrap(), reason);
+        }
+        assert_eq!("unknown".parse::<WaitReason>(), Err(InvalidWaitReason));
+    }
 
     #[test]
     fn explicit_any_is_not_overridden_by_an_unspecified_level() {

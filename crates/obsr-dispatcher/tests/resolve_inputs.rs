@@ -586,6 +586,8 @@ async fn enqueue(
             &mut tx,
             &jobs.epoch,
             NewBuildJob {
+                recipe_type: None,
+                recipe_max_jobs: None,
                 target: &jobs.target,
                 package_name: &"demo:feature".parse()?,
                 job_name: "input-resolution",
