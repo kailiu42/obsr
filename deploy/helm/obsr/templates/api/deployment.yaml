@@ -5,6 +5,21 @@
 {{- $hasSigner := hasKey $config "signer" -}}
 {{- $hasBuildinfo := hasKey $config "buildinfo" -}}
 {{- $api := .Values.api -}}
+{{- $env := $api.extraEnv -}}
+{{- if .Values.componentStatus.enabled -}}
+  {{- $hasTargets := false -}}
+  {{- range $env -}}
+    {{- if eq .name "OBSR_COMPONENT_TARGETS" -}}
+      {{- $hasTargets = true -}}
+      {{- break -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if not $hasTargets -}}
+    {{- with include "obsr.componentStatus.targets" . -}}
+      {{- $env = append ($env | default list) (dict "name" "OBSR_COMPONENT_TARGETS" "value" .) -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -46,7 +61,7 @@ spec:
           {{- if $hasBuildinfo }}
           {{- include "obsr.api.buildinfoTokenMount" $context | nindent 12 }}
           {{- end }}
-          {{- with $api.extraEnv }}
+          {{- with $env }}
           env:
             {{- toYaml . | nindent 12 }}
           {{- end }}

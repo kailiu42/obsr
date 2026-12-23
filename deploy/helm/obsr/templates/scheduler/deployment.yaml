@@ -1,5 +1,6 @@
 {{- $scheduler := .Values.scheduler -}}
 {{- if $scheduler.enabled -}}
+{{- $status := include "obsr.componentStatus.enabled" . -}}
 {{- range $arch := $scheduler.arches -}}
 {{- $suffix := include "obsr.scheduler.nameSuffix" $arch -}}
 {{- $context := dict "root" $ "component" "scheduler" "arch" $arch "nameSuffix" $suffix "imageName" "backend" "dependencies" (list "database" "redis") -}}
@@ -51,13 +52,13 @@ spec:
             {{- with $scheduler.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
-            {{- if $.Values.networkPolicy.enabled }}
+            {{- if $status }}
             {{- include "obsr.componentStatus.env" $context | nindent 12 }}
             {{- end }}
           {{- include "obsr.containerSecurity" $context | nindent 10 }}
           ports:
             {{- include "obsr.adminContainerPort" $context | nindent 12 }}
-            {{- if $.Values.networkPolicy.enabled }}
+            {{- if $status }}
             {{- include "obsr.componentStatus.containerPort" $context | nindent 12 }}
             {{- end }}
             {{- if $scheduler.buildinfo.enabled }}

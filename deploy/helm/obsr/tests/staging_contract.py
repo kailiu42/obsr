@@ -60,6 +60,17 @@ WORKLOADS = {
     ("StatefulSet", "srcstore", "main"),
     ("StatefulSet", "repostore", "main"),
 }
+STATUS_TARGETS = {
+    "srcstore-1": ("srcstore", ("StatefulSet", "srcstore", "main")),
+    "repostore-1": ("repostore", ("StatefulSet", "repostore", "main")),
+    "publisher-1": ("publisher", ("StatefulSet", "repostore", "main")),
+    "scheduler-1": ("scheduler", ("Deployment", "scheduler", "x86_64")),
+    "scheduler-2": ("scheduler", ("Deployment", "scheduler", "aarch64")),
+    "dispatcher-1": ("dispatcher", ("Deployment", "dispatcher", None)),
+    "signer-1": ("signer", ("Deployment", "signer", None)),
+}
+STATUS_TARGET_ENV = "OBSR_COMPONENT_TARGETS"
+STATUS_BIND_ENV = "OBSR_COMPONENT_STATUS_BIND"
 # PostgreSQL sessions each process opens outside its main pool, by config file.
 # Update these with the code that opens LISTEN, leader or advisory lock sessions.
 DIRECT_CONNECTIONS = {
@@ -369,6 +380,64 @@ def check_routes(documents, services, workloads):
                                                      item.get("appProtocol") == "kubernetes.io/h2c")
                             for item in service["ports"]), f"{route}: Service lacks required backend port/protocol")
     require(seen == ROUTES.keys(), f"missing routes: {ROUTES.keys() - seen}")
+
+
+def check_component_status(documents, services, workloads):
+    api = workloads["Deployment", "api", None]
+    containers = [container for container in api["spec"]["containers"] if container["name"] == "api"]
+    require(len(containers) == 1, "API: expected one api container")
+    bindings = [item for item in containers[0].get("env", []) if item["name"] == STATUS_TARGET_ENV]
+    require(len(bindings) == 1 and isinstance(bindings[0].get("value"), str) and
+            "valueFrom" not in bindings[0], f"API: expected one literal {STATUS_TARGET_ENV}")
+    try:
+        targets = json.loads(bindings[0]["value"])
+    except ValueError as exc:
+        raise ContractError(f"API: {STATUS_TARGET_ENV} must contain valid JSON") from exc
+    require(isinstance(targets, list) and len(targets) == len(STATUS_TARGETS),
+            f"API: expected {len(STATUS_TARGETS)} component status targets")
+
+    status_services = {key: doc for key, doc in services.items() if key.startswith(f"{RELEASE}-status-")}
+    pods = [(doc, template) for doc in documents if (template := pod_template(doc)) is not None]
+    seen = set()
+    for target in targets:
+        require(isinstance(target, dict) and target.keys() == {"id", "role", "origin"} and
+                isinstance(target["id"], str), "API: expected component status target with id, role and origin")
+        target_id = target["id"]
+        require(target_id in STATUS_TARGETS and target_id not in seen,
+                f"API: unexpected or duplicate component status target {target_id}")
+        seen.add(target_id)
+        role, workload = STATUS_TARGETS[target_id]
+        require(target["role"] == role, f"{target_id}: expected role {role}")
+        port, port_name = (9491, "pub-status") if role == "publisher" else (9490, "status")
+        origin = target["origin"]
+        match = isinstance(origin, str) and re.fullmatch(
+            rf"http://({RELEASE}-status-[a-z0-9-]+)\.{NAMESPACE}\.svc:{port}", origin
+        )
+        require(match, f"{target_id}: expected a Staging status Service origin on port {port}")
+        service_name = match[1]
+        service = status_services.pop(service_name, None)
+        require(service is not None, f"{target_id}: missing or reused status Service {service_name}")
+        spec = service["spec"]
+        require(spec.get("clusterIP") != "None", f"{service_name}: expected a non-headless ClusterIP Service")
+        require(spec["ports"] == [{"name": port_name, "port": port, "targetPort": port_name, "protocol": "TCP"}],
+                f"{service_name}: expected TCP port {port} targeting {port_name}")
+        selected = [(doc, template) for doc, template in pods
+                    if service_selects(spec, template["metadata"].get("labels", {}))]
+        template = workloads[workload]
+        require(len(selected) == 1 and selected[0][1] is template and
+                spec["selector"] == selected[0][0]["spec"]["selector"]["matchLabels"],
+                f"{service_name}: selector must match only {workload}")
+        containers = template["spec"]["containers"]
+        named_ports = [(container["name"], item["containerPort"], item.get("protocol", "TCP"))
+                       for container in containers for item in container.get("ports", [])
+                       if item.get("name") == port_name]
+        require(named_ports == [(role, port, "TCP")],
+                f"{service_name}: only {role} must expose TCP port {port} as {port_name}")
+        bindings = [item for container in containers if container["name"] == role
+                    for item in container.get("env", []) if item["name"] == STATUS_BIND_ENV]
+        require(bindings == [{"name": STATUS_BIND_ENV, "value": f"0.0.0.0:{port}"}],
+                f"{service_name}: {role} must bind status on 0.0.0.0:{port} via {STATUS_BIND_ENV}")
+    require(not status_services, f"unexpected status Services: {sorted(status_services)}")
 
 
 def check_realm(realm):
@@ -725,6 +794,7 @@ def check_bundle(chart, databases, keycloak, deployer):
     keycloak_deployment = find_object(keycloak, "Deployment", KEYCLOAK)
     workloads["Deployment", KEYCLOAK, None] = pod_template(keycloak_deployment)
     check_routes(documents, services, workloads)
+    check_component_status(documents, services, workloads)
     for (scope, resource), ceiling in COMPUTE_QUOTA.items():
         used = compute[scope, resource]
         require(used <= ceiling, f"quota exceeded: {scope}.{resource} = {used} > {ceiling}")
@@ -769,6 +839,22 @@ def check_negative_cases(chart, databases, keycloak, deployer):
         and doc["spec"]["rules"][0]["matches"][0]["path"]["value"] == "/ui-api/"
     )]
     expect_rejection((incomplete, databases, keycloak, deployer), "missing routes:")
+
+    status_service = find_object(chart, "Service", f"{RELEASE}-status-srcstore-main")
+    incomplete = [doc for doc in chart if doc is not status_service]
+    expect_rejection((incomplete, databases, keycloak, deployer),
+                     f"missing or reused status Service {name(status_service)}")
+
+    changed = deepcopy(chart)
+    container = next(container for container in pod_template(find_object(changed, "Deployment", name(api)))
+                     ["spec"]["containers"] if container["name"] == "api")
+    binding = next(item for item in container["env"] if item["name"] == STATUS_TARGET_ENV)
+    targets = json.loads(binding["value"])
+    target = next(item for item in targets if item["id"] == "srcstore-1")
+    target["origin"] = f"{target['origin'].rsplit(':', 1)[0]}:9491"
+    binding["value"] = json.dumps(targets)
+    expect_rejection((changed, databases, keycloak, deployer),
+                     "srcstore-1: expected a Staging status Service origin on port 9490")
 
     def database_case(config_map, mutate, expected):
         changed = deepcopy(chart)
@@ -869,7 +955,7 @@ def main():
     parser.add_argument("keycloak")
     parser.add_argument("deployer")
     parser.add_argument("--negative", action="store_true",
-                        help="exercise security, quota, route, and database connection regressions")
+                        help="exercise security, quota, route, component status, and database connection regressions")
     args = parser.parse_args()
     bundle = (load(args.chart), (load(args.postgresql), load(args.valkey)),
               load(args.keycloak), load(args.deployer))

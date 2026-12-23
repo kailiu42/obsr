@@ -106,18 +106,27 @@ not the repostore process itself. A Service for a replicated workload
 selects one replica, including ones that fail application readiness so
 clients can still read `degraded`. It does not report every replica's status.
 
-The chart only provisions these listeners and Services when
-`networkPolicy.enabled` is true. Status ingress permits only API Pods
-with the same release labels in the same namespace; with
+The chart provisions these listeners and `ClusterIP` Services when
+either `networkPolicy.enabled` or `componentStatus.enabled` is true.
+With chart-managed NetworkPolicies, status ingress permits only API
+Pods from the same release and namespace. With
 `networkPolicy.egress.enabled`, the chart also allows API egress to
-the status ports on those components. Restricted clusters still need
-API DNS egress. Keep these unauthenticated Services off public routes
-and keep their ports out of any additional ingress rules. Existing
-traffic, health probes and metrics keep their separate ports. The Web
-UI has only its existing admin listener and is not an API dependency.
+the status ports. Restricted clusters still need API DNS egress.
 
-Set `OBSR_COMPONENT_TARGETS` in `api.extraEnv` to enable live control plane
-status at the same-origin, public `GET /ui-api/v1/components` endpoint:
+When NetworkPolicies are managed externally, `componentStatus.enabled`
+is an explicit opt-in (default `false`). Before enabling it, restrict
+unauthenticated TCP 9490 and publisher TCP 9491 to API Pods in the
+same namespace. Keep the status ports off Gateway and public routes
+and out of other ingress rules. `ClusterIP` alone does not enforce
+this boundary. Existing traffic, probes and metrics use separate
+ports. Service Runner still requires chart-managed NetworkPolicies.
+
+With `componentStatus.enabled: true`, the chart generates
+`OBSR_COMPONENT_TARGETS` from the enabled components, shards and
+scheduler architectures for the public `GET /ui-api/v1/components`
+endpoint. With `networkPolicy.enabled` alone, it does not generate
+targets. Set `OBSR_COMPONENT_TARGETS` in `api.extraEnv` to configure
+targets manually or override the generated list:
 
 ```yaml
 api:
@@ -133,9 +142,10 @@ api:
 Include one entry per rendered status Service. Use your actual Service names
 and ports; use `service-runner` and `service-runner-proxy` for those two roles.
 The public ID must be `<role>-<positive integer>` and unique in the list.
-Origins must not include credentials, paths, or query parameters. Omitting
-the list (or setting it to `[]`) still serves API and Worker status and
-reports `control_plane_unconfigured`. No new public ingress is needed.
+Origins must not include credentials, paths, or query parameters. When
+there are no configured targets (including an explicit `[]` override),
+the endpoint still serves API and Worker status and reports
+`control_plane_unconfigured`. No new public ingress is needed.
 
 For the initial rollout of Worker component status, run the database
 migration first, then replace all dispatcher replicas and let Workers
