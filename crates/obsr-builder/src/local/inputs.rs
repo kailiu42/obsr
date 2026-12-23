@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-use std::{fs::File, io::Write, os::unix::fs::FileExt};
+use std::{collections::HashMap, fs::File, io::Write, os::unix::fs::FileExt};
 
 use anyhow::{Context, Result, ensure};
 use obsr_proto::builder::v1;
@@ -53,8 +53,6 @@ pub struct InstallFlags {
     pub preinstall: bool,
     /// Unpack in KVM during the bootstrap phase.
     pub vminstall: bool,
-    /// Run scriptlets during the early bootstrap transaction.
-    pub runscripts: bool,
     /// Keep as metadata only; do not install.
     pub noinstall: bool,
     /// Install without exposing as a recipe dependency.
@@ -111,6 +109,9 @@ pub struct PublicInputs {
     pub sources: Vec<Source>,
     /// Publicly resolved dependencies in their original order.
     pub dependencies: Vec<Dependency>,
+    /// Early scriptlet selection by dependency name. `None` defaults to
+    /// preinstall; `Some(vec![])` runs no scriptlets in the early transaction.
+    pub runscripts: Option<Vec<String>>,
 }
 
 #[derive(Debug)]
@@ -161,6 +162,28 @@ impl Table {
     }
 }
 
+fn script_selection(
+    dependencies: &[v1::Dependency],
+    names: &[String],
+) -> Result<v1::BootstrapList> {
+    if names.is_empty() {
+        return Ok(v1::BootstrapList::default());
+    }
+    let ids: HashMap<_, _> = dependencies
+        .iter()
+        .filter_map(|dep| Some((dep.nevra.as_ref()?.name.as_str(), dep.object_id)))
+        .collect();
+    let object_ids = names
+        .iter()
+        .map(|name| {
+            ids.get(name.as_str())
+                .copied()
+                .with_context(|| format!("unknown local runscripts dependency {name:?}"))
+        })
+        .collect::<Result<_>>()?;
+    Ok(v1::BootstrapList { object_ids })
+}
+
 fn start(body: &[u8], run_id: &String) -> v1::Start {
     // BuildSpec field 1 is the per-launch ID; the cached body omits it.
     let mut spec = Vec::with_capacity(body.len() + prost::encoding::string::encoded_len(1, run_id));
@@ -181,13 +204,9 @@ impl Inputs {
         let run_id = format!("local-{}", hex::encode(root::nonce()?));
         let mut table = Table::default();
         let mut dependencies = Vec::with_capacity(inputs.dependencies.len());
-        let mut scripts = Vec::new();
         for dependency in inputs.dependencies {
             let object_id = table.push(dependency.object)?;
             let flags = dependency.flags;
-            if flags.runscripts {
-                scripts.push(object_id);
-            }
             dependencies.push(v1::Dependency {
                 object_id,
                 nevra: Some(v1::Nevra {
@@ -210,7 +229,6 @@ impl Inputs {
                 flags: Some(v1::DependencyFlags {
                     preinstall: flags.preinstall.then_some(true),
                     vminstall: flags.vminstall.then_some(true),
-                    runscripts: flags.runscripts.then_some(true),
                     noinstall: flags.noinstall.then_some(true),
                     installonly: flags.installonly.then_some(true),
                     notmeta: flags.notmeta.then_some(true),
@@ -219,6 +237,10 @@ impl Inputs {
                 ..Default::default()
             });
         }
+        let runscripts = inputs
+            .runscripts
+            .map(|names| script_selection(&dependencies, &names))
+            .transpose()?;
         let config = inputs.config.map(|config| table.push(config)).transpose()?;
         let install_objects = table.inputs.len();
         let trusted = &profile.trusted;
@@ -245,9 +267,7 @@ impl Inputs {
                     profile_id: trusted.bootstrap_id.clone(),
                     sha256: trusted.bootstrap_sha256.to_vec(),
                 }),
-                runscripts: (!scripts.is_empty()).then_some(v1::BootstrapList {
-                    object_ids: scripts,
-                }),
+                runscripts,
                 ..Default::default()
             }),
             source_origin: Some(v1::InputOrigin {

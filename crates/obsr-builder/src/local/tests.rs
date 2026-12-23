@@ -64,6 +64,7 @@ fn public_inputs(path: &Path, expected: &[u8]) -> Result<PublicInputs> {
             md5: None,
         }],
         dependencies: Vec::new(),
+        runscripts: None,
     })
 }
 
@@ -73,6 +74,60 @@ impl ContainerLauncher for MustNotLaunch {
     fn launch(&mut self, request: ContainerLaunch<'_>) -> Result<ContainerConnection> {
         panic!("invalid local input reached the launcher: {request:?}");
     }
+}
+
+#[test]
+fn local_runscripts_preserve_default_empty_and_partial_selections() -> Result<()> {
+    let staging = tempfile::tempdir()?;
+    let source = staging.path().join("recipe");
+    fs::write(&source, b"fixture")?;
+    let profile = profile(1);
+    let mut keys = Vec::new();
+    for (selection, expected) in [
+        (None, &[1, 2][..]),
+        (Some(Vec::new()), &[][..]),
+        (Some(vec!["filesystem".into()]), &[2][..]),
+    ] {
+        let mut inputs = public_inputs(&source, b"fixture")?;
+        inputs.runscripts = selection;
+        for name in ["bootstrap-tool", "filesystem"] {
+            inputs.dependencies.push(Dependency {
+                name: name.into(),
+                epoch: None,
+                version: None,
+                release: None,
+                arch: None,
+                binary: None,
+                hdrmd5: None,
+                origin: PublicOrigin::default(),
+                flags: InstallFlags {
+                    preinstall: true,
+                    ..Default::default()
+                },
+                object: object(&source, b"fixture")?,
+            });
+        }
+        let run = LocalRun::new(inputs, profile.clone(), budget())?;
+        let session = Session {
+            backend: Backend::Container(&mut MustNotLaunch),
+            cancellation: &LocalCancellation::default(),
+            events: &mut |_| {},
+            staging: staging.path(),
+        };
+        let prepared = run.inputs.prepare(LocalMode::Install, &session)?;
+        let spec = crate::core::validate_install_start(
+            &prepared.start,
+            &prepared.run_id,
+            &profile.trusted,
+            prepared.objects.metadata()?.len(),
+        )?;
+        assert_eq!(spec.bootstrap().preinstall, [1, 2]);
+        assert_eq!(spec.bootstrap().runscripts, expected);
+        keys.push(run.install_key());
+    }
+    assert_ne!(keys[0], keys[1]);
+    assert_ne!(keys[1], keys[2]);
+    Ok(())
 }
 
 #[test]

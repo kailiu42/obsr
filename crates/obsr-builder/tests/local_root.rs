@@ -123,7 +123,6 @@ fn inputs(fixture: &mut Fixture) -> Result<PublicInputs> {
     };
     let plan = input.install.context("missing fixture install plan")?;
     let preinstall = plan.preinstall.context("missing fixture preinstall list")?;
-    let runscripts = plan.runscripts.context("missing fixture runscripts list")?;
     let mut sources = Vec::new();
     for source in input.sources.context("missing fixture sources")?.entries {
         let object = if source.name == "patch.spec" {
@@ -141,12 +140,28 @@ fn inputs(fixture: &mut Fixture) -> Result<PublicInputs> {
             md5: None,
         });
     }
-    let mut dependencies = Vec::new();
-    for dep in input
+    let entries = input
         .dependencies
         .context("missing fixture dependencies")?
-        .entries
-    {
+        .entries;
+    let runscripts = plan
+        .runscripts
+        .map(|list| {
+            list.object_ids
+                .iter()
+                .map(|id| {
+                    entries
+                        .iter()
+                        .find(|dep| dep.object_id == *id)
+                        .and_then(|dep| dep.nevra.as_ref())
+                        .map(|nevra| nevra.name.clone())
+                        .context("missing fixture runscripts dependency")
+                })
+                .collect::<Result<Vec<_>>>()
+        })
+        .transpose()?;
+    let mut dependencies = Vec::with_capacity(entries.len());
+    for dep in entries {
         let nevra = dep.nevra.context("missing fixture NEVRA")?;
         let filename = dep
             .binary
@@ -169,7 +184,6 @@ fn inputs(fixture: &mut Fixture) -> Result<PublicInputs> {
             },
             flags: InstallFlags {
                 preinstall: preinstall.object_ids.contains(&dep.object_id),
-                runscripts: runscripts.object_ids.contains(&dep.object_id),
                 ..InstallFlags::default()
             },
         });
@@ -185,6 +199,7 @@ fn inputs(fixture: &mut Fixture) -> Result<PublicInputs> {
         config: None,
         sources,
         dependencies,
+        runscripts,
     })
 }
 
@@ -866,6 +881,7 @@ fn rejects_nonempty_install_target_without_modifying_it() -> Result<()> {
                 md5: None,
             }],
             dependencies: Vec::new(),
+            runscripts: None,
         },
         container_profile(ID_MAP.as_bytes()),
         budget(false),
