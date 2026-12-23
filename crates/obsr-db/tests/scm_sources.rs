@@ -61,6 +61,110 @@ async fn claims_skip_locked_sources_and_do_not_duplicate_work() -> TestResult {
 }
 
 #[tokio::test]
+async fn active_claim_lookup_reads_live_scope_without_waiting_for_source_row_lock() -> TestResult {
+    let db = TestDb::start().await;
+    let pool = db.db().pool();
+    let fixture = Fixture::create(pool).await?;
+    let project_id = fixture.set(pool, None, BRANCH).await?;
+    let package_id = fixture.set(pool, Some(fixture.first), BRANCH).await?;
+    let queue = PgScmQueue::new(db.db());
+    let claims = queue.claim(2, LEASE, "worker").await?;
+    assert_eq!(claims.len(), 2);
+    let src_shard_id: i64 =
+        sqlx::query_scalar("SELECT id FROM storage_shards WHERE name = 'source'")
+            .fetch_one(pool)
+            .await?;
+    let mut locked = pool.begin().await?;
+    sqlx::query("SELECT id FROM scm_sources WHERE id IN ($1, $2) FOR UPDATE")
+        .bind(project_id)
+        .bind(package_id)
+        .fetch_all(&mut *locked)
+        .await?;
+    let mut conn = pool.acquire().await?;
+    for (id, package) in [(project_id, None), (package_id, Some(fixture.first))] {
+        let claim = claims
+            .iter()
+            .find(|claim| claim.id == id)
+            .ok_or("missing claim for scope")?;
+        let active = tokio::time::timeout(
+            WAIT,
+            queue::find_claim(&mut conn, id, claim.attempt, "worker"),
+        )
+        .await??;
+        assert_eq!(&active.claim, claim);
+        assert_eq!(active.claim.item.project_id, fixture.project);
+        assert_eq!(active.claim.item.package_id, package);
+        assert_eq!(active.project.as_str(), "Scm");
+        assert_eq!(active.src_shard_id, src_shard_id);
+    }
+    locked.rollback().await?;
+    assert!(matches!(
+        queue::find_claim(&mut conn, -1, claims[0].attempt, "worker").await,
+        Err(ScmError::LeaseLost(lost)) if lost.id == -1 && lost.attempt == claims[0].attempt
+    ));
+    drop(conn);
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn active_claim_lookup_rejects_deleted_registrations_and_archived_scopes() -> TestResult {
+    let db = TestDb::start().await;
+    let pool = db.db().pool();
+    let fixture = Fixture::create(pool).await?;
+    let project_id = fixture.set(pool, None, BRANCH).await?;
+    let package_id = fixture.set(pool, Some(fixture.first), BRANCH).await?;
+    let queue = PgScmQueue::new(db.db());
+    let claims = queue.claim(2, LEASE, "worker").await?;
+    let project = claims
+        .iter()
+        .find(|claim| claim.id == project_id)
+        .ok_or("missing project claim")?;
+    let package = claims
+        .iter()
+        .find(|claim| claim.id == package_id)
+        .ok_or("missing package claim")?;
+
+    let mut tx = pool.begin().await?;
+    sqlx::query("UPDATE packages SET deleted_at = clock_timestamp() WHERE id = $1")
+        .bind(fixture.first)
+        .execute(&mut *tx)
+        .await?;
+    assert!(matches!(
+        queue::find_claim(&mut tx, package.id, package.attempt, "worker").await,
+        Err(ScmError::LeaseLost(_))
+    ));
+    let active = queue::find_claim(&mut tx, project.id, project.attempt, "worker").await?;
+    assert_eq!(&active.claim, project);
+    tx.rollback().await?;
+
+    let mut tx = pool.begin().await?;
+    sqlx::query("UPDATE projects SET deleted_at = clock_timestamp() WHERE id = $1")
+        .bind(fixture.project)
+        .execute(&mut *tx)
+        .await?;
+    for claim in &claims {
+        assert!(matches!(
+            queue::find_claim(&mut tx, claim.id, claim.attempt, "worker").await,
+            Err(ScmError::LeaseLost(_))
+        ));
+    }
+    tx.rollback().await?;
+
+    let mut tx = pool.begin().await?;
+    assert!(scm::remove_source(&mut tx, fixture.project, Some(fixture.first)).await?);
+    tx.commit().await?;
+    let mut conn = pool.acquire().await?;
+    assert!(matches!(
+        queue::find_claim(&mut conn, package.id, package.attempt, "worker").await,
+        Err(ScmError::LeaseLost(_))
+    ));
+    drop(conn);
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn requests_coalesce_and_a_source_edit_revokes_a_live_claim() -> TestResult {
     let db = TestDb::start().await;
     let pool = db.db().pool();
@@ -97,8 +201,16 @@ async fn requests_coalesce_and_a_source_edit_revokes_a_live_claim() -> TestResul
         finish(pool, &next, &sha).await,
         Err(ScmError::LeaseLost(_))
     ));
+    let mut conn = pool.acquire().await?;
+    assert!(matches!(
+        queue::find_claim(&mut conn, id, next.attempt, "worker").await,
+        Err(ScmError::LeaseLost(_))
+    ));
     let current = claim_one(&queue, "worker").await?;
     assert!(current.attempt.number() > next.attempt.number());
+    let active = queue::find_claim(&mut conn, id, current.attempt, "worker").await?;
+    assert_eq!(active.claim.item.url, edited.url);
+    drop(conn);
     let mut rolled_back = pool.begin().await?;
     lock_project(&mut rolled_back, fixture.project).await?;
     queue::finish(&mut rolled_back, &current, &sha).await?;
@@ -141,6 +253,8 @@ async fn each_claim_observes_current_credentials_and_preserves_url_scope_evidenc
     PgScmCredentials
         .revoke_credential(&mut conn, credential, target)
         .await?;
+    let active = queue::find_claim(&mut conn, source, first.attempt, "worker").await?;
+    assert_eq!(active.claim.item.credential_name.as_ref(), Some(&name));
     queue
         .fail(&first, ScmFailure::FetchFailed, &MAX_TWO)
         .await?;
@@ -286,8 +400,15 @@ async fn lease_expiry_and_takeover_fence_owner_and_attempt_even_when_owner_is_re
         queue.renew(&wrong_owner, LEASE).await,
         Err(ScmError::LeaseLost(_))
     ));
+    let mut conn = pool.acquire().await?;
+    assert!(matches!(
+        queue::find_claim(&mut conn, id, first.attempt, &wrong_owner.item.owner).await,
+        Err(ScmError::LeaseLost(_))
+    ));
     let renewed = queue.renew(&first, LEASE * 2).await?;
     assert!(renewed > first.lease_expires_at);
+    let active = queue::find_claim(&mut conn, id, first.attempt, "worker").await?;
+    assert_eq!(active.claim.lease_expires_at, renewed);
 
     // The next write in this transaction sees database-clock expiry, even
     // though the transaction itself began before that expiry timestamp.
@@ -297,6 +418,10 @@ async fn lease_expiry_and_takeover_fence_owner_and_attempt_even_when_owner_is_re
         .bind(id)
         .execute(&mut *tx)
         .await?;
+    assert!(matches!(
+        queue::find_claim(&mut tx, id, first.attempt, "worker").await,
+        Err(ScmError::LeaseLost(_))
+    ));
     let stale_sha = SHA.parse()?;
     assert!(matches!(
         queue::finish(&mut tx, &first, &stale_sha).await,
@@ -306,6 +431,13 @@ async fn lease_expiry_and_takeover_fence_owner_and_attempt_even_when_owner_is_re
     assert_eq!(queue.requeue_expired(&MAX_TWO, 1).await?, 1);
     let takeover = claim_one(&queue, "worker").await?;
     assert!(takeover.attempt.number() > first.attempt.number());
+    assert!(matches!(
+        queue::find_claim(&mut conn, id, first.attempt, "worker").await,
+        Err(ScmError::LeaseLost(_))
+    ));
+    let active = queue::find_claim(&mut conn, id, takeover.attempt, "worker").await?;
+    assert_eq!(active.claim, takeover);
+    drop(conn);
     assert!(matches!(
         queue.fail(&first, ScmFailure::FetchFailed, &MAX_TWO).await,
         Err(ScmError::LeaseLost(_))
@@ -436,6 +568,73 @@ async fn failed_checks_obey_retry_budget_rerun_and_polling_limits() -> TestResul
     let checked_at = idle.checked_at.ok_or("missing recovery check time")?;
     let synced_at = idle.synced_at.ok_or("missing first sync time")?;
     assert!(failed_at <= synced_at && synced_at <= checked_at);
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn permanent_failures_save_diagnostics_and_only_rerun_on_request() -> TestResult {
+    let db = TestDb::start().await;
+    let pool = db.db().pool();
+    let fixture = Fixture::create(pool).await?;
+    fixture.set(pool, None, BRANCH).await?;
+    let queue = PgScmQueue::new(db.db());
+
+    for (failure, code, detail) in [
+        (
+            ScmFailure::Submodule,
+            "submodule_unsupported",
+            "repository contains unsupported submodules",
+        ),
+        (
+            ScmFailure::Lfs,
+            "lfs_unsupported",
+            "repository contains unsupported Git LFS files",
+        ),
+        (
+            ScmFailure::UnsafePath,
+            "unsafe_path",
+            "repository contains an unsafe path or symbolic link",
+        ),
+        (
+            ScmFailure::LimitExceeded,
+            "limit_exceeded",
+            "repository exceeds the configured limits",
+        ),
+        (
+            ScmFailure::MissingLayout,
+            "missing_layout",
+            "conf/layer.conf or bin/bitbake not found",
+        ),
+        (
+            ScmFailure::ProjectLocked,
+            "project_locked",
+            "project is locked",
+        ),
+    ] {
+        let first = claim_one(&queue, "worker").await?;
+        queue.fail(&first, failure, &MAX_TWO).await?;
+        let failed = fixture.find(pool).await?;
+        assert_eq!(failed.state, ScmState::Failed, "{failure:?}");
+        let diagnostic = failed.last_error.ok_or("missing failure diagnostic")?;
+        assert_eq!(diagnostic.code, code, "{failure:?}");
+        assert_eq!(diagnostic.detail, detail, "{failure:?}");
+        assert!(queue.claim(1, LEASE, "worker").await?.is_empty());
+
+        fixture.request(pool).await?;
+        let next = claim_one(&queue, "worker").await?;
+        fixture.request(pool).await?;
+        queue.fail(&next, failure, &MAX_TWO).await?;
+        assert_eq!(
+            fixture.find(pool).await?.state,
+            ScmState::Pending,
+            "{failure:?} must preserve an explicit follow-up request"
+        );
+    }
+
+    let claim = claim_one(&queue, "worker").await?;
+    queue.fail(&claim, ScmFailure::Lock, &MAX_TWO).await?;
+    assert_eq!(fixture.find(pool).await?.state, ScmState::Pending);
     db.close().await;
     Ok(())
 }

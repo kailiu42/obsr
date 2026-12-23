@@ -108,6 +108,34 @@
     "HttpsOrigin": {
       "type": "string"
     },
+    "LayerLimitsConfig": {
+      "additionalProperties": false,
+      "description": "Limits for materializing a source layer.",
+      "properties": {
+        "max_file_bytes": {
+          "default": 134217728,
+          "description": "Maximum size of a single layer file in bytes.",
+          "format": "uint64",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "max_files": {
+          "default": 100000,
+          "description": "Maximum number of files in a layer.",
+          "format": "uint64",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "max_total_bytes": {
+          "default": 2147483648,
+          "description": "Maximum combined size of a layer's files in bytes.",
+          "format": "uint64",
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
     "LogConfig": {
       "additionalProperties": false,
       "description": "Process-wide logging settings.",
@@ -490,6 +518,15 @@
     "database": {
       "$ref": "#/$defs/DatabaseConfig",
       "description": "PostgreSQL settings."
+    },
+    "layers": {
+      "$ref": "#/$defs/LayerLimitsConfig",
+      "default": {
+        "max_file_bytes": 134217728,
+        "max_files": 100000,
+        "max_total_bytes": 2147483648
+      },
+      "description": "Limits for materializing source layers."
     },
     "log": {
       "$ref": "#/$defs/LogConfig",

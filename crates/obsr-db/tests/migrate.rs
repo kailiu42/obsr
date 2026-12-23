@@ -766,6 +766,188 @@ async fn service_upgrade_preserves_legacy_revisions_and_rejects_foreign_packages
 }
 
 #[tokio::test]
+async fn scm_failure_codes_upgrade_preserves_failed_sources_and_enforces_constraints() {
+    static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+    const BEFORE_FAILURE_CODES: i64 = 20261223000300;
+    const EXPAND_FAILURE_CODES: i64 = 20261223000600;
+    const VALIDATE_FAILURE_CODES: i64 = 20261223000601;
+    const CHECKS: &str = "SELECT convalidated FROM pg_constraint
+                         WHERE conrelid = 'scm_sources'::regclass
+                           AND conname IN ('scm_sources_shape_check', 'scm_sources_error_code_check')";
+    const SHAPE: &str = "scm_sources_shape_check";
+    const ERROR_CODE: &str = "scm_sources_error_code_check";
+
+    let fixture = TestDb::empty().await;
+    let pool = fixture.db().pool();
+    MIGRATOR
+        .run_to(BEFORE_FAILURE_CODES, pool)
+        .await
+        .expect("apply migrations before SCM failure code expansion");
+    let source_id: i64 = sqlx::query_scalar(
+        "WITH shards AS (
+             INSERT INTO storage_shards (kind, name, internal_url, external_url)
+             VALUES ('src', 'source', 'https://src.test', 'https://src.test'),
+                    ('repo', 'results', 'https://repo.test', 'https://repo.test')
+             RETURNING id, kind
+         ), project AS (
+             INSERT INTO projects (name, src_shard_id, repo_shard_id)
+             SELECT 'Test', s.id, r.id FROM shards s, shards r WHERE s.kind = 'src' AND r.kind = 'repo'
+             RETURNING id
+         )
+         INSERT INTO scm_sources (
+             project_id, url, repository_url, fixed_ref, state, failures, attempt,
+             run_at, checked_at, last_error_code, last_error_detail
+         )
+         SELECT id, 'https://git.test/layer', 'https://git.test/layer', false, 'failed',
+                2, 3, NULL, now(), 'fetch_failed', 'legacy fetch failure'
+         FROM project RETURNING id",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("seed an SCM source with a legacy failure");
+
+    MIGRATOR
+        .run_to(EXPAND_FAILURE_CODES, pool)
+        .await
+        .expect("expand SCM failure codes without validation");
+    let expanded: Vec<bool> = sqlx::query_scalar(CHECKS)
+        .fetch_all(pool)
+        .await
+        .expect("read SCM constraint validation after expansion");
+    assert_eq!(expanded, [false, false]);
+
+    for (statement, constraint) in [
+        (
+            "UPDATE scm_sources SET state = 'unknown' WHERE id = $1",
+            "scm_sources_state_check",
+        ),
+        (
+            "UPDATE scm_sources SET state = 'pending' WHERE id = $1",
+            SHAPE,
+        ),
+        ("UPDATE scm_sources SET run_at = now() WHERE id = $1", SHAPE),
+        (
+            "UPDATE scm_sources SET lease_owner = 'worker' WHERE id = $1",
+            SHAPE,
+        ),
+        (
+            "UPDATE scm_sources SET lease_expires_at = now() WHERE id = $1",
+            SHAPE,
+        ),
+        (
+            "UPDATE scm_sources SET state = 'running', lease_expires_at = now() WHERE id = $1",
+            SHAPE,
+        ),
+        (
+            "UPDATE scm_sources SET state = 'running', lease_owner = 'worker' WHERE id = $1",
+            SHAPE,
+        ),
+        ("UPDATE scm_sources SET rerun = true WHERE id = $1", SHAPE),
+        (
+            "UPDATE scm_sources SET fixed_ref = true WHERE id = $1",
+            SHAPE,
+        ),
+        ("UPDATE scm_sources SET failures = -1 WHERE id = $1", SHAPE),
+        ("UPDATE scm_sources SET attempt = -1 WHERE id = $1", SHAPE),
+        (
+            "UPDATE scm_sources SET state = 'running', lease_owner = 'worker',
+             lease_expires_at = now(), attempt = 0 WHERE id = $1",
+            SHAPE,
+        ),
+        (
+            "UPDATE scm_sources SET checked_at = NULL WHERE id = $1",
+            SHAPE,
+        ),
+        (
+            "UPDATE scm_sources SET current_commit = repeat('a', 40) WHERE id = $1",
+            SHAPE,
+        ),
+        (
+            "UPDATE scm_sources SET synced_at = now() WHERE id = $1",
+            SHAPE,
+        ),
+        (
+            "UPDATE scm_sources SET last_error_code = NULL, last_error_detail = NULL WHERE id = $1",
+            SHAPE,
+        ),
+        (
+            "UPDATE scm_sources SET state = 'idle', last_error_code = NULL WHERE id = $1",
+            SHAPE,
+        ),
+        (
+            "UPDATE scm_sources SET last_error_detail = NULL WHERE id = $1",
+            SHAPE,
+        ),
+        (
+            "UPDATE scm_sources SET last_error_detail = repeat('a', 257) WHERE id = $1",
+            SHAPE,
+        ),
+        (
+            "UPDATE scm_sources SET last_error_code = 'unknown' WHERE id = $1",
+            ERROR_CODE,
+        ),
+    ] {
+        let error = sqlx::query(statement)
+            .bind(source_id)
+            .execute(pool)
+            .await
+            .expect_err("unvalidated constraints must still reject invalid updates");
+        assert_eq!(
+            error.as_database_error().and_then(|db| db.constraint()),
+            Some(constraint),
+            "{statement}: {error}"
+        );
+    }
+
+    MIGRATOR
+        .run_to(VALIDATE_FAILURE_CODES, pool)
+        .await
+        .expect("validate the SCM shape and error code constraints");
+    let validated: Vec<bool> = sqlx::query_scalar(CHECKS)
+        .fetch_all(pool)
+        .await
+        .expect("read SCM constraint validation after validation migration");
+    assert_eq!(validated, [true, true]);
+
+    let (state, failures, attempt, code, detail): (String, i64, i32, String, String) =
+        sqlx::query_as(
+            "SELECT state, failures, attempt, last_error_code, last_error_detail
+             FROM scm_sources WHERE id = $1",
+        )
+        .bind(source_id)
+        .fetch_one(pool)
+        .await
+        .expect("read the legacy failed source after upgrading");
+    assert_eq!(
+        (
+            state.as_str(),
+            failures,
+            attempt,
+            code.as_str(),
+            detail.as_str()
+        ),
+        ("failed", 2, 3, "fetch_failed", "legacy fetch failure")
+    );
+
+    for code in [
+        "submodule_unsupported",
+        "lfs_unsupported",
+        "unsafe_path",
+        "limit_exceeded",
+        "missing_layout",
+        "project_locked",
+    ] {
+        sqlx::query("UPDATE scm_sources SET last_error_code = $1 WHERE id = $2")
+            .bind(code)
+            .bind(source_id)
+            .execute(pool)
+            .await
+            .unwrap_or_else(|error| panic!("new SCM failure code {code} was rejected: {error}"));
+    }
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn trigger_token_migration_preserves_scope_revocation_and_audit() {
     static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
     const BEFORE_TRIGGER_TOKENS: i64 = 20261214120100;

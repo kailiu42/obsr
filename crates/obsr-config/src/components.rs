@@ -22,4 +22,4 @@ pub use scheduler::{
     BuildInfoAuthConfig, BuildInfoServerConfig, SchedulerConfig, SchedulerSettings,
 };
 pub use signer::{KeyBackend, SignerAuthConfig, SignerConfig, SignerSettings};
-pub use storage::{RepostoreConfig, SrcstoreConfig, StorageConfig};
+pub use storage::{LayerLimitsConfig, RepostoreConfig, SrcstoreConfig, StorageConfig};

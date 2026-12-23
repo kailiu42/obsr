@@ -199,6 +199,19 @@ and `storage.data_dir` is the required directory on the persistent volume.
 - `storage.gc_grace` is the time unreferenced objects remain recoverable before
   garbage collection. It defaults to `24h` and must be at least `24h`.
 
+### Source layer limits
+
+In `srcstore.yaml` only, use the top-level `layers` section to set limits
+for materializing a source layer:
+
+- `layers.max_files` defaults to 100,000 files per layer.
+- `layers.max_total_bytes` defaults to 2 GiB (2147483648 bytes) per layer.
+- `layers.max_file_bytes` defaults to 128 MiB (134217728 bytes) per file.
+
+All three limits must be positive integers; omitted fields keep their defaults.
+To override a limit through the environment, use a variable such as
+`OBSR__LAYERS__MAX_FILES=50000`.
+
 ### Worker capability keys
 
 `storage.capability_keys` lists the public keys used to verify worker

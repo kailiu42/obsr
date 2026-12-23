@@ -1,7 +1,7 @@
 use std::{fs, path::Path, time::Duration};
 
 use obsr_config::{
-    Component, ConfigError, ConfigSource, EnvSource, FileSource, LoadOptions,
+    Component, ComponentConfig, ConfigError, ConfigSource, EnvSource, FileSource, LoadOptions,
     components::{RepostoreConfig, SrcstoreConfig, StorageConfig},
     load, schema,
 };
@@ -37,10 +37,25 @@ fn load_storage(
     yaml: &str,
     vars: &[(&str, &str)],
 ) -> Result<StorageConfig, ConfigError> {
+    match component {
+        Component::Srcstore => {
+            load_storage_config::<SrcstoreConfig>(yaml, vars).map(|config| config.storage)
+        }
+        Component::Repostore => {
+            load_storage_config::<RepostoreConfig>(yaml, vars).map(|config| config.storage)
+        }
+        _ => unreachable!("not a storage component: {component}"),
+    }
+}
+
+fn load_storage_config<T: ComponentConfig>(
+    yaml: &str,
+    vars: &[(&str, &str)],
+) -> Result<T, ConfigError> {
     let dir = tempdir().expect("temporary config directory");
     let path = dir.path().join("storage.yaml");
-    fs::write(&path, format!("{yaml}{}", sign_for(component))).expect("write storage config");
-    let options = LoadOptions {
+    fs::write(&path, format!("{yaml}{}", sign_for(T::COMPONENT))).expect("write storage config");
+    load::<T>(&LoadOptions {
         file: FileSource::Path(path),
         env: EnvSource::Vars(
             vars.iter()
@@ -48,12 +63,7 @@ fn load_storage(
                 .collect(),
         ),
         ..LoadOptions::default()
-    };
-    match component {
-        Component::Srcstore => load::<SrcstoreConfig>(&options).map(|config| config.storage),
-        Component::Repostore => load::<RepostoreConfig>(&options).map(|config| config.storage),
-        _ => unreachable!("not a storage component: {component}"),
-    }
+    })
 }
 
 fn assert_invalid(component: Component, yaml: &str, path: &str) -> ConfigError {
@@ -179,6 +189,57 @@ fn object_quota_must_be_positive_but_free_space_reserve_can_be_zero() {
             &yaml.replace("max_object_bytes: 1", "max_object_bytes: 0"),
             "storage.max_object_bytes",
         );
+    }
+}
+
+#[test]
+fn existing_srcstore_sample_loads_default_layer_limits() {
+    let config = load_storage_config::<SrcstoreConfig>(
+        include_str!("../samples/srcstore.yaml"),
+        &[
+            ("OBSR__DATABASE__PASSWORD", "test"),
+            ("OBSR__REDIS__PASSWORD", "test"),
+        ],
+    )
+    .expect("load srcstore sample without layer limits");
+
+    assert_eq!(config.layers.max_files.get(), 100_000);
+    assert_eq!(config.layers.max_total_bytes.get(), 2 * (1 << 30));
+    assert_eq!(config.layers.max_file_bytes.get(), 128 * (1 << 20));
+}
+
+#[test]
+fn partial_layer_limits_keep_defaults_and_accept_environment_overrides() {
+    let yaml = format!("{CONFIG}layers: {{max_files: 50}}\n");
+    let config =
+        load_storage_config::<SrcstoreConfig>(&yaml, &[]).expect("load partial layer limits");
+    assert_eq!(config.layers.max_files.get(), 50);
+    assert_eq!(config.layers.max_total_bytes.get(), 2 * (1 << 30));
+    assert_eq!(config.layers.max_file_bytes.get(), 128 * (1 << 20));
+
+    let config = load_storage_config::<SrcstoreConfig>(
+        &yaml,
+        &[
+            ("OBSR__LAYERS__MAX_FILES", "75"),
+            ("OBSR__LAYERS__MAX_FILE_BYTES", "1048576"),
+        ],
+    )
+    .expect("load environment overrides for layer limits");
+    assert_eq!(config.layers.max_files.get(), 75);
+    assert_eq!(config.layers.max_total_bytes.get(), 2 * (1 << 30));
+    assert_eq!(config.layers.max_file_bytes.get(), 1 << 20);
+}
+
+#[test]
+fn layer_limits_reject_zero_and_unknown_fields() {
+    for (field, value) in [
+        ("max_files", 0),
+        ("max_total_bytes", 0),
+        ("max_file_bytes", 0),
+        ("max_unknown", 1),
+    ] {
+        let yaml = format!("{CONFIG}layers: {{{field}: {value}}}\n");
+        assert_invalid(Component::Srcstore, &yaml, &format!("layers.{field}"));
     }
 }
 
