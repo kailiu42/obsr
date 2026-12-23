@@ -111,7 +111,7 @@ export const configurationGroups: readonly {
         name: "schedulers",
         label: "Enabled scheduler architectures",
         kind: "schedulers",
-        help: "Enter one architecture per line. Clear the list to disable all schedulers.",
+        help: "Select the architectures to enable for scheduling. Uncheck all to disable all schedulers.",
       },
       {
         name: "enforce_project_keys",
@@ -191,6 +191,7 @@ export const configurationGroups: readonly {
 export function configurationPatch(
   original: Configuration,
   form: FormData,
+  canEditSchedulers: boolean,
 ): Edit {
   const patch: Edit = {};
   for (const { fields } of configurationGroups) {
@@ -209,14 +210,8 @@ export function configurationPatch(
           break;
         }
         case "schedulers": {
-          const text = String(form.get(name));
-          if (text === original.schedulers.join("\n")) break;
-          const value = new Set(
-            text
-              .split("\n")
-              .map((arch) => arch.trim())
-              .filter(Boolean),
-          );
+          if (!canEditSchedulers) break;
+          const value = new Set(form.getAll(name).map(String));
           if (
             value.size !== original.schedulers.length ||
             original.schedulers.some((arch) => !value.has(arch))
