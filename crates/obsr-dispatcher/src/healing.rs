@@ -1,6 +1,6 @@
 //! Server-side failure attribution and bounded retry decisions.
 
-use std::num::NonZeroU32;
+use std::{fmt::Write as _, num::NonZeroU32};
 
 use obsr_db::build::{
     BuildError,
@@ -114,20 +114,32 @@ pub(crate) async fn resolution(
             let Some(jobs_cap) = NonZeroU32::new(next.grant.jobs) else {
                 return Ok(Some(stop(RetryStop::NoCapacity)));
             };
+            // A disabled dimension uses the destination worker's static quota.
+            let floor = ResourceVector {
+                cpu_millis: 0,
+                memory_bytes: if dimensions.memory {
+                    next.grant.charged.memory_bytes
+                } else {
+                    0
+                },
+                disk_bytes: if dimensions.disk {
+                    next.grant.charged.disk_bytes
+                } else {
+                    0
+                },
+            };
+            let mut reason = format!("{}: retry with up to -j{jobs_cap}", failure.as_str());
+            if dimensions.memory {
+                let _ = write!(reason, ", at least {} bytes of memory", floor.memory_bytes);
+            }
+            if dimensions.disk {
+                let _ = write!(reason, ", at least {} bytes of disk", floor.disk_bytes);
+            }
             FailureResolution::Retry {
                 state: next.state,
-                floor: ResourceVector {
-                    cpu_millis: 0,
-                    ..next.grant.charged
-                },
+                floor,
                 jobs_cap,
-                reason: format!(
-                    "{}: retry with at least {} bytes of memory and {} bytes of disk, up to -j{}",
-                    failure.as_str(),
-                    next.grant.charged.memory_bytes,
-                    next.grant.charged.disk_bytes,
-                    jobs_cap,
-                ),
+                reason,
             }
         }
         Err(reason) => stop(reason),
@@ -148,21 +160,20 @@ fn select<'a>(
     input: RetryInput<'_>,
     workers: impl Iterator<Item = &'a WorkerHello>,
 ) -> Result<RetryGrant, RetryStop> {
+    let quota = |charge: ResourceVector| match input.failure {
+        FailureClass::MemoryStrong | FailureClass::MemoryWeak => charge.memory_bytes,
+        FailureClass::DiskStrong | FailureClass::DiskWeak => charge.disk_bytes,
+        _ => 0,
+    };
+    let previous = quota(input.previous.charged);
     let rank = |grant: RetryGrant| {
-        let growth = match input.failure {
-            FailureClass::MemoryStrong | FailureClass::MemoryWeak => grant
-                .grant
-                .charged
-                .memory_bytes
-                .saturating_sub(input.previous.charged.memory_bytes),
-            FailureClass::DiskStrong | FailureClass::DiskWeak => grant
-                .grant
-                .charged
-                .disk_bytes
-                .saturating_sub(input.previous.charged.disk_bytes),
-            _ => 0,
-        };
-        (growth > 0, grant.grant.jobs, growth)
+        let bytes = quota(grant.grant.charged);
+        (bytes > previous, grant.grant.jobs, bytes)
+    };
+    let stop_limit = |reason| match reason {
+        RetryStop::MemoryCeiling { limit_bytes, .. }
+        | RetryStop::DiskCeiling { limit_bytes, .. } => limit_bytes,
+        _ => 0,
     };
     let mut best: Option<RetryGrant> = None;
     let mut failure = RetryStop::NoCapacity;
@@ -175,8 +186,12 @@ fn select<'a>(
             &g.0.sizing.params,
         ) {
             Ok(next) if best.is_none_or(|best| rank(next) > rank(best)) => best = Some(next),
-            Ok(_) | Err(RetryStop::NoCapacity) => {}
-            Err(reason) => failure = reason,
+            Err(reason)
+                if failure == RetryStop::NoCapacity || stop_limit(reason) > stop_limit(failure) =>
+            {
+                failure = reason;
+            }
+            _ => {}
         }
     }
     best.ok_or(failure)
