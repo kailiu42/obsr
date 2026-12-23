@@ -19,11 +19,12 @@ use obsr_db::publish::{PgPublishedRepos, PublishedRepoRepository as _};
 use obsr_db::source::meta::PersonSpec;
 use obsr_db::source::packages::{PackageRepository as _, PgPackages};
 use obsr_db::source::projects::{PgProjects, ProjectError, ProjectRepository as _};
-use obsr_db::source::revisions::{PgSources, SourceRepository as _};
+use obsr_db::source::revisions::{NewRevision, PgSources, SourceRepository as _};
+use obsr_db::source::scm;
 use obsr_db::testing::TestDb;
 use obsr_model::events::{EventPayload as _, RepoFinishedV2};
 use obsr_model::types::{
-    Arch, LocalRole, Login, PackageName, Producer, ProjectName, Prpa, TransferState,
+    Arch, LocalRole, Login, PackageName, Producer, ProjectName, Prpa, Rev, TransferState,
 };
 use obsr_storage_client::sign::openpgp::verify_binary_detached;
 use obsr_storage_client::sign::rpm::{RpmHeaders, header_signature};
@@ -32,6 +33,7 @@ use sqlx::PgTransaction;
 
 const UNSIGNED_RPM: &[u8] = include_bytes!("../../obsr-repostore/tests/data/fixture-1.rpm");
 const SPEC: &[u8] = b"Name: package\nVersion: 1\nRelease: 1\n";
+const SCM_URL: &str = "https://git.example.invalid/source.git";
 const CURSOR: &str = "release-fixture";
 const EVENT_BATCH: NonZeroU32 = NonZeroU32::new(64).unwrap();
 
@@ -40,6 +42,22 @@ async fn releases_all_targets_and_reuses_the_committed_result() -> Result<()> {
     let mut fixture = Fixture::start().await?;
     fixture.set_maintainer(0, true).await?;
     fixture.set_maintainer(1, true).await?;
+    let (source_package_id, source_history) = {
+        let mut tx = fixture.database.db().pool().begin().await?;
+        let project = PgProjects
+            .get_by_name(&mut tx, &fixture.request.source.project)
+            .await?
+            .context("release source project")?;
+        let package = PgPackages
+            .get_by_name(&mut tx, project.id, &fixture.request.source.package)
+            .await?
+            .context("release source package")?;
+        let history = PgSources.history(&mut tx, package.id).await?;
+        // Managing the already-built source must not make it ineligible for release.
+        scm::set_source(&mut tx, project.id, Some(package.id), &SCM_URL.parse()?).await?;
+        tx.commit().await?;
+        (package.id, history)
+    };
     let cursor = fixture.event_cursor().await?;
 
     // Prove that the event records the publication fence observed by settlement,
@@ -87,7 +105,16 @@ async fn releases_all_targets_and_reuses_the_committed_result() -> Result<()> {
         committed,
         "retry changed live revision history or reimported binaries"
     );
-    let reopened = EventConsumer::register(fixture.database.db().pool(), CURSOR, None).await?;
+    let pool = fixture.database.db().pool();
+    {
+        let mut conn = pool.acquire().await?;
+        assert_eq!(
+            PgSources.history(&mut conn, source_package_id).await?,
+            source_history,
+            "release or replay changed the managed source's history"
+        );
+    }
+    let reopened = EventConsumer::register(pool, CURSOR, None).await?;
     assert_no_events(&reopened).await?;
     fixture.close().await
 }
@@ -124,15 +151,34 @@ async fn release_is_atomic_when_generation_changes_on_the_second_target() -> Res
     rejects_competing_edit(CompetingEdit::AdvanceGeneration).await
 }
 
+#[tokio::test]
+async fn release_is_atomic_when_the_second_target_package_becomes_managed() -> Result<()> {
+    rejects_competing_edit(CompetingEdit::RegisterScm(ScmScope::Package)).await
+}
+
+#[tokio::test]
+async fn release_is_atomic_when_the_second_target_project_becomes_managed() -> Result<()> {
+    rejects_competing_edit(CompetingEdit::RegisterScm(ScmScope::Project)).await
+}
+
+enum ScmScope {
+    Package,
+    Project,
+}
+
 enum CompetingEdit {
     RevokeMaintainer,
     AdvanceGeneration,
+    RegisterScm(ScmScope),
 }
 
 async fn rejects_competing_edit(edit: CompetingEdit) -> Result<()> {
     let mut fixture = Fixture::start().await?;
     fixture.set_maintainer(0, true).await?;
     fixture.set_maintainer(1, true).await?;
+    if matches!(edit, CompetingEdit::RegisterScm(_)) {
+        fixture.seed_destination(1).await?;
+    }
     let cursor = fixture.event_cursor().await?;
     let mut expected = [fixture.state(0).await?, fixture.state(1).await?];
 
@@ -153,29 +199,40 @@ async fn rejects_competing_edit(edit: CompetingEdit) -> Result<()> {
         assert_unreleased(&mut fixture.storage, index).await?;
     }
 
-    match edit {
-        CompetingEdit::RevokeMaintainer => fixture.set_maintainer(1, false).await?,
+    let pool = fixture.database.db().pool();
+    let second = &fixture.targets[1];
+    let (code, registration) = match edit {
+        CompetingEdit::RevokeMaintainer => {
+            fixture.set_maintainer(1, false).await?;
+            ("transfer_conflict", None)
+        }
         CompetingEdit::AdvanceGeneration => {
-            let mut external = fixture.database.db().pool().begin().await?;
+            let mut external = pool.begin().await?;
             expected[1].generation = PgBinaries
-                .update_full_entries(
-                    &mut external,
-                    &fixture.targets[1].target,
-                    &[],
-                    expected[1].generation,
-                )
+                .update_full_entries(&mut external, &second.target, &[], expected[1].generation)
                 .await?;
             external.commit().await?;
+            ("transfer_conflict", None)
         }
-    }
+        CompetingEdit::RegisterScm(ref scope) => {
+            let package_id = match scope {
+                ScmScope::Package => Some(expected[1].package_id.context("seeded destination")?),
+                ScmScope::Project => None,
+            };
+            let mut external = pool.begin().await?;
+            let url = SCM_URL.parse()?;
+            let id = scm::set_source(&mut external, second.project_id, package_id, &url).await?;
+            external.commit().await?;
+            ("release_stale", Some((id, package_id, url)))
+        }
+    };
 
     let id = pause.transfer_id;
     let attempt = pause.attempt;
     fixture.storage.resume(pause).await?;
     let error = release.await.expect_err("stale release must fail");
     assert_eq!(error.kind, SourceErrorKind::Conflict, "{error}");
-    assert_eq!(error.code, "transfer_conflict", "{error}");
-    let pool = fixture.database.db().pool();
+    assert_eq!(error.code, code, "{error}");
     let transfer = PgTransfers.get(pool, id).await?;
     assert_eq!(transfer.attempt, attempt, "a different attempt was settled");
     assert_eq!(transfer.state, TransferState::Aborted);
@@ -195,10 +252,20 @@ async fn rejects_competing_edit(edit: CompetingEdit) -> Result<()> {
         "failed release changed the first target's maintainer policy"
     );
     assert_eq!(
-        maintains(&mut conn, fixture.targets[1].project_id, &fixture.actor).await?,
-        matches!(edit, CompetingEdit::AdvanceGeneration),
+        maintains(&mut conn, second.project_id, &fixture.actor).await?,
+        !matches!(edit, CompetingEdit::RevokeMaintainer),
         "settlement changed the independently committed maintainer policy"
     );
+    if let Some((id, package_id, url)) = registration {
+        let source =
+            scm::find_managing_source(&mut conn, second.project_id, expected[1].package_id)
+                .await?
+                .context("settlement discarded the committed destination registration")?;
+        assert_eq!(
+            (source.id, source.package_id, source.url),
+            (id, package_id, url)
+        );
+    }
     drop(conn);
     assert_no_events(&cursor).await?;
     fixture.close().await
@@ -320,6 +387,40 @@ impl Fixture {
             );
         }
         PgProjects.replace_meta(&mut tx, project, &meta).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn seed_destination(&self, index: usize) -> Result<()> {
+        let mut tx = self.database.db().pool().begin().await?;
+        let package = PgPackages
+            .create(
+                &mut tx,
+                self.targets[index].project_id,
+                &self.request.source.package,
+            )
+            .await?;
+        // Give the existing package a head without introducing another storage blob.
+        let empty_tree = "d41d8cd98f00b204e9800998ecf8427e".parse()?;
+        PgSources
+            .put_tree(&mut tx, package.id, &empty_tree, &[])
+            .await?;
+        PgSources
+            .insert_revision(
+                &mut tx,
+                package.id,
+                NewRevision {
+                    rev: Rev::new(1),
+                    vrev: None,
+                    srcmd5: &empty_tree,
+                    version: None,
+                    user_login: &self.actor,
+                    comment: Some("destination baseline"),
+                    request_id: None,
+                },
+                Some(Rev::new(0)),
+            )
+            .await?;
         tx.commit().await?;
         Ok(())
     }

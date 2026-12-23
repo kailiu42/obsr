@@ -15,6 +15,7 @@ use obsr_db::build::{Target, describe_target};
 use obsr_db::pool::Db;
 use obsr_db::source::projects::{PgProjects, ProjectRepository};
 use obsr_model::types::{TransferKind, TransferState};
+use obsr_source::srcstore::release::{RevalidationError, revalidate};
 use obsr_storage_client::routes::TRANSFER_EXECUTE_PATH;
 use obsr_storage_client::server::auth::{CallerAuthenticator, ServiceCaller};
 use obsr_storage_client::server::response::ApiError;
@@ -234,18 +235,29 @@ impl Coordinator {
         }
         let pool = self.db.pool();
         PgTransfers.verify(pool, lease, &receipts, &trees).await?;
-        PgTransfers
+        let mut read_only_destination = false;
+        let committed = PgTransfers
             .commit_checked(pool, lease, async |tx, transfer, facts| {
                 match transfer.plan.kind {
                     TransferKind::Aggregate => {
                         obsr_scheduler::check_aggregate_conditions(tx, transfer, facts).await
                     }
-                    TransferKind::Release => {
-                        obsr_source::srcstore::release::revalidate(tx, transfer, facts).await
-                    }
+                    TransferKind::Release => match revalidate(tx, transfer, facts).await {
+                        Ok(()) => Ok(()),
+                        Err(RevalidationError::Transfer(error)) => Err(error),
+                        Err(RevalidationError::ReadOnlyDestination) => {
+                            // Abort inside the transaction; preserve the reason for the response.
+                            read_only_destination = true;
+                            Err(TransferError::Conflict)
+                        }
+                    },
                 }
             })
-            .await?;
+            .await;
+        if read_only_destination && matches!(committed, Err(TransferError::Conflict)) {
+            return Err(RevalidationError::ReadOnlyDestination.into());
+        }
+        committed?;
         Ok(())
     }
 
@@ -263,10 +275,12 @@ impl Coordinator {
 }
 
 fn rejects_plan(error: &anyhow::Error) -> bool {
-    if matches!(
-        error.downcast_ref::<TransferError>(),
-        Some(TransferError::Conflict | TransferError::InvalidInput)
-    ) {
+    if read_only_destination(error)
+        || matches!(
+            error.downcast_ref::<TransferError>(),
+            Some(TransferError::Conflict | TransferError::InvalidInput)
+        )
+    {
         return true;
     }
     let Some(ClientError::Http(peer)) = error.downcast_ref::<ClientError>() else {
@@ -279,6 +293,13 @@ fn rejects_plan(error: &anyhow::Error) -> bool {
                 | (StatusCode::UNPROCESSABLE_ENTITY, "invalid_transfer")
         )
     })
+}
+
+fn read_only_destination(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<RevalidationError>(),
+        Some(RevalidationError::ReadOnlyDestination)
+    )
 }
 
 #[derive(Debug)]
@@ -307,6 +328,12 @@ async fn execute(
                     StatusCode::MISDIRECTED_REQUEST,
                     "wrong_shard",
                     "not the transfer's coordinator shard",
+                )
+            } else if read_only_destination(&error) {
+                (
+                    StatusCode::CONFLICT,
+                    "release_stale",
+                    "a release destination is now read-only",
                 )
             } else if let Some(error) = error.downcast_ref::<TransferError>() {
                 match error {

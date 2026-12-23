@@ -9,7 +9,10 @@ use obsr_db::build::{Target, describe_target};
 use obsr_db::source::attributes::{PgAttributes, Scope};
 use obsr_db::source::packages::{PackageError, PackageRepository, PgPackages};
 use obsr_db::source::projects::{PgProjects, ProjectError, ProjectRepository};
+use obsr_db::source::scm;
+use obsr_db::yocto::projects;
 use obsr_model::types::{Login, ProjectName, Sha256, TransferKind};
+use obsr_model::yocto::YoctoRole;
 use obsr_storage_client::server::response::ApiError;
 use obsr_storage_client::v1::ServiceTarget;
 use serde::{Deserialize, Serialize};
@@ -28,6 +31,23 @@ struct ReleaseFacts {
     policy_inputs: FrozenSource,
     targets: Vec<ServiceTarget>,
     policy_digest: Sha256,
+}
+
+/// Why settlement could not revalidate a release.
+#[derive(Debug, thiserror::Error)]
+pub enum RevalidationError {
+    /// A destination is now read-only because it is managed by SCM or Yocto.
+    #[error("a release destination is now read-only")]
+    ReadOnlyDestination,
+    /// A transfer precondition or a database operation failed.
+    #[error(transparent)]
+    Transfer(#[from] TransferError),
+}
+
+impl From<ApiError> for RevalidationError {
+    fn from(error: ApiError) -> Self {
+        condition_error(error).into()
+    }
 }
 
 /// Freezes the PostgreSQL facts on which caller-side release authorization depends.
@@ -64,7 +84,8 @@ pub async fn freeze(
     scopes.extend(targets.iter().cloned());
     let mut authorization = Guards::default();
     authorization.observe_authorization(tx, &scopes).await?;
-    let policy_digest = policy_digest(tx, actor, &targets).await?;
+    let policy_digest =
+        policy_digest(tx, actor, &targets, async |_, _, _| Ok::<(), ApiError>(())).await?;
     serde_json::to_value(ReleaseFacts {
         source: source.source,
         policy_inputs: authorization.freeze()?,
@@ -76,42 +97,39 @@ pub async fn freeze(
 
 /// Revalidates durable release facts under settlement locks without storage or network calls.
 ///
-/// This function is suitable for [`obsr_db::build::transfers::PgTransfers::commit_checked`].
-/// Its only I/O is through the already-open settlement transaction.
+/// Call this from the recheck callback of
+/// [`obsr_db::build::transfers::PgTransfers::commit_checked`] after the transfer
+/// has locked its destination scopes. Its only I/O is through that transaction.
 ///
 /// # Errors
-/// Rejects changed metadata, actor roles, target release attributes, or source-chain inputs.
+/// Rejects read-only destinations and changed metadata, actor roles, release attributes,
+/// or source-chain inputs.
 pub async fn revalidate(
     tx: &mut PgTransaction<'_>,
     transfer: &Transfer,
     caller_facts: &Value,
-) -> Result<(), TransferError> {
+) -> Result<(), RevalidationError> {
     if transfer.plan.kind != TransferKind::Release {
-        return Err(TransferError::InvalidInput);
+        return Err(TransferError::InvalidInput.into());
     }
-    let facts = ReleaseFacts::deserialize(caller_facts)?;
+    let facts = ReleaseFacts::deserialize(caller_facts).map_err(TransferError::from)?;
     lock_dependencies(tx, transfer, &facts).await?;
-    let policy = policy_digest(tx, &transfer.plan.actor, &facts.targets)
-        .await
-        .map_err(condition_error)?;
+    let policy = policy_digest(tx, &transfer.plan.actor, &facts.targets, check_destination).await?;
     if policy != facts.policy_digest
-        || !facts.source.is_current(tx).await.map_err(condition_error)?
-        || !facts
-            .policy_inputs
-            .is_current(tx)
-            .await
-            .map_err(condition_error)?
+        || !facts.source.is_current(tx).await?
+        || !facts.policy_inputs.is_current(tx).await?
     {
-        return Err(TransferError::Conflict);
+        return Err(TransferError::Conflict.into());
     }
     Ok(())
 }
 
-async fn policy_digest(
+async fn policy_digest<E: From<ApiError>>(
     tx: &mut PgTransaction<'_>,
     actor: &Login,
     targets: &[ServiceTarget],
-) -> Result<Sha256, ApiError> {
+    mut check: impl AsyncFnMut(&mut PgTransaction<'_>, i64, Option<i64>) -> Result<(), E>,
+) -> Result<Sha256, E> {
     let user = PgUsers
         .get_by_login(tx, actor)
         .await
@@ -133,20 +151,45 @@ async fn policy_digest(
             .await
             .map_err(database_error)?
             .ok_or_else(conflict)?;
-        limits.push(release_limit(tx, project.id, None).await?);
-        if let Some(name) = &target.package
-            && let Some(package) = PgPackages
+        let package_id = match &target.package {
+            Some(name) => PgPackages
                 .get_by_name(tx, project.id, name)
                 .await
                 .map_err(database_error)?
-        {
-            limits.push(release_limit(tx, project.id, Some(package.id)).await?);
+                .map(|package| package.id),
+            None => None,
+        };
+        check(tx, project.id, package_id).await?;
+        limits.push(release_limit(tx, project.id, None).await?);
+        if package_id.is_some() {
+            limits.push(release_limit(tx, project.id, package_id).await?);
         }
     }
     Ok(collaboration::hash(format_args!(
         "{actor:?}{id:?}{roles:?}{groups:?}{limits:?}",
         id = user.id
     )))
+}
+
+async fn check_destination(
+    tx: &mut PgTransaction<'_>,
+    project_id: i64,
+    package_id: Option<i64>,
+) -> Result<(), RevalidationError> {
+    // Settlement already holds the scope locks used by SCM registration writers.
+    let role = projects::by_project(tx, project_id)
+        .await
+        .map_err(database_error)?
+        .map(|project| project.role);
+    if matches!(role, Some(YoctoRole::Layer | YoctoRole::Bitbake))
+        || scm::find_managing_source(tx, project_id, package_id)
+            .await
+            .map_err(database_error)?
+            .is_some()
+    {
+        return Err(RevalidationError::ReadOnlyDestination);
+    }
+    Ok(())
 }
 
 async fn release_limit(

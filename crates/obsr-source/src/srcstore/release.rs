@@ -31,7 +31,7 @@ use super::{
     snapshot::{self, FrozenSource, Guards, Selection, Snapshot, View},
 };
 
-pub use conditions::{freeze, revalidate};
+pub use conditions::{RevalidationError, freeze, revalidate};
 
 /// Resolved commit, source dependencies, and build producers for a manual release.
 #[derive(Debug, Serialize, Deserialize)]
