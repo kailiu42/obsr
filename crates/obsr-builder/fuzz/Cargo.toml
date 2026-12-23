@@ -1,0 +1,28 @@
+[package]
+name = "obsr-builder-fuzz"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+license = "GPL-2.0-or-later"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+flate2 = "1.1.11"
+libfuzzer-sys = "0.4"
+obsr-builder = { path = ".." }
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[[bin]]
+name = "archive"
+path = "fuzz_targets/archive.rs"
+test = false
+doc = false
+bench = false

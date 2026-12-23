@@ -1,0 +1,762 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+//! Runtime entry for a single disposable Linux PID, mount and network namespace.
+
+use std::{
+    collections::HashMap,
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    os::unix::{
+        fs::{DirBuilderExt, FileExt, OpenOptionsExt},
+        process::ExitStatusExt,
+    },
+    path::Path,
+    process::{Command, ExitStatus, Stdio},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context as _, Result, ensure};
+use md5::Md5;
+use obsr_proto::builder::{
+    MAX_CHUNK_BYTES, PROTOCOL_MINOR,
+    v1::{
+        Accepted, BuildReport, Finished, Heartbeat, Log, Outcome, Phase, PhaseEnded, PhaseStarted,
+        SampleKind, StopReason, Stopping, ToolStatus, WindowAck, envelope::Body, tool_status,
+        window_ack,
+    },
+};
+use rustix::{
+    fs::{Gid, Mode, OFlags, Uid, chown, fcntl_getfl, fcntl_setfl, open, openat},
+    process::{DumpableBehavior, set_dumpable_behavior},
+};
+use sha2::{Digest, Sha256};
+
+use crate::{
+    core::{SessionState, TrustedProfile, ValidatedSpec, validate},
+    driver::{Cancellation, envelope, read_frame, write_frame},
+};
+
+#[doc(hidden)]
+pub mod archive;
+mod isolation;
+mod outputs;
+mod rpm;
+
+const BUILD_UID: u32 = 399;
+const BUILD_GID: u32 = 399;
+const IO_BUFFER: usize = 32 * 1024;
+
+/// Execute a single framed Start as PID 1 in a disposable OCI container.
+///
+/// The launcher must supply the read-only object file, private namespaces, a
+/// read-only tooling image and a fresh size-capped tmpfs at `root`. It must
+/// destroy the whole container if runtime cleanup cannot be confirmed.
+///
+/// # Errors
+/// Returns an error if Start is invalid, the transport breaks or cleanup fails.
+pub fn run_once(
+    mut input: impl Read + Send + 'static,
+    mut output: impl Write,
+    objects: &File,
+    root: &Path,
+    profile: &TrustedProfile,
+) -> Result<()> {
+    let frame = read_frame(&mut input)?;
+    ensure!(
+        frame.seq == 1 && frame.minor == PROTOCOL_MINOR,
+        "unexpected Start frame"
+    );
+    let Some(Body::Start(start)) = frame.body else {
+        anyhow::bail!("one-shot runner requires Start as the first message");
+    };
+    let meta = objects.metadata()?;
+    ensure!(meta.is_file(), "invalid object table file");
+    let spec = validate(&start, &frame.run_id, profile, meta.len())?;
+    let mut state = SessionState::default();
+    let digest: [u8; 32] = start.spec_sha256.as_slice().try_into()?;
+    state.start(digest)?;
+    let mut writer = Wire {
+        output: &mut output,
+        run_id: &frame.run_id,
+        scratch: Vec::new(),
+        sequences: [0; 3],
+    };
+    writer.send(Body::Accepted(Accepted {
+        spec_sha256: start.spec_sha256,
+    }))?;
+    if let Err(error) = isolation::preflight(root, objects, spec.budget()) {
+        eprintln!("refusing isolation or capacity: {error:#}");
+        state.finish(Outcome::Capacity)?;
+        writer.send(Body::Finished(Finished {
+            report: Some(BuildReport {
+                outcome: Outcome::Capacity as i32,
+                ..BuildReport::default()
+            }),
+        }))?;
+        return Ok(());
+    }
+    set_dumpable_behavior(DumpableBehavior::NotDumpable)?;
+    let limits = spec.spec().limits.as_ref().context("missing limits")?;
+    let cancellation = Arc::new(Cancellation::default());
+    let credits = Arc::new(Credits {
+        log_end: AtomicU64::new(0),
+        files: Mutex::new(HashMap::new()),
+        verified: AtomicU64::new(0),
+        malformed: AtomicBool::new(false),
+        repeated_start: AtomicBool::new(false),
+        log_limit: limits.max_log_bytes,
+        file_limit: limits.max_output_files,
+        byte_limit: limits.max_output_bytes,
+    });
+    let run_id = frame.run_id.clone();
+    let control_stop = Arc::clone(&cancellation);
+    let control_credits = Arc::clone(&credits);
+    thread::Builder::new()
+        .name("builder-control".into())
+        .spawn(move || {
+            let mut seq = 1_u64;
+            while let Ok(frame) = read_frame(&mut input) {
+                if frame.run_id != run_id
+                    || frame.minor != PROTOCOL_MINOR
+                    || seq.checked_add(1) != Some(frame.seq)
+                {
+                    break;
+                }
+                seq = frame.seq;
+                match frame.body {
+                    Some(Body::WindowAck(value)) if control_credits.grant(&value) => {}
+                    Some(Body::VerifiedAck(value))
+                        if value.manifest_seq != 0
+                            && control_credits
+                                .verified
+                                .compare_exchange(
+                                    0,
+                                    value.manifest_seq,
+                                    Ordering::Release,
+                                    Ordering::Relaxed,
+                                )
+                                .is_ok() => {}
+                    Some(Body::Cancel(value)) => {
+                        if let Ok(reason) = StopReason::try_from(value.reason)
+                            && reason != StopReason::Unspecified
+                        {
+                            control_stop.stop(reason);
+                            return;
+                        }
+                        break;
+                    }
+                    Some(Body::Start(value))
+                        if value.spec_sha256.as_slice() == digest
+                            && Sha256::digest(&value.spec).as_slice() == digest =>
+                    {
+                        control_credits
+                            .repeated_start
+                            .store(true, Ordering::Release);
+                    }
+                    _ => break,
+                }
+            }
+            control_credits.malformed.store(true, Ordering::Release);
+            control_stop.stop(StopReason::Canceled);
+        })?;
+    let started = Instant::now();
+    let work = root.join(".obsr");
+    let mut context = Context {
+        spec: &spec,
+        root,
+        work: &work,
+        objects,
+        report: BuildReport::default(),
+        wire: &mut writer,
+        cancellation: &cancellation,
+        credits: &credits,
+        started,
+        wall: Duration::from_millis(limits.wall_timeout_ms),
+        idle: Duration::from_millis(limits.log_idle_timeout_ms),
+        log_limit: limits.max_log_bytes,
+        log_offset: 0,
+        current: None,
+        archive_limits: archive::ArchiveLimits {
+            bytes: spec.budget().disk_bytes,
+            files: 250_000,
+        },
+        peak_root: 0,
+        last_heartbeat: started,
+        heartbeat_interval: Duration::from_millis(
+            (limits.heartbeat_timeout_ms / 2).clamp(1, 1_000),
+        ),
+        digest,
+    };
+    let run = (|| {
+        context.phase(Phase::Prepare)?;
+        context.materialize()?;
+        rpm::run(&mut context)?;
+        context.phase(Phase::Collect)?;
+        let manifest = outputs::collect(&mut context, &credits)?;
+        state.verified()?;
+        context.phase(Phase::Finish)?;
+        context.end_phase()?;
+        context.report.manifest = Some(manifest);
+        Ok::<_, anyhow::Error>(())
+    })();
+    isolation::reap_children()?;
+    context.sample(SampleKind::Final)?;
+    if credits.malformed.load(Ordering::Acquire) {
+        state.finish(Outcome::InfrastructureFailure)?;
+    } else if let Some(reason) = cancellation.reason() {
+        state.cancel(reason);
+        context.wire.send(Body::Stopping(Stopping {
+            reason: reason as i32,
+        }))?;
+    } else if let Err(error) = run {
+        eprintln!("{error:#}");
+        if credits.log_end.load(Ordering::Acquire) != 0 {
+            context.log(format!("{error:#}\n").as_bytes())?;
+        }
+        let outcome = Outcome::try_from(context.report.outcome)
+            .ok()
+            .filter(|outcome| *outcome != Outcome::Unspecified)
+            .unwrap_or(Outcome::InfrastructureFailure);
+        state.finish(outcome)?;
+    } else if cancellation.seal() {
+        state.finish(Outcome::Success)?;
+    } else {
+        state.cancel(cancellation.reason().context("missing reason for stop")?);
+    }
+    let outcome = state.outcome().context("run has no outcome")?;
+    context.report.outcome = outcome as i32;
+    if outcome != Outcome::Success {
+        context.report.manifest = None;
+        context.report.failure_stage = context.current.map(|phase| phase as i32);
+    }
+    context.wire.send(Body::Finished(Finished {
+        report: Some(context.report),
+    }))?;
+    Ok(())
+}
+
+struct Credits {
+    log_end: AtomicU64,
+    files: Mutex<HashMap<u64, u64>>,
+    verified: AtomicU64,
+    malformed: AtomicBool,
+    repeated_start: AtomicBool,
+    log_limit: u64,
+    file_limit: u32,
+    byte_limit: u64,
+}
+
+impl Credits {
+    fn grant(&self, ack: &WindowAck) -> bool {
+        if ack.next_offset != 0 || ack.window_bytes == 0 {
+            return false;
+        }
+        // This local transport grants each bounded stream once, in full.
+        match &ack.stream {
+            Some(window_ack::Stream::Log(_)) if ack.window_bytes == self.log_limit => self
+                .log_end
+                .compare_exchange(0, ack.window_bytes, Ordering::Release, Ordering::Relaxed)
+                .is_ok(),
+            Some(window_ack::Stream::FileId(id))
+                if *id != 0 && ack.window_bytes <= self.byte_limit =>
+            {
+                let Ok(mut files) = self.files.lock() else {
+                    return false;
+                };
+                if files.len() >= self.file_limit as usize {
+                    return false;
+                }
+                if let std::collections::hash_map::Entry::Vacant(entry) = files.entry(*id) {
+                    entry.insert(ack.window_bytes);
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn file_end(&self, id: u64) -> u64 {
+        self.files
+            .lock()
+            .ok()
+            .and_then(|files| files.get(&id).copied())
+            .unwrap_or(0)
+    }
+}
+
+struct Wire<'a> {
+    output: &'a mut dyn Write,
+    run_id: &'a str,
+    scratch: Vec<u8>,
+    sequences: [u64; 3],
+}
+
+impl Wire<'_> {
+    fn send(&mut self, body: Body) -> Result<u64> {
+        let stream = match body {
+            Body::Log(_) => 1,
+            Body::File(_) => 2,
+            _ => 0,
+        };
+        let seq = self.sequences[stream]
+            .checked_add(1)
+            .context("stream sequence overflow")?;
+        self.sequences[stream] = seq;
+        write_frame(
+            &mut self.output,
+            &mut self.scratch,
+            &envelope(self.run_id, seq, body),
+        )?;
+        Ok(seq)
+    }
+}
+
+struct Context<'a> {
+    spec: &'a ValidatedSpec,
+    root: &'a Path,
+    work: &'a Path,
+    objects: &'a File,
+    report: BuildReport,
+    wire: &'a mut Wire<'a>,
+    cancellation: &'a Cancellation,
+    credits: &'a Credits,
+    started: Instant,
+    wall: Duration,
+    idle: Duration,
+    log_limit: u64,
+    log_offset: u64,
+    current: Option<Phase>,
+    archive_limits: archive::ArchiveLimits,
+    peak_root: u64,
+    last_heartbeat: Instant,
+    heartbeat_interval: Duration,
+    digest: [u8; 32],
+}
+
+impl Context<'_> {
+    fn phase(&mut self, phase: Phase) -> Result<()> {
+        self.check_running()?;
+        self.end_phase()?;
+        self.report.tool_status = None;
+        self.current = Some(phase);
+        self.wire.send(Body::PhaseStarted(PhaseStarted {
+            phase: phase as i32,
+        }))?;
+        self.sample(SampleKind::PhaseBoundary)
+    }
+
+    fn end_phase(&mut self) -> Result<()> {
+        if let Some(phase) = self.current.take() {
+            self.wire.send(Body::PhaseEnded(PhaseEnded {
+                phase: phase as i32,
+                tool_status: self.report.tool_status,
+            }))?;
+        }
+        Ok(())
+    }
+
+    fn sample(&mut self, kind: SampleKind) -> Result<()> {
+        let mut sample = isolation::sample(self.root, self.started, self.current, kind);
+        if let Some(used) = sample.root_used_peak_bytes {
+            self.peak_root = self.peak_root.max(used);
+            sample.root_used_peak_bytes = Some(self.peak_root);
+        }
+        if kind != SampleKind::Periodic && self.report.observations.len() < 16 {
+            self.report.observations.push(sample);
+        }
+        self.wire.send(Body::Sample(sample))?;
+        self.last_heartbeat = Instant::now();
+        Ok(())
+    }
+
+    fn heartbeat(&mut self) -> Result<()> {
+        if self.credits.repeated_start.swap(false, Ordering::AcqRel) {
+            self.wire.send(Body::Accepted(Accepted {
+                spec_sha256: self.digest.to_vec(),
+            }))?;
+        }
+        if self.last_heartbeat.elapsed() >= self.heartbeat_interval {
+            self.wire.send(Body::Heartbeat(Heartbeat {}))?;
+            self.last_heartbeat = Instant::now();
+        }
+        Ok(())
+    }
+
+    fn check_running(&self) -> Result<()> {
+        if self.started.elapsed() >= self.wall {
+            self.cancellation.stop(StopReason::Timeout);
+        }
+        ensure!(self.cancellation.reason().is_none(), "build was stopped");
+        Ok(())
+    }
+
+    fn log(&mut self, bytes: &[u8]) -> Result<()> {
+        for chunk in bytes.chunks(MAX_CHUNK_BYTES) {
+            let len = usize::try_from((self.log_limit - self.log_offset).min(chunk.len() as u64))?;
+            if len == 0 {
+                break;
+            }
+            outputs::wait_for(self, || {
+                self.credits.log_end.load(Ordering::Acquire) >= self.log_offset + len as u64
+            })?;
+            self.wire.send(Body::Log(Log {
+                offset: self.log_offset,
+                data: chunk[..len].to_vec(),
+            }))?;
+            self.log_offset += len as u64;
+        }
+        Ok(())
+    }
+
+    fn command(&mut self, command: &mut Command) -> Result<ExitStatus> {
+        self.run_command(command, None)
+    }
+
+    fn capture(&mut self, command: &mut Command) -> Result<(ExitStatus, Vec<u8>)> {
+        let mut output = Vec::new();
+        let status = self.run_command(command, Some(Capture::Stdout(&mut output)))?;
+        Ok((status, output))
+    }
+
+    fn capture_stderr(&mut self, command: &mut Command) -> Result<(ExitStatus, Vec<u8>)> {
+        let mut diagnostic = Diagnostics::default();
+        let status = self.run_command(command, Some(Capture::Stderr(&mut diagnostic)))?;
+        diagnostic.end_line()?;
+        Ok((status, diagnostic.output))
+    }
+
+    fn run_command(
+        &mut self,
+        command: &mut Command,
+        mut capture: Option<Capture<'_>>,
+    ) -> Result<ExitStatus> {
+        self.check_running()?;
+        ensure!(
+            Path::new(command.get_program()).is_absolute(),
+            "tool path must be absolute"
+        );
+        let env: Vec<_> = command
+            .get_envs()
+            .map(|(name, value)| (name.to_owned(), value.map(ToOwned::to_owned)))
+            .collect();
+        command
+            .env_clear()
+            .env("LANG", "C.UTF-8")
+            .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin");
+        for (key, value) in env {
+            if let Some(value) = value {
+                command.env(key, value);
+            } else {
+                command.env_remove(key);
+            }
+        }
+        let mut child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .with_context(|| format!("launch {}", command.get_program().to_string_lossy()))?;
+        let result = (|| {
+            let mut out = child.stdout.take().context("missing tool stdout")?;
+            let mut err = child.stderr.take().context("missing tool stderr")?;
+            for pipe in [&out as &dyn std::os::fd::AsFd, &err] {
+                let fd = pipe.as_fd();
+                fcntl_setfl(fd, fcntl_getfl(fd)? | rustix::fs::OFlags::NONBLOCK)?;
+            }
+            let mut last_output = Instant::now();
+            let mut last_sample = last_output;
+            let mut buffer = [0; IO_BUFFER];
+            loop {
+                self.check_running()?;
+                self.heartbeat()?;
+                if last_output.elapsed() >= self.idle {
+                    self.cancellation.stop(StopReason::Timeout);
+                    self.check_running()?;
+                }
+                let status = child.try_wait()?;
+                if status.is_some() {
+                    isolation::reap_children()?;
+                }
+                let mut progress = false;
+                for (input, is_stdout) in [(&mut out as &mut dyn Read, true), (&mut err, false)] {
+                    loop {
+                        let n = match input.read(&mut buffer) {
+                            Ok(0) => break,
+                            Ok(n) => n,
+                            Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(error) => return Err(error.into()),
+                        };
+                        self.check_running()?;
+                        progress = true;
+                        match (capture.as_mut(), is_stdout) {
+                            (Some(Capture::Stdout(output)), true) => {
+                                ensure!(
+                                    output.len() + n <= 1024 * 1024,
+                                    "tool output exceeds capture limit"
+                                );
+                                output.extend_from_slice(&buffer[..n]);
+                            }
+                            (Some(Capture::Stderr(diagnostic)), false) => {
+                                diagnostic.push(&buffer[..n])?;
+                                self.log(&buffer[..n])?;
+                            }
+                            _ => self.log(&buffer[..n])?,
+                        }
+                        // Alternate streams even when a child is continuously writing.
+                        if status.is_none() {
+                            break;
+                        }
+                    }
+                }
+                if let Some(status) = status {
+                    self.report.tool_status = Some(tool_status(status));
+                    return Ok(status);
+                }
+                if progress {
+                    last_output = Instant::now();
+                } else {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                if last_sample.elapsed() >= Duration::from_secs(1) {
+                    self.sample(SampleKind::Periodic)?;
+                    last_sample = Instant::now();
+                }
+            }
+        })();
+        if result.is_err() {
+            isolation::kill_children()?;
+            let status = child.wait()?;
+            self.report.tool_status = Some(tool_status(status));
+            isolation::reap_children()?;
+        }
+        result
+    }
+
+    fn materialize(&mut self) -> Result<()> {
+        let spec = self.spec;
+        let inputs = spec.spec().inputs.as_ref().context("missing inputs")?;
+        fs::DirBuilder::new().mode(0o700).create(self.work)?;
+        fs::create_dir(self.work.join("objects"))?;
+        let top = self.root.join(rpm::RPM_TOPDIR.trim_start_matches('/'));
+        fs::create_dir(&top)?;
+        chown(
+            &top,
+            Some(Uid::from_raw(BUILD_UID)),
+            Some(Gid::from_raw(BUILD_GID)),
+        )?;
+        for directory in ["SOURCES", "SPECS", "RPMS", "SRPMS", "BUILD", "BUILDROOT"] {
+            let path = top.join(directory);
+            fs::create_dir(&path)?;
+            chown(
+                &path,
+                Some(Uid::from_raw(BUILD_UID)),
+                Some(Gid::from_raw(BUILD_GID)),
+            )?;
+        }
+        let deps = inputs
+            .dependencies
+            .as_ref()
+            .map(|list| list.entries.as_slice())
+            .unwrap_or_default();
+        let by_id: std::collections::HashMap<_, _> = inputs
+            .objects
+            .iter()
+            .map(|object| (object.id, object))
+            .collect();
+        let mut seen = std::collections::HashSet::new();
+        for source in spec.sources() {
+            self.copy_object(
+                by_id[&source.object_id],
+                &top.join("SOURCES").join(&source.name),
+                source.md5,
+            )?;
+            seen.insert(source.object_id);
+        }
+        for dep in deps {
+            self.copy_object(
+                by_id[&dep.object_id],
+                &self
+                    .work
+                    .join("objects")
+                    .join(format!("{}.rpm", dep.object_id)),
+                None,
+            )?;
+            seen.insert(dep.object_id);
+        }
+        if let Some(id) = inputs.expanded_config_object_id {
+            self.copy_object(by_id[&id], &self.work.join("expanded-config"), None)?;
+            seen.insert(id);
+        }
+        ensure!(seen.len() == inputs.objects.len(), "unreferenced objects");
+        Ok(())
+    }
+
+    fn prepare_identity(&self) -> Result<()> {
+        let dir = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+        let root = open(self.root, dir, Mode::empty())?;
+        let etc = openat(&root, "etc", dir, Mode::empty())?;
+        for (name, id, record) in [
+            (
+                "passwd",
+                BUILD_UID,
+                format!("obsrbuild:x:{BUILD_UID}:{BUILD_GID}::/obsr-build:/bin/sh"),
+            ),
+            ("group", BUILD_GID, format!("obsrbuild:x:{BUILD_GID}:")),
+        ] {
+            let mut file = File::from(openat(
+                &etc,
+                name,
+                OFlags::RDWR
+                    | OFlags::CLOEXEC
+                    | OFlags::NOFOLLOW
+                    | OFlags::NONBLOCK
+                    | OFlags::APPEND,
+                Mode::empty(),
+            )?);
+            let meta = file.metadata()?;
+            ensure!(
+                meta.is_file() && meta.len() <= 1024 * 1024,
+                "invalid buildroot /etc/{name}"
+            );
+            let mut current = String::new();
+            (&file).take(meta.len()).read_to_string(&mut current)?;
+            let mut existing = false;
+            for line in current.lines() {
+                let mut fields = line.split(':');
+                if fields.next() == Some("obsrbuild")
+                    || fields.nth(1).and_then(|value| value.parse().ok()) == Some(id)
+                {
+                    ensure!(
+                        !existing && line == record,
+                        "build identity conflicts in /etc/{name}"
+                    );
+                    existing = true;
+                }
+            }
+            if !existing {
+                if !current.is_empty() && !current.ends_with('\n') {
+                    file.write_all(b"\n")?;
+                }
+                writeln!(file, "{record}")?;
+            }
+        }
+        Ok(())
+    }
+
+    fn copy_object(
+        &mut self,
+        blob: &obsr_proto::builder::v1::Blob,
+        target: &Path,
+        expected_md5: Option<[u8; 16]>,
+    ) -> Result<()> {
+        let mut output = OpenOptions::new()
+            .mode(0o644)
+            .write(true)
+            .create_new(true)
+            .open(target)?;
+        let mut sha = Sha256::new();
+        let mut md5 = expected_md5.map(|_| Md5::new());
+        let mut buffer = [0; IO_BUFFER];
+        let mut offset = 0;
+        while offset < blob.size_bytes {
+            self.check_running()?;
+            self.heartbeat()?;
+            let len = usize::try_from((blob.size_bytes - offset).min(buffer.len() as u64))?;
+            let bytes = &mut buffer[..len];
+            self.objects
+                .read_exact_at(bytes, blob.disk_offset + offset)?;
+            sha.update(&*bytes);
+            if let Some(md5) = &mut md5 {
+                md5.update(&*bytes);
+            }
+            output.write_all(bytes)?;
+            offset += len as u64;
+        }
+        ensure!(
+            sha.finalize().as_slice() == blob.sha256,
+            "object {} digest mismatch",
+            blob.id
+        );
+        if let Some((hash, expected)) = md5.zip(expected_md5) {
+            ensure!(
+                hash.finalize().as_slice() == expected,
+                "source {} MD5 mismatch",
+                blob.id
+            );
+        }
+        Ok(())
+    }
+}
+
+enum Capture<'a> {
+    Stdout(&'a mut Vec<u8>),
+    Stderr(&'a mut Diagnostics),
+}
+
+#[derive(Default)]
+struct Diagnostics {
+    output: Vec<u8>,
+    line: Vec<u8>,
+    oversized: bool,
+}
+
+impl Diagnostics {
+    fn push(&mut self, data: &[u8]) -> Result<()> {
+        for part in data.split_inclusive(|byte| *byte == b'\n') {
+            if self.line.len() + part.len() > 16 * 1024 {
+                self.oversized = true;
+            } else if !self.oversized {
+                self.line.extend_from_slice(part);
+            }
+            if part.ends_with(b"\n") {
+                self.end_line()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn end_line(&mut self) -> Result<()> {
+        let relevant = [
+            b"scriptlet".as_slice(),
+            b"lua script failed:",
+            b" is needed",
+            b"Failed build dependencies",
+        ];
+        if relevant.iter().any(|phrase| {
+            self.line
+                .windows(phrase.len())
+                .any(|window| window == *phrase)
+        }) {
+            ensure!(
+                !self.oversized && self.output.len() + self.line.len() <= 1024 * 1024,
+                "RPM diagnostics exceed capture limit"
+            );
+            self.output.extend_from_slice(&self.line);
+        }
+        self.line.clear();
+        self.oversized = false;
+        Ok(())
+    }
+}
+
+fn tool_status(status: ExitStatus) -> ToolStatus {
+    ToolStatus {
+        status: status
+            .code()
+            .map(tool_status::Status::ExitCode)
+            .or_else(|| {
+                status
+                    .signal()
+                    .and_then(|signal| u32::try_from(signal).ok())
+                    .map(tool_status::Status::Signal)
+            }),
+    }
+}

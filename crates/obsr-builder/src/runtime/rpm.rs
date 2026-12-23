@@ -1,0 +1,678 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+mod header;
+mod order;
+mod recipe;
+
+use std::collections::BTreeSet;
+use std::fs::{self, File};
+use std::io::{self, BufReader, Read, Seek};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, ExitStatus};
+
+use anyhow::{Context as _, Result, bail, ensure};
+use obsr_proto::builder::v1::{
+    self, CheckKind, CheckOutcome, CheckResult, CheckSeverity, FileRole, Outcome, Phase,
+};
+use rpm::CompressionType;
+
+use super::{Context, archive, tool_status};
+use order::Package;
+
+pub(super) const RPM_TOPDIR: &str = "/obsr-build";
+pub(super) const RPM_SOURCES: &str = "obsr-build/SOURCES";
+pub(super) const RPM_RPMS: &str = "obsr-build/RPMS";
+pub(super) const RPM_SRPMS: &str = "obsr-build/SRPMS";
+
+const RPM: &str = "/usr/bin/rpm";
+const RPMBUILD: &str = "/usr/bin/rpmbuild";
+const DYNAMIC_EXIT: i32 = 11;
+
+pub(super) fn run(context: &mut Context<'_>) -> Result<()> {
+    context.phase(Phase::Bootstrap)?;
+    let spec = context.spec;
+    let wire = spec.spec();
+    let packages = package_metadata(context)?;
+    let installed: Vec<_> = packages.iter().map(|package| package.install).collect();
+    let order = spec.order(&order::prerequisites(&packages, &installed)?)?;
+    let bootstrap = spec.bootstrap();
+    let vm = wire.profile.as_ref().is_some_and(|profile| {
+        matches!(
+            v1::IsolationClass::try_from(profile.isolation),
+            Ok(v1::IsolationClass::Kvm | v1::IsolationClass::Kata),
+        )
+    });
+    let mut bootstrap_ids: BTreeSet<_> = bootstrap.preinstall.iter().copied().collect();
+    if vm {
+        bootstrap_ids.extend(bootstrap.vminstall.iter().copied());
+    }
+    let scripts: BTreeSet<_> = bootstrap.runscripts.iter().copied().collect();
+    let payloads: Vec<_> = packages
+        .iter()
+        .map(|package| bootstrap_ids.contains(&package.id))
+        .collect();
+    let bootstrap_order: Vec<_> = spec
+        .order(&order::prerequisites(&packages, &payloads)?)?
+        .into_iter()
+        .filter(|&index| payloads[index])
+        .collect();
+
+    let root = File::open(context.root)?;
+    for &index in &bootstrap_order {
+        context.check_running()?;
+        unpack_bootstrap(context, &root, &packages[index])?;
+    }
+    let mut rpmdb = outer_rpm(context.root);
+    rpmdb.arg("--initdb");
+    checked(context, &mut rpmdb, "initialize RPM database")?;
+    if !order.is_empty() {
+        // Validate the exact closed dependency set before executing any scriptlet.
+        let mut transaction = outer_rpm(context.root);
+        transaction.args(["--test", "--noscripts", "--notriggers"]);
+        install_args(&mut transaction, &packages, order.iter().copied());
+        checked(context, &mut transaction, "check offline RPM transaction")?;
+    }
+
+    let early: Vec<_> = bootstrap_order
+        .into_iter()
+        .filter(|&index| scripts.contains(&packages[index].id))
+        .collect();
+    if !early.is_empty() {
+        let mut transaction = outer_rpm(context.root);
+        // The complete transaction was validated above; the temporary
+        // bootstrap subset may have prerequisites installed only later.
+        transaction.arg("--nodeps");
+        install_args(&mut transaction, &packages, early.iter().copied());
+        checked_install(context, &mut transaction, "run bootstrap RPM scriptlets")?;
+    }
+    let early: BTreeSet<_> = early.into_iter().collect();
+    context.phase(Phase::Install)?;
+    let rest: Vec<_> = order
+        .into_iter()
+        .filter(|index| !early.contains(index))
+        .collect();
+    if !rest.is_empty() {
+        let mut transaction = outer_rpm(context.root);
+        install_args(&mut transaction, &packages, rest);
+        checked_install(
+            context,
+            &mut transaction,
+            "install offline RPM dependencies",
+        )?;
+    }
+    drop(packages);
+
+    context.prepare_identity()?;
+    context.phase(Phase::Build)?;
+    let inside_recipe = format!("/{RPM_SOURCES}/{}", spec.recipe());
+    let mut components = PathBuf::from(RPM_SOURCES);
+    components.push(spec.recipe());
+    let host_recipe = checked_path(context.root, &components)?;
+    ensure!(
+        fs::symlink_metadata(&host_recipe)?.is_file(),
+        "RPM recipe is not a regular file"
+    );
+    let changelog = changelog(context, &inside_recipe)?;
+    if wire.options.as_ref().and_then(|options| options.baselibs) == Some(true) {
+        let top = checked_path(context.root, Path::new(RPM_TOPDIR.trim_start_matches('/')))?;
+        use std::io::Write;
+        File::create_new(top.join(".rpmmacros"))?
+            .write_all(b"%_topdir /obsr-build\n%_disable_source_fetch 1\n")?;
+    }
+    // Recipe errors here are distinct from inability to spawn the build tool.
+    if let Err(error) = recipe::prepare(wire, &host_recipe, changelog.as_deref()) {
+        context.report.outcome = Outcome::RecipeFailure as i32;
+        return Err(error.context("prepare RPM recipe"));
+    }
+    let mut build = chroot(context.root, RPMBUILD, true);
+    recipe::rpmbuild_argv(&mut build, wire, spec.budget().jobs, &inside_recipe);
+    let (status, stderr) = context.capture_stderr(&mut build)?;
+    if !status.success() {
+        if launcher_failure(status) {
+            bail!("cannot start isolated rpmbuild: {status}");
+        }
+        context.report.outcome = Outcome::RecipeFailure as i32;
+        if status.code() == Some(DYNAMIC_EXIT) {
+            context.report.unmet_dynamic_requirements = dynamic_requirements(context, &stderr)?;
+        }
+        bail!("rpmbuild -ba failed: {status}");
+    }
+
+    if wire.options.as_ref().and_then(|options| options.baselibs) == Some(true) {
+        make_baselibs(context)?;
+    }
+    context.phase(Phase::Check)?;
+    run_checks(context)
+}
+
+fn package_metadata(context: &Context<'_>) -> Result<Vec<Package>> {
+    let dependencies = context
+        .spec
+        .spec()
+        .inputs
+        .as_ref()
+        .and_then(|inputs| inputs.dependencies.as_ref())
+        .map_or(&[][..], |list| list.entries.as_slice());
+    dependencies
+        .iter()
+        .map(|dependency| {
+            context.check_running()?;
+            load_dependency(context, dependency)
+                .with_context(|| format!("read RPM dependency object {}", dependency.object_id))
+        })
+        .collect()
+}
+
+fn load_dependency(context: &Context<'_>, dependency: &v1::Dependency) -> Result<Package> {
+    let path = object_path(context, dependency.object_id);
+    let metadata = header::read(&mut File::open(&path)?)?;
+    header::verify_nevra(
+        &metadata,
+        dependency.nevra.as_ref().context("missing RPM NEVRA")?,
+    )?;
+    if let Some(pin) = &dependency.hdrmd5 {
+        header::verify_hdrmd5(&metadata, pin)?;
+    }
+    let install = !dependency
+        .flags
+        .as_ref()
+        .is_some_and(|flags| flags.noinstall == Some(true));
+    let (requirements, provides) = if install {
+        header::verify_inventory(&metadata)?;
+        (metadata.get_requires()?, metadata.get_provides()?)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    Ok(Package {
+        id: dependency.object_id,
+        install,
+        path,
+        requirements,
+        provides,
+    })
+}
+
+fn object_path(context: &Context<'_>, id: u64) -> PathBuf {
+    context.work.join("objects").join(format!("{id}.rpm"))
+}
+
+fn unpack_bootstrap(context: &mut Context<'_>, root: &File, package: &Package) -> Result<()> {
+    let mut file = File::open(&package.path)?;
+    // The object was already authenticated and its metadata was bounded and
+    // parsed before this phase. Do not spool the expanded package to disk.
+    let compressor = header::read(&mut file)?.get_payload_compressor()?;
+    let input = BufReader::new(file);
+    let input: Box<dyn Read> = match compressor {
+        CompressionType::None => Box::new(input),
+        CompressionType::Gzip => Box::new(flate2::bufread::GzDecoder::new(input)),
+        CompressionType::Bzip2 => Box::new(bzip2::bufread::BzDecoder::new(input)),
+        CompressionType::Xz => {
+            Box::new(lzma_rust2::XzReader::new_mem_limit(input, false, 64 * 1024))
+        }
+        CompressionType::Zstd => Box::new(
+            ruzstd::decoding::StreamingDecoder::new_with_max_window_size(input, 64 * 1024 * 1024)?,
+        ),
+    };
+    // Give extraction a local copy; it is the only mutable state being
+    // updated, so reads can still consult deadline/cancellation in Context.
+    let mut remaining = context.archive_limits;
+    let input = Interruptible {
+        inner: input,
+        context,
+    };
+    archive::extract_cpio_preserving_mounts(
+        input,
+        root,
+        &mut remaining,
+        &["proc", "run", "dev/pts", "dev/shm"],
+    )
+    .with_context(|| format!("extract RPM bootstrap dependency object {}", package.id))?;
+    context.archive_limits = remaining;
+    Ok(())
+}
+
+struct Interruptible<'a, 'context> {
+    inner: Box<dyn Read>,
+    context: &'a Context<'context>,
+}
+
+impl Read for Interruptible<'_, '_> {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        self.context.check_running().map_err(io::Error::other)?;
+        self.inner.read(output)
+    }
+}
+
+fn outer_rpm(root: &Path) -> Command {
+    let mut command = Command::new(RPM);
+    command.args(["--noplugins", "--root"]).arg(root);
+    command.envs([
+        ("HOME", "/"),
+        ("LC_ALL", "C"),
+        ("SYSTEMD_OFFLINE", "1"),
+        ("YAST_IS_RUNNING", "instsys"),
+    ]);
+    command
+}
+
+fn install_args(
+    command: &mut Command,
+    packages: &[Package],
+    indices: impl IntoIterator<Item = usize>,
+) {
+    // Bytes and package identities were pinned independently before RPM sees
+    // them. Leave digest and dependency checking on; no keyring or fetching.
+    command.args(["--install", "--nosignature", "--"]);
+    command.args(indices.into_iter().map(|index| &packages[index].path));
+}
+
+fn chroot(root: &Path, program: &str, build_user: bool) -> Command {
+    let mut command = Command::new("/usr/bin/chroot");
+    if build_user {
+        command.args(["--userspec=399:399", "--groups=399"]);
+    }
+    command.arg(root).arg(program);
+    command.env("HOME", if build_user { RPM_TOPDIR } else { "/root" });
+    command.env("LC_ALL", "C");
+    command
+}
+
+fn checked(context: &mut Context<'_>, command: &mut Command, label: &str) -> Result<()> {
+    let status = context.command(command)?;
+    ensure!(status.success(), "{label}: {status}");
+    Ok(())
+}
+
+fn checked_install(context: &mut Context<'_>, command: &mut Command, label: &str) -> Result<()> {
+    let (status, stderr) = context.capture_stderr(command)?;
+    ensure!(status.success(), "{label}: {status}");
+    // RPM can leave the transaction exit status at zero for a failed
+    // non-critical scriptlet, e.g. a %post. The build still lacks the exact
+    // environment requested by its install plan.
+    if let Some(failure) = scriptlet_failure(&String::from_utf8_lossy(&stderr)) {
+        bail!("{label}: {failure}");
+    }
+    Ok(())
+}
+
+fn scriptlet_failure(stderr: &str) -> Option<&str> {
+    stderr.lines().find(|line| {
+        let Some(detail) = line
+            .strip_prefix("warning: ")
+            .or_else(|| line.strip_prefix("error: "))
+        else {
+            return false;
+        };
+        (detail.starts_with('%') && detail.contains(") scriptlet failed"))
+            || detail.starts_with("lua script failed:")
+    })
+}
+
+fn launcher_failure(status: ExitStatus) -> bool {
+    // GNU chroot reserves these for setup/exec errors. An inability to
+    // execute the tool is not evidence of a failing recipe.
+    matches!(status.code(), Some(125..=127))
+}
+
+fn changelog(context: &mut Context<'_>, recipe: &str) -> Result<Option<Vec<u8>>> {
+    let spec = context.spec;
+    if spec
+        .spec()
+        .options
+        .as_ref()
+        .and_then(|options| options.changelog)
+        != Some(true)
+        || !spec
+            .sources()
+            .iter()
+            .any(|source| source.name.ends_with(".changes"))
+    {
+        return Ok(None);
+    }
+    let mut converter = chroot(context.root, "/usr/lib/build/changelog2spec", true);
+    converter.args(["--file", recipe]);
+    let (status, output) = context.capture(&mut converter)?;
+    ensure!(status.success(), "generate RPM changelog: {status}");
+    Ok(Some(output))
+}
+
+fn make_baselibs(context: &mut Context<'_>) -> Result<()> {
+    let pkgs = rpm_products(context, RPM_RPMS)?;
+    if pkgs.is_empty() {
+        return Ok(());
+    }
+    let mut command = chroot(context.root, "/usr/lib/build/mkbaselibs", true);
+    if present(context.root, "usr/lib/build/baselibs_global.conf")? {
+        command.args(["-c", "/usr/lib/build/baselibs_global.conf"]);
+    }
+    if present(context.root, "obsr-build/SOURCES/baselibs.conf")? {
+        command.args(["-c", "/obsr-build/SOURCES/baselibs.conf"]);
+    } else if present(context.root, "usr/lib/build/baselibs.conf")? {
+        command.args(["-c", "/usr/lib/build/baselibs.conf"]);
+    }
+    if let Some(buildtime) = context
+        .spec
+        .spec()
+        .options
+        .as_ref()
+        .and_then(|options| options.buildtime)
+    {
+        command.env("SOURCE_DATE_EPOCH", buildtime.to_string());
+    }
+    command.args(pkgs.iter().map(|pkg| Path::new("/").join(pkg)));
+    checked(context, &mut command, "generate RPM baselibs")
+}
+
+fn dynamic_requirements(context: &Context<'_>, stderr: &[u8]) -> Result<Vec<String>> {
+    let mut products = rpm_products(context, RPM_SRPMS)?
+        .into_iter()
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(".buildreqs.nosrc.rpm"))
+        });
+    let Some(product) = products.next() else {
+        // RPM may use the same status for ordinary missing static requirements,
+        // in which case it does not write a generated requirements package.
+        return Ok(Vec::new());
+    };
+    ensure!(
+        products.next().is_none(),
+        "multiple generated RPM requirements packages"
+    );
+    let metadata = header::read(&mut File::open(context.root.join(product))?)?;
+    ensure!(
+        metadata.is_source_package(),
+        "generated requirements are not a source RPM"
+    );
+    let declared: BTreeSet<_> = metadata
+        .get_requires()?
+        .into_iter()
+        .filter(|require| !require.name.starts_with("rpmlib("))
+        .map(|require| require.to_string())
+        .collect();
+    parse_unmet(stderr, &declared)
+}
+
+fn parse_unmet(stderr: &[u8], declared: &BTreeSet<String>) -> Result<Vec<String>> {
+    let stderr = String::from_utf8_lossy(stderr);
+    let mut missing = BTreeSet::new();
+    for line in stderr.lines().filter_map(|line| line.strip_prefix('\t')) {
+        // Split at the last delimiter: a native expression may itself contain
+        // spaces or text matching the delimiter.
+        if let Some((requirement, _)) = line.rsplit_once(" is needed by ")
+            && let Some(requirement) = declared.get(requirement.trim_end())
+        {
+            missing.insert(requirement.clone());
+        }
+    }
+    ensure!(
+        !missing.is_empty(),
+        "rpmbuild did not identify the unmet dynamic requirements"
+    );
+    Ok(missing.into_iter().collect())
+}
+
+fn run_checks(context: &mut Context<'_>) -> Result<()> {
+    let Some(policy) = &context.spec.spec().checks else {
+        return Ok(());
+    };
+    for rule in &policy.post_checks {
+        let kind = CheckKind::try_from(rule.kind)?;
+        let severity = CheckSeverity::try_from(rule.severity)?;
+        let fatal = severity == CheckSeverity::Fatal;
+        let (name, (outcome, raw)) = match kind {
+            CheckKind::Postcheck => ("postcheck", postchecks(context)?),
+            CheckKind::Rpmlint => ("rpmlint", rpmlint(context)?),
+            CheckKind::FileValidation => {
+                let success = match validate_files(context) {
+                    Ok(()) => CheckOutcome::Passed,
+                    Err(error) => {
+                        context.log(format!("RPM file validation: {error:#}\n").as_bytes())?;
+                        CheckOutcome::Failed
+                    }
+                };
+                ("file_validation", (success, None))
+            }
+            CheckKind::Unspecified => bail!("invalid RPM check kind"),
+        };
+        let outcome = if outcome == CheckOutcome::Failed && !fatal {
+            CheckOutcome::Warning
+        } else {
+            outcome
+        };
+        context.report.checks.push(CheckResult {
+            name: name.into(),
+            outcome: outcome as i32,
+            tool_status: raw.map(tool_status),
+        });
+        if outcome == CheckOutcome::Failed {
+            if raw.is_none_or(|status| !launcher_failure(status)) {
+                context.report.outcome = Outcome::RecipeFailure as i32;
+            }
+            bail!("RPM {name} check failed");
+        }
+    }
+    Ok(())
+}
+
+type Check = (CheckOutcome, Option<ExitStatus>);
+
+fn postchecks(context: &mut Context<'_>) -> Result<Check> {
+    let mut last = None;
+    for directory in ["usr/lib/build/checks", "usr/lib/build/post-build-checks"] {
+        if !present(context.root, directory)? {
+            continue;
+        }
+        let directory = checked_path(context.root, Path::new(directory))?;
+        let mut scripts = fs::read_dir(directory)?.collect::<io::Result<Vec<_>>>()?;
+        scripts.sort_unstable_by_key(fs::DirEntry::file_name);
+        for script in scripts {
+            let metadata = fs::symlink_metadata(script.path())?;
+            if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
+                continue;
+            }
+            let path = Path::new("/").join(script.path().strip_prefix(context.root)?);
+            let mut command = chroot(
+                context.root,
+                path.to_str().context("invalid check name")?,
+                true,
+            );
+            command.envs([("BUILD_ROOT", "/"), ("TOPDIR", RPM_TOPDIR)]);
+            let status = context.command(&mut command)?;
+            if !status.success() {
+                return Ok((CheckOutcome::Failed, Some(status)));
+            }
+            last = Some(status);
+        }
+    }
+    Ok((
+        last.map_or(CheckOutcome::Skipped, |_| CheckOutcome::Passed),
+        last,
+    ))
+}
+
+fn rpmlint(context: &mut Context<'_>) -> Result<Check> {
+    let mut tool = None;
+    for path in ["opt/testing/bin/rpmlint", "usr/bin/rpmlint"] {
+        if present(context.root, path)? {
+            tool = Some(format!("/{path}"));
+            break;
+        }
+    }
+    let Some(tool) = tool else {
+        return Ok((CheckOutcome::Skipped, None));
+    };
+    let mut packages = rpm_products(context, RPM_RPMS)?;
+    packages.extend(rpm_products(context, RPM_SRPMS)?);
+    if packages.is_empty() {
+        return Ok((CheckOutcome::Skipped, None));
+    }
+    let mut command = chroot(context.root, &tool, true);
+    command
+        .arg("--info")
+        .args(packages.iter().map(|path| Path::new("/").join(path)));
+    let status = context.command(&mut command)?;
+    Ok((
+        if status.success() {
+            CheckOutcome::Passed
+        } else {
+            CheckOutcome::Failed
+        },
+        Some(status),
+    ))
+}
+
+fn validate_files(context: &Context<'_>) -> Result<()> {
+    for (tree, source) in [(RPM_RPMS, false), (RPM_SRPMS, true)] {
+        for path in rpm_products(context, tree)? {
+            let metadata = header::read(&mut File::open(context.root.join(&path))?)
+                .with_context(|| format!("read {}", path.display()))?;
+            ensure!(
+                metadata.is_source_package() == source,
+                "misplaced RPM {}",
+                path.display()
+            );
+            if !source {
+                for tag in [
+                    rpm::IndexTag::RPMTAG_FILEUSERNAME,
+                    rpm::IndexTag::RPMTAG_FILEGROUPNAME,
+                ] {
+                    match metadata.header.get_entry_data_as_string_array(tag) {
+                        Ok(owners) => ensure!(
+                            !owners
+                                .iter()
+                                .any(|&owner| matches!(owner, "abuild" | "399")),
+                            "build user owns a file in {}",
+                            path.display()
+                        ),
+                        Err(rpm::Error::TagNotFound(_)) => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// Commands have been stopped before inspection: no child can swap an
+// inspected path between symlink checks and the following open.
+fn checked_path(root: &Path, relative: &Path) -> Result<PathBuf> {
+    let mut path = root.to_path_buf();
+    for part in relative.components() {
+        let Component::Normal(part) = part else {
+            bail!("invalid RPM work path");
+        };
+        path.push(part);
+        ensure!(
+            !fs::symlink_metadata(&path)?.is_symlink(),
+            "symlink in RPM work path"
+        );
+    }
+    Ok(path)
+}
+
+fn present(root: &Path, relative: &str) -> Result<bool> {
+    let relative = Path::new(relative);
+    let directory = relative.parent().context("missing RPM command directory")?;
+    let directory = match checked_path(root, directory) {
+        Ok(directory) => directory,
+        Err(error)
+            if error
+                .downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+        {
+            return Ok(false);
+        }
+        Err(error) => return Err(error),
+    };
+    let path = directory.join(relative.file_name().context("missing RPM command name")?);
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn rpm_products(context: &Context<'_>, tree: &str) -> Result<Vec<PathBuf>> {
+    let tree = checked_path(context.root, Path::new(tree))?;
+    let mut pending = vec![(tree, 0)];
+    let mut output = Vec::new();
+    let mut scanned = 0;
+    let max_rpms = context
+        .spec
+        .spec()
+        .limits
+        .as_ref()
+        .context("missing output limits")?
+        .max_output_files;
+    while let Some((directory, depth)) = pending.pop() {
+        context.check_running()?;
+        ensure!(depth < 16, "RPM output directory is too deep");
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            scanned += 1;
+            ensure!(scanned <= 250_000, "too many RPM output entries");
+            let kind = entry.file_type()?;
+            let path = entry.path();
+            if kind.is_dir() {
+                pending.push((path, depth + 1));
+            } else if path.extension().is_some_and(|ext| ext == "rpm") {
+                ensure!(kind.is_file(), "non-regular RPM output {}", path.display());
+                ensure!(output.len() < max_rpms as usize, "too many RPM outputs");
+                output.push(path.strip_prefix(context.root)?.to_owned());
+            }
+        }
+    }
+    output.sort_unstable();
+    Ok(output)
+}
+
+pub(super) fn package_name(file: &mut File) -> Result<String> {
+    let name = header::read(file)?.get_name()?.to_owned();
+    file.rewind()?;
+    Ok(name)
+}
+
+pub(super) fn artifact_role(file: &mut File, main_package: &str) -> Result<FileRole> {
+    let metadata = header::read(file)?;
+    let role = if metadata.is_source_package() {
+        FileRole::SourcePackage
+    } else if metadata.get_name()? == main_package {
+        FileRole::MainPackage
+    } else {
+        FileRole::Package
+    };
+    file.rewind()?;
+    Ok(role)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn unmet_report_preserves_native_expressions_and_excludes_satisfied_requirements()
+    -> anyhow::Result<()> {
+        let declared = BTreeSet::from(["(foo >= 2 or bar)".into(), "already-installed".into()]);
+        let stderr = b"error: Failed build dependencies:\n\t(foo >= 2 or bar) is needed by p-1-1.x86_64\n\tspurious is needed by p-1-1.x86_64\n";
+        assert_eq!(
+            super::parse_unmet(stderr, &declared)?,
+            ["(foo >= 2 or bar)"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rpm_warnings_only_fail_install_when_a_scriptlet_failed() {
+        let ordinary = "warning: /etc/example saved as /etc/example.rpmnew";
+        let failed = "warning: %post(example-1-1.x86_64) scriptlet failed, exit status 1";
+        assert_eq!(super::scriptlet_failure(ordinary), None);
+        assert_eq!(
+            super::scriptlet_failure(&format!("{ordinary}\n{failed}\n")),
+            Some(failed)
+        );
+    }
+}

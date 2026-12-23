@@ -3909,6 +3909,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "obsr-builder"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bzip2",
+ "flate2",
+ "hex",
+ "lzma-rust2",
+ "md-5",
+ "obsr-proto",
+ "proptest",
+ "prost",
+ "rpm",
+ "rpm-version",
+ "rustix",
+ "ruzstd",
+ "sha2 0.11.3",
+ "tar",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "obsr-buildrecipe"
 version = "0.1.0"
 dependencies = [
