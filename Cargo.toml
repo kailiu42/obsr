@@ -23,6 +23,7 @@ obsr-db = { path = "crates/obsr-db" }
 obsr-dispatcher = { path = "crates/obsr-dispatcher" }
 obsr-egress = { path = "crates/obsr-egress" }
 obsr-filestore = { path = "crates/obsr-filestore" }
+obsr-guest-agent = { path = "crates/obsr-guest-agent" }
 obsr-kube = { path = "crates/obsr-kube" }
 obsr-model = { path = "crates/obsr-model" }
 obsr-oidc = { path = "crates/obsr-oidc" }
@@ -51,6 +52,7 @@ bindgen = "0.73.2"
 bstr = { version = "1.14", default-features = false, features = ["std"] }
 bytes = "1"
 bzip2 = "0.6.1"
+capctl = "0.2.4"
 cargo_metadata = "0.23"
 cc = "1"
 clap = { version = "4.6", features = ["derive"] }
@@ -61,6 +63,7 @@ flate2 = "1.1.11"
 futures-util = "0.3"
 governor = "0.10.4"
 hex = "0.4.3"
+hmac = "0.13.0"
 http-body-util = "0.1"
 hyper = "1.13.1"
 hyper-util = "0.1.22"
@@ -68,6 +71,7 @@ ipnet = { version = "2.12", features = ["serde", "schemars1"] }
 jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
 jsonschema = { version = "0.65", default-features = false }
 keyring-core = "1"
+libc = "0.2"
 loom = "0.7.3"
 lzma-rust2 = { version = "0.26.1", default-features = false, features = ["std", "xz"] }
 md-5 = "0.11"
@@ -103,6 +107,7 @@ rustix = { version = "1", features = ["process", "fs", "system", "mount"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 ruzstd = "0.9.1"
 schemars = { version = "1.2", features = ["url2"] }
+seccompiler = "0.5.0"
 sea-query = { version = "1.0.2", default-features = false, features = ["backend-postgres"] }
 serde = { version = "1", features = ["derive"] }
 serde-saphyr = { version = "3", default-features = false, features = ["deserialize"] }
@@ -112,6 +117,7 @@ sha1 = "0.11"
 sha2 = "0.11"
 shell-words = "1"
 similar = "3"
+socket2 = "0.6"
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "macros", "migrate", "json", "time", "tls-rustls-ring-webpki"] }
 subtle = "2.6.1"
 syn = { version = "3", features = ["full"] }

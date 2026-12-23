@@ -94,7 +94,7 @@ fn short_session_traces_start_and_finish_at_most_once() {
     let mut canceled = false;
     for _ in 0..6 {
         let previous = session.outcome();
-        match kani::any::<u8>() % 7 {
+        match kani::any::<u8>() % 8 {
             0 | 1 => {
                 let digest = [u8::from(kani::any::<bool>()); 32];
                 if session.start(digest) == Ok(StartDisposition::Started) {
@@ -119,6 +119,13 @@ fn short_session_traces_start_and_finish_at_most_once() {
                 if session.finish(v1::Outcome::Success).is_ok() {
                     assert!(verified_seen && !canceled);
                     reports += 1;
+                }
+            }
+            6 => {
+                let accepted = session.disconnect();
+                assert_eq!(accepted, previous.is_none());
+                if accepted {
+                    assert_eq!(session.outcome(), Some(v1::Outcome::InfrastructureFailure));
                 }
             }
             _ => {

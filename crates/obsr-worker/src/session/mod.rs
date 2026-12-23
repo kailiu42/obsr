@@ -304,15 +304,21 @@ impl Supervisor {
         tokio::pin!(connecting);
         loop {
             self.advance_shutdown();
+            self.slots.expire(None, Instant::now());
             if self.exit() {
                 return None;
             }
-            let deadline = self.shutdown_deadline();
+            let deadline = self
+                .slots
+                .deadlines(None)
+                .chain(self.shutdown_deadline())
+                .min();
             tokio::select! {
+                biased;
+                _ = until(deadline) => {},
                 result = &mut connecting => return Some(result),
                 Some(event) = self.events.recv() => self.event(event),
                 _ = terminate.recv() => self.terminate(),
-                _ = until(deadline) => {}
             }
         }
     }
@@ -345,14 +351,14 @@ impl Supervisor {
         }
         loop {
             self.advance_shutdown();
-            self.slots.expire(resume_deadline, Instant::now());
+            self.slots.expire(Some(resume_deadline), Instant::now());
             self.slots.report(sink.outbox)?;
             if self.exit() {
                 return Ok(());
             }
             let deadline = self
                 .slots
-                .deadlines(resume_deadline)
+                .deadlines(Some(resume_deadline))
                 .chain(self.shutdown_deadline())
                 .chain([token_expires])
                 .min();
@@ -387,13 +393,13 @@ impl Supervisor {
                     &self.runtime.resources,
                     self.mode,
                     assign,
-                    |index, assign, token| {
+                    |index, assign, token, launch| {
                         slot::spawn(
                             self.runtime.clone(),
                             index,
                             assign,
                             token,
-                            sink.revision,
+                            launch,
                             self.events_tx.clone(),
                         )
                     },
@@ -566,7 +572,7 @@ impl Slots {
         resources: &Resources,
         mode: Mode,
         mut assign: AssignJob,
-        spawn: impl FnOnce(u32, AssignJob, CapabilityToken) -> slot::Handle,
+        spawn: impl FnOnce(u32, AssignJob, CapabilityToken, slot::Launch) -> slot::Handle,
     ) -> Result<()> {
         let lease = Grant {
             id: assign.lease_id,
@@ -596,18 +602,23 @@ impl Slots {
         if !sink.sends_resources() {
             assign.grant = None;
         }
+        let execution = resources.execution(&assign);
         let charge = match assign
             .grant
             .as_ref()
-            .map(|grant| resources.charge(grant))
+            .map(|grant| resources.charge(grant, execution))
             .transpose()
         {
-            Ok(charge) => charge,
+            Ok(charge) => charge.unwrap_or_else(|| resources.static_charge(execution)),
             Err(reason) => return self.reject(sink, resources, &assign, reason),
         };
-        let Some(index) = idle.filter(|_| {
-            charge.is_none_or(|charge| resources::fits(charge, self.remaining(resources)))
-        }) else {
+        let enforce_static = resources.enforces_static_budget() || assign.grant.is_some();
+        let Some(index) =
+            idle.filter(|_| !enforce_static || resources::fits(charge, self.remaining(resources)))
+        else {
+            if !sink.sends_resources() {
+                return self.refuse(sink, resources, mode, &assign);
+            }
             return self.reject(
                 sink,
                 resources,
@@ -621,13 +632,18 @@ impl Slots {
             slot: index as u32,
         };
         send(sink.outbox, Outgoing::JobStarted(started))?;
+        let launch = slot::Launch {
+            execution,
+            deadline: expiry.deadline,
+            revision: sink.revision,
+        };
         self.entries[index] = Some(Assignment {
             job_id: assign.job_id,
             attempt: assign.attempt,
             generation: assign.lease_id,
             lease: Lease::Held(expiry),
-            charge: charge.unwrap_or_else(|| resources.static_charge()),
-            work: Work::Running(spawn(index as u32, assign, token)),
+            charge,
+            work: Work::Running(spawn(index as u32, assign, token, launch)),
         });
         self.update_metrics(resources);
         if sink.sends_resources() {
@@ -735,8 +751,8 @@ impl Slots {
             if let Work::Finished { queued, .. } = &mut assignment.work {
                 *queued = false;
             }
-            if matches!(assignment.lease, Lease::Held(_)) {
-                assignment.lease = Lease::AwaitingResume;
+            if let Lease::Held(expiry) = assignment.lease {
+                assignment.lease = Lease::AwaitingResume(expiry.deadline);
                 if let Work::Running(handle) = &assignment.work {
                     handle.lease.send_replace(None);
                 }
@@ -786,14 +802,14 @@ impl Slots {
         }
     }
 
-    fn deadlines(&self, resume_deadline: Instant) -> impl Iterator<Item = Instant> + '_ {
+    fn deadlines(&self, resume_deadline: Option<Instant>) -> impl Iterator<Item = Instant> + '_ {
         self.entries
             .iter()
             .flatten()
             .filter_map(move |slot| slot.deadline(resume_deadline))
     }
 
-    fn expire(&mut self, resume_deadline: Instant, now: Instant) {
+    fn expire(&mut self, resume_deadline: Option<Instant>, now: Instant) {
         for assignment in self.entries.iter_mut().flatten() {
             if assignment
                 .deadline(resume_deadline)
@@ -806,7 +822,7 @@ impl Slots {
 
     fn report(&mut self, outbox: &Outbox) -> Result<()> {
         for assignment in self.entries.iter_mut().flatten() {
-            if !matches!(assignment.lease, Lease::AwaitingResume)
+            if !matches!(assignment.lease, Lease::AwaitingResume(_))
                 && let Work::Finished { result, queued } = &mut assignment.work
                 && !*queued
             {
@@ -857,10 +873,11 @@ enum Work {
 
 enum Lease {
     Held(Expiry),
-    AwaitingResume,
+    AwaitingResume(Instant),
     Rejected,
 }
 
+#[derive(Clone, Copy)]
 struct Expiry {
     unix_seconds: u64,
     deadline: Instant,
@@ -892,10 +909,12 @@ impl Grant {
 }
 
 impl Assignment {
-    fn deadline(&self, resume_deadline: Instant) -> Option<Instant> {
+    fn deadline(&self, resume_deadline: Option<Instant>) -> Option<Instant> {
         match &self.lease {
             Lease::Held(expiry) => Some(expiry.deadline),
-            Lease::AwaitingResume => Some(resume_deadline),
+            Lease::AwaitingResume(deadline) => {
+                Some(resume_deadline.map_or(*deadline, |resume| (*deadline).min(resume)))
+            }
             Lease::Rejected => None,
         }
     }
@@ -904,7 +923,13 @@ impl Assignment {
         let id = grant.id;
         match &self.lease {
             Lease::Rejected => return,
-            Lease::AwaitingResume if id <= self.generation => return,
+            Lease::Held(Expiry { deadline, .. }) | Lease::AwaitingResume(deadline)
+                if Instant::now() >= *deadline =>
+            {
+                self.reject();
+                return;
+            }
+            Lease::AwaitingResume(_) if id <= self.generation => return,
             Lease::Held(expiry)
                 if id == self.generation && grant.expires_at < expiry.unix_seconds =>
             {
@@ -923,7 +948,14 @@ impl Assignment {
             return;
         };
         if let Work::Running(handle) = &self.work {
-            handle.resume(slot::LeaseConnection { id, revision }, token);
+            handle.resume(
+                slot::LeaseConnection {
+                    id,
+                    revision,
+                    deadline: expiry.deadline,
+                },
+                token,
+            );
         }
         self.generation = id;
         self.lease = Lease::Held(expiry);
@@ -963,16 +995,17 @@ mod tests {
     }
 
     fn fixture() -> Result<(Slots, Observe)> {
+        let (expiry, _) = grant(GENERATION, TOKEN)
+            .validate()
+            .context("invalid fixture grant")?;
         let (lease_tx, lease) = watch::channel(Some(slot::LeaseConnection {
             id: GENERATION,
             revision: 1,
+            deadline: expiry.deadline,
         }));
         let (cap_tx, cap) = watch::channel(CapabilityToken::try_from(TOKEN.to_owned())?);
         let (cancel_tx, cancel) = watch::channel(CancelMode::Unspecified);
         let (sysrq, _) = mpsc::channel(1);
-        let (expiry, _) = grant(GENERATION, TOKEN)
-            .validate()
-            .context("invalid fixture grant")?;
         let mut slots = Slots::new(1);
         slots.entries[0] = Some(Assignment {
             job_id: JOB,
@@ -1044,7 +1077,7 @@ mod tests {
         }
     }
 
-    fn unexpected_start(_: u32, _: AssignJob, _: CapabilityToken) -> slot::Handle {
+    fn unexpected_start(_: u32, _: AssignJob, _: CapabilityToken, _: slot::Launch) -> slot::Handle {
         panic!("an assignment that wasn't accepted tried to start a slot")
     }
 
@@ -1123,11 +1156,11 @@ mod tests {
 
         slots.renew(renewed(GENERATION + 1, TOKEN), RESOURCE_PROTOCOL_REVISION);
         assert_eq!(
-            *observed.lease.borrow(),
-            Some(slot::LeaseConnection {
-                id: GENERATION + 1,
-                revision: RESOURCE_PROTOCOL_REVISION,
-            })
+            observed
+                .lease
+                .borrow()
+                .map(|lease| (lease.id, lease.revision)),
+            Some((GENERATION + 1, RESOURCE_PROTOCOL_REVISION))
         );
         assert_eq!(observed.cap.borrow().as_str(), TOKEN);
         Ok(())
@@ -1140,14 +1173,33 @@ mod tests {
         let now = Instant::now();
         let deadline = now + Duration::from_secs(2);
 
-        slots.expire(deadline, now);
+        slots.expire(Some(deadline), now);
         assert_eq!(*observed.cancel.borrow(), CancelMode::Unspecified);
-        slots.expire(deadline, deadline);
+        slots.expire(Some(deadline), deadline);
         slots.renew(renewed(GENERATION + 1, RENEWED), 1);
 
         assert_eq!(*observed.cancel.borrow(), CancelMode::Discard);
         assert_eq!(*observed.lease.borrow(), None);
         assert_eq!(observed.cap.borrow().as_str(), TOKEN);
+        Ok(())
+    }
+
+    #[test]
+    fn disconnect_cannot_extend_an_expiring_lease() -> Result<()> {
+        let (mut slots, observed) = fixture()?;
+        let expiry = observed
+            .lease
+            .borrow()
+            .context("lease must be held")?
+            .deadline;
+        slots.disconnected();
+        let resume = expiry + Duration::from_secs(2);
+        assert_eq!(slots.deadlines(Some(resume)).next(), Some(expiry));
+        assert_eq!(slots.deadlines(None).next(), Some(expiry));
+        slots.expire(None, expiry);
+        slots.renew(renewed(GENERATION + 1, TOKEN), RESOURCE_PROTOCOL_REVISION);
+        assert_eq!(*observed.cancel.borrow(), CancelMode::Discard);
+        assert!(observed.lease.borrow().is_none());
         Ok(())
     }
 
@@ -1181,11 +1233,11 @@ mod tests {
         )?;
 
         assert_eq!(
-            *observed.lease.borrow(),
-            Some(slot::LeaseConnection {
-                id: GENERATION + 1,
-                revision: RESOURCE_PROTOCOL_REVISION,
-            })
+            observed
+                .lease
+                .borrow()
+                .map(|lease| (lease.id, lease.revision)),
+            Some((GENERATION + 1, RESOURCE_PROTOCOL_REVISION))
         );
         assert_eq!(observed.cap.borrow().as_str(), RENEWED);
         assert_eq!(slots.remaining(&resources), vector(1));
@@ -1363,7 +1415,7 @@ mod tests {
             &resources,
             Mode::Accepting,
             new,
-            |_, request, _| {
+            |_, request, _, _| {
                 assert!(request.grant.is_none());
                 handle
             },

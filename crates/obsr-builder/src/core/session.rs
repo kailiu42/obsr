@@ -85,16 +85,19 @@ impl SessionState {
 
     /// Close the success gate before signaling termination, if not yet terminal.
     pub fn cancel(&mut self, reason: StopReason) -> bool {
-        if matches!(self.phase, Phase::Terminal(_)) {
-            return false;
-        }
         let outcome = match reason {
             StopReason::Canceled | StopReason::LeaseExpired => Outcome::Canceled,
             StopReason::Timeout => Outcome::Timeout,
             StopReason::Unspecified => return false,
         };
-        self.phase = Phase::Terminal(outcome);
-        true
+        self.terminate(outcome)
+    }
+
+    /// Treat a lost protocol connection as an infrastructure failure, even before Start.
+    ///
+    /// Returns whether this was the first terminal decision.
+    pub fn disconnect(&mut self) -> bool {
+        self.terminate(Outcome::InfrastructureFailure)
     }
 
     /// Record the first terminal report; success requires prior verification.
@@ -123,5 +126,13 @@ impl SessionState {
             Phase::Terminal(outcome) => Some(outcome),
             Phase::Pending | Phase::Running | Phase::Verified => None,
         }
+    }
+
+    fn terminate(&mut self, outcome: Outcome) -> bool {
+        if self.outcome().is_some() {
+            return false;
+        }
+        self.phase = Phase::Terminal(outcome);
+        true
     }
 }

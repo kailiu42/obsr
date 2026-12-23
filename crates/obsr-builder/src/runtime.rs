@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! Runtime entry for a single disposable Linux PID, mount and network namespace.
+//! Runtime for a single disposable OCI container or authenticated KVM guest.
 
 use std::{
     collections::HashMap,
@@ -24,11 +24,11 @@ use std::{
 use anyhow::{Context as _, Result, ensure};
 use md5::Md5;
 use obsr_proto::builder::{
-    MAX_CHUNK_BYTES, PROTOCOL_MINOR,
+    MAX_CHUNK_BYTES, PROTOCOL_MINOR, encode_frame,
     v1::{
-        Accepted, BuildReport, Finished, Heartbeat, Log, Outcome, Phase, PhaseEnded, PhaseStarted,
-        SampleKind, StopReason, Stopping, ToolStatus, WindowAck, envelope::Body, tool_status,
-        window_ack,
+        Accepted, BuildReport, Envelope, Finished, Heartbeat, Log, Outcome, Phase, PhaseEnded,
+        PhaseStarted, SampleKind, StopReason, Stopping, ToolStatus, WindowAck, envelope::Body,
+        tool_status, window_ack,
     },
 };
 use rustix::{
@@ -38,15 +38,19 @@ use rustix::{
 use sha2::{Digest, Sha256};
 
 use crate::{
-    core::{SessionState, TrustedProfile, ValidatedSpec, validate},
+    core::{Budget, SessionState, TrustedProfile, ValidatedSpec, validate},
     driver::{Cancellation, envelope, read_frame, write_frame},
 };
 
 #[doc(hidden)]
 pub mod archive;
+mod guest;
 mod isolation;
 mod outputs;
 mod rpm;
+
+pub use guest::run_guest;
+pub use rpm::verify_rpm_artifacts;
 
 const BUILD_UID: u32 = 399;
 const BUILD_GID: u32 = 399;
@@ -72,37 +76,137 @@ pub fn run_once(
         frame.seq == 1 && frame.minor == PROTOCOL_MINOR,
         "unexpected Start frame"
     );
-    let Some(Body::Start(start)) = frame.body else {
-        anyhow::bail!("one-shot runner requires Start as the first message");
-    };
     let meta = objects.metadata()?;
     ensure!(meta.is_file(), "invalid object table file");
-    let spec = validate(&start, &frame.run_id, profile, meta.len())?;
+    run_session(
+        input,
+        frame,
+        Outputs {
+            control: &mut output,
+            data: None,
+            control_seq: 0,
+        },
+        StartContext {
+            objects,
+            object_bytes: meta.len(),
+            root,
+            profile,
+            cgroup: isolation::CGROUP,
+            preflight: |budget, _: &mut dyn FnMut() -> Result<()>| {
+                isolation::preflight(root, objects, budget)
+            },
+        },
+    )
+}
+
+struct Outputs<'a> {
+    control: &'a mut dyn Write,
+    data: Option<[File; 2]>,
+    control_seq: u64,
+}
+
+struct StartContext<'a, F> {
+    objects: &'a File,
+    object_bytes: u64,
+    root: &'a Path,
+    profile: &'a TrustedProfile,
+    cgroup: &'static str,
+    preflight: F,
+}
+
+fn run_session(
+    mut input: impl Read + Send + 'static,
+    frame: Envelope,
+    outputs: Outputs<'_>,
+    startup: StartContext<'_, impl FnOnce(Budget, &mut dyn FnMut() -> Result<()>) -> Result<()>>,
+) -> Result<()> {
+    let StartContext {
+        objects,
+        object_bytes,
+        root,
+        profile,
+        cgroup,
+        preflight,
+    } = startup;
+    let started = Instant::now();
+    let Some(Body::Start(start)) = frame.body else {
+        anyhow::bail!("expected Start");
+    };
+    let spec = validate(&start, &frame.run_id, profile, object_bytes)?;
     let mut state = SessionState::default();
     let digest: [u8; 32] = start.spec_sha256.as_slice().try_into()?;
     state.start(digest)?;
+    let Outputs {
+        control,
+        data,
+        control_seq,
+    } = outputs;
+    let guest = data.is_some();
+    let minor = frame.minor;
+    let input_seq = frame.seq;
     let mut writer = Wire {
-        output: &mut output,
+        outputs: Outputs {
+            control: &mut *control,
+            data,
+            control_seq,
+        },
         run_id: &frame.run_id,
+        minor,
         scratch: Vec::new(),
-        sequences: [0; 3],
+        data_scratch: Vec::new(),
+        sequences: [control_seq, 0, 0],
     };
     writer.send(Body::Accepted(Accepted {
         spec_sha256: start.spec_sha256,
     }))?;
-    if let Err(error) = isolation::preflight(root, objects, spec.budget()) {
+    let limits = spec.spec().limits.as_ref().context("missing limits")?;
+    let wall = Duration::from_millis(limits.wall_timeout_ms);
+    let heartbeat_interval =
+        (Duration::from_millis(limits.heartbeat_timeout_ms) / 2).min(Duration::from_secs(1));
+    let mut last_heartbeat = started;
+    if let Err(error) = preflight(spec.budget(), &mut || {
+        ensure!(
+            started.elapsed() < wall,
+            "build deadline exceeded during setup"
+        );
+        if last_heartbeat.elapsed() >= heartbeat_interval {
+            writer.send(Body::Heartbeat(Heartbeat {}))?;
+            last_heartbeat = Instant::now();
+        }
+        Ok(())
+    }) {
         eprintln!("refusing isolation or capacity: {error:#}");
         state.finish(Outcome::Capacity)?;
+        let mut report = BuildReport {
+            outcome: Outcome::Capacity as i32,
+            ..BuildReport::default()
+        };
+        if guest {
+            isolation::reap_children()?;
+            let mut sample = isolation::sample(cgroup, root, started, None, SampleKind::Final);
+            sample.root_used_peak_bytes = None;
+            writer.send(Body::Sample(sample))?;
+            report.observations.push(sample);
+        }
         writer.send(Body::Finished(Finished {
-            report: Some(BuildReport {
-                outcome: Outcome::Capacity as i32,
-                ..BuildReport::default()
-            }),
+            report: Some(report),
         }))?;
         return Ok(());
     }
+    // Distribution filesystem RPMs declare this directory, but the runtime
+    // owns it because `/run` is a private mount, not an extraction target.
+    let lock_dir = root.join("run/lock");
+    match fs::create_dir(&lock_dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            ensure!(
+                fs::symlink_metadata(lock_dir)?.is_dir(),
+                "invalid runtime lock directory"
+            );
+        }
+        Err(error) => return Err(error).context("create runtime lock directory"),
+    }
     set_dumpable_behavior(DumpableBehavior::NotDumpable)?;
-    let limits = spec.spec().limits.as_ref().context("missing limits")?;
     let cancellation = Arc::new(Cancellation::default());
     let credits = Arc::new(Credits {
         log_end: AtomicU64::new(0),
@@ -120,10 +224,10 @@ pub fn run_once(
     thread::Builder::new()
         .name("builder-control".into())
         .spawn(move || {
-            let mut seq = 1_u64;
+            let mut seq = input_seq;
             while let Ok(frame) = read_frame(&mut input) {
                 if frame.run_id != run_id
-                    || frame.minor != PROTOCOL_MINOR
+                    || frame.minor != minor
                     || seq.checked_add(1) != Some(frame.seq)
                 {
                     break;
@@ -165,11 +269,17 @@ pub fn run_once(
             control_credits.malformed.store(true, Ordering::Release);
             control_stop.stop(StopReason::Canceled);
         })?;
-    let started = Instant::now();
+    let (started, last_heartbeat) = if guest {
+        (started, last_heartbeat)
+    } else {
+        let now = Instant::now();
+        (now, now)
+    };
     let work = root.join(".obsr");
     let mut context = Context {
         spec: &spec,
         root,
+        cgroup,
         work: &work,
         objects,
         report: BuildReport::default(),
@@ -177,15 +287,15 @@ pub fn run_once(
         cancellation: &cancellation,
         credits: &credits,
         started,
-        wall: Duration::from_millis(limits.wall_timeout_ms),
+        wall,
         idle: Duration::from_millis(limits.log_idle_timeout_ms),
         log_limit: limits.max_log_bytes,
         log_offset: 0,
+        data_failed: false,
         current: None,
         peak_root: 0,
-        last_heartbeat: started,
-        heartbeat_interval: (Duration::from_millis(limits.heartbeat_timeout_ms) / 2)
-            .min(Duration::from_secs(1)),
+        last_heartbeat,
+        heartbeat_interval,
         digest,
     };
     let run = (|| {
@@ -203,7 +313,7 @@ pub fn run_once(
     isolation::reap_children()?;
     context.sample(SampleKind::Final)?;
     if credits.malformed.load(Ordering::Acquire) {
-        state.finish(Outcome::InfrastructureFailure)?;
+        state.disconnect();
     } else if let Some(reason) = cancellation.reason() {
         state.cancel(reason);
         context.wire.send(Body::Stopping(Stopping {
@@ -211,7 +321,7 @@ pub fn run_once(
         }))?;
     } else if let Err(error) = run {
         eprintln!("{error:#}");
-        if credits.log_end.load(Ordering::Acquire) != 0 {
+        if credits.log_end.load(Ordering::Acquire) != 0 && !context.data_failed {
             context.log(format!("{error:#}\n").as_bytes())?;
         }
         let outcome = Outcome::try_from(context.report.outcome)
@@ -288,35 +398,59 @@ impl Credits {
 }
 
 struct Wire<'a> {
-    output: &'a mut dyn Write,
+    outputs: Outputs<'a>,
     run_id: &'a str,
+    minor: u32,
     scratch: Vec<u8>,
+    data_scratch: Vec<u8>,
     sequences: [u64; 3],
 }
 
 impl Wire<'_> {
-    fn send(&mut self, body: Body) -> Result<u64> {
-        let stream = match body {
+    fn stream(body: &Body) -> usize {
+        match body {
             Body::Log(_) => 1,
             Body::File(_) => 2,
             _ => 0,
-        };
+        }
+    }
+
+    fn next(&mut self, stream: usize, body: Body) -> Result<Envelope> {
         let seq = self.sequences[stream]
             .checked_add(1)
             .context("stream sequence overflow")?;
         self.sequences[stream] = seq;
-        write_frame(
-            &mut self.output,
-            &mut self.scratch,
-            &envelope(self.run_id, seq, body),
-        )?;
-        Ok(seq)
+        let mut message = envelope(self.run_id, seq, body);
+        message.minor = self.minor;
+        Ok(message)
+    }
+
+    fn send(&mut self, body: Body) -> Result<u64> {
+        let stream = Self::stream(&body);
+        ensure!(
+            stream == 0 || self.outputs.data.is_none(),
+            "guest data must use its own lane"
+        );
+        let message = self.next(stream, body)?;
+        write_frame(&mut self.outputs.control, &mut self.scratch, &message)?;
+        Ok(message.seq)
+    }
+
+    fn encode_data(&mut self, body: Body) -> Result<usize> {
+        let lane = Self::stream(&body)
+            .checked_sub(1)
+            .context("control frame cannot use a data lane")?;
+        let message = self.next(lane + 1, body)?;
+        self.data_scratch.clear();
+        encode_frame(&message, &mut self.data_scratch)?;
+        Ok(lane)
     }
 }
 
 struct Context<'a> {
     spec: &'a ValidatedSpec,
     root: &'a Path,
+    cgroup: &'static str,
     work: &'a Path,
     objects: &'a File,
     report: BuildReport,
@@ -328,6 +462,7 @@ struct Context<'a> {
     idle: Duration,
     log_limit: u64,
     log_offset: u64,
+    data_failed: bool,
     current: Option<Phase>,
     peak_root: u64,
     last_heartbeat: Instant,
@@ -358,7 +493,8 @@ impl Context<'_> {
     }
 
     fn sample(&mut self, kind: SampleKind) -> Result<()> {
-        let mut sample = isolation::sample(self.root, self.started, self.current, kind);
+        let mut sample =
+            isolation::sample(self.cgroup, self.root, self.started, self.current, kind);
         if let Some(used) = sample.root_used_peak_bytes {
             self.peak_root = self.peak_root.max(used);
             sample.root_used_peak_bytes = Some(self.peak_root);
@@ -441,11 +577,46 @@ impl Context<'_> {
             let credit = &self.credits.log_end;
             let end = self.log_offset + len as u64;
             outputs::wait_for(self, || credit.load(Ordering::Acquire) >= end)?;
-            self.wire.send(Body::Log(Log {
+            self.send_data(Body::Log(Log {
                 offset: self.log_offset,
                 data: chunk[..len].to_vec(),
             }))?;
             self.log_offset += len as u64;
+        }
+        Ok(())
+    }
+
+    fn send_data(&mut self, body: Body) -> Result<()> {
+        if self.wire.outputs.data.is_none() {
+            self.wire.send(body)?;
+            return Ok(());
+        }
+        let result = self.send_guest_data(body);
+        self.data_failed |= result.is_err();
+        result
+    }
+
+    fn send_guest_data(&mut self, body: Body) -> Result<()> {
+        let lane = self.wire.encode_data(body)?;
+        let mut offset = 0;
+        while offset < self.wire.data_scratch.len() {
+            self.check_running()?;
+            let data = self
+                .wire
+                .outputs
+                .data
+                .as_mut()
+                .context("missing data lanes")?;
+            match data[lane].write(&self.wire.data_scratch[offset..]) {
+                Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero).into()),
+                Ok(written) => offset += written,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    self.heartbeat()?;
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error.into()),
+            }
         }
         Ok(())
     }

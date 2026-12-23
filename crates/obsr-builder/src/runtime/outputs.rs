@@ -102,7 +102,7 @@ pub(super) fn collect(context: &mut Context<'_>, credits: &super::Credits) -> Re
                 credits.file_end(entry.id) >= offset + len as u64
             })?;
             candidate.file.read_exact(&mut buffer[..len])?;
-            context.wire.send(Body::File(FileChunk {
+            context.send_data(Body::File(FileChunk {
                 id: entry.id,
                 offset,
                 data: buffer[..len].to_vec(),

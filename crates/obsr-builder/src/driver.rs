@@ -16,14 +16,14 @@ use md5::Md5;
 use obsr_proto::builder::{
     PROTOCOL_MAJOR, PROTOCOL_MINOR, decode_frame, encode_frame, frame_body_len,
     v1::{
-        BuildReport, Cancel, Envelope, Manifest, Outcome, Phase, Start, StopReason, VerifiedAck,
-        WindowAck, envelope::Body, window_ack,
+        BuildReport, Cancel, Envelope, Manifest, Outcome, Phase, Sample, SampleKind,
+        SampleProvenance, Start, StopReason, VerifiedAck, WindowAck, envelope::Body, window_ack,
     },
 };
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
-use crate::core::{TrustedProfile, ValidatedSpec, validate, validate_manifest};
+use crate::core::{TrustedProfile, ValidatedSpec, checked_chunk_end, validate, validate_manifest};
 
 /// A host-owned cancellation latch, independent of the runner's control channel.
 #[derive(Debug, Default)]
@@ -58,6 +58,13 @@ impl Cancellation {
 /// The launcher must enforce the profile and validated budget outside the runner.
 /// In particular, `reap` must stop the isolation boundary, not merely kill a client CLI.
 pub trait Transport {
+    /// Number of control frames already exchanged in each direction on this session.
+    ///
+    /// Log and file sequence numbers are independent and always start at one.
+    fn control_prefix(&self) -> u64 {
+        0
+    }
+
     /// Transmit a bounded control message without waiting on an output consumer.
     ///
     /// # Errors
@@ -75,6 +82,22 @@ pub trait Transport {
     /// # Errors
     /// A cleanup failure prevents releasing the slot or returning a success.
     fn reap(self) -> Result<()>;
+}
+
+/// The trusted launcher could not confirm destruction of the isolation boundary.
+#[derive(Debug, thiserror::Error)]
+#[error("reap isolated build: {source}")]
+pub struct ReapError {
+    #[source]
+    source: anyhow::Error,
+}
+
+impl ReapError {
+    /// Record the underlying cleanup error without losing its context.
+    #[must_use]
+    pub const fn new(source: anyhow::Error) -> Self {
+        Self { source }
+    }
 }
 
 /// A verified report and its ephemeral output directory, with no publication authority.
@@ -133,16 +156,26 @@ pub fn execute<T: Transport>(
     if let Some(reason) = cancellation.reason() {
         return Ok(stopped(reason));
     }
-    let mut transport = launch(objects, &spec)?;
+    let started = Instant::now();
+    let mut transport = match launch(objects, &spec) {
+        Ok(transport) => transport,
+        Err(error) if !error.is::<ReapError>() => {
+            return cancellation
+                .reason()
+                .map_or(Err(error), |reason| Ok(stopped(reason)));
+        }
+        Err(error) => return Err(error),
+    };
     let result = supervise(
         &mut transport,
         start,
         &spec,
         staging,
         cancellation,
+        started,
         &mut events,
     );
-    transport.reap().context("reap isolated build")?;
+    transport.reap().map_err(ReapError::new)?;
     if let Some(reason) = cancellation.reason() {
         return Ok(stopped(reason));
     }
@@ -163,60 +196,83 @@ fn supervise(
     spec: &ValidatedSpec,
     staging: &Path,
     cancellation: &Cancellation,
+    started: Instant,
     events: &mut impl FnMut(&Body),
 ) -> Result<RunResult> {
     let run_id = &spec.spec().run_id;
-    let limits = spec.spec().limits.as_ref().context("missing limits")?;
-    let now = Instant::now();
-    let handshake = now
-        .checked_add(Duration::from_millis(limits.handshake_timeout_ms))
-        .context("invalid handshake timeout")?;
-    let wall = now
-        .checked_add(Duration::from_millis(limits.wall_timeout_ms))
-        .context("invalid wall timeout")?;
-    let digest = start.spec_sha256.clone();
-    transport.send(envelope(run_id, 1, Body::Start(start)), handshake.min(wall))?;
-    grant(
+    let prefix = transport.control_prefix();
+    let mut control = Control {
         transport,
         run_id,
-        2,
-        window_ack::Stream::Log(window_ack::LogStream {}),
-        limits.max_log_bytes,
-        handshake.min(wall),
-    )?;
-    let mut receive = Receive::default();
-    let mut send_seq = 3;
-    let mut heartbeat = handshake;
+        seq: prefix,
+    };
+    let result = receive_run(
+        &mut control,
+        start,
+        spec,
+        staging,
+        cancellation,
+        started,
+        events,
+    );
+    if let Some(reason) = cancellation
+        .reason()
+        .or_else(|| result.is_err().then_some(StopReason::Canceled))
+    {
+        // Never wait for a guest terminal report after closing the local result gate.
+        // The launcher still has to confirm destruction, regardless of this send.
+        let _ = control.send(
+            Body::Cancel(Cancel {
+                reason: reason.into(),
+            }),
+            Instant::now() + Duration::from_millis(100),
+        );
+    }
+    result
+}
+
+fn receive_run(
+    control: &mut Control<'_, impl Transport>,
+    start: Start,
+    spec: &ValidatedSpec,
+    staging: &Path,
+    cancellation: &Cancellation,
+    started: Instant,
+    events: &mut impl FnMut(&Body),
+) -> Result<RunResult> {
+    let limits = spec.spec().limits.as_ref().context("missing limits")?;
+    let mut deadlines = Deadlines {
+        handshake: after(started, limits.handshake_timeout_ms)?,
+        wall: after(started, limits.wall_timeout_ms)?,
+        heartbeat: None,
+        idle: None,
+    };
+    let digest: [u8; 32] = start.spec_sha256.as_slice().try_into()?;
+    let mut receive = Receive {
+        control: control.seq,
+        ..Receive::default()
+    };
+    if let Some(reason) = deadlines.stop(Instant::now(), cancellation) {
+        return Ok(stopped(reason));
+    }
+    control.send(Body::Start(start), deadlines.next())?;
     loop {
         let now = Instant::now();
-        let deadline = if receive.accepted {
-            wall.min(heartbeat)
-        } else {
-            handshake.min(wall)
-        };
-        if now >= deadline {
-            cancellation.stop(StopReason::Timeout);
-        }
-        if let Some(reason) = cancellation.reason() {
-            // Cleanup is authoritative; the cooperative stop is best-effort.
-            let _ = transport.send(
-                envelope(
-                    run_id,
-                    send_seq,
-                    Body::Cancel(Cancel {
-                        reason: reason as i32,
-                    }),
-                ),
-                now + Duration::from_millis(100),
-            );
+        if let Some(reason) = deadlines.stop(now, cancellation) {
             return Ok(stopped(reason));
         }
-        let Some(message) = transport.receive(deadline.min(now + Duration::from_millis(25)))?
-        else {
+        let message = control
+            .transport
+            .receive(deadlines.next().min(now + Duration::from_millis(25)));
+        let now = Instant::now();
+        if let Some(reason) = deadlines.stop(now, cancellation) {
+            return Ok(stopped(reason));
+        }
+        let Some(message) = message? else {
             continue;
         };
         ensure!(
-            message.run_id == *run_id
+            message.run_id == control.run_id
                 && message.major == PROTOCOL_MAJOR
                 && message.minor == PROTOCOL_MINOR,
             "message does not belong to this runner session"
@@ -224,17 +280,23 @@ fn supervise(
         let body = message.body.context("empty runner frame")?;
         receive.sequence(&body, message.seq)?;
         if !matches!(body, Body::File(_) | Body::Log(_)) {
-            heartbeat = Instant::now()
-                .checked_add(Duration::from_millis(limits.heartbeat_timeout_ms))
-                .context("invalid heartbeat timeout")?;
+            deadlines.heartbeat = Some(after(now, limits.heartbeat_timeout_ms)?);
         }
         match body {
             Body::Accepted(value) => {
                 ensure!(
-                    value.spec_sha256 == digest,
-                    "acceptance has a different digest"
+                    !receive.accepted && value.spec_sha256.as_slice() == digest,
+                    "duplicate acceptance or acceptance with a different digest"
                 );
                 receive.accepted = true;
+                deadlines.idle = Some(after(now, limits.log_idle_timeout_ms)?);
+                // Across independent sockets, authorizing logs before acceptance
+                // would let a legitimate log overtake that control message.
+                control.grant(
+                    window_ack::Stream::Log(window_ack::LogStream {}),
+                    limits.max_log_bytes,
+                    deadlines.next(),
+                )?;
             }
             _ if !receive.accepted => anyhow::bail!("runner event before acceptance"),
             Body::Manifest(manifest) => {
@@ -245,15 +307,11 @@ fn supervise(
                 validate_manifest(&manifest, limits.max_output_bytes, limits.max_output_files)?;
                 let stage = Stage::new(staging, manifest, message.seq)?;
                 for entry in &stage.manifest.files {
-                    grant(
-                        transport,
-                        run_id,
-                        send_seq,
+                    control.grant(
                         window_ack::Stream::FileId(entry.id),
                         entry.size_bytes,
-                        deadline,
+                        deadlines.next(),
                     )?;
-                    send_seq += 1;
                 }
                 receive.stage = Some(stage);
             }
@@ -264,26 +322,44 @@ fn supervise(
                 );
                 let stage = receive.stage.as_mut().context("file before manifest")?;
                 stage.write(chunk)?;
-                if stage.remaining == 0 {
-                    transport.send(
-                        envelope(
-                            run_id,
-                            send_seq,
-                            Body::VerifiedAck(VerifiedAck {
-                                manifest_seq: stage.seq,
-                            }),
-                        ),
-                        deadline,
+                if stage.files.is_empty() {
+                    control.send(
+                        Body::VerifiedAck(VerifiedAck {
+                            manifest_seq: stage.seq,
+                        }),
+                        deadlines.next(),
                     )?;
-                    send_seq += 1;
                 }
             }
             Body::Finished(value) => {
                 let report = value.report.context("missing terminal report")?;
-                let artifacts = if report.outcome == Outcome::Success as i32 {
+                let outcome = Outcome::try_from(report.outcome)?;
+                ensure!(outcome != Outcome::Unspecified, "missing terminal outcome");
+                ensure!(
+                    report.observations.iter().all(valid_guest_sample),
+                    "invalid guest observation in terminal report"
+                );
+                if let Some(stage) = report.failure_stage {
+                    ensure!(
+                        outcome != Outcome::Success
+                            && receive.phase.is_some_and(|phase| phase as i32 == stage),
+                        "terminal failure stage does not match the active phase"
+                    );
+                }
+                ensure!(
+                    report.unmet_dynamic_requirements.is_empty()
+                        || (outcome == Outcome::RecipeFailure
+                            && report.failure_stage == Some(Phase::Build as i32)
+                            && report.unmet_dynamic_requirements.iter().all(|requirement| {
+                                !requirement.trim().is_empty()
+                                    && !requirement.chars().any(char::is_control)
+                            })),
+                    "invalid dynamic build requirements in terminal report"
+                );
+                let artifacts = if outcome == Outcome::Success {
                     let stage = receive.stage.context("success without output manifest")?;
                     ensure!(
-                        stage.remaining == 0
+                        stage.files.is_empty()
                             && report.manifest.as_ref() == Some(&stage.manifest)
                             && receive.phase.is_none()
                             && receive.ended == Phase::Finish as i32,
@@ -297,21 +373,27 @@ fn supervise(
                     );
                     None
                 };
+                if let Some(reason) = deadlines.stop(Instant::now(), cancellation) {
+                    return Ok(stopped(reason));
+                }
                 return Ok(RunResult { report, artifacts });
             }
             Body::Log(ref log) => {
-                let end = receive
-                    .log_offset
-                    .checked_add(log.data.len() as u64)
-                    .context("log offset overflow")?;
-                ensure!(
-                    !log.data.is_empty()
-                        && log.data.len() <= obsr_proto::builder::MAX_CHUNK_BYTES
-                        && log.offset == receive.log_offset
-                        && end <= limits.max_log_bytes,
-                    "invalid log range"
-                );
+                let end = data_end(
+                    receive.log_offset,
+                    log.offset,
+                    log.data.len(),
+                    limits.max_log_bytes,
+                )
+                .context("invalid log range")?;
                 receive.log_offset = end;
+                // Once the hard cap is reached, no more log progress can be
+                // observed. The independent heartbeat and wall limits still apply.
+                deadlines.idle = if end == limits.max_log_bytes {
+                    None
+                } else {
+                    Some(after(now, limits.log_idle_timeout_ms)?)
+                };
                 events(&body);
             }
             Body::PhaseStarted(ref value) => {
@@ -326,10 +408,19 @@ fn supervise(
                 ensure!(
                     receive
                         .phase
-                        .take()
                         .is_some_and(|phase| phase as i32 == value.phase),
                     "out-of-order phase end"
                 );
+                if receive.phase == Some(Phase::Collect) {
+                    ensure!(
+                        receive
+                            .stage
+                            .as_ref()
+                            .is_some_and(|stage| stage.files.is_empty()),
+                        "collect ended before output verification"
+                    );
+                }
+                receive.phase = None;
                 receive.ended = value.phase;
                 events(&body);
             }
@@ -344,32 +435,108 @@ fn supervise(
                 // Never consume a late Finished, even after acknowledging all files.
                 return Ok(stopped(reason));
             }
-            Body::Sample(_) | Body::Heartbeat(_) => events(&body),
+            Body::Sample(ref sample) => {
+                ensure!(
+                    valid_guest_sample(sample)
+                        && (sample.phase.is_none()
+                            || sample.phase == receive.phase.map(|phase| phase as i32)),
+                    "invalid guest sample or sample phase"
+                );
+                events(&body);
+            }
+            Body::Heartbeat(_) => events(&body),
             _ => anyhow::bail!("unexpected runner control message"),
         }
     }
 }
 
-fn grant(
-    transport: &mut impl Transport,
-    run_id: &str,
+fn valid_guest_sample(sample: &Sample) -> bool {
+    sample.provenance == SampleProvenance::Guest as i32
+        && SampleKind::try_from(sample.kind).is_ok_and(|kind| kind != SampleKind::Unspecified)
+        && sample.phase.is_none_or(|phase| {
+            Phase::try_from(phase).is_ok_and(|phase| phase != Phase::Unspecified)
+        })
+}
+
+fn after(now: Instant, millis: u64) -> Result<Instant> {
+    now.checked_add(Duration::from_millis(millis))
+        .context("invalid builder timeout")
+}
+
+struct Deadlines {
+    handshake: Instant,
+    wall: Instant,
+    heartbeat: Option<Instant>,
+    idle: Option<Instant>,
+}
+
+impl Deadlines {
+    fn next(&self) -> Instant {
+        let deadline = self.wall.min(self.heartbeat.unwrap_or(self.handshake));
+        self.idle.map_or(deadline, |idle| deadline.min(idle))
+    }
+
+    fn stop(&self, now: Instant, cancellation: &Cancellation) -> Option<StopReason> {
+        if now >= self.next() {
+            cancellation.stop(StopReason::Timeout);
+        }
+        cancellation.reason()
+    }
+}
+
+struct Control<'a, T> {
+    transport: &'a mut T,
+    run_id: &'a str,
     seq: u64,
-    stream: window_ack::Stream,
-    window_bytes: u64,
-    deadline: Instant,
-) -> Result<()> {
-    transport.send(
-        envelope(
-            run_id,
-            seq,
+}
+
+impl<T: Transport> Control<'_, T> {
+    fn send(&mut self, body: Body, deadline: Instant) -> Result<()> {
+        self.seq = self
+            .seq
+            .checked_add(1)
+            .context("control sequence exhausted")?;
+        self.transport
+            .send(envelope(self.run_id, self.seq, body), deadline)
+    }
+
+    fn grant(
+        &mut self,
+        stream: window_ack::Stream,
+        window_bytes: u64,
+        deadline: Instant,
+    ) -> Result<()> {
+        self.send(
             Body::WindowAck(WindowAck {
                 next_offset: 0,
                 window_bytes,
                 stream: Some(stream),
             }),
-        ),
-        deadline,
-    )
+            deadline,
+        )
+    }
+}
+
+fn data_end(next: u64, offset: u64, len: usize, limit: u64) -> Option<u64> {
+    if len == 0 {
+        return None;
+    }
+    checked_chunk_end(next, offset, len, limit)
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn received_data_is_nonempty_and_within_the_granted_prefix() {
+    let (next, offset, len, limit): (u64, u64, u32, u64) = kani::any();
+    let widened = u128::from(offset) + u128::from(len);
+    let expected = next == offset
+        && len != 0
+        && len as usize <= obsr_proto::builder::MAX_CHUNK_BYTES
+        && widened <= u128::from(limit);
+    assert_eq!(
+        data_end(next, offset, len as usize, limit),
+        expected.then_some(widened as u64)
+    );
 }
 
 #[derive(Default)]
@@ -405,7 +572,6 @@ struct Stage {
     manifest: Manifest,
     files: HashMap<u64, (usize, PendingFile)>,
     seq: u64,
-    remaining: usize,
 }
 
 #[derive(Default)]
@@ -430,7 +596,6 @@ impl Stage {
         Ok(Self {
             dir,
             manifest,
-            remaining: files.len(),
             files,
             seq,
         })
@@ -442,17 +607,13 @@ impl Stage {
             .get_mut(&chunk.id)
             .context("unknown or closed file")?;
         let entry = &self.manifest.files[*index];
-        let end = chunk
-            .offset
-            .checked_add(chunk.data.len() as u64)
-            .context("file offset overflow")?;
-        ensure!(
-            !chunk.data.is_empty()
-                && chunk.data.len() <= obsr_proto::builder::MAX_CHUNK_BYTES
-                && pending.offset == chunk.offset
-                && end <= entry.size_bytes,
-            "invalid output file range"
-        );
+        let end = data_end(
+            pending.offset,
+            chunk.offset,
+            chunk.data.len(),
+            entry.size_bytes,
+        )
+        .context("invalid output file range")?;
         OpenOptions::new()
             .append(true)
             .open(self.dir.path().join(&entry.relative_name))?
@@ -470,7 +631,6 @@ impl Stage {
                     && pending.md5.finalize().as_slice() == entry.md5,
                 "output digest mismatch"
             );
-            self.remaining -= 1;
         }
         Ok(())
     }
@@ -532,7 +692,7 @@ pub fn write_frame(
 #[cfg(test)]
 mod tests {
     use std::{
-        cell::Cell,
+        cell::{Cell, RefCell},
         collections::VecDeque,
         thread,
         time::{Duration, Instant},
@@ -544,26 +704,41 @@ mod tests {
     use prost::Message;
     use sha2::{Digest, Sha256};
 
-    use super::{Body, Cancellation, RunRequest, RunResult, Stage, Transport, envelope, execute};
+    use super::{
+        Body, Cancellation, Deadlines, ReapError, RunRequest, RunResult, Stage, Transport,
+        envelope, execute,
+    };
     use crate::core::tests::{RUN, profile, spec, start};
 
     #[derive(Default)]
     struct Trace {
-        verified: Cell<bool>,
+        verified: Cell<Option<u64>>,
+        sent: RefCell<Vec<u64>>,
         reaped: Cell<bool>,
         cancel: Cell<Option<StopReason>>,
+        logs: Cell<usize>,
+        prefix: u64,
+        reap_failure: bool,
+        lease_on_finish: bool,
+        disconnect: bool,
     }
 
     struct Replay<'a> {
         trace: &'a Trace,
         queue: VecDeque<(Duration, v1::Envelope)>,
         started: Instant,
+        cancellation: &'a Cancellation,
     }
 
     impl Transport for Replay<'_> {
+        fn control_prefix(&self) -> u64 {
+            self.trace.prefix
+        }
+
         fn send(&mut self, message: v1::Envelope, _: Instant) -> Result<()> {
+            self.trace.sent.borrow_mut().push(message.seq);
             match message.body {
-                Some(Body::VerifiedAck(_)) => self.trace.verified.set(true),
+                Some(Body::VerifiedAck(ack)) => self.trace.verified.set(Some(ack.manifest_seq)),
                 Some(Body::Cancel(cancel)) => self.trace.cancel.set(Some(cancel.reason())),
                 _ => {}
             }
@@ -576,7 +751,13 @@ mod tests {
                 && let Some((delay, message)) = self.queue.pop_front()
             {
                 thread::sleep(delay.saturating_sub(self.started.elapsed()));
+                if self.trace.lease_on_finish && matches!(message.body, Some(Body::Finished(_))) {
+                    self.cancellation.stop(StopReason::LeaseExpired);
+                }
                 return Ok(Some(message));
+            }
+            if self.trace.disconnect && self.queue.is_empty() {
+                anyhow::bail!("runner disconnected");
             }
             thread::sleep(deadline.saturating_duration_since(Instant::now()));
             Ok(None)
@@ -584,20 +765,25 @@ mod tests {
 
         fn reap(self) -> Result<()> {
             self.trace.reaped.set(true);
+            anyhow::ensure!(!self.trace.reap_failure, "boundary still present");
             Ok(())
         }
     }
 
     struct RunFrames {
         control: u64,
+        log: u64,
+        file: u64,
         frames: VecDeque<(Duration, v1::Envelope)>,
         delay: Duration,
     }
 
     impl RunFrames {
-        fn new(digest: Vec<u8>) -> Self {
+        fn new(digest: Vec<u8>, prefix: u64) -> Self {
             let mut run = Self {
-                control: 0,
+                control: prefix,
+                log: 0,
+                file: 0,
                 frames: VecDeque::new(),
                 delay: Duration::ZERO,
             };
@@ -608,14 +794,14 @@ mod tests {
         }
 
         fn push(&mut self, body: Body) {
-            let seq = if matches!(body, Body::File(_)) {
-                1
-            } else {
-                self.control += 1;
-                self.control
+            let sequence = match body {
+                Body::File(_) => &mut self.file,
+                Body::Log(_) => &mut self.log,
+                _ => &mut self.control,
             };
+            *sequence += 1;
             self.frames
-                .push_back((self.delay, envelope(RUN, seq, body)));
+                .push_back((self.delay, envelope(RUN, *sequence, body)));
         }
 
         fn begin(&mut self, phase: v1::Phase) {
@@ -673,13 +859,14 @@ mod tests {
         limits.heartbeat_timeout_ms = 350;
         limits.wall_timeout_ms = 2_000;
         let start = start(candidate.encode_to_vec());
-        let mut run = RunFrames::new(start.spec_sha256.clone());
+        let mut run = RunFrames::new(start.spec_sha256.clone(), trace.prefix);
         run.begin(v1::Phase::Prepare);
         run.end(v1::Phase::Prepare);
         run.begin(v1::Phase::Bootstrap);
         frames(&mut run);
         let objects = tempfile::tempfile()?;
         objects.set_len(1)?;
+        let cancellation = Cancellation::default();
         execute(
             RunRequest {
                 run_id: RUN,
@@ -687,16 +874,21 @@ mod tests {
                 objects: &objects,
                 profile: &profile(),
                 staging,
-                cancellation: &Cancellation::default(),
+                cancellation: &cancellation,
             },
             |_, _| {
                 Ok(Replay {
                     trace,
                     queue: run.frames,
                     started: Instant::now(),
+                    cancellation: &cancellation,
                 })
             },
-            |_| {},
+            |event| {
+                if let Body::Log(log) = event {
+                    trace.logs.set(trace.logs.get() + log.data.len());
+                }
+            },
         )
     }
 
@@ -712,7 +904,7 @@ mod tests {
             }));
             run.success(manifest);
         })?;
-        assert!(trace.verified.get());
+        assert!(trace.verified.get().is_some());
         assert!(trace.reaped.get());
         assert_eq!(result.report.outcome(), v1::Outcome::Timeout);
         assert!(result.artifacts.is_none());
@@ -752,6 +944,150 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn vm_control_continues_the_handshake_without_shifting_data_streams() -> Result<()> {
+        let staging = tempfile::tempdir()?;
+        let trace = Trace {
+            prefix: 1,
+            ..Trace::default()
+        };
+        let mut manifest_seq = 0;
+        let result = execute_replay(staging.path(), &trace, |run| {
+            run.push(Body::Log(v1::Log {
+                offset: 0,
+                data: vec![1],
+            }));
+            run.end(v1::Phase::Bootstrap);
+            let manifest = run.artifacts();
+            manifest_seq = run.control;
+            run.success(manifest);
+        })?;
+        let artifacts = result.artifacts.context("expected verified artifacts")?;
+        assert_eq!(
+            std::fs::read(artifacts.path().join("patch.rpm"))?,
+            b"rpm fixture"
+        );
+        assert_eq!(*trace.sent.borrow(), [2, 3, 4, 5]);
+        assert_eq!(trace.verified.get(), Some(manifest_seq));
+        assert_eq!(trace.logs.get(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn unsolicited_second_acceptance_signals_cancel_and_reaps() -> Result<()> {
+        let staging = tempfile::tempdir()?;
+        let trace = Trace::default();
+        let error = execute_replay(staging.path(), &trace, |run| {
+            let accepted = run.frames.front().and_then(|(_, frame)| frame.body.clone());
+            if let Some(accepted) = accepted {
+                run.push(accepted);
+            }
+        })
+        .expect_err("an unsolicited repeat must not reset acceptance");
+        assert!(error.to_string().contains("duplicate acceptance"));
+        assert!(!error.is::<ReapError>());
+        assert_eq!(trace.cancel.get(), Some(StopReason::Canceled));
+        assert!(trace.reaped.get());
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_failure_is_distinguishable_from_a_cleanly_reaped_disconnect() -> Result<()> {
+        let staging = tempfile::tempdir()?;
+        for reap_failure in [false, true] {
+            let trace = Trace {
+                disconnect: true,
+                reap_failure,
+                ..Trace::default()
+            };
+            let error = execute_replay(staging.path(), &trace, |_| {})
+                .expect_err("a disconnected run cannot succeed");
+            assert_eq!(error.is::<ReapError>(), reap_failure);
+            assert_eq!(trace.cancel.get(), Some(StopReason::Canceled));
+            assert!(trace.reaped.get());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn lease_expiry_while_receiving_success_discards_verified_artifacts() -> Result<()> {
+        let staging = tempfile::tempdir()?;
+        let trace = Trace {
+            lease_on_finish: true,
+            ..Trace::default()
+        };
+        let result = execute_replay(staging.path(), &trace, |run| {
+            run.end(v1::Phase::Bootstrap);
+            let manifest = run.artifacts();
+            run.success(manifest);
+        })?;
+        assert_eq!(result.report.outcome(), v1::Outcome::Canceled);
+        assert!(result.artifacts.is_none());
+        assert_eq!(trace.cancel.get(), Some(StopReason::LeaseExpired));
+        assert_eq!(staging.path().read_dir()?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn each_of_handshake_wall_heartbeat_and_idle_can_time_out() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        for (wall, heartbeat, idle) in [
+            (4, None, None),
+            (1, Some(2), Some(3)),
+            (3, Some(1), Some(2)),
+            (2, Some(3), Some(1)),
+        ] {
+            let deadlines = Deadlines {
+                handshake: at(1),
+                wall: at(wall),
+                heartbeat: heartbeat.map(at),
+                idle: idle.map(at),
+            };
+            let cancellation = Cancellation::default();
+            assert_eq!(deadlines.stop(start, &cancellation), None);
+            assert_eq!(
+                deadlines.stop(at(1), &cancellation),
+                Some(StopReason::Timeout)
+            );
+        }
+    }
+
+    #[test]
+    fn gaps_and_overruns_are_rejected_before_emitting_log_events() -> Result<()> {
+        let staging = tempfile::tempdir()?;
+        for (offset, data) in [(1, vec![1]), (0, vec![1; 4_097])] {
+            let trace = Trace::default();
+            let error = execute_replay(staging.path(), &trace, |run| {
+                run.push(Body::Log(v1::Log { offset, data }));
+            })
+            .expect_err("out-of-range logs must fail supervision");
+            assert!(error.to_string().contains("invalid log range"));
+            assert_eq!(trace.logs.get(), 0);
+            assert!(trace.reaped.get());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_failure_stage_prevents_acceptance_of_terminal_report() -> Result<()> {
+        let staging = tempfile::tempdir()?;
+        let trace = Trace::default();
+        let error = execute_replay(staging.path(), &trace, |run| {
+            run.push(Body::Finished(v1::Finished {
+                report: Some(v1::BuildReport {
+                    outcome: v1::Outcome::RecipeFailure.into(),
+                    failure_stage: Some(v1::Phase::Build.into()),
+                    ..Default::default()
+                }),
+            }));
+        })
+        .expect_err("the run was in Bootstrap, not Build");
+        assert!(error.to_string().contains("failure stage"));
+        assert!(trace.reaped.get());
+        Ok(())
+    }
+
     fn manifest(data: &[u8]) -> Manifest {
         Manifest {
             files: vec![FileEntry {
@@ -775,6 +1111,15 @@ mod tests {
                     id: 1,
                     offset: 3,
                     data: b"def".to_vec()
+                })
+                .is_err()
+        );
+        assert!(
+            stage
+                .write(File {
+                    id: 1,
+                    offset: 0,
+                    data: b"abcdefg".to_vec()
                 })
                 .is_err()
         );

@@ -191,7 +191,12 @@ allowed-dependencies = ["obsr-model", "obsr-proto"]
 [crates.obsr-builder.verification]
 level = "required"
 modules = ["src/core"]
-fuzz-targets = ["archive"]
+fuzz-targets = ["archive", "session"]
+
+[crates.obsr-guest-agent]
+domain = "obsr-worker"
+allowed-dependencies = ["obsr-builder", "obsr-proto"]
+allowed-closure = ["obsr-builder", "obsr-model", "obsr-proto"]
 
 [crates.obsr-egress]
 domain = "obsr-worker"

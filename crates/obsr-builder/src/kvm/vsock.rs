@@ -1,0 +1,732 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+use std::{
+    fs::{self, File},
+    io::{self, Read, Write},
+    os::fd::OwnedFd,
+    os::unix::fs::FileTypeExt as _,
+    path::{Path, PathBuf},
+    task::Poll,
+    thread,
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context as _, Result, bail, ensure};
+use hmac::{Hmac, KeyInit as _, Mac as _};
+use obsr_proto::builder::{
+    PROTOCOL_MAJOR, PROTOCOL_MINOR, decode_frame, encode_frame, frame_body_len,
+    v1::{Capabilities, Envelope, Hello, envelope::Body},
+};
+use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
+    fs::{OFlags, fcntl_getfl, fcntl_setfl},
+    io::Errno,
+};
+use sha2::Sha256;
+use socket2::{SockAddr, Socket, Type};
+use zeroize::Zeroizing;
+
+use crate::{
+    core::{SUPPORTED_FEATURES, ValidatedSpec},
+    driver::envelope,
+};
+
+const HOST_CID: u32 = 2;
+const ANY_PORT: u32 = u32::MAX;
+const BOOT_POLL: Duration = Duration::from_millis(25);
+const GUEST_CONNECT: Duration = Duration::from_secs(10);
+const DISK_DISCOVERY: Duration = Duration::from_secs(2);
+const PREFIX_LEN: usize = size_of::<u32>();
+pub(super) const SECRET_LEN: usize = 32;
+pub(super) type Secret = Zeroizing<[u8; SECRET_LEN]>;
+
+/// Authenticated, independently sequenced guest protocol lanes.
+#[derive(Debug)]
+pub struct GuestConnection {
+    /// Bidirectional control lane; Hello and Capabilities consumed sequence 1.
+    pub control: File,
+    /// Guest-to-host log lane, starting at sequence 1.
+    pub logs: File,
+    /// Guest-to-host artifact lane, starting at sequence 1.
+    pub artifacts: File,
+    /// Identity of the authenticated run.
+    pub run_id: String,
+    /// Negotiated builder protocol minor.
+    pub minor: u32,
+    /// Verified host challenge, exchanged before Start.
+    pub hello: Hello,
+    /// Capabilities sent to the host.
+    pub capabilities: Capabilities,
+}
+
+/// Connect guest PID 1 to its host, authenticate all three lanes, and negotiate the protocol.
+///
+/// # Errors
+/// Fails closed if trusted boot parameters or the credential disk are absent,
+/// a lane connection fails, or the peer cannot authenticate.
+pub fn guest_connect() -> Result<GuestConnection> {
+    let cmdline = fs::read_to_string("/proc/cmdline").context("read guest boot parameters")?;
+    let (run_id, ports) = boot_parameters(&cmdline)?;
+    let mut secret = Secret::new([0; SECRET_LEN]);
+    File::open(guest_disk("obsr-auth")?)?.read_exact(secret.as_mut())?;
+
+    let deadline = Instant::now() + GUEST_CONNECT;
+    let mut boot = BootWait::new(deadline, || Ok(()));
+    let [control, logs, artifacts] = ports;
+    let mut control = guest_lane(control, 0, run_id, &secret, &mut boot)?;
+    let logs = guest_lane(logs, 1, run_id, &secret, &mut boot)?;
+    let artifacts = guest_lane(artifacts, 2, run_id, &secret, &mut boot)?;
+    let message = boot_frame(&mut control, &mut boot)?;
+    check_handshake(&message, run_id)?;
+    let Some(Body::Hello(hello)) = message.body else {
+        bail!("guest expected authenticated Hello");
+    };
+    let challenge: [u8; SECRET_LEN] = hello.challenge.as_slice().try_into()?;
+    let capabilities = Capabilities {
+        challenge_response: response(&secret, run_id, &challenge)
+            .finalize()
+            .into_bytes()
+            .to_vec(),
+        supported_features: SUPPORTED_FEATURES
+            .iter()
+            .map(|name| (*name).into())
+            .collect(),
+        architecture: std::env::consts::ARCH.into(),
+    };
+    let mut encoded = Vec::new();
+    encode_frame(
+        &envelope(run_id, 1, Body::Capabilities(capabilities.clone())),
+        &mut encoded,
+    )?;
+    boot.write(&mut control, &encoded)?;
+    for lane in [&control, &logs, &artifacts] {
+        fcntl_setfl(lane, fcntl_getfl(lane)? - OFlags::NONBLOCK)?;
+    }
+
+    Ok(GuestConnection {
+        control,
+        logs,
+        artifacts,
+        run_id: run_id.into(),
+        minor: PROTOCOL_MINOR,
+        hello,
+        capabilities,
+    })
+}
+
+fn boot_parameters(cmdline: &str) -> Result<(&str, [u32; 3])> {
+    let mut run_id = None;
+    let mut ports = None;
+    for token in cmdline.split_ascii_whitespace() {
+        if let Some(value) = token.strip_prefix("obsr.run=") {
+            ensure!(run_id.replace(value).is_none(), "duplicate run ID");
+        }
+        if let Some(value) = token.strip_prefix("obsr.vsock=") {
+            ensure!(ports.replace(value).is_none(), "duplicate vsock settings");
+        }
+    }
+    let run_id = run_id.context("missing run ID")?;
+    ensure!(valid_run_id(run_id), "invalid boot run ID");
+    let mut fields = ports.context("missing vsock settings")?.split(',');
+    let mut ports = [0; 3];
+    for port in &mut ports {
+        *port = fields.next().context("missing vsock port")?.parse()?;
+        ensure!(*port > 1023 && *port != ANY_PORT, "invalid vsock port");
+    }
+    ensure!(
+        fields.next().is_none()
+            && ports[0] != ports[1]
+            && ports[0] != ports[2]
+            && ports[1] != ports[2],
+        "expected three distinct vsock ports"
+    );
+    Ok((run_id, ports))
+}
+
+pub(super) fn valid_run_id(run_id: &str) -> bool {
+    !run_id.is_empty()
+        && run_id.len() <= 255
+        && run_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+}
+
+pub(crate) fn guest_disk(serial: &str) -> Result<PathBuf> {
+    let deadline = Instant::now() + DISK_DISCOVERY;
+    loop {
+        let mut disk = None;
+        for entry in fs::read_dir("/sys/class/block")? {
+            let entry = entry?;
+            match fs::read_to_string(entry.path().join("serial")) {
+                Ok(value) if value.trim_end() == serial => {
+                    ensure!(disk.is_none(), "duplicate guest disk serial {serial}");
+                    disk = Some(Path::new("/dev").join(entry.file_name()));
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error).context("read virtio disk serial"),
+            }
+        }
+        if let Some(path) = disk {
+            match fs::metadata(&path) {
+                Ok(metadata) => {
+                    ensure!(
+                        metadata.file_type().is_block_device(),
+                        "guest {serial} is not a block device"
+                    );
+                    return Ok(path);
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error).context("stat guest virtio disk"),
+            }
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        ensure!(!remaining.is_zero(), "missing guest disk {serial}");
+        thread::sleep(remaining.min(BOOT_POLL));
+    }
+}
+
+pub(super) fn random(output: &mut [u8]) -> Result<()> {
+    File::open("/dev/urandom")?.read_exact(output)?;
+    Ok(())
+}
+
+pub(super) struct Listeners([Socket; 3]);
+
+impl Listeners {
+    pub(super) fn bind() -> Result<Self> {
+        let one = || -> Result<Socket> {
+            let address = SockAddr::vsock(HOST_CID, ANY_PORT);
+            let socket = Socket::new(address.domain(), Type::STREAM, None)?;
+            socket.bind(&address)?;
+            socket.listen(8)?;
+            socket.set_nonblocking(true)?;
+            Ok(socket)
+        };
+        Ok(Self([one()?, one()?, one()?]))
+    }
+
+    pub(super) fn ports(&self) -> Result<[u32; 3]> {
+        let mut ports = [0; 3];
+        for (port, socket) in ports.iter_mut().zip(&self.0) {
+            *port = socket
+                .local_addr()?
+                .as_vsock_address()
+                .context("expected AF_VSOCK")?
+                .1;
+        }
+        Ok(ports)
+    }
+
+    pub(super) fn authenticate(
+        self,
+        cid: u32,
+        spec: &ValidatedSpec,
+        secret: &Secret,
+        deadline: Instant,
+        heartbeat: impl FnMut() -> Result<()>,
+    ) -> Result<Lanes> {
+        let spec = spec.spec();
+        let run_id = &spec.run_id;
+        let mut boot = BootWait::new(deadline, heartbeat);
+        let [control, log, artifact] = self.0;
+        let mut control = host_lane(control, cid, 0, run_id, secret, &mut boot)?;
+        let logs = host_lane(log, cid, 1, run_id, secret, &mut boot)?;
+        let artifacts = host_lane(artifact, cid, 2, run_id, secret, &mut boot)?;
+        let mut challenge = [0; SECRET_LEN];
+        random(&mut challenge)?;
+        let mut encoded = Vec::new();
+        encode_frame(
+            &envelope(
+                run_id,
+                1,
+                Body::Hello(Hello {
+                    challenge: challenge.to_vec(),
+                }),
+            ),
+            &mut encoded,
+        )?;
+        boot.write(&mut control, &encoded)?;
+        let reply = boot_frame(&mut control, &mut boot)?;
+        check_handshake(&reply, run_id)?;
+        let Some(Body::Capabilities(capabilities)) = reply.body else {
+            bail!("host expected authenticated Capabilities");
+        };
+        response(secret, run_id, &challenge)
+            .verify_slice(&capabilities.challenge_response)
+            .map_err(|_| anyhow::anyhow!("invalid guest challenge proof"))?;
+        ensure!(
+            capabilities.architecture == spec.build_arch,
+            "guest architecture mismatch"
+        );
+        ensure!(
+            spec.required_features
+                .iter()
+                .all(|feature| capabilities.supported_features.contains(feature)),
+            "guest does not support the required builder features"
+        );
+        Ok(Lanes {
+            files: [control, logs, artifacts],
+            frames: std::array::from_fn(|_| Frame::default()),
+            closed: [false; 3],
+            accepted: false,
+            finished: None,
+            send: encoded,
+        })
+    }
+}
+
+fn check_handshake(message: &Envelope, run_id: &str) -> Result<()> {
+    ensure!(
+        message.run_id == run_id && message.major == PROTOCOL_MAJOR && message.seq == 1,
+        "invalid builder handshake envelope"
+    );
+    Ok(())
+}
+
+fn socket_file(socket: Socket) -> File {
+    File::from(OwnedFd::from(socket))
+}
+
+fn guest_lane(
+    port: u32,
+    lane: u8,
+    run_id: &str,
+    secret: &Secret,
+    boot: &mut BootWait<impl FnMut() -> Result<()>>,
+) -> Result<File> {
+    let address = SockAddr::vsock(HOST_CID, port);
+    let socket = Socket::new(address.domain(), Type::STREAM, None)?;
+    socket.connect_timeout(&address, boot.remaining()?)?;
+    socket.set_nonblocking(true)?;
+    let mut file = socket_file(socket);
+    let mut guest = [0; SECRET_LEN];
+    random(&mut guest)?;
+    boot.write(&mut file, &guest)?;
+    let mut host = [0; SECRET_LEN];
+    let mut tag = [0; SECRET_LEN];
+    boot.read(&mut file, &mut host)?;
+    boot.read(&mut file, &mut tag)?;
+    lane_mac(secret, run_id, lane, b"host", &host, &guest)
+        .verify_slice(&tag)
+        .map_err(|_| anyhow::anyhow!("invalid host lane proof"))?;
+    let tag = lane_mac(secret, run_id, lane, b"guest", &host, &guest)
+        .finalize()
+        .into_bytes();
+    boot.write(&mut file, &tag)?;
+    Ok(file)
+}
+
+fn host_lane(
+    listener: Socket,
+    cid: u32,
+    lane: u8,
+    run_id: &str,
+    secret: &Secret,
+    boot: &mut BootWait<impl FnMut() -> Result<()>>,
+) -> Result<File> {
+    let socket = loop {
+        boot.ready(&listener, PollFlags::IN)?;
+        match listener.accept() {
+            Ok((socket, address))
+                if address
+                    .as_vsock_address()
+                    .is_some_and(|(peer, _)| peer == cid) =>
+            {
+                break socket;
+            }
+            Ok(_) => {}
+            Err(error) if retry(&error) => {}
+            Err(error) => return Err(error).context("accept guest vsock lane"),
+        }
+    };
+    socket.set_nonblocking(true)?;
+    let mut file = socket_file(socket);
+    let mut guest = [0; SECRET_LEN];
+    boot.read(&mut file, &mut guest)?;
+    let mut host = [0; SECRET_LEN];
+    random(&mut host)?;
+    let tag = lane_mac(secret, run_id, lane, b"host", &host, &guest)
+        .finalize()
+        .into_bytes();
+    boot.write(&mut file, &host)?;
+    boot.write(&mut file, &tag)?;
+    let mut proof = [0; SECRET_LEN];
+    boot.read(&mut file, &mut proof)?;
+    lane_mac(secret, run_id, lane, b"guest", &host, &guest)
+        .verify_slice(&proof)
+        .map_err(|_| anyhow::anyhow!("invalid guest lane proof"))?;
+    Ok(file)
+}
+
+type AuthMac = Hmac<Sha256>;
+
+fn auth_mac(secret: &Secret, domain: &[u8], run_id: &str) -> AuthMac {
+    let mut mac = AuthMac::new_from_slice(secret.as_ref()).expect("HMAC accepts any key length");
+    mac.update(b"obsr-kvm-v1\0");
+    mac.update(domain);
+    mac.update(b"\0");
+    mac.update(run_id.as_bytes());
+    mac.update(b"\0");
+    mac
+}
+
+fn lane_mac(
+    secret: &Secret,
+    run_id: &str,
+    lane: u8,
+    role: &[u8],
+    host: &[u8; SECRET_LEN],
+    guest: &[u8; SECRET_LEN],
+) -> AuthMac {
+    let mut mac = auth_mac(secret, role, run_id);
+    mac.update(&[lane]);
+    mac.update(host);
+    mac.update(guest);
+    mac
+}
+
+fn response(secret: &Secret, run_id: &str, challenge: &[u8; SECRET_LEN]) -> AuthMac {
+    let mut mac = auth_mac(secret, b"capabilities", run_id);
+    mac.update(challenge);
+    mac
+}
+
+fn boot_frame(
+    file: &mut File,
+    boot: &mut BootWait<impl FnMut() -> Result<()>>,
+) -> Result<Envelope> {
+    let mut prefix = [0; PREFIX_LEN];
+    boot.read(file, &mut prefix)?;
+    let mut wire = vec![0; PREFIX_LEN + frame_body_len(&prefix)?];
+    wire[..PREFIX_LEN].copy_from_slice(&prefix);
+    boot.read(file, &mut wire[PREFIX_LEN..])?;
+    Ok(decode_frame(&wire)?.0)
+}
+
+struct BootWait<F> {
+    deadline: Instant,
+    heartbeat: F,
+}
+
+impl<F: FnMut() -> Result<()>> BootWait<F> {
+    fn new(deadline: Instant, heartbeat: F) -> Self {
+        Self {
+            deadline,
+            heartbeat,
+        }
+    }
+
+    fn remaining(&mut self) -> Result<Duration> {
+        (self.heartbeat)()?;
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        ensure!(!remaining.is_zero(), "KVM boot authentication timed out");
+        Ok(remaining)
+    }
+
+    fn ready(&mut self, fd: &impl std::os::fd::AsFd, events: PollFlags) -> Result<()> {
+        loop {
+            let timeout = self.remaining()?.min(BOOT_POLL);
+            if poll_until(&mut [PollFd::new(fd, events)], timeout)? {
+                return Ok(());
+            }
+        }
+    }
+
+    fn read(&mut self, file: &mut File, mut bytes: &mut [u8]) -> Result<()> {
+        while !bytes.is_empty() {
+            self.ready(file, PollFlags::IN)?;
+            match file.read(bytes) {
+                Ok(0) => bail!("EOF during KVM authentication"),
+                Ok(count) => bytes = &mut bytes[count..],
+                Err(error) if retry(&error) => {}
+                Err(error) => return Err(error).context("read KVM authentication"),
+            }
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, file: &mut File, bytes: &[u8]) -> Result<()> {
+        write_nonblocking(file, bytes, |file| self.ready(file, PollFlags::OUT))
+    }
+}
+
+fn poll_until(fds: &mut [PollFd<'_>], timeout: Duration) -> Result<bool> {
+    let timeout = Timespec::try_from(timeout).context("invalid vsock deadline")?;
+    match poll(fds, Some(&timeout)) {
+        Ok(count) => Ok(count != 0),
+        Err(Errno::INTR) => Ok(false),
+        Err(error) => Err(error).context("poll builder vsock"),
+    }
+}
+
+fn retry(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+    )
+}
+
+fn write_nonblocking(
+    file: &mut File,
+    mut bytes: &[u8],
+    mut ready: impl FnMut(&File) -> Result<()>,
+) -> Result<()> {
+    while !bytes.is_empty() {
+        ready(file)?;
+        match file.write(bytes) {
+            Ok(0) => bail!("cannot write builder vsock"),
+            Ok(count) => bytes = &bytes[count..],
+            Err(error) if retry(&error) => {}
+            Err(error) => return Err(error).context("write builder vsock"),
+        }
+    }
+    Ok(())
+}
+
+pub(super) struct Lanes {
+    files: [File; 3],
+    frames: [Frame; 3],
+    closed: [bool; 3],
+    accepted: bool,
+    finished: Option<Envelope>,
+    send: Vec<u8>,
+}
+
+impl Lanes {
+    pub(super) fn send(&mut self, envelope: &Envelope, deadline: Instant) -> Result<()> {
+        ensure!(
+            !matches!(envelope.body, Some(Body::Log(_) | Body::File(_))),
+            "host attempted to send guest data"
+        );
+        self.send.clear();
+        encode_frame(envelope, &mut self.send)?;
+        write_nonblocking(&mut self.files[0], &self.send, |file| {
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                ensure!(!remaining.is_zero(), "builder control send timed out");
+                if poll_until(&mut [PollFd::new(file, PollFlags::OUT)], remaining)? {
+                    return Ok(());
+                }
+            }
+        })
+    }
+
+    pub(super) fn receive(&mut self, deadline: Instant) -> Result<Option<Envelope>> {
+        loop {
+            if self.closed[1] && self.closed[2] && self.finished.is_some() {
+                return Ok(self.finished.take());
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(None);
+            }
+            let active = [
+                !self.closed[0] && self.finished.is_none(),
+                !self.closed[1] && self.accepted,
+                !self.closed[2] && self.accepted,
+            ];
+            let mut fds = self
+                .files
+                .each_ref()
+                .map(|file| PollFd::new(file, PollFlags::IN));
+            let mut indices = [0; 3];
+            let mut count = 0;
+            for (index, active) in active.into_iter().enumerate() {
+                if active {
+                    fds.swap(count, index);
+                    indices[count] = index;
+                    count += 1;
+                }
+            }
+            if !poll_until(&mut fds[..count], remaining)? {
+                continue;
+            }
+            let ready = fds.map(|fd| !fd.revents().is_empty());
+            for (index, is_ready) in indices[..count].iter().copied().zip(ready) {
+                if !is_ready {
+                    continue;
+                }
+                match self.frames[index].read(&mut self.files[index])? {
+                    Poll::Pending => {}
+                    Poll::Ready(None) => {
+                        ensure!(index != 0, "KVM control disconnected before Finished");
+                        self.closed[index] = true;
+                    }
+                    Poll::Ready(Some(message)) => {
+                        let valid = match &message.body {
+                            Some(Body::Log(_)) => index == 1,
+                            Some(Body::File(_)) => index == 2,
+                            _ => index == 0,
+                        };
+                        ensure!(valid, "builder event arrived on the wrong KVM lane");
+                        if matches!(message.body, Some(Body::Finished(_))) && self.accepted {
+                            // Separate streams can deliver their buffered tails after Finished.
+                            self.finished = Some(message);
+                        } else {
+                            self.accepted |= matches!(message.body, Some(Body::Accepted(_)));
+                            return Ok(Some(message));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Frame {
+    prefix: [u8; PREFIX_LEN],
+    bytes: usize,
+    wire: Vec<u8>,
+}
+
+impl Frame {
+    fn read(&mut self, input: &mut impl Read) -> Result<Poll<Option<Envelope>>> {
+        if self.bytes < PREFIX_LEN {
+            match input.read(&mut self.prefix[self.bytes..]) {
+                Ok(0) if self.bytes == 0 => return Ok(Poll::Ready(None)),
+                Ok(0) => bail!("truncated builder frame prefix"),
+                Ok(count) => self.bytes += count,
+                Err(error) if retry(&error) => return Ok(Poll::Pending),
+                Err(error) => return Err(error).context("read builder frame prefix"),
+            }
+            if self.bytes < PREFIX_LEN {
+                return Ok(Poll::Pending);
+            }
+            self.wire
+                .resize(PREFIX_LEN + frame_body_len(&self.prefix)?, 0);
+            self.wire[..PREFIX_LEN].copy_from_slice(&self.prefix);
+        }
+        if self.bytes < self.wire.len() {
+            match input.read(&mut self.wire[self.bytes..]) {
+                Ok(0) => bail!("truncated builder frame payload"),
+                Ok(count) => self.bytes += count,
+                Err(error) if retry(&error) => return Ok(Poll::Pending),
+                Err(error) => return Err(error).context("read builder frame payload"),
+            }
+        }
+        if self.bytes != self.wire.len() {
+            return Ok(Poll::Pending);
+        }
+        self.bytes = 0;
+        Ok(Poll::Ready(Some(decode_frame(&self.wire)?.0)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::net::UnixStream;
+
+    use obsr_proto::builder::v1::{Accepted, Finished, Heartbeat, Log};
+
+    use super::*;
+
+    #[test]
+    fn lane_proof_is_not_valid_for_another_lane_role_or_run() {
+        let key = Secret::new([2; SECRET_LEN]);
+        let host = [3; SECRET_LEN];
+        let guest = [4; SECRET_LEN];
+        let tag = lane_mac(&key, "run", 0, b"guest", &host, &guest)
+            .finalize()
+            .into_bytes();
+        for (run, lane, role) in [
+            ("other", 0, &b"guest"[..]),
+            ("run", 1, b"guest"),
+            ("run", 0, b"host"),
+        ] {
+            assert!(
+                lane_mac(&key, run, lane, role, &host, &guest)
+                    .verify_slice(&tag)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn partial_prefix_and_payload_do_not_lose_frame_progress() -> Result<()> {
+        let (socket, mut writer) = UnixStream::pair()?;
+        socket.set_nonblocking(true)?;
+        let mut reader = File::from(OwnedFd::from(socket));
+        let mut frame = Frame::default();
+        let mut wire = Vec::new();
+        let expected = envelope("run", 2, Body::Heartbeat(Heartbeat {}));
+        encode_frame(&expected, &mut wire)?;
+        writer.write_all(&wire[..2])?;
+        assert!(matches!(frame.read(&mut reader)?, Poll::Pending));
+        writer.write_all(&wire[2..PREFIX_LEN + 1])?;
+        assert!(matches!(frame.read(&mut reader)?, Poll::Pending));
+        writer.write_all(&wire[PREFIX_LEN + 1..])?;
+        let Poll::Ready(Some(decoded)) = frame.read(&mut reader)? else {
+            bail!("partial builder frame was not retained");
+        };
+        assert_eq!(decoded, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn finished_does_not_discard_logs_that_arrive_on_the_other_lane() -> Result<()> {
+        fn pair() -> Result<(File, UnixStream)> {
+            let (socket, peer) = UnixStream::pair()?;
+            socket.set_nonblocking(true)?;
+            Ok((File::from(OwnedFd::from(socket)), peer))
+        }
+        fn send(peer: &mut UnixStream, seq: u64, body: Body) -> Result<()> {
+            let mut wire = Vec::new();
+            encode_frame(&envelope("run", seq, body), &mut wire)?;
+            peer.write_all(&wire)?;
+            Ok(())
+        }
+        let (control, mut guest_control) = pair()?;
+        let (logs, mut guest_logs) = pair()?;
+        let (artifacts, guest_artifacts) = pair()?;
+        let mut lanes = Lanes {
+            files: [control, logs, artifacts],
+            frames: std::array::from_fn(|_| Frame::default()),
+            closed: [false; 3],
+            accepted: false,
+            finished: None,
+            send: Vec::new(),
+        };
+        let deadline = || Instant::now() + Duration::from_millis(100);
+        send(
+            &mut guest_control,
+            2,
+            Body::Accepted(Accepted {
+                spec_sha256: vec![0; 32],
+            }),
+        )?;
+        assert!(matches!(
+            lanes.receive(deadline())?.and_then(|e| e.body),
+            Some(Body::Accepted(_))
+        ));
+        send(
+            &mut guest_control,
+            3,
+            Body::Finished(Finished {
+                report: Some(obsr_proto::builder::v1::BuildReport {
+                    outcome: obsr_proto::builder::v1::Outcome::InfrastructureFailure as i32,
+                    ..Default::default()
+                }),
+            }),
+        )?;
+        send(
+            &mut guest_logs,
+            1,
+            Body::Log(Log {
+                offset: 0,
+                data: b"tail".to_vec(),
+            }),
+        )?;
+        assert!(
+            matches!(lanes.receive(deadline())?.and_then(|e| e.body), Some(Body::Log(log)) if log.data == b"tail")
+        );
+        drop(guest_logs);
+        drop(guest_artifacts);
+        assert!(matches!(
+            lanes.receive(deadline())?.and_then(|e| e.body),
+            Some(Body::Finished(_))
+        ));
+        Ok(())
+    }
+}

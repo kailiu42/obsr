@@ -21,8 +21,8 @@ use rustix::{
 
 use crate::core::Budget;
 
-const CGROUP: &str = "/sys/fs/cgroup";
-const DEVICES: [(&str, u32, u32); 5] = [
+pub(super) const CGROUP: &str = "/sys/fs/cgroup";
+pub(super) const DEVICES: [(&str, u32, u32); 5] = [
     ("null", 1, 3),
     ("zero", 1, 5),
     ("random", 1, 8),
@@ -102,15 +102,15 @@ pub(super) fn preflight(root: &Path, objects: &File, budget: Budget) -> Result<(
         "CPU ceiling does not match build budget"
     );
     ensure!(
-        cgroup_number("memory.max") == Some(budget.memory_bytes),
+        cgroup_number(CGROUP, "memory.max") == Some(budget.memory_bytes),
         "memory ceiling does not match build budget"
     );
     ensure!(
-        cgroup_number("memory.swap.max") == Some(0),
+        cgroup_number(CGROUP, "memory.swap.max") == Some(0),
         "runner swap is not disabled"
     );
     ensure!(
-        cgroup_number("pids.max").is_some_and(|max| (2..=4096).contains(&max)),
+        cgroup_number(CGROUP, "pids.max").is_some_and(|max| (2..=4096).contains(&max)),
         "missing bounded process budget"
     );
     let mounts = fs::read_to_string("/proc/self/mountinfo")?;
@@ -239,16 +239,16 @@ pub(super) fn preflight(root: &Path, objects: &File, budget: Budget) -> Result<(
     Ok(())
 }
 
-fn cgroup_number(key: &str) -> Option<u64> {
-    fs::read_to_string(format!("{CGROUP}/{key}"))
+fn cgroup_number(cgroup: &str, key: &str) -> Option<u64> {
+    fs::read_to_string(Path::new(cgroup).join(key))
         .ok()?
         .trim()
         .parse()
         .ok()
 }
 
-fn cgroup_field(file: &str, field: &str) -> Option<u64> {
-    fs::read_to_string(format!("{CGROUP}/{file}"))
+fn cgroup_field(cgroup: &str, file: &str, field: &str) -> Option<u64> {
+    fs::read_to_string(Path::new(cgroup).join(file))
         .ok()?
         .lines()
         .find_map(|line| {
@@ -258,6 +258,7 @@ fn cgroup_field(file: &str, field: &str) -> Option<u64> {
 }
 
 pub(super) fn sample(
+    cgroup: &str,
     root: &Path,
     started: Instant,
     phase: Option<Phase>,
@@ -269,12 +270,12 @@ pub(super) fn sample(
             .checked_mul(stat.f_frsize)
     });
     Sample {
-        memory_peak_bytes: cgroup_number("memory.peak"),
-        memory_working_set_bytes: cgroup_number("memory.current")
-            .zip(cgroup_field("memory.stat", "inactive_file"))
+        memory_peak_bytes: cgroup_number(cgroup, "memory.peak"),
+        memory_working_set_bytes: cgroup_number(cgroup, "memory.current")
+            .zip(cgroup_field(cgroup, "memory.stat", "inactive_file"))
             .map(|(current, inactive)| current.saturating_sub(inactive)),
-        oom_events: cgroup_field("memory.events", "oom"),
-        cpu_usage_usec: cgroup_field("cpu.stat", "usage_usec"),
+        oom_events: cgroup_field(cgroup, "memory.events", "oom"),
+        cpu_usage_usec: cgroup_field(cgroup, "cpu.stat", "usage_usec"),
         root_used_peak_bytes: root_usage,
         elapsed_millis: u64::try_from(started.elapsed().as_millis()).ok(),
         provenance: SampleProvenance::Guest as i32,
@@ -287,7 +288,8 @@ pub(super) fn sample(
 fn proc_children() -> Result<Vec<Pid>> {
     let mut result = Vec::new();
     for entry in fs::read_dir("/proc")? {
-        let name = entry?.file_name();
+        let entry = entry?;
+        let name = entry.file_name();
         let Some(pid) = name
             .to_str()
             .and_then(|name| name.parse::<i32>().ok())
@@ -295,6 +297,21 @@ fn proc_children() -> Result<Vec<Pid>> {
         else {
             continue;
         };
+        // VM PID 1 also sees guest kernel threads. They are not build
+        // descendants, cannot be reaped, and must not hold the run open.
+        match fs::read_to_string(entry.path().join("status")) {
+            Ok(status)
+                if status.lines().any(|line| {
+                    line.strip_prefix("Kthread:")
+                        .is_some_and(|value| value.trim() == "1")
+                }) =>
+            {
+                continue;
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error).context("read isolated process status"),
+        }
         if let Some(pid) = Pid::from_raw(pid) {
             result.push(pid);
         }
