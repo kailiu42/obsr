@@ -8,6 +8,7 @@ pub(crate) mod cpu;
 mod diff;
 mod diff_command;
 mod expand;
+mod layers;
 mod multibuild;
 mod plan;
 pub mod release;

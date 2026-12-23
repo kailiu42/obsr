@@ -76,6 +76,12 @@ impl BackendSourceService {
         Ok(Self::new(db, client))
     }
 
+    /// Routes layer browser reads with the configured source storage client.
+    #[must_use]
+    pub fn layers(&self) -> super::layers::LayerSource<'_> {
+        super::layers::LayerSource::new(&self.storage)
+    }
+
     async fn commit(
         &self,
         project: &ProjectName,

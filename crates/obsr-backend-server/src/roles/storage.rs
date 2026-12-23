@@ -4,11 +4,11 @@ use std::collections::HashSet;
 use std::future::IntoFuture;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, ensure};
 use axum::Router;
-use obsr_config::components::{RepostoreConfig, SrcstoreConfig, StorageConfig};
+use obsr_config::components::{LayerLimitsConfig, RepostoreConfig, SrcstoreConfig, StorageConfig};
 use obsr_config::sections::{
     CapabilityPublicKeyConfig, DatabaseConfig, LogConfig, LogFormat as ConfigLogFormat,
     ProbesConfig, RedisConfig, ServiceAuthConfig, SourceServicePolicy,
@@ -60,14 +60,14 @@ struct Config {
 }
 
 enum StorageRole {
-    Source(SourceServicePolicy),
+    Source(SourceServicePolicy, LayerLimitsConfig),
     Repository(SignClient),
 }
 
 impl StorageRole {
     fn kind(&self) -> ShardKind {
         match self {
-            Self::Source(_) => ShardKind::Source,
+            Self::Source(..) => ShardKind::Source,
             Self::Repository(_) => ShardKind::Repository,
         }
     }
@@ -83,7 +83,7 @@ impl Config {
             ShardKind::Source => {
                 let config = load::<SrcstoreConfig>(&options)?;
                 Self {
-                    role: StorageRole::Source(config.source_service),
+                    role: StorageRole::Source(config.source_service, config.layers),
                     log: config.log,
                     probes: config.probes,
                     database: config.database,
@@ -275,6 +275,7 @@ async fn serve(
     shutdown: &CancellationToken,
 ) -> Result<()> {
     let kind = role.kind();
+    let gc_grace = storage.gc_grace.as_std();
     let RunningStorage {
         listener,
         router,
@@ -317,6 +318,7 @@ async fn serve(
                 if let Some((state, shard)) = source {
                     tokio::join!(
                         maintain_services(&state, &dependencies.db, &service_shutdown),
+                        sweep_layers(&state, gc_grace, &service_shutdown),
                         search::run(
                             &dependencies.db,
                             search::Volume::Source(shard, state.clone()),
@@ -349,6 +351,29 @@ async fn maintain_services(state: &SrcstoreState, db: &Db, shutdown: &Cancellati
             _ = prune.tick() => {
                 if state.recover_service_staging().await.is_err() {
                     tracing::warn!("could not prune source service staging");
+                }
+            }
+        }
+    }
+}
+
+async fn sweep_layers(state: &SrcstoreState, grace: Duration, shutdown: &CancellationToken) {
+    const DAILY: Duration = Duration::from_secs(24 * 60 * 60);
+    let mut timer = time::interval(DAILY);
+    timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return,
+            _ = timer.tick() => {
+                let result = tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => return,
+                    result = state.sweep_layers(grace, SystemTime::now()) => result,
+                };
+                if let Err(error) = result {
+                    let (_, error) = error.into_parts();
+                    tracing::warn!(code = %error.error, "could not sweep source layer objects");
                 }
             }
         }
@@ -424,7 +449,7 @@ async fn initialize(
         external_url: storage.external_url,
     };
     let (router, repository, source) = match role {
-        StorageRole::Source(policy) => {
+        StorageRole::Source(policy, limits) => {
             let peers = StorageClient::new(
                 ShardRouter::new(Arc::new(PgShardCatalog::new(db.clone()))),
                 ServiceToken::default(),
@@ -434,6 +459,7 @@ async fn initialize(
             let state = SrcstoreState::new(volume.clone(), &endpoint, db.clone(), auth)
                 .context("configure source storage routes")?
                 .with_service_policy(policy)
+                .with_layer_limits(limits)
                 .with_peer_storage(peers);
             state
                 .recover_service_staging()

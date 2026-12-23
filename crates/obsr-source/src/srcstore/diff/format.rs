@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Display, Write};
 
 use obsr_storage_client::server::response::ApiError;
+use obsr_storage_client::v1::layers::LayerFileDiff;
 use similar::{ChangeTag, TextDiff};
 
 use super::archive::MemberDiffs;
@@ -198,6 +199,83 @@ fn text(input: &[u8]) -> Option<&str> {
         .filter(|&&ch| matches!(ch, 0..=7 | 14..=31))
         .count();
     (!input.contains(&0) && controls * 40 <= sample.len()).then_some(value)
+}
+
+pub(in crate::srcstore) fn layer_file_diff(
+    path: &str,
+    old: Option<(u32, &[u8])>,
+    new: Option<(u32, &[u8])>,
+) -> Result<LayerFileDiff, ApiError> {
+    if old == new {
+        return Ok(LayerFileDiff::Unchanged);
+    }
+    let mut delta = Delta::compiled(
+        old.map_or(&[], |(_, bytes)| bytes),
+        new.map_or(&[], |(_, bytes)| bytes),
+        DisplayLimit::Unlimited,
+        3,
+        &mut Budget::default(),
+    )?;
+    if delta.binary {
+        return Ok(LayerFileDiff::Binary);
+    }
+
+    let mut header = Bounded::default();
+    let left = PatchPath { side: 'a', path };
+    let right = PatchPath { side: 'b', path };
+    (|| {
+        writeln!(header, "diff --git {left} {right}")?;
+        match (old, new) {
+            (Some((before, _)), Some((after, _))) if before != after => {
+                writeln!(header, "old mode {before:o}\nnew mode {after:o}")?;
+            }
+            (None, Some((mode, _))) => writeln!(header, "new file mode {mode:o}")?,
+            (Some((mode, _)), None) => writeln!(header, "deleted file mode {mode:o}")?,
+            _ => {}
+        }
+        if !delta.body.is_empty() {
+            if old.is_some() {
+                writeln!(header, "--- {left}")?;
+            } else {
+                writeln!(header, "--- /dev/null")?;
+            }
+            if new.is_some() {
+                writeln!(header, "+++ {right}")?;
+            } else {
+                writeln!(header, "+++ /dev/null")?;
+            }
+        }
+        Ok(())
+    })()
+    .map_err(output_error)?;
+    if delta.body.len() + header.0.len() > MAX_OUTPUT_BYTES {
+        return Err(limit_error("text diff exceeds the output byte limit"));
+    }
+    delta.body.insert_str(0, &header.0);
+    Ok(LayerFileDiff::Text { patch: delta.body })
+}
+
+// Tree paths rule out control characters but preserve quotes, spaces and backslashes.
+struct PatchPath<'a> {
+    side: char,
+    path: &'a str,
+}
+
+impl Display for PatchPath<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.path.contains([' ', '"', '\\']) {
+            write!(f, "\"{}/", self.side)?;
+            for ch in self.path.chars() {
+                if matches!(ch, '"' | '\\') {
+                    f.write_char('\\')?;
+                }
+                f.write_char(ch)?;
+            }
+            f.write_char('"')
+        } else {
+            write!(f, "{}/{}", self.side, self.path)
+        }
+    }
 }
 
 type File<'a> = Option<(&'a str, &'a DiffEntry)>;

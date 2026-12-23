@@ -40,7 +40,10 @@ pub enum StoreError {
     /// A prior failed or cancelled chunk made this writer unusable.
     #[error("object write is incomplete")]
     IncompleteWrite,
-    /// The MD5-addressed name already holds an object with different content.
+    /// The supplied bytes do not match their expected SHA-256.
+    #[error("object SHA-256 does not match")]
+    DigestMismatch,
+    /// The content-addressed name already holds an object with different content.
     #[error("content address collision")]
     Collision,
     /// A sweep was requested with less than the required safety window.

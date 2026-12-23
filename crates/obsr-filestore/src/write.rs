@@ -83,6 +83,29 @@ impl Volume {
         .await
     }
 
+    /// Renews the GC grace period of a regular object without changing its mtime or syncing it.
+    ///
+    /// The update serializes with sweep for this path. To establish a reference,
+    /// renew the object before making the reference visible.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] if the object is missing, or an error
+    /// if the path is unsafe or the filesystem cannot update its timestamps.
+    pub async fn renew(&self, path: &VolumePath) -> Result<(), StoreError> {
+        let locks = self.lock_path(path).await;
+        let volume = self.clone();
+        let path = path.clone();
+        blocking(move || {
+            let _locks = locks;
+            let (parent, name) = path.split_parent();
+            let parent = volume.open_directory(parent)?;
+            let file = open_regular(&parent, name, volume.0.device)?;
+            renew_ctime(&file)
+        })
+        .await
+    }
+
     /// Publishes a hard link to an immutable content-addressed object within the volume.
     ///
     /// Both directories use the same `<md5>-<name>` basename. The expected
@@ -127,7 +150,13 @@ impl Volume {
             }
             let parent = volume.ensure_parent(&destination)?;
             let name = destination.split_parent().1;
-            publish_content_address(&StagedFile { file, entry }, &parent, name, info)
+            publish_content_address(
+                &StagedFile { file, entry },
+                &parent,
+                name,
+                info.size,
+                info.sha256,
+            )
         })
         .await
     }
@@ -339,24 +368,56 @@ impl ObjectWriter {
             size,
         } = self;
         let staged = staged.ok_or(StoreError::IncompleteWrite)?;
-        let info = ObjectInfo {
-            md5: md5.finalize().into(),
-            sha256: sha256.finalize().into(),
-            size,
-        };
-        let path = dir.content_addressed(info.md5, name)?;
-        let locks = staged.entry.volume.lock_path(&path).await;
-        blocking(move || {
-            let _locks = locks;
-            let parent = staged.entry.volume.ensure_parent(&path)?;
-            let name = path.split_parent().1;
-            publish_content_address(&staged, &parent, name, info)
-        })
-        .await
+        let path = dir.content_addressed(md5.finalize().into(), name)?;
+        staged
+            .publish_at(path, size, sha256.finalize().into())
+            .await
+    }
+
+    /// Verifies the staged SHA-256 and durably publishes at `path` without replacing any object.
+    ///
+    /// Even when the path already exists, the staged bytes must match `expected_sha256`.
+    /// An identical existing object is retained and its GC grace period renewed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::DigestMismatch`] for a mismatched upload, or
+    /// [`StoreError::Collision`] if different content already exists at `path`.
+    /// An incomplete upload, unsafe path or filesystem error also prevents publication.
+    /// Once publication starts it cannot be cancelled.
+    pub async fn commit_verified_sha256(
+        self,
+        path: &VolumePath,
+        expected_sha256: [u8; 32],
+    ) -> Result<WriteOutcome, StoreError> {
+        let staged = self.staged.ok_or(StoreError::IncompleteWrite)?;
+        let actual: [u8; 32] = self.sha256.finalize().into();
+        if actual != expected_sha256 {
+            return Err(StoreError::DigestMismatch);
+        }
+        staged
+            .publish_at(path.clone(), self.size, expected_sha256)
+            .await
     }
 }
 
 impl StagedFile {
+    async fn publish_at(
+        self,
+        path: VolumePath,
+        size: u64,
+        sha256: [u8; 32],
+    ) -> Result<WriteOutcome, StoreError> {
+        let locks = self.entry.volume.lock_path(&path).await;
+        blocking(move || {
+            let _locks = locks;
+            let parent = self.entry.volume.ensure_parent(&path)?;
+            let name = path.split_parent().1;
+            publish_content_address(&self, &parent, name, size, sha256)
+        })
+        .await
+    }
+
     fn publish_replace(&mut self, parent: &OwnedFd, name: &str) -> Result<(), StoreError> {
         self.file.set_modified(SystemTime::now())?;
         self.file.sync_all()?;
@@ -377,13 +438,15 @@ fn publish_content_address(
     staged: &StagedFile,
     parent: &OwnedFd,
     name: &str,
-    info: ObjectInfo,
+    size: u64,
+    sha256: [u8; 32],
 ) -> Result<WriteOutcome, StoreError> {
     let volume = &staged.entry.volume;
     let existing = match open_regular(parent, name, volume.0.device) {
         Ok(existing) => existing,
         Err(StoreError::NotFound) => {
-            renew(&staged.file)?;
+            renew_ctime(&staged.file)?;
+            staged.file.sync_all()?;
             match fs::linkat(
                 &volume.0.stage,
                 &staged.entry.name,
@@ -404,18 +467,18 @@ fn publish_content_address(
     let metadata = existing.metadata()?;
     let source = staged.file.metadata()?;
     let same_inode = source.ino() == metadata.ino() && source.dev() == metadata.dev();
-    if metadata.len() != info.size || (!same_inode && hash_file(&existing)? != info.sha256) {
+    if metadata.len() != size || (!same_inode && hash_file(&existing)? != sha256) {
         return Err(StoreError::Collision);
     }
-    renew(&existing)?;
+    renew_ctime(&existing)?;
+    existing.sync_all()?;
     fs::fsync(parent)?;
     Ok(WriteOutcome::Deduplicated)
 }
 
-fn renew(file: &File) -> Result<(), StoreError> {
+fn renew_ctime(file: &File) -> Result<(), StoreError> {
     // Explicitly setting atime advances ctime but leaves the mtime exposed
     // in every revision listing that shares this inode untouched.
     file.set_times(FileTimes::new().set_accessed(SystemTime::now()))?;
-    file.sync_all()?;
     Ok(())
 }

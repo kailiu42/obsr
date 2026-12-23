@@ -11,6 +11,7 @@ use obsr_model::types::{
     Attempt, BuildOutcome, FileName, JobId, LeaseId, Md5, MultibuildName, PackageName, ProjectName,
     Prp, Prpa, Rev, Sha256, SrcMd5, VRev,
 };
+use obsr_storage_client::v1::layers::{LayerRejection, LayerUpload, TreePath};
 use obsr_storage_client::v1::services::{
     ServiceAttempt, ServiceFinishOutcome, ServiceFinishRequest, ServiceOutputFile,
 };
@@ -21,8 +22,8 @@ use obsr_storage_client::v1::{
     OBSR_FULL_GENERATION, PackageCommitRequest, PackageCommitResponse, SourceTreeMtimes,
 };
 use obsr_storage_client::{
-    BlobInfo, CatalogFuture, ClientError, ProjectPlacement, RunnerClient, ServiceToken,
-    ShardCatalog, ShardEndpoint, ShardId, ShardKind, ShardRouter, StorageClient,
+    BlobInfo, CatalogFuture, ClientError, LayerUploadError, ProjectPlacement, RunnerClient,
+    ServiceToken, ShardCatalog, ShardEndpoint, ShardId, ShardKind, ShardRouter, StorageClient,
 };
 use reqwest::{Response, StatusCode};
 use serde_json::json;
@@ -42,6 +43,125 @@ const TREE_MTIMES_PATH: &str =
     "/v1/package/home:alice/pkg/trees/5d41402abc4b2a76b9719d911017c592/mtimes";
 const BUILD_META_PATH: &str = "/v1/repo/home:alice/standard/x86_64/_meta/pkg:flavor";
 const WIPE_PATH: &str = "/v1/repo/home:alice/standard/x86_64/_wipe";
+
+#[tokio::test]
+async fn layer_runner_distinguishes_missing_blobs_from_a_fenced_attempt() {
+    const RUN_PATH: &str = "/storage/v1/runner/layers/91/2";
+    let server = MockServer::start().await;
+    let shard = ShardId(12);
+    let fixture = Fixture::new([vec![endpoint(
+        shard.0,
+        &format!("{}/storage/", server.uri()),
+    )]]);
+    let runner = RunnerClient::new(
+        ShardRouter::new(fixture.catalog.clone()),
+        ServiceToken::new(fixture.dir.path().join("token")),
+    )
+    .expect("runner client");
+    let payload = json!({
+        "commit_sha": "3caa672120d36ddfc3251c77c722248c82477fdc",
+        "commit": "AP4K",
+        "manifest": {
+            "version": 1,
+            "entries": [{"path": "a", "kind": "file", "sha256": SHA256, "size": 5}]
+        }
+    });
+    let upload: LayerUpload = serde_json::from_value(payload.clone()).expect("layer upload");
+    let missing = json!({"missing": [SHA256]});
+    Mock::given(method("POST"))
+        .and(path(format!("{RUN_PATH}/negotiate")))
+        .and(header("authorization", "Bearer first-token"))
+        .and(body_json(&payload))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&missing))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(format!("{RUN_PATH}/finish")))
+        .and(body_json(&payload))
+        .respond_with(ResponseTemplate::new(409).set_body_json(&missing))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path(format!("{RUN_PATH}/blobs/{SHA256}")))
+        .and(header("content-type", "application/octet-stream"))
+        .and(|request: &wiremock::Request| request.body.as_slice() == b"hello")
+        .respond_with(ResponseTemplate::new(409).set_body_json(json!({
+            "error": "lease_lost",
+            "message": "layer upload lease was lost"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let negotiated = runner
+        .negotiate_layer(shard, 91, 2, &upload)
+        .await
+        .expect("missing list from negotiation");
+    assert_eq!(
+        negotiated.missing,
+        [SHA256.parse::<Sha256>().expect("digest")]
+    );
+    let error = runner
+        .finish_layer(shard, 91, 2, &upload)
+        .await
+        .expect_err("blob must be uploaded");
+    assert!(matches!(error, LayerUploadError::Missing(missing) if missing == negotiated));
+    let stream = stream::iter([Ok::<_, io::Error>(Bytes::from_static(b"hello"))]);
+    let error = runner
+        .upload_layer_blob(shard, 91, 2, &negotiated.missing[0], stream)
+        .await
+        .expect_err("lease was lost");
+    assert!(matches!(
+        error,
+        LayerUploadError::Rejected(LayerRejection::LeaseLost)
+    ));
+}
+
+#[tokio::test]
+async fn layer_reads_keep_snapshot_scope_range_and_literal_path() {
+    let server = MockServer::start().await;
+    let fixture = Fixture::new([vec![endpoint(1, &server.uri())]]);
+    let file = TreePath::parse(r"conf/a+b\file").expect("literal Unix path");
+    let digest = SHA256.parse().expect("digest");
+    Mock::given(method("GET"))
+        .and(path(format!("/v1/layers/home:alice/42/blobs/{SHA256}")))
+        .and(header("range", "bytes=2-"))
+        .respond_with(
+            ResponseTemplate::new(206)
+                .insert_header("content-range", "bytes 2-4/5")
+                .set_body_bytes(b"llo"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("HEAD"))
+        .and(path("/v1/layers/home:alice/42/file"))
+        .and(query_param("path", file.as_str()))
+        .and(header("range", "bytes=2-"))
+        .respond_with(ResponseTemplate::new(206).insert_header("content-range", "bytes 2-4/5"))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let range = Some(ByteRange::From(2));
+    let bytes = fixture
+        .client
+        .get_layer_blob(&fixture.project, 42, &digest, range)
+        .await
+        .expect("partial blob")
+        .bytes()
+        .await
+        .expect("read body");
+    assert_eq!(bytes, b"llo".as_slice());
+    let response = fixture
+        .client
+        .head_layer_file(&fixture.project, 42, &file, range)
+        .await
+        .expect("partial file headers");
+    assert_eq!(response.headers()["content-range"], "bytes 2-4/5");
+}
 
 #[tokio::test]
 async fn transfer_uses_selected_shards_and_preserves_attempt_identity() {

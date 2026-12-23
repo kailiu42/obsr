@@ -291,6 +291,10 @@ async fn path_validation_and_operations_do_not_follow_links() -> TestResult {
             Err(StoreError::UnexpectedEntry)
         ));
         assert!(matches!(
+            volume.renew(&target).await,
+            Err(StoreError::UnexpectedEntry)
+        ));
+        assert!(matches!(
             replace(&volume, &target, b"inside").await,
             Err(StoreError::UnexpectedEntry)
         ));
@@ -612,6 +616,56 @@ async fn concurrent_deduplication_creates_once_and_rejects_equal_size_collisions
 }
 
 #[tokio::test]
+async fn sha256_publish_validates_uploads_without_replacing_existing_objects() -> TestResult {
+    let root = TempDir::new()?;
+    let volume = open(&root).await?;
+    let object = path("blobs/object");
+    let digest = Sha256::digest(b"ab").into();
+    let mut wrong = volume.writer().await?;
+    wrong.write_chunk(b"ax").await?;
+    assert!(matches!(
+        wrong.commit_verified_sha256(&object, digest).await,
+        Err(StoreError::DigestMismatch)
+    ));
+    assert!(matches!(
+        volume.open_object(&object).await,
+        Err(StoreError::NotFound)
+    ));
+
+    for outcome in [WriteOutcome::Created, WriteOutcome::Deduplicated] {
+        let previous = volume.open_object(&object).await.ok();
+        let mut writer = volume.writer().await?;
+        writer.write_bytes(Bytes::from_static(b"a")).await?;
+        writer.write_chunk(b"b").await?;
+        assert_eq!(
+            writer.commit_verified_sha256(&object, digest).await?,
+            outcome
+        );
+        if let Some(previous) = previous {
+            let current = volume.open_object(&object).await?;
+            assert_eq!(current.ino(), previous.ino());
+            assert_eq!(current.mtime(), previous.mtime());
+        }
+    }
+
+    let original = volume.open_object(&object).await?;
+    for expected in [digest, Sha256::digest(b"ax").into()] {
+        let mut wrong = volume.writer().await?;
+        wrong.write_chunk(b"ax").await?;
+        let result = wrong.commit_verified_sha256(&object, expected).await;
+        if expected == digest {
+            assert!(matches!(result, Err(StoreError::DigestMismatch)));
+        } else {
+            assert!(matches!(result, Err(StoreError::Collision)));
+        }
+    }
+    assert_eq!(fs::read(root.path().join(object.as_str()))?, b"ab");
+    assert_eq!(volume.open_object(&object).await?.ino(), original.ino());
+    assert_staging_empty(&root)?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn snapshots_hold_old_inodes_and_publish_without_clobbering() -> TestResult {
     let root = TempDir::new()?;
     let volume = open(&root).await?;
@@ -839,6 +893,36 @@ async fn sweep_retains_an_object_when_its_reference_lookup_fails() -> TestResult
     Ok(())
 }
 
+#[tokio::test]
+async fn renewal_protects_object_from_sweep_without_changing_mtime() -> TestResult {
+    let root = TempDir::new()?;
+    let volume = open(&root).await?;
+    let object = path("objects/blob");
+    assert!(matches!(
+        volume.renew(&object).await,
+        Err(StoreError::NotFound)
+    ));
+    replace(&volume, &object, b"content").await?;
+    let file = root.path().join(object.as_str());
+    let before = fs::metadata(&file)?;
+    let now = collectible_at(&file)?;
+    wait_for_fs_tick(root.path(), now - MIN_GC_GRACE)?;
+
+    volume.renew(&object).await?;
+    let after = fs::metadata(&file)?;
+    assert_eq!(after.ino(), before.ino());
+    assert_eq!(after.modified()?, before.modified()?);
+    assert!(ctime(&after) > ctime(&before));
+    let stats = volume
+        .sweep(&path("objects"), MIN_GC_GRACE, now, |_| async {
+            Ok::<_, Infallible>(false)
+        })
+        .await?;
+    assert_eq!(stats.removed, 0);
+    assert_eq!(fs::read(file)?, b"content");
+    Ok(())
+}
+
 #[test]
 fn sweep_and_reupload_serialize_the_reference_check_and_publication() -> TestResult {
     tokio::runtime::Builder::new_current_thread()
@@ -877,6 +961,8 @@ fn sweep_and_reupload_serialize_the_reference_check_and_publication() -> TestRes
                     .await
             });
             entered_rx.await?;
+            let mut renew = Box::pin(volume.renew(&object));
+            assert!(poll!(&mut renew).is_pending());
             let mut commit = Box::pin(writer.commit_content_addressed(&dir, "file"));
             assert!(poll!(&mut commit).is_pending());
             assert_eq!(
@@ -886,10 +972,7 @@ fn sweep_and_reupload_serialize_the_reference_check_and_publication() -> TestRes
             assert_eq!(ctime(&fs::metadata(&file)?), old_ctime);
             resume_tx.send(()).expect("reference check remains active");
             assert_eq!(sweep.await??.removed, 1);
-            assert!(matches!(
-                volume.open_object(&object).await,
-                Err(StoreError::NotFound)
-            ));
+            assert!(matches!(renew.await, Err(StoreError::NotFound)));
             assert_eq!(commit.await?, WriteOutcome::Created);
             assert_eq!(fs::read(file)?, bytes);
             Ok(())

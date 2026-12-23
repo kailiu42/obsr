@@ -13,7 +13,6 @@ testing = [
     "obsr-source/testing",
     "obsr-storage-client/grpc-server",
     "dep:axum",
-    "dep:serde",
     "dep:tempfile",
     "dep:tokio-stream",
     "tokio/io-util",
@@ -33,7 +32,7 @@ obsr-model.workspace = true
 obsr-source.workspace = true
 obsr-storage-client = { workspace = true, features = ["buildinfo", "sign"] }
 reqwest = { workspace = true, features = ["stream"] }
-serde = { workspace = true, optional = true }
+serde.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true
 tempfile = { workspace = true, optional = true }

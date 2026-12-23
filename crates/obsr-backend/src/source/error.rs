@@ -50,6 +50,35 @@ pub struct SourceServiceError {
 }
 
 impl SourceServiceError {
+    pub(super) fn layer_head(error: ClientError) -> Self {
+        if let ClientError::Http(http) = &error
+            && http.body().is_none()
+        {
+            // HEAD omits the storage error envelope, but still carries a status
+            // and, for an unsatisfiable range, the representation size.
+            match http.status() {
+                StatusCode::NOT_FOUND => {
+                    return Self::new(
+                        SourceErrorKind::NotFound,
+                        "unknown_file",
+                        "file not found in layer snapshot",
+                    );
+                }
+                StatusCode::RANGE_NOT_SATISFIABLE => {
+                    let mut error = Self::new(
+                        SourceErrorKind::BadRequest,
+                        "range_not_satisfiable",
+                        "requested byte range is not satisfiable",
+                    );
+                    error.content_range = http.content_range().map(ContentRange::from_wire);
+                    return error;
+                }
+                _ => {}
+            }
+        }
+        error.into()
+    }
+
     /// Builds an OBS status without range metadata.
     #[must_use]
     pub fn new(kind: SourceErrorKind, code: impl Into<String>, summary: impl Into<String>) -> Self {
@@ -371,7 +400,7 @@ impl From<ClientError> for SourceServiceError {
                 let code = match body.error.as_str() {
                     "project_not_found" => "unknown_project",
                     "package_not_found" => "unknown_package",
-                    "tree_not_found" => "unknown_revision",
+                    "tree_not_found" | "snapshot_not_found" => "unknown_revision",
                     "file_not_found" | "blob_not_found" => "unknown_file",
                     code => code,
                 };

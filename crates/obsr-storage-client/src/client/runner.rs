@@ -18,9 +18,9 @@ use crate::v1::services::{
 };
 use crate::{ServiceToken, ShardId, ShardKind, ShardRouter};
 
-/// Streaming storage client restricted to source service runner routes.
+/// Streaming storage client restricted to claimed source service and layer attempts.
 #[derive(Debug, Clone)]
-pub struct RunnerClient(StorageClient);
+pub struct RunnerClient(pub(super) StorageClient);
 
 impl RunnerClient {
     /// Connects directly to source shards using a projected runner credential.
@@ -150,7 +150,7 @@ impl RunnerClient {
         expect_status(response, &[StatusCode::OK]).await
     }
 
-    async fn write_request(
+    pub(super) async fn write_request(
         &self,
         shard: ShardId,
         method: Method,

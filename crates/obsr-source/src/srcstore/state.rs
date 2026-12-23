@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use axum::extract::FromRef;
 use axum::http::StatusCode;
+use obsr_config::components::LayerLimitsConfig;
 use obsr_config::sections::SourceServicePolicy;
 use obsr_db::pool::Db;
 use obsr_db::source::packages::{PackageRepository, PgPackages};
@@ -42,6 +43,7 @@ pub struct SrcstoreState(
     Arc<dyn RecipeBackend>,
     Arc<SourceServicePolicy>,
     Option<StorageClient>,
+    LayerLimitsConfig,
 );
 
 struct Inner {
@@ -51,6 +53,7 @@ struct Inner {
     db: Db,
     auth: CallerAuthenticator,
     trees: Mutex<TreeCache>,
+    layer_manifests: Mutex<super::layers::ManifestCache>,
 }
 
 impl std::fmt::Debug for SrcstoreState {
@@ -92,10 +95,12 @@ impl SrcstoreState {
                 db,
                 auth,
                 trees: Mutex::default(),
+                layer_manifests: Mutex::default(),
             }),
             Arc::new(GatedRecipes),
             Arc::default(),
             None,
+            LayerLimitsConfig::default(),
         ))
     }
 
@@ -121,6 +126,34 @@ impl SrcstoreState {
         self.3.as_ref()
     }
 
+    /// Applies the shard's limits to Layer snapshot uploads.
+    #[must_use]
+    pub fn with_layer_limits(mut self, limits: LayerLimitsConfig) -> Self {
+        self.4 = limits;
+        self
+    }
+
+    pub(super) fn layer_limits(&self) -> LayerLimitsConfig {
+        self.4
+    }
+
+    pub(super) fn layer_manifests(&self) -> &Mutex<super::layers::ManifestCache> {
+        &self.0.layer_manifests
+    }
+
+    /// Removes unreferenced Layer objects older than the configured grace period.
+    ///
+    /// # Errors
+    /// Returns an error if references cannot be determined, a manifest is
+    /// missing or corrupt, or the filesystem sweep fails.
+    pub async fn sweep_layers(
+        &self,
+        grace: std::time::Duration,
+        now: std::time::SystemTime,
+    ) -> Result<obsr_filestore::SweepStats, ApiError> {
+        super::layers::sweep(self, grace, now).await
+    }
+
     /// Removes abandoned service uploads, retaining live attempts across restarts.
     ///
     /// # Errors
@@ -138,6 +171,7 @@ impl SrcstoreState {
             Arc::new(crate::commitinfo::UngatedSpec),
             self.2,
             self.3,
+            self.4,
         )
     }
 
@@ -167,7 +201,7 @@ impl SrcstoreState {
         Ok(())
     }
 
-    async fn owned_project(
+    pub(super) async fn owned_project(
         &self,
         conn: &mut PgConnection,
         name: &ProjectName,

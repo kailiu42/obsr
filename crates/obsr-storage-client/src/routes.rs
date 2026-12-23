@@ -8,6 +8,7 @@ use obsr_proto::dataplane::{InvalidResultName, validate_result_name};
 use thiserror::Error;
 use url::Url;
 
+use crate::v1::layers::TreePath;
 use crate::v1::services::{ServiceAttempt, ServiceInput};
 use crate::v1::{BuildMetaKind, CpioQuery, LogSelect, RepositoryUploadOptions};
 
@@ -54,6 +55,22 @@ pub const SERVICE_UPLOAD_PATH: &str =
     "/v1/runner/services/{run}/{task}/{attempt}/files/{step}/{name}";
 /// Runner-only settlement of a claimed source service attempt.
 pub const SERVICE_FINISH_PATH: &str = "/v1/runner/services/{run}/{task}/{attempt}/finish";
+/// Runner-only negotiation of missing blobs for a claimed layer attempt.
+pub const LAYER_NEGOTIATE_PATH: &str = "/v1/runner/layers/{source}/{attempt}/negotiate";
+/// Runner-only upload of a content-addressed blob.
+pub const LAYER_UPLOAD_PATH: &str = "/v1/runner/layers/{source}/{attempt}/blobs/{sha256}";
+/// Runner-only settlement of a claimed layer attempt.
+pub const LAYER_FINISH_PATH: &str = "/v1/runner/layers/{source}/{attempt}/finish";
+/// Complete repository manifest for an immutable snapshot.
+pub const LAYER_MANIFEST_PATH: &str = "/v1/layers/{project}/{snapshot}/manifest";
+/// Blob scoped to an immutable snapshot.
+pub const LAYER_BLOB_PATH: &str = "/v1/layers/{project}/{snapshot}/blobs/{sha256}";
+/// Layer-relative directory listing or file metadata.
+pub const LAYER_TREE_PATH: &str = "/v1/layers/{project}/{snapshot}/tree";
+/// File contents selected by a layer-relative path.
+pub const LAYER_FILE_PATH: &str = "/v1/layers/{project}/{snapshot}/file";
+/// Layer-relative difference between two snapshots.
+pub const LAYER_DIFF_PATH: &str = "/v1/layers/{project}/diff";
 /// Capability-authenticated source input access.
 pub const WORKER_SOURCE_READ_PATH: &str = "/v1/worker/src/{project}/{package}/{srcmd5}/{name}";
 /// Worker-facing resumable upload of one result file.
@@ -112,6 +129,73 @@ pub enum UploadRouteError {
 /// Returns [`RouteError`] if `base` is not a valid HTTP base URL.
 pub fn shard_url(base: &Url) -> Result<Url, RouteError> {
     append(base, ["v1", "shard"])
+}
+
+pub(crate) fn layer_runner_url<const N: usize>(
+    base: &Url,
+    source: i64,
+    attempt: i32,
+    tail: [&str; N],
+) -> Result<Url, RouteError> {
+    append(
+        base,
+        [
+            "v1",
+            "runner",
+            "layers",
+            &source.to_string(),
+            &attempt.to_string(),
+        ]
+        .into_iter()
+        .chain(tail),
+    )
+}
+
+pub(crate) fn layer_snapshot_url<const N: usize>(
+    base: &Url,
+    project: &ProjectName,
+    snapshot: i64,
+    tail: [&str; N],
+) -> Result<Url, RouteError> {
+    append(
+        base,
+        ["v1", "layers", project.as_str(), &snapshot.to_string()]
+            .into_iter()
+            .chain(tail),
+    )
+}
+
+pub(crate) fn layer_path_url(
+    base: &Url,
+    project: &ProjectName,
+    snapshot: i64,
+    endpoint: &str,
+    path: Option<&TreePath>,
+) -> Result<Url, RouteError> {
+    let mut url = layer_snapshot_url(base, project, snapshot, [endpoint])?;
+    if let Some(path) = path {
+        url.query_pairs_mut().append_pair("path", path.as_str());
+    }
+    Ok(url)
+}
+
+pub(crate) fn layer_diff_url(
+    base: &Url,
+    project: &ProjectName,
+    from: i64,
+    to: i64,
+    path: Option<&TreePath>,
+) -> Result<Url, RouteError> {
+    let mut url = append(base, ["v1", "layers", project.as_str(), "diff"])?;
+    let mut query = url.query_pairs_mut();
+    query
+        .append_pair("from", &from.to_string())
+        .append_pair("to", &to.to_string());
+    if let Some(path) = path {
+        query.append_pair("path", path.as_str());
+    }
+    drop(query);
+    Ok(url)
 }
 
 pub(crate) fn source_collaboration_url(base: &Url, action: &str) -> Result<Url, RouteError> {
