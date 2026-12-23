@@ -11,6 +11,7 @@ mod commitinfo;
 mod commitinfo_pg;
 mod link;
 pub mod manifest;
+pub mod package_meta;
 pub mod placement;
 mod revision;
 pub mod srcstore;

@@ -16,9 +16,11 @@ use obsr_storage_client::server::response::ApiError;
 use self::format::{Delta, DisplayLimit, Output};
 use super::routes::lower_hex;
 
+pub(super) use self::format::layer_file_diff;
+
 const MAX_FILES: usize = 16_384;
 const MAX_NAME_BYTES: usize = 2 * 1024 * 1024;
-const MAX_BLOB_BYTES: usize = 16 * 1024 * 1024;
+pub(super) const MAX_BLOB_BYTES: usize = 16 * 1024 * 1024;
 const MAX_INPUT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_DECODED_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ARCHIVE_ENTRIES: usize = 16_384;
@@ -665,6 +667,6 @@ fn charge(remaining: &mut usize, amount: usize, message: &'static str) -> Result
     Ok(())
 }
 
-fn limit_error(message: &'static str) -> ApiError {
+pub(super) fn limit_error(message: &'static str) -> ApiError {
     ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "diff_too_large", message)
 }

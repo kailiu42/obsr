@@ -46,6 +46,7 @@ pub fn router(state: SrcstoreState) -> Router {
     let mut routes = Router::new()
         .without_v07_checks()
         .merge(super::services::router())
+        .merge(super::layers::router())
         .route(
             obsr_storage_client::routes::SOURCE_DIFF_PATH,
             post(super::diff_command::command).layer(DefaultBodyLimit::max(MAX_PACKAGE_JSON_BYTES)),

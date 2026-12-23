@@ -36,7 +36,7 @@ impl Volume {
     /// The authoritative reference lookup runs after rechecking age under
     /// the same per-path lock as publication. It must not reenter volume
     /// mutation methods. References established after the grace period
-    /// must first renew or republish the object.
+    /// must first [`Self::renew`] or republish the object.
     ///
     /// # Errors
     ///

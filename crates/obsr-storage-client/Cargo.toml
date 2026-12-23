@@ -18,6 +18,7 @@ buildinfo = [
     "tonic/tls-ring",
 ]
 grpc-server = ["server", "dep:tower", "tonic/server"]
+layer-tree = ["dep:tempfile"]
 server = ["dep:axum"]
 sign = [
     "dep:flate2",

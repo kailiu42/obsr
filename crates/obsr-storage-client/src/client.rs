@@ -31,9 +31,11 @@ use crate::{
 };
 
 mod collaboration;
+mod layers;
 mod runner;
 mod transfer;
 
+pub use layers::LayerUploadError;
 pub use runner::RunnerClient;
 
 // Error documents, shard descriptions, and blob upload metadata have a smaller limit.

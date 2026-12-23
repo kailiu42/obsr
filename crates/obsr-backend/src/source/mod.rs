@@ -5,6 +5,7 @@ mod candidate;
 pub mod collaboration;
 mod deletion;
 mod error;
+pub mod layers;
 mod listing;
 mod metadata;
 pub mod release;
