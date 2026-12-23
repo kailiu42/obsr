@@ -3,7 +3,7 @@ mod support;
 use std::convert::Infallible;
 use std::fmt::Write as _;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures_util::stream;
@@ -43,6 +43,7 @@ const PROJECT: &str = "Scmsync";
 const OWNER: &str = "system:serviceaccount:scm:runner";
 const TOKEN: &str = "scmsync-test-runner";
 const LEASE: Duration = Duration::from_secs(90);
+const POLL_INTERVAL: Duration = Duration::from_secs(30 * 60);
 
 struct Tokens;
 
@@ -187,12 +188,65 @@ impl Fixture {
     }
 
     async fn refresh(&self, package: Option<i64>) -> ScmClaim {
+        self.request_sync(package).await;
+        self.claim().await
+    }
+
+    async fn request_sync(&self, package: Option<i64>) {
         let mut tx = self.pool().begin().await.expect("refresh transaction");
         scm::request_sync(&mut tx, self.project, package)
             .await
             .expect("schedule resync");
         tx.commit().await.expect("publish request");
-        self.claim().await
+    }
+
+    async fn age_project_check(&self, claim: &ScmClaim) {
+        sqlx::query(
+            "UPDATE scm_sources SET checked_at = clock_timestamp() - interval '1 hour' WHERE id = $1",
+        )
+        .bind(claim.id)
+        .execute(self.pool())
+        .await
+        .expect("make the project check overdue");
+    }
+
+    async fn assert_project_issues(&self, claim: &ScmClaim, expected: &[(&str, &str)]) {
+        let issues = list_sync_issues(
+            &mut self.pool().acquire().await.expect("issue connection"),
+            claim.id,
+        )
+        .await
+        .expect("project issues");
+        let issues: Vec<_> = issues
+            .iter()
+            .map(|issue| (issue.package_name(), issue.code().as_str()))
+            .collect();
+        assert_eq!(
+            issues,
+            expected,
+            "project attempt {}",
+            claim.attempt.number()
+        );
+    }
+
+    async fn assert_project_idle(&self) {
+        let state = scm::find_source(
+            &mut self.pool().acquire().await.expect("source connection"),
+            self.project,
+            None,
+        )
+        .await
+        .expect("read project source")
+        .expect("registered project source")
+        .state;
+        assert_eq!(state, scm::ScmState::Idle, "no retry remains scheduled");
+        assert!(
+            PgScmQueue::new(self.db.db())
+                .claim(1, LEASE, OWNER)
+                .await
+                .expect("check queue for another claim")
+                .is_empty()
+        );
     }
 
     async fn package(&self, name: &str) -> i64 {
@@ -385,6 +439,12 @@ async fn package_sync_keeps_the_expanded_link_vrev_floor() {
 
 #[tokio::test]
 async fn project_sync_retries_the_whole_transaction_but_isolates_a_package_error() {
+    const FILES: &[(&str, &[u8])] = &[
+        ("before.xml", b"<package/>"),
+        ("deadlock-once.xml", b"<package/>"),
+        ("invalid-row.xml", b"<package/>"),
+        ("later.xml", b"<package/>"),
+    ];
     let fx = Fixture::start(8).await;
     let claim = fx.register(None, "main").await;
     sqlx::raw_sql(
@@ -404,18 +464,9 @@ async fn project_sync_retries_the_whole_transaction_but_isolates_a_package_error
     .execute(fx.pool())
     .await
     .expect("install deterministic PostgreSQL faults");
-    fx.finish_project(
-        &claim,
-        SHA1,
-        &[
-            ("before.xml", b"<package/>"),
-            ("deadlock-once.xml", b"<package/>"),
-            ("invalid-row.xml", b"<package/>"),
-            ("later.xml", b"<package/>"),
-        ],
-    )
-    .await
-    .expect("retry deadlock and skip only invalid row");
+    fx.finish_project(&claim, SHA1, FILES)
+        .await
+        .expect("retry deadlock and skip only invalid row");
     let snapshot = fx.inputs().await;
     let names: Vec<_> = snapshot
         .packages
@@ -423,21 +474,173 @@ async fn project_sync_retries_the_whole_transaction_but_isolates_a_package_error
         .map(|pkg| pkg.package.as_str())
         .collect();
     assert_eq!(names, ["before", "deadlock-once", "later"]);
-    let issues = list_sync_issues(
-        &mut fx.pool().acquire().await.expect("issue connection"),
-        claim.id,
-    )
-    .await
-    .expect("project issues");
-    assert_eq!(issues.len(), 1);
-    assert_eq!(
-        (issues[0].package_name(), issues[0].code().as_str()),
-        ("invalid-row", "storage")
-    );
+    fx.assert_project_issues(&claim, &[("invalid-row", "storage")])
+        .await;
     let events: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM events WHERE kind = 'source.changed' AND payload->>'package' = 'before'",
     ).fetch_one(fx.pool()).await.expect("outbox after transaction retry");
     assert_eq!(events, 1);
+
+    let retry = fx.claim().await;
+    assert_eq!(retry.id, claim.id);
+    assert_eq!(retry.attempt.number(), claim.attempt.number() + 1);
+    fx.finish_project(&retry, SHA1, FILES)
+        .await
+        .expect("settle immediate retry with the fault still active");
+    fx.assert_project_issues(&retry, &[("invalid-row", "storage")])
+        .await;
+    fx.assert_project_idle().await;
+
+    let queue = PgScmQueue::new(fx.db.db());
+    assert_eq!(
+        queue
+            .enqueue_due(POLL_INTERVAL, 2)
+            .await
+            .expect("poll freshly checked project"),
+        0
+    );
+    fx.age_project_check(&retry).await;
+    assert_eq!(
+        queue
+            .enqueue_due(POLL_INTERVAL, 2)
+            .await
+            .expect("poll overdue branch"),
+        1
+    );
+    let poll = fx.claim().await;
+    assert_eq!(poll.id, retry.id);
+    assert_eq!(poll.attempt.number(), retry.attempt.number() + 1);
+    fx.finish_project(&poll, SHA1, FILES)
+        .await
+        .expect("settle ordinary branch poll with the fault still active");
+    fx.assert_project_issues(&poll, &[("invalid-row", "storage")])
+        .await;
+    fx.assert_project_idle().await;
+    fx.close().await;
+}
+
+#[tokio::test]
+async fn project_storage_retry_repairs_same_commit_without_republishing_successes() {
+    const FILES: &[(&str, &[u8])] = &[
+        ("alias.xml", b"<package/>"),
+        ("alias.link", b"<link package='base' />"),
+        ("base.xml", b"<package/>"),
+        ("broken.xml", b"<package><lock><enable/></lock></package>"),
+        ("later.xml", b"<package/>"),
+    ];
+    const ALIAS_EVENTS: &str = "SELECT count(*) FROM events WHERE kind = 'source.changed' AND payload->>'package' = 'alias'";
+    let fx = Fixture::start(8).await;
+    let claim = fx.register(None, "main").await;
+    sqlx::raw_sql(
+        "CREATE SEQUENCE scmsync_test_storage_once;
+         CREATE FUNCTION scmsync_test_storage_fault() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           IF new.name = 'later' AND nextval('scmsync_test_storage_once') = 1 THEN
+             RAISE EXCEPTION USING ERRCODE = '23514', MESSAGE = 'test package constraint';
+           END IF;
+           RETURN new;
+         END $$;
+         CREATE TRIGGER scmsync_test_storage_fault BEFORE INSERT ON packages
+           FOR EACH ROW EXECUTE FUNCTION scmsync_test_storage_fault();",
+    )
+    .execute(fx.pool())
+    .await
+    .expect("fail one package insert without rolling back the PostgreSQL sequence");
+    fx.finish_project(&claim, SHA1, FILES)
+        .await
+        .expect("publish a partially successful project");
+    fx.assert_project_issues(&claim, &[("broken", "invalid_meta"), ("later", "storage")])
+        .await;
+    let project = fx.inputs().await;
+    let names: Vec<_> = project
+        .packages
+        .iter()
+        .map(|pkg| pkg.package.as_str())
+        .collect();
+    assert_eq!(names, ["alias", "base"]);
+    let alias = project.packages[0].package_id;
+    let history = fx.revisions(alias).await;
+    assert_eq!(
+        history.len(),
+        1,
+        "the successful link already has a revision"
+    );
+    let events: i64 = sqlx::query_scalar(ALIAS_EVENTS)
+        .fetch_one(fx.pool())
+        .await
+        .expect("successful package outbox");
+    assert_eq!(events, 2, "one metadata event and one source commit");
+    let commit: String = sqlx::query_scalar("SELECT current_commit FROM scm_sources WHERE id = $1")
+        .bind(claim.id)
+        .fetch_one(fx.pool())
+        .await
+        .expect("the partial import already published the commit");
+    assert_eq!(commit, SHA1);
+
+    let retry = fx.claim().await;
+    assert_eq!(retry.id, claim.id);
+    assert_eq!(retry.attempt.number(), claim.attempt.number() + 1);
+    fx.finish_project(&retry, SHA1, FILES)
+        .await
+        .expect("retry the same commit without a refresh request");
+    fx.assert_project_issues(&retry, &[("broken", "invalid_meta")])
+        .await;
+    let project = fx.inputs().await;
+    let names: Vec<_> = project
+        .packages
+        .iter()
+        .map(|pkg| pkg.package.as_str())
+        .collect();
+    assert_eq!(names, ["alias", "base", "later"]);
+    assert_eq!(project.packages[0].package_id, alias);
+    assert_eq!(fx.revisions(alias).await, history);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(ALIAS_EVENTS)
+            .fetch_one(fx.pool())
+            .await
+            .expect("successful package outbox after retry"),
+        events
+    );
+    fx.assert_project_idle().await;
+    fx.close().await;
+}
+
+#[tokio::test]
+async fn fixed_project_storage_retry_coalesces_with_rerun_and_does_not_poll() {
+    const FILES: &[(&str, &[u8])] = &[("broken.xml", b"<package/>")];
+    let fx = Fixture::start(2).await;
+    let claim = fx.register(None, SHA1).await;
+    sqlx::query("ALTER TABLE packages ADD CHECK (name <> 'broken')")
+        .execute(fx.pool())
+        .await
+        .expect("install persistent PostgreSQL package fault");
+
+    // Request a rerun while the original attempt still owns the lease.
+    fx.request_sync(None).await;
+    fx.finish_project(&claim, SHA1, FILES)
+        .await
+        .expect("settle fixed project with a storage issue and a concurrent rerun");
+    fx.assert_project_issues(&claim, &[("broken", "storage")])
+        .await;
+    let rerun = fx.claim().await;
+    assert_eq!(rerun.id, claim.id);
+    assert_eq!(rerun.attempt.number(), claim.attempt.number() + 1);
+    fx.finish_project(&rerun, SHA1, FILES)
+        .await
+        .expect("settle the coalesced rerun with the fault still active");
+    fx.assert_project_issues(&rerun, &[("broken", "storage")])
+        .await;
+    fx.assert_project_idle().await;
+
+    fx.age_project_check(&rerun).await;
+    assert_eq!(
+        PgScmQueue::new(fx.db.db())
+            .enqueue_due(POLL_INTERVAL, 2)
+            .await
+            .expect("poll overdue fixed project"),
+        0
+    );
+    fx.assert_project_idle().await;
     fx.close().await;
 }
 
@@ -1164,5 +1367,35 @@ async fn unchanged_project_sync_executes_the_same_sql_for_two_and_two_thousand_p
             "project settlement SQL executions for 2 and 2,000 unchanged packages"
         );
     }
+    fx.close().await;
+}
+
+#[tokio::test]
+async fn initial_project_sync_imports_two_thousand_packages() {
+    const COUNT: usize = 2_000;
+    let fx = Fixture::start(COUNT as u32).await;
+    let claim = fx.register(None, "main").await;
+    assert!(
+        fx.inputs().await.packages.is_empty(),
+        "start with no packages"
+    );
+    let result = ScmsyncProject {
+        commit: SHA1.parse().expect("initial commit"),
+        files: (1..=COUNT)
+            .map(|i| ScmsyncOutput::from_bytes(format!("package-{i}.xml"), b"<package/>"))
+            .collect(),
+    };
+
+    let started = Instant::now();
+    fx.client
+        .finish_scmsync_project(fx.shard, claim.id, claim.attempt.number(), &result)
+        .await
+        .expect("import new project packages");
+    println!(
+        "finish_scmsync_project initial import: {COUNT} packages, one <package/> XML per package, no links, info, or config, elapsed {:?}",
+        started.elapsed()
+    );
+
+    assert_eq!(fx.inputs().await.packages.len(), COUNT);
     fx.close().await;
 }
