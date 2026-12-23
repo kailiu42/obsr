@@ -125,6 +125,33 @@ async fn private_https_reads_pinned_commit_but_denies_push_other_repo_and_redire
     );
 }
 
+#[tokio::test]
+async fn private_git_accepts_an_upstream_upgrade_advertisement() {
+    let repo = Repository::new("sha1");
+    let https = GitHttps::start(repo.root.path(), Route::AdvertisesUpgrade).await;
+    let fetched = fetch(&https, REPO, Some("main"), None).await;
+    repo.assert_snapshot(&fetched);
+}
+
+#[tokio::test]
+async fn private_git_preserves_a_compressed_upload_pack_request() {
+    let repo = Repository::new("sha1");
+    // Git v2 expands a short branch name into several ref-prefix lines.
+    let branch = "long-ref-".repeat(20);
+    let bare = repo.root.path().join(REPO.trim_start_matches('/'));
+    git_ok(git(&bare).args(["branch", &branch, repo.commit.as_str()]));
+    let https = GitHttps::start(repo.root.path(), Route::Authenticated).await;
+    let fetched = fetch(&https, REPO, Some(&branch), None).await;
+    repo.assert_snapshot(&fetched);
+    assert!(
+        https
+            .requests()
+            .iter()
+            .any(|request| request.uploads(REPO) && request.expected_auth && request.gzip),
+        "the authenticated origin must receive a gzip-encoded Git request"
+    );
+}
+
 struct Repository {
     root: TempDir,
     source: PathBuf,

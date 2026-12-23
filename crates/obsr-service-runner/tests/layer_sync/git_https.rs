@@ -38,6 +38,7 @@ const LOOPBACK: ([u8; 4], u16) = ([127, 0, 0, 1], 0);
 pub(super) enum Route {
     Public,
     Authenticated,
+    AdvertisesUpgrade,
 }
 
 pub(super) struct GitHttps {
@@ -63,6 +64,7 @@ impl GitHttps {
         let state = Arc::new(Backend {
             root: root.to_owned(),
             requests: Mutex::default(),
+            advertises_upgrade: matches!(route, Route::AdvertisesUpgrade),
             authorization: HeaderValue::from_str(&format!("Bearer {UPSTREAM_SECRET}"))
                 .expect("valid fixture authorization"),
         });
@@ -75,13 +77,13 @@ impl GitHttps {
 
         let tunnels = match route {
             Route::Public => vec![origin(PUBLIC_HOST)],
-            Route::Authenticated => vec![origin(REDIRECT_HOST)],
+            Route::Authenticated | Route::AdvertisesUpgrade => vec![origin(REDIRECT_HOST)],
         };
         let private_ip = SocketAddr::from(([10, 20, 30, 1], PORT));
         let public_ip = SocketAddr::from(([8, 8, 8, 8], PORT));
         let mut intercepts = Vec::new();
         let mut private_origins = Vec::new();
-        if matches!(route, Route::Authenticated) {
+        if !matches!(route, Route::Public) {
             let origin = origin(PRIVATE_HOST);
             for repo in [REPO, REDIRECT_REPO] {
                 intercepts.push(InterceptRule {
@@ -152,7 +154,7 @@ impl GitHttps {
     pub(super) fn repository(&self, path: &str) -> Url {
         let host = match self.route {
             Route::Public => PUBLIC_HOST,
-            Route::Authenticated => PRIVATE_HOST,
+            Route::Authenticated | Route::AdvertisesUpgrade => PRIVATE_HOST,
         };
         origin(host).join(path).expect("valid repository URL")
     }
@@ -251,6 +253,7 @@ fn origin(host: &str) -> Url {
 struct Backend {
     root: PathBuf,
     requests: Mutex<Vec<Seen>>,
+    advertises_upgrade: bool,
     authorization: HeaderValue,
 }
 
@@ -262,6 +265,7 @@ pub(super) struct Seen {
     pub(super) has_auth: bool,
     pub(super) expected_auth: bool,
     pub(super) proxy_auth: bool,
+    pub(super) gzip: bool,
 }
 
 impl Seen {
@@ -291,6 +295,10 @@ async fn serve_git(State(backend): State<Arc<Backend>>, request: Request) -> Res
             has_auth: auth.is_some(),
             expected_auth,
             proxy_auth: parts.headers.contains_key(header::PROXY_AUTHORIZATION),
+            gzip: parts
+                .headers
+                .get(header::CONTENT_ENCODING)
+                .is_some_and(|value| value == "gzip"),
         });
 
     let host = parts
@@ -324,8 +332,19 @@ async fn serve_git(State(backend): State<Arc<Backend>>, request: Request) -> Res
     let Ok(data) = to_bytes(body, 1 << 20).await else {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
+    let advertise = backend.advertises_upgrade && parts.method == Method::GET;
     match tokio::task::spawn_blocking(move || cgi(&backend.root, &parts, &data)).await {
-        Ok(Ok(response)) => response,
+        Ok(Ok(mut response)) => {
+            if advertise {
+                response
+                    .headers_mut()
+                    .insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
+                response
+                    .headers_mut()
+                    .insert(header::UPGRADE, HeaderValue::from_static("h2c"));
+            }
+            response
+        }
         Ok(Err(error)) => (StatusCode::BAD_GATEWAY, error.to_string()).into_response(),
         Err(error) => panic!("Git backend fixture task failed: {error}"),
     }
@@ -352,6 +371,12 @@ fn cgi(root: &Path, parts: &request::Parts, data: &[u8]) -> io::Result<Response>
         command.env(
             "HTTP_GIT_PROTOCOL",
             protocol.to_str().map_err(io::Error::other)?,
+        );
+    }
+    if let Some(encoding) = parts.headers.get(header::CONTENT_ENCODING) {
+        command.env(
+            "HTTP_CONTENT_ENCODING",
+            encoding.to_str().map_err(io::Error::other)?,
         );
     }
     let input = if data.is_empty() {
