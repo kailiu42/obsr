@@ -311,10 +311,13 @@ profile) and remove any `/etc/hosts` entries you added for this cluster.
 
   If the listing is incomplete, rerun `quickstart --skip-build` to finish
   importing the build root.
-- **A locked Leap RPM returns 404:** If you have a mirror with the exact
-  locked RPMs, set `OBSR_E2E_BASE_REPOSITORY` to its Leap OSS root URL
-  (including the trailing `/`) when rerunning `quickstart`. If the lock has
-  expired, use
+- **A locked Leap RPM returns 404:** The error shows the final download URL.
+  Check for the exact locked RPM on the default
+  [openSUSE Leap 16.0 OSS CDN](https://downloadcontentcdn.opensuse.org/distribution/leap/16.0/repo/oss/).
+  If you have a mirror with the exact locked RPMs, set
+  `OBSR_E2E_BASE_REPOSITORY` to its Leap OSS root URL (including the trailing
+  `/`) when rerunning `quickstart`. Only if the RPM has been removed from the
+  CDN, use
   [`refresh-base-lock.sh`](../crates/obsr-compat-qa/e2e/scripts/refresh-base-lock.sh)
   to regenerate it and review the package and checksum changes. Don't bypass
   signature or checksum checks.

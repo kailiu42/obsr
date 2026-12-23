@@ -11,7 +11,7 @@ use tokio::process::Command;
 use super::{BaseArchiveArgs, Run, SeedBaseArgs, exec, obs};
 use crate::{cpio, http};
 
-const REPOSITORY: &str = "https://download.opensuse.org/distribution/leap/16.0/repo/oss/";
+const REPOSITORY: &str = "https://downloadcontentcdn.opensuse.org/distribution/leap/16.0/repo/oss/";
 const BUILD_PATH: &str = "/build/obsr-e2e:base/standard/x86_64/_repository";
 
 struct Package {
@@ -165,8 +165,8 @@ async fn build_archive(
         }
     }
     ensure!(key_count != 0, "no base repository signing keys");
-    // The public mirror redirector needs redirects, unlike authenticated OBS requests.
-    let mirrors = reqwest::Client::builder()
+    // Repository overrides can redirect, unlike authenticated OBS requests.
+    let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(120))
         .build()?;
     let repository =
@@ -180,14 +180,15 @@ async fn build_archive(
             fs::remove_file(&cached)?;
         }
         let url = format!("{repository}{}", package.path);
-        let response = mirrors
+        let response = client
             .get(&url)
             .send()
             .await
             .context("downloading base RPM")?;
         if response.status() == StatusCode::NOT_FOUND {
             bail!(
-                "base environment baseline expired ({url}); run e2e/scripts/refresh-base-lock.sh"
+                "locked base RPM not found at {} (HTTP 404); check the openSUSE CDN at {REPOSITORY} and run e2e/scripts/refresh-base-lock.sh only if the RPM has been removed there",
+                response.url()
             );
         }
         let bytes = response.error_for_status()?.bytes().await?;
