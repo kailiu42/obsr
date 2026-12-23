@@ -751,11 +751,6 @@ async fn matching_pages_past_an_incompatible_tied_score_prefix() {
         .await
         .expect("reduce lower-priority scores");
     tx.commit().await.expect("commit reprioritization");
-    sqlx::query("UPDATE build_jobs SET constraints = '<constraints/>' WHERE id = ANY($1)")
-        .bind(&matches_at[..])
-        .execute(fixture.test.db().pool())
-        .await
-        .expect("mark jobs compatible");
     let mut visited = Vec::new();
     let mut cursor = MatchCursor::default();
     let claimed = fixture
@@ -768,7 +763,7 @@ async fn matching_pages_past_an_incompatible_tied_score_prefix() {
             &mut cursor,
             |candidate| {
                 visited.push(candidate.id.get());
-                candidate.constraints.as_deref() == Some("<constraints/>")
+                matches_at.contains(&candidate.id.get())
             },
         )
         .await
@@ -2025,7 +2020,6 @@ impl Fixture {
             bcnt: 1,
             reason: None,
             buildinfo: "<buildinfo/>",
-            constraints: None,
             sign: false,
             dispatch_score: 0.0,
         }

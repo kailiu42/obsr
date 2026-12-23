@@ -710,7 +710,6 @@ impl JobFixture {
                     bcnt: 1,
                     reason: None,
                     buildinfo,
-                    constraints: None,
                     sign,
                     dispatch_score: 0.0,
                 },

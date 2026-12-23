@@ -9,8 +9,7 @@ use std::{
 use obsr_config::{
     Component, ConfigError, EnvSource, FileSource, LoadOptions, SecretFiles, check,
     components::{
-        AdminConfig, ApiConfig, DispatcherConfig, DispatcherSettings, SignerConfig,
-        SizingDimension, SrcstoreConfig,
+        AdminConfig, ApiConfig, DispatcherConfig, SignerConfig, SizingDimension, SrcstoreConfig,
     },
     load,
     sections::{DatabaseSslMode, DomainMode, LogFormat},
@@ -334,13 +333,6 @@ fn dispatcher_auth_uses_the_same_issuer_rules_but_its_own_role_settings() {
         Duration::from_secs(300)
     );
     assert!(config.dispatcher.tls.is_none());
-    assert_eq!(
-        config.dispatcher.secure_sandboxes,
-        DispatcherSettings::DEFAULT_SECURE_SANDBOXES
-    );
-    assert!(config.dispatcher.is_secure_sandbox("kvm"));
-    assert!(!config.dispatcher.is_secure_sandbox("KVM"));
-    assert!(!config.dispatcher.is_secure_sandbox("lxc"));
 
     let with_api_claims = format!("{DATABASE}{REDIS}{OIDC}  claims: {{}}\n{DISPATCHER}");
     assert_failure(
@@ -350,29 +342,32 @@ fn dispatcher_auth_uses_the_same_issuer_rules_but_its_own_role_settings() {
 }
 
 #[test]
-fn dispatcher_secure_sandboxes_replace_lower_layers_even_when_empty() {
-    for (file, env, expected) in [
-        ("[kvm]", None, &["kvm"][..]),
-        ("[zvm]", Some("[kvm, xen]"), &["kvm", "xen"]),
-        ("[]", None, &[]),
-        ("[kvm]", Some("[]"), &[]),
-    ] {
-        let (_file, mut options) = write_config(&format!(
-            "{DATABASE}{REDIS}{OIDC}{DISPATCHER}  secure_sandboxes: {file}\n"
-        ));
-        let mut vars = vec![dispatcher_signing_key_env()];
-        if let Some(value) = env {
-            vars.push(("OBSR__DISPATCHER__SECURE_SANDBOXES".into(), value.into()));
-        }
-        options.env = EnvSource::Vars(vars);
-        let settings = load::<DispatcherConfig>(&options)
-            .expect("load sandbox list")
-            .dispatcher;
-        assert_eq!(settings.secure_sandboxes, expected);
-        for name in DispatcherSettings::DEFAULT_SECURE_SANDBOXES {
-            assert_eq!(settings.is_secure_sandbox(name), expected.contains(&name));
-        }
-    }
+fn dispatcher_rejects_removed_secure_sandboxes_in_yaml() {
+    let yaml = format!("{DATABASE}{REDIS}{OIDC}{DISPATCHER}  secure_sandboxes: [kvm]\n");
+    let error = check_yaml(Component::Dispatcher, &yaml)
+        .expect_err("removed dispatcher setting must be rejected in YAML");
+    let [issue] = error.issues() else {
+        panic!("expected one issue for the removed setting, got: {error}");
+    };
+    assert_eq!(issue.path(), "dispatcher.secure_sandboxes");
+    assert_eq!(issue.reason(), "unknown field");
+}
+
+#[test]
+fn dispatcher_rejects_removed_secure_sandboxes_in_environment() {
+    let (_file, mut options) = write_config(&format!("{DATABASE}{REDIS}{OIDC}{DISPATCHER}"));
+    options.secret_files = SecretFiles::PathOnly;
+    options.env = EnvSource::Vars(vec![(
+        "OBSR__DISPATCHER__SECURE_SANDBOXES".into(),
+        "[]".into(),
+    )]);
+    let error = check(Component::Dispatcher, &options)
+        .expect_err("removed dispatcher setting must be rejected in the environment");
+    let [issue] = error.issues() else {
+        panic!("expected one issue for the removed environment setting, got: {error}");
+    };
+    assert_eq!(issue.path(), "dispatcher.secure_sandboxes");
+    assert_eq!(issue.reason(), "unknown field");
 }
 
 #[test]
@@ -534,34 +529,6 @@ fn dispatcher_sizing_rejects_invalid_retention_and_rollout_settings() {
         check_yaml(Component::Dispatcher, &yaml),
         "duplicate YAML mapping key",
     );
-}
-
-#[test]
-fn dispatcher_rejects_invalid_secure_sandboxes_at_the_offending_path() {
-    let label = "must be a lowercase DNS label";
-    for (value, suffix, reason) in [
-        ("~", "", "expected a sequence"),
-        ("null", "", "expected a sequence"),
-        ("kvm", "", "expected a sequence"),
-        ("[1]", "[0]", "expected a string"),
-        ("[true]", "[0]", "expected a string"),
-        ("[{a: b}]", "[0]", "expected a string"),
-        ("['']", "[0]", label),
-        ("['  ']", "[0]", label),
-        ("[' kvm']", "[0]", label),
-        ("[KVM]", "[0]", label),
-        ("[kvm, kvm]", "[1]", "must be unique"),
-    ] {
-        let yaml = format!("{DATABASE}{REDIS}{OIDC}{DISPATCHER}  secure_sandboxes: {value}\n");
-        let error = check_yaml(Component::Dispatcher, &yaml).expect_err("invalid sandbox list");
-        let issue = &error.issues()[0];
-        assert_eq!(
-            issue.path(),
-            format!("dispatcher.secure_sandboxes{suffix}"),
-            "{value}"
-        );
-        assert!(issue.reason().contains(reason), "{value}: {error}");
-    }
 }
 
 #[test]

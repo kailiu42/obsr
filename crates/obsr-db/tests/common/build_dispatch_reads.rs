@@ -757,7 +757,6 @@ async fn create_job(fixture: &Fixture, tx: &mut PgTransaction<'_>, package: &str
                 bcnt: 1,
                 reason: None,
                 buildinfo: BUILDINFO,
-                constraints: None,
                 sign: false,
                 dispatch_score: 0.0,
             },

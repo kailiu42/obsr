@@ -652,7 +652,6 @@ impl Fixture {
                         bcnt: 1,
                         reason: None,
                         buildinfo: "<buildinfo/>",
-                        constraints: None,
                         sign: false,
                         dispatch_score: 0.0,
                     },

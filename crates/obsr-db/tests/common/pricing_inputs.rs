@@ -10,6 +10,56 @@ use serde_json::{Value, json};
 use super::{Fixture, JOB_META_MD5, LEASE, SRCMD5, selector};
 
 #[tokio::test]
+async fn job_queue_does_not_require_the_legacy_constraints_column() {
+    let fixture = Fixture::start().await;
+    sqlx::query("ALTER TABLE build_jobs DROP COLUMN constraints")
+        .execute(fixture.test.db().pool())
+        .await
+        .expect("drop the legacy column in the isolated fixture");
+
+    let matching = fixture.schedule("matching", false).await;
+    let priced = fixture.schedule("priced", false).await;
+    let selector = selector("session");
+    let claims = fixture
+        .queue
+        .claim_matching(
+            &selector,
+            1,
+            LEASE,
+            "worker",
+            &mut MatchCursor::default(),
+            |candidate| candidate.id == matching,
+        )
+        .await
+        .expect("match a job without the legacy column");
+    let [claim] = claims.as_slice() else {
+        panic!("expected one matching claim, got {claims:?}");
+    };
+    assert_eq!(claim.item.lease.job.id, matching);
+
+    let claim = fixture
+        .queue
+        .claim_priced(
+            &selector,
+            LEASE,
+            "worker",
+            &mut MatchCursor::default(),
+            |page| {
+                let [candidate] = page else {
+                    panic!("expected one remaining candidate, got {page:?}");
+                };
+                assert_eq!(candidate.id, priced);
+                Some((candidate.id, grant()))
+            },
+        )
+        .await
+        .expect("price a job without the legacy column")
+        .expect("claim the priced job");
+    assert_eq!(claim.item.lease.job.id, priced);
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn priced_candidate_contains_the_scheduled_recipe_metadata() {
     let fixture = Fixture::start().await;
     let package = "pkg:flavor".parse().expect("valid package name");

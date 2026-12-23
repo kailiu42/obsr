@@ -134,7 +134,6 @@ impl Writer<'_> {
                     buildinfo: &buildinfo,
                     meta: &meta.text,
                     meta_md5: &meta.md5,
-                    constraints: None,
                     sign: self.sign,
                     dispatch_score: dispatch_score(0, 0, reason == "source change", 0, 0),
                 },

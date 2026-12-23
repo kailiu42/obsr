@@ -23,8 +23,6 @@ dispatcher:
   max_connection_age: "45m"
   heartbeat_ttl: "45s" # Workers send a heartbeat every third of this duration.
   lease_duration: "300s"
-  # Replaces the defaults. Use [] to prevent dispatch of sandbox=secure jobs.
-  secure_sandboxes: [kvm, xen, zvm]
   sizing:
     telemetry_retention_days: 90
     params: {} # Sizing parameters are not used until dispatcher sizing is integrated.

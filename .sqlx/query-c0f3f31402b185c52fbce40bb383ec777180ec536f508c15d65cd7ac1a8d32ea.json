@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "INSERT INTO build_jobs\n             (repository_id, arch, package_name, repo_shard_id, job_name, srcmd5,\n              verifymd5, rev, versrel, bcnt, reason, buildinfo, constraints, sign, epoch,\n              dispatch_score, meta, meta_md5, recipe_type, recipe_max_jobs)\n         SELECT r.id, $2, $3, p.repo_shard_id, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,\n                $14, $15, $16, $17, $18, $19\n         FROM repositories r JOIN projects p ON p.id = r.project_id\n         WHERE r.id = $1 AND p.deleted_at IS NULL\n         RETURNING id",
+  "query": "INSERT INTO build_jobs\n             (repository_id, arch, package_name, repo_shard_id, job_name, srcmd5,\n              verifymd5, rev, versrel, bcnt, reason, buildinfo, sign, epoch,\n              dispatch_score, meta, meta_md5, recipe_type, recipe_max_jobs)\n         SELECT r.id, $2, $3, p.repo_shard_id, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,\n                $14, $15, $16, $17, $18\n         FROM repositories r JOIN projects p ON p.id = r.project_id\n         WHERE r.id = $1 AND p.deleted_at IS NULL\n         RETURNING id",
   "describe": {
     "columns": [
       {
@@ -28,7 +28,6 @@
         "Int4",
         "Text",
         "Text",
-        "Text",
         "Bool",
         "Int8",
         "Float8",
@@ -42,5 +41,5 @@
       false
     ]
   },
-  "hash": "4d07a44b1813baf646c1af7a6dfd150a9376a9ea22e322182ed9681dbba4247a"
+  "hash": "c0f3f31402b185c52fbce40bb383ec777180ec536f508c15d65cd7ac1a8d32ea"
 }

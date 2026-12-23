@@ -79,26 +79,6 @@ fn srcstore_schema_allows_partial_layer_limits_but_rejects_invalid_fields() {
 }
 
 #[test]
-fn dispatcher_schema_allows_empty_but_not_invalid_secure_sandboxes() {
-    let schema = schema(Component::Dispatcher);
-    let list = &schema["$defs"]["DispatcherSettings"]["properties"]["secure_sandboxes"];
-    assert_eq!(list["default"], json!(["kvm", "xen", "zvm"]));
-    assert_eq!(list["uniqueItems"], true);
-    assert!(list["items"]["pattern"].is_string());
-    let validator = jsonschema::validator_for(list).expect("compile sandbox list schema");
-    assert!(validator.is_valid(&json!([])));
-    assert!(validator.is_valid(&json!(["kvm"])));
-    for invalid in [
-        json!(["kvm", "kvm"]),
-        json!([""]),
-        json!(["KVM"]),
-        json!([1]),
-    ] {
-        assert!(!validator.is_valid(&invalid), "{invalid}");
-    }
-}
-
-#[test]
 fn dispatcher_schema_checks_sizing_settings() {
     let validator = jsonschema::validator_for(&schema(Component::Dispatcher))
         .expect("compile dispatcher schema");

@@ -1118,7 +1118,6 @@ impl Lead {
                     bcnt,
                     reason: None,
                     buildinfo: "<buildinfo/>",
-                    constraints: None,
                     sign,
                     dispatch_score: 0.0,
                 },

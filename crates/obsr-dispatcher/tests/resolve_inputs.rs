@@ -600,7 +600,6 @@ async fn enqueue(
                 buildinfo: &buildinfo,
                 meta: "abc\n",
                 meta_md5: &"900150983cd24fb0d6963f7d28e17f72".parse()?,
-                constraints: None,
                 sign: false,
                 dispatch_score: 0.0,
             },

@@ -114,11 +114,11 @@ tests:
           any: true
           content: {name: oidc}
 
-  - it: points the runtime at the mounted keys while preserving an explicitly empty secure sandbox list
+  - it: points the runtime at the mounted keys while preserving an explicitly empty sizing parameters map
     templates: [templates/dispatcher/configmap.yaml]
     values: [../ci/gateway-values.yaml]
     set:
-      dispatcher.config.dispatcher.secure_sandboxes: []
+      dispatcher.config.dispatcher.sizing.params: {}
     asserts:
       - equal:
           path: data["dispatcher.yaml"]
@@ -126,7 +126,8 @@ tests:
           innerPath: dispatcher
           value:
             listen: 0.0.0.0:9090
-            secure_sandboxes: []
+            sizing:
+              params: {}
             capability:
               signing_kid: dispatcher-main
               signing_key_file: /etc/obsr/secrets/capability-signing/private.pem

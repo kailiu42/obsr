@@ -228,7 +228,6 @@ async fn schedule(db: &Db, prpa: &Prpa, package: &MultibuildName) -> Result<()> 
                 bcnt: 1,
                 reason: None,
                 buildinfo: "<buildinfo/>",
-                constraints: None,
                 sign: false,
                 dispatch_score: 0.0,
             },
