@@ -1,12 +1,14 @@
 use std::collections::BTreeMap;
+use std::fmt;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::num::{NonZeroU32, NonZeroUsize};
+use std::path::PathBuf;
 
 use ipnet::IpNet;
 use obsr_model::types::Arch;
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
-use url::Url;
+use serde::{Deserialize, Deserializer, Serialize, de};
+use url::{Host, Url};
 
 use crate::{
     Component, ComponentConfig, Validate, ValidationIssues,
@@ -38,6 +40,8 @@ pub struct ApiConfig {
     pub api: ApiSettings,
     /// Authentication and identity settings.
     pub oidc: ApiOidcConfig,
+    /// Workload MCP listener. Omit to leave it disabled.
+    pub mcp: Option<McpConfig>,
     /// Operation token encryption keys. Omit to leave token issuance and triggering disabled.
     pub trigger_tokens: Option<TriggerTokensConfig>,
     /// Signer client settings for project key administration. If omitted,
@@ -70,6 +74,17 @@ impl Validate for ApiConfig {
         self.public.validate(issues);
         self.api.validate(issues);
         self.oidc.validate(issues);
+        if let Some(mcp) = &self.mcp {
+            mcp.validate(issues);
+            if self
+                .oidc
+                .audiences
+                .iter()
+                .any(|audience| audience == mcp.rw_audience() || audience == mcp.ro_audience())
+            {
+                issues.add("oidc.audiences", "must not include either MCP audience");
+            }
+        }
         if let Some(tokens) = &self.trigger_tokens {
             let session_keys = self
                 .oidc
@@ -85,6 +100,118 @@ impl Validate for ApiConfig {
             client.validate(issues);
         }
     }
+}
+
+/// Separate mTLS listener for workloads, using the issuer in `oidc.issuer`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct McpConfig {
+    /// Bind address for the MCP listener.
+    pub listen: SocketAddr,
+    /// PEM server certificate chain.
+    #[schemars(length(min = 1))]
+    pub cert_file: PathBuf,
+    /// PEM private key for the server certificate.
+    #[schemars(length(min = 1))]
+    pub key_file: PathBuf,
+    /// PEM CA bundle dedicated to authenticating workload client certificates.
+    #[schemars(length(min = 1))]
+    pub client_ca_file: PathBuf,
+    /// HTTPS origin for MCP audiences, with an optional port and root slash.
+    #[serde(rename = "resource", deserialize_with = "deserialize_mcp_audience")]
+    #[schemars(
+        with = "Url",
+        regex(pattern = r"^[Hh][Tt][Tt][Pp][Ss]://[^/?#@\\%\s]+/?$")
+    )]
+    read_only_audience: String,
+}
+
+const READ_ONLY_PATH: &str = "/readonly";
+
+impl McpConfig {
+    /// JWT audience for read-write access: the canonical origin without a trailing slash.
+    #[must_use]
+    pub fn rw_audience(&self) -> &str {
+        &self.read_only_audience[..self.read_only_audience.len() - READ_ONLY_PATH.len()]
+    }
+
+    /// JWT audience for read-only access: the canonical origin followed by `/readonly`.
+    #[must_use]
+    pub fn ro_audience(&self) -> &str {
+        &self.read_only_audience
+    }
+}
+
+impl Validate for McpConfig {
+    fn validate(&self, issues: &mut ValidationIssues) {
+        for (path, file) in [
+            ("mcp.cert_file", &self.cert_file),
+            ("mcp.key_file", &self.key_file),
+            ("mcp.client_ca_file", &self.client_ca_file),
+        ] {
+            if file
+                .as_os_str()
+                .to_str()
+                .is_some_and(|name| name.trim().is_empty())
+            {
+                issues.add(path, "must not be blank");
+            }
+        }
+    }
+}
+
+fn deserialize_mcp_audience<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    struct ResourceVisitor;
+
+    impl de::Visitor<'_> for ResourceVisitor {
+        type Value = String;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("an HTTPS origin")
+        }
+
+        fn visit_str<E: de::Error>(self, value: &str) -> Result<String, E> {
+            let mut origin =
+                parse_mcp_origin(value).ok_or_else(|| E::custom("invalid HTTPS origin"))?;
+            origin.set_path(READ_ONLY_PATH);
+            Ok(origin.into())
+        }
+    }
+
+    deserializer.deserialize_str(ResourceVisitor)
+}
+
+fn parse_mcp_origin(value: &str) -> Option<Url> {
+    let (scheme, authority) = value.strip_suffix('/').unwrap_or(value).split_once("://")?;
+    // Check the raw authority before URL parsing can remove credentials, recover
+    // malformed syntax, or resolve path segments back to the root.
+    if !scheme.eq_ignore_ascii_case("https")
+        || authority.is_empty()
+        || authority.ends_with(':')
+        || authority.chars().any(|ch| {
+            if ch.is_ascii() {
+                !ch.is_ascii_alphanumeric() && !"-._~!$&'()*+,;=:[]".contains(ch)
+            } else {
+                ch.is_control() || ch.is_whitespace()
+            }
+        })
+    {
+        return None;
+    }
+    let origin = Url::parse(value).ok()?;
+    if let Host::Ipv4(ip) = origin.host()? {
+        // A special-scheme URL parser also accepts legacy octal, hex and shortened IPv4.
+        let host = authority
+            .split_once(':')
+            .map_or(authority, |(host, _)| host);
+        if host.parse::<Ipv4Addr>().ok() != Some(ip) {
+            return None;
+        }
+    }
+    Some(origin)
 }
 
 /// Scheduler RPC destinations. The API uses the projected token at

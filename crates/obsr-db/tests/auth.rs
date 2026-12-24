@@ -152,6 +152,101 @@ async fn login_uses_the_binding_not_the_preferred_name() {
 }
 
 #[tokio::test]
+async fn identity_lookup_is_exact_and_works_in_read_only_transactions() {
+    let fixture = TestDb::start().await;
+    let pool = fixture.db().pool();
+    let primary = identity("shared");
+    let secondary = OidcIdentity {
+        issuer: "https://other-idp.example.test",
+        ..primary
+    };
+    let mut tx = pool.begin().await.expect("begin provisioning");
+    let first = PgUsers
+        .login_upsert(
+            &mut tx,
+            primary,
+            &"first".parse().expect("valid login"),
+            UserProfile {
+                realname: Some("First user"),
+                email: Some("first@example.test"),
+            },
+        )
+        .await
+        .expect("provision the first issuer's account");
+    let second = PgUsers
+        .login_upsert(
+            &mut tx,
+            secondary,
+            &"second".parse().expect("valid login"),
+            UserProfile::default(),
+        )
+        .await
+        .expect("provision the second issuer's account");
+    tx.commit().await.expect("commit provisioning");
+
+    let mut tx = pool.begin().await.expect("begin read-only lookup");
+    sqlx::query("SET TRANSACTION READ ONLY")
+        .execute(&mut *tx)
+        .await
+        .expect("disallow writes and row locks");
+    for (binding, account) in [(primary, &first), (secondary, &second)] {
+        let found = PgUsers
+            .get_by_identity(&mut tx, binding)
+            .await
+            .expect("read the bound account");
+        assert_eq!(found.as_ref(), Some(account));
+    }
+    for unbound in [
+        identity("first"),
+        identity("Shared"),
+        OidcIdentity {
+            issuer: "https://IDP.example.test",
+            ..primary
+        },
+    ] {
+        assert_eq!(
+            PgUsers
+                .get_by_identity(&mut tx, unbound)
+                .await
+                .expect("read an unbound identity without provisioning"),
+            None,
+            "neither a login match nor a case-insensitive identity match grants a binding",
+        );
+    }
+    tx.commit().await.expect("end read-only lookup");
+
+    let mut tx = pool.begin().await.expect("begin suspension");
+    PgUsers
+        .set_suspended(&mut tx, first.id, Suspension::Suspend)
+        .await
+        .expect("suspend the first account");
+    let suspended = PgUsers
+        .get_by_id(&mut tx, first.id)
+        .await
+        .expect("read updated account")
+        .expect("suspended account still exists");
+    assert!(suspended.suspended_at.is_some());
+    assert_eq!(suspended.realname, first.realname);
+    assert_eq!(suspended.email, first.email);
+    tx.commit().await.expect("commit suspension");
+
+    let mut tx = pool.begin().await.expect("begin second read-only lookup");
+    sqlx::query("SET TRANSACTION READ ONLY")
+        .execute(&mut *tx)
+        .await
+        .expect("disallow writes and row locks");
+    assert_eq!(
+        PgUsers
+            .get_by_identity(&mut tx, primary)
+            .await
+            .expect("read newly suspended account"),
+        Some(suspended),
+    );
+    tx.commit().await.expect("end second read-only lookup");
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn simultaneous_first_logins_converge_even_with_different_preferred_names() {
     let fixture = TestDb::start().await;
     let pool = fixture.db().pool();

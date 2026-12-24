@@ -157,6 +157,20 @@ pub trait UserRepository {
         profile: UserProfile<'_>,
     ) -> impl Future<Output = Result<User, UserError>> + Send;
 
+    /// Reads the account bound to this exact issuer and subject, including suspended accounts.
+    ///
+    /// An unbound identity returns `None`. This lookup does not provision or refresh the account
+    /// and can run in a read-only transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if PostgreSQL fails or the stored login is invalid.
+    fn get_by_identity(
+        &self,
+        conn: &mut PgConnection,
+        identity: OidcIdentity<'_>,
+    ) -> impl Future<Output = Result<Option<User>, UserError>> + Send;
+
     /// Reads a user by its exact login spelling.
     ///
     /// # Errors
@@ -322,6 +336,26 @@ impl UserRepository for PgUsers {
             user
         };
         Ok(user.try_into()?)
+    }
+
+    async fn get_by_identity(
+        &self,
+        conn: &mut PgConnection,
+        identity: OidcIdentity<'_>,
+    ) -> Result<Option<User>, UserError> {
+        Ok(sqlx::query_as!(
+            UserRow,
+            "SELECT u.id, u.login, u.realname, u.email, u.suspended_at
+             FROM user_identities AS i
+             JOIN users AS u ON u.id = i.user_id
+             WHERE i.issuer = $1 AND i.subject = $2",
+            identity.issuer,
+            identity.subject,
+        )
+        .fetch_optional(conn)
+        .await?
+        .map(User::try_from)
+        .transpose()?)
     }
 
     async fn get_by_login(
