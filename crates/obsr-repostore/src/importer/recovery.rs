@@ -216,6 +216,9 @@ async fn sweep_jobs(state: &RepostoreState) -> Result<()> {
             let lock = state.attempt_lock(job.id, job.attempt);
             let _guard = lock.write().await;
             let sealed = RepoLayout::job_attempt(job.id, job.attempt)?;
+            if !volume.tree_exists(&sealed).await? {
+                continue;
+            }
             let location = {
                 let mut conn = state.db.pool().acquire().await?;
                 PgBuildJobs.locate(&mut conn, job.id).await?
@@ -228,12 +231,8 @@ async fn sweep_jobs(state: &RepostoreState) -> Result<()> {
                     BuildJobState::Dispatched | BuildJobState::Building => {
                         // The seal rename was durable but PG had not committed.
                         // Return the upload to the resumable namespace.
-                        let files = RepoLayout::job_files(job.id, job.attempt)?;
-                        let incoming = RepoLayout::incoming_attempt(job.id, job.attempt)?;
-                        match volume.rename_tree(&files, &incoming).await {
-                            Ok(()) | Err(StoreError::NotFound | StoreError::AlreadyExists) => {}
-                            Err(error) => return Err(error.into()),
-                        }
+                        upload::restore_uncommitted_seal(volume, job, &sealed).await?;
+                        continue;
                     }
                     _ => {}
                 }

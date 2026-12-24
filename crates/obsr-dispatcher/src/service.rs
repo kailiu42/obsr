@@ -116,7 +116,17 @@ impl WorkerGateway for Gateway {
                 req.attempt,
                 capability::Use::Commit,
             )
-            .await?;
+            .await
+            .inspect_err(|status| {
+                if status.code() == tonic::Code::FailedPrecondition {
+                    tracing::warn!(
+                        job_id = req.job_id,
+                        attempt = req.attempt,
+                        lease_id = req.lease_id,
+                        "result commit failed attempt authorization"
+                    );
+                }
+            })?;
         upload::commit(self, &grant, request.into_inner())
             .await
             .map(Response::new)

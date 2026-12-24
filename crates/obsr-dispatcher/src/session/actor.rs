@@ -885,6 +885,16 @@ impl Actor<'_> {
             // A newer generation may still be serving logs for this attempt.
             return Ok(());
         }
+        if !message.committed {
+            tracing::warn!(
+                job_id = message.job_id,
+                attempt = message.attempt,
+                lease_id = lease.lease_id.get(),
+                worker_id = %self.profile.worker_id,
+                outcome = message.outcome().as_str_name(),
+                "released job lease without a committed result"
+            );
+        }
         logs::finish(self.gateway, lease.job).await;
         Ok(())
     }
