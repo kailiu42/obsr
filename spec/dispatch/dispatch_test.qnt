@@ -18,7 +18,11 @@ module dispatch_test {
   action deliverFinish = deliverAt(1, onWire("finish", ""))
   def saw(fromState: str, toState: str): bool =
     state.ghost.lastEdge == (fromState, toState) and row(1).status == toState and dS5
-  observation allEdgesCovered = state.ghost.edgesSeen == TRANSITIONS
+  // This model settles ordinary signing only. The PostgreSQL transition test
+  // exercises signing -> scheduled with a bound pesign handoff and rejects it
+  // without one. Keep the shared export inclusive of both paths.
+  observation allModeledEdgesCovered =
+    state.ghost.edgesSeen == TRANSITIONS.exclude(Set(("signing", "scheduled")))
   action resetForEdgeScenario = state' = initialState.with("ghost",
     initialState.ghost.with("edgesSeen", state.ghost.edgesSeen))
 
@@ -79,7 +83,7 @@ module dispatch_test {
     .expect(row(1).status == "dispatched" and row(1).cancel == "kill"
       and job(1).messages.contains(onWire("cancel", "kill")))
 
-  // Deterministic branch witnesses collectively hit every durable edge. Each
+  // Deterministic branch witnesses collectively hit every modeled edge. Each
   // expect checks the actual edge from the protocol step, not just its target.
   run signingAndImport = enqueueAt(1, 1, true).expect(INITIAL.contains(row(1).status) and dS5)
     .then(claimAt(1, 1, 1)).expect(saw("scheduled", "dispatched"))
@@ -125,7 +129,7 @@ module dispatch_test {
 
   // No single production trace can cover all terminal branches with two jobs.
   // Run independent scenarios, carrying only their observed edges across resets.
-  run dS5AndAllEdgesCoveredWitnessTest = init.then(signingAndImport)
+  run dS5AndAllModeledEdgesCoveredWitnessTest = init.then(signingAndImport)
     .then(resetForEdgeScenario).then(supersedeScheduled)
     .then(resetForEdgeScenario).then(exhaustedRetries)
     .then(resetForEdgeScenario).then(cancelSigning)
@@ -133,7 +137,7 @@ module dispatch_test {
     .then(resetForEdgeScenario).then(supersedeFinished)
     .then(resetForEdgeScenario).then(importFailure)
     .then(resetForEdgeScenario).then(cancelBuilding)
-    .expect(allEdgesCovered)
+    .expect(allModeledEdgesCovered)
 
   run afterFailover = init.then(enqueueAt(1, 1, false)).then(claimAt(1, 1, 1))
     .then(LeaderFailover).then(Tick).then(Tick)
