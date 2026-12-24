@@ -546,6 +546,71 @@ async fn project_boot_cannot_settle_a_replaced_lease() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn kvm_session_cannot_report_project_boot_for_a_resumed_container_attempt()
+-> anyhow::Result<()> {
+    const WORKER: &str = "executor-changed";
+    let fixture = Fixture::start().await;
+    fixture
+        .jobs
+        .set_policy(&ResourcePolicy {
+            isolation_policy: Some(IsolationPolicy::Any),
+            ..ResourcePolicy::default()
+        })
+        .await?;
+    let redis = TestRedis::start().await;
+    let first = fixture.replica(Some(redis.redis().clone())).await;
+    let second = fixture.replica(Some(redis.redis().clone())).await;
+    let id = fixture.enqueue("container-attempt").await;
+    let container = Hello {
+        sandbox: "podman".into(),
+        execution_class: ExecutionClass::Container.into(),
+        ..kvm(WORKER)
+    };
+    let (mut worker, _) = first.connect(WORKER_BEARER, container).await;
+    let original = assign(&mut worker).await;
+    let mut profile = kvm(WORKER);
+    profile.resume.push(resume(&original));
+    let (mut successor, _) = second.connect(WORKER_BEARER, profile).await;
+    let session_response::Message::LeaseRenewed(lease) = reply(&mut successor).await else {
+        panic!("the changed profile must still receive a replacement lease");
+    };
+    assert_eq!(
+        (lease.job_id, lease.attempt),
+        (original.job_id, original.attempt)
+    );
+    assert_ne!(lease.lease_id, original.lease_id);
+    let job = AssignJob {
+        lease_id: lease.lease_id,
+        capability_token: lease.capability_token,
+        ..original
+    };
+
+    let mut request = boot_request(&job, BootFailure::Handshake);
+    assert_eq!(
+        submit(&second, &job, request.clone())
+            .await
+            .expect_err("reconnecting as KVM cannot change the attempt's execution class")
+            .code(),
+        Code::PermissionDenied
+    );
+    let location = fixture.location(id).await;
+    assert_eq!(location.state, BuildJobState::Dispatched);
+    assert_eq!(location.committed_lease_id, None);
+
+    request.boot_failure = None;
+    assert_eq!(
+        submit(&second, &job, request).await?,
+        CommitResultStatus::Accepted
+    );
+    assert_failed(&fixture, &job, &["logfile"]).await?;
+
+    drop((successor, worker, first, second));
+    redis.close().await;
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn cancellation_takes_precedence_over_project_boot() -> anyhow::Result<()> {
     let fixture = Fixture::start().await;
     let redis = TestRedis::start().await;

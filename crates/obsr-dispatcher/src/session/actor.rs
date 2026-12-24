@@ -709,8 +709,19 @@ impl Actor<'_> {
             }
             Err(error) => return Err(unavailable(error)),
         };
-        let Some(grants) = self.grants(handed.lease, handed.lease_expires_at, &inputs.buildinfo)
-        else {
+        // Handover rotates the lease, not the executor recorded for the attempt.
+        let project_boot_capable = self.supports_project_boot()
+            && PgBuildJobs
+                .resource_grant(&mut tx, handed.lease.job)
+                .await
+                .map_err(unavailable)?
+                .is_none_or(|grant| grant.execution_class == ExecutionClass::Kvm);
+        let Some(grants) = self.grants(
+            handed.lease,
+            handed.lease_expires_at,
+            &inputs.buildinfo,
+            project_boot_capable,
+        ) else {
             return Ok(Err(CancelMode::Discard));
         };
         tx.commit().await.map_err(unavailable)?;
@@ -725,11 +736,17 @@ impl Actor<'_> {
         }))
     }
 
+    fn supports_project_boot(&self) -> bool {
+        self.profile.protocol_revision >= PROJECT_BOOT_PROTOCOL_REVISION
+            && self.profile.execution_class == Some(ExecutionClass::Kvm)
+    }
+
     fn grants(
         &self,
         lease: JobLease,
         deadline: OffsetDateTime,
         buildinfo: &str,
+        project_boot_capable: bool,
     ) -> Option<capability::Grants> {
         capability::Grants::new(
             self.gateway,
@@ -737,8 +754,7 @@ impl Actor<'_> {
             lease,
             deadline,
             buildinfo,
-            self.profile.protocol_revision >= PROJECT_BOOT_PROTOCOL_REVISION
-                && self.profile.execution_class == Some(ExecutionClass::Kvm),
+            project_boot_capable,
         )
         .inspect_err(|reason| {
             tracing::error!(job_id = wire_id(lease.job.id), attempt = lease.job.attempt.get(), %reason, "invalid job buildinfo");
@@ -757,7 +773,8 @@ impl Actor<'_> {
             buildinfo,
         } = claim.item;
         let deadline = claim.lease_expires_at;
-        let Some(grants) = self.grants(lease, deadline, &buildinfo) else {
+        let Some(grants) = self.grants(lease, deadline, &buildinfo, self.supports_project_boot())
+        else {
             self.release(lease, None).await?;
             return Ok(());
         };
