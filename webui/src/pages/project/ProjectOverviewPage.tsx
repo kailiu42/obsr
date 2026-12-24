@@ -7,8 +7,9 @@ import { documentOptions } from "../../api/queries/meta";
 import { packagesOptions, projectOptions } from "../../api/queries/projects";
 import { yoctoRoleOptions } from "../../api/queries/yocto";
 import { useSession } from "../../auth";
-import { BuildResultsBox } from "../../build/BuildResultsBox";
+import { ProjectBuildResults } from "../../build/BuildResultsBox";
 import { RebuildButton } from "../../build/RebuildButton";
+import { useProjectResultsStream } from "../../build/useResultsStream";
 import { DeleteResourceDialog } from "../../components/DeleteResourceDialog";
 import { Badge } from "../../components/ui/badge";
 import { buttonVariants } from "../../components/ui/button";
@@ -18,11 +19,18 @@ import { VirtualTable } from "../../components/VirtualTable";
 import { ScmsyncStatus } from "../../scmsync/ScmsyncStatus";
 import { useCreationReturnFocus } from "../CreationDialog";
 import { isLayerProject } from "./isLayerProject";
+import { PackageBuildStatus } from "./PackageBuildStatus";
 import { isKirkstone, kirkstoneAdvisory } from "./yoctoRelease";
 
 type PackageItem = Schema["SourceSummary"];
 
-function Packages({ project }: { project: string }) {
+function Packages({
+  project,
+  results,
+}: {
+  project: string;
+  results: ReturnType<typeof useProjectResultsStream>["data"];
+}) {
   const {
     data: { items },
   } = useSuspenseQuery(packagesOptions(project));
@@ -54,12 +62,29 @@ function Packages({ project }: { project: string }) {
         ),
       },
       { header: "Title", cell: ({ title }: PackageItem) => title },
+      ...(results?.targets.length
+        ? [
+            {
+              header: "Status",
+              cell: ({ name }: PackageItem) => {
+                const index = results.rowIndex.get(name);
+                return (
+                  <PackageBuildStatus
+                    project={project}
+                    row={index === undefined ? undefined : results.rows[index]}
+                    targets={results.targets}
+                  />
+                );
+              },
+            },
+          ]
+        : []),
     ],
-    [project],
+    [project, results],
   );
 
   return (
-    <section className="core-panel browse-panel">
+    <section className="core-panel browse-panel browse-packages">
       <div className="browse-panel-head">
         <h2 tabIndex={-1} data-create-return>
           Packages
@@ -100,6 +125,7 @@ export function ProjectOverviewPage() {
   const { data: session } = useSession();
   const { data: yocto } = useQuery(yoctoRoleOptions(project));
   const layer = isLayerProject(yocto?.role);
+  const results = useProjectResultsStream(project, !layer);
   const { data: config, isSuccess: configReadable } = useQuery({
     ...documentOptions(project, undefined, "yocto"),
     enabled: yocto?.role === "composition",
@@ -189,10 +215,10 @@ export function ProjectOverviewPage() {
       <div className={layer ? "browse-stack" : "browse-overview"}>
         {!layer && (
           <Card className="core-panel browse-results" size="sm">
-            <BuildResultsBox project={project} />
+            <ProjectBuildResults project={project} stream={results} />
           </Card>
         )}
-        <Packages key={project} project={project} />
+        <Packages key={project} project={project} results={results.data} />
       </div>
     </div>
   );

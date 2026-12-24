@@ -9,6 +9,9 @@ test("saving project metadata refreshes metadata, overview with repositories and
 }) => {
   // Visit Overview first so both packages and results have live cache entries.
   await page.goto("/project/show/Factory");
+  await expect(
+    page.getByRole("columnheader", { name: "Status" }),
+  ).toBeVisible();
   await page.getByRole("link", { name: "Meta", exact: true }).click();
   const editor = page.getByRole("textbox", { name: "Project metadata" });
   await expect(editor).toHaveAttribute("aria-readonly", "true");

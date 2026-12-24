@@ -321,14 +321,11 @@ const routes = [
         queryClient.prefetchQuery(projectScmsyncOptions(project)),
         loadYoctoRole(project),
       ]);
-      await Promise.all([
-        !isLayerProject(role) &&
-          queryClient.ensureQueryData(resultsOptions(project)),
-        role === "composition" &&
-          queryClient.prefetchQuery(
-            documentOptions(project, undefined, "yocto"),
-          ),
-      ]);
+      if (role === "composition") {
+        await queryClient.prefetchQuery(
+          documentOptions(project, undefined, "yocto"),
+        );
+      }
     },
   }),
   createRoute({

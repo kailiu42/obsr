@@ -7,7 +7,7 @@ import { expect, test, vi } from "vitest";
 import { queryClient, type Schema } from "../api/client";
 import { createAppRouter } from "../router";
 import { authenticated } from "../test/fixtures";
-import { files, pkg, project, revisions } from "../test/fixtures/p1";
+import { files, matrix, pkg, project, revisions } from "../test/fixtures/p1";
 import { problemResponse, server } from "../test/server";
 
 function browse(url: string, ...previous: string[]) {
@@ -23,6 +23,16 @@ function browse(url: string, ...previous: string[]) {
 
 const projectPath = "/ui-api/v1/projects/Factory";
 const packagePath = `${projectPath}/packages/hello`;
+const resultsPath = `${projectPath}/results`;
+const singleTargetMatrix: Schema["ResultMatrix"] = {
+  cursor: matrix.cursor,
+  targets: matrix.targets.slice(0, 1),
+  rows: [{ package: "hello", codes: ["building"], details: {} }],
+};
+
+async function packageTable() {
+  return within(await screen.findByRole("table", { name: "Packages" }));
+}
 
 test("can show all projects when browser storage is blocked", async () => {
   server.use(
@@ -92,6 +102,239 @@ test("filters the project's packages by title locally, including mixed case", as
   await user.clear(filter);
   expect(screen.getByText("2 of 2")).toBeVisible();
   expect(reads).toBe(1);
+});
+
+test("links the single-target package status to its log and leaves missing results unlinked", async () => {
+  server.use(
+    http.get(`${projectPath}/packages`, () =>
+      HttpResponse.json({
+        items: [
+          { name: "hello", title: "Hello world" },
+          { name: "missing-cell", title: "" },
+          { name: "missing-row", title: "" },
+        ],
+      } satisfies Schema["PackageList"]),
+    ),
+    http.get(resultsPath, () =>
+      HttpResponse.json({
+        ...singleTargetMatrix,
+        rows: [
+          { package: "missing-cell", codes: [null], details: {} },
+          ...singleTargetMatrix.rows,
+        ],
+      } satisfies Schema["ResultMatrix"]),
+    ),
+  );
+  browse("/project/show/Factory");
+  const table = await packageTable();
+  const badge = await table.findByRole("link", {
+    name: "building: hello standard x86_64 build log",
+  });
+  expect(badge).toHaveAttribute(
+    "href",
+    "/package/live_build_log/Factory/hello/standard/x86_64",
+  );
+  for (const name of ["missing-cell", "missing-row"]) {
+    const row = within(table.getByRole("row", { name: `${name} No result` }));
+    expect(row.getByRole("cell", { name: "No result" })).toBeVisible();
+    expect(row.getAllByRole("link")).toEqual([row.getByRole("link", { name })]);
+  }
+});
+
+test("shows the worst package result, all target statuses and a package-filtered Monitor link", async () => {
+  server.use(
+    http.get(resultsPath, () =>
+      HttpResponse.json({
+        cursor: matrix.cursor,
+        targets: matrix.targets.slice(0, 3),
+        rows: [
+          {
+            package: "hello",
+            codes: ["building", "failed", null],
+            details: {},
+          },
+        ],
+      } satisfies Schema["ResultMatrix"]),
+    ),
+  );
+  browse("/project/show/Factory");
+  const table = await packageTable();
+  const badge = await table.findByRole("link", {
+    name: "1 failed / 3: hello build results",
+  });
+  expect(badge).toHaveTextContent("1 failed / 3");
+  expect(badge).toHaveAttribute(
+    "href",
+    "/project/monitor/Factory?package=hello",
+  );
+  expect(badge).toHaveAttribute(
+    "aria-description",
+    "standard / x86_64: building; standard / aarch64: failed; testing / x86_64: No result",
+  );
+});
+
+test("does not add a package status column when the result matrix has no targets", async () => {
+  server.use(
+    http.get(resultsPath, () =>
+      HttpResponse.json({
+        cursor: matrix.cursor,
+        targets: [],
+        rows: [],
+      } satisfies Schema["ResultMatrix"]),
+    ),
+  );
+  browse("/project/show/Factory");
+  expect(await screen.findByText("No build targets configured.")).toBeVisible();
+  const table = await packageTable();
+  expect(table.getByRole("link", { name: "hello" })).toBeVisible();
+  expect(table.queryByRole("columnheader", { name: "Status" })).toBeNull();
+});
+
+test("does not request build results or a result stream for a layer project", async () => {
+  const resultRequests = vi.fn(() => HttpResponse.json(singleTargetMatrix));
+  const streamRequests = vi.fn(() => new HttpResponse(null, { status: 204 }));
+  server.use(
+    http.get(`${projectPath}/yocto`, () =>
+      HttpResponse.json({ role: "layer" }),
+    ),
+    http.get(resultsPath, resultRequests),
+    http.get(`${resultsPath}/events`, streamRequests),
+  );
+  browse("/project/show/Factory");
+  const table = await packageTable();
+  expect(table.getByRole("link", { name: "hello" })).toBeVisible();
+  expect(table.queryByRole("columnheader", { name: "Status" })).toBeNull();
+  expect(screen.queryByRole("heading", { name: "Build Results" })).toBeNull();
+  expect(resultRequests).not.toHaveBeenCalled();
+  expect(streamRequests).not.toHaveBeenCalled();
+});
+
+test("keeps packages filterable while build results are delayed or failed, then recovers on retry", async () => {
+  const user = userEvent.setup();
+  let finishFirstRequest!: () => void;
+  const delayed = new Promise<void>((resolve) => {
+    finishFirstRequest = resolve;
+  });
+  const requests: string[] = [];
+  server.use(
+    http.get(`${projectPath}/packages`, () =>
+      HttpResponse.json({
+        items: [
+          { name: "hello", title: "Hello world" },
+          { name: "tools", title: "Utilities" },
+        ],
+      } satisfies Schema["PackageList"]),
+    ),
+    http.get(resultsPath, async ({ request }) => {
+      requests.push(new URL(request.url).search);
+      if (requests.length > 1) return HttpResponse.json(singleTargetMatrix);
+      await delayed;
+      return problemResponse({
+        status: 503,
+        title: "Unavailable",
+        type: "about:blank",
+        code: "unavailable",
+      });
+    }),
+  );
+  try {
+    browse("/project/show/Factory");
+    const filter = await screen.findByRole("searchbox", {
+      name: "Filter packages",
+    });
+    await waitFor(() => expect(requests).toEqual(["?view=matrix"]));
+    const table = await packageTable();
+    await user.type(filter, "world");
+    expect(table.getByRole("link", { name: "hello" })).toBeVisible();
+    expect(table.queryByRole("link", { name: "tools" })).toBeNull();
+    expect(table.queryByRole("columnheader", { name: "Status" })).toBeNull();
+
+    finishFirstRequest();
+    expect(
+      await screen.findByText(/could not (load|refresh) build results/i),
+    ).toBeVisible();
+    await user.clear(filter);
+    expect(table.getByRole("link", { name: "tools" })).toBeVisible();
+    await user.type(filter, "world");
+    await user.click(screen.getByRole("button", { name: /refresh|retry/i }));
+
+    expect(
+      await table.findByRole("link", {
+        name: "building: hello standard x86_64 build log",
+      }),
+    ).toBeVisible();
+    expect(filter).toHaveValue("world");
+    expect(table.queryByRole("link", { name: "tools" })).toBeNull();
+    expect(requests).toEqual(["?view=matrix", "?view=matrix"]);
+  } finally {
+    finishFirstRequest();
+  }
+});
+
+test("updates package and project build results from one matrix and one live stream", async () => {
+  const snapshots: string[] = [];
+  const streams: string[] = [];
+  let events!: ReadableStreamDefaultController<Uint8Array>;
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      events = controller;
+    },
+  });
+  server.use(
+    http.get(resultsPath, ({ request }) => {
+      snapshots.push(new URL(request.url).search);
+      return HttpResponse.json(singleTargetMatrix);
+    }),
+    http.get(`${resultsPath}/events`, ({ request }) => {
+      streams.push(new URL(request.url).search);
+      if (streams.length > 1) return new HttpResponse(null, { status: 204 });
+      return new HttpResponse(stream, {
+        headers: { "Content-Type": "text/event-stream" },
+      });
+    }),
+  );
+  try {
+    browse("/project/show/Factory");
+    const table = await packageTable();
+    const initial = await table.findByRole("link", {
+      name: "building: hello standard x86_64 build log",
+    });
+    expect(initial).toBeVisible();
+    expect(
+      screen.getByRole("link", { name: "1 building: standard x86_64" }),
+    ).toBeVisible();
+    await waitFor(() =>
+      expect(streams).toEqual([`?since=${singleTargetMatrix.cursor}`]),
+    );
+
+    const patch = {
+      package: "hello",
+      repository: "standard",
+      arch: "x86_64",
+      code: "succeeded",
+      details: null,
+    } satisfies Schema["ResultEvent"];
+    events.enqueue(
+      new TextEncoder().encode(
+        `id: live-1\nevent: result\ndata: ${JSON.stringify(patch)}\n\n`,
+      ),
+    );
+    expect(
+      await table.findByRole("link", {
+        name: "succeeded: hello standard x86_64 build log",
+      }),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("link", { name: "1 succeeded: standard x86_64" }),
+    ).toBeVisible();
+    expect(
+      screen.queryByRole("link", { name: "1 building: standard x86_64" }),
+    ).toBeNull();
+    expect(snapshots).toEqual(["?view=matrix"]);
+    expect(streams).toEqual([`?since=${singleTargetMatrix.cursor}`]);
+  } finally {
+    events.close();
+  }
 });
 
 test("shows package metadata, source details and a broken source link", async () => {
