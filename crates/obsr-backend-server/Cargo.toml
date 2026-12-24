@@ -41,6 +41,7 @@ base64.workspace = true
 md-5.workspace = true
 metrics-exporter-prometheus.workspace = true
 obsr-db = { workspace = true, features = ["testing"] }
+obsr-dispatcher = { workspace = true, features = ["testing"] }
 obsr-storage-client = { workspace = true, features = ["buildinfo"] }
 rcgen.workspace = true
 rustls.workspace = true
@@ -51,6 +52,7 @@ tokio = { workspace = true, features = ["test-util"] }
 tokio-rustls.workspace = true
 tonic.workspace = true
 tower.workspace = true
+x509-parser = { workspace = true, features = ["verify"] }
 
 [build-dependencies]
 serde_json.workspace = true

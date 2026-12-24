@@ -1,4 +1,4 @@
-//! Compatibility checks for the production signing service and repository executor.
+//! Compatibility checks for the signing service, repository executor, and worker gateway.
 
 use std::future::poll_fn;
 use std::path::Path;
@@ -25,6 +25,8 @@ mod coordinator;
 mod fixture;
 #[path = "support/server.rs"]
 mod fixture_server;
+#[path = "signing_e2e/project_certificate.rs"]
+mod project_certificate;
 #[path = "support/release_source.rs"]
 mod release_source;
 #[path = "support/signer.rs"]

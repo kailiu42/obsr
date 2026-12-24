@@ -3923,6 +3923,7 @@ dependencies = [
  "tonic",
  "tower",
  "tracing",
+ "x509-parser",
 ]
 
 [[package]]
@@ -4053,7 +4054,6 @@ dependencies = [
  "obsr-model",
  "obsr-oidc",
  "obsr-proto",
- "obsr-signer",
  "obsr-sizing",
  "obsr-storage-client",
  "pgp",
