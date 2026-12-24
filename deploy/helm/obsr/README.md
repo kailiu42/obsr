@@ -544,6 +544,11 @@ one of these provisioning methods:
   and input Secret after import; never add the plaintext key to the signer
   Deployment or values.
 
+New project signing keys and newly provisioned global keys include a public
+X.509 certificate for builds that declare `needssslcertforbuild`. Existing
+signing keys without a certificate are not changed by an upgrade or by the
+`--if-missing` bootstrap Job.
+
 ## Routing
 
 `routing.mode` selects `gateway` (default), `ingress`, or `none`.
@@ -653,6 +658,14 @@ direct TLS, remove `routing.routes.worker` (set it to `null`) and set
 Set `dispatcher.tls.clientCaKey` to a CA bundle key in that Secret to require
 worker client certificates. Front this Service with TLS passthrough, not
 the chart's h2c route, and allow only the intended clients in NetworkPolicy.
+
+Roll out the signer and dispatcher before enabling workers that request project
+certificates. `obsr.worker.v1.ProjectCertificate/Get` uses the same endpoint
+and requires the worker token and current job capability. If a custom gateway
+filters gRPC methods, allow this method on the worker route as well. A build
+requesting a certificate fails if its effective signing key has no usable
+certificate; it does not fall back to a different key. Builds that do not
+request a certificate make no additional call.
 
 The dispatcher starts with two replicas, allows one voluntary disruption,
 and rolls with one extra Pod and no planned unavailability. Budget

@@ -15,6 +15,23 @@ service WorkerGateway {
   rpc CommitResult(CommitResultRequest) returns (CommitResultResponse);
 }
 
+// Optional, independent worker RPC using the same authentication and live
+// attempt fencing as ResolveInputs. It does not change session negotiation.
+// buf:lint:ignore SERVICE_SUFFIX
+service ProjectCertificate {
+  rpc Get(ProjectCertificateGetRequest) returns (ProjectCertificateGetResponse);
+}
+
+message ProjectCertificateGetRequest {
+  uint64 job_id = 1;
+  uint32 attempt = 2;
+}
+
+message ProjectCertificateGetResponse {
+  // One public X.509 CERTIFICATE PEM block, at most 16 KiB.
+  bytes certificate_pem = 1;
+}
+
 // Every chunk on the stream must refer to the same job and attempt.
 message StreamLogRequest {
   uint64 job_id = 1;

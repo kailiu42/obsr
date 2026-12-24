@@ -22,6 +22,8 @@ obsr-oidc.workspace = true
 obsr-proto.workspace = true
 obsr-sizing.workspace = true
 obsr-storage-client.workspace = true
+pgp.workspace = true
+rsa.workspace = true
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -33,13 +35,16 @@ tonic = { workspace = true, features = ["server", "router", "tls-ring"] }
 tracing.workspace = true
 url.workspace = true
 uuid.workspace = true
+x509-parser = { workspace = true, features = ["verify"] }
 
 [dev-dependencies]
+base64.workspace = true
+hex.workspace = true
 obsr-db = { workspace = true, features = ["testing"] }
 proptest.workspace = true
 proptest-state-machine.workspace = true
 quint-connect.workspace = true
-rcgen.workspace = true
+rcgen = { workspace = true, features = ["aws_lc_rs"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util"] }
 tonic = { workspace = true, features = ["transport"] }

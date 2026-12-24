@@ -13,7 +13,8 @@ use obsr_dispatcher::testing::{WORKER_BEARER, hello, rpc_request};
 use obsr_model::xml::{self, BuildInfo};
 use obsr_proto::worker::v1::session_response::Message;
 use obsr_proto::worker::v1::{
-    AssignJob, BeginUploadRequest, BeginUploadResponse, CommitResultStatus, ResolveInputsRequest,
+    AssignJob, BeginUploadRequest, BeginUploadResponse, CommitResultStatus,
+    ProjectCertificateGetRequest, ProjectCertificateGetResponse, ResolveInputsRequest,
     ResolveInputsResponse, StreamLogRequest,
 };
 use tonic::{Code, Request, Response, Status};
@@ -48,6 +49,23 @@ async fn resolve_inputs(
         .rpc()
         .resolve_inputs(request(
             ResolveInputsRequest {
+                job_id: job.job_id,
+                attempt: job.attempt,
+            },
+            token,
+        ))
+        .await
+}
+
+async fn project_certificate(
+    replica: &Replica,
+    job: &AssignJob,
+    token: &str,
+) -> Result<Response<ProjectCertificateGetResponse>, Status> {
+    replica
+        .certificates()
+        .get(request(
+            ProjectCertificateGetRequest {
                 job_id: job.job_id,
                 attempt: job.attempt,
             },
@@ -113,6 +131,10 @@ async fn reaping_fences_all_live_rpcs_before_redispatch() {
         .await
         .expect_err("a reaped attempt must not resolve inputs");
     assert_eq!(inputs.code(), Code::FailedPrecondition);
+    let certificate = project_certificate(&replica, &job, token)
+        .await
+        .expect_err("a reaped attempt must not resolve the project certificate");
+    assert_eq!(certificate.code(), Code::FailedPrecondition);
     let upload = begin_upload(&replica, &job, token)
         .await
         .expect_err("a reaped attempt must not begin an upload");
@@ -130,7 +152,17 @@ async fn reaping_fences_all_live_rpcs_before_redispatch() {
         .expect_err("a reaped attempt must not open a log stream");
     assert_eq!(log.code(), Code::FailedPrecondition);
 
-    drop((leader, replica));
+    let mut successor = replica.worker("redispatched-worker", 1).await;
+    let replacement = assign(&mut successor).await;
+    assert_eq!(replacement.job_id, job.job_id);
+    assert!(replacement.attempt > job.attempt);
+    let stale = project_certificate(&replica, &job, token)
+        .await
+        .expect_err("a superseded attempt must not resolve the project certificate");
+    assert_eq!(stale.code(), Code::FailedPrecondition);
+    assert_eq!(stale.message(), "job attempt is no longer current");
+
+    drop((successor, leader, replica));
     redis.close().await;
     fixture.close().await;
 }
@@ -165,6 +197,10 @@ async fn resuming_fences_the_old_lease_but_accepts_the_replacement() -> anyhow::
         .await
         .expect_err("the superseded lease must not resolve inputs");
     assert_eq!(inputs.code(), Code::FailedPrecondition);
+    let certificate = project_certificate(&first, &job, &job.capability_token)
+        .await
+        .expect_err("the superseded lease must not resolve the project certificate");
+    assert_eq!(certificate.code(), Code::FailedPrecondition);
 
     begin_upload(&second, &job, &replacement.capability_token)
         .await
@@ -172,6 +208,12 @@ async fn resuming_fences_the_old_lease_but_accepts_the_replacement() -> anyhow::
     resolve_inputs(&second, &job, &replacement.capability_token)
         .await
         .expect("the replacement lease may resolve inputs");
+    let missing = project_certificate(&second, &job, &replacement.capability_token)
+        .await
+        .expect_err(
+            "the replacement lease reaches the certificate lookup, but no key is installed",
+        );
+    assert_eq!(missing.code(), Code::NotFound);
 
     drop((successor, worker, first, second));
     fixture.close().await;

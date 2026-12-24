@@ -12,6 +12,9 @@ pub mod dataplane;
 /// Maximum encoded size of a worker gateway message, including large buildinfo XML.
 pub const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 
+/// Maximum size of the public PEM returned by `ProjectCertificate.Get`.
+pub const MAX_PROJECT_CERTIFICATE_PEM_BYTES: usize = 16 * 1024;
+
 /// Minimum negotiated revision for resource grants, telemetry and rejection.
 /// This is a feature threshold, not the revision supported by either peer.
 pub const RESOURCE_PROTOCOL_REVISION: u32 = 2;

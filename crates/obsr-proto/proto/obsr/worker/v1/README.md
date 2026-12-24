@@ -168,6 +168,26 @@ and `CANCELLED`. The `FAILED` classification does not itself commit a
 result: a non-fencing live-log error does not determine the build outcome,
 and a failed staging or commit RPC can leave the result uncommitted.
 
+### Project certificate
+
+`obsr.worker.v1.ProjectCertificate/Get` is an independent unary RPC on the
+worker gateway listener. It takes only `job_id` and `attempt` and uses the
+same credentials and live-lease checks as `ResolveInputs`. It does not require
+a newer session revision. Dispatchers without this RPC return `UNIMPLEMENTED`;
+workers that do not need a certificate need not call it.
+
+The dispatcher resolves the durable job's build target project, not the
+source project, selecting the effective signing key from the target, its
+nearest ancestor with an active key, or the global key. A successful response
+contains only one self-signed public RSA/SHA-256 X.509 `CERTIFICATE` PEM block
+(at most 16 KiB, no trailing data). It is valid at lookup time, is not a CA,
+allows digital signatures, and matches the selected OpenPGP primary key.
+`NOT_FOUND` means the effective key or its certificate is missing. `INTERNAL`
+means the selected key has expired or the certificate is invalid, outside its
+validity period, or does not match the key. The dispatcher never tries another
+key after selecting an effective key and does not cache the result across
+calls.
+
 ## Authentication and fencing
 
 Use TLS with server identity verification; deployments may also require mTLS.
@@ -175,7 +195,7 @@ Obtain the OIDC access token using the worker pool's client credentials, with
 the `obsr-worker` role. All RPCs carry
 `authorization: Bearer <OIDC access token>`; validate it when accepting the
 RPC, not on every message of an open stream. Bound connection lifetime and
-reconnect with a fresh token. The four job RPCs additionally carry the
+reconnect with a fresh token. All job RPCs additionally carry the
 capability in `obsr-capability` metadata
 (`obsr_proto::capability::CAPABILITY_METADATA_KEY`).
 
@@ -184,10 +204,11 @@ attempt. A valid signed capability proves scope and the claimed tuple,
 **not** that the tuple is still current. Use authoritative lease state for
 fencing on every dispatcher replica:
 
-- `ResolveInputs`, `BeginUpload`, and the opening of `StreamLog` require the
-  current attempt to be dispatched or building, with a lease generation
-  matching the capability. A cancellation request does not by itself end
-  this lease; `KILL` and `BADHOST` still allow `BeginUpload` to stage the log.
+- `ResolveInputs`, `ProjectCertificate/Get`, `BeginUpload`, and the opening of
+  `StreamLog` require the current attempt to be dispatched or building, with a
+  lease generation matching the capability. A cancellation request does not by
+  itself end this lease; `KILL` and `BADHOST` still allow `BeginUpload` to stage
+  the log.
 - `StreamLog` checks lease state at stream start, not on every chunk. Before
   accepting each chunk, it checks capability expiry with the same clock-skew
   tolerance as initial verification. If the capability has expired, the

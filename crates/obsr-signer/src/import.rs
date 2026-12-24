@@ -23,6 +23,7 @@ use pgp::types::{
     Tag, Timestamp,
 };
 use rsa::traits::PublicKeyParts;
+use time::OffsetDateTime;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::backend::{CryptoError, KeyBackend};
@@ -32,15 +33,14 @@ const INVALID_ENCODING: CryptoError = CryptoError::InvalidImport("invalid key en
 const CANNOT_UNLOCK: CryptoError = CryptoError::InvalidImport("could not unlock secret key");
 const INVALID_RSA: CryptoError = CryptoError::InvalidImport("invalid RSA private key");
 
-/// Imports one binary or armored RSA v4 secret key, retaining its public certificate.
+/// Imports one RSA v4 secret key, retaining its OpenPGP certificate and issuing an X.509 certificate.
 ///
 /// The passphrase is used only to unlock the imported OpenPGP packet. The resulting
 /// key is immediately wrapped by the configured backend, rather than kept in OpenPGP
 /// secret key form.
 ///
 /// # Errors
-/// Fails on an unsupported, corrupt, revoked, non-signing or password-locked key,
-/// or a failure to wrap the resulting PKCS#8.
+/// Fails on an unusable key, or a failure to issue the certificate or wrap the key.
 pub fn import(
     backend: &dyn KeyBackend,
     secret_key: &[u8],
@@ -107,7 +107,13 @@ pub fn import(
         .and_then(|duration| duration.as_secs())
         .map(|duration| datetime(i64::from(cert.created_at().as_secs()) + i64::from(duration)))
         .transpose()?;
-    KeyMaterial::seal(backend, &pair, &cert, user_id.to_owned(), expires_at)
+    let now = OffsetDateTime::now_utc();
+    if i64::from(cert.created_at().as_secs()) > now.unix_timestamp() {
+        return Err(CryptoError::InvalidImport(
+            "primary key was created in the future",
+        ));
+    }
+    KeyMaterial::seal(backend, &pair, &cert, user_id.to_owned(), now, expires_at)
 }
 
 fn parse_key(input: &[u8]) -> Result<(SignedPublicKey, &[u8]), CryptoError> {

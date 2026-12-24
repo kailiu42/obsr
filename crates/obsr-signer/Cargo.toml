@@ -19,6 +19,7 @@ obsr-db.workspace = true
 obsr-model.workspace = true
 obsr-storage-client = { workspace = true, features = ["grpc-server", "sign"] }
 pgp.workspace = true
+rcgen.workspace = true
 rsa.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true
@@ -36,6 +37,7 @@ proptest.workspace = true
 rand.workspace = true
 rsa = { workspace = true, features = ["encoding"] }
 tempfile.workspace = true
+x509-parser = { workspace = true, features = ["verify"] }
 
 [lints]
 workspace = true

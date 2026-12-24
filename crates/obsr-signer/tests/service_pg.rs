@@ -1,5 +1,6 @@
 use std::fs;
 use std::io::Write as _;
+use std::num::NonZeroU32;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 
@@ -8,28 +9,33 @@ use obsr_config::{EnvSource, FileSource, LoadOptions, components::SignerConfig, 
 use obsr_db::{
     config::{ConfigurationRepository, PgConfiguration},
     pool::Db,
-    sign::{PgSigningKeys, SigningKeyRepository},
+    sign::{PgSigningKeys, PublicSigningKey, SigningKeyRepository},
     source::projects::{PgProjects, ProjectRepository},
     storage::{NewStorageShard, PgStorageShards, ShardDefault, ShardKind, StorageShardRepository},
     testing::TestDb,
 };
 use obsr_signer::{GlobalKeyMode, Signer, SignerSetupError};
 use obsr_storage_client::sign::apk::ApkPublicKey;
+use obsr_storage_client::sign::openpgp::user_certification;
 use obsr_storage_client::sign::proto::{
     ApkV2Purpose, CreateKeyRequest, CreateKeyResponse, DeleteKeyRequest, DeleteKeyResponse,
     ExtendKeyRequest, HashAlgorithm, PrepareSignatureRequest, PrepareSignatureResponse,
     SignApkV2DigestRequest, SignDigestRequest, SignatureType, sign_service_server::SignService,
 };
 use pgp::{
-    composed::{KeyType, SecretKeyParamsBuilder},
+    composed::{Deserializable, KeyType, SecretKeyParamsBuilder, SignedPublicKey},
     crypto::hash::HashAlgorithm as OpenPgpHash,
+    packet::{Signature, Subpacket, SubpacketData},
     types::{
-        KeyDetails as _, KeyVersion, Mpi, Password, SignatureBytes, Timestamp, VerifyingKey as _,
+        ExpirationDuration, KeyDetails as _, KeyVersion, Mpi, Password, PublicParams,
+        SignatureBytes, Tag, Timestamp, VerifyingKey as _,
     },
 };
 use rand::{SeedableRng as _, rngs::StdRng};
+use rsa::pkcs1::DecodeRsaPublicKey as _;
 use time::{Duration, OffsetDateTime};
 use tonic::{Code, Request, Status};
+use x509_parser::{parse_x509_certificate, pem::parse_x509_pem};
 use zeroize::Zeroizing;
 
 const PROJECT: &str = "Signing";
@@ -64,6 +70,19 @@ async fn project_signatures_inherit_extend_and_fail_closed_after_rotation() {
     );
 
     let created = create(&signer, PROJECT, Some(1)).await;
+    {
+        let mut conn = db
+            .pool()
+            .acquire()
+            .await
+            .expect("inspect newly created project key");
+        let key = PgSigningKeys
+            .public_key(&mut conn, created.key_id)
+            .await
+            .expect("read project key")
+            .expect("project key exists");
+        assert_project_certificate(&key, Duration::days(1));
+    }
     let inherited = prepare(&signer, CHILD, Some(0))
         .await
         .expect("prepare with parent key and auto-extend");
@@ -280,6 +299,7 @@ async fn project_signatures_inherit_extend_and_fail_closed_after_rotation() {
         )
         .await
         .expect("install global key");
+    assert_project_certificate(&global, Duration::days(800));
     let existing = signer
         .generate_global("Different user ID", GlobalKeyMode::IfMissing)
         .await
@@ -595,6 +615,7 @@ async fn imports_plain_and_passphrase_protected_global_keys_from_files() {
     assert_eq!(plain.key_size, 2048);
     assert_eq!(plain.user_id, USER_ID);
     assert_eq!(plain.expires_at, None);
+    assert_project_certificate(&plain, Duration::days(800));
     let prepared = prepare(&signer, PROJECT, Some(0))
         .await
         .expect("resolve imported key");
@@ -627,6 +648,7 @@ async fn imports_plain_and_passphrase_protected_global_keys_from_files() {
         .expect("decrypt and install passphrase-protected key");
     assert_ne!(encrypted.id, plain.id);
     assert_eq!(encrypted.fingerprint, fingerprint);
+    assert_project_certificate(&encrypted, Duration::days(800));
     assert_eq!(
         sign_apk(&signer, apk_request(PROJECT, plain.id, &fingerprint))
             .await
@@ -662,6 +684,133 @@ async fn imports_plain_and_passphrase_protected_global_keys_from_files() {
             .code(),
         Code::DataLoss
     );
+
+    // Re-certify the same primary key with an explicit, signed key expiration.
+    let mut write_with_expiration = |file: &Path, expiry: i64| {
+        let user = &mut fixture.details.users[0];
+        let mut config = user.signatures[0]
+            .config()
+            .expect("self-certification")
+            .clone();
+        let duration = u32::try_from(expiry - i64::from(CREATED)).expect("OpenPGP lifetime");
+        let duration =
+            ExpirationDuration::from_secs(NonZeroU32::new(duration).expect("positive lifetime"));
+        config
+            .hashed_subpackets
+            .retain(|packet| !matches!(packet.data, SubpacketData::KeyExpirationTime(_)));
+        config.hashed_subpackets.push(
+            Subpacket::regular(SubpacketData::KeyExpirationTime(duration))
+                .expect("key expiration subpacket"),
+        );
+        user.signatures[0] = config
+            .sign_certification(
+                &fixture.primary_key,
+                fixture.primary_key.public_key(),
+                &Password::from(PASSPHRASE),
+                Tag::UserId,
+                &user.id,
+            )
+            .expect("certify key with expiration");
+        let armor = Zeroizing::new(
+            fixture
+                .to_armored_string(Default::default())
+                .expect("armor expiring secret"),
+        );
+        write_private(file, armor.as_bytes());
+    };
+    let expired_path = dir.path().join("expired.asc");
+    write_with_expiration(&expired_path, i64::from(CREATED) + 60);
+    let failure = signer
+        .import_global(&expired_path, Some(&password_path))
+        .await
+        .expect_err("expired key cannot replace the active key");
+    assert_eq!(failure.code(), Code::InvalidArgument);
+    assert_eq!(failure.message(), "signing key has expired");
+    assert_eq!(
+        prepare(&signer, PROJECT, None)
+            .await
+            .expect("failed issuance preserves the active key")
+            .key_id,
+        encrypted.id
+    );
+
+    let expiring_path = dir.path().join("expiring.asc");
+    let expires_at = (OffsetDateTime::now_utc() + Duration::days(30)).unix_timestamp();
+    write_with_expiration(&expiring_path, expires_at);
+    let expiring = signer
+        .import_global(&expiring_path, Some(&password_path))
+        .await
+        .expect("install key with signed expiration");
+    assert_eq!(
+        expiring
+            .expires_at
+            .expect("stored expiration")
+            .unix_timestamp(),
+        expires_at
+    );
+    assert_project_certificate(&expiring, Duration::days(30));
+}
+
+fn assert_project_certificate(key: &PublicSigningKey, max_lifetime: Duration) {
+    let text = key
+        .ssl_certificate
+        .as_deref()
+        .expect("stored X.509 certificate");
+    assert!(text.len() <= 16 * 1024);
+    assert!(text.starts_with("-----BEGIN CERTIFICATE-----"));
+    let (remaining, pem) = parse_x509_pem(text.as_bytes()).expect("read certificate PEM");
+    assert_eq!(pem.label, "CERTIFICATE");
+    assert!(
+        remaining.iter().all(u8::is_ascii_whitespace),
+        "one PEM block"
+    );
+    let (remaining, cert) = parse_x509_certificate(&pem.contents).expect("read certificate DER");
+    assert!(remaining.is_empty(), "one DER certificate");
+    assert_eq!(cert.issuer(), cert.subject());
+    assert_eq!(
+        cert.signature_algorithm.algorithm.to_id_string(),
+        "1.2.840.113549.1.1.11",
+        "sha256WithRSAEncryption"
+    );
+    cert.verify_signature(None)
+        .expect("verify X.509 self-signature");
+    assert!(!cert.is_ca());
+    let usage = cert
+        .key_usage()
+        .expect("valid key usage")
+        .expect("key usage");
+    assert!(usage.value.digital_signature());
+    assert!(!usage.value.key_cert_sign());
+
+    let (pgp, _) = SignedPublicKey::from_armor_single(key.public_key.as_bytes())
+        .expect("read stored OpenPGP certificate");
+    let PublicParams::RSA(public) = pgp.public_params() else {
+        panic!("expected an RSA OpenPGP primary key");
+    };
+    let x509_public_key =
+        rsa::PublicKey::from_pkcs1_der(cert.public_key().subject_public_key.data.as_ref())
+            .expect("derive RSA public key from X.509 SPKI");
+    assert_eq!(x509_public_key, public.key);
+
+    let start = cert.validity().not_before.timestamp();
+    let end = cert.validity().not_after.timestamp();
+    let pgp_created = i64::from(pgp.created_at().as_secs());
+    let pgp_expiry = user_certification(&pgp.primary_key, &pgp.details.users[0])
+        .and_then(Signature::key_expiration_time)
+        .and_then(ExpirationDuration::as_secs)
+        .map(|duration| pgp_created + i64::from(duration));
+    assert!(start >= pgp_created);
+    assert!(start < end);
+    assert!(end - start <= max_lifetime.whole_seconds());
+    assert_eq!(
+        key.expires_at.map(OffsetDateTime::unix_timestamp),
+        pgp_expiry
+    );
+    if let Some(expiry) = key.expires_at {
+        assert_eq!(end, expiry.unix_timestamp());
+    } else {
+        assert_eq!(end - start, max_lifetime.whole_seconds());
+    }
 }
 
 fn settings(dir: &Path, name: &str, kek: &[u8]) -> SignerConfig {

@@ -19,6 +19,7 @@ use rsa::traits::PublicKeyParts;
 use time::{Duration, OffsetDateTime};
 
 use crate::backend::{CryptoError, KeyBackend, UnlockedKey};
+use crate::project_cert;
 use crate::rsa_key::RsaSigningKey;
 
 /// The OBS signing certificate lifetime and default extension interval.
@@ -36,6 +37,7 @@ pub struct KeyMaterial {
     key_size: i32,
     user_id: String,
     public_key: String,
+    ssl_certificate: String,
     expires_at: Option<OffsetDateTime>,
     /// Encrypted private key, bound to the certificate fingerprint.
     pub secret: WrappedSecret,
@@ -51,7 +53,7 @@ impl KeyMaterial {
             key_size: self.key_size,
             user_id: &self.user_id,
             public_key: &self.public_key,
-            ssl_certificate: None,
+            ssl_certificate: Some(&self.ssl_certificate),
             expires_at: self.expires_at,
         }
     }
@@ -61,9 +63,11 @@ impl KeyMaterial {
         pair: &RsaKeyPair,
         cert: &SignedPublicKey,
         user_id: String,
+        now: OffsetDateTime,
         expires_at: Option<OffsetDateTime>,
     ) -> Result<Self, CryptoError> {
         let fingerprint = fingerprint(cert);
+        let ssl_certificate = project_cert::issue(pair, &user_id, now, expires_at)?;
         let pkcs8: Pkcs8V1Der<'_> = pair.as_der().map_err(|_| CryptoError::Crypto)?;
         let secret = backend.wrap_key(&fingerprint, pkcs8.as_ref())?;
         let key_size = i32::try_from(rsa_bits(cert)?).map_err(|_| CryptoError::OpenPgp)?;
@@ -72,6 +76,7 @@ impl KeyMaterial {
             key_size,
             user_id,
             public_key: armor(cert)?,
+            ssl_certificate,
             expires_at,
             secret,
         })
@@ -116,7 +121,7 @@ pub fn public_identity(armor: &str) -> Result<PublicIdentity, CryptoError> {
     })
 }
 
-/// Generates and wraps an RSA-4096 OpenPGP v4 key.
+/// Generates and wraps an RSA-4096 key with OpenPGP v4 and X.509 certificates.
 ///
 /// # Errors
 /// Fails on an invalid user ID, unrepresentable timestamp/lifetime, or failure to generate,
@@ -158,6 +163,7 @@ pub fn generate(
         signer.pair(),
         &cert,
         user_id.to_owned(),
+        now,
         Some(expires_at),
     )
 }

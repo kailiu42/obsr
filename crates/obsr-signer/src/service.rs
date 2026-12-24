@@ -147,7 +147,7 @@ impl Signer {
             .await
     }
 
-    /// Generates an RSA 4096 global signing key, or returns the existing key in if-missing mode.
+    /// Installs a global RSA-4096 key and its public certificates, or keeps the existing key.
     ///
     /// # Errors
     ///
@@ -183,7 +183,7 @@ impl Signer {
         }
     }
 
-    /// Imports a global RSA OpenPGP key and stores only its AES-GCM-wrapped private material.
+    /// Imports a global RSA OpenPGP key with an X.509 certificate and AES-GCM-wrapped private key.
     ///
     /// # Errors
     ///
@@ -247,6 +247,7 @@ impl Signer {
                 .await
                 .map_err(repository_failure)?
         };
+        // The certificate and wrapped private key are already prepared and install together.
         let public = PgSigningKeys
             .create_or_replace(
                 &mut tx,
