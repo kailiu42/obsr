@@ -1318,7 +1318,9 @@ async fn update_project_packages(
         if !available.contains(name) && entry.state != "A" {
             let display = path.join(name);
             let actual = root.join(name);
-            if actual.is_dir() {
+            if git_checkout(&actual)? {
+                output(&format!("Skipping git managed package  {name}\n"));
+            } else if actual.is_dir() {
                 delete_package(&actual, &display, general, output)?;
             }
             tracker.packages.remove(index);
@@ -1375,7 +1377,7 @@ async fn update_project_packages(
                 display.display()
             )));
         }
-        if Store::open_unchecked(&actual)?.scmurl()?.is_some() || actual.join(".git").exists() {
+        if git_checkout(&actual)? {
             output(&format!("Skipping git managed package  {name}\n"));
             continue;
         }
@@ -1517,6 +1519,13 @@ async fn update_project_packages(
         .await?;
     }
     Ok(())
+}
+
+fn git_checkout(path: &Path) -> Result<bool, WcError> {
+    Ok(path
+        .symlink_metadata()
+        .is_ok_and(|metadata| metadata.is_dir())
+        && (Store::open_unchecked(path)?.exists("_scm")? || path.join(".git").exists()))
 }
 
 fn package_exists(project: &str, package: &str) -> WcError {

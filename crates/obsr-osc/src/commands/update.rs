@@ -7,7 +7,7 @@ use obsr_osc_core::store::{Store, StoreKind};
 use obsr_osc_core::wc::update::{self, LinkMode, UpdateOptions};
 use obsr_osc_core::wc::{PackageWc, ProjectWc};
 
-use super::status::package_dir;
+use super::status::{package_dir, reject_git};
 use crate::args;
 use crate::context::Context;
 use crate::errors::{failure, wrong_options};
@@ -38,7 +38,7 @@ pub(crate) async fn run(context: &Context, opts: Args) -> Result<()> {
             "Sorry, the options --expand-link and --unexpand-link and are mutually exclusive.",
         ));
     }
-    assert_not_git(&Store::open_unchecked(Path::new("."))?)?;
+    reject_git(Path::new("."), "update", "pull")?;
     let general = context.general();
     let mut options = UpdateOptions {
         link: if opts.expand_link {
@@ -62,9 +62,9 @@ pub(crate) async fn run(context: &Context, opts: Args) -> Result<()> {
     let mut packages = Vec::new();
     let mut projects = HashSet::new();
     for path in paths {
+        reject_git(&path, "update", "pull")?;
         let store = Store::open_unchecked(&path)?;
         if path.is_dir() && store.kind()? == Some(StoreKind::Project) {
-            assert_not_git(&store)?;
             if projects.insert(store.root().to_owned()) {
                 context.check_working_copy_conflict(&path, StoreKind::Project)?;
                 let project = ProjectWc::open(&path)?;
@@ -99,7 +99,6 @@ pub(crate) async fn run(context: &Context, opts: Args) -> Result<()> {
     let mut selected = Vec::new();
     for path in packages {
         let parent = package_dir(&path);
-        assert_not_git(&Store::open_unchecked(parent)?)?;
         context.check_working_copy_conflict(parent, StoreKind::Package)?;
         let (wc, _) = PackageWc::discover(&path)?;
         let identity = (wc.store.apiurl()?, wc.store.project()?, wc.store.package()?);
@@ -156,11 +155,4 @@ fn display_path(path: &Path) -> &Path {
     } else {
         path
     }
-}
-
-fn assert_not_git(store: &Store) -> Result<()> {
-    if store.root().join(".git").exists() || store.scmurl()?.is_some() {
-        return Err(failure("Command 'osc update' is not supported with git."));
-    }
-    Ok(())
 }

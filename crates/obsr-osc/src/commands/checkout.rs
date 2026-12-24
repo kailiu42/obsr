@@ -131,7 +131,8 @@ pub(crate) async fn run(context: &Context, options: Args) -> Result<()> {
     let client = context.client(Some(host))?;
     let terminal = context.terminal(host);
     let remote = Remote::new(&client, &host.apiurl)?.with_ui(terminal.as_ref().map(|ui| ui as _));
-    if let (Some(package), Some(revision)) = (package, revision)
+    if !matches!(target, Target::Package { .. })
+        && let (Some(package), Some(revision)) = (package, revision)
         && !checkout::check_revision(&remote, &project, package, revision, general).await?
     {
         return Err(failure(format!("Revision '{revision}' does not exist")));
