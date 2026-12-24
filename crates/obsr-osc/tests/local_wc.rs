@@ -257,6 +257,70 @@ fn git_error_names_the_invoked_alias() -> TestResult {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn update_rejects_git_in_a_native_working_copy_before_contacting_obs() -> TestResult {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir()?;
+    let api = server.uri();
+    configure(dir.path(), &api)?;
+    let project = dir.path().join("P");
+    let package = project.join("pkg");
+    let url = Url::parse(&api)?;
+    let project_wc = init_project(&project, &url, "P", &GeneralOptions::default())?;
+    let package_wc = init_package(&package, &url, "P", "pkg", &CheckoutOptions::default())?;
+    let source = package.join("base");
+    fs::write(&source, b"local Git work\n")?;
+
+    for root in [&project, &package] {
+        let git = Command::new("git")
+            .arg("init")
+            .arg("--template=")
+            .env_clear()
+            .env("HOME", dir.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+            )
+            .current_dir(root)
+            .output()?;
+        assert!(
+            git.status.success(),
+            "{}",
+            String::from_utf8_lossy(&git.stderr)
+        );
+    }
+
+    let manifest = fs::read(package_wc.store.path("_files")?)?;
+    let tracker = fs::read(project_wc.store.path("_packages")?)?;
+    for (cwd, args) in [
+        (package.as_path(), &["update"][..]),
+        (dir.path(), &["update", "P/pkg"][..]),
+        (dir.path(), &["update", "P/pkg/base"][..]),
+        (dir.path(), &["update", "P"][..]),
+    ] {
+        assert_osc(
+            dir.path(),
+            cwd,
+            args,
+            1,
+            "",
+            "Command 'osc update' is not supported with git. Use 'git pull' instead.\n",
+        )?;
+    }
+    assert!(
+        server
+            .received_requests()
+            .await
+            .expect("request log")
+            .is_empty()
+    );
+    assert_eq!(fs::read(source)?, b"local Git work\n");
+    assert_eq!(fs::read(package_wc.store.path("_files")?)?, manifest);
+    assert_eq!(fs::read(project_wc.store.path("_packages")?)?, tracker);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn status_migrates_an_empty_project_tracker_once() -> TestResult {
     let server = MockServer::start().await;
     let dir = tempfile::tempdir()?;
