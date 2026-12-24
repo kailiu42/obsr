@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "UPDATE signing_keys SET public_key = $2, expires_at = $3\n             WHERE id = $1 AND retired_at IS NULL\n             RETURNING id, project_id, fingerprint, algorithm, key_size, user_id, public_key,\n                       ssl_certificate, created_at, expires_at, retired_at",
+  "query": "UPDATE signing_keys SET public_key = $2, expires_at = $3, ssl_certificate = NULL\n             WHERE id = $1 AND retired_at IS NULL\n             RETURNING id, project_id, fingerprint, algorithm, key_size, user_id, public_key,\n                       ssl_certificate, created_at, expires_at, retired_at",
   "describe": {
     "columns": [
       {
@@ -146,5 +146,5 @@
       true
     ]
   },
-  "hash": "73f1db632be0b5b07e66266852d64f1e74fe7ac9144b93bb65a1648bc2d2ca6c"
+  "hash": "2be292b84694b2038421916db88c99427d3dc63235912afdd82088cfa2416a45"
 }

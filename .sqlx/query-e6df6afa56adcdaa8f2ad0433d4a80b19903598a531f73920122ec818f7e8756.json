@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE signing_keys SET ssl_certificate = $5\n             WHERE id = $1 AND retired_at IS NULL AND public_key = $2\n               AND expires_at IS NOT DISTINCT FROM $3\n               AND ssl_certificate IS NOT DISTINCT FROM $4",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text",
+        "Timestamptz",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e6df6afa56adcdaa8f2ad0433d4a80b19903598a531f73920122ec818f7e8756"
+}
