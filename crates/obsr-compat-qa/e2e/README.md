@@ -798,3 +798,112 @@ with a reason for omissions. If there is no complete authorized run, report
 it as unverified. Drain the test slots, restore their config, remove only the
 disposable projects, credentials and test instances, and confirm no QEMU
 process, FD, scratch disk or lease remains. Retain only reviewed evidence.
+
+## Native RPM Pod scratch acceptance (RFC-0006 §6.1)
+
+Keep production native execution disabled. Use three independent, authorized
+test groups: disposable Kind with the scratch admission and controller control
+path; a dedicated userns node; and a dedicated Kata runtime-rs/QEMU node. Follow
+the [scratch platform](../../../deploy/obsr-scratch/README.md),
+[Kata](../../../deploy/obsr-scratch/kata/README.md) and
+[Pod worker](../../../deploy/helm/obsr/docs/k3s-pod-worker.md#opt-in-to-native-rpm-on-dedicated-scratch)
+guides. Stock Kind, stock Kata and `emptyDir.sizeLimit` do not qualify a real
+volume. Do not reuse a production kubeconfig, pool, volume group, ticket or
+repository. Keep the worker, node and API identities separate. A host operator
+collects passive device and mount records; the worker identity acts on its own
+reservations; the workload has no management credential. No `kubectl exec`,
+new permissions or disabled security policy is needed.
+
+Use Linux, Rust, Bash, Python 3.11+, `kubectl` and GNU `sha256sum`. Review
+the RPM and bounded pressure probes, pin the images and both defaulted
+admission shapes, then obtain approval for the isolated test profile before
+starting live workloads. A runtime change requires a new bundle.
+
+### Before collecting: lock each group
+
+Run from the repository root:
+
+```bash
+qa=crates/obsr-compat-qa/e2e/native-pod.sh
+umask 077
+mkdir -p "$OUT"
+bash "$qa" lock "$OUT/kind" "$PLANS/kind.json"
+bash "$qa" lock "$OUT/userns" "$PLANS/userns.json"
+bash "$qa" lock "$OUT/kata" "$PLANS/kata.json"
+```
+
+Lock only the available groups. Each plan has these fields:
+
+| Field | Value |
+| --- | --- |
+| `schema`, `run_id`, `runtime` | `1`, an operator-chosen folder-safe run ID, and `kind`, `userns` or `kata`. Use the same run ID for the two real pools. |
+| `profile`, `image`, `node_uid`, `boot_id` | Approved `sha256:` profile digest, full digest-pinned preflight image reference, and exact UUIDs from Kubernetes `metadata.uid` and `status.nodeInfo.bootID`. |
+| `worker_profile`, `worker_image` | Real pools only: separate reviewed worker profile and digest-pinned image for normal build, built-in preflight and control checks. The QA pressure container differs from the worker's built-in preflight and needs its own profile. |
+| `rpm_inspector_profile`, `rpm_inspector_image` | Real pools only: separately reviewed installation inspector profile and digest-pinned image. |
+| `fixture_sha256`, `rpm_sha256` | Bare SHA-256 of the fixed source and expected RPM from the reviewed reference build. Use the same pair on both real pools. For Kind use the source-fixture digest and omit `rpm_sha256`. |
+| `versions` | Component → bare SHA-256 of its separately recorded, redacted `inventory/<component>.txt`. Required in all groups: `api`, `worker`, `policy`, `tools`. Also on real nodes: `kernel`, `csi`, `runtime`, `image`; also on Kata: `guest`, `qemu`. Record exact versions **and** build, binary, policy or image digests, not names alone. |
+| `geometry` | `{}` for Kind. For real groups use the independently calibrated table keyed by decimal bytes; each entry has integer `length`, `free_blocks`, `inodes`, `journal_blocks`. Include 1073741824 and 2147483648, plus the calibrated sizes used for input, staging and RPM cases. |
+
+Keep the original lock and its digest with the test lead before submitting
+any job. Save independently observed version records under the runtime's
+`inventory/` and compare them to the pins. Do not refresh a lock to match the
+test outcome. Keep each observation associated with the group, case,
+reservation/attempt and Job/Pod, not just a runtime name or a log line.
+Inventory `image` and `policy` must cover all three approved profiles on each
+real node. Before switching profiles, drain the previous profile and
+confirm all of its allocations are erased; have the
+operator apply the separately approved worker config, not learn it from a
+submitted Job. Keep the stack and Node/boot the same; restart a run if the
+stack or boot changed.
+
+### Collect and reconcile
+
+- **Kind:** follow the [control matrix](fixtures/native-pod/control.md).
+  With the platform test fixtures and `OBSR_SCRATCH_KIND_*` variables from
+  [`kind_admission`](../../obsr-scratch/tests/admission.rs) in a `kind-*` context,
+  `bash "$qa" kind "$OUT/kind"` saves the existing real API dry-run smoke
+  transcript. The remaining authorization, gate, teardown and commit checks
+  require the actual API, broker and controller records in the control matrix;
+  a dry-run or a rejected client command alone is not evidence of gate refusal.
+- **Real runtimes:** use
+  `bash "$qa" userns "$OUT/userns" …` and `bash "$qa" kata "$OUT/kata" …`
+  with the exact flags in the [pressure runner](fixtures/native-pod/runner.md).
+  Follow [limit evidence](fixtures/native-pod/limits.md) for real mount,
+  grant, `ENOSPC`, neighbor and reuse observations. The pressure collector
+  alone does not establish the host mapping, phase boundaries, or final refund.
+  Separately run the [control and recovery matrix](fixtures/native-pod/control.md)
+  and the [offline RPM/install comparison](fixtures/native-pod/rpm.md) on fresh
+  attempts. Do not use the full pressure volumes for the RPM case.
+- Perform disruption checks one at a time with the platform operator on
+  the disposable pool. Preserve failed attempts and drain only the test
+  pool. Reconcile stale leases, tickets, Jobs, mounts, mappings and storage
+  accounting using the platform cleanup and rollback procedures. No manual
+  ledger rewrite, forced erase or artificial refund is a passing result.
+
+### Seal and replay
+
+Keep redacted records for each attempted case under
+`WORK/cases/CASE/raw/`. Use distinct files for distinct sources or cases.
+Do not archive authentication headers, private keys, Secret bodies, job
+tickets, kubeconfigs, unfiltered controller traffic or process environments.
+Review the raw records and build the typed observation for each case using
+the linked field guides. Put no case directory in the bundle for a case that
+was not attempted; a started case with missing evidence is a failure.
+
+```bash
+# Example: raw filenames are local to WORK/cases/hard_limit/raw/.
+bash "$qa" seal "$OUT/userns" hard_limit "$NOTES/userns-limits.json" \
+  api=pods.json broker=reservations.json host=mounts.txt workload=pressure.log
+bash "$qa" verify "$OUT"
+```
+
+The sealer binds an observation and exact raw capture digests to the
+pre-run lock. Replay writes `report.txt` and separates PASS, FAIL and NOT RUN
+by runtime; an attempted failure makes the command exit nonzero. A zero exit
+with NOT RUN is **not** qualification. The verifier checks the projection
+against the contract, not its authenticity. Have the authorized reviewers
+compare it to the underlying records, especially the host/guest correlation,
+gateway settlement and file capability execution. An absent environment is
+NOT RUN, not PASS; record why it was unavailable. Publish only approved redacted
+bundles. These results do not replace security signoff, RFC-0006 6B or
+RFC-0004 S9, and do not enable a profile.
