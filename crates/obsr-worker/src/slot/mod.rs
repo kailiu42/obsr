@@ -161,16 +161,20 @@ fn start(
                 "could not persist Kubernetes assignment; draining worker"
             );
             let _ = notifications.send(Event::Drain);
-            return runner::Disposition::Finished(JobOutcome::Badhost, false);
+            return runner::Disposition::not_committed(
+                JobOutcome::Badhost,
+                "assignment_persistence",
+            );
         }
         job.run(assign.buildinfo, control, sysrq_rx, notifications)
             .await
     });
     tokio::spawn(async move {
-        match worker.await {
-            Ok(runner::Disposition::Finished(outcome, committed)) => {
+        let diagnostic = match worker.await {
+            Ok(runner::Disposition::Finished(outcome, publication)) => {
                 report.outcome = outcome.into();
-                report.committed = committed;
+                report.committed = publication.is_ok();
+                publication.err()
             }
             Ok(runner::Disposition::Unschedulable) => {
                 let _ = events.send(Event::Unschedulable(slot, report.job_id, report.attempt));
@@ -179,7 +183,11 @@ fn start(
             Err(_) => {
                 tracing::error!(slot, "worker task stopped unexpectedly; quarantining host");
                 let _ = events.send(Event::Drain);
+                Some(runner::Uncommitted::local("worker_task"))
             }
+        };
+        if let Some(diagnostic) = diagnostic {
+            diagnostic.warn(&report);
         }
         metrics::counter!("obsr_worker_builds_total", "outcome" => report.outcome().as_str_name())
             .increment(1);
@@ -212,6 +220,23 @@ pub(crate) enum Failure {
     Fenced,
     Retry,
     Outcome(JobOutcome),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RpcFailure {
+    pub failure: Failure,
+    pub lease_id: Option<u64>,
+    pub superseded: bool,
+}
+
+impl From<Failure> for RpcFailure {
+    fn from(failure: Failure) -> Self {
+        Self {
+            failure,
+            lease_id: None,
+            superseded: false,
+        }
+    }
 }
 
 impl Job {
@@ -268,9 +293,30 @@ impl Job {
     where
         F: Future<Output = Result<Response<T>, Status>>,
     {
-        self.rpc_with(self.runtime.gateway.client(), body, send, false)
-            .await?
-            .map_err(|_| Failure::Outcome(JobOutcome::Failed))
+        self.rpc_tracked(body, send)
+            .await
+            .map(|(response, _)| response)
+            .map_err(|error| error.failure)
+    }
+
+    pub(crate) async fn rpc_tracked<B, T, F>(
+        &self,
+        body: impl FnOnce(LeaseConnection) -> Result<B, Failure>,
+        send: impl FnOnce(gateway::Client, Request<B>) -> F,
+    ) -> Result<(T, u64), RpcFailure>
+    where
+        F: Future<Output = Result<Response<T>, Status>>,
+    {
+        let (response, lease_id) = self
+            .rpc_with(self.runtime.gateway.client(), body, send, false)
+            .await?;
+        response
+            .map(|response| (response, lease_id))
+            .map_err(|_| RpcFailure {
+                failure: Failure::Outcome(JobOutcome::Failed),
+                lease_id: Some(lease_id),
+                superseded: false,
+            })
     }
 
     async fn rpc_with<B, T, C, F>(
@@ -279,14 +325,14 @@ impl Job {
         body: impl FnOnce(LeaseConnection) -> Result<B, Failure>,
         send: impl FnOnce(C, Request<B>) -> F,
         require_current: bool,
-    ) -> Result<Result<T, Code>, Failure>
+    ) -> Result<(Result<T, Code>, u64), RpcFailure>
     where
         F: Future<Output = Result<Response<T>, Status>>,
     {
         if self.lease.borrow().is_none() {
             let mut cancellation = self.cancel.clone();
             tokio::select! {
-                _=cancellation.wait_for(|mode|*mode==CancelMode::Discard)=>return Err(Failure::Fenced),
+                _=cancellation.wait_for(|mode|*mode==CancelMode::Discard)=>return Err(Failure::Fenced.into()),
                 result=self.connected()=>{result?;}
             }
         }
@@ -295,41 +341,53 @@ impl Job {
             let lease = self.lease.borrow();
             let connection = lease.ok_or(Failure::Retry)?;
             if Instant::now() >= connection.deadline {
-                return Err(Failure::Fenced);
+                return Err(Failure::Fenced.into());
             }
             let request = gateway::job_request(body(connection)?, &self.cap.borrow())
                 .map_err(|_| Failure::Fenced)?;
             (connection, request)
         };
+        let sent_failure = |failure| RpcFailure {
+            failure,
+            lease_id: Some(connection.id),
+            superseded: false,
+        };
+        let superseded = || RpcFailure {
+            superseded: true,
+            ..sent_failure(Failure::Retry)
+        };
         // The longest live-log segment lasts sixty seconds.
         let response = timeout(Duration::from_secs(75), send(client, req))
             .await
-            .map_err(|_| Failure::Retry)?;
-        match response {
+            .map_err(|_| sent_failure(Failure::Retry))?;
+        let response = match response {
             // A certificate is local build input, not the acknowledgment of
             // a server-side operation; discard replies from superseded leases.
             Ok(response) if require_current => {
                 let lease = self.lease.borrow();
                 if *lease != Some(connection) {
-                    return Err(Failure::Retry);
+                    return Err(superseded());
                 }
                 if Instant::now() >= connection.deadline {
-                    return Err(Failure::Fenced);
+                    return Err(sent_failure(Failure::Fenced));
                 }
-                Ok(Ok(response.into_inner()))
+                Ok(response.into_inner())
             }
-            Ok(response) => Ok(Ok(response.into_inner())),
-            Err(_) if *self.lease.borrow() != Some(connection) => Err(Failure::Retry),
+            Ok(response) => Ok(response.into_inner()),
+            Err(_) if *self.lease.borrow() != Some(connection) => return Err(superseded()),
             Err(status) => match status.code() {
-                Code::FailedPrecondition | Code::PermissionDenied => Err(Failure::Fenced),
+                Code::FailedPrecondition | Code::PermissionDenied => {
+                    return Err(sent_failure(Failure::Fenced));
+                }
                 Code::Unavailable
                 | Code::DeadlineExceeded
                 | Code::Unknown
                 | Code::Cancelled
-                | Code::Unauthenticated => Err(Failure::Retry),
-                code => Ok(Err(code)),
+                | Code::Unauthenticated => return Err(sent_failure(Failure::Retry)),
+                code => Err(code),
             },
-        }
+        };
+        Ok((response, connection.id))
     }
 
     pub async fn refreshed(&self, previous: &CapabilityToken) -> Result<(), Failure> {

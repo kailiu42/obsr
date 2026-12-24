@@ -2,7 +2,7 @@
 
 use crate::{
     inputs,
-    slot::{Failure, Job},
+    slot::{Failure, Job, RpcFailure},
 };
 use obsr_proto::RESOURCE_PROTOCOL_REVISION;
 use obsr_proto::worker::v1::{
@@ -16,6 +16,28 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub(crate) struct Problem {
+    pub phase: &'static str,
+    pub rpc: RpcFailure,
+}
+
+impl Problem {
+    fn file(failure: Failure) -> Self {
+        // The data-plane client can refresh credentials between requests.
+        // BeginUpload's lease is not the identity of a failed file transfer.
+        Self {
+            phase: "upload_file",
+            rpc: failure.into(),
+        }
+    }
+}
+
+pub(crate) enum Commit {
+    Accepted,
+    Mismatch { lease_id: u64, count: usize },
+    Fenced { lease_id: u64 },
+}
+
 fn classify(err: DataPlaneError) -> Failure {
     match err {
         DataPlaneError::UploadExpired => Failure::Retry,
@@ -23,9 +45,9 @@ fn classify(err: DataPlaneError) -> Failure {
     }
 }
 
-async fn begin(job: &Job) -> Result<UploadTarget, Failure> {
-    let response = job
-        .rpc(
+async fn begin(job: &Job) -> Result<UploadTarget, Problem> {
+    let (response, lease_id) = job
+        .rpc_tracked(
             |_| {
                 Ok(BeginUploadRequest {
                     job_id: job.id,
@@ -34,8 +56,21 @@ async fn begin(job: &Job) -> Result<UploadTarget, Failure> {
             },
             |mut client, req| async move { client.begin_upload(req).await },
         )
-        .await?;
-    job.runtime.plane.upload_target(&response).map_err(classify)
+        .await
+        .map_err(|rpc| Problem {
+            phase: "begin_upload",
+            rpc,
+        })?;
+    job.runtime
+        .plane
+        .upload_target(&response)
+        .map_err(|error| Problem {
+            phase: "begin_upload",
+            rpc: RpcFailure {
+                lease_id: Some(lease_id),
+                ..classify(error).into()
+            },
+        })
 }
 
 async fn file(
@@ -43,17 +78,17 @@ async fn file(
     target: &mut UploadTarget,
     name: &str,
     path: &Path,
-) -> Result<ResultFile, Failure> {
+) -> Result<ResultFile, Problem> {
     if !tokio::fs::symlink_metadata(path)
         .await
         .is_ok_and(|m| m.is_file() && m.nlink() == 1)
     {
-        return Err(Failure::Outcome(JobOutcome::Failed));
+        return Err(Problem::file(Failure::Outcome(JobOutcome::Failed)));
     }
     let mut renewed = false;
     let mut expired = false;
     loop {
-        job.connected().await?;
+        job.connected().await.map_err(Problem::file)?;
         let previous = job.cap.borrow().clone();
         match job
             .runtime
@@ -71,9 +106,9 @@ async fn file(
             }
             Err(DataPlaneError::Unauthorized) if !renewed => {
                 renewed = true;
-                job.refreshed(&previous).await?;
+                job.refreshed(&previous).await.map_err(Problem::file)?;
             }
-            Err(err) => return Err(classify(err)),
+            Err(err) => return Err(Problem::file(classify(err))),
         }
     }
 }
@@ -82,7 +117,7 @@ pub(crate) async fn stage(
     job: &Job,
     outcome: JobOutcome,
     files: &BTreeMap<String, PathBuf>,
-) -> Result<Vec<ResultFile>, Failure> {
+) -> Result<Vec<ResultFile>, Problem> {
     let mut target = begin(job).await?;
     let mut manifest = vec![file(job, &mut target, "logfile", &job.root.join(".build.log")).await?];
     if outcome != JobOutcome::Badhost {
@@ -104,9 +139,9 @@ pub(crate) async fn commit(
     outcome: JobOutcome,
     files: &[ResultFile],
     telemetry: Option<&ResourceTelemetry>,
-) -> Result<CommitResultStatus, Failure> {
-    let response = job
-        .rpc(
+) -> Result<Commit, Problem> {
+    let (response, lease_id) = job
+        .rpc_tracked(
             |connection| {
                 let cancel = *job.cancel.borrow();
                 if !crate::slot::allowed(cancel, outcome) {
@@ -130,6 +165,17 @@ pub(crate) async fn commit(
             },
             |mut client, req| async move { client.commit_result(req).await },
         )
-        .await?;
-    Ok(response.status())
+        .await
+        .map_err(|rpc| Problem {
+            phase: "commit",
+            rpc,
+        })?;
+    Ok(match response.status() {
+        CommitResultStatus::Accepted | CommitResultStatus::AlreadyCommitted => Commit::Accepted,
+        CommitResultStatus::Mismatch => Commit::Mismatch {
+            lease_id,
+            count: response.mismatched.len(),
+        },
+        CommitResultStatus::Unspecified => Commit::Fenced { lease_id },
+    })
 }

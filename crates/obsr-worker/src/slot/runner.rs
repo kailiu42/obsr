@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, time::Duration};
 use obsr_model::xml::{self, BuildInfo};
 use obsr_proto::builder::v1::{BuildLane, ServerIdentity};
 use obsr_proto::worker::v1::{
-    CancelMode, CommitResultStatus, JobOutcome, ProjectCertificateGetRequest, ResolveInputsRequest,
+    CancelMode, JobFinished, JobOutcome, ProjectCertificateGetRequest, ResolveInputsRequest,
 };
 use tokio::{
     fs,
@@ -11,6 +11,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 use tonic::Code;
+use tracing::field::Value;
 
 use super::{
     Failure, Job,
@@ -31,8 +32,57 @@ const MAX_PUBLICATION_DELAY: Duration = Duration::from_secs(10);
 struct Superseded;
 
 pub(super) enum Disposition {
-    Finished(JobOutcome, bool),
+    Finished(JobOutcome, Result<(), Uncommitted>),
     Unschedulable,
+}
+
+impl Disposition {
+    pub(super) fn not_committed(outcome: JobOutcome, reason: &'static str) -> Self {
+        Self::Finished(outcome, Err(Uncommitted::local(reason)))
+    }
+}
+
+pub(super) struct Uncommitted {
+    lease_id: Option<u64>,
+    phase: &'static str,
+    reason: &'static str,
+    mismatched_count: Option<usize>,
+}
+
+impl Uncommitted {
+    pub(super) fn local(reason: &'static str) -> Self {
+        Self::new("publication", reason, None)
+    }
+
+    fn new(phase: &'static str, reason: &'static str, lease_id: Option<u64>) -> Self {
+        Self {
+            lease_id,
+            phase,
+            reason,
+            mismatched_count: None,
+        }
+    }
+
+    pub(super) fn warn(&self, report: &JobFinished) {
+        tracing::warn!(
+            job_id = report.job_id,
+            attempt = report.attempt,
+            lease_id = lease_field(&self.lease_id),
+            phase = self.phase,
+            reason = self.reason,
+            outcome = report.outcome().as_str_name(),
+            committed = false,
+            mismatched_count = self.mismatched_count,
+            "job result not committed"
+        );
+    }
+}
+
+fn lease_field(lease_id: &Option<u64>) -> &dyn Value {
+    match lease_id {
+        Some(id) => id,
+        None => &"none",
+    }
 }
 
 enum PrepareError {
@@ -80,17 +130,18 @@ impl Job {
                 }
                 () = &mut follow => execute.await,
             };
-            let (outcome, committed) = match result {
-                kube::Completion::Discard => (JobOutcome::Failed, false),
-                kube::Completion::Unschedulable => return Disposition::Unschedulable,
+            return match result {
+                kube::Completion::Discard => {
+                    Disposition::not_committed(JobOutcome::Failed, "discard")
+                }
+                kube::Completion::Unschedulable => Disposition::Unschedulable,
                 kube::Completion::Report(report) => self.publish_kube(report).await,
             };
-            return Disposition::Finished(outcome, committed);
         }
         if self.initialize().await.is_err() {
             tracing::error!(job_id = self.id, "could not create private job directory");
             let _ = events.send(super::Event::Drain);
-            return Disposition::Finished(JobOutcome::Badhost, false);
+            return Disposition::not_committed(JobOutcome::Badhost, "job_directory");
         }
         let result = self.follow_build(xml, &stop, sysrq).await;
         let report = match result {
@@ -99,18 +150,20 @@ impl Job {
                     let _ = events.send(super::Event::Drain);
                     // The tool may have left a VM running. Retain its control
                     // files for startup cleanup instead of deleting a live root.
-                    let (outcome, committed) = self.publish(result).await;
-                    return Disposition::Finished(outcome, committed);
+                    return self.publish(result).await;
                 }
                 self.publish(result).await
             }
-            Err(Superseded) => (JobOutcome::Failed, false),
+            Err(Superseded) => Disposition::Finished(
+                JobOutcome::Failed,
+                Err(Uncommitted::new("prepare", "fenced", None)),
+            ),
         };
         if executor::clear_root(&self.root).await.is_err() {
             tracing::error!(job_id = self.id, "slot cleanup failed; draining host");
             let _ = events.send(super::Event::Drain);
         }
-        Disposition::Finished(report.0, report.1)
+        report
     }
 
     async fn follow_build(
@@ -345,7 +398,9 @@ impl Job {
                     |mut client, request| async move { client.get(request).await },
                     true,
                 )
-                .await;
+                .await
+                .map(|(response, _)| response)
+                .map_err(|error| error.failure);
             match result {
                 Ok(Ok(response)) => {
                     return ProjectCertificate::parse(response.certificate_pem).map_err(|error| {
@@ -379,11 +434,11 @@ impl Job {
         Err(PrepareError::Diagnostic(outcome, anyhow::anyhow!(reason)))
     }
 
-    async fn publish(&self, result: BuildResult) -> (JobOutcome, bool) {
+    async fn publish(&self, result: BuildResult) -> Disposition {
         self.publish_result(result, &[]).await
     }
 
-    async fn publish_kube(&self, report: kube::Report) -> (JobOutcome, bool) {
+    async fn publish_kube(&self, report: kube::Report) -> Disposition {
         let outcome = JobOutcome::try_from(report.outcome).unwrap_or(JobOutcome::Badhost);
         let files = crate::pod::metadata_paths(&self.root);
         self.publish_result(
@@ -402,15 +457,21 @@ impl Job {
         &self,
         result: BuildResult,
         staged: &[obsr_proto::worker::v1::ResultFile],
-    ) -> (JobOutcome, bool) {
+    ) -> Disposition {
         let mut state = Publication::new(result.outcome);
         let mut cancel = self.cancel.clone();
         let mut manifest = Vec::new();
         let mut delay = RETRY;
+        let mut uncommitted = Uncommitted::local("discard");
         loop {
             state.step(Event::Cancel(*cancel.borrow_and_update()));
             let outcome = match state.effect {
-                Effect::Report(outcome, committed) => return (outcome, committed),
+                Effect::Report(outcome, committed) => {
+                    return Disposition::Finished(
+                        outcome,
+                        if committed { Ok(()) } else { Err(uncommitted) },
+                    );
+                }
                 Effect::Commit(outcome) | Effect::Stage(outcome) => outcome,
             };
             let action = match state.effect {
@@ -429,12 +490,19 @@ impl Job {
                     // Check cancellation at dispatch; never abort an issued commit.
                     upload::commit(self, outcome, &manifest, result.telemetry.as_ref())
                         .await
-                        .map(|status| match status {
-                            CommitResultStatus::Accepted | CommitResultStatus::AlreadyCommitted => {
-                                Event::Accepted
+                        .map(|response| match response {
+                            upload::Commit::Accepted => Event::Accepted,
+                            upload::Commit::Mismatch { lease_id, count } => {
+                                uncommitted = Uncommitted {
+                                    mismatched_count: Some(count),
+                                    ..Uncommitted::new("commit", "mismatch", Some(lease_id))
+                                };
+                                Event::Mismatch
                             }
-                            CommitResultStatus::Mismatch => Event::Mismatch,
-                            CommitResultStatus::Unspecified => Event::Fenced,
+                            upload::Commit::Fenced { lease_id } => {
+                                uncommitted = Uncommitted::new("commit", "fenced", Some(lease_id));
+                                Event::Fenced
+                            }
                         })
                 }
                 Effect::Report(..) => unreachable!(),
@@ -444,23 +512,60 @@ impl Job {
                     state.step(event);
                     delay = RETRY;
                 }
-                // W7: the lease, not an attempt count, bounds result retention.
-                // Each retry takes a fresh snapshot of both credentials.
-                Err(Failure::Retry) => {
-                    tokio::select! {
-                        _ = sleep(delay) => delay = (delay + RETRY).min(MAX_PUBLICATION_DELAY),
-                        _ = cancel.changed() => delay = RETRY,
+                Err(upload::Problem { phase, rpc }) => match rpc.failure {
+                    // W7: the lease, not an attempt count, bounds result retention.
+                    // Each retry takes a fresh snapshot of both credentials.
+                    Failure::Retry => {
+                        if rpc.superseded {
+                            tracing::debug!(
+                                job_id = self.id,
+                                attempt = self.attempt,
+                                lease_id = lease_field(&rpc.lease_id),
+                                phase,
+                                reason = "superseded_rpc",
+                                outcome = outcome.as_str_name(),
+                                "retrying job result after superseded RPC"
+                            );
+                        }
+                        tokio::select! {
+                            _ = sleep(delay) => delay = (delay + RETRY).min(MAX_PUBLICATION_DELAY),
+                            _ = cancel.changed() => delay = RETRY,
+                        }
                     }
-                }
-                Err(Failure::Outcome(failure)) => return (failure, false),
-                Err(Failure::Fenced) => {
-                    let mode = *cancel.borrow();
-                    if !super::allowed(mode, outcome) {
-                        state.step(Event::Cancel(mode));
-                    } else {
-                        state.step(Event::Fenced);
+                    Failure::Outcome(failure) => {
+                        return Disposition::Finished(
+                            failure,
+                            Err(Uncommitted::new(phase, "outcome", rpc.lease_id)),
+                        );
                     }
-                }
+                    Failure::Fenced => {
+                        let mode = *cancel.borrow();
+                        let cancelled = !super::allowed(mode, outcome);
+                        if cancelled {
+                            state.step(Event::Cancel(mode));
+                        } else {
+                            state.step(Event::Fenced);
+                        }
+                        match state.effect {
+                            Effect::Report(_, false) => {
+                                uncommitted = Uncommitted::new(phase, "fenced", rpc.lease_id);
+                            }
+                            Effect::Stage(next) if cancelled => {
+                                tracing::warn!(
+                                    job_id = self.id,
+                                    attempt = self.attempt,
+                                    lease_id = lease_field(&rpc.lease_id),
+                                    phase,
+                                    reason = "fenced",
+                                    outcome = next.as_str_name(),
+                                    action = "cancel",
+                                    "job result fencing reclassified by cancellation"
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                },
             }
         }
     }
