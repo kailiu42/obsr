@@ -269,7 +269,7 @@ administrators in `master`.
 
 | Client | Configuration |
 | --- | --- |
-| `obsr-staging-webui` | Confidential Authorization Code + PKCE S256. Callback: `https://obsr-stag.jcsmt.com/ui-api/v1/auth/callback`. Post-logout: `https://obsr-stag.jcsmt.com/`. Audiences: `obsr-api`, `obsr-staging-introspection`. |
+| `obsr-staging-webui` | Confidential Authorization Code + PKCE S256. Callback: `https://obsr-stag.jcsmt.com/ui-api/v1/auth/callback`. Post-logout: `https://obsr-stag.jcsmt.com/`. Audiences: `obsr-api`, `obsr-staging-introspection`. Optional scope: `offline_access`. |
 | `obsr-osc` | Public Device Authorization Grant only; no client secret. Audiences: `obsr-api`, `obsr-staging-introspection`. Optional scope: `offline_access`. |
 | `obsr-staging-introspection` | Confidential token introspection; no login flows. |
 | `obsr-worker-staging-primary` | Client credentials with audience `obsr-dispatcher` and service account role `obsr-worker` in `roles`. |
@@ -305,6 +305,49 @@ Invalidate the retired bootstrap password in your secret manager; keep the
 referenced Secret and both keys present for Pod restarts. Keycloak only
 uses them to bootstrap a new master realm.
 
+### WebUI session lifetimes
+
+Staging Keycloak SSO and OBSR browser sessions both have a 7-day idle
+timeout and a 30-day absolute lifetime. WebUI requests `offline_access`
+so it can refresh even when the Keycloak SSO session is gone. Both
+`admin` and `alice` have the `offline_access` realm role and can also
+request offline tokens through `obsr-osc`. This role does not change
+their OBSR permissions.
+
+Keycloak offline sessions expire after 30 days without a refresh and
+have no absolute maximum. Signing out of WebUI is not a substitute for
+revoking a Keycloak offline grant.
+
+Startup import skips an existing realm. For an existing deployment,
+have an authorized operator record the current realm session settings,
+WebUI client scopes and test-user role mappings using the Pod-local
+`kc` setup above. Update the four realm session settings in place to
+match `keycloak.yaml`, add `offline_access` as an optional scope for
+`obsr-staging-webui`, and add the `offline_access` realm role to `admin`
+and `alice` if missing. Read back the settings, client scope and both
+role mappings before deploying the updated API values. Keep the
+existing database, user IDs and group memberships; do not run the clean
+Job or recreate the realm. Sign in again to get the new session limits
+and offline token; existing browser sessions are not upgraded.
+
+Verify fresh sign-ins for both users and check their WebUI offline
+sessions in Keycloak. Keep the database and session keys, restart the
+Keycloak Pod, and wait for readiness and for the access token to expire.
+Visit protected pages concurrently and verify that both sessions refresh
+without another sign-in and keep their original identities and permissions.
+Revoke the test grants and verify that the next refresh cannot renew
+those sessions. Do not log tokens or cookies.
+
+To roll back, deploy the prior API values, restore the recorded realm
+settings and scope and role mappings, and revoke the offline grants
+issued during the rollout. List offline sessions by user and client
+before revoking the affected grants: target `obsr-staging-webui` and
+check `obsr-osc` separately, since the realm role applies to both.
+Use Keycloak's user/client consent revocation to invalidate a grant
+for that pair without signing out unrelated users or clients. Existing
+browser sessions keep their original absolute deadline; users should
+sign out and back in with the restored settings.
+
 ### Verify CLI sign-in after a clean deployment
 
 Nightly upgrades do not update an existing Keycloak realm. If the realm
@@ -324,8 +367,8 @@ oidc_issuer = https://sso.obsr-stag.jcsmt.com/realms/obsr-staging
 ```
 
 The CLI defaults to client `obsr-osc` and scopes `openid offline_access`.
-The realm import grants `offline_access` only to `alice` among the
-imported users; she remains a non-admin member of `/obsr-users`.
+The realm import grants `offline_access` to both test users; `alice`
+remains a non-admin member of `/obsr-users`.
 Run `osc --config ./oscrc login --force`, open the displayed verification
 URL in a browser, and enter the displayed code if prompted. Sign in as
 `alice` and approve the device. Wait for `osc` to report a successful login.
@@ -358,6 +401,7 @@ printf '{
       "id": "5b0f2f0e-6f0b-4c0e-9d61-0a4f5b7c1e01",
       "username": "admin", "enabled": true, "emailVerified": true,
       "firstName": "Staging", "lastName": "Admin", "email": "staging-admin@example.invalid",
+      "realmRoles": ["offline_access"],
       "groups": ["/obsr-admins"],
       "credentials": [{"type": "password", "temporary": false, "value": "%s"}]
     },
@@ -365,6 +409,7 @@ printf '{
       "id": "5b0f2f0e-6f0b-4c0e-9d61-0a4f5b7c1e02",
       "username": "alice", "enabled": true, "emailVerified": true,
       "firstName": "Staging", "lastName": "User", "email": "staging-alice@example.invalid",
+      "realmRoles": ["offline_access"],
       "groups": ["/obsr-users"],
       "credentials": [{"type": "password", "temporary": false, "value": "%s"}]
     }
@@ -374,8 +419,9 @@ printf '{
 ```
 
 `SKIP` preserves any same-name account. Before using one, confirm it is
-the intended test account and verify its groups against the list above
-(`kc get users/UUID/groups -r obsr-staging`). Use its existing UUID for
+the intended test account and verify its groups and `offline_access`
+role against the list above (`kc get users/UUID/groups -r obsr-staging`
+and `kc get users/UUID/role-mappings/realm -r obsr-staging`). Use its existing UUID for
 password rotation; do not delete and recreate it, since OBSR binds the
 account to the Keycloak user ID.
 

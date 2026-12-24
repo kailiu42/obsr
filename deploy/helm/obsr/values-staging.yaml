@@ -73,7 +73,10 @@ api:
       issuer: https://sso.obsr-stag.jcsmt.com/realms/obsr-staging
       web_client:
         client_id: obsr-staging-webui
-        scopes: [openid, profile, email]
+        scopes: [openid, profile, email, offline_access]
+        session:
+          idle_timeout: 7d
+          max_lifetime: 30d
       introspection:
         client_id: obsr-staging-introspection
   resources:
