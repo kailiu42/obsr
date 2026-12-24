@@ -1,0 +1,48 @@
+# This dedicated configuration is not an override for any stock Kata handler.
+# Never install it as a default config or supply it via workload annotations.
+[hypervisor.qemu]
+obsr_scratch = true
+path = "/opt/obsr-scratch-kata/bin/qemu-system-x86_64"
+kernel = "/opt/obsr-scratch-kata/share/kata-containers/vmlinuz.container"
+# Boot the patched agent as PID 1 so it mounts the guest's v1 devices
+# controller for raw-device denial. The host still requires cgroup v2.
+kernel_params = "init=/usr/bin/kata-agent systemd.unified_cgroup_hierarchy=0"
+image = "/opt/obsr-scratch-kata/share/kata-containers/kata-containers.img"
+machine_type = "q35"
+rootfs_type = "ext4"
+# Provisional staging guest budget. Measure with the actual Pod limits and
+# reserve the observed host overhead in the certified RuntimeClass.
+overhead_vcpus = 0.25
+overhead_memory = 256
+disable_image_nvdimm = true
+vm_rootfs_driver = "virtio-blk-pci"
+block_device_driver = "virtio-blk-pci"
+block_device_aio = "threads"
+block_device_cache_set = true
+block_device_cache_direct = true
+block_device_cache_noflush = false
+enable_annotations = []
+rootless = false
+enable_debug = false
+
+# Ordinary OCI image rootfs and non-scratch OCI mounts only. The adapter must
+# not share a scratch target through this virtio-fs instance.
+shared_fs = "virtio-fs"
+virtio_fs_daemon = "/opt/obsr-scratch-kata/bin/virtiofsd"
+virtio_fs_cache = "never"
+virtio_fs_cache_size = 0
+
+[agent.kata]
+enable_debug = false
+enable_tracing = false
+
+[runtime]
+name = "virt_container"
+hypervisor_name = "qemu"
+agent_name = "kata"
+internetworking_model = "tcfilter"
+disable_guest_seccomp = false
+disable_new_netns = false
+static_sandbox_resource_mgmt = true
+enable_debug = false
+enable_tracing = false

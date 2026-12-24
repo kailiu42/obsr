@@ -15,10 +15,11 @@ use axum::{
     routing::{get, post, put},
 };
 use obsr_scratch::{
-    admission::{self, Access, Reservation},
+    admission::{self, Access, KATA_RUNTIME, Reservation, USERNS_RUNTIME},
     csi::{self, CsiBackend, Publish, Unpublish},
     gate::{self, GateCommand, GateReply, GateRequest, MountStage},
-    ledger::{self, Allocation, Device, Evidence, Ledger, Phase, Target},
+    kata,
+    ledger::{self, Allocation, Attempt, Device, Evidence, Ledger, Phase, Target},
     protocol::{Bytes, Error, Id, RegisterJob, Release, Reserve, Role, valid_digest},
     volume::{Geometry, VolumeStore},
 };
@@ -33,8 +34,10 @@ use tokio::{
 
 use super::transport::{self, Kube, KubeConfig, Peer, Tls};
 
+#[path = "kata.rs"]
+mod kata_node;
+
 const DRIVER: &str = csi::DRIVER_NAME;
-const RUNTIME: &str = "obsr-scratch-userns";
 
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -92,6 +95,7 @@ struct Node {
     node_uid: String,
     boot: String,
     watermark: u64,
+    runtime: String,
 }
 
 struct StateStore {
@@ -159,9 +163,9 @@ impl StateStore {
             if observed.is_ok_and(|observed| observed == existing) {
                 return Ok(());
             }
-            let gate = mark_revoking(&mut db, id)?;
+            let fence = mark_revoking(&mut db, id, boot)?;
             drop(db);
-            kill_gate(gate.as_ref(), boot)?;
+            fence.kill()?;
             return Err(Error::Conflict);
         }
         let observed = observed?;
@@ -174,11 +178,16 @@ impl StateStore {
 
 pub(super) async fn run(config: Config) -> Result<()> {
     anyhow::ensure!(
-        config.enabled && config.runtime == RUNTIME,
-        "userns scratch is not enabled"
+        config.enabled && matches!(config.runtime.as_str(), USERNS_RUNTIME | KATA_RUNTIME),
+        "dedicated scratch runtime is not enabled"
     );
+    let gate_path = if config.runtime == KATA_RUNTIME {
+        kata::SOCKET
+    } else {
+        "/run/obsr-scratch/gate.sock"
+    };
     anyhow::ensure!(
-        config.gate_socket == Path::new("/run/obsr-scratch/gate.sock"),
+        config.gate_socket == Path::new(gate_path),
         "gate socket must match the pinned runtime"
     );
     let geometry = config
@@ -226,6 +235,13 @@ pub(super) async fn run(config: Config) -> Result<()> {
         &config.mkfs_config,
     )?;
     let ledger = Ledger::open(&config.state_dir)?;
+    anyhow::ensure!(
+        ledger
+            .attempts()?
+            .values()
+            .all(|a| a.phase == Phase::Erased || a.request.runtime == config.runtime),
+        "scratch runtime does not match existing reservations"
+    );
     let inventory = volume.inventory()?;
     for entry in geometry.values() {
         entry.allocated_bytes(inventory.extent_bytes)?;
@@ -252,6 +268,7 @@ pub(super) async fn run(config: Config) -> Result<()> {
         node_uid: config.node_uid,
         boot,
         watermark: config.watermark_bytes,
+        runtime: config.runtime,
     });
     let csi_config = csi::Config {
         driver_name: DRIVER.into(),
@@ -272,13 +289,21 @@ pub(super) async fn run(config: Config) -> Result<()> {
         result = transport::serve(config.tls, router) => result,
         result = csi::serve(csi_config, Backend(Arc::clone(&node)), std::future::pending()) =>
             result.map_err(|error| anyhow::anyhow!("{error}")),
-        result = serve_gate(config.gate_socket, Arc::clone(&node)) => result,
+        result = serve_runtime(config.gate_socket, Arc::clone(&node)) => result,
         result = reconcile(Arc::clone(&node), garbage) => result,
         result = erase_revoked(node, pending) => result,
     }
 }
 
 impl Node {
+    fn unpublish(&self, id: Id, role: Role, target: &Path) -> Result<(), Error> {
+        if self.runtime == KATA_RUNTIME {
+            self.volume.unpublish_kata(id, role, target)
+        } else {
+            self.volume.unpublish(id, role, target)
+        }
+    }
+
     fn lock(&self) -> Result<MutexGuard<'_, Ledger>, Error> {
         self.state.lock()
     }
@@ -314,31 +339,62 @@ impl Node {
     }
 
     fn revoke(&self, id: Id) -> Result<(), Error> {
-        let gate = {
+        let fence = {
             let mut db = self.lock()?;
-            mark_revoking(&mut db, id)?
+            mark_revoking(&mut db, id, &self.boot)?
         };
-        kill_gate(gate.as_ref(), &self.boot)
+        fence.kill()
     }
 }
 
-fn mark_revoking(db: &mut Ledger, id: Id) -> Result<Option<GateRequest>, Error> {
+#[derive(Default)]
+struct Fence {
+    gate: Option<GateRequest>,
+    vm: Option<kata::Process>,
+}
+
+impl Fence {
+    fn for_attempt(a: &Attempt, boot: &str) -> Self {
+        if a.boot_id != boot {
+            return Self::default();
+        }
+        Self {
+            gate: a.gate.clone(),
+            vm: a.kata.as_ref().map(|session| session.vm),
+        }
+    }
+
+    fn kill(&self) -> Result<(), Error> {
+        if let Some(gate) = &self.gate {
+            gate::kill(gate).map_err(|_| Error::Unavailable)?;
+        }
+        if let Some(vm) = self.vm {
+            vm.fence()?;
+        }
+        Ok(())
+    }
+
+    fn stopped(&self) -> Result<bool, Error> {
+        if let Some(gate) = &self.gate {
+            return gate::is_alive(gate)
+                .map(|live| !live)
+                .map_err(|_| Error::Unavailable);
+        }
+        self.vm
+            .map_or(Ok(true), |vm| vm.is_alive().map(|live| !live))
+    }
+}
+
+fn mark_revoking(db: &mut Ledger, id: Id, boot: &str) -> Result<Fence, Error> {
     match db.get(id)?.phase {
-        Phase::Erased => return Ok(None),
+        Phase::Erased => return Ok(Fence::default()),
         Phase::Revoking => {}
         _ => db.change(id, |record| {
             record.phase = Phase::Revoking;
             Ok(())
         })?,
     }
-    Ok(db.get(id)?.gate.clone())
-}
-
-fn kill_gate(gate: Option<&GateRequest>, boot: &str) -> Result<(), Error> {
-    if let Some(gate) = gate.filter(|gate| gate.boot_id == boot) {
-        gate::kill(gate).map_err(|_| Error::Unavailable)?;
-    }
-    Ok(())
+    Ok(Fence::for_attempt(db.get(id)?, boot))
 }
 
 impl Access for Node {
@@ -429,13 +485,13 @@ async fn reserve(
     let request = json_body(body)?;
     authorize(node.identity(&peer)?, &request)?;
     if request.node_uid != node.node_uid
-        || request.runtime != RUNTIME
+        || request.runtime != node.runtime
         || !valid_digest(&request.profile_digest)
         || request.job_name.is_empty()
         || node
             .admission
             .profiles
-            .get(RUNTIME)
+            .get(&node.runtime)
             .is_none_or(|p| p.digest != request.profile_digest)
     {
         return Err(Error::Invalid.into());
@@ -564,12 +620,12 @@ async fn revoke(
 ) -> Result<StatusCode, ApiError> {
     let identity = node.identity(&peer)?;
     let id = id.parse()?;
-    let gate = {
+    let fence = {
         let mut db = node.lock()?;
         authorize(identity, &db.get(id)?.request)?;
-        mark_revoking(&mut db, id)?
+        mark_revoking(&mut db, id, &node.boot)?
     };
-    kill_gate(gate.as_ref(), &node.boot)?;
+    fence.kill()?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -620,7 +676,13 @@ impl CsiBackend for Backend {
                 binding,
                 &node.boot,
                 |geometry, path, existing| {
-                    if existing.is_some() {
+                    if node.runtime == KATA_RUNTIME {
+                        if existing.is_some() {
+                            node.volume.verify_kata(id, role, &geometry, path)
+                        } else {
+                            node.volume.publish_kata(id, role, &geometry, path)
+                        }
+                    } else if existing.is_some() {
                         node.volume.verify_published(id, role, &geometry, path)
                     } else {
                         node.volume.publish(id, role, &geometry, path)
@@ -658,24 +720,30 @@ impl CsiBackend for Backend {
             // Succeeded. Preserve historical evidence for result verification in that case.
             // A stopped process cannot use its already consumed start grant again.
             let attempt = db.get(id)?;
-            let completed_gate =
-                if attempt.consumed && attempt.eligible(ledger::now()?, &node.boot).is_ok() {
-                    attempt.gate.clone()
-                } else {
-                    None
-                };
+            let completed_gate = (attempt.consumed
+                && attempt.eligible(ledger::now()?, &node.boot).is_ok())
+            .then(|| Fence::for_attempt(attempt, &node.boot));
             drop(db);
             let finished = completed_gate
                 .as_ref()
-                .is_some_and(|g| matches!(gate::is_alive(g), Ok(false)));
+                .is_some_and(|fence| matches!(fence.stopped(), Ok(true)));
             if !finished {
                 node.revoke(id)?;
             }
             let _io = node.state.volume_io()?;
-            if node.lock()?.get(id)?.phase == Phase::Erased {
-                return Ok(());
+            {
+                let db = node.lock()?;
+                let attempt = db.get(id)?;
+                if attempt.phase == Phase::Erased {
+                    return Ok(());
+                }
+                if node.runtime == KATA_RUNTIME
+                    && !Fence::for_attempt(attempt, &node.boot).stopped()?
+                {
+                    return Err(Error::Conflict);
+                }
             }
-            node.volume.unpublish(id, role, &request.target_path)
+            node.unpublish(id, role, &request.target_path)
         })
         .await
         .map_err(|_| Error::Unavailable)?
@@ -693,7 +761,7 @@ fn device(source: obsr_scratch::volume::VolumeDevice) -> Device {
     }
 }
 
-async fn serve_gate(socket: PathBuf, node: Arc<Node>) -> Result<()> {
+async fn serve_runtime(socket: PathBuf, node: Arc<Node>) -> Result<()> {
     let parent = socket
         .parent()
         .context("gate socket parent")?
@@ -715,7 +783,8 @@ async fn serve_gate(socket: PathBuf, node: Arc<Node>) -> Result<()> {
     let slots = Arc::new(Semaphore::new(128));
     loop {
         let (io, _) = listener.accept().await?;
-        if io.peer_cred()?.uid() != 0 {
+        let peer = io.peer_cred()?;
+        if peer.uid() != 0 {
             continue;
         }
         let Ok(slot) = Arc::clone(&slots).try_acquire_owned() else {
@@ -733,6 +802,17 @@ async fn serve_gate(socket: PathBuf, node: Arc<Node>) -> Result<()> {
             )
             .await;
             if !matches!(read, Ok(Ok(_))) || request.last() != Some(&b'\n') {
+                return;
+            }
+            if node.runtime == KATA_RUNTIME {
+                if let Some(pid) = peer.pid().and_then(|p| u32::try_from(p).ok()) {
+                    let reply = kata_node::handle(&node, pid, &request).await;
+                    if let Ok(mut body) = serde_json::to_vec(&reply) {
+                        body.push(b'\n');
+                        let _ =
+                            time::timeout(Duration::from_secs(1), writer.write_all(&body)).await;
+                    }
+                }
                 return;
             }
             let Ok(command) = serde_json::from_slice::<GateCommand>(&request) else {
@@ -842,6 +922,7 @@ async fn run_gate(node: &Arc<Node>, request: GateRequest) -> Result<(), Error> {
                     minor: Bytes(u64::from(mount.minor)),
                     read_only: mount.readonly,
                     expiry: a.request.expiry,
+                    kata: None,
                 })
             })
             .collect::<Result<Vec<_>, Error>>()?;
@@ -958,16 +1039,24 @@ async fn reconcile(node: Arc<Node>, garbage: mpsc::Sender<Vec<Id>>) -> Result<()
                 None => PodState::Missing,
             };
             let result = tokio::task::spawn_blocking(move || -> Result<bool, Error> {
-                let gate = {
+                let (gate, watch_kata) = {
                     let db = node.lock()?;
                     let a = db.get(id)?;
                     if a.pod != pod || a.phase == Phase::Erased {
                         return Ok(false);
                     }
-                    a.gate
+                    let gate = a
+                        .gate
                         .as_ref()
                         .filter(|_| a.consumed && a.phase == Phase::ReleasedForRun)
-                        .cloned()
+                        .cloned();
+                    (
+                        gate,
+                        a.kata.is_some()
+                            && a.revision.is_some()
+                            && a.boot_id == node.boot
+                            && matches!(a.phase, Phase::Published | Phase::ReleasedForRun),
+                    )
                 };
                 let mapping_lost =
                     gate.as_ref()
@@ -978,23 +1067,34 @@ async fn reconcile(node: Arc<Node>, garbage: mpsc::Sender<Vec<Id>>) -> Result<()
                             }
                             Ok(false) => false,
                             Err(_) => true,
-                        });
+                        })
+                        || (watch_kata && kata_node::mapping_lost(&node, id)?);
                 let revoked = {
                     let mut db = node.lock()?;
                     let a = db.get(id)?;
                     if a.pod != pod || a.phase == Phase::Erased {
                         return Ok(false);
                     }
-                    let invalid = a.eligible(ledger::now()?, &node.boot).is_err()
+                    let now = ledger::now()?;
+                    let start_expired = !a.consumed
+                        && a.kata.as_ref().is_some_and(|session| {
+                            session
+                                .start_deadline
+                                .is_some_and(|deadline| deadline <= now)
+                        });
+                    let invalid = a.eligible(now, &node.boot).is_err()
                         || matches!(observed, PodState::Failed)
                         || (matches!(observed, PodState::Missing) && a.pod.is_some())
-                        || mapping_lost;
-                    invalid.then(|| mark_revoking(&mut db, id)).transpose()?
+                        || mapping_lost
+                        || start_expired;
+                    invalid
+                        .then(|| mark_revoking(&mut db, id, &node.boot))
+                        .transpose()?
                 };
                 let Some(gate) = revoked else {
                     return Ok(false);
                 };
-                kill_gate(gate.as_ref(), &node.boot)?;
+                gate.kill()?;
                 Ok(matches!(
                     observed,
                     PodState::Missing | PodState::Succeeded | PodState::Failed
@@ -1031,22 +1131,19 @@ async fn erase_revoked(node: Arc<Node>, mut pending: mpsc::Receiver<Vec<Id>>) ->
 
 fn erase_one(node: &Node, id: Id) -> Result<(), Error> {
     let _io = node.state.volume_io()?;
-    let (targets, gate) = {
+    let (targets, fence) = {
         let db = node.lock()?;
         let a = db.get(id)?;
         if a.phase != Phase::Revoking {
             return Ok(());
         }
-        (a.targets.clone(), a.gate.clone())
+        (a.targets.clone(), Fence::for_attempt(a, &node.boot))
     };
-    if gate
-        .as_ref()
-        .is_some_and(|g| g.boot_id == node.boot && !matches!(gate::is_alive(g), Ok(false)))
-    {
+    if !fence.stopped()? {
         return Err(Error::Conflict);
     }
     for (role, target) in targets {
-        node.volume.unpublish(id, role, &target.path)?;
+        node.unpublish(id, role, &target.path)?;
         node.volume.erase(id, role)?;
     }
     node.lock()?.change(id, |a| {
@@ -1194,7 +1291,7 @@ mod tests {
                     if db.get(publishing)?.targets.get(&Role::D) != Some(target) {
                         return Err(Error::Conflict);
                     }
-                    mark_revoking(&mut db, publishing)?;
+                    mark_revoking(&mut db, publishing, "boot")?;
                     db.change(ready, |a| a.release(&release, now()?, "boot"))?;
                     db.change(ready, |a| {
                         a.consume(release.evidence_revision, now()?, "boot")

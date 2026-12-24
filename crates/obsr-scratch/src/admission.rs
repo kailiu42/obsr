@@ -10,9 +10,13 @@ use crate::{
     protocol::{Error, Id, Reserve, Role, valid_digest},
 };
 
+/// RuntimeClass for scratch workloads isolated by Linux user namespaces.
+pub const USERNS_RUNTIME: &str = "obsr-scratch-userns";
+/// RuntimeClass for scratch workloads isolated by Kata.
+pub const KATA_RUNTIME: &str = "obsr-scratch-kata";
+
 const OWNER: &str = "/metadata/labels/obsr.build~1owner";
 const APP_LABEL: &str = "app.kubernetes.io/name";
-const USERNS_RUNTIME: &str = "obsr-scratch-userns";
 const TRACKING_FINALIZER: &str = "batch.kubernetes.io/job-tracking";
 const REVIEW_VERSION: &str = "admission.k8s.io/v1";
 const BUILD_CAPABILITIES: &[&str] = &[
@@ -678,11 +682,13 @@ const fn role_index(role: Role) -> usize {
 }
 
 fn check_isolation_and_mounts(spec: &Value, runtime: &str, names: &[&str; 3]) -> Result<(), Error> {
-    let userns = spec["hostUsers"] == false;
+    let userns = match runtime {
+        USERNS_RUNTIME if spec["hostUsers"] == false => true,
+        KATA_RUNTIME if spec["hostUsers"].is_null() || spec["hostUsers"] == true => false,
+        _ => return Err(Error::Forbidden),
+    };
     let security = &spec["securityContext"];
     if spec["runtimeClassName"] != runtime
-        || (runtime == USERNS_RUNTIME && !userns)
-        || (!userns && !spec["hostUsers"].is_null() && spec["hostUsers"] != true)
         || spec["os"]["name"] != "linux"
         || ["hostNetwork", "hostIPC", "hostPID", "shareProcessNamespace"]
             .iter()
@@ -728,7 +734,7 @@ fn check_isolation_and_mounts(spec: &Value, runtime: &str, names: &[&str; 3]) ->
             true,
             &[
                 (d, Role::D.destination(), false),
-                (i, Role::I.destination(), false),
+                (i, Role::I.destination(), runtime == KATA_RUNTIME),
                 (a, Role::A.destination(), false),
             ],
         );

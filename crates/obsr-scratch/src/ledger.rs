@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     gate::GateRequest,
+    kata,
     protocol::{Bytes, Error, Id, Release, Reserve, Role},
     volume::{BLOCK, Geometry},
 };
@@ -99,6 +100,9 @@ pub struct Evidence {
     pub read_only: bool,
     /// Valid until this Unix second at most.
     pub expiry: Bytes,
+    /// QEMU and guest disk identity; absent from userns evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kata: Option<kata::Evidence>,
 }
 
 /// Durable evidence that a role has been materialized and measured on the host.
@@ -212,6 +216,9 @@ pub struct Attempt {
     pub consumed: bool,
     /// Actual runtime process and mounts observed before a permit was issued.
     pub gate: Option<GateRequest>,
+    /// The dedicated VM and its attachment intents, before any disk is exposed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kata: Option<kata::Session>,
 }
 
 impl Attempt {
@@ -254,6 +261,9 @@ impl Attempt {
     pub fn release(&mut self, release: &Release, now: u64, boot: &str) -> Result<(), Error> {
         self.eligible(now, boot)?;
         check_release(self, release)?;
+        if !self.consumed {
+            self.check_start_deadline(now)?;
+        }
         match self.phase {
             Phase::Published => {
                 self.phase = Phase::ReleasedForRun;
@@ -273,7 +283,19 @@ impl Attempt {
         if self.phase != Phase::ReleasedForRun || self.revision != Some(revision) || self.consumed {
             return Err(Error::Conflict);
         }
+        self.check_start_deadline(now)?;
         self.consumed = true;
+        Ok(())
+    }
+
+    fn check_start_deadline(&self, now: u64) -> Result<(), Error> {
+        if self.kata.as_ref().is_some_and(|session| {
+            session
+                .start_deadline
+                .is_none_or(|deadline| deadline <= now)
+        }) {
+            return Err(Error::Expired);
+        }
         Ok(())
     }
 }
@@ -474,6 +496,7 @@ impl Ledger {
                 revision: None,
                 consumed: false,
                 gate: None,
+                kata: None,
             },
         );
         self.persist(id)?;

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! Own thick scratch LVs, their bounded devices, and their kubelet mounts.
+//! Own thick scratch LVs, their bounded devices, and their kubelet publications.
 
 use std::ffi::OsStr;
 use std::fs::{self, File};
@@ -28,6 +28,8 @@ const GEOMETRY_TAG: &str = "obsr_geo_";
 const FS_TAG: &str = "obsr_fs_";
 const TARGET_TAG: &str = "obsr_target_";
 const UNPUBLISHED_TAG: &str = "obsr_unpublished";
+const KATA_TAG: &str = "obsr_kata";
+const KATA_FORMAT_STARTED_TAG: &str = "obsr_kata_format_started";
 const DIR: OFlags = OFlags::DIRECTORY
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC)
@@ -100,6 +102,20 @@ pub struct VolumeDevice {
     pub advertised_blocks: u64,
     /// Verified empty filesystem baseline in 4 KiB blocks.
     pub free_blocks: u64,
+}
+
+impl VolumeDevice {
+    /// Return the canonical block node for this verified bounded mapping.
+    ///
+    /// Use fresh Kata evidence and keep the claim live while using this path:
+    /// removal of the mapping permits the kernel to reuse its device number.
+    pub fn kata_device_path(&self) -> PathBuf {
+        Dev {
+            major: self.major,
+            minor: self.minor,
+        }
+        .path()
+    }
 }
 
 /// One locked view of the dedicated VG and its thick logical volumes.
@@ -233,7 +249,8 @@ impl VolumeStore {
         geometry: &Geometry,
         target: &Path,
     ) -> Result<VolumeDevice, Error> {
-        self.lock()?.publish(id, role, geometry, target)
+        self.lock()?
+            .publish(id, role, geometry, target, PublicationMode::Userns)
     }
 
     /// Verify current publication without formatting, mounting, or changing LVM metadata.
@@ -244,14 +261,8 @@ impl VolumeStore {
         geometry: &Geometry,
         target: &Path,
     ) -> Result<VolumeDevice, Error> {
-        let transaction = self.lock()?;
-        transaction.target_parts(target)?;
-        let extent = transaction.vg()?.extent()?;
-        let length = geometry.allocated_bytes(extent)?;
-        let name = volume_name(id, role);
-        let lv = transaction.lv(&name, extent)?.ok_or(Error::Conflict)?;
-        lv.check_geometry(geometry, length)?;
-        transaction.published(&name, &lv, geometry, target)
+        self.lock()?
+            .verify(id, role, geometry, target, PublicationMode::Userns)
     }
 
     /// Unmount only the recorded target and detach the verified bounded device.
@@ -259,6 +270,47 @@ impl VolumeStore {
     /// No lazy unmount, deferred removal, or force removal is permitted.
     pub fn unpublish(&self, id: Id, role: Role, target: &Path) -> Result<(), Error> {
         self.lock()?.unpublish(id, role, target)
+    }
+
+    /// Publish a root-only reference to a measured Kata disk, not a host mount.
+    ///
+    /// An interrupted format or publication cannot be resumed by mounting the
+    /// device again. If the reference was not committed, revoke and erase the LV.
+    ///
+    /// # Errors
+    /// Reject a foreign target, mismatched mapping, or incomplete publication.
+    pub fn publish_kata(
+        &self,
+        id: Id,
+        role: Role,
+        geometry: &Geometry,
+        target: &Path,
+    ) -> Result<VolumeDevice, Error> {
+        self.lock()?
+            .publish(id, role, geometry, target, PublicationMode::Kata)
+    }
+
+    /// Verify a Kata publication and its bounded disk without mounting either.
+    ///
+    /// # Errors
+    /// Reject a missing reference, incorrect disk identity, or host mount.
+    pub fn verify_kata(
+        &self,
+        id: Id,
+        role: Role,
+        geometry: &Geometry,
+        target: &Path,
+    ) -> Result<VolumeDevice, Error> {
+        self.lock()?
+            .verify(id, role, geometry, target, PublicationMode::Kata)
+    }
+
+    /// Revoke a Kata reference and detach its disk after the sandbox is fenced.
+    ///
+    /// # Errors
+    /// Reject any open backend, holder, host mount, or conflicting target.
+    pub fn unpublish_kata(&self, id: Id, role: Role, target: &Path) -> Result<(), Error> {
+        self.lock()?.unpublish_kata(id, role, target)
     }
 
     /// Wipe an unexposed or verified-unpublished LV in full before removing it.
@@ -295,6 +347,12 @@ struct Transaction<'a> {
     lock: OwnedFd,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum PublicationMode {
+    Userns,
+    Kata,
+}
+
 impl Transaction<'_> {
     fn publish(
         &self,
@@ -302,6 +360,7 @@ impl Transaction<'_> {
         role: Role,
         geometry: &Geometry,
         target: &Path,
+        mode: PublicationMode,
     ) -> Result<VolumeDevice, Error> {
         self.target_parts(target)?;
         let vg = self.vg()?;
@@ -314,91 +373,162 @@ impl Transaction<'_> {
         let lv = match self.lv(&name, extent)? {
             Some(lv) => lv,
             None => {
-                self.empty_target(target)?;
+                if mode == PublicationMode::Kata {
+                    let leaf = self.empty_target(target)?;
+                    verify_private_dir(&leaf)?;
+                } else {
+                    self.empty_target(target)?;
+                }
                 if self.dm(&name)?.is_some() {
                     return Err(Error::Conflict);
                 }
                 if vg.bytes_free()? < length {
                     return Err(Error::Capacity);
                 }
-                self.lvm([
-                    "lvcreate",
-                    "--yes",
-                    "--type",
-                    "linear",
-                    "--activate",
-                    "n",
-                    "--zero",
-                    "n",
-                    "--wipesignatures",
-                    "n",
-                    "--extents",
-                    &(length / extent).to_string(),
-                    "--name",
-                    &name,
-                    "--addtag",
-                    &name,
-                    "--addtag",
-                    &tag,
-                    &self.store.vg_name,
-                ])?;
+                let extents = (length / extent).to_string();
+                let kata_tag = (mode == PublicationMode::Kata)
+                    .then_some(["--addtag", KATA_TAG])
+                    .into_iter()
+                    .flatten();
+                self.lvm(
+                    [
+                        "lvcreate",
+                        "--yes",
+                        "--type",
+                        "linear",
+                        "--activate",
+                        "n",
+                        "--zero",
+                        "n",
+                        "--wipesignatures",
+                        "n",
+                        "--extents",
+                        &extents,
+                        "--name",
+                        &name,
+                        "--addtag",
+                        &name,
+                        "--addtag",
+                        &tag,
+                    ]
+                    .into_iter()
+                    .chain(kata_tag)
+                    .chain([self.store.vg_name.as_str()]),
+                )?;
                 self.lv(&name, extent)?.ok_or(Error::Unavailable)?
             }
         };
+        lv.check_mode(mode)?;
         lv.check_geometry(geometry, length)?;
         if lv.publication()?.is_some() {
-            return self.published(&name, &lv, geometry, target);
+            let evidence = self.published(&name, &lv, geometry, target, mode)?;
+            if mode == PublicationMode::Kata {
+                let (parent, leaf) = self.target(target)?.ok_or(Error::Conflict)?;
+                sync_dir(&leaf)?;
+                sync_dir(&parent)?;
+            }
+            return Ok(evidence);
         }
 
+        if lv.has(KATA_FORMAT_STARTED_TAG) {
+            return Err(Error::Conflict);
+        }
         let leaf = self.empty_target(target)?;
+        if mode == PublicationMode::Kata {
+            verify_private_dir(&leaf)?;
+        }
         let (lv, backing) = self.activate(&name, lv, extent)?;
         self.remove_mapping(&name, &lv, backing)?;
         self.zero(backing, length)?;
         self.create_mapping(&name, &lv, backing)?;
-        let mapped = self
+        let map = self
             .mapping(&name, &lv, backing)?
-            .ok_or(Error::Unavailable)?
-            .device;
-        self.check_length(mapped, geometry.length)?;
+            .ok_or(Error::Unavailable)?;
+        let mapped = map.device;
+        if mode == PublicationMode::Kata {
+            self.check_kata_devices(&lv, backing, &map)?;
+            if map.opens != 0 {
+                return Err(Error::Conflict);
+            }
+            // A crashed formatter or measurement is ambiguous. Do not try it twice.
+            self.change(&lv, &["--addtag", KATA_FORMAT_STARTED_TAG])?;
+        } else {
+            self.check_length(mapped, geometry.length)?;
+        }
         let uuid = Uuid::new_v4().to_string();
         self.format(mapped, geometry, &uuid)?;
         self.check_superblock(mapped, geometry, &uuid)?;
         let mount = detached_mount(mapped)?;
         verify_statfs(&mount, mapped, geometry, true)?;
+        let userns_mount = match mode {
+            PublicationMode::Userns => Some(mount),
+            PublicationMode::Kata => {
+                drop(mount);
+                let current = self.mapping(&name, &lv, backing)?.ok_or(Error::Conflict)?;
+                if current.device != mapped || current.opens != 0 {
+                    return Err(Error::Conflict);
+                }
+                None
+            }
+        };
         self.recheck_empty_target(target, &leaf)?;
 
-        // Commit the exposure boundary before making the filesystem reachable.
-        // A crash after this change but before attachment is recoverable only
-        // by revoking the reservation and erasing the already-owned LV.
+        // A missing target after this commit is not permission to mount again.
         let fs_tag = format!("{FS_TAG}{uuid}");
         self.change(&lv, &["--addtag", &fs_tag, "--addtag", &target_tag])?;
         let current = self.lv(&name, extent)?.ok_or(Error::Unavailable)?;
         if current.lv_uuid != lv.lv_uuid
+            || current.device()? != backing
             || current.publication()? != Some((target_digest.as_str(), uuid.as_str()))
         {
             return Err(Error::Conflict);
         }
+        current.check_mode(mode)?;
         self.recheck_empty_target(target, &leaf)?;
-        move_mount(
-            &mount,
-            "",
-            &leaf,
-            "",
-            MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH | MoveMountFlags::MOVE_MOUNT_T_EMPTY_PATH,
-        )
-        .map_err(unavailable)?;
-        make_private(&mount)?;
-        self.published(&name, &current, geometry, target)
+        if let Some(mount) = userns_mount {
+            move_mount(
+                &mount,
+                "",
+                &leaf,
+                "",
+                MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH | MoveMountFlags::MOVE_MOUNT_T_EMPTY_PATH,
+            )
+            .map_err(unavailable)?;
+            make_private(&mount)?;
+        } else {
+            let marker = kata_marker(&current, &target_digest, &uuid);
+            self.create_kata_reference(target, &leaf, &marker)?;
+        }
+        self.published(&name, &current, geometry, target, mode)
+    }
+
+    fn verify(
+        &self,
+        id: Id,
+        role: Role,
+        geometry: &Geometry,
+        target: &Path,
+        mode: PublicationMode,
+    ) -> Result<VolumeDevice, Error> {
+        self.target_parts(target)?;
+        let extent = self.vg()?.extent()?;
+        let length = geometry.allocated_bytes(extent)?;
+        let name = volume_name(id, role);
+        let lv = self.lv(&name, extent)?.ok_or(Error::Conflict)?;
+        lv.check_mode(mode)?;
+        lv.check_geometry(geometry, length)?;
+        self.published(&name, &lv, geometry, target, mode)
     }
 
     fn unpublish(&self, id: Id, role: Role, target: &Path) -> Result<(), Error> {
         self.target_parts(target)?;
         let extent = self.vg()?.extent()?;
-        self.target(target)?;
         let name = volume_name(id, role);
         let Some(lv) = self.lv(&name, extent)? else {
             return self.absent(&name, target);
         };
+        lv.check_mode(PublicationMode::Userns)?;
+        self.target(target)?;
         let Some((expected_target, _)) = lv.publication()? else {
             if mount_info(target)?.is_some() {
                 return Err(Error::Conflict);
@@ -440,6 +570,68 @@ impl Transaction<'_> {
         Ok(())
     }
 
+    fn unpublish_kata(&self, id: Id, role: Role, target: &Path) -> Result<(), Error> {
+        self.target_parts(target)?;
+        let extent = self.vg()?.extent()?;
+        let name = volume_name(id, role);
+        let Some(lv) = self.lv(&name, extent)? else {
+            return self.absent(&name, target);
+        };
+        lv.check_mode(PublicationMode::Kata)?;
+        let marker = match lv.publication()? {
+            Some((digest, uuid)) if digest == target_digest(target) => {
+                Some(kata_marker(&lv, digest, uuid))
+            }
+            Some(_) => return Err(Error::Conflict),
+            None => None,
+        };
+        let dirs = self.target(target)?;
+        let present = if let Some((parent, leaf)) = &dirs {
+            Self::kata_reference(target, parent, leaf, marker.as_deref())?
+        } else {
+            if mount_info(target)?.is_some() {
+                return Err(Error::Conflict);
+            }
+            false
+        };
+        if present && lv.has(UNPUBLISHED_TAG) {
+            return Err(Error::Conflict);
+        }
+
+        if let Some(map) = self.dm(&name)? {
+            let backing = lv.device()?;
+            if map.opens != 0 {
+                return Err(Error::Conflict);
+            }
+            if marker.is_some() {
+                self.check_mapping(&name, &lv, backing, &map)?;
+                self.check_kata_devices(&lv, backing, &map)?;
+            }
+            // This is a non-deferred kernel removal, not just an open-count
+            // check. An intervening block-device opener must make it fail.
+            self.remove_mapping(&name, &lv, backing)?;
+        }
+        if lv.lv_attr.as_bytes()[4] == b'a' {
+            self.check_kata_idle_backing(&lv, lv.device()?)?;
+        }
+        if let Some((parent, leaf)) = dirs {
+            if present {
+                let marker = marker.as_deref().ok_or(Error::Conflict)?;
+                rfs::unlinkat(&leaf, marker, AtFlags::empty()).map_err(path_error)?;
+                sync_dir(&leaf)?;
+            }
+            rfs::unlinkat(&parent, "mount", AtFlags::REMOVEDIR).map_err(path_error)?;
+            sync_dir(&parent)?;
+        } else if let Some(parent) = self.target_parent(target)? {
+            // A previous unpublish may have unlinked the leaf before syncing it.
+            sync_dir(&parent)?;
+        }
+        if marker.is_some() && !lv.has(UNPUBLISHED_TAG) {
+            self.change(&lv, &["--addtag", UNPUBLISHED_TAG])?;
+        }
+        Ok(())
+    }
+
     fn erase(&self, id: Id, role: Role) -> Result<(), Error> {
         let extent = self.vg()?.extent()?;
         let name = volume_name(id, role);
@@ -455,6 +647,9 @@ impl Transaction<'_> {
         }
         let (lv, backing) = self.activate(&name, lv, extent)?;
         self.remove_mapping(&name, &lv, backing)?;
+        if lv.has(KATA_TAG) {
+            self.check_kata_idle_backing(&lv, backing)?;
+        }
         self.zero(backing, decimal(&lv.lv_size)?)?;
         self.change(&lv, &["--activate", "n"])?;
         self.lvm(["lvremove", "--yes", "--select", &self.selector(&lv)])?;
@@ -518,6 +713,8 @@ impl Transaction<'_> {
                 || row.lv_tags.split(',').any(|tag| {
                     tag != row.lv_name
                         && tag != UNPUBLISHED_TAG
+                        && tag != KATA_TAG
+                        && tag != KATA_FORMAT_STARTED_TAG
                         && ![GEOMETRY_TAG, FS_TAG, TARGET_TAG]
                             .into_iter()
                             .any(|prefix| tag.starts_with(prefix))
@@ -578,7 +775,7 @@ impl Transaction<'_> {
         Ok((lv, device))
     }
 
-    fn check_backing(&self, device: Dev, lv: &Lv) -> Result<(), Error> {
+    fn check_backing(&self, device: Dev, lv: &Lv) -> Result<Dm, Error> {
         let expected = format!(
             "LVM-{}{}",
             self.store.vg_uuid.replace('-', ""),
@@ -592,7 +789,23 @@ impl Transaction<'_> {
         if map.uuid != expected || map.attr != "L--w" {
             return Err(Error::Conflict);
         }
-        Ok(())
+        Ok(map)
+    }
+
+    fn check_kata_devices(&self, lv: &Lv, backing: Dev, map: &Dm) -> Result<(), Error> {
+        self.check_length(backing, decimal(&lv.lv_size)?)?;
+        self.check_length(map.device, lv.geometry()?.length)?;
+        backing.check_holders(Some(map.device))?;
+        map.device.check_holders(None)?;
+        check_not_mounted(&[backing, map.device])
+    }
+
+    fn check_kata_idle_backing(&self, lv: &Lv, backing: Dev) -> Result<(), Error> {
+        if self.check_backing(backing, lv)?.opens != 0 {
+            return Err(Error::Conflict);
+        }
+        backing.check_holders(None)?;
+        check_not_mounted(&[backing])
     }
 
     fn dm(&self, name: &str) -> Result<Option<Dm>, Error> {
@@ -603,12 +816,16 @@ impl Transaction<'_> {
         let Some(map) = self.dm(name)? else {
             return Ok(None);
         };
+        self.check_mapping(name, lv, backing, &map)?;
+        Ok(Some(map))
+    }
+
+    fn check_mapping(&self, name: &str, lv: &Lv, backing: Dev, map: &Dm) -> Result<(), Error> {
         self.check_backing(backing, lv)?;
         if map.uuid != mapping_uuid(lv) || map.attr != "L--w" || map.device == backing {
             return Err(Error::Conflict);
         }
-        self.check_table(name, backing, lv.geometry()?.length, false)?;
-        Ok(Some(map))
+        self.check_table(name, backing, lv.geometry()?.length, false)
     }
 
     fn create_mapping(&self, name: &str, lv: &Lv, backing: Dev) -> Result<(), Error> {
@@ -799,30 +1016,99 @@ impl Transaction<'_> {
         self.remove_target(target)
     }
 
+    fn create_kata_reference(
+        &self,
+        target: &Path,
+        leaf: &OwnedFd,
+        marker: &str,
+    ) -> Result<(), Error> {
+        let parent = self.target_parent(target)?.ok_or(Error::Conflict)?;
+        verify_private_dir(leaf)?;
+        // The zero-length marker is installed atomically; it never contains a
+        // host path or a bearer credential and cannot be partially written.
+        let file = rfs::openat(
+            leaf,
+            marker,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR,
+        )
+        .map_err(path_error)?;
+        rfs::fsync(&file).map_err(unavailable)?;
+        sync_dir(leaf)?;
+        sync_dir(&parent)
+    }
+
+    fn kata_reference(
+        target: &Path,
+        parent: &OwnedFd,
+        leaf: &OwnedFd,
+        marker: Option<&str>,
+    ) -> Result<bool, Error> {
+        let stat = verify_private_dir(leaf)?;
+        if fs::read_link(fd_path(leaf)).map_err(unavailable)? != target
+            || stat.st_dev != rfs::fstat(parent).map_err(unavailable)?.st_dev
+            || mount_info(target)?.is_some()
+        {
+            return Err(Error::Conflict);
+        }
+        let mut entries = fs::read_dir(fd_path(leaf)).map_err(unavailable)?;
+        let Some(entry) = entries.next() else {
+            return Ok(false);
+        };
+        let marker = marker.ok_or(Error::Conflict)?;
+        if entry.map_err(unavailable)?.file_name() != marker || entries.next().is_some() {
+            return Err(Error::Conflict);
+        }
+        let proof = rfs::statat(leaf, marker, AtFlags::SYMLINK_NOFOLLOW).map_err(path_error)?;
+        if rfs::FileType::from_raw_mode(proof.st_mode) != rfs::FileType::RegularFile
+            || proof.st_uid != 0
+            || proof.st_mode & 0o7777 != 0o400
+            || proof.st_nlink != 1
+            || proof.st_size != 0
+            || proof.st_dev != stat.st_dev
+            || mount_info(&target.join(marker))?.is_some()
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(true)
+    }
+
     fn published(
         &self,
         name: &str,
         lv: &Lv,
         geometry: &Geometry,
         target: &Path,
+        mode: PublicationMode,
     ) -> Result<VolumeDevice, Error> {
         let (expected_target, uuid) = lv.publication()?.ok_or(Error::Conflict)?;
         if lv.has(UNPUBLISHED_TAG) || expected_target != target_digest(target) {
             return Err(Error::Conflict);
         }
-        let mapped = self
-            .mapping(name, lv, lv.device()?)?
-            .ok_or(Error::Conflict)?
-            .device;
-        let (_, leaf) = self.target(target)?.ok_or(Error::Conflict)?;
-        let mounted = mount_info(target)?.ok_or(Error::Conflict)?;
-        verify_mount(&mounted, &leaf, mapped)?;
-        if !mounted.private || !mounted.nodev_rw {
-            return Err(Error::Conflict);
+        let backing = lv.device()?;
+        let map = self.mapping(name, lv, backing)?.ok_or(Error::Conflict)?;
+        let mapped = map.device;
+        let (parent, leaf) = self.target(target)?.ok_or(Error::Conflict)?;
+        match mode {
+            PublicationMode::Userns => {
+                let mounted = mount_info(target)?.ok_or(Error::Conflict)?;
+                verify_mount(&mounted, &leaf, mapped)?;
+                if !mounted.private || !mounted.nodev_rw {
+                    return Err(Error::Conflict);
+                }
+                self.check_length(mapped, geometry.length)?;
+                self.check_superblock(mapped, geometry, uuid)?;
+                verify_statfs(&leaf, mapped, geometry, false)?;
+            }
+            PublicationMode::Kata => {
+                let marker = kata_marker(lv, expected_target, uuid);
+                if !Self::kata_reference(target, &parent, &leaf, Some(&marker))? {
+                    return Err(Error::Conflict);
+                }
+                self.check_kata_devices(lv, backing, &map)?;
+                self.check_superblock(mapped, geometry, uuid)?;
+            }
         }
-        self.check_length(mapped, geometry.length)?;
-        self.check_superblock(mapped, geometry, uuid)?;
-        verify_statfs(&leaf, mapped, geometry, false)?;
         Ok(VolumeDevice {
             lv_uuid: lv.lv_uuid.clone(),
             fs_uuid: uuid.into(),
@@ -885,6 +1171,13 @@ impl Lv {
         self.lv_tags.split(',').any(|candidate| candidate == tag)
     }
 
+    fn check_mode(&self, mode: PublicationMode) -> Result<(), Error> {
+        if self.has(KATA_TAG) != (mode == PublicationMode::Kata) {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+
     fn tag_value(&self, prefix: &str) -> Result<Option<&str>, Error> {
         let mut values = self
             .lv_tags
@@ -924,10 +1217,16 @@ impl Lv {
     }
 
     fn publication(&self) -> Result<Option<(&str, &str)>, Error> {
+        let kata = self.has(KATA_TAG);
+        let started = self.has(KATA_FORMAT_STARTED_TAG);
+        if started && !kata {
+            return Err(Error::Conflict);
+        }
         match (self.tag_value(TARGET_TAG)?, self.tag_value(FS_TAG)?) {
             (None, None) if !self.has(UNPUBLISHED_TAG) => Ok(None),
             (Some(target), Some(uuid))
-                if target.len() == 64
+                if (!kata || started)
+                    && target.len() == 64
                     && target
                         .bytes()
                         .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
@@ -976,6 +1275,25 @@ impl Dev {
         format!("/dev/dm-{}", self.minor).into()
     }
 
+    fn check_holders(self, expected: Option<Self>) -> Result<(), Error> {
+        let mut holders = fs::read_dir(format!(
+            "/sys/dev/block/{}:{}/holders",
+            self.major, self.minor
+        ))
+        .map_err(unavailable)?;
+        let holder = holders.next().transpose().map_err(unavailable)?;
+        match (holder, expected) {
+            (None, None) => Ok(()),
+            (Some(holder), Some(expected))
+                if holder.file_name() == format!("dm-{}", expected.minor).as_str()
+                    && holders.next().is_none() =>
+            {
+                Ok(())
+            }
+            _ => Err(Error::Conflict),
+        }
+    }
+
     fn verify(self, stat: &rfs::Stat) -> Result<(), Error> {
         if rfs::FileType::from_raw_mode(stat.st_mode) != rfs::FileType::BlockDevice
             || Self::from_raw(stat.st_rdev) != self
@@ -995,6 +1313,7 @@ struct Dm {
     uuid: String,
     device: Dev,
     attr: String,
+    opens: u64,
 }
 
 impl Transaction<'_> {
@@ -1006,7 +1325,7 @@ impl Transaction<'_> {
             "--separator",
             "|",
             "-o",
-            "name,uuid,major,minor,attr",
+            "name,uuid,major,minor,attr,open",
         ]))?;
         rows.lines()
             .map(str::trim)
@@ -1019,6 +1338,7 @@ impl Transaction<'_> {
                 let major = next()?.parse().map_err(unavailable)?;
                 let minor = next()?.parse().map_err(unavailable)?;
                 let attr = next()?.into();
+                let opens = next()?.parse().map_err(unavailable)?;
                 if parts.next().is_some() {
                     return Err(Error::Unavailable);
                 }
@@ -1027,10 +1347,29 @@ impl Transaction<'_> {
                     uuid,
                     device: Dev { major, minor },
                     attr,
+                    opens,
                 })
             })
             .collect()
     }
+}
+
+fn check_not_mounted(devices: &[Dev]) -> Result<(), Error> {
+    let data = fs::read("/proc/self/mountinfo").map_err(unavailable)?;
+    for line in data
+        .split(|&byte| byte == b'\n')
+        .filter(|line| !line.is_empty())
+    {
+        let dev = line
+            .split(|&byte| byte == b' ')
+            .nth(2)
+            .ok_or(Error::Unavailable)?;
+        let dev = Dev::parse(std::str::from_utf8(dev).map_err(unavailable)?)?;
+        if devices.contains(&dev) {
+            return Err(Error::Conflict);
+        }
+    }
+    Ok(())
 }
 
 struct Mounted {
@@ -1230,6 +1569,26 @@ fn verify_owner(stat: &rfs::Stat) -> Result<(), Error> {
     Ok(())
 }
 
+fn verify_private_dir(dir: &OwnedFd) -> Result<rfs::Stat, Error> {
+    let stat = rfs::fstat(dir).map_err(unavailable)?;
+    verify_owner(&stat)?;
+    if stat.st_mode & 0o077 != 0 {
+        return Err(Error::Forbidden);
+    }
+    Ok(stat)
+}
+
+fn sync_dir(dir: &OwnedFd) -> Result<(), Error> {
+    let fd = rfs::openat(
+        dir,
+        ".",
+        OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::RDONLY,
+        Mode::empty(),
+    )
+    .map_err(path_error)?;
+    rfs::fsync(&fd).map_err(unavailable)
+}
+
 fn fd_path(fd: &OwnedFd) -> PathBuf {
     format!("/proc/self/fd/{}", fd.as_raw_fd()).into()
 }
@@ -1296,6 +1655,14 @@ fn identify(name: &str) -> Result<(Id, Role), Error> {
 
 fn target_digest(target: &Path) -> String {
     hex::encode(Sha256::digest(target.as_os_str().as_encoded_bytes()))
+}
+
+fn kata_marker(lv: &Lv, target_digest: &str, fs_uuid: &str) -> String {
+    let mut hash = Sha256::new();
+    hash.update(lv.lv_uuid.as_bytes());
+    hash.update(target_digest.as_bytes());
+    hash.update(fs_uuid.as_bytes());
+    format!(".obsr-kata-{}", hex::encode(hash.finalize()))
 }
 
 fn mapping_uuid(lv: &Lv) -> String {
@@ -1390,7 +1757,10 @@ fn unavailable<T>(_: T) -> Error {
 
 #[cfg(test)]
 mod tests {
-    use super::{Geometry, align};
+    use super::{
+        FS_TAG, Geometry, KATA_FORMAT_STARTED_TAG, KATA_TAG, Lv, PublicationMode, TARGET_TAG,
+        UNPUBLISHED_TAG, align,
+    };
     use crate::protocol::Error;
 
     #[test]
@@ -1421,5 +1791,42 @@ mod tests {
     fn extent_rounding_rejects_overflow_and_misalignment() {
         assert!(matches!(align(u64::MAX, 512), Err(Error::Geometry)));
         assert!(matches!(align(4096, 4095), Err(Error::Geometry)));
+    }
+
+    #[test]
+    fn kata_publication_intent_cannot_be_interpreted_as_a_userns_mount() {
+        let target = "a".repeat(64);
+        let uuid = "57328391-e36b-413d-9aab-8bde666e3e30";
+        let mut lv = Lv {
+            vg_uuid: String::new(),
+            lv_name: String::new(),
+            lv_uuid: String::new(),
+            lv_attr: String::new(),
+            lv_size: String::new(),
+            lv_tags: format!("{KATA_TAG},{KATA_FORMAT_STARTED_TAG}"),
+            lv_kernel_major: String::new(),
+            lv_kernel_minor: String::new(),
+            segtype: String::new(),
+        };
+        assert!(matches!(lv.publication(), Ok(None)));
+        assert!(matches!(
+            lv.check_mode(PublicationMode::Userns),
+            Err(Error::Conflict)
+        ));
+
+        lv.lv_tags = format!("{KATA_TAG},{FS_TAG}{uuid},{TARGET_TAG}{target}");
+        assert!(matches!(lv.publication(), Err(Error::Conflict)));
+        lv.lv_tags.push(',');
+        lv.lv_tags.push_str(KATA_FORMAT_STARTED_TAG);
+        assert_eq!(
+            lv.publication().ok().flatten(),
+            Some((target.as_str(), uuid))
+        );
+        lv.lv_tags.push(',');
+        lv.lv_tags.push_str(UNPUBLISHED_TAG);
+        assert_eq!(
+            lv.publication().ok().flatten(),
+            Some((target.as_str(), uuid))
+        );
     }
 }
