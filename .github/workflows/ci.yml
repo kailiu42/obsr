@@ -102,6 +102,12 @@ jobs:
         name: Pull test images
         run: bash .github/scripts/pull-test-images.sh
       - run: cargo test --locked -p obsr-api
+      - name: Test MCP across both API endpoints
+        env:
+          OBSR_MCP_TEST_BINARY: ${{ github.workspace }}/target/debug/obsr-mcp
+        run: |
+          cargo build --locked -p obsr-mcp
+          cargo test --locked -p obsr-api --test mcp bridge::dual_endpoint_binary -- --ignored --exact
 
   test-backend:
     runs-on: *test-runner
@@ -275,6 +281,21 @@ jobs:
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo xtask check-arch
+      - run: python3 crates/obsr-mcp/contracts/verify.py
+      - name: Keep MCP dependencies outside the data and cluster planes
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo tree --locked -p obsr-mcp --all-features --target all \
+            --edges normal,build,dev --prefix none --format '{p}' |
+            awk '
+              $1 ~ /^(sqlx|diesel|postgres|tokio-postgres|mysql|mysql_async|rusqlite|sqlite|libsqlite3|libsql|sea-orm|sea-query|mongodb|scylla|cassandra|aws-sdk-dynamodb)([-_]|$)/ ||
+              $1 ~ /^(redis|fred|valkey|deadpool-redis|bb8-redis|r2d2-redis|kube|kube2rs|k8s|kubernetes)([-_]|$)/ {
+                print "::error::Forbidden obsr-mcp dependency: " $0
+                forbidden = 1
+              }
+              END { exit forbidden }
+            '
 
   proto:
     needs: changes

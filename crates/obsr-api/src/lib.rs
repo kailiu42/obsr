@@ -15,6 +15,7 @@ mod cmd;
 pub mod component;
 mod components;
 mod error;
+mod mcp;
 mod middleware;
 mod routes;
 mod signing;
@@ -28,5 +29,6 @@ pub use build::{
     BuildCommands, BuildInfoError, BuildInfoReads, BuildReads, PublishedReads,
     RepositoryUploadError, RepositoryUploads, WorkerStatusReads,
 };
+pub use mcp::McpListener;
 pub use signing::{ProjectKeys, ReadOnlyKeys};
 pub use ui::{openapi::ui_openapi, sse::SseOptions};

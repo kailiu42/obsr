@@ -124,7 +124,6 @@ pub(super) async fn verify(
 ) -> Result<VerifiedToken, ApiError> {
     let token = state
         .bearer
-        .verifier
         .verify(&tokens.access_token)
         .await
         .map_err(|error| {

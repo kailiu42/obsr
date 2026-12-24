@@ -63,6 +63,14 @@ RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/root/.cargo/regis
     cargo build --release --locked -p obsr-builder --bin obsr-builder-runner \
     && install -Dm755 -t /out target/release/obsr-builder-runner
 
+FROM builder AS mcp-binary
+ARG TARGETARCH
+COPY --exclude=webui . .
+RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/root/.cargo/registry,sharing=locked \
+    --mount=type=cache,id=cargo-target-${TARGETARCH},target=/src/target,sharing=locked \
+    cargo build --release --locked -p obsr-mcp \
+    && install -Dm755 -t /out target/release/obsr-mcp
+
 FROM builder AS service-runner-binary
 ARG TARGETARCH
 COPY --exclude=webui . .
@@ -156,6 +164,11 @@ FROM runtime AS api
 COPY --from=rootfs /target/ /
 COPY --from=binaries /out/obsr-api /usr/bin/
 ENTRYPOINT ["/usr/bin/obsr-api"]
+
+FROM runtime AS mcp
+COPY --from=rootfs /target/ /
+COPY --from=mcp-binary /out/obsr-mcp /usr/bin/
+ENTRYPOINT ["/usr/bin/obsr-mcp"]
 
 FROM runtime AS service-runner
 COPY --from=rootfs /target/ /

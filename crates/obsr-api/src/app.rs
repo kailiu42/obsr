@@ -38,6 +38,7 @@ use crate::{
     },
     components::Probes,
     error::ApiError,
+    mcp::{Mcp, McpListener},
     middleware as api_middleware, routes,
     signing::ProjectKeys,
     trigger::Keys,
@@ -93,6 +94,7 @@ pub(crate) struct StateInner {
     pub(crate) sources: Arc<dyn SourceService>,
     pub(crate) meta_locks: PgPool,
     pub(crate) bearer: Bearer,
+    mcp: Option<Mcp>,
     pub(crate) trigger_keys: Option<Keys>,
     pub(crate) authz: Authz,
     pub(crate) ui: Option<ui::Bff>,
@@ -142,7 +144,18 @@ impl Api {
             "public.api_url must percent-encode braces in the path"
         );
         let authz = Authz::new(pool.clone(), cache.clone());
-        let bearer = Bearer::new(&config.oidc, pool.clone(), &authz, &metadata_url)?;
+        let bearer = Bearer::new(
+            &config.oidc,
+            pool.clone(),
+            &authz,
+            &metadata_url,
+            config.mcp.as_ref(),
+        )?;
+        let mcp = config
+            .mcp
+            .as_ref()
+            .map(|settings| Mcp::new(settings, &config.oidc, pool.clone(), authz.clone()))
+            .transpose()?;
         let ui = ui::Bff::new(config, &bearer)?;
         let meta_locks = meta_lock_pool(&pool);
         let build_shutdown = CancellationToken::new();
@@ -170,6 +183,7 @@ impl Api {
                 sources,
                 meta_locks,
                 bearer,
+                mcp,
                 trigger_keys: config.trigger_tokens.as_ref().map(Keys::new).transpose()?,
                 authz,
                 ui,
@@ -368,6 +382,18 @@ impl Api {
         obsr_telemetry::admin_router(Health::new(), Some(metrics)).route_layer(
             middleware::from_fn_with_state(self.0.pool.clone(), postgres_readiness),
         )
+    }
+
+    /// Binds the isolated MCP listener when configured, otherwise opens no socket.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if workload TLS cannot be configured or the listener cannot bind.
+    pub async fn bind_mcp_listener(&self) -> anyhow::Result<Option<McpListener>> {
+        match &self.0.mcp {
+            Some(mcp) => mcp.bind().await.map(Some),
+            None => Ok(None),
+        }
     }
 
     /// Periodically frees inactive rate-limit keys until shutdown.

@@ -21,7 +21,7 @@ fail() {
   exit 1
 }
 
-for target in admin backend publisher api webui service-runner source-services; do
+for target in admin backend publisher api mcp webui service-runner source-services; do
   repository="$namespace/obsr-$target"
   if ! token=$("${request[@]}" --fail --get "${credentials[@]}" \
     --data-urlencode 'service=ghcr.io' --data-urlencode "scope=repository:$repository:pull" \

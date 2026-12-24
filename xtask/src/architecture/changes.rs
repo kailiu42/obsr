@@ -6,11 +6,12 @@ use anyhow::{Context, Result, ensure};
 use super::{Plan, Workspace};
 use crate::ci_changes::ChangePlan;
 
-const IMAGE_TARGETS: [(&str, &str); 7] = [
+const IMAGE_TARGETS: [(&str, &str); 8] = [
     ("admin", "obsr-admin"),
     ("backend", "obsr-backend-server"),
     ("publisher", "obsr-backend-server"),
     ("api", "obsr-api"),
+    ("mcp", "obsr-mcp"),
     ("webui", "obsr-webui"),
     ("service-runner", "obsr-service-runner"),
     ("source-services", "obsr-service-runner"),

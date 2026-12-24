@@ -66,6 +66,11 @@ if [[ $target == obsr-publisher ]]; then
 elif [[ $target == obsr-pod-worker ]]; then
   "${run[@]}" --entrypoint /bin/sh "$image" -ec \
     'test -x /usr/lib/build/build && command -v unshare'
+elif [[ $target == obsr-mcp ]]; then
+  "${run[@]}" --entrypoint /bin/sh "$image" -ec \
+    'cd /usr/share/licenses/obsr; test -s GPL-3.0.txt; cat THIRD-PARTY-LICENSES.html' |
+    awk '/<li>rmcp / { found = 1 }
+         END { if (!found) { print "Missing rmcp license notice" > "/dev/stderr"; exit 1 } }'
 fi
 help_text=$("${run[@]}" "$image" "${command[@]:1}" --help)
 printf '%s\n' "$help_text"
