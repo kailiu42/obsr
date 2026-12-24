@@ -82,6 +82,7 @@ enum Decision {
     Report(JobOutcome),
     Manifest,
     Reject,
+    Discard,
     ReplaceNode,
 }
 
@@ -99,6 +100,8 @@ fn decide(outcome: Outcome, progress: &mut Progress, now: u64) -> Decision {
             Decision::Report(JobOutcome::Failed)
         }
         Outcome::PhaseFailed => Decision::Report(JobOutcome::Failed),
+        Outcome::Badhost => Decision::Report(JobOutcome::Badhost),
+        Outcome::Fenced => Decision::Discard,
         Outcome::NodeFailure => Decision::ReplaceNode,
         Outcome::Unschedulable
             if now.saturating_sub(*progress.wait_since.get_or_insert(now)) >= SCHEDULE_SECONDS =>
@@ -125,6 +128,18 @@ impl Controller {
         xml: &[u8],
         events: &mpsc::UnboundedSender<Event>,
     ) -> Completion {
+        self.execute_with_clock(job, xml, events, state::now, LOG_POLL)
+            .await
+    }
+
+    pub(super) async fn execute_with_clock(
+        &self,
+        job: &Job,
+        xml: &[u8],
+        events: &mpsc::UnboundedSender<Event>,
+        clock: impl Fn() -> u64 + Send + Sync,
+        poll_interval: Duration,
+    ) -> Completion {
         let mut cancel = job.cancel.clone();
         let mut progress = match Progress::load(&job.root) {
             Ok(progress) => progress,
@@ -137,7 +152,8 @@ impl Controller {
             if let Some(result) = state::read_optional(&job.root, RESULT)? {
                 return Ok(Completion::Report(Report::decode(result.as_slice())?));
             }
-            self.run(job, xml, events, &mut progress).await
+            self.run(job, xml, events, &mut progress, &clock, poll_interval)
+                .await
         };
         let completed = tokio::select! {
             biased;
@@ -184,6 +200,8 @@ impl Controller {
         xml: &[u8],
         events: &mpsc::UnboundedSender<Event>,
         progress: &mut Progress,
+        clock: &(impl Fn() -> u64 + Sync),
+        poll_interval: Duration,
     ) -> Result<Completion> {
         let grant = job
             .grant
@@ -200,7 +218,7 @@ impl Controller {
         };
         state::atomic(&job.root, ".build.meta", meta.as_bytes())?;
         if progress.deadline == 0 {
-            progress.began = state::now();
+            progress.began = clock();
             progress.deadline = progress
                 .began
                 .saturating_add(build.timeout.as_secs().max(1));
@@ -219,7 +237,7 @@ impl Controller {
             frame: Vec::new(),
         };
         loop {
-            let remaining = progress.deadline.saturating_sub(state::now());
+            let remaining = progress.deadline.saturating_sub(clock());
             if remaining == 0 {
                 return report_note(job, JobOutcome::Failed, "Kubernetes build timed out").await;
             }
@@ -229,7 +247,7 @@ impl Controller {
                 if replacement.wait_for_ticket {
                     // The Pod may still run on a disconnected node. Stop
                     // extending its ticket and let the final projection expire.
-                    let wait = progress.ticket_until.saturating_sub(state::now());
+                    let wait = progress.ticket_until.saturating_sub(clock());
                     if wait >= remaining {
                         return report_note(
                             job,
@@ -244,7 +262,7 @@ impl Controller {
                         .await?;
                 }
                 progress.retry(&replacement.node);
-                progress.last_log = state::now();
+                progress.last_log = clock();
                 log.stream = None;
                 log.frame.clear();
                 log.append(
@@ -330,8 +348,9 @@ impl Controller {
                 .await?;
             }
             let mut projected = None;
+            let mut attempted_final_snapshot = false;
             loop {
-                let now = state::now();
+                let now = clock();
                 if now >= progress.deadline {
                     return report_note(job, JobOutcome::Failed, "Kubernetes build timed out")
                         .await;
@@ -393,17 +412,26 @@ impl Controller {
                     let _ = events.send(Event::Started(job.slot, job.id, job.attempt));
                 }
                 progress.transfer_started |= status.transfer_started;
-                // Do not reconnect an ended stream until the next poll. The snapshot
-                // below retrieves final frames even after a previous log rotation.
-                if progress.started {
-                    log.follow(self, pod_name, progress, job).await?;
-                }
                 let decision = decide(status.outcome, progress, now);
+                match decision {
+                    Decision::Wait if status.build_terminated => {
+                        if !std::mem::replace(&mut attempted_final_snapshot, true) {
+                            log.finish(self, pod_name, progress, job).await?;
+                        }
+                    }
+                    Decision::Wait if progress.started && !attempted_final_snapshot => {
+                        log.follow(self, pod_name, progress, job).await?;
+                    }
+                    Decision::Report(_) | Decision::Manifest | Decision::ReplaceNode => {
+                        log.finish(self, pod_name, progress, job).await?;
+                    }
+                    _ => {}
+                }
                 progress.save(&job.root)?;
                 match decision {
                     Decision::Wait => {
                         if progress.log_bytes >= build.logsizelimit
-                            || (!progress.transfer_started
+                            || (!attempted_final_snapshot
                                 && progress.started
                                 && now.saturating_sub(progress.last_log)
                                     >= build.logidlelimit.as_secs().max(1))
@@ -417,8 +445,23 @@ impl Controller {
                         }
                     }
                     Decision::Reject => return Ok(Completion::Unschedulable),
+                    Decision::Discard => return Ok(Completion::Discard),
                     Decision::Report(outcome) => {
-                        log.snapshot(self, pod_name, progress, job).await?;
+                        match status.outcome {
+                            Outcome::Badhost => {
+                                return report_note(
+                                    job,
+                                    outcome,
+                                    "Kubernetes build phase infrastructure failed",
+                                )
+                                .await;
+                            }
+                            Outcome::PhaseFailed => {
+                                return report_note(job, outcome, "Kubernetes build phase failed")
+                                    .await;
+                            }
+                            _ => {}
+                        }
                         let resource_failure =
                             matches!(status.outcome, Outcome::OomKilled | Outcome::DiskLimit);
                         let telemetry = resource_failure.then(|| {
@@ -438,7 +481,6 @@ impl Controller {
                         }));
                     }
                     Decision::Manifest => {
-                        log.snapshot(self, pod_name, progress, job).await?;
                         if progress.log_bytes >= build.logsizelimit {
                             return report_note(
                                 job,
@@ -486,7 +528,6 @@ impl Controller {
                         }));
                     }
                     Decision::ReplaceNode => {
-                        log.snapshot(self, pod_name, progress, job).await?;
                         let Some(node) = status.node.filter(|_| {
                             !progress.transfer_started && progress.round < MAX_REBUILDS
                         }) else {
@@ -509,7 +550,7 @@ impl Controller {
                         break;
                     }
                 }
-                time::sleep(LOG_POLL).await;
+                time::sleep(poll_interval).await;
             }
         }
     }
@@ -710,6 +751,9 @@ impl BuildLogs {
         progress: &mut Progress,
         job: &Job,
     ) -> Result<()> {
+        if progress.log_finalized {
+            return Ok(());
+        }
         if self.stream.is_none() {
             self.stream = controller
                 .client
@@ -717,6 +761,12 @@ impl BuildLogs {
                 .await
                 .ok();
         }
+        self.drain_follow(progress, job).await?;
+        self.log.sync_data().await?;
+        Ok(())
+    }
+
+    async fn drain_follow(&mut self, progress: &mut Progress, job: &Job) -> Result<()> {
         let deadline = Instant::now() + LOG_POLL;
         while let Some(stream) = &mut self.stream {
             match time::timeout_at(deadline, stream.chunk()).await {
@@ -733,34 +783,45 @@ impl BuildLogs {
                 Err(_) => break,
             }
         }
-        self.log.sync_data().await?;
         Ok(())
     }
 
-    async fn snapshot(
+    async fn finish(
         &mut self,
         controller: &Controller,
         pod_name: &str,
         progress: &mut Progress,
         job: &Job,
     ) -> Result<()> {
+        if progress.log_finalized {
+            return Ok(());
+        }
+        // The live stream can still carry bytes from an older, rotated log.
+        self.drain_follow(progress, job).await?;
+        self.stream = None;
         self.frame.clear();
         let Ok(mut stream) = controller
             .client
             .snapshot_pod_logs(&controller.cfg.namespace, pod_name, "build")
             .await
         else {
+            self.log.sync_data().await?;
             return Ok(());
         };
         let deadline = Instant::now() + SNAPSHOT_TIMEOUT;
-        while let Ok(Ok(Some(chunk))) = time::timeout_at(deadline, stream.chunk()).await {
-            self.chunk(chunk.as_ref(), progress, job).await?;
+        let complete = loop {
             if progress.log_bytes >= job.runtime.config.build.logsizelimit {
-                break;
+                break true;
             }
-        }
+            match time::timeout_at(deadline, stream.chunk()).await {
+                Ok(Ok(Some(chunk))) => self.chunk(chunk.as_ref(), progress, job).await?,
+                Ok(Ok(None)) => break true,
+                Ok(Err(_)) | Err(_) => break false,
+            }
+        };
         self.log.sync_data().await?;
-        progress.save(&job.root)
+        progress.log_finalized = complete;
+        Ok(())
     }
 
     async fn chunk(&mut self, chunk: &[u8], progress: &mut Progress, job: &Job) -> Result<()> {

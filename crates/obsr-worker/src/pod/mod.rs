@@ -31,6 +31,11 @@ pub use frames::{BuildLog, BuildSample, MAX_FRAME_BYTES, Manifest};
 pub use isolation::PREFLIGHT_EXIT_CODE;
 pub use payload::Payload;
 
+// Reserved for the credential-bearing fetch and transfer entry points.
+pub(crate) const PHASE_FAILED_EXIT_CODE: i32 = 71;
+pub(crate) const PHASE_BADHOST_EXIT_CODE: i32 = 72;
+pub(crate) const PHASE_FENCED_EXIT_CODE: i32 = 73;
+
 /// Container entry point for a single ordered worker phase.
 #[derive(Debug, Clone, Copy, clap::Subcommand)]
 pub enum Phase {
@@ -56,18 +61,16 @@ pub enum Phase {
 
 /// Runs the requested container phase.
 ///
-/// # Errors
-/// Returns an error when phase infrastructure or its input contract fails.
+/// Exits with a phase-specific status on input, infrastructure, or fencing failure.
 pub async fn run(phase: Phase) -> Result<()> {
     match phase {
-        Phase::Fetch => storage::fetch().await,
-        Phase::Transfer => storage::transfer().await,
+        Phase::Fetch => storage_result("fetch", storage::fetch().await),
+        Phase::Transfer => storage_result("transfer", storage::transfer().await),
         Phase::Build | Phase::Preflight => {
             if let Err(error) = isolation::enter(matches!(phase, Phase::Preflight)) {
                 eprintln!("worker sandbox could not start: {error:#}");
                 std::process::exit(PREFLIGHT_EXIT_CODE);
             }
-            Ok(())
         }
         Phase::Isolated {
             net,
@@ -81,8 +84,15 @@ pub async fn run(phase: Phase) -> Result<()> {
             if !preflight && let Err(error) = build::run().await {
                 isolation::build_error(error);
             }
-            Ok(())
         }
+    }
+    Ok(())
+}
+
+fn storage_result(phase: &str, result: Result<(), storage::PhaseError>) {
+    if let Err(error) = result {
+        eprintln!("worker {phase} phase failed: {error}");
+        std::process::exit(error.exit_code());
     }
 }
 
