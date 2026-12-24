@@ -21,6 +21,9 @@ SSO = f"sso.{DOMAIN}"
 DEPLOYER = "obsr-staging-deployer"
 CLEAN_DEPLOYER = "obsr-staging-clean-deploy"
 WEB_CLIENT = "obsr-staging-webui"
+OSC_CLIENT = "obsr-osc"
+DEVICE_GRANT = "oauth2.device.authorization.grant.enabled"
+CIBA_GRANT = "oidc.ciba.grant.enabled"
 INTROSPECTION_CLIENT = "obsr-staging-introspection"
 WORKER_CLIENT = "obsr-worker-staging-primary"
 SEED_CLIENT = "obsr-staging-seed"
@@ -451,10 +454,11 @@ def check_realm(realm):
             f"Keycloak: expected enabled {NAMESPACE} realm")
     entries = realm.get("clients", [])
     clients = {client["clientId"]: client for client in entries}
-    require(len(entries) == len(clients) and clients.keys() == CLIENT_SECRET_ENVS.keys(),
-            "Keycloak realm: expected exactly the four Staging clients")
-    for client_id, client in clients.items():
-        placeholder = "${" + CLIENT_SECRET_ENVS[client_id] + "}"
+    require(len(entries) == len(clients) and clients.keys() == {OSC_CLIENT, *CLIENT_SECRET_ENVS},
+            "Keycloak realm: expected the four confidential clients and exactly one obsr-osc")
+    for client_id, secret_env in CLIENT_SECRET_ENVS.items():
+        client = clients[client_id]
+        placeholder = "${" + secret_env + "}"
         require(client.get("secret") == placeholder,
                 f"Keycloak realm: {client_id} secret must use {placeholder}, not plaintext")
         require(client.get("protocol") == "openid-connect" and client.get("enabled") is True and
@@ -464,9 +468,22 @@ def check_realm(realm):
         require(client.get("standardFlowEnabled") is (client_id == WEB_CLIENT) and
                 client.get("serviceAccountsEnabled", False) is (client_id in {WORKER_CLIENT, SEED_CLIENT}) and
                 not client.get("directAccessGrantsEnabled") and not client.get("implicitFlowEnabled") and
-                all(client.get("attributes", {}).get(grant, "false") == "false" for grant in (
-                    "oauth2.device.authorization.grant.enabled", "oidc.ciba.grant.enabled")),
+                all(client.get("attributes", {}).get(grant, "false") == "false"
+                    for grant in (DEVICE_GRANT, CIBA_GRANT)),
                 f"Keycloak realm: {client_id} enables the wrong login flows")
+
+    osc = clients[OSC_CLIENT]
+    attributes = osc.get("attributes", {})
+    require(osc.get("protocol") == "openid-connect" and osc.get("enabled") is True and
+            osc.get("publicClient") is True and not osc.get("bearerOnly"),
+            f"Keycloak realm: {OSC_CLIENT} must be an enabled public OIDC client")
+    require(attributes.get(DEVICE_GRANT) == "true" and attributes.get(CIBA_GRANT, "false") == "false" and
+            all(osc.get(flow) is False for flow in (
+                "standardFlowEnabled", "implicitFlowEnabled", "directAccessGrantsEnabled", "serviceAccountsEnabled")),
+            f"Keycloak realm: {OSC_CLIENT} must enable only Device Grant")
+    require(osc.get("defaultClientScopes") == ["basic", "profile", "email", "obsr-token"] and
+            osc.get("optionalClientScopes") == ["offline_access"],
+            f"Keycloak realm: {OSC_CLIENT} has unexpected client scopes")
 
     entries = realm.get("users", [])
     users = {user["username"]: user for user in entries}
@@ -478,8 +495,13 @@ def check_realm(realm):
                 all(isinstance(user.get(key), str) and user[key].strip() for key in ("firstName", "lastName", "email")),
                 f"Keycloak realm: {username} must have a stable ID and a complete verified profile")
         require(user.get("groups") == [group], f"Keycloak realm: {username} must belong only to {group}")
-        require(not {"realmRoles", "clientRoles", "requiredActions", "serviceAccountClientId"}.intersection(user),
-                f"Keycloak realm: {username} must use only its group for access and have no required actions")
+        if username == "alice":
+            require(user.get("realmRoles") == ["offline_access"],
+                    "Keycloak realm: alice must hold only the offline_access realm role")
+        else:
+            require("realmRoles" not in user, f"Keycloak realm: {username} must not have explicit realm roles")
+        require(not {"clientRoles", "requiredActions", "serviceAccountClientId"}.intersection(user),
+                f"Keycloak realm: {username} must have no client roles, required actions or service account link")
         placeholder = "${" + env + "}"
         require(user.get("credentials") == [{"type": "password", "value": placeholder, "temporary": False}] and
                 user["credentials"][0]["temporary"] is False,
@@ -489,7 +511,7 @@ def check_realm(realm):
     def no_credentials(element):
         if isinstance(element, dict):
             for field, value in element.items():
-                if field == "secret" and any(element is client for client in clients.values()):
+                if field == "secret" and any(element is clients[client_id] for client_id in CLIENT_SECRET_ENVS):
                     continue
                 if field == "credentials" and any(element is users[user] for user in TEST_USERS):
                     continue
@@ -531,6 +553,7 @@ def check_realm(realm):
                     yield config
 
     for client_id, expected in ((WEB_CLIENT, {"obsr-api", INTROSPECTION_CLIENT}),
+                                (OSC_CLIENT, {"obsr-api", INTROSPECTION_CLIENT}),
                                 (SEED_CLIENT, {"obsr-api", INTROSPECTION_CLIENT}),
                                 (WORKER_CLIENT, {"obsr-dispatcher"})):
         audiences = {mapper[field] for mapper in access_mappers(client_id, "oidc-audience-mapper")
@@ -1056,14 +1079,36 @@ def check_negative_cases(chart, databases, keycloak, deployer, clean_deployer):
     def realm_case(mutate, expected):
         keycloak_case("ConfigMap", lambda doc: mutate_realm(doc, mutate), expected)
 
-    def alice(realm):
-        return next(user for user in realm["users"] if user["username"] == "alice")
+    def osc_client(realm):
+        return next(client for client in realm["clients"] if client["clientId"] == OSC_CLIENT)
+
+    client_set_error = "expected the four confidential clients and exactly one obsr-osc"
+    realm_case(lambda realm: realm["clients"].remove(osc_client(realm)), client_set_error)
+    realm_case(lambda realm: realm["clients"].append(deepcopy(osc_client(realm))), client_set_error)
+    realm_case(lambda realm: inline_client_secret(realm, OSC_CLIENT), "unexpected credential in realm import")
+    flow_error = f"{OSC_CLIENT} must enable only Device Grant"
+    for flow in ("standardFlowEnabled", "implicitFlowEnabled", "directAccessGrantsEnabled",
+                 "serviceAccountsEnabled"):
+        realm_case(lambda realm: osc_client(realm).update({flow: True}), flow_error)
+    realm_case(lambda realm: osc_client(realm)["attributes"].update({CIBA_GRANT: "true"}), flow_error)
+    realm_case(lambda realm: osc_client(realm)["attributes"].pop(DEVICE_GRANT), flow_error)
+    realm_case(lambda realm: osc_client(realm).update(optionalClientScopes=[]),
+               f"{OSC_CLIENT} has unexpected client scopes")
+
+    def realm_user(realm, username):
+        return next(user for user in realm["users"] if user["username"] == username)
 
     for invalid_password in ("example-plaintext", "${OBSR_STAGING_ALICE_PASSWORD:example-plaintext}"):
-        realm_case(lambda realm: alice(realm)["credentials"][0].update(value=invalid_password),
+        realm_case(lambda realm: realm_user(realm, "alice")["credentials"][0].update(value=invalid_password),
                    "alice password must use ${OBSR_STAGING_ALICE_PASSWORD}")
-    realm_case(lambda realm: alice(realm).update(groups=["/obsr-admins"]),
+    realm_case(lambda realm: realm_user(realm, "alice").update(groups=["/obsr-admins"]),
                "alice must belong only to /obsr-users")
+    realm_case(lambda realm: realm_user(realm, "alice").pop("realmRoles"),
+               "alice must hold only the offline_access realm role")
+    realm_case(lambda realm: realm_user(realm, "alice")["realmRoles"].append("obsr-worker"),
+               "alice must hold only the offline_access realm role")
+    realm_case(lambda realm: realm_user(realm, "admin").update(realmRoles=["offline_access"]),
+               "admin must not have explicit realm roles")
     realm_case(lambda realm: next(user for user in realm["users"] if user["username"] == SEED_ACCOUNT)
                .update(groups=["/obsr-users"]), "seed service account must belong only to /obsr-admins")
     realm_case(lambda realm: realm["users"].append({"username": "unexpected"}),
