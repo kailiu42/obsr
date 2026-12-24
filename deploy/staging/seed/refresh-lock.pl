@@ -8,6 +8,8 @@ use File::Temp qw(tempdir);
 
 my ($config, $out) = @ARGV;
 my $cdn = 'https://downloadcontentcdn.opensuse.org';
+my $obs = 'https://api.opensuse.org';
+my $slfo = 'public/build/SUSE:SLFO:1.2/standard/x86_64/_repository';
 my $binary = 'distribution/leap/16.0/repo/oss';
 my $binary_metadata = "$binary/x86_64";
 my $source = "source/$binary";
@@ -28,18 +30,21 @@ sub capture {
 }
 
 sub download {
-    open(my $curl, '|-', qw(curl --silent --show-error --fail --fail-early
+    my ($origin, @paths) = @_;
+    open(my $curl, '|-', qw(curl --disable --silent --show-error --fail --fail-early
+                            --proto =https --globoff
                             --parallel --parallel-max 8 --retry 3 --config -))
         or die "Cannot start curl: $!\n";
-    for my $path (@_) {
-        $path =~ m{\A(?:[a-zA-Z0-9_.+~-]+/)*[a-zA-Z0-9_.+~-]+\z}
+    for my $path (@paths) {
+        ($origin eq $obs ? $path =~ m{\A\Q$slfo\E/[a-zA-Z0-9_.+-]+\.rpm\z}
+                         : $path =~ m{\A(?:[a-zA-Z0-9_.+~-]+/)*[a-zA-Z0-9_.+~-]+\z})
             && !grep(/\A\.\.?\z/, split m{/}, $path)
             or die "Unexpected CDN path: $path\n";
         $path =~ m{\A(.+)/};
         make_path("$work/$1");
-        print {$curl} "url = \"$cdn/$path\"\noutput = \"$work/$path\"\n";
+        print {$curl} "url = \"$origin/$path\"\noutput = \"$work/$path\"\n";
     }
-    close($curl) or die "Downloading from $cdn failed ($?)\n";
+    close($curl) or die "Downloading from $origin failed ($?)\n";
 }
 
 sub hashes {
@@ -68,7 +73,7 @@ sub primary {
         "$repomd.asc", $repomd);
     my ($entry) = grep { $_->{type} eq 'primary' } @{Build::Rpmmd::parse_repomd($repomd)};
     my $path = "$repo/$entry->{location}";
-    download($path);
+    download($cdn, $path);
     hashes($path, $entry->{checksum}, 0);
     return "$work/$path";
 }
@@ -86,21 +91,27 @@ sub version {
     return ($p->{epoch} || 0) . ":$p->{version}-$p->{release}";
 }
 
-sub verified_rpm {
-    my ($repo, $p, $src) = @_;
-    my $path = "$repo/$p->{location}";
+sub trusted_rpm_identity {
+    my ($path) = @_;
     my $file = "$work/$path";
     my @sigs = capture('rpmkeys', '--dbpath', "$work/rpmdb", '--checksig', '--verbose', $file);
     grep(/\bSignature,? .*: OK\z/, @sigs) or die "RPM has no trusted signature: $path\n";
     my ($identity) = capture('rpm', '-qp', '--qf',
         '%{NAME} %{EPOCHNUM}:%{VERSION}-%{RELEASE} %{ARCH} %{SOURCEPACKAGE} %{PAYLOADCOMPRESSOR}', $file);
+    return $identity;
+}
+
+sub verified_rpm {
+    my ($repo, $p, $src) = @_;
+    my $path = "$repo/$p->{location}";
+    my $identity = trusted_rpm_identity($path);
     my ($name, $evr, $arch, $source_package, $compressor) = split ' ', $identity;
     $name eq $p->{name} && $evr eq version($p)
         && ($src ? ($source_package eq '1' && $compressor eq 'gzip')
                  : ($source_package eq '(none)' && $arch eq $p->{arch}))
         or die "Unexpected RPM metadata in $path: $identity\n";
     my $sha = hashes($path, $p->{checksum}, 1);
-    return ($path, $sha, -s $file);
+    return ($path, $sha, -s "$work/$path");
 }
 
 make_path("$work/gpg", {mode => 0700});
@@ -110,7 +121,7 @@ run('gpg', '--batch', '--homedir', "$work/gpg", '--import', @keys);
 run('gpg', '--batch', '--homedir', "$work/gpg",
     '--output', "$work/gpg/verify.gpg", '--export');
 run('rpmkeys', '--dbpath', "$work/rpmdb", '--import', @keys);
-download(map { ("$_/repodata/repomd.xml", "$_/repodata/repomd.xml.asc") } ($source, $binary_metadata));
+download($cdn, map { ("$_/repodata/repomd.xml", "$_/repodata/repomd.xml.asc") } ($source, $binary_metadata));
 my $source_index = primary($source);
 
 my %recipes = (gawk => 'gawk.spec', glibc => 'glibc.spec', hello => 'hello.spec',
@@ -137,7 +148,7 @@ $srpm{'kernel-source'} = $kernel_sources{version($srpm{'kernel-default'})}
 
 my @sources = sort { $a->{location} cmp $b->{location} }
     values %srpm;
-download(map { "$source/$_->{location}" } @sources);
+download($cdn, map { "$source/$_->{location}" } @sources);
 my ($source_bytes, @source_lines) = (0);
 for my $p (@sources) {
     my ($path, $sha, $size) = verified_rpm($source, $p, 1);
@@ -154,12 +165,37 @@ for my $p (@sources) {
 
 my $binary_index = primary($binary_metadata);
 my $solver_prefix = "$work/$binary_metadata/../";
-open(my $deps, '>', "$work/deps") or die "deps: $!\n";
-open(my $create, '-|', "$build/createrepomddeps", '--nosrc', "$work/$binary_metadata")
-    or die "Cannot start createrepomddeps: $!\n";
-print {$deps} $_ while <$create>;
-close($create) or die "createrepomddeps failed ($?)\n";
-close($deps) or die "deps: $!\n";
+# Leap ships the customer-facing compiler wrappers; the real build config
+# excludes them and selects the equivalent capabilities from these SLFO RPMs.
+my @toolchain = qw(cpp-build gcc-build gcc-build-PIE gcc-build-c++ libstdc++-build-devel);
+download($obs, map { "$slfo/$_.rpm" } @toolchain);
+my %obs_rows;
+for my $name (@toolchain) {
+    my $path = "$slfo/$name.rpm";
+    my $identity = trusted_rpm_identity($path);
+    my ($actual, undef, $arch, $source_package) = split ' ', $identity;
+    $actual eq $name && $arch eq 'x86_64' && $source_package eq '(none)'
+        or die "Unexpected SLFO RPM metadata in $path: $identity\n";
+    open(my $rpm, '<:raw', "$work/$path") or die "$path: $!\n";
+    my $sha = Digest::SHA->new(256)->addfile($rpm)->hexdigest;
+    close($rpm) or die "$path: $!\n";
+    $obs_rows{$path} = "$name $path $sha\n";
+}
+
+sub write_deps {
+    my ($filename, @commands) = @_;
+    open(my $deps, '>', $filename) or die "$filename: $!\n";
+    for my $cmd (@commands) {
+        open(my $pipe, '-|', @$cmd) or die "Cannot start @$cmd: $!\n";
+        print {$deps} $_ while <$pipe>;
+        close($pipe) or die "Command failed ($?): @$cmd\n";
+    }
+    close($deps) or die "$filename: $!\n";
+}
+
+write_deps("$work/deps",
+    ["$build/createrepomddeps", '--nosrc', "$work/$binary_metadata"],
+    ["$build/createdirdeps", "$work/$slfo"]);
 
 sub solve {
     my ($depsfile, $package, $prefix) = @_;
@@ -169,8 +205,13 @@ sub solve {
     for my $line (capture("$build/expanddeps", '--vm', '--dist', $config,
                         '--archpath', 'x86_64', '--depfile', $depsfile,
                         '--obspackage', $package, $spec)) {
-        next unless $line =~ m{\A(\S+) \Q$prefix\E(\S+\.rpm)\z};
-        $selected{$1} = $2;
+        if ($line =~ m{\A(\S+) \Q$prefix\E(\S+\.rpm)\z}) {
+            $selected{$1} = "$binary/$2";
+        } elsif ($line =~ m{\A(\S+) \Q$work/\E(\Q$slfo\E/\S+\.rpm)\z}) {
+            $selected{$1} = $2;
+        } elsif ($line =~ m{\A\S+ /\S+\.rpm\z}) {
+            die "Unexpected dependency path for $package: $line\n";
+        }
     }
     %selected or die "No build dependency result for $package\n";
     return \%selected;
@@ -187,6 +228,8 @@ for my $package (sort keys %recipes) {
     }
     printf STDERR "%s: %d build packages (including VM and preinstall)\n",
         $package, scalar keys %$result;
+    print STDERR "  toolchain: ", join(', ', map { (split m{/}, $result->{$_})[-1] }
+        sort grep { /\A(?:cpp|gcc)(?:-build.*|(?:13|15)(?:-PIE|-c\+\+)?)?\z/ } keys %$result), "\n";
 }
 
 my %selected = reverse %base;
@@ -194,14 +237,21 @@ my %records;
 read_primary($binary_index, sub {
     my ($p) = @_;
     return unless $p->{location} =~ s{\A\.\./}{};
-    $records{$p->{location}} = $p if exists $selected{$p->{location}};
+    my $path = "$binary/$p->{location}";
+    $records{$path} = $p if exists $selected{$path};
 });
 
-my @paths = sort keys %selected;
-download(map { "$binary/$_" } @paths);
+my @paths = sort grep { m{\A\Q$binary\E/} } keys %selected;
+download($cdn, @paths);
 my ($base_bytes, @base_lines) = (0);
 for my $name (sort keys %base) {
-    my $p = $records{$base{$name}};
+    my $selected_path = $base{$name};
+    if (my $row = $obs_rows{$selected_path}) {
+        push @base_lines, $row;
+        $base_bytes += -s "$work/$selected_path";
+        next;
+    }
+    my $p = $records{$selected_path};
     $p && $p->{name} eq $name && $p->{arch} =~ /\A(?:x86_64|noarch)\z/
         or die "Unexpected binary RPM selection: $name $base{$name}\n";
     my ($path, $sha, $size) = verified_rpm($binary, $p, 0);
@@ -210,17 +260,15 @@ for my $name (sort keys %base) {
 }
 
 # Verify the build closure with the actual binary headers and no upstream pool.
-open(my $locked, '>', "$work/locked-deps") or die "locked-deps: $!\n";
-open(my $scan, '-|', "$build/createdirdeps", "$work/$binary")
-    or die "Cannot start createdirdeps: $!\n";
-print {$locked} $_ while <$scan>;
-close($scan) or die "createdirdeps failed ($?)\n";
-close($locked) or die "locked-deps: $!\n";
+unlink("$work/$_") == 1 or die "Cannot remove unselected RPM $_: $!\n"
+    for grep { !exists $selected{$_} } keys %obs_rows;
+write_deps("$work/locked-deps", ["$build/createdirdeps", "$work/$binary", "$work/$slfo"]);
 for my $package (sort keys %recipes) {
     my $only = solve("$work/locked-deps", $package, "$work/$binary/");
     my $all = $expected{$package};
-    join(' ', sort values %$only) eq join(' ', sort values %$all)
+    keys(%$only) == keys(%$all) && !grep { ($only->{$_} // '') ne $all->{$_} } keys %$all
         or die "Build dependency result for $package differs against the locked repository\n";
+    print STDERR "$package: verified locked closure\n";
 }
 
 sub write_lock {
@@ -232,6 +280,6 @@ sub write_lock {
 }
 
 write_lock('sources.lock', 'package relative-CDN-path sha256 kept-spec-or--', sort @source_lines);
-write_lock('base.lock', 'rpm-name relative-CDN-path sha256', @base_lines);
+write_lock('base.lock', 'rpm-name relative-upstream-path sha256', @base_lines);
 printf STDERR "Verified %d source RPMs (%d bytes) and %d binary RPMs (%d bytes)\n",
     scalar @sources, $source_bytes, scalar @base_lines, $base_bytes;

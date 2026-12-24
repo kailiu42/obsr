@@ -808,6 +808,9 @@ def check_deployer(documents, cronjob_name, component, entrypoint, *, clean):
     work = mounted_volume(pod, container, work_dir, read_only=False)["emptyDir"]
     require(quantity(work.get("sizeLimit", ""), f"{component} work sizeLimit") == 2 * GIB,
             f"{component}: work volume must be limited to 2Gi")
+    if clean:
+        require(work.get("medium", "") == "",
+                f"{component}: work volume must be disk-backed for the seed RPM archive")
 
     seed_path = "/etc/obsr-seed-oidc"
     seed_volumes = [volume for volume in pod.get("volumes", [])
@@ -1217,6 +1220,11 @@ def check_negative_cases(chart, databases, keycloak, deployer, clean_deployer):
     seed_secret["optional"] = True
     expect_rejection((*bundle[:-1], changed), "must project only the required")
     seed_secret["optional"] = False
+    container, = pod["containers"]
+    work = mounted_volume(pod, container, container["workingDir"], read_only=False)["emptyDir"]
+    work["medium"] = "Memory"
+    expect_rejection((*bundle[:-1], changed), "work volume must be disk-backed")
+    del work["medium"]
     pod["containers"][0]["resources"]["limits"]["cpu"] = "12"
     expect_rejection((*bundle[:-1], changed), "quota exceeded: limits.cpu")
 
