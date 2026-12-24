@@ -58,6 +58,7 @@ fn claims() -> CapabilityClaims {
             repository: "standard".into(),
             arch: "x86_64".into(),
         }],
+        project_boot_capable: false,
     }
 }
 
@@ -98,6 +99,31 @@ fn fixed_vector_is_issued_and_verified() {
     assert_eq!(verified.worker_id(), "worker-7");
     assert_eq!(verified.not_after(), claims().not_after);
     assert_eq!(verified.ensure_lease(42, 3, 9), Ok(()));
+    assert!(
+        !verified.project_boot_capable(),
+        "old tokens omit the grant"
+    );
+}
+
+#[test]
+fn project_boot_grant_is_signed_and_does_not_expand_storage_scope() {
+    let claims = CapabilityClaims {
+        project_boot_capable: true,
+        ..claims()
+    };
+    let token = signer().issue(&claims).expect("issue ProjectBoot grant");
+    let verified = keyring()
+        .verify(token.as_str(), NOW)
+        .expect("verify ProjectBoot grant");
+    assert!(verified.project_boot_capable());
+    assert_eq!(verified.ensure_lease(42, 3, 10), Err(AccessDenied));
+    assert_eq!(
+        verified.authorize(&StorageAccess::WriteIncoming {
+            job_id: 42,
+            attempt: 4,
+        }),
+        Err(AccessDenied)
+    );
 }
 
 #[test]

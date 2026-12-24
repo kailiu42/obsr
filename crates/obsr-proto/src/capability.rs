@@ -334,6 +334,12 @@ impl VerifiedCapability {
         &self.claims.worker_id
     }
 
+    /// Whether the issuer granted ProjectBoot failure reporting for this lease.
+    #[must_use]
+    pub fn project_boot_capable(&self) -> bool {
+        self.claims.project_boot_capable
+    }
+
     /// Checks that the token covers the requested job and attempt.
     ///
     /// # Errors

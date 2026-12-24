@@ -3,22 +3,24 @@
 mod common;
 
 use common::{
-    DEADLINE, Fixture, Replica, assign, assigned, commit, failed_result, heartbeat, reply,
+    DEADLINE, Fixture, Replica, assign, assigned, commit, failed_result, heartbeat, reply, resume,
 };
 use obsr_db::build::jobs::BuildJobState;
 use obsr_db::build::{profiles, telemetry};
 use obsr_db::testing::expire_build_job_lease;
+use obsr_dispatcher::Clock as _;
+use obsr_dispatcher::capability::test_keys;
 use obsr_dispatcher::testing::{
     FakeWorker, WORKER_BEARER, hello, lane_hooks, rpc_request, settings,
 };
 use obsr_model::types::{IsolationPolicy, ResourcePolicy};
-use obsr_proto::RESOURCE_PROTOCOL_REVISION;
 use obsr_proto::worker::v1::session_request::Message as Request;
 use obsr_proto::worker::v1::session_response::Message as Reply;
 use obsr_proto::worker::v1::{
     AssignJob, CommitResultStatus, ExecutionClass, Hardware, JobOutcome, JobStarted, Ready,
     RejectJob, RejectReason, ResourceTelemetry, ResourceVector,
 };
+use obsr_proto::{PROJECT_BOOT_PROTOCOL_REVISION, RESOURCE_PROTOCOL_REVISION};
 use tokio::time::timeout;
 use tonic::Code;
 
@@ -161,7 +163,7 @@ async fn revision_one_uses_legacy_kvm_and_cannot_reject_jobs() -> anyhow::Result
     );
     let committed = commit(&replica, &job)
         .await
-        .expect("legacy worker can commit on a revision-2 gateway");
+        .expect("legacy worker can commit on a revision-3 gateway");
     assert_eq!(committed.status, i32::from(CommitResultStatus::Accepted));
 
     let mut tx = fixture.db().pool().begin().await?;
@@ -203,7 +205,7 @@ async fn negotiated_revision_two_dispatches_with_slots_even_if_free_vector_is_em
     fixture.enqueue("container").await;
     let replica = fixture.replica(None).await;
     let mut hello = hello("container", 1);
-    hello.protocol_revision = RESOURCE_PROTOCOL_REVISION + 1;
+    hello.protocol_revision = RESOURCE_PROTOCOL_REVISION;
     hello.sandbox = "podman".into();
     hello.execution_class = ExecutionClass::Container.into();
     let (mut worker, welcome) = replica.connect(WORKER_BEARER, hello).await;
@@ -226,6 +228,48 @@ async fn negotiated_revision_two_dispatches_with_slots_even_if_free_vector_is_em
 
     drop((worker, replica));
     fixture.close().await;
+}
+
+#[tokio::test]
+async fn project_boot_capability_follows_the_negotiation_of_each_lease() -> anyhow::Result<()> {
+    let fixture = Fixture::start().await;
+    let replica = fixture.replica(None).await;
+    fixture.enqueue("project-kernel").await;
+    let mut modern = hello("project-boot-worker", 1);
+    modern.protocol_revision = PROJECT_BOOT_PROTOCOL_REVISION + 1;
+    modern.execution_class = ExecutionClass::Kvm.into();
+    let (mut worker, welcome) = replica.connect(WORKER_BEARER, modern.clone()).await;
+    assert_eq!(welcome.protocol_revision, PROJECT_BOOT_PROTOCOL_REVISION);
+    let job = assign(&mut worker).await;
+
+    let (_, keys) = test_keys();
+    let capable = |token: &str| -> anyhow::Result<bool> {
+        let now = u64::try_from(fixture.clock.now().unix_timestamp())?;
+        Ok(keys.verify(token, now)?.project_boot_capable())
+    };
+    assert!(capable(&job.capability_token)?);
+
+    fixture.advance_to_renewal(&job);
+    worker.send(heartbeat(&job)).await?;
+    let Reply::LeaseRenewed(renewed) = reply(&mut worker).await else {
+        panic!("expected a renewal from the revision-3 session");
+    };
+    assert_eq!(renewed.lease_id, job.lease_id);
+    assert!(capable(&renewed.capability_token)?);
+
+    modern.protocol_revision = RESOURCE_PROTOCOL_REVISION;
+    modern.resume.push(resume(&job));
+    let (mut successor, welcome) = replica.connect(WORKER_BEARER, modern).await;
+    assert_eq!(welcome.protocol_revision, RESOURCE_PROTOCOL_REVISION);
+    let Reply::LeaseRenewed(handed) = reply(&mut successor).await else {
+        panic!("expected handover to the revision-2 session");
+    };
+    assert_ne!(handed.lease_id, job.lease_id);
+    assert!(!capable(&handed.capability_token)?);
+
+    drop((successor, worker, replica));
+    fixture.close().await;
+    Ok(())
 }
 
 #[tokio::test]

@@ -71,6 +71,7 @@ async fn only_the_owner_can_resume_and_old_session_and_lease_are_fenced() {
     let request = rpc_request(
         CommitResultRequest {
             lease_id: replacement.lease_id,
+            boot_failure: None,
             ..failed_result(&original)
         },
         WORKER_BEARER,

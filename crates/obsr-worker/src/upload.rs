@@ -125,6 +125,7 @@ pub(crate) async fn commit(
                     } else {
                         None
                     },
+                    boot_failure: None,
                 })
             },
             |mut client, req| async move { client.commit_result(req).await },

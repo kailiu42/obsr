@@ -375,6 +375,7 @@ async fn badhost_for_one_worker_does_not_exhaust_the_arch() {
     let request = rpc_request(
         CommitResultRequest {
             outcome: JobOutcome::Badhost.into(),
+            boot_failure: None,
             ..failed_result(&original)
         },
         WORKER_BEARER,

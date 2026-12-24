@@ -13,8 +13,7 @@ use obsr_db::build::workers::{
 };
 use obsr_db::lease::Claim;
 use obsr_db::wakeup::{Topic, WakeupBus};
-use obsr_model::types::{JobId, ResourceVector, SizingMode};
-use obsr_proto::RESOURCE_PROTOCOL_REVISION;
+use obsr_model::types::{ExecutionClass, JobId, ResourceVector, SizingMode};
 use obsr_proto::worker::v1::session_request::Message as Request;
 use obsr_proto::worker::v1::session_response::Message as Response;
 use obsr_proto::worker::v1::{
@@ -22,6 +21,7 @@ use obsr_proto::worker::v1::{
     Ready, RejectJob, RejectReason, SessionRequest, SessionResponse, SlotState, Sysrq,
     UpgradeRequired, Welcome,
 };
+use obsr_proto::{PROJECT_BOOT_PROTOCOL_REVISION, RESOURCE_PROTOCOL_REVISION};
 use time::OffsetDateTime;
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::time::{self as timer, Instant};
@@ -39,7 +39,6 @@ use crate::{Gateway, capability, logs, matching, unavailable};
 
 use super::worker_build;
 
-const PROTOCOL_REVISION: u32 = RESOURCE_PROTOCOL_REVISION;
 const HELLO_TIMEOUT: Duration = Duration::from_secs(15);
 const REGISTRATION_INTERVAL: Duration = Duration::from_secs(60);
 const IDLE_POLL: Duration = Duration::from_secs(30);
@@ -154,7 +153,7 @@ impl Connection {
             )
             .await;
         }
-        hello.protocol_revision = PROTOCOL_REVISION.min(hello.protocol_revision);
+        hello.protocol_revision = PROJECT_BOOT_PROTOCOL_REVISION.min(hello.protocol_revision);
         let profile = Arc::new(
             matching::profile(&hello)
                 .ok_or_else(|| Status::invalid_argument("invalid worker Hello"))?,
@@ -732,11 +731,19 @@ impl Actor<'_> {
         deadline: OffsetDateTime,
         buildinfo: &str,
     ) -> Option<capability::Grants> {
-        capability::Grants::new(self.gateway, &self.profile.worker_id, lease, deadline, buildinfo)
-            .inspect_err(|reason| {
-                tracing::error!(job_id = wire_id(lease.job.id), attempt = lease.job.attempt.get(), %reason, "invalid job buildinfo");
-            })
-            .ok()
+        capability::Grants::new(
+            self.gateway,
+            &self.profile.worker_id,
+            lease,
+            deadline,
+            buildinfo,
+            self.profile.protocol_revision >= PROJECT_BOOT_PROTOCOL_REVISION
+                && self.profile.execution_class == Some(ExecutionClass::Kvm),
+        )
+        .inspect_err(|reason| {
+            tracing::error!(job_id = wire_id(lease.job.id), attempt = lease.job.attempt.get(), %reason, "invalid job buildinfo");
+        })
+        .ok()
     }
 
     async fn assign(

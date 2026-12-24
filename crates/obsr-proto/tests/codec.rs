@@ -1,8 +1,8 @@
 use std::fmt::Debug;
 
 use obsr_proto::worker::v1::{
-    AssignJob, BeginUploadRequest, BeginUploadResponse, BinaryInput, CancelJob, CancelMode,
-    CommitResultRequest, CommitResultResponse, CommitResultStatus, CrateVersion, Drain,
+    AssignJob, BeginUploadRequest, BeginUploadResponse, BinaryInput, BootFailure, CancelJob,
+    CancelMode, CommitResultRequest, CommitResultResponse, CommitResultStatus, CrateVersion, Drain,
     ExecutionClass, Hardware, Heartbeat, Hello, JobFinished, JobOutcome, JobStarted, LeaseRenewed,
     Linux, LogSignal, ProjectCertificateGetRequest, ProjectCertificateGetResponse, Ready,
     RejectJob, RejectReason, ResolveInputsRequest, ResolveInputsResponse, ResourceGrant,
@@ -488,6 +488,7 @@ fn commit_result_messages_round_trip() {
             md5: MD5.into(),
         }],
         telemetry: Some(telemetry_fixture()),
+        boot_failure: None,
     });
     round_trip(CommitResultResponse {
         status: CommitResultStatus::Mismatch as i32,
@@ -511,6 +512,7 @@ fn commit_result_telemetry_preserves_v1_wire_compatibility() {
             md5: "m".into(),
         }],
         telemetry: None,
+        boot_failure: None,
     };
     assert_eq!(
         CommitResultRequest::decode(&legacy[..]).expect("decode legacy CommitResultRequest"),
@@ -525,6 +527,48 @@ fn commit_result_telemetry_preserves_v1_wire_compatibility() {
           \x48\x09\x50\x0a\x58\x0b\x60\x0c\x68\x0d\x70\x0e\x78\x0f\x80\x01\x10\
           \x8a\x01\x03\x01\x02\x03\x92\x01\x03oom",
     );
+}
+
+#[test]
+fn project_boot_failures_preserve_revision_two_commit_wire_compatibility() {
+    let revision_two = b"\x08\x13\x10\x02\x18\x14\x20\x02\x32\x02\x50\x01";
+    let mut request = CommitResultRequest {
+        job_id: 19,
+        attempt: 2,
+        lease_id: 20,
+        outcome: JobOutcome::Failed as i32,
+        files: Vec::new(),
+        telemetry: Some(ResourceTelemetry {
+            oom_kills: Some(1),
+            ..Default::default()
+        }),
+        boot_failure: None,
+    };
+    assert_eq!(
+        CommitResultRequest::decode(&revision_two[..]).expect("decode revision 2 commit"),
+        request
+    );
+    assert_eq!(request.encode_to_vec().as_slice(), revision_two);
+
+    for (phase, wire) in [
+        (BootFailure::Unspecified, b"\x38\x00"),
+        (BootFailure::Input, b"\x38\x01"),
+        (BootFailure::Launch, b"\x38\x02"),
+        (BootFailure::Handshake, b"\x38\x03"),
+        (BootFailure::Session, b"\x38\x04"),
+    ] {
+        request.boot_failure = Some(phase.into());
+        assert_additive_wire_fields::<_, legacy::ResourceCommitResultRequest>(
+            &request,
+            revision_two,
+            wire,
+        );
+        assert_eq!(
+            request.encode_to_vec(),
+            [&revision_two[..], &wire[..]].concat(),
+            "{phase:?}"
+        );
+    }
 }
 
 #[test]
@@ -725,12 +769,12 @@ fn commit_result_debug_does_not_expose_telemetry_evidence() {
     assert!(debug.contains(&format!("evidence_bytes: {}", EVIDENCE.len())));
 }
 
-// The worker.v1 layout before resource reporting. Keep its tags independent of
-// the current generated types, reusing only messages that did not change.
+// History of worker.v1 layouts. Keep their tags independent of the current
+// generated types, reusing only messages that did not change.
 mod legacy {
     use obsr_proto::worker::v1::{
-        CrateVersion, Hardware, Heartbeat, JobFinished, JobOutcome, JobStarted, Linux, ResultFile,
-        ResumeJob,
+        CrateVersion, Hardware, Heartbeat, JobFinished, JobOutcome, JobStarted, Linux,
+        ResourceTelemetry, ResultFile, ResumeJob,
     };
     use prost::{Message, Oneof};
 
@@ -802,6 +846,22 @@ mod legacy {
         outcome: i32,
         #[prost(message, repeated, tag = "5")]
         files: Vec<ResultFile>,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    pub(super) struct ResourceCommitResultRequest {
+        #[prost(uint64, tag = "1")]
+        job_id: u64,
+        #[prost(uint32, tag = "2")]
+        attempt: u32,
+        #[prost(uint64, tag = "3")]
+        lease_id: u64,
+        #[prost(enumeration = "JobOutcome", tag = "4")]
+        outcome: i32,
+        #[prost(message, repeated, tag = "5")]
+        files: Vec<ResultFile>,
+        #[prost(message, optional, tag = "6")]
+        telemetry: Option<ResourceTelemetry>,
     }
 
     #[derive(Clone, PartialEq, Message)]
