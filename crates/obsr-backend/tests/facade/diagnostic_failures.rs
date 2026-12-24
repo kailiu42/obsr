@@ -147,8 +147,13 @@ async fn an_expired_historical_attempt_never_reads_its_retry_or_the_package_log(
 #[tokio::test]
 async fn a_current_committed_attempt_validates_its_own_sealed_range_and_eof() -> Result<()> {
     let shard = MockServer::start().await;
-    let fixture = Fixture::start(&shard).await;
+    let (mut fixture, valkey) = tokio::join!(Fixture::start(&shard), TestRedis::start());
+    fixture.backend = fixture.backend.with_redis(valkey.redis().clone());
     let job = fixture.commit_job().await;
+    valkey
+        .redis()
+        .append_log(&job.id.to_string(), job.attempt.get(), 0, b"header\n")
+        .await?;
     let current_placement = MockServer::start().await;
     let moved_url = current_placement.uri();
     let mut tx = fixture.db.db().pool().begin().await?;
@@ -176,7 +181,7 @@ async fn a_current_committed_attempt_validates_its_own_sealed_range_and_eof() ->
     tx.commit().await?;
 
     let sealed_path = format!("/v1/jobs/{}/{}/_log", job.id.get(), job.attempt.get());
-    let log = "error: Bad exit status from /private/tmp (%install)";
+    let log = "header\nerror: Bad exit status from /private/tmp (%install)";
     let length = log.len() as u64;
     let range = format!("bytes 0-{}/{length}", length - 1);
     let _sealed = Mock::given(method("GET"))
@@ -214,7 +219,9 @@ async fn a_current_committed_attempt_validates_its_own_sealed_range_and_eof() ->
     assert_eq!(page.data.log_end, Some(length));
     assert_eq!(page.data.markers[0].kind, FailureKind::RpmScriptExit);
     assert_eq!(page.data.markers[0].stage, Some(ExitStage::Install));
-    assert_eq!(page.data.markers[0].line_number, Some(1));
+    assert_eq!(page.data.markers[0].line_number, Some(2));
+    assert_eq!(page.data.markers[0].offset, 7);
+    assert!(!page.partial);
     assert_eq!(page.next_cursor, None);
 
     let eof = diagnostics.failures(job, length + 1, None).await?;
@@ -229,6 +236,54 @@ async fn a_current_committed_attempt_validates_its_own_sealed_range_and_eof() ->
             .is_empty(),
         "storage requests must use the current job's assigned shard, not the current project route"
     );
+    valkey.close().await;
+    fixture.db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_empty_live_log_distinguishes_archive_failure_from_missing_bytes() -> Result<()> {
+    let shard = MockServer::start().await;
+    let (mut fixture, valkey) = tokio::join!(Fixture::start(&shard), TestRedis::start());
+    fixture.backend = fixture.backend.with_redis(valkey.redis().clone());
+    let job = fixture.commit_job().await;
+    let sealed_path = format!("/v1/jobs/{}/{}/_log", job.id.get(), job.attempt.get());
+    let diagnostics = Diagnostics::new(&fixture.backend, None, "failure-test");
+    for (response, expected, source_state) in [
+        (
+            ResponseTemplate::new(500),
+            FailureLogState::Unavailable,
+            SourceState::Unavailable,
+        ),
+        (
+            ResponseTemplate::new(206).set_body_string("not a valid range response"),
+            FailureLogState::Unavailable,
+            SourceState::Unavailable,
+        ),
+        (
+            ResponseTemplate::new(404),
+            FailureLogState::Expired,
+            SourceState::Stale,
+        ),
+    ] {
+        let _mock = Mock::given(method("GET"))
+            .and(path(sealed_path.as_str()))
+            .respond_with(response)
+            .expect(1)
+            .mount_as_scoped(&shard)
+            .await;
+        let page = diagnostics.failures(job, 0, None).await?;
+        assert_eq!(page.data.state, expected);
+        assert!(page.partial);
+        assert!(page.data.markers.is_empty());
+        assert_eq!(page.next_cursor, None);
+        assert!(
+            page.sources
+                .iter()
+                .any(|source| { source.name == "repostore" && source.state == source_state })
+        );
+    }
+    valkey.close().await;
     fixture.db.close().await;
     Ok(())
 }
