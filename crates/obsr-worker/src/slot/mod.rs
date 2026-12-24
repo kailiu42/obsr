@@ -268,6 +268,21 @@ impl Job {
     where
         F: Future<Output = Result<Response<T>, Status>>,
     {
+        self.rpc_with(self.runtime.gateway.client(), body, send, false)
+            .await?
+            .map_err(|_| Failure::Outcome(JobOutcome::Failed))
+    }
+
+    async fn rpc_with<B, T, C, F>(
+        &self,
+        client: impl Future<Output = anyhow::Result<C>>,
+        body: impl FnOnce(LeaseConnection) -> Result<B, Failure>,
+        send: impl FnOnce(C, Request<B>) -> F,
+        require_current: bool,
+    ) -> Result<Result<T, Code>, Failure>
+    where
+        F: Future<Output = Result<Response<T>, Status>>,
+    {
         if self.lease.borrow().is_none() {
             let mut cancellation = self.cancel.clone();
             tokio::select! {
@@ -275,12 +290,7 @@ impl Job {
                 result=self.connected()=>{result?;}
             }
         }
-        let client = self
-            .runtime
-            .gateway
-            .client()
-            .await
-            .map_err(|_| Failure::Retry)?;
+        let client = client.await.map_err(|_| Failure::Retry)?;
         let (connection, req) = {
             let lease = self.lease.borrow();
             let connection = lease.ok_or(Failure::Retry)?;
@@ -296,17 +306,29 @@ impl Job {
             .await
             .map_err(|_| Failure::Retry)?;
         match response {
-            Ok(response) => Ok(response.into_inner()),
+            // A certificate is local build input, not the acknowledgment of
+            // a server-side operation; discard replies from superseded leases.
+            Ok(response) if require_current => {
+                let lease = self.lease.borrow();
+                if *lease != Some(connection) {
+                    return Err(Failure::Retry);
+                }
+                if Instant::now() >= connection.deadline {
+                    return Err(Failure::Fenced);
+                }
+                Ok(Ok(response.into_inner()))
+            }
+            Ok(response) => Ok(Ok(response.into_inner())),
             Err(_) if *self.lease.borrow() != Some(connection) => Err(Failure::Retry),
-            Err(status) => Err(match status.code() {
-                Code::FailedPrecondition | Code::PermissionDenied => Failure::Fenced,
+            Err(status) => match status.code() {
+                Code::FailedPrecondition | Code::PermissionDenied => Err(Failure::Fenced),
                 Code::Unavailable
                 | Code::DeadlineExceeded
                 | Code::Unknown
                 | Code::Cancelled
-                | Code::Unauthenticated => Failure::Retry,
-                _ => Failure::Outcome(JobOutcome::Failed),
-            }),
+                | Code::Unauthenticated => Err(Failure::Retry),
+                code => Ok(Err(code)),
+            },
         }
     }
 

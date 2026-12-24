@@ -57,9 +57,14 @@ case "$recipe" in
         printf '%s\n' 'an unpublished partial APK' >"$results/APKS/obsr-replay-apk-1.0-r1.apk"
         ;;
     *)
-        if [ -z "$recipe" ] || [ "$(cat "$recipe")" != 'Name: demo' ]; then
+        if [ -z "$recipe" ] || ! grep -Fqx 'Name: demo' "$recipe"; then
             printf '%s\n' 'downloaded recipe missing or corrupt' >>"$log"
             exit 1
+        fi
+        if [ -f "$control/project-certificate.pem" ]; then
+            cmp -s "$control/project-certificate.pem" "${recipe%/*}/_projectcert.crt"
+        else
+            test ! -e "${recipe%/*}/_projectcert.crt"
         fi
 
         read -r name archive <"$rpmlist"

@@ -24,13 +24,19 @@ use tonic::Status;
 
 use support::replay::{self, Scenario};
 use support::{
-    BINARY, BINARY_MD5, Build, CommitReply, LOG_END, LOG_START, PatchFault, Published, Session,
-    Worker, assign, cancel, renew, revision, within,
+    BINARY, BINARY_MD5, Build, CertificateReply, CommitReply, LOG_END, LOG_START, PatchFault,
+    Published, RECIPE, RECIPE_NAME, Session, Worker, assign, assign_sources, cancel, renew,
+    revision, within,
 };
 
 const LEASE: u64 = 11;
 const RENEWED: u64 = LEASE + 1;
 const SPEC_SUCCESS: &[&str] = &["_buildenv", "_statistics", "demo.rpm", "logfile", "meta"];
+const CERTIFICATE: &[u8] = include_bytes!("fixtures/project-certificate.pem");
+const CERTIFICATE_RECIPE: &[(&str, &[u8])] = &[(
+    RECIPE_NAME,
+    b"Name: demo\n \t#\tneedssslcertforbuild \r\nObs: needssslcertforbuild\n",
+)];
 
 #[tokio::test]
 async fn hello_advertises_worker_build_metadata() {
@@ -82,6 +88,199 @@ fn outcome(finished: &JobFinished, expected: JobOutcome, committed: bool) {
     assert_eq!(finished.attempt, 1, "{finished:?}");
     assert_eq!(finished.outcome(), expected, "{finished:?}");
     assert_eq!(finished.committed, committed, "{finished:?}");
+}
+
+#[tokio::test]
+async fn project_certificate_is_requested_only_for_matching_recipes() {
+    for service in [false, true] {
+        let mut worker = Worker::with_certificate(&[(RECIPE_NAME, RECIPE)], service).await;
+        let mut session = ready(&mut worker, 1).await;
+        begin(&worker, &mut session, 1).await.finish();
+        outcome(&session.finished(1).await, JobOutcome::Succeeded, true);
+        assert!(worker.gateway.certificate_requests().is_empty());
+    }
+
+    let mut worker = Worker::with_certificate(CERTIFICATE_RECIPE, true).await;
+    worker.expect_build_certificate(CERTIFICATE);
+    worker.gateway.project_certificate(CERTIFICATE.to_vec());
+    let mut session = ready(&mut worker, 1).await;
+    let assignment = assign_sources(1, LEASE, CERTIFICATE_RECIPE);
+    let dispatched = xml::from_str(std::str::from_utf8(&assignment.buildinfo).unwrap()).unwrap();
+    session.send(ToWorker::AssignJob(assignment)).await;
+    let started = session.started(1).await;
+    worker.wait_build(started.slot).await.finish();
+    outcome(&session.finished(1).await, JobOutcome::Succeeded, true);
+    assert_eq!(
+        worker.gateway.certificate_requests(),
+        [(1, 1, session.access_generation, LEASE)]
+    );
+    worker.gateway.check_publication(1, 1, |calls| {
+        let (document, _) = replay::uploaded_xml(&worker, calls[0], "_buildenv");
+        buildenv(&document, &dispatched);
+        manifest(calls[0], JobOutcome::Succeeded, SPEC_SUCCESS);
+    });
+}
+
+async fn check_certificate_failure(worker: &Worker, session: &mut Session, job: u64, reason: &str) {
+    session.started(job).await;
+    outcome(&session.finished(job).await, JobOutcome::Failed, true);
+    let bytes = worker.storage.staged(job, "logfile");
+    let log = std::str::from_utf8(&bytes).expect("UTF-8 failure log");
+    assert!(log.contains(reason), "{log}");
+    assert!(
+        !log.contains("private-fixture-detail") && !log.contains(LOG_START),
+        "{log}"
+    );
+    assert!(!worker.output().contains("private-fixture-detail"));
+}
+
+#[tokio::test]
+async fn project_certificate_errors_fail_closed_without_remote_details() {
+    let mut old_worker = Worker::with_certificate(CERTIFICATE_RECIPE, false).await;
+    let mut old_session = ready(&mut old_worker, 1).await;
+    old_session
+        .send(ToWorker::AssignJob(assign_sources(
+            1,
+            LEASE,
+            CERTIFICATE_RECIPE,
+        )))
+        .await;
+    check_certificate_failure(
+        &old_worker,
+        &mut old_session,
+        1,
+        "dispatcher does not support project certificates",
+    )
+    .await;
+
+    let mut worker = Worker::with_certificate(CERTIFICATE_RECIPE, true).await;
+    let mut session = ready(&mut worker, 1).await;
+    worker.gateway.script_certificate([
+        CertificateReply::Immediate(Err(Status::not_found("private-fixture-detail"))),
+        CertificateReply::Immediate(Err(Status::internal("private-fixture-detail"))),
+        CertificateReply::Immediate(Ok([CERTIFICATE, b"private-fixture-detail"].concat())),
+        CertificateReply::Immediate(Ok(vec![
+            b'x';
+            obsr_proto::MAX_PROJECT_CERTIFICATE_PEM_BYTES + 1
+        ])),
+    ]);
+    for (job, reason) in [
+        (1, "effective project signing key or certificate is missing"),
+        (
+            2,
+            "effective project signing key has expired or its certificate is invalid",
+        ),
+        (3, "certificate"),
+        (4, "project certificate response exceeds its size limit"),
+    ] {
+        session
+            .send(ToWorker::AssignJob(assign_sources(
+                job,
+                LEASE,
+                CERTIFICATE_RECIPE,
+            )))
+            .await;
+        check_certificate_failure(&worker, &mut session, job, reason).await;
+    }
+
+    const CONFLICT: &[(&str, &[u8])] = &[
+        CERTIFICATE_RECIPE[0],
+        ("_projectcert.crt", b"tracked source file"),
+    ];
+    let mut worker = Worker::with_certificate(CONFLICT, true).await;
+    let mut session = ready(&mut worker, 1).await;
+    session
+        .send(ToWorker::AssignJob(assign_sources(1, LEASE, CONFLICT)))
+        .await;
+    check_certificate_failure(
+        &worker,
+        &mut session,
+        1,
+        "source file collides with _projectcert.crt",
+    )
+    .await;
+    assert!(worker.gateway.certificate_requests().is_empty());
+}
+
+#[tokio::test]
+async fn project_certificate_rpc_uses_the_current_lease_and_stops_on_fencing_or_cancellation() {
+    let mut worker = Worker::with_certificate(CERTIFICATE_RECIPE, true).await;
+    worker.expect_build_certificate(CERTIFICATE);
+    let mut session = ready(&mut worker, 1).await;
+    let (entered, pending) = oneshot::channel();
+    let (reply, held) = oneshot::channel();
+    worker.gateway.script_certificate([CertificateReply::Held {
+        entered,
+        reply: held,
+    }]);
+    worker.gateway.project_certificate(CERTIFICATE.to_vec());
+    session
+        .send(ToWorker::AssignJob(assign_sources(
+            1,
+            LEASE,
+            CERTIFICATE_RECIPE,
+        )))
+        .await;
+    let started = session.started(1).await;
+    within("certificate RPC on original lease", pending)
+        .await
+        .unwrap();
+    session
+        .send(ToWorker::LeaseRenewed(renew(1, RENEWED)))
+        .await;
+    session.barrier().await;
+    reply.send(Ok(b"stale response".to_vec())).unwrap();
+    worker.wait_build(started.slot).await.finish();
+    outcome(&session.finished(1).await, JobOutcome::Succeeded, true);
+    assert_eq!(
+        worker.gateway.certificate_requests(),
+        [
+            (1, 1, session.access_generation, LEASE),
+            (1, 1, session.access_generation, RENEWED),
+        ]
+    );
+
+    worker
+        .gateway
+        .script_certificate([CertificateReply::Immediate(Err(
+            Status::failed_precondition("lease superseded"),
+        ))]);
+    session
+        .send(ToWorker::AssignJob(assign_sources(
+            2,
+            LEASE,
+            CERTIFICATE_RECIPE,
+        )))
+        .await;
+    session.started(2).await;
+    outcome(&session.finished(2).await, JobOutcome::Failed, false);
+    worker.gateway.check_publication(2, 0, |_| {});
+
+    let (entered, pending) = oneshot::channel();
+    let (reply, held) = oneshot::channel();
+    worker.gateway.script_certificate([CertificateReply::Held {
+        entered,
+        reply: held,
+    }]);
+    session
+        .send(ToWorker::AssignJob(assign_sources(
+            3,
+            LEASE,
+            CERTIFICATE_RECIPE,
+        )))
+        .await;
+    session.started(3).await;
+    within("certificate RPC before cancellation", pending)
+        .await
+        .unwrap();
+    session
+        .send(ToWorker::CancelJob(cancel(3, CancelMode::Discard)))
+        .await;
+    assert!(!session.finished(3).await.committed);
+    // Completion must not wait for the blocked RPC, launch a build, or publish.
+    let _ = reply.send(Ok(CERTIFICATE.to_vec()));
+    worker.gateway.check_publication(3, 0, |_| {});
+    assert!(!String::from_utf8_lossy(&worker.gateway.live_log(3)).contains(LOG_START));
 }
 
 fn manifest(commit: &Published, expected_outcome: JobOutcome, names: &[&str]) {

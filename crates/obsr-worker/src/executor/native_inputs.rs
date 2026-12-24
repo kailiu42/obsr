@@ -2,7 +2,7 @@
 
 use std::{
     collections::HashMap,
-    fs::{File, Permissions},
+    fs::{self, File, Permissions},
     io::{self, BufRead as _, BufReader, Read as _, Seek as _, Write as _},
     os::unix::fs::PermissionsExt as _,
     path::Path,
@@ -10,6 +10,7 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, bail, ensure};
+use md5::Md5;
 use obsr_builder::{core::TrustedProfile, driver::Cancellation};
 use obsr_buildrecipe::{prjconf::BuildConfig, recipe::RecipeType};
 use obsr_model::xml::{BuildInfo, buildinfo::BuildDependency};
@@ -19,14 +20,17 @@ use rustix::fs::{Mode, OFlags, open};
 use sha2::{Digest as _, Sha256};
 use tempfile::NamedTempFile;
 
-use super::args::{BuildPlan, effective_engine};
+use super::{
+    args::{BuildPlan, effective_engine},
+    recipe::{MAX_RECIPE_BYTES, RecipeFeatures},
+};
 use crate::{
     cache::{digest_eq, digest_reader},
-    inputs::PreparedInputs,
+    inputs::{PreparedInputs, SOURCES},
+    project_certificate::{FILE_NAME as PROJECT_CERTIFICATE_NAME, source_name_conflicts},
 };
 
 const SECTOR: u64 = 512;
-const MAX_RECIPE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_OBJECTS: usize = 8_192;
 
 pub(super) struct NativeInputs {
@@ -70,9 +74,18 @@ pub(super) fn build(
         .config
         .as_deref()
         .context("missing expanded project configuration")?;
-    let object_count = prepared
-        .sources
-        .len()
+    let certificate = if prepared.recipe.needs_project_certificate {
+        let certificate = prepared
+            .project_certificate
+            .as_ref()
+            .context("required native project certificate is missing")?;
+        check_certificate_name(root, prepared)?;
+        Some(certificate.as_bytes())
+    } else {
+        None
+    };
+    let source_count = prepared.sources.len() + usize::from(certificate.is_some());
+    let object_count = source_count
         .saturating_add(prepared.dependencies.len())
         .saturating_add(1);
     ensure!(
@@ -99,10 +112,12 @@ pub(super) fn build(
         .iter()
         .map(|source| source.size)
         .chain(prepared.package_pins.values().map(|(size, _)| *size))
+        .chain(certificate.map(|bytes| bytes.len() as u64))
         .try_fold(expanded_config.len() as u64, u64::checked_add)
         .context("native input size overflows")?;
     pack.check_size(input_size)?;
-    let mut sources = Vec::with_capacity(prepared.sources.len());
+    let mut sources = Vec::with_capacity(source_count);
+    let mut packed_recipe = None;
     for source in &prepared.sources {
         let object_id = pack.file(&source.path, source.size, &source.sha256)?;
         sources.push(v1::Source {
@@ -112,8 +127,25 @@ pub(super) fn build(
             origin: None,
         });
         if source.name == plan.name {
-            pack.inspect_recipe(source.size)?;
+            packed_recipe = Some(pack.inspect_recipe(source.size)?);
         }
+    }
+    let packed_recipe = packed_recipe.context("native RPM recipe is missing")?;
+    ensure!(
+        packed_recipe.needs_project_certificate == prepared.recipe.needs_project_certificate,
+        "native RPM recipe project certificate requirement changed"
+    );
+    if let Some(bytes) = certificate {
+        sources.push(v1::Source {
+            object_id: pack.bytes(bytes)?,
+            name: PROJECT_CERTIFICATE_NAME.to_owned(),
+            md5: Some(Md5::digest(bytes).to_vec()),
+            // Distinguish the worker-supplied file from the pinned OBS source listing.
+            origin: Some(v1::InputOrigin {
+                kind: v1::InputOriginKind::InternalObs.into(),
+                ..Default::default()
+            }),
+        });
     }
     let expanded_config_object_id = pack.bytes(expanded_config.as_bytes())?;
     let mut dependencies = Vec::with_capacity(prepared.dependencies.len());
@@ -176,6 +208,24 @@ pub(super) fn build(
         start: encode(spec)?,
         objects: disk,
     })
+}
+
+fn check_certificate_name(root: &Path, prepared: &PreparedInputs) -> Result<()> {
+    ensure!(
+        !prepared
+            .sources
+            .iter()
+            .any(|source| source_name_conflicts(&source.name)),
+        "native source conflicts with reserved project certificate {PROJECT_CERTIFICATE_NAME}"
+    );
+    let path = root.join(SOURCES).join(PROJECT_CERTIFICATE_NAME);
+    match fs::symlink_metadata(path) {
+        Ok(_) => bail!(
+            "native source conflicts with reserved project certificate {PROJECT_CERTIFICATE_NAME}"
+        ),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).context("checking native project certificate source path"),
+    }
 }
 
 fn encode(mut spec: v1::BuildSpec) -> Result<v1::Start> {
@@ -589,7 +639,7 @@ impl<'a> ObjectDisk<'a> {
         id
     }
 
-    fn inspect_recipe(&mut self, size: u64) -> Result<()> {
+    fn inspect_recipe(&mut self, size: u64) -> Result<RecipeFeatures> {
         ensure!(
             size != 0 && size <= MAX_RECIPE_BYTES,
             "native RPM recipe is empty or exceeds the builder size limit"
@@ -597,33 +647,18 @@ impl<'a> ObjectDisk<'a> {
         self.file.seek(io::SeekFrom::Start(self.len - size))?;
         let mut recipe = BufReader::new((&mut self.file).take(size));
         let mut line = Vec::new();
+        let mut features = RecipeFeatures::default();
         while recipe.read_until(b'\n', &mut line)? != 0 {
             check_cancellation(self.cancellation)?;
             std::str::from_utf8(&line).context("native RPM recipe is not UTF-8")?;
-            if let Some(marker) = line.strip_prefix(b"#") {
-                ensure!(
-                    !matches!(
-                        marker.trim_ascii(),
-                        b"needsbinariesforbuild"
-                            | b"needspubkeyforbuild"
-                            | b"needssslcertforbuild"
-                            | b"needsappxsslcertforbuild"
-                    ),
-                    "native builder does not support requested OBS recipe inputs"
-                );
-            }
-            if let Some(marker) = line.strip_prefix(b"Obs:") {
-                ensure!(
-                    !matches!(
-                        marker.trim_ascii(),
-                        b"needssslcertforbuild" | b"needsappxsslcertforbuild"
-                    ),
-                    "native builder does not support requested OBS recipe inputs"
-                );
-            }
+            features.inspect_line(&line)?;
+            ensure!(
+                !features.needs_binaries,
+                "native builder does not support requested OBS recipe inputs"
+            );
             line.clear();
         }
-        Ok(())
+        Ok(features)
     }
 
     fn finish(self) -> Result<(Vec<v1::Blob>, NamedTempFile)> {

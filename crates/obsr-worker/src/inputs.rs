@@ -18,12 +18,16 @@ use obsr_proto::{
     worker::v1::{BinaryInput, JobOutcome, ResolveInputsResponse, SourceInput},
 };
 use obsr_storage_client::worker::{ConflictKind, DataPlaneError, InputFile, WorkerDataPlane};
-use tokio::sync::watch;
+use tokio::{io::AsyncReadExt as _, sync::watch};
 
 use crate::{
     Runtime,
     cache::{BinaryCache, BinaryFile, detach_artifact, digest_eq, digest_reader, disk},
-    executor::BuildPlan,
+    executor::{
+        BuildPlan,
+        recipe::{MAX_RECIPE_BYTES, RecipeFeatures},
+    },
+    project_certificate::{ProjectCertificate, source_name_conflicts},
 };
 
 pub(crate) const SOURCES: &str = ".build-srcdir";
@@ -34,6 +38,8 @@ const PACKAGES: &str = ".pkgs";
 pub(crate) enum InputError {
     #[error("{0}")]
     Manifest(&'static str),
+    #[error(transparent)]
+    Recipe(anyhow::Error),
     #[error(transparent)]
     Storage(#[from] DataPlaneError),
 }
@@ -47,7 +53,7 @@ impl From<io::Error> for InputError {
 impl InputError {
     pub(crate) fn outcome(&self) -> Option<JobOutcome> {
         match self {
-            Self::Manifest(_) => Some(JobOutcome::Failed),
+            Self::Manifest(_) | Self::Recipe(_) => Some(JobOutcome::Failed),
             Self::Storage(error) => classify(error),
         }
     }
@@ -84,7 +90,7 @@ pub(crate) async fn prepare(
     cap: &watch::Receiver<CapabilityToken>,
     native_input_cap: Option<u64>,
 ) -> Result<PreparedInputs, InputError> {
-    stage(
+    let mut prepared = stage(
         &runtime.plane,
         Some(&runtime.cache),
         root,
@@ -93,7 +99,19 @@ pub(crate) async fn prepare(
         cap,
         native_input_cap,
     )
-    .await
+    .await?;
+    prepared.recipe = inspect_recipe(&root.join(SOURCES).join(plan.name)).await?;
+    if prepared.recipe.needs_project_certificate
+        && resolved
+            .sources
+            .iter()
+            .any(|source| source_name_conflicts(&source.name))
+    {
+        return Err(InputError::Recipe(anyhow::anyhow!(
+            "source file collides with _projectcert.crt"
+        )));
+    }
+    Ok(prepared)
 }
 
 /// Stages verified inputs with an optional daemon cache and native staging budget.
@@ -139,19 +157,14 @@ pub(crate) async fn stage(
     fs::create_dir(&staged_sources)?;
     fs::create_dir(&staged_packages)?;
 
-    let mut inputs = PreparedInputs {
-        packages: BTreeMap::new(),
-        dependencies: Vec::with_capacity(binaries.len()),
-        sources: Vec::new(),
-        package_pins: BTreeMap::new(),
-    };
+    let mut prepared_sources = Vec::new();
     for source in sources {
         let path = staged_sources.join(&source.record.name);
         let outcome = plane.download(&source.input, cap, &path).await?;
         metrics::counter!("obsr_worker_download_bytes_total").increment(outcome.size);
         verify_source(path, &source.record.md5).await?;
         if native_input_cap.is_some() {
-            inputs.sources.push(PreparedSource {
+            prepared_sources.push(PreparedSource {
                 name: source.record.name.clone(),
                 md5: source.record.md5.clone(),
                 path: root.join(SOURCES).join(&source.record.name),
@@ -161,6 +174,14 @@ pub(crate) async fn stage(
         }
     }
 
+    let mut inputs = PreparedInputs {
+        recipe: RecipeFeatures::default(),
+        project_certificate: None,
+        packages: BTreeMap::new(),
+        dependencies: Vec::with_capacity(binaries.len()),
+        sources: prepared_sources,
+        package_pins: BTreeMap::new(),
+    };
     let packages = root.join(PACKAGES);
     for (index, binary) in binaries {
         let ResolvedBinary {
@@ -202,6 +223,8 @@ pub(crate) async fn stage(
 
 /// Verified inputs and their publishable dependency provenance in build order.
 pub(crate) struct PreparedInputs {
+    pub(crate) recipe: RecipeFeatures,
+    pub(crate) project_certificate: Option<ProjectCertificate>,
     pub(crate) packages: BTreeMap<String, PathBuf>,
     pub(crate) dependencies: Vec<BuildDependency>,
     pub(crate) sources: Vec<PreparedSource>,
@@ -226,6 +249,23 @@ pub(crate) fn provenance(
         .into_iter()
         .map(|(_, binary)| binary.dependency)
         .collect())
+}
+
+async fn inspect_recipe(path: &Path) -> Result<RecipeFeatures, InputError> {
+    let file = tokio::fs::File::open(path).await?;
+    let length = file.metadata().await?.len();
+    let too_large = || InputError::Recipe(anyhow::anyhow!("build recipe exceeds 16 MiB"));
+    if length > MAX_RECIPE_BYTES {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::with_capacity(length as usize);
+    file.take(MAX_RECIPE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .await?;
+    if bytes.len() as u64 > MAX_RECIPE_BYTES {
+        return Err(too_large());
+    }
+    RecipeFeatures::inspect(&bytes).map_err(InputError::Recipe)
 }
 
 /// Gives archives that obs-build exposes their own inodes before it can link them into the build.

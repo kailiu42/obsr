@@ -4,8 +4,12 @@ use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
 use obsr_proto::{
+    MAX_PROJECT_CERTIFICATE_PEM_BYTES,
     capability::{CAPABILITY_METADATA_KEY, CapabilityToken},
-    worker::v1::worker_gateway_client::WorkerGatewayClient,
+    worker::v1::{
+        project_certificate_client::ProjectCertificateClient,
+        worker_gateway_client::WorkerGatewayClient,
+    },
 };
 use tokio::{fs, io::AsyncReadExt as _, time::Instant};
 use tonic::{
@@ -84,6 +88,17 @@ impl Gateway {
     /// Creates a client with current authorization; call again before each job RPC/retry.
     pub(crate) async fn client(&self) -> Result<Client> {
         Ok(self.session_client().await?.0)
+    }
+
+    pub(crate) async fn project_certificate_client(
+        &self,
+    ) -> Result<ProjectCertificateClient<InterceptedService<Channel, BearerAuth>>> {
+        let token = self.oidc.token().await?;
+        Ok(
+            ProjectCertificateClient::with_interceptor(self.channel.clone(), BearerAuth(token))
+                // The protobuf bytes field adds a tag and a length varint.
+                .max_decoding_message_size(MAX_PROJECT_CERTIFICATE_PEM_BYTES + 4),
+        )
     }
 
     /// Creates a Session client and returns the deadline for reconnecting with a fresh token.

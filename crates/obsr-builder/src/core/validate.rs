@@ -3,14 +3,17 @@
 use std::collections::{HashMap, HashSet};
 
 use obsr_proto::{
+    MAX_PROJECT_CERTIFICATE_PEM_BYTES,
     builder::{MAX_FRAME_BYTES, v1},
     dataplane::validate_result_name,
 };
 use sha2::{Digest, Sha256};
 
 use super::{
-    Bootstrap, Budget, ValidationError, checked_span, limits::validate_budget,
-    manifest::verify_source_manifest, order,
+    Bootstrap, Budget, ValidationError, checked_span,
+    limits::validate_budget,
+    manifest::{is_project_certificate, verify_source_manifest},
+    order,
 };
 
 /// Required-feature names understood by this builder.
@@ -466,6 +469,12 @@ fn validate_sources(
             .map(<[u8; 16]>::try_from)
             .transpose()
             .map_err(|_| ValidationError::Invalid("source file MD5"))?;
+        if is_project_certificate(source)
+            && (md5.is_none()
+                || !(1..=MAX_PROJECT_CERTIFICATE_PEM_BYTES as u64).contains(&blob.size_bytes))
+        {
+            return Err(ValidationError::Invalid("project certificate object"));
+        }
         if source.name == recipe {
             if blob.size_bytes == 0 {
                 return Err(ValidationError::Invalid("empty RPM recipe"));

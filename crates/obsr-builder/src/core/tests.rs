@@ -242,6 +242,57 @@ fn local_build_cannot_claim_internal_provenance() {
 }
 
 #[test]
+fn worker_certificate_preserves_the_pinned_source_manifest() {
+    use md5::Md5;
+
+    let mut spec = spec();
+    let inputs = spec.inputs.as_mut().unwrap();
+    let files = &mut inputs.sources.as_mut().unwrap().entries;
+    files[0].md5 = Some(vec![0; 16]);
+    let pin = hex::encode(Md5::digest(
+        b"00000000000000000000000000000000  demo.spec\n",
+    ));
+    inputs.verifymd5 = Some(pin);
+    files.push(v1::Source {
+        object_id: 2,
+        name: "_projectcert.crt".into(),
+        md5: Some(vec![1; 16]),
+        origin: Some(v1::InputOrigin {
+            kind: v1::InputOriginKind::InternalObs as i32,
+            ..Default::default()
+        }),
+    });
+    inputs.objects.push(object(2));
+    assert!(matches!(
+        validate_spec(&spec),
+        Err(ValidationError::Invalid(_))
+    ));
+    spec.identity = Some(v1::build_spec::Identity::Server(v1::ServerIdentity {
+        job_id: 7,
+        attempt: 1,
+        lease_generation: 1,
+        lane: v1::BuildLane::Primary as i32,
+    }));
+    let validated = validate_spec(&spec).unwrap();
+    assert_eq!(validated.sources()[1].name, "_projectcert.crt");
+    assert_eq!(validated.sources()[1].md5, Some([1; 16]));
+
+    let entries = &mut spec
+        .inputs
+        .as_mut()
+        .unwrap()
+        .sources
+        .as_mut()
+        .unwrap()
+        .entries;
+    entries[1].origin = None;
+    assert!(matches!(
+        validate_spec(&spec),
+        Err(ValidationError::SourceManifest)
+    ));
+}
+
+#[test]
 fn grant_charge_and_project_jobs_are_distinct_from_ceiling() {
     let mut spec = spec();
     let make_grant = |charge| {

@@ -3,14 +3,17 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use obsr_proto::capability::CAPABILITY_METADATA_KEY;
+use obsr_proto::worker::v1::project_certificate_server::{
+    ProjectCertificate, ProjectCertificateServer,
+};
 use obsr_proto::worker::v1::session_request::Message as FromWorker;
 use obsr_proto::worker::v1::session_response::Message as ToWorker;
 use obsr_proto::worker::v1::worker_gateway_server::{WorkerGateway, WorkerGatewayServer};
 use obsr_proto::worker::v1::{
     AssignJob, BeginUploadRequest, BeginUploadResponse, CommitResultRequest, CommitResultResponse,
-    CommitResultStatus, Heartbeat, Hello, JobFinished, JobStarted, Ready, ResolveInputsRequest,
-    ResolveInputsResponse, SessionRequest, SessionResponse, StreamLogRequest, StreamLogResponse,
-    Welcome,
+    CommitResultStatus, Heartbeat, Hello, JobFinished, JobStarted, ProjectCertificateGetRequest,
+    ProjectCertificateGetResponse, Ready, ResolveInputsRequest, ResolveInputsResponse,
+    SessionRequest, SessionResponse, StreamLogRequest, StreamLogResponse, Welcome,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -161,6 +164,16 @@ pub(crate) enum CommitReply {
     },
 }
 
+type CertificateResult = Result<Vec<u8>, Status>;
+
+pub(crate) enum CertificateReply {
+    Immediate(CertificateResult),
+    Held {
+        entered: oneshot::Sender<()>,
+        reply: oneshot::Receiver<CertificateResult>,
+    },
+}
+
 #[derive(Debug)]
 pub(crate) struct Published {
     pub(crate) request: CommitResultRequest,
@@ -177,6 +190,8 @@ enum Observation {
 #[derive(Default)]
 struct Journal {
     commits: VecDeque<CommitReply>,
+    certificate_replies: VecDeque<CertificateReply>,
+    certificate_requests: Vec<(u64, u32, u64, u64)>,
     sequence: Vec<Observation>,
     logs: BTreeMap<u64, Vec<u8>>,
     starts: BTreeMap<u64, usize>,
@@ -205,6 +220,23 @@ pub(crate) struct GatewayServer {
 
 impl GatewayServer {
     pub(super) async fn start(pki: &Pki, idp: Credentials, store: &StoreServer) -> Self {
+        Self::start_inner(pki, idp, store, false).await
+    }
+
+    pub(super) async fn start_with_project_certificate(
+        pki: &Pki,
+        idp: Credentials,
+        store: &StoreServer,
+    ) -> Self {
+        Self::start_inner(pki, idp, store, true).await
+    }
+
+    async fn start_inner(
+        pki: &Pki,
+        idp: Credentials,
+        store: &StoreServer,
+        project_certificate: bool,
+    ) -> Self {
         let (listener, address) = tls::bind().await;
         let (sessions, rx) = mpsc::unbounded_channel();
         let journal = Arc::new(Mutex::new(Journal::default()));
@@ -222,6 +254,9 @@ impl GatewayServer {
             Server::builder()
                 .tls_config(tls)
                 .expect("configure gRPC mTLS")
+                .add_optional_service(
+                    project_certificate.then(|| ProjectCertificateServer::new(gateway.clone())),
+                )
                 .add_service(WorkerGatewayServer::new(gateway))
                 .serve_with_incoming(TcpListenerStream::new(listener))
                 .await
@@ -247,6 +282,26 @@ impl GatewayServer {
             .expect("gateway journal")
             .commits
             .extend(replies);
+    }
+
+    pub(crate) fn project_certificate(&self, pem: Vec<u8>) {
+        self.script_certificate([CertificateReply::Immediate(Ok(pem))]);
+    }
+
+    pub(crate) fn script_certificate(&self, replies: impl IntoIterator<Item = CertificateReply>) {
+        self.journal
+            .lock()
+            .expect("gateway journal")
+            .certificate_replies
+            .extend(replies);
+    }
+
+    pub(crate) fn certificate_requests(&self) -> Vec<(u64, u32, u64, u64)> {
+        self.journal
+            .lock()
+            .expect("gateway journal")
+            .certificate_requests
+            .clone()
     }
 
     pub(super) fn use_input_url(&self, url: String) {
@@ -338,6 +393,38 @@ impl Gateway {
         let generation = generation.parse().ok()?;
         (id.parse::<u64>().ok()? == job && cap == capability(job, generation))
             .then_some((access, generation))
+    }
+}
+
+#[tonic::async_trait]
+impl ProjectCertificate for Gateway {
+    async fn get(
+        &self,
+        request: Request<ProjectCertificateGetRequest>,
+    ) -> Result<Response<ProjectCertificateGetResponse>, Status> {
+        let job = request.get_ref().job_id;
+        let attempt = request.get_ref().attempt;
+        let (access, capability) = self
+            .authorize_job(&request, job)
+            .ok_or_else(|| Status::unauthenticated("invalid project certificate credentials"))?;
+        let reply = {
+            let mut journal = self.journal.lock().expect("gateway journal");
+            journal
+                .certificate_requests
+                .push((job, attempt, access, capability));
+            journal.certificate_replies.pop_front()
+        };
+        let certificate_pem = match reply {
+            Some(CertificateReply::Immediate(result)) => result?,
+            Some(CertificateReply::Held { entered, reply }) => {
+                entered.send(()).expect("observe pending certificate RPC");
+                reply.await.expect("release pending certificate RPC")?
+            }
+            None => return Err(Status::internal("unscripted project certificate request")),
+        };
+        Ok(Response::new(ProjectCertificateGetResponse {
+            certificate_pem,
+        }))
     }
 }
 
