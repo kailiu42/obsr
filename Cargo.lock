@@ -4326,6 +4326,7 @@ dependencies = [
  "pgp",
  "proptest",
  "quint-connect",
+ "rcgen",
  "rpm",
  "rpm-version",
  "serde",
@@ -4578,6 +4579,7 @@ dependencies = [
  "tar",
  "tempfile",
  "thiserror",
+ "time",
  "tokio",
  "tokio-rustls",
  "tokio-stream",
@@ -4587,6 +4589,7 @@ dependencies = [
  "tower",
  "url",
  "wiremock",
+ "x509-parser",
 ]
 
 [[package]]

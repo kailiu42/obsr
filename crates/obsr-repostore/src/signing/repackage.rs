@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use obsr_db::lease::Claim;
 use obsr_db::sign::{
     BuildFollowup, FollowupError, FollowupFile, FollowupManifest, FollowupState, PesignBinding,
@@ -12,8 +11,8 @@ use obsr_db::sign::{
 use obsr_filestore::layout::RepoLayout;
 use obsr_filestore::{ObjectInfo, Volume, VolumePath};
 use obsr_model::types::{Md5, MultibuildName, ProjectName};
-use obsr_storage_client::sign::{SignClient, SignPesignDigestsRequest};
-use sha2::{Digest as _, Sha256};
+use obsr_storage_client::sign::{SignClient, SignPesignDigestsRequest, validate_bound_certificate};
+use time::OffsetDateTime;
 use tonic::{Code, Status};
 
 use crate::Repostore;
@@ -123,6 +122,7 @@ pub(crate) fn verify_bound_key(
     key: Option<PublicSigningKey>,
     binding: &PesignBinding,
 ) -> Result<PublicSigningKey, StepError> {
+    let now = OffsetDateTime::now_utc();
     let key = key
         .filter(|key| {
             key.id == binding.key_id
@@ -130,25 +130,16 @@ pub(crate) fn verify_bound_key(
                 && key.project_id.is_some()
                 && key.algorithm == "RSA"
                 && key.retired_at.is_none()
-                && key
-                    .expires_at
-                    .is_none_or(|expiry| expiry > time::OffsetDateTime::now_utc())
+                && key.expires_at.is_none_or(|expiry| expiry > now)
         })
         .ok_or_else(|| StepError::permanent("the bound pesign key is no longer active"))?;
-    let digest = key.ssl_certificate.as_deref().and_then(certificate_digest);
-    if digest != Some(binding.cert_der_sha256) {
-        return Err(StepError::permanent("the bound pesign certificate changed"));
-    }
+    let pem = key
+        .ssl_certificate
+        .as_deref()
+        .ok_or_else(|| StepError::permanent("the bound pesign certificate is missing"))?;
+    validate_bound_certificate(pem, &binding.cert_der_sha256, now)
+        .map_err(|error| StepError::permanent(error.to_string()))?;
     Ok(key)
-}
-
-fn certificate_digest(pem: &str) -> Option<[u8; 32]> {
-    let body = pem
-        .trim()
-        .strip_prefix("-----BEGIN CERTIFICATE-----")?
-        .strip_suffix("-----END CERTIFICATE-----")?;
-    let encoded: Vec<_> = body.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    Some(Sha256::digest(STANDARD.decode(encoded).ok()?).into())
 }
 
 struct Archive {

@@ -111,7 +111,9 @@ impl Journal {
         let followup = PgBuildFollowups::new(&state.db).get(self.job.id).await?;
         if import.outcome == BuildOutcome::Succeeded {
             let intermediates = names.keys().any(|name| pesign_marker(name));
-            if intermediates || followup.is_some() {
+            let policy_requires_check =
+                state.pesign.is_enabled() && names.keys().any(|name| name.ends_with(".rpm"));
+            if intermediates || policy_requires_check || followup.is_some() {
                 let inputs = PgBuildJobs
                     .dispatch_inputs(tx, self.job.id)
                     .await?
@@ -127,6 +129,11 @@ impl Journal {
                 if followup.is_some() && !allowed {
                     return Err(InvalidResult("pesign policy no longer allows this result").into());
                 }
+                if allowed && policy_requires_check && followup.is_none() {
+                    return Err(
+                        InvalidResult("pesign RPMs require a signed repackage result").into(),
+                    );
+                }
             }
         }
         if let Some(followup) = &followup {
@@ -141,7 +148,7 @@ impl Journal {
                         .public_key(tx, followup.binding.key_id)
                         .await?;
                     verify_bound_key(key, &followup.binding).map_err(|_| {
-                        InvalidResult("pesign key or certificate changed before import")
+                        InvalidResult("pesign key or certificate is no longer valid for import")
                     })?;
                 }
                 BuildOutcome::Failed => {}
