@@ -4638,6 +4638,7 @@ dependencies = [
  "obsr-kube",
  "obsr-model",
  "obsr-proto",
+ "obsr-scratch",
  "obsr-storage-client",
  "obsr-telemetry",
  "proptest",

@@ -20,11 +20,12 @@ obsr-buildrecipe.workspace = true
 obsr-kube.workspace = true
 obsr-model.workspace = true
 obsr-proto.workspace = true
+obsr-scratch = { path = "../obsr-scratch" }
 obsr-storage-client.workspace = true
 obsr-telemetry.workspace = true
 prost.workspace = true
 regex.workspace = true
-reqwest = { workspace = true, features = ["stream"] }
+reqwest = { workspace = true, features = ["rustls", "stream"] }
 rustix = { workspace = true, features = ["thread"] }
 schemars.workspace = true
 serde.workspace = true

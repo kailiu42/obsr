@@ -141,6 +141,7 @@ pub(crate) async fn stage(
     plan: &BuildPlan<'_>,
     resolved: &ResolveInputsResponse,
     cap: &watch::Receiver<CapabilityToken>,
+    native_input_cap: Option<u64>,
 ) -> Result<PreparedInputs, InputError> {
     stage_with_budget(
         plane,
@@ -149,7 +150,7 @@ pub(crate) async fn stage(
         plan,
         resolved,
         cap,
-        StageBudget::Unbounded,
+        native_input_cap.map_or(StageBudget::Unbounded, StageBudget::Native),
     )
     .await
 }

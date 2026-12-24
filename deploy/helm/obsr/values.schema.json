@@ -546,6 +546,12 @@
             "storageClassName": { "$ref": "#/$defs/optionalReference" }
           }
         },
+        "scratch": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["existingSecret"],
+          "properties": { "existingSecret": { "$ref": "#/$defs/optionalReference" } }
+        },
         "oidc": {
           "type": "object",
           "additionalProperties": false,
@@ -591,7 +597,47 @@
                 "storage_ip": { "$ref": "#/$defs/optionalIpv4" },
                 "storage_hostname": { "$ref": "#/$defs/optionalReference" },
                 "node_selector": { "$ref": "#/$defs/stringMap" },
-                "disk_overhead_mib": { "type": "integer", "minimum": 1, "maximum": 8796093021183 }
+                "disk_overhead_mib": { "type": "integer", "minimum": 1, "maximum": 8796093021183 },
+                "native": {
+                  "type": ["object", "null"],
+                  "additionalProperties": false,
+                  "required": ["runtime", "profile_digest", "node_uid", "node_name", "broker_url",
+                               "cpu_request_millis", "cpu_limit_millis", "memory_bytes",
+                               "input_bytes", "output_bytes", "preflight_bytes", "geometry"],
+                  "properties": {
+                    "runtime": { "enum": ["obsr-scratch-userns", "obsr-scratch-kata"] },
+                    "profile_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+                    "node_uid": { "type": "string", "pattern": "^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$" },
+                    "node_name": { "type": "string", "minLength": 1, "maxLength": 253,
+                                   "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$" },
+                    "broker_url": {
+                      "type": "string",
+                      "pattern": "^https://(10\\.[0-9]{1,3}\\.[0-9]{1,3}|172\\.(1[6-9]|2[0-9]|3[01])\\.[0-9]{1,3}|192\\.168\\.[0-9]{1,3})\\.[0-9]{1,3}:9443/?$"
+                    },
+                    "cpu_request_millis": { "$ref": "#/$defs/nativeScratchQuantity" },
+                    "cpu_limit_millis": { "$ref": "#/$defs/nativeScratchQuantity" },
+                    "memory_bytes": { "$ref": "#/$defs/nativeScratchQuantity" },
+                    "input_bytes": { "$ref": "#/$defs/nativeScratchQuantity" },
+                    "output_bytes": { "$ref": "#/$defs/nativeScratchQuantity" },
+                    "preflight_bytes": { "$ref": "#/$defs/nativeScratchQuantity" },
+                    "geometry": {
+                      "type": "object",
+                      "minProperties": 1,
+                      "propertyNames": { "pattern": "^[1-9][0-9]*$" },
+                      "additionalProperties": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["length", "free_blocks", "inodes", "journal_blocks"],
+                        "properties": {
+                          "length": { "$ref": "#/$defs/nativeScratchQuantity" },
+                          "free_blocks": { "$ref": "#/$defs/nativeScratchQuantity" },
+                          "inodes": { "$ref": "#/$defs/nativeScratchQuantity" },
+                          "journal_blocks": { "$ref": "#/$defs/nativeScratchQuantity" }
+                        }
+                      }
+                    }
+                  }
+                }
               }
             }
           }
@@ -798,6 +844,7 @@
     }
   },
   "$defs": {
+    "nativeScratchQuantity": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
     "runnerDuration": { "type": "string", "pattern": "^[1-9][0-9]{0,8}(ms|s|m|h|d)$" },
     "runnerCaBundle": { "type": "string", "pattern": "^\\s*(-----BEGIN CERTIFICATE-----\\r?\\n[A-Za-z0-9+/=\\r\\n]+-----END CERTIFICATE-----\\s*)+$" },
     "httpsOrigins": { "type": "array", "maxItems": 64, "uniqueItems": true, "items": { "$ref": "#/$defs/httpsOrigin" } },

@@ -3,7 +3,7 @@
 pub(crate) mod args;
 pub(crate) mod meta;
 pub(crate) mod native;
-mod native_inputs;
+pub(crate) mod native_inputs;
 pub(crate) mod pesign;
 mod process;
 pub(crate) mod recipe;

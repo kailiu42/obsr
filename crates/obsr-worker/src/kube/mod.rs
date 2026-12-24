@@ -3,6 +3,7 @@
 mod execution;
 mod manifest;
 mod monitor;
+mod scratch;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -30,6 +31,7 @@ const PREFLIGHT_JOB: &str = "obsrb-preflight";
 const POLL: Duration = Duration::from_secs(1);
 
 pub(crate) use execution::{Completion, Report};
+pub(crate) use scratch::{CAPABILITY as NATIVE_CAPABILITY, NativePod};
 
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -42,6 +44,7 @@ pub(crate) struct Kubernetes {
     pub(crate) storage_ip: IpAddr,
     pub(crate) storage_hostname: String,
     pub(crate) node_selector: BTreeMap<String, String>,
+    pub(crate) native: Option<NativePod>,
     #[serde(default = "disk_reserve")]
     pub(crate) disk_overhead_mib: u64,
 }
@@ -60,17 +63,32 @@ fn dns_label(value: &str) -> bool {
 }
 
 impl Kubernetes {
+    pub(crate) fn is_kata(&self) -> bool {
+        self.runtime_class.is_some()
+            || self
+                .native
+                .as_ref()
+                .is_some_and(|native| native.runtime == obsr_scratch::admission::KATA_RUNTIME)
+    }
+
     pub(crate) fn validate(&self, origins: &[String]) -> Result<()> {
         ensure!(
             dns_label(&self.namespace) && dns_label(&self.owner),
             "invalid Kubernetes namespace or owner label"
         );
         ensure!(
-            self.runtime_class.as_deref().is_none_or(dns_label),
+            self.runtime_class.as_deref().is_none_or(|runtime| {
+                dns_label(runtime)
+                    && !matches!(
+                        runtime,
+                        obsr_scratch::admission::USERNS_RUNTIME
+                            | obsr_scratch::admission::KATA_RUNTIME
+                    )
+            }),
             "invalid Kubernetes RuntimeClass"
         );
         ensure!(
-            self.runtime_class.is_some() || self.apparmor_profile.is_some(),
+            self.is_kata() || self.apparmor_profile.is_some(),
             "userns Kubernetes builds require a Localhost AppArmor profile"
         );
         ensure!(
@@ -79,6 +97,13 @@ impl Kubernetes {
                 .is_none_or(|name| name == "obsr-pod-build"),
             "Kubernetes AppArmor profile must be obsr-pod-build"
         );
+        if let Some(native) = &self.native {
+            ensure!(
+                self.namespace == scratch::NAMESPACE && self.runtime_class.is_none(),
+                "native scratch requires the dedicated namespace and runtime setting"
+            );
+            native.validate()?;
+        }
         let Some((repository, digest)) = self.image.rsplit_once("@sha256:") else {
             bail!("Kubernetes build image must be pinned by SHA-256 digest");
         };
@@ -96,7 +121,12 @@ impl Kubernetes {
             "Kubernetes requires a dedicated build node selector"
         );
         ensure!(
-            (1..=i64::MAX as u64 / crate::resources::MIB).contains(&self.disk_overhead_mib),
+            (1..=i64::MAX as u64 / crate::resources::MIB).contains(&self.disk_overhead_mib)
+                && self.native.as_ref().is_none_or(|native| {
+                    (self.disk_overhead_mib * crate::resources::MIB)
+                        .checked_add(native.disk_overhead(None))
+                        .is_some_and(|bytes| bytes < i64::MAX as u64)
+                }),
             "invalid Kubernetes disk reserve"
         );
         ensure!(
@@ -124,6 +154,8 @@ pub(crate) struct Controller {
     client: Client,
     cfg: Kubernetes,
     root: PathBuf,
+    scratch: Option<scratch::Scratch>,
+    _scratch_writer: Option<fs::File>,
 }
 
 impl Controller {
@@ -160,10 +192,28 @@ impl Controller {
             }
             Err(error) => return Err(error.into()),
         }
+        let scratch_writer = if cfg.native.is_some() {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            let writer = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(root.join(".scratch-writer"))?;
+            writer
+                .try_lock()
+                .context("another controller owns the native scratch state")?;
+            Some(writer)
+        } else {
+            None
+        };
         Ok(Self {
             client,
             cfg: cfg.clone(),
             root,
+            scratch: cfg.native.as_ref().map(scratch::Scratch::new).transpose()?,
+            _scratch_writer: scratch_writer,
         })
     }
 
@@ -193,6 +243,62 @@ impl Controller {
                         == self.cfg.namespace,
                 "Kubernetes build admission policy is not enforced"
             );
+        }
+        if self.cfg.native.is_some() {
+            let webhook = self
+                .client
+                .get(&format!(
+                    "{api}/validatingwebhookconfigurations/obsr-scratch-native"
+                ))
+                .await
+                .context("missing native scratch admission webhook")?;
+            let hooks = webhook["webhooks"]
+                .as_array()
+                .context("missing scratch admission hooks")?;
+            let service = json!({
+                "name":"obsr-scratch-webhook", "namespace":"obsr-scratch-system",
+                "port":443, "path":"/validate"
+            });
+            ensure!(
+                hooks.iter().any(|hook| {
+                    hook["name"] == "native.scratch.obsr.build" && hook["failurePolicy"] == "Fail"
+                        && hook["clientConfig"]["service"] == service
+                        && hook["namespaceSelector"].as_object().is_none_or(serde_json::Map::is_empty)
+                        && hook["objectSelector"].as_object().is_none_or(serde_json::Map::is_empty)
+                        && hook["matchPolicy"] == "Exact"
+                        && hook["rules"] == json!([
+                            {"operations":["CREATE","UPDATE"],"apiGroups":["batch"],"apiVersions":["v1"],
+                                "resources":["jobs"],"scope":"Namespaced"},
+                            {"operations":["CREATE","UPDATE"],"apiGroups":[""],"apiVersions":["v1"],
+                                "resources":["pods","pods/ephemeralcontainers","pods/resize"],"scope":"Namespaced"},
+                            {"operations":["CONNECT"],"apiGroups":[""],"apiVersions":["v1"],
+                                "resources":["pods/exec","pods/attach","pods/portforward"],"scope":"Namespaced"}
+                        ])
+                }),
+                "native scratch admission webhook is not enforced"
+            );
+            let policy = self
+                .client
+                .get(&format!(
+                    "/apis/networking.k8s.io/v1/namespaces/{}/networkpolicies/{}",
+                    self.cfg.namespace,
+                    scratch::NAMESPACE
+                ))
+                .await
+                .context("missing native scratch workload network policy")?;
+            let policy = &policy["spec"];
+            let cidr = format!("{}/32", self.cfg.storage_ip);
+            ensure!(
+                policy["podSelector"] == json!({})
+                    && policy["policyTypes"] == json!(["Ingress", "Egress"])
+                    && (policy["ingress"].is_null() || policy["ingress"] == json!([]))
+                    && policy["egress"]
+                        == json!([
+                            {"to":[{"ipBlock":{"cidr":cidr}}],"ports":[{"port":443,"protocol":"TCP"}]}
+                        ]),
+                "native scratch workload NetworkPolicy differs from the pinned boundary"
+            );
+            return Ok(());
         }
         let base = format!(
             "/apis/networking.k8s.io/v1/namespaces/{}/networkpolicies",
@@ -227,13 +333,30 @@ impl Controller {
     }
 
     pub(crate) async fn overhead(&self) -> Result<ResourceVector> {
-        let Some(class) = &self.cfg.runtime_class else {
+        let native = self.cfg.native.as_ref();
+        let Some(class) = native
+            .map(|cfg| &cfg.runtime)
+            .or(self.cfg.runtime_class.as_ref())
+        else {
             return Ok(ResourceVector::default());
         };
         let class = self
             .client
             .get(&format!("/apis/node.k8s.io/v1/runtimeclasses/{class}"))
             .await?;
+        if let Some(native) = native {
+            ensure!(
+                class["handler"] == native.runtime,
+                "invalid scratch RuntimeClass handler"
+            );
+            if !self.cfg.is_kata() {
+                ensure!(
+                    class["overhead"]["podFixed"].is_null(),
+                    "unexpected userns RuntimeClass overhead"
+                );
+                return Ok(ResourceVector::default());
+            }
+        }
         let fixed = &class["overhead"]["podFixed"];
         let memory_bytes = quantity(
             &fixed["memory"],
@@ -255,6 +378,9 @@ impl Controller {
     }
 
     pub(crate) async fn preflight(&self) -> Result<()> {
+        if self.scratch.is_some() {
+            return self.native_preflight().await;
+        }
         self.delete_job(PREFLIGHT_JOB).await?;
         let deadline = Instant::now() + Duration::from_secs(150);
         self.wait_removed(PREFLIGHT_JOB, deadline).await?;
@@ -299,6 +425,10 @@ impl Controller {
 
     pub(crate) fn forget(&self, slot: u32) -> Result<()> {
         let path = self.slot_root(slot);
+        ensure!(
+            scratch::Attempt::load(&path)?.is_none(),
+            "refusing to retire a slot whose native scratch cleanup is incomplete"
+        );
         let retired = tempfile::Builder::new()
             .prefix(".retired-")
             .tempdir_in(&self.root)?;
@@ -328,7 +458,17 @@ impl Controller {
             );
             let assign = state::load_assignment(&entry.path())?;
             let progress = state::Progress::load(&entry.path())?;
-            active.insert(job_name(assign.job_id, assign.attempt, progress.round));
+            let current = job_name(assign.job_id, assign.attempt, progress.round);
+            if let Some(attempt) = scratch::Attempt::load(&entry.path())? {
+                ensure!(
+                    self.cfg
+                        .native
+                        .as_ref()
+                        .is_some_and(|cfg| cfg.matches(&self.cfg, &attempt, &current)),
+                    "durable scratch attempt no longer matches the configured platform"
+                );
+            }
+            active.insert(current);
             slots.push((index, assign, progress.started));
         }
         let selector = format!("{OWNER}={}", self.cfg.owner);
@@ -343,6 +483,10 @@ impl Controller {
         {
             let name = name(&job)?;
             if !active.contains(name) {
+                ensure!(
+                    self.scratch.is_none() && !scratch_job(&job),
+                    "owned scratch Job has no durable reservation intent; reconcile on its original node"
+                );
                 self.delete_job(name).await?;
             }
         }
@@ -427,7 +571,15 @@ impl Controller {
         let Some(job) = self.get("jobs", name).await? else {
             return Ok(());
         };
-        let options = json!({"propagationPolicy":"Foreground", "preconditions":{"uid":uid(&job)?}});
+        ensure!(
+            !scratch_job(&job),
+            "refusing to delete a native Job before scratch revoke"
+        );
+        self.delete_job_uid(name, uid(&job)?).await
+    }
+
+    async fn delete_job_uid(&self, name: &str, uid: &str) -> Result<()> {
+        let options = json!({"propagationPolicy":"Foreground", "preconditions":{"uid":uid}});
         match self
             .client
             .request(
@@ -454,6 +606,265 @@ impl Controller {
         }
         Ok(())
     }
+
+    async fn native_preflight(&self) -> Result<()> {
+        let (profile, broker) = self.native();
+        // A previous shutdown may have left erasure outstanding. Complete
+        // terminal cleanup before asking the broker to reserve canary capacity.
+        for entry in fs::read_dir(&self.root)? {
+            let entry = entry?;
+            if entry
+                .file_name()
+                .to_str()
+                .and_then(|slot| slot.parse::<u32>().ok())
+                .is_none()
+            {
+                continue;
+            }
+            ensure!(entry.file_type()?.is_dir(), "invalid scratch slot state");
+            let path = entry.path();
+            if let Some(attempt) = scratch::Attempt::load(&path)?
+                && (state::terminal(&path)? || attempt.request.expiry.0 <= state::now())
+            {
+                let assignment = state::load_assignment(&path)?;
+                self.retire_scratch(&path, &job_name(assignment.job_id, assignment.attempt, 0))
+                    .await?;
+            }
+        }
+        let root = self.root.join(".scratch-preflight");
+        match fs::DirBuilder::new().mode(0o700).create(&root) {
+            Ok(()) => fs::File::open(&self.root)?.sync_all()?,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                ensure!(
+                    root.symlink_metadata()?.is_dir(),
+                    "invalid native preflight state"
+                );
+            }
+            Err(error) => return Err(error.into()),
+        }
+        self.retire_scratch(&root, PREFLIGHT_JOB).await?;
+        let deadline = Instant::now() + Duration::from_secs(150);
+        let result = async {
+            let node = self.native_node(profile).await?;
+            profile.boot(&node)?;
+            let mut attempt = profile.plan(
+                &self.cfg,
+                PREFLIGHT_JOB.to_owned(),
+                None,
+                state::now() + 150,
+            );
+            attempt.save(&root)?;
+            attempt.id = Some(broker.reserve(&attempt.request).await?);
+            attempt.save(&root)?;
+            let name = PREFLIGHT_JOB;
+            let reservation = attempt.id()?.to_string();
+            let unreserved = manifest::native_preflight(
+                &self.cfg,
+                &obsr_scratch::protocol::Id::new_random().to_string(),
+                &profile.node_name,
+            );
+            ensure!(
+                matches!(
+                    self.client
+                        .request(
+                            Method::POST,
+                            &self.collection("jobs"),
+                            &[("dryRun", "All")],
+                            Some(&unreserved),
+                            None
+                        )
+                        .await,
+                    Err(Error::Status(
+                        StatusCode::FORBIDDEN | StatusCode::UNPROCESSABLE_ENTITY
+                    ))
+                ),
+                "native scratch admission did not reject an unreserved Job"
+            );
+            let job = self
+                .create(
+                    "jobs",
+                    name,
+                    &manifest::native_preflight(&self.cfg, &reservation, &profile.node_name),
+                )
+                .await?;
+            self.register_scratch(&root, &mut attempt, &job).await?;
+            let mut consumed = false;
+            loop {
+                if let Some(pod) = self.pod(name, uid(&job)?).await? {
+                    if !consumed {
+                        consumed = self
+                            .scratch_gate(&root, &mut attempt, &pod, state::now(), None)
+                            .await?;
+                    }
+                    match monitor::classify(&pod).outcome {
+                        monitor::Outcome::Succeeded if consumed => return Ok(()),
+                        monitor::Outcome::Running
+                        | monitor::Outcome::Unschedulable
+                        | monitor::Outcome::ImagePull => {}
+                        _ => bail!("native scratch preflight failed"),
+                    }
+                }
+                ensure!(
+                    Instant::now() < deadline,
+                    "native scratch preflight timed out"
+                );
+                time::sleep(POLL).await;
+            }
+        }
+        .await;
+        let cleanup = self.retire_scratch(&root, PREFLIGHT_JOB).await;
+        cleanup?;
+        result
+    }
+
+    fn native(&self) -> (&NativePod, &scratch::Scratch) {
+        (
+            self.cfg
+                .native
+                .as_ref()
+                .expect("native scratch uses a configured profile"),
+            self.scratch
+                .as_ref()
+                .expect("native scratch uses a configured broker"),
+        )
+    }
+
+    async fn native_node(&self, profile: &NativePod) -> Result<Value> {
+        Ok(self
+            .client
+            .get(&format!("/api/v1/nodes/{}", profile.node_name))
+            .await?)
+    }
+
+    async fn register_scratch(
+        &self,
+        root: &std::path::Path,
+        attempt: &mut scratch::Attempt,
+        job: &Value,
+    ) -> Result<()> {
+        ensure!(
+            attempt.owns_job(job)?,
+            "scratch reservation does not own the Job"
+        );
+        let uid = uid(job)?;
+        if attempt.job_uid.is_none() {
+            attempt.job_uid = Some(uid.to_owned());
+            attempt.save(root)?;
+        }
+        self.native().1.register(attempt.id()?, uid).await
+    }
+
+    async fn scratch_gate(
+        &self,
+        root: &std::path::Path,
+        attempt: &mut scratch::Attempt,
+        pod: &Value,
+        now: u64,
+        job: Option<&crate::slot::Job>,
+    ) -> Result<bool> {
+        let (profile, broker) = self.native();
+        let id = attempt.id()?;
+        let status = broker.status(id).await?;
+        let node = self.native_node(profile).await?;
+        let boot = profile.boot(&node)?;
+        if let Some(release) = status.verify(profile, attempt, pod, boot, now)? {
+            attempt.release = Some(release);
+            attempt.save(root)?;
+            let release = attempt
+                .release
+                .as_ref()
+                .context("missing durable scratch release")?;
+            if let Some(job) = job {
+                let lease = job
+                    .current_lease()
+                    .context("scratch release requires a live lease")?;
+                time::timeout_at(lease.deadline, broker.release(id, release))
+                    .await
+                    .context("lease expired while releasing scratch")??;
+            } else {
+                broker.release(id, release).await?;
+            }
+        }
+        Ok(status.consumed)
+    }
+
+    async fn retire_scratch(&self, root: &std::path::Path, name: &str) -> Result<()> {
+        let Some(mut attempt) = scratch::Attempt::load(root)? else {
+            ensure!(
+                self.get("jobs", name).await?.is_none(),
+                "native Job lacks scratch cleanup intent"
+            );
+            return Ok(());
+        };
+        let profile = self
+            .cfg
+            .native
+            .as_ref()
+            .context("cannot retire scratch without original platform configuration")?;
+        ensure!(
+            profile.matches(&self.cfg, &attempt, name),
+            "cannot retire scratch on a different platform or Job"
+        );
+        let broker = self.native().1;
+        if attempt.id.is_none() {
+            // A cancelled or lost reserve reply is not proof that nothing was allocated.
+            match broker.reserve(&attempt.request).await {
+                Ok(id) => {
+                    attempt.id = Some(id);
+                    attempt.save(root)?;
+                }
+                Err(error)
+                    if matches!(
+                        error.downcast_ref::<obsr_scratch::protocol::Error>(),
+                        Some(
+                            obsr_scratch::protocol::Error::Expired
+                                | obsr_scratch::protocol::Error::Capacity
+                                | obsr_scratch::protocol::Error::Geometry
+                        )
+                    ) =>
+                {
+                    ensure!(
+                        self.get("jobs", name).await?.is_none(),
+                        "native Job lacks a reservation"
+                    );
+                    return scratch::Attempt::clear(root);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let id = attempt.id()?;
+        broker.revoke(id).await?;
+        if let Some(job) = self.get("jobs", name).await? {
+            ensure!(
+                attempt.owns_job(&job)?,
+                "refusing to delete a different native Job"
+            );
+            self.delete_job_uid(name, uid(&job)?).await?;
+            self.wait_removed(name, Instant::now() + Duration::from_secs(60))
+                .await?;
+        }
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !broker.status(id).await?.erased() {
+            ensure!(
+                Instant::now() < deadline,
+                "native scratch erasure has not completed"
+            );
+            time::sleep(POLL).await;
+        }
+        scratch::Attempt::clear(root)
+    }
+}
+
+fn scratch_job(job: &Value) -> bool {
+    let pod = &job["spec"]["template"]["spec"];
+    matches!(
+        pod["runtimeClassName"].as_str(),
+        Some(obsr_scratch::admission::USERNS_RUNTIME | obsr_scratch::admission::KATA_RUNTIME)
+    ) || pod["volumes"].as_array().is_some_and(|volumes| {
+        volumes
+            .iter()
+            .any(|volume| volume["csi"]["driver"] == obsr_scratch::csi::DRIVER_NAME)
+    })
 }
 
 use std::os::unix::fs::DirBuilderExt as _;

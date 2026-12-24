@@ -34,13 +34,13 @@ use crate::{
 const SECTOR: u64 = 512;
 const MAX_OBJECTS: usize = 8_192;
 
-pub(super) struct NativeInputs {
-    pub(super) start: v1::Start,
-    pub(super) objects: NamedTempFile,
+pub(crate) struct NativeInputs {
+    pub(crate) start: v1::Start,
+    pub(crate) objects: NamedTempFile,
 }
 
 /// Pack one verified server assignment into an immutable, sector-aligned disk and a Start frame.
-pub(super) fn build(
+pub(crate) fn build(
     root: &Path,
     plan: &BuildPlan<'_>,
     prepared: &PreparedInputs,
@@ -57,8 +57,8 @@ pub(super) fn build(
         .context("buildinfo has no target architecture")?
         .as_str();
     ensure!(
-        arch == profile.architecture && profile.isolation == v1::IsolationClass::Kvm,
-        "native KVM requires the trusted native architecture"
+        arch == profile.architecture && info.crossarch.is_none(),
+        "native RPM requires the trusted native architecture"
     );
     ensure!(
         plan.kind == RecipeType::Spec
@@ -132,6 +132,10 @@ pub(super) fn build(
         }
     }
     let packed_recipe = packed_recipe.context("native RPM recipe is missing")?;
+    ensure!(
+        profile.isolation == v1::IsolationClass::Kvm || !packed_recipe.needs_project_certificate,
+        "native RPM Pod does not support project certificate requests"
+    );
     ensure!(
         packed_recipe.needs_project_certificate == prepared.recipe.needs_project_certificate,
         "native RPM recipe project certificate requirement changed"

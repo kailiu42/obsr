@@ -460,7 +460,8 @@ fn run_authenticated(profile: &TrustedProfile, disks: BootDisks) -> Result<()> {
             object_bytes,
             root: Path::new(ROOT),
             profile,
-            cgroup: BUILD_CGROUP,
+            cgroup: Some(BUILD_CGROUP),
+            procfs: "/proc",
             local,
             preflight: |budget, progress: &mut dyn FnMut() -> Result<()>| {
                 prepare(&scratch, budget, local, progress)
@@ -821,7 +822,7 @@ fn set_privileges(effective: CapSet, permitted: CapSet) -> Result<()> {
     target_pointer_width = "64",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-fn restrict_vsock() -> Result<()> {
+pub(super) fn restrict_vsock() -> Result<()> {
     use seccompiler::{
         BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
         SeccompRule,
@@ -863,7 +864,7 @@ fn restrict_vsock() -> Result<()> {
     target_pointer_width = "64",
     any(target_arch = "x86_64", target_arch = "aarch64")
 )))]
-fn restrict_vsock() -> Result<()> {
+pub(super) fn restrict_vsock() -> Result<()> {
     bail!("unsupported architecture for KVM guest socket isolation")
 }
 

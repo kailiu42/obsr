@@ -161,10 +161,13 @@ layer_sync_values=("${service_runner_values[@]}" --set serviceRunner.layerSync.e
   --set serviceRunner.proxy.enabled=true --set networkPolicy.egress.enabled=true \
   --set-json 'serviceRunner.controllerEgress=[{"to":[{"podSelector":{"matchLabels":{"app":"ci-dependency"}}}],"ports":[{"protocol":"TCP","port":443}]}]')
 pod_worker_values=(--values "$fixtures/pod-worker-values.yaml")
+native_pod_worker_values=("${pod_worker_values[@]}" --values "$fixtures/pod-worker-native-values.yaml")
 expect_schema_error_args /podWorker/image --set podWorker.enabled=true
 expect_schema_error_args /podWorker/config/capacity "${pod_worker_values[@]}" --set podWorker.config.capacity.disk=null
 expect_schema_error_args /podWorker/config/kubernetes/apparmor_profile "${pod_worker_values[@]}" \
   --set-string podWorker.config.kubernetes.apparmor_profile=unreviewed
+expect_schema_error_args /podWorker/config/kubernetes/native "${native_pod_worker_values[@]}" \
+  --set-string podWorker.config.kubernetes.native.runtime=unreviewed
 expect_schema_error_args /signer/kek/existingSecret --set signer.enabled=true
 expect_schema_error_args /signer/globalKey/userId "${signer_values[@]}" --set signer.globalKey.enabled=true
 expect_schema_error_args /routing/routes/sign/component "${signer_values[@]}" \
@@ -493,8 +496,13 @@ for version in 1.34.0 1.37.0; do
     render_case "$version" "$render_dir" pod-worker-kata "${pod_worker_values[@]}" \
       --set-string podWorker.config.kubernetes.runtime_class=kata-build \
       --set-string podWorker.config.kubernetes.apparmor_profile=
+    render_case "$version" "$render_dir" pod-worker-native "${native_pod_worker_values[@]}"
+    render_case "$version" "$render_dir" pod-worker-native-kata "${native_pod_worker_values[@]}" \
+      --set-string podWorker.config.kubernetes.native.runtime=obsr-scratch-kata \
+      --set-string podWorker.config.kubernetes.apparmor_profile=
     python3 "$chart_dir/tests/pod_worker_contract.py" "$render_dir/default.yaml" \
-      "$render_dir/pod-worker.yaml" "$render_dir/pod-worker-kata.yaml"
+      "$render_dir/pod-worker.yaml" "$render_dir/pod-worker-kata.yaml" \
+      "$render_dir/pod-worker-native.yaml" "$render_dir/pod-worker-native-kata.yaml"
   fi
   validate_signer_policy_selector "$render_dir/dev.yaml" "$signer_policy"
   cp "$signer_policy" "$render_dir/"

@@ -314,7 +314,7 @@ fn cgroup_pressure(cgroup: &Path, file: &str) -> Option<Pressure> {
 }
 
 pub(super) fn sample(
-    cgroup: &str,
+    cgroup: Option<&str>,
     root: &Path,
     started: Instant,
     phase: Option<Phase>,
@@ -325,18 +325,20 @@ pub(super) fn sample(
             .checked_sub(stat.f_bfree)?
             .checked_mul(stat.f_frsize)
     });
-    let path = Path::new(cgroup);
-    let memory_events = fs::read_to_string(path.join("memory.events")).ok();
-    let psi = PressureStall {
+    let memory_events =
+        cgroup.and_then(|path| fs::read_to_string(Path::new(path).join("memory.events")).ok());
+    let psi = cgroup.map(Path::new).map(|path| PressureStall {
         cpu: cgroup_pressure(path, "cpu.pressure"),
         memory: cgroup_pressure(path, "memory.pressure"),
         io: cgroup_pressure(path, "io.pressure"),
-    };
+    });
     Sample {
-        memory_peak_bytes: cgroup_number(cgroup, "memory.peak"),
-        memory_working_set_bytes: cgroup_number(cgroup, "memory.current")
-            .zip(cgroup_field(cgroup, "memory.stat", "inactive_file"))
-            .map(|(current, inactive)| current.saturating_sub(inactive)),
+        memory_peak_bytes: cgroup.and_then(|path| cgroup_number(path, "memory.peak")),
+        memory_working_set_bytes: cgroup.and_then(|path| {
+            cgroup_number(path, "memory.current")
+                .zip(cgroup_field(path, "memory.stat", "inactive_file"))
+                .map(|(current, inactive)| current.saturating_sub(inactive))
+        }),
         // The dedicated cgroup starts at zero, so these counters are run-local.
         oom_events: memory_events
             .as_deref()
@@ -344,8 +346,8 @@ pub(super) fn sample(
         oom_kills: memory_events
             .as_deref()
             .and_then(|text| counter(text, "oom_kill")),
-        cpu_usage_usec: cgroup_field(cgroup, "cpu.stat", "usage_usec"),
-        psi: (psi.cpu.is_some() || psi.memory.is_some() || psi.io.is_some()).then_some(psi),
+        cpu_usage_usec: cgroup.and_then(|path| cgroup_field(path, "cpu.stat", "usage_usec")),
+        psi: psi.filter(|psi| psi.cpu.is_some() || psi.memory.is_some() || psi.io.is_some()),
         root_used_peak_bytes: root_usage,
         elapsed_millis: u64::try_from(started.elapsed().as_millis()).ok(),
         provenance: SampleProvenance::Guest as i32,
@@ -354,9 +356,9 @@ pub(super) fn sample(
     }
 }
 
-fn proc_children() -> Result<Vec<Pid>> {
+fn proc_children(procfs: &str) -> Result<Vec<Pid>> {
     let mut result = Vec::new();
-    for entry in fs::read_dir("/proc")? {
+    for entry in fs::read_dir(procfs)? {
         let entry = entry?;
         let name = entry.file_name();
         let Some(pid) = name
@@ -388,8 +390,8 @@ fn proc_children() -> Result<Vec<Pid>> {
     Ok(result)
 }
 
-pub(super) fn kill_children() -> Result<()> {
-    for pid in proc_children()? {
+pub(super) fn kill_children_in(procfs: &str) -> Result<()> {
+    for pid in proc_children(procfs)? {
         match pidfd_open(pid, PidfdFlags::empty())
             .and_then(|fd| pidfd_send_signal(fd, Signal::KILL))
         {
@@ -401,9 +403,13 @@ pub(super) fn kill_children() -> Result<()> {
 }
 
 pub(super) fn reap_children() -> Result<()> {
+    reap_children_in("/proc")
+}
+
+pub(super) fn reap_children_in(procfs: &str) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
-        kill_children()?;
+        kill_children_in(procfs)?;
         loop {
             match wait(WaitOptions::NOHANG) {
                 Ok(Some(_)) | Err(Errno::INTR) => {}
@@ -411,7 +417,7 @@ pub(super) fn reap_children() -> Result<()> {
                 Err(error) => return Err(error.into()),
             }
         }
-        if proc_children()?.is_empty() {
+        if proc_children(procfs)?.is_empty() {
             return Ok(());
         }
         ensure!(
@@ -431,7 +437,13 @@ mod tests {
         let cgroup = tempfile::tempdir()?;
         fs::write(cgroup.path().join("memory.events"), "oom 3\noom_kill 0\n")?;
         let path = cgroup.path().to_str().context("non-UTF-8 cgroup path")?;
-        let observed = sample(path, cgroup.path(), Instant::now(), None, SampleKind::Final);
+        let observed = sample(
+            Some(path),
+            cgroup.path(),
+            Instant::now(),
+            None,
+            SampleKind::Final,
+        );
         assert_eq!(observed.oom_events, Some(3));
         assert_eq!(observed.oom_kills, Some(0));
         Ok(())
@@ -445,11 +457,23 @@ mod tests {
             "oom_group_kill 1\noom_kill 2\noom 4\n",
         )?;
         let path = cgroup.path().to_str().context("non-UTF-8 cgroup path")?;
-        let observed = sample(path, cgroup.path(), Instant::now(), None, SampleKind::Final);
+        let observed = sample(
+            Some(path),
+            cgroup.path(),
+            Instant::now(),
+            None,
+            SampleKind::Final,
+        );
         assert_eq!(observed.oom_events, Some(4));
         assert_eq!(observed.oom_kills, Some(2));
         fs::write(cgroup.path().join("memory.events"), "oom 4\n")?;
-        let observed = sample(path, cgroup.path(), Instant::now(), None, SampleKind::Final);
+        let observed = sample(
+            Some(path),
+            cgroup.path(),
+            Instant::now(),
+            None,
+            SampleKind::Final,
+        );
         assert_eq!(observed.oom_events, Some(4));
         assert_eq!(observed.oom_kills, None);
         Ok(())
@@ -464,7 +488,13 @@ mod tests {
             "some total=invalid\n",
         )?;
         let path = cgroup.path().to_str().context("non-UTF-8 cgroup path")?;
-        let observed = sample(path, cgroup.path(), Instant::now(), None, SampleKind::Final);
+        let observed = sample(
+            Some(path),
+            cgroup.path(),
+            Instant::now(),
+            None,
+            SampleKind::Final,
+        );
         assert_eq!(observed.psi, None);
         Ok(())
     }
@@ -485,9 +515,15 @@ mod tests {
             "some avg10=0.20 total=82\nfull avg10=0.10 total=41\n",
         )?;
         let path = cgroup.path().to_str().context("non-UTF-8 cgroup path")?;
-        let psi = sample(path, cgroup.path(), Instant::now(), None, SampleKind::Final)
-            .psi
-            .context("missing cgroup PSI")?;
+        let psi = sample(
+            Some(path),
+            cgroup.path(),
+            Instant::now(),
+            None,
+            SampleKind::Final,
+        )
+        .psi
+        .context("missing cgroup PSI")?;
         let cpu = psi.cpu.context("missing CPU pressure")?;
         let memory = psi.memory.context("missing memory pressure")?;
         let io = psi.io.context("missing IO pressure")?;

@@ -793,6 +793,12 @@ impl Slots {
         if !sink.sends_resources() {
             assign.grant = None;
         }
+        if let Some(runtime) = sink.persistence
+            && let Err(reason) =
+                resources.check_assignment(&assign, &runtime.config.worker.hostarch)
+        {
+            return self.reject(sink, resources, &assign, reason);
+        }
         let execution = resources.execution(&assign);
         let charge = match assign
             .grant

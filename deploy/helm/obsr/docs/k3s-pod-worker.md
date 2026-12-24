@@ -144,6 +144,75 @@ helm upgrade --install pilot deploy/helm/obsr --namespace obsr \
   --values ./pod-worker-values.yaml --wait --timeout 5m
 ```
 
+## Opt in to native RPM on dedicated scratch
+
+Leave `podWorker.config.kubernetes.native` unset for the existing Pod executor.
+Native is a separate worker pool; it does not fall back to the existing executor
+or run an uncertified resource grant. Install and certify the
+[dedicated scratch platform](../../../obsr-scratch/README.md) first, including
+the [Kata setup](../../../obsr-scratch/kata/README.md) when using that runtime.
+Use the platform-managed `obsr-scratch-builds` namespace and its storage-only
+NetworkPolicy with the same `/32` storage IP configured in the worker. Helm does
+not create or adopt those objects or the dynamic `obsr-scratch-native` webhook.
+Do not use this namespace for other workloads or migrate a legacy release
+in place; drain it and install a separately owned native pool.
+
+Start with the controller values above. Set `config.kubernetes.namespace` to
+`obsr-scratch-builds`; leave `runtime_class` unset. Use the shipped
+`apparmor_profile: obsr-pod-build` for user namespaces, and omit the profile for
+Kata. Set `config.kubernetes.native` to the certified settings:
+
+| Key | Value |
+|---|---|
+| `runtime` | `obsr-scratch-userns` or `obsr-scratch-kata`; install the corresponding dedicated RuntimeClass and its scheduling settings. |
+| `profile_digest` | The same `sha256:` digest pinned by the node broker and the dynamic webhook. |
+| `node_name`, `node_uid` | The exact Kubernetes Node name and UID; stop and recertify if the Node is recreated. |
+| `broker_url` | The broker's private IPv4 HTTPS origin on port 9443; its certificate must cover that IP. |
+| `cpu_request_millis`, `cpu_limit_millis`, `memory_bytes` | Exact resource grant admitted for a native build. The request and limit for memory are both `memory_bytes`. |
+| `input_bytes`, `output_bytes` | Certified allocatable ext4 capacities of I and A, in bytes. |
+| `preflight_bytes` | Certified allocatable ext4 capacity of each of D, I and A during startup preflight. |
+| `geometry` | Map keyed by quoted decimal allocatable bytes. Include I, A, preflight and every admissible D (the grant's charged disk). Each entry pins measured `length` (bytes), `free_blocks` (4 KiB blocks), `inodes` and `journal_blocks` (4 KiB blocks). |
+
+For every native build phase, `disk_overhead_mib` configures **E**, the
+Kubernetes ephemeral-storage request and limit; it is not D, I or A.
+`capacity.disk` must account for the measured full lengths of D, I and A
+plus E for each concurrent job. This is a conservative budget assigned to
+the controller, not the node's live free-space measurement. Budget dedicated
+capacity or partition it conservatively by owner. The broker remains authoritative
+for free extents and the watermark. Startup preflight uses a 120-second Job,
+500m CPU request, 1 CPU limit, 512 MiB memory and 1 GiB E.
+
+Set `podWorker.scratch.existingSecret` to a Secret in the **release namespace**
+containing the broker's `ca.crt` and `identity.pem` (the worker's client
+certificate chain and private key in PEM). Map its URI SAN to the same namespace
+and owner on the node; map that owner to the release's exact pod-worker service
+account username in webhook admission. Only the controller gets these files;
+only it may contact the broker. When release egress restrictions are enabled,
+allow the broker IP on TCP 9443 in `networkPolicy.allow.podWorker.egress`.
+Do not add broker access to the Job namespace.
+
+Both admission layers must be active. Pin separately reviewed API-defaulted
+Job template and Pod specs for build and startup preflight as described in the
+platform guide. Use the chart's pinned image and the exact worker launch
+commands, resource quantities, scheduling settings and mount order. Each
+volume uses `scratch.obsr.build`, `fsType: ext4`, `readOnly: false`, and an
+uppercase role; strip only the reservation ID from the CSI attributes in the
+profile pins. The live Job is constrained to the reserved Node by
+`metadata.name In [node_name]` affinity; exclude affinity and node binding from
+the pins as required by dynamic admission. Do not let the worker author or
+update the certified profile.
+
+| Phase | Writable CSI mounts | Read-only CSI mounts | Job input and tickets |
+|---|---|---|---|
+| `fetch` init | I `/input` | — | `/job`, `/ticket` read-only |
+| `build` init | D `/work`, A `/output` | I `/input` | None |
+| `transfer` | — | A `/output` | `/job`, `/ticket` read-only |
+| `preflight` (no init containers) | D `/work`, A `/output`; I `/input` on userns | I `/input` on Kata | None |
+
+If a native preflight fails, keep the pool out of rotation and inspect the
+controller logs, workload events and scratch service. Do not switch the profile,
+runtime, or webhook to a permissive mode to make it pass.
+
 ## Benign validation
 
 On the selected K3s cluster, confirm the policies have no CEL
@@ -174,6 +243,14 @@ it should show `fetch` and `build` as init containers and `transfer` as
 the only regular container. Check that successful runs remove their Job
 and companion objects; finished Jobs have a fallback TTL of 15 minutes.
 Do not print ticket data or dump Secret objects as part of validation.
+
+For the native pilot, seed the reviewed Leap patch and file-attributes fixtures
+in a disposable project routed exclusively to the native worker. Set
+`OBSR_NATIVE_POD_API`, `OBSR_NATIVE_POD_PROJECT`, `OBSR_NATIVE_POD_REPOSITORY`,
+`OBSR_NATIVE_POD_WORKER` and `OBSR_NATIVE_POD_RUNTIME` (`userns` or `kata`) and run
+`cargo test --locked -p obsr-worker --test native_pod -- --ignored --nocapture`
+from the repository root. This verifies new build history entries, the native
+worker log marker and installation of the resulting RPMs.
 
 Drain the pilot pool and wait for builds to exit before updating the
 isolation contract or uninstalling. The dedicated namespace, its

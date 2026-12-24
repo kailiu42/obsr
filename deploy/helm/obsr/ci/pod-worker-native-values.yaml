@@ -1,0 +1,24 @@
+podWorker:
+  scratch:
+    existingSecret: ci-scratch-client
+  config:
+    kubernetes:
+      namespace: obsr-scratch-builds
+      native:
+        runtime: obsr-scratch-userns
+        profile_digest: sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210
+        node_uid: 20bd5c94-d2ae-47ea-a29e-484dbc03dc26
+        node_name: ci-scratch-node
+        broker_url: https://10.10.0.2:9443
+        cpu_request_millis: 1000
+        cpu_limit_millis: 2000
+        memory_bytes: 1073741824
+        input_bytes: 1073741824
+        output_bytes: 1073741824
+        preflight_bytes: 1073741824
+        geometry:
+          "1073741824":
+            length: 1140850688
+            free_blocks: 262144
+            inodes: 65536
+            journal_blocks: 4096
