@@ -15,6 +15,8 @@ TARGETS = {name: f"sha256:{i:064x}" for i, name in enumerate(
 )}
 MARKER = Path("deploy/staging/deployer-cronjob.yaml")
 SEED = Path("deploy/staging/seed/seed.sh")
+SEED_ASSETS = ("base.lock", "sources.lock", "slfo.xml", "backports.xml", "leap.xml",
+               "home.xml", "slfo.prjconf", "backports.prjconf", "prjconf")
 LOCK = "obsr-staging-deploy-lock"
 NIGHTLY = "obsr-staging-deployer"
 JOB = "operator-chose-this-name"
@@ -217,8 +219,7 @@ class DeployerContract(unittest.TestCase):
         chart.mkdir(parents=True)
         for path in (chart / "Chart.yaml", chart / "values-staging.yaml",
                      *(marker.parent / name for name in ("postgresql.yaml", "valkey.yaml", "keycloak.yaml")),
-                     *(seed.parent / name for name in
-                       ("base.lock", "sources.lock", "base.xml", "home.xml", "prjconf"))):
+                     *(seed.parent / name for name in SEED_ASSETS if name != leap.name)):
             path.write_text("fixture\n", encoding="utf-8")
         git("add", ".")
         cls.previous = commit("first-parent change")
@@ -596,17 +597,19 @@ class DeployerContract(unittest.TestCase):
                 self.assertFalse(self.kube_calls("apply"))
                 self.assert_restored_and_unlocked()
 
-    def test_clean_preflight_rejects_missing_build_config_before_cleanup(self):
-        with tempfile.TemporaryDirectory(dir=self.root) as tmp:
-            missing = Path(tmp) / "prjconf"
-            for name in ("base.lock", "sources.lock", "base.xml", "leap.xml", "home.xml"):
-                (missing.parent / name).write_text("fixture\n", encoding="utf-8")
-            self.deploy(clean=True, current=self.previous, images={self.head: TARGETS},
-                        seed_data=missing.parent)
-            self.assert_rejected(f"Required file is missing, empty or unreadable: {missing}.")
-        self.assert_no_cleanup()
-        self.assertFalse(self.kube_calls("apply"))
-        self.assert_restored_and_unlocked()
+    def test_clean_preflight_rejects_missing_layer_assets_before_cleanup(self):
+        for omitted in ("slfo.xml", "backports.xml", "slfo.prjconf", "backports.prjconf", "prjconf"):
+            with self.subTest(omitted=omitted), tempfile.TemporaryDirectory(dir=self.root) as tmp:
+                missing = Path(tmp) / omitted
+                for name in SEED_ASSETS:
+                    if name != omitted:
+                        (missing.parent / name).write_text("fixture\n", encoding="utf-8")
+                self.deploy(clean=True, current=self.previous, images={self.head: TARGETS},
+                            seed_data=missing.parent)
+                self.assert_rejected(f"Required file is missing, empty or unreadable: {missing}.")
+                self.assert_no_cleanup()
+                self.assertFalse(self.kube_calls("apply"))
+                self.assert_restored_and_unlocked()
 
     def test_failed_rebuild_phase_prevents_seed_and_restores_schedule(self):
         cases = [

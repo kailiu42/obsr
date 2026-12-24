@@ -1,18 +1,19 @@
 use strict;
 use warnings;
+use Build;
 use Build::Rpm;
 use Build::Rpmmd;
 use Digest::SHA;
 use File::Path qw(make_path);
 use File::Temp qw(tempdir);
+use JSON::PP qw(decode_json);
 
 my ($config, $out) = @ARGV;
 my $cdn = 'https://downloadcontentcdn.opensuse.org';
 my $obs = 'https://api.opensuse.org';
-my $slfo = 'public/build/SUSE:SLFO:1.2/standard/x86_64/_repository';
-my $binary = 'distribution/leap/16.0/repo/oss';
-my $binary_metadata = "$binary/x86_64";
-my $source = "source/$binary";
+my @projects = ('openSUSE:Backports:SLE-16.0', 'SUSE:SLFO:1.2');
+my %repo = map { $_ => "public/build/$_/standard/x86_64/_repository" } @projects;
+my $source = 'source/distribution/leap/16.0/repo/oss';
 my $work = tempdir(TMPDIR => 1, CLEANUP => 1);
 my $build = '/usr/lib/build';
 $ENV{LC_ALL} = 'C';
@@ -36,15 +37,22 @@ sub download {
                             --parallel --parallel-max 8 --retry 3 --config -))
         or die "Cannot start curl: $!\n";
     for my $path (@paths) {
-        ($origin eq $obs ? $path =~ m{\A\Q$slfo\E/[a-zA-Z0-9_.+-]+\.rpm\z}
+        ($origin eq $obs ? grep($path =~ m{\A\Q$_\E(?:\?view=solv|/[a-zA-Z0-9_.+-]+\.rpm)\z}, values %repo)
                          : $path =~ m{\A(?:[a-zA-Z0-9_.+~-]+/)*[a-zA-Z0-9_.+~-]+\z})
             && !grep(/\A\.\.?\z/, split m{/}, $path)
-            or die "Unexpected CDN path: $path\n";
-        $path =~ m{\A(.+)/};
-        make_path("$work/$1");
-        print {$curl} "url = \"$origin/$path\"\noutput = \"$work/$path\"\n";
+            or die "Unexpected upstream path: $path\n";
+        my $file = local_path($path);
+        $file =~ m{\A(.+)/};
+        make_path($1);
+        print {$curl} "url = \"$origin/$path\"\noutput = \"$file\"\n";
     }
     close($curl) or die "Downloading from $origin failed ($?)\n";
+}
+
+sub local_path {
+    my ($path) = @_;
+    $path =~ s/\?view=solv\z/.solv/;
+    return "$work/$path";
 }
 
 sub hashes {
@@ -101,14 +109,13 @@ sub trusted_rpm_identity {
     return $identity;
 }
 
-sub verified_rpm {
-    my ($repo, $p, $src) = @_;
+sub verified_srpm {
+    my ($repo, $p) = @_;
     my $path = "$repo/$p->{location}";
     my $identity = trusted_rpm_identity($path);
-    my ($name, $evr, $arch, $source_package, $compressor) = split ' ', $identity;
+    my ($name, $evr, undef, $source_package, $compressor) = split ' ', $identity;
     $name eq $p->{name} && $evr eq version($p)
-        && ($src ? ($source_package eq '1' && $compressor eq 'gzip')
-                 : ($source_package eq '(none)' && $arch eq $p->{arch}))
+        && $source_package eq '1' && $compressor eq 'gzip'
         or die "Unexpected RPM metadata in $path: $identity\n";
     my $sha = hashes($path, $p->{checksum}, 1);
     return ($path, $sha, -s "$work/$path");
@@ -121,7 +128,7 @@ run('gpg', '--batch', '--homedir', "$work/gpg", '--import', @keys);
 run('gpg', '--batch', '--homedir', "$work/gpg",
     '--output', "$work/gpg/verify.gpg", '--export');
 run('rpmkeys', '--dbpath', "$work/rpmdb", '--import', @keys);
-download($cdn, map { ("$_/repodata/repomd.xml", "$_/repodata/repomd.xml.asc") } ($source, $binary_metadata));
+download($cdn, "$source/repodata/repomd.xml", "$source/repodata/repomd.xml.asc");
 my $source_index = primary($source);
 
 my %recipes = (gawk => 'gawk.spec', glibc => 'glibc.spec', hello => 'hello.spec',
@@ -151,7 +158,7 @@ my @sources = sort { $a->{location} cmp $b->{location} }
 download($cdn, map { "$source/$_->{location}" } @sources);
 my ($source_bytes, @source_lines) = (0);
 for my $p (@sources) {
-    my ($path, $sha, $size) = verified_rpm($source, $p, 1);
+    my ($path, $sha, $size) = verified_srpm($source, $p);
     my $package = $wanted{$p->{name}};
     my $keep = $p->{name} eq 'kernel-source' ? '-' : $recipes{$package};
     push @source_lines, "$package $path $sha $keep\n";
@@ -163,112 +170,118 @@ for my $p (@sources) {
         'extract-rpm', "$work/specs/$package", "$work/$path");
 }
 
-my $binary_index = primary($binary_metadata);
-my $solver_prefix = "$work/$binary_metadata/../";
-# Leap ships the customer-facing compiler wrappers; the real build config
-# excludes them and selects the equivalent capabilities from these SLFO RPMs.
-my @toolchain = qw(cpp-build gcc-build gcc-build-PIE gcc-build-c++ libstdc++-build-devel);
-download($obs, map { "$slfo/$_.rpm" } @toolchain);
-my %obs_rows;
-for my $name (@toolchain) {
-    my $path = "$slfo/$name.rpm";
-    my $identity = trusted_rpm_identity($path);
-    my ($actual, undef, $arch, $source_package) = split ' ', $identity;
-    $actual eq $name && $arch eq 'x86_64' && $source_package eq '(none)'
-        or die "Unexpected SLFO RPM metadata in $path: $identity\n";
-    open(my $rpm, '<:raw', "$work/$path") or die "$path: $!\n";
-    my $sha = Digest::SHA->new(256)->addfile($rpm)->hexdigest;
-    close($rpm) or die "$path: $!\n";
-    $obs_rows{$path} = "$name $path $sha\n";
-}
-
-sub write_deps {
-    my ($filename, @commands) = @_;
-    open(my $deps, '>', $filename) or die "$filename: $!\n";
-    for my $cmd (@commands) {
-        open(my $pipe, '-|', @$cmd) or die "Cannot start @$cmd: $!\n";
-        print {$deps} $_ while <$pipe>;
-        close($pipe) or die "Command failed ($?): @$cmd\n";
+sub obs_packages {
+    my ($project, $deps, $packages) = @_;
+    my $path = local_path("$repo{$project}?view=solv");
+    open(my $dump, '-|', 'dumpsolv', '-j', $path) or die "Cannot start dumpsolv: $!\n";
+    my $json = do { local $/; <$dump> };
+    close($dump) or die "dumpsolv failed for $project ($?)\n";
+    my ($repository) = @{decode_json($json)->{repositories}};
+    # Backports precedes SLFO in Leap's path, so keep the first owner of a name.
+    for my $p (@{$repository->{solvables}}) {
+        my ($name, $arch, $evr, $file) = @{$p}{map { "solvable:$_" } qw(name arch evr mediafile)};
+        next unless defined $arch && $arch =~ /\A(?:x86_64|noarch)\z/;
+        defined $name && $name =~ /\A[a-zA-Z0-9_.+-]+\z/
+            && defined $file && $file eq "$name.rpm"
+            && $evr =~ /\A(?:(\d+):)?([^\s-]+)-([^\s-]+)\z/
+            or die "Unexpected package in $project: $name $arch $evr\n";
+        my ($epoch, $version, $release) = ($1 || 0, $2, $3);
+        next if exists $packages->{$name};
+        my $location = "$repo{$project}/$file";
+        my %pkg = (name => $name, arch => $arch, epoch => $epoch, version => $version,
+            release => $release, location => local_path($location));
+        for my $field (qw(provides requires conflicts obsoletes recommends supplements)) {
+            next unless $p->{"solvable:$field"};
+            $pkg{$field} = [grep { $_ ne 'solvable:prereqmarker' } @{$p->{"solvable:$field"}}];
+        }
+        Build::writedeps($deps, \%pkg);
+        $packages->{$name} = [$project, $location, "$epoch:$version-$release", $arch];
     }
-    close($deps) or die "$filename: $!\n";
 }
 
-write_deps("$work/deps",
-    ["$build/createrepomddeps", '--nosrc', "$work/$binary_metadata"],
-    ["$build/createdirdeps", "$work/$slfo"]);
+download($obs, map { "$repo{$_}?view=solv" } @projects);
+my %packages;
+open(my $deps, '>:encoding(UTF-8)', "$work/deps") or die "deps: $!\n";
+obs_packages($_, $deps, \%packages) for @projects;
+close($deps) or die "deps: $!\n";
 
 sub solve {
-    my ($depsfile, $package, $prefix) = @_;
+    my ($depsfile, $case, @args) = @_;
     my %selected;
-    my $spec = "$work/specs/$package/$recipes{$package}";
-    -s $spec or die "Missing spec: $spec\n";
     for my $line (capture("$build/expanddeps", '--vm', '--dist', $config,
-                        '--archpath', 'x86_64', '--depfile', $depsfile,
-                        '--obspackage', $package, $spec)) {
-        if ($line =~ m{\A(\S+) \Q$prefix\E(\S+\.rpm)\z}) {
-            $selected{$1} = "$binary/$2";
-        } elsif ($line =~ m{\A(\S+) \Q$work/\E(\Q$slfo\E/\S+\.rpm)\z}) {
-            $selected{$1} = $2;
+                        '--archpath', 'x86_64', '--depfile', $depsfile, @args)) {
+        if ($line =~ m{\A(\S+) \Q$work/\E(\S+\.rpm)\z}) {
+            my ($name, $path) = ($1, $2);
+            $packages{$name} && $packages{$name}[1] eq $path
+                or die "Unexpected dependency path for $case: $line\n";
+            $selected{$name} = $path;
         } elsif ($line =~ m{\A\S+ /\S+\.rpm\z}) {
-            die "Unexpected dependency path for $package: $line\n";
+            die "Unexpected dependency path for $case: $line\n";
         }
     }
-    %selected or die "No build dependency result for $package\n";
+    %selected or die "No build dependency result for $case\n";
     return \%selected;
 }
 
+my %cases = ('C++ toolchain' => ['gcc-c++']);
+for my $package (keys %recipes) {
+    my $spec = "$work/specs/$package/$recipes{$package}";
+    -s $spec or die "Missing spec: $spec\n";
+    $cases{$package} = ['--obspackage', $package, $spec];
+}
+
 my (%expected, %base);
-for my $package (sort keys %recipes) {
-    my $result = $expected{$package} = solve("$work/deps", $package, $solver_prefix);
+for my $case (sort keys %cases) {
+    my $result = $expected{$case} = solve("$work/deps", $case, @{$cases{$case}});
     for my $name (keys %$result) {
         if (exists $base{$name} && $base{$name} ne $result->{$name}) {
-            die "Different versions of $name selected for $package and another recipe\n";
+            die "Different versions of $name selected for $case and another build root\n";
         }
         $base{$name} = $result->{$name};
     }
     printf STDERR "%s: %d build packages (including VM and preinstall)\n",
-        $package, scalar keys %$result;
-    print STDERR "  toolchain: ", join(', ', map { (split m{/}, $result->{$_})[-1] }
+        $case, scalar keys %$result;
+    print STDERR "  toolchain: ", join(', ', map { "$_ $packages{$_}[2]" }
         sort grep { /\A(?:cpp|gcc)(?:-build.*|(?:13|15)(?:-PIE|-c\+\+)?)?\z/ } keys %$result), "\n";
 }
 
-my %selected = reverse %base;
-my %records;
-read_primary($binary_index, sub {
-    my ($p) = @_;
-    return unless $p->{location} =~ s{\A\.\./}{};
-    my $path = "$binary/$p->{location}";
-    $records{$path} = $p if exists $selected{$path};
-});
+# None of the five build roots currently needs a Backports-only binary.
+# Its upstream hello provides a prebuilt example while Leap builds the SRPM.
+my ($backports_project, $hello) = @{$packages{hello} // []};
+$backports_project && $backports_project eq $projects[0]
+    or die "Missing prebuilt Backports hello\n";
+$base{hello} = $hello;
 
-my @paths = sort grep { m{\A\Q$binary\E/} } keys %selected;
-download($cdn, @paths);
+download($obs, sort values %base);
 my ($base_bytes, @base_lines) = (0);
 for my $name (sort keys %base) {
-    my $selected_path = $base{$name};
-    if (my $row = $obs_rows{$selected_path}) {
-        push @base_lines, $row;
-        $base_bytes += -s "$work/$selected_path";
-        next;
-    }
-    my $p = $records{$selected_path};
-    $p && $p->{name} eq $name && $p->{arch} =~ /\A(?:x86_64|noarch)\z/
-        or die "Unexpected binary RPM selection: $name $base{$name}\n";
-    my ($path, $sha, $size) = verified_rpm($binary, $p, 0);
-    push @base_lines, "$name $path $sha\n";
-    $base_bytes += $size;
+    my ($project, $path, $expected_evr, $expected_arch) = @{$packages{$name}};
+    my $identity = trusted_rpm_identity($path);
+    my ($actual, $evr, $arch, $source_package) = split ' ', $identity;
+    $actual eq $name && $evr eq $expected_evr && $arch eq $expected_arch && $source_package eq '(none)'
+        or die "RPM changed since reading $project metadata: $path ($identity)\n";
+    open(my $rpm, '<:raw', "$work/$path") or die "$path: $!\n";
+    my $sha = Digest::SHA->new(256)->addfile($rpm)->hexdigest;
+    close($rpm) or die "$path: $!\n";
+    push @base_lines, "$project $name $path $sha\n";
+    $base_bytes += -s "$work/$path";
 }
 
 # Verify the build closure with the actual binary headers and no upstream pool.
-unlink("$work/$_") == 1 or die "Cannot remove unselected RPM $_: $!\n"
-    for grep { !exists $selected{$_} } keys %obs_rows;
-write_deps("$work/locked-deps", ["$build/createdirdeps", "$work/$binary", "$work/$slfo"]);
-for my $package (sort keys %recipes) {
-    my $only = solve("$work/locked-deps", $package, "$work/$binary/");
-    my $all = $expected{$package};
+my @dirs = map { "$work/$repo{$_}" } @projects;
+make_path(@dirs);
+open(my $locked, '>', "$work/locked-deps") or die "locked-deps: $!\n";
+open(my $scan, '-|', "$build/createdirdeps", @dirs)
+    or die "Cannot start createdirdeps: $!\n";
+print {$locked} $_ while <$scan>;
+close($scan) or die "createdirdeps failed ($?)\n";
+close($locked) or die "locked-deps: $!\n";
+for my $case (sort keys %cases) {
+    my $only = solve("$work/locked-deps", $case, @{$cases{$case}});
+    my $all = $expected{$case};
     keys(%$only) == keys(%$all) && !grep { ($only->{$_} // '') ne $all->{$_} } keys %$all
-        or die "Build dependency result for $package differs against the locked repository\n";
-    print STDERR "$package: verified locked closure\n";
+        or die "Build dependency result for $case differs against the locked repository\n";
+    print STDERR "$case: verified locked closure\n";
 }
 
 sub write_lock {
@@ -280,6 +293,6 @@ sub write_lock {
 }
 
 write_lock('sources.lock', 'package relative-CDN-path sha256 kept-spec-or--', sort @source_lines);
-write_lock('base.lock', 'rpm-name relative-upstream-path sha256', @base_lines);
+write_lock('base.lock', 'owning-project rpm-name relative-OBS-path sha256', sort @base_lines);
 printf STDERR "Verified %d source RPMs (%d bytes) and %d binary RPMs (%d bytes)\n",
     scalar @sources, $source_bytes, scalar @base_lines, $base_bytes;

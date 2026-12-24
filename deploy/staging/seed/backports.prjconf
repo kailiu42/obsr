@@ -1,0 +1,995 @@
+%if 0%{?is_stage_project}
+Release: <CI_CNT>.<B_CNT> spec:bp160.999999.<CI_CNT>.<B_CNT>
+%else
+Release: <CI_CNT>.<B_CNT> spec:bp160.<CI_CNT>.<B_CNT>
+%endif
+
+# 000productcompose experiment
+%if "%_repository" == "product"
+Repotype: slepool:nobuildid
+Patterntype: none
+
+Type: productcompose
+Required: product-composer
+Required: package-translations
+
+Ignore: dummy-release:this-is-only-for-build-envs
+Ignore: libsystemd0-mini:this-is-only-for-build-envs
+Ignore: krb5-mini:this-is-only-for-build-envs
+BuildFlags: logidlelimit:15400
+%endif
+
+# remove build-compare support to disable "same result" package dropping
+Support: build-compare
+
+# should not force enable malware scan packages on community maintained project
+Support: !post-build-checks-malwarescan !clamav-database
+
+# affected by https://src.opensuse.org/products/SLFO/commit/9fe5858b199f1ca405a25c691121ae63c34f913866e2e2ed3915f34d4480f0c6
+FileProvides: /usr/bin/gtk-update-icon-cache gtk3-tools
+FileProvides: /usr/sbin/iconvconfig glibc
+
+
+Ignore: gettext-runtime-mini:this-is-only-for-build-envs
+Ignore: gettext-tools-mini:this-is-only-for-build-envs
+Ignore: envsubst-mini:this-is-only-for-build-envs
+
+#have choice for distribution-release: ALP-dummy-release Leap-release
+Prefer: -Leap-release
+
+# have choice for pkgconfig(fmt): fmt-9-devel fmt-devel
+Prefer: -fmt-9-devel
+
+#have choice for pkgconfig(fmt): fmt-10-devel fmt-devel
+Prefer: -fmt-10-devel
+
+# have choice for python3-numpy-devel: python311-numpy-devel python311-numpy1-devel
+Prefer: -python311-numpy1-devel -python312-numpy1-devel -python313-numpy1-devel
+Prefer: -python311-numpy1 -python312-numpy1 -python313-numpy1
+
+Prefer: libhdf5_hl100 -libhdf5-103-mvapich2 -libhdf5_cpp103-mvapich2 -libhdf5-103-openmpi4 -libhdf5_cpp103-openmpi4
+Prefer: libhdf5_hl200 -libhdf5-200-mvapich2 -libhdf5_cpp200-mvapich2 -libhdf5-200-openmpi4 -libhdf5_cpp200-openmpi4 -libhdf5-200-openmpi5 -libhdf5_cpp200-openmpi5
+Prefer: libhdf5_hl310 -libhdf5-310-mvapich2 -libhdf5_cpp310-mvapich2 -libhdf5-310-openmpi4 -libhdf5_cpp310-openmpi4 -libhdf5-310-openmpi5 -libhdf5_cpp310-openmpi5
+Prefer: -openmpi4-libs
+Prefer: -openmpi4-config
+# there is a config below existing in the SLFO prjconf
+# Prefer: -openmpi5-libs
+# Prefer: -openmpi5-config
+Prefer: openmpi5-libs
+Prefer: openmpi5-config
+
+# have choice for libgarcon-branding = 4.20.0 needed by libgarcon-data: libgarcon-branding-openSUSE libgarcon-branding-upstream
+Prefer: libgarcon-data:libgarcon-branding-upstream
+
+# have choice for xfce4-notifyd-branding needed by xfce4-notifyd: xfce4-notifyd-branding-openSUSE xfce4-notifyd-branding-upstream
+Prefer: xfce4-notifyd:xfce4-notifyd-branding-upstream
+
+# have choice for xfdesktop-branding = 4.20.1 needed by xfdesktop: xfdesktop-branding-openSUSE xfdesktop-branding-upstream
+Prefer: xfdesktop:xfdesktop-branding-upstream
+
+# have choice for icewm-configuration-files needed by icewm: icewm-config-upstream icewm-theme-branding
+Prefer: icewm-theme-branding
+
+# have choice for purpose-services >= 5.115.0 needed by purpose: kf6-purpose-services purpose-services
+Prefer: -purpose-services
+
+# have choice for libsundials_core.so.7()(64bit) needed by libsundials_ida7: libsundials_core7 libsundials_core7-mvapich2 libsundials_core7-openmpi4,
+Prefer: -libsundials_core7-mvapich2 -libsundials_core7-openmpi4
+
+# have choice for (plasma-framework-desktoptheme or plasma6-framework-desktoptheme) needed by plasma-framework: libplasma6-desktoptheme plasma-framework-desktoptheme
+Prefer: -plasma-framework-desktoptheme
+
+Prefer: pipewire-pulseaudio -pulseaudio
+
+# have choice  for cmake(FreeRDP) >= 2.10: freerdp-devel freerdp2-devel
+Prefer: -freerdp-devel
+
+# have choice for (gnome-session-wayland or gnome-session-xsession) needed by gnome-session: gnome-session-wayland gnome-session-xsession
+Prefer: -gnome-session-xsession
+
+# have choice for libomp.so()(64bit) needed by libispcrt1: libomp17-devel libomp19-devel
+Prefer: -libomp17-devel
+
+# have choice for libgfortran.so.5()(64bit): gcc13-fortran libgfortran5
+Prefer: libgfortran5
+
+# have choice for pkgconfig(libgsasl) >= 0.2.21: gsasl-devel libgsasl-devel - prefers libgsasl from SLFO
+Prefer: libgsasl-devel
+
+# have choice for greetd-branding needed by greetd: greetd-branding-upstream greetd-gtkgreet-xfce-wayland
+Prefer: greetd-gtkgreet-xfce-wayland:greetd-gtkgreet-xfce-wayland
+Prefer: greetd:greetd-branding-upstream
+
+# have choice for NetworkManager-branding needed by NetworkManager: NetworkManager-branding-SLE NetworkManager-branding-openSUSE
+Prefer: NetworkManager-branding-SLE
+
+# have choice for pkgconfig(libmarkdown): libmarkdown-devel libmarkdown2-devel
+Prefer: -libmarkdown2-devel
+
+# have choice for pkgconfig(ldap): openldap2-devel openldap2_5-devel
+Prefer: -openldap2-devel
+
+# have choice for cifs-idmap-plugin needed by cifs-utils: sssd-cifs-idmap-plugin wb-cifs-idmap-plugin
+Prefer: -wb-cifs-idmap-plugin
+
+# have choice for (exfatprogs or exfat-utils) needed by gnome-disk-utility: exfat-utils exfatprogs
+Prefer: -exfat-utils
+
+# have choice for chrony-pool needed by chrony: chrony-pool-openSUSE chrony-pool-suse
+Prefer: -chrony-pool-openSUSE
+
+# We have multiple versions of ffmpeg available, the preferred one is ffmpeg7, followd by 6
+%define ffmpeg_pref ffmpeg-7
+Prefer: %{ffmpeg_pref}-mini-libs
+Prefer: %{ffmpeg_pref}-mini-devel
+Prefer: %{ffmpeg_pref} %{ffmpeg_pref}-libavcodec-devel %{ffmpeg_pref}-libavformat-devel %{ffmpeg_pref}-libavutil-devel %{ffmpeg_pref}-libswscale-devel %{ffmpeg_pref}-libavdevice-devel %{ffmpeg_pref}-libavfilter-devel
+Prefer: -ffmpeg-6-libavcodec-devel -ffmpeg-6-libavformat-devel -ffmpeg-6-libavutil-devel -ffmpeg-6-libswscale-devel
+Prefer: -ffmpeg-6-mini-libs
+Macros:
+%ffmpeg_pref ffmpeg-7
+:Macros
+
+# BEGIN GIMP STUFF - remove this section when gimp3 is ready
+# %if "%_project" == "openSUSE:Backports:SLE-16.0"
+# Macros:
+# Do not build python plugin in gimp2
+# %_without_python_plugin 1
+# :Macros
+# %endif
+# END GIMP STUFF
+
+# openSUSE -> SLE magic BuildRequires can work then
+Substitute: desktop-data-openSUSE-extra desktop-data-SLE-extra
+Substitute: desktop-data-openSUSE desktop-data-SLE
+Substitute: wallpaper-branding-openSUSE wallpaper-branding-SLE
+
+# Product specific settings
+%define is_opensuse  1
+%define is_backports 1
+
+%if 0%{?_is_in_project}
+Macros:
+%vendor openSUSE
+%distribution SUSE Linux Enterprise 16
+%packager https://bugs.opensuse.org
+%suse_version 1600
+:Macros
+%endif
+
+Macros:
+%_without_mono 0
+:Macros
+
+Macros:
+%is_opensuse  1
+%is_backports 1
+%opensuse_bs  1
+:Macros
+
+# Leap specific package list, the same list with excludebuild must add to Backports project
+# Most of package should be built in Backports
+%if 0%{?_is_in_project}
+# we build ffado:ffado-mixer for openSUSE, the main one is built in SLFO
+BuildFlags: excludebuild:ffado
+# build gpgme:qt flavor for qt5 support
+BuildFlags: excludebuild:gpgme
+BuildFlags: excludebuild:gpgme:qt6
+# to get basic_desktop and X11 pattern
+# BuildFlags: excludebuild:patterns-base
+# to build gui flavor only, the main one is from SLFO
+BuildFlags: excludebuild:pinentry
+# main flavor is built in SLFO, Backports builds qtpdf flavor only
+BuildFlags: excludebuild:python-PyQt6
+BuildFlags: excludebuild:python-QtPy:test
+BuildFlags: excludebuild:translate-toolkit:test
+BuildFlags: excludebuild:python-opengl:test
+%ifarch aarch64 s390x ppc64le
+BuildFlags: excludebuild:rust1.77:test
+BuildFlags: excludebuild:subversion:testsuite
+%endif
+# excluding the failed/unresolvable package
+%ifarch aarch64
+# failed
+BuildFlags: excludebuild:cxref
+BuildFlags: excludebuild:fstl
+BuildFlags: excludebuild:hfst
+BuildFlags: excludebuild:hobbits
+BuildFlags: excludebuild:ip2unix
+BuildFlags: excludebuild:libsidplayfp
+BuildFlags: excludebuild:python-python-prctl
+BuildFlags: excludebuild:QSVEnc
+BuildFlags: excludebuild:sbsigntools
+BuildFlags: excludebuild:sioyek
+BuildFlags: excludebuild:tenmon
+BuildFlags: excludebuild:zhu3d
+BuildFlags: excludebuild:zola
+# unresolvable
+BuildFlags: excludebuild:apptainer
+BuildFlags: excludebuild:mpd
+BuildFlags: excludebuild:reptyr
+%endif
+%ifarch ppc64le
+# failed
+BuildFlags: excludebuild:boxfort
+BuildFlags: excludebuild:brickd
+BuildFlags: excludebuild:ck
+BuildFlags: excludebuild:connman
+BuildFlags: excludebuild:cpuinfo
+BuildFlags: excludebuild:datamash
+BuildFlags: excludebuild:dssim
+BuildFlags: excludebuild:emptyepsilon
+BuildFlags: excludebuild:giac
+BuildFlags: excludebuild:harec
+BuildFlags: excludebuild:hashlink
+BuildFlags: excludebuild:hfst
+BuildFlags: excludebuild:hobbits
+BuildFlags: excludebuild:immer
+BuildFlags: excludebuild:ip2unix
+BuildFlags: excludebuild:isa-l
+BuildFlags: excludebuild:libcdada
+BuildFlags: excludebuild:librealsense
+BuildFlags: excludebuild:liquid-dsp
+BuildFlags: excludebuild:lite-xl-plugin-manager
+BuildFlags: excludebuild:mmc-utils
+BuildFlags: excludebuild:netgen
+BuildFlags: excludebuild:noise-suppression-for-voice
+BuildFlags: excludebuild:ollama
+BuildFlags: excludebuild:openvino
+BuildFlags: excludebuild:parsec
+BuildFlags: excludebuild:parsec-tool
+BuildFlags: excludebuild:perl-OpenGL
+BuildFlags: excludebuild:python-Kivy
+BuildFlags: excludebuild:python-python-prctl
+BuildFlags: excludebuild:QSVEnc
+BuildFlags: excludebuild:rbutil
+BuildFlags: excludebuild:resources
+BuildFlags: excludebuild:sbctl
+BuildFlags: excludebuild:stockfish
+BuildFlags: excludebuild:taplo
+BuildFlags: excludebuild:tiny
+BuildFlags: excludebuild:tkimg
+BuildFlags: excludebuild:tree-sitter-c-sharp
+BuildFlags: excludebuild:ttynvt
+BuildFlags: excludebuild:xplr
+BuildFlags: excludebuild:zita-resampler
+# unresolvable
+BuildFlags: excludebuild:audiowmark
+BuildFlags: excludebuild:avgtime
+BuildFlags: excludebuild:avgtime:test
+BuildFlags: excludebuild:calamares
+BuildFlags: excludebuild:clipgrab
+BuildFlags: excludebuild:criterion
+BuildFlags: excludebuild:dub
+BuildFlags: excludebuild:ebumeter
+BuildFlags: excludebuild:fcitx5-chinese-addons
+BuildFlags: excludebuild:gpsbabel
+BuildFlags: excludebuild:gtkd
+BuildFlags: excludebuild:inspectrum
+BuildFlags: excludebuild:jacktrip
+BuildFlags: excludebuild:krita
+BuildFlags: excludebuild:lager
+BuildFlags: excludebuild:LuminanceHDR
+BuildFlags: excludebuild:mygnuhealth
+BuildFlags: excludebuild:nextcloud-desktop
+BuildFlags: excludebuild:onedrive
+BuildFlags: excludebuild:openamp
+BuildFlags: excludebuild:OpenBoard
+BuildFlags: excludebuild:otter-browser
+BuildFlags: excludebuild:paraview
+BuildFlags: excludebuild:python-gpt4all
+BuildFlags: excludebuild:qsyncthingtray
+BuildFlags: excludebuild:quassel
+BuildFlags: excludebuild:redsea
+BuildFlags: excludebuild:reptyr
+BuildFlags: excludebuild:rssguard
+BuildFlags: excludebuild:sbsigntools
+BuildFlags: excludebuild:seadrive-gui
+BuildFlags: excludebuild:seafile-client
+BuildFlags: excludebuild:semantik
+BuildFlags: excludebuild:sigil
+BuildFlags: excludebuild:supercollider
+BuildFlags: excludebuild:supercollider-sc3-plugins
+BuildFlags: excludebuild:sysbench
+BuildFlags: excludebuild:tilix
+BuildFlags: excludebuild:whatsie
+BuildFlags: excludebuild:zeal
+%endif
+%ifarch s390x
+# failed
+BuildFlags: excludebuild:arpack-ng:openmpi4
+BuildFlags: excludebuild:aws-c-common
+BuildFlags: excludebuild:barrier
+BuildFlags: excludebuild:boxfort
+BuildFlags: excludebuild:brickd
+BuildFlags: excludebuild:browserpass-native
+BuildFlags: excludebuild:coredns
+BuildFlags: excludebuild:cpuinfo
+BuildFlags: excludebuild:deadbeef
+BuildFlags: excludebuild:deskflow
+BuildFlags: excludebuild:diffoscope
+BuildFlags: excludebuild:dlib
+BuildFlags: excludebuild:dnsproxy
+BuildFlags: excludebuild:doggo
+BuildFlags: excludebuild:draco
+BuildFlags: excludebuild:dsda-doom
+BuildFlags: excludebuild:dssim
+BuildFlags: excludebuild:duf
+BuildFlags: excludebuild:Fragments
+BuildFlags: excludebuild:gcin
+BuildFlags: excludebuild:gerbera
+BuildFlags: excludebuild:giac
+BuildFlags: excludebuild:gimp
+BuildFlags: excludebuild:gli
+BuildFlags: excludebuild:gnucash
+BuildFlags: excludebuild:gopass
+BuildFlags: excludebuild:goss
+BuildFlags: excludebuild:harec
+BuildFlags: excludebuild:hashlink
+BuildFlags: excludebuild:hdf5:mvapich2
+BuildFlags: excludebuild:hdf5:openmpi4
+BuildFlags: excludebuild:hdf5:openmpi5
+BuildFlags: excludebuild:hfst
+BuildFlags: excludebuild:hobbits
+BuildFlags: excludebuild:honggfuzz
+BuildFlags: excludebuild:jimtcl
+BuildFlags: excludebuild:joker
+BuildFlags: excludebuild:kbuild
+BuildFlags: excludebuild:kicad
+BuildFlags: excludebuild:kubelogin
+BuildFlags: excludebuild:leechcraft
+BuildFlags: excludebuild:libbgcode
+BuildFlags: excludebuild:libcpuid
+BuildFlags: excludebuild:librealsense
+BuildFlags: excludebuild:libressl
+BuildFlags: excludebuild:librseq
+BuildFlags: excludebuild:lite-xl-plugin-manager
+BuildFlags: excludebuild:magpie
+BuildFlags: excludebuild:micropython
+BuildFlags: excludebuild:nebula
+BuildFlags: excludebuild:netgen
+BuildFlags: excludebuild:ntpsec
+BuildFlags: excludebuild:ollama
+BuildFlags: excludebuild:openbabel
+BuildFlags: excludebuild:openvino
+BuildFlags: excludebuild:osmo-iuh
+BuildFlags: excludebuild:par2cmdline
+BuildFlags: excludebuild:parsec
+BuildFlags: excludebuild:parsec-tool
+BuildFlags: excludebuild:pplite
+BuildFlags: excludebuild:prometheus-ha_cluster_exporter
+BuildFlags: excludebuild:pueue
+BuildFlags: excludebuild:python-cepa
+BuildFlags: excludebuild:python-cstruct
+BuildFlags: excludebuild:python-ctypesgen
+BuildFlags: excludebuild:python-dfVFS
+BuildFlags: excludebuild:python-msgspec
+BuildFlags: excludebuild:python-pydicom
+BuildFlags: excludebuild:python-pygame
+BuildFlags: excludebuild:python-pylzma
+BuildFlags: excludebuild:python-pyppmd
+BuildFlags: excludebuild:python-pytest-qt:test-pyside6
+BuildFlags: excludebuild:qcdloop
+BuildFlags: excludebuild:QSVEnc
+BuildFlags: excludebuild:rclone
+BuildFlags: excludebuild:reptyr
+BuildFlags: excludebuild:resources
+BuildFlags: excludebuild:robinhood
+BuildFlags: excludebuild:sbctl
+BuildFlags: excludebuild:slade
+BuildFlags: excludebuild:sundials:mvapich2
+BuildFlags: excludebuild:sundials:openmpi4
+BuildFlags: excludebuild:taplo
+BuildFlags: excludebuild:texstudio
+BuildFlags: excludebuild:tiny
+BuildFlags: excludebuild:typst
+BuildFlags: excludebuild:vectorscan
+BuildFlags: excludebuild:wrk
+BuildFlags: excludebuild:xplr
+BuildFlags: excludebuild:xtensor
+BuildFlags: excludebuild:yate
+BuildFlags: excludebuild:zita-resampler
+# unresolvable
+BuildFlags: excludebuild:alex
+BuildFlags: excludebuild:amsynth
+BuildFlags: excludebuild:audiowmark
+BuildFlags: excludebuild:aws-c-auth
+BuildFlags: excludebuild:aws-c-cal
+BuildFlags: excludebuild:aws-c-compression
+BuildFlags: excludebuild:aws-c-event-stream
+BuildFlags: excludebuild:aws-c-http
+BuildFlags: excludebuild:aws-c-io
+BuildFlags: excludebuild:aws-c-mqtt
+BuildFlags: excludebuild:aws-c-s3
+BuildFlags: excludebuild:aws-c-sdkutils
+BuildFlags: excludebuild:aws-checksums
+BuildFlags: excludebuild:aws-crt-cpp
+BuildFlags: excludebuild:blender
+BuildFlags: excludebuild:borgmatic
+BuildFlags: excludebuild:budgie-desktop
+BuildFlags: excludebuild:budgie-extras
+BuildFlags: excludebuild:bup
+BuildFlags: excludebuild:c2hs
+BuildFlags: excludebuild:cabal-install
+BuildFlags: excludebuild:cabal-plan
+BuildFlags: excludebuild:cabal2spec
+BuildFlags: excludebuild:calamares
+BuildFlags: excludebuild:casacore:openmpi4
+BuildFlags: excludebuild:cinnamon-control-center
+BuildFlags: excludebuild:cinnamon-settings-daemon
+BuildFlags: excludebuild:clipgrab
+BuildFlags: excludebuild:compleat
+BuildFlags: excludebuild:cpphs
+BuildFlags: excludebuild:cpu-x
+BuildFlags: excludebuild:criterion
+BuildFlags: excludebuild:cvise
+BuildFlags: excludebuild:deadbeef-plugin-mpris2
+BuildFlags: excludebuild:dolly
+BuildFlags: excludebuild:dub
+BuildFlags: excludebuild:ebumeter
+BuildFlags: excludebuild:eza
+BuildFlags: excludebuild:fcitx5-chinese-addons
+BuildFlags: excludebuild:FlightGear
+BuildFlags: excludebuild:framel
+BuildFlags: excludebuild:gdal
+BuildFlags: excludebuild:ghc
+BuildFlags: excludebuild:ghc-adjunctions
+BuildFlags: excludebuild:ghc-aeson
+BuildFlags: excludebuild:ghc-aeson-pretty
+BuildFlags: excludebuild:ghc-alsa-core
+BuildFlags: excludebuild:ghc-alsa-mixer
+BuildFlags: excludebuild:ghc-ansi-terminal
+BuildFlags: excludebuild:ghc-ansi-terminal-types
+BuildFlags: excludebuild:ghc-appar
+BuildFlags: excludebuild:ghc-asn1-encoding
+BuildFlags: excludebuild:ghc-asn1-parse
+BuildFlags: excludebuild:ghc-asn1-types
+BuildFlags: excludebuild:ghc-assoc
+BuildFlags: excludebuild:ghc-async
+BuildFlags: excludebuild:ghc-attoparsec
+BuildFlags: excludebuild:ghc-attoparsec-aeson
+BuildFlags: excludebuild:ghc-auto-update
+BuildFlags: excludebuild:ghc-aws
+BuildFlags: excludebuild:ghc-base-compat
+BuildFlags: excludebuild:ghc-base-compat-batteries
+BuildFlags: excludebuild:ghc-base-orphans
+BuildFlags: excludebuild:ghc-base-unicode-symbols
+BuildFlags: excludebuild:ghc-base16-bytestring
+BuildFlags: excludebuild:ghc-base64
+BuildFlags: excludebuild:ghc-base64-bytestring
+BuildFlags: excludebuild:ghc-basement
+BuildFlags: excludebuild:ghc-bencode
+BuildFlags: excludebuild:ghc-bifunctors
+BuildFlags: excludebuild:ghc-bimap
+BuildFlags: excludebuild:ghc-binary-orphans
+BuildFlags: excludebuild:ghc-bitvec
+BuildFlags: excludebuild:ghc-blaze-builder
+BuildFlags: excludebuild:ghc-blaze-html
+BuildFlags: excludebuild:ghc-blaze-markup
+BuildFlags: excludebuild:ghc-bloomfilter
+BuildFlags: excludebuild:ghc-bootstrap-helpers
+BuildFlags: excludebuild:ghc-boring
+BuildFlags: excludebuild:ghc-brick
+BuildFlags: excludebuild:ghc-bsb-http-chunked
+BuildFlags: excludebuild:ghc-byteable
+BuildFlags: excludebuild:ghc-byteorder
+BuildFlags: excludebuild:ghc-cabal-doctest
+BuildFlags: excludebuild:ghc-cabal-install-solver
+BuildFlags: excludebuild:ghc-cairo
+BuildFlags: excludebuild:ghc-call-stack
+BuildFlags: excludebuild:ghc-case-insensitive
+BuildFlags: excludebuild:ghc-cassava
+BuildFlags: excludebuild:ghc-cassava-megaparsec
+BuildFlags: excludebuild:ghc-cborg
+BuildFlags: excludebuild:ghc-cereal
+BuildFlags: excludebuild:ghc-character-ps
+BuildFlags: excludebuild:ghc-cipher-aes
+BuildFlags: excludebuild:ghc-citeproc
+BuildFlags: excludebuild:ghc-clientsession
+BuildFlags: excludebuild:ghc-clock
+BuildFlags: excludebuild:ghc-cmdargs
+BuildFlags: excludebuild:ghc-code-page
+BuildFlags: excludebuild:ghc-colour
+BuildFlags: excludebuild:ghc-colourista
+BuildFlags: excludebuild:ghc-commonmark
+BuildFlags: excludebuild:ghc-commonmark-extensions
+BuildFlags: excludebuild:ghc-commonmark-pandoc
+BuildFlags: excludebuild:ghc-commutative-semigroups
+BuildFlags: excludebuild:ghc-comonad
+BuildFlags: excludebuild:ghc-concurrent-output
+BuildFlags: excludebuild:ghc-conduit
+BuildFlags: excludebuild:ghc-conduit-extra
+BuildFlags: excludebuild:ghc-config-ini
+BuildFlags: excludebuild:ghc-constraints
+BuildFlags: excludebuild:ghc-contravariant
+BuildFlags: excludebuild:ghc-control-monad-free
+BuildFlags: excludebuild:ghc-cookie
+BuildFlags: excludebuild:ghc-criterion
+BuildFlags: excludebuild:ghc-criterion-measurement
+BuildFlags: excludebuild:ghc-crypto-api
+BuildFlags: excludebuild:ghc-crypto-cipher-types
+BuildFlags: excludebuild:ghc-crypto-token
+BuildFlags: excludebuild:ghc-cryptohash-md5
+BuildFlags: excludebuild:ghc-cryptohash-sha1
+BuildFlags: excludebuild:ghc-cryptohash-sha256
+BuildFlags: excludebuild:ghc-crypton
+BuildFlags: excludebuild:ghc-crypton-connection
+BuildFlags: excludebuild:ghc-crypton-x509
+BuildFlags: excludebuild:ghc-crypton-x509-store
+BuildFlags: excludebuild:ghc-crypton-x509-system
+BuildFlags: excludebuild:ghc-crypton-x509-validation
+BuildFlags: excludebuild:ghc-cryptonite
+BuildFlags: excludebuild:ghc-cryptonite-conduit
+BuildFlags: excludebuild:ghc-css-text
+BuildFlags: excludebuild:ghc-csv
+BuildFlags: excludebuild:ghc-data-clist
+BuildFlags: excludebuild:ghc-data-default
+BuildFlags: excludebuild:ghc-data-default-class
+BuildFlags: excludebuild:ghc-data-default-instances-containers
+BuildFlags: excludebuild:ghc-data-default-instances-dlist
+BuildFlags: excludebuild:ghc-data-default-instances-old-locale
+BuildFlags: excludebuild:ghc-data-fix
+BuildFlags: excludebuild:ghc-DAV
+BuildFlags: excludebuild:ghc-dbus
+BuildFlags: excludebuild:ghc-dec
+BuildFlags: excludebuild:ghc-Decimal
+BuildFlags: excludebuild:ghc-dense-linear-algebra
+BuildFlags: excludebuild:ghc-deriving-aeson
+BuildFlags: excludebuild:ghc-Diff
+BuildFlags: excludebuild:ghc-digest
+BuildFlags: excludebuild:ghc-digits
+BuildFlags: excludebuild:ghc-disk-free-space
+BuildFlags: excludebuild:ghc-distributive
+BuildFlags: excludebuild:ghc-djot
+BuildFlags: excludebuild:ghc-dlist
+BuildFlags: excludebuild:ghc-doclayout
+BuildFlags: excludebuild:ghc-doctemplates
+BuildFlags: excludebuild:ghc-easy-file
+BuildFlags: excludebuild:ghc-echo
+BuildFlags: excludebuild:ghc-ed25519
+BuildFlags: excludebuild:ghc-edit-distance
+BuildFlags: excludebuild:ghc-email-validate
+BuildFlags: excludebuild:ghc-emojis
+BuildFlags: excludebuild:ghc-entropy
+BuildFlags: excludebuild:ghc-extensible-exceptions
+BuildFlags: excludebuild:ghc-extra
+BuildFlags: excludebuild:ghc-fast-logger
+BuildFlags: excludebuild:ghc-fdo-notify
+BuildFlags: excludebuild:ghc-feed
+BuildFlags: excludebuild:ghc-fgl
+BuildFlags: excludebuild:ghc-file-embed
+BuildFlags: excludebuild:ghc-file-io
+BuildFlags: excludebuild:ghc-filepath-bytestring
+BuildFlags: excludebuild:ghc-filepattern
+BuildFlags: excludebuild:ghc-foldl
+BuildFlags: excludebuild:ghc-free
+BuildFlags: excludebuild:ghc-fsnotify
+BuildFlags: excludebuild:ghc-generically
+BuildFlags: excludebuild:ghc-ghc-lib-parser
+BuildFlags: excludebuild:ghc-ghc-lib-parser-ex
+BuildFlags: excludebuild:ghc-git-lfs
+BuildFlags: excludebuild:ghc-githash
+BuildFlags: excludebuild:ghc-gitrev
+BuildFlags: excludebuild:ghc-glib
+BuildFlags: excludebuild:ghc-Glob
+BuildFlags: excludebuild:ghc-gridtables
+BuildFlags: excludebuild:ghc-hackage-security
+BuildFlags: excludebuild:ghc-haddock-library
+BuildFlags: excludebuild:ghc-half
+BuildFlags: excludebuild:ghc-hashable
+BuildFlags: excludebuild:ghc-hashtables
+BuildFlags: excludebuild:ghc-haskell-lexer
+BuildFlags: excludebuild:ghc-hinotify
+BuildFlags: excludebuild:ghc-hjsmin
+BuildFlags: excludebuild:ghc-hledger-lib
+BuildFlags: excludebuild:ghc-hourglass
+BuildFlags: excludebuild:ghc-hslua
+BuildFlags: excludebuild:ghc-hslua-aeson
+BuildFlags: excludebuild:ghc-hslua-classes
+BuildFlags: excludebuild:ghc-hslua-cli
+BuildFlags: excludebuild:ghc-hslua-core
+BuildFlags: excludebuild:ghc-hslua-list
+BuildFlags: excludebuild:ghc-hslua-marshalling
+BuildFlags: excludebuild:ghc-hslua-module-doclayout
+BuildFlags: excludebuild:ghc-hslua-module-path
+BuildFlags: excludebuild:ghc-hslua-module-system
+BuildFlags: excludebuild:ghc-hslua-module-text
+BuildFlags: excludebuild:ghc-hslua-module-version
+BuildFlags: excludebuild:ghc-hslua-module-zip
+BuildFlags: excludebuild:ghc-hslua-objectorientation
+BuildFlags: excludebuild:ghc-hslua-packaging
+BuildFlags: excludebuild:ghc-hslua-repl
+BuildFlags: excludebuild:ghc-hslua-typing
+BuildFlags: excludebuild:ghc-HsYAML
+BuildFlags: excludebuild:ghc-html
+BuildFlags: excludebuild:ghc-HTTP
+BuildFlags: excludebuild:ghc-http-api-data
+BuildFlags: excludebuild:ghc-http-client
+BuildFlags: excludebuild:ghc-http-client-restricted
+BuildFlags: excludebuild:ghc-http-client-tls
+BuildFlags: excludebuild:ghc-http-conduit
+BuildFlags: excludebuild:ghc-http-date
+BuildFlags: excludebuild:ghc-http-media
+BuildFlags: excludebuild:ghc-http-semantics
+BuildFlags: excludebuild:ghc-http-types
+BuildFlags: excludebuild:ghc-http2
+BuildFlags: excludebuild:ghc-HUnit
+BuildFlags: excludebuild:ghc-IfElse
+BuildFlags: excludebuild:ghc-ilist
+BuildFlags: excludebuild:ghc-indexed-profunctors
+BuildFlags: excludebuild:ghc-indexed-traversable
+BuildFlags: excludebuild:ghc-indexed-traversable-instances
+BuildFlags: excludebuild:ghc-integer-conversion
+BuildFlags: excludebuild:ghc-integer-logarithms
+BuildFlags: excludebuild:ghc-invariant
+BuildFlags: excludebuild:ghc-iproute
+BuildFlags: excludebuild:ghc-ipynb
+BuildFlags: excludebuild:ghc-isocline
+BuildFlags: excludebuild:ghc-iwlib
+BuildFlags: excludebuild:ghc-jira-wiki-markup
+BuildFlags: excludebuild:ghc-js-chart
+BuildFlags: excludebuild:ghc-JuicyPixels
+BuildFlags: excludebuild:ghc-kan-extensions
+BuildFlags: excludebuild:ghc-language-c
+BuildFlags: excludebuild:ghc-language-docker
+BuildFlags: excludebuild:ghc-language-javascript
+BuildFlags: excludebuild:ghc-lens
+BuildFlags: excludebuild:ghc-libmpd
+BuildFlags: excludebuild:ghc-libyaml
+BuildFlags: excludebuild:ghc-lift-type
+BuildFlags: excludebuild:ghc-lifted-base
+BuildFlags: excludebuild:ghc-lpeg
+BuildFlags: excludebuild:ghc-lua
+BuildFlags: excludebuild:ghc-lucid
+BuildFlags: excludebuild:ghc-lukko
+BuildFlags: excludebuild:ghc-magic
+BuildFlags: excludebuild:ghc-math-functions
+BuildFlags: excludebuild:ghc-megaparsec
+BuildFlags: excludebuild:ghc-memory
+BuildFlags: excludebuild:ghc-microlens
+BuildFlags: excludebuild:ghc-microlens-ghc
+BuildFlags: excludebuild:ghc-microlens-mtl
+BuildFlags: excludebuild:ghc-microlens-platform
+BuildFlags: excludebuild:ghc-microlens-th
+BuildFlags: excludebuild:ghc-microstache
+BuildFlags: excludebuild:ghc-mime-types
+BuildFlags: excludebuild:ghc-mmorph
+BuildFlags: excludebuild:ghc-monad-control
+BuildFlags: excludebuild:ghc-monad-logger
+BuildFlags: excludebuild:ghc-monad-loops
+BuildFlags: excludebuild:ghc-mono-traversable
+BuildFlags: excludebuild:ghc-monoid-subclasses
+BuildFlags: excludebuild:ghc-mountpoints
+BuildFlags: excludebuild:ghc-mwc-random
+BuildFlags: excludebuild:ghc-netlink
+BuildFlags: excludebuild:ghc-network
+BuildFlags: excludebuild:ghc-network-bsd
+BuildFlags: excludebuild:ghc-network-byte-order
+BuildFlags: excludebuild:ghc-network-control
+BuildFlags: excludebuild:ghc-network-info
+BuildFlags: excludebuild:ghc-network-multicast
+BuildFlags: excludebuild:ghc-network-uri
+BuildFlags: excludebuild:ghc-old-locale
+BuildFlags: excludebuild:ghc-old-time
+BuildFlags: excludebuild:ghc-OneTuple
+BuildFlags: excludebuild:ghc-Only
+BuildFlags: excludebuild:ghc-optics-core
+BuildFlags: excludebuild:ghc-optparse-applicative
+BuildFlags: excludebuild:ghc-ordered-containers
+BuildFlags: excludebuild:ghc-os-string
+BuildFlags: excludebuild:ghc-pager
+BuildFlags: excludebuild:ghc-pandoc
+BuildFlags: excludebuild:ghc-pandoc-lua-engine
+BuildFlags: excludebuild:ghc-pandoc-lua-marshal
+BuildFlags: excludebuild:ghc-pandoc-server
+BuildFlags: excludebuild:ghc-pandoc-types
+BuildFlags: excludebuild:ghc-pango
+BuildFlags: excludebuild:ghc-parallel
+BuildFlags: excludebuild:ghc-parsec-numbers
+BuildFlags: excludebuild:ghc-parser-combinators
+BuildFlags: excludebuild:ghc-path-pieces
+BuildFlags: excludebuild:ghc-pem
+BuildFlags: excludebuild:ghc-persistent
+BuildFlags: excludebuild:ghc-persistent-sqlite
+BuildFlags: excludebuild:ghc-polyparse
+BuildFlags: excludebuild:ghc-postgresql-libpq
+BuildFlags: excludebuild:ghc-postgresql-simple
+BuildFlags: excludebuild:ghc-pretty-hex
+BuildFlags: excludebuild:ghc-pretty-show
+BuildFlags: excludebuild:ghc-pretty-simple
+BuildFlags: excludebuild:ghc-prettyprinter
+BuildFlags: excludebuild:ghc-prettyprinter-ansi-terminal
+BuildFlags: excludebuild:ghc-primes
+BuildFlags: excludebuild:ghc-primitive
+BuildFlags: excludebuild:ghc-profunctors
+BuildFlags: excludebuild:ghc-psqueues
+BuildFlags: excludebuild:ghc-puresat
+BuildFlags: excludebuild:ghc-QuickCheck
+BuildFlags: excludebuild:ghc-quote-quot
+BuildFlags: excludebuild:ghc-random
+BuildFlags: excludebuild:ghc-recv
+BuildFlags: excludebuild:ghc-refact
+BuildFlags: excludebuild:ghc-reflection
+BuildFlags: excludebuild:ghc-regex-base
+BuildFlags: excludebuild:ghc-regex-compat
+BuildFlags: excludebuild:ghc-regex-posix
+BuildFlags: excludebuild:ghc-regex-tdfa
+BuildFlags: excludebuild:ghc-resolv
+BuildFlags: excludebuild:ghc-resource-pool
+BuildFlags: excludebuild:ghc-resourcet
+BuildFlags: excludebuild:ghc-safe
+BuildFlags: excludebuild:ghc-safe-exceptions
+BuildFlags: excludebuild:ghc-SafeSemaphore
+BuildFlags: excludebuild:ghc-sandi
+BuildFlags: excludebuild:ghc-scientific
+BuildFlags: excludebuild:ghc-securemem
+BuildFlags: excludebuild:ghc-semialign
+BuildFlags: excludebuild:ghc-semigroupoids
+BuildFlags: excludebuild:ghc-semigroups
+BuildFlags: excludebuild:ghc-semver
+BuildFlags: excludebuild:ghc-serialise
+BuildFlags: excludebuild:ghc-servant
+BuildFlags: excludebuild:ghc-servant-client
+BuildFlags: excludebuild:ghc-servant-client-core
+BuildFlags: excludebuild:ghc-servant-server
+BuildFlags: excludebuild:ghc-setenv
+BuildFlags: excludebuild:ghc-setlocale
+BuildFlags: excludebuild:ghc-SHA
+BuildFlags: excludebuild:ghc-shakespeare
+BuildFlags: excludebuild:ghc-silently
+BuildFlags: excludebuild:ghc-simple-sendfile
+BuildFlags: excludebuild:ghc-singleton-bool
+BuildFlags: excludebuild:ghc-skein
+BuildFlags: excludebuild:ghc-skylighting
+BuildFlags: excludebuild:ghc-skylighting-core
+BuildFlags: excludebuild:ghc-skylighting-format-ansi
+BuildFlags: excludebuild:ghc-skylighting-format-blaze-html
+BuildFlags: excludebuild:ghc-skylighting-format-context
+BuildFlags: excludebuild:ghc-skylighting-format-latex
+BuildFlags: excludebuild:ghc-socks
+BuildFlags: excludebuild:ghc-some
+BuildFlags: excludebuild:ghc-sop-core
+BuildFlags: excludebuild:ghc-spdx
+BuildFlags: excludebuild:ghc-split
+BuildFlags: excludebuild:ghc-splitmix
+BuildFlags: excludebuild:ghc-StateVar
+BuildFlags: excludebuild:ghc-statistics
+BuildFlags: excludebuild:ghc-stm-chans
+BuildFlags: excludebuild:ghc-streaming-commons
+BuildFlags: excludebuild:ghc-strict
+BuildFlags: excludebuild:ghc-string-conversions
+BuildFlags: excludebuild:ghc-syb
+BuildFlags: excludebuild:ghc-tabular
+BuildFlags: excludebuild:ghc-tagged
+BuildFlags: excludebuild:ghc-tagsoup
+BuildFlags: excludebuild:ghc-tar
+BuildFlags: excludebuild:ghc-tasty
+BuildFlags: excludebuild:ghc-tasty-hunit
+BuildFlags: excludebuild:ghc-tasty-quickcheck
+BuildFlags: excludebuild:ghc-tasty-rerun
+BuildFlags: excludebuild:ghc-temporary
+BuildFlags: excludebuild:ghc-terminal-size
+BuildFlags: excludebuild:ghc-text-ansi
+BuildFlags: excludebuild:ghc-text-builder-linear
+BuildFlags: excludebuild:ghc-text-conversions
+BuildFlags: excludebuild:ghc-text-iso8601
+BuildFlags: excludebuild:ghc-text-short
+BuildFlags: excludebuild:ghc-text-zipper
+BuildFlags: excludebuild:ghc-th-abstraction
+BuildFlags: excludebuild:ghc-th-compat
+BuildFlags: excludebuild:ghc-th-lift
+BuildFlags: excludebuild:ghc-th-lift-instances
+BuildFlags: excludebuild:ghc-these
+BuildFlags: excludebuild:ghc-time-compat
+BuildFlags: excludebuild:ghc-time-locale-compat
+BuildFlags: excludebuild:ghc-time-manager
+BuildFlags: excludebuild:ghc-timeit
+BuildFlags: excludebuild:ghc-timerep
+BuildFlags: excludebuild:ghc-timezone-olson
+BuildFlags: excludebuild:ghc-timezone-series
+BuildFlags: excludebuild:ghc-tls
+BuildFlags: excludebuild:ghc-tls-session-manager
+BuildFlags: excludebuild:ghc-toml-parser
+BuildFlags: excludebuild:ghc-topograph
+BuildFlags: excludebuild:ghc-torrent
+BuildFlags: excludebuild:ghc-transformers-base
+BuildFlags: excludebuild:ghc-transformers-compat
+BuildFlags: excludebuild:ghc-type-equality
+BuildFlags: excludebuild:ghc-typed-process
+BuildFlags: excludebuild:ghc-typst
+BuildFlags: excludebuild:ghc-typst-symbols
+BuildFlags: excludebuild:ghc-uglymemo
+BuildFlags: excludebuild:ghc-unbounded-delays
+BuildFlags: excludebuild:ghc-unicode-collation
+BuildFlags: excludebuild:ghc-unicode-data
+BuildFlags: excludebuild:ghc-unicode-transforms
+BuildFlags: excludebuild:ghc-uniplate
+BuildFlags: excludebuild:ghc-unix-compat
+BuildFlags: excludebuild:ghc-unix-time
+BuildFlags: excludebuild:ghc-unliftio
+BuildFlags: excludebuild:ghc-unliftio-core
+BuildFlags: excludebuild:ghc-unordered-containers
+BuildFlags: excludebuild:ghc-utf8-string
+BuildFlags: excludebuild:ghc-utility-ht
+BuildFlags: excludebuild:ghc-uuid
+BuildFlags: excludebuild:ghc-uuid-types
+BuildFlags: excludebuild:ghc-vault
+BuildFlags: excludebuild:ghc-vector
+BuildFlags: excludebuild:ghc-vector-algorithms
+BuildFlags: excludebuild:ghc-vector-binary-instances
+BuildFlags: excludebuild:ghc-vector-stream
+BuildFlags: excludebuild:ghc-vector-th-unbox
+BuildFlags: excludebuild:ghc-void
+BuildFlags: excludebuild:ghc-vty
+BuildFlags: excludebuild:ghc-vty-crossplatform
+BuildFlags: excludebuild:ghc-vty-unix
+BuildFlags: excludebuild:ghc-wai
+BuildFlags: excludebuild:ghc-wai-app-static
+BuildFlags: excludebuild:ghc-wai-cors
+BuildFlags: excludebuild:ghc-wai-extra
+BuildFlags: excludebuild:ghc-wai-logger
+BuildFlags: excludebuild:ghc-warp
+BuildFlags: excludebuild:ghc-warp-tls
+BuildFlags: excludebuild:ghc-witherable
+BuildFlags: excludebuild:ghc-wizards
+BuildFlags: excludebuild:ghc-word-wrap
+BuildFlags: excludebuild:ghc-word8
+BuildFlags: excludebuild:ghc-X11
+BuildFlags: excludebuild:ghc-X11-xft
+BuildFlags: excludebuild:ghc-x509
+BuildFlags: excludebuild:ghc-x509-store
+BuildFlags: excludebuild:ghc-x509-system
+BuildFlags: excludebuild:ghc-x509-validation
+BuildFlags: excludebuild:ghc-xml
+BuildFlags: excludebuild:ghc-xml-conduit
+BuildFlags: excludebuild:ghc-xml-hamlet
+BuildFlags: excludebuild:ghc-xml-types
+BuildFlags: excludebuild:ghc-xmonad-contrib
+BuildFlags: excludebuild:ghc-xss-sanitize
+BuildFlags: excludebuild:ghc-yaml
+BuildFlags: excludebuild:ghc-yesod
+BuildFlags: excludebuild:ghc-yesod-core
+BuildFlags: excludebuild:ghc-yesod-form
+BuildFlags: excludebuild:ghc-yesod-persistent
+BuildFlags: excludebuild:ghc-yesod-static
+BuildFlags: excludebuild:ghc-zip-archive
+BuildFlags: excludebuild:ghc-zlib
+BuildFlags: excludebuild:git-annex
+BuildFlags: excludebuild:gpsbabel
+BuildFlags: excludebuild:grass
+BuildFlags: excludebuild:gtk2hs-buildtools
+BuildFlags: excludebuild:gtkd
+BuildFlags: excludebuild:hadolint
+BuildFlags: excludebuild:happy
+BuildFlags: excludebuild:hledger
+BuildFlags: excludebuild:hledger-interest
+BuildFlags: excludebuild:hledger-ui
+BuildFlags: excludebuild:hlint
+BuildFlags: excludebuild:hscolour
+BuildFlags: excludebuild:insighttoolkit
+BuildFlags: excludebuild:jacktrip
+BuildFlags: excludebuild:jefferson
+BuildFlags: excludebuild:kalzium
+BuildFlags: excludebuild:kst
+BuildFlags: excludebuild:labplot
+BuildFlags: excludebuild:lazarus
+BuildFlags: excludebuild:libbgcode:python-pybgcode
+BuildFlags: excludebuild:libcompizconfig
+BuildFlags: excludebuild:LuminanceHDR
+BuildFlags: excludebuild:manifold
+BuildFlags: excludebuild:mapserver
+BuildFlags: excludebuild:mir
+BuildFlags: excludebuild:miriway
+BuildFlags: excludebuild:molsketch
+BuildFlags: excludebuild:nco
+BuildFlags: excludebuild:nextcloud-desktop
+BuildFlags: excludebuild:octave-forge-netcdf
+BuildFlags: excludebuild:onedrive
+BuildFlags: excludebuild:openamp
+BuildFlags: excludebuild:OpenBoard
+BuildFlags: excludebuild:OpenColorIO:ocio_tools
+BuildFlags: excludebuild:OpenImageIO
+BuildFlags: excludebuild:openocd
+BuildFlags: excludebuild:OpenSceneGraph
+BuildFlags: excludebuild:OpenShadingLanguage
+BuildFlags: excludebuild:openvdb
+BuildFlags: excludebuild:orthanc-stl
+BuildFlags: excludebuild:os-autoinst:os-autoinst-devel-test
+BuildFlags: excludebuild:osg2vsg
+BuildFlags: excludebuild:osmo-sgsn
+BuildFlags: excludebuild:otter-browser
+BuildFlags: excludebuild:pandoc-cli
+BuildFlags: excludebuild:paraview
+BuildFlags: excludebuild:PDAL
+BuildFlags: excludebuild:PrusaSlicer
+BuildFlags: excludebuild:python-cattrs
+BuildFlags: excludebuild:python-gpt4all
+BuildFlags: excludebuild:python-h5netcdf
+BuildFlags: excludebuild:python-h5py:openmpi4
+BuildFlags: excludebuild:python-netCDF4
+BuildFlags: excludebuild:python-onionshare
+BuildFlags: excludebuild:python-py7zr:test
+BuildFlags: excludebuild:python-pymol
+BuildFlags: excludebuild:python-scikit-build-core:test
+BuildFlags: excludebuild:qgis
+BuildFlags: excludebuild:qsyncthingtray
+BuildFlags: excludebuild:quassel
+BuildFlags: excludebuild:rssguard
+BuildFlags: excludebuild:sbsigntools
+BuildFlags: excludebuild:seadrive-gui
+BuildFlags: excludebuild:seafile-client
+BuildFlags: excludebuild:semantik
+BuildFlags: excludebuild:ShellCheck
+BuildFlags: excludebuild:sigil
+BuildFlags: excludebuild:SimGear
+BuildFlags: excludebuild:supercollider
+BuildFlags: excludebuild:supercollider-sc3-plugins
+BuildFlags: excludebuild:texmath
+BuildFlags: excludebuild:tilix
+BuildFlags: excludebuild:tpm2-totp
+BuildFlags: excludebuild:vsgExamples
+BuildFlags: excludebuild:vsgXchange
+BuildFlags: excludebuild:vtk
+BuildFlags: excludebuild:vtk:openmpi4
+BuildFlags: excludebuild:wacomtablet-kcm6
+BuildFlags: excludebuild:waynergy
+BuildFlags: excludebuild:whatsie
+BuildFlags: excludebuild:xmobar
+BuildFlags: excludebuild:xmonad
+BuildFlags: excludebuild:yate-bts
+BuildFlags: excludebuild:zeal
+BuildFlags: excludebuild:zswap-cli
+%endif
+%ifarch i586
+BuildFlags: onlybuild:adobe-sourcesans3-fonts
+BuildFlags: onlybuild:bdfresize
+BuildFlags: onlybuild:zlib-ng:compat
+BuildFlags: onlybuild:llvm21
+BuildFlags: excludebuild:alsa-plugins
+BuildFlags: excludebuild:desktop-translations
+BuildFlags: excludebuild:FAudio
+BuildFlags: excludebuild:gamemode
+BuildFlags: excludebuild:htmldoc
+BuildFlags: excludebuild:karchive
+BuildFlags: excludebuild:kauth
+BuildFlags: excludebuild:kcodecs
+BuildFlags: excludebuild:kconfig
+BuildFlags: excludebuild:kconfigwidgets
+BuildFlags: excludebuild:kcoreaddons
+BuildFlags: excludebuild:kdbusaddons
+BuildFlags: excludebuild:kdoctools
+BuildFlags: excludebuild:kguiaddons
+BuildFlags: excludebuild:ki18n
+BuildFlags: excludebuild:kiconthemes
+BuildFlags: excludebuild:kitemviews
+BuildFlags: excludebuild:knotifications
+BuildFlags: excludebuild:libfprint
+BuildFlags: excludebuild:libserf
+BuildFlags: excludebuild:mangohud
+BuildFlags: excludebuild:munin
+BuildFlags: excludebuild:oxygen-gtk2
+BuildFlags: excludebuild:perl-GD
+BuildFlags: excludebuild:plasma-wayland-protocols
+BuildFlags: excludebuild:python-pygraphviz
+BuildFlags: excludebuild:python-qt5
+BuildFlags: excludebuild:sane-backends
+BuildFlags: excludebuild:subversion
+BuildFlags: excludebuild:toilet
+BuildFlags: excludebuild:vkd3d
+BuildFlags: excludebuild:vulkan-tools
+BuildFlags: excludebuild:vulkan-volk
+BuildFlags: excludebuild:xdp-tools
+BuildFlags: excludebuild:xf86-video-intel
+# boo#1256183 to build pam_kwallet6-32bit
+BuildFlags: onlybuild:pam_kwallet6
+BuildFlags: onlybuild:kf6-extra-cmake-modules
+BuildFlags: onlybuild:kf6-filesystem
+BuildFlags: onlybuild:kf5-filesystem
+%endif
+%endif
+
+Macros:
+# define which llvm package builds the system libraries
+%product_libs_llvm_ver 21
+:Macros
+
+Prefer: -libomp19-devel
