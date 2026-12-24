@@ -1,0 +1,13 @@
+FROM registry.opensuse.org/opensuse/leap@sha256:613e8f412410c9e4ea2b11da08ecb27d8e87a05d7fb5d3805ba1366a469075f3 AS repack
+ARG REPO
+COPY toolchain.lock install-locked.sh /obsr-toolchain/
+RUN zypper --non-interactive modifyrepo --disable --all \
+    && zypper --non-interactive addrepo "$REPO" fixture \
+    && zypper --non-interactive --gpg-auto-import-keys refresh fixture \
+    && bash /obsr-toolchain/install-locked.sh repack \
+    && zypper clean --all
+
+FROM repack AS build
+RUN zypper --non-interactive refresh fixture \
+    && bash /obsr-toolchain/install-locked.sh build \
+    && zypper clean --all
