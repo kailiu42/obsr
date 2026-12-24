@@ -330,6 +330,48 @@ async fn runnable_conflict_rolls_back_the_handoff_and_attempt_overflow_is_reject
 }
 
 #[tokio::test]
+async fn unsigned_build_with_pesign_requests_keeps_its_normal_import_path() {
+    let fixture = Fixture::start().await;
+    let job = fixture.schedule("unsigned", 2).await;
+    sqlx::query("UPDATE build_jobs SET sign = false WHERE id = $1")
+        .bind(job.get())
+        .execute(fixture.pool())
+        .await
+        .expect("disable signing before dispatch");
+    let lease = claim_build(&PgBuildJobQueue::new(fixture.test.db()))
+        .await
+        .item
+        .lease;
+    assert_eq!(lease.job.id, job);
+    let files = source_files();
+    fixture.commit_build(lease, &files).await;
+
+    let pending = fixture
+        .signer()
+        .claim(&fixture.shard, 1, LEASE, "unsigned-probe")
+        .await
+        .expect("inspect signing queue");
+    assert!(
+        pending.is_empty(),
+        "unsigned builds must not enqueue signing"
+    );
+
+    let mut tx = fixture.pool().begin().await.expect("begin unsigned import");
+    let [import]: [_; 1] = PgBuildJobs
+        .claim_imports(&mut tx, fixture.shard, 2)
+        .await
+        .expect("claim unsigned build result")
+        .try_into()
+        .expect("exactly one result is importable");
+    assert_eq!(import.job, lease.job);
+    assert_eq!(import.outcome, BuildOutcome::Succeeded);
+    assert!(import.key_fingerprint.is_none());
+    assert_eq!(import.manifest, files);
+    tx.rollback().await.expect("release import claim");
+    fixture.test.close().await;
+}
+
+#[tokio::test]
 async fn restart_dispatch_retry_and_final_import_keep_source_files_until_readers_drain() {
     let fixture = Fixture::start().await;
     let source = fixture.start_signing("lifecycle", 2).await;
@@ -704,12 +746,7 @@ impl Fixture {
     }
 
     async fn commit_source(&self, lease: JobLease) -> Source {
-        let files = [
-            PESIGN_REPACKAGE_RECIPE,
-            "driver-unsigned.rpm",
-            "driver.cpio.rsasign",
-        ]
-        .map(result_file);
+        let files = source_files();
         let binding = self
             .bindings()
             .bind(lease, &self.binding)
@@ -750,7 +787,7 @@ impl Fixture {
             PgBuildJobs
                 .commit_result(&mut tx, lease, &BuildOutcome::Succeeded, files)
                 .await
-                .expect("enqueue worker result for signing"),
+                .expect("accept worker result"),
             CommitStatus::Accepted,
         );
         tx.commit().await.expect("commit worker result");
@@ -855,6 +892,15 @@ fn result_file(name: &str) -> ResultFile {
         md5: MD5.parse().expect("valid file MD5"),
         sha256: DIGEST.parse().expect("valid file SHA-256"),
     }
+}
+
+fn source_files() -> [ResultFile; 3] {
+    [
+        "driver-unsigned.rpm",
+        "driver.cpio.rsasign",
+        PESIGN_REPACKAGE_RECIPE,
+    ]
+    .map(result_file)
 }
 
 async fn claim_build(queue: &PgBuildJobQueue) -> Claim<BuildAssignment> {
