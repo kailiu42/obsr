@@ -46,7 +46,7 @@ impl ResultCommitter for StorageClient {
     ) -> Result<CommitResponse, Status> {
         self.commit_result(shard, job.id, job.attempt, result)
             .await
-            .map_err(commit_error)
+            .map_err(|error| commit_error(error, job, result.lease_id))
     }
 }
 
@@ -70,9 +70,18 @@ pub(crate) async fn commit(
     a: &Authorized,
     mut req: CommitResultRequest,
 ) -> Result<CommitResultResponse, Status> {
+    let (job_id, attempt, lease_id) = (req.job_id, req.attempt, req.lease_id);
     a.capability
-        .ensure_lease(req.job_id, req.attempt, req.lease_id)
-        .map_err(|_| fenced())?;
+        .ensure_lease(job_id, attempt, lease_id)
+        .map_err(|_| {
+            tracing::warn!(
+                job_id,
+                attempt,
+                lease_id,
+                "result commit failed lease authorization"
+            );
+            fenced()
+        })?;
     let boot_failure = project_boot(a, &req)?;
     if boot_failure.is_some() {
         // Project kernel reports are not evidence of resource pressure.
@@ -117,6 +126,15 @@ pub(crate) async fn commit(
         g.0.committer
             .commit_result(ShardId(a.inputs.repo_shard_id), a.inputs.job, &result)
             .await?;
+    if let CommitResponse::Mismatch { mismatched } = &response {
+        tracing::warn!(
+            job_id,
+            attempt,
+            lease_id,
+            mismatch_count = mismatched.len(),
+            "result commit has staging mismatches"
+        );
+    }
     if matches!(response, CommitResponse::Accepted)
         && let Some(stage) = boot_failure
     {
@@ -232,10 +250,20 @@ fn commit_response(response: CommitResponse) -> Result<CommitResultResponse, Sta
     })
 }
 
-fn commit_error(error: ClientError) -> Status {
+fn commit_error(error: ClientError, job: JobAttempt, lease_id: LeaseId) -> Status {
     match error {
         ClientError::Http(error) => match error.status().as_u16() {
-            409 => fenced(),
+            409 => {
+                if error.body().is_some_and(|body| body.error == "fenced") {
+                    tracing::warn!(
+                        job_id = job.id.get(),
+                        attempt = job.attempt.get(),
+                        lease_id = lease_id.get(),
+                        "storage fenced result commit"
+                    );
+                }
+                fenced()
+            }
             400 | 413 | 422 => Status::invalid_argument("storage rejected the result manifest"),
             _ => unavailable(error),
         },
@@ -340,9 +368,19 @@ mod tests {
             id: JobId::new(45),
             attempt: Attempt::new(2),
         };
-        for (upstream, code) in [(409, Code::FailedPrecondition), (503, Code::Unavailable)] {
+        let fenced = ResponseTemplate::new(409)
+            .set_body_json(json!({"error": "fenced", "message": "lease is no longer current"}));
+        let conflict = ResponseTemplate::new(409).set_body_json(
+            json!({"error": "conflict", "message": "attempt has a different result"}),
+        );
+        for (response, code) in [
+            (fenced, Code::FailedPrecondition),
+            (conflict, Code::FailedPrecondition),
+            (ResponseTemplate::new(409), Code::FailedPrecondition),
+            (ResponseTemplate::new(503), Code::Unavailable),
+        ] {
             let mock = commit_mock()
-                .respond_with(ResponseTemplate::new(upstream))
+                .respond_with(response)
                 .expect(1)
                 .mount_as_scoped(&storage)
                 .await;

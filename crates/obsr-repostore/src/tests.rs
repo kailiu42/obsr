@@ -914,6 +914,145 @@ async fn resume_commit_and_fence_an_expired_attempt() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn handover_during_commit_preserves_upload_for_same_attempt() -> anyhow::Result<()> {
+    let fixture = Fixture::start().await?;
+    let old = fixture.schedule().await?;
+    let job = old.job;
+    let artifacts: [(&str, &[u8]); 2] = [("logfile", FIRST_LOG), ("payload.rpm", RPM_1)];
+    let manifest = fixture.stage(old, &artifacts).await;
+    let sealed = fixture
+        .dir
+        .path()
+        .join(RepoLayout::job_attempt(job.id, job.attempt)?.as_str());
+
+    // An uncommitted handover is invisible to the initial lookup but blocks
+    // settlement on the row lock. Publish it only after the old lease seals.
+    let mut tx = fixture.db().pool().begin().await?;
+    let new = PgBuildJobs
+        .hand_over(&mut tx, old, "reconnected", Duration::from_secs(300))
+        .await?
+        .lease;
+    assert_eq!(new.job, job);
+    assert_ne!(new.lease_id, old.lease_id);
+    let denied = {
+        let commit = fixture.commit(old, BuildOutcome::Succeeded, manifest.clone());
+        tokio::pin!(commit);
+        tokio::select! {
+            response = &mut commit => {
+                anyhow::bail!("old lease completed before handover: {}", response.status());
+            }
+            observed = timeout(VIEW_TIMEOUT, async {
+                while !sealed.try_exists()? {
+                    sleep(Duration::from_millis(5)).await;
+                }
+                Ok::<_, std::io::Error>(())
+            }) => observed.context("old lease did not seal its upload")??,
+        }
+        tx.commit().await?;
+        timeout(VIEW_TIMEOUT, commit.as_mut()).await?
+    };
+    assert_eq!(denied.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&bytes(denied).await)?["error"],
+        "fenced"
+    );
+    for (name, data) in artifacts {
+        let path = RepoLayout::incoming_file(job.id, job.attempt, name)?;
+        assert_eq!(
+            tokio::fs::read(fixture.dir.path().join(path.as_str())).await?,
+            data
+        );
+    }
+
+    for expected in [CommitResponse::Accepted, CommitResponse::AlreadyCommitted] {
+        assert_eq!(
+            settlement(
+                fixture
+                    .commit(new, BuildOutcome::Succeeded, manifest.clone())
+                    .await
+            )
+            .await,
+            expected
+        );
+    }
+    let denied = fixture.commit(old, BuildOutcome::Succeeded, manifest).await;
+    assert_eq!(denied.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&bytes(denied).await)?["error"],
+        "fenced"
+    );
+    for (name, data) in artifacts {
+        assert_eq!(
+            tokio::fs::read(sealed.join("files").join(name)).await?,
+            data
+        );
+    }
+    let (state, result, attempt) = sqlx::query_as::<_, (String, String, i32)>(
+        "SELECT state, result, attempt FROM build_jobs WHERE id = $1",
+    )
+    .bind(job.id.get())
+    .fetch_one(fixture.db().pool())
+    .await?;
+    assert_eq!(state, "finished");
+    assert_eq!(result, BuildOutcome::Succeeded.as_str());
+    assert_eq!(u32::try_from(attempt)?, job.attempt.get());
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn recovery_keeps_sealed_upload_if_incoming_is_occupied() -> anyhow::Result<()> {
+    let fixture = Fixture::start().await?;
+    let lease = fixture.schedule().await?;
+    let JobAttempt { id, attempt } = lease.job;
+    let manifest = fixture.stage(lease, &[("logfile", FIRST_LOG)]).await;
+    let state = &fixture.store.state;
+    let volume = &state.volume;
+    let incoming = RepoLayout::incoming_attempt(id, attempt)?;
+    let sealed_files = RepoLayout::job_files(id, attempt)?;
+    let logfile = RepoLayout::incoming_file(id, attempt, "logfile")?;
+    volume.rename_tree(&incoming, &sealed_files).await?;
+    // A conflict on disk must not destroy either copy, even though the
+    // upload API does not normally create incoming while a seal exists.
+    volume
+        .append_at(&logfile, 0, vec![Bytes::from_static(SECOND_LOG)])
+        .await?;
+
+    let error = importer::recover(state)
+        .await
+        .expect_err("occupied incoming");
+    assert!(
+        matches!(
+            error.downcast_ref::<obsr_filestore::StoreError>(),
+            Some(obsr_filestore::StoreError::AlreadyExists)
+        ),
+        "{error:#}"
+    );
+    assert_eq!(
+        tokio::fs::read(fixture.dir.path().join(logfile.as_str())).await?,
+        SECOND_LOG
+    );
+
+    volume.remove_tree(&incoming).await?;
+    importer::recover(state).await?;
+    assert_eq!(
+        tokio::fs::read(fixture.dir.path().join(logfile.as_str())).await?,
+        FIRST_LOG
+    );
+    assert_eq!(
+        settlement(
+            fixture
+                .commit(lease, BuildOutcome::Succeeded, manifest)
+                .await
+        )
+        .await,
+        CommitResponse::Accepted
+    );
+    fixture.close().await;
+    Ok(())
+}
+
 /// Autovacuum ANALYZE or transactions in other databases can hold back the
 /// cluster-wide snapshot xmin, delaying delivery even after import commits.
 async fn visible_events(

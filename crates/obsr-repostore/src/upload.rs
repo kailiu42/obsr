@@ -11,7 +11,8 @@ use axum::{Json, Router};
 use futures_util::StreamExt as _;
 use obsr_db::build::BuildError;
 use obsr_db::build::jobs::{
-    BuildJobRepository, BuildJobState, CommitStatus, JobAttempt, JobLease, PgBuildJobs, ResultFile,
+    BuildJobRepository, BuildJobState, CommitStatus, JobAttempt, JobLease, JobLocation,
+    PgBuildJobs, ResultFile,
 };
 use obsr_filestore::layout::RepoLayout;
 use obsr_filestore::{AppendOutcome, ObjectInfo, StoreError, Volume, VolumePath};
@@ -304,8 +305,14 @@ async fn commit(
             "expected a complete result manifest",
         )
     })?;
-    let lease = JobLease::from_wire(id_on_wire, attempt.get(), request.lease_id.get())
-        .map_err(|_| fenced())?;
+    let lease_id = request.lease_id.get();
+    let lease = JobLease::from_wire(id_on_wire, attempt.get(), lease_id).map_err(|_| {
+        tracing::warn!(
+            job_id = %id, %attempt, lease_id, reason = "invalid_lease",
+            "result commit fenced"
+        );
+        fenced()
+    })?;
     validate_manifest(&mut request)?;
     // A cancelled HTTP request cannot release the attempt lock between the
     // durable filesystem transitions and the authoritative DB transaction.
@@ -372,37 +379,16 @@ async fn commit_locked(
     let volume = &state.volume;
     let sealed = RepoLayout::job_attempt(job.id, job.attempt).map_err(store_error)?;
     let temporary = temporary_attempt(job).map_err(store_error)?;
-    let location = {
-        let mut connection = state.db.pool().acquire().await.map_err(db_error)?;
-        PgBuildJobs
-            .locate(&mut connection, job.id)
-            .await
-            .map_err(db_error)?
-    };
-    if location
-        .as_ref()
-        .is_some_and(|loc| loc.repo_shard_id != state.shard.id.0)
-    {
-        return Err(ApiError::new(
-            StatusCode::MISDIRECTED_REQUEST,
-            "misdirected",
-            "job belongs to another repository shard",
-        ));
-    }
-    let Some(location) = location.filter(|loc| loc.job == job) else {
-        discard_seal(volume, &sealed, &temporary).await?;
-        return Err(fenced());
+    let Some(location) = locate_attempt(&state, job).await? else {
+        return discard_fenced_seal(volume, &sealed, &temporary, lease, "stale_attempt").await;
     };
 
     if location.committed_lease_id.is_none() {
-        if !matches!(
-            location.state,
-            BuildJobState::Dispatched | BuildJobState::Building
-        ) {
-            discard_seal(volume, &sealed, &temporary).await?;
-            return Err(fenced());
+        if !is_active(location.state) {
+            return discard_fenced_seal(volume, &sealed, &temporary, lease, "inactive_attempt")
+                .await;
         }
-        restore_incomplete_seal(volume, job.id, job.attempt)
+        restore_temporary_seal(volume, job, &temporary)
             .await
             .map_err(store_error)?;
         let manifest = RepoLayout::job_manifest(job.id, job.attempt).map_err(store_error)?;
@@ -415,11 +401,7 @@ async fn commit_locked(
                 })?
                 == request;
             if !matches {
-                volume
-                    .rename_tree(&sealed, &temporary)
-                    .await
-                    .map_err(store_error)?;
-                restore_incomplete_seal(volume, job.id, job.attempt)
+                move_seal_to_incoming(volume, job, &sealed, &temporary)
                     .await
                     .map_err(store_error)?;
             }
@@ -432,6 +414,11 @@ async fn commit_locked(
                 RepoLayout::incoming_attempt(job.id, job.attempt).map_err(store_error)?;
             let mismatched = verify_manifest(volume, job, &incoming, &request.files).await?;
             if !mismatched.is_empty() {
+                tracing::warn!(
+                    job_id = %job.id, attempt = %job.attempt, lease_id = %lease.lease_id,
+                    reason = "manifest_mismatch", mismatched_count = mismatched.len(),
+                    "result commit manifest mismatch"
+                );
                 return Ok(CommitResponse::Mismatch { mismatched });
             }
             seal_attempt(volume, &incoming, &sealed, &temporary, &request).await?;
@@ -461,14 +448,92 @@ async fn commit_locked(
             })
         }
         Err(BuildError::Fenced) => {
-            if location.committed_lease_id.is_none() {
-                discard_seal(volume, &sealed, &temporary).await?;
-            }
+            // The pre-seal snapshot cannot tell a superseded lease from a
+            // superseded attempt. Leave the files untouched if PG cannot tell us.
+            let action = recover_fenced_seal(&state, job, &sealed, &temporary).await;
+            log_commit_fence(
+                lease,
+                "settle_fenced",
+                action.as_ref().copied().unwrap_or("recovery_failed"),
+            );
+            action?;
             Err(fenced())
         }
         Err(BuildError::Conflict) => Err(conflict("conflict", "attempt has a different result")),
         Err(error) => Err(db_error(error)),
     }
+}
+
+async fn locate_attempt(
+    state: &RepostoreState,
+    job: JobAttempt,
+) -> Result<Option<JobLocation>, ApiError> {
+    let mut connection = state.db.pool().acquire().await.map_err(db_error)?;
+    let location = PgBuildJobs
+        .locate(&mut connection, job.id)
+        .await
+        .map_err(db_error)?;
+    if location
+        .as_ref()
+        .is_some_and(|loc| loc.repo_shard_id != state.shard.id.0)
+    {
+        return Err(ApiError::new(
+            StatusCode::MISDIRECTED_REQUEST,
+            "misdirected",
+            "job belongs to another repository shard",
+        ));
+    }
+    Ok(location.filter(|loc| loc.job == job))
+}
+
+fn is_active(state: BuildJobState) -> bool {
+    matches!(state, BuildJobState::Dispatched | BuildJobState::Building)
+}
+
+async fn recover_fenced_seal(
+    state: &RepostoreState,
+    job: JobAttempt,
+    sealed: &VolumePath,
+    temporary: &VolumePath,
+) -> Result<&'static str, ApiError> {
+    match locate_attempt(state, job).await? {
+        Some(location) if location.committed_lease_id.is_some() => Ok("retained_committed"),
+        Some(location) if is_active(location.state) => {
+            move_seal_to_incoming(&state.volume, job, sealed, temporary)
+                .await
+                .map_err(store_error)?;
+            Ok("restored_incoming")
+        }
+        _ => {
+            discard_seal(&state.volume, sealed, temporary).await?;
+            Ok("discarded")
+        }
+    }
+}
+
+async fn discard_fenced_seal(
+    volume: &Volume,
+    sealed: &VolumePath,
+    temporary: &VolumePath,
+    lease: JobLease,
+    reason: &'static str,
+) -> Result<CommitResponse, ApiError> {
+    let result = discard_seal(volume, sealed, temporary).await;
+    let action = if result.is_ok() {
+        "discarded"
+    } else {
+        "cleanup_failed"
+    };
+    log_commit_fence(lease, reason, action);
+    result?;
+    Err(fenced())
+}
+
+fn log_commit_fence(lease: JobLease, reason: &'static str, seal_action: &'static str) {
+    tracing::warn!(
+        job_id = %lease.job.id, attempt = %lease.job.attempt, lease_id = %lease.lease_id,
+        reason, seal_action, "result commit fenced"
+    );
 }
 
 async fn settle(
@@ -616,15 +681,43 @@ pub(crate) async fn restore_incomplete_seal(
     id: JobId,
     attempt: Attempt,
 ) -> Result<(), StoreError> {
-    let temporary = temporary_attempt(JobAttempt { id, attempt })?;
-    if volume.tree_exists(&temporary).await? {
-        let incoming = RepoLayout::incoming_attempt(id, attempt)?;
+    let job = JobAttempt { id, attempt };
+    restore_temporary_seal(volume, job, &temporary_attempt(job)?).await
+}
+
+/// Moves an unpublished seal back to incoming under the attempt lock.
+pub(crate) async fn restore_uncommitted_seal(
+    volume: &Volume,
+    job: JobAttempt,
+    sealed: &VolumePath,
+) -> Result<(), StoreError> {
+    move_seal_to_incoming(volume, job, sealed, &temporary_attempt(job)?).await
+}
+
+async fn move_seal_to_incoming(
+    volume: &Volume,
+    job: JobAttempt,
+    sealed: &VolumePath,
+    temporary: &VolumePath,
+) -> Result<(), StoreError> {
+    volume.rename_tree(sealed, temporary).await?;
+    restore_temporary_seal(volume, job, temporary).await
+}
+
+async fn restore_temporary_seal(
+    volume: &Volume,
+    job: JobAttempt,
+    temporary: &VolumePath,
+) -> Result<(), StoreError> {
+    if volume.tree_exists(temporary).await? {
+        let incoming = RepoLayout::incoming_attempt(job.id, job.attempt)?;
         let files = temporary.join("files")?;
+        // If incoming already exists, leave the sealed files intact for recovery.
         match volume.rename_tree(&files, &incoming).await {
-            Ok(()) | Err(StoreError::NotFound | StoreError::AlreadyExists) => {}
+            Ok(()) | Err(StoreError::NotFound) => {}
             Err(error) => return Err(error),
         }
-        volume.remove_tree(&temporary).await?;
+        volume.remove_tree(temporary).await?;
     }
     Ok(())
 }
