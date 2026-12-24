@@ -1,0 +1,47 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT job_state AS \"job_state?\", coalesce(pending_events, 0) AS \"pending_events!\",\n                  bucket_count AS \"bucket_count!\"\n           FROM obsr_dev_diagnostics.backlog\n           ORDER BY job_state NULLS LAST, backlog.pending_events DESC LIMIT $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "job_state?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "obsr_dev_diagnostics.backlog",
+            "name": "job_state"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "pending_events!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "bucket_count!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "obsr_dev_diagnostics.backlog",
+            "name": "bucket_count"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      true,
+      null,
+      true
+    ]
+  },
+  "hash": "337d9f9e8a069e285a4492f18410a52e45f7cdcd90b4d2b6d359638e1e25325c"
+}

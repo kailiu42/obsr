@@ -1,0 +1,188 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH candidates AS (\n                   SELECT id, attempt, repository_id, arch, package_name, state, ready_at,\n                          wait_reason, lease_id, lease_expires_at, worker_id\n                   FROM build_jobs b\n                   WHERE ($1::text IS NULL OR arch = $1)\n                     AND ($2::bigint IS NULL OR id = $2)\n                     AND ((state = 'scheduled' AND attempt < max_attempts AND ($6 OR NOT EXISTS (\n                         SELECT 1 FROM build_followups f WHERE f.job_id = b.id\n                     ))) OR state IN ('dispatched', 'building'))\n               ), routed AS (\n                   SELECT j.*, p.name AS project_name, r.name AS repository_name,\n                          CASE WHEN j.state = 'scheduled'\n                               THEN coalesce(package_policy.worker_pool, project_policy.worker_pool)\n                               ELSE worker.pool END AS pool\n                   FROM candidates j\n                   JOIN repositories r ON r.id = j.repository_id\n                   JOIN projects p ON p.id = r.project_id\n                   LEFT JOIN workers worker ON j.lease_id IS NOT NULL AND worker.worker_id = j.worker_id\n                   LEFT JOIN packages pkg ON j.state = 'scheduled' AND p.deleted_at IS NULL\n                       AND pkg.project_id = p.id AND pkg.deleted_at IS NULL\n                       AND pkg.name = CASE\n                           WHEN split_part(j.package_name, ':', 1) IN ('_product', '_patchinfo')\n                           THEN j.package_name ELSE split_part(j.package_name, ':', 1) END\n                   LEFT JOIN resource_policies package_policy ON package_policy.project_id = p.id\n                       AND package_policy.package_id = pkg.id\n                   LEFT JOIN resource_policies project_policy ON j.state = 'scheduled'\n                       AND p.deleted_at IS NULL AND project_policy.project_id = p.id\n                       AND project_policy.package_id IS NULL\n               ), matched AS (\n                   SELECT * FROM routed WHERE $3::text IS NULL OR pool = $3\n               ), summary AS (\n                   SELECT count(*) FILTER (WHERE state = 'scheduled') AS waiting,\n                          min(ready_at) FILTER (WHERE state = 'scheduled') AS oldest\n                   FROM matched\n               )\n               SELECT statement_timestamp() AS \"observed_at!\", s.waiting AS \"waiting!\",\n                      s.oldest AS \"oldest?\", j.id AS \"id?\", j.attempt AS \"attempt?\",\n                      j.arch AS \"arch?\", j.package_name AS \"package_name?\", j.state AS \"state?\",\n                      j.ready_at AS \"ready_at?\", j.project_name AS \"project_name?\",\n                      j.repository_name AS \"repository_name?\", j.wait_reason, j.lease_id,\n                      j.lease_expires_at, CASE WHEN j.lease_id IS NOT NULL THEN j.worker_id END\n                          AS \"worker_id?\", j.pool AS \"pool?\"\n               FROM summary s\n               LEFT JOIN LATERAL (\n                   SELECT * FROM matched WHERE id > $4 ORDER BY id LIMIT $5\n               ) j ON true\n               ORDER BY j.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "observed_at!",
+        "type_info": "Timestamptz",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "waiting!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "oldest?",
+        "type_info": "Timestamptz",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "id?",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "attempt?",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "attempt"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "arch?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "arch"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "package_name?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "package_name"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "state?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "ready_at?",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "ready_at"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "project_name?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "projects",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "repository_name?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "repositories",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "wait_reason",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "wait_reason"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "lease_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "lease_id"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "lease_expires_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "lease_expires_at"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "worker_id?",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 15,
+        "name": "pool?",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8",
+        "Text",
+        "Int8",
+        "Int8",
+        "Bool"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      null,
+      null
+    ]
+  },
+  "hash": "d31a0961d7da60e494af9f6507146adfeeef3dff49f2d8a6b11e6caef8b3d946"
+}

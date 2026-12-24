@@ -4,10 +4,26 @@ use obsr_model::types::{Arch, JobId, LeaseId, MultibuildName, Prpa, ResourceVect
 use sqlx::PgConnection;
 use time::OffsetDateTime;
 
+use crate::build::diagnostic_queue::{
+    AttemptEvidence, AttemptSource, LeaseEvidence, MAX_QUEUE_PAGE, QueueCursor, QueueFilter,
+    QueueJob, QueuePage,
+};
+
 use super::{
     BuildError, BuildJobState, JobAttempt, JobLease, PgBuildJobQueue, Target, from_db_attempt,
     from_db_lease,
 };
+
+// Keep the unlocked dispatch eligibility tests in step without changing the
+// SQL seen by existing callers. This predicate is independent of any worker.
+macro_rules! dispatch_eligible_query {
+    ($query:ident, $prefix:tt, $suffix:tt $(, $arg:expr)* $(,)?) => {
+        sqlx::$query!(
+            $prefix + "state = 'scheduled' AND attempt < max_attempts" + $suffix
+            $(, $arg)*
+        )
+    };
+}
 
 /// A started attempt eligible for a best-effort sysrq notification.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,10 +152,12 @@ impl PgBuildJobQueue {
     /// # Errors
     /// Returns an error if the query or decoding fails.
     pub async fn has_claimable(&self, arch: &Arch) -> Result<bool, BuildError> {
-        Ok(sqlx::query_scalar!(
+        Ok(dispatch_eligible_query!(
+            query_scalar,
             r#"SELECT EXISTS (
                    SELECT 1 FROM build_jobs j
-                   WHERE arch = $1 AND state = 'scheduled' AND attempt < max_attempts
+                   WHERE arch = $1 AND "#,
+            r#"
                        AND ($2 OR NOT EXISTS (
                            SELECT 1 FROM build_followups f WHERE f.job_id = j.id
                        ))
@@ -150,6 +168,246 @@ impl PgBuildJobQueue {
         .fetch_one(self.db.pool())
         .await?)
     }
+
+    /// Reads an unlocked page of eligible scheduled jobs and current worker assignments.
+    ///
+    /// Use the same filters with the returned cursor. The key is the immutable
+    /// job ID, so changes in dispatch priority or attempt do not reorder rows
+    /// across pages. Each page is a new snapshot, not a long-lived transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a limit outside `1..=MAX_QUEUE_PAGE` or when the query or decoding fails.
+    pub async fn diagnostic_queue(
+        &self,
+        filter: QueueFilter<'_>,
+        cursor: Option<QueueCursor>,
+        limit: u32,
+    ) -> Result<QueuePage, BuildError> {
+        if !(1..=MAX_QUEUE_PAGE).contains(&limit) {
+            return Err(BuildError::InvalidInput);
+        }
+        let mut rows = dispatch_eligible_query!(
+            query,
+            r#"WITH candidates AS (
+                   SELECT id, attempt, repository_id, arch, package_name, state, ready_at,
+                          wait_reason, lease_id, lease_expires_at, worker_id
+                   FROM build_jobs b
+                   WHERE ($1::text IS NULL OR arch = $1)
+                     AND ($2::bigint IS NULL OR id = $2)
+                     AND (("#,
+            r#" AND ($6 OR NOT EXISTS (
+                         SELECT 1 FROM build_followups f WHERE f.job_id = b.id
+                     ))) OR state IN ('dispatched', 'building'))
+               ), routed AS (
+                   SELECT j.*, p.name AS project_name, r.name AS repository_name,
+                          CASE WHEN j.state = 'scheduled'
+                               THEN coalesce(package_policy.worker_pool, project_policy.worker_pool)
+                               ELSE worker.pool END AS pool
+                   FROM candidates j
+                   JOIN repositories r ON r.id = j.repository_id
+                   JOIN projects p ON p.id = r.project_id
+                   LEFT JOIN workers worker ON j.lease_id IS NOT NULL AND worker.worker_id = j.worker_id
+                   LEFT JOIN packages pkg ON j.state = 'scheduled' AND p.deleted_at IS NULL
+                       AND pkg.project_id = p.id AND pkg.deleted_at IS NULL
+                       AND pkg.name = CASE
+                           WHEN split_part(j.package_name, ':', 1) IN ('_product', '_patchinfo')
+                           THEN j.package_name ELSE split_part(j.package_name, ':', 1) END
+                   LEFT JOIN resource_policies package_policy ON package_policy.project_id = p.id
+                       AND package_policy.package_id = pkg.id
+                   LEFT JOIN resource_policies project_policy ON j.state = 'scheduled'
+                       AND p.deleted_at IS NULL AND project_policy.project_id = p.id
+                       AND project_policy.package_id IS NULL
+               ), matched AS (
+                   SELECT * FROM routed WHERE $3::text IS NULL OR pool = $3
+               ), summary AS (
+                   SELECT count(*) FILTER (WHERE state = 'scheduled') AS waiting,
+                          min(ready_at) FILTER (WHERE state = 'scheduled') AS oldest
+                   FROM matched
+               )
+               SELECT statement_timestamp() AS "observed_at!", s.waiting AS "waiting!",
+                      s.oldest AS "oldest?", j.id AS "id?", j.attempt AS "attempt?",
+                      j.arch AS "arch?", j.package_name AS "package_name?", j.state AS "state?",
+                      j.ready_at AS "ready_at?", j.project_name AS "project_name?",
+                      j.repository_name AS "repository_name?", j.wait_reason, j.lease_id,
+                      j.lease_expires_at, CASE WHEN j.lease_id IS NOT NULL THEN j.worker_id END
+                          AS "worker_id?", j.pool AS "pool?"
+               FROM summary s
+               LEFT JOIN LATERAL (
+                   SELECT * FROM matched WHERE id > $4 ORDER BY id LIMIT $5
+               ) j ON true
+               ORDER BY j.id"#,
+            filter.arch.map(Arch::as_str),
+            filter.job_id.map(JobId::get),
+            filter.pool,
+            cursor.map_or(0, |cursor| cursor.after.get()),
+            i64::from(limit) + 1,
+            self.pesign_followups,
+        )
+        .fetch_all(self.db.pool())
+        .await?;
+
+        let summary = rows.first().ok_or(sqlx::Error::RowNotFound)?;
+        let observed_at = summary.observed_at;
+        let waiting = u64::try_from(summary.waiting).map_err(|_| BuildError::InvalidInput)?;
+        let oldest_wait = summary
+            .oldest
+            .map(|ready_at| (observed_at - ready_at).max(time::Duration::ZERO));
+        let has_more = rows.len() > limit as usize;
+        if has_more {
+            rows.pop();
+        }
+        let jobs = rows
+            .into_iter()
+            .filter(|row| row.id.is_some())
+            .map(|row| {
+                let (
+                    Some(id),
+                    Some(attempt),
+                    Some(project),
+                    Some(repository),
+                    Some(arch),
+                    Some(package),
+                    Some(state),
+                    Some(ready_at),
+                ) = (
+                    row.id,
+                    row.attempt,
+                    row.project_name,
+                    row.repository_name,
+                    row.arch,
+                    row.package_name,
+                    row.state,
+                    row.ready_at,
+                )
+                else {
+                    return Err(BuildError::InvalidInput);
+                };
+                Ok(QueueJob {
+                    job: from_db_attempt(id, attempt)?,
+                    prpa: Prpa::new(
+                        project.try_into()?,
+                        repository.try_into()?,
+                        arch.try_into()?,
+                    ),
+                    package_name: package.try_into()?,
+                    state: BuildJobState::parse(&state)?,
+                    pool: row.pool,
+                    ready_at,
+                    wait_reason: row
+                        .wait_reason
+                        .as_deref()
+                        .map(str::parse)
+                        .transpose()
+                        .map_err(|_| BuildError::InvalidInput)?,
+                    lease: lease_evidence(row.lease_id, row.lease_expires_at)?,
+                    worker_id: row.worker_id,
+                })
+            })
+            .collect::<Result<Vec<_>, BuildError>>()?;
+        let next_cursor = jobs
+            .last()
+            .filter(|_| has_more)
+            .map(|last| QueueCursor { after: last.job.id });
+        Ok(QueuePage {
+            observed_at,
+            waiting,
+            oldest_wait,
+            jobs,
+            next_cursor,
+        })
+    }
+
+    /// Locates a job's exact nonzero execution attempt without falling back to a retry.
+    ///
+    /// Retained history takes precedence when it describes the same attempt as a
+    /// terminal job. A requeued job is waiting for its next attempt, not evidence
+    /// of the former assignment. Attempt zero returns `None` without a query.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the query or decoding fails.
+    pub async fn diagnostic_attempt(
+        &self,
+        job: JobAttempt,
+    ) -> Result<Option<AttemptEvidence>, BuildError> {
+        let Ok(attempt) = i32::try_from(job.attempt.get()) else {
+            return Ok(None);
+        };
+        if attempt == 0 {
+            return Ok(None);
+        }
+        let row = sqlx::query!(
+            r#"SELECT statement_timestamp() AS "observed_at!",
+                      project_name AS "project_name!", repository_name AS "repository_name!",
+                      arch AS "arch!", package_name AS "package_name!", worker_id,
+                      ready_at AS "ready_at!", started_at, finished_at, outcome AS "outcome?",
+                      state AS "state?", repo_shard_id AS "repo_shard_id?", lease_id, lease_expires_at
+               FROM (
+                   SELECT p.name AS project_name, r.name AS repository_name, j.arch, j.package_name,
+                          j.worker_id, j.ready_at, j.started_at, j.finished_at, j.result AS outcome,
+                          j.state, j.repo_shard_id, j.lease_id, j.lease_expires_at
+                   FROM build_jobs j
+                   JOIN repositories r ON r.id = j.repository_id
+                   JOIN projects p ON p.id = r.project_id
+                   WHERE j.id = $1 AND j.attempt = $2 AND j.state <> 'scheduled'
+
+                   UNION ALL
+
+                   SELECT project_name, repository_name, arch, package_name, worker_id,
+                          ready_at, started_at, finished_at, code, NULL, NULL, NULL, NULL
+                   FROM build_job_history
+                   WHERE job_id = $1 AND attempt = $2
+               ) matches
+               ORDER BY matches.state NULLS FIRST, matches.finished_at DESC NULLS LAST LIMIT 1"#,
+            job.id.get(),
+            attempt,
+        )
+        .fetch_optional(self.db.pool())
+        .await?;
+        row.map(|row| {
+            let source = if let Some(state) = row.state {
+                AttemptSource::Current {
+                    state: BuildJobState::parse(&state)?,
+                    lease: lease_evidence(row.lease_id, row.lease_expires_at)?,
+                    repo_shard_id: row.repo_shard_id.ok_or(BuildError::InvalidInput)?,
+                }
+            } else {
+                AttemptSource::History
+            };
+            Ok(AttemptEvidence {
+                job,
+                observed_at: row.observed_at,
+                prpa: Prpa::new(
+                    row.project_name.try_into()?,
+                    row.repository_name.try_into()?,
+                    row.arch.try_into()?,
+                ),
+                package_name: row.package_name.try_into()?,
+                worker_id: row.worker_id,
+                ready_at: row.ready_at,
+                started_at: row.started_at,
+                finished_at: row.finished_at,
+                outcome: row.outcome.map(obsr_model::types::BuildOutcome::from),
+                source,
+            })
+        })
+        .transpose()
+    }
+}
+
+fn lease_evidence(
+    id: Option<i64>,
+    expires_at: Option<OffsetDateTime>,
+) -> Result<Option<LeaseEvidence>, BuildError> {
+    id.zip(expires_at)
+        .map(|(id, expires_at)| {
+            Ok(LeaseEvidence {
+                id: from_db_lease(id)?,
+                expires_at,
+            })
+        })
+        .transpose()
 }
 
 pub(super) async fn dispatch_inputs(
@@ -340,10 +598,11 @@ pub(super) async fn active_for_package(
 pub(super) async fn scheduled_counts(
     connection: &mut PgConnection,
 ) -> Result<Vec<(Arch, u64)>, BuildError> {
-    sqlx::query!(
+    dispatch_eligible_query!(
+        query,
         r#"SELECT arch, count(*) AS "jobs!" FROM build_jobs
-           WHERE state = 'scheduled' AND attempt < max_attempts
-           GROUP BY arch ORDER BY arch"#,
+           WHERE "#,
+        " GROUP BY arch ORDER BY arch",
     )
     .fetch_all(connection)
     .await?
@@ -366,10 +625,12 @@ pub struct QueueStats {
 }
 
 pub(super) async fn queue_stats(connection: &mut PgConnection) -> Result<QueueStats, BuildError> {
-    let row = sqlx::query!(
+    let row = dispatch_eligible_query!(
+        query,
         r#"SELECT count(*) AS "scheduled_jobs!", max(tail_seconds) AS "max_tail_seconds?"
            FROM build_jobs
-           WHERE state = 'scheduled' AND attempt < max_attempts"#,
+           WHERE "#,
+        "",
     )
     .fetch_one(connection)
     .await?;

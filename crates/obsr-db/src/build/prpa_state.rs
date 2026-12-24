@@ -57,7 +57,13 @@ pub struct PrpaState {
     pub checked_at: OffsetDateTime,
     /// Database time of the most recent change.
     pub updated_at: OffsetDateTime,
+    /// Opaque compare-and-store token for a scheduling pass based on this snapshot.
+    pub generation: DecisionGeneration,
 }
+
+/// The persisted generation of a target's scheduler snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecisionGeneration(pub(super) i64);
 
 /// Reads and writes scheduler state using caller-owned connections and transactions.
 pub trait PrpaStateRepository: Sync {
@@ -119,7 +125,7 @@ impl PrpaStateRepository for PgPrpaState {
         let row = sqlx::query!(
             r#"SELECT epoch, state, details, dirty,
                       packstatus AS "packstatus: Json<PackStatusSnapshot>", lastcheck,
-                      checked_at, updated_at
+                      checked_at, updated_at, decision_generation
                FROM prpa_state WHERE repository_id = $1 AND arch = $2"#,
             target.repository_id,
             target.arch.as_str(),
@@ -137,6 +143,7 @@ impl PrpaStateRepository for PgPrpaState {
             },
             checked_at: row.checked_at,
             updated_at: row.updated_at,
+            generation: DecisionGeneration(row.decision_generation),
         }))
     }
 
@@ -160,7 +167,8 @@ impl PrpaStateRepository for PgPrpaState {
                  WHERE repository_id = ANY($1::bigint[]) AND arch = $2 AND NOT dirty
                  ORDER BY repository_id FOR UPDATE
              )
-             UPDATE prpa_state s SET dirty = true, updated_at = clock_timestamp()
+             UPDATE prpa_state s
+             SET dirty = true, updated_at = clock_timestamp()
              FROM locked WHERE s.repository_id = locked.repository_id AND s.arch = $2",
             &ids,
             epoch.arch.as_str(),
@@ -178,9 +186,26 @@ impl PrpaStateRepository for PgPrpaState {
         update: &PrpaStateUpdate,
     ) -> Result<bool, BuildError> {
         epoch.fence_arch(tx, &target.arch).await?;
-        // Hash PostgreSQL's normalized JSONB representation, not the input JSON spelling.
-        let changed = sqlx::query!(
-            "INSERT INTO prpa_state
+        store_snapshot(tx, epoch, target, update, StoreMode::Replace).await
+    }
+}
+
+pub(super) enum StoreMode {
+    Replace,
+    InsertOnly,
+}
+
+// The caller fences leadership before locking or changing the target.
+pub(super) async fn store_snapshot(
+    tx: &mut PgTransaction<'_>,
+    epoch: &SchedulerEpoch,
+    target: &Target,
+    update: &PrpaStateUpdate,
+    mode: StoreMode,
+) -> Result<bool, BuildError> {
+    // Hash PostgreSQL's normalized JSONB representation, not the input JSON spelling.
+    let changed = sqlx::query!(
+        "INSERT INTO prpa_state
                  (repository_id, arch, epoch, state, details, dirty,
                   packstatus, packstatus_digest, lastcheck)
              VALUES ($1, $2, $3, $4, $5, $6, $7, sha256(convert_to(($7::jsonb)::text, 'UTF8')), $8)
@@ -189,22 +214,22 @@ impl PrpaStateRepository for PgPrpaState {
                  dirty = EXCLUDED.dirty, packstatus = EXCLUDED.packstatus,
                  packstatus_digest = EXCLUDED.packstatus_digest, lastcheck = EXCLUDED.lastcheck,
                  checked_at = EXCLUDED.checked_at, updated_at = clock_timestamp()
-             WHERE prpa_state.epoch <= EXCLUDED.epoch AND
+             WHERE $9 AND prpa_state.epoch <= EXCLUDED.epoch AND
                    (prpa_state.state, prpa_state.details, prpa_state.dirty,
                     prpa_state.packstatus_digest, prpa_state.lastcheck) IS DISTINCT FROM
                    (EXCLUDED.state, EXCLUDED.details, EXCLUDED.dirty,
                     EXCLUDED.packstatus_digest, EXCLUDED.lastcheck)",
-            target.repository_id,
-            target.arch.as_str(),
-            epoch.epoch,
-            update.state.as_str(),
-            update.details.as_deref(),
-            update.dirty,
-            Json(&update.packstatus) as _,
-            update.lastcheck.as_ref(),
-        )
-        .execute(&mut **tx)
-        .await?;
-        Ok(changed.rows_affected() != 0)
-    }
+        target.repository_id,
+        target.arch.as_str(),
+        epoch.epoch,
+        update.state.as_str(),
+        update.details.as_deref(),
+        update.dirty,
+        Json(&update.packstatus) as _,
+        update.lastcheck.as_ref(),
+        matches!(mode, StoreMode::Replace),
+    )
+    .execute(&mut **tx)
+    .await?;
+    Ok(changed.rows_affected() != 0)
 }

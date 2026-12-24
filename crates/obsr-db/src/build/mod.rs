@@ -2,6 +2,8 @@
 
 pub mod aggregate;
 pub mod binaries;
+pub mod diagnostic_queue;
+pub mod diagnostics;
 pub mod history;
 pub mod jobs;
 pub mod meta;

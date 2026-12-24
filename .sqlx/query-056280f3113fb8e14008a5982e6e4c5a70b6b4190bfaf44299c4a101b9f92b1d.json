@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT arch, count(*) AS \"jobs!\" FROM build_jobs\n           WHERE state = 'scheduled' AND attempt < max_attempts\n           GROUP BY arch ORDER BY arch",
+  "query": "SELECT arch, count(*) AS \"jobs!\" FROM build_jobs\n           WHERE state = 'scheduled' AND attempt < max_attempts GROUP BY arch ORDER BY arch",
   "describe": {
     "columns": [
       {
@@ -29,5 +29,5 @@
       null
     ]
   },
-  "hash": "77ab21fab1e386e4a38215280ac8da39a1dd2869b5d8625592b8fb51a409a365"
+  "hash": "056280f3113fb8e14008a5982e6e4c5a70b6b4190bfaf44299c4a101b9f92b1d"
 }
