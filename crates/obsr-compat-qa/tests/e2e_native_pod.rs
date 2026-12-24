@@ -2,7 +2,8 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env, fs, io,
+    env, fs,
+    io::{self, Seek},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -303,8 +304,12 @@ fn json<T: DeserializeOwned>(path: &Path, root: &Path) -> Result<T> {
 }
 
 fn hash(path: &Path, root: &Path) -> Result<String> {
+    hash_file(regular(path, root)?, path)
+}
+
+fn hash_file(file: fs::File, path: &Path) -> Result<String> {
     let output = Command::new("sha256sum")
-        .stdin(Stdio::from(regular(path, root)?))
+        .stdin(Stdio::from(file))
         .output()
         .context("start sha256sum")?;
     ensure!(
@@ -366,13 +371,19 @@ fn check_case(
     }
     seen.extend(digests);
     if case == "rpm_caps" {
-        compare_digest(
-            &case_dir.join("artifact.rpm"),
-            root,
-            lock.rpm_sha256
-                .as_deref()
-                .context("no pre-run RPM digest")?,
-        )?;
+        let path = case_dir.join("artifact.rpm");
+        let mut artifact = regular(&path, root)?;
+        let expected = lock
+            .rpm_sha256
+            .as_deref()
+            .context("no pre-run RPM digest")?;
+        ensure!(
+            hash_file(artifact.try_clone()?, &path)? == expected,
+            "digest differs: {}",
+            path.display()
+        );
+        artifact.rewind()?;
+        rpm::check_artifact(artifact).with_context(|| format!("querying {}", path.display()))?;
     }
     lock.runtime.check(case, lock, envelope.observation)
 }

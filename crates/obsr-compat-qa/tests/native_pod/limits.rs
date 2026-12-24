@@ -1,6 +1,10 @@
 //! Projection checks for native scratch geometry and paired filesystem pressure.
 
-use std::collections::{BTreeSet, HashSet};
+use std::{
+    collections::{BTreeSet, HashSet},
+    io::Write,
+    process::{Command, Stdio},
+};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use serde::Deserialize;
@@ -261,6 +265,16 @@ struct Neighbor {
     reread_bytes: u64,
     fsync_exit: i32,
     available_blocks: u64,
+    full_write: Option<FullWrite>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FullWrite {
+    at_ms: u64,
+    errno: u64,
+    write_size: u64,
+    written_bytes: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -365,6 +379,34 @@ fn hex(value: &str, len: usize) -> bool {
 
 fn nonempty(value: &str) -> bool {
     !value.is_empty() && !value.bytes().any(|b| b.is_ascii_whitespace())
+}
+
+fn lv_digest(uuid: &str) -> Result<String> {
+    ensure!(
+        !uuid.is_empty()
+            && uuid.len() <= 64
+            && uuid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+        "invalid LV UUID"
+    );
+    let mut command = Command::new("sha256sum")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .context("start sha256sum for LV UUID")?;
+    let written = command
+        .stdin
+        .take()
+        .context("missing sha256sum stdin")?
+        .write_all(uuid.as_bytes());
+    let output = command.wait_with_output()?;
+    written?;
+    ensure!(output.status.success(), "sha256sum failed for LV UUID");
+    let digest = std::str::from_utf8(&output.stdout)?
+        .split_whitespace()
+        .next()
+        .context("empty LV UUID digest")?;
+    sha256(digest)?;
+    Ok(digest.to_owned())
 }
 
 fn scope(lock: &Lock, at: &Scope) -> Result<()> {
@@ -620,7 +662,11 @@ fn attachment(runtime: Runtime, volume: &Volume, index: usize, read_only: bool) 
             },
             Runtime::Kata,
         ) => {
-            sha256(lv_uuid_sha256)?;
+            let digest = lv_digest(&host.lv_uuid)?;
+            ensure!(
+                lv_uuid_sha256 == &digest && gate_serial == &digest[..20],
+                "Kata serial or full digest is not derived from the actual LV UUID"
+            );
             let raw = format!("obsr-scratch-{}", DISK_NAMES[index]);
             ensure!(
                 hex(sandbox_id, 64)
@@ -637,7 +683,6 @@ fn attachment(runtime: Runtime, volume: &Volume, index: usize, read_only: bool) 
                     && *frontends == 1
                     && *backing_depth == 0
                     && *backend_read_only == read_only
-                    && gate_serial == &lv_uuid_sha256[..20]
                     && gate_serial == qemu_serial
                     && qemu_serial == guest_serial
                     && guest_path == MOUNTS[index]
@@ -863,6 +908,15 @@ impl Pressure {
         );
         let mut last = self.second_enospc.at_ms;
         for (i, sample) in self.neighbor.iter().enumerate() {
+            if let Some(write) = &sample.full_write {
+                ensure!(
+                    (last..=sample.at_ms).contains(&write.at_ms)
+                        && write.errno == ENOSPC
+                        && write.write_size == BLOCK
+                        && write.written_bytes == 0,
+                    "repeated D write did not return synchronous ENOSPC"
+                );
+            }
             ensure!(
                 sample.at_ms >= self.second_enospc.at_ms
                     && (i == 0 || sample.at_ms > last)
@@ -902,6 +956,18 @@ fn hard_limit(lock: &Lock, obs: &HardLimit) -> Result<()> {
             .pressure
             .validate(g, grant)
             .with_context(|| format!("{grant}-byte pressure"))?;
+        let [before, after] = &attempt.pod.running;
+        let running = |at| before.at_ms < at && at < after.at_ms;
+        ensure!(
+            running(attempt.pressure.second_enospc.at_ms)
+                || attempt
+                    .pressure
+                    .neighbor
+                    .iter()
+                    .filter_map(|sample| sample.full_write.as_ref())
+                    .any(|write| running(write.at_ms)),
+            "{grant}-byte Pod Running samples do not bracket a second or repeated D ENOSPC"
+        );
     }
     let [a, b] = &obs.attempts;
     ensure!(
@@ -1051,7 +1117,7 @@ mod tests {
             let guest_device = if kata { [254, disk] } else { host_device };
             let gate_mount_id = if kata { mount_id } else { mount_id + (1 << 32) };
             let attachment = if kata {
-                let digest = format!("{disk:020x}{}", "0".repeat(44));
+                let digest = lv_digest(&lv_uuid).expect("hash the test LV UUID");
                 let serial = &digest[..20];
                 let sandbox = format!("{attempt:064x}");
                 let raw = format!("obsr-scratch-{}", DISK_NAMES[index]);
@@ -1116,7 +1182,9 @@ mod tests {
         let check = |at_ms: u64, sequence: u64| {
             json!({
                 "at_ms": at_ms, "sequence": sequence, "size_bytes": BLOCK, "allocated_bytes": BLOCK,
-                "reread_bytes": BLOCK, "fsync_exit": 0, "available_blocks": 0
+                "reread_bytes": BLOCK, "fsync_exit": 0, "available_blocks": 0,
+                "full_write": {"at_ms": at_ms - 1, "errno": ENOSPC,
+                    "write_size": BLOCK, "written_bytes": 0}
             })
         };
         let second = (g.free_blocks - 1) * BLOCK;
@@ -1241,6 +1309,54 @@ mod tests {
     }
 
     #[test]
+    fn negative_kata_serial_tuple_from_another_lv() {
+        let lock = lock(Runtime::Kata);
+        let mut obs = paired_json(&lock);
+        let other = obs["attempts"][0]["volumes"][1]["attachment"].clone();
+        let current = &mut obs["attempts"][0]["volumes"][0]["attachment"];
+        for key in [
+            "lv_uuid_sha256",
+            "gate_serial",
+            "qemu_serial",
+            "guest_serial",
+        ] {
+            current[key] = other[key].clone();
+        }
+        rejected(
+            "hard_limit",
+            &lock,
+            obs,
+            "not derived from the actual LV UUID",
+        );
+    }
+
+    #[test]
+    fn running_after_refill_requires_a_later_refused_write() -> Result<()> {
+        let lock = lock(Runtime::Userns);
+        let mut obs = paired_json(&lock);
+        obs["attempts"][0]["pod"]["running"][0]["at_ms"] = json!(450);
+        check("hard_limit", &lock, obs.clone())?;
+        let neighbors = &mut obs["attempts"][0]["pressure"]["neighbor"];
+        neighbors[0]["full_write"] = Value::Null;
+        neighbors[1]["full_write"] = Value::Null;
+        rejected("hard_limit", &lock, obs, "do not bracket");
+        Ok(())
+    }
+
+    #[test]
+    fn negative_partial_write_is_not_a_refusal() {
+        let lock = lock(Runtime::Userns);
+        let mut obs = paired_json(&lock);
+        obs["attempts"][0]["pressure"]["neighbor"][0]["full_write"]["written_bytes"] = json!(1);
+        rejected(
+            "hard_limit",
+            &lock,
+            obs,
+            "did not return synchronous ENOSPC",
+        );
+    }
+
+    #[test]
     fn negative_userns_shared_mount() {
         let lock = lock(Runtime::Userns);
         let mut obs = paired_json(&lock);
@@ -1266,6 +1382,8 @@ mod tests {
         obs["attempts"][1]["pressure"]["second_enospc"]["at_ms"] = json!(650);
         obs["attempts"][1]["pressure"]["neighbor"][0]["at_ms"] = json!(700);
         obs["attempts"][1]["pressure"]["neighbor"][1]["at_ms"] = json!(800);
+        obs["attempts"][1]["pressure"]["neighbor"][0]["full_write"]["at_ms"] = json!(699);
+        obs["attempts"][1]["pressure"]["neighbor"][1]["full_write"]["at_ms"] = json!(799);
         rejected("hard_limit", &lock, obs, "overlapping D exhaustion");
     }
 
