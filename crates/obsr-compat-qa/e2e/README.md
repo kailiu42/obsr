@@ -482,3 +482,202 @@ itself can establish offline consistency, not native compatibility. An
 exception must name an exact permitted metadata field and the old and new
 values, with a reason and expiry date in UTC. Missing, altered, or repeated
 evidence is not another valid sample.
+
+## RFC-0008 native KVM: regression and authorized pool acceptance
+
+These are separate checks: offline fixture and evidence-parser tests, real
+dispatcher protocol replay, and native KVM acceptance. Passing either of the
+first two does not authorize project boot. Keep deployments `pinned-only`
+until the complete pool matrix passes on **both** x86_64 and aarch64.
+Multi-tenant pools remain `pinned-only` even after acceptance.
+
+```sh
+cargo test --locked -p obsr-compat-qa --test e2e_native_kvm
+bash crates/obsr-compat-qa/e2e/native-kvm.sh protocol
+```
+
+`protocol` runs the real dispatcher against disposable PostgreSQL 17 and
+Valkey 8.1 via Docker, or both `OBSR_TEST_DATABASE_URL` (role with `CREATEDB`)
+and `OBSR_TEST_REDIS_URL` on operator-provided disposable instances. Its
+report lists the exact commands and test counts. This covers revision 2
+negotiation and revision 3 scoping, multi-slot failure fencing, cross-replica
+duplicates, expired leases, cancellation, injected OOM telemetry and the
+badhost control. The wire test client is not a running KVM guest.
+
+### Prepare one isolated run per architecture
+
+Use dedicated Linux hosts with native QEMU, `/dev/kvm`, `/dev/vhost-vsock`,
+cgroup v2 with memory delegation, distinct authenticated worker IDs, and at
+least two dispatchable KVM slots in the **same trusted test pool**. Set up an
+independent pinned-only pool. Run the current API, scheduler, dispatcher,
+storage and workers with real PostgreSQL and Redis/Valkey. Establish routing
+for the whole dependency chain before enabling project-first in the test pool.
+Use no shared builds, credentials, database, signing keys or production pools.
+
+Before booting anything, create a new, private `WORK` directory per run and
+write `expected.json` from the architecture's independently prepared inputs.
+Lock the OBSR commit, QEMU version, build root RPM inventory, test package
+revisions, worker config, installation image ID, signed runner/profile and
+two independently signed fixed pairs, plus each project RPM and its expected
+boot identity. Keep the unambiguous v1 field names and types in sync with
+[`tests/native_kvm/evidence.rs`](../tests/native_kvm/evidence.rs). Derive the
+kernel and raw initrd SHA-256 from the input files, not from a worker's
+selection log. The composed initrd is the raw initrd, zero padding to a
+4-byte boundary, then the runner overlay. The separate composition identity
+is the digest defined by `obsr-builder/src/kvm/boot.rs::identity`, not the
+digest of the combined initrd file. Lock the full NEVRA in
+`NAME-EPOCH:VERSION-RELEASE.ARCH` format, origin as `project/repository`,
+and the expected `uname -r` values before running the matrix. A/B must have
+the same NEVRA and different RPM and kernel hashes and releases. Keep the
+same worker runner/profile for A/B. Prepare one kernel with the required
+drivers built in and one with matching modules and a working module index.
+Use the fixture packager with locally prepared, license-cleared inputs on
+the corresponding host. Use separate output directories:
+
+```sh
+bash crates/obsr-compat-qa/e2e/native-kvm.sh kernel-rpm "$rpm_dir_a" "$kernel_a" "$initrd_a"
+bash crates/obsr-compat-qa/e2e/native-kvm.sh kernel-rpm "$rpm_dir_b" "$kernel_b" "$initrd_b"
+bash crates/obsr-compat-qa/e2e/native-kvm.sh kernel-rpm "$rpm_dir_bad" "$kernel_a" -
+```
+
+`-` omits the required initrd while retaining a valid RPM header and payload.
+For the other fault cases use same-ISA test inputs that yield the stage in
+the matrix below; validate those inputs in the isolated pool only.
+
+Upload a locked RPM build root for that ISA to the dedicated base repository,
+excluding `kernel-obs-build`, using the usual admin repository upload. Prepare
+fresh `obsr-qa-kvm-*` projects with private test routing. The install-only
+and tracked projects resolve `VMinstall: kernel-obs-build` from the dedicated
+kernel repository layered over the RPM base. The missing project has the
+same `VMinstall` directive but no provider in its chain; the fallback
+project has neither the directive nor the candidate. Never attach the test
+kernel repository to a production project. Use fresh `qa-kvm-*` package names
+with no previous results, and stage sources and configure build flags so
+there are no unrelated submissions during the replay.
+
+Use a private Rust osc config against the authorized HTTPS instance. The
+identity used for binary import needs test-instance Admin; do not include
+its configuration, tokens or capability-bearing traffic in reports. The
+driver performs real repository uploads and rebuilds; it does not provision
+the test instance or alter routing. Configure `OBSR_QA_KVM_OSC` to the absolute
+Rust osc binary path if it is not the `osc` on `PATH`.
+
+```sh
+runner=crates/obsr-compat-qa/e2e/native-kvm.sh
+export OBSR_QA_KVM_ISOLATED=1 OBSR_QA_KVM_API="$disposable_api"
+# Upload these single-file sources to their matching disposable packages.
+bash "$runner" recipe qa-kvm-a hold >"$WORK/qa-kvm-a.spec"
+bash "$runner" recipe qa-kvm-b normal >"$WORK/qa-kvm-b.spec"
+bash "$runner" recipe qa-kvm-tracked tracked >"$WORK/qa-kvm-tracked.spec"
+bash "$runner" pool rotate "$WORK" "$origin" "$a" "$b" "$rpm_a" "$rpm_b"
+bash "$runner" pool xml "$WORK" "$origin" "$b" "$tracked" "$missing"
+for label in project_a project_b; do
+    target=$a; [ "$label" != project_b ] || target=$b
+    release=$(jq -er --arg label "$label" '.[$label].guest_release' "$WORK/expected.json")
+    bash "$runner" pool artifact "$WORK" "$label" "$target" "$install_image_id" "$release"
+done
+```
+
+Here `origin` is `project/repository`; `a`, `b`, `tracked` and `missing`
+are `project/repository/package`. The architecture is the local worker's
+ISA. `rpm_a` and `rpm_b` have the same filename in different directories.
+Rotation waits for the live A recipe marker, checks A is still building
+after submitting B, and waits for both results. Save assignment/selection
+timestamps to prove B **selected** before A's second `qa-native-kvm-held`
+marker, not just that B was submitted. The second marker re-reads `uname`
+in the original guest; collect its live lease before it ends. The recipe
+hold is not a synchronization signal. If the overlap
+is missed, the run is not acceptable; use fresh packages and repeat.
+
+The XML checks use OBS `d0db5019` (`BSSched/BuildJob.pm` and `bs_worker`)
+and osc `5471c710` (`osc/build.py`) as the reference. The installation-only
+entry is `vminstall=1, notmeta=1`; an explicitly tracked entry is still
+`vminstall=1` without `notmeta`. Check package origin and NEVRA and that
+the public XML does not gain private boot fields. A missing required
+provider is `unresolvable`, not a successful fixed-pair build: confirm
+there was no assignment in the control plane, not merely no successful
+package history entry. No implicit rebuild is expected from `notmeta`;
+rotation explicitly requests a new build after verifying the new bytes.
+
+### Failure, isolation and resource matrix
+
+Use a distinct fresh package for each case. `pool case WORK LABEL TARGET
+OUTCOME [ORIGIN RPM]` requests the job and records public result, job history,
+binary list and build log under `WORK/http/`. The four bad cases supply the
+locked RPM from the same project-chain origin; use a valid ingestible RPM
+with malformed or missing boot members for `bad_package`. Do not corrupt
+storage or substitute a host failure. After each one restore a known-good
+candidate and run a normal build (`recovery_<label>`). Restore known-good
+inputs outside the driver through the same test repository upload API.
+
+| Label | Input or injection | Required observation |
+| --- | --- | --- |
+| `fallback` | No candidate, trusted test pool | Signed fixed pair; RPM succeeds. |
+| `pinned` | Valid project candidate, pinned-only pool | Same fixed boot identity as fallback; RPM succeeds. |
+| `bad_package` | Extractor rejects boot members | `Failed + Input`, no QEMU boot. |
+| `missing_vsock` | Project kernel lacks vsock transport or a loadable matching module | `Failed + Handshake`; no fallback. |
+| `incomplete_handshake` | Test-only project boot stops after connecting fewer than three lanes | `Failed + Handshake`; no Start or fallback. |
+| `early_exit` | Test-only kernel exits before ready without host fault | `Failed + Handshake`; no fallback. |
+| `host_fault` | Independently verified KVM/vhost/exec failure on a dedicated disposable slot | Badhost, bounded retry and healthy-slot recovery; not ProjectBoot. |
+| `recipe_failure` | Recipe exits nonzero after Start | Recipe failure, not ProjectBoot or badhost. |
+| `oom` | In the pinned-only control, use a page-touch workload; capture guest memory pressure and run a separate scoped host job-cgroup OOM control | Independent `memory.events` delta for the accepted host OOM telemetry; never classify by a guest's claim alone. Lock the control to a terminal failure with sizing retry disabled. |
+| `cancel` | Long-running recipe; abort after `building` | Cancellation wins over any late result; no package, QEMU reaped, slot reusable. |
+| `budget_input`, `budget_memory`, `budget_disk`, `budget_output`, `budget_files` | Sweep just under and over each configured threshold in fresh builds | Enforced input, memory/reserve, root disk, output bytes and file count independently; collect configured grants and measured usage, not guest self-report alone. |
+
+For the budget sweep, capture a fresh target and separate evidence directory
+per boundary if reusing a label. Resource pressure must occur inside the
+test grant, never by filling the host disk or exhausting host memory.
+For pre-ready faults, use dedicated test kernel/initrd inputs on the approved
+test pool only; the healthy fixed probe must still pass. The host-fault case
+must have standalone host evidence and be reversible before the next case.
+For all ProjectBoot failures, reconcile the worker selection/stage, the
+dispatcher stage and terminal acknowledgement, PostgreSQL `build_jobs` and
+`build_job_history` by job/attempt/lease, the queues, penalties/training,
+and the exported binary list. Collect after settlement **and a subsequent
+successful scheduling round**, without treating a fixed sleep as proof.
+Require exactly one failed result, zero packages, zero badhost, zero
+requeues and zero training; diagnostics are allowed. For example, capture
+job rows through a read-only database role scoped to the disposable database:
+
+```sql
+SELECT id, attempt, state, result, committed_lease_id, failure_reason, manifest
+FROM build_jobs WHERE id = :job_id;
+SELECT job_id, attempt, code, worker_id, started_at, finished_at
+FROM build_job_history WHERE job_id = :job_id ORDER BY attempt, finished_at;
+```
+
+Run local `osc build` from a checkout of the tracked probe recipe. Supply
+`OBSR_NATIVE_KVM_BUNDLE` (the directory with `runner/` and `fallback/`) and
+`OBSR_NATIVE_KVM_PUBLIC_KEY` (the trusted **public key**, 64 hex digits).
+With a fresh private root, run
+`osc build --backend kvm --root "$root" "$repository" "$arch"` online; use
+the same command with `--offline` on the same root. Record root identity,
+QEMU boot inputs and recipe release. Switch to the second pre-locked fixed
+pair with the same runner: stale offline root reuse must fail. Reinitialize
+online, and confirm the new fixed release and a new root identity. This run
+must have a candidate in public buildinfo but never boot its project kernel.
+
+### Review evidence and clean up
+
+For every attempt collect the job IDs/timestamps, boot selection log, host
+QEMU argv (`/proc/$pid/cmdline`, NUL-separated), kernel/initrd identity,
+runner, overlay and profile, driver registration or module-load evidence,
+control/log/artifact lane events, read-only object disk and root assembly,
+grant and measurement details, and before/after process, FD, disk and slot
+observations. Verify native direct boot (`q35` or `virt,gic-version=host`,
+`-accel kvm -kernel -initrd`), no explicit `-bios`, no pflash and no TCG.
+The default firmware internal to QEMU is not an explicit firmware setting.
+Save the actual guest recipe output and the RPM install transcript; a host
+`uname -r` or a manifest alone is not a guest observation.
+
+Populate `WORK/observed.json` from the independent host, guest, API and
+database records. Keep referenced evidence beneath `WORK` and redact
+secrets before export; do not attach unrestricted logs, process environments,
+worker capabilities or DB/osc configurations. Run
+`bash "$runner" pool verify "$WORK"` to check the projection. A verifier
+pass does not authenticate the collector or replace review of the raw
+records. Report pass, fail, or not run for each case **and each architecture**,
+with a reason for omissions. If there is no complete authorized run, report
+it as unverified. Drain the test slots, restore their config, remove only the
+disposable projects, credentials and test instances, and confirm no QEMU
+process, FD, scratch disk or lease remains. Retain only reviewed evidence.

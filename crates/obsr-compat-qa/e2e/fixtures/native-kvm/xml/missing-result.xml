@@ -1,0 +1,7 @@
+<resultlist>
+  <result project="home:alice:compat-native-kvm-missing" repository="standard" arch="x86_64" code="unpublished" state="unpublished">
+    <status package="vm-required-missing" code="unresolvable">
+      <details>missing pre/vminstalls: kernel-obs-build</details>
+    </status>
+  </result>
+</resultlist>
