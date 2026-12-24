@@ -1,0 +1,1 @@
+{"architecture":"aarch64","format":"Image","initrd":{"bytes":124,"sha256":"65aca318784739d1b028a31bb1b76ddd862c0e1e029da5f7c671ee33fec3318e"},"kernel":{"bytes":65,"sha256":"87d702a99ccafc3cba12acda73d508d1c370b4cc98d715b933cccad9aceafd98"},"notices":{"bytes":42,"sha256":"cec23c81375a9ec292dddeba94b5892226abb2cc730206f8eae23710e4262f31"},"role":"fallback","version":2}

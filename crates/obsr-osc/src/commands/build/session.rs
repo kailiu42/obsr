@@ -38,6 +38,9 @@ use tempfile::TempDir;
 use super::BackendChoice;
 use crate::context::Context as CliContext;
 
+#[cfg(test)]
+mod tests;
+
 const PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * MIB;
@@ -55,6 +58,8 @@ impl Runtime {
         context: &CliContext,
         backend: BackendChoice,
         arch: &str,
+        expected_profile: String,
+        mismatch: &'static str,
     ) -> Result<Self> {
         let host_arch = super::host_arch();
         ensure!(
@@ -66,7 +71,16 @@ impl Runtime {
                 context
                     .with_local_interrupt(async |interrupt| {
                         super::run_local_with_interrupt(
-                            move |cancel| Kvm::load(host_arch, cancel).map(Self::Kvm),
+                            move |cancel| {
+                                let kvm = Kvm::load_fixed(
+                                    &required_path("OBSR_NATIVE_KVM_BUNDLE")?,
+                                    required_digest("OBSR_NATIVE_KVM_PUBLIC_KEY")?,
+                                    host_arch,
+                                )?;
+                                ensure!(kvm.id == expected_profile, "{mismatch}");
+                                kvm.probe(cancel)?;
+                                Ok(Self::Kvm(kvm))
+                            },
                             async {
                                 let _ = interrupt.await;
                             },
@@ -75,7 +89,11 @@ impl Runtime {
                     })
                     .await
             }
-            BackendChoice::Podman => Ok(Self::Podman(Podman::load(arch)?)),
+            BackendChoice::Podman => {
+                let podman = Podman::load(arch)?;
+                ensure!(podman.id == expected_profile, "{mismatch}");
+                Ok(Self::Podman(podman))
+            }
         }
     }
 
@@ -212,19 +230,32 @@ pub(super) struct Kvm {
 }
 
 impl Kvm {
-    fn load(arch: &str, cancel: &LocalCancellation) -> Result<Self> {
-        let path = required_path("OBSR_NATIVE_KVM_BUNDLE")?;
-        let key = required_digest("OBSR_NATIVE_KVM_PUBLIC_KEY")?;
-        let bundle = BootPlan::load_directory(&path, key).context(
-            "OBSR_NATIVE_KVM_BUNDLE must contain signed runner/ and fallback/ directories",
-        )?;
+    fn load_fixed(path: &Path, key: [u8; 32], arch: &str) -> Result<Self> {
+        let bundle = BootPlan::load_directory(path, key).map_err(|error| {
+            let message = if error.downcast_ref::<Errno>() == Some(&Errno::NOENT) {
+                "OBSR_NATIVE_KVM_BUNDLE: expected a v2 KVM installation with signed runner/ and fallback/ directories"
+            } else {
+                "OBSR_NATIVE_KVM_BUNDLE: invalid signed KVM boot materials; install valid native-architecture runner/ and fallback/ components"
+            };
+            let diagnostic = format!("{message}: {error:#}");
+            error.context(diagnostic)
+        })?;
+        let identity = bundle.identity();
         ensure!(
-            bundle.profile().architecture == arch,
-            "signed KVM profile does not match architecture {arch}"
+            identity.architecture == arch,
+            "signed KVM boot materials do not match architecture {arch}"
         );
-        bundle.probe_with_cancellation(cancel.as_driver())?;
-        let id = format!("kvm:{}", hex::encode(bundle.manifest_sha256()));
+        let id = format!("kvm:{}", hex::encode(identity.composition_sha256));
         Ok(Self { bundle, id })
+    }
+
+    fn probe(&self, cancel: &LocalCancellation) -> Result<()> {
+        self.bundle
+            .probe_with_cancellation(cancel.as_driver())
+            .map_err(|error| {
+                let diagnostic = format!("local KVM startup probe failed: {error:#}");
+                error.context(diagnostic)
+            })
     }
 }
 

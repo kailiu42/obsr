@@ -119,7 +119,7 @@ pub(super) fn candidates(
     let qualified = load(api, target)?;
     if explicit.is_some_and(|backend| !qualified.iter().any(|q| q.backend == backend)) {
         bail!(
-            "this RPM backend has no current qualifying replay evidence; omit --backend to use legacy"
+            "this RPM backend has no current qualifying replay evidence; update {EVIDENCE} for this executable and backend profile, or omit --backend to allow automatic selection"
         );
     }
     Ok(qualified)
@@ -147,7 +147,7 @@ pub(super) fn select(
         .map(|index| candidates.swap_remove(index));
     if selected.is_none() && requires_vm {
         bail!(
-            "this target requires KVM, but the KVM profile has no current qualifying replay evidence"
+            "this target requires KVM, but the KVM profile has no current qualifying replay evidence; update {EVIDENCE} for this executable and KVM profile"
         );
     }
     Ok(selected)

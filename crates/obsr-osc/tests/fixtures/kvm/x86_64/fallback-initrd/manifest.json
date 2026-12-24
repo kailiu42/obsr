@@ -1,0 +1,1 @@
+{"architecture":"x86_64","format":"bzImage","initrd":{"bytes":264,"sha256":"71827524588f409c1fe670b6e2a5ad969647787bf9fa6e2661332604192074dd"},"kernel":{"bytes":1025,"sha256":"47a84a08172aee89ef8930037f258bb0f50b1eab2dd7eca0bead80865cc6501e"},"notices":{"bytes":42,"sha256":"cec23c81375a9ec292dddeba94b5892226abb2cc730206f8eae23710e4262f31"},"role":"fallback","version":2}

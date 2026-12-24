@@ -596,6 +596,70 @@ mod tests {
     }
 
     #[test]
+    fn kvm_composition_scopes_baseline_and_working_root_lookup() -> Result<()> {
+        use obsr_osc_core::{config::Config, remote::build::LogTarget};
+
+        use super::super::{native_key, scoped_root_key};
+
+        let root = tempfile::tempdir()?;
+        let api_url = "https://obs.example";
+        let host = Config::load_with_env(None, Some(api_url), &[], None, |_| None)?.active;
+        let target = LogTarget {
+            project: "Project",
+            repository: "standard",
+            package: "pkg",
+            arch: "x86_64",
+        };
+        let context_key = |composition: [u8; 32]| -> Result<String> {
+            let profile = format!("kvm:{}", hex::encode(composition));
+            let domain = native_key(&host, target, root.path(), "pkg", &profile)?;
+            Ok(scoped_root_key(&domain, "test-account", true))
+        };
+        let identity = identity()?;
+        let publish = |store: &Store, destination: &Path| -> Result<()> {
+            let pending = store.pending()?;
+            let entry = pending.entry();
+            private_dir(&entry)?;
+            Target::create(&entry.join(ROOT_NAME), true)?;
+            write_entry(&entry, identity, true)?;
+            pending.publish(destination)
+        };
+
+        // Keep the install inputs fixed so only the composition changes the lookup.
+        let install_key = [0x33; 32];
+        let composition = [0x11; 32];
+        let store = Store::open(root.path(), &context_key(composition)?, true)?;
+        let baseline = store.baseline(install_key);
+        publish(&store, &baseline)?;
+        assert!(
+            store.working_entry(true).is_err(),
+            "a baseline alone must not be enterable"
+        );
+        let working = store.working();
+        publish(&store, &working)?;
+
+        let changed_key = context_key([0x22; 32])?;
+        assert!(
+            Store::open(root.path(), &changed_key, false).is_err(),
+            "enter must not see the previous composition's context"
+        );
+        let changed = Store::open(root.path(), &changed_key, true)?;
+        assert_eq!(read_entry(&changed.baseline(install_key), true)?, None);
+        assert!(
+            changed.working_entry(true).is_err(),
+            "the new context must not see the previous working root"
+        );
+
+        let same = Store::open(root.path(), &context_key(composition)?, false)?;
+        assert_eq!(
+            read_entry(&same.baseline(install_key), true)?,
+            Some(identity)
+        );
+        assert_eq!(same.working_entry(true)?, (working, identity));
+        Ok(())
+    }
+
+    #[test]
     fn registers_first_failed_build_after_publishing_working_root() -> Result<()> {
         let root = tempfile::tempdir()?;
         let store = Store::open(root.path(), "target", true)?;

@@ -373,10 +373,17 @@ pub(crate) async fn run(context: &Context, args: Args, shell: bool) -> Result<()
         .transpose()?
         .flatten();
     #[cfg(target_os = "linux")]
-    ensure!(
-        !args.offline || args.backend.is_none() || offline_native.is_some(),
-        "--offline: no trusted native lock for this backend profile; rerun without --offline"
-    );
+    if args.offline && offline_native.is_none() {
+        match args.backend {
+            Some(BackendChoice::Kvm) => bail!(
+                "--offline: no trusted lock for this KVM profile; run osc build --backend kvm --clean online for the same target"
+            ),
+            Some(BackendChoice::Podman) => bail!(
+                "--offline: no trusted native lock for this backend profile; rerun without --offline"
+            ),
+            None => {}
+        }
+    }
     let selected = if let Some(recipes) = recipes {
         // The snapshot must be locatable before reading its config to choose a
         // recipe, even when a standalone package cache template uses %(package)s.
@@ -509,11 +516,14 @@ pub(crate) async fn run(context: &Context, args: Args, shell: bool) -> Result<()
                 )
                 .await?
             };
-            let mut runtime = session::Runtime::load(context, qualification.backend, arch).await?;
-            ensure!(
-                runtime.profile_id() == qualification.profile,
-                "local backend profile changed since the RPM qualification"
-            );
+            let mut runtime = session::Runtime::load(
+                context,
+                qualification.backend,
+                arch,
+                qualification.profile,
+                "local backend profile changed since the RPM qualification; update OBSR_OSC_LOCAL_RPM_COMPARISONS with replay evidence for this executable and backend profile",
+            )
+            .await?;
             let domain = native_key(host, target, &cwd, local_name, runtime.profile_id())?;
             let verify = !(args.no_verify || general.no_verify);
             let key = scoped_root_key(&domain, &cache.scope, verify);
@@ -876,11 +886,15 @@ async fn enter_native(
         key == entry.key,
         "native root belongs to a different API identity; rebuild before entering"
     );
-    let mut runtime = session::Runtime::load(context, entry.backend, &entry.arch).await?;
-    ensure!(
-        runtime.profile_id() == entry.profile,
-        "native root profile changed; rebuild before entering"
-    );
+    let mismatch = match entry.backend {
+        BackendChoice::Kvm => {
+            "native KVM root profile changed; run osc build --backend kvm --clean online for the same target, then retry osc chroot"
+        }
+        BackendChoice::Podman => "native root profile changed; rebuild before entering",
+    };
+    let mut runtime =
+        session::Runtime::load(context, entry.backend, &entry.arch, entry.profile, mismatch)
+            .await?;
     let status = run_local(move |cancel| {
         let _lock = lock;
         runtime.check_root_location(&root)?;
@@ -1032,7 +1046,15 @@ fn offline_profile(
         let metadata = native::offline_metadata(&path)?;
         ensure!(
             metadata.profile_id == candidate.profile,
-            "--offline: native lock profile mismatch; rerun without --offline"
+            "{}",
+            match candidate.backend {
+                BackendChoice::Kvm => {
+                    "--offline: native KVM lock profile mismatch; run osc build --backend kvm --clean online for the same target"
+                }
+                BackendChoice::Podman => {
+                    "--offline: native lock profile mismatch; rerun without --offline"
+                }
+            }
         );
         match candidate.backend {
             BackendChoice::Podman => podman = Some(metadata),
@@ -1434,6 +1456,55 @@ fn exit_code(status: ExitStatus) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn offline_kvm_snapshot_cannot_be_reused_for_another_composition() -> Result<()> {
+        use sha2::{Digest as _, Sha256};
+
+        let cache = tempfile::tempdir()?;
+        let mut qualified = [activation::Qualification {
+            backend: BackendChoice::Kvm,
+            profile: format!("kvm:{}", "1".repeat(64)),
+        }];
+        let path = profile_snapshot(cache.path(), &qualified[0].profile);
+        fs::create_dir_all(path.parent().context("snapshot has no parent")?)?;
+        let identity = [0_u8; 32];
+        let data = serde_json::to_vec(&serde_json::json!({
+            "identity": identity,
+            "config": "Type: spec\n",
+            "policy": obsr_model::types::IsolationPolicy::Vm,
+            "profile_id": qualified[0].profile,
+            "recipe": "pkg.spec",
+            "sources": [],
+            "packages": [],
+        }))?;
+        let snapshot = [b"OSCNATIVE\0\x02".as_slice(), &Sha256::digest(&data), &data].concat();
+        fs::write(&path, snapshot)?;
+        let read = |qualified: &[activation::Qualification]| {
+            offline_profile(cache.path(), qualified, Some(BackendChoice::Kvm), None)
+        };
+        assert_eq!(
+            read(&qualified)?
+                .context("existing lock was skipped")?
+                .config,
+            b"Type: spec\n"
+        );
+        qualified[0].profile = format!("kvm:{}", "2".repeat(64));
+        assert!(read(&qualified)?.is_none());
+        // Even moving the old snapshot into the new namespace cannot authorize it.
+        let new_path = profile_snapshot(cache.path(), &qualified[0].profile);
+        fs::create_dir_all(new_path.parent().context("snapshot has no parent")?)?;
+        fs::copy(path, new_path)?;
+        let error = read(&qualified).expect_err("accepted a lock from another composition");
+        assert!(
+            error
+                .to_string()
+                .contains("osc build --backend kvm --clean online"),
+            "{error}"
+        );
+        Ok(())
+    }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
