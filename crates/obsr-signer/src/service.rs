@@ -32,6 +32,9 @@ use crate::cache::{PrivateKeys, crypto_failure};
 use crate::envelope::EnvelopeBackend;
 use crate::import;
 use crate::keys::{self, DEFAULT_EXPIRY_DAYS, KeyMaterial, MAX_EXPIRY_DAYS};
+use crate::project_cert;
+
+mod backfill;
 
 const READINESS_TIMEOUT: Duration = Duration::from_secs(2);
 const AUTO_EXTEND_WINDOW: time::Duration = time::Duration::days(14);
@@ -140,11 +143,15 @@ impl Signer {
         auth: SignerAuthLayer,
         shutdown: impl Future<Output = ()> + Send,
     ) -> Result<(), tonic::transport::Error> {
-        Server::builder()
+        let server = Server::builder()
             .layer(auth)
             .add_service(SignServiceServer::new(self.clone()))
-            .serve_with_incoming_shutdown(TcpListenerStream::new(listener), shutdown)
-            .await
+            .serve_with_incoming_shutdown(TcpListenerStream::new(listener), shutdown);
+        tokio::select! {
+            biased;
+            result = server => result,
+            never = self.backfill_certificates() => match never {},
+        }
     }
 
     /// Installs a global RSA-4096 key and its public certificates, or keeps the existing key.
@@ -272,12 +279,21 @@ impl Signer {
     ) -> Result<PublicSigningKey, Status> {
         let key_id = public.id;
         let key = self.private_keys.unlocked(&self.db, &public).await?;
-        let extended = self
+        let (extended, pem) = self
             .private_keys
-            .run(move |_| keys::extend(&key, &public, now, days))
+            .run(move |_| {
+                let extended = keys::extend(&key, &public, now, days)?;
+                let pem = project_cert::issue(
+                    key.0.pair(),
+                    &public.user_id,
+                    now,
+                    Some(extended.expires_at),
+                )?;
+                Ok((extended, pem))
+            })
             .await?;
         let mut tx = self.db.pool().begin().await.map_err(database_failure)?;
-        let public = PgSigningKeys
+        let mut public = PgSigningKeys
             .extend(
                 &mut tx,
                 key_id,
@@ -286,7 +302,15 @@ impl Signer {
             )
             .await
             .map_err(repository_failure)?;
+        if !PgSigningKeys
+            .set_certificate_if_current(&mut tx, &public, &pem)
+            .await
+            .map_err(repository_failure)?
+        {
+            return Err(Status::failed_precondition("active signing key changed"));
+        }
         tx.commit().await.map_err(database_failure)?;
+        public.ssl_certificate = Some(pem);
         Ok(public)
     }
 
@@ -623,10 +647,7 @@ mod tests {
 
     use super::*;
 
-    #[tokio::test]
-    async fn deleting_evicts_cached_private_keys() {
-        let test = TestDb::start().await;
-        let db = test.db();
+    pub(super) async fn create_project(db: &Db, project: &str) {
         let mut tx = db.pool().begin().await.expect("begin fixtures");
         for kind in [ShardKind::Src, ShardKind::Repo] {
             PgStorageShards
@@ -643,12 +664,19 @@ mod tests {
                 .await
                 .expect("register default storage");
         }
-        let project = "Signing";
         PgProjects
             .create(&mut tx, &project.parse().expect("valid project"))
             .await
             .expect("create project");
         tx.commit().await.expect("commit fixtures");
+    }
+
+    #[tokio::test]
+    async fn deleting_evicts_cached_private_keys() {
+        let test = TestDb::start().await;
+        let db = test.db();
+        let project = "Signing";
+        create_project(db, project).await;
 
         let replica = || Signer {
             db: db.clone(),

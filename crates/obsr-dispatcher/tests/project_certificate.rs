@@ -2,9 +2,17 @@
 
 mod common;
 
+use std::fs;
+use std::io::Write as _;
+use std::net::Ipv4Addr;
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::path::Path;
+use std::time::Duration as StdDuration;
+
 use anyhow::Context;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use common::{Fixture, Replica, assign};
+use obsr_config::{EnvSource, FileSource, LoadOptions, components::SignerConfig, load};
 use obsr_db::build::jobs::{BuildJobRepository, NewBuildJob, PgBuildJobs};
 use obsr_db::build::resolve_target;
 use obsr_db::sign::{NewSigningKey, PgSigningKeys, SigningKeyRepository, WrappedSecret};
@@ -15,6 +23,8 @@ use obsr_dispatcher::testing::{OTHER_WORKER_BEARER, WORKER_BEARER, rpc_request};
 use obsr_model::types::Prpa;
 use obsr_proto::MAX_PROJECT_CERTIFICATE_PEM_BYTES;
 use obsr_proto::worker::v1::{AssignJob, ProjectCertificateGetRequest};
+use obsr_signer::{GlobalKeyMode, Signer, SignerAuthLayer};
+use obsr_storage_client::sign::proto::{CreateKeyRequest, sign_service_server::SignService};
 use pgp::composed::{SignedKeyDetails, SignedPublicKey};
 use pgp::crypto::public_key::PublicKeyAlgorithm;
 use pgp::packet::PublicKey;
@@ -23,8 +33,15 @@ use rcgen::{BasicConstraints, Certificate, CertificateParams, CustomExtension, D
 use rcgen::{KeyPair, KeyUsagePurpose, PKCS_RSA_SHA256};
 use rsa::BoxedUint;
 use time::{Duration, OffsetDateTime};
-use tonic::{Code, Status};
-use x509_parser::{prelude::FromDer, public_key::RSAPublicKey};
+use tokio::{
+    net::TcpListener,
+    time::{sleep, timeout},
+};
+use tokio_util::sync::CancellationToken;
+use tonic::{Code, Request, Status};
+use x509_parser::{
+    parse_x509_certificate, pem::parse_x509_pem, prelude::FromDer, public_key::RSAPublicKey,
+};
 
 struct SigningKey {
     pair: KeyPair,
@@ -396,6 +413,184 @@ async fn rejects_bad_effective_material_without_falling_back_to_global() -> anyh
     }
 
     drop((worker, replica));
+    fixture.close().await;
+    Ok(())
+}
+
+fn signer_config(dir: &Path) -> anyhow::Result<SignerConfig> {
+    let mut kek = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o400)
+        .open(dir.join("kek"))?;
+    kek.write_all(STANDARD.encode([42u8; 32]).as_bytes())?;
+    fs::write(dir.join("token"), "fixture-reviewer")?;
+    let mut ca = CertificateParams::new(Vec::new())?;
+    ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca.distinguished_name
+        .push(DnType::CommonName, "fixture TokenReview CA");
+    fs::write(
+        dir.join("ca.pem"),
+        ca.self_signed(&KeyPair::generate()?)?.pem(),
+    )?;
+
+    let config = dir.join("signer.yaml");
+    fs::write(
+        &config,
+        format!(
+            "\
+database: {{url: 'postgres://obsr@localhost/obsr'}}
+signer:
+  listen: '127.0.0.1:0'
+  key_backend: {{type: envelope, kek_file: '{dir}/kek'}}
+  key_cache_ttl: 5m
+  max_concurrency: 4
+  service_auth:
+    allowed_service_accounts: [system:serviceaccount:obsr:obsr-repostore]
+    token_review:
+      api_server: 'https://127.0.0.1:1/'
+      ca_file: '{dir}/ca.pem'
+      token_file: '{dir}/token'
+",
+            dir = dir.display(),
+        ),
+    )?;
+    Ok(load(&LoadOptions {
+        file: FileSource::Path(config),
+        env: EnvSource::None,
+        ..LoadOptions::default()
+    })?)
+}
+
+fn align_clock(fixture: &Fixture) -> anyhow::Result<()> {
+    fixture
+        .clock
+        .advance((OffsetDateTime::now_utc() - fixture.clock.now()).try_into()?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn serves_backfilled_certificate_to_the_same_assigned_worker() -> anyhow::Result<()> {
+    const MISSING: &str = "effective project signing key has no certificate";
+
+    let fixture = Fixture::start().await;
+    seed_linked_target(&fixture).await?;
+    let dir = tempfile::tempdir()?;
+    let config = signer_config(dir.path())?;
+    let signer = Signer::from_settings(fixture.db().clone(), &config.signer)?;
+    let global = signer
+        .generate_global(
+            "Global fixture <global@example.test>",
+            GlobalKeyMode::IfMissing,
+        )
+        .await?;
+    let global_pem = global
+        .ssl_certificate
+        .context("generated global certificate")?;
+    let created = signer
+        .create_key(Request::new(CreateKeyRequest {
+            project: "Test:Target".into(),
+            expire_days: Some(30),
+        }))
+        .await?
+        .into_inner();
+    let before = {
+        let mut tx = fixture.db().pool().begin().await?;
+        let before = PgSigningKeys
+            .public_key(&mut tx, created.key_id)
+            .await?
+            .context("generated project key")?;
+        // Recreate the pre-upgrade state without changing the public key or its envelope.
+        PgSigningKeys
+            .extend(&mut tx, before.id, &before.public_key, before.expires_at)
+            .await?;
+        tx.commit().await?;
+        before
+    };
+
+    align_clock(&fixture)?;
+    let replica = fixture.replica(None).await;
+    let mut worker = replica.worker("certificate-worker", 1).await;
+    let job = assign(&mut worker).await;
+    let absent = certificate(&replica, &job)
+        .await
+        .expect_err("the global certificate must not mask the missing effective certificate");
+    assert_eq!(absent.code(), Code::NotFound);
+    assert_eq!(absent.message(), MISSING);
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let auth = SignerAuthLayer::from_settings(&config.signer).await?;
+    let shutdown = CancellationToken::new();
+    let (backfill, stopped) = tokio::join!(
+        async {
+            let result = timeout(common::DEADLINE, async {
+                loop {
+                    let key = PgSigningKeys
+                        .public_key(&mut *fixture.db().pool().acquire().await?, before.id)
+                        .await?
+                        .context("project key still exists")?;
+                    if key.ssl_certificate.is_some() {
+                        return Ok::<_, anyhow::Error>(key);
+                    }
+                    sleep(StdDuration::from_millis(25)).await;
+                }
+            })
+            .await;
+            shutdown.cancel();
+            result
+        },
+        signer.serve(listener, auth, shutdown.cancelled()),
+    );
+    stopped?;
+    let after = backfill.context("signer startup backfill did not complete in time")??;
+    // The signer issues certificates in wall time, unlike the fixture clock.
+    align_clock(&fixture)?;
+    let served = certificate(&replica, &job).await?;
+
+    let stored = after
+        .ssl_certificate
+        .context("backfilled certificate PEM")?;
+    assert_eq!(
+        served,
+        stored.as_bytes(),
+        "dispatcher must return stored PEM verbatim"
+    );
+    assert_ne!(
+        served,
+        global_pem.as_bytes(),
+        "no fallback to the global key"
+    );
+    assert_eq!(after.public_key, before.public_key);
+    assert_eq!(after.fingerprint, before.fingerprint);
+    assert_eq!(after.expires_at, before.expires_at);
+
+    let original = before
+        .ssl_certificate
+        .context("original project certificate")?;
+    let (_, original) = parse_x509_pem(original.as_bytes()).expect("parse original PEM");
+    let (_, original) = parse_x509_certificate(&original.contents).expect("parse original DER");
+    let (_, backfilled) = parse_x509_pem(&served).expect("parse served PEM");
+    let (_, backfilled) = parse_x509_certificate(&backfilled.contents).expect("parse served DER");
+    assert_eq!(backfilled.public_key().raw, original.public_key().raw);
+    backfilled.verify_signature(Some(original.public_key()))?;
+    let expires_at = before.expires_at.context("generated project key expiry")?;
+    assert_eq!(
+        backfilled.validity().not_after.timestamp(),
+        expires_at.unix_timestamp()
+    );
+
+    let denied = request(
+        &replica,
+        job.job_id,
+        job.attempt,
+        OTHER_WORKER_BEARER,
+        Some(&job.capability_token),
+    )
+    .await
+    .expect_err("backfill must not authorize another worker");
+    assert_eq!(denied.code(), Code::PermissionDenied);
+
+    drop((worker, replica, signer));
     fixture.close().await;
     Ok(())
 }

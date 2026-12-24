@@ -3,27 +3,29 @@ use std::io::Write as _;
 use std::num::NonZeroU32;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
+use std::time::Duration as StdDuration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use obsr_config::{EnvSource, FileSource, LoadOptions, components::SignerConfig, load};
 use obsr_db::{
     config::{ConfigurationRepository, PgConfiguration},
     pool::Db,
-    sign::{PgSigningKeys, PublicSigningKey, SigningKeyRepository},
+    sign::{NewSigningKey, PgSigningKeys, PublicSigningKey, SigningKeyRepository, WrappedSecret},
     source::projects::{PgProjects, ProjectRepository},
     storage::{NewStorageShard, PgStorageShards, ShardDefault, ShardKind, StorageShardRepository},
     testing::TestDb,
 };
-use obsr_signer::{GlobalKeyMode, Signer, SignerSetupError};
+use obsr_signer::{GlobalKeyMode, Signer, SignerAuthLayer, SignerSetupError};
 use obsr_storage_client::sign::apk::ApkPublicKey;
 use obsr_storage_client::sign::openpgp::user_certification;
 use obsr_storage_client::sign::proto::{
     ApkV2Purpose, CreateKeyRequest, CreateKeyResponse, DeleteKeyRequest, DeleteKeyResponse,
     ExtendKeyRequest, HashAlgorithm, PrepareSignatureRequest, PrepareSignatureResponse,
-    SignApkV2DigestRequest, SignDigestRequest, SignatureType, sign_service_server::SignService,
+    SignApkV2DigestRequest, SignDigestRequest, SignatureType,
+    sign_service_client::SignServiceClient, sign_service_server::SignService,
 };
 use pgp::{
-    composed::{Deserializable, KeyType, SecretKeyParamsBuilder, SignedPublicKey},
+    composed::{Deserializable, KeyType, SecretKeyParamsBuilder, SignedPublicKey, SignedSecretKey},
     crypto::hash::HashAlgorithm as OpenPgpHash,
     packet::{Signature, Subpacket, SubpacketData},
     types::{
@@ -33,7 +35,10 @@ use pgp::{
 };
 use rand::{SeedableRng as _, rngs::StdRng};
 use rsa::pkcs1::DecodeRsaPublicKey as _;
+use sqlx::PgTransaction;
 use time::{Duration, OffsetDateTime};
+use tokio::{net::TcpListener, sync::watch, task::JoinSet, time::timeout};
+use tonic::transport::Endpoint;
 use tonic::{Code, Request, Status};
 use x509_parser::{parse_x509_certificate, pem::parse_x509_pem};
 use zeroize::Zeroizing;
@@ -70,19 +75,9 @@ async fn project_signatures_inherit_extend_and_fail_closed_after_rotation() {
     );
 
     let created = create(&signer, PROJECT, Some(1)).await;
-    {
-        let mut conn = db
-            .pool()
-            .acquire()
-            .await
-            .expect("inspect newly created project key");
-        let key = PgSigningKeys
-            .public_key(&mut conn, created.key_id)
-            .await
-            .expect("read project key")
-            .expect("project key exists");
-        assert_project_certificate(&key, Duration::days(1));
-    }
+    let original = stored_key(db, created.key_id).await;
+    assert_project_certificate(&original, Duration::days(1));
+    let auto_renewed_since = OffsetDateTime::now_utc();
     let inherited = prepare(&signer, CHILD, Some(0))
         .await
         .expect("prepare with parent key and auto-extend");
@@ -93,19 +88,10 @@ async fn project_signatures_inherit_extend_and_fail_closed_after_rotation() {
         "auto-extension re-signs the user ID"
     );
 
-    let key = {
-        let mut conn = db.pool().acquire().await.expect("inspect stored key");
-        PgSigningKeys
-            .public_key(&mut conn, inherited.key_id)
-            .await
-            .expect("read key")
-            .expect("key exists")
-    };
+    let key = stored_key(db, inherited.key_id).await;
     assert_eq!(key.user_id, "Signing OBS Project <Signing@signer.test>");
-    assert!(
-        key.expires_at.expect("auto-extended expiration") - OffsetDateTime::now_utc()
-            > Duration::days(799)
-    );
+    assert_eq!(key.public_key, inherited.public_key);
+    assert_renewed_certificate(&key, auto_renewed_since, Duration::days(800));
     assert!(
         inherited.created > 0,
         "cannot set signature time before key creation"
@@ -256,6 +242,7 @@ async fn project_signatures_inherit_extend_and_fail_closed_after_rotation() {
             .code(),
         Code::NotFound
     );
+    let explicitly_renewed_since = OffsetDateTime::now_utc();
     let extended = signer
         .extend_key(Request::new(ExtendKeyRequest {
             project: PROJECT.into(),
@@ -264,8 +251,12 @@ async fn project_signatures_inherit_extend_and_fail_closed_after_rotation() {
         .await
         .expect("extend the project's own key")
         .into_inner();
+    assert_eq!(extended.key_id, key.id);
     assert_eq!(extended.fingerprint, sign.fingerprint);
     assert_ne!(extended.public_key, inherited.public_key);
+    let renewed = stored_key(db, extended.key_id).await;
+    assert_eq!(renewed.public_key, extended.public_key);
+    assert_renewed_certificate(&renewed, explicitly_renewed_since, Duration::days(45));
 
     let replacement = create(&signer, PROJECT, None).await;
     assert_ne!(replacement.fingerprint, sign.fingerprint);
@@ -567,17 +558,7 @@ async fn imports_plain_and_passphrase_protected_global_keys_from_files() {
     const USER_ID: &str = "Imported key without an email address";
     const PASSPHRASE: &str = "fixture passphrase ";
     let mut rng = StdRng::seed_from_u64(1_600_000_000);
-    let mut fixture = SecretKeyParamsBuilder::default()
-        .version(KeyVersion::V4)
-        .key_type(KeyType::Rsa(2048))
-        .primary_user_id(USER_ID.to_owned())
-        .can_sign(true)
-        .can_certify(true)
-        .created_at(Timestamp::from_secs(CREATED))
-        .build()
-        .expect("configure fixture secret")
-        .generate(&mut rng)
-        .expect("generate fixture secret");
+    let mut fixture = import_fixture(USER_ID, CREATED, &mut rng);
     let fingerprint = hex::encode_upper(fixture.fingerprint().as_bytes());
 
     let test = TestDb::start().await;
@@ -585,23 +566,14 @@ async fn imports_plain_and_passphrase_protected_global_keys_from_files() {
     let dir = tempfile::tempdir().expect("temporary signer config");
     let signer = load_signer(test.db(), dir.path(), "import", &[3; 32]);
     let plain_path = dir.path().join("plain.asc");
-    let plain_armor = Zeroizing::new(
-        fixture
-            .to_armored_string(Default::default())
-            .expect("armor plain secret"),
-    );
-    write_private(&plain_path, plain_armor.as_bytes());
-    drop(plain_armor);
+    write_fixture_armor(&plain_path, &fixture);
 
     fixture
         .primary_key
         .set_password(&mut rng, &Password::from(PASSPHRASE))
         .expect("encrypt fixture secret");
     let encrypted_path = dir.path().join("encrypted.asc");
-    let encrypted_armor = fixture
-        .to_armored_string(Default::default())
-        .expect("armor encrypted secret");
-    write_private(&encrypted_path, encrypted_armor.as_bytes());
+    write_fixture_armor(&encrypted_path, &fixture);
     let password_path = dir.path().join("passphrase");
     write_private(&password_path, format!("{PASSPHRASE}\r\n").as_bytes());
     let bad_password_path = dir.path().join("wrong-passphrase");
@@ -711,12 +683,7 @@ async fn imports_plain_and_passphrase_protected_global_keys_from_files() {
                 &user.id,
             )
             .expect("certify key with expiration");
-        let armor = Zeroizing::new(
-            fixture
-                .to_armored_string(Default::default())
-                .expect("armor expiring secret"),
-        );
-        write_private(file, armor.as_bytes());
+        write_fixture_armor(file, &fixture);
     };
     let expired_path = dir.path().join("expired.asc");
     write_with_expiration(&expired_path, i64::from(CREATED) + 60);
@@ -749,6 +716,312 @@ async fn imports_plain_and_passphrase_protected_global_keys_from_files() {
         expires_at
     );
     assert_project_certificate(&expiring, Duration::days(30));
+}
+
+#[tokio::test]
+async fn startup_backfills_legacy_keys_across_pages_and_preserves_pem_on_restart() {
+    const EXPIRED_ROWS: usize = 32;
+    let test = TestDb::start().await;
+    let db = test.db();
+    seed_projects(db).await;
+    let dir = tempfile::tempdir().expect("temporary signer config");
+    let mut config = settings(dir.path(), "legacy", &[5; 32]);
+    let importer = Signer::from_settings(db.clone(), &config.signer).expect("load importer");
+    let path = dir.path().join("legacy.asc");
+    write_fixture_armor(
+        &path,
+        &import_fixture(
+            "Legacy OBS Test <legacy@signer.test>",
+            1_700_000_000,
+            &mut StdRng::seed_from_u64(1_600_000_000),
+        ),
+    );
+    let imported = importer
+        .import_global(&path, None)
+        .await
+        .expect("obtain one real envelope for all legacy fixtures");
+    fs::remove_file(path).expect("remove unwrapped import fixture");
+
+    // No TokenReview calls are needed: the loopback probe omits its bearer token.
+    let review = &mut config.signer.service_auth.token_review;
+    review.ca_file = dir.path().join("review-trust.pem");
+    write_private(
+        &review.ca_file,
+        imported
+            .ssl_certificate
+            .as_deref()
+            .expect("imported PEM for trust fixture")
+            .as_bytes(),
+    );
+    review.token_file = dir.path().join("review-token");
+    write_private(&review.token_file, b"test-review-token\n");
+    let auth = SignerAuthLayer::from_settings(&config.signer)
+        .await
+        .expect("load signer auth");
+
+    let mut tx = db.pool().begin().await.expect("begin legacy fixtures");
+    let envelope = PgSigningKeys
+        .load_secret(&mut tx, imported.id)
+        .await
+        .expect("load real wrapped key")
+        .expect("imported envelope");
+    let legacy = NewSigningKey {
+        fingerprint: &imported.fingerprint,
+        algorithm: &imported.algorithm,
+        key_size: imported.key_size,
+        user_id: &imported.user_id,
+        public_key: &imported.public_key,
+        ssl_certificate: None,
+        expires_at: imported.expires_at,
+    };
+    let bad_id = legacy_project_id(&mut tx, "LegacyCorrupt").await;
+    let bad = PgSigningKeys
+        .create_or_replace(
+            &mut tx,
+            Some(bad_id),
+            &legacy,
+            &WrappedSecret::new(envelope.kek_id().to_owned(), vec![0]),
+        )
+        .await
+        .expect("seed a row with a malformed envelope");
+    let expired_at = OffsetDateTime::now_utc() - Duration::days(1);
+    let expired = NewSigningKey {
+        expires_at: Some(expired_at),
+        ..legacy
+    };
+    for index in 0..EXPIRED_ROWS {
+        let id = legacy_project_id(&mut tx, &format!("LegacyExpired{index}")).await;
+        PgSigningKeys
+            .create_or_replace(&mut tx, Some(id), &expired, &envelope)
+            .await
+            .expect("seed an expired legacy row");
+    }
+    let parent_id = PgProjects
+        .get_by_name(&mut tx, &PROJECT.parse().expect("valid project name"))
+        .await
+        .expect("look up parent project")
+        .expect("seeded parent project")
+        .id;
+    let parent = PgSigningKeys
+        .create_or_replace(&mut tx, Some(parent_id), &legacy, &envelope)
+        .await
+        .expect("seed ancestor key after the first page");
+    let global = PgSigningKeys
+        .create_or_replace(&mut tx, None, &legacy, &envelope)
+        .await
+        .expect("seed global fallback after the first page");
+    tx.commit().await.expect("commit legacy fixtures");
+
+    let a = Signer::from_settings(db.clone(), &config.signer).expect("load replica a");
+    let b = Signer::from_settings(db.clone(), &config.signer).expect("load replica b");
+    let replicas = RunningReplicas::start(&[&a, &b], &auth).await;
+    // No successful RPC precedes this checkpoint: service startup must do the work.
+    wait_for_certificate(db, global.id).await;
+    replicas.stop().await;
+    let parent = backfilled_key(db, parent).await;
+    let global = backfilled_key(db, global).await;
+    {
+        let mut conn = db.pool().acquire().await.expect("inspect skipped keys");
+        let missing = PgSigningKeys
+            .list_missing_certificates(&mut conn, None, u8::MAX)
+            .await
+            .expect("list skipped legacy rows");
+        assert_eq!(missing.len(), EXPIRED_ROWS + 1);
+        assert_eq!(missing[0], bad, "the malformed row is left untouched");
+        assert!(
+            missing[1..].iter().all(|row| row
+                .expires_at
+                .is_some_and(|expiry| expiry.unix_timestamp() == expired_at.unix_timestamp())),
+            "only the expired fixtures and the malformed row are skipped"
+        );
+    }
+
+    // This higher-ID row proves the restarted process has scanned past both
+    // existing PEMs before we check that neither of them was reissued.
+    let mut tx = db.pool().begin().await.expect("begin restart fixture");
+    let marker_id = legacy_project_id(&mut tx, "LegacyRestart").await;
+    let marker = PgSigningKeys
+        .create_or_replace(&mut tx, Some(marker_id), &legacy, &envelope)
+        .await
+        .expect("seed a legacy key after both PEMs were backfilled");
+    tx.commit().await.expect("commit restart fixture");
+
+    let restarted = Signer::from_settings(db.clone(), &config.signer).expect("reload signer");
+    let replicas = RunningReplicas::start(&[&restarted], &auth).await;
+    wait_for_certificate(db, marker.id).await;
+    for (project, key) in [(CHILD, parent), (UNKEYED, global)] {
+        assert_eq!(
+            stored_key(db, key.id).await,
+            key,
+            "restart must preserve the original PEM byte-for-byte for {project}"
+        );
+        let prepared = prepare(&restarted, project, None)
+            .await
+            .expect("resolve the backfilled key after restarting");
+        assert_eq!(
+            prepared.key_id, key.id,
+            "effective signing key for {project}"
+        );
+        let signature = sign_apk(&restarted, apk_request(project, key.id, &key.fingerprint))
+            .await
+            .expect("sign using backfilled key after restart");
+        ApkPublicKey::from_armored(&key.public_key, &key.fingerprint)
+            .expect("backfilled key is valid for APK signing")
+            .verify(&[3; 32], &signature)
+            .expect("verify signature against the original public key");
+    }
+    replicas.stop().await;
+}
+
+struct RunningReplicas {
+    shutdown: watch::Sender<()>,
+    tasks: JoinSet<()>,
+}
+
+impl RunningReplicas {
+    async fn start(signers: &[&Signer], auth: &SignerAuthLayer) -> Self {
+        let (shutdown, receiver) = watch::channel(());
+        let mut tasks = JoinSet::new();
+        let mut listeners = Vec::with_capacity(signers.len());
+        for _ in signers {
+            listeners.push(
+                TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind signer loopback listener"),
+            );
+        }
+        let mut endpoints = Vec::with_capacity(signers.len());
+        for (&signer, listener) in signers.iter().zip(listeners) {
+            let addr = listener.local_addr().expect("signer loopback address");
+            endpoints.push(
+                Endpoint::from_shared(format!("http://{addr}"))
+                    .expect("valid signer endpoint")
+                    .connect_timeout(StdDuration::from_secs(5))
+                    .timeout(StdDuration::from_secs(5)),
+            );
+            let signer = signer.clone();
+            let auth = auth.clone();
+            let mut receiver = receiver.clone();
+            tasks.spawn(async move {
+                signer
+                    .serve(listener, auth, async move {
+                        let _ = receiver.changed().await;
+                    })
+                    .await
+                    .expect("serve signer replica");
+            });
+        }
+        for endpoint in endpoints {
+            let channel = endpoint.connect().await.expect("connect to running signer");
+            let error = SignServiceClient::new(channel)
+                .prepare_signature(PrepareSignatureRequest {
+                    project: CHILD.into(),
+                    r#type: SignatureType::Binary.into(),
+                    created: None,
+                })
+                .await
+                .expect_err("signer rejects a probe without a bearer token");
+            assert_eq!(error.code(), Code::Unauthenticated);
+        }
+        Self { shutdown, tasks }
+    }
+
+    async fn stop(self) {
+        let Self {
+            shutdown,
+            mut tasks,
+        } = self;
+        drop(shutdown);
+        timeout(StdDuration::from_secs(10), async {
+            while let Some(result) = tasks.join_next().await {
+                result.expect("signer replica stopped cleanly");
+            }
+        })
+        .await
+        .expect("signer replicas shut down before deadline");
+    }
+}
+
+async fn legacy_project_id(tx: &mut PgTransaction<'_>, name: &str) -> i64 {
+    PgProjects
+        .create(tx, &name.parse().expect("valid legacy project name"))
+        .await
+        .expect("create legacy project")
+        .id
+}
+
+async fn stored_key(db: &Db, key_id: i64) -> PublicSigningKey {
+    let mut conn = db.pool().acquire().await.expect("inspect stored key");
+    PgSigningKeys
+        .public_key(&mut conn, key_id)
+        .await
+        .expect("read stored key")
+        .expect("key exists")
+}
+
+async fn wait_for_certificate(db: &Db, key_id: i64) {
+    timeout(StdDuration::from_secs(10), async {
+        let mut interval = tokio::time::interval(StdDuration::from_millis(25));
+        loop {
+            interval.tick().await;
+            if stored_key(db, key_id).await.ssl_certificate.is_some() {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("startup scan did not backfill key {key_id} before deadline"));
+}
+
+async fn backfilled_key(db: &Db, before: PublicSigningKey) -> PublicSigningKey {
+    let mut after = stored_key(db, before.id).await;
+    assert_project_certificate(&after, Duration::days(800));
+    let pem = after.ssl_certificate.take();
+    assert_eq!(after, before, "backfill changes only the PEM");
+    after.ssl_certificate = pem;
+    after
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "constructs an OpenPGP import fixture"
+)]
+fn import_fixture(user_id: &str, created: u32, rng: &mut StdRng) -> SignedSecretKey {
+    SecretKeyParamsBuilder::default()
+        .version(KeyVersion::V4)
+        .key_type(KeyType::Rsa(2048))
+        .primary_user_id(user_id.to_owned())
+        .can_sign(true)
+        .can_certify(true)
+        .created_at(Timestamp::from_secs(created))
+        .build()
+        .expect("configure fixture secret")
+        .generate(rng)
+        .expect("generate fixture secret")
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "serializes an OpenPGP import fixture"
+)]
+fn write_fixture_armor(path: &Path, fixture: &SignedSecretKey) {
+    let armor = Zeroizing::new(
+        fixture
+            .to_armored_string(Default::default())
+            .expect("armor fixture secret"),
+    );
+    write_private(path, armor.as_bytes());
+}
+
+fn assert_renewed_certificate(key: &PublicSigningKey, since: OffsetDateTime, lifetime: Duration) {
+    let now = OffsetDateTime::now_utc();
+    let expected = (since + lifetime).unix_timestamp()..=(now + lifetime).unix_timestamp();
+    let expiry = key.expires_at.expect("renewal stores an expiration");
+    assert!(
+        expected.contains(&expiry.unix_timestamp()),
+        "renewal expiration {expiry} must be {lifetime} from issuance"
+    );
+    assert_project_certificate(key, lifetime);
 }
 
 fn assert_project_certificate(key: &PublicSigningKey, max_lifetime: Duration) {
