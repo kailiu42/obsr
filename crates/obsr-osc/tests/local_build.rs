@@ -15,6 +15,13 @@ use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::process::Command;
 use tokio::time::timeout;
 
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[path = "fixtures/kvm/support.rs"]
+mod kvm_fixture;
+
 const SPEC: &[u8] = b"Name: pkg\nVersion: 1\nRelease: 1\nSummary: Local build test\nLicense: MIT\n";
 const DIST: &[u8] = b"Type: spec\nPreinstall: compat-filesystem\n";
 const BUILDINFO: &[u8] = br#"<buildinfo project="P" repository="standard" package="pkg"><arch>x86_64</arch>
@@ -127,6 +134,7 @@ async fn explicit_native_backend_never_starts_legacy_without_replay_evidence() -
             error.contains("no current qualifying replay evidence"),
             "{error}"
         );
+        assert!(error.contains("OBSR_OSC_LOCAL_RPM_COMPARISONS"), "{error}");
         assert!(!dir.path().join("argv").exists());
     }
     Ok(())
@@ -135,56 +143,9 @@ async fn explicit_native_backend_never_starts_legacy_without_replay_evidence() -
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn native_chroot_rejects_work_registered_for_a_different_credential() -> Result<()> {
-    use sha2::{Digest as _, Sha256};
-
     let server = ScriptedServer::start([]).await;
     let dir = setup(&server)?;
-    let cwd = dir.path().canonicalize()?;
-    let api = format!("{}/", server.uri());
-    let root = cwd.join("native");
-    let registry = root.join(".obsr-local-v1");
-    fs::create_dir_all(&registry)?;
-    fs::set_permissions(&registry, fs::Permissions::from_mode(0o700))?;
-    fs::write(registry.join("format"), b"OSCRG\0\x01\n")?;
-    fs::set_permissions(registry.join("format"), fs::Permissions::from_mode(0o600))?;
-    let profile = "podman:fixture";
-    let hash_fields = |fields: &[&[u8]]| {
-        let mut digest = Sha256::new();
-        for field in fields {
-            digest.update((field.len() as u64).to_le_bytes());
-            digest.update(field);
-        }
-        hex::encode(digest.finalize())
-    };
-    let config = obsr_osc_core::config::Config::load(Some(&cwd.join("oscrc")), None, &[], None)?;
-    let client_id = config.active.client_id.as_bytes();
-    let scope = hash_fields(&[
-        b"osc-build-cache-scope-v1",
-        api.as_bytes(),
-        client_id,
-        b"external",
-        b"account-a",
-    ]);
-    let domain = hash_fields(&[
-        b"osc-native-root-v1",
-        api.as_bytes(),
-        client_id,
-        b"P",
-        b"pkg",
-        b"standard",
-        b"x86_64",
-        cwd.as_os_str().as_encoded_bytes(),
-        b"pkg",
-        profile.as_bytes(),
-    ]);
-    let registration = serde_json::to_vec(&serde_json::json!({
-        "backend": "podman", "profile": profile, "api_url": api, "project": "P",
-        "package": "pkg", "repo": "standard", "arch": "x86_64", "flavor": null,
-        "checkout": cwd, "root": root, "verify_signatures": true,
-        "key": api_cache_key(&format!("{domain}:{scope}:true")),
-    }))?;
-    fs::write(root.join("_obsr_native_root_v1"), &registration)?;
-    fs::write(cwd.join(".osc/_obsr_native_root_v1"), registration)?;
+    let root = register_native_root(&dir, "podman", "podman:fixture", "x86_64")?;
     let explicit = [
         "chroot",
         "--backend",
@@ -215,6 +176,109 @@ async fn native_chroot_rejects_work_registered_for_a_different_credential() -> R
     );
     server.verify().expect("chroot must not send a request");
     Ok(())
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[tokio::test]
+async fn kvm_chroot_rejects_old_boot_materials_and_changed_profiles_before_entry() -> Result<()> {
+    use obsr_builder::kvm::BootPlan;
+
+    let server = ScriptedServer::start([]).await;
+    let dir = setup(&server)?;
+    let arch = std::env::consts::ARCH;
+    let public_key = kvm_fixture::PUBLIC_KEY_HEX.trim();
+    let mut key = [0; 32];
+    hex::decode_to_slice(public_key, &mut key)?;
+    let original_bundle = tempfile::tempdir()?;
+    kvm_fixture::install(original_bundle.path(), arch, "runner", "fallback")?;
+    let composition = BootPlan::load_directory(original_bundle.path(), key)?
+        .identity()
+        .composition_sha256;
+    let profile = format!("kvm:{}", hex::encode(composition));
+    let root = register_native_root(&dir, "kvm", &profile, arch)?;
+    let registration = root.join("_obsr_native_root_v1");
+    let original = fs::read(&registration)?;
+    let legacy = tempfile::tempdir()?;
+    kvm_fixture::install_legacy(legacy.path(), arch)?;
+    let v2 = tempfile::tempdir()?;
+    kvm_fixture::install(v2.path(), arch, "runner", "fallback-kernel")?;
+    for (bundle, expected) in [
+        (legacy.path(), "expected a v2 KVM installation"),
+        (v2.path(), "osc build --backend kvm --clean online"),
+    ] {
+        let output = command(&dir, &["chroot", "--backend", "kvm"])
+            .env("OSC_ACCESS_TOKEN", "account-a")
+            .env("OBSR_NATIVE_KVM_BUNDLE", bundle)
+            .env("OBSR_NATIVE_KVM_PUBLIC_KEY", public_key)
+            .output()
+            .await?;
+        assert!(!output.status.success());
+        let error = String::from_utf8(output.stderr)?;
+        assert!(error.contains(expected), "{error}");
+        assert_eq!(fs::read(&registration)?, original);
+    }
+    server.verify().expect("chroot must not send a request");
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn register_native_root(
+    dir: &TempDir,
+    backend: &str,
+    profile: &str,
+    arch: &str,
+) -> Result<std::path::PathBuf> {
+    use sha2::{Digest as _, Sha256};
+
+    let cwd = dir.path().canonicalize()?;
+    let config = obsr_osc_core::config::Config::load(Some(&cwd.join("oscrc")), None, &[], None)?;
+    let api = config.active.apiurl.as_str();
+    let root = cwd.join("native");
+    let registry = root.join(".obsr-local-v1");
+    fs::create_dir_all(&registry)?;
+    fs::set_permissions(&registry, fs::Permissions::from_mode(0o700))?;
+    fs::write(registry.join("format"), b"OSCRG\0\x01\n")?;
+    fs::set_permissions(registry.join("format"), fs::Permissions::from_mode(0o600))?;
+    let hash_fields = |fields: &[&[u8]]| {
+        let mut digest = Sha256::new();
+        for field in fields {
+            digest.update((field.len() as u64).to_le_bytes());
+            digest.update(field);
+        }
+        hex::encode(digest.finalize())
+    };
+    let client_id = config.active.client_id.as_bytes();
+    let scope = hash_fields(&[
+        b"osc-build-cache-scope-v1",
+        api.as_bytes(),
+        client_id,
+        b"external",
+        b"account-a",
+    ]);
+    let domain = hash_fields(&[
+        b"osc-native-root-v1",
+        api.as_bytes(),
+        client_id,
+        b"P",
+        b"pkg",
+        b"standard",
+        arch.as_bytes(),
+        cwd.as_os_str().as_encoded_bytes(),
+        b"pkg",
+        profile.as_bytes(),
+    ]);
+    let registration = serde_json::to_vec(&serde_json::json!({
+        "backend": backend, "profile": profile, "api_url": api, "project": "P",
+        "package": "pkg", "repo": "standard", "arch": arch, "flavor": null,
+        "checkout": cwd, "root": root, "verify_signatures": true,
+        "key": api_cache_key(&format!("{domain}:{scope}:true")),
+    }))?;
+    fs::write(root.join("_obsr_native_root_v1"), &registration)?;
+    fs::write(cwd.join(".osc/_obsr_native_root_v1"), registration)?;
+    Ok(root)
 }
 
 // A minimal native Debian binary with an all-architecture control file,

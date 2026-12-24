@@ -39,9 +39,24 @@ reenters the last registered working root, or the one selected with `--root`,
 without downloading inputs. Native Podman requires a preloaded digest-pinned
 image, a verified `obsr-builder-runner`, and a dedicated size-capped filesystem
 with reflinks. KVM requires reflink-capable storage and independently signed
-`runner/` and `fallback/` directories under `OBSR_NATIVE_KVM_BUNDLE`.
+boot components for the native host architecture. Set
+`OBSR_NATIVE_KVM_BUNDLE` to the parent of these v2 directories:
+
+- `runner/`: `runner.newc`, `manifest.json`, `manifest.ed25519`, `notices`
+- `fallback/`: `kernel`, `initrd`, `manifest.json`, `manifest.ed25519`, `notices`
+
 Set `OBSR_NATIVE_KVM_PUBLIC_KEY` to the trusted 64-digit hexadecimal Ed25519
-public key. Local KVM boots the fixed kernel and initrd from `fallback/`.
+public key itself, not a path. Local KVM verifies both signed components and
+boots the fixed kernel and initrd from `fallback/`. It does not use a project
+`VMinstall: kernel-obs-build` package as a boot input or require a UEFI image.
+
+To migrate a v1 bundle or replace components, prepare a complete v2 directory
+with valid signed files, then point `OBSR_NATIVE_KVM_BUNDLE` at it. A different
+boot profile cannot reuse the old build root or offline snapshot. Update the
+replay evidence for the executable and new profile, run
+`osc build --backend kvm --clean REPO ARCH` online for the same target, then run
+`osc chroot`. If a component fails verification, restore valid signed files
+first; `--clean` does not bypass verification.
 
 ## Development
 
