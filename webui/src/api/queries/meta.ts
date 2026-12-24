@@ -123,6 +123,10 @@ export function useSaveDocument(
       if (pkg !== undefined) {
         await Promise.all([
           client.invalidateQueries({ queryKey: keys.package(project, pkg) }),
+          client.invalidateQueries({
+            queryKey: keys.scmsync(project, pkg),
+            exact: true,
+          }),
           invalidateAssignments(client, project, pkg),
         ]);
         return;

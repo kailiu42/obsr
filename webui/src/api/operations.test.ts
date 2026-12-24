@@ -11,6 +11,7 @@ const layer = `${project}/layer`;
 const snapshots = `${layer}/snapshots`;
 const yocto = `${project}/yocto`;
 const scm = `${project}/scmsync`;
+const packageScm = `${pkg}/scmsync`;
 const domains = "/ui-api/v1/yocto/domains";
 const credentials = "/ui-api/v1/scm/credentials";
 const origins = "/ui-api/v1/egress/origins";
@@ -65,6 +66,9 @@ it.each([
   ["getProjectScmsync", scm, "get"],
   ["putProjectScmsync", scm, "put"],
   ["syncProjectScmsync", `${scm}/sync`, "post"],
+  ["getPackageScmsync", packageScm, "get"],
+  ["putPackageScmsync", packageScm, "put"],
+  ["syncPackageScmsync", `${packageScm}/sync`, "post"],
   ["listYoctoDomains", domains, "get"],
   ["createYoctoDomain", domains, "post"],
   ["updateYoctoDomain", `${domains}/{name}`, "put"],

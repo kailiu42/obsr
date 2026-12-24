@@ -52,8 +52,10 @@ export const server = setupServer(
   ),
   http.get(`${base}/packages`, () => HttpResponse.json(packages)),
   http.get(`${base}/yocto`, () => HttpResponse.json({ role: null })),
-  http.get(`${base}/scmsync`, () =>
-    HttpResponse.json({ source: null, can_edit: false, can_sync: false }),
+  ...[`${base}/scmsync`, `${packagePath}/scmsync`].map((path) =>
+    http.get(path, () =>
+      HttpResponse.json({ source: null, can_edit: false, can_sync: false }),
+    ),
   ),
   http.get(packagePath, () => HttpResponse.json(pkg)),
   http.get(`${packagePath}/files`, () => HttpResponse.json(files)),

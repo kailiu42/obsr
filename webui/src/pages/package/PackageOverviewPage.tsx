@@ -9,6 +9,7 @@ import { RebuildButton } from "../../build/RebuildButton";
 import { DeleteResourceDialog } from "../../components/DeleteResourceDialog";
 import { buttonVariants } from "../../components/ui/button";
 import { Card, CardContent } from "../../components/ui/card";
+import { PackageScmsync } from "../../scmsync/PackageScmsync";
 import { isLayerProject } from "../project/isLayerProject";
 import { DeleteFileButton } from "./DeleteFileButton";
 import { SourceServices } from "./SourceServices";
@@ -249,6 +250,7 @@ export function PackageOverviewPage() {
           </Card>
         )}
         <div className="browse-stack">
+          <PackageScmsync project={project} pkg={pkg} view="overview" />
           <section className="core-panel browse-panel">
             <div className="browse-panel-head">
               <h2>Source Files</h2>

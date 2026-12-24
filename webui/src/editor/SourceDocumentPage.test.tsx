@@ -177,6 +177,7 @@ test.each([
     content: '<package name="hello"/>',
     invalidates: [
       keys.package("Factory", "hello"),
+      keys.scmsync("Factory", "hello"),
       keys.roles("Factory", "hello"),
     ],
   },
