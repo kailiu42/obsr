@@ -12,8 +12,10 @@ import tempfile
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 from xml.etree import ElementTree as ET
+
+import yaml
 
 
 SEED = Path(__file__).resolve().parents[3] / "staging" / "seed"
@@ -45,6 +47,9 @@ TOKEN_ENDPOINT = "/protocol/openid-connect/token"
 STAGING_ISSUER = "http://keycloak-obsr-staging.obsr-staging.svc:8080/realms/obsr-staging"
 CLIENT_SECRET = "fixture-client-secret+a&b=c"
 TOKEN_PREFIX = "fixture.oidc.access-token"
+CREDENTIALS = (CLIENT_SECRET, quote(CLIENT_SECRET, safe=""), TOKEN_PREFIX)
+PROXY_ENV = ("http_proxy", "https_proxy", "no_proxy", "all_proxy")
+PROXIED_UPSTREAM = "http://seed-upstream.invalid"
 RPM_NAMES = ("gcc", "libgcc", "libgcc-compat")
 RPM_FILENAMES = {name: f"{name}-1.2-3.x86_64.rpm" for name in RPM_NAMES}
 RPM_FILENAMES["libgcc"] = "libgcc-1.2~rc1-3.x86_64.rpm"
@@ -314,13 +319,21 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def reply(self, body):
+        prefixes = self.server.allowed_prefixes
+        assert not prefixes or self.path.startswith(prefixes), "request reached the wrong direct endpoint"
+        return self.server.state.reply(self.command, self.path, self.headers, body)
+
+    def describe_request(self):
+        return f"{self.command} {self.path}"
+
     def do_GET(self):
         state = self.server.state
-        body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
         try:
-            status, data = state.reply(self.command, self.path, self.headers, body)
+            body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            status, data = self.reply(body)
         except (AssertionError, KeyError, ValueError, ET.ParseError) as error:
-            state.errors.append(f"{self.command} {self.path}: {error}")
+            state.errors.append(f"{self.describe_request()}: {error}")
             status, data = 500, b"fixture assertion failed"
         self.send_response(status)
         if status == 302:
@@ -330,6 +343,26 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     do_PUT = do_POST = do_GET
+
+
+class ProxyHandler(Handler):
+    def describe_request(self):
+        return "proxy request"  # A rejected request target may contain credentials.
+
+    def reply(self, body):
+        assert self.command == "GET" and not body, "non-download request reached proxy"
+        assert "Authorization" not in self.headers, "authorization reached proxy"
+        assert "Proxy-Authorization" not in self.headers, "proxy authorization reached proxy"
+        assert not any(value in header for name, content in self.headers.items()
+                       for header in (name, content) for value in CREDENTIALS), "seed credentials reached proxy"
+        assert self.path.startswith(PROXIED_UPSTREAM), "unexpected proxy origin"
+        state = self.server.state
+        path = self.path.removeprefix(PROXIED_UPSTREAM)
+        assert path in state.upstream, "unexpected proxy target"
+        self.server.requests.append(self.path)
+        return state.reply(self.command, path, self.headers, body)
+
+    do_CONNECT = Handler.do_GET
 
 
 class SeedConfigContract(unittest.TestCase):
@@ -387,13 +420,18 @@ class SeedContract(unittest.TestCase):
         self.root = Path(tmp.name).resolve()
         self.state = State()
         self.state.fixtures(self.root)
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.server.state = self.state
-        threading.Thread(target=self.server.serve_forever, args=(0.01,), daemon=True).start()
-        self.addCleanup(self.server.server_close)
-        self.addCleanup(self.server.shutdown)
+        self.server = self.serve()
 
-    def seed(self, expected=None, *, issuer="fixture", expected_token_url=None):
+    def serve(self, handler=Handler, *, allowed_prefixes=()):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        server.state = self.state
+        server.allowed_prefixes = allowed_prefixes
+        threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server
+
+    def seed(self, expected=None, *, issuer="fixture", expected_token_url=None, proxy=None):
         url = f"http://127.0.0.1:{self.server.server_port}"
         root = Path("/fixture") if IMAGE else self.root
         env = {
@@ -401,12 +439,19 @@ class SeedContract(unittest.TestCase):
             "CURL_HOME": str(root),
             "TMPDIR": str(root),
             "NO_PROXY": "127.0.0.1",
-            "no_proxy": "127.0.0.1",
             "OBSR_SEED_API": url,
             "OBSR_SEED_UPSTREAM": f"{url}/cdn",
             "OBSR_SEED_SECRET_FILE": str(root / "client-secret"),
             "OBSR_SEED_DATA_DIR": str(root),
         }
+        if proxy is None:
+            env["no_proxy"] = env["NO_PROXY"]
+        else:
+            # Clean deploy sources this before starting seed; curl ignores uppercase HTTP_PROXY.
+            config_map, _ = yaml.safe_load_all((SEED.parent / "deployer-cronjob.yaml").read_text())
+            (self.root / "common.sh").write_text(config_map["data"]["common.sh"], encoding="utf-8")
+            env.update(HTTP_PROXY=proxy, OBSR_SEED_UPSTREAM=PROXIED_UPSTREAM + "/cdn",
+                       BASH_ENV=str(root / "common.sh"))
         if issuer is not None:
             env["OBSR_SEED_ISSUER"] = url if issuer == "fixture" else issuer
         if expected_token_url is not None:
@@ -444,17 +489,21 @@ curl() {
             ]
             for key, value in env.items():
                 command += ["--env", f"{key}={value}"]
+            # Unset omitted variables even if the image or Docker proxy config sets them.
+            for name in PROXY_ENV:
+                for key in (name, name.upper()):
+                    if key not in env:
+                        command += ["--env", key]
             command += [IMAGE, *args]
         else:
             command = ["bash", *args]
-        host_env = os.environ.copy()
+        host_env = {key: value for key, value in os.environ.items() if key.lower() not in PROXY_ENV}
         host_env.pop("OBSR_SEED_ISSUER", None)
         host_env.pop("BASH_ENV", None)
         run = subprocess.run(command, env=host_env | env if not IMAGE else host_env,
                              capture_output=True, text=True, timeout=25, check=False)
         output = run.stdout + run.stderr
-        for credential in (CLIENT_SECRET, TOKEN_PREFIX):
-            self.assertNotIn(credential, output)
+        self.assertFalse(any(value in output for value in CREDENTIALS), "seed logs contain credentials")
         self.assertFalse(self.state.errors, self.state.errors)
         if expected is None:
             self.assertEqual(run.returncode, 0, output)
@@ -468,6 +517,18 @@ curl() {
         for issuer, target in ((None, STAGING_ISSUER), ("", STAGING_ISSUER), (custom + "/", custom)):
             with self.subTest(issuer=issuer):
                 self.seed(issuer=issuer, expected_token_url=target + TOKEN_ENDPOINT)
+
+    def test_routes_only_upstream_downloads_through_proxy(self):
+        self.server.allowed_prefixes = ("/source/", "/build/")
+        issuer = self.serve(allowed_prefixes=(TOKEN_ENDPOINT,))
+        proxy = self.serve(ProxyHandler)
+        proxy.requests = []
+
+        self.seed(issuer=f"http://127.0.0.1:{issuer.server_port}", proxy=f"http://127.0.0.1:{proxy.server_port}")
+
+        self.assertEqual(proxy.requests, [PROXIED_UPSTREAM + path for path in self.state.upstream])
+        self.assertEqual(set(self.state.repo), set(RPM_FILENAMES.values()))
+        self.assertEqual(self.state.committed, self.state.expected_sources)
 
     def test_create_sign_stage_commit_then_rerun_without_writes(self):
         output = self.seed()

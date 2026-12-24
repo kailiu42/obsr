@@ -18,6 +18,7 @@ SEED = Path("deploy/staging/seed/seed.sh")
 LOCK = "obsr-staging-deploy-lock"
 NIGHTLY = "obsr-staging-deployer"
 JOB = "operator-chose-this-name"
+PROXY_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy")
 PVC_NAMES = [
     "data-obsr-postgresql-0", "data-obsr-valkey-0",
     "data-obsr-srcstore-main-0", "data-obsr-repostore-main-0",
@@ -41,6 +42,10 @@ if kind == "seed" or (kind == "helm" and args[0] == "upgrade"):
 log_path = Path(os.environ["DEPLOYER_TEST_LOG"])
 with log_path.open("a") as log:
     print(json.dumps(event), file=log)
+if "expected_proxy_env" in scenario:
+    actual = {key: os.environ[key] for key in scenario["proxy_keys"] if key in os.environ}
+    if actual != scenario["expected_proxy_env"]:
+        sys.exit(f"{kind} received unexpected proxy environment: {actual!r}")
 
 if kind == "registry" and len(args) == 2 and args[0] == "kailiu42":
     result = scenario["images"].get(args[1], [])
@@ -159,7 +164,8 @@ class DeployerContract(unittest.TestCase):
             command.write_text(STUB, encoding="utf-8")
             command.chmod(0o755)
         cls.env = {
-            **os.environ,
+            **{key: value for key, value in os.environ.items()
+               if key not in (*PROXY_KEYS, "ALL_PROXY", "all_proxy")},
             "PATH": f"{cls.bin}:{os.environ['PATH']}",
             "HOME": str(cls.root),
             "GIT_CONFIG_NOSYSTEM": "1",
@@ -221,7 +227,7 @@ class DeployerContract(unittest.TestCase):
         cls.candidates = [cls.head, cls.previous, cls.feature, *reversed(older_candidates[1:])]
 
     def deploy(self, *, clean=False, images=None, current=None, status=None,
-               upgrade_exit=0, seed_exit=0, seed_secret=True, **scenario):
+               upgrade_exit=0, seed_exit=0, seed_secret=True, proxy_env=None, **scenario):
         with tempfile.TemporaryDirectory(dir=self.root) as scratch:
             scratch_path = Path(scratch)
             log = scratch_path / "calls.jsonl"
@@ -233,6 +239,7 @@ class DeployerContract(unittest.TestCase):
                 cwd=scratch,
                 env={
                     **self.env,
+                    **(proxy_env or {}),
                     "TMPDIR": scratch,
                     "DEPLOY_JOB_NAME": JOB,
                     "DEPLOY_POD_UID": "test-pod-uid",
@@ -250,6 +257,7 @@ class DeployerContract(unittest.TestCase):
                         },
                         "upgrade_exit": upgrade_exit,
                         "seed_exit": seed_exit,
+                        "proxy_keys": PROXY_KEYS,
                         **scenario,
                     }),
                 },
@@ -322,6 +330,22 @@ class DeployerContract(unittest.TestCase):
         self.deploy(images={self.head: TARGETS})
         self.assert_deployed(self.head)
         self.assert_checked(self.head)
+
+    def test_both_jobs_pass_optional_proxy_settings_to_their_clients(self):
+        upper = {"HTTP_PROXY": "http://proxy.example.test:3128",
+                 "HTTPS_PROXY": "http://proxy.example.test:3128", "NO_PROXY": ".svc"}
+        normalized = upper | {key.lower(): value for key, value in upper.items()}
+        explicit = normalized | {"http_proxy": "", "https_proxy": "http://other.example.test:3128",
+                                 "no_proxy": ".svc.cluster.local"}
+        for clean in (False, True):
+            for supplied, expected in (({}, {}), (upper, normalized), (explicit, explicit)):
+                with self.subTest(clean=clean, proxy_env=supplied):
+                    self.deploy(clean=clean, images={self.head: TARGETS},
+                                proxy_env=supplied, expected_proxy_env=expected)
+                    self.assert_deployed(self.head, clean=clean)
+                    self.assert_checked(self.head)
+                    if clean:
+                        self.assertIn(["seed", self.head], self.calls)
 
     def test_head_not_published_uses_latest_ready_first_parent(self):
         self.deploy(images={self.side_commit: TARGETS, self.previous: TARGETS}, current=self.feature)
@@ -556,6 +580,19 @@ class DeployerContract(unittest.TestCase):
         self.assert_no_cleanup()
         self.assertFalse(self.kube_calls("apply"))
         self.assert_restored_and_unlocked()
+
+    def test_clean_rejects_proxy_configmap_before_any_destructive_operation(self):
+        proxy = {"kind": "ConfigMap", "metadata": {"name": "obsr-staging-proxy"}}
+        for source in ("selected", "staging", "installed"):
+            with self.subTest(source=source):
+                nested = {"kind": "List", "items": [{"kind": "List", "items": [proxy]}]}
+                self.deploy(clean=True, current=self.previous, images={self.head: TARGETS},
+                            protected_resources={source: nested})
+                self.assert_rejected("preserves the staging Secrets and site/proxy ConfigMaps"
+                                     if source == "installed" else "protected Secret or site/proxy ConfigMap")
+                self.assert_no_cleanup()
+                self.assertFalse(self.kube_calls("apply"))
+                self.assert_restored_and_unlocked()
 
     def test_failed_rebuild_phase_prevents_seed_and_restores_schedule(self):
         cases = [

@@ -21,6 +21,7 @@ KEYCLOAK = "keycloak-obsr-staging"
 SSO = f"sso.{DOMAIN}"
 DEPLOYER = "obsr-staging-deployer"
 CLEAN_DEPLOYER = "obsr-staging-clean-deploy"
+PROXY_CONFIG_MAP = "obsr-staging-proxy"
 WEB_CLIENT = "obsr-staging-webui"
 OSC_CLIENT = "obsr-osc"
 DEVICE_GRANT = "oauth2.device.authorization.grant.enabled"
@@ -806,6 +807,9 @@ def check_deployer(documents, cronjob_name, component, entrypoint, *, clean):
             not any(source.get("secretRef", {}).get("name") == SEED_SECRET
                     for source in container.get("envFrom", [])),
             f"{component}: must not inject the seed credential into the environment")
+    require(container.get("envFrom") == [{"configMapRef": {"name": PROXY_CONFIG_MAP, "optional": True}}]
+            and not {"http_proxy", "https_proxy", "no_proxy"} & {variable.lower() for variable in env},
+            f"{component}: must source proxy settings only from optional ConfigMap {PROXY_CONFIG_MAP}")
     if clean:
         seed_volume = mounted_volume(pod, container, seed_path, read_only=True)
         seed_secret = seed_volume.get("secret", {})
@@ -1170,6 +1174,15 @@ def check_negative_cases(chart, databases, keycloak, deployer, clean_deployer):
     seed_secret["optional"] = False
     pod["containers"][0]["resources"]["limits"]["cpu"] = "12"
     expect_rejection((*bundle[:-1], changed), "quota exceeded: limits.cpu")
+
+    for index, workload in ((3, DEPLOYER), (4, CLEAN_DEPLOYER)):
+        changed = deepcopy(bundle[index])
+        container, = pod_template(find_object(changed, "CronJob", workload))["spec"]["containers"]
+        for source in ([], [{"configMapRef": {"name": "wrong", "optional": True}}],
+                       [{"configMapRef": {"name": PROXY_CONFIG_MAP, "optional": False}}]):
+            container["envFrom"] = source
+            expect_rejection((*bundle[:index], changed, *bundle[index + 1:]),
+                             f"optional ConfigMap {PROXY_CONFIG_MAP}")
 
 
 def main():

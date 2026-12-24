@@ -34,7 +34,7 @@ data:
         def resources: if .kind == "List" then .items[] | resources else . end;
         [ .[] | resources ] | length > 0 and all(.[];
           .kind != "Secret" and .kind != "SealedSecret" and .kind != "ExternalSecret"
-          and (.kind != "ConfigMap" or .metadata.name != "obsr-staging-site"))
+          and (.kind != "ConfigMap" or (.metadata.name | IN("obsr-staging-site", "obsr-staging-proxy") | not)))
       ' "$@" > /dev/null 2>&1
     }
 
@@ -143,7 +143,7 @@ data:
     manifest_json -f "$staging/postgresql.yaml" -f "$staging/valkey.yaml" \
       -f "$staging/keycloak.yaml" > "$staging_json" || fail "Could not read the selected staging manifests."
     if ! reject_protected_resources "$chart_json" || ! reject_protected_resources "$staging_json"; then
-      fail "Selected manifests are invalid or would manage a protected Secret or site ConfigMap."
+      fail "Selected manifests are invalid or would manage a protected Secret or site/proxy ConfigMap."
     fi
     check_required_secrets "$chart_json" "$staging_json"
 
@@ -153,7 +153,7 @@ data:
       deployed|failed)
         helm get manifest obsr --namespace "$namespace" 2>/dev/null |
           manifest_json -f - | reject_protected_resources ||
-          fail "Could not verify that uninstall preserves the staging Secrets and site ConfigMap."
+          fail "Could not verify that uninstall preserves the staging Secrets and site/proxy ConfigMaps."
         ;;
       *) fail "The obsr Helm release is $status; see deploy/staging/README.md for recovery." ;;
     esac
@@ -224,6 +224,10 @@ spec:
               image: docker.io/dtzar/helm-kubectl:4.3.3@sha256:b59634a14004a56692a2e6d8f3946883f05eb33e9a1f57d12f54c57c9e727bbf
               command: [/bin/bash, /etc/obsr-deployer/clean-deploy.sh]
               workingDir: /work
+              envFrom:
+                - configMapRef:
+                    name: obsr-staging-proxy
+                    optional: true
               env:
                 - name: HOME
                   value: /home/deployer
