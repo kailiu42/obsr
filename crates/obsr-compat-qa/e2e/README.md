@@ -430,6 +430,55 @@ scenarios; they do not start kind or install packages.
 
 ## Offline builder evidence
 
+### Committed legacy worker baseline
+
+Use a disposable instance with one rev 2 legacy Podman worker (one slot,
+pool `qa-legacy-baseline`). Pin the OBSR source revision, architecture
+image manifest digest (not the image tag, OCI index, or configuration
+ID), patched tools, and both `build` and `build-mkbaselibs` at
+`20261221-bp161.1.1`. Record the running image and tool receipts. Enable
+`evidence.root` and `evidence.max_bytes` only for this test instance
+([repostore configuration](../../obsr-config/README.md#repository-upload-evidence)).
+Mount the evidence archive read-only in QA.
+
+Import the locked binary snapshots into build-disabled base projects,
+commit the sample sources to linked test projects, and verify the resolved
+inputs. With `OBSR_QA_OSCRC` pointing at the disposable instance's osc
+configuration, use
+`scripts/builder-worker-export.sh dispatch FORMAT PROJECT REPOSITORY`
+for Leap `patch` (`rpm`), Debian `patch` (`deb`), Arch `which` (`arch`),
+and Alpine `patch` (`apk`), one at a time. The project name must start
+with `obsr-e2e:legacy:`. Start with a clean root and begin measurement
+before dispatch. A direct `builder-replay.sh` run is not a worker submission.
+
+For each committed attempt, prepare the v1 input snapshot, `provenance.json`,
+`observation.json`, and raw run evidence described below. Include
+`resource-ledger.json` with `job_id`, `attempt`, and the `resources` object
+matching `observation.json`. Preserve raw monotonic phase readings,
+cgroup peak memory, root disk, staging and host usage, and actual jobs.
+Do not estimate these from XML, substitute limits, or fill gaps with zeros.
+
+Set `PGSERVICE` to a read-only database connection for the disposable
+instance and `OBSR_QA_BINARY` to the built `obsr-compat-qa`. Use the
+unmodified primary package filename for `PACKAGE`, and an installation
+image's local image ID for `IMAGE_ID`:
+
+```sh
+bash crates/obsr-compat-qa/scripts/builder-worker-export.sh \
+  export FORMAT JOB ATTEMPT ARCHIVE RUN OUT IMAGE_ID PACKAGE VERSION PACKAGE_ARCH
+```
+
+The wrapper reads the committed manifest and worker telemetry, verifies the
+package digest, and installs it without networking. Use `install.log` as
+the installation evidence path. `worker-export` verifies the original files
+against the confirmed manifest, saves them under `submitted/`, records the
+redacted receipt as `worker-commit.json`, and derives `buildenv.xml` from
+the original `_buildenv`. Export immediately after each attempt commits:
+archive retention may evict earlier attempts. Do not mix attempts or use
+the signed publication tree as the source of the original files.
+
+### Seal and compare
+
 Builder evidence is independent of the HTTP harness and cannot grant promotion
 by itself. Run `builder-replay.sh` only inside an approved disposable worker
 sandbox, using a pinned worker image and a verified snapshot. The script
