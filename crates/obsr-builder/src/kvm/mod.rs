@@ -2,12 +2,17 @@
 
 //! Host and guest halves of the native KVM runner boundary.
 
+mod boot;
 mod bundle;
+#[doc(hidden)]
+pub mod extract;
+mod overlay;
 mod qemu;
 mod vsock;
 
-pub use bundle::Bundle;
+pub use boot::{BootIdentity, BootPlan, BootSource};
+pub use bundle::read_boot_public_key;
+pub use extract::{ProjectPair, SelectionError, select as select_project_kernel};
 pub(crate) use qemu::launch_local;
-pub use qemu::{VmBudget, execute, execute_in_cgroup};
-pub(crate) use vsock::{Frame, boot_local_mode, guest_disk};
-pub use vsock::{GuestConnection, guest_connect};
+pub use qemu::{BootError, BootStage, VmBudget, execute, execute_in_cgroup};
+pub(crate) use vsock::{Frame, GuestConnection, boot_local_mode, guest_connect, guest_disk};

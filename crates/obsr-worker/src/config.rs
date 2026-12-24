@@ -157,19 +157,19 @@ pub(crate) struct Build {
     pub(crate) kill_grace: Duration,
     #[serde(default)]
     pub(crate) vm: Vm,
-    /// Opt in to one hardware-validated native RPM bundle. Omit to use legacy only.
+    /// Opt in to native RPM builds with a verified runner and fixed kernel pair.
     pub(crate) native_kvm: Option<NativeKvm>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct NativeKvm {
-    /// Absolute path to the active signed bundle in the pool's local cache.
-    pub(crate) bundle: PathBuf,
-    /// Trusted Ed25519 public key, as 64 hexadecimal digits.
-    pub(crate) public_key: String,
-    /// SHA-256 of the exact manifest verified for this CPU/firmware combination.
-    pub(crate) verified_manifest_sha256: String,
+    /// Absolute directory of the signed runner overlay and profile.
+    pub(crate) runner: PathBuf,
+    /// Absolute directory of the independently signed, fixed kernel and initrd.
+    pub(crate) fallback: PathBuf,
+    /// Absolute path to the managed Ed25519 public key (64 hexadecimal digits).
+    pub(crate) public_key_file: PathBuf,
     /// Aggregate physical allowance for source staging and the immutable object disk (MiB).
     pub(crate) input_mib: u32,
     /// Host staging limit for all returned package files (MiB).
@@ -298,6 +298,18 @@ impl WorkerConfig {
                 serde_saphyr::Error::UnsupportedTag { .. } => Cow::Borrowed("unsupported YAML tag"),
                 serde_saphyr::Error::SerdeUnknownVariant { expected, .. } => {
                     Cow::Owned(format!("expected one of: {}", expected.join(", ")))
+                }
+                serde_saphyr::Error::SerdeUnknownField {
+                    field, expected, ..
+                } if expected.contains(&"public_key_file")
+                    && matches!(
+                        field.as_str(),
+                        "bundle" | "public_key" | "verified_manifest_sha256"
+                    ) =>
+                {
+                    Cow::Borrowed(
+                        "legacy build.native_kvm configuration; use signed runner, fallback, and public_key_file paths",
+                    )
                 }
                 _ => Cow::Borrowed("check field names, value types, and required settings"),
             };
@@ -437,8 +449,11 @@ impl WorkerConfig {
         }
         if let Some(native) = &self.build.native_kvm {
             ensure!(
-                self.build.vm_type == VmType::Kvm && native.bundle.is_absolute(),
-                "build.native_kvm requires KVM and an absolute bundle directory"
+                self.build.vm_type == VmType::Kvm
+                    && native.runner.is_absolute()
+                    && native.fallback.is_absolute()
+                    && native.public_key_file.is_absolute(),
+                "build.native_kvm requires KVM and absolute runner, fallback, and public_key_file paths"
             );
             ensure!(
                 native.input_mib > 0
@@ -449,15 +464,6 @@ impl WorkerConfig {
                     && native.max_output_files > 0,
                 "invalid build.native_kvm storage, memory or file budget"
             );
-            for (field, text) in [
-                ("public_key", &native.public_key),
-                ("verified_manifest_sha256", &native.verified_manifest_sha256),
-            ] {
-                ensure!(
-                    native_digest(text).is_some(),
-                    "build.native_kvm.{field} must be 64 hexadecimal digits"
-                );
-            }
         }
 
         let gateway_path = validate_https("gateway.url", &self.gateway.url)?;
@@ -574,10 +580,11 @@ impl WorkerConfig {
     }
 }
 
-pub(crate) fn native_digest(text: &str) -> Option<[u8; 32]> {
-    let mut bytes = [0; 32];
-    hex::decode_to_slice(text, &mut bytes).ok()?;
-    Some(bytes)
+impl NativeKvm {
+    pub(crate) fn public_key(&self) -> Result<[u8; 32]> {
+        obsr_builder::kvm::read_boot_public_key(&self.public_key_file)
+            .context("read build.native_kvm.public_key_file")
+    }
 }
 
 impl Worker {
@@ -873,6 +880,49 @@ cache: {dir: /var/cache/obsr-worker}
         assert_eq!(WorkerConfig::parse(YAML)?.build.vm_type, VmType::Podman);
         let kvm = YAML.replace("vm_type: podman", "vm_type: kvm");
         assert_eq!(WorkerConfig::parse(&kvm)?.build.vm_type, VmType::Kvm);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_kvm_keys_report_the_split_configuration() {
+        for field in ["bundle", "public_key", "verified_manifest_sha256"] {
+            let yaml = YAML.replace(
+                "vm_type: podman}",
+                &format!("vm_type: kvm, native_kvm: {{{field}: RECOGNIZABLE_VALUE}}}}"),
+            );
+            let error = WorkerConfig::parse(&yaml).unwrap_err().to_string();
+            assert!(
+                error.contains("signed runner, fallback, and public_key_file"),
+                "{error}"
+            );
+            assert!(!error.contains("RECOGNIZABLE_VALUE"));
+        }
+    }
+
+    #[test]
+    fn native_key_requires_a_bounded_regular_non_link_file() -> Result<()> {
+        use obsr_builder::kvm::read_boot_public_key as read_native_key;
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("boot.pub");
+        let text = "ab".repeat(32);
+        for ending in ["", "\n", "\r\n"] {
+            fs::write(&path, format!("{text}{ending}"))?;
+            assert_eq!(read_native_key(&path)?, [0xab; 32]);
+        }
+        for ending in [" ", "\n\n", "\r\nextra"] {
+            fs::write(&path, format!("{text}{ending}"))?;
+            assert!(
+                read_native_key(&path).is_err(),
+                "accepted suffix {ending:?}"
+            );
+        }
+        let link = dir.path().join("alias");
+        std::os::unix::fs::symlink(&path, &link)?;
+        assert!(read_native_key(&link).is_err());
+        fs::write(&path, text)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o664))?;
+        assert!(read_native_key(&path).is_err());
         Ok(())
     }
 

@@ -20,7 +20,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use obsr_builder::{
-    kvm::Bundle,
+    kvm::BootPlan,
     local::{
         self, ContainerConnection, ContainerLaunch, ContainerLauncher, LocalBudget, LocalProfile,
         PtyInput, PtyIo, ReapError,
@@ -59,7 +59,9 @@ impl Runtime {
             BackendChoice::Kvm => {
                 let path = required_path("OBSR_NATIVE_KVM_BUNDLE")?;
                 let key = required_digest("OBSR_NATIVE_KVM_PUBLIC_KEY")?;
-                let bundle = Bundle::load(&path, key)?;
+                let bundle = BootPlan::load_directory(&path, key).context(
+                    "OBSR_NATIVE_KVM_BUNDLE must contain signed runner/ and fallback/ directories",
+                )?;
                 ensure!(
                     bundle.profile().architecture == arch,
                     "signed KVM profile does not match architecture {arch}"
@@ -200,7 +202,7 @@ impl Runtime {
 
 #[derive(Debug)]
 pub(super) struct Kvm {
-    bundle: Bundle,
+    bundle: BootPlan,
     id: String,
 }
 

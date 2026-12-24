@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 use std::{
+    cell::Cell,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     os::{
@@ -19,15 +20,16 @@ use std::{
 use anyhow::{Context as _, Result, bail, ensure};
 use obsr_proto::builder::v1::{Envelope, Outcome, StopReason, envelope::Body};
 use rustix::fs::{
-    FallocateFlags, MemfdFlags, OFlags, SealFlags, fallocate, fcntl_add_seals, fcntl_getfl,
-    memfd_create,
+    Access, FallocateFlags, MemfdFlags, OFlags, SealFlags, access, fallocate, fcntl_add_seals,
+    fcntl_getfl, memfd_create,
 };
 use serde_json::json;
 use tempfile::TempDir;
 
 use super::{
-    Bundle,
-    bundle::{BLOCK_DEVICE, CPU, VSOCK_DEVICE},
+    BootPlan, BootSource,
+    bundle::{BLOCK_DEVICE, CPU, Machine, VSOCK_DEVICE},
+    extract::matches_project_object,
     vsock::{self, Boot, Lanes, Listeners, SECRET_LEN, Secret},
 };
 use crate::{
@@ -38,7 +40,12 @@ use crate::{
 
 const MIB: u64 = 1024 * 1024;
 const SECTOR: u64 = 512;
-const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+const PROBE_BUDGET: VmBudget = VmBudget {
+    memory_bytes: 512 * MIB,
+    root_bytes: 8 * MIB,
+    jobs: 1,
+};
 const REAP_TIMEOUT: Duration = Duration::from_secs(5);
 const CANCEL_GRACE: Duration = Duration::from_millis(250);
 const PROCESS_POLL: Duration = Duration::from_millis(10);
@@ -55,6 +62,43 @@ fi
 shift 2
 exec "$@"
 "#;
+
+/// The host-observed stage of a native KVM attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootStage {
+    /// Validate the run and its boot inputs.
+    Select,
+    /// Prepare host resources and spawn supervised QEMU.
+    Launch,
+    /// Establish the three independently authenticated lanes.
+    Authenticate,
+    /// Verify the runner's protocol capabilities before sending Start.
+    Ready,
+    /// Send Start and wait for verified acceptance.
+    Start,
+    /// Process the accepted session and verify its report.
+    Report,
+}
+
+/// Stage context for a native KVM failure; it does not by itself assign host blame.
+#[derive(Debug, thiserror::Error)]
+#[error("native KVM {stage:?}")]
+pub struct BootError {
+    /// The stage at which the failure was detected.
+    pub stage: BootStage,
+}
+
+impl BootError {
+    pub(super) fn at<T>(result: Result<T>, stage: BootStage) -> Result<T> {
+        result.map_err(|error| {
+            if error.is::<Self>() {
+                error
+            } else {
+                error.context(Self { stage })
+            }
+        })
+    }
+}
 
 /// Physical virtual machine allocation backed by the host's admitted resource budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,13 +143,13 @@ impl VmBudget {
 /// Rejects invalid inputs, insufficient or unenforceable resources, unverified
 /// protocol results, and failed cleanup (reported as [`ReapError`]).
 pub fn execute(
-    bundle: &Bundle,
+    plan: &BootPlan,
     budget: VmBudget,
     run_dir: &Path,
     request: RunRequest<'_>,
     events: impl FnMut(&Body),
 ) -> Result<RunResult> {
-    execute_in_cgroup(bundle, budget, run_dir, None, request, events)
+    execute_in_cgroup(plan, budget, run_dir, None, request, events)
 }
 
 /// Execute one authenticated native KVM build inside an optional job cgroup.
@@ -115,37 +159,61 @@ pub fn execute(
 /// `run_dir` is a trusted slot directory inaccessible to recipes.
 ///
 /// # Errors
-/// Rejects mismatched bundle identities, invalid resources or input, failed
+/// Rejects mismatched profile identities, invalid resources or input, failed
 /// authentication, unverified protocol results, and failed cleanup.
 pub fn execute_in_cgroup(
-    bundle: &Bundle,
+    plan: &BootPlan,
     budget: VmBudget,
     run_dir: &Path,
     group: Option<&Path>,
     request: RunRequest<'_>,
     events: impl FnMut(&Body),
 ) -> Result<RunResult> {
-    ensure!(
-        request.profile == bundle.profile(),
-        "run profile does not match its signed bundle"
-    );
-    ensure!(
-        vsock::valid_run_id(request.run_id),
-        "invalid KVM boot run ID"
-    );
-    if let Some(group) = group {
-        ensure!(group.is_absolute(), "job cgroup path must be absolute");
-    }
     let cancellation = request.cancellation;
-    driver::execute(
-        request,
-        |objects, spec| launch(bundle, budget, run_dir, group, cancellation, objects, spec),
-        events,
-    )
+    let stage = Cell::new(BootStage::Select);
+    let result = (|| {
+        if let Some(reason) = cancellation.reason() {
+            return Ok(driver::stopped(reason));
+        }
+        ensure!(
+            request.profile == plan.profile(),
+            "run profile does not match its signed runner"
+        );
+        ensure!(
+            vsock::valid_run_id(request.run_id),
+            "invalid KVM boot run ID"
+        );
+        if let Some(group) = group {
+            ensure!(group.is_absolute(), "job cgroup path must be absolute");
+        }
+        driver::execute(
+            request,
+            |objects, spec| {
+                if let BootSource::Project { rpm_sha256, .. } = plan.source() {
+                    ensure!(
+                        matches_project_object(spec, rpm_sha256),
+                        "selected kernel does not match the validated VMinstall object"
+                    );
+                }
+                stage.set(BootStage::Launch);
+                let mut vm = launch(plan, budget, run_dir, group, cancellation, objects, spec)?;
+                stage.set(BootStage::Ready);
+                vm.stage = Some(&stage);
+                Ok(vm)
+            },
+            events,
+        )
+    })();
+    if let Some(reason) = cancellation.reason()
+        && result.as_ref().is_err_and(|error| !error.is::<ReapError>())
+    {
+        return Ok(driver::stopped(reason));
+    }
+    BootError::at(result, stage.get())
 }
 
 fn launch<'a>(
-    bundle: &Bundle,
+    plan: &BootPlan,
     budget: VmBudget,
     run_dir: &Path,
     group: Option<&Path>,
@@ -157,7 +225,7 @@ fn launch<'a>(
         verify_cpu_quota(group, spec.budget().cpu_limit_millis)?;
     }
     let budget = budget.enforce(spec.budget(), group.is_some())?;
-    validate_objects(objects)?;
+    BootError::at(validate_objects(objects), BootStage::Select)?;
     let limits = spec
         .spec()
         .limits
@@ -167,19 +235,11 @@ fn launch<'a>(
         Duration::from_millis(limits.wall_timeout_ms),
         Duration::from_millis(limits.handshake_timeout_ms),
     )?;
-    let directory = tempfile::Builder::new()
-        .prefix("native-kvm-")
-        .tempdir_in(run_dir)?;
-    let scratch = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(directory.path().join("scratch.raw"))?;
+    let (directory, scratch) = scratch_disk(Some(run_dir))?;
     fallocate(&scratch, FallocateFlags::empty(), 0, budget.root_bytes)
         .context("reserve the entire writable KVM disk")?;
     launch_vm(
-        bundle,
+        plan,
         budget,
         cancellation,
         Launch {
@@ -203,7 +263,7 @@ fn launch<'a>(
     reason = "explicit local boot inputs and deadlines"
 )]
 pub(crate) fn launch_local<'a>(
-    bundle: &Bundle,
+    plan: &BootPlan,
     budget: VmBudget,
     run_dir: &Path,
     cancellation: &'a Cancellation,
@@ -214,23 +274,31 @@ pub(crate) fn launch_local<'a>(
     timeout: Duration,
     handshake: Duration,
 ) -> Result<LocalVm<'a>> {
-    ensure!(vsock::valid_run_id(run_id), "invalid local KVM boot run ID");
-    ensure!(
-        budget.root_bytes == start.stamp.root_bytes,
-        "local KVM root stamp does not match the assigned capacity"
-    );
-    validate_local_root(root, budget.root_bytes)?;
-    let budget = budget.enforce(start.budget, false)?;
-    if let Some(objects) = objects {
-        validate_objects(objects)?;
-    } else {
+    let validated = (|| {
         ensure!(
-            start.mode == LocalMode::Enter,
-            "local KVM install/build requires an object disk"
+            matches!(plan.source(), BootSource::Fixed),
+            "local KVM requires the signed fixed boot pair"
         );
-    }
+        ensure!(vsock::valid_run_id(run_id), "invalid local KVM boot run ID");
+        ensure!(
+            budget.root_bytes == start.stamp.root_bytes,
+            "local KVM root stamp does not match the assigned capacity"
+        );
+        validate_local_root(root, budget.root_bytes)?;
+        let budget = budget.enforce(start.budget, false)?;
+        if let Some(objects) = objects {
+            validate_objects(objects)?;
+        } else {
+            ensure!(
+                start.mode == LocalMode::Enter,
+                "local KVM install/build requires an object disk"
+            );
+        }
+        Ok((budget, Deadlines::new(timeout, handshake)?))
+    })();
+    let (budget, deadlines) = BootError::at(validated, BootStage::Select)?;
     let vm = launch_vm(
-        bundle,
+        plan,
         budget,
         cancellation,
         Launch {
@@ -241,15 +309,31 @@ pub(crate) fn launch_local<'a>(
             boot: Boot::Local {
                 start,
                 run_id,
-                architecture: &bundle.profile().architecture,
+                architecture: &plan.profile().architecture,
             },
-            deadlines: Deadlines::new(timeout, handshake)?,
+            deadlines,
         },
     )?;
     Ok(LocalVm {
         vm,
         completed: false,
     })
+}
+
+fn scratch_disk(parent: Option<&Path>) -> Result<(TempDir, File)> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("native-kvm-");
+    let directory = match parent {
+        Some(parent) => builder.tempdir_in(parent)?,
+        None => builder.tempdir()?,
+    };
+    let scratch = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(directory.path().join("scratch.raw"))?;
+    Ok((directory, scratch))
 }
 
 fn validate_objects(objects: &File) -> Result<()> {
@@ -300,12 +384,8 @@ enum RunDirectory<'a> {
 impl RunDirectory<'_> {
     fn configure(self, command: &mut Command) -> Option<TempDir> {
         match self {
-            Self::Scratch(directory) => {
-                command.arg("-no-reboot");
-                Some(directory)
-            }
+            Self::Scratch(directory) => Some(directory),
             Self::Caller(run_dir) => {
-                // Do not translate a guest reboot into a successful exit.
                 command.current_dir(run_dir);
                 None
             }
@@ -323,61 +403,79 @@ struct Launch<'a> {
 }
 
 fn launch_vm<'a>(
-    bundle: &Bundle,
+    plan: &BootPlan,
     budget: VmBudget,
     cancellation: &'a Cancellation,
     launch: Launch<'_>,
 ) -> Result<Vm<'a>> {
-    let Launch {
-        group,
-        directory,
-        objects,
-        root,
-        boot,
-        deadlines,
-    } = launch;
-    let mut secret = Secret::new([0; SECRET_LEN]);
-    vsock::random(secret.as_mut())?;
-    let auth = credential_disk(&secret)?;
-    let listener = Listeners::bind().context("listen on three private AF_VSOCK ports")?;
-    let ports = listener.ports()?;
-    let cid = guest_cid()?;
-    let run_id = boot.run_id();
-    let console = match bundle.profile().architecture.as_str() {
-        "aarch64" => "ttyAMA0",
-        _ => "ttyS0",
-    };
-    let mode = boot.mode();
-    // Wait for the host to stop a panicking local guest instead of rebooting
-    // into a signed init that would power off after its boot handshake fails.
-    let panic = if mode.is_some() { 0 } else { 1 };
-    let mut boot_args = format!(
-        "rdinit=/init panic={panic} noresume quiet loglevel=3 console={console} obsr.run={run_id} obsr.vsock={},{},{}",
-        ports[0], ports[1], ports[2]
-    );
-    if let Some(mode) = mode {
-        boot_args.push_str(" obsr.local=");
-        boot_args.push_str(mode.as_str());
-    }
-    ensure!(cancellation.reason().is_none(), "KVM boot canceled");
-    let mut command = native_command(bundle, group, cid, budget.memory_bytes, budget.jobs);
-    let directory = directory.configure(&mut command);
-    command.args([
-        "-append",
-        &boot_args,
-        "-chardev",
-        "stdio,id=boot,signal=off",
-        "-serial",
-        "chardev:boot",
-    ]);
-    disk(&mut command, "obsr-root", root, false);
-    if let Some(objects) = objects {
-        disk(&mut command, "obsr-objects", objects, true);
-    }
-    disk(&mut command, "obsr-auth", &auth, true);
-    let mut process = Process::spawn(&mut command, directory)?;
-    let lanes = listener.authenticate(cid, boot, &secret, deadlines.boot, || {
-        boot_alive(&mut process, cancellation, deadlines.boot)
+    let stage = Cell::new(BootStage::Launch);
+    let result = (|| {
+        let Launch {
+            group,
+            directory,
+            objects,
+            root,
+            boot,
+            deadlines,
+        } = launch;
+        check_boot_stop(cancellation)?;
+        check_devices()?;
+        let mut secret = Secret::new([0; SECRET_LEN]);
+        vsock::random(secret.as_mut())?;
+        let auth = credential_disk(&secret)?;
+        let listener = Listeners::bind().context("listen on three private AF_VSOCK ports")?;
+        let ports = listener.ports()?;
+        let cid = guest_cid()?;
+        let machine = plan.machine();
+        access(machine.binary, Access::EXEC_OK).context("access native QEMU executable")?;
+        let mut command =
+            native_command(machine, (plan.kernel(), plan.initrd()), group, cid, budget);
+        let directory = directory.configure(&mut command);
+        command.args([
+            "-append",
+            &boot_arguments(machine, &boot, ports),
+            "-chardev",
+            "stdio,id=boot,signal=off",
+            "-serial",
+            "chardev:boot",
+        ]);
+        disk(&mut command, "obsr-root", root, false);
+        if let Some(objects) = objects {
+            disk(&mut command, "obsr-objects", objects, true);
+        }
+        disk(&mut command, "obsr-auth", &auth, true);
+        check_boot_stop(cancellation)?;
+        if Instant::now() >= deadlines.boot {
+            return BootError::at(
+                Err(anyhow::anyhow!(
+                    "KVM boot authentication timed out before spawn"
+                )),
+                BootStage::Authenticate,
+            );
+        }
+        let process = Process::spawn(&mut command, directory)?;
+        authenticate_process(process, cancellation, &deadlines, &stage, |heartbeat| {
+            listener.authenticate(cid, boot, &secret, deadlines.boot, &stage, heartbeat)
+        })
+    })();
+    BootError::at(result, stage.get())
+}
+
+fn authenticate_process<'a>(
+    mut process: Process,
+    cancellation: &'a Cancellation,
+    deadlines: &Deadlines,
+    stage: &Cell<BootStage>,
+    authenticate: impl FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<Lanes>,
+) -> Result<Vm<'a>> {
+    stage.set(BootStage::Authenticate);
+    let lanes = authenticate(&mut || boot_alive(&mut process, cancellation)).and_then(|lanes| {
+        check_boot_stop(cancellation)?;
+        ensure!(
+            Instant::now() < deadlines.boot,
+            "KVM boot authentication timed out"
+        );
+        Ok(lanes)
     });
     match lanes {
         Ok(lanes) => Ok(Vm {
@@ -386,23 +484,31 @@ fn launch_vm<'a>(
             cancellation,
             wall: deadlines.wall,
             cancel_forwarded: false,
+            stage: None,
         }),
-        Err(boot_error) => {
-            process.stop(Duration::ZERO).map_err(ReapError::new)?;
-            Err(boot_error).context("authenticate native KVM guest")
+        Err(error) => {
+            let cleanup = process.stop(Duration::ZERO);
+            let diagnostic = process.diagnostic();
+            let error = if diagnostic.is_empty() {
+                error
+            } else {
+                error.context(format!("QEMU diagnostic: {diagnostic}"))
+            };
+            ReapError::after(BootError::at(Err(error), stage.get()), cleanup)
         }
     }
 }
 
-fn boot_alive(process: &mut Process, cancellation: &Cancellation, deadline: Instant) -> Result<()> {
-    if let Some(status) = process.status()? {
-        let diagnostic = process.diagnostic();
-        bail!("QEMU exited before authentication: {status}; {diagnostic}");
-    }
-    if Instant::now() >= deadline {
-        cancellation.stop(StopReason::Timeout);
-    }
+fn check_boot_stop(cancellation: &Cancellation) -> Result<()> {
     ensure!(cancellation.reason().is_none(), "KVM boot canceled");
+    Ok(())
+}
+
+fn boot_alive(process: &mut Process, cancellation: &Cancellation) -> Result<()> {
+    check_boot_stop(cancellation)?;
+    if let Some(status) = BootError::at(process.status(), BootStage::Launch)? {
+        bail!("QEMU exited before the boot handshake completed: {status}");
+    }
     Ok(())
 }
 
@@ -453,12 +559,13 @@ fn fd_path(file: &File) -> PathBuf {
 }
 
 fn native_command(
-    bundle: &Bundle,
+    machine: &Machine,
+    (kernel, initrd): (&File, &File),
     group: Option<&Path>,
     cid: u32,
-    memory_bytes: u64,
-    cpus: u32,
+    budget: VmBudget,
 ) -> Command {
+    let cpus = budget.jobs;
     let mut command = Command::new("/usr/bin/setpriv");
     command
         .env_clear()
@@ -474,18 +581,20 @@ fn native_command(
         ])
         .arg(std::process::id().to_string())
         .arg(group.unwrap_or_else(|| Path::new("")))
-        .arg(bundle.machine.binary)
+        .arg(machine.binary)
         .args([
             "-no-user-config",
             "-nodefaults",
-            "-display",
+            "-no-reboot",
+            "-nographic",
+            "-vga",
             "none",
             "-monitor",
             "none",
             "-nic",
             "none",
             "-machine",
-            bundle.machine.model,
+            machine.model,
             "-accel",
             "kvm",
             "-cpu",
@@ -493,19 +602,38 @@ fn native_command(
             "-sandbox",
             "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny",
         ])
-        .args(["-m", &format!("{}M", memory_bytes / MIB)])
+        .args(["-m", &format!("{}M", budget.memory_bytes / MIB)])
         .args(["-smp", &format!("cpus={cpus},maxcpus={cpus}")])
-        .arg("-bios")
-        .arg(fd_path(&bundle.firmware))
         .arg("-kernel")
-        .arg(fd_path(&bundle.kernel))
+        .arg(fd_path(kernel))
         .arg("-initrd")
-        .arg(fd_path(&bundle.initramfs))
+        .arg(fd_path(initrd))
         .args(["-device", &format!("{VSOCK_DEVICE},guest-cid={cid}")])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     command
+}
+
+fn boot_arguments(machine: &Machine, boot: &Boot<'_>, ports: [u32; 3]) -> String {
+    let mode = boot.mode();
+    // Keep a local panic from masquerading as a successful guest poweroff.
+    let panic = if mode.is_some() { 0 } else { 1 };
+    let mut arguments = format!(
+        "rdinit=/obsr/runner panic={panic} noresume quiet loglevel=3 console={} obsr.run={} obsr.vsock={},{},{}",
+        machine.console,
+        boot.run_id(),
+        ports[0],
+        ports[1],
+        ports[2]
+    );
+    if let Some(mode) = mode {
+        arguments.push_str(" obsr.local=");
+        arguments.push_str(mode.as_str());
+    } else if matches!(boot, Boot::Probe { .. }) {
+        arguments.push_str(" obsr.probe");
+    }
+    arguments
 }
 
 fn disk(command: &mut Command, name: &str, file: &File, read_only: bool) {
@@ -522,7 +650,7 @@ fn disk(command: &mut Command, name: &str, file: &File, read_only: bool) {
     ]);
 }
 
-pub(super) fn probe(bundle: &Bundle) -> Result<()> {
+fn check_devices() -> Result<()> {
     for path in ["/dev/kvm", "/dev/vhost-vsock"] {
         let device = OpenOptions::new()
             .read(true)
@@ -534,31 +662,39 @@ pub(super) fn probe(bundle: &Bundle) -> Result<()> {
             "{path} is not a character device"
         );
     }
-    let listeners = Listeners::bind().context("probe AF_VSOCK host listeners")?;
-    listeners.ports()?;
-    let mut command = native_command(bundle, None, guest_cid()?, 256 * MIB, 1);
-    command
-        .args(["-no-reboot", "-S", "-qmp", "stdio"])
-        .stdin(Stdio::piped());
-    let mut process = Process::spawn(&mut command, None)?;
-    let result = (|| {
-        let mut control = process
-            .child
-            .as_mut()
-            .and_then(|child| child.stdin.take())
-            .context("missing native QEMU probe control pipe")?;
-        control.write_all(b"{\"execute\":\"qmp_capabilities\"}\n{\"execute\":\"quit\"}\n")?;
-        let status = process
-            .until(Instant::now() + PROBE_TIMEOUT)?
-            .context("native QEMU and firmware probe timed out")?;
-        if !status.success() {
-            let diagnostic = process.diagnostic();
-            bail!("native QEMU, KVM or firmware probe failed: {status}; {diagnostic}");
-        }
-        Ok(())
+    Ok(())
+}
+
+pub(super) fn probe(plan: &BootPlan) -> Result<()> {
+    let setup = (|| {
+        let mut nonce = [0; 16];
+        vsock::random(&mut nonce)?;
+        let run_id = format!("probe-{}", hex::encode(nonce));
+        let (directory, root) = scratch_disk(None)?;
+        root.set_len(PROBE_BUDGET.root_bytes)?;
+        Ok((run_id, directory, root))
     })();
-    process.stop(Duration::ZERO).map_err(ReapError::new)?;
-    result
+    let (run_id, directory, root) = BootError::at(setup, BootStage::Launch)?;
+    let cancellation = Cancellation::default();
+    let vm = launch_vm(
+        plan,
+        PROBE_BUDGET,
+        &cancellation,
+        Launch {
+            group: None,
+            directory: RunDirectory::Scratch(directory),
+            objects: None,
+            root: &root,
+            boot: Boot::Probe {
+                run_id: &run_id,
+                architecture: &plan.profile().architecture,
+            },
+            deadlines: Deadlines::new(PROBE_TIMEOUT, PROBE_TIMEOUT)?,
+        },
+    )?;
+    // No job specification or Start is sent. The fixed pair is ready once the
+    // lanes and Capabilities have been authenticated.
+    BootError::at(ReapError::after(Ok(()), vm.reap()), BootStage::Ready)
 }
 
 struct Vm<'a> {
@@ -567,6 +703,7 @@ struct Vm<'a> {
     cancellation: &'a Cancellation,
     wall: Instant,
     cancel_forwarded: bool,
+    stage: Option<&'a Cell<BootStage>>,
 }
 
 impl Transport for Vm<'_> {
@@ -574,14 +711,28 @@ impl Transport for Vm<'_> {
         1
     }
 
+    fn accepted(&mut self) {
+        if let Some(stage) = self.stage {
+            stage.set(BootStage::Report);
+        }
+    }
+
     fn send(&mut self, envelope: Envelope, deadline: Instant) -> Result<()> {
         let cancel = matches!(envelope.body, Some(Body::Cancel(_)));
+        if let Some(stage) = self.stage
+            && matches!(envelope.body, Some(Body::Start(_)))
+        {
+            stage.set(BootStage::Start);
+        }
         let deadline = if cancel {
             deadline
         } else {
             deadline.min(self.wall)
         };
-        let result = self.lanes.send(&envelope, deadline);
+        let cancellation = self.cancellation;
+        let result = self.lanes.send(&envelope, deadline, || {
+            cancel || cancellation.reason().is_none()
+        });
         self.check_wall();
         result.with_context(|| format!("send native KVM frame; {}", self.process.diagnostic()))?;
         self.cancel_forwarded |= cancel;
@@ -762,17 +913,22 @@ impl Process {
     }
 
     fn poweroff(&mut self, grace: Duration) -> Result<()> {
-        let exited = self.until(Instant::now() + grace);
+        let exited = self
+            .until(Instant::now() + grace)
+            .and_then(|status| {
+                status.context("guest did not power off after successful completion")
+            })
+            .and_then(|status| {
+                ensure!(
+                    status.success(),
+                    "QEMU failed after successful guest completion: {status}; {}",
+                    self.diagnostic()
+                );
+                Ok(())
+            });
         // Run the same cleanup on failure, but forced termination is never
         // accepted as proof of poweroff.
-        self.stop(Duration::ZERO)?;
-        let status = exited?.context("guest did not power off after successful completion")?;
-        ensure!(
-            status.success(),
-            "QEMU failed after successful guest completion: {status}; {}",
-            self.diagnostic()
-        );
-        Ok(())
+        ReapError::after(exited, self.stop(Duration::ZERO))
     }
 }
 
@@ -788,7 +944,133 @@ impl Drop for Process {
 mod tests {
     use std::os::unix::fs::FileExt as _;
 
+    use socket2::{SockAddr, Socket, Type};
+
     use super::*;
+
+    #[test]
+    fn direct_kvm_argv_uses_native_machine_and_uart_on_both_architectures() -> Result<()> {
+        let kernel = tempfile::tempfile()?;
+        let initrd = tempfile::tempfile()?;
+        for (architecture, binary, model, uart) in [
+            ("x86_64", "/usr/bin/qemu-system-x86_64", "q35", "ttyS0"),
+            (
+                "aarch64",
+                "/usr/bin/qemu-system-aarch64",
+                "virt,gic-version=host",
+                "ttyAMA0",
+            ),
+        ] {
+            let machine = Machine::for_architecture(architecture).context("native machine")?;
+            let command = native_command(&machine, (&kernel, &initrd), None, 17, PROBE_BUDGET);
+            let args: Vec<_> = command.get_args().collect();
+            let qemu = args
+                .iter()
+                .position(|value| *value == binary)
+                .context("missing native QEMU executable")?;
+            let args = &args[qemu + 1..];
+            for (flag, value) in [
+                ("-machine", model),
+                ("-accel", "kvm"),
+                ("-cpu", "host"),
+                ("-vga", "none"),
+                ("-nic", "none"),
+                ("-monitor", "none"),
+                ("-device", "vhost-vsock-pci,guest-cid=17"),
+            ] {
+                assert!(
+                    args.windows(2)
+                        .any(|pair| pair[0] == flag && pair[1] == value),
+                    "{architecture}: missing {flag} {value}"
+                );
+            }
+            for (flag, file) in [("-kernel", &kernel), ("-initrd", &initrd)] {
+                let path = fd_path(file);
+                assert!(
+                    args.windows(2)
+                        .any(|pair| pair[0] == flag && pair[1] == path.as_os_str())
+                );
+            }
+            for flag in ["-no-user-config", "-nodefaults", "-no-reboot", "-nographic"] {
+                assert!(args.iter().any(|value| *value == flag), "missing {flag}");
+            }
+            for flag in ["-bios", "-pflash", "-qmp", "-S", "tcg"] {
+                assert!(args.iter().all(|value| *value != flag), "unexpected {flag}");
+            }
+            let append = boot_arguments(
+                &machine,
+                &Boot::Probe {
+                    run_id: "probe-test",
+                    architecture,
+                },
+                [1024, 1025, 1026],
+            );
+            assert_eq!(
+                append,
+                format!(
+                    "rdinit=/obsr/runner panic=1 noresume quiet loglevel=3 console={uart} obsr.run=probe-test obsr.vsock=1024,1025,1026 obsr.probe"
+                )
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn handshake_timeout_reaps_qemu_without_latching_a_wall_timeout() -> Result<()> {
+        let sockets = tempfile::tempdir()?;
+        let listeners = Listeners::bind_each(|index| {
+            let address = SockAddr::unix(sockets.path().join(index.to_string()))?;
+            let socket = Socket::new(address.domain(), Type::STREAM, None)?;
+            socket.bind(&address)?;
+            Ok(socket)
+        })?;
+        let scratch = tempfile::tempdir()?;
+        let scratch_path = scratch.path().to_owned();
+        let mut command = Command::new("/bin/cat");
+        command.stdin(Stdio::piped());
+        let process = Process::spawn(&mut command, Some(scratch))?;
+        let cancellation = Cancellation::default();
+        let stage = Cell::new(BootStage::Launch);
+        let deadlines = Deadlines::new(Duration::from_secs(5), Duration::from_millis(10))?;
+        let boot = Boot::Probe {
+            run_id: "probe-timeout",
+            architecture: "x86_64",
+        };
+        let secret = Secret::new([0; SECRET_LEN]);
+        let result =
+            authenticate_process(process, &cancellation, &deadlines, &stage, |heartbeat| {
+                listeners.authenticate(17, boot, &secret, deadlines.boot, &stage, heartbeat)
+            });
+        let error = result
+            .err()
+            .context("silent VM unexpectedly authenticated")?;
+        assert_eq!(
+            error.downcast_ref::<BootError>().map(|error| error.stage),
+            Some(BootStage::Authenticate)
+        );
+        assert!(format!("{error:#}").contains("authentication timed out"));
+        assert!(cancellation.reason().is_none());
+        assert!(!error.is::<ReapError>());
+        assert!(!scratch_path.exists(), "scratch outlived a reaped process");
+        Ok(())
+    }
+
+    #[test]
+    fn early_exit_has_no_host_blame_and_lease_expiry_takes_priority() -> Result<()> {
+        let mut process = Process::spawn(&mut Command::new("/bin/false"), None)?;
+        let wall = Instant::now() + Duration::from_secs(2);
+        assert!(process.until(wall)?.is_some());
+        let cancellation = Cancellation::default();
+        let exit = boot_alive(&mut process, &cancellation)
+            .expect_err("a stopped guest cannot accept lanes");
+        assert!(!exit.is::<BootError>());
+        assert!(exit.to_string().contains("before the boot handshake"));
+        cancellation.stop(StopReason::LeaseExpired);
+        let stopped =
+            boot_alive(&mut process, &cancellation).expect_err("lease expiry must stop boot");
+        assert!(stopped.to_string().contains("boot canceled"));
+        Ok(())
+    }
 
     #[test]
     fn physical_allocation_covers_overhead_and_respects_project_cpu_cap() -> Result<()> {

@@ -7,7 +7,7 @@ use std::{
         fs::{FileExt, FileTypeExt, MetadataExt, PermissionsExt, symlink},
         process::CommandExt,
     },
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread,
     time::{Duration, Instant},
@@ -48,6 +48,9 @@ use crate::{
 
 const ROOT: &str = "/buildroot";
 const BUILD_CGROUP: &str = "/sys/fs/cgroup/build";
+const GUEST_RUNNER: &str = "/obsr/runner";
+const MODPROBE: &str = "/obsr/modprobe";
+const MKFS_EXT4: &str = "/obsr/mkfs.ext4";
 const TOOL_HELPER: &str = "--obsr-build-tool";
 pub(super) const PTY_HELPER: &str = "--obsr-build-pty";
 const TOOL_READY: u8 = 1;
@@ -56,7 +59,7 @@ const PRIVATE_FS: MountFlags = MountFlags::NOSUID
     .union(MountFlags::NODEV)
     .union(MountFlags::NOEXEC);
 
-/// Bootstrap a signed initramfs as PID 1 and execute one authenticated KVM build.
+/// Bootstrap a signed runner overlay as PID 1 for one authenticated KVM session.
 ///
 /// `load_profile` must read only the trusted profile bundled into that initramfs.
 /// The guest is powered off after success or failure; it cannot accept another run.
@@ -73,7 +76,17 @@ pub fn run_guest(load_profile: impl FnOnce() -> Result<TrustedProfile>) -> Resul
         eprintln!("cannot launch guest build tool: {error:#}");
         std::process::exit(125);
     }
-    let result = mount_boot_filesystems().and_then(|()| run_authenticated(&load_profile()?));
+    let result = (|| -> Result<()> {
+        mount_boot_filesystems()?;
+        let profile = load_profile()?;
+        ensure!(
+            profile.isolation == IsolationClass::Kvm
+                && profile.architecture == std::env::consts::ARCH,
+            "signed profile must match KVM and the guest architecture"
+        );
+        let disks = BootDisks::discover()?;
+        run_authenticated(&profile, disks)
+    })();
     if let Err(error) = result {
         eprintln!("guest run failed: {error:#}");
     }
@@ -96,14 +109,14 @@ impl ToolLauncher {
     pub(super) fn wrap(&self, command: &Command) -> Option<Command> {
         match self {
             Self::Direct => None,
-            Self::Guest(_) => Some(Self::wrap_as("/init", command, TOOL_HELPER)),
+            Self::Guest(_) => Some(Self::wrap_as(GUEST_RUNNER, command, TOOL_HELPER)),
         }
     }
 
     pub(super) fn wrap_pty(&self, command: &Command) -> Command {
         let helper = match self {
             Self::Direct => "/proc/self/exe",
-            Self::Guest(_) => "/init",
+            Self::Guest(_) => GUEST_RUNNER,
         };
         Self::wrap_as(helper, command, PTY_HELPER)
     }
@@ -237,68 +250,193 @@ fn mount_boot_filesystems() -> Result<()> {
 }
 
 fn load_boot_modules() -> Result<()> {
-    // These names are registrations, not /sys/module entries: built-in
-    // drivers without parameters do not necessarily have a module entry.
-    for (module, registration) in [
-        ("virtio_pci", "/sys/bus/pci/drivers/virtio-pci"),
-        ("virtio_blk", "/sys/bus/virtio/drivers/virtio_blk"),
-        (
-            "vmw_vsock_virtio_transport",
-            "/sys/bus/virtio/drivers/vmw_vsock_virtio_transport",
-        ),
-        ("ext4", "/sys/fs/ext4"),
-    ] {
-        let registered = Path::new(registration);
-        if registered.try_exists()? {
-            continue;
-        }
-        let status = Command::new("/usr/sbin/modprobe")
-            .args(["--config", "/dev/null", "--ignore-install", "--", module])
+    let mut release = None;
+    require_boot_drivers(Path::new("/"), |module| {
+        let release = match &mut release {
+            Some(release) => release,
+            slot @ None => slot.insert(kernel_release()?),
+        };
+        let status = Command::new(MODPROBE)
+            .args([
+                "--config",
+                "/dev/null",
+                "--ignore-install",
+                "--set-version",
+                release.as_str(),
+                "--",
+                module,
+            ])
             .env_clear()
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .status()
-            .with_context(|| format!("load signed guest module {module}"))?;
+            .with_context(|| format!("load guest module {module} for kernel {release}"))?;
         ensure!(
-            status.success() && registered.try_exists()?,
-            "required guest module {module} is unavailable: {status}"
+            status.success(),
+            "guest module {module} is unavailable for kernel {release}: {status}"
         );
+        Ok(())
+    })
+}
+
+fn kernel_release() -> Result<String> {
+    let release =
+        fs::read_to_string("/proc/sys/kernel/osrelease").context("read kernel release")?;
+    let release = release.trim_end_matches('\n');
+    ensure!(
+        !release.is_empty()
+            && release != "."
+            && release != ".."
+            && !release
+                .bytes()
+                .any(|byte| matches!(byte, b'/' | 0) || byte.is_ascii_whitespace()),
+        "invalid kernel release"
+    );
+    Ok(release.to_owned())
+}
+
+fn require_boot_drivers(root: &Path, mut load: impl FnMut(&str) -> Result<()>) -> Result<()> {
+    // Built-in drivers need not have /sys/module entries. These directories
+    // and /proc/filesystems describe the actual driver registrations.
+    for (module, registration) in [
+        ("virtio_pci", Some("sys/bus/pci/drivers/virtio-pci")),
+        ("virtio_blk", Some("sys/bus/virtio/drivers/virtio_blk")),
+        (
+            "vmw_vsock_virtio_transport",
+            Some("sys/bus/virtio/drivers/vmw_vsock_virtio_transport"),
+        ),
+        ("ext4", None),
+    ] {
+        let registered = || -> Result<bool> {
+            match registration {
+                Some(path) => Ok(root.join(path).try_exists()?),
+                None => Ok(fs::read_to_string(root.join("proc/filesystems"))?
+                    .lines()
+                    .any(|line| line.trim() == "ext4")),
+            }
+        };
+        if !registered()? {
+            load(module)?;
+            ensure!(
+                registered()?,
+                "required guest driver {module} did not register"
+            );
+        }
     }
     Ok(())
 }
 
-fn run_authenticated(profile: &TrustedProfile) -> Result<()> {
-    ensure!(
-        profile.isolation == IsolationClass::Kvm && profile.architecture == std::env::consts::ARCH,
-        "signed profile must match KVM and the guest architecture"
-    );
-    let mode = boot_local_mode()?;
+struct Scratch {
+    path: PathBuf,
+    bytes: u64,
+}
+
+struct BootDisks {
+    auth: File,
+    scratch: Scratch,
+    session: BootSession,
+}
+
+enum BootSession {
+    Probe,
+    Enter,
+    Build {
+        local: Option<LocalMode>,
+        objects: File,
+        object_bytes: u64,
+    },
+}
+
+impl BootDisks {
+    fn discover() -> Result<Self> {
+        let cmdline = fs::read_to_string("/proc/cmdline").context("read guest boot parameters")?;
+        let mut probe = false;
+        for token in cmdline.split_ascii_whitespace() {
+            ensure!(
+                !token.starts_with("obsr.probe="),
+                "invalid KVM probe parameter"
+            );
+            if token == "obsr.probe" {
+                ensure!(!probe, "duplicate KVM probe parameter");
+                probe = true;
+            }
+        }
+        let local = boot_local_mode()?;
+        ensure!(
+            !probe || local.is_none(),
+            "KVM probe cannot be a local session"
+        );
+
+        let (mut auth, _) = open_block(&guest_disk("obsr-auth")?, OFlags::RDONLY)?;
+        auth.rewind()?;
+        let path = guest_disk("obsr-root")?;
+        let (_, bytes) = open_block(&path, OFlags::RDWR)?;
+        let session = if probe {
+            BootSession::Probe
+        } else if local == Some(LocalMode::Enter) {
+            BootSession::Enter
+        } else {
+            let (objects, object_bytes) = open_block(&guest_disk("obsr-objects")?, OFlags::RDONLY)?;
+            BootSession::Build {
+                local,
+                objects,
+                object_bytes,
+            }
+        };
+        Ok(Self {
+            auth,
+            scratch: Scratch { path, bytes },
+            session,
+        })
+    }
+}
+
+fn run_authenticated(profile: &TrustedProfile, disks: BootDisks) -> Result<()> {
+    let BootDisks {
+        auth,
+        scratch,
+        session,
+    } = disks;
     let GuestConnection {
         mut control,
         logs,
         artifacts,
         run_id,
         minor,
-        ..
-    } = guest_connect()?;
+    } = guest_connect(auth)?;
     for socket in [&control, &logs, &artifacts] {
         ensure!(
             fcntl_getfd(socket)?.contains(FdFlags::CLOEXEC),
             "guest transport descriptor must be close-on-exec"
         );
     }
-    let scratch = guest_disk("obsr-root")?;
     set_socket_timeout(&control, Timeout::Send, Some(BOOT_IO_TIMEOUT))?;
     set_socket_timeout(&control, Timeout::Recv, Some(BOOT_IO_TIMEOUT))?;
-    let local = mode
+    let (local, objects, object_bytes) = match session {
+        BootSession::Probe => {
+            // Keep the guest alive until the host has received Capabilities.
+            // A health probe never receives a job or a local session.
+            ensure!(
+                control.read(&mut [0_u8])? == 0,
+                "unexpected KVM probe request"
+            );
+            return Ok(());
+        }
+        BootSession::Enter => {
+            let local = read_local_start(&mut control, LocalMode::Enter)?;
+            set_socket_timeout(&control, Timeout::Recv, None)?;
+            return run_local_terminal(control, &scratch, profile, local);
+        }
+        BootSession::Build {
+            local,
+            objects,
+            object_bytes,
+        } => (local, objects, object_bytes),
+    };
+    let local = local
         .map(|mode| read_local_start(&mut control, mode))
         .transpose()?;
-    if let Some(local) = local.filter(|start| start.mode == LocalMode::Enter) {
-        set_socket_timeout(&control, Timeout::Recv, None)?;
-        return run_local_terminal(control, &scratch, profile, local);
-    }
-    let (objects, object_bytes) = open_block(&guest_disk("obsr-objects")?, OFlags::RDONLY)?;
     let start = read_frame(&mut control)?;
     ensure!(
         start.run_id == run_id && start.minor == minor && start.seq == 2,
@@ -333,7 +471,7 @@ fn run_authenticated(profile: &TrustedProfile) -> Result<()> {
 
 fn run_local_terminal(
     control: File,
-    scratch: &Path,
+    scratch: &Scratch,
     profile: &TrustedProfile,
     local: LocalStart,
 ) -> Result<()> {
@@ -386,13 +524,13 @@ fn open_block(path: &Path, access: OFlags) -> Result<(File, u64)> {
 }
 
 fn prepare(
-    scratch: &Path,
+    scratch: &Scratch,
     budget: Budget,
     local: Option<LocalStart>,
     progress: &mut dyn FnMut() -> Result<()>,
 ) -> Result<ToolLauncher> {
     let procs = setup_cgroup(budget)?;
-    let (device, bytes) = open_block(scratch, OFlags::RDWR)?;
+    let bytes = scratch.bytes;
     ensure!(
         bytes >= budget.disk_bytes,
         "scratch block capacity cannot cover the usable build budget"
@@ -403,13 +541,12 @@ fn prepare(
             "guest block capacity disagrees with the local root stamp"
         );
     }
-    drop(device);
     let fresh = local.is_none_or(|start| start.mode == LocalMode::Install);
     if fresh {
-        format_ext4(scratch, progress)?;
+        format_ext4(&scratch.path, progress)?;
     }
     mount(
-        scratch,
+        scratch.path.as_path(),
         ROOT,
         "ext4",
         MountFlags::NOSUID | MountFlags::NODEV,
@@ -547,7 +684,7 @@ fn setup_cgroup(budget: Budget) -> Result<File> {
 }
 
 fn format_ext4(scratch: &Path, progress: &mut dyn FnMut() -> Result<()>) -> Result<()> {
-    let mut child = Command::new("/usr/sbin/mkfs.ext4")
+    let mut child = Command::new(MKFS_EXT4)
         .args([
             "-q",
             "-F",
@@ -728,4 +865,49 @@ fn restrict_vsock() -> Result<()> {
 )))]
 fn restrict_vsock() -> Result<()> {
     bail!("unsupported architecture for KVM guest socket isolation")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::require_boot_drivers;
+    use anyhow::{Result, bail};
+    use std::{fs, path::Path};
+
+    fn registered_drivers(root: &Path) -> Result<()> {
+        for path in [
+            "sys/bus/pci/drivers/virtio-pci",
+            "sys/bus/virtio/drivers/virtio_blk",
+            "sys/bus/virtio/drivers/vmw_vsock_virtio_transport",
+            "proc",
+        ] {
+            fs::create_dir_all(root.join(path))?;
+        }
+        fs::write(root.join("proc/filesystems"), "nodev\tsysfs\n\text4\n")?;
+        Ok(())
+    }
+
+    #[test]
+    fn registered_drivers_do_not_need_a_module_tree() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        registered_drivers(root.path())?;
+        require_boot_drivers(root.path(), |module| {
+            bail!("built-in driver unexpectedly required loading {module}")
+        })
+    }
+
+    #[test]
+    fn missing_driver_must_register_after_loading() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        registered_drivers(root.path())?;
+        let registration = root.path().join("sys/bus/virtio/drivers/virtio_blk");
+        fs::remove_dir(&registration)?;
+
+        let error = require_boot_drivers(root.path(), |_| Ok(())).unwrap_err();
+        assert!(error.to_string().contains("virtio_blk did not register"));
+        require_boot_drivers(root.path(), |module| {
+            assert_eq!(module, "virtio_blk");
+            fs::create_dir(&registration)?;
+            Ok(())
+        })
+    }
 }

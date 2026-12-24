@@ -5,7 +5,6 @@
 include!("mod.rs");
 
 use anyhow::{Context as _, Result, ensure};
-use obsr_builder::kvm::Bundle;
 use obsr_proto::RESOURCE_PROTOCOL_REVISION;
 use obsr_proto::worker::v1::{
     BinaryInput, ExecutionClass, JobOutcome, session_response::Message as ToWorker,
@@ -24,7 +23,7 @@ const REPOSITORY: &str = "standard";
 const CERT_CHECKED: &str = "obsr-native-project-certificate-verified";
 const MIB: u64 = 1024 * 1024;
 
-pub(super) async fn check_native_project_certificate(bundle: &Bundle) -> Result<()> {
+pub(super) async fn check_native_project_certificate() -> Result<()> {
     const JOB: u64 = 41;
     const LEASE: u64 = 11;
     static RECIPE: OnceLock<String> = OnceLock::new();
@@ -46,7 +45,7 @@ pub(super) async fn check_native_project_certificate(bundle: &Bundle) -> Result<
   <config>Type: spec</config>
 {dependencies}</buildinfo>"#
     );
-    let mut worker = native_worker(bundle, ReplayInputs { sources, binaries }).await?;
+    let mut worker = native_worker(ReplayInputs { sources, binaries }).await?;
     worker
         .gateway
         .project_certificate(PROJECT_CERTIFICATE.to_vec());
@@ -120,7 +119,7 @@ pub(super) async fn check_native_project_certificate(bundle: &Bundle) -> Result<
     Ok(())
 }
 
-async fn native_worker(bundle: &Bundle, replay: ReplayInputs) -> Result<Worker> {
+async fn native_worker(replay: ReplayInputs) -> Result<Worker> {
     let pki = Pki::new();
     let storage = StoreServer::start(&pki, Some(replay)).await;
     let idp = Idp::start(&pki, 600).await;
@@ -140,8 +139,11 @@ async fn native_worker(bundle: &Bundle, replay: ReplayInputs) -> Result<Worker> 
     let bundle_dir = fs::canonicalize(
         std::env::var_os("OBSR_NATIVE_KVM_BUNDLE").context("set OBSR_NATIVE_KVM_BUNDLE")?,
     )?;
-    let public_key = std::env::var("OBSR_NATIVE_KVM_PUBLIC_KEY")?;
-    let manifest = hex::encode(bundle.manifest_sha256());
+    let public_key_file = root.path().join("boot.pub");
+    fs::write(
+        &public_key_file,
+        std::env::var("OBSR_NATIVE_KVM_PUBLIC_KEY")?,
+    )?;
     // The legacy executable intentionally cannot build, so a route regression
     // cannot accidentally satisfy the native acceptance test.
     fs::write(
@@ -179,9 +181,9 @@ build:
   kill_grace: 3s
   vm: {{memory: {memory}, disk: {disk}, swap: 128, overhead: 256}}
   native_kvm:
-    bundle: {bundle_dir:?}
-    public_key: "{public_key}"
-    verified_manifest_sha256: "{manifest}"
+    runner: {runner:?}
+    fallback: {fallback:?}
+    public_key_file: {public_key_file:?}
     input_mib: 1024
     output_mib: 32
     filesystem_mib: 272
@@ -202,6 +204,8 @@ telemetry:
             secret = secret.display(),
             roots = root.path().join("roots").display(),
             cache = root.path().join("cache").display(),
+            runner = bundle_dir.join("runner"),
+            fallback = bundle_dir.join("fallback"),
             memory = MEMORY / MIB,
             disk = DISK / MIB,
         ),

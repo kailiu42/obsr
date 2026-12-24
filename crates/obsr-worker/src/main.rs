@@ -7,6 +7,7 @@
 use std::path::PathBuf;
 
 use clap::Parser;
+use obsr_builder::kvm::extract::{CHILD_ARG, child_main};
 
 #[derive(Parser)]
 #[command(about = "Run the OBSR build worker", version)]
@@ -33,8 +34,16 @@ enum Config {
     },
 }
 
+fn main() -> anyhow::Result<()> {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|arg| arg == CHILD_ARG) {
+        std::process::exit(child_main(args));
+    }
+    run()
+}
+
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn run() -> anyhow::Result<()> {
     match Cli::parse() {
         Cli::Run { config } => obsr_worker::run(&config).await,
         Cli::Pod(phase) => obsr_worker::pod::run(phase).await,

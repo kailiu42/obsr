@@ -23,7 +23,7 @@ fn profile() -> anyhow::Result<obsr_builder::core::TrustedProfile> {
         architecture: String,
     }
 
-    let config = std::fs::read("/etc/obsr/profile.json").context("read signed KVM boot profile")?;
+    let config = std::fs::read("/obsr/profile").context("read signed KVM boot profile")?;
     let profile: BootProfile =
         serde_json::from_slice(&config).context("decode KVM boot profile")?;
     ensure!(

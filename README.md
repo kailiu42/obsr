@@ -38,7 +38,10 @@ over the network; run online after policy or inputs change. `osc chroot`
 reenters the last registered working root, or the one selected with `--root`,
 without downloading inputs. Native Podman requires a preloaded digest-pinned
 image, a verified `obsr-builder-runner`, and a dedicated size-capped filesystem
-with reflinks. KVM requires a signed guest bundle and reflink-capable storage.
+with reflinks. KVM requires reflink-capable storage and independently signed
+`runner/` and `fallback/` directories under `OBSR_NATIVE_KVM_BUNDLE`.
+Set `OBSR_NATIVE_KVM_PUBLIC_KEY` to the trusted 64-digit hexadecimal Ed25519
+public key. Local KVM boots the fixed kernel and initrd from `fallback/`.
 
 ## Development
 

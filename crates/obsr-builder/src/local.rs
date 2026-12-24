@@ -30,7 +30,7 @@ use tempfile::TempDir;
 use crate::{
     core::{Budget, TrustedProfile},
     driver::{self, Cancellation, RunPlan, RunRequest},
-    kvm::{self, Bundle, VmBudget},
+    kvm::{self, BootPlan, VmBudget},
 };
 
 use inputs::Inputs;
@@ -45,12 +45,12 @@ pub struct LocalProfile {
 }
 
 impl LocalProfile {
-    /// Bind a local profile to the exact verified KVM bundle.
+    /// Bind a local profile to the exact verified KVM boot plan.
     #[must_use]
-    pub fn kvm(bundle: &Bundle) -> Self {
+    pub fn kvm(boot: &BootPlan) -> Self {
         Self {
-            trusted: bundle.profile().clone(),
-            fingerprint: bundle.manifest_sha256(),
+            trusted: boot.profile().clone(),
+            fingerprint: boot.manifest_sha256(),
         }
     }
 
@@ -97,7 +97,7 @@ impl LocalProfile {
             ),
             (v1::IsolationClass::Kvm, Backend::Kvm(bundle)) => ensure!(
                 &self.trusted == bundle.profile() && self.fingerprint == bundle.manifest_sha256(),
-                "local KVM profile does not match the signed bundle"
+                "local KVM profile does not match the verified boot plan"
             ),
             _ => bail!("local root profile and backend do not match"),
         }
@@ -222,8 +222,8 @@ fn emit(event: &Body, callback: &mut dyn FnMut(LocalEvent<'_>)) {
 
 /// Trusted local launcher selected by the caller, never by the recipe.
 pub enum Backend<'a> {
-    /// Built-in KVM launcher with the already verified guest bundle.
-    Kvm(&'a Bundle),
+    /// Built-in KVM launcher with the already verified boot plan.
+    Kvm(&'a BootPlan),
     /// Caller-supplied rootless OCI launcher.
     Container(&'a mut dyn ContainerLauncher),
 }
@@ -457,8 +457,8 @@ pub fn enter(
             )?;
             let control = vm.pty();
             let result = session::enter(control, control, tty, cancellation, deadline);
-            vm.finish(result.is_ok()).map_err(ReapError::new)?;
-            result
+            let cleanup = vm.finish(result.is_ok());
+            ReapError::after(result, cleanup)
         }
         (Target::Directory(root), Backend::Container(launcher)) => {
             let container = container::launch(
