@@ -199,6 +199,65 @@ async fn dispatch_fencing_migrates_jobs_above_the_default_attempt_limit() {
 }
 
 #[tokio::test]
+async fn followup_migration_does_not_guess_bindings_for_existing_signing_jobs() {
+    static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+    let fixture = TestDb::empty().await;
+    let pool = fixture.db().pool();
+    MIGRATOR
+        .run_to(20261223001200, pool)
+        .await
+        .expect("apply pre-pesign migrations");
+    let job: i64 = sqlx::query_scalar(
+        "WITH shards AS (
+             INSERT INTO storage_shards (kind, name, internal_url, external_url)
+             VALUES ('src', 'source', 'https://src.test', 'https://src.test'),
+                    ('repo', 'results', 'https://repo.test', 'https://repo.test')
+             RETURNING id, kind
+         ), project AS (
+             INSERT INTO projects (name, src_shard_id, repo_shard_id)
+             SELECT 'Legacy', s.id, r.id FROM shards s, shards r
+             WHERE s.kind = 'src' AND r.kind = 'repo'
+             RETURNING id, repo_shard_id
+         ), repo AS (
+             INSERT INTO repositories (project_id, name)
+             SELECT id, 'standard' FROM project RETURNING id
+         ), job AS (
+             INSERT INTO build_jobs (
+                 repository_id, arch, package_name, repo_shard_id, job_name, srcmd5, versrel,
+                 bcnt, buildinfo, epoch, sign, state, attempt, result, manifest, manifest_digest,
+                 committed_lease_id, committed_at, finished_at
+             )
+             SELECT repo.id, 'x86_64', 'kernel', project.repo_shard_id, 'legacy',
+                    repeat('0', 32), '1-1', 1, '<buildinfo/>', 1, true, 'signing',
+                    1, 'succeeded', '[]', sha256('[]'::bytea), nextval('build_job_lease_seq'), now(), now()
+             FROM repo CROSS JOIN project
+             RETURNING id, attempt, repo_shard_id
+         )
+         INSERT INTO sign_tasks (job_id, job_attempt, repo_shard_id)
+         SELECT id, attempt, repo_shard_id FROM job RETURNING job_id",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("seed a legacy signing job");
+    let report = migrate::run(fixture.db())
+        .await
+        .expect("apply pesign schema");
+    assert!(report.newly_applied.contains(&20261224000100));
+    let state: (String, String, bool, bool) = sqlx::query_as(
+        "SELECT j.state, t.state,
+                EXISTS (SELECT FROM build_pesign_bindings WHERE job_id = j.id),
+                EXISTS (SELECT FROM build_followups WHERE job_id = j.id)
+         FROM build_jobs j JOIN sign_tasks t ON t.job_id = j.id WHERE j.id = $1",
+    )
+    .bind(job)
+    .fetch_one(pool)
+    .await
+    .expect("read migrated signing job");
+    assert_eq!(state, ("signing".into(), "pending".into(), false, false));
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn binary_origins_migrate_existing_jobs_and_allow_uploads() {
     static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
     const BEFORE_UPLOAD_ORIGIN: i64 = 20261212160000;

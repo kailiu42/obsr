@@ -3,11 +3,14 @@ use std::time::Duration;
 use obsr_db::build::BuildError;
 use obsr_db::build::jobs::{
     BuildAssignment, BuildJobRepository, BuildJobState, CancelMode, CancelOutcome, CommitStatus,
-    FailureStage, JobLease, MatchCursor, PgBuildJobs,
+    FailureStage, JobLease, MatchCursor, PgBuildJobs, ResultFile,
 };
 use obsr_db::dispatch::DispatchQueue;
 use obsr_db::lease::Claim;
-use obsr_db::sign::{PgSignTaskQueue, SignCompletion, SignOutcome};
+use obsr_db::sign::{
+    FollowupFile, FollowupManifest, PESIGN_REPACKAGE_RECIPE, PesignBinding, PgPesignBindings,
+    PgSignTaskQueue, SignCompletion, SignOutcome,
+};
 use obsr_db::testing::expire_build_job_lease;
 use obsr_db::transitions::StateMachine;
 use obsr_model::types::{BuildOutcome, JobId, LeaseId};
@@ -141,6 +144,7 @@ async fn build_job_writers_record_every_transition_in_the_table() {
         exercise_result_writes(&fixture, &mut trace, source).await;
         exercise_release_writes(&fixture, &mut trace, source).await;
     }
+    exercise_followup(&fixture, &mut trace).await;
 
     for source in [Dispatched, Building] {
         for (name, cancel) in [("expired", false), ("expired-cancel", true)] {
@@ -184,6 +188,90 @@ async fn build_job_writers_record_every_transition_in_the_table() {
         "every recorded entry into cancelled must emit exactly one event"
     );
     fixture.close().await;
+}
+
+async fn exercise_followup(fixture: &Fixture, trace: &mut BuildJobTrace) {
+    let lease = assign(fixture, trace, "pesign", true, Dispatched)
+        .await
+        .item
+        .lease;
+    let db = fixture.test.db();
+    let fingerprint = "a".repeat(40);
+    let (key_id, digest): (i64, Vec<u8>) = sqlx::query_as(
+        "INSERT INTO signing_keys (project_id, fingerprint, algorithm, key_size,
+                                   user_id, public_key, ssl_certificate)
+         SELECT r.project_id, $2, 'RSA', 2048, 'fixture', 'key',
+                E'-----BEGIN CERTIFICATE-----\\nYWJj\\n-----END CERTIFICATE-----\\n'
+         FROM build_jobs j JOIN repositories r ON r.id = j.repository_id WHERE j.id = $1
+         RETURNING id, sha256('abc'::bytea)",
+    )
+    .bind(lease.job.id.get())
+    .bind(&fingerprint)
+    .fetch_one(db.pool())
+    .await
+    .expect("install project key");
+    let binding = PesignBinding {
+        key_id,
+        fingerprint,
+        cert_der_sha256: digest.try_into().expect("32-byte digest"),
+    };
+    PgPesignBindings::new(db)
+        .bind(lease, &binding)
+        .await
+        .expect("bind the project certificate");
+    let originals: Vec<_> = ["kernel.rpm", PESIGN_REPACKAGE_RECIPE, "kernel.cpio.rsasign"]
+        .map(|name| ResultFile {
+            name: name.into(),
+            size: 1,
+            sha256: "a".repeat(64).parse().expect("valid SHA-256"),
+            md5: "b".repeat(32).parse().expect("valid MD5"),
+        })
+        .into();
+    fixture
+        .commit(lease, &BuildOutcome::Succeeded, &originals)
+        .await
+        .expect("commit the source build");
+    trace
+        .expect(&[edge(Dispatched, Signing), ("sign_tasks", None, "pending")])
+        .await;
+    let queue = PgSignTaskQueue::new(db);
+    let claim = queue
+        .claim(&fixture.shard, 1, LIVE_LEASE, "signer")
+        .await
+        .expect("claim source signing task")
+        .pop()
+        .expect("pending pesign task");
+    trace
+        .expect(&[("sign_tasks", Some("pending"), "running")])
+        .await;
+    let manifest = FollowupManifest {
+        version: 1,
+        originals: originals
+            .iter()
+            .map(|file| FollowupFile {
+                name: file.name.clone(),
+                volume_ref: format!("source/{}", file.name),
+                size: file.size,
+                sha256: file.sha256.clone(),
+            })
+            .collect(),
+        signatures: vec![FollowupFile {
+            name: "kernel.cpio.rsasign.sig".into(),
+            volume_ref: "signed/kernel.cpio.rsasign.sig".into(),
+            size: 1,
+            sha256: originals[0].sha256.clone(),
+        }],
+    };
+    queue
+        .complete_for_followup(&claim, &binding, &manifest)
+        .await
+        .expect("requeue the source job without marking it finished");
+    trace
+        .expect(&[
+            ("sign_tasks", Some("running"), "succeeded"),
+            edge(Signing, Scheduled),
+        ])
+        .await;
 }
 
 async fn exercise_result_writes(
@@ -473,7 +561,8 @@ async fn assert_trigger_equivalence(fixture: &Fixture, samples: &[(BuildJobState
                 .await;
             probe.rollback().await.expect("restore probe source state");
 
-            if BuildJobState::allows(from, to) {
+            // The generic probe does not create a winning pesign handoff.
+            if BuildJobState::allows(from, to) && (from, to) != (Signing, Scheduled) {
                 let updated = result.unwrap_or_else(|error| panic!("{from:?} -> {to:?}: {error}"));
                 assert_eq!(updated.rows_affected(), 1, "{from:?} -> {to:?}");
             } else {
