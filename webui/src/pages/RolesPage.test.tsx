@@ -9,8 +9,13 @@ import {
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
-import { expect, test } from "vitest";
-import { queryClient, sessionPath, type Schema } from "../api/client";
+import { beforeEach, expect, test } from "vitest";
+import {
+  queryClient,
+  sessionOptions,
+  sessionPath,
+  type Schema,
+} from "../api/client";
 import {
   flagsOptions,
   rolesOptions,
@@ -24,11 +29,21 @@ import { problemResponse, server } from "../test/server";
 const path = "/project/roles/Factory";
 const projectPath = "/ui-api/v1/projects/Factory";
 const rolesPath = `${projectPath}/roles`;
+const packageRolesPath = `${projectPath}/packages/hello/roles`;
+const principalsPath = `${rolesPath}/principals`;
 const flagsPath = `${projectPath}/flags`;
 const roles: Schema["RoleBindings"] = {
   users: [{ login: "alice", role: "maintainer" }],
   groups: [{ title: "release-team", role: "reader" }],
 };
+
+beforeEach(() => {
+  server.use(
+    ...[rolesPath, packageRolesPath].map((scope) =>
+      http.get(`${scope}/principals`, () => HttpResponse.json({ items: [] })),
+    ),
+  );
+});
 
 function open() {
   server.use(http.get(sessionPath, () => HttpResponse.json(authenticated)));
@@ -45,9 +60,141 @@ function open() {
 
 async function addUser(user: ReturnType<typeof userEvent.setup>, name: string) {
   await user.click(await screen.findByRole("button", { name: "Edit roles" }));
-  await user.type(screen.getByRole("textbox", { name: /User login/ }), name);
+  await user.type(screen.getByRole("combobox", { name: /User login/ }), name);
   await user.click(screen.getByRole("button", { name: "Add role" }));
 }
+
+test("drops stale role suggestions while typing and when switching principal kind", async () => {
+  const requests: Record<string, string>[] = [];
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  server.use(
+    http.get(rolesPath, () =>
+      HttpResponse.json(roles, { headers: { ETag: '"v1"' } }),
+    ),
+    http.get(principalsPath, async ({ request }) => {
+      const params = Object.fromEntries(new URL(request.url).searchParams);
+      requests.push(params);
+      if (params.kind === "user" && params.q === "al") {
+        return HttpResponse.json({ items: ["alice"] });
+      }
+      if (params.kind === "user") {
+        await pending;
+        return HttpResponse.json({ items: ["alex"] });
+      }
+      return HttpResponse.json({ items: ["alex-team"] });
+    }),
+  );
+  const { user } = open();
+  await user.click(await screen.findByRole("button", { name: "Edit roles" }));
+  const login = screen.getByRole("combobox", { name: /User login/ });
+  const kind = screen.getByRole("combobox", { name: "Assign to" });
+  try {
+    await user.type(login, "  al");
+    expect(await screen.findByRole("option", { name: "alice" })).toBeVisible();
+    await user.keyboard("e");
+    expect(screen.queryByRole("option", { name: "alice" })).toBeNull();
+    await waitFor(() =>
+      expect(requests).toContainEqual({ kind: "user", q: "ale", limit: "10" }),
+    );
+    await user.selectOptions(kind, "group");
+    const title = screen.getByRole("combobox", { name: /Group title/ });
+    expect(title).toHaveValue("");
+    expect(screen.queryByRole("listbox")).toBeNull();
+    await user.type(title, "ale");
+    release();
+    expect(
+      await screen.findByRole("option", { name: "alex-team" }),
+    ).toBeVisible();
+    expect(screen.queryByRole("option", { name: "alex" })).toBeNull();
+    expect(requests).toEqual([
+      { kind: "user", q: "al", limit: "10" },
+      { kind: "user", q: "ale", limit: "10" },
+      { kind: "group", q: "ale", limit: "10" },
+    ]);
+  } finally {
+    release();
+  }
+});
+
+test.each([
+  ["empty", /no matches/i],
+  ["failed", /could not load suggestions/i],
+] as const)("allows manual entry after a %s lookup", async (state, message) => {
+  server.use(
+    http.get(rolesPath, () =>
+      HttpResponse.json(roles, { headers: { ETag: '"v1"' } }),
+    ),
+    http.get(principalsPath, () =>
+      state === "empty"
+        ? HttpResponse.json({ items: [] })
+        : problemResponse({
+            type: "about:blank",
+            title: "Service unavailable",
+            status: 503,
+            code: "service_unavailable",
+          }),
+    ),
+  );
+  const { user } = open();
+  await user.click(await screen.findByRole("button", { name: "Edit roles" }));
+  const login = screen.getByRole("combobox", { name: /User login/ });
+  await user.type(login, "  external-user  ");
+  expect(await screen.findByText(message)).toBeVisible();
+  expect(screen.queryByRole("listbox")).toBeNull();
+  await user.keyboard("{Enter}");
+  expect(
+    screen.getByRole("rowheader", { name: "external-user" }),
+  ).toBeVisible();
+  expect(login).toHaveValue("");
+  expect(login).toHaveFocus();
+});
+
+test("does not reuse role suggestions when the login changes and lookup is forbidden", async () => {
+  let forbidden = false;
+  let release = () => {};
+  const denied = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  server.use(
+    http.get(rolesPath, () =>
+      HttpResponse.json(roles, { headers: { ETag: '"v1"' } }),
+    ),
+    http.get(principalsPath, async () => {
+      if (!forbidden) return HttpResponse.json({ items: ["private-user"] });
+      await denied;
+      return problemResponse({
+        type: "about:blank",
+        title: "Forbidden",
+        status: 403,
+        code: "modify_project_no_permission",
+      });
+    }),
+  );
+  const { user } = open();
+  await user.click(await screen.findByRole("button", { name: "Edit roles" }));
+  await user.type(screen.getByRole("combobox", { name: /User login/ }), "priv");
+  expect(
+    await screen.findByRole("option", { name: "private-user" }),
+  ).toBeVisible();
+  forbidden = true;
+  await act(async () => {
+    queryClient.setQueryData(sessionOptions.queryKey, {
+      ...authenticated,
+      user: { ...authenticated.user!, login: "other-viewer" },
+    });
+  });
+  try {
+    expect(await screen.findByText("Searching for suggestions…")).toBeVisible();
+    expect(screen.queryByRole("listbox")).toBeNull();
+  } finally {
+    release();
+  }
+  expect(await screen.findByText(/could not load suggestions/i)).toBeVisible();
+  expect(screen.queryByRole("listbox")).toBeNull();
+});
 
 test("a flag write refreshes roles but cannot rebase an open role draft onto the new metadata version", async () => {
   let etag = '"v1"';
@@ -172,7 +319,7 @@ test("a pending project-role save cannot replace the package-role editor after n
     http.get(rolesPath, () =>
       HttpResponse.json(roles, { headers: { ETag: '"v1"' } }),
     ),
-    http.get(`${projectPath}/packages/hello/roles`, () =>
+    http.get(packageRolesPath, () =>
       HttpResponse.json(packageRoles, { headers: { ETag: '"pkg"' } }),
     ),
     http.put(rolesPath, async ({ request }) => {

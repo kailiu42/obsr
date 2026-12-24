@@ -1,13 +1,18 @@
-import { useSuspenseQuery } from "@tanstack/react-query";
+import { useQuery, useSuspenseQuery } from "@tanstack/react-query";
 import { useParams } from "@tanstack/react-router";
 import { useId, useRef, useState } from "react";
 import type { Schema } from "../api/client";
 import { rolesOptions, useReplaceRoles } from "../api/queries/assignments";
 import { packageOptions } from "../api/queries/packages";
+import {
+  type RolePrincipalKind,
+  rolePrincipalsOptions,
+} from "../api/queries/principals";
 import { projectOptions } from "../api/queries/projects";
+import { useSession } from "../auth";
 import { AssignmentEditor } from "../components/AssignmentEditor";
+import { Autocomplete } from "../components/ui/autocomplete";
 import { Button } from "../components/ui/button";
-import { Input } from "../components/ui/input";
 import {
   TableBody,
   TableCaption,
@@ -16,11 +21,15 @@ import {
   TableHeader,
   TableRow,
 } from "../components/ui/table";
+import { useDebouncedValue } from "../hooks/useDebouncedValue";
 
 type Bindings = Schema["RoleBindings"];
 type Role = Schema["EditableRole"];
 type UpdateBindings = (change: (body: Bindings) => Bindings) => void;
-type PrincipalKind = "User" | "Group";
+const principalKinds = { user: "User", group: "Group" } satisfies Record<
+  RolePrincipalKind,
+  string
+>;
 
 const roles = {
   maintainer: "Maintainer",
@@ -105,7 +114,15 @@ function Roles({
               bindings={bindings}
               update={update}
             />
-            {update && <AddBinding bindings={bindings} update={update} />}
+            {update && (
+              <AddBinding
+                project={project}
+                pkg={pkg}
+                maySearch={mayEdit && !save.isPending}
+                bindings={bindings}
+                update={update}
+              />
+            )}
           </>
         )}
       </AssignmentEditor>
@@ -159,7 +176,7 @@ function BindingsTable({
           {bindings.users.map(({ login, role }, index) => (
             <BindingRow
               key={`user:${role}:${login}`}
-              kind="User"
+              kind="user"
               principal={login}
               role={role}
               remove={
@@ -175,7 +192,7 @@ function BindingsTable({
           {bindings.groups.map(({ title, role }, index) => (
             <BindingRow
               key={`group:${role}:${title}`}
-              kind="Group"
+              kind="group"
               principal={title}
               role={role}
               remove={
@@ -200,14 +217,16 @@ function BindingRow({
   role,
   remove,
 }: {
-  kind: PrincipalKind;
+  kind: RolePrincipalKind;
   principal: string;
   role: Role;
   remove?: () => void;
 }) {
   return (
     <TableRow>
-      <TableCell className="tw:px-3 tw:text-muted-foreground">{kind}</TableCell>
+      <TableCell className="tw:px-3 tw:text-muted-foreground">
+        {principalKinds[kind]}
+      </TableCell>
       <TableHead
         scope="row"
         className="tw:px-3 tw:font-mono tw:whitespace-normal tw:wrap-anywhere"
@@ -222,7 +241,7 @@ function BindingRow({
             variant="destructive"
             size="sm"
             onClick={remove}
-            aria-label={`Remove ${roles[role]} from ${kind.toLowerCase()} ${principal}`}
+            aria-label={`Remove ${roles[role]} from ${kind} ${principal}`}
           >
             Remove
           </Button>
@@ -233,19 +252,48 @@ function BindingRow({
 }
 
 function AddBinding({
+  project,
+  pkg,
+  maySearch,
   bindings,
   update,
 }: {
+  project: string;
+  pkg: string | undefined;
+  maySearch: boolean;
   bindings: Bindings;
   update: UpdateBindings;
 }) {
   const id = useId();
   const nameInput = useRef<HTMLInputElement>(null);
-  const [kind, setKind] = useState<PrincipalKind>("User");
-  const [name, setName] = useState("");
+  const [kind, setKind] = useState<RolePrincipalKind>("user");
+  const [name, setName] = useState({ value: "", typed: false });
   const [role, setRole] = useState<Role>("maintainer");
   const [error, setError] = useState<string | null>(null);
-  const nameLabel = kind === "User" ? "User login" : "Group title";
+  const nameLabel = kind === "user" ? "User login" : "Group title";
+  const session = useSession();
+  const login =
+    maySearch && !session.isError ? (session.data?.user?.login ?? null) : null;
+  const prefix = login !== null && name.typed ? name.value.trim() : "";
+  const search = `${kind}:${prefix}`;
+  const debouncedSearch = useDebouncedValue(search);
+  const q = search === debouncedSearch ? prefix : "";
+  const matches = useQuery(rolePrincipalsOptions(project, pkg, kind, q, login));
+  const suggestions =
+    q !== "" && matches.isSuccess && !matches.isFetching ? matches.data : [];
+  let status: string | undefined;
+  if (q) {
+    if (matches.isFetching) status = "Searching for suggestions…";
+    else if (matches.isError)
+      status = "Could not load suggestions. You can enter the name manually.";
+    else if (matches.isSuccess && suggestions.length === 0)
+      status = "No matches. You can enter the name manually.";
+  }
+
+  function changeName(value: string, typed: boolean) {
+    setName({ value, typed });
+    setError(null);
+  }
 
   return (
     <form
@@ -253,9 +301,9 @@ function AddBinding({
       method="post"
       onSubmit={(event) => {
         event.preventDefault();
-        const principal = name.trim();
+        const principal = name.value.trim();
         const duplicate =
-          kind === "User"
+          kind === "user"
             ? bindings.users.some(
                 (user) => user.login === principal && user.role === role,
               )
@@ -272,12 +320,11 @@ function AddBinding({
           return;
         }
         update((body) =>
-          kind === "User"
+          kind === "user"
             ? { ...body, users: [...body.users, { login: principal, role }] }
             : { ...body, groups: [...body.groups, { title: principal, role }] },
         );
-        setName("");
-        setError(null);
+        changeName("", false);
         nameInput.current?.focus();
       }}
     >
@@ -298,20 +345,23 @@ function AddBinding({
               name="kind"
               value={kind}
               onChange={(event) => {
-                setKind(event.target.value as PrincipalKind);
-                setName("");
-                setError(null);
+                setKind(event.target.value as RolePrincipalKind);
+                changeName("", false);
               }}
             >
-              <option>User</option>
-              <option>Group</option>
+              {Object.entries(principalKinds).map(([value, label]) => (
+                <option key={value} value={value}>
+                  {label}
+                </option>
+              ))}
             </select>
           </div>
           <div className="tw:grid tw:w-full tw:min-w-0 tw:gap-1.5 tw:sm:w-auto">
             <label className="tw:text-sm tw:font-medium" htmlFor={`${id}-name`}>
               {nameLabel} (required)
             </label>
-            <Input
+            <Autocomplete
+              key={kind}
               id={`${id}-name`}
               name="principal"
               className="tw:bg-background tw:font-mono"
@@ -322,11 +372,11 @@ function AddBinding({
               spellCheck={false}
               aria-invalid={error ? true : undefined}
               aria-describedby={error ? `${id}-error` : undefined}
-              value={name}
-              onChange={(event) => {
-                setName(event.target.value);
-                setError(null);
-              }}
+              value={name.value}
+              onValueChange={(value) => changeName(value, true)}
+              onSelect={(value) => changeName(value, false)}
+              suggestions={suggestions}
+              status={status}
             />
           </div>
           <div className="tw:grid tw:w-full tw:gap-1.5 tw:sm:w-auto">

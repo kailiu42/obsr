@@ -29,6 +29,8 @@ it.each([
   ["getProject", project, "get"],
   ["listPackages", packages, "get"],
   ["getPackage", pkg, "get"],
+  ["getProjectRolePrincipals", `${project}/roles/principals`, "get"],
+  ["getPackageRolePrincipals", `${pkg}/roles/principals`, "get"],
   ["listFiles", `${pkg}/files`, "get"],
   ["listRevisions", `${pkg}/revisions`, "get"],
   ["getSourceServices", `${pkg}/services`, "get"],

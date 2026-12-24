@@ -1,10 +1,13 @@
-import { useQuery } from "@tanstack/react-query";
-import { useId, useRef } from "react";
+import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type { Schema } from "../../api/client";
 import { problemMessage } from "../../api/problemMessage";
 import { architecturesOptions } from "../../api/queries/create";
+import { projectOptions, projectsOptions } from "../../api/queries/projects";
+import { Autocomplete } from "../../components/ui/autocomplete";
 import { Button } from "../../components/ui/button";
 import { Input } from "../../components/ui/input";
+import { useDebouncedValue } from "../../hooks/useDebouncedValue";
 
 type PathDraft = Schema["RepositoryPathInput"] & { id: number };
 export type RepositoryDraft = Omit<Schema["RepositoryInput"], "paths"> & {
@@ -39,12 +42,40 @@ type Props = {
   onChange: (repositories: RepositoryDraft[]) => void;
 };
 
+type UpdateRepository = (
+  update: (draft: RepositoryDraft) => RepositoryDraft,
+) => void;
+
 export function RepositoriesEditor({ repositories, onChange }: Props) {
   const nextId = useRef(1);
+  const latest = useRef(repositories);
   const catalog = useQuery({
     ...architecturesOptions(),
     enabled: repositories.length > 0,
   });
+
+  useLayoutEffect(() => {
+    latest.current = repositories;
+  }, [repositories]);
+
+  function change(next: RepositoryDraft[]) {
+    latest.current = next;
+    onChange(next);
+  }
+
+  function updateRepository(
+    id: number,
+    update: (draft: RepositoryDraft) => RepositoryDraft,
+  ) {
+    // Two path lookups can resolve in one render. Compose their updates rather
+    // than writing back the same, older render's array.
+    const current = latest.current;
+    const index = current.findIndex((draft) => draft.id === id);
+    const previous = current[index];
+    if (!previous) return;
+    const next = update(previous);
+    if (next !== previous) change(current.with(index, next));
+  }
 
   return (
     <>
@@ -82,9 +113,17 @@ export function RepositoriesEditor({ repositories, onChange }: Props) {
           index={index}
           draft={repository}
           catalog={catalog.data}
-          onChange={(next) => onChange(repositories.with(index, next))}
+          duplicateName={
+            repository.id > 0 &&
+            repository.name !== "" &&
+            repositories.some(
+              ({ id, name }) =>
+                id !== repository.id && name === repository.name,
+            )
+          }
+          onChange={(update) => updateRepository(repository.id, update)}
           onRemove={() =>
-            onChange(repositories.filter(({ id }) => id !== repository.id))
+            change(latest.current.filter(({ id }) => id !== repository.id))
           }
           newPath={() => ({
             id: nextId.current++,
@@ -97,8 +136,8 @@ export function RepositoriesEditor({ repositories, onChange }: Props) {
         type="button"
         variant="outline"
         onClick={() =>
-          onChange([
-            ...repositories,
+          change([
+            ...latest.current,
             { id: nextId.current++, name: "", paths: [], archs: [] },
           ])
         }
@@ -115,6 +154,7 @@ function RepositoryFields({
   index,
   draft,
   catalog,
+  duplicateName,
   onChange,
   onRemove,
   newPath,
@@ -122,11 +162,16 @@ function RepositoryFields({
   index: number;
   draft: RepositoryDraft;
   catalog: Schema["Architecture"][] | undefined;
-  onChange: (value: RepositoryDraft) => void;
+  duplicateName: boolean;
+  onChange: UpdateRepository;
   onRemove: () => void;
   newPath: () => PathDraft;
 }) {
   const field = useId();
+  const nameInput = useRef<HTMLInputElement>(null);
+  const nameTouched = useRef(false);
+  const archsTouched = useRef(false);
+  const defaultsUsed = useRef(false);
   const { name, archs, paths } = draft;
   // The API preserves settings outside this form only for unchanged names.
   const existing = draft.id <= 0;
@@ -134,17 +179,38 @@ function RepositoryFields({
     (name) => !catalog?.some((architecture) => architecture.name === name),
   );
 
+  const nameError = duplicateName ? "Choose a different repository name." : "";
+  useLayoutEffect(() => {
+    nameInput.current?.setCustomValidity(nameError);
+  }, [nameError]);
+
   function toggleArch(archName: string, checked: boolean) {
-    onChange({
-      ...draft,
+    archsTouched.current = true;
+    onChange((current) => ({
+      ...current,
       archs: checked
-        ? [...archs, archName]
-        : archs.filter((arch) => arch !== archName),
-    });
+        ? [...current.archs, archName]
+        : current.archs.filter((arch) => arch !== archName),
+    }));
   }
 
-  function updatePath(index: number, path: PathDraft) {
-    onChange({ ...draft, paths: paths.with(index, path) });
+  function applyDefaults(path: PathDraft, target: Schema["ProjectRepository"]) {
+    if (defaultsUsed.current) return;
+    onChange((current) => {
+      if (!current.paths.includes(path)) return current;
+      defaultsUsed.current = true;
+      const name =
+        !nameTouched.current && !current.name ? target.name : current.name;
+      const archs =
+        !archsTouched.current &&
+        current.archs.length === 0 &&
+        target.archs.length
+          ? target.archs
+          : current.archs;
+      return name === current.name && archs === current.archs
+        ? current
+        : { ...current, name, archs };
+    });
   }
 
   return (
@@ -159,6 +225,7 @@ function RepositoryFields({
         </label>
         <Input
           className="tw:bg-background tw:font-mono tw:read-only:bg-muted tw:disabled:opacity-50"
+          ref={nameInput}
           id={`${field}-name`}
           name="repository_name"
           value={name}
@@ -167,8 +234,22 @@ function RepositoryFields({
           maxLength={200}
           pattern={repositoryNamePattern}
           spellCheck={false}
-          onChange={(event) => onChange({ ...draft, name: event.target.value })}
+          aria-invalid={duplicateName || undefined}
+          aria-describedby={duplicateName ? `${field}-name-error` : undefined}
+          onChange={(event) => {
+            nameTouched.current = true;
+            const name = event.target.value;
+            onChange((current) => ({ ...current, name }));
+          }}
         />
+        {duplicateName && (
+          <p
+            id={`${field}-name-error`}
+            className="tw:m-0 tw:text-sm tw:text-destructive"
+          >
+            {nameError}
+          </p>
+        )}
       </div>
       <fieldset className="tw:m-0 tw:min-w-0 tw:border-0 tw:p-0">
         <legend className="tw:mb-1.5 tw:text-sm tw:font-semibold">
@@ -220,86 +301,205 @@ function RepositoryFields({
         <legend className="tw:mb-2 tw:text-sm tw:font-semibold">
           Dependency paths
         </legend>
-        {paths.map((path, i) => {
-          const pathId = `${field}-path-${path.id}`;
-          return (
-            <fieldset
-              className="tw:m-0 tw:box-border tw:w-full tw:min-w-0 tw:space-y-3 tw:rounded-md tw:border tw:border-border tw:p-3"
-              key={path.id}
-            >
-              <legend className="tw:w-auto tw:px-2 tw:text-sm tw:font-medium">
-                Path {i + 1}
-              </legend>
-              <div className="tw:grid tw:gap-3 tw:sm:grid-cols-2">
-                <div className="tw:grid tw:min-w-0 tw:gap-1.5">
-                  <label
-                    className="tw:text-sm tw:font-medium"
-                    htmlFor={`${pathId}-project`}
-                  >
-                    Path project
-                  </label>
-                  <Input
-                    className="tw:bg-background tw:font-mono"
-                    id={`${pathId}-project`}
-                    name="path_project"
-                    value={path.project}
-                    required
-                    maxLength={200}
-                    spellCheck={false}
-                    onChange={(event) =>
-                      updatePath(i, { ...path, project: event.target.value })
-                    }
-                  />
-                </div>
-                <div className="tw:grid tw:min-w-0 tw:gap-1.5">
-                  <label
-                    className="tw:text-sm tw:font-medium"
-                    htmlFor={`${pathId}-repository`}
-                  >
-                    Path repository
-                  </label>
-                  <Input
-                    className="tw:bg-background tw:font-mono"
-                    id={`${pathId}-repository`}
-                    name="path_repository"
-                    value={path.repository}
-                    required
-                    maxLength={200}
-                    pattern={repositoryNamePattern}
-                    spellCheck={false}
-                    onChange={(event) =>
-                      updatePath(i, { ...path, repository: event.target.value })
-                    }
-                  />
-                </div>
-              </div>
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                onClick={() =>
-                  onChange({
-                    ...draft,
-                    paths: paths.filter(({ id }) => id !== path.id),
-                  })
-                }
-              >
-                Remove path
-              </Button>
-            </fieldset>
-          );
-        })}
+        {paths.map((path, i) => (
+          <PathFields
+            key={path.id}
+            index={i}
+            path={path}
+            onMatch={existing ? undefined : applyDefaults}
+            onChange={(next) =>
+              onChange((current) => {
+                const index = current.paths.findIndex(
+                  ({ id }) => id === path.id,
+                );
+                if (index < 0) return current;
+                return { ...current, paths: current.paths.with(index, next) };
+              })
+            }
+            onRemove={() =>
+              onChange((current) => ({
+                ...current,
+                paths: current.paths.filter(({ id }) => id !== path.id),
+              }))
+            }
+          />
+        ))}
         <Button
           type="button"
           variant="outline"
           size="sm"
-          onClick={() => onChange({ ...draft, paths: [...paths, newPath()] })}
+          onClick={() => {
+            const path = newPath();
+            onChange((current) => ({
+              ...current,
+              paths: [...current.paths, path],
+            }));
+          }}
         >
           Add path
         </Button>
       </fieldset>
       <Button type="button" variant="destructive" size="sm" onClick={onRemove}>
         Remove repository
+      </Button>
+    </fieldset>
+  );
+}
+
+function PathFields({
+  index,
+  path,
+  onChange,
+  onMatch,
+  onRemove,
+}: {
+  index: number;
+  path: PathDraft;
+  onChange: (path: PathDraft) => void;
+  onMatch?: (path: PathDraft, target: Schema["ProjectRepository"]) => void;
+  onRemove: () => void;
+}) {
+  const field = useId();
+  const [projectFocused, setProjectFocused] = useState(false);
+  const [confirmedProject, setConfirmedProject] = useState("");
+  const [confirmedRepository, setConfirmedRepository] = useState("");
+  const project = path.project.trim();
+  const debounced = useDebouncedValue(project);
+  const searching =
+    projectFocused && project !== "" && project !== confirmedProject;
+  const projects = useInfiniteQuery({
+    ...projectsOptions(debounced),
+    enabled: searching && project === debounced,
+  });
+  const selectedProject = project === confirmedProject ? confirmedProject : "";
+  const detail = useQuery({
+    ...projectOptions(selectedProject),
+    enabled: selectedProject !== "",
+  });
+  const repositories =
+    selectedProject && detail.isSuccess ? detail.data.repositories : undefined;
+
+  useEffect(() => {
+    if (
+      !onMatch ||
+      !confirmedRepository ||
+      confirmedRepository !== path.repository
+    )
+      return;
+    const target = repositories?.find(
+      ({ name }) => name === confirmedRepository,
+    );
+    if (target) onMatch(path, target);
+  }, [confirmedRepository, onMatch, path, repositories]);
+
+  const projectNames =
+    searching && project === debounced && projects.isSuccess
+      ? projects.data.pages[0]?.items.map(({ name }) => name)
+      : undefined;
+  const projectStatus = searching
+    ? project !== debounced || projects.isPending
+      ? "Loading projects…"
+      : projects.isError
+        ? "Could not load projects. You can enter a project name."
+        : !projectNames?.length
+          ? "No matching projects. You can enter a project name."
+          : undefined
+    : undefined;
+  const repositoryQuery = path.repository.trim().toLowerCase();
+  const repositoryNames = repositories
+    ?.filter(({ name }) => name.toLowerCase().includes(repositoryQuery))
+    .map(({ name }) => name);
+  const repositoryStatus = selectedProject
+    ? detail.isPending
+      ? "Loading repositories…"
+      : detail.isError
+        ? "Could not load repositories. You can enter a repository name."
+        : !repositoryNames?.length
+          ? "No matching repositories. You can enter a repository name."
+          : undefined
+    : undefined;
+
+  function changeProject(value: string, confirm: boolean) {
+    const nextProject = value.trim();
+    const changed = nextProject !== project;
+    if (changed) setConfirmedRepository("");
+    if (confirm || changed) setConfirmedProject(confirm ? nextProject : "");
+    if (value !== path.project)
+      onChange({
+        ...path,
+        project: value,
+        repository: changed ? "" : path.repository,
+      });
+  }
+
+  function changeRepository(value: string, confirm: boolean) {
+    setConfirmedRepository(confirm ? value : "");
+    if (value !== path.repository) onChange({ ...path, repository: value });
+  }
+
+  return (
+    <fieldset className="tw:m-0 tw:box-border tw:w-full tw:min-w-0 tw:space-y-3 tw:rounded-md tw:border tw:border-border tw:p-3">
+      <legend className="tw:w-auto tw:px-2 tw:text-sm tw:font-medium">
+        Path {index + 1}
+      </legend>
+      <div className="tw:grid tw:gap-3 tw:sm:grid-cols-2">
+        <div className="tw:grid tw:min-w-0 tw:gap-1.5">
+          <label
+            className="tw:text-sm tw:font-medium"
+            htmlFor={`${field}-project`}
+          >
+            Path project
+          </label>
+          <Autocomplete
+            className="tw:bg-background tw:font-mono"
+            id={`${field}-project`}
+            name="path_project"
+            value={path.project}
+            required
+            maxLength={200}
+            spellCheck={false}
+            autoCorrect="off"
+            autoCapitalize="none"
+            suggestions={projectNames ?? []}
+            status={projectStatus}
+            onValueChange={(value) => changeProject(value, false)}
+            onSelect={(value) => changeProject(value, true)}
+            onFocus={() => setProjectFocused(true)}
+            onBlur={() => {
+              setProjectFocused(false);
+              setConfirmedProject(project);
+            }}
+          />
+        </div>
+        <div className="tw:grid tw:min-w-0 tw:gap-1.5">
+          <label
+            className="tw:text-sm tw:font-medium"
+            htmlFor={`${field}-repository`}
+          >
+            Path repository
+          </label>
+          <Autocomplete
+            className="tw:bg-background tw:font-mono"
+            id={`${field}-repository`}
+            name="path_repository"
+            value={path.repository}
+            required
+            maxLength={200}
+            pattern={repositoryNamePattern}
+            spellCheck={false}
+            autoCorrect="off"
+            autoCapitalize="none"
+            suggestions={repositoryNames ?? []}
+            status={repositoryStatus}
+            onValueChange={(value) => changeRepository(value, false)}
+            onSelect={(value) => changeRepository(value, true)}
+            onFocus={() => setConfirmedProject(project)}
+            onBlur={() => setConfirmedRepository(path.repository)}
+          />
+        </div>
+      </div>
+      <Button type="button" variant="outline" size="sm" onClick={onRemove}>
+        Remove path
       </Button>
     </fieldset>
   );
