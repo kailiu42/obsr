@@ -10,6 +10,10 @@ data:
       "realm": "obsr-staging",
       "enabled": true,
       "sslRequired": "external",
+      "ssoSessionIdleTimeout": 604800,
+      "ssoSessionMaxLifespan": 2592000,
+      "offlineSessionIdleTimeout": 2592000,
+      "offlineSessionMaxLifespanEnabled": false,
       "attributes": {
         "CreateDefaultClientScopes": "true"
       },
@@ -126,7 +130,7 @@ data:
             "post.logout.redirect.uris": "https://obsr-stag.jcsmt.com/"
           },
           "defaultClientScopes": ["basic", "profile", "email", "obsr-token"],
-          "optionalClientScopes": []
+          "optionalClientScopes": ["offline_access"]
         },
         {
           "clientId": "obsr-osc",
@@ -195,6 +199,7 @@ data:
           "credentials": [
             { "type": "password", "value": "${OBSR_STAGING_ADMIN_PASSWORD}", "temporary": false }
           ],
+          "realmRoles": ["offline_access"],
           "groups": ["/obsr-admins"]
         },
         {

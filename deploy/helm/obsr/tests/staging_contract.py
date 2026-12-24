@@ -22,6 +22,12 @@ SSO = f"sso.{DOMAIN}"
 DEPLOYER = "obsr-staging-deployer"
 CLEAN_DEPLOYER = "obsr-staging-clean-deploy"
 WEB_CLIENT = "obsr-staging-webui"
+REALM_SESSION_TIMEOUTS = {
+    "ssoSessionIdleTimeout": 604800,
+    "ssoSessionMaxLifespan": 2592000,
+    "offlineSessionIdleTimeout": 2592000,
+}
+WEB_SESSION_LIMITS = {"idle_timeout": "7d", "max_lifetime": "30d"}
 OSC_CLIENT = "obsr-osc"
 DEVICE_GRANT = "oauth2.device.authorization.grant.enabled"
 CIBA_GRANT = "oidc.ciba.grant.enabled"
@@ -453,6 +459,12 @@ def check_component_status(documents, services, workloads):
 def check_realm(realm):
     require(realm.get("realm") == NAMESPACE and realm.get("enabled") is True,
             f"Keycloak: expected enabled {NAMESPACE} realm")
+    for field, seconds in REALM_SESSION_TIMEOUTS.items():
+        value = realm.get(field)
+        require(type(value) is int and value == seconds,
+                f"Keycloak realm: {field} must be {seconds} seconds")
+    require(realm.get("offlineSessionMaxLifespanEnabled") is False,
+            "Keycloak realm: offlineSessionMaxLifespanEnabled must be false")
     entries = realm.get("clients", [])
     clients = {client["clientId"]: client for client in entries}
     require(len(entries) == len(clients) and clients.keys() == {OSC_CLIENT, *CLIENT_SECRET_ENVS},
@@ -472,6 +484,9 @@ def check_realm(realm):
                 all(client.get("attributes", {}).get(grant, "false") == "false"
                     for grant in (DEVICE_GRANT, CIBA_GRANT)),
                 f"Keycloak realm: {client_id} enables the wrong login flows")
+
+    require(clients[WEB_CLIENT].get("optionalClientScopes") == ["offline_access"],
+            f"Keycloak realm: {WEB_CLIENT} must offer offline_access as its only optional scope")
 
     osc = clients[OSC_CLIENT]
     attributes = osc.get("attributes", {})
@@ -496,11 +511,8 @@ def check_realm(realm):
                 all(isinstance(user.get(key), str) and user[key].strip() for key in ("firstName", "lastName", "email")),
                 f"Keycloak realm: {username} must have a stable ID and a complete verified profile")
         require(user.get("groups") == [group], f"Keycloak realm: {username} must belong only to {group}")
-        if username == "alice":
-            require(user.get("realmRoles") == ["offline_access"],
-                    "Keycloak realm: alice must hold only the offline_access realm role")
-        else:
-            require("realmRoles" not in user, f"Keycloak realm: {username} must not have explicit realm roles")
+        require(user.get("realmRoles") == ["offline_access"],
+                f"Keycloak realm: {username} must hold only the offline_access realm role")
         require(not {"clientRoles", "requiredActions", "serviceAccountClientId"}.intersection(user),
                 f"Keycloak realm: {username} must have no client roles, required actions or service account link")
         placeholder = "${" + env + "}"
@@ -878,6 +890,16 @@ def check_database_connections(chart, postgresql, keycloak):
 
 
 def check_bundle(chart, databases, keycloak, deployer, clean_deployer):
+    api_config = find_object(chart, "ConfigMap", f"{RELEASE}-api-config")
+    config = yaml.safe_load(api_config["data"]["api.yaml"])
+    web_client = config.get("oidc", {}).get("web_client", {})
+    context = f"ConfigMap/{name(api_config)}: oidc.web_client"
+    require(web_client.get("scopes") == ["openid", "profile", "email", "offline_access"],
+            f"{context}.scopes must be openid, profile, email, offline_access")
+    session = web_client.get("session") or {}
+    for field, duration in WEB_SESSION_LIMITS.items():
+        require(session.get(field) == duration, f"{context}.session.{field} must be {duration}")
+
     for component in ("srcstore", "repostore"):
         config_map = find_object(chart, "ConfigMap", f"{RELEASE}-{component}-main-config")
         config = yaml.safe_load(config_map["data"][f"{component}.yaml"])
@@ -980,6 +1002,22 @@ def expect_rejection(bundle, expected):
 
 def check_negative_cases(chart, databases, keycloak, deployer, clean_deployer):
     bundle = (chart, databases, keycloak, deployer, clean_deployer)
+
+    def web_client_case(mutate, expected):
+        changed = deepcopy(chart)
+        data = find_object(changed, "ConfigMap", f"{RELEASE}-api-config")["data"]
+        config = yaml.safe_load(data["api.yaml"])
+        mutate(config["oidc"]["web_client"])
+        data["api.yaml"] = yaml.safe_dump(config)
+        expect_rejection((changed, *bundle[1:]), f"oidc.web_client.{expected}")
+
+    web_client_case(lambda client: client["scopes"].remove("offline_access"), "scopes must be")
+    web_client_case(lambda client: client.pop("session"), "session.idle_timeout must be 7d")
+    for field, duration in WEB_SESSION_LIMITS.items():
+        web_client_case(lambda client: client["session"].pop(field), f"session.{field} must be {duration}")
+        web_client_case(lambda client: client["session"].update({field: "1d"}),
+                        f"session.{field} must be {duration}")
+
     for component in ("srcstore", "repostore"):
         changed = deepcopy(chart)
         config_map = find_object(changed, "ConfigMap", f"{RELEASE}-{component}-main-config")
@@ -1100,6 +1138,15 @@ def check_negative_cases(chart, databases, keycloak, deployer, clean_deployer):
     def realm_case(mutate, expected):
         keycloak_case("ConfigMap", lambda doc: mutate_realm(doc, mutate), expected)
 
+    for field, seconds in REALM_SESSION_TIMEOUTS.items():
+        realm_case(lambda realm: realm.update({field: seconds - 1}), f"{field} must be {seconds} seconds")
+    for invalid in (True, None):
+        field = "offlineSessionMaxLifespanEnabled"
+        realm_case(lambda realm: realm.pop(field) if invalid is None else realm.update({field: invalid}),
+                   f"{field} must be false")
+    realm_case(lambda realm: next(client for client in realm["clients"] if client["clientId"] == WEB_CLIENT)
+               .update(optionalClientScopes=[]), f"{WEB_CLIENT} must offer offline_access")
+
     def osc_client(realm):
         return next(client for client in realm["clients"] if client["clientId"] == OSC_CLIENT)
 
@@ -1124,12 +1171,10 @@ def check_negative_cases(chart, databases, keycloak, deployer, clean_deployer):
                    "alice password must use ${OBSR_STAGING_ALICE_PASSWORD}")
     realm_case(lambda realm: realm_user(realm, "alice").update(groups=["/obsr-admins"]),
                "alice must belong only to /obsr-users")
-    realm_case(lambda realm: realm_user(realm, "alice").pop("realmRoles"),
-               "alice must hold only the offline_access realm role")
-    realm_case(lambda realm: realm_user(realm, "alice")["realmRoles"].append("obsr-worker"),
-               "alice must hold only the offline_access realm role")
-    realm_case(lambda realm: realm_user(realm, "admin").update(realmRoles=["offline_access"]),
-               "admin must not have explicit realm roles")
+    for username in TEST_USERS:
+        role_error = f"{username} must hold only the offline_access realm role"
+        realm_case(lambda realm: realm_user(realm, username).pop("realmRoles"), role_error)
+        realm_case(lambda realm: realm_user(realm, username)["realmRoles"].append("obsr-worker"), role_error)
     realm_case(lambda realm: next(user for user in realm["users"] if user["username"] == SEED_ACCOUNT)
                .update(groups=["/obsr-users"]), "seed service account must belong only to /obsr-admins")
     realm_case(lambda realm: realm["users"].append({"username": "unexpected"}),
