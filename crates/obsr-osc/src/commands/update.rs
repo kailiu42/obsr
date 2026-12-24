@@ -5,9 +5,9 @@ use anyhow::Result;
 use obsr_osc_core::remote::Remote;
 use obsr_osc_core::store::{Store, StoreKind};
 use obsr_osc_core::wc::update::{self, LinkMode, UpdateOptions};
-use obsr_osc_core::wc::{PackageWc, ProjectWc};
+use obsr_osc_core::wc::{PackageWc, ProjectWc, WcError};
 
-use super::status::{package_dir, reject_git};
+use super::status::{package_dir, reject_git, wc_error};
 use crate::args;
 use crate::context::Context;
 use crate::errors::{failure, wrong_options};
@@ -38,7 +38,7 @@ pub(crate) async fn run(context: &Context, opts: Args) -> Result<()> {
             "Sorry, the options --expand-link and --unexpand-link and are mutually exclusive.",
         ));
     }
-    reject_git(Path::new("."), "update", "pull")?;
+    reject_git_update(Path::new("."))?;
     let general = context.general();
     let mut options = UpdateOptions {
         link: if opts.expand_link {
@@ -59,10 +59,12 @@ pub(crate) async fn run(context: &Context, opts: Args) -> Result<()> {
     } else {
         opts.paths
     };
+    for path in &paths {
+        reject_git_update(package_dir(path))?;
+    }
     let mut packages = Vec::new();
     let mut projects = HashSet::new();
     for path in paths {
-        reject_git(&path, "update", "pull")?;
         let store = Store::open_unchecked(&path)?;
         if path.is_dir() && store.kind()? == Some(StoreKind::Project) {
             if projects.insert(store.root().to_owned()) {
@@ -147,6 +149,15 @@ pub(crate) async fn run(context: &Context, opts: Args) -> Result<()> {
         .await?;
     }
     Ok(())
+}
+
+fn reject_git_update(directory: &Path) -> Result<()> {
+    // Unlike read-only working-copy detection, update must not write into a
+    // Git worktree even when native OBS metadata is also present there.
+    if directory.join(".git").try_exists()? {
+        return Err(wc_error(WcError::Scm, "update", "pull"));
+    }
+    reject_git(directory, "update", "pull")
 }
 
 fn display_path(path: &Path) -> &Path {
