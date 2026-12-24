@@ -501,6 +501,102 @@ fn cross_build_and_enabled_cross_build_flags_are_rejected() {
     ));
 }
 
+fn debian_spec() -> v1::BuildSpec {
+    let mut spec = spec();
+    spec.format = v1::RecipeFormat::Debian.into();
+    spec.recipe = "_service:source:fetch:demo.dsc".into();
+    spec.inputs
+        .as_mut()
+        .unwrap()
+        .sources
+        .as_mut()
+        .unwrap()
+        .entries[0]
+        .name = spec.recipe.clone();
+    spec
+}
+
+fn debian_dependency(spec: &mut v1::BuildSpec) -> &mut v1::Dependency {
+    &mut spec
+        .inputs
+        .as_mut()
+        .unwrap()
+        .dependencies
+        .as_mut()
+        .unwrap()
+        .entries[0]
+}
+
+#[test]
+fn debian_recipe_and_dependency_pins_match_the_native_format() {
+    let mut spec = debian_spec();
+    add_dep(&mut spec, "libdemo1", v1::DependencyFlags::default());
+    let dep = debian_dependency(&mut spec);
+    dep.binary = Some("libdemo1_2.1-rc1-3+deb12u1_amd64.deb".into());
+    let nevra = dep.nevra.as_mut().unwrap();
+    nevra.epoch = Some("2".into());
+    nevra.version = Some("2.1-rc1".into());
+    nevra.release = Some("3+deb12u1".into());
+    assert_eq!(validate_spec(&spec).unwrap().recipe(), "demo.dsc");
+
+    debian_dependency(&mut spec).nevra.as_mut().unwrap().arch = Some("all".into());
+    assert!(validate_spec(&spec).is_ok());
+    debian_dependency(&mut spec).nevra.as_mut().unwrap().arch = Some("arm64".into());
+    assert!(matches!(
+        validate_spec(&spec),
+        Err(ValidationError::Unsupported("non-native Debian dependency"))
+    ));
+    debian_dependency(&mut spec).nevra.as_mut().unwrap().arch = None;
+    debian_dependency(&mut spec).binary = Some("libdemo1.rpm".into());
+    assert!(matches!(
+        validate_spec(&spec),
+        Err(ValidationError::Invalid("dependency filename extension"))
+    ));
+    spec.format = v1::RecipeFormat::Rpm.into();
+    assert!(matches!(
+        validate_spec(&spec),
+        Err(ValidationError::Invalid("recipe filename or format"))
+    ));
+}
+
+#[test]
+fn debian_options_cannot_inject_environment_or_select_rpm_behavior() {
+    let mut spec = debian_spec();
+    let tools = spec.options.as_mut().unwrap().tools.as_mut().unwrap();
+    tools.debian = Some(v1::DebianToolConfig {
+        build_profiles: vec!["pkg.demo.nodoc".into()],
+        build_options: vec![v1::DebianBuildOption::Noopt.into()],
+    });
+    spec.checks = Some(v1::CheckPolicy {
+        recipe_checks: Some(false),
+        ..Default::default()
+    });
+    assert!(validate_spec(&spec).is_ok());
+
+    let options = spec.options.as_mut().unwrap();
+    let tools = options.tools.as_mut().unwrap().debian.as_mut().unwrap();
+    tools.build_profiles.push("stage1 nocheck".into());
+    assert!(matches!(
+        validate_spec(&spec),
+        Err(ValidationError::Invalid("Debian build profile"))
+    ));
+    let options = spec.options.as_mut().unwrap();
+    let tools = options.tools.as_mut().unwrap().debian.as_mut().unwrap();
+    tools.build_profiles.pop();
+    tools.build_options.push(99);
+    assert!(matches!(
+        validate_spec(&spec),
+        Err(ValidationError::Unsupported("Debian build option"))
+    ));
+    let options = spec.options.as_mut().unwrap();
+    options.tools.as_mut().unwrap().debian = None;
+    options.baselibs = Some(true);
+    assert!(matches!(
+        validate_spec(&spec),
+        Err(ValidationError::Unsupported("RPM build options for Debian"))
+    ));
+}
+
 fn file(id: u64, name: &str, size_bytes: u64, role: v1::FileRole) -> v1::FileEntry {
     v1::FileEntry {
         id,
@@ -539,11 +635,18 @@ fn output_manifest_requires_main_package_and_checks_total_before_staging() {
         "_buildenv",
         "_statistics",
         "p.rpm.sig",
+        "p.rpm.asc",
+        "p_1.debian.tar.xz.asc",
+        "p_1.orig-.tar.xz.asc",
+        "p_1.orig.tar.zip.asc",
     ] {
         assert!(
             validate_output_name(reserved).is_err(),
             "accepted {reserved}"
         );
+    }
+    for upstream_signature in ["p_1.orig.tar.xz.asc", "p_1.orig-docs.tar.gz.asc"] {
+        assert!(validate_output_name(upstream_signature).is_ok());
     }
 }
 

@@ -1,17 +1,20 @@
-//! Adapt verified worker inputs to the native RPM builder's private wire format.
+//! Adapt verified worker inputs to the native builder's private wire format.
 
 use std::{
     collections::HashMap,
     fs::{self, File, Permissions},
     io::{self, BufRead as _, BufReader, Read as _, Seek as _, Write as _},
-    os::unix::fs::PermissionsExt as _,
+    os::unix::fs::{FileExt as _, PermissionsExt as _},
     path::Path,
     sync::LazyLock,
 };
 
 use anyhow::{Context as _, Result, bail, ensure};
 use md5::Md5;
-use obsr_builder::{core::TrustedProfile, driver::Cancellation};
+use obsr_builder::{
+    core::{TrustedProfile, debian_arch, recipe_format},
+    driver::Cancellation,
+};
 use obsr_buildrecipe::{prjconf::BuildConfig, recipe::RecipeType};
 use obsr_model::xml::{BuildInfo, buildinfo::BuildDependency};
 use obsr_proto::builder::{MAX_FRAME_BYTES, PROTOCOL_MAJOR, PROTOCOL_MINOR, v1};
@@ -57,25 +60,54 @@ pub(crate) fn build(
         .context("buildinfo has no target architecture")?
         .as_str();
     ensure!(
-        arch == profile.architecture && info.crossarch.is_none(),
-        "native RPM requires the trusted native architecture"
+        arch == profile.architecture
+            && info.crossarch.is_none()
+            && info
+                .hostarch
+                .as_ref()
+                .is_none_or(|host| host.as_str() == arch),
+        "native build requires the trusted native architecture"
+    );
+    let format = recipe_format(plan.name).context("unsupported native recipe filename")?;
+    let (kind, binary_type) = if format == v1::RecipeFormat::Debian {
+        (RecipeType::Dsc, b"deb".as_slice())
+    } else {
+        (RecipeType::Spec, b"rpm".as_slice())
+    };
+    ensure!(
+        plan.kind == kind
+            && plan.dependencies == kind
+            && (plan.config.binarytype == "UNDEFINED"
+                || plan.config.binarytype.as_slice() == binary_type),
+        "build requires an unsupported native package format"
     );
     ensure!(
-        plan.kind == RecipeType::Spec
-            && plan.dependencies == RecipeType::Spec
-            && matches!(
-                effective_engine(plan.kind, &plan.config),
-                None | Some(b"build")
-            ),
-        "build requires an unsupported native RPM engine or package format"
+        matches!(
+            effective_engine(plan.kind, &plan.config),
+            None | Some(b"build")
+        ),
+        "build requires an unsupported native engine"
     );
-    let options = options(info, &plan.config, arch)?;
+    let options = options(info, &plan.config, arch, format)?;
+    for dep in &prepared.dependencies {
+        let binary = dep.binary.as_ref().map(|value| value.as_str());
+        ensure!(
+            binary.map_or(format == v1::RecipeFormat::Rpm, |binary| {
+                crate::inputs::matches_binary_suffix(kind, binary)
+            }),
+            "verified dependency has the wrong native package format"
+        );
+    }
     let target = target(info)?;
     let expanded_config = info
         .config
         .as_deref()
         .context("missing expanded project configuration")?;
     let certificate = if prepared.recipe.needs_project_certificate {
+        ensure!(
+            format == v1::RecipeFormat::Rpm,
+            "native Debian does not support project certificate requests"
+        );
         let certificate = prepared
             .project_certificate
             .as_ref()
@@ -131,14 +163,15 @@ pub(crate) fn build(
             packed_recipe = Some(pack.inspect_recipe(source.size)?);
         }
     }
-    let packed_recipe = packed_recipe.context("native RPM recipe is missing")?;
+    let packed_recipe = packed_recipe.context("native recipe is missing")?;
     ensure!(
-        profile.isolation == v1::IsolationClass::Kvm || !packed_recipe.needs_project_certificate,
-        "native RPM Pod does not support project certificate requests"
+        !packed_recipe.needs_project_certificate
+            || (format == v1::RecipeFormat::Rpm && profile.isolation == v1::IsolationClass::Kvm),
+        "native runner does not support project certificate requests for this build"
     );
     ensure!(
         packed_recipe.needs_project_certificate == prepared.recipe.needs_project_certificate,
-        "native RPM recipe project certificate requirement changed"
+        "native recipe project certificate requirement changed"
     );
     if let Some(bytes) = certificate {
         sources.push(v1::Source {
@@ -168,7 +201,10 @@ pub(crate) fn build(
             .get(name)
             .context("missing verified package pin")?;
         let object_id = pack.file(path, *size, sha256)?;
-        dependencies.push(dependency(info, dep, object_id)?);
+        if format == v1::RecipeFormat::Debian {
+            pack.check_debian_archive(*size)?;
+        }
+        dependencies.push(dependency(info, dep, format, object_id)?);
     }
     let install = install(&dependencies, profile)?;
     let (objects, disk) = pack.finish()?;
@@ -186,7 +222,7 @@ pub(crate) fn build(
         target: Some(target),
         build_arch: arch.to_owned(),
         target_arch: arch.to_owned(),
-        format: v1::RecipeFormat::Rpm.into(),
+        format: format.into(),
         recipe: plan.name.to_owned(),
         inputs: Some(v1::BuildInputs {
             sources: Some(v1::SourceList { entries: sources }),
@@ -292,7 +328,31 @@ fn md5(value: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn dependency(info: &BuildInfo, dep: &BuildDependency, object_id: u64) -> Result<v1::Dependency> {
+fn dependency(
+    info: &BuildInfo,
+    dep: &BuildDependency,
+    format: v1::RecipeFormat,
+    object_id: u64,
+) -> Result<v1::Dependency> {
+    let name = dep
+        .name
+        .as_deref()
+        .context("verified dependency has no name")?;
+    let binary = dep.binary.as_ref().map(|binary| binary.as_str());
+    let arch = dep.arch.as_ref().map(|arch| arch.as_str());
+    let arch = if format == v1::RecipeFormat::Debian {
+        let file_arch = binary.and_then(|file| debian_file_arch(file, name));
+        let pinned_arch = arch.map(debian_arch);
+        ensure!(
+            pinned_arch
+                .zip(file_arch)
+                .is_none_or(|(pin, actual)| pin == actual),
+            "verified Debian dependency filename conflicts with the buildinfo architecture"
+        );
+        pinned_arch.or(file_arch)
+    } else {
+        arch
+    };
     let (package, flavor) = dep.package.as_ref().map_or((None, None), |name| {
         let (package, flavor) = split_package(name.as_str());
         (Some(package.to_owned()), flavor.map(str::to_owned))
@@ -307,16 +367,13 @@ fn dependency(info: &BuildInfo, dep: &BuildDependency, object_id: u64) -> Result
     Ok(v1::Dependency {
         object_id,
         nevra: Some(v1::Nevra {
-            name: dep
-                .name
-                .clone()
-                .context("verified dependency has no name")?,
+            name: name.to_owned(),
             epoch: dep.epoch.clone(),
             version: dep.version.clone(),
             release: dep.release.clone(),
-            arch: dep.arch.as_ref().map(ToString::to_string),
+            arch: arch.map(str::to_owned),
         }),
-        binary: dep.binary.as_ref().map(ToString::to_string),
+        binary: binary.map(str::to_owned),
         hdrmd5: dep
             .hdrmd5
             .as_ref()
@@ -348,6 +405,18 @@ fn dependency(info: &BuildInfo, dep: &BuildDependency, object_id: u64) -> Result
         }),
         srcmd5: dep.srcmd5.as_ref().map(ToString::to_string),
     })
+}
+
+fn debian_file_arch<'a>(binary: &'a str, package: &str) -> Option<&'a str> {
+    let rest = binary
+        .strip_suffix(".deb")?
+        .strip_prefix(package)?
+        .strip_prefix('_')?;
+    let (version, arch) = rest.split_once('_')?;
+    if version.is_empty() || arch.is_empty() {
+        return None;
+    }
+    Some(debian_arch(arch))
 }
 
 fn install(dependencies: &[v1::Dependency], profile: &TrustedProfile) -> Result<v1::InstallPlan> {
@@ -385,8 +454,14 @@ fn install(dependencies: &[v1::Dependency], profile: &TrustedProfile) -> Result<
     })
 }
 
-fn options(info: &BuildInfo, config: &BuildConfig, arch: &str) -> Result<v1::BuildOptions> {
+fn options(
+    info: &BuildInfo,
+    config: &BuildConfig,
+    arch: &str,
+    format: v1::RecipeFormat,
+) -> Result<v1::BuildOptions> {
     let active = |name| config.buildflag(name).filter(|flag| flag.is_truthy());
+    let debian = format == v1::RecipeFormat::Debian;
     if let Some(warning) = config.warnings.first() {
         bail!("unsupported native project configuration: {warning}");
     }
@@ -397,10 +472,9 @@ fn options(info: &BuildInfo, config: &BuildConfig, arch: &str) -> Result<v1::Bui
             .next()
             .unwrap_or_default();
         ensure!(
-            matches!(
-                name,
-                b"maxjobs" | b"nodisturl" | b"setvcs" | b"buildengine.spec"
-            ),
+            matches!(name, b"maxjobs" | b"nodisturl" | b"setvcs")
+                || (debian && name == b"buildengine.dsc")
+                || (!debian && name == b"buildengine.spec"),
             "unsupported native project build flag: {}",
             String::from_utf8_lossy(name)
         );
@@ -432,6 +506,28 @@ fn options(info: &BuildInfo, config: &BuildConfig, arch: &str) -> Result<v1::Bui
                 .context("invalid native maxjobs")
         })
         .transpose()?;
+    let macros = macros(config, arch)?;
+    if debian {
+        ensure!(
+            macros.is_empty()
+                && info.debuginfo != Some(true)
+                && active(b"setvcs").is_none()
+                && config.release_templates.is_none()
+                && config.releaseprg.is_none()
+                && config.releasesuffix.is_none(),
+            "unsupported native Debian build options"
+        );
+        return Ok(v1::BuildOptions {
+            release: info.release.clone(),
+            buildtime: info.buildtime.filter(|&time| time != 0),
+            reason: info.reason.clone(),
+            tools: max_jobs.map(|max_jobs| v1::BuildToolConfig {
+                max_jobs: Some(max_jobs),
+                debian: None,
+            }),
+            ..Default::default()
+        });
+    }
     Ok(v1::BuildOptions {
         release: info.release.clone(),
         buildtime: info.buildtime.filter(|&time| time != 0),
@@ -446,7 +542,7 @@ fn options(info: &BuildInfo, config: &BuildConfig, arch: &str) -> Result<v1::Bui
             .filter(|value| !value.is_empty() && active(b"setvcs").is_some())
             .cloned(),
         reason: info.reason.clone(),
-        macros: macros(config, arch)?,
+        macros,
         debug: info.debuginfo,
         changelog: Some(true),
         baselibs: Some(true),
@@ -642,6 +738,22 @@ impl<'a> ObjectDisk<'a> {
         });
         self.len = end;
         id
+    }
+
+    fn check_debian_archive(&self, size: u64) -> Result<()> {
+        let mut magic = [0; b"!<arch>\n".len()];
+        ensure!(
+            size >= magic.len() as u64,
+            "verified Debian dependency is not an ar archive"
+        );
+        self.file
+            .as_file()
+            .read_exact_at(&mut magic, self.len - size)?;
+        ensure!(
+            &magic == b"!<arch>\n",
+            "verified Debian dependency is not an ar archive"
+        );
+        Ok(())
     }
 
     fn inspect_recipe(&mut self, size: u64) -> Result<RecipeFeatures> {

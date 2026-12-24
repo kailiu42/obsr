@@ -131,6 +131,42 @@ fn local_runscripts_preserve_default_empty_and_partial_selections() -> Result<()
 }
 
 #[test]
+fn prefixed_dsc_selects_debian_before_build_sources_are_omitted_for_install() -> Result<()> {
+    let staging = tempfile::tempdir()?;
+    let source = staging.path().join("recipe");
+    fs::write(&source, b"fixture")?;
+    let profile = profile(1);
+    let rpm = LocalRun::new(
+        public_inputs(&source, b"fixture")?,
+        profile.clone(),
+        budget(),
+    )?;
+    let mut inputs = public_inputs(&source, b"fixture")?;
+    inputs.recipe = "_service:fetch:patch.dsc".into();
+    inputs.sources[0].name = inputs.recipe.clone();
+    let debian = LocalRun::new(inputs, profile.clone(), budget())?;
+    assert_ne!(rpm.install_key(), debian.install_key());
+    let session = Session {
+        backend: Backend::Container(&mut MustNotLaunch),
+        cancellation: &LocalCancellation::default(),
+        events: &mut |_| {},
+        staging: staging.path(),
+    };
+    let install = debian.inputs.prepare(LocalMode::Install, &session)?;
+    let spec = crate::core::validate_install_start(
+        &install.start,
+        &install.run_id,
+        &profile.trusted,
+        install.objects.metadata()?.len(),
+    )?;
+    assert_eq!(
+        spec.spec().format(),
+        obsr_proto::builder::v1::RecipeFormat::Debian
+    );
+    Ok(())
+}
+
+#[test]
 fn build_rejects_mutated_input_before_launch_without_modifying_the_work_root() -> Result<()> {
     let staging = tempfile::tempdir()?;
     let baseline = staging.path().join("baseline");

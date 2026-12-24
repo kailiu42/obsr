@@ -27,8 +27,8 @@ use obsr_proto::builder::{
     MAX_CHUNK_BYTES, PROTOCOL_MINOR, encode_frame,
     v1::{
         Accepted, BuildReport, Envelope, Finished, Heartbeat, IsolationClass, Log, Outcome, Phase,
-        PhaseEnded, PhaseStarted, SampleKind, StopReason, Stopping, ToolStatus, WindowAck,
-        build_spec::Identity, envelope::Body, tool_status, window_ack,
+        PhaseEnded, PhaseStarted, RecipeFormat, SampleKind, StopReason, Stopping, ToolStatus,
+        WindowAck, build_spec::Identity, envelope::Body, tool_status, window_ack,
     },
 };
 use rustix::{
@@ -46,6 +46,7 @@ use crate::{
 
 #[doc(hidden)]
 pub mod archive;
+mod debian;
 mod guest;
 mod isolation;
 mod outputs;
@@ -54,9 +55,22 @@ mod pty;
 mod rpm;
 
 pub use guest::run_guest;
+pub use outputs::verify_artifacts;
 pub use pod::{POD_PREFLIGHT_EXIT_CODE, PodPreflightError, PodRuntime, run_pod, run_pod_preflight};
 pub(crate) use rpm::read_boot_rpm;
-pub use rpm::verify_rpm_artifacts;
+
+/// Exercise the Debian archive reader and bounded unpacker on a disposable root.
+///
+/// # Errors
+/// Rejects malformed packages and invalid or over-budget payloads.
+#[doc(hidden)]
+pub fn fuzz_debian_archive(
+    input: &[u8],
+    root: &File,
+    limits: archive::ArchiveLimits,
+) -> Result<()> {
+    debian::verify_archive(input, root, limits)
+}
 
 const BUILD_UID: u32 = 399;
 const BUILD_GID: u32 = 399;
@@ -485,7 +499,7 @@ fn run_session(
         if let Some(local) = local.filter(|start| start.mode == LocalMode::Build) {
             check_stamp(root, profile, local.stamp)?;
         }
-        // `/run` is owned by the runtime rather than RPM payload extraction.
+        // `/run` is owned by the runtime rather than package payload extraction.
         let lock_dir = root.join("run/lock");
         match fs::create_dir(&lock_dir) {
             Ok(()) => {}
@@ -499,13 +513,26 @@ fn run_session(
         }
         context.materialize(mode)?;
         if mode != Some(LocalMode::Build) {
-            rpm::install(&mut context)?;
+            match spec.spec().format() {
+                RecipeFormat::Rpm => rpm::install(&mut context)?,
+                RecipeFormat::Debian => debian::install(&mut context)?,
+                _ => unreachable!("validated recipe format"),
+            }
         }
         if mode == Some(LocalMode::Install) {
             context.prepare_identity()?;
             return context.end_phase();
         }
-        rpm::build(&mut context)?;
+        match spec.spec().format() {
+            RecipeFormat::Rpm => rpm::build(&mut context)?,
+            RecipeFormat::Debian => {
+                // Do not give package installation scripts a writable copy of
+                // the verified recipe or its attachments.
+                context.materialize_sources(&["SOURCES", "DEBS"])?;
+                debian::build(&mut context)?;
+            }
+            _ => unreachable!("validated recipe format"),
+        }
         context.phase(Phase::Collect)?;
         let manifest = outputs::collect(&mut context, &credits)?;
         state.verified()?;
@@ -1174,27 +1201,17 @@ impl Context<'_> {
     fn materialize(&mut self, mode: Option<LocalMode>) -> Result<()> {
         let spec = self.spec;
         let inputs = spec.spec().inputs.as_ref().context("missing inputs")?;
-        let top = self.root.join(rpm::RPM_TOPDIR.trim_start_matches('/'));
+        let extension = match spec.spec().format() {
+            RecipeFormat::Rpm => "rpm",
+            RecipeFormat::Debian => "deb",
+            _ => unreachable!("validated recipe format"),
+        };
         if mode != Some(LocalMode::Build) {
             fs::DirBuilder::new().mode(0o700).create(self.work)?;
             fs::create_dir(self.work.join("objects"))?;
         }
-        if mode != Some(LocalMode::Install) {
-            fs::create_dir(&top)?;
-            chown(
-                &top,
-                Some(Uid::from_raw(BUILD_UID)),
-                Some(Gid::from_raw(BUILD_GID)),
-            )?;
-            for directory in ["SOURCES", "SPECS", "RPMS", "SRPMS", "BUILD", "BUILDROOT"] {
-                let path = top.join(directory);
-                fs::create_dir(&path)?;
-                chown(
-                    &path,
-                    Some(Uid::from_raw(BUILD_UID)),
-                    Some(Gid::from_raw(BUILD_GID)),
-                )?;
-            }
+        if mode != Some(LocalMode::Install) && spec.spec().format() == RecipeFormat::Rpm {
+            self.materialize_sources(&["SOURCES", "SPECS", "RPMS", "SRPMS", "BUILD", "BUILDROOT"])?;
         }
         let deps = inputs
             .dependencies
@@ -1206,15 +1223,11 @@ impl Context<'_> {
             .iter()
             .map(|object| (object.id, object))
             .collect();
-        let mut seen = std::collections::HashSet::new();
-        for source in spec.sources() {
-            self.copy_object(
-                by_id[&source.object_id],
-                &top.join("SOURCES").join(&source.name),
-                source.md5,
-            )?;
-            seen.insert(source.object_id);
-        }
+        let mut seen: std::collections::HashSet<_> = spec
+            .sources()
+            .iter()
+            .map(|source| source.object_id)
+            .collect();
         for dep in deps {
             if mode != Some(LocalMode::Build) {
                 self.copy_object(
@@ -1222,7 +1235,7 @@ impl Context<'_> {
                     &self
                         .work
                         .join("objects")
-                        .join(format!("{}.rpm", dep.object_id)),
+                        .join(format!("{}.{extension}", dep.object_id)),
                     None,
                 )?;
             }
@@ -1235,6 +1248,40 @@ impl Context<'_> {
             seen.insert(id);
         }
         ensure!(seen.len() == inputs.objects.len(), "unreferenced objects");
+        Ok(())
+    }
+
+    fn materialize_sources(&mut self, directories: &[&str]) -> Result<()> {
+        let spec = self.spec;
+        let inputs = spec.spec().inputs.as_ref().context("missing inputs")?;
+        let top = self.root.join(rpm::RPM_TOPDIR.trim_start_matches('/'));
+        let rpm = spec.spec().format() == RecipeFormat::Rpm;
+        let uid = Some(Uid::from_raw(BUILD_UID));
+        let gid = Some(Gid::from_raw(BUILD_GID));
+        fs::create_dir(&top)?;
+        if rpm {
+            chown(&top, uid, gid)?;
+        }
+        for &directory in directories {
+            let path = top.join(directory);
+            fs::create_dir(&path)?;
+            if rpm || directory == "DEBS" {
+                chown(&path, uid, gid)?;
+            }
+        }
+        let by_id: HashMap<_, _> = inputs
+            .objects
+            .iter()
+            .map(|object| (object.id, object))
+            .collect();
+        let source_dir = top.join("SOURCES");
+        for source in spec.sources() {
+            self.copy_object(
+                by_id[&source.object_id],
+                &source_dir.join(&source.name),
+                source.md5,
+            )?;
+        }
         Ok(())
     }
 

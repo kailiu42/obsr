@@ -700,7 +700,7 @@ fn output_role(metadata: &rpm::PackageMetadata, main_package: &str) -> Result<Fi
 /// # Errors
 /// Rejects missing, non-regular, or malformed artifacts, names that disagree with
 /// their headers, and manifests without exactly one source RPM and a main RPM.
-pub fn verify_rpm_artifacts(staging: &Path, manifest: &v1::Manifest) -> Result<()> {
+pub(super) fn verify_rpm_artifacts(staging: &Path, manifest: &v1::Manifest) -> Result<()> {
     let directory = open(
         staging,
         OFlags::RDONLY | OFlags::CLOEXEC | OFlags::DIRECTORY | OFlags::NOFOLLOW,

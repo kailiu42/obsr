@@ -511,12 +511,16 @@ async fn collect(
     };
     let mut result = BuildResult::empty(outcome);
     if outcome == JobOutcome::Succeeded {
+        let plan = BuildPlan::new(&attempt.info)?;
+        let format = obsr_builder::core::recipe_format(plan.name)
+            .context("invalid native build recipe format")?;
+        let arch = attempt.runtime.config.worker.hostarch.clone();
         let manifest = report
             .manifest
             .context("missing verified result manifest")?;
         let dir = run.artifacts.context("missing verified result staging")?;
         let (dir, manifest) = tokio::task::spawn_blocking(move || {
-            obsr_builder::runtime::verify_rpm_artifacts(dir.path(), &manifest)?;
+            obsr_builder::runtime::verify_artifacts(dir.path(), &manifest, format, &arch)?;
             Ok::<_, anyhow::Error>((dir.keep(), manifest))
         })
         .await??;
@@ -536,7 +540,7 @@ async fn collect(
             hostarch: &attempt.runtime.config.worker.hostarch,
             workerid: &attempt.runtime.config.worker.id,
             jobid: attempt.identity.job_id,
-            recipe: BuildPlan::new(&attempt.info)?.name,
+            recipe: plan.name,
             clock: attempt.clock,
         }
         .write(&attempt.root, &mut result, &mut stats)

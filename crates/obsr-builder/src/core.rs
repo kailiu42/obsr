@@ -2,6 +2,7 @@
 
 //! Pure validation and state transitions shared by builder drivers.
 
+pub mod debian;
 mod limits;
 mod manifest;
 mod order;
@@ -18,7 +19,10 @@ pub use manifest::{validate_manifest, validate_output_name};
 pub use session::{SessionError, SessionState, StartDisposition};
 #[cfg(target_os = "linux")]
 pub(crate) use validate::validate_install_start;
-pub use validate::{SUPPORTED_FEATURES, TrustedProfile, ValidatedSource, ValidatedSpec, validate};
+pub use validate::{
+    SUPPORTED_FEATURES, TrustedProfile, ValidatedSource, ValidatedSpec, debian_arch, recipe_format,
+    validate,
+};
 
 use obsr_proto::builder::CodecError;
 use thiserror::Error;

@@ -49,7 +49,7 @@ pub struct ValidatedSource {
     pub md5: Option<[u8; 16]>,
 }
 
-/// Native RPM inputs with checked references, limits, and execution selectors.
+/// Native inputs with checked references, limits, and execution selectors.
 #[derive(Debug)]
 pub struct ValidatedSpec {
     spec: v1::BuildSpec,
@@ -93,7 +93,7 @@ impl ValidatedSpec {
         &self.bootstrap
     }
 
-    /// Derive RPM install order without changing the selected dependencies.
+    /// Derive install order without changing the selected dependencies.
     ///
     /// Prerequisites and returned indices refer to the original dependency
     /// list. Equal-priority entries retain input order; an unresolved cycle
@@ -148,7 +148,39 @@ impl ValidatedSpec {
     }
 }
 
-/// Verify the exact Start bytes, then validate the decoded native RPM snapshot.
+/// Infer the native recipe format from a safe OBS source basename.
+///
+/// OBS service prefixes are stripped before interpreting the extension.
+#[must_use]
+pub fn recipe_format(recipe: &str) -> Option<v1::RecipeFormat> {
+    let (name, extension) = source_basename(recipe).ok()?.rsplit_once('.')?;
+    if name.is_empty() {
+        return None;
+    }
+    match extension {
+        "spec" => Some(v1::RecipeFormat::Rpm),
+        "dsc" => Some(v1::RecipeFormat::Debian),
+        _ => None,
+    }
+}
+
+/// Translate an OBS architecture alias to its Debian package architecture.
+#[must_use]
+pub fn debian_arch(architecture: &str) -> &str {
+    match architecture {
+        "noarch" => "all",
+        "x86_64" => "amd64",
+        "i486" | "i586" | "i686" => "i386",
+        "aarch64" => "arm64",
+        "armv4l" | "armv5l" | "armv6l" | "armv7el" => "armel",
+        "armv7hl" | "armv7l" => "armhf",
+        "ppc" => "powerpc",
+        "ppc64le" => "ppc64el",
+        _ => architecture,
+    }
+}
+
+/// Verify the exact Start bytes, then validate the decoded native snapshot.
 ///
 /// # Errors
 /// Rejects a bad digest, malformed spec, missing or unsupported inputs, invalid
@@ -194,8 +226,15 @@ fn validate_start(
     }
     let spec = start.decode_spec(run_id, SUPPORTED_FEATURES)?;
     let local = validate_identity(&spec)?;
-    validate_profile(&spec, profile)?;
-    validate_options(spec.options.as_ref(), spec.checks.as_ref())?;
+    let format = match v1::RecipeFormat::try_from(spec.format) {
+        Ok(format @ (v1::RecipeFormat::Rpm | v1::RecipeFormat::Debian)) => format,
+        _ => return Err(ValidationError::Unsupported("recipe format")),
+    };
+    if !install_only && recipe_format(&spec.recipe) != Some(format) {
+        return Err(ValidationError::Invalid("recipe filename or format"));
+    }
+    validate_profile(&spec, profile, format)?;
+    validate_options(spec.options.as_ref(), spec.checks.as_ref(), format)?;
     let budget = validate_budget(
         required(spec.limits.as_ref(), "limits")?,
         spec.options.as_ref(),
@@ -224,11 +263,12 @@ fn validate_start(
         }
         (Vec::new(), None)
     } else {
-        let (sources, recipe_index) = validate_sources(inputs, &spec.recipe, local, &objects)?;
+        let (sources, recipe_index) =
+            validate_sources(inputs, &spec.recipe, format, local, &objects)?;
         (sources, Some(recipe_index))
     };
     verify_source_manifest(inputs)?;
-    let bootstrap = validate_install(inputs, profile, local, &objects)?;
+    let bootstrap = validate_install(inputs, profile, format, local, &objects)?;
     Ok(ValidatedSpec {
         spec,
         budget,
@@ -292,14 +332,16 @@ fn validate_identity(spec: &v1::BuildSpec) -> Result<bool, ValidationError> {
     Ok(local)
 }
 
-fn validate_profile(spec: &v1::BuildSpec, trusted: &TrustedProfile) -> Result<(), ValidationError> {
-    if spec.format != v1::RecipeFormat::Rpm as i32 {
-        return Err(ValidationError::Unsupported("non-RPM recipe"));
-    }
+fn validate_profile(
+    spec: &v1::BuildSpec,
+    trusted: &TrustedProfile,
+    format: v1::RecipeFormat,
+) -> Result<(), ValidationError> {
     architecture(&spec.build_arch, "build architecture")?;
     if spec.build_arch != spec.target_arch
         || spec.build_arch != trusted.architecture
         || matches!(spec.build_arch.as_str(), "noarch" | "src" | "nosrc")
+        || (format == v1::RecipeFormat::Debian && debian_arch(&spec.build_arch) == "all")
     {
         return Err(ValidationError::Unsupported("non-native architecture"));
     }
@@ -443,12 +485,10 @@ pub(super) fn source_basename(name: &str) -> Result<&str, ValidationError> {
 fn validate_sources(
     inputs: &v1::BuildInputs,
     recipe: &str,
+    format: v1::RecipeFormat,
     local: bool,
     objects: &HashMap<u64, &v1::Blob>,
 ) -> Result<(Vec<ValidatedSource>, usize), ValidationError> {
-    if !source_basename(recipe)?.ends_with(".spec") {
-        return Err(ValidationError::Invalid("RPM recipe filename"));
-    }
     let raw = &required(inputs.sources.as_ref(), "source list")?.entries;
     if raw.len() > MAX_INPUT_COUNT {
         return Err(ValidationError::Invalid("source list length"));
@@ -469,15 +509,19 @@ fn validate_sources(
             .map(<[u8; 16]>::try_from)
             .transpose()
             .map_err(|_| ValidationError::Invalid("source file MD5"))?;
-        if is_project_certificate(source)
-            && (md5.is_none()
-                || !(1..=MAX_PROJECT_CERTIFICATE_PEM_BYTES as u64).contains(&blob.size_bytes))
-        {
-            return Err(ValidationError::Invalid("project certificate object"));
+        if is_project_certificate(source) {
+            if format != v1::RecipeFormat::Rpm {
+                return Err(ValidationError::Unsupported("Debian project certificate"));
+            }
+            if md5.is_none()
+                || !(1..=MAX_PROJECT_CERTIFICATE_PEM_BYTES as u64).contains(&blob.size_bytes)
+            {
+                return Err(ValidationError::Invalid("project certificate object"));
+            }
         }
         if source.name == recipe {
             if blob.size_bytes == 0 {
-                return Err(ValidationError::Invalid("empty RPM recipe"));
+                return Err(ValidationError::Invalid("empty recipe"));
             }
             recipe_index = Some(sources.len());
         }
@@ -503,6 +547,7 @@ fn dependencies(inputs: &v1::BuildInputs) -> &[v1::Dependency] {
 fn validate_install(
     inputs: &v1::BuildInputs,
     profile: &TrustedProfile,
+    format: v1::RecipeFormat,
     local: bool,
     objects: &HashMap<u64, &v1::Blob>,
 ) -> Result<Bootstrap, ValidationError> {
@@ -524,7 +569,7 @@ fn validate_install(
     let mut names = HashSet::with_capacity(original.len());
     let mut binaries = HashSet::new();
     for dep in original {
-        let name = validate_dependency(dep, local, objects)?;
+        let name = validate_dependency(dep, format, &profile.architecture, local, objects)?;
         unique(&mut names, name, "dependency NEVRA name")?;
         if let Some(binary) = dep.binary.as_deref() {
             unique(&mut binaries, binary, "dependency filename")?;
@@ -538,6 +583,8 @@ fn validate_install(
 
 fn validate_dependency<'a>(
     dep: &'a v1::Dependency,
+    format: v1::RecipeFormat,
+    target_arch: &str,
     local: bool,
     objects: &HashMap<u64, &v1::Blob>,
 ) -> Result<&'a str, ValidationError> {
@@ -549,45 +596,37 @@ fn validate_dependency<'a>(
     {
         return Err(ValidationError::Unsupported("CB or sysroot dependency"));
     }
-    identifier(&nevra.name, "dependency NEVRA name")?;
-    if nevra.name.contains(':') {
-        return Err(ValidationError::Invalid("dependency NEVRA name"));
-    }
-    if nevra.epoch.as_ref().is_some_and(|epoch| {
-        epoch.is_empty()
-            || epoch.len() > MAX_IDENTIFIER_BYTES
-            || !epoch.bytes().all(|byte| byte.is_ascii_digit())
-    }) {
-        return Err(ValidationError::Invalid("dependency epoch"));
-    }
-    for (value, field) in [
-        (&nevra.version, "dependency version"),
-        (&nevra.release, "dependency release"),
-    ] {
-        if let Some(value) = value
-            && (value.is_empty()
-                || value.len() > MAX_IDENTIFIER_BYTES
-                || !value.bytes().all(|byte| {
-                    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'+' | b'~' | b'^')
-                }))
-        {
-            return Err(ValidationError::Invalid(field));
-        }
-    }
+    validate_nevra(nevra, format)?;
     if let Some(arch) = &nevra.arch {
         architecture(arch, "dependency architecture")?;
         if matches!(arch.as_str(), "src" | "nosrc") {
-            return Err(ValidationError::Unsupported("source RPM dependency"));
+            return Err(ValidationError::Unsupported("source package dependency"));
+        }
+        if format == v1::RecipeFormat::Debian
+            && debian_arch(arch) != "all"
+            && debian_arch(arch) != debian_arch(target_arch)
+        {
+            return Err(ValidationError::Unsupported("non-native Debian dependency"));
         }
     }
     if let Some(binary) = &dep.binary {
         identifier(binary, "dependency filename")?;
-        if !binary.ends_with(".rpm") {
+        let suffix = if format == v1::RecipeFormat::Debian {
+            ".deb"
+        } else {
+            ".rpm"
+        };
+        if !binary.ends_with(suffix)
+            || (format == v1::RecipeFormat::Rpm
+                && [".src.rpm", ".nosrc.rpm", ".patch.rpm"]
+                    .into_iter()
+                    .any(|suffix| binary.ends_with(suffix)))
+        {
             return Err(ValidationError::Invalid("dependency filename extension"));
         }
     }
     if dep.hdrmd5.as_ref().is_some_and(|digest| digest.len() != 16) {
-        return Err(ValidationError::Invalid("RPM header MD5"));
+        return Err(ValidationError::Invalid("dependency header MD5"));
     }
     let origin = required(dep.origin.as_ref(), "dependency origin")?;
     validate_origin(origin, local)?;
@@ -601,14 +640,64 @@ fn validate_dependency<'a>(
     Ok(&nevra.name)
 }
 
+fn validate_nevra(nevra: &v1::Nevra, format: v1::RecipeFormat) -> Result<(), ValidationError> {
+    identifier(&nevra.name, "dependency NEVRA name")?;
+    let debian = format == v1::RecipeFormat::Debian;
+    let deb_char = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+    if nevra.name.contains(':')
+        || (debian
+            && (!nevra.name.bytes().next().is_some_and(deb_char)
+                || !nevra
+                    .name
+                    .bytes()
+                    .all(|byte| deb_char(byte) || matches!(byte, b'+' | b'-' | b'.'))))
+    {
+        return Err(ValidationError::Invalid("dependency NEVRA name"));
+    }
+    if nevra.epoch.as_ref().is_some_and(|epoch| {
+        epoch.is_empty()
+            || epoch.len() > MAX_IDENTIFIER_BYTES
+            || !epoch.bytes().all(|byte| byte.is_ascii_digit())
+    }) {
+        return Err(ValidationError::Invalid("dependency epoch"));
+    }
+    for (value, field, is_version) in [
+        (&nevra.version, "dependency version", true),
+        (&nevra.release, "dependency release", false),
+    ] {
+        if let Some(value) = value {
+            let valid = |byte: u8| {
+                byte.is_ascii_alphanumeric()
+                    || matches!(byte, b'.' | b'+' | b'~')
+                    || (!debian && matches!(byte, b'_' | b'^'))
+                    || (debian && is_version && matches!(byte, b'-' | b':'))
+            };
+            if value.is_empty()
+                || value.len() > MAX_IDENTIFIER_BYTES
+                || (debian && is_version && !value.as_bytes()[0].is_ascii_digit())
+                || !value.bytes().all(valid)
+            {
+                return Err(ValidationError::Invalid(field));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_options(
     options: Option<&v1::BuildOptions>,
     checks: Option<&v1::CheckPolicy>,
+    format: v1::RecipeFormat,
 ) -> Result<(), ValidationError> {
     if let Some(options) = options {
-        validate_build_options(options)?;
+        validate_build_options(options, format)?;
     }
     if let Some(checks) = checks {
+        if format == v1::RecipeFormat::Debian && !checks.post_checks.is_empty() {
+            return Err(ValidationError::Unsupported(
+                "Debian post-build check policy",
+            ));
+        }
         let mut kinds = HashSet::new();
         for rule in &checks.post_checks {
             if !matches!(
@@ -628,13 +717,29 @@ fn validate_options(
     Ok(())
 }
 
-fn validate_build_options(options: &v1::BuildOptions) -> Result<(), ValidationError> {
-    if options
+fn validate_build_options(
+    options: &v1::BuildOptions,
+    format: v1::RecipeFormat,
+) -> Result<(), ValidationError> {
+    if let Some(debian) = options
         .tools
         .as_ref()
-        .is_some_and(|tools| tools.debian.is_some())
+        .and_then(|tools| tools.debian.as_ref())
     {
-        return Err(ValidationError::Unsupported("Debian tool options"));
+        if format != v1::RecipeFormat::Debian {
+            return Err(ValidationError::Unsupported("Debian tool options"));
+        }
+        validate_debian_tools(debian)?;
+    }
+    if format == v1::RecipeFormat::Debian
+        && (!options.macros.is_empty()
+            || options.disturl.is_some()
+            || options.vcs.is_some()
+            || options.debug.is_some()
+            || options.changelog.is_some()
+            || options.baselibs.is_some())
+    {
+        return Err(ValidationError::Unsupported("RPM build options for Debian"));
     }
     for text in [
         &options.release,
@@ -666,6 +771,39 @@ fn validate_build_options(options: &v1::BuildOptions) -> Result<(), ValidationEr
             return Err(ValidationError::Invalid("RPM macro definition"));
         }
         unique(&mut names, definition.name.as_str(), "RPM macro name")?;
+    }
+    Ok(())
+}
+
+fn validate_debian_tools(tools: &v1::DebianToolConfig) -> Result<(), ValidationError> {
+    let valid_first = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+    let mut profiles = HashSet::new();
+    let mut profile_bytes = 0;
+    for profile in &tools.build_profiles {
+        if !profile.bytes().next().is_some_and(valid_first)
+            || !profile
+                .bytes()
+                .all(|byte| valid_first(byte) || matches!(byte, b'.' | b'+' | b'-'))
+        {
+            return Err(ValidationError::Invalid("Debian build profile"));
+        }
+        profile_bytes = checked_span(
+            profile_bytes,
+            profile.len() as u64 + 1,
+            MAX_TEXT_BYTES as u64,
+        )
+        .ok_or(ValidationError::Limit("Debian build profiles"))?;
+        unique(&mut profiles, profile.as_str(), "Debian build profile")?;
+    }
+    let mut options = HashSet::new();
+    for &option in &tools.build_options {
+        if !matches!(
+            v1::DebianBuildOption::try_from(option),
+            Ok(v1::DebianBuildOption::Noopt | v1::DebianBuildOption::Terse)
+        ) {
+            return Err(ValidationError::Unsupported("Debian build option"));
+        }
+        unique(&mut options, option, "Debian build option")?;
     }
     Ok(())
 }
