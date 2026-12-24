@@ -56,5 +56,5 @@ tests:
           value: signed-builds-repostore
         template: templates/storage/shards.yaml
         documentSelector:
-          path: metadata.name
-          value: signed-builds-repostore-main
+          path: spec.serviceName
+          value: signed-builds-pods-repostore-main

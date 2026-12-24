@@ -11,16 +11,22 @@ use obsr_db::sign::{
     PgBuildFollowups, PgPesignBindings, PgSignTaskQueue, PgSigningKeys, SignDeferral,
     SigningKeyRepository as _, WrappedSecret,
 };
-use obsr_filestore::{VolumePath, layout::RepoLayout};
+use obsr_filestore::{
+    StoreError, Volume, VolumeIdentity, VolumeOptions, VolumePath, layout::RepoLayout,
+};
 use obsr_model::types::{BuildOutcome, FileName, LeaseId, Md5};
+use obsr_storage_client::sign::testing::TestSigner;
 use obsr_storage_client::v1::{CommitResponse, MAX_FOLLOWUP_METADATA_BYTES};
+use obsr_storage_client::{ShardEndpoint, ShardKind};
 use sha2::{Digest as _, Sha256};
+use tokio_util::sync::CancellationToken;
 
 use super::{
-    Fixture, JobLease, MAX_OBJECT_BYTES, PACKAGE, PROJECT, SERVICE, SchedulerEpoch, capability,
-    file, importer, send, settlement,
+    BuildJobState, Fixture, JobLease, MAX_OBJECT_BYTES, PACKAGE, PROJECT, RPM_1, SERVICE,
+    SchedulerEpoch, capability, file, importer, send, settlement,
 };
-use crate::signing::{PESIGN_MD5_METADATA, steps};
+use crate::signing::{PESIGN_MD5_METADATA, run_claim, steps};
+use crate::{Repostore, VolumeSettings};
 
 const REQUEST: &str = "nested/driver.cpio.rsasign";
 const SIDECAR: &str = "driver.cpio.rsasign.sig";
@@ -31,10 +37,7 @@ const FINGERPRINT: &str = "0123456789abcdef0123456789abcdef01234567";
 #[tokio::test]
 async fn followup_reads_require_the_current_lease_and_retain_only_the_winning_source()
 -> anyhow::Result<()> {
-    let policy = serde_json::from_value(serde_json::json!({
-        "allowed_packages": [{"project":PROJECT, "package":PACKAGE}]
-    }))?;
-    let fixture = Fixture::start_with_settings(MAX_OBJECT_BYTES, None, policy).await?;
+    let fixture = start().await?;
     let (source, winning_claim) = publish_followup(&fixture).await?;
     let later = fixture
         .claim_using(PgBuildJobQueue::new(fixture.db()).with_pesign_followups())
@@ -203,8 +206,152 @@ async fn followup_reads_require_the_current_lease_and_retain_only_the_winning_so
     Ok(())
 }
 
-async fn publish_followup(fixture: &Fixture) -> anyhow::Result<(JobLease, i32)> {
+#[tokio::test]
+async fn pesign_low_disk_space_never_settles_the_first_round() -> anyhow::Result<()> {
+    let fixture = start().await?;
     let source = fixture.schedule_job("", true, "<buildinfo/>").await?;
+    bind_source(&fixture, source).await?;
+    const CPIO: &[u8] = concat!(
+        "070701",
+        "00000001",
+        "000081a4",
+        "00000000",
+        "00000000",
+        "00000001",
+        "00000000",
+        "00000006",
+        "00000000",
+        "00000000",
+        "00000000",
+        "00000000",
+        "0000000c",
+        "00000000",
+        "./module.ko\0\0\0",
+        "module\0\0",
+        "070701",
+        "00000000",
+        "00000000",
+        "00000000",
+        "00000000",
+        "00000001",
+        "00000000",
+        "00000000",
+        "00000000",
+        "00000000",
+        "00000000",
+        "00000000",
+        "0000000b",
+        "00000000",
+        "TRAILER!!!\0\0\0\0",
+    )
+    .as_bytes();
+    let inputs = [
+        (PESIGN_REPACKAGE_RECIPE, b"recipe".as_slice()),
+        ("payload.rpm", RPM_1),
+        ("driver.cpio.rsasign", CPIO),
+        ("logfile", b"first build"),
+    ];
+    let committed = fixture.stage(source, &inputs).await;
+    assert_eq!(
+        settlement(
+            fixture
+                .commit(source, BuildOutcome::Succeeded, committed)
+                .await
+        )
+        .await,
+        CommitResponse::Accepted,
+    );
+    let exhausted = tempfile::tempdir()?;
+    let state = &fixture.store.state;
+    let volume = Volume::open(
+        exhausted.path(),
+        VolumeIdentity::new("repo", &state.shard.name),
+        VolumeOptions {
+            reserve_free_bytes: u64::MAX,
+            ..Default::default()
+        },
+    )
+    .await?;
+    assert!(matches!(
+        volume.writer().await,
+        Err(StoreError::InsufficientSpace)
+    ));
+    let replica = Repostore::open(
+        volume,
+        &ShardEndpoint {
+            kind: ShardKind::Repository,
+            id: state.shard.id,
+            name: state.shard.name.clone(),
+            internal_url: "http://repo.test".parse()?,
+            external_url: "https://gateway.test/repos/main".parse()?,
+        },
+        fixture.db().clone(),
+        state.auth.clone(),
+        VolumeSettings {
+            root: exhausted.path().to_owned(),
+            max_object_bytes: MAX_OBJECT_BYTES,
+            evidence: None,
+            pesign: state.pesign.clone(),
+        },
+    )
+    .await?;
+    let job = source.job;
+    let files = RepoLayout::job_files(job.id, job.attempt)?;
+    tokio::fs::create_dir_all(exhausted.path().join(files.as_str())).await?;
+    let manifest = RepoLayout::job_manifest(job.id, job.attempt)?;
+    tokio::fs::copy(
+        fixture.dir.path().join(manifest.as_str()),
+        exhausted.path().join(manifest.as_str()),
+    )
+    .await?;
+    for (name, content) in inputs {
+        let path = RepoLayout::job_file(job.id, job.attempt, name)?;
+        tokio::fs::write(exhausted.path().join(path.as_str()), content).await?;
+    }
+    let queue = PgSignTaskQueue::new(fixture.db());
+    let claim = steps::claim(&queue, state.shard.id.0, 1, "test/pod/boot")
+        .await?
+        .pop()
+        .context("claim")?;
+    let sidecar = RepoLayout::signed_file(job.id, job.attempt, claim.attempt.number(), SIDECAR)?;
+    let signer = TestSigner::new().await?;
+    run_claim(
+        &replica,
+        &queue,
+        &signer.client(),
+        claim,
+        &CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(fixture.state(source).await?, BuildJobState::Signing);
+    assert!(matches!(
+        replica.state.volume.open_object(&sidecar).await,
+        Err(StoreError::NotFound)
+    ));
+    assert!(
+        PgBuildFollowups::new(fixture.db())
+            .get(job.id)
+            .await?
+            .is_none()
+    );
+    assert!(!importer::import_one(&replica.state).await?);
+    let rpm = RepoLayout::job_file(job.id, job.attempt, "payload.rpm")?;
+    assert_eq!(
+        tokio::fs::read(exhausted.path().join(rpm.as_str())).await?,
+        RPM_1
+    );
+    fixture.close().await;
+    Ok(())
+}
+
+async fn start() -> anyhow::Result<Fixture> {
+    let policy = serde_json::from_value(serde_json::json!({
+        "allowed_packages": [{"project":PROJECT, "package":PACKAGE}]
+    }))?;
+    Fixture::start_with_settings(MAX_OBJECT_BYTES, None, policy).await
+}
+
+async fn bind_source(fixture: &Fixture, source: JobLease) -> anyhow::Result<PesignBinding> {
     let mut tx = fixture.db().pool().begin().await?;
     let project: i64 = sqlx::query_scalar("SELECT project_id FROM repositories WHERE id = $1")
         .bind(fixture.target.repository_id)
@@ -234,7 +381,12 @@ async fn publish_followup(fixture: &Fixture) -> anyhow::Result<(JobLease, i32)> 
     PgPesignBindings::new(fixture.db())
         .bind(source, &binding)
         .await?;
+    Ok(binding)
+}
 
+async fn publish_followup(fixture: &Fixture) -> anyhow::Result<(JobLease, i32)> {
+    let source = fixture.schedule_job("", true, "<buildinfo/>").await?;
+    let binding = bind_source(fixture, source).await?;
     let inputs: [(&str, &[u8]); 4] = [
         (PESIGN_REPACKAGE_RECIPE, b"recipe"),
         ("payload.rpm", b"rpm"),
