@@ -39,31 +39,6 @@ verify_header() {
     fi
 }
 
-extract_member() (
-    # cpio writes only stdout; never restore paths, links, modes or ownership.
-    # Bound the extracted file, including a decompression expansion.
-    ulimit -f 262144
-    rpm2cpio "$1" | cpio --quiet -i --to-stdout -- ".$2" > "$3"
-    [[ -s "$3" ]] || die "$1: no payload member $2"
-)
-
-verify_target() (
-    local kind=$1 package=$2 entry=$3 cert=$4 file=$5
-    ulimit -f 262144
-    extract_member "$package" "$entry" "$file"
-    case "$kind:$entry" in
-        module:*.ko.xz) xz -dc -- "$file" > "$file.ko" ;;
-        module:*.ko.gz) gzip -dc -- "$file" > "$file.ko" ;;
-        module:*.ko.zst) zstd -qdc -- "$file" > "$file.ko" ;;
-        module:*.ko|module:*.mod) mv -- "$file" "$file.ko" ;;
-        module:*) die "unsupported module path: $entry" ;;
-        pe:*) "${OBSR_PESIGN_SBVERIFY:-sbverify}" --cert "$cert" "$file" ;;
-    esac
-    if [[ $kind == module ]]; then
-        verify_tool module "$cert" "$file.ko"
-    fi
-)
-
 verify_evidence() {
     local evidence=$1 scratch=$2 cert file nevra digest kind base entry actual target
     local modules=0 images=0 source=0 exempt=0
@@ -109,12 +84,13 @@ verify_evidence() {
         target="$base:$entry"
         [[ ! ${targets[$target]+set} ]] || die "duplicate target: $target"
         targets[$target]=1
-        verify_target "$kind" "$evidence/rpms/$base" "$entry" "$cert" "$scratch/member"
         printf '%s\t%s\t%s\n' "$kind" "$base" "$entry"
         if [[ $kind == module ]]; then ((modules+=1)); else ((images+=1)); fi
-    done < "$evidence/targets.tsv"
+    done < "$evidence/targets.tsv" > "$scratch/targets.tsv"
     ((modules && images && source && exempt)) ||
         die "evidence must cover modules, PE images, source and exempt RPMs"
+    verify_tool targets "$cert" "$evidence/rpms" < "$scratch/targets.tsv"
+    cat -- "$scratch/targets.tsv"
     printf 'passed: %s module, %s PE, %s source RPM, %s exempt RPM\n' \
         "$modules" "$images" "$source" "$exempt"
 }

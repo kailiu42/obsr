@@ -2,6 +2,7 @@
 
 mod module;
 mod newc;
+mod targets;
 #[cfg(test)]
 mod tests;
 
@@ -65,10 +66,27 @@ fn run(args: &[OsString]) -> Result<()> {
         [mode, cert, file] if mode == "module" => {
             module::verify(Path::new(cert), Path::new(file))?;
         }
+        [mode, cert, rpm_dir] if mode == "targets" => {
+            let sbverify = env::var_os("OBSR_PESIGN_SBVERIFY")
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "sbverify".into());
+            targets::verify(
+                io::stdin().lock(),
+                Path::new(cert),
+                Path::new(rpm_dir),
+                &sbverify,
+                |rpm| {
+                    let mut command = Command::new("rpm2cpio");
+                    command.arg(rpm);
+                    command
+                },
+            )?;
+        }
         _ => bail!(
             "usage: pesign archive CERT REQUEST SIGNATURE [REFERENCE]\n\
              \x20      pesign members REQUEST DIRECTORY\n\
-             \x20      pesign module CERT MODULE"
+             \x20      pesign module CERT MODULE\n\
+             \x20      pesign targets CERT RPM_DIR < VALIDATED_TARGETS.tsv"
         ),
     }
     Ok(())
