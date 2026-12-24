@@ -1,0 +1,105 @@
+// Wire subset of the Container Storage Interface v1.11.0 specification
+// (upstream Apache-2.0): https://github.com/container-storage-interface/spec/blob/v1.11.0/csi.proto
+// Only supported Identity and Node RPCs are described here. The transport
+// responds with UNIMPLEMENTED for the remaining standard RPC paths.
+syntax = "proto3";
+package csi.v1;
+
+import "google/protobuf/wrappers.proto";
+
+service Identity {
+  rpc GetPluginInfo(GetPluginInfoRequest) returns (GetPluginInfoResponse);
+  rpc GetPluginCapabilities(GetPluginCapabilitiesRequest) returns (GetPluginCapabilitiesResponse);
+  rpc Probe(ProbeRequest) returns (ProbeResponse);
+}
+
+service Node {
+  rpc NodePublishVolume(NodePublishVolumeRequest) returns (NodePublishVolumeResponse);
+  rpc NodeUnpublishVolume(NodeUnpublishVolumeRequest) returns (NodeUnpublishVolumeResponse);
+  rpc NodeGetCapabilities(NodeGetCapabilitiesRequest) returns (NodeGetCapabilitiesResponse);
+  rpc NodeGetInfo(NodeGetInfoRequest) returns (NodeGetInfoResponse);
+}
+
+message GetPluginInfoRequest {}
+message GetPluginInfoResponse {
+  string name = 1;
+  string vendor_version = 2;
+  map<string, string> manifest = 3;
+}
+
+message GetPluginCapabilitiesRequest {}
+message GetPluginCapabilitiesResponse { repeated PluginCapability capabilities = 1; }
+
+message PluginCapability {
+  message Service { int32 type = 1; }
+  message VolumeExpansion { int32 type = 1; }
+  oneof type {
+    Service service = 1;
+    VolumeExpansion volume_expansion = 2;
+  }
+}
+
+message ProbeRequest {}
+message ProbeResponse { google.protobuf.BoolValue ready = 1; }
+
+message NodeGetCapabilitiesRequest {}
+message NodeGetCapabilitiesResponse { repeated NodeServiceCapability capabilities = 1; }
+
+message NodeServiceCapability {
+  message RPC { int32 type = 1; }
+  oneof type { RPC rpc = 1; }
+}
+
+message NodeGetInfoRequest {}
+message NodeGetInfoResponse {
+  string node_id = 1;
+  int64 max_volumes_per_node = 2;
+  Topology accessible_topology = 3;
+}
+
+message Topology { map<string, string> segments = 1; }
+
+message VolumeCapability {
+  message BlockVolume {}
+  message MountVolume {
+    string fs_type = 1;
+    repeated string mount_flags = 2;
+    string volume_mount_group = 3;
+  }
+  message AccessMode {
+    enum Mode {
+      UNKNOWN = 0;
+      SINGLE_NODE_WRITER = 1;
+      SINGLE_NODE_READER_ONLY = 2;
+      MULTI_NODE_READER_ONLY = 3;
+      MULTI_NODE_SINGLE_WRITER = 4;
+      MULTI_NODE_MULTI_WRITER = 5;
+      SINGLE_NODE_SINGLE_WRITER = 6;
+      SINGLE_NODE_MULTI_WRITER = 7;
+    }
+    Mode mode = 1;
+  }
+  oneof access_type {
+    BlockVolume block = 1;
+    MountVolume mount = 2;
+  }
+  AccessMode access_mode = 3;
+}
+
+message NodePublishVolumeRequest {
+  string volume_id = 1;
+  map<string, string> publish_context = 2;
+  string staging_target_path = 3;
+  string target_path = 4;
+  VolumeCapability volume_capability = 5;
+  bool readonly = 6;
+  map<string, string> secrets = 7;
+  map<string, string> volume_context = 8;
+}
+message NodePublishVolumeResponse {}
+
+message NodeUnpublishVolumeRequest {
+  string volume_id = 1;
+  string target_path = 2;
+}
+message NodeUnpublishVolumeResponse {}

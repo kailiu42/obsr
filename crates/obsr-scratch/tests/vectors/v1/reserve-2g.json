@@ -1,0 +1,1 @@
+{"namespace":"builds","owner":"worker-a","jobName":"rpm-example","attemptNonce":"101112131415161718191a1b1c1d1e1f","nodeUID":"node-uid","runtime":"obsr-scratch-userns","profileDigest":"sha256:0000000000000000000000000000000000000000000000000000000000000000","D":"2147483648","I":"1073741824","A":"1073741824","expiry":"2000000000"}

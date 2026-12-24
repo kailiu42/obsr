@@ -1,0 +1,23 @@
+// Kubelet plugin registration v1 wire binding. Protocol reference:
+// kubernetes/kubelet v0.34.1 (Apache-2.0), pkg/apis/pluginregistration/v1/api.proto.
+syntax = "proto3";
+package pluginregistration;
+
+service Registration {
+  rpc GetInfo(InfoRequest) returns (PluginInfo);
+  rpc NotifyRegistrationStatus(RegistrationStatus) returns (RegistrationStatusResponse);
+}
+
+message InfoRequest {}
+message PluginInfo {
+  string type = 1;
+  string name = 2;
+  string endpoint = 3;
+  repeated string supported_versions = 4;
+}
+
+message RegistrationStatus {
+  bool plugin_registered = 1;
+  string error = 2;
+}
+message RegistrationStatusResponse {}

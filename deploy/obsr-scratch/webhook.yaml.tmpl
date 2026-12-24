@@ -1,0 +1,157 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: obsr-scratch-webhook
+  namespace: obsr-scratch-system
+spec:
+  replicas: 2
+  strategy:
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: obsr-scratch-webhook
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: obsr-scratch-webhook
+    spec:
+      serviceAccountName: obsr-scratch-webhook
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      nodeSelector:
+        kubernetes.io/os: linux
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: obsr-scratch-webhook
+                topologyKey: kubernetes.io/hostname
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: webhook
+          image: "${SCRATCH_WEBHOOK_IMAGE}"
+          args: [webhook, /etc/obsr-scratch/webhook.json]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          ports:
+            - name: https
+              containerPort: 8443
+              protocol: TCP
+          readinessProbe:
+            tcpSocket:
+              port: https
+          resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi
+            limits:
+              memory: 128Mi
+          volumeMounts:
+            - name: credentials
+              mountPath: /etc/obsr-scratch
+              readOnly: true
+            - name: kube-api
+              mountPath: /var/run/obsr-scratch/kube-api
+              readOnly: true
+      volumes:
+        - name: credentials
+          secret:
+            secretName: obsr-scratch-webhook
+            defaultMode: 0440
+            items:
+              - key: webhook.json
+                path: webhook.json
+              - key: serving.pem
+                path: serving.pem
+              - key: serving-key.pem
+                path: serving-key.pem
+              - key: apiserver-client-ca.pem
+                path: apiserver-client-ca.pem
+              - key: admission.pem
+                path: admission.pem
+              - key: admission-key.pem
+                path: admission-key.pem
+              - key: node-server-ca.pem
+                path: node-server-ca.pem
+        - name: kube-api
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 3600
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: obsr-scratch-webhook
+  namespace: obsr-scratch-system
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: obsr-scratch-webhook
+  ports:
+    - name: https
+      port: 443
+      targetPort: https
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: obsr-scratch-webhook
+  namespace: obsr-scratch-system
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: obsr-scratch-webhook
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: obsr-scratch-webhook
+  namespace: obsr-scratch-system
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: obsr-scratch-webhook
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - ipBlock:
+            cidr: "${SCRATCH_APISERVER_SOURCE_CIDR}"
+      ports:
+        - protocol: TCP
+          port: 8443
+  egress:
+    - to:
+        - ipBlock:
+            cidr: "${SCRATCH_APISERVER_DESTINATION_CIDR}"
+      ports:
+        - protocol: TCP
+          port: ${SCRATCH_APISERVER_PORT}
+    - to:
+        - ipBlock:
+            cidr: "${SCRATCH_NODE_CIDR}"
+      ports:
+        - protocol: TCP
+          port: 9443

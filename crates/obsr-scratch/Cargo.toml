@@ -1,0 +1,37 @@
+[package]
+name = "obsr-scratch"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+hex.workspace = true
+hyper-util = { workspace = true, features = ["server-auto", "tokio", "service"] }
+prost.workspace = true
+reqwest = { workspace = true, features = ["rustls"] }
+rustix.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+socket2.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "process", "signal", "sync"] }
+tokio-rustls.workspace = true
+tokio-stream = { workspace = true, features = ["net"] }
+tonic = { workspace = true, features = ["server", "router"] }
+tonic-prost.workspace = true
+url.workspace = true
+uuid.workspace = true
+x509-parser.workspace = true
+
+[build-dependencies]
+protox.workspace = true
+tonic-prost-build.workspace = true
+
+[lints]
+workspace = true
