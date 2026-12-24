@@ -1022,6 +1022,48 @@ async fn evidence_budget_evicts_old_attempts_without_affecting_import() -> anyho
 }
 
 #[tokio::test]
+async fn sensitive_evidence_is_not_staged_and_does_not_fence_settlement() -> anyhow::Result<()> {
+    let fixture = Fixture::start_with_evidence(NonZeroU64::new(4096).unwrap()).await?;
+    for (name, content) in [
+        ("logfile", b"PASSWORD=synthetic-value\n".as_slice()),
+        ("_buildenv", b"-----BEGIN PRIVATE KEY-----\nsynthetic\n"),
+        ("nested/ticket.json", b"ordinary bytes\n"),
+    ] {
+        let lease = fixture.schedule().await?;
+        let mut submitted = vec![(name, content)];
+        if name != "logfile" {
+            submitted.push(("logfile", FIRST_LOG));
+        }
+        let files = fixture.stage(lease, &submitted).await;
+        assert_eq!(
+            settlement(fixture.commit(lease, BuildOutcome::Failed, files).await).await,
+            CommitResponse::Accepted
+        );
+        assert!(importer::import_one(&fixture.store.state).await?);
+        assert_eq!(fixture.state(lease).await?, BuildJobState::Done);
+        assert!(!fixture.archived_attempt(lease).try_exists()?);
+        assert!(
+            !fixture
+                .evidence_root()
+                .join(".archive/pending")
+                .try_exists()?
+        );
+    }
+
+    let lease = fixture.schedule().await?;
+    let submitted = [("logfile", FIRST_LOG), ("_buildenv", b"LC_ALL=C\n")];
+    let files = fixture.stage(lease, &submitted).await;
+    assert_eq!(
+        settlement(fixture.commit(lease, BuildOutcome::Failed, files).await).await,
+        CommitResponse::Accepted
+    );
+    assert!(importer::import_one(&fixture.store.state).await?);
+    fixture.assert_evidence(lease, &submitted)?;
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn unarchivable_and_bad_host_commits_follow_normal_settlement() -> anyhow::Result<()> {
     let fixture = Fixture::start_with_evidence(NonZeroU64::new(4096).unwrap()).await?;
     let lease = fixture.schedule().await?;

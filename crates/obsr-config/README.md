@@ -231,10 +231,13 @@ evidence is evicted to make room for new captures.
 
 Only enable this for test inputs and outputs known to contain no secrets.
 The archive copies verified result files, not request envelopes, leases,
-tickets, keys, telemetry, or service authentication metadata. It cannot detect
-or redact secrets embedded in arbitrary file content. Capture failures do not
-block normal uploads or change acceptance checks; no protocol changes are
-needed by clients.
+tickets, keys, telemetry, or service authentication metadata. Before writing
+anything, it skips the whole capture if a filename or raw file contains a
+recognized credential, ticket, or private-key marker. It does not log the
+matched text or redact files. This check cannot guarantee detection of secrets
+in arbitrary data, such as compressed artifacts. Capture failures do not block
+normal uploads or change acceptance checks; no protocol changes are needed by
+clients.
 
 ### Source layer limits
 
