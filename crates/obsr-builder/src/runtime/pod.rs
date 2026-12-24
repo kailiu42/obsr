@@ -48,6 +48,14 @@ const PRIVATE_FS: MountFlags = MountFlags::NOSUID
     .union(MountFlags::NODEV)
     .union(MountFlags::NOEXEC);
 
+/// Exit status reserved for the trusted runner's native Pod preflight refusal.
+pub const POD_PREFLIGHT_EXIT_CODE: i32 = 79;
+
+/// The native Pod runner could not establish its required isolation.
+#[derive(Debug, thiserror::Error)]
+#[error("native Pod preflight refused: {0:#}")]
+pub struct PodPreflightError(#[source] anyhow::Error);
+
 /// Platform runtime pinned by the trusted Pod launcher.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PodRuntime {
@@ -87,13 +95,10 @@ impl FromStr for PodRuntime {
 /// reservation. The host/guest gate, not the runner, attests device identity.
 ///
 /// # Errors
-/// Rejects mismatched launch evidence, scratch capacity, isolation or framed Start.
+/// Returns [`PodPreflightError`] for mismatched launch evidence, scratch or isolation.
+/// Errors handling Start, the session or its output are not preflight refusals.
 pub fn run_pod(runtime: PodRuntime, grant: u64, profile: &TrustedProfile) -> Result<()> {
-    ensure!(
-        runtime.isolation() == profile.isolation,
-        "mismatched Pod runner execution profile"
-    );
-    let cgroup = prepare(runtime, grant, Launch::Build)?;
+    let cgroup = prepare_build(runtime, grant, profile).map_err(PodPreflightError)?;
     let objects = File::from(open(
         "/input/objects",
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
@@ -135,6 +140,18 @@ pub fn run_pod(runtime: PodRuntime, grant: u64, profile: &TrustedProfile) -> Res
             },
         },
     )
+}
+
+fn prepare_build(
+    runtime: PodRuntime,
+    grant: u64,
+    profile: &TrustedProfile,
+) -> Result<Option<String>> {
+    ensure!(
+        runtime.isolation() == profile.isolation,
+        "mismatched Pod runner execution profile"
+    );
+    prepare(runtime, grant, Launch::Build)
 }
 
 /// Check a pinned, credential-free Pod sandbox without reading a Start or running RPM.
@@ -621,4 +638,22 @@ fn check_cgroup(cgroup: &str, budget: Budget) -> Result<()> {
         "Pod cgroup ceilings do not match Start"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mismatched_pod_profile_is_rejected_as_preflight() {
+        let profile = TrustedProfile {
+            id: "native-pod".into(),
+            bootstrap_id: "pod-bootstrap".into(),
+            bootstrap_sha256: [1; 32],
+            isolation: IsolationClass::Container,
+            architecture: "x86_64".into(),
+        };
+        let error = run_pod(PodRuntime::Kata, 1 << 30, &profile).unwrap_err();
+        assert!(error.is::<PodPreflightError>(), "{error:#}");
+    }
 }

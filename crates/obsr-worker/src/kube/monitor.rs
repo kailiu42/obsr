@@ -2,7 +2,9 @@
 
 use serde_json::Value;
 
-use crate::pod::{PHASE_FAILED_EXIT_CODE, PHASE_FENCED_EXIT_CODE, PREFLIGHT_EXIT_CODE};
+use crate::pod::{
+    NATIVE_PREFLIGHT_EXIT_CODE, PHASE_FAILED_EXIT_CODE, PHASE_FENCED_EXIT_CODE, PREFLIGHT_EXIT_CODE,
+};
 
 /// A controller observation. Transfer start must be retained across later snapshots.
 #[derive(Debug, PartialEq, Eq)]
@@ -24,6 +26,7 @@ pub(super) enum Outcome {
     OomKilled,
     DiskLimit,
     NodeFailure,
+    NativePreflightFailed,
     PhaseFailed,
     Badhost,
     Fenced,
@@ -75,6 +78,17 @@ fn outcome(
     // being terminated by Kubernetes.
     if fetch_outcome == Some(Outcome::Fenced) || transfer_outcome == Some(Outcome::Fenced) {
         return Outcome::Fenced;
+    }
+    if build
+        .and_then(current_termination)
+        .is_some_and(|termination| {
+            !synthetic_termination(termination)
+                && termination["reason"] != "OOMKilled"
+                && termination["signal"].as_i64().unwrap_or(0) == 0
+                && exit_code(termination) == Some(NATIVE_PREFLIGHT_EXIT_CODE)
+        })
+    {
+        return Outcome::NativePreflightFailed;
     }
     match status["reason"].as_str() {
         Some("DeadlineExceeded") => return Outcome::DeadlineExceeded,
@@ -403,6 +417,56 @@ mod tests {
             {"name": "build", "state": {"terminated": {"reason": "Error", "exitCode": PREFLIGHT_EXIT_CODE}}}
         ]);
         assert_eq!(classify(&pod).outcome, Outcome::NodeFailure);
+    }
+
+    #[test]
+    fn only_a_real_build_preflight_exit_can_quarantine_native_execution() {
+        for (name, reason, code, signal, expected) in [
+            (
+                "build",
+                "Error",
+                NATIVE_PREFLIGHT_EXIT_CODE,
+                0,
+                Outcome::NativePreflightFailed,
+            ),
+            ("build", "Error", 70, 0, Outcome::Badhost),
+            (
+                "build",
+                "StartError",
+                NATIVE_PREFLIGHT_EXIT_CODE,
+                0,
+                Outcome::Badhost,
+            ),
+            (
+                "build",
+                "Error",
+                NATIVE_PREFLIGHT_EXIT_CODE,
+                9,
+                Outcome::Badhost,
+            ),
+            (
+                "fetch",
+                "Error",
+                NATIVE_PREFLIGHT_EXIT_CODE,
+                0,
+                Outcome::Badhost,
+            ),
+        ] {
+            let pod = json!({
+                "status": {
+                    "phase": "Failed",
+                    "initContainerStatuses": [{
+                        "name": name,
+                        "state": {"terminated": {"reason": reason, "exitCode": code, "signal": signal}}
+                    }]
+                }
+            });
+            assert_eq!(
+                classify(&pod).outcome,
+                expected,
+                "{name}, {reason}, {code}, {signal}"
+            );
+        }
     }
 
     #[test]

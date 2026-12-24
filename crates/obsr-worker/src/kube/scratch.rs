@@ -185,9 +185,21 @@ impl NativePod {
             .context("invalid scratch Node boot ID")
     }
 
+    fn fixed_disk_length(&self) -> u64 {
+        self.geometry[&self.input_bytes].length + self.geometry[&self.output_bytes].length
+    }
+
+    /// Return the largest certified D whose full D, I and A lengths fit the disk budget after E.
+    pub(crate) fn advertised_disk(&self, remaining: u64) -> u64 {
+        let workspace = remaining.saturating_sub(self.fixed_disk_length());
+        self.geometry
+            .iter()
+            .rev()
+            .find_map(|(&bytes, geometry)| (geometry.length <= workspace).then_some(bytes))
+            .unwrap_or_default()
+    }
+
     pub(crate) fn disk_overhead(&self, workspace: Option<u64>) -> u64 {
-        let fixed =
-            self.geometry[&self.input_bytes].length + self.geometry[&self.output_bytes].length;
         let excess = workspace.map_or_else(
             || {
                 self.geometry
@@ -198,7 +210,7 @@ impl NativePod {
             },
             |bytes| self.geometry[&bytes].length - bytes,
         );
-        fixed + excess
+        self.fixed_disk_length() + excess
     }
 
     pub(super) fn plan(

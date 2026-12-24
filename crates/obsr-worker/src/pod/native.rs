@@ -1,9 +1,11 @@
 use std::{
+    cell::Cell,
     fs::{self, File},
     io::{self, Read as _, Write as _},
     os::{fd::OwnedFd, unix::fs::PermissionsExt as _},
     path::Path,
     process::{Child, Stdio},
+    rc::Rc,
     thread,
     time::{Duration, Instant},
 };
@@ -25,6 +27,7 @@ use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl, statfs};
 use sha2::{Digest as _, Sha256};
 
 use super::{
+    NATIVE_PREFLIGHT_EXIT_CODE,
     frames::{BuildLog, BuildSample, LOG_CHUNK_BYTES},
     isolation::{self, Runtime},
     local_arch,
@@ -46,6 +49,10 @@ const HEARTBEAT_MS: u64 = 15_000;
 const BOOTSTRAP: &str = "obsr-native-pod-bootstrap-v1";
 pub(super) const GENERATED: &str = "_generated_buildreqs";
 pub(super) const GENERATED_MAX_BYTES: usize = 100_000;
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0:#}")]
+pub(super) struct PreflightFailure(#[source] anyhow::Error);
 
 fn profile() -> Result<(TrustedProfile, &'static str, &'static [u8])> {
     let (id, isolation, runtime, marker) = match isolation::runtime()? {
@@ -78,6 +85,10 @@ fn profile() -> Result<(TrustedProfile, &'static str, &'static [u8])> {
 }
 
 pub(super) fn scratch(path: &Path, readonly: bool, expected: Option<u64>) -> Result<(u64, u64)> {
+    check_scratch(path, readonly, expected).map_err(|error| PreflightFailure(error).into())
+}
+
+fn check_scratch(path: &Path, readonly: bool, expected: Option<u64>) -> Result<(u64, u64)> {
     let fs = statfs(path)?;
     let bytes = fs.f_blocks.checked_mul(BLOCK_BYTES);
     ensure!(
@@ -241,13 +252,14 @@ pub(super) async fn run() -> Result<()> {
 
 fn build() -> Result<()> {
     use wire::envelope::Body;
-    let (profile, runtime, marker) = profile()?;
-    isolation::no_credentials()?;
+    let (profile, runtime, marker) = profile().map_err(PreflightFailure)?;
+    isolation::no_credentials().map_err(PreflightFailure)?;
     let input = Path::new(INPUT);
     let output = Path::new(OUTPUT);
     let (disk, _) = scratch(Path::new(WORK), false, None)?;
     scratch(input, true, None)?;
     let (output_bytes, _) = scratch(output, false, None)?;
+    let (bytes, files) = output_budget(output_bytes).map_err(PreflightFailure)?;
     let mut start = open_phase_file(input, START)?;
     let frame = driver::read_frame(&mut start)?;
     ensure!(
@@ -260,6 +272,7 @@ fn build() -> Result<()> {
     let objects = open_phase_file(input, OBJECTS)?;
     let cancellation = Cancellation::default();
     let mut samples = Observations::default();
+    let runner_refused = Rc::new(Cell::new(false));
     BuildLog::emit(0, marker);
     let run = driver::execute(
         RunRequest {
@@ -271,21 +284,24 @@ fn build() -> Result<()> {
             cancellation: &cancellation,
         },
         |_, spec| {
-            ensure!(
-                spec.budget().disk_bytes == disk,
-                "native RPM disk budget disagrees with work scratch"
-            );
             let limits = spec
                 .spec()
                 .limits
                 .as_ref()
                 .context("missing native RPM limits")?;
-            let (bytes, files) = output_budget(output_bytes)?;
-            ensure!(
-                limits.max_output_bytes == bytes && limits.max_output_files == files,
-                "native RPM result limits disagree with output scratch"
-            );
-            launch(&profile, runtime, disk)
+            if spec.budget().disk_bytes != disk {
+                return Err(PreflightFailure(anyhow::anyhow!(
+                    "native RPM disk budget disagrees with work scratch"
+                ))
+                .into());
+            }
+            if limits.max_output_bytes != bytes || limits.max_output_files != files {
+                return Err(PreflightFailure(anyhow::anyhow!(
+                    "native RPM result limits disagree with output scratch"
+                ))
+                .into());
+            }
+            launch(&profile, runtime, disk, Rc::clone(&runner_refused))
         },
         |body| match body {
             Body::Log(log) => {
@@ -298,7 +314,14 @@ fn build() -> Result<()> {
             Body::Sample(sample) => samples.record(sample),
             _ => {}
         },
-    )?;
+    );
+    if runner_refused.get() {
+        return Err(PreflightFailure(anyhow::anyhow!(
+            "native RPM runner refused isolation, scratch or file-capability checks"
+        ))
+        .into());
+    }
+    let run = run?;
     let report = run.report;
     let outcome = match wire::Outcome::try_from(report.outcome)? {
         wire::Outcome::Success => JobOutcome::Succeeded,
@@ -335,7 +358,12 @@ fn build() -> Result<()> {
     Handoff::write(output, result)
 }
 
-fn launch(profile: &TrustedProfile, runtime: &str, disk: u64) -> Result<ContainerConnection> {
+fn launch(
+    profile: &TrustedProfile,
+    runtime: &str,
+    disk: u64,
+    runner_refused: Rc<Cell<bool>>,
+) -> Result<ContainerConnection> {
     let (child_read, parent_write) = io::pipe()?;
     let (parent_read, child_write) = io::pipe()?;
     let (mut diagnostics, child_diagnostics) = io::pipe()?;
@@ -363,7 +391,7 @@ fn launch(profile: &TrustedProfile, runtime: &str, disk: u64) -> Result<Containe
         .spawn()
         .context("starting native RPM runner in its process sandbox")?;
     Ok(ContainerConnection::new(write, read, move |success| {
-        reap(child, success)?;
+        runner_refused.set(reap(child, success)?);
         drain
             .join()
             .map_err(|_| anyhow::anyhow!("native RPM diagnostic drain panicked"))??;
@@ -371,29 +399,35 @@ fn launch(profile: &TrustedProfile, runtime: &str, disk: u64) -> Result<Containe
     }))
 }
 
-fn reap(mut child: Child, success: bool) -> Result<()> {
-    if success {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            if let Some(status) = child.try_wait()? {
-                ensure!(
-                    status.success(),
-                    "native RPM runner cleanup failed: {status}"
-                );
-                return Ok(());
-            }
-            thread::sleep(Duration::from_millis(10));
+fn reap(mut child: Child, success: bool) -> Result<bool> {
+    // A preflight refusal closes the runner's pipes before unshare has reaped
+    // PID 1 and propagated its exit code. Give unshare a bounded chance to do
+    // so rather than overwriting the evidence with SIGKILL on transport EOF.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            ensure!(
+                !success || status.success(),
+                "native RPM runner cleanup failed: {status}"
+            );
+            break status;
         }
-    }
-    // unshare --kill-child=KILL installs a parent-death signal for the
-    // runner, which is PID 1 of the disposable recipe PID namespace.
-    child.kill()?;
-    child.wait()?;
-    ensure!(
-        !success,
-        "native RPM runner did not exit after verified results"
-    );
-    Ok(())
+        if Instant::now() >= deadline {
+            // unshare --kill-child=KILL installs a parent-death signal for
+            // the runner, PID 1 of the disposable recipe PID namespace.
+            child.kill()?;
+            let status = child.wait()?;
+            ensure!(
+                !success,
+                "native RPM runner did not exit after verified results"
+            );
+            break status;
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    // Only the fixed runner emits this exit code, before reading Start or
+    // launching anything from the recipe. Logs are not evidence.
+    Ok(status.code() == Some(NATIVE_PREFLIGHT_EXIT_CODE))
 }
 
 fn generated_requirements(requirements: &[String]) -> Result<Vec<u8>> {
@@ -490,5 +524,31 @@ impl Observations {
         telemetry.sample_count = Some(u32::try_from(self.count + 1).unwrap_or(u32::MAX));
         BuildSample::emit(self.count, telemetry);
         self.count += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+
+    use super::*;
+
+    #[test]
+    fn scratch_geometry_mismatch_is_a_preflight_refusal() -> Result<()> {
+        let scratch_dir = tempfile::tempdir()?;
+        let error = scratch(scratch_dir.path(), false, Some(0)).unwrap_err();
+        assert!(error.is::<PreflightFailure>(), "{error:#}");
+        Ok(())
+    }
+
+    #[test]
+    fn runner_reap_preserves_only_the_reserved_preflight_exit() -> Result<()> {
+        for (code, expected) in [(0, false), (1, false), (NATIVE_PREFLIGHT_EXIT_CODE, true)] {
+            let child = Command::new("/bin/sh")
+                .args(["-c", "exit \"$1\"", "runner", &code.to_string()])
+                .spawn()?;
+            assert_eq!(reap(child, false)?, expected, "runner exit {code}");
+        }
+        Ok(())
     }
 }
