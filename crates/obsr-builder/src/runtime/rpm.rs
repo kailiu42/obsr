@@ -2,6 +2,8 @@
 
 mod check_files;
 mod header;
+
+pub(crate) use header::read_boot_rpm;
 mod order;
 mod recipe;
 

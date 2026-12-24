@@ -4,8 +4,8 @@
 //! Set `OBSR_NATIVE_KVM_BUNDLE` to an administrator-prepared, signed local boot
 //! bundle with the `leap16-rpm-v1` bootstrap identity and SHA-256 of the checked-in
 //! `rpms.lock`. Set `OBSR_NATIVE_KVM_PUBLIC_KEY` to the trusted Ed25519 public key
-//! (64 hex digits). The bundle needs a native guest kernel, initramfs/guest agent,
-//! firmware, and notices. `/dev/kvm` and `/dev/vhost-vsock` must be accessible.
+//! (64 hex digits). The directory needs signed `runner/` and `fallback/`
+//! components. `/dev/kvm` and `/dev/vhost-vsock` must be accessible.
 //!
 //! From the workspace root, prepare shared replay inputs and then run:
 //! ```text
@@ -44,7 +44,7 @@ use fixture::{
 };
 use obsr_builder::{
     driver::{Cancellation, ReapError, RunRequest, RunResult},
-    kvm::{self, Bundle, VmBudget},
+    kvm::{self, BootPlan, VmBudget},
 };
 use obsr_proto::builder::v1::{
     CheckOutcome, ExecutionProfile, FileRole, IsolationClass, Outcome, Phase, Sample, SampleKind,
@@ -213,7 +213,7 @@ fn artifact(run: &RunResult, basename: &str, role: FileRole) -> Result<PathBuf> 
     Ok(path)
 }
 
-fn run(bundle: &Bundle, fixture: &mut Fixture, scenario: Scenario) -> Result<Attempt> {
+fn run(bundle: &BootPlan, fixture: &mut Fixture, scenario: Scenario) -> Result<Attempt> {
     let slot = tempdir()?;
     let staging = tempdir()?;
     let run_id = scenario.run_id();
@@ -371,7 +371,7 @@ fn qemu_child() -> Result<OwnedFd> {
     Ok(fd)
 }
 
-fn signed_bundle() -> Result<Bundle> {
+fn signed_bundle() -> Result<BootPlan> {
     let bundle_dir = env::var_os("OBSR_NATIVE_KVM_BUNDLE").context("set OBSR_NATIVE_KVM_BUNDLE")?;
     let mut public_key = [0; 32];
     hex::decode_to_slice(
@@ -379,7 +379,7 @@ fn signed_bundle() -> Result<Bundle> {
         &mut public_key,
     )
     .context("expected 64 hex digits in OBSR_NATIVE_KVM_PUBLIC_KEY")?;
-    let bundle = Bundle::load(Path::new(&bundle_dir), public_key)?;
+    let bundle = BootPlan::load_directory(Path::new(&bundle_dir), public_key)?;
     let lock_digest: [u8; 32] = Sha256::digest(LOCK).into();
     ensure!(
         bundle.profile().bootstrap_id == BOOTSTRAP
@@ -394,8 +394,8 @@ fn signed_bundle() -> Result<Bundle> {
 #[tokio::test]
 #[ignore = "requires a signed native KVM bundle and verified Leap RPM fixtures"]
 async fn worker_build_checks_project_certificate_from_tls_gateway() -> Result<()> {
-    let bundle = signed_bundle()?;
-    support::check_native_project_certificate(&bundle).await
+    signed_bundle()?;
+    support::check_native_project_certificate().await
 }
 
 #[test]

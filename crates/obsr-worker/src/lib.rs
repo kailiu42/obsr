@@ -44,7 +44,7 @@ struct Runtime {
     plane: WorkerDataPlane,
     cache: cache::BinaryCache,
     resources: resources::Resources,
-    native_kvm: Option<obsr_builder::kvm::Bundle>,
+    native_kvm: Option<obsr_builder::kvm::BootPlan>,
     cgroups: Option<cgroup::Cgroups>,
     kube: Option<kube::Controller>,
     ready: watch::Sender<bool>,

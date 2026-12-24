@@ -65,6 +65,9 @@ pub trait Transport {
         0
     }
 
+    /// Observe the driver's first verified acceptance of Start.
+    fn accepted(&mut self) {}
+
     /// Transmit a bounded control message without waiting on an output consumer.
     ///
     /// # Errors
@@ -97,6 +100,20 @@ impl ReapError {
     #[must_use]
     pub const fn new(source: anyhow::Error) -> Self {
         Self { source }
+    }
+
+    /// Keep the original failure available for classification even when cleanup fails.
+    pub(crate) fn after<T>(result: Result<T>, cleanup: Result<()>) -> Result<T> {
+        match cleanup {
+            Ok(()) => result,
+            Err(error) => {
+                let reap = Self::new(error);
+                match result {
+                    Ok(_) => Err(reap.into()),
+                    Err(original) => Err(original.context(reap)),
+                }
+            }
+        }
     }
 }
 
@@ -221,7 +238,10 @@ pub(crate) fn execute_plan<T: Transport>(
         started,
         &mut events,
     );
-    transport.reap().map_err(ReapError::new)?;
+    let result = ReapError::after(result, transport.reap());
+    if result.as_ref().is_err_and(|error| error.is::<ReapError>()) {
+        return result;
+    }
     if let Some(reason) = cancellation.reason() {
         return Ok(stopped(reason));
     }
@@ -348,6 +368,7 @@ fn receive_run(
         match body {
             Body::Accepted(_) => {
                 receive.accepted = true;
+                control.transport.accepted();
                 deadlines.idle = Some(after(now, limits.log_idle_timeout_ms)?);
                 // Across independent sockets, authorizing logs before acceptance
                 // would let a legitimate log overtake that control message.
@@ -766,7 +787,7 @@ impl Stage {
     }
 }
 
-fn stopped(reason: StopReason) -> RunResult {
+pub(crate) fn stopped(reason: StopReason) -> RunResult {
     RunResult {
         report: BuildReport {
             outcome: if reason == StopReason::Timeout {
@@ -1187,6 +1208,7 @@ mod tests {
             let error = execute_replay(staging.path(), &trace, |_| {})
                 .expect_err("a disconnected run cannot succeed");
             assert_eq!(error.is::<ReapError>(), reap_failure);
+            assert!(format!("{error:#}").contains("runner disconnected"));
             assert_eq!(trace.cancel.get(), Some(StopReason::Canceled));
             assert!(trace.reaped.get());
         }

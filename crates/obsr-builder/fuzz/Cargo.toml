@@ -33,3 +33,10 @@ path = "fuzz_targets/session.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "boot_rpm"
+path = "fuzz_targets/boot_rpm.rs"
+test = false
+doc = false
+bench = false

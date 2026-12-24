@@ -53,6 +53,7 @@ mod pty;
 mod rpm;
 
 pub use guest::run_guest;
+pub(crate) use rpm::read_boot_rpm;
 pub use rpm::verify_rpm_artifacts;
 
 const BUILD_UID: u32 = 399;

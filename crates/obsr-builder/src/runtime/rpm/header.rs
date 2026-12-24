@@ -16,11 +16,33 @@ const MAX_STRINGS: usize = 1 << 19;
 pub(super) fn read(file: &mut File) -> Result<PackageMetadata> {
     let length = file.metadata()?.len();
     file.rewind()?;
+    read_metadata(file, length, length)
+}
+
+pub(crate) fn read_boot_rpm(
+    mut input: impl Read,
+    length: u64,
+    header_limit: u64,
+    nevra: &obsr_proto::builder::v1::Nevra,
+    hdrmd5: Option<&[u8]>,
+) -> Result<PackageMetadata> {
+    let metadata = read_metadata(&mut input, length, header_limit)?;
+    verify_nevra(&metadata, nevra)?;
+    if let Some(pin) = hdrmd5 {
+        verify_hdrmd5(&metadata, pin)?;
+    }
+    Ok(metadata)
+}
+
+fn read_metadata(input: &mut impl Read, length: u64, header_limit: u64) -> Result<PackageMetadata> {
     let mut lead = [0; rpm::LEAD_SIZE as usize];
-    file.read_exact(&mut lead)?;
-    let signature = read_header(file, length, true)?;
-    let main = read_header(file, length, false)?;
-    ensure!(file.stream_position()? < length, "RPM payload is missing");
+    let mut remaining = header_limit.min(length.saturating_sub(1));
+    remaining = remaining
+        .checked_sub(lead.len() as u64)
+        .context("truncated RPM lead")?;
+    input.read_exact(&mut lead)?;
+    let signature = read_header(input, &mut remaining, true)?;
+    let main = read_header(input, &mut remaining, false)?;
     let mut data = lead
         .as_slice()
         .chain(signature.as_slice())
@@ -145,9 +167,12 @@ fn verify_path_components<'a>(components: impl IntoIterator<Item = &'a str>) -> 
 
 // Gate the RPM crate's allocations and store slicing before decoding. Entries
 // own disjoint regions, apart from the leading index for the region trailer.
-fn read_header(file: &mut File, length: u64, signature: bool) -> Result<Vec<u8>> {
+fn read_header(input: &mut impl Read, remaining: &mut u64, signature: bool) -> Result<Vec<u8>> {
     let mut intro = [0; INDEX_SIZE];
-    file.read_exact(&mut intro)?;
+    *remaining = remaining
+        .checked_sub(INDEX_SIZE as u64)
+        .context("truncated or oversized RPM header")?;
+    input.read_exact(&mut intro)?;
     ensure!(word(&intro, 0) == 0x8eade801, "invalid RPM header magic");
     let count = word(&intro, 8) as usize;
     let store_len = word(&intro, 12) as usize;
@@ -163,13 +188,12 @@ fn read_header(file: &mut File, length: u64, signature: bool) -> Result<Vec<u8>>
         0
     };
     let rest = index_len + store_len + pad;
-    ensure!(
-        file.stream_position()? + rest as u64 <= length,
-        "truncated RPM header"
-    );
+    *remaining = remaining
+        .checked_sub(rest as u64)
+        .context("truncated or oversized RPM header")?;
     let mut raw = vec![0; INDEX_SIZE + rest];
     raw[..INDEX_SIZE].copy_from_slice(&intro);
-    file.read_exact(&mut raw[INDEX_SIZE..])?;
+    input.read_exact(&mut raw[INDEX_SIZE..])?;
     let (index, tail) = raw[INDEX_SIZE..].split_at(index_len);
     validate_index(index.as_chunks::<INDEX_SIZE>().0, &tail[..store_len])?;
     Ok(raw)

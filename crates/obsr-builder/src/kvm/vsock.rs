@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 use std::{
+    cell::Cell,
     fs::{self, File},
     io::{self, Read, Write},
     os::fd::OwnedFd,
@@ -26,6 +27,7 @@ use sha2::Sha256;
 use socket2::{SockAddr, Socket, Type};
 use zeroize::Zeroizing;
 
+use super::qemu::BootStage;
 use crate::{
     core::{SUPPORTED_FEATURES, ValidatedSpec},
     driver::envelope,
@@ -44,7 +46,7 @@ const LOCAL_ROOT_FEATURE: &str = "local-root-v1";
 
 /// Authenticated, independently sequenced guest protocol lanes.
 #[derive(Debug)]
-pub struct GuestConnection {
+pub(crate) struct GuestConnection {
     /// Bidirectional control lane; Hello and Capabilities consumed sequence 1.
     pub control: File,
     /// Guest-to-host log lane, starting at sequence 1.
@@ -55,10 +57,6 @@ pub struct GuestConnection {
     pub run_id: String,
     /// Negotiated builder protocol minor.
     pub minor: u32,
-    /// Verified host challenge, exchanged before Start.
-    pub hello: Hello,
-    /// Capabilities sent to the host.
-    pub capabilities: Capabilities,
 }
 
 /// Connect guest PID 1 to its host, authenticate all three lanes, and negotiate the protocol.
@@ -66,12 +64,13 @@ pub struct GuestConnection {
 /// # Errors
 /// Fails closed if trusted boot parameters or the credential disk are absent,
 /// a lane connection fails, or the peer cannot authenticate.
-pub fn guest_connect() -> Result<GuestConnection> {
+pub(crate) fn guest_connect(mut auth: File) -> Result<GuestConnection> {
     let cmdline = fs::read_to_string("/proc/cmdline").context("read guest boot parameters")?;
     let (run_id, ports) = boot_parameters(&cmdline)?;
     let local = local_mode(&cmdline)?;
     let mut secret = Secret::new([0; SECRET_LEN]);
-    File::open(guest_disk("obsr-auth")?)?.read_exact(secret.as_mut())?;
+    auth.read_exact(secret.as_mut())?;
+    drop(auth);
 
     let deadline = Instant::now() + GUEST_CONNECT;
     let mut boot = BootWait::new(deadline, || Ok(()));
@@ -100,7 +99,7 @@ pub fn guest_connect() -> Result<GuestConnection> {
     };
     let mut encoded = Vec::new();
     encode_frame(
-        &envelope(run_id, 1, Body::Capabilities(capabilities.clone())),
+        &envelope(run_id, 1, Body::Capabilities(capabilities)),
         &mut encoded,
     )?;
     boot.write(&mut control, &encoded)?;
@@ -114,8 +113,6 @@ pub fn guest_connect() -> Result<GuestConnection> {
         artifacts,
         run_id: run_id.into(),
         minor: PROTOCOL_MINOR,
-        hello,
-        capabilities,
     })
 }
 
@@ -221,6 +218,10 @@ pub(super) struct Listeners([Socket; 3]);
 
 pub(super) enum Boot<'a> {
     Service(&'a ValidatedSpec),
+    Probe {
+        run_id: &'a str,
+        architecture: &'a str,
+    },
     Local {
         start: LocalStart,
         run_id: &'a str,
@@ -232,13 +233,13 @@ impl Boot<'_> {
     pub(super) fn run_id(&self) -> &str {
         match self {
             Self::Service(spec) => &spec.spec().run_id,
-            Self::Local { run_id, .. } => run_id,
+            Self::Probe { run_id, .. } | Self::Local { run_id, .. } => run_id,
         }
     }
 
     pub(super) fn mode(&self) -> Option<LocalMode> {
         match self {
-            Self::Service(_) => None,
+            Self::Service(_) | Self::Probe { .. } => None,
             Self::Local { start, .. } => Some(start.mode),
         }
     }
@@ -246,15 +247,22 @@ impl Boot<'_> {
 
 impl Listeners {
     pub(super) fn bind() -> Result<Self> {
-        let one = || -> Result<Socket> {
-            let address = SockAddr::vsock(HOST_CID, ANY_PORT);
+        let address = SockAddr::vsock(HOST_CID, ANY_PORT);
+        Self::bind_each(|_| {
             let socket = Socket::new(address.domain(), Type::STREAM, None)?;
             socket.bind(&address)?;
+            Ok(socket)
+        })
+    }
+
+    pub(super) fn bind_each(mut bind: impl FnMut(usize) -> Result<Socket>) -> Result<Self> {
+        let mut one = |index| -> Result<Socket> {
+            let socket = bind(index)?;
             socket.listen(8)?;
             socket.set_nonblocking(true)?;
             Ok(socket)
         };
-        Ok(Self([one()?, one()?, one()?]))
+        Ok(Self([one(0)?, one(1)?, one(2)?]))
     }
 
     pub(super) fn ports(&self) -> Result<[u32; 3]> {
@@ -275,6 +283,7 @@ impl Listeners {
         session: Boot<'_>,
         secret: &Secret,
         deadline: Instant,
+        stage: &Cell<BootStage>,
         heartbeat: impl FnMut() -> Result<()>,
     ) -> Result<Lanes> {
         let run_id = session.run_id();
@@ -283,6 +292,7 @@ impl Listeners {
         let mut control = host_lane(control, cid, 0, run_id, secret, &mut boot)?;
         let logs = host_lane(log, cid, 1, run_id, secret, &mut boot)?;
         let artifacts = host_lane(artifact, cid, 2, run_id, secret, &mut boot)?;
+        stage.set(BootStage::Ready);
         let mut challenge = [0; SECRET_LEN];
         random(&mut challenge)?;
         let mut encoded = Vec::new();
@@ -307,7 +317,7 @@ impl Listeners {
             .map_err(|_| anyhow::anyhow!("invalid guest challenge proof"))?;
         let architecture = match &session {
             Boot::Service(spec) => spec.spec().build_arch.as_str(),
-            Boot::Local { architecture, .. } => architecture,
+            Boot::Local { architecture, .. } | Boot::Probe { architecture, .. } => architecture,
         };
         ensure!(
             capabilities.architecture == architecture,
@@ -322,6 +332,7 @@ impl Listeners {
         ensure!(
             match &session {
                 Boot::Service(spec) => spec.spec().required_features.iter().all(|f| has_feature(f)),
+                Boot::Probe { .. } => SUPPORTED_FEATURES.iter().copied().all(has_feature),
                 Boot::Local { .. } => {
                     has_feature(LOCAL_ROOT_FEATURE)
                         && SUPPORTED_FEATURES.iter().copied().all(has_feature)
@@ -330,6 +341,7 @@ impl Listeners {
             "guest does not support the required builder features"
         );
         if let Boot::Local { start, .. } = session {
+            stage.set(BootStage::Start);
             encoded.clear();
             start.write(&mut encoded)?;
             boot.write(&mut control, &encoded)?;
@@ -347,7 +359,10 @@ impl Listeners {
 
 fn check_handshake(message: &Envelope, run_id: &str) -> Result<()> {
     ensure!(
-        message.run_id == run_id && message.major == PROTOCOL_MAJOR && message.seq == 1,
+        message.run_id == run_id
+            && message.major == PROTOCOL_MAJOR
+            && message.minor == PROTOCOL_MINOR
+            && message.seq == 1,
         "invalid builder handshake envelope"
     );
     Ok(())
@@ -567,7 +582,12 @@ impl Lanes {
         &mut self.files[0]
     }
 
-    pub(super) fn send(&mut self, envelope: &Envelope, deadline: Instant) -> Result<()> {
+    pub(super) fn send(
+        &mut self,
+        envelope: &Envelope,
+        deadline: Instant,
+        allowed: impl Fn() -> bool,
+    ) -> Result<()> {
         ensure!(
             !matches!(envelope.body, Some(Body::Log(_) | Body::File(_))),
             "host attempted to send guest data"
@@ -576,9 +596,14 @@ impl Lanes {
         encode_frame(envelope, &mut self.send)?;
         write_nonblocking(&mut self.files[0], &self.send, |file| {
             loop {
+                ensure!(allowed(), "KVM control send canceled");
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 ensure!(!remaining.is_zero(), "builder control send timed out");
-                if poll_until(&mut [PollFd::new(file, PollFlags::OUT)], remaining)? {
+                if poll_until(
+                    &mut [PollFd::new(file, PollFlags::OUT)],
+                    remaining.min(BOOT_POLL),
+                )? {
+                    ensure!(allowed(), "KVM control send canceled");
                     return Ok(());
                 }
             }
@@ -710,6 +735,15 @@ mod tests {
         ] {
             assert!(local_mode(invalid).is_err(), "{invalid}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn handshake_requires_the_minor_used_by_the_session() -> Result<()> {
+        let mut hello = envelope("run", 1, Body::Hello(Hello::default()));
+        check_handshake(&hello, "run")?;
+        hello.minor = PROTOCOL_MINOR.wrapping_add(1);
+        assert!(check_handshake(&hello, "run").is_err());
         Ok(())
     }
 

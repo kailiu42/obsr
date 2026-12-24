@@ -12,7 +12,7 @@ use anyhow::{Context, Result, ensure};
 use md5::{Digest, Md5};
 use obsr_builder::{
     driver::{Cancellation, ReapError, RunRequest, RunResult},
-    kvm::{self, Bundle, VmBudget},
+    kvm::{self, BootPlan, VmBudget},
 };
 use obsr_buildrecipe::recipe::RecipeType;
 use obsr_model::xml::{self, BuildInfo};
@@ -28,7 +28,7 @@ use super::{
 };
 use crate::{
     Runtime,
-    config::{NativeKvm, WorkerConfig, native_digest},
+    config::{NativeKvm, WorkerConfig},
     inputs::PreparedInputs,
     resources::MIB,
 };
@@ -39,18 +39,14 @@ const GENERATED_MAX_BYTES: usize = 100_000;
 const HANDSHAKE_MS: u64 = 30_000;
 const HEARTBEAT_MS: u64 = 15_000;
 
-pub(crate) fn load(config: &WorkerConfig) -> Result<Option<Bundle>> {
+pub(crate) fn load(config: &WorkerConfig) -> Result<Option<BootPlan>> {
     let Some(native) = &config.build.native_kvm else {
         return Ok(None);
     };
-    let bundle = Bundle::load(
-        &native.bundle,
-        native_digest(&native.public_key).context("invalid native KVM public key")?,
-    )?;
+    let bundle = BootPlan::load(&native.runner, &native.fallback, native.public_key()?)?;
     ensure!(
-        Some(bundle.manifest_sha256()) == native_digest(&native.verified_manifest_sha256)
-            && bundle.profile().architecture == config.worker.hostarch,
-        "native KVM bundle was not validated for this worker architecture"
+        bundle.profile().architecture == config.worker.hostarch,
+        "native KVM profile does not match this worker architecture"
     );
     ensure!(
         fs_allowance(native, config.build.logsizelimit).is_some(),
