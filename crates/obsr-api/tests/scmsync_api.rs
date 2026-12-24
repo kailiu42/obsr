@@ -801,6 +801,119 @@ async fn package_scmsync_is_direct_and_respects_project_ownership() {
     api.close().await;
 }
 
+#[tokio::test]
+async fn package_maintainer_cannot_configure_or_trigger_scmsync_without_project_permission() {
+    const PROJECT_META: &str = "/source/home:alice:managed/_meta";
+    const META: &str = "/source/home:alice:managed/pkg/_meta";
+    const STATUS: &str = "/ui-api/v1/projects/home:alice:managed/packages/pkg/scmsync";
+    const SYNC: &str = "/ui-api/v1/projects/home:alice:managed/packages/pkg/scmsync/sync";
+    const MAINTAINER: &str = r#"<person userid="bob" role="maintainer"/>"#;
+    const OTHER_URL: &str = "https://example.invalid/other.git";
+
+    let api = SourceApi::start().await;
+    let bob = Browser::login(&api, BOB).await;
+    let package_meta = |title: &str, scm: &str| {
+        format!("<package><title>{title}</title>{MAINTAINER}{scm}</package>")
+    };
+    api.call(Method::PUT, PROJECT_META, Some(ALICE), "<project/>")
+        .await
+        .assert_ok();
+    api.call(Method::PUT, META, Some(ALICE), package_meta("Original", ""))
+        .await
+        .assert_ok();
+    api.call(Method::PUT, META, Some(BOB), package_meta("Edited", ""))
+        .await
+        .assert_ok();
+
+    let scmsync = format!("<scmsync>{URL}</scmsync>");
+    api.call(
+        Method::PUT,
+        META,
+        Some(BOB),
+        package_meta("Edited", &scmsync),
+    )
+    .await
+    .assert_error(StatusCode::FORBIDDEN, "update_project_not_authorized");
+    let empty = send(&api, bob.request(Method::GET, STATUS), None).await;
+    assert_eq!(
+        document(&empty, StatusCode::OK),
+        json!({"source":null,"can_edit":false,"can_sync":false})
+    );
+    let queue = PgScmQueue::new(api.db());
+    assert!(
+        queue
+            .claim(1, Duration::from_secs(60), "package-permission-test")
+            .await
+            .expect("check for queued sources after denied registration")
+            .is_empty()
+    );
+
+    api.call(
+        Method::PUT,
+        META,
+        Some(ALICE),
+        package_meta("Edited", &scmsync),
+    )
+    .await
+    .assert_ok();
+    let claim = queue
+        .claim(1, Duration::from_secs(60), "package-permission-test")
+        .await
+        .expect("claim package check")
+        .pop()
+        .expect("queued package check");
+    let response = send(&api, bob.request(Method::GET, STATUS), None).await;
+    let running = document(&response, StatusCode::OK);
+    assert_eq!(running["source"]["url"], URL);
+    assert_eq!(running["source"]["state"], "running");
+    assert_eq!(running["can_edit"], false);
+    assert_eq!(running["can_sync"], false);
+
+    api.call(
+        Method::PUT,
+        META,
+        Some(BOB),
+        package_meta("Edited again", &scmsync),
+    )
+    .await
+    .assert_ok();
+    let swap = format!("<scmsync>{OTHER_URL}</scmsync>");
+    for replacement in [swap.as_str(), ""] {
+        api.call(
+            Method::PUT,
+            META,
+            Some(BOB),
+            package_meta("Rejected edit", replacement),
+        )
+        .await
+        .assert_error(StatusCode::FORBIDDEN, "update_project_not_authorized");
+    }
+    let saved = api.call(Method::GET, META, Some(BOB), "").await;
+    saved.assert_status(StatusCode::OK);
+    assert!(saved.text().contains("<title>Edited again</title>"));
+    assert!(saved.text().contains(&scmsync));
+
+    send(
+        &api,
+        bob.request(Method::PUT, STATUS),
+        Some(json!({"url":OTHER_URL})),
+    )
+    .await
+    .assert_status(StatusCode::FORBIDDEN);
+    send(&api, bob.request(Method::POST, SYNC), None)
+        .await
+        .assert_status(StatusCode::FORBIDDEN);
+    let after = send(&api, bob.request(Method::GET, STATUS), None).await;
+    assert_eq!(document(&after, StatusCode::OK), running);
+    let rerun: bool = sqlx::query_scalar("SELECT rerun FROM scm_sources WHERE id = $1")
+        .bind(claim.id)
+        .fetch_one(api.db().pool())
+        .await
+        .expect("read package follow-up state");
+    assert!(!rerun, "the running package check must not be queued again");
+    api.close().await;
+}
+
 async fn writes(api: &SourceApi) -> (i64, i64, i64) {
     sqlx::query_as(
         "SELECT (SELECT count(*) FROM packages WHERE deleted_at IS NULL),
