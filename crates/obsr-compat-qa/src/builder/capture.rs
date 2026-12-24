@@ -1,6 +1,5 @@
 //! Seal raw run exports without executing anything from the evidence directory.
 
-use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -9,6 +8,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 
 use super::compare;
+use super::receipt::{self, Inventory};
 
 pub(super) fn seal(runs: &Path, out: &Path) -> Result<()> {
     let name = out
@@ -53,7 +53,7 @@ pub(super) fn seal(runs: &Path, out: &Path) -> Result<()> {
 
 fn seal_run(input: &Path, output: &Path, format: &str) -> Result<()> {
     fs::create_dir(output)?;
-    let mut checksums = BTreeMap::new();
+    let mut checksums = Inventory::new();
     copy_evidence(input, output, Path::new(""), &mut checksums)?;
     let provenance: Value = read_json(output, "provenance.json")?;
     let mut run = match provenance {
@@ -89,7 +89,7 @@ fn seal_run(input: &Path, output: &Path, format: &str) -> Result<()> {
 fn verify_inputs(
     root: &Path,
     provenance: &serde_json::Map<String, Value>,
-    checksums: &BTreeMap<String, String>,
+    checksums: &Inventory,
 ) -> Result<()> {
     let input = provenance
         .get("input")
@@ -103,11 +103,14 @@ fn verify_inputs(
         image.strip_prefix("sha256:").is_some_and(valid_digest),
         "worker image must be pinned by digest"
     );
-    let locked = input.get("receipt").and_then(Value::as_str);
-    ensure!(locked == Some("input.sha256"), "missing input receipt");
+    let locked = input
+        .get("receipt")
+        .and_then(Value::as_str)
+        .filter(|path| *path == "input.sha256")
+        .context("missing input receipt")?;
+    let receipt_digest = checksums.get(locked).context("missing input receipt")?;
     ensure!(
-        input.get("receipt_sha256").and_then(Value::as_str)
-            == checksums.get("input.sha256").map(String::as_str),
+        input.get("receipt_sha256").and_then(Value::as_str) == Some(receipt_digest.as_str()),
         "input receipt digest does not match"
     );
     for file in [
@@ -132,20 +135,12 @@ fn verify_inputs(
                 .is_some_and(valid_digest),
         "image receipt does not identify the recorded worker and patch"
     );
-    let manifest = fs::read_to_string(root.join("input.sha256"))?;
-    let mut entries = BTreeMap::new();
-    for line in manifest.lines() {
-        let (digest, path) = line
-            .split_once("  ")
-            .context("invalid input manifest line")?;
+    let entries = receipt::read(&root.join(locked))?;
+    for (path, digest) in &entries {
         let key = format!("inputs/{path}");
         ensure!(
-            checksums.get(&key).is_some_and(|actual| actual == digest),
+            checksums.get(&key) == Some(digest),
             "snapshot missing or differs from receipt: {path}"
-        );
-        ensure!(
-            entries.insert(path, digest).is_none(),
-            "duplicate input {path}"
         );
     }
     ensure!(
@@ -153,12 +148,7 @@ fn verify_inputs(
             == checksums
                 .keys()
                 .filter(|key| key.starts_with("inputs/"))
-                .count()
-            && ["build.conf", "rpmlist", "recipe"]
-                .iter()
-                .all(|path| entries.contains_key(path))
-            && entries.keys().any(|path| path.starts_with("packages/"))
-            && entries.keys().any(|path| path.starts_with("source/")),
+                .count(),
         "snapshot does not match the complete source and dependency inventory"
     );
     Ok(())
@@ -168,7 +158,7 @@ fn copy_evidence(
     input: &Path,
     output: &Path,
     relative: &Path,
-    checksums: &mut BTreeMap<String, String>,
+    checksums: &mut Inventory,
 ) -> Result<()> {
     for entry in fs::read_dir(input.join(relative))? {
         let entry = entry?;

@@ -9,6 +9,7 @@ use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 
+use super::receipt::{self, Inventory};
 use super::report::{
     BucketKey, Difference, GroupKey, GroupReport, Normalization, PairReport, Performance, Report,
     Resources, RunReference, Sides,
@@ -78,7 +79,8 @@ struct Run {
     evidence: BTreeMap<String, String>,
     observation: Map<String, Value>,
     resources: Resources,
-    canonical_xml: String,
+    canonical_xml: Option<String>,
+    snapshot: Inventory,
     fingerprint: Vec<String>,
     vetoes: Vec<String>,
 }
@@ -287,6 +289,7 @@ fn load_run(root: &Path, relative: &str) -> Result<Run> {
     );
     let id: Provenance = serde_json::from_value(provenance).context("invalid run provenance")?;
     id.validate()?;
+    let snapshot = input_snapshot(&id, &evidence, &evidence_paths)?;
     ensure!(
         read_json(evidence_path(&evidence_paths, OBSERVATION)?)? == observation,
         "run observation differs from {OBSERVATION}"
@@ -294,10 +297,89 @@ fn load_run(root: &Path, relative: &str) -> Result<Run> {
     let Value::Object(mut observation) = observation else {
         bail!("observation must be an object");
     };
-    let mut raw_paths = BTreeSet::from([BUILDENV]);
-    let buildenv = text(field(&observation, "buildenv")?, "buildenv")?;
+    let result = object(field(&observation, "result")?, "result")?;
+    let outcome = validate_result(&id, result)?;
+    let mut raw_paths = BTreeSet::new();
+    let canonical_xml = if outcome == "succeeded" {
+        raw_paths.insert(BUILDENV);
+        Some(buildenv(&observation, &evidence_paths)?)
+    } else {
+        ensure!(
+            observation.get("buildenv").is_none_or(Value::is_null)
+                && !evidence_paths.contains_key(BUILDENV),
+            "buildenv is not produced for {outcome}"
+        );
+        None
+    };
+    if matches!(outcome, "succeeded" | "unchanged") {
+        validate_statistics(
+            object(field(&observation, "statistics")?, "statistics")?,
+            &mut vetoes,
+        )?;
+    } else {
+        ensure!(
+            observation.get("statistics").is_none_or(Value::is_null),
+            "statistics are not produced for {outcome}"
+        );
+    }
+    validate_observation(
+        &id,
+        outcome,
+        &observation,
+        &evidence,
+        &mut raw_paths,
+        &mut vetoes,
+    )?;
+    let fingerprint = raw_paths
+        .into_iter()
+        .map(|name| evidence[name].to_ascii_lowercase())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    // The resources have their own comparison and are not part of semantic diffs.
+    observation.remove("resources");
+    observation.retain(|key, value| {
+        !(matches!(key.as_str(), "buildenv" | "statistics") && value.is_null())
+    });
+    Ok(Run {
+        id,
+        evidence,
+        observation,
+        resources,
+        canonical_xml,
+        snapshot,
+        fingerprint,
+        vetoes,
+    })
+}
+
+fn input_snapshot(
+    id: &Provenance,
+    evidence: &BTreeMap<String, String>,
+    evidence_paths: &BTreeMap<String, PathBuf>,
+) -> Result<Inventory> {
+    let path = id.input.get("receipt").context("missing input.receipt")?;
+    let digest = id
+        .input
+        .get("receipt_sha256")
+        .context("missing input.receipt_sha256")?;
     ensure!(
-        fs::read(evidence_path(&evidence_paths, BUILDENV)?)? == buildenv.as_bytes(),
+        !matches!(path.as_str(), PROVENANCE | OBSERVATION | BUILDENV)
+            && evidence
+                .get(path)
+                .is_some_and(|actual| actual.eq_ignore_ascii_case(digest)),
+        "input.receipt_sha256 does not match verified receipt evidence"
+    );
+    receipt::read(evidence_path(evidence_paths, path)?).context("invalid input receipt")
+}
+
+fn buildenv(
+    observation: &Map<String, Value>,
+    evidence_paths: &BTreeMap<String, PathBuf>,
+) -> Result<String> {
+    let buildenv = text(field(observation, "buildenv")?, "buildenv")?;
+    ensure!(
+        fs::read(evidence_path(evidence_paths, BUILDENV)?)? == buildenv.as_bytes(),
         "raw buildenv differs from {BUILDENV}"
     );
     let document = roxmltree::Document::parse(buildenv).context("invalid buildenv XML")?;
@@ -307,30 +389,12 @@ fn load_run(root: &Path, relative: &str) -> Result<Run> {
             && node.children().any(|child| child.is_element()),
         "buildenv XML must contain buildinfo observations"
     );
-    let canonical_xml = crate::xml::normalize(
+    Ok(crate::xml::normalize(
         buildenv.as_bytes(),
         &crate::xml::Options::default(),
         &crate::rewrite::Rewrites::default(),
     )?
-    .canonical;
-    validate_observation(&id, &observation, &evidence, &mut raw_paths, &mut vetoes)?;
-    let fingerprint = raw_paths
-        .into_iter()
-        .map(|name| evidence[name].to_ascii_lowercase())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    // The resources have their own comparison and are not part of semantic diffs.
-    observation.remove("resources");
-    Ok(Run {
-        id,
-        evidence,
-        observation,
-        resources,
-        canonical_xml,
-        fingerprint,
-        vetoes,
-    })
+    .canonical)
 }
 
 impl Provenance {
@@ -406,7 +470,11 @@ impl Run {
             input: self.id.input.clone(),
             evidence: self.evidence.clone(),
             resources: self.resources,
-            statistics: self.observation["statistics"].clone(),
+            statistics: self
+                .observation
+                .get("statistics")
+                .cloned()
+                .unwrap_or(Value::Null),
             result: self.observation["result"].clone(),
         }
     }
@@ -574,6 +642,7 @@ fn raw_reference<'a>(
 
 fn validate_observation<'a>(
     id: &Provenance,
+    outcome: &str,
     observation: &'a Map<String, Value>,
     evidence: &BTreeMap<String, String>,
     raw_paths: &mut BTreeSet<&'a str>,
@@ -587,8 +656,6 @@ fn validate_observation<'a>(
             raw_paths,
         )?;
     }
-    let result = object(field(observation, "result")?, "result")?;
-    let outcome = validate_result(id, result)?;
     let packages = object(field(observation, "packages")?, "packages")?;
     let mut main = false;
     let mut subpackage = false;
@@ -653,10 +720,6 @@ fn validate_observation<'a>(
         "log has no observed phases"
     );
     list(field(log, "diagnostics")?, "log.diagnostics")?;
-    validate_statistics(
-        object(field(observation, "statistics")?, "statistics")?,
-        vetoes,
-    )?;
     Ok(())
 }
 
@@ -757,24 +820,45 @@ fn validate_result<'a>(id: &Provenance, result: &'a Map<String, Value>) -> Resul
         matches!((exit, signal), (Some(0..=255), None) | (None, Some(1..))),
         "result must record either raw tool exit or positive signal"
     );
-    let legacy_code = result.get("legacy_code");
+    let legacy_code = result
+        .get("legacy_code")
+        .map(|value| optional_i32(value, "legacy_code"))
+        .transpose()?
+        .flatten();
+    let marker = result.get("same_result_marker");
     if id.engine == "legacy" {
+        let marker = marker
+            .map(|value| boolean(value, "same_result_marker"))
+            .transpose()?
+            .unwrap_or(false);
+        let expected = match (legacy_code, package_error, marker) {
+            (Some(0), false, false) => "succeeded",
+            (Some(0), false, true) | (Some(2), false, false) => "unchanged",
+            (Some(3 | 4), true, false) => "failed",
+            (Some(3 | 4), false, false) => "retry",
+            (Some(1 | 5..=255), false, false) => "failed",
+            // A stopped run can have only controller attribution and a tool signal.
+            (None, false, false)
+                if signal.is_some() && matches!(status, "failed" | "cancelled" | "retry") =>
+            {
+                status
+            }
+            _ => bail!("invalid legacy_code, package_error, or same_result_marker combination"),
+        };
         ensure!(
-            matches!(legacy_code.and_then(Value::as_u64), Some(0 | 2 | 3 | 4)),
-            "missing or invalid legacy_code (expected 0, 2, 3, or 4)"
+            status == expected,
+            "legacy_code {legacy_code:?} with package_error={package_error} implies {expected}, not {status}"
         );
     } else {
         ensure!(
-            legacy_code.is_none_or(Value::is_null),
-            "native result cannot claim an observed legacy_code"
+            legacy_code.is_none() && marker.is_none(),
+            "native result cannot claim an observed legacy_code or same_result_marker"
         );
     }
     match status {
         "succeeded" => ensure!(
-            exit == Some(0)
-                && !package_error
-                && (id.engine == "native" || legacy_code.and_then(Value::as_u64) == Some(0)),
-            "successful result contradicts tool exit, legacy code, or package error"
+            exit == Some(0) && !package_error,
+            "successful result contradicts tool exit or package error"
         ),
         "unchanged" => {
             ensure!(
@@ -788,7 +872,7 @@ fn validate_result<'a>(id: &Provenance, result: &'a Map<String, Value>) -> Resul
         }
         "failed" | "cancelled" | "retry" => {
             ensure!(
-                exit != Some(0) || (status == "failed" && package_error),
+                id.engine == "legacy" || exit != Some(0) || (status == "failed" && package_error),
                 "{status} result contradicts successful tool exit without package error"
             );
             text(field(result, "attribution")?, "result.attribution")?;
@@ -1006,6 +1090,17 @@ fn compare_pair(
             });
         }
     }
+    for path in keys(&legacy.snapshot, &candidate.snapshot) {
+        let a = legacy.snapshot.get(path);
+        let b = candidate.snapshot.get(path);
+        if a != b {
+            diff.report.differences.push(Difference {
+                path: child_path("/input/snapshot", path),
+                legacy: a.cloned().map(Value::String),
+                candidate: b.cloned().map(Value::String),
+            });
+        }
+    }
     if legacy.resources.jobs != candidate.resources.jobs {
         diff.report
             .errors
@@ -1038,7 +1133,9 @@ fn compare_pair(
             "statistics" => diff.statistics(&path, legacy_value, candidate_value),
             "install" | "security" | "submission" | "log" => {
                 let before = diff.report.differences.len();
-                diff.fields(&path, legacy_value, candidate_value, "evidence");
+                diff.fields(&path, legacy_value, candidate_value, |key| {
+                    key == "evidence"
+                });
                 if !matches!(key.as_str(), "log") && before != diff.report.differences.len() {
                     diff.report
                         .vetoes
@@ -1047,7 +1144,9 @@ fn compare_pair(
             }
             "result" if a.engine != b.engine => {
                 // The legacy protocol code is retained as evidence, not synthesized by native.
-                diff.fields(&path, legacy_value, candidate_value, "legacy_code");
+                diff.fields(&path, legacy_value, candidate_value, |key| {
+                    matches!(key, "legacy_code" | "same_result_marker")
+                });
             }
             _ => diff.values(&path, legacy_value, candidate_value),
         }
@@ -1108,10 +1207,10 @@ impl Differ<'_, '_> {
         path: &str,
         legacy: Option<&Value>,
         candidate: Option<&Value>,
-        ignored: &str,
+        ignored: impl Fn(&str) -> bool,
     ) {
         if let (Some(Value::Object(a)), Some(Value::Object(b))) = (legacy, candidate) {
-            for key in object_keys(a, b).filter(|key| key.as_str() != ignored) {
+            for key in object_keys(a, b).filter(|key| !ignored(key)) {
                 self.values(&child_path(path, key), a.get(key), b.get(key));
             }
         } else {
@@ -1127,7 +1226,7 @@ impl Differ<'_, '_> {
                     &child_path(path, metric),
                     a.get(metric),
                     b.get(metric),
-                    "value",
+                    |key| key == "value",
                 );
             }
         } else {
@@ -1280,7 +1379,7 @@ fn group_reports(pairs: &[PairReport]) -> Vec<GroupReport> {
         };
         group.valid_pairs += 1;
         group.scenarios.insert(scenario);
-        if !valid_worker_receipt(a) || !valid_worker_receipt(b) {
+        if !pinned_worker(a) || !pinned_worker(b) {
             group.unpinned += 1;
         }
         if scenario == "baseline" && a.cache == "cold" && a.root_id != b.root_id {
@@ -1302,26 +1401,11 @@ fn group_reports(pairs: &[PairReport]) -> Vec<GroupReport> {
         .collect()
 }
 
-fn valid_worker_receipt(run: &RunReference) -> bool {
-    let Some(image) = run
-        .input
+fn pinned_worker(run: &RunReference) -> bool {
+    run.input
         .get("worker_image")
         .and_then(|image| image.strip_prefix("sha256:"))
-    else {
-        return false;
-    };
-    let Some(path) = run.input.get("receipt") else {
-        return false;
-    };
-    let Some(digest) = run.input.get("receipt_sha256") else {
-        return false;
-    };
-    is_sha256(image)
-        && !matches!(path.as_str(), PROVENANCE | OBSERVATION | BUILDENV)
-        && run
-            .evidence
-            .get(path)
-            .is_some_and(|actual| actual.eq_ignore_ascii_case(digest))
+        .is_some_and(is_sha256)
 }
 
 fn group_report(key: GroupKey, samples: GroupSamples<'_>) -> GroupReport {
@@ -1345,7 +1429,7 @@ fn group_report(key: GroupKey, samples: GroupSamples<'_>) -> GroupReport {
     }
     if samples.unpinned != 0 {
         reasons.push(format!(
-            "{} pairs lack verified worker image and input receipts",
+            "{} pairs lack pinned worker image digests",
             samples.unpinned
         ));
     }

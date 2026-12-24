@@ -451,9 +451,16 @@ baseline, pool, format, arch, profile, configuration, machine, cache,
 scenario, independent run and root IDs, and input identifiers) and
 `observation.json` (packages keyed by artifact path, install/security/
 submission outcomes, result, log stages, buildenv, statistics, and resources).
-`input.receipt` names `input.sha256`; `input.receipt_sha256` is its digest,
-and `input.worker_image` is the observed digest for that architecture. The
-inspector records metadata and content observations using native distro
+Successful runs include `buildenv.xml` and statistics; unchanged runs
+include statistics only. Failed, cancelled, and retry runs omit both;
+all outcomes require independent resource measurements. Record the old
+protocol result separately from the tool exit or signal.
+
+`input.receipt` names the hashed SHA-256 inventory (`input.sha256` for captured
+baselines). `input.receipt_sha256` is its digest, and `input.worker_image`
+is the observed digest for that architecture. Both sides must have the same
+input paths and file digests after normalizing relative paths and row order.
+The inspector records metadata and content observations using native distro
 tools inside isolation, not by installing packages on the inspector's host.
 
 ```sh
