@@ -36,7 +36,7 @@ pub(super) fn registered(root: &Path) -> Result<bool> {
     Ok(true)
 }
 
-/// Install or reuse a clean baseline and build in a new writable copy.
+/// Build in a fresh copy of a clean baseline and register the published working root.
 pub(super) fn build(
     root: &Path,
     runtime: &mut Runtime,
@@ -44,6 +44,7 @@ pub(super) fn build(
     key: &str,
     clean: bool,
     cancel: &LocalCancellation,
+    register: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     let store = Store::open(root, key, true)?;
     let kvm = runtime.is_kvm();
@@ -87,13 +88,17 @@ pub(super) fn build(
             },
         )
     };
-    let result = pending.check_reaped(result)?;
-    // A definitive failure is still useful for inspecting the failed build.
-    if !clean && old_work.is_some() {
-        store.retire(&working, runtime)?;
-    }
-    pending.publish(&working)?;
-    let outputs = result?;
+    let outputs = pending.publish_build(
+        &working,
+        result,
+        || {
+            if !clean && old_work.is_some() {
+                store.retire(&working, runtime)?;
+            }
+            Ok(())
+        },
+        register,
+    )?;
     let published = store.publish_outputs(&staging, outputs.path())?;
     writeln!(
         io::stdout().lock(),
@@ -113,9 +118,7 @@ pub(super) fn enter(
 ) -> Result<ShellExit> {
     let store = Store::open(root, key, false)?;
     let kvm = runtime.is_kvm();
-    let working = store.working();
-    let identity =
-        read_entry(&working, kvm)?.context("no registered working root; run osc build first")?;
+    let (working, identity) = store.working_entry(kvm)?;
     let staging = private_temp(".stage-", &store.path)?;
     let profile = runtime.profile();
     let budget = runtime.budget();
@@ -244,6 +247,13 @@ impl Store {
         self.path.join("working")
     }
 
+    fn working_entry(&self, kvm: bool) -> Result<(PathBuf, RootIdentity)> {
+        let working = self.working();
+        let identity = read_entry(&working, kvm)?
+            .context("no registered working root; run osc build first")?;
+        Ok((working, identity))
+    }
+
     fn pending(&self) -> Result<Pending> {
         // Do not give TempDir ownership of a root that could outlive this process.
         let path = private_temp(".pending-", &self.path)?.keep();
@@ -300,6 +310,26 @@ impl Pending {
         move_entry(&self.entry(), destination)?;
         fs::remove_dir(&self.path)?;
         Ok(())
+    }
+
+    fn publish_build<T>(
+        self,
+        destination: &Path,
+        result: Result<T>,
+        retire_previous: impl FnOnce() -> Result<()>,
+        register: impl FnOnce() -> Result<()>,
+    ) -> Result<T> {
+        let result = self.check_reaped(result)?;
+        // A definitive failure is still useful for inspecting the failed build.
+        retire_previous()?;
+        self.publish(destination)?;
+        match (result, register()) {
+            (result, Ok(())) => result,
+            (Ok(_), Err(error)) => Err(error).context("register published working root"),
+            (Err(build_error), Err(error)) => Err(build_error).with_context(|| {
+                format!("also failed to register published working root: {error:#}")
+            }),
+        }
     }
 
     fn discard(self, runtime: &Runtime) -> Result<()> {
@@ -524,6 +554,15 @@ mod tests {
         RootIdentity::from_bytes(&bytes)
     }
 
+    fn pending_work(store: &Store, identity: RootIdentity) -> Result<Pending> {
+        let pending = store.pending()?;
+        let entry = pending.entry();
+        private_dir(&entry)?;
+        private_dir(&entry.join(ROOT_NAME))?;
+        write_entry(&entry, identity, false)?;
+        Ok(pending)
+    }
+
     #[test]
     fn refuses_to_adopt_legacy_and_symlinked_roots() -> Result<()> {
         let root = tempfile::tempdir()?;
@@ -545,11 +584,7 @@ mod tests {
         let b = Store::open(root.path(), "second-target", true)?;
         let identity = identity()?;
         let work = a.working();
-        let pending = a.pending()?;
-        private_dir(&pending.entry())?;
-        private_dir(&pending.entry().join(ROOT_NAME))?;
-        write_entry(&pending.entry(), identity, false)?;
-        pending.publish(&work)?;
+        pending_work(&a, identity)?.publish(&work)?;
         assert_eq!(read_entry(&work, false)?, Some(identity));
         assert_eq!(read_entry(&b.working(), false)?, None);
         let detached = a.detach(&work)?;
@@ -557,6 +592,83 @@ mod tests {
         assert!(detached.entry().join(ROOT_NAME).is_dir());
         detached.publish(&work)?;
         assert_eq!(read_entry(&work, false)?, Some(identity));
+        Ok(())
+    }
+
+    #[test]
+    fn registers_first_failed_build_after_publishing_working_root() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::open(root.path(), "target", true)?;
+        let identity = identity()?;
+        let registration = root.path().join("registration");
+        let error = pending_work(&store, identity)?
+            .publish_build(
+                &store.working(),
+                Err::<(), _>(io::Error::other("RPM build failed").into()),
+                || Ok(()),
+                || {
+                    let (_, published_identity) = store.working_entry(false)?;
+                    fs::write(&registration, published_identity.to_bytes())?;
+                    Ok(())
+                },
+            )
+            .expect_err("the failed build must still report an error");
+        assert_eq!(error.to_string(), "RPM build failed");
+        assert_eq!(fs::read(registration)?, identity.to_bytes());
+        Ok(())
+    }
+
+    #[test]
+    fn preserves_build_error_if_registration_also_fails() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::open(root.path(), "target", true)?;
+        let identity = identity()?;
+        let error = pending_work(&store, identity)?
+            .publish_build(
+                &store.working(),
+                Err::<(), _>(io::Error::other("RPM build failed").into()),
+                || Ok(()),
+                || anyhow::bail!("registration failed"),
+            )
+            .expect_err("both build and registration failed");
+        assert_eq!(
+            error.downcast_ref::<io::Error>().map(ToString::to_string),
+            Some("RPM build failed".into())
+        );
+        assert!(format!("{error:#}").contains("registration failed"));
+        assert_eq!(store.working_entry(false)?.1, identity);
+        Ok(())
+    }
+
+    #[test]
+    fn quarantined_build_is_not_registered_or_enterable() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::open(root.path(), "target", true)?;
+        let identity = identity()?;
+        let pending = pending_work(&store, identity)?;
+        let entry = pending.entry();
+        let registration = root.path().join("registration");
+        let error = pending
+            .publish_build(
+                &store.working(),
+                Err::<(), _>(ReapError::new(anyhow::anyhow!("isolation still running")).into()),
+                || Ok(()),
+                || {
+                    fs::write(&registration, b"registered")?;
+                    Ok(())
+                },
+            )
+            .expect_err("an unreaped build must be quarantined");
+        assert!(error.downcast_ref::<ReapError>().is_some());
+        assert!(!registration.exists());
+        assert_eq!(read_entry(&entry, false)?, Some(identity));
+        let error = store
+            .working_entry(false)
+            .expect_err("enter must not find the quarantined root");
+        assert_eq!(
+            error.to_string(),
+            "no registered working root; run osc build first"
+        );
         Ok(())
     }
 
