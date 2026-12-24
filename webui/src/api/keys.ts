@@ -8,6 +8,13 @@ export const keys = {
     pkg
       ? (["project", project, "package", pkg, "roles"] as const)
       : (["project", project, "roles"] as const),
+  rolePrincipals: (
+    project: string,
+    pkg: string | undefined,
+    kind: "user" | "group",
+    q: string,
+    login: string | null,
+  ) => ["rolePrincipals", project, pkg, kind, q, login] as const,
   binaries: (project: string, pkg: string, repository: string, arch: string) =>
     ["project", project, "package", pkg, "binaries", repository, arch] as const,
   architectures: () => ["architectures"] as const,

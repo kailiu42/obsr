@@ -48,10 +48,27 @@ test("creates a project and package, checks in source changes and rebuilds the p
     .getByRole("textbox", { name: "Description" })
     .fill("My personal build project");
   await page.getByRole("button", { name: "Add repository" }).click();
-  await page.getByRole("textbox", { name: "Repository name" }).fill(repository);
-  await page.getByRole("checkbox", { name: "x86_64" }).check();
-  await page.getByRole("checkbox", { name: "aarch64" }).check();
+  await page.getByRole("button", { name: "Add path" }).click();
+  const pathProject = page.getByRole("combobox", { name: "Path project" });
+  await pathProject.fill("Fact");
+  await expect(page.getByRole("option", { name: "Factory" })).toBeVisible();
+  await pathProject.press("ArrowDown");
+  await pathProject.press("Enter");
+  await expect(pathProject).toHaveValue("Factory");
+  const pathRepository = page.getByRole("combobox", {
+    name: "Path repository",
+  });
+  await pathProject.press("Tab");
+  await expect(pathRepository).toBeFocused();
+  await expect(page.getByRole("option", { name: "standard" })).toBeVisible();
   await checkA11y(page);
+  await pathRepository.press("ArrowDown");
+  await pathRepository.press("Enter");
+  const repositoryName = page.getByRole("textbox", { name: "Repository name" });
+  await expect(repositoryName).toHaveValue("standard");
+  await expect(page.getByRole("checkbox", { name: "x86_64" })).toBeChecked();
+  await expect(page.getByRole("checkbox", { name: "aarch64" })).toBeChecked();
+  await repositoryName.fill(repository);
   await page
     .getByRole("button", { name: "Create Project", exact: true })
     .click();
@@ -67,6 +84,9 @@ test("creates a project and package, checks in source changes and rebuilds the p
     .filter({ hasText: repository });
   await expect(configured.getByRole("cell", { name: /x86_64/ })).toBeVisible();
   await expect(configured.getByRole("cell", { name: /aarch64/ })).toBeVisible();
+  await expect(
+    configured.getByRole("link", { name: "Factory/standard" }),
+  ).toBeVisible();
   await page.getByRole("link", { name: "Overview", exact: true }).click();
   await page.getByRole("link", { name: "Create Package", exact: true }).click();
   await expectPath(page, `/package/new/${home}`);
@@ -286,7 +306,7 @@ test("a concurrent repository edit must be reloaded before saving", async ({
   writes.seedFactory();
   await page.goto("/repositories/Factory");
   await page.getByRole("button", { name: "Edit", exact: true }).click();
-  const path = page.getByRole("textbox", { name: "Path repository" });
+  const path = page.getByRole("combobox", { name: "Path repository" });
   await expect(path).toHaveValue("standard");
   await path.fill("my-draft");
 

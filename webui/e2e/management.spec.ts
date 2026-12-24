@@ -292,7 +292,7 @@ for (const [scope, overview, path, kind, id, removal] of [
     "Remove Bugowner from group release-team",
   ],
 ] as const) {
-  test(`adds and removes direct ${scope} roles without dropping other bindings`, async ({
+  test(`suggests and edits direct ${scope} roles without dropping other bindings`, async ({
     page,
   }) => {
     const state = await mockProjection<Schema["RoleBindings"]>(
@@ -300,18 +300,72 @@ for (const [scope, overview, path, kind, id, removal] of [
       path,
       initialRoles,
     );
+    const prefix = id.slice(0, 2);
+    const lookups: Record<string, string>[] = [];
+    await page.route(
+      (url) => url.pathname === `${path}/principals`,
+      async (route) => {
+        const params = new URL(route.request().url()).searchParams;
+        lookups.push(Object.fromEntries(params));
+        await route.fulfill({
+          json: { items: params.get("q") === prefix ? [id] : [] },
+        });
+      },
+    );
     await page.goto(overview);
     await page.getByRole("link", { name: "Users & Roles" }).click();
     await expect(
       page.getByRole("heading", { name: "Users & Roles" }),
     ).toBeVisible();
     await page.getByRole("button", { name: "Edit roles" }).press("Enter");
-    await page.getByLabel("Assign to").selectOption(kind);
-    await page
-      .getByLabel(kind === "Group" ? /Group title/ : /User login/)
-      .fill(id);
+    const assignTo = page.getByLabel("Assign to");
+    await assignTo.selectOption({ label: kind });
+    const name = page.getByRole("combobox", {
+      name: kind === "Group" ? /Group title/ : /User login/,
+    });
+    await name.fill(`  ${prefix}  `);
+    const option = page.getByRole("option", { name: id, exact: true });
+    await expect(option).toBeVisible();
+    expect(lookups).toEqual([
+      { kind: kind.toLowerCase(), q: prefix, limit: "10" },
+    ]);
+    await checkA11y(page);
+    if (scope === "project") {
+      await name.press("ArrowDown");
+      await expect(option).toHaveAttribute("aria-selected", "true");
+      await name.press("Escape");
+      await expect(option).toHaveCount(0);
+      await expect(name).toHaveValue(`  ${prefix}  `);
+      await name.press("ArrowDown");
+      await name.press("Enter");
+    } else {
+      await option.click();
+    }
+    await expect(name).toHaveValue(id);
+    await expect(name).toBeFocused();
+    await expect(page.getByRole("rowheader", { name: id })).toHaveCount(0);
     await page.getByLabel("Role", { exact: true }).selectOption("downloader");
-    await page.getByRole("button", { name: "Add role" }).click();
+    const add = page.getByRole("button", { name: "Add role" });
+    await add.click();
+    await expect(name).toHaveValue("");
+    await expect(name).toBeFocused();
+    await name.fill(id);
+    await add.click();
+    const duplicate = page.getByText("That role is already assigned", {
+      exact: false,
+    });
+    await expect(duplicate).toBeVisible();
+    await expect(name).toBeFocused();
+    await expect(page.getByRole("rowheader", { name: id })).toHaveCount(1);
+    const otherKind = kind === "Group" ? "User" : "Group";
+    await assignTo.selectOption({ label: otherKind });
+    await expect(
+      page.getByRole("combobox", {
+        name: otherKind === "Group" ? /Group title/ : /User login/,
+      }),
+    ).toHaveValue("");
+    await expect(duplicate).toHaveCount(0);
+    await expect(page.getByRole("listbox")).toHaveCount(0);
     await page.getByRole("button", { name: removal }).click();
     await checkA11y(page);
     await page.getByRole("button", { name: "Save roles" }).click();
@@ -476,6 +530,14 @@ test("displays flags and roles read-only for viewers without write access", asyn
 }) => {
   await mockFlags(page, [targetRule]);
   await mockProjection<Schema["RoleBindings"]>(page, rolesPath, initialRoles);
+  const lookups: string[] = [];
+  await page.route(
+    (url) => url.pathname === `${rolesPath}/principals`,
+    (route) => {
+      lookups.push(route.request().url());
+      return route.fulfill({ json: { items: [] } });
+    },
+  );
   await page.route("/ui-api/v1/session", (route) =>
     route.fulfill({ json: anonymous }),
   );
@@ -500,4 +562,8 @@ test("displays flags and roles read-only for viewers without write access", asyn
   ).toBeVisible();
   await expect(page.getByText("Roles are read-only")).toBeVisible();
   await expect(page.getByRole("button", { name: "Edit roles" })).toHaveCount(0);
+  await expect(page.getByRole("combobox", { name: /User login/ })).toHaveCount(
+    0,
+  );
+  expect(lookups).toEqual([]);
 });

@@ -1,6 +1,6 @@
 import { QueryClientProvider } from "@tanstack/react-query";
 import { createMemoryHistory, RouterProvider } from "@tanstack/react-router";
-import { act, render, screen } from "@testing-library/react";
+import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { expect, test } from "vitest";
@@ -34,6 +34,19 @@ test("creates a subproject with its repository only after required fields are co
   signIn();
   const requests: unknown[] = [];
   server.use(
+    http.get(projectsPath, () =>
+      HttpResponse.json({
+        items: [{ name: "Base", title: "Base" }],
+        next_cursor: null,
+      }),
+    ),
+    http.get(`${projectsPath}/Base`, () =>
+      HttpResponse.json({
+        ...project,
+        name: "Base",
+        repositories: [{ name: "standard", archs: ["x86_64"], paths: [] }],
+      }),
+    ),
     http.post(projectsPath, async ({ request }) => {
       const body = (await request.json()) as Schema["CreateProject"];
       requests.push(body);
@@ -57,22 +70,20 @@ test("creates a subproject with its repository only after required fields are co
   const repository = screen.getByRole("textbox", { name: "Repository name" });
   await user.click(submit);
   expect(repository).toBeInvalid();
-  await user.type(repository, "standard");
-  await user.click(await screen.findByRole("checkbox", { name: "x86_64" }));
   await user.click(screen.getByRole("button", { name: "Add path" }));
   await user.type(
-    screen.getByRole("textbox", { name: "Path project" }),
-    "Base",
+    screen.getByRole("combobox", { name: "Path project" }),
+    "Bas",
   );
+  await user.click(await screen.findByRole("option", { name: "Base" }));
+  const dependency = screen.getByRole("combobox", { name: "Path repository" });
   await user.click(submit);
-  expect(
-    screen.getByRole("textbox", { name: "Path repository" }),
-  ).toBeInvalid();
+  expect(dependency).toBeInvalid();
   expect(requests).toEqual([]);
-  await user.type(
-    screen.getByRole("textbox", { name: "Path repository" }),
-    "standard",
-  );
+  await user.click(dependency);
+  await user.click(await screen.findByRole("option", { name: "standard" }));
+  expect(repository).toHaveValue("standard");
+  expect(screen.getByRole("checkbox", { name: "x86_64" })).toBeChecked();
   await user.click(submit);
   expect(
     await screen.findByRole("heading", { name: "Factory:staging", level: 1 }),
@@ -220,8 +231,23 @@ test.each(["anonymous", "missing version", "no edit permission"])(
   },
 );
 
-test("only new repositories can be named in the editor", async () => {
+test("saves a new repository with path defaults after resolving a duplicate name", async () => {
   signIn();
+  const requests: unknown[] = [];
+  server.use(
+    http.get(`${projectsPath}/Base`, () =>
+      HttpResponse.json({
+        ...project,
+        name: "Base",
+        repositories: [{ name: "standard", archs: ["aarch64"], paths: [] }],
+      }),
+    ),
+    http.put(`${projectPath}/repositories`, async ({ request }) => {
+      const body = (await request.json()) as Schema["ReplaceRepositories"];
+      requests.push(body);
+      return HttpResponse.json({ ...project, ...body, meta_etag: '"v2"' });
+    }),
+  );
   const user = open("/repositories/Factory");
   await user.click(await screen.findByRole("button", { name: "Edit" }));
   const existing = screen.getByRole("textbox", { name: /Repository name/ });
@@ -230,8 +256,42 @@ test("only new repositories can be named in the editor", async () => {
   expect(existing).toHaveValue("standard");
   await user.click(screen.getByRole("button", { name: "Add repository" }));
   const added = screen.getByRole("textbox", { name: "Repository name" });
+  const addedRow = within(screen.getByRole("group", { name: "Repository 2" }));
+  await user.click(addedRow.getByRole("button", { name: "Add path" }));
+  const pathProject = addedRow.getByRole("combobox", { name: "Path project" });
+  const pathRepository = addedRow.getByRole("combobox", {
+    name: "Path repository",
+  });
+  await user.type(pathProject, "Base");
+  await user.tab();
+  expect(pathRepository).toHaveFocus();
+  await user.click(await screen.findByRole("option", { name: "standard" }));
+  expect(added).toHaveValue("standard");
+  expect(added).toHaveAccessibleDescription(
+    "Choose a different repository name.",
+  );
+  const save = screen.getByRole("button", { name: "Save" });
+  await user.click(save);
+  expect(added).toBeInvalid();
+  expect(requests).toEqual([]);
+  await user.clear(added);
   await user.type(added, "release");
-  expect(added).toHaveValue("release");
+  await user.click(save);
+  expect(
+    await screen.findByRole("rowheader", { name: "release" }),
+  ).toBeVisible();
+  expect(requests).toEqual([
+    {
+      repositories: [
+        ...project.repositories,
+        {
+          name: "release",
+          archs: ["aarch64"],
+          paths: [{ project: "Base", repository: "standard" }],
+        },
+      ],
+    },
+  ]);
 });
 
 test("a forbidden repository save refreshes edit permission and keeps the draft readable", async () => {
@@ -257,7 +317,7 @@ test("a forbidden repository save refreshes edit permission and keeps the draft 
   );
   const user = open("/repositories/Factory");
   await user.click(await screen.findByRole("button", { name: "Edit" }));
-  const path = screen.getByRole("textbox", { name: "Path repository" });
+  const path = screen.getByRole("combobox", { name: "Path repository" });
   await user.clear(path);
   await user.type(path, "draft");
   await user.click(screen.getByRole("button", { name: "Save" }));
@@ -300,7 +360,7 @@ test("a conflicting repository save keeps its original version and edits until R
   );
   const user = open("/repositories/Factory");
   await user.click(await screen.findByRole("button", { name: "Edit" }));
-  const path = screen.getByRole("textbox", { name: "Path repository" });
+  const path = screen.getByRole("combobox", { name: "Path repository" });
   await user.clear(path);
   await user.type(path, "draft");
   const aarch64 = await screen.findByRole("checkbox", { name: "aarch64" });
