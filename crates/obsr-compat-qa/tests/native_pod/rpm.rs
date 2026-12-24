@@ -1,6 +1,10 @@
-//! Checks a projection of independent offline RPM build, install, and exec captures.
+//! Checks the returned RPM header and projected offline build, install, and exec captures.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::File,
+    process::{Command, Stdio},
+};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
@@ -11,6 +15,58 @@ use super::{Lock, Runtime, leaf, lower_hex, sha256, uuid};
 const CAP_CHOWN: u64 = 1;
 const XATTR_V2: &str = "0100000201000000000000000000000000000000";
 const PACKAGE: &str = "obsr-native-pod-caps-1-1.x86_64";
+
+/// Query the returned RPM's declarations without installing or executing it.
+pub(super) fn check_artifact(artifact: File) -> Result<()> {
+    let output = Command::new("rpm")
+        .env("LC_ALL", "C")
+        .args([
+            "-qp",
+            "--noplugins",
+            "--nomanifest",
+            "--queryformat",
+            // Quoting prevents a pathname with tabs or newlines from forging rows.
+            r"[%{FILENAMES:shescape}\t%{FILECAPS:shescape}\n]",
+            "--",
+            "-",
+        ])
+        .stdin(Stdio::from(artifact))
+        .output()
+        .context("start rpm package query")?;
+    ensure!(
+        output.status.success(),
+        "rpm package query failed ({}): {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    check_filecaps(&output.stdout)
+}
+
+fn check_filecaps(stdout: &[u8]) -> Result<()> {
+    let mut capped = false;
+    let mut control = false;
+    for row in std::str::from_utf8(stdout)
+        .context("non-UTF-8 RPM file-capability output")?
+        .lines()
+    {
+        let (path, caps) = row
+            .split_once('\t')
+            .context("malformed RPM file-capability row")?;
+        let (seen, expected) = match path {
+            "'/usr/bin/obsr-native-pod-capped'" => (&mut capped, "'cap_chown=ep'"),
+            "'/usr/bin/obsr-native-pod-control'" => (&mut control, "''"),
+            _ => bail!("unexpected RPM file path {path:?}"),
+        };
+        ensure!(!*seen, "duplicate RPM file path {path}");
+        ensure!(caps == expected, "{path}: expected {expected}, got {caps}");
+        *seen = true;
+    }
+    ensure!(
+        capped && control,
+        "RPM must contain both capped and control files"
+    );
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
 enum Role {
@@ -431,7 +487,52 @@ pub(super) fn check(case: &str, lock: &Lock, observation: Value) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CAP_CHOWN, Exec, InstalledFile, Status, XATTR_V2, Xattr};
+    use super::{CAP_CHOWN, Exec, InstalledFile, Status, XATTR_V2, Xattr, check_filecaps};
+
+    #[test]
+    fn rpm_header_requires_exact_fixture_declarations() -> anyhow::Result<()> {
+        let capped = "'/usr/bin/obsr-native-pod-capped'\t'cap_chown=ep'\n";
+        let control = "'/usr/bin/obsr-native-pod-control'\t''\n";
+        check_filecaps(format!("{capped}{control}").as_bytes())?;
+        check_filecaps(format!("{control}{capped}").as_bytes())?;
+
+        for (label, output) in [
+            (
+                "absent FILECAPS tag",
+                "'/usr/bin/obsr-native-pod-capped'\t(none)\n'/usr/bin/obsr-native-pod-control'\t(none)\n"
+                    .to_owned(),
+            ),
+            (
+                "control also declared",
+                format!("{capped}'/usr/bin/obsr-native-pod-control'\t'cap_chown=ep'\n"),
+            ),
+            (
+                "wrong declaration",
+                format!("'/usr/bin/obsr-native-pod-capped'\t'cap_chown=p'\n{control}"),
+            ),
+            ("missing control", capped.to_owned()),
+            ("missing capped file", control.to_owned()),
+            (
+                "duplicate declaration",
+                format!("{capped}{control}{capped}"),
+            ),
+            (
+                "extra file with capability",
+                format!("{capped}{control}'/usr/bin/other'\t'cap_chown=ep'\n"),
+            ),
+            ("malformed row", format!("{capped}broken\n")),
+        ] {
+            assert!(
+                check_filecaps(output.as_bytes()).is_err(),
+                "accepted {label}: {output:?}"
+            );
+        }
+        assert!(
+            check_filecaps(b"\xff").is_err(),
+            "accepted non-UTF-8 output"
+        );
+        Ok(())
+    }
 
     fn capped_xattr() -> Xattr {
         Xattr {

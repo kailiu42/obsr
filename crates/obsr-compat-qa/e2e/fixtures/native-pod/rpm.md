@@ -153,6 +153,9 @@ captures into `sealed.json`'s `observation`:
   four-element numeric arrays, `Groups` as an array, and parse each `/proc`
   capability mask as an unsigned hexadecimal value into a JSON integer.
 
-Replay checks the returned RPM bytes and the consistency of this projection;
-it does not authenticate the collectors or prove that text was collected from
-the claimed file or process.
+Replay checks the returned RPM against the locked digest and queries its
+header without installing or executing it. It requires `cap_chown=ep` on
+`/usr/bin/obsr-native-pod-capped` and an empty capability declaration on
+`/usr/bin/obsr-native-pod-control`, with no other files. It also checks the
+consistency of this projection; it does not authenticate the collectors or
+prove that text was collected from the claimed file or process.

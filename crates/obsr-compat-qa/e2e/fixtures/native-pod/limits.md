@@ -43,7 +43,7 @@ The fields of each attempt are:
 | `request` | Reserve payload as `namespace`, `owner`, `job_name`, `nonce`, `node_uid`, `runtime_class`, `profile` (including `sha256:`), `expiry` (Unix **seconds**) and `grants` (D/I/A bytes, in order). |
 | `requested_ms`, `reserve_status`, `reservation_id` | Reserve exchange's send time, response HTTP code and response ID. |
 | `job` | `namespace`, owner-label `owner`, `name`, `uid`, template `runtime_class`, `node_name` from the exact node affinity; `registered_uid` from the register request and `register_status` from the response. |
-| `pod` | `namespace`, `uid`, `controller_job_uid`, `node_name`, `runtime_class`, preflight `image`, `csi_reservation_ids` in D/I/A order. `scope` gives `node_uid` and `boot_id` resolved from the bound Kubernetes Node, not a guessed name. `pending`, `running` (two samples bracketing the overlap) and `succeeded` each contain `at_ms`, `phase`, `restart_count`, `exit_code` (`null` if not terminated). |
+| `pod` | `namespace`, `uid`, `controller_job_uid`, `node_name`, `runtime_class`, preflight `image`, `csi_reservation_ids` in D/I/A order. `scope` gives `node_uid` and `boot_id` resolved from the bound Kubernetes Node, not a guessed name. `pending`, `running` (two samples bracketing a D refusal and the overlap writes) and `succeeded` each contain `at_ms`, `phase`, `restart_count`, `exit_code` (`null` if not terminated). |
 | `published`, `consumed`, `expired` | Worker-view GET: `at_ms` from receive time, `http_status`, `phase` (wire `status`), `job_uid`, `pod_uid`, `revision` (wire `evidenceRevision`, including `null`), `consumed`, `roles` (evidence array length). Take Pending immediately before publication/release, consumption while Running, and `expired` only after the request expiry. No replay or new Pod is needed. |
 | `release` | Exact successful POST: `at_ms` from send time, `status`, `code` (`null` for 204), and `body` with `nonce`, `job_uid`, `pod_uid`, `revision`. |
 | `volumes` | Three entries in D/I/A order, described below. |
@@ -92,7 +92,8 @@ frontend, project `raw_node`, its `raw_file_child` edge, `backend_node`,
 matching ID or serial alone is not enough. Use the canonical bounded path
 for both host and QMP if the name is an alias. Compute `lv_uuid_sha256`
 directly from the bytes of the observed LV UUID string, with no newline;
-the serial is its first 20 hex digits. From broker Kata evidence take
+replay independently recomputes it from the matching host LV UUID and
+checks that the serial is its first 20 hex digits. From broker Kata evidence take
 `gate_serial`, `guest_path` and `gate_guest_length`. From approved guest
 mount and device diagnostics take `guest_device`, `guest_fs_uuid`,
 `guest_length`, `guest_serial` and `guest_mounts` (one ext4 view of this
@@ -126,8 +127,14 @@ time. Record:
   `fsync_exit` from the successful new 4 KiB file write on D.
 - `neighbor`: Every in-order `neighbor_check` event with `at_ms`,
   `sequence`, `size_bytes`, `allocated_bytes`, `reread_bytes`, `fsync_exit`,
-  `available_blocks`. The writes are on each Pod's own A, and the free
-  block count is on its full D. Include at least two writes from **each**
+  `available_blocks` and `full_write`, if logged. Each `full_write` is
+  `{at_ms, errno, write_size, written_bytes}` for a synchronous 4 KiB append
+  to the full D filler, immediately before the A write. Use the append's
+  own timestamp, not that of the A write. The second refill failure or one
+  of these repeated failures must fall strictly between the **same Pod's**
+  two Running observations. A writes alone cannot prove this refusal.
+  The writes are on each Pod's own A, and the free block count is on its
+  full D. Include at least two writes from **each**
   Pod while both have consumed release, are observed Running and their
   second ENOSPC holds overlap.
 

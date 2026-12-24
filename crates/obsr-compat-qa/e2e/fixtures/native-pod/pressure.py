@@ -120,8 +120,9 @@ class Probe:
                     if amount == BLOCK:
                         if failed_size != BLOCK:
                             continue
+                        at_ms = time.time_ns() // 1_000_000
                         facts = self.allocated(fd, written)
-                        self.log(event, errno=errno.ENOSPC, write_size=failed_size,
+                        self.log(event, timestamp_ms=at_ms, errno=errno.ENOSPC, write_size=failed_size,
                                  available_blocks=os.fstatvfs(mount).f_bavail,
                                  **facts)
                         return written
@@ -135,17 +136,22 @@ class Probe:
         require(reread == self.data[:BLOCK], "marker reread differed from the written bytes")
         return {**facts, "reread_bytes": len(reread)}
 
-    def hold(self, d, a):
+    def hold(self, d, a, filler):
         stop = time.monotonic() + HOLD_SECONDS
         sequence = 0
         while time.monotonic() < stop:
             self.time_left()
             sequence += 1
+            written, failed_size = self.write(filler, BLOCK)
+            full_write = {"at_ms": time.time_ns() // 1_000_000, "errno": errno.ENOSPC,
+                          "write_size": BLOCK, "written_bytes": written}
+            require(written == 0 and failed_size == BLOCK,
+                    "full D accepted a write during the hold")
             with ExitStack() as marker:
                 fd = self.create(a, "obsr-pressure-sentinel", marker)
                 facts = self.write_marker(fd)
             self.log("neighbor_check", sequence=sequence,
-                     available_blocks=os.fstatvfs(d).f_bavail, **facts)
+                     available_blocks=os.fstatvfs(d).f_bavail, full_write=full_write, **facts)
             remaining = stop - time.monotonic()
             if remaining > 0:
                 time.sleep(min(1, remaining, self.time_left()))
@@ -179,7 +185,7 @@ class Probe:
                     facts = self.write_marker(saved)
                     self.log("rewrite", available_blocks=os.fstatvfs(d).f_bavail, **facts)
                     second = self.fill(d, fd, first, "second_enospc")
-                    self.hold(d, a)
+                    self.hold(d, a, fd)
             os.fsync(d)
             os.fsync(a)
             self.log("delete", round=2, released_bytes=second + BLOCK,

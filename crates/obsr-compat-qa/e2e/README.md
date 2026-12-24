@@ -814,8 +814,10 @@ collects passive device and mount records; the worker identity acts on its own
 reservations; the workload has no management credential. No `kubectl exec`,
 new permissions or disabled security policy is needed.
 
-Use Linux, Rust, Bash, Python 3.11+, `kubectl` and GNU `sha256sum`. Review
-the RPM and bounded pressure probes, pin the images and both defaulted
+Use Linux, Rust, Bash, Python 3.11+, `kubectl` and GNU `sha256sum`. Replaying an
+RPM capability case also needs `rpm` on the verifier's `PATH` for an offline
+query of the returned package header. Review the RPM and bounded pressure
+probes, pin the images and both defaulted
 admission shapes, then obtain approval for the isolated test profile before
 starting live workloads. A runtime change requires a new bundle.
 
