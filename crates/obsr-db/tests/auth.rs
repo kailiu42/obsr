@@ -10,6 +10,40 @@ use tokio::sync::Barrier;
 
 const ISSUER: &str = "https://idp.example.test";
 
+const FIRST_TWENTY: [&str; 20] = [
+    "Bound00", "Bound01", "Bound02", "Bound03", "Bound04", "Bound05", "Bound06", "Bound07",
+    "Bound08", "Bound09", "Bound10", "Bound11", "Bound12", "Bound13", "Bound14", "Bound15",
+    "Bound16", "Bound17", "Bound18", "Bound19",
+];
+
+const SEARCH_CASES: &[(&str, u8, &[&str])] = &[
+    ("bE", 20, &["bEacon", "Beta", "bEx"]),
+    ("A_", 20, &["a_B"]),
+    ("a%", 20, &[]),
+    (r"a\_", 20, &[]),
+    ("eta", 20, &[]),
+    ("missing", 20, &[]),
+    ("älpha", 20, &[]),
+    ("", 20, &[]),
+    (" ", 20, &[]),
+    ("\t\n", 20, &[]),
+    ("be\0", 20, &[]),
+    ("bound", 0, &[]),
+    ("bound", 1, &["Bound00"]),
+    ("bound", 20, &FIRST_TWENTY),
+    ("bound", 21, &[]),
+];
+
+fn search_names() -> Vec<&'static str> {
+    // The models reject non-ASCII names, so the folding check needs a raw SQL fixture.
+    [
+        "bEx", "axb", "xBeta", "Beta", "a_B", "bEacon", "Älpha", "Bound20",
+    ]
+    .into_iter()
+    .chain(FIRST_TWENTY.into_iter().rev())
+    .collect()
+}
+
 fn identity(subject: &str) -> OidcIdentity<'_> {
     OidcIdentity {
         issuer: ISSUER,
@@ -252,6 +286,54 @@ async fn admin_binding_suspension_and_global_roles_remain_local() {
 }
 
 #[tokio::test]
+async fn user_login_search_matches_only_active_literal_prefixes_in_order() {
+    let fixture = TestDb::start().await;
+    let mut conn = fixture
+        .db()
+        .pool()
+        .acquire()
+        .await
+        .expect("acquire a connection");
+    sqlx::query("INSERT INTO users (login) SELECT unnest($1::text[])")
+        .bind(search_names())
+        .execute(&mut *conn)
+        .await
+        .expect("seed searchable logins");
+    sqlx::query(
+        "INSERT INTO users (login, suspended_at)
+         VALUES ('foo', NULL), ('Foo', NULL), ('FO', now()), (' Beta', NULL)",
+    )
+    .execute(&mut *conn)
+    .await
+    .expect("seed a folded tie, a preceding suspended login, and a space-prefixed login");
+
+    let user_cases: &[(&str, u8, &[&str])] = &[
+        ("fo", 20, &["Foo", "foo"]),
+        ("fo", 1, &["Foo"]),
+        (" bE", 20, &[" Beta"]),
+    ];
+    for &(prefix, limit, expected) in SEARCH_CASES.iter().chain(user_cases) {
+        let matches = PgUsers
+            .search_logins(&mut conn, prefix, limit)
+            .await
+            .unwrap_or_else(|error| {
+                panic!("search logins for {prefix:?} (limit {limit}): {error}")
+            });
+        let logins: Vec<_> = matches.iter().map(Login::as_str).collect();
+        assert_eq!(logins, expected, "prefix {prefix:?}, limit {limit}");
+    }
+
+    let error = PgUsers
+        .search_logins(&mut conn, "Älpha", 20)
+        .await
+        .expect_err("exact non-ASCII spelling matches an invalid stored login");
+    assert!(matches!(error, UserError::InvalidLogin(_)), "{error:?}");
+
+    drop(conn);
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn mirrored_groups_use_ci_lookup_but_only_exact_claims_grant_membership() {
     let fixture = TestDb::start().await;
     let pool = fixture.db().pool();
@@ -416,5 +498,41 @@ async fn mirrored_groups_list_by_literal_ascii_case_insensitive_prefix() {
         );
     }
     tx.commit().await.expect("commit mirrored groups");
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn group_title_search_matches_literal_ascii_case_insensitive_prefixes_in_order() {
+    let fixture = TestDb::start().await;
+    let mut conn = fixture
+        .db()
+        .pool()
+        .acquire()
+        .await
+        .expect("acquire a connection");
+    sqlx::query("INSERT INTO groups (title) SELECT unnest($1::text[])")
+        .bind(search_names())
+        .execute(&mut *conn)
+        .await
+        .expect("seed searchable group titles");
+
+    for &(prefix, limit, expected) in SEARCH_CASES {
+        let matches = PgGroups
+            .search_titles(&mut conn, prefix, limit)
+            .await
+            .unwrap_or_else(|error| {
+                panic!("search titles for {prefix:?} (limit {limit}): {error}")
+            });
+        let titles: Vec<_> = matches.iter().map(|title| title.as_str()).collect();
+        assert_eq!(titles, expected, "prefix {prefix:?}, limit {limit}");
+    }
+
+    let error = PgGroups
+        .search_titles(&mut conn, "Älpha", 20)
+        .await
+        .expect_err("exact non-ASCII spelling matches an invalid stored group title");
+    assert!(matches!(error, GroupError::InvalidName(_)), "{error:?}");
+
+    drop(conn);
     fixture.close().await;
 }

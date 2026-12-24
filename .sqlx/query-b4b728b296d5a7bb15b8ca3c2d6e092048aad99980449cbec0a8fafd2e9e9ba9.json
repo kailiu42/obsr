@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT title FROM groups\n            WHERE starts_with(lower(title COLLATE \"C\"), lower($1::text COLLATE \"C\"))\n            ORDER BY lower(title COLLATE \"C\"), title COLLATE \"C\"\n            LIMIT $2\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "title",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "groups",
+            "name": "title"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "b4b728b296d5a7bb15b8ca3c2d6e092048aad99980449cbec0a8fafd2e9e9ba9"
+}

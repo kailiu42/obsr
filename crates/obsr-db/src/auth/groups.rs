@@ -3,6 +3,7 @@
 use std::fmt;
 use std::future::Future;
 
+use futures_util::TryStreamExt as _;
 use obsr_model::types::{GroupTitle, NameError};
 use sqlx::{PgConnection, PgTransaction};
 
@@ -167,6 +168,44 @@ pub trait GroupRepository {
 /// Stateless PostgreSQL implementation of [`GroupRepository`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PgGroups;
+
+impl PgGroups {
+    /// Finds mirrored group titles by literal, ASCII case-insensitive prefix.
+    ///
+    /// Preserves spelling and sorts by ASCII-folded title, then original title.
+    /// Returns no results for a blank prefix, a NUL, or a limit outside `1..=20`.
+    /// Otherwise the prefix is used as provided.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if PostgreSQL fails or a matching stored title is invalid.
+    pub async fn search_titles(
+        &self,
+        conn: &mut PgConnection,
+        prefix: &str,
+        limit: u8,
+    ) -> Result<Vec<GroupTitle>, GroupError> {
+        if !super::valid_candidate_search(prefix, limit) {
+            return Ok(Vec::new());
+        }
+
+        sqlx::query_scalar!(
+            r#"
+            SELECT title FROM groups
+            WHERE starts_with(lower(title COLLATE "C"), lower($1::text COLLATE "C"))
+            ORDER BY lower(title COLLATE "C"), title COLLATE "C"
+            LIMIT $2
+            "#,
+            prefix,
+            i64::from(limit),
+        )
+        .fetch(conn)
+        .map_err(GroupError::from)
+        .and_then(|title| async move { GroupTitle::try_from(title).map_err(GroupError::from) })
+        .try_collect()
+        .await
+    }
+}
 
 impl GroupRepository for PgGroups {
     async fn sync_from_idp(
