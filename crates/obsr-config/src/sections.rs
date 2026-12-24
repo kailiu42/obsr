@@ -33,7 +33,7 @@ pub use trigger_tokens::{TriggerTokenKeyConfig, TriggerTokensConfig};
 pub(crate) use capability::validate_capability_keys;
 pub(crate) use public::{validate_base_url, validate_http_endpoint};
 pub(crate) use service_auth::{
-    BUILDINFO_AUDIENCE, SIGNER_AUDIENCE, STORAGE_AUDIENCE, default_cache_ttl,
+    BUILDINFO_AUDIENCE, SIGNER_AUDIENCE, STORAGE_AUDIENCE, default_cache_ttl, is_service_account,
     validate_service_accounts, validate_service_auth,
 };
 

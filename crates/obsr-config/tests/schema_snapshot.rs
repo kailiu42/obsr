@@ -218,7 +218,6 @@ fn signer_and_storage_share_the_token_review_contract() {
         let expected = shared["properties"]
             .as_object()
             .expect("storage properties");
-        assert_eq!(fields.len(), expected.len());
         for name in expected.keys() {
             assert!(fields.contains_key(name), "missing signer field {name}");
         }

@@ -4,12 +4,13 @@ use std::num::NonZeroU32;
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer};
 
+use super::PesignPolicy;
 use crate::{
     Component, ComponentConfig, PrivateFileSecret, Validate, ValidationIssues,
     sections::{
         DatabaseConfig, Duration, LogConfig, ProbesConfig, RedisConfig, SIGNER_AUDIENCE,
-        STORAGE_AUDIENCE, TokenReviewConfig, default_cache_ttl, validate_service_accounts,
-        validate_service_auth,
+        STORAGE_AUDIENCE, TokenReviewConfig, default_cache_ttl, is_service_account,
+        validate_service_accounts, validate_service_auth,
     },
 };
 
@@ -62,6 +63,9 @@ pub struct SignerSettings {
     pub key_cache_ttl: Duration,
     /// Caller authentication and signing permissions.
     pub service_auth: SignerAuthConfig,
+    /// Allowlist for authorizing pesign signing requests.
+    #[serde(default)]
+    pub pesign: PesignPolicy,
     /// Accounts allowed to call `CreateKey`, `ExtendKey`, and `DeleteKey`, separate from signing callers.
     /// An empty list denies all three RPCs. Both lists share the audience and TokenReview settings.
     #[serde(default)]
@@ -87,6 +91,25 @@ impl Validate for SignerSettings {
         }
         let admins = &self.key_admin_service_accounts;
         validate_service_accounts("signer.key_admin_service_accounts", admins, issues);
+        let pesign_account_path = "signer.service_auth.pesign_service_account";
+        if let Some(account) = &auth.pesign_service_account {
+            if !is_service_account(account) {
+                issues.add(
+                    pesign_account_path,
+                    "must be system:serviceaccount:<namespace>:<name> with a DNS label namespace and DNS subdomain name",
+                );
+            } else if admins.contains(account) {
+                issues.add(
+                    pesign_account_path,
+                    "must not also appear in signer.key_admin_service_accounts",
+                );
+            }
+        } else if self.pesign.is_enabled() {
+            issues.add(
+                pesign_account_path,
+                "is required when pesign packages are allowed",
+            );
+        }
         for (index, account) in admins.iter().enumerate() {
             if auth.allowed_service_accounts.contains(account) {
                 issues.add(
@@ -101,7 +124,7 @@ impl Validate for SignerSettings {
     }
 }
 
-/// Authenticate callers from either account list, then authorize each RPC separately.
+/// Authenticate caller identities, then authorize each RPC separately.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
@@ -114,6 +137,8 @@ pub struct SignerAuthConfig {
     /// `system:serviceaccount:<namespace>:<name>` form.
     #[schemars(length(min = 1))]
     pub allowed_service_accounts: Vec<String>,
+    /// Exact repostore ServiceAccount subject allowed to call pesign RPCs.
+    pub pesign_service_account: Option<String>,
     /// Kubernetes TokenReview endpoint and credentials.
     #[serde(default)]
     pub token_review: TokenReviewConfig,

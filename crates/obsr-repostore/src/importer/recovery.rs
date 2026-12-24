@@ -3,6 +3,7 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Context, Result, ensure};
 use obsr_db::build::Target;
 use obsr_db::build::jobs::{BuildJobRepository as _, BuildJobState, JobAttempt, PgBuildJobs};
+use obsr_db::sign::PgBuildFollowups;
 use obsr_filestore::layout::RepoLayout;
 use obsr_filestore::tree::TreeDirectory;
 use obsr_filestore::{StoreError, Volume, VolumePath};
@@ -14,6 +15,7 @@ use super::journal::Journal;
 
 // WriteIncoming capabilities last at most 24 hours. Leave an extra hour for skew.
 const INCOMING_GRACE: Duration = Duration::from_secs(25 * 60 * 60);
+const EXPIRED_READ_LIMIT: u32 = 4096;
 
 pub(super) async fn recover(state: &RepostoreState) -> Result<()> {
     let volume = &state.volume;
@@ -200,6 +202,8 @@ async fn replay(state: &RepostoreState, target: &Target, pending: Pending) -> Re
 
 async fn sweep_jobs(state: &RepostoreState) -> Result<()> {
     let volume = &state.volume;
+    let followups = PgBuildFollowups::new(&state.db);
+    followups.purge_expired_reads(EXPIRED_READ_LIMIT).await?;
     let jobs = "jobs".parse::<VolumePath>()?;
     for job in directories(volume, &jobs).await? {
         let dir = jobs.join(&job.name)?;
@@ -223,6 +227,16 @@ async fn sweep_jobs(state: &RepostoreState) -> Result<()> {
                 let mut conn = state.db.pool().acquire().await?;
                 PgBuildJobs.locate(&mut conn, job.id).await?
             };
+            // Read the follow-up guard after locating the current attempt: a
+            // signing transaction can hand off this seal while advancing the job.
+            if followups.source_is_referenced(job.id, job.attempt).await? {
+                if let Some(winner) = followups.get(job.id).await?
+                    && winner.source_attempt == job.attempt
+                {
+                    sweep_losing_claims(volume, &sealed, winner.source_claim_attempt).await?;
+                }
+                continue;
+            }
             if let Some(location) = location.filter(|location| {
                 location.job == job && location.repo_shard_id == state.shard.id.0
             }) {
@@ -240,6 +254,19 @@ async fn sweep_jobs(state: &RepostoreState) -> Result<()> {
             volume.remove_tree(&sealed).await?;
         }
         volume.remove_empty_tree(&dir).await?;
+    }
+    Ok(())
+}
+
+async fn sweep_losing_claims(volume: &Volume, sealed: &VolumePath, winner: i32) -> Result<()> {
+    ensure!(winner > 0, "invalid winning signing claim");
+    let signed = sealed.join("signed")?;
+    let winner = winner.to_string();
+    for entry in directories(volume, &signed).await? {
+        // Only numbered claim directories belong to this sweep.
+        if entry.name != winner && positive_id(&entry.name).is_some() {
+            volume.remove_tree(&signed.join(&entry.name)?).await?;
+        }
     }
     Ok(())
 }

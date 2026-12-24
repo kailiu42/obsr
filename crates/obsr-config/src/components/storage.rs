@@ -8,6 +8,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+use super::PesignPolicy;
 use crate::{
     Component, ComponentConfig, Validate, ValidationIssues,
     sections::{
@@ -121,6 +122,9 @@ pub struct RepostoreConfig {
     pub storage: StorageConfig,
     /// Signer service address for artifact signing.
     pub signer_endpoint: Url,
+    /// Allowlist for processing pesign signing inputs.
+    #[serde(default)]
+    pub pesign: PesignPolicy,
     /// Local evidence archive for isolated test builds. Omitted by default.
     pub evidence: Option<RepostoreEvidenceConfig>,
 }

@@ -1,8 +1,10 @@
 //! Issues repository staging URLs and submits worker result manifests.
 
+use std::collections::BTreeMap;
+
 use obsr_db::build::jobs::{JobAttempt, PgBuildJobs};
 use obsr_db::storage::ShardKind;
-use obsr_model::types::{FailureResolution, LeaseId};
+use obsr_model::types::{FailureResolution, FileName, LeaseId, Md5};
 use obsr_proto::dataplane::validate_result_name;
 use obsr_proto::worker::v1::{
     BeginUploadRequest, BeginUploadResponse, BootFailure, CommitResultRequest,
@@ -18,11 +20,22 @@ use tonic::Status;
 use crate::capability::Authorized;
 use crate::inputs::{external_url, shards};
 use crate::lease::model_outcome;
-use crate::{Gateway, healing, telemetry, unavailable};
+use crate::{Gateway, healing, pesign, telemetry, unavailable};
 
 /// Submits results to the attempt's storage shard, which verifies staging and fences publication.
 #[tonic::async_trait]
 pub trait ResultCommitter: Send + Sync {
+    /// Fetches verification digests for a follow-up's exact sources from private staging.
+    ///
+    /// # Errors
+    /// Returns an error if the lease or its staged follow-up metadata is unavailable.
+    async fn followup_metadata(
+        &self,
+        shard: ShardId,
+        job: JobAttempt,
+        capability: &str,
+    ) -> Result<BTreeMap<FileName, Md5>, Status>;
+
     /// Commits the manifest exactly once or returns an equivalent already-committed response.
     ///
     /// # Errors
@@ -38,6 +51,17 @@ pub trait ResultCommitter: Send + Sync {
 
 #[tonic::async_trait]
 impl ResultCommitter for StorageClient {
+    async fn followup_metadata(
+        &self,
+        shard: ShardId,
+        job: JobAttempt,
+        capability: &str,
+    ) -> Result<BTreeMap<FileName, Md5>, Status> {
+        self.worker_followup_metadata(shard, job.id, job.attempt, capability)
+            .await
+            .map_err(unavailable)
+    }
+
     async fn commit_result(
         &self,
         shard: ShardId,
@@ -92,6 +116,9 @@ pub(crate) async fn commit(
         .as_ref()
         .and_then(|sample| sample.disk_evictions);
     let mut result = manifest(req)?;
+    if let Some(followup) = pesign::for_attempt(g, a.inputs.job).await? {
+        pesign::validate_final(&followup.manifest, &result)?;
+    }
     let grant = if boot_failure.is_some() {
         None
     } else {

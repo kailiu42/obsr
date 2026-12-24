@@ -8,10 +8,10 @@ use pgp::types::{
 };
 use tonic::Code;
 
-use super::{SignatureType, TEST_TOKEN, TestSigner};
-use crate::sign::PublicKeyInfo;
+use super::{Fault, SignatureType, TEST_TOKEN, TestSigner};
 use crate::sign::apk::ApkPublicKey;
 use crate::sign::proto::ApkV2Purpose;
+use crate::sign::{PublicKeyInfo, SignPesignDigestsRequest};
 
 #[tokio::test]
 async fn projected_credentials_are_reread_between_requests() {
@@ -40,6 +40,53 @@ async fn projected_credentials_are_reread_between_requests() {
         .prepare("Example", SignatureType::Binary, None)
         .await
         .expect("recover without rebuilding the gRPC client");
+}
+
+#[tokio::test]
+async fn pesign_verifies_the_ordered_batch_and_refuses_signatures_for_other_digests() {
+    let signer = TestSigner::new().await.expect("start test signer");
+    let client = signer.client();
+    let prepared = client
+        .prepare("Example", SignatureType::Binary, None)
+        .await
+        .expect("prepare the fixture key");
+    let request = SignPesignDigestsRequest {
+        project: "Example".into(),
+        job_id: 42,
+        job_attempt: 2,
+        task_id: 17,
+        claim_attempt: 1,
+        key_id: prepared.key_id(),
+        fingerprint: prepared.fingerprint().into(),
+        cert_der_sha256: vec![8; 32],
+        sha256: vec![vec![0; 32], vec![1; 32]],
+    };
+    let signatures = client
+        .sign_pesign_digests(request.clone(), signer.public_key())
+        .await
+        .expect("sign and verify both digests");
+    let [first, second]: [_; 2] = signatures.try_into().expect("exactly two signatures");
+    let public = ApkPublicKey::from_armored(signer.public_key(), prepared.fingerprint())
+        .expect("read RSA verification key");
+    public
+        .verify(&[0; 32], &first)
+        .expect("verify first digest");
+    public
+        .verify(&[1; 32], &second)
+        .expect("verify second digest");
+    public
+        .verify(&[1; 32], &first)
+        .expect_err("digests cannot be interchanged");
+
+    signer.set_fault(Fault::BadSignature);
+    assert_eq!(
+        client
+            .sign_pesign_digests(request, signer.public_key())
+            .await
+            .expect_err("a valid RSA signature for a different digest must be rejected")
+            .code(),
+        Code::DataLoss
+    );
 }
 
 #[tokio::test]

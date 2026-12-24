@@ -3,12 +3,13 @@ use futures_util::TryStreamExt as _;
 use md5::{Digest as _, Md5 as Md5Digest};
 use obsr_db::build::Target;
 use obsr_db::build::binaries::BinaryFile;
-use obsr_db::build::jobs::{BuildImport, JobAttempt};
+use obsr_db::build::jobs::{BuildImport, BuildJobRepository as _, JobAttempt, PgBuildJobs};
 use obsr_db::build::meta::{
     BuildMeta, BuildMetaContents, BuildMetaRepository as _, INLINE_META_LIMIT, PgBuildMeta,
     meta_md5,
 };
 use obsr_db::build::success_meta::{PgSuccessMeta, SuccessMetaRepository as _};
+use obsr_db::sign::{FollowupState, PgBuildFollowups, PgSigningKeys, SigningKeyRepository as _};
 use obsr_filestore::layout::RepoLayout;
 use obsr_filestore::{ObjectReader, StoreError, Volume, VolumePath};
 use obsr_model::types::{BuildOutcome, Md5, MultibuildName, SrcMd5};
@@ -17,6 +18,7 @@ use sqlx::PgTransaction;
 use time::OffsetDateTime;
 
 use crate::headers::lower_hex;
+use crate::signing::{pesign_marker, verify_bound_key};
 use crate::state::RepostoreState;
 
 use super::extract::{self, GENERATED, InvalidResult, LOG, META, stage_file};
@@ -106,6 +108,50 @@ impl Journal {
         let package = &import.package_name;
         let job_meta = import.meta.take().zip(import.meta_md5.take());
         let names = extract::flattened(import)?;
+        let followup = PgBuildFollowups::new(&state.db).get(self.job.id).await?;
+        if import.outcome == BuildOutcome::Succeeded {
+            let intermediates = names.keys().any(|name| pesign_marker(name));
+            if intermediates || followup.is_some() {
+                let inputs = PgBuildJobs
+                    .dispatch_inputs(tx, self.job.id)
+                    .await?
+                    .ok_or(InvalidResult("imported pesign build no longer exists"))?;
+                let allowed = state
+                    .pesign
+                    .allows(inputs.prpa.project().as_str(), package.as_str());
+                if intermediates
+                    && (allowed || followup.is_some() || import.key_fingerprint.is_some())
+                {
+                    return Err(InvalidResult("pesign intermediates are not importable").into());
+                }
+                if followup.is_some() && !allowed {
+                    return Err(InvalidResult("pesign policy no longer allows this result").into());
+                }
+            }
+        }
+        if let Some(followup) = &followup {
+            match import.outcome {
+                BuildOutcome::Succeeded
+                    if followup.state == FollowupState::Active
+                        && followup.source_attempt < self.job.attempt
+                        && import.key_fingerprint.as_deref()
+                            == Some(&followup.binding.fingerprint) =>
+                {
+                    let key = PgSigningKeys
+                        .public_key(tx, followup.binding.key_id)
+                        .await?;
+                    verify_bound_key(key, &followup.binding).map_err(|_| {
+                        InvalidResult("pesign key or certificate changed before import")
+                    })?;
+                }
+                BuildOutcome::Failed => {}
+                _ => {
+                    return Err(
+                        InvalidResult("only signed final pesign results can be imported").into(),
+                    );
+                }
+            }
+        }
         let archive = match &import.outcome {
             BuildOutcome::Succeeded => Archive::Success,
             BuildOutcome::Failed => Archive::Failure,
@@ -171,7 +217,14 @@ impl Journal {
             Vec::new()
         };
         let logfile = view.join(LOG)?;
-        if matches!(archive, Archive::Unchanged) {
+        if let Some(followup) = followup.filter(|value| value.source_attempt < self.job.attempt) {
+            let source = RepoLayout::job_file(self.job.id, followup.source_attempt, LOG)?;
+            let final_log = names
+                .get(LOG)
+                .map(|name| extract::sealed_file(self.job, &name.name))
+                .transpose()?;
+            repackage_log(volume, &source, final_log.as_ref(), &logfile).await?;
+        } else if matches!(archive, Archive::Unchanged) {
             retry_log(
                 volume,
                 &RepoLayout::success_log(id, arch, package)?,
@@ -427,9 +480,14 @@ impl Journal {
         let volume = &state.volume;
         let lock = state.attempt_lock(self.job.id, self.job.attempt);
         let _guard = lock.write().await;
-        volume
-            .remove_tree(&RepoLayout::job_attempt(self.job.id, self.job.attempt)?)
-            .await?;
+        if !PgBuildFollowups::new(&state.db)
+            .source_is_referenced(self.job.id, self.job.attempt)
+            .await?
+        {
+            volume
+                .remove_tree(&RepoLayout::job_attempt(self.job.id, self.job.attempt)?)
+                .await?;
+        }
         volume.remove_tree(&self.path).await?;
         Ok(())
     }
@@ -564,6 +622,34 @@ async fn retry_log(
     let now = OffsetDateTime::now_utc();
     let note = format!("\nRetried build at {now} returned same result, skipped\n");
     writer.write_chunk(note.as_bytes()).await?;
+    writer.commit_replace(output).await?;
+    Ok(())
+}
+
+async fn repackage_log(
+    volume: &Volume,
+    source: &VolumePath,
+    final_log: Option<&VolumePath>,
+    output: &VolumePath,
+) -> Result<()> {
+    let mut writer = volume.writer().await?;
+    for (label, path) in [
+        (b"=== pesign: source build ===\n".as_slice(), Some(source)),
+        (b"\n=== pesign: repackage build ===\n".as_slice(), final_log),
+    ] {
+        if let Some(path) = path {
+            let log = volume
+                .open_object(path)
+                .await
+                .map_err(extract::checked_file)?;
+            let len = log.len();
+            writer.write_chunk(label).await?;
+            let mut chunks = log.range(0, len).await?;
+            while let Some(chunk) = chunks.try_next().await? {
+                writer.write_bytes(chunk).await?;
+            }
+        }
+    }
     writer.commit_replace(output).await?;
     Ok(())
 }

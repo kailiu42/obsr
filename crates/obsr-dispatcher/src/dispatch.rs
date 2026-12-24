@@ -22,7 +22,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::{Gateway, lease, matching, reservations, sizing};
+use crate::{Gateway, lease, matching, pesign, reservations, sizing};
 
 const DB_BACKOFF_BASE_MS: u64 = 1_000;
 const DB_BACKOFF_LIMIT_MS: u64 = 30_000;
@@ -153,6 +153,7 @@ async fn run_lane(
     #[cfg(feature = "testing")] test_hooks: Arc<crate::testing::LaneHooks>,
 ) {
     let mut batch = Vec::new();
+    let followup_queue = queue.clone().with_pesign_followups();
     loop {
         let first = tokio::select! {
             biased;
@@ -180,16 +181,21 @@ async fn run_lane(
         batch.sort_by_key(|request| request.idle_since);
 
         let mut exhausted = false;
+        let mut ordinary_exhausted = false;
         let mut deferred = false;
         for mut request in batch.drain(..) {
             if request.reply.is_closed() {
                 continue;
             }
+            let capable = pesign::capable(&request.profile);
             let skipped = if request.withdrawn.is_cancelled() {
                 Some(ClaimResult::Skipped)
             } else if deferred {
                 Some(ClaimResult::Deferred)
-            } else if exhausted || Instant::now() >= request.claim_until {
+            } else if exhausted
+                || (ordinary_exhausted && !capable)
+                || Instant::now() >= request.claim_until
+            {
                 Some(ClaimResult::Skipped)
             } else {
                 None
@@ -226,6 +232,7 @@ async fn run_lane(
                 dimensions: sizing::dimensions(&settings.sizing, &request.profile.pool),
             };
             let cursor = &mut request.cursor;
+            let queue = if capable { &followup_queue } else { &queue };
             // Pause and cutoff only prevent starting a scan. Cancelling a running
             // scan could lose a claim whose transaction has already committed.
             let completed = tokio::select! {
@@ -235,7 +242,7 @@ async fn run_lane(
                 result = async {
                     #[cfg(feature = "testing")]
                     test_hooks.record_scan();
-                    if let Some((claim, admission)) = claim(&queue, &round, cursor).await? {
+                    if let Some((claim, admission)) = claim(queue, &round, cursor).await? {
                         #[cfg(feature = "testing")]
                         test_hooks.after_claim().await;
                         return Ok(Scan::Assigned(claim, admission));
@@ -247,7 +254,8 @@ async fn run_lane(
                     if queue.has_claimable(&request.selector.arch).await? {
                         Ok(Scan::CandidatesRemain)
                     } else {
-                        exhausted = true;
+                        exhausted = capable;
+                        ordinary_exhausted = true;
                         Ok(Scan::Empty)
                     }
                 } => result,

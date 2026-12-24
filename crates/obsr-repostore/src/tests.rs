@@ -1,4 +1,5 @@
 mod cpio_view;
+mod followup;
 mod full_formats;
 mod meta;
 mod published;
@@ -119,16 +120,17 @@ impl Fixture {
     }
 
     async fn start_with_max_object_bytes(max_object_bytes: u64) -> anyhow::Result<Self> {
-        Self::start_with_settings(max_object_bytes, None).await
+        Self::start_with_settings(max_object_bytes, None, Default::default()).await
     }
 
     async fn start_with_evidence(max_bytes: NonZeroU64) -> anyhow::Result<Self> {
-        Self::start_with_settings(MAX_OBJECT_BYTES, Some(max_bytes)).await
+        Self::start_with_settings(MAX_OBJECT_BYTES, Some(max_bytes), Default::default()).await
     }
 
     async fn start_with_settings(
         max_object_bytes: u64,
         evidence_max_bytes: Option<NonZeroU64>,
+        pesign: obsr_config::components::PesignPolicy,
     ) -> anyhow::Result<Self> {
         let test = TestDb::start().await;
         let mut tx = test.db().pool().begin().await?;
@@ -234,6 +236,7 @@ impl Fixture {
             VolumeSettings {
                 root: dir.path().to_owned(),
                 max_object_bytes,
+                pesign,
                 evidence: evidence_max_bytes.map(|max_bytes| EvidenceSettings {
                     root: workspace.path().join("evidence"),
                     max_bytes,
@@ -369,8 +372,12 @@ impl Fixture {
     }
 
     async fn claim(&self) -> anyhow::Result<JobLease> {
+        self.claim_using(PgBuildJobQueue::new(self.db())).await
+    }
+
+    async fn claim_using(&self, queue: PgBuildJobQueue) -> anyhow::Result<JobLease> {
         let arch = &self.target.arch;
-        Ok(PgBuildJobQueue::new(self.db())
+        Ok(queue
             .claim(
                 &BuildJobSelector {
                     arch: arch.clone(),

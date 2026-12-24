@@ -13,14 +13,14 @@ use obsr_db::build::jobs::{BuildJobRepository as _, BuildJobState, PgBuildJobs};
 use obsr_db::dispatch::DispatchQueue as _;
 use obsr_db::lease::Claim;
 use obsr_db::sign::{
-    PgSignTaskQueue, SignCompletion, SignDeferral, SignDeferred, SignOutcome, SignTask,
-    SignTaskError, SignedFormat,
+    PesignBinding, PgSignTaskQueue, SignCompletion, SignDeferral, SignDeferred, SignOutcome,
+    SignTask, SignTaskError, SignedFormat,
 };
 use obsr_filestore::layout::RepoLayout;
 use obsr_filestore::{ObjectInfo, ObjectWriter, StoreError, Volume, VolumePath};
 #[cfg(any(test, feature = "testing"))]
 use obsr_filestore::{VolumeIdentity, VolumeOptions};
-use obsr_model::types::ProjectName;
+use obsr_model::types::{MultibuildName, ProjectName};
 use obsr_model::xml::{self, BuildInfo};
 use obsr_proto::dataplane::validate_result_name;
 use obsr_storage_client::sign::openpgp::{Detached, SigParams, Signed};
@@ -234,6 +234,7 @@ pub struct Task {
     project: ProjectName,
     build_time: Option<u64>,
     key: Detached<SigParams>,
+    bound_key: Option<i64>,
     files: Vec<CommitFile>,
 }
 
@@ -286,6 +287,7 @@ pub async fn load(
         inputs,
         lock,
         &mut Observation::Inconclusive,
+        None,
     )
     .await
     .map(Some)
@@ -298,6 +300,7 @@ pub(super) async fn load_rpm(
     inputs: SealedInputs,
     lock: Arc<RwLock<i32>>,
     observation: &mut Observation,
+    binding: Option<&PesignBinding>,
 ) -> Result<Task, StepError> {
     let SealedInputs {
         project,
@@ -306,6 +309,13 @@ pub(super) async fn load_rpm(
         ..
     } = inputs;
     let key = prepare_observed(client, &project, None, observation).await?;
+    if binding.is_some_and(|binding| {
+        key.key_id() != binding.key_id || key.fingerprint() != binding.fingerprint
+    }) {
+        return Err(StepError::permanent(
+            "RPM signer resolved a different pesign key",
+        ));
+    }
     Ok(Task {
         store: store.state.clone(),
         job: claimed.item,
@@ -314,6 +324,7 @@ pub(super) async fn load_rpm(
         project,
         build_time,
         key,
+        bound_key: binding.map(|binding| binding.key_id),
         files,
     })
 }
@@ -336,6 +347,7 @@ pub(super) async fn prepare_observed(
 
 pub(super) struct SealedInputs {
     pub(super) project: ProjectName,
+    pub(super) package: MultibuildName,
     pub(super) build_time: Option<u64>,
     pub(super) files: Vec<CommitFile>,
     pub(super) batch: Batch,
@@ -415,6 +427,7 @@ pub(super) async fn sealed_inputs(
     }
     Ok(Some(SealedInputs {
         project: inputs.prpa.project().clone(),
+        package: inputs.package_name,
         build_time: build_info.buildtime,
         files: manifest.files,
         batch,
@@ -465,7 +478,7 @@ impl Prepared {
         task: &Task,
         client: &SignClient,
     ) -> Result<Detached<SigParams>, StepError> {
-        self.params_for(&task.project, task.fingerprint(), client)
+        self.params_for(&task.project, task.fingerprint(), task.bound_key, client)
             .await
     }
 
@@ -473,6 +486,7 @@ impl Prepared {
         &self,
         project: &ProjectName,
         fingerprint: &str,
+        bound_key: Option<i64>,
         client: &SignClient,
     ) -> Result<Detached<SigParams>, StepError> {
         let params = client
@@ -482,6 +496,12 @@ impl Prepared {
                 Some(self.requested),
             )
             .await?;
+        if bound_key.is_some_and(|id| params.key_id() != id || params.fingerprint() != fingerprint)
+        {
+            return Err(StepError::permanent(
+                "RPM signer resolved a different pesign key",
+            ));
+        }
         if params.fingerprint() != fingerprint {
             return Err(StepError::retry(anyhow::anyhow!(
                 "signing key changed during the task"
@@ -516,6 +536,30 @@ pub async fn prepare(task: &Task, name: &str) -> Result<Preparation, StepError> 
     }
     let ino = reader.ino();
     let file = prepare_rpm(reader, path, name, task.build_time, &task.key).await?;
+    if task.bound_key.is_some() && !file.already_signed {
+        let index = task
+            .files
+            .binary_search_by(|file| file.name.as_str().cmp(name))
+            .map_err(|_| StepError::permanent("final RPM is absent from the sealed manifest"))?;
+        let sealed = &task.files[index];
+        let reader = task
+            .store
+            .volume
+            .open_object(&file.path)
+            .await
+            .map_err(|error| sealed_error(error, name))?;
+        if reader.ino() != ino {
+            return Err(replaced(&file.path));
+        }
+        let (reader, digest) = reader.sha256().await.map_err(StepError::retry)?;
+        let mut expected = [0; 32];
+        hex::decode_to_slice(sealed.sha256.as_str(), &mut expected).map_err(StepError::retry)?;
+        if reader.len() != sealed.size || digest != expected {
+            return Err(StepError::permanent(format!(
+                "sealed final pesign RPM changed: {name}"
+            )));
+        }
+    }
     if file.already_signed {
         let mut newest = task.lock.write().await;
         check_claim(*newest, task.claim_number)?;
@@ -625,7 +669,7 @@ pub(super) async fn sign_private_rpm(
         return Ok(None);
     }
     let signed = file
-        .params_for(project, key.fingerprint(), client)
+        .params_for(project, key.fingerprint(), None, client)
         .await?
         .digest(file.header())?
         .sign(client)

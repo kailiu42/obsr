@@ -8,14 +8,26 @@ use std::time::Duration as StdDuration;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use obsr_config::{EnvSource, FileSource, LoadOptions, components::SignerConfig, load};
 use obsr_db::{
+    build::jobs::{
+        BuildJobRepository, BuildJobSelector, CommitStatus, JobLease, PgBuildJobQueue, PgBuildJobs,
+        ResultFile,
+    },
     config::{ConfigurationRepository, PgConfiguration},
+    dispatch::DispatchQueue,
+    lease::Claim,
     pool::Db,
-    sign::{NewSigningKey, PgSigningKeys, PublicSigningKey, SigningKeyRepository, WrappedSecret},
+    sign::{
+        FollowupFile, FollowupManifest, NewSigningKey, PESIGN_REPACKAGE_RECIPE, PesignBinding,
+        PesignSignClaim, PgPesignBindings, PgSignTaskQueue, PgSigningKeys, PublicSigningKey,
+        SignTask, SigningKeyRepository, WrappedSecret,
+    },
     source::projects::{PgProjects, ProjectRepository},
     storage::{NewStorageShard, PgStorageShards, ShardDefault, ShardKind, StorageShardRepository},
-    testing::TestDb,
+    testing::{TestDb, expire_sign_task_lease},
 };
+use obsr_model::types::{Arch, BuildOutcome};
 use obsr_signer::{GlobalKeyMode, Signer, SignerAuthLayer, SignerSetupError};
+use obsr_storage_client::sign::SignPesignDigestsRequest;
 use obsr_storage_client::sign::apk::ApkPublicKey;
 use obsr_storage_client::sign::openpgp::user_certification;
 use obsr_storage_client::sign::proto::{
@@ -46,6 +58,323 @@ use zeroize::Zeroizing;
 const PROJECT: &str = "Signing";
 const CHILD: &str = "Signing:Child";
 const UNKEYED: &str = "Unkeyed";
+const PESIGN_LEASE: StdDuration = StdDuration::from_secs(120);
+
+#[tokio::test]
+async fn pesign_only_signs_the_bound_key_for_a_live_allowlisted_first_round() {
+    const POLICY: &str = "    pesign_service_account: system:serviceaccount:obsr:pesign
+  pesign:
+    allowed_packages:
+      - {project: Signing, package: 'driver:efi'}
+      - {project: 'Signing:Child', package: 'driver:efi'}
+";
+    const MD5: &str = "0123456789abcdef0123456789abcdef";
+    const SHA256: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let test = TestDb::start().await;
+    let db = test.db();
+    let dir = tempfile::tempdir().expect("temporary signer config");
+    let settings = |name, kek: &[u8]| settings_with_extra(dir.path(), name, kek, POLICY);
+    let signer = Signer::from_settings(db.clone(), &settings("pesign", &[1; 32]).signer)
+        .expect("load allowlisted signer");
+    let wrong_kek = Signer::from_settings(db.clone(), &settings("wrong", &[2; 32]).signer)
+        .expect("load signer with a different KEK");
+    let disabled = load_signer(db, dir.path(), "disabled", &[1; 32]);
+    seed_projects(db).await;
+    let created = create(&signer, PROJECT, None).await;
+    let key = stored_key(db, created.key_id).await;
+    let (_, pem) = parse_x509_pem(
+        key.ssl_certificate
+            .as_deref()
+            .expect("project X.509")
+            .as_bytes(),
+    )
+    .expect("parse project X.509 PEM");
+    let binding = PesignBinding {
+        key_id: key.id,
+        fingerprint: key.fingerprint,
+        cert_der_sha256: aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &pem.contents)
+            .as_ref()
+            .try_into()
+            .expect("SHA-256 certificate digest"),
+    };
+    let shard: i64 = sqlx::query_scalar(
+        "WITH repo AS (
+             INSERT INTO repositories (project_id, name)
+             SELECT id, 'standard' FROM projects WHERE name = $1 RETURNING id, project_id
+         )
+         INSERT INTO build_jobs (repository_id, arch, package_name, repo_shard_id, job_name,
+                                 srcmd5, versrel, bcnt, buildinfo, sign, epoch, max_attempts)
+         SELECT repo.id, 'x86_64', 'driver:efi', p.repo_shard_id, 'pesign-test',
+                $2, '1-1', 1, '<buildinfo/>', true, 1, 2
+         FROM repo JOIN projects p ON p.id = repo.project_id RETURNING repo_shard_id",
+    )
+    .bind(PROJECT)
+    .bind(MD5)
+    .fetch_one(db.pool())
+    .await
+    .expect("schedule a pesign build");
+
+    let builds = PgBuildJobQueue::new(db).with_pesign_followups();
+    let lease = claim_pesign_build(&builds).await;
+    PgPesignBindings::new(db)
+        .bind(lease, &binding)
+        .await
+        .expect("bind the project key to the first build");
+    let file = |name: &str| ResultFile {
+        name: name.into(),
+        size: 7,
+        md5: MD5.parse().expect("file MD5"),
+        sha256: SHA256.parse().expect("file SHA-256"),
+    };
+    let originals = [
+        "driver-unsigned.rpm",
+        "driver.cpio.rsasign",
+        PESIGN_REPACKAGE_RECIPE,
+    ]
+    .map(file);
+    commit_pesign_build(db, lease, &originals).await;
+    let tasks = PgSignTaskQueue::new(db);
+    let claim = claim_pesign_task(&tasks, shard).await;
+    let request = pesign_request(&claim, &binding);
+
+    for (changed, code) in [
+        (
+            SignPesignDigestsRequest {
+                project: CHILD.into(),
+                ..request.clone()
+            },
+            Code::PermissionDenied,
+        ),
+        (
+            SignPesignDigestsRequest {
+                job_attempt: request.job_attempt + 1,
+                ..request.clone()
+            },
+            Code::PermissionDenied,
+        ),
+        (
+            SignPesignDigestsRequest {
+                task_id: request.task_id + 1,
+                ..request.clone()
+            },
+            Code::PermissionDenied,
+        ),
+        (
+            SignPesignDigestsRequest {
+                claim_attempt: request.claim_attempt + 1,
+                ..request.clone()
+            },
+            Code::PermissionDenied,
+        ),
+        (
+            SignPesignDigestsRequest {
+                key_id: request.key_id + 1,
+                ..request.clone()
+            },
+            Code::FailedPrecondition,
+        ),
+        (
+            SignPesignDigestsRequest {
+                fingerprint: "0".repeat(40),
+                ..request.clone()
+            },
+            Code::FailedPrecondition,
+        ),
+        (
+            SignPesignDigestsRequest {
+                cert_der_sha256: vec![0; 32],
+                ..request.clone()
+            },
+            Code::FailedPrecondition,
+        ),
+    ] {
+        assert_eq!(
+            sign_pesign(&signer, changed)
+                .await
+                .expect_err("refuse a mismatched claim or binding")
+                .code(),
+            code
+        );
+    }
+    for sha256 in [
+        vec![],
+        vec![vec![0; 32]; 65],
+        vec![vec![0; 31]],
+        vec![vec![0; 33]],
+    ] {
+        let malformed = SignPesignDigestsRequest {
+            sha256,
+            ..request.clone()
+        };
+        assert_eq!(
+            sign_pesign(&signer, malformed)
+                .await
+                .expect_err("refuse a malformed digest batch")
+                .code(),
+            Code::InvalidArgument
+        );
+    }
+    for (server, code) in [
+        (&disabled, Code::PermissionDenied),
+        (&wrong_kek, Code::Internal),
+    ] {
+        assert_eq!(
+            sign_pesign(server, request.clone())
+                .await
+                .expect_err("require both opt-in and the real KEK")
+                .code(),
+            code
+        );
+    }
+
+    let signatures = sign_pesign(&signer, request.clone())
+        .await
+        .expect("sign both prehashes");
+    let public =
+        ApkPublicKey::from_armored(&key.public_key, &binding.fingerprint).expect("read RSA key");
+    let [first, second]: [_; 2] = signatures.try_into().expect("two signatures");
+    public
+        .verify(&[3; 32], &first)
+        .expect("first modulus-width prehash signature");
+    public
+        .verify(&[4; 32], &second)
+        .expect("second modulus-width prehash signature");
+
+    assert!(
+        expire_sign_task_lease(db.pool(), claim.id)
+            .await
+            .expect("expire signing lease")
+    );
+    assert_eq!(
+        sign_pesign(&signer, request)
+            .await
+            .expect_err("expired claim cannot sign")
+            .code(),
+        Code::PermissionDenied
+    );
+    assert_eq!(
+        tasks
+            .requeue_expired(&(), 1)
+            .await
+            .expect("requeue expired signer"),
+        1
+    );
+    sqlx::query("UPDATE sign_tasks SET run_at = now() WHERE id = $1")
+        .bind(claim.id)
+        .execute(db.pool())
+        .await
+        .expect("skip the retry delay");
+    let claim = claim_pesign_task(&tasks, shard).await;
+    let manifest = FollowupManifest {
+        version: 1,
+        originals: originals
+            .into_iter()
+            .map(|file| FollowupFile {
+                volume_ref: format!("original/{}", file.name),
+                name: file.name,
+                size: file.size,
+                sha256: file.sha256,
+            })
+            .collect(),
+        signatures: vec![FollowupFile {
+            name: "driver.cpio.rsasign.sig".into(),
+            volume_ref: "sign/test/driver.cpio.rsasign.sig".into(),
+            size: 7,
+            sha256: SHA256.parse().expect("signature SHA-256"),
+        }],
+    };
+    tasks
+        .complete_for_followup(&claim, &binding, &manifest)
+        .await
+        .expect("handoff to repackage");
+    let repackage = claim_pesign_build(&builds).await;
+    commit_pesign_build(db, repackage, &[file("driver-1-1.x86_64.rpm")]).await;
+    let claim = claim_pesign_task(&tasks, shard).await;
+    let request = pesign_request(&claim, &binding);
+    PgPesignBindings::new(db)
+        .load_for_signing(
+            PesignSignClaim::from(&claim),
+            &PROJECT.parse().expect("valid project"),
+            &"driver:efi".parse().expect("valid package"),
+            &binding,
+        )
+        .await
+        .expect("this repackage claim is otherwise live and bound");
+    assert_eq!(
+        sign_pesign(&signer, request)
+            .await
+            .expect_err("repackage cannot sign raw digests")
+            .code(),
+        Code::PermissionDenied
+    );
+    test.close().await;
+}
+
+async fn claim_pesign_build(queue: &PgBuildJobQueue) -> JobLease {
+    let arch: Arch = "x86_64".parse().expect("valid build architecture");
+    let [claim]: [_; 1] = queue
+        .claim(
+            &BuildJobSelector {
+                host_arch: arch.clone(),
+                arch,
+                session_id: "pesign-test-session".into(),
+            },
+            1,
+            PESIGN_LEASE,
+            "pesign-worker",
+        )
+        .await
+        .expect("claim build job")
+        .try_into()
+        .expect("one build assignment");
+    claim.item.lease
+}
+
+async fn commit_pesign_build(db: &Db, lease: JobLease, files: &[ResultFile]) {
+    let mut tx = db.pool().begin().await.expect("begin worker result");
+    assert_eq!(
+        PgBuildJobs
+            .commit_result(&mut tx, lease, &BuildOutcome::Succeeded, files)
+            .await
+            .expect("accept worker result"),
+        CommitStatus::Accepted
+    );
+    tx.commit().await.expect("commit worker result");
+}
+
+async fn claim_pesign_task(tasks: &PgSignTaskQueue, shard: i64) -> Claim<SignTask> {
+    let [claim]: [_; 1] = tasks
+        .claim(&shard, 1, PESIGN_LEASE, "pesign-test-signer")
+        .await
+        .expect("claim signing task")
+        .try_into()
+        .expect("one signing claim");
+    claim
+}
+
+fn pesign_request(claim: &Claim<SignTask>, binding: &PesignBinding) -> SignPesignDigestsRequest {
+    SignPesignDigestsRequest {
+        project: PROJECT.into(),
+        job_id: claim.item.job_id.get(),
+        job_attempt: claim.item.job_attempt.get(),
+        task_id: claim.id,
+        claim_attempt: claim.attempt.number(),
+        key_id: binding.key_id,
+        fingerprint: binding.fingerprint.clone(),
+        cert_der_sha256: binding.cert_der_sha256.to_vec(),
+        sha256: vec![vec![3; 32], vec![4; 32]],
+    }
+}
+
+async fn sign_pesign(
+    signer: &Signer,
+    request: SignPesignDigestsRequest,
+) -> Result<Vec<Vec<u8>>, Status> {
+    signer
+        .sign_pesign_digests(Request::new(request))
+        .await
+        .map(|response| response.into_inner().signatures)
+}
 
 #[tokio::test]
 async fn project_signatures_inherit_extend_and_fail_closed_after_rotation() {
@@ -1087,6 +1416,10 @@ fn assert_project_certificate(key: &PublicSigningKey, max_lifetime: Duration) {
 }
 
 fn settings(dir: &Path, name: &str, kek: &[u8]) -> SignerConfig {
+    settings_with_extra(dir, name, kek, "")
+}
+
+fn settings_with_extra(dir: &Path, name: &str, kek: &[u8], extra: &str) -> SignerConfig {
     let key = dir.join(format!("{name}-kek"));
     write_private(&key, format!("{}\n", STANDARD.encode(kek)).as_bytes());
     let config = dir.join(format!("{name}.yaml"));
@@ -1102,7 +1435,7 @@ signer:
   max_concurrency: 4
   service_auth:
     allowed_service_accounts: [system:serviceaccount:obsr:obsr-repostore]
-",
+{extra}",
             key.display(),
         ),
     )

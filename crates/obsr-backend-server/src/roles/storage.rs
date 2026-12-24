@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Context, Result, ensure};
 use axum::Router;
 use obsr_config::components::{
-    LayerLimitsConfig, RepostoreConfig, ScmsyncConfig, SrcstoreConfig, StorageConfig,
+    LayerLimitsConfig, PesignPolicy, RepostoreConfig, ScmsyncConfig, SrcstoreConfig, StorageConfig,
 };
 use obsr_config::sections::{
     CapabilityPublicKeyConfig, DatabaseConfig, LogConfig, LogFormat as ConfigLogFormat,
@@ -66,6 +66,7 @@ enum StorageRole {
     Repository {
         signer: SignClient,
         evidence: Option<EvidenceSettings>,
+        pesign: PesignPolicy,
     },
 }
 
@@ -105,6 +106,7 @@ impl Config {
                             DEFAULT_SIGNER_TOKEN_PATH.into(),
                         )
                         .context("configure signer endpoint")?,
+                        pesign: config.pesign,
                         evidence: config.evidence.map(|evidence| EvidenceSettings {
                             root: evidence.root,
                             max_bytes: evidence.max_bytes,
@@ -481,7 +483,11 @@ async fn initialize(
                 Some((state, id)),
             )
         }
-        StorageRole::Repository { signer, evidence } => {
+        StorageRole::Repository {
+            signer,
+            evidence,
+            pesign,
+        } => {
             let peers = StorageClient::new(
                 ShardRouter::new(Arc::new(PgShardCatalog::new(db.clone()))),
                 ServiceToken::default(),
@@ -497,6 +503,7 @@ async fn initialize(
                     root: storage.data_dir,
                     max_object_bytes: storage.max_object_bytes.get(),
                     evidence,
+                    pesign,
                 },
             )
             .await

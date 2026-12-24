@@ -54,9 +54,11 @@
 {{- $_ := set $settings "listen" (printf "0.0.0.0:%s" (include "obsr.signer.port" .)) -}}
 {{- $_ := set $settings "key_backend" (dict "type" "envelope" "kek_file" (printf "%s/kek" (include "obsr.signer.kekDirectory" .))) -}}
 {{- $accounts := $role.serviceAuth.allowedServiceAccounts -}}
+{{- $repostoreAccount := "" -}}
 {{- if .root.Values.repostore.enabled -}}
   {{- $name := include "obsr.componentFullname" (dict "root" .root "component" "repostore") -}}
-  {{- $accounts = append $accounts (printf "system:serviceaccount:%s:%s" .root.Release.Namespace $name) | uniq -}}
+  {{- $repostoreAccount = printf "system:serviceaccount:%s:%s" .root.Release.Namespace $name -}}
+  {{- $accounts = append $accounts $repostoreAccount | uniq -}}
 {{- end -}}
 {{- if not $accounts -}}
   {{- fail "signer requires repostore.enabled or signer.serviceAuth.allowedServiceAccounts" -}}
@@ -72,6 +74,13 @@
   {{- end -}}
 {{- end -}}
 {{- $auth := $settings.service_auth | default dict -}}
+{{- if or (hasKey $settings "pesign") (hasKey $auth "pesign_service_account") -}}
+  {{- fail "use pesign.allowedPackages in chart values; the chart configures signer pesign policy and identity" -}}
+{{- end -}}
+{{- with .root.Values.pesign.allowedPackages -}}
+  {{- $_ := set $settings "pesign" (dict "allowed_packages" .) -}}
+  {{- $_ := set $auth "pesign_service_account" (required "pesign requires the repostore ServiceAccount" $repostoreAccount) -}}
+{{- end -}}
 {{- $_ := set $auth "audience" (include "obsr.signer.audience" .) -}}
 {{- $_ := set $auth "allowed_service_accounts" $accounts -}}
 {{- $_ := set $auth "token_review" (include "obsr.tokenReviewConfig" . | fromYaml) -}}

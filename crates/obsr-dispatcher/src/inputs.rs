@@ -12,19 +12,53 @@ use obsr_db::storage::{PgStorageShards, ShardKind, StorageShard, StorageShardRep
 use obsr_model::types::{Arch, FileName, Md5, PackageName, Producer, Prp, Prpa, Sha256};
 use obsr_model::xml::{self, BuildInfo, buildinfo::BuildDependency};
 use obsr_proto::worker::v1::{BinaryInput, ResolveInputsResponse, SourceInput};
-use obsr_storage_client::routes::{worker_binary_url, worker_source_url};
+use obsr_storage_client::routes::{worker_binary_url, worker_followup_url, worker_source_url};
 use tonic::Status;
 use url::Url;
 
 use crate::capability::{self, Authorized};
-use crate::{Gateway, unavailable};
+use crate::{Gateway, pesign, unavailable};
 
 pub(crate) async fn resolve(g: &Gateway, a: &Authorized) -> Result<ResolveInputsResponse, Status> {
     let info: BuildInfo = xml::from_str(&a.inputs.buildinfo).map_err(invalid_buildinfo)?;
     let shards = shards(g).await?;
-    let sources = resolve_sources(g, &shards, &info).await?;
+    let sources = if pesign::for_attempt(g, a.inputs.job).await?.is_some() {
+        resolve_followup_sources(g, a, &shards).await?
+    } else {
+        resolve_sources(g, &shards, &info).await?
+    };
     let binaries = resolve_binaries(g, &shards, &info).await?;
     Ok(ResolveInputsResponse { sources, binaries })
+}
+
+async fn resolve_followup_sources(
+    g: &Gateway,
+    a: &Authorized,
+    shards: &[StorageShard],
+) -> Result<Vec<SourceInput>, Status> {
+    pesign::require_policy(g, &a.inputs)?;
+    let shard = a.inputs.repo_shard_id;
+    let base = external_url(shards, ShardKind::Repo, shard)?;
+    let lease = a.live_lease()?;
+    let (followup, mut digests) =
+        pesign::read_sources(g, lease, shard, a.capability.worker_id()).await?;
+    pesign::source_files(&followup.manifest)
+        .map(|(name, file)| {
+            let name: FileName = name.try_into().map_err(unavailable)?;
+            let md5 = digests.remove(&name).ok_or_else(|| {
+                Status::failed_precondition("missing verification digest for pesign source")
+            })?;
+            let url = worker_followup_url(&base, lease.job.id, lease.job.attempt, &name)
+                .map_err(unavailable)?;
+            Ok(SourceInput {
+                name: name.into(),
+                md5: md5.into(),
+                sha256: file.sha256.as_str().to_owned(),
+                size: file.size,
+                url: url.into(),
+            })
+        })
+        .collect()
 }
 
 async fn resolve_sources(

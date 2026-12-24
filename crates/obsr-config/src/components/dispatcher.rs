@@ -11,6 +11,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::{Map, Value};
 
+use super::PesignPolicy;
 use crate::{
     Component, ComponentConfig, Validate, ValidationIssues,
     sections::{
@@ -79,6 +80,9 @@ pub struct DispatcherSettings {
     pub capability: CapabilityIssuerConfig,
     /// TLS settings for the worker listener, if it terminates TLS.
     pub tls: Option<DispatcherTlsConfig>,
+    /// Allowlist for dispatching pesign repackage jobs.
+    #[serde(default)]
+    pub pesign: PesignPolicy,
 }
 
 impl DispatcherSettings {

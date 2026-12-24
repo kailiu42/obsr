@@ -28,6 +28,9 @@ pub const MAX_UPLOAD_CHUNK_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum number of files in a staged attempt or a commit manifest.
 pub const MAX_RESULT_FILES: usize = 4096;
 
+/// Maximum JSON bytes for up to 4,096 original file checksums and as many sidecars.
+pub const MAX_FOLLOWUP_METADATA_BYTES: usize = 3 * 1024 * 1024;
+
 // A mismatch can contain the union of two disjoint sets: missing manifest
 // entries and unlisted staged files. Valid names need no JSON escapes.
 pub(crate) const MAX_COMMIT_RESPONSE_BYTES: usize = br#"{"status":"mismatch","mismatched":[]}"#

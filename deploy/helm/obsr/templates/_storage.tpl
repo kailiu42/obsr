@@ -106,11 +106,19 @@
 {{- if not $database.url -}}
   {{- fail (printf "%s requires database.url or a database URL in its runtime config" .component) -}}
 {{- end -}}
-{{- if and (eq .component "repostore") (not $config.signer_endpoint) -}}
-  {{- if not .root.Values.signer.enabled -}}
-    {{- fail "repostore requires signer.enabled or repostore.config.signer_endpoint" -}}
+{{- if eq .component "repostore" -}}
+  {{- if hasKey $config "pesign" -}}
+    {{- fail "use pesign.allowedPackages in chart values, not repostore.config.pesign" -}}
   {{- end -}}
-  {{- $_ := set $config "signer_endpoint" (include "obsr.signer.endpoint" .) -}}
+  {{- with .root.Values.pesign.allowedPackages -}}
+    {{- $_ := set $config "pesign" (dict "allowed_packages" .) -}}
+  {{- end -}}
+  {{- if not $config.signer_endpoint -}}
+    {{- if not .root.Values.signer.enabled -}}
+      {{- fail "repostore requires signer.enabled or repostore.config.signer_endpoint" -}}
+    {{- end -}}
+    {{- $_ := set $config "signer_endpoint" (include "obsr.signer.endpoint" .) -}}
+  {{- end -}}
 {{- end -}}
 {{- $keys := include "obsr.capabilityKeyConfig" (dict "refs" $role.capabilityKeys "valuesPath" (printf "%s.capabilityKeys" .component)) | fromYamlArray -}}
 {{- $probes := $config.probes | default dict -}}

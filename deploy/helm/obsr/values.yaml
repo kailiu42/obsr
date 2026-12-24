@@ -162,6 +162,11 @@ storageAuth:
   # Both the storage client token projection and storage servers use this audience.
   audience: obsr-storage
 
+pesign:
+  # Exact {project, package} entries, including the build flavor when applicable.
+  # Enabling this requires dispatcher, repostore, signer, and chart-managed TokenReview RBAC.
+  allowedPackages: []
+
 api:
   enabled: false
   # See "OBS-compatible API" in README.md for the PostgreSQL connection budget.

@@ -140,6 +140,7 @@ mod tests {
                 1,
                 SCAN_INTERVAL,
             ),
+            pesign: Default::default(),
         }
     }
 

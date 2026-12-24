@@ -36,7 +36,7 @@ impl ProjectCertificate for Gateway {
                 capability::Use::Live,
             )
             .await?;
-        let certificate_pem = project_certificate::get(self, grant.inputs.prpa.project()).await?;
+        let certificate_pem = project_certificate::get(self, &grant).await?;
         Ok(Response::new(v1::ProjectCertificateGetResponse {
             certificate_pem,
         }))

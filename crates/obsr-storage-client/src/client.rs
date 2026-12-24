@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::error::Error as StdError;
 use std::fmt;
 use std::io;
@@ -21,9 +22,10 @@ use url::Url;
 use crate::routes::{self, RouteError};
 use crate::v1::{
     BuildMetaKind, ByteRange, CommitRequest, CommitResponse, ContentRange, ErrorBody,
-    ExpandRequest, ExpandResponse, LogSelect, MAX_PACKAGE_JSON_BYTES, MAX_WIPE_PACKAGES,
-    PackageCommitRequest, PackageCommitResponse, PublishedListEntry, RepositoryChange,
-    RepositoryUploadOptions, SourceTreeMtimes, WipeResponse, matches_sha256, repr_digest_header,
+    ExpandRequest, ExpandResponse, LogSelect, MAX_FOLLOWUP_METADATA_BYTES, MAX_PACKAGE_JSON_BYTES,
+    MAX_WIPE_PACKAGES, PackageCommitRequest, PackageCommitResponse, PublishedListEntry,
+    RepositoryChange, RepositoryUploadOptions, SourceTreeMtimes, WipeResponse, matches_sha256,
+    repr_digest_header,
 };
 use crate::{
     BlobInfo, RoutingError, ServiceToken, ServiceTokenError, ShardDescription, ShardEndpoint,
@@ -202,6 +204,33 @@ impl StorageClient {
             return Err(ClientError::ShardIdentityMismatch);
         }
         Ok(description)
+    }
+
+    /// Reads the immutable input checksums with the current worker capability.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] if the repository shard rejects the capability or
+    /// does not return bounded checksum metadata.
+    pub async fn worker_followup_metadata(
+        &self,
+        shard: ShardId,
+        job: JobId,
+        attempt: Attempt,
+        capability: &str,
+    ) -> Result<BTreeMap<FileName, Md5>, ClientError> {
+        let endpoint = self.router.endpoint(ShardKind::Repository, shard).await?;
+        let url = routes::worker_followup_metadata_url(&endpoint.internal_url, job, attempt)?;
+        let response = self
+            .http
+            .get(url)
+            .bearer_auth(capability)
+            .header(header::ACCEPT_ENCODING, "identity")
+            .send()
+            .await?;
+        let response = self.check_misdirected(None, response).await?;
+        let response = expect_status(response, &[StatusCode::OK]).await?;
+        decode_json(response, MAX_FOLLOWUP_METADATA_BYTES).await
     }
 
     /// Streams a source blob to its assigned shard, without retrying any failed upload.

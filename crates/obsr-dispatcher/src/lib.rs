@@ -16,6 +16,7 @@ pub mod liveness;
 mod logs;
 mod maintenance;
 pub mod matching;
+mod pesign;
 mod project_certificate;
 pub mod reaper;
 mod reservations;

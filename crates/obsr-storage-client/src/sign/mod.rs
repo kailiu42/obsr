@@ -16,3 +16,4 @@ pub mod proto {
 
 pub use client::{DEFAULT_SIGNER_TOKEN_PATH, SignClient};
 pub use keyinfo::PublicKeyInfo;
+pub use proto::SignPesignDigestsRequest;

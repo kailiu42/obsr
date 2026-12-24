@@ -35,7 +35,7 @@ use crate::dispatch::{Admission, ClaimResult, Scan, SessionClaims};
 use crate::lease::resume::Action;
 use crate::lease::{self, Event, Phase};
 use crate::wakeup::{self, Hint};
-use crate::{Gateway, capability, logs, matching, unavailable};
+use crate::{Gateway, capability, logs, matching, pesign, unavailable};
 
 use super::worker_build;
 
@@ -629,6 +629,12 @@ impl Actor<'_> {
         &self,
         previous: JobLease,
     ) -> Result<Result<Assignment, CancelMode>, Status> {
+        let followup = pesign::for_attempt(self.gateway, previous.job)
+            .await?
+            .is_some();
+        if followup && !pesign::capable(&self.profile) {
+            return Ok(Err(CancelMode::Discard));
+        }
         let mut tx = self
             .gateway
             .0
@@ -721,6 +727,7 @@ impl Actor<'_> {
             handed.lease_expires_at,
             &inputs.buildinfo,
             project_boot_capable,
+            followup,
         ) else {
             return Ok(Err(CancelMode::Discard));
         };
@@ -747,6 +754,7 @@ impl Actor<'_> {
         deadline: OffsetDateTime,
         buildinfo: &str,
         project_boot_capable: bool,
+        followup: bool,
     ) -> Option<capability::Grants> {
         capability::Grants::new(
             self.gateway,
@@ -755,6 +763,7 @@ impl Actor<'_> {
             deadline,
             buildinfo,
             project_boot_capable,
+            followup,
         )
         .inspect_err(|reason| {
             tracing::error!(job_id = wire_id(lease.job.id), attempt = lease.job.attempt.get(), %reason, "invalid job buildinfo");
@@ -770,11 +779,26 @@ impl Actor<'_> {
         let BuildAssignment {
             lease,
             job_name,
-            buildinfo,
+            mut buildinfo,
         } = claim.item;
         let deadline = claim.lease_expires_at;
-        let Some(grants) = self.grants(lease, deadline, &buildinfo, self.supports_project_boot())
-        else {
+        let followup =
+            match pesign::prepare_offer(self.gateway, &self.profile, lease, &mut buildinfo).await {
+                Ok(followup) => followup,
+                Err(error) => {
+                    tracing::warn!(job = ?lease.job, %error, "could not prepare job offer");
+                    self.release(lease, Some(RejectReason::InvalidGrant))
+                        .await?;
+                    return Ok(());
+                }
+            };
+        let Some(grants) = self.grants(
+            lease,
+            deadline,
+            &buildinfo,
+            self.supports_project_boot(),
+            followup,
+        ) else {
             self.release(lease, None).await?;
             return Ok(());
         };

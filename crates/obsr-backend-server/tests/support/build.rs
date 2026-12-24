@@ -5,7 +5,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use md5::{Digest as _, Md5};
 use obsr_db::build::jobs::{
-    BuildJobRepository as _, BuildJobSelector, BuildJobState, CommitStatus, JobAttempt,
+    BuildJobRepository as _, BuildJobSelector, BuildJobState, CommitStatus, JobAttempt, JobLease,
     NewBuildJob, PgBuildJobQueue, PgBuildJobs, ResultFile,
 };
 use obsr_db::build::meta::meta_md5;
@@ -65,6 +65,17 @@ impl Build {
         leader: &Leadership,
         source: Option<(&SrcMd5, &RevSpec)>,
     ) -> Result<JobAttempt> {
+        let (lease, meta) = self.schedule(sign, leader, source).await?;
+        self.submit(lease, artifacts, &meta, b"build passed\n")
+            .await
+    }
+
+    pub(crate) async fn schedule(
+        &self,
+        sign: bool,
+        leader: &Leadership,
+        source: Option<(&SrcMd5, &RevSpec)>,
+    ) -> Result<(JobLease, String)> {
         let arch = &self.target.arch;
         let mut tx = self.db.pool().begin().await?;
         let fixture_srcmd5 = SRCMD5.parse()?;
@@ -117,10 +128,19 @@ impl Build {
             .item
             .lease;
         ensure!(lease.job.id == id, "claimed a different job than scheduled");
+        Ok((lease, meta))
+    }
 
+    pub(crate) async fn submit(
+        &self,
+        lease: JobLease,
+        artifacts: &[(&str, &[u8])],
+        meta: &str,
+        log: &[u8],
+    ) -> Result<JobAttempt> {
         let dir = self.sealed_files(lease.job)?;
         fs::create_dir_all(&dir).await?;
-        let metadata = [("meta", meta.as_bytes()), ("logfile", b"build passed\n")];
+        let metadata = [("meta", meta.as_bytes()), ("logfile", log)];
         let mut files = Vec::with_capacity(artifacts.len() + metadata.len());
         for &(name, contents) in artifacts.iter().chain(&metadata) {
             fs::write(dir.join(name), contents).await?;
@@ -131,6 +151,7 @@ impl Build {
                 sha256: hex(&Sha256::digest(contents)).parse()?,
             });
         }
+        files.sort_unstable_by(|a, b| a.name.cmp(&b.name));
         let request = CommitRequest {
             lease_id: lease.lease_id,
             outcome: BuildOutcome::Succeeded,
