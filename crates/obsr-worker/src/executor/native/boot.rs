@@ -228,8 +228,31 @@ mod tests {
         let result = classify(&error, false);
         assert_eq!(result.stage, Some(BootFailure::Input));
         assert!(result.drain);
-        let error = SelectionError::Storage(anyhow::anyhow!("corrupt object")).into();
-        assert_eq!(classify(&error, false).outcome, JobOutcome::Badhost);
-        assert_eq!(classify(&error, false).stage, None);
+    }
+
+    #[test]
+    fn verification_timeout_is_project_input_failure_but_corruption_and_cancellation_are_not() {
+        for (error, outcome, stage) in [
+            (
+                SelectionError::Project(anyhow::anyhow!("project RPM extraction timed out")),
+                JobOutcome::Failed,
+                Some(BootFailure::Input),
+            ),
+            (
+                SelectionError::Storage(anyhow::anyhow!("corrupt object")),
+                JobOutcome::Badhost,
+                None,
+            ),
+            (SelectionError::Canceled, JobOutcome::Failed, None),
+        ] {
+            let error = anyhow::Error::from(error).context(BootError {
+                stage: BootStage::Select,
+            });
+            // Selection failed before a project BootPlan could be created.
+            let result = classify(&error, false);
+            assert_eq!(result.outcome, outcome);
+            assert_eq!(result.stage, stage);
+            assert!(!result.drain);
+        }
     }
 }
