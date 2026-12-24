@@ -1,9 +1,11 @@
 use std::env;
 use std::io::{self, IsTerminal as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
 use obsr_osc_core::api::{ApiClient, ApiUrl};
+#[cfg(target_os = "linux")]
+use obsr_osc_core::auth::{self, CacheScopeEnvironment};
 use obsr_osc_core::config::{self, Config, GeneralOptions, Host, TokenMode};
 use obsr_osc_core::store::{Store, StoreKind};
 use obsr_osc_core::wc::commit::CommitCritical;
@@ -173,15 +175,40 @@ impl Context {
             );
         }
         let active = host.apiurl == self.active().apiurl;
+        let token_store = self.token_store(host);
         let mut host = host.clone();
-        if self.no_keyring {
-            host.token_store = TokenMode::File;
-        }
-        let token_dir = config::state_dir().join("osc/tokens");
+        host.token_store = token_store;
+        let token_dir = Self::token_dir();
         Ok(if active {
             ApiClient::new(host, token_dir)?
         } else {
             ApiClient::secondary(host, token_dir)?
         })
+    }
+
+    /// Resolves the native build cache namespace using only local credentials.
+    #[cfg(target_os = "linux")]
+    pub async fn build_cache_scope(&self, host: &Host) -> Result<String> {
+        let environment = if host.apiurl == self.active().apiurl {
+            CacheScopeEnvironment::ActiveHost
+        } else {
+            CacheScopeEnvironment::Ignore
+        };
+        Ok(
+            auth::build_cache_scope(host, Self::token_dir(), self.token_store(host), environment)
+                .await?,
+        )
+    }
+
+    fn token_store(&self, host: &Host) -> TokenMode {
+        if self.no_keyring {
+            TokenMode::File
+        } else {
+            host.token_store
+        }
+    }
+
+    fn token_dir() -> PathBuf {
+        config::state_dir().join("osc/tokens")
     }
 }

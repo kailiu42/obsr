@@ -182,13 +182,17 @@ pub(crate) async fn run(context: &Context, args: Args, shell: bool) -> Result<()
     #[cfg(target_os = "linux")]
     if shell
         && enter_native(
+            context,
             &args,
             &position,
             &cwd,
             store.as_ref(),
-            host,
-            project,
-            stored_package.as_deref(),
+            NativeCheckout {
+                host,
+                project,
+                package: stored_package.as_deref(),
+                alternate_project,
+            },
         )
         .await?
     {
@@ -363,14 +367,16 @@ pub(crate) async fn run(context: &Context, args: Args, shell: bool) -> Result<()
         None
     };
     #[cfg(target_os = "linux")]
-    let offline_native = match &offline_cache {
-        Some(cache) => match cache.snapshot.symlink_metadata() {
-            Ok(_) => Some(native::offline_metadata(&cache.snapshot)?),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error).context("inspect native offline lock"),
-        },
-        None => None,
-    };
+    let offline_native = offline_cache
+        .as_ref()
+        .map(|cache| cache.offline_metadata(&candidates, args.backend, vm_type))
+        .transpose()?
+        .flatten();
+    #[cfg(target_os = "linux")]
+    ensure!(
+        !args.offline || args.backend.is_none() || offline_native.is_some(),
+        "--offline: no trusted native lock for this backend profile; rerun without --offline"
+    );
     let selected = if let Some(recipes) = recipes {
         // The snapshot must be locatable before reading its config to choose a
         // recipe, even when a standalone package cache template uses %(package)s.
@@ -510,7 +516,8 @@ pub(crate) async fn run(context: &Context, args: Args, shell: bool) -> Result<()
             );
             let domain = native_key(host, target, &cwd, local_name, runtime.profile_id())?;
             let verify = !(args.no_verify || general.no_verify);
-            let key = deps::api_cache_key(&format!("{domain}:{}:{verify}", cache.scope));
+            let key = scoped_root_key(&domain, &cache.scope, verify);
+            let snapshot = cache.snapshot(runtime.profile_id());
             let entry = NativeEntry {
                 backend: qualification.backend,
                 profile: runtime.profile_id().into(),
@@ -523,6 +530,7 @@ pub(crate) async fn run(context: &Context, args: Args, shell: bool) -> Result<()
                 checkout: cwd.clone(),
                 root: root.clone(),
                 key: key.clone(),
+                verify_signatures: verify,
             };
             let inputs = native::inputs(native::InputRequest {
                 target,
@@ -536,7 +544,7 @@ pub(crate) async fn run(context: &Context, args: Args, shell: bool) -> Result<()
                     build_arch: arch,
                     verify_signatures: verify,
                 },
-                snapshot: &cache.snapshot,
+                snapshot: &snapshot,
                 authenticator: cache.authenticator,
                 auth_scope: &cache.scope,
                 local_id: &key,
@@ -552,20 +560,21 @@ pub(crate) async fn run(context: &Context, args: Args, shell: bool) -> Result<()
             run_local(move |cancel| {
                 let _lock = _lock;
                 runtime.check_root_location(&root)?;
-                roots::build(&root, &mut runtime, run, &key, clean, cancel)?;
-                entry.save(&root.join(NATIVE_ENTRY))?;
-                if let Some(store) = store {
-                    if !alternate_project && let Some(repos) = &available {
-                        store.set_build_repositories(Some(repos))?;
+                roots::build(&root, &mut runtime, run, &key, clean, cancel, || {
+                    entry.save(&root.join(NATIVE_ENTRY))?;
+                    if let Some(store) = store {
+                        entry.save(&store.path(NATIVE_ENTRY)?)?;
+                        if !alternate_project && let Some(repos) = &available {
+                            store.set_build_repositories(Some(repos))?;
+                        }
+                        store.set_last_buildroot(Some(&BuildRoot {
+                            repo: entry.repo.clone(),
+                            arch: entry.arch.clone(),
+                            vm_type: None,
+                        }))?;
                     }
-                    store.set_last_buildroot(Some(&BuildRoot {
-                        repo: entry.repo.clone(),
-                        arch: entry.arch.clone(),
-                        vm_type: None,
-                    }))?;
-                    entry.save(&store.path(NATIVE_ENTRY)?)?;
-                }
-                Ok(())
+                    Ok(())
+                })
             })
             .await?;
             return Ok(());
@@ -740,6 +749,7 @@ struct NativeEntry {
     checkout: PathBuf,
     root: PathBuf,
     key: String,
+    verify_signatures: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -760,7 +770,9 @@ impl NativeEntry {
             meta.is_file() && meta.len() <= 16 * 1024,
             "invalid native build root registration"
         );
-        Ok(Some(serde_json::from_reader(file)?))
+        Ok(Some(serde_json::from_reader(file).context(
+            "incompatible native root registration; rebuild before entering",
+        )?))
     }
 
     fn save(&self, path: &Path) -> Result<()> {
@@ -774,15 +786,28 @@ impl NativeEntry {
 }
 
 #[cfg(target_os = "linux")]
+struct NativeCheckout<'a> {
+    host: &'a obsr_osc_core::config::Host,
+    project: &'a str,
+    package: Option<&'a str>,
+    alternate_project: bool,
+}
+
+#[cfg(target_os = "linux")]
 async fn enter_native(
+    context: &Context,
     args: &Args,
     position: &Positionals<'_>,
     cwd: &Path,
     store: Option<&Store>,
-    host: &obsr_osc_core::config::Host,
-    project: &str,
-    package: Option<&str>,
+    checkout: NativeCheckout<'_>,
 ) -> Result<bool> {
+    let NativeCheckout {
+        host,
+        project,
+        package,
+        alternate_project,
+    } = checkout;
     let explicit = args.root.as_ref().map(|root| cwd.join(root));
     let path = if let Some(root) = &explicit {
         root.join(NATIVE_ENTRY)
@@ -829,6 +854,28 @@ async fn enter_native(
             && args.backend.is_none_or(|backend| entry.backend == backend),
         "the registered native root does not match this checkout or target; rebuild or specify --root"
     );
+    let source = if alternate_project {
+        "_repository"
+    } else {
+        &entry.package
+    };
+    let flavored = entry
+        .flavor
+        .as_ref()
+        .map(|flavor| format!("{source}:{flavor}"));
+    let target = LogTarget {
+        project: &entry.project,
+        repository: &entry.repo,
+        arch: &entry.arch,
+        package: flavored.as_deref().unwrap_or(source),
+    };
+    let scope = context.build_cache_scope(host).await?;
+    let domain = native_key(host, target, cwd, &entry.package, &entry.profile)?;
+    let key = scoped_root_key(&domain, &scope, entry.verify_signatures);
+    ensure!(
+        key == entry.key,
+        "native root belongs to a different API identity; rebuild before entering"
+    );
     let mut runtime = session::Runtime::load(entry.backend, &entry.arch)?;
     ensure!(
         runtime.profile_id() == entry.profile,
@@ -838,7 +885,7 @@ async fn enter_native(
         let _lock = lock;
         runtime.check_root_location(&root)?;
         let mut tty = session::Terminal::open()?;
-        roots::enter(&root, &mut runtime, &entry.key, cancel, &mut tty)
+        roots::enter(&root, &mut runtime, &key, cancel, &mut tty)
     })
     .await?;
     let code = match status {
@@ -904,7 +951,7 @@ fn native_key(
 #[cfg(target_os = "linux")]
 struct NativeCache<'a> {
     dir: PathBuf,
-    snapshot: PathBuf,
+    target_dir: PathBuf,
     scope: String,
     authenticator: &'a obsr_osc_core::auth::Authenticator,
 }
@@ -928,14 +975,83 @@ impl<'a> NativeCache<'a> {
                 "--offline: no usable native package cache; rerun without --offline"
             }
         })?;
-        let snapshot = dir.join(key).join("snapshot");
+        let target_dir = dir.join(key);
         Ok(Self {
             dir,
-            snapshot,
+            target_dir,
             scope,
             authenticator,
         })
     }
+
+    fn snapshot(&self, profile: &str) -> PathBuf {
+        profile_snapshot(&self.target_dir, profile)
+    }
+
+    fn offline_metadata(
+        &self,
+        candidates: &[activation::Qualification],
+        explicit: Option<BackendChoice>,
+        vm_type: Option<&str>,
+    ) -> Result<Option<native::OfflineMetadata>> {
+        offline_profile(&self.target_dir, candidates, explicit, vm_type)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn profile_snapshot(target: &Path, profile: &str) -> PathBuf {
+    target.join(deps::api_cache_key(profile)).join("snapshot")
+}
+
+#[cfg(target_os = "linux")]
+fn scoped_root_key(domain: &str, scope: &str, verify: bool) -> String {
+    deps::api_cache_key(&format!("{domain}:{scope}:{verify}"))
+}
+
+#[cfg(target_os = "linux")]
+fn offline_profile(
+    target: &Path,
+    candidates: &[activation::Qualification],
+    explicit: Option<BackendChoice>,
+    vm_type: Option<&str>,
+) -> Result<Option<native::OfflineMetadata>> {
+    use obsr_model::types::IsolationPolicy;
+
+    let mut podman = None;
+    let mut kvm = None;
+    for candidate in candidates {
+        if explicit.is_some_and(|backend| backend != candidate.backend) {
+            continue;
+        }
+        let path = profile_snapshot(target, &candidate.profile);
+        match path.symlink_metadata() {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error).context("inspect native offline lock"),
+        }
+        let metadata = native::offline_metadata(&path)?;
+        ensure!(
+            metadata.profile_id == candidate.profile,
+            "--offline: native lock profile mismatch; rerun without --offline"
+        );
+        match candidate.backend {
+            BackendChoice::Podman => podman = Some(metadata),
+            BackendChoice::Kvm => kvm = Some(metadata),
+        }
+    }
+    let requires_vm = matches!(vm_type, Some("kvm" | "qemu"))
+        || podman
+            .iter()
+            .chain(kvm.iter())
+            .any(|lock| lock.policy != IsolationPolicy::Any);
+    Ok(match explicit {
+        Some(BackendChoice::Podman) => podman,
+        Some(BackendChoice::Kvm) => kvm,
+        None if requires_vm => kvm.filter(|lock| {
+            matches!(vm_type, Some("kvm" | "qemu")) || lock.policy != IsolationPolicy::Any
+        }),
+        None => podman,
+    })
 }
 
 #[cfg(target_os = "linux")]

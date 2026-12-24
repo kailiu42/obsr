@@ -793,6 +793,56 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn offline_selects_each_profile_independently_of_write_order() -> Result<()> {
+        use super::super::{
+            BackendChoice, activation::Qualification, offline_profile, profile_snapshot,
+        };
+
+        let profiles = [
+            Qualification {
+                backend: BackendChoice::Podman,
+                profile: "podman:fixture".into(),
+            },
+            Qualification {
+                backend: BackendChoice::Kvm,
+                profile: "kvm:fixture".into(),
+            },
+        ];
+        for order in [[0, 1], [1, 0]] {
+            let target = tempfile::tempdir()?;
+            for index in order {
+                let profile = &profiles[index].profile;
+                save_lock(
+                    &profile_snapshot(target.path(), profile),
+                    &Snapshot {
+                        identity: [0; 32],
+                        config: format!("Type: spec\n# {profile}"),
+                        policy: IsolationPolicy::Any,
+                        profile_id: profile.clone(),
+                        recipe: "pkg.spec".into(),
+                        sources: Vec::new(),
+                        packages: Vec::new(),
+                    },
+                )?;
+            }
+            for profile in &profiles {
+                let locked =
+                    offline_profile(target.path(), &profiles, Some(profile.backend), None)?
+                        .context("the other backend's write replaced this profile")?;
+                assert_eq!(locked.profile_id, profile.profile);
+                assert_eq!(
+                    locked.config,
+                    format!("Type: spec\n# {}", profile.profile).as_bytes()
+                );
+            }
+            let default = offline_profile(target.path(), &profiles, None, None)?
+                .context("missing default offline profile")?;
+            assert_eq!(default.profile_id, profiles[0].profile);
+        }
+        Ok(())
+    }
+
     fn pin(name: &str, bytes: &[u8]) -> PackagePin {
         PackagePin {
             name: name.to_owned(),

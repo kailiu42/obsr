@@ -132,6 +132,91 @@ async fn explicit_native_backend_never_starts_legacy_without_replay_evidence() -
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn native_chroot_rejects_work_registered_for_a_different_credential() -> Result<()> {
+    use sha2::{Digest as _, Sha256};
+
+    let server = ScriptedServer::start([]).await;
+    let dir = setup(&server)?;
+    let cwd = dir.path().canonicalize()?;
+    let api = format!("{}/", server.uri());
+    let root = cwd.join("native");
+    let registry = root.join(".obsr-local-v1");
+    fs::create_dir_all(&registry)?;
+    fs::set_permissions(&registry, fs::Permissions::from_mode(0o700))?;
+    fs::write(registry.join("format"), b"OSCRG\0\x01\n")?;
+    fs::set_permissions(registry.join("format"), fs::Permissions::from_mode(0o600))?;
+    let profile = "podman:fixture";
+    let hash_fields = |fields: &[&[u8]]| {
+        let mut digest = Sha256::new();
+        for field in fields {
+            digest.update((field.len() as u64).to_le_bytes());
+            digest.update(field);
+        }
+        hex::encode(digest.finalize())
+    };
+    let config = obsr_osc_core::config::Config::load(Some(&cwd.join("oscrc")), None, &[], None)?;
+    let client_id = config.active.client_id.as_bytes();
+    let scope = hash_fields(&[
+        b"osc-build-cache-scope-v1",
+        api.as_bytes(),
+        client_id,
+        b"external",
+        b"account-a",
+    ]);
+    let domain = hash_fields(&[
+        b"osc-native-root-v1",
+        api.as_bytes(),
+        client_id,
+        b"P",
+        b"pkg",
+        b"standard",
+        b"x86_64",
+        cwd.as_os_str().as_encoded_bytes(),
+        b"pkg",
+        profile.as_bytes(),
+    ]);
+    let registration = serde_json::to_vec(&serde_json::json!({
+        "backend": "podman", "profile": profile, "api_url": api, "project": "P",
+        "package": "pkg", "repo": "standard", "arch": "x86_64", "flavor": null,
+        "checkout": cwd, "root": root, "verify_signatures": true,
+        "key": api_cache_key(&format!("{domain}:{scope}:true")),
+    }))?;
+    fs::write(root.join("_obsr_native_root_v1"), &registration)?;
+    fs::write(cwd.join(".osc/_obsr_native_root_v1"), registration)?;
+    let explicit = [
+        "chroot",
+        "--backend",
+        "podman",
+        "--root",
+        root.to_str().context("non-UTF-8 root")?,
+    ];
+    for args in [&["chroot"][..], &explicit[..]] {
+        let output = command(&dir, args)
+            .env("OSC_ACCESS_TOKEN", "account-b")
+            .output()
+            .await?;
+        let error = String::from_utf8(output.stderr)?;
+        assert!(!output.status.success());
+        assert!(
+            error.contains("belongs to a different API identity"),
+            "{error}"
+        );
+    }
+    let owner = command(&dir, &explicit)
+        .env("OSC_ACCESS_TOKEN", "account-a")
+        .output()
+        .await?;
+    let error = String::from_utf8(owner.stderr)?;
+    assert!(
+        error.contains("OBSR_LOCAL_PODMAN_ROOTS") || error.contains("must run rootless"),
+        "the original credential should reach backend preflight: {error}"
+    );
+    server.verify().expect("chroot must not send a request");
+    Ok(())
+}
+
 // A minimal native Debian binary with an all-architecture control file,
 // repacked from the existing widget fixture with its original data member.
 fn deb_all() -> Vec<u8> {
