@@ -17,7 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context as _, Result, bail, ensure};
+use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use obsr_proto::builder::v1::{Envelope, Outcome, StopReason, envelope::Body};
 use rustix::fs::{
     FallocateFlags, MemfdFlags, OFlags, SealFlags, fallocate, fcntl_add_seals, fcntl_getfl,
@@ -29,7 +29,7 @@ use tempfile::TempDir;
 use super::{
     BootPlan, BootSource,
     bundle::{BLOCK_DEVICE, CPU, Machine, VSOCK_DEVICE},
-    extract::matches_project_object,
+    extract::{SelectionError, matches_project_object},
     vsock::{self, Boot, Lanes, Listeners, SECRET_LEN, Secret},
 };
 use crate::{
@@ -109,6 +109,11 @@ impl BootError {
     }
 }
 
+/// Evidence that native KVM failed for a host-only reason, independent of guest behavior.
+#[derive(Debug, thiserror::Error)]
+#[error("native KVM host failure")]
+pub struct HostBootError;
+
 /// Physical virtual machine allocation backed by the host's admitted resource budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VmBudget {
@@ -178,6 +183,34 @@ pub fn execute_in_cgroup(
     request: RunRequest<'_>,
     events: impl FnMut(&Body),
 ) -> Result<RunResult> {
+    execute_selected_in_cgroup(
+        plan,
+        budget,
+        run_dir,
+        group,
+        request,
+        |_, _| Ok(None),
+        events,
+    )
+}
+
+/// Select a boot plan from the validated inputs, then execute one native KVM build.
+///
+/// `select` runs once, before launch, and `None` uses the supplied fixed plan.
+/// As in [`execute_in_cgroup`], the cgroup and run directory must be trusted.
+///
+/// # Errors
+/// Reports callback failures at [`BootStage::Select`]; selection and launch errors
+/// retain the evidence needed to distinguish host failure from ambiguous guest failure.
+pub fn execute_selected_in_cgroup(
+    fixed: &BootPlan,
+    budget: VmBudget,
+    run_dir: &Path,
+    group: Option<&Path>,
+    request: RunRequest<'_>,
+    select: impl FnOnce(&File, &ValidatedSpec) -> Result<Option<BootPlan>>,
+    events: impl FnMut(&Body),
+) -> Result<RunResult> {
     let cancellation = request.cancellation;
     let stage = Cell::new(BootStage::Select);
     let result = (|| {
@@ -185,19 +218,27 @@ pub fn execute_in_cgroup(
             return Ok(driver::stopped(reason));
         }
         ensure!(
-            request.profile == plan.profile(),
+            request.profile == fixed.profile(),
             "run profile does not match its signed runner"
         );
         ensure!(
             vsock::valid_run_id(request.run_id),
             "invalid KVM boot run ID"
         );
-        if let Some(group) = group {
-            ensure!(group.is_absolute(), "job cgroup path must be absolute");
+        if group.is_some_and(|group| !group.is_absolute()) {
+            return Err(anyhow!("job cgroup path must be absolute").context(HostBootError));
         }
         driver::execute(
             request,
             |objects, spec| {
+                let selected = select(objects, spec).map_err(selection_failure)?;
+                if let Some(plan) = &selected {
+                    ensure!(
+                        plan.profile() == fixed.profile(),
+                        "selected kernel does not match the signed runner profile"
+                    );
+                }
+                let plan = selected.as_ref().unwrap_or(fixed);
                 if let BootSource::Project { rpm_sha256, .. } = plan.source() {
                     ensure!(
                         matches_project_object(spec, rpm_sha256),
@@ -221,6 +262,21 @@ pub fn execute_in_cgroup(
     BootError::at(result, stage.get())
 }
 
+fn selection_failure(error: anyhow::Error) -> anyhow::Error {
+    let error = if matches!(
+        error.downcast_ref::<SelectionError>(),
+        Some(SelectionError::ExitUnconfirmed { .. })
+    ) {
+        // The driver must not turn an unconfirmed extractor exit into a stop.
+        ReapError::new(error).into()
+    } else {
+        error
+    };
+    error.context(BootError {
+        stage: BootStage::Select,
+    })
+}
+
 fn launch<'a>(
     plan: &BootPlan,
     budget: VmBudget,
@@ -231,9 +287,11 @@ fn launch<'a>(
     spec: &ValidatedSpec,
 ) -> Result<Vm<'a>> {
     if let Some(group) = group {
-        verify_cpu_quota(group, spec.budget().cpu_limit_millis)?;
+        verify_cpu_quota(group, spec.budget().cpu_limit_millis).context(HostBootError)?;
     }
-    let budget = budget.enforce(spec.budget(), group.is_some())?;
+    let budget = budget
+        .enforce(spec.budget(), group.is_some())
+        .context(HostBootError)?;
     BootError::at(validate_objects(objects), BootStage::Select)?;
     let limits = spec
         .spec()
@@ -244,9 +302,10 @@ fn launch<'a>(
         Duration::from_millis(limits.wall_timeout_ms),
         Duration::from_millis(limits.handshake_timeout_ms),
     )?;
-    let (directory, scratch) = scratch_disk(Some(run_dir))?;
+    let (directory, scratch) = scratch_disk(Some(run_dir)).context(HostBootError)?;
     fallocate(&scratch, FallocateFlags::empty(), 0, budget.root_bytes)
-        .context("reserve the entire writable KVM disk")?;
+        .context("reserve the entire writable KVM disk")
+        .context(HostBootError)?;
     launch_vm(
         plan,
         budget,
@@ -346,7 +405,10 @@ fn scratch_disk(parent: Option<&Path>) -> Result<(TempDir, File)> {
 }
 
 fn validate_objects(objects: &File) -> Result<()> {
-    let metadata = objects.metadata()?;
+    let metadata = objects
+        .metadata()
+        .context("stat the KVM object disk")
+        .context(HostBootError)?;
     ensure!(
         metadata.is_file() && metadata.len() >= SECTOR && metadata.len().is_multiple_of(SECTOR),
         "KVM object disk must be a regular file padded to whole sectors"
@@ -428,15 +490,17 @@ fn launch_vm<'a>(
             deadlines,
         } = launch;
         check_boot_stop(cancellation)?;
-        check_devices()?;
+        check_devices().context(HostBootError)?;
         let mut secret = Secret::new([0; SECRET_LEN]);
-        vsock::random(secret.as_mut())?;
-        let auth = credential_disk(&secret)?;
-        let listener = Listeners::bind().context("listen on three private AF_VSOCK ports")?;
-        let ports = listener.ports()?;
-        let cid = guest_cid()?;
+        vsock::random(secret.as_mut()).context(HostBootError)?;
+        let auth = credential_disk(&secret).context(HostBootError)?;
+        let listener = Listeners::bind()
+            .context("listen on three private AF_VSOCK ports")
+            .context(HostBootError)?;
+        let ports = listener.ports().context(HostBootError)?;
+        let cid = guest_cid().context(HostBootError)?;
         let machine = plan.machine();
-        let launcher = LaunchStatus::new()?;
+        let launcher = LaunchStatus::new().context(HostBootError)?;
         let mut command = native_command(
             machine,
             (plan.kernel(), plan.initrd()),
@@ -461,9 +525,11 @@ fn launch_vm<'a>(
         disk(&mut command, "obsr-auth", &auth, true);
         check_boot_stop(cancellation)?;
         if Instant::now() >= deadlines.boot {
-            bail!("KVM launcher deadline expired before spawn");
+            return Err(
+                anyhow!("KVM launcher deadline expired before spawn").context(HostBootError)
+            );
         }
-        let mut process = Process::spawn(&mut command, directory)?;
+        let mut process = Process::spawn(&mut command, directory).context(HostBootError)?;
         if let Err(error) = launcher.wait_ready(&mut process, cancellation, deadlines.boot) {
             let cleanup = process.stop(Duration::ZERO);
             return ReapError::after(Err(error), cleanup);
@@ -539,7 +605,8 @@ fn boot_alive(
     launcher: &LaunchStatus,
 ) -> Result<()> {
     check_boot_stop(cancellation)?;
-    if let Some(status) = BootError::at(process.status(), BootStage::Launch)? {
+    if let Some(status) = BootError::at(process.status().context(HostBootError), BootStage::Launch)?
+    {
         launcher.check_failure()?;
         bail!("QEMU exited before the boot handshake completed: {status}");
     }
@@ -614,7 +681,7 @@ impl LaunchStatus {
                 _ => bail!("invalid KVM launcher status"),
             }
         })();
-        BootError::at(result, BootStage::Launch)
+        BootError::at(result.context(HostBootError), BootStage::Launch)
     }
 
     fn wait_ready(
@@ -625,11 +692,14 @@ impl LaunchStatus {
     ) -> Result<()> {
         loop {
             check_boot_stop(cancellation)?;
-            if let Some(status) = process.status()? {
+            if let Some(status) = process.status().context(HostBootError)? {
                 if self.check_failure()? {
                     return Ok(());
                 }
-                bail!("KVM launcher exited before attempting QEMU exec: {status}");
+                return Err(
+                    anyhow!("KVM launcher exited before attempting QEMU exec: {status}")
+                        .context(HostBootError),
+                );
             }
             if self.check_failure()? {
                 return Ok(());
@@ -1050,6 +1120,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unconfirmed_extractor_exit_preserves_selection_and_requires_drain() {
+        let error = selection_failure(
+            SelectionError::ExitUnconfirmed {
+                selection: Box::new(SelectionError::Canceled),
+                cleanup: ReapError::new(anyhow!("extractor still running")),
+            }
+            .into(),
+        );
+
+        assert!(error.is::<ReapError>());
+        assert_eq!(
+            error.downcast_ref::<BootError>().map(|error| error.stage),
+            Some(BootStage::Select)
+        );
+        assert!(error.chain().any(|cause| matches!(
+            cause.downcast_ref::<SelectionError>(),
+            Some(SelectionError::ExitUnconfirmed { selection, .. })
+                if matches!(selection.as_ref(), SelectionError::Canceled)
+        )));
+    }
+
+    #[test]
     fn direct_kvm_argv_uses_native_machine_and_uart_on_both_architectures() -> Result<()> {
         let kernel = tempfile::tempfile()?;
         let initrd = tempfile::tempfile()?;
@@ -1165,6 +1257,7 @@ mod tests {
         );
         assert!(format!("{error:#}").contains("authentication timed out"));
         assert!(cancellation.reason().is_none());
+        assert!(!error.is::<HostBootError>());
         assert!(!error.is::<ReapError>());
         assert!(!scratch_path.exists(), "scratch outlived a reaped process");
         Ok(())
@@ -1182,6 +1275,7 @@ mod tests {
         let exit = boot_alive(&mut process, &cancellation, &launcher)
             .expect_err("a stopped guest cannot accept lanes");
         assert!(!exit.is::<BootError>());
+        assert!(!exit.is::<HostBootError>());
         assert!(exit.to_string().contains("before the boot handshake"));
         cancellation.stop(StopReason::LeaseExpired);
         let stopped = boot_alive(&mut process, &cancellation, &launcher)
@@ -1220,6 +1314,7 @@ mod tests {
                 error.downcast_ref::<BootError>().map(|error| error.stage),
                 Some(BootStage::Launch)
             );
+            assert!(error.is::<HostBootError>());
             assert!(format!("{error:#}").contains(message));
         }
         Ok(())

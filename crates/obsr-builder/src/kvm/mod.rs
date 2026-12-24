@@ -12,7 +12,13 @@ mod vsock;
 
 pub use boot::{BootIdentity, BootPlan, BootSource};
 pub use bundle::read_boot_public_key;
-pub use extract::{ProjectPair, SelectionError, select as select_project_kernel};
+pub use extract::{
+    PROJECT_BOOT_EXTRACTOR_MEMORY_BYTES, PROJECT_BOOT_PAIR_MAX_BYTES, ProjectPair, SelectionError,
+    select as select_project_kernel, select_project_kernel_in_cgroup,
+};
 pub(crate) use qemu::launch_local;
-pub use qemu::{BootError, BootStage, VmBudget, execute, execute_in_cgroup};
+pub use qemu::{
+    BootError, BootStage, HostBootError, VmBudget, execute, execute_in_cgroup,
+    execute_selected_in_cgroup,
+};
 pub(crate) use vsock::{Frame, GuestConnection, boot_local_mode, guest_connect, guest_disk};

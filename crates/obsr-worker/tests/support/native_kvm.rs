@@ -5,10 +5,10 @@
 include!("mod.rs");
 
 use anyhow::{Context as _, Result, ensure};
-use obsr_proto::RESOURCE_PROTOCOL_REVISION;
 use obsr_proto::worker::v1::{
     BinaryInput, ExecutionClass, JobOutcome, session_response::Message as ToWorker,
 };
+use obsr_proto::{PROJECT_BOOT_PROTOCOL_REVISION, RESOURCE_PROTOCOL_REVISION};
 
 use crate::fixture::{
     ARCH, DISK, IMAGE, LOCK, MEMORY, docker, has_log_line, log_tail, mount_readonly,
@@ -51,7 +51,8 @@ pub(super) async fn check_native_project_certificate() -> Result<()> {
         .project_certificate(PROJECT_CERTIFICATE.to_vec());
     let mut session = worker.connect().await;
     ensure!(
-        session.hello.execution_class() == ExecutionClass::Kvm
+        session.hello.protocol_revision == PROJECT_BOOT_PROTOCOL_REVISION
+            && session.hello.execution_class() == ExecutionClass::Kvm
             && session
                 .hello
                 .capabilities
@@ -181,6 +182,7 @@ build:
   kill_grace: 3s
   vm: {{memory: {memory}, disk: {disk}, swap: 128, overhead: 256}}
   native_kvm:
+    policy: pinned-only
     runner: {runner:?}
     fallback: {fallback:?}
     public_key_file: {public_key_file:?}

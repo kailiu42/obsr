@@ -43,6 +43,7 @@ const NS_READY: &str = ".podman-namespaces-ready";
 pub(crate) struct Cgroups {
     jobs: PathBuf,
     vm: VmType,
+    memory: bool,
 }
 
 /// An attempt's cgroup stays present until the supervisor has sampled its final counters.
@@ -104,10 +105,9 @@ impl Cgroups {
         if current != supervisor {
             write_control(&supervisor, "cgroup.procs", std::process::id().to_string())?;
         }
+        let memory = controllers.split_whitespace().any(|name| name == "memory");
         let enable = match vm {
-            VmType::Kvm if controllers.split_whitespace().any(|name| name == "memory") => {
-                "+cpu +memory"
-            }
+            VmType::Kvm if memory => "+cpu +memory",
             VmType::Kvm => "+cpu",
             VmType::Podman => "+cpu +memory +pids",
             VmType::Kube => unreachable!("Kubernetes does not use host cgroup setup"),
@@ -121,7 +121,11 @@ impl Cgroups {
             .open(jobs.join("cgroup.kill"))
             .context("checking cgroup.kill is available")?;
 
-        Ok(Self { jobs, vm })
+        Ok(Self { jobs, vm, memory })
+    }
+
+    pub(crate) fn has_memory(&self) -> bool {
+        self.memory
     }
 
     /// Create a fresh slot. Neither an old cgroup nor a failed limit is reusable.
@@ -144,6 +148,12 @@ impl Cgroups {
                 && let Some(quota) = cpu_quota
             {
                 write_control(&path, "cpu.max", format!("{quota} {CPU_PERIOD_US}"))?;
+            }
+            if self.vm == VmType::Kvm
+                && let Some(bytes) = memory_bytes
+            {
+                write_control(&path, "memory.max", bytes.to_string())?;
+                write_control(&path, "memory.swap.max", "0")?;
             }
             if self.vm == VmType::Podman {
                 fs::create_dir(path.join("tool")).context("creating Podman's tool cgroup")?;
@@ -210,6 +220,14 @@ impl Cgroups {
 impl JobCgroup {
     pub(crate) fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// An OOM kill independently observed by the host in this slot.
+    pub(crate) fn oom_kills(&self) -> Option<u32> {
+        let events = fs::read_to_string(self.path.join("memory.events.local")).ok()?;
+        events
+            .lines()
+            .find_map(|line| line.strip_prefix("oom_kill ")?.parse().ok())
     }
 
     /// Build the argv prefix. Launch has the only write access to its namespace

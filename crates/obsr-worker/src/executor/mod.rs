@@ -16,7 +16,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use obsr_proto::worker::v1::{CancelMode, JobOutcome, ResourceGrant, ResourceTelemetry};
+use obsr_proto::worker::v1::{
+    BootFailure, CancelMode, JobOutcome, ResourceGrant, ResourceTelemetry,
+};
 use tokio::fs;
 use tokio::sync::{mpsc, watch};
 
@@ -36,6 +38,7 @@ pub(crate) struct BuildResult {
     pub(crate) files: BTreeMap<String, PathBuf>,
     pub(crate) drain: bool,
     pub(crate) telemetry: Option<ResourceTelemetry>,
+    pub(crate) boot_failure: Option<BootFailure>,
 }
 
 impl BuildResult {
@@ -45,6 +48,7 @@ impl BuildResult {
             files: BTreeMap::new(),
             drain: false,
             telemetry: None,
+            boot_failure: None,
         }
     }
 }

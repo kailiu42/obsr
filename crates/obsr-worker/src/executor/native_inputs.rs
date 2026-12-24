@@ -15,6 +15,7 @@ use obsr_builder::{core::TrustedProfile, driver::Cancellation};
 use obsr_buildrecipe::{prjconf::BuildConfig, recipe::RecipeType};
 use obsr_model::xml::{BuildInfo, buildinfo::BuildDependency};
 use obsr_proto::builder::{MAX_FRAME_BYTES, PROTOCOL_MAJOR, PROTOCOL_MINOR, v1};
+use obsr_storage_client::worker::DataPlaneError;
 use prost::Message as _;
 use rustix::fs::{Mode, OFlags, open};
 use sha2::{Digest as _, Sha256};
@@ -593,10 +594,10 @@ impl<'a> ObjectDisk<'a> {
         )?;
         let source = File::from(fd);
         let meta = source.metadata()?;
-        ensure!(
-            meta.is_file() && meta.len() == size,
-            "verified input is not a regular file of the pinned size"
-        );
+        if !meta.is_file() || meta.len() != size {
+            return Err(DataPlaneError::DigestMismatch)
+                .context("verified input is not a regular file of the pinned size");
+        }
         let mut remaining = size;
         let copied = digest_reader::<Sha256>(source, |bytes| {
             check_cancellation(self.cancellation).map_err(io::Error::other)?;
@@ -609,10 +610,10 @@ impl<'a> ObjectDisk<'a> {
         // it inside the digest reader's I/O error.
         check_cancellation(self.cancellation)?;
         let (digest, read) = copied?;
-        ensure!(
-            read == size && digest_eq(&digest, expected),
-            "verified input changed during native packing"
-        );
+        if read != size || !digest_eq(&digest, expected) {
+            return Err(DataPlaneError::DigestMismatch)
+                .context("verified input changed during native packing");
+        }
         Ok(self.append(end, digest.to_vec()))
     }
 

@@ -20,13 +20,16 @@ use obsr_proto::worker::v1::{
 use obsr_proto::worker::v1::{
     session_request::Message as Outgoing, session_response::Message as Incoming,
 };
-use obsr_proto::{RESOURCE_PROTOCOL_REVISION, capability::CapabilityToken};
+use obsr_proto::{
+    PROJECT_BOOT_PROTOCOL_REVISION, RESOURCE_PROTOCOL_REVISION, capability::CapabilityToken,
+};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::mpsc;
 use tokio::time::{self, Instant, MissedTickBehavior};
 use tokio_stream::{StreamExt, wrappers::ReceiverStream};
 use tonic::Streaming;
 
+use crate::config::NativeBootPolicy;
 use crate::gateway::Gateway;
 use crate::resources::{self, Execution, Resources};
 use crate::{Runtime, slot};
@@ -205,7 +208,11 @@ struct Connection {
     revision: u32,
 }
 
-async fn open(gateway: &Gateway, hello: Hello) -> Result<Connection, HandshakeError> {
+async fn open(
+    gateway: &Gateway,
+    hello: Hello,
+    native_boot_policy: Option<NativeBootPolicy>,
+) -> Result<Connection, HandshakeError> {
     let revision = hello.protocol_revision;
     let (mut client, token_expires) = gateway
         .session_client()
@@ -231,24 +238,15 @@ async fn open(gateway: &Gateway, hello: Hello) -> Result<Connection, HandshakeEr
         .into_inner();
     while let Some(message) = receive_message(&mut stream).await? {
         match message {
-            Incoming::Welcome(Welcome {
-                session_id,
-                protocol_revision,
-                heartbeat_interval,
-            }) => {
-                if session_id.is_empty()
-                    || !(1..=revision).contains(&protocol_revision)
-                    || heartbeat_interval == 0
-                {
-                    return Err(anyhow!("invalid worker session Welcome").into());
-                }
+            Incoming::Welcome(welcome) => {
+                validate_welcome(&welcome, revision, native_boot_policy)?;
                 return Ok(Connection {
                     outbox,
                     reports,
                     stream,
-                    heartbeat: Duration::from_secs(u64::from(heartbeat_interval)),
+                    heartbeat: Duration::from_secs(u64::from(welcome.heartbeat_interval)),
                     token_expires,
-                    revision: protocol_revision,
+                    revision: welcome.protocol_revision,
                 });
             }
             Incoming::UpgradeRequired(required) => {
@@ -258,6 +256,27 @@ async fn open(gateway: &Gateway, hello: Hello) -> Result<Connection, HandshakeEr
         }
     }
     Err(anyhow!("worker session closed before Welcome").into())
+}
+
+fn validate_welcome(
+    welcome: &Welcome,
+    advertised_revision: u32,
+    native_boot_policy: Option<NativeBootPolicy>,
+) -> Result<()> {
+    ensure!(
+        !welcome.session_id.is_empty()
+            && (1..=advertised_revision).contains(&welcome.protocol_revision)
+            && welcome.heartbeat_interval != 0,
+        "invalid worker session Welcome"
+    );
+    // Never resume a ProjectBoot result on a link that cannot represent it.
+    // Retry as for a disconnect so leases and shutdown deadlines still advance.
+    ensure!(
+        native_boot_policy != Some(NativeBootPolicy::ProjectFirst)
+            || welcome.protocol_revision >= PROJECT_BOOT_PROTOCOL_REVISION,
+        "native KVM project-first requires worker protocol revision {PROJECT_BOOT_PROTOCOL_REVISION}"
+    );
+    Ok(())
 }
 
 async fn receive_message(stream: &mut Streaming<SessionResponse>) -> Result<Option<Incoming>> {
@@ -355,6 +374,7 @@ impl Supervisor {
         terminate: &mut Signal,
     ) -> Option<Result<Connection, HandshakeError>> {
         let gateway = self.runtime.gateway.clone();
+        let native_boot_policy = self.runtime.config.native_boot_policy();
         let mut hello = hello.clone();
         hello.resume = self.slots.resume();
         let connecting = async {
@@ -362,7 +382,7 @@ impl Supervisor {
                 time::sleep(delay).await;
                 metrics::counter!("obsr_worker_reconnects_total").increment(1);
             }
-            time::timeout(HANDSHAKE_TIMEOUT, open(&gateway, hello))
+            time::timeout(HANDSHAKE_TIMEOUT, open(&gateway, hello, native_boot_policy))
                 .await
                 .context("waiting for worker session handshake")?
         };
@@ -1337,6 +1357,37 @@ mod tests {
     const GENERATION: u64 = 4;
     const TOKEN: &str = "obsrcap.fixture.original";
     const RENEWED: &str = "obsrcap.fixture.renewed";
+
+    #[test]
+    fn native_welcome_refuses_project_first_downgrades_but_accepts_pinned() -> Result<()> {
+        let mut welcome = Welcome {
+            session_id: "fixture".to_owned(),
+            protocol_revision: RESOURCE_PROTOCOL_REVISION,
+            heartbeat_interval: 1,
+        };
+        for revision in [1, RESOURCE_PROTOCOL_REVISION] {
+            welcome.protocol_revision = revision;
+            let error = validate_welcome(
+                &welcome,
+                PROJECT_BOOT_PROTOCOL_REVISION,
+                Some(NativeBootPolicy::ProjectFirst),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("project-first requires"));
+            validate_welcome(
+                &welcome,
+                PROJECT_BOOT_PROTOCOL_REVISION,
+                Some(NativeBootPolicy::PinnedOnly),
+            )?;
+        }
+        welcome.protocol_revision = PROJECT_BOOT_PROTOCOL_REVISION;
+        validate_welcome(
+            &welcome,
+            PROJECT_BOOT_PROTOCOL_REVISION,
+            Some(NativeBootPolicy::ProjectFirst),
+        )?;
+        Ok(())
+    }
 
     struct Observe {
         lease: watch::Receiver<Option<slot::LeaseConnection>>,

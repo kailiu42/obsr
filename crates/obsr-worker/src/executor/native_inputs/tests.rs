@@ -100,6 +100,7 @@ fn packs_pinned_bytes_and_keeps_logical_metadata_and_explicit_empty_lists() -> R
     info.verifymd5 = Some(manifest_md5.parse()?);
     info.build_dependencies.push(dep.clone());
     let prepared = PreparedInputs {
+        native_staged_bytes: 0,
         packages: BTreeMap::from([("rpm".into(), package_path)]),
         dependencies: vec![dep],
         package_pins: BTreeMap::from([(
@@ -245,6 +246,7 @@ fn cert_inputs(root: &Path, recipe: &[u8]) -> Result<(BuildInfo, PreparedInputs)
     Ok((
         info,
         PreparedInputs {
+            native_staged_bytes: 0,
             packages: BTreeMap::new(),
             dependencies: Vec::new(),
             sources: vec![source],

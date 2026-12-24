@@ -5,7 +5,7 @@
 use std::{
     collections::HashSet,
     ffi::OsString,
-    fs::File,
+    fs::{File, OpenOptions},
     io::{self, BufRead, BufReader, Read, Write},
     net::Shutdown,
     os::{
@@ -16,6 +16,7 @@ use std::{
             process::{CommandExt, ExitStatusExt},
         },
     },
+    path::Path,
     process::{Child, Command, ExitStatus, Stdio},
     thread,
     time::{Duration, Instant},
@@ -51,9 +52,13 @@ const HEADER: u64 = 16 * 1024 * 1024;
 const EXPANDED: u64 = 1024 * 1024 * 1024;
 const KERNEL: u64 = 128 * 1024 * 1024;
 const INITRD: u64 = 512 * 1024 * 1024;
+/// Maximum total size of an extracted project kernel and initrd.
+pub const PROJECT_BOOT_PAIR_MAX_BYTES: u64 = KERNEL + INITRD;
 const META: usize = 4096;
 const WINDOW: usize = 32 * 1024 * 1024;
 const ADDRESS_SPACE: u64 = 192 * 1024 * 1024;
+/// Maximum address space granted to the project boot extractor.
+pub const PROJECT_BOOT_EXTRACTOR_MEMORY_BYTES: u64 = ADDRESS_SPACE;
 const MAX_ENTRIES: usize = 65_536;
 const MAX_PATH: usize = 4095;
 const TAIL: u64 = 64 * 1024;
@@ -167,6 +172,24 @@ pub fn select(
     grant_bytes: u64,
     cancel: &Cancellation,
 ) -> Result<Option<ProjectPair>, SelectionError> {
+    select_project_kernel_in_cgroup(spec, objects, grant_bytes, cancel, None)
+}
+
+/// Verify and extract the eligible project RPM, charging the extractor to a job cgroup.
+///
+/// `grant_bytes` is the unused staging grant. If supplied, `group` must be a
+/// trusted cgroup v2 directory managed by the caller.
+///
+/// # Errors
+/// Distinguishes bad project input, object integrity, host failure, and cancellation.
+/// An unconfirmed extractor exit carries both the selection failure and the cleanup error.
+pub fn select_project_kernel_in_cgroup(
+    spec: &ValidatedSpec,
+    objects: &File,
+    grant_bytes: u64,
+    cancel: &Cancellation,
+    group: Option<&Path>,
+) -> Result<Option<ProjectPair>, SelectionError> {
     check_cancel(cancel)?;
     let Some((dep, blob)) = candidate(spec)? else {
         return Ok(None);
@@ -235,6 +258,7 @@ pub fn select(
         initrd: &initrd,
         cancel,
         deadline,
+        group,
     })?;
     let kernel_bytes = kernel
         .metadata()
@@ -348,11 +372,16 @@ fn visit_object(
 }
 
 trait ExtractorChild {
+    fn id(&self) -> u32;
     fn kill(&mut self) -> io::Result<()>;
     fn try_wait(&mut self) -> io::Result<Option<ExitStatus>>;
 }
 
 impl ExtractorChild for Child {
+    fn id(&self) -> u32 {
+        Child::id(self)
+    }
+
     fn kill(&mut self) -> io::Result<()> {
         Child::kill(self)
     }
@@ -442,6 +471,7 @@ struct Request<'a> {
     initrd: &'a File,
     cancel: &'a Cancellation,
     deadline: Instant,
+    group: Option<&'a Path>,
 }
 
 fn run_helper(request: Request<'_>) -> Result<Reply, SelectionError> {
@@ -500,7 +530,19 @@ fn exchange(
     child: &mut Extractor<impl ExtractorChild>,
     reap_timeout: Duration,
 ) -> Result<Reply, SelectionError> {
-    let status = match send_and_reap(request, &mut control, child) {
+    // The child cannot parse any RPM bytes until it is charged to the job.
+    let status = request
+        .group
+        .map_or(Ok(()), |group| {
+            OpenOptions::new()
+                .write(true)
+                .open(group.join("cgroup.procs"))
+                .and_then(|mut file| file.write_all(child.child.id().to_string().as_bytes()))
+                .context("attach project RPM extractor to the job cgroup")
+                .map_err(SelectionError::Host)
+        })
+        .and_then(|()| send_and_reap(request, &mut control, child));
+    let status = match status {
         Ok(status) => status,
         Err(selection) => {
             drop(control);
@@ -789,7 +831,7 @@ fn child_setup(mut args: impl Iterator<Item = OsString>) -> Result<ChildRequest>
             .is_some_and(|n| n > 2)
         {
             ensure!(
-                !dir_seen && std::fs::read_link(item.path())? == std::path::Path::new(&own_fd_dir),
+                !dir_seen && std::fs::read_link(item.path())? == Path::new(&own_fd_dir),
                 "unexpected inherited extractor descriptor"
             );
             dir_seen = true;
@@ -1259,6 +1301,7 @@ mod tests {
     use std::{
         io::{self, Write, sink},
         os::unix::{net::UnixStream, process::ExitStatusExt},
+        path::Path,
         process::ExitStatus,
         time::Duration,
     };
@@ -1271,6 +1314,10 @@ mod tests {
     }
 
     impl ExtractorChild for TestChild {
+        fn id(&self) -> u32 {
+            42
+        }
+
         fn kill(&mut self) -> io::Result<()> {
             self.killed = true;
             Ok(())
@@ -1285,6 +1332,7 @@ mod tests {
     fn fail_during_visit(
         cancel: &Cancellation,
         child: &mut Extractor<TestChild>,
+        group: Option<&Path>,
     ) -> SelectionError {
         let objects = tempfile::tempfile().expect("empty object file");
         let (control, _input) = UnixStream::pair().expect("extractor channel");
@@ -1304,6 +1352,7 @@ mod tests {
                 initrd: &objects,
                 cancel,
                 deadline: Instant::now() + WALL,
+                group,
             },
             control,
             child,
@@ -1321,7 +1370,7 @@ mod tests {
             ..TestChild::default()
         });
 
-        let error = fail_during_visit(&cancel, &mut child);
+        let error = fail_during_visit(&cancel, &mut child, None);
 
         assert!(matches!(error, SelectionError::Canceled));
         assert!(child.child.reaped, "reap must not be deferred to Drop");
@@ -1331,7 +1380,7 @@ mod tests {
     fn failed_visit_and_unconfirmed_exit_keep_both_errors() {
         let mut child = Extractor::new(TestChild::default());
 
-        let error = fail_during_visit(&Cancellation::default(), &mut child);
+        let error = fail_during_visit(&Cancellation::default(), &mut child, None);
 
         let SelectionError::ExitUnconfirmed { selection, cleanup } = error else {
             panic!("expected both selection and cleanup errors, got {error:?}");
@@ -1350,6 +1399,27 @@ mod tests {
             "{cleanup}"
         );
         assert!(child.child.killed);
+    }
+
+    #[test]
+    fn missing_cgroup_control_reaps_extractor_before_visiting_the_rpm() {
+        let group = tempfile::tempdir().expect("private cgroup stand-in");
+        let mut child = Extractor::new(TestChild {
+            exits_after_kill: true,
+            ..TestChild::default()
+        });
+
+        let error = fail_during_visit(&Cancellation::default(), &mut child, Some(group.path()));
+
+        let SelectionError::Host(error) = error else {
+            panic!("expected cgroup attachment failure, got {error:?}");
+        };
+        assert_eq!(
+            error.downcast_ref::<io::Error>().map(io::Error::kind),
+            Some(io::ErrorKind::NotFound)
+        );
+        assert!(child.child.reaped, "failed attachment must reap the child");
+        assert!(!group.path().join("cgroup.procs").exists());
     }
 
     fn entry(out: &mut Vec<u8>, name: &[u8], mode: u32, links: u32, data: &[u8], crc: Option<u32>) {

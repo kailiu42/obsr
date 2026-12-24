@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, time::Duration};
+use std::time::Duration;
 
 use obsr_model::xml::{self, BuildInfo};
 use obsr_proto::builder::v1::{BuildLane, ServerIdentity};
@@ -24,7 +24,7 @@ use crate::{
     inputs, kube, logs,
     project_certificate::ProjectCertificate,
     resources::Execution,
-    upload,
+    upload::{self, ResultKind},
 };
 
 const RETRY: Duration = Duration::from_millis(250);
@@ -199,12 +199,7 @@ impl Job {
     }
 
     async fn failed(&self, outcome: JobOutcome, reason: &str) -> BuildResult {
-        let mut result = BuildResult {
-            outcome,
-            files: BTreeMap::new(),
-            drain: false,
-            telemetry: None,
-        };
+        let mut result = BuildResult::empty(outcome);
         if executor::note(&self.root, reason).await.is_err() {
             result.outcome = JobOutcome::Badhost;
         }
@@ -443,10 +438,9 @@ impl Job {
         let files = crate::pod::metadata_paths(&self.root);
         self.publish_result(
             BuildResult {
-                outcome,
                 files,
-                drain: false,
                 telemetry: report.telemetry.map(|sample| *sample),
+                ..BuildResult::empty(outcome)
             },
             &report.files,
         )
@@ -458,29 +452,33 @@ impl Job {
         result: BuildResult,
         staged: &[obsr_proto::worker::v1::ResultFile],
     ) -> Disposition {
-        let mut state = Publication::new(result.outcome);
+        let kind = result.boot_failure.map_or(
+            ResultKind::Outcome(result.outcome),
+            ResultKind::ProjectBootFailure,
+        );
+        let mut state = Publication::new(kind);
         let mut cancel = self.cancel.clone();
         let mut manifest = Vec::new();
         let mut delay = RETRY;
         let mut uncommitted = Uncommitted::local("discard");
         loop {
             state.step(Event::Cancel(*cancel.borrow_and_update()));
-            let outcome = match state.effect {
+            let kind = match state.effect {
                 Effect::Report(outcome, committed) => {
                     return Disposition::Finished(
                         outcome,
                         if committed { Ok(()) } else { Err(uncommitted) },
                     );
                 }
-                Effect::Commit(outcome) | Effect::Stage(outcome) => outcome,
+                Effect::Commit(kind) | Effect::Stage(kind) => kind,
             };
             let action = match state.effect {
                 Effect::Stage(_) => tokio::select! {
                     biased;
                     _ = cancel.changed() => continue,
-                    result = upload::stage(self, outcome, &result.files) => result.map(|files| {
+                    result = upload::stage(self, kind, &result.files) => result.map(|files| {
                         manifest = files;
-                        if matches!(outcome, JobOutcome::Succeeded | JobOutcome::Genbuildreqs | JobOutcome::Unchanged) {
+                        if kind.includes_outputs() {
                             manifest.extend_from_slice(staged);
                         }
                         Event::Staged
@@ -488,7 +486,7 @@ impl Job {
                 },
                 Effect::Commit(_) => {
                     // Check cancellation at dispatch; never abort an issued commit.
-                    upload::commit(self, outcome, &manifest, result.telemetry.as_ref())
+                    upload::commit(self, kind, &manifest, result.telemetry.as_ref())
                         .await
                         .map(|response| match response {
                             upload::Commit::Accepted => Event::Accepted,
@@ -523,7 +521,7 @@ impl Job {
                                 lease_id = lease_field(&rpc.lease_id),
                                 phase,
                                 reason = "superseded_rpc",
-                                outcome = outcome.as_str_name(),
+                                outcome = kind.outcome().as_str_name(),
                                 "retrying job result after superseded RPC"
                             );
                         }
@@ -540,7 +538,7 @@ impl Job {
                     }
                     Failure::Fenced => {
                         let mode = *cancel.borrow();
-                        let cancelled = !super::allowed(mode, outcome);
+                        let cancelled = !kind.allowed(mode);
                         if cancelled {
                             state.step(Event::Cancel(mode));
                         } else {
@@ -557,7 +555,7 @@ impl Job {
                                     lease_id = lease_field(&rpc.lease_id),
                                     phase,
                                     reason = "fenced",
-                                    outcome = next.as_str_name(),
+                                    outcome = next.outcome().as_str_name(),
                                     action = "cancel",
                                     "job result fencing reclassified by cancellation"
                                 );
