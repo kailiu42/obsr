@@ -20,6 +20,8 @@
 #[allow(dead_code)] // This test uses the shared lock, extraction and metadata, not Docker replay.
 #[path = "fixtures/leap_patch/support.rs"]
 mod fixture;
+#[path = "local_root/native_debian.rs"]
+mod native_debian;
 
 use std::{
     borrow::Cow,
@@ -340,6 +342,7 @@ fn fingerprint(mut reader: impl Read) -> Result<[u8; 32]> {
 
 struct Podman {
     runner: PathBuf,
+    image: String,
 }
 
 const ROOT_SETUP: &str = r#"mkdir -p /buildroot/proc /buildroot/run /buildroot/dev/pts /buildroot/dev/shm
@@ -493,7 +496,7 @@ impl ContainerLauncher for Podman {
             .args([
                 "--entrypoint",
                 "/usr/bin/sh",
-                IMAGE,
+                &self.image,
                 "-ec",
                 ROOT_SETUP,
                 "launcher",
@@ -827,6 +830,7 @@ fn local_podman_build_and_reenter() -> Result<()> {
     replay(
         Harness::Oci(Podman {
             runner: runner_path,
+            image: IMAGE.into(),
         }),
         container_profile(&mapping.stdout),
         budget,
@@ -888,6 +892,7 @@ fn rejects_nonempty_install_target_without_modifying_it() -> Result<()> {
     )?;
     let mut podman = Podman {
         runner: env!("CARGO_BIN_EXE_obsr-builder-runner").into(),
+        image: IMAGE.into(),
     };
     let error = run
         .install(

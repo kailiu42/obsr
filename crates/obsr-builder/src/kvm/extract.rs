@@ -24,7 +24,7 @@ use std::{
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use capctl::{CapSet, CapState, caps::ambient, prctl};
-use obsr_proto::builder::v1::{Blob, Dependency, Nevra};
+use obsr_proto::builder::v1::{Blob, Dependency, Nevra, RecipeFormat};
 use rpm::{CompressionType, IndexTag};
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
@@ -108,6 +108,9 @@ pub enum SelectionError {
 }
 
 fn candidate(spec: &ValidatedSpec) -> Result<Option<(&Dependency, &Blob)>, SelectionError> {
+    if spec.spec().format() != RecipeFormat::Rpm {
+        return Ok(None);
+    }
     let inputs = spec
         .spec()
         .inputs

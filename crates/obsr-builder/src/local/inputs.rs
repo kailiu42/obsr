@@ -61,18 +61,18 @@ pub struct InstallFlags {
     pub notmeta: bool,
 }
 
-/// One resolved RPM dependency in public solver order.
+/// One resolved dependency in public solver order.
 #[derive(Debug)]
 pub struct Dependency {
-    /// RPM name.
+    /// Binary package name.
     pub name: String,
-    /// Optional RPM epoch.
+    /// Optional package epoch.
     pub epoch: Option<String>,
-    /// Optional RPM version pin.
+    /// Optional package version pin.
     pub version: Option<String>,
-    /// Optional RPM release pin.
+    /// Optional RPM release or Debian revision pin.
     pub release: Option<String>,
-    /// Optional RPM architecture pin.
+    /// Optional package architecture pin.
     pub arch: Option<String>,
     /// Optional binary basename.
     pub binary: Option<String>,
@@ -82,7 +82,7 @@ pub struct Dependency {
     pub origin: PublicOrigin,
     /// Offline installation flags.
     pub flags: InstallFlags,
-    /// Opened RPM file and its verified content digest.
+    /// Opened package file and its verified content digest.
     pub object: InputObject,
 }
 
@@ -101,7 +101,7 @@ pub struct PublicInputs {
     pub flavor: Option<String>,
     /// Native target architecture.
     pub architecture: String,
-    /// RPM recipe basename present in `sources`.
+    /// Native recipe basename present in `sources`.
     pub recipe: String,
     /// Expanded public build configuration, if available.
     pub config: Option<InputObject>,
@@ -117,6 +117,7 @@ pub struct PublicInputs {
 #[derive(Debug)]
 pub(super) struct Inputs {
     pub(super) key: [u8; 32],
+    pub(super) format: v1::RecipeFormat,
     install: Vec<u8>,
     build: Vec<u8>,
     objects: Vec<InputObject>,
@@ -201,12 +202,22 @@ impl Inputs {
         profile: &LocalProfile,
         budget: LocalBudget,
     ) -> Result<Self> {
+        let format = core::recipe_format(&inputs.recipe).context("unsupported local recipe")?;
         let run_id = format!("local-{}", hex::encode(root::nonce()?));
         let mut table = Table::default();
         let mut dependencies = Vec::with_capacity(inputs.dependencies.len());
         for dependency in inputs.dependencies {
             let object_id = table.push(dependency.object)?;
             let flags = dependency.flags;
+            let arch = dependency.arch.map(|mut arch| {
+                if format == v1::RecipeFormat::Debian {
+                    let canonical = core::debian_arch(&arch);
+                    if canonical != arch {
+                        arch = canonical.to_owned();
+                    }
+                }
+                arch
+            });
             dependencies.push(v1::Dependency {
                 object_id,
                 nevra: Some(v1::Nevra {
@@ -214,7 +225,7 @@ impl Inputs {
                     epoch: dependency.epoch,
                     version: dependency.version,
                     release: dependency.release,
-                    arch: dependency.arch,
+                    arch,
                 }),
                 binary: dependency.binary,
                 hdrmd5: dependency.hdrmd5.map(|value| value.to_vec()),
@@ -247,6 +258,7 @@ impl Inputs {
         let mut wire = spec(
             trusted,
             budget,
+            format,
             inputs.architecture,
             v1::BuildTarget {
                 project: inputs.project,
@@ -277,7 +289,12 @@ impl Inputs {
             ..Default::default()
         };
         let mut digest = Sha256::new();
-        digest.update(b"obsr-install-key-v1\0");
+        if format == v1::RecipeFormat::Rpm {
+            digest.update(b"obsr-install-key-v1\0");
+        } else {
+            digest.update(b"obsr-install-key-v2\0");
+            digest.update(wire.format.to_le_bytes());
+        }
         digest.update(profile.fingerprint);
         digest.update(budget.root_bytes.to_le_bytes());
         digest.update(build_inputs.encode_to_vec());
@@ -312,6 +329,7 @@ impl Inputs {
         core::validate(&start(&build, &run_id), &run_id, trusted, table.len)?;
         Ok(Self {
             key,
+            format,
             install,
             build,
             objects: table.inputs,
@@ -368,11 +386,12 @@ impl Inputs {
 fn spec(
     profile: &TrustedProfile,
     budget: LocalBudget,
+    format: v1::RecipeFormat,
     arch: String,
     target: v1::BuildTarget,
 ) -> v1::BuildSpec {
     v1::BuildSpec {
-        format: v1::RecipeFormat::Rpm as i32,
+        format: format.into(),
         target: Some(target),
         build_arch: arch.clone(),
         target_arch: arch,

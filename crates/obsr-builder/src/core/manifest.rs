@@ -22,15 +22,36 @@ pub(super) fn is_flat_basename(name: &[u8]) -> bool {
     !matches!(name, b"" | b"." | b"..") && !name.iter().any(|byte| matches!(byte, b'/' | b'\\'))
 }
 
-/// Check a flat RPM output basename before creating or receiving an output file.
+pub(super) fn is_debian_orig_signature(name: &str) -> bool {
+    let Some((stem, compression)) = name
+        .strip_suffix(".asc")
+        .and_then(|signature| signature.rsplit_once(".tar."))
+    else {
+        return false;
+    };
+    matches!(compression, "gz" | "bz2" | "xz" | "lzma" | "zst")
+        && (stem
+            .strip_suffix(".orig")
+            .is_some_and(|base| !base.is_empty())
+            || stem.rsplit_once(".orig-").is_some_and(|(base, component)| {
+                !base.is_empty()
+                    && !component.is_empty()
+                    && component
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            }))
+}
+
+/// Check a flat output basename before creating or receiving an output file.
 ///
 /// # Errors
-/// Rejects paths, unsafe or reserved file names, and signature sidecars.
+/// Rejects paths, unsafe or reserved names, and signatures other than Debian
+/// upstream archive signatures. The format-specific verifier checks declarations.
 pub fn validate_output_name(name: &str) -> Result<(), ValidationError> {
     if !is_flat_basename(name.as_bytes())
         || matches!(name, "logfile" | "meta" | "_buildenv" | "_statistics")
         || name.ends_with(".sig")
-        || name.ends_with(".asc")
+        || (name.ends_with(".asc") && !is_debian_orig_signature(name))
         || validate_result_name(name).is_err()
     {
         return Err(ValidationError::Manifest("unsafe or reserved filename"));
@@ -38,7 +59,7 @@ pub fn validate_output_name(name: &str) -> Result<(), ValidationError> {
     Ok(())
 }
 
-/// Validate a successful RPM result manifest before verifying any file bytes.
+/// Validate a successful result manifest before verifying any file bytes.
 ///
 /// # Errors
 /// Rejects unsafe/duplicate names, duplicate or zero IDs, bad digest sizes,

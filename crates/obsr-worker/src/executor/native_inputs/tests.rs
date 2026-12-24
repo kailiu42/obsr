@@ -280,6 +280,89 @@ fn pack(
     )
 }
 
+fn debian_inputs(root: &Path, package: &[u8]) -> Result<(BuildInfo, PreparedInputs)> {
+    let (mut info, mut prepared) = cert_inputs(root, b"Format: 3.0 (quilt)\nSource: sample\n")?;
+    let recipe = "_service:fetch:sample.dsc";
+    info.file = Some(recipe.into());
+    info.srcmd5 = None;
+    info.verifymd5 = None;
+    info.config = Some("Type: dsc\nBinarytype: deb\nBuildFlags: maxjobs:2\n".into());
+    info.release = Some("1.1".into());
+    prepared.sources[0].name = recipe.into();
+    prepared.recipe = RecipeFeatures::default();
+    prepared.project_certificate = None;
+
+    let mut dep = BuildDependency::default();
+    dep.name = Some("libsample".into());
+    dep.arch = Some("x86_64".parse()?);
+    dep.epoch = Some("2".into());
+    dep.version = Some("1.0-rc1".into());
+    dep.release = Some("3+deb12u1".into());
+    dep.binary = Some("libsample_1.0-rc1-3+deb12u1_amd64.deb".parse()?);
+    dep.vminstall = Some(true);
+    let path = root.join("package");
+    fs::write(&path, package)?;
+    prepared.packages.insert("libsample".into(), path);
+    prepared.package_pins.insert(
+        "libsample".into(),
+        (package.len() as u64, hex::encode(Sha256::digest(package))),
+    );
+    info.build_dependencies.push(dep.clone());
+    prepared.dependencies.push(dep);
+    Ok((info, prepared))
+}
+
+#[test]
+fn packs_debian_pins_and_preserves_native_vm_bootstrap_selection() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    // The disk packer checks archive type, while the isolated installer
+    // validates the control and data members before unpacking.
+    let (info, prepared) = debian_inputs(root.path(), b"!<arch>\n")?;
+    let NativeInputs { start, objects } = pack(root.path(), &info, &prepared, 4096, 4096)?;
+    let validated = validate(
+        &start,
+        "job-42-shadow",
+        &profile(),
+        objects.as_file().metadata()?.len(),
+    )?;
+    assert_eq!(validated.spec().format(), v1::RecipeFormat::Debian);
+    assert_eq!(validated.recipe(), "sample.dsc");
+    assert_eq!(validated.budget().jobs, 2);
+    let (_, dep) = validated
+        .recipe_dependencies()
+        .next()
+        .context("test dependency")?;
+    let nevra = dep.nevra.as_ref().context("test Debian NEVRA")?;
+    assert_eq!(nevra.arch.as_deref(), Some("amd64"));
+    assert_eq!(nevra.epoch.as_deref(), Some("2"));
+    assert_eq!(nevra.version.as_deref(), Some("1.0-rc1"));
+    assert_eq!(nevra.release.as_deref(), Some("3+deb12u1"));
+    assert_eq!(validated.bootstrap().vminstall, [dep.object_id]);
+    Ok(())
+}
+
+#[test]
+fn rejects_debian_input_with_conflicting_format_or_architecture() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (info, mut prepared) = debian_inputs(root.path(), b"not a deb")?;
+    assert_pack_error(
+        pack(root.path(), &info, &prepared, 4096, 4096),
+        "verified Debian dependency is not an ar archive",
+    );
+    prepared.dependencies[0].binary = Some("libsample.rpm".parse()?);
+    assert_pack_error(
+        pack(root.path(), &info, &prepared, 4096, 4096),
+        "verified dependency has the wrong native package format",
+    );
+    let (info, mut prepared) = debian_inputs(root.path(), b"!<arch>\n")?;
+    prepared.dependencies[0].arch = Some("aarch64".parse()?);
+    assert_pack_error(
+        pack(root.path(), &info, &prepared, 4096, 4096),
+        "verified Debian dependency filename conflicts with the buildinfo architecture",
+    );
+    Ok(())
+}
+
 fn assert_pack_error(result: Result<NativeInputs>, expected: &str) {
     let Err(error) = result else {
         panic!("expected native input packing to fail with {expected}");
@@ -483,6 +566,13 @@ fn rejects_unsupported_project_settings_before_building() {
         b"Macros:\n%_topdir /other\n:Macros\n",
     ] {
         let config = obsr_buildrecipe::prjconf::read_config(b"x86_64", config);
-        assert!(options(&info, &config, "x86_64").is_err());
+        assert!(options(&info, &config, "x86_64", v1::RecipeFormat::Rpm).is_err());
+    }
+    for config in [
+        b"Type: dsc\nBuildFlags: setvcs\n".as_slice(),
+        b"Type: dsc\nRelease: <B_CNT>\n",
+    ] {
+        let config = obsr_buildrecipe::prjconf::read_config(b"x86_64", config);
+        assert!(options(&info, &config, "x86_64", v1::RecipeFormat::Debian).is_err());
     }
 }

@@ -82,7 +82,7 @@ pub(super) fn extract_cpio_preserving_mounts(
     remaining: &mut ArchiveLimits,
     mount_dirs: &[&str],
 ) -> io::Result<()> {
-    let mut tree = Tree::new(root, remaining);
+    let mut tree = Tree::new(root, remaining, &[]);
     let mut groups = HashMap::<[u32; 3], CpioGroup>::new();
     loop {
         let header = CpioHeader::read(&mut input)?;
@@ -201,11 +201,20 @@ pub fn extract_tar(input: impl Read, root: &File, mut limits: ArchiveLimits) -> 
 /// # Errors
 /// Returns an error for malformed, unsupported, or over-quota input or failed I/O.
 pub fn extract_tar_with_quota(
-    mut input: impl Read,
+    input: impl Read,
     root: &File,
     remaining: &mut ArchiveLimits,
 ) -> io::Result<()> {
-    let mut tree = Tree::new(root, remaining);
+    extract_tar_preserving_mounts(input, root, remaining, &[])
+}
+
+pub(super) fn extract_tar_preserving_mounts(
+    mut input: impl Read,
+    root: &File,
+    remaining: &mut ArchiveLimits,
+    mount_dirs: &[&str],
+) -> io::Result<()> {
+    let mut tree = Tree::new(root, remaining, mount_dirs);
     let mut extensions = TarExtensions::default();
     let mut links = Vec::new();
     let mut block = [0; 512];
@@ -261,7 +270,13 @@ pub fn extract_tar_with_quota(
                 let name = header.path_bytes();
                 let name = current.path.as_deref().unwrap_or(&name);
                 let path = member_path(name)?;
-                if kind.is_dir() || (kind.is_file() && name.ends_with(b"/")) {
+                let directory = kind.is_dir() || (kind.is_file() && name.ends_with(b"/"));
+                if mount_dirs.iter().any(|mount| path == Path::new(mount)) && directory {
+                    empty_body(size)?;
+                    tree.record(&path)?;
+                } else if under_mount(&path, mount_dirs) {
+                    return Err(invalid("archive cannot write to a runtime mount"));
+                } else if directory {
                     empty_body(size)?;
                     tree.directory(&path, header.mode()?)?;
                 } else {
@@ -282,7 +297,11 @@ pub fn extract_tar_with_quota(
                             if kind.is_symlink() {
                                 symlink(&parent, &path, target)?;
                             } else {
-                                links.push((path, member_path(target)?));
+                                let target = member_path(target)?;
+                                if under_mount(&target, mount_dirs) {
+                                    return Err(invalid("archive cannot link to a runtime mount"));
+                                }
+                                links.push((path, target));
                             }
                         }
                         _ => return Err(invalid("unsupported tar member type")),
@@ -296,6 +315,10 @@ pub fn extract_tar_with_quota(
     }
     tail(&mut input)?;
     tree.tar_links(links)
+}
+
+fn under_mount(path: &Path, mount_dirs: &[&str]) -> bool {
+    mount_dirs.iter().any(|mount| path.starts_with(mount))
 }
 
 fn invalid(message: &'static str) -> io::Error {
@@ -561,14 +584,16 @@ fn open_parent<'a>(root: &File, canonical: &'a Path) -> io::Result<(OwnedFd, &'a
 struct Tree<'a> {
     root: &'a File,
     remaining: &'a mut ArchiveLimits,
+    protected: &'a [&'a str],
     seen: HashSet<PathBuf>,
 }
 
 impl<'a> Tree<'a> {
-    fn new(root: &'a File, remaining: &'a mut ArchiveLimits) -> Self {
+    fn new(root: &'a File, remaining: &'a mut ArchiveLimits, protected: &'a [&'a str]) -> Self {
         Self {
             root,
             remaining,
+            protected,
             seen: HashSet::new(),
         }
     }
@@ -612,6 +637,11 @@ impl<'a> Tree<'a> {
             .ok_or_else(|| invalid("missing archive parent directory"))?;
         let (fd, mut canonical) = self.resolve_dir(parent, create, false)?;
         push_component(&mut canonical, name)?;
+        if under_mount(&canonical, self.protected) {
+            return Err(invalid(
+                "archive cannot access runtime paths through aliases",
+            ));
+        }
         Ok((fd, canonical))
     }
 
@@ -621,6 +651,11 @@ impl<'a> Tree<'a> {
         create: bool,
         final_member: bool,
     ) -> io::Result<(OwnedFd, PathBuf)> {
+        if under_mount(path, self.protected) {
+            return Err(invalid(
+                "archive cannot access runtime paths through aliases",
+            ));
+        }
         match self.root_dir(path) {
             Ok(fd) => return Ok((fd, path.to_path_buf())),
             Err(Errno::NOENT | Errno::LOOP | Errno::NOTDIR) => {}
@@ -651,6 +686,14 @@ impl<'a> Tree<'a> {
                 }
                 fd = self.root_dir(&canonical)?;
                 continue;
+            }
+            if self.protected.iter().any(|mount| {
+                let mount = Path::new(mount);
+                mount.parent() == Some(canonical.as_path()) && mount.file_name() == Some(component)
+            }) {
+                return Err(invalid(
+                    "archive cannot access runtime paths through aliases",
+                ));
             }
             let next = match open(&fd, component, OFlags::PATH, Mode::empty()) {
                 Err(Errno::NOENT) if create => {

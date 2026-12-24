@@ -15,7 +15,7 @@ use obsr_builder::{
     core::{self, TrustedProfile},
     driver::{self, Cancellation, RunRequest},
     local::ContainerConnection,
-    runtime::verify_rpm_artifacts,
+    runtime::verify_artifacts,
 };
 use obsr_proto::{
     builder::{PROTOCOL_MAJOR, PROTOCOL_MINOR, v1 as wire},
@@ -274,6 +274,7 @@ fn build() -> Result<()> {
     let objects = open_phase_file(input, OBJECTS)?;
     let cancellation = Cancellation::default();
     let mut samples = Observations::default();
+    let format = Cell::new(None);
     let runner_refused = Rc::new(Cell::new(false));
     BuildLog::emit(0, marker);
     let run = driver::execute(
@@ -286,6 +287,7 @@ fn build() -> Result<()> {
             cancellation: &cancellation,
         },
         |_, spec| {
+            format.set(Some(spec.spec().format()));
             let limits = spec
                 .spec()
                 .limits
@@ -341,9 +343,14 @@ fn build() -> Result<()> {
     }
     let results = output.join(STAGED_RESULTS);
     if outcome == JobOutcome::Succeeded {
-        let manifest = report.manifest.context("missing verified RPM manifest")?;
-        let artifacts = run.artifacts.context("missing verified RPM staging")?;
-        verify_rpm_artifacts(artifacts.path(), &manifest)?;
+        let manifest = report.manifest.context("missing verified manifest")?;
+        let artifacts = run.artifacts.context("missing verified staging")?;
+        verify_artifacts(
+            artifacts.path(),
+            &manifest,
+            format.get().context("missing validated recipe format")?,
+            &profile.architecture,
+        )?;
         fs::rename(artifacts.path(), &results)?;
         for artifact in manifest.files {
             let path = results.join(&artifact.relative_name);

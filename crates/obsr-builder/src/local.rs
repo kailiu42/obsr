@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! Local-only persistent RPM roots. The caller owns locking, snapshots and publication.
+//! Local-only persistent build roots. The caller owns locking, snapshots and publication.
 
 mod container;
 mod inputs;
@@ -265,7 +265,7 @@ impl std::fmt::Debug for Session<'_> {
     }
 }
 
-/// Verified RPMs staged privately until the caller publishes or drops them.
+/// Verified build artifacts staged privately until the caller publishes or drops them.
 #[derive(Debug)]
 pub struct VerifiedOutputs(TempDir);
 
@@ -277,7 +277,7 @@ impl VerifiedOutputs {
     }
 }
 
-/// Validated local RPM inputs and their recipe-independent installation key.
+/// Validated local inputs and their recipe-independent installation key.
 #[derive(Debug)]
 pub struct LocalRun {
     inputs: Inputs,
@@ -344,7 +344,12 @@ impl LocalRun {
             .report
             .manifest
             .context("missing verified manifest")?;
-        crate::runtime::verify_rpm_artifacts(staging.path(), &manifest)?;
+        crate::runtime::verify_artifacts(
+            staging.path(),
+            &manifest,
+            self.inputs.format,
+            &self.profile.trusted.architecture,
+        )?;
         Ok(VerifiedOutputs(staging))
     }
 
