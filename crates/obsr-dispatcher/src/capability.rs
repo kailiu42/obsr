@@ -106,7 +106,7 @@ impl Grants {
 
 /// Selects which durable assignment checks the RPC needs.
 pub(crate) enum Use {
-    /// Inputs, staging URLs, and live logs require the current active lease.
+    /// Inputs, project certificates, staging URLs, and live logs require the active lease.
     Live,
     /// Result publication fences the lease atomically and allows idempotent retries.
     Commit,

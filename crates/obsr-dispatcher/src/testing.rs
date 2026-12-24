@@ -27,6 +27,7 @@ use obsr_db::storage::{
 use obsr_model::types::{Arch, JobId, MultibuildName, ProjectName, Prpa, RepoName, ResourcePolicy};
 use obsr_proto::MAX_MESSAGE_BYTES;
 use obsr_proto::capability::CAPABILITY_METADATA_KEY;
+use obsr_proto::worker::v1::project_certificate_client::ProjectCertificateClient;
 use obsr_proto::worker::v1::worker_gateway_client::WorkerGatewayClient;
 use obsr_proto::worker::v1::{
     Hardware, Hello, SessionRequest, SessionResponse, session_request, session_response,
@@ -494,6 +495,11 @@ impl Loopback {
         WorkerGatewayClient::new(self.channel.clone())
             .max_decoding_message_size(MAX_MESSAGE_BYTES)
             .max_encoding_message_size(MAX_MESSAGE_BYTES)
+    }
+
+    /// Opens a project certificate client on the same worker channel.
+    pub fn certificates(&self) -> ProjectCertificateClient<Channel> {
+        ProjectCertificateClient::new(self.channel.clone())
     }
 }
 

@@ -145,6 +145,7 @@ uuid = { version = "1.29", features = ["v4"] }
 webpki-roots = "1.0.12"
 windows-native-keyring-store = "1"
 wiremock = "0.6"
+x509-parser = "0.18"
 zbus-secret-service-keyring-store = { version = "1", features = ["rt-tokio-crypto-rust"] }
 zeroize = "1.9.2"
 # The directly enabled flate2 backend is shared by the ZIP inflater.

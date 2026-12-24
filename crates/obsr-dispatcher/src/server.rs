@@ -4,7 +4,13 @@ use std::{path::Path, time::Duration};
 
 use anyhow::{Context, Result};
 use obsr_config::components::{DispatcherSettings, DispatcherTlsConfig};
-use obsr_proto::{MAX_MESSAGE_BYTES, worker::v1::worker_gateway_server::WorkerGatewayServer};
+use obsr_proto::{
+    MAX_MESSAGE_BYTES, MAX_PROJECT_CERTIFICATE_PEM_BYTES,
+    worker::v1::{
+        project_certificate_server::ProjectCertificateServer,
+        worker_gateway_server::WorkerGatewayServer,
+    },
+};
 use rustls::crypto::{CryptoProvider, ring};
 use tokio::{net::TcpListener, time};
 use tokio_stream::wrappers::TcpListenerStream;
@@ -15,6 +21,9 @@ use crate::Gateway;
 const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(20);
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(20);
+const MAX_CERTIFICATE_REQUEST_BYTES: usize = 1024;
+// One length-delimited field: one tag byte plus up to three length bytes.
+const MAX_CERTIFICATE_RESPONSE_BYTES: usize = MAX_PROJECT_CERTIFICATE_PEM_BYTES + 4;
 
 /// A configured worker transport, ready to serve once the listener is bound.
 #[derive(Debug)]
@@ -51,13 +60,20 @@ impl WorkerServer {
     /// Returns an error if the gRPC listener fails.
     pub async fn serve(mut self, gateway: Gateway, listener: TcpListener) -> Result<()> {
         let shutdown = gateway.0.shutdown.clone();
-        let service = WorkerGatewayServer::new(gateway)
+        let service = WorkerGatewayServer::new(gateway.clone())
             .max_decoding_message_size(MAX_MESSAGE_BYTES)
             .max_encoding_message_size(MAX_MESSAGE_BYTES);
-        let server = self.0.add_service(service).serve_with_incoming_shutdown(
-            TcpListenerStream::new(listener),
-            shutdown.clone().cancelled_owned(),
-        );
+        let certificates = ProjectCertificateServer::new(gateway)
+            .max_decoding_message_size(MAX_CERTIFICATE_REQUEST_BYTES)
+            .max_encoding_message_size(MAX_CERTIFICATE_RESPONSE_BYTES);
+        let server = self
+            .0
+            .add_service(service)
+            .add_service(certificates)
+            .serve_with_incoming_shutdown(
+                TcpListenerStream::new(listener),
+                shutdown.clone().cancelled_owned(),
+            );
         tokio::pin!(server);
         tokio::select! {
             result = &mut server => result.context("serve worker gateway"),

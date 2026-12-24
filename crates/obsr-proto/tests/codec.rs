@@ -4,10 +4,11 @@ use obsr_proto::worker::v1::{
     AssignJob, BeginUploadRequest, BeginUploadResponse, BinaryInput, CancelJob, CancelMode,
     CommitResultRequest, CommitResultResponse, CommitResultStatus, CrateVersion, Drain,
     ExecutionClass, Hardware, Heartbeat, Hello, JobFinished, JobOutcome, JobStarted, LeaseRenewed,
-    Linux, LogSignal, Ready, RejectJob, RejectReason, ResolveInputsRequest, ResolveInputsResponse,
-    ResourceGrant, ResourceTelemetry, ResourceVector, ResultFile, ResumeJob, SessionRequest,
-    SessionResponse, SlotState, SlotStatus, SourceInput, StreamLogRequest, StreamLogResponse,
-    Sysrq, UpgradeRequired, Welcome, session_request::Message as RequestMessage,
+    Linux, LogSignal, ProjectCertificateGetRequest, ProjectCertificateGetResponse, Ready,
+    RejectJob, RejectReason, ResolveInputsRequest, ResolveInputsResponse, ResourceGrant,
+    ResourceTelemetry, ResourceVector, ResultFile, ResumeJob, SessionRequest, SessionResponse,
+    SlotState, SlotStatus, SourceInput, StreamLogRequest, StreamLogResponse, Sysrq,
+    UpgradeRequired, Welcome, session_request::Message as RequestMessage,
     session_response::Message as ResponseMessage,
 };
 use prost::Message;
@@ -433,6 +434,31 @@ fn resolve_inputs_messages_round_trip() {
             url: "https://storage.example/binary/456".into(),
         }],
     });
+}
+
+#[test]
+fn project_certificate_has_only_the_attempt_and_opaque_certificate_bytes_on_the_wire() {
+    let request = ProjectCertificateGetRequest {
+        job_id: JOB_ID,
+        attempt: ATTEMPT,
+    };
+    let request_wire = [0x08, 0x80, 0x80, 0x80, 0x80, 0x80, 0x20, 0x10, 0x02];
+    assert_eq!(request.encode_to_vec(), request_wire);
+    assert_eq!(
+        ProjectCertificateGetRequest::decode(request_wire.as_slice())
+            .expect("decode the attempt fixture"),
+        request
+    );
+    let response = ProjectCertificateGetResponse {
+        certificate_pem: vec![0x00, 0xff],
+    };
+    let response_wire = [0x0a, 0x02, 0x00, 0xff];
+    assert_eq!(response.encode_to_vec(), response_wire);
+    assert_eq!(
+        ProjectCertificateGetResponse::decode(response_wire.as_slice())
+            .expect("decode the opaque bytes fixture"),
+        response
+    );
 }
 
 #[test]
