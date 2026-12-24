@@ -32,16 +32,34 @@ impl Browser {
     }
 
     async fn get(&self, api: &SourceApi, path: &str) -> TestResponse {
-        let response = api
-            .send(
-                Request::get(path)
-                    .header(header::COOKIE, &self.cookie)
-                    .body(Body::empty())
-                    .expect("metadata request"),
-            )
-            .await;
+        let response = self.request_get(api, path).await;
         response.assert_status(StatusCode::OK);
         response
+    }
+
+    async fn request_get(&self, api: &SourceApi, path: &str) -> TestResponse {
+        api.send(
+            Request::get(path)
+                .header(header::COOKIE, &self.cookie)
+                .body(Body::empty())
+                .expect("browser GET"),
+        )
+        .await
+    }
+
+    async fn assert_principal_items(
+        &self,
+        api: &SourceApi,
+        path: &str,
+        items: impl serde::Serialize,
+    ) {
+        let response = self.get(api, path).await;
+        assert_eq!(
+            response.headers[header::CACHE_CONTROL],
+            "no-store",
+            "{path}"
+        );
+        assert_eq!(json_body(&response), json!({"items": items}), "{path}");
     }
 
     fn put(&self, path: &str, tag: &str, body: &Value) -> Request<Body> {
@@ -68,6 +86,220 @@ fn problem(response: &TestResponse, status: StatusCode) {
         "application/problem+json"
     );
     assert_eq!(json_body(response)["status"], status.as_u16());
+}
+
+const PROJECT_PRINCIPALS: &str = "/ui-api/v1/projects/Core/roles/principals";
+const PACKAGE_PRINCIPALS: &str = "/ui-api/v1/projects/Core/packages/pkg/roles/principals";
+
+#[tokio::test]
+async fn role_principals_require_write_access_to_the_exact_scope() {
+    let api = SourceApi::start().await;
+    let admin = Browser::login(&api, ADMIN).await;
+    let alice = Browser::login(&api, ALICE).await;
+    let bob = Browser::login(&api, BOB).await;
+    for (path, document) in [
+        (
+            "/source/Core/_meta",
+            r#"<project><person userid="bob" role="reader"/></project>"#,
+        ),
+        (
+            "/source/Core/pkg/_meta",
+            r#"<package><person userid="alice" role="maintainer"/></package>"#,
+        ),
+        ("/source/Core/sibling/_meta", "<package/>"),
+        (
+            "/source/Core/locked/_meta",
+            r#"<package><person userid="alice" role="maintainer"/><lock><enable/></lock></package>"#,
+        ),
+        (
+            "/source/Locked/_meta",
+            r#"<project><person userid="alice" role="maintainer"/></project>"#,
+        ),
+        ("/source/Locked/pkg/_meta", "<package/>"),
+        (
+            "/source/Locked/_meta",
+            r#"<project><person userid="alice" role="maintainer"/><lock><enable/></lock></project>"#,
+        ),
+    ] {
+        api.call(Method::PUT, path, Some(ADMIN), document)
+            .await
+            .assert_ok();
+    }
+
+    let query = "?kind=user&q=al";
+    for base in [PROJECT_PRINCIPALS, PACKAGE_PRINCIPALS] {
+        let path = format!("{base}{query}");
+        problem(
+            &api.call(Method::GET, &path, None, "").await,
+            StatusCode::UNAUTHORIZED,
+        );
+        problem(&bob.request_get(&api, &path).await, StatusCode::FORBIDDEN);
+        admin.assert_principal_items(&api, &path, ["alice"]).await;
+    }
+    alice
+        .assert_principal_items(&api, &format!("{PACKAGE_PRINCIPALS}{query}"), ["alice"])
+        .await;
+    for base in [
+        PROJECT_PRINCIPALS,
+        "/ui-api/v1/projects/Core/packages/sibling/roles/principals",
+        "/ui-api/v1/projects/Core/packages/locked/roles/principals",
+        "/ui-api/v1/projects/Locked/roles/principals",
+        "/ui-api/v1/projects/Locked/packages/pkg/roles/principals",
+    ] {
+        let path = format!("{base}{query}");
+        problem(&alice.request_get(&api, &path).await, StatusCode::FORBIDDEN);
+    }
+    problem(
+        &alice
+            .request_get(
+                &api,
+                &format!("/ui-api/v1/projects/Core/packages/missing/roles/principals{query}"),
+            )
+            .await,
+        StatusCode::NOT_FOUND,
+    );
+
+    let hidden_project = format!("/ui-api/v1/projects/Hidden/roles/principals{query}");
+    let hidden_package = format!("/ui-api/v1/projects/Hidden/packages/pkg/roles/principals{query}");
+    let missing_project = bob.request_get(&api, &hidden_project).await;
+    let missing_package = bob.request_get(&api, &hidden_package).await;
+    api.call(
+        Method::PUT,
+        "/source/Hidden/_meta",
+        Some(ADMIN),
+        "<project><access><disable/></access></project>",
+    )
+    .await
+    .assert_ok();
+    api.call(
+        Method::PUT,
+        "/source/Hidden/pkg/_meta",
+        Some(ADMIN),
+        "<package/>",
+    )
+    .await
+    .assert_ok();
+    for (path, missing) in [
+        (&hidden_project, missing_project),
+        (&hidden_package, missing_package),
+    ] {
+        problem(&missing, StatusCode::NOT_FOUND);
+        let hidden = bob.request_get(&api, path).await;
+        problem(&hidden, StatusCode::NOT_FOUND);
+        assert_eq!(json_body(&hidden), json_body(&missing), "{path}");
+        admin.assert_principal_items(&api, path, ["alice"]).await;
+    }
+    api.close().await;
+}
+
+#[tokio::test]
+async fn role_principals_return_bounded_literal_name_matches() {
+    let api = SourceApi::start().await;
+    let admin = Browser::login(&api, ADMIN).await;
+    api.call(Method::PUT, "/source/Core/_meta", Some(ADMIN), "<project/>")
+        .await
+        .assert_ok();
+    api.call(
+        Method::PUT,
+        "/source/Core/pkg/_meta",
+        Some(ADMIN),
+        "<package/>",
+    )
+    .await
+    .assert_ok();
+
+    let user_names: Vec<_> = (0..25).map(|n| format!("candidate-user{n:02}")).collect();
+    let group_names: Vec<_> = (0..25).map(|n| format!("candidate-group{n:02}")).collect();
+    let pool = api.db().pool();
+    sqlx::query(
+        "INSERT INTO users (login, realname, email, suspended_at)
+         SELECT name, 'Private Name', 'private@example.test', NULL FROM unnest($1::text[]) AS name
+         UNION ALL VALUES
+             ('MIXED-Zulu', NULL, NULL, NULL),
+             ('mIxEd-alpha', NULL, NULL, NULL),
+             ('MiXeD-Alpha', NULL, NULL, NULL),
+             ('mixed-Absent', NULL, NULL, now()),
+             ('other-mixed-user', 'mixed-name', 'mixed@example.test', NULL),
+             ('literal_user', NULL, NULL, NULL),
+             ('literal-user', NULL, NULL, NULL)",
+    )
+    .bind(&user_names)
+    .execute(pool)
+    .await
+    .expect("seed role candidate users");
+    sqlx::query(
+        "INSERT INTO groups (title, email)
+         SELECT name, 'private@example.test' FROM unnest($1::text[]) AS name
+         UNION ALL VALUES
+             ('MIXED-Zulu', NULL),
+             ('mIxEd-Alpha', NULL),
+             ('other-mixed-group', 'mixed@example.test'),
+             ('literal_group', NULL),
+             ('literal-group', NULL)",
+    )
+    .bind(&group_names)
+    .execute(pool)
+    .await
+    .expect("seed role candidate groups");
+
+    for base in [PROJECT_PRINCIPALS, PACKAGE_PRINCIPALS] {
+        for query in [
+            "",
+            "?q=candidate",
+            "?kind=user",
+            "?kind=&q=candidate",
+            "?kind=person&q=candidate",
+            "?kind=User&q=candidate",
+            "?kind=user&q=",
+            "?kind=group&q=%20%09%20",
+            "?kind=user&q=%00",
+            "?kind=user&q=candidate&limit=",
+            "?kind=user&q=candidate&limit=ten",
+            "?kind=user&q=candidate&limit=1.5",
+            "?kind=user&q=candidate&limit=-1",
+            "?kind=user&q=candidate&limit=0",
+            "?kind=user&q=candidate&limit=21",
+        ] {
+            let response = admin.request_get(&api, &format!("{base}{query}")).await;
+            problem(&response, StatusCode::BAD_REQUEST);
+            assert_eq!(response.headers[header::CACHE_CONTROL], "no-store");
+        }
+        for (kind, names, mixed, literal) in [
+            (
+                "user",
+                &user_names,
+                &["MiXeD-Alpha", "mIxEd-alpha", "MIXED-Zulu"][..],
+                "literal_user",
+            ),
+            (
+                "group",
+                &group_names,
+                &["mIxEd-Alpha", "MIXED-Zulu"][..],
+                "literal_group",
+            ),
+        ] {
+            for (limit, count) in [("&limit=1", 1), ("", 10), ("&limit=20", 20)] {
+                admin
+                    .assert_principal_items(
+                        &api,
+                        &format!("{base}?kind={kind}&q=candidate{limit}"),
+                        &names[..count],
+                    )
+                    .await;
+            }
+            for (query, items) in [
+                ("%20%09mIxEd%20", mixed),
+                ("LiTeRaL_", &[literal][..]),
+                ("literal%25", &[][..]),
+                ("nonexistent", &[][..]),
+            ] {
+                admin
+                    .assert_principal_items(&api, &format!("{base}?kind={kind}&q={query}"), items)
+                    .await;
+            }
+        }
+    }
+    api.close().await;
 }
 
 #[tokio::test]

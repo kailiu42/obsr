@@ -4,6 +4,15 @@ fn contract() -> Value {
     serde_json::to_value(obsr_api::ui_openapi()).expect("serialize UI API contract")
 }
 
+fn resolve_schema<'a>(api: &'a Value, schema: &'a Value) -> &'a Value {
+    if let Some(reference) = schema["$ref"].as_str() {
+        let pointer = reference.strip_prefix('#').expect("local schema reference");
+        api.pointer(pointer).expect("referenced schema exists")
+    } else {
+        schema
+    }
+}
+
 #[test]
 fn webui_contract_matches_the_server() {
     let committed: Value =
@@ -378,4 +387,90 @@ fn package_scmsync_reuses_status_and_requires_browser_guards_for_writes() {
         update["properties"]["url"]["type"],
         json!(["string", "null"])
     );
+}
+
+#[test]
+fn role_principal_search_documents_session_authentication_and_query_contract() {
+    let api = contract();
+    for (path, id, path_parameters) in [
+        (
+            "/ui-api/v1/projects/{project}/roles/principals",
+            "getProjectRolePrincipals",
+            &["project"][..],
+        ),
+        (
+            "/ui-api/v1/projects/{project}/packages/{package}/roles/principals",
+            "getPackageRolePrincipals",
+            &["project", "package"][..],
+        ),
+    ] {
+        let operation = &api["paths"][path]["get"];
+        assert_eq!(operation["operationId"], id, "{path}");
+        assert_eq!(
+            operation["security"],
+            json!([{"sessionCookie": []}]),
+            "{id}"
+        );
+
+        let parameters = operation["parameters"]
+            .as_array()
+            .expect("route parameters");
+        let parameter = |location: &str, name: &str| {
+            parameters
+                .iter()
+                .find(|p| p["name"] == name && p["in"] == location)
+                .unwrap_or_else(|| panic!("{id}: missing {location} parameter {name}"))
+        };
+        for &name in path_parameters {
+            assert_eq!(parameter("path", name)["required"], true, "{id}: {name}");
+        }
+
+        let kind = parameter("query", "kind");
+        assert_eq!(kind["required"], true, "{id}: kind");
+        let kinds = resolve_schema(&api, &kind["schema"])["enum"]
+            .as_array()
+            .expect("principal kind enum");
+        assert_eq!(kinds.len(), 2, "{id}: kind");
+        for kind in ["user", "group"] {
+            assert!(kinds.iter().any(|value| value == kind), "{id}: {kind}");
+        }
+        let query = parameter("query", "q");
+        assert_eq!(query["required"], true, "{id}: q");
+        assert_eq!(
+            resolve_schema(&api, &query["schema"])["type"],
+            "string",
+            "{id}: q"
+        );
+
+        let limit = parameter("query", "limit");
+        assert_eq!(limit["required"], false, "{id}: limit");
+        let limit_schema = resolve_schema(&api, &limit["schema"]);
+        for (field, value) in [("minimum", 1.0), ("maximum", 20.0), ("default", 10.0)] {
+            assert_eq!(
+                limit_schema[field].as_f64(),
+                Some(value),
+                "{id}: limit {field}"
+            );
+        }
+
+        let responses = &operation["responses"];
+        let result = resolve_schema(
+            &api,
+            &responses["200"]["content"]["application/json"]["schema"],
+        );
+        assert_eq!(result["type"], "object", "{id}: successful response");
+        assert!(
+            result["required"]
+                .as_array()
+                .is_some_and(|fields| fields.iter().any(|field| field == "items")),
+            "{id}: successful response requires items"
+        );
+        let items = &result["properties"]["items"];
+        assert_eq!(items["type"], "array", "{id}: items");
+        assert_eq!(items["items"]["type"], "string", "{id}: items");
+        assert_eq!(
+            responses["default"]["$ref"], "#/components/responses/Problem",
+            "{id}: error response"
+        );
+    }
 }
