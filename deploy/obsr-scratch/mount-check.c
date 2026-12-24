@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Read-only UAPI bridge for rustix versions without statmount or NS_GET_MNTNS_ID.
+// Mount UAPI bridge and namespaced file-capability preflight.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -11,6 +11,7 @@
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 // Linux 6.8+ on x86-64 and aarch64. Do not guess alternate ABI numbers.
@@ -76,16 +77,70 @@ static int send_id(uint64_t id)
     return fwrite(&id, sizeof(id), 1, stdout) == 1 && fflush(stdout) == 0 ? 0 : 1;
 }
 
-static int mount_id(int dir_fd, const char *path, int flags)
+static int get_mount_id(int fd, uint64_t *id)
 {
     struct statx result;
-    if (statx(dir_fd, path, flags, STATX_MNT_ID_UNIQUE, &result) < 0)
+    if (statx(fd, "", AT_EMPTY_PATH, STATX_MNT_ID_UNIQUE, &result) < 0)
         return failure("statx");
     if ((result.stx_mask & STATX_MNT_ID_UNIQUE) == 0) {
         fputs("kernel lacks unique mount IDs\n", stderr);
         return 1;
     }
-    return send_id(result.stx_mnt_id);
+    *id = result.stx_mnt_id;
+    return 0;
+}
+
+static int bounded_idmap(const char *path)
+{
+    FILE *map = fopen(path, "re");
+    if (map == NULL)
+        return 0;
+    uint32_t inside, outside, count;
+    char extra;
+    int fields = fscanf(map, "%" SCNu32 " %" SCNu32 " %" SCNu32 " %c",
+                        &inside, &outside, &count, &extra);
+    int complete = feof(map) && !ferror(map);
+    fclose(map);
+    return complete && fields == 3 && inside == 0 && outside != 0 &&
+           count > 399 && count <= UINT32_MAX - outside;
+}
+
+static int probe_xattr(uint64_t expected_id)
+{
+    if (!bounded_idmap("/proc/self/uid_map") || !bounded_idmap("/proc/self/gid_map")) {
+        fputs("xattr probe requires bounded non-host UID/GID maps\n", stderr);
+        return 2;
+    }
+    int dir = open(".", O_PATH | O_DIRECTORY | O_CLOEXEC);
+    if (dir < 0)
+        return failure("open xattr probe directory");
+    uint64_t mount_id;
+    int result = get_mount_id(dir, &mount_id);
+    if (result != 0)
+        return result;
+    if (mount_id != expected_id) {
+        fputs("xattr probe is on a different work mount\n", stderr);
+        return 1;
+    }
+    int fd = openat(dir, ".", O_TMPFILE | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
+    if (fd < 0)
+        return failure("open unnamed xattr probe file");
+    // Little-endian revision 2, one permitted bit, and no effective bit. The
+    // inode is never executable or linkable and disappears when the probe exits.
+    const uint8_t capability[20] = {0, 0, 0, 2, 1};
+    if (fsetxattr(fd, "security.capability", capability, sizeof(capability), XATTR_CREATE) < 0)
+        return failure("set namespaced capability");
+    uint8_t observed[24];
+    ssize_t size = fgetxattr(fd, "security.capability", observed, sizeof(observed));
+    if (size < 0)
+        return failure("read namespaced capability");
+    // Linux presents revision 3 as revision 2 to the capability's namespace.
+    if (size != (ssize_t)sizeof(capability) ||
+        memcmp(observed, capability, sizeof(capability)) != 0) {
+        fputs("namespaced xattr mismatch\n", stderr);
+        return 1;
+    }
+    return 0;
 }
 
 int main(int argc, char **argv)
@@ -110,12 +165,13 @@ int main(int argc, char **argv)
         int fd = parent_fd(argv[2], O_PATH);
         if (fd < 0)
             return failure("open mount descriptor");
-        return mount_id(fd, "", AT_EMPTY_PATH);
+        uint64_t id;
+        int result = get_mount_id(fd, &id);
+        return result == 0 ? send_id(id) : result;
     }
-    // The xattr helper has already dropped host credentials and uses a pinned cwd
-    // set by nsenter; it needs no parent procfs permissions.
-    if (argc == 2 && strcmp(argv[1], "cwd-mount-id") == 0)
-        return mount_id(AT_FDCWD, ".", 0);
+    // This operation uses only the cwd pinned by nsenter and refuses host credentials.
+    if (argc == 3 && strcmp(argv[1], "probe-xattr") == 0)
+        return probe_xattr(number(argv[2]));
     if (argc == 5 && strcmp(argv[1], "statmount") == 0) {
         struct mount_request request = {
             .size = sizeof(request),

@@ -1,7 +1,7 @@
 //! Durable state transitions for reservations on a single dedicated node.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
     io::Write,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     gate::GateRequest,
     protocol::{Bytes, Error, Id, Release, Reserve, Role},
+    volume::{BLOCK, Geometry},
 };
 
 /// State communicated to the worker; an erased record remains a replay tombstone.
@@ -117,8 +118,75 @@ pub struct Device {
     pub free_blocks: u64,
 }
 
+/// The VG and exact per-role layout committed before any storage operation.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Allocation {
+    vg_uuid: String,
+    extent_bytes: u64,
+    geometry: [Geometry; 3],
+}
+
+impl Allocation {
+    /// Pin the VG identity, extent size, and the D/I/A geometry in that order.
+    ///
+    /// # Errors
+    /// Reject a missing VG identity or an invalid or overflowing allocation.
+    pub fn new(vg_uuid: &str, extent_bytes: u64, geometry: [Geometry; 3]) -> Result<Self, Error> {
+        let allocation = Self {
+            vg_uuid: vg_uuid.to_owned(),
+            extent_bytes,
+            geometry,
+        };
+        allocation.charge()?;
+        Ok(allocation)
+    }
+
+    /// Return the exact committed filesystem layout for a role.
+    pub fn geometry(&self, role: Role) -> Geometry {
+        self.geometry[match role {
+            Role::D => 0,
+            Role::I => 1,
+            Role::A => 2,
+        }]
+    }
+
+    /// Return the full charge, independent of how many LVs exist.
+    ///
+    /// # Errors
+    /// Reject an invalid or overflowing allocation.
+    pub fn charge(&self) -> Result<u64, Error> {
+        if self.vg_uuid.is_empty() {
+            return Err(Error::Geometry);
+        }
+        Role::ALL.into_iter().try_fold(0_u64, |sum, role| {
+            sum.checked_add(self.role_charge(role)?)
+                .ok_or(Error::Geometry)
+        })
+    }
+
+    /// Return this role's aligned physical extent bytes.
+    ///
+    /// # Errors
+    /// Reject geometry that cannot be allocated at the committed extent size.
+    pub fn role_charge(&self, role: Role) -> Result<u64, Error> {
+        self.geometry(role).allocated_bytes(self.extent_bytes)
+    }
+
+    fn validate_request(&self, request: &Reserve) -> Result<(), Error> {
+        for role in Role::ALL {
+            let advertised = self.geometry(role).advertised_blocks;
+            if advertised.checked_mul(BLOCK) != Some(request.bytes(role)) {
+                return Err(Error::Geometry);
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Persistent authorization state and per-role volume intents.
 #[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Attempt {
     /// Reserve parameters are immutable.
     pub request: Reserve,
@@ -130,8 +198,8 @@ pub struct Attempt {
     pub pod: Option<(String, String)>,
     /// Boot in which this reservation was created.
     pub boot_id: String,
-    /// Aligned bytes charged until all three roles have been erased.
-    pub charge: u64,
+    /// The complete layout charged until all three roles have been erased.
+    pub allocation: Allocation,
     /// Write-ahead publish intents, including possible partial operations.
     pub targets: BTreeMap<Role, Target>,
     /// Successfully published host devices.
@@ -250,7 +318,9 @@ impl Ledger {
                     .and_then(|name| name.strip_suffix(".json"))
                     .ok_or(Error::Unavailable)?
                     .parse()?;
-                let record = serde_json::from_reader(File::open(entry.path())?)?;
+                let record: Attempt = serde_json::from_reader(File::open(entry.path())?)?;
+                record.allocation.charge()?;
+                record.allocation.validate_request(&record.request)?;
                 attempts.insert(id, record);
             }
         }
@@ -279,6 +349,53 @@ impl Ledger {
     /// Returns `Forbidden` for an unknown ID or `Unavailable` after an I/O failure.
     pub fn get(&self, id: Id) -> Result<&Attempt, Error> {
         self.attempts()?.get(&id).ok_or(Error::Forbidden)
+    }
+
+    /// Reconcile the configured layout and realized LVs against all live allocation intents.
+    ///
+    /// A not-yet-provisioned role remains fully charged, as does a partly erased attempt.
+    ///
+    /// # Errors
+    /// Reject changed storage configuration, unexpected LVs, or mismatched physical layouts.
+    pub fn validate_storage(
+        &self,
+        vg_uuid: &str,
+        extent: u64,
+        geometry: &BTreeMap<u64, Geometry>,
+        realized: &[(Id, Role, u64, Geometry)],
+    ) -> Result<(), Error> {
+        let attempts = self.attempts()?;
+        let mut present = BTreeSet::new();
+        for &(id, role, bytes, actual_geometry) in realized {
+            let record = attempts.get(&id).ok_or(Error::Unavailable)?;
+            if record.phase == Phase::Erased
+                || !record.targets.contains_key(&role)
+                || record.allocation.geometry(role) != actual_geometry
+                || record.allocation.role_charge(role)? != bytes
+                || !present.insert((id, role))
+            {
+                return Err(Error::Unavailable);
+            }
+        }
+        for (&id, record) in attempts {
+            if record.phase == Phase::Erased {
+                continue;
+            }
+            let allocation = &record.allocation;
+            if allocation.vg_uuid != vg_uuid || allocation.extent_bytes != extent {
+                return Err(Error::Unavailable);
+            }
+            for role in Role::ALL {
+                if geometry.get(&record.request.bytes(role)) != Some(&allocation.geometry(role))
+                    || (record.phase != Phase::Revoking
+                        && record.devices.contains_key(&role)
+                        && !present.contains(&(id, role)))
+                {
+                    return Err(Error::Unavailable);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn persist(&mut self, id: Id) -> Result<(), Error> {
@@ -310,7 +427,7 @@ impl Ledger {
         request: Reserve,
         boot_id: &str,
         now: u64,
-        charge: u64,
+        allocation: Allocation,
         capacity: u64,
     ) -> Result<Id, Error> {
         let mut reserved = 0_u64;
@@ -319,7 +436,9 @@ impl Ledger {
                 && attempt.request.owner == request.owner
                 && attempt.request.attempt_nonce == request.attempt_nonce
             {
-                return if attempt.request == request {
+                return if attempt.request == request
+                    && (attempt.phase == Phase::Erased || attempt.allocation == allocation)
+                {
                     Ok(id)
                 } else {
                     Err(Error::Conflict)
@@ -327,13 +446,15 @@ impl Ledger {
             }
             if attempt.phase != Phase::Erased {
                 reserved = reserved
-                    .checked_add(attempt.charge)
+                    .checked_add(attempt.allocation.charge()?)
                     .ok_or(Error::Capacity)?;
             }
         }
         if request.expiry.0 <= now {
             return Err(Error::Expired);
         }
+        allocation.validate_request(&request)?;
+        let charge = allocation.charge()?;
         if reserved.checked_add(charge).ok_or(Error::Capacity)? > capacity {
             return Err(Error::Capacity);
         }
@@ -346,7 +467,7 @@ impl Ledger {
                 job_uid: None,
                 pod: None,
                 boot_id: boot_id.to_owned(),
-                charge,
+                allocation,
                 targets: BTreeMap::new(),
                 devices: BTreeMap::new(),
                 evidence: Vec::new(),

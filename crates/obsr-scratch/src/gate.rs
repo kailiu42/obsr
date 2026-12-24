@@ -3,7 +3,7 @@
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Read};
-use std::os::fd::AsRawFd as _;
+use std::os::fd::{AsFd, AsRawFd as _};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -287,7 +287,7 @@ pub fn kill(request: &GateRequest) -> Result<()> {
 /// # Errors
 ///
 /// Rejects a changed work mount or any inability to create and verify a capability xattr.
-pub fn run_probe(request: &GateRequest, executable: &Path, argument: &str) -> Result<()> {
+pub fn run_probe(request: &GateRequest) -> Result<()> {
     require_host_root()?;
     let process = process_for(request)?;
     let userns = process.file("ns/user", OFlags::RDONLY)?;
@@ -298,6 +298,11 @@ pub fn run_probe(request: &GateRequest, executable: &Path, argument: &str) -> Re
         kernel::mount_id(&dir)? == mount_id,
         "work mount changed before xattr probe"
     );
+    probe_in_userns(&userns, &dir, mount_id)
+}
+
+fn probe_in_userns(userns: &File, dir: &impl AsFd, mount_id: u64) -> Result<()> {
+    let inspector = kernel::trusted_inspector()?;
     let parent = std::process::id();
     // nsenter opens both procfs file references before joining the user namespace. Their
     // backing descriptors remain pinned here for the duration of the child invocation.
@@ -306,59 +311,22 @@ pub fn run_probe(request: &GateRequest, executable: &Path, argument: &str) -> Re
     let output = Command::new(NSENTER)
         .env_clear()
         .arg(format!("--user=/proc/{parent}/fd/{}", userns.as_raw_fd()))
-        .arg(format!("--wd=/proc/{parent}/fd/{}", dir.as_raw_fd()))
+        .arg(format!(
+            "--wd=/proc/{parent}/fd/{}",
+            dir.as_fd().as_raw_fd()
+        ))
+        // Stdin carries the host-verified executable through nsenter without
+        // inheriting extra descriptors or checking its unmapped UID after setns.
+        .stdin(inspector)
         .arg("--")
-        .arg(executable)
-        .arg(argument)
+        .arg(kernel::PINNED_INSPECTOR)
+        .arg("probe-xattr")
         .arg(mount_id.to_string())
         .output()?;
     ensure!(
         output.status.success(),
         "scratch namespaced capability probe: {}",
         String::from_utf8_lossy(&output.stderr).trim()
-    );
-    Ok(())
-}
-
-/// Checks a namespaced capability xattr on an unnamed non-executable inode in cwd.
-///
-/// # Errors
-///
-/// Rejects host credentials, a different mount, or any xattr failure.
-pub fn probe_xattr(work_mount_id: u64) -> Result<()> {
-    ensure!(
-        rustix::process::geteuid().is_root(),
-        "xattr probe requires namespaced root"
-    );
-    kube_idmap(&fs::read_to_string("/proc/self/uid_map")?)?;
-    kube_idmap(&fs::read_to_string("/proc/self/gid_map")?)?;
-    let dir = rfs::open(".", DIRECTORY, Mode::empty())?;
-    ensure!(
-        kernel::cwd_mount_id()? == work_mount_id,
-        "xattr probe is on a different work mount"
-    );
-    let file = rfs::openat(
-        &dir,
-        ".",
-        OFlags::TMPFILE | OFlags::RDWR | OFlags::CLOEXEC,
-        Mode::RUSR | Mode::WUSR,
-    )?;
-    // The inode is unnamed, never executable, and has no effective capability bit.
-    let mut capability = [0_u8; 20];
-    capability[..4].copy_from_slice(&0x0200_0000_u32.to_le_bytes());
-    capability[4] = 1;
-    rfs::fsetxattr(
-        &file,
-        c"security.capability",
-        &capability,
-        rfs::XattrFlags::CREATE,
-    )?;
-    let mut observed = [0_u8; 24];
-    let size = rfs::fgetxattr(&file, c"security.capability", &mut observed[..])?;
-    // Linux presents the revision-3 xattr as revision 2 to its root namespace owner.
-    ensure!(
-        size == capability.len() && observed[..size] == capability,
-        "namespaced xattr mismatch"
     );
     Ok(())
 }
@@ -562,17 +530,20 @@ fn kube_idmap(map: &str) -> Result<[u32; 3]> {
 }
 
 // The locked rustix lacks statmount and NS_GET_MNTNS_ID and masks unknown statx flags.
-// The read-only host executable supplies those UAPI results without introducing Rust FFI.
+// The fixed host executable supplies those UAPI results without introducing Rust FFI.
 mod kernel {
     use std::ffi::OsStr;
+    use std::fs::File;
     use std::os::fd::{AsFd, AsRawFd as _};
     use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::fs::MetadataExt as _;
     use std::process::Command;
 
     use anyhow::{Context as _, Result, ensure};
+    use rustix::fs::{self, Mode, OFlags, ResolveFlags};
 
     const INSPECTOR: &str = "/usr/local/libexec/obsr-scratch-mount-check";
+    pub(super) const PINNED_INSPECTOR: &str = "/proc/self/fd/0";
     const MOUNT_BASIC: u64 = 0x02;
     const SUPER_BASIC: u64 = 0x01;
     const MOUNT_ROOT: u64 = 0x08;
@@ -618,11 +589,6 @@ mod kernel {
 
     pub(super) fn mount_id(fd: &impl AsFd) -> Result<u64> {
         let bytes = inspect(["mount-id", &fd.as_fd().as_raw_fd().to_string()])?;
-        Ok(u64::from_ne_bytes(bytes.as_slice().try_into()?))
-    }
-
-    pub(super) fn cwd_mount_id() -> Result<u64> {
-        let bytes = inspect(["cwd-mount-id"])?;
         Ok(u64::from_ne_bytes(bytes.as_slice().try_into()?))
     }
 
@@ -725,13 +691,29 @@ mod kernel {
         Ok((major, minor, block_size, fs.f_blocks))
     }
 
-    fn inspect<const N: usize>(args: [&str; N]) -> Result<Vec<u8>> {
-        let metadata = std::fs::metadata(INSPECTOR)?;
+    pub(super) fn trusted_inspector() -> Result<File> {
+        let inspector: File = fs::openat2(
+            fs::CWD,
+            INSPECTOR,
+            OFlags::PATH | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::NO_SYMLINKS,
+        )?
+        .into();
+        let metadata = inspector.metadata()?;
         ensure!(
             metadata.is_file() && metadata.uid() == 0 && metadata.mode() & 0o6022 == 0,
             "unprotected mount inspector"
         );
-        let output = Command::new(INSPECTOR).env_clear().args(args).output()?;
+        Ok(inspector)
+    }
+
+    fn inspect<const N: usize>(args: [&str; N]) -> Result<Vec<u8>> {
+        let output = Command::new(PINNED_INSPECTOR)
+            .env_clear()
+            .stdin(trusted_inspector()?)
+            .args(args)
+            .output()?;
         if output.status.code() == Some(3) {
             return Err(rustix::io::Errno::NOENT.into());
         }
@@ -746,8 +728,18 @@ mod kernel {
 
 #[cfg(test)]
 mod tests {
-    use super::{kube_idmap, no_child_mount};
     use std::ffi::OsStr;
+    use std::fs;
+    use std::io::{BufRead as _, BufReader};
+    use std::os::fd::AsRawFd as _;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+
+    use anyhow::{Context as _, Result, ensure};
+    use rustix::fs::{self as rfs, Mode, OFlags};
+    use rustix::mount::{UnmountFlags, unmount};
+
+    use super::{DIRECTORY, Process, kernel, kube_idmap, no_child_mount, probe_in_userns};
 
     #[test]
     fn rejects_host_or_ambiguous_namespace_maps() {
@@ -768,5 +760,132 @@ mod tests {
             "50 49 254:0 / /work rw - ext4 /dev/dm-0 rw\n51 50 1:1 / /work/overlay rw - tmpfs none rw",
             work
         ));
+    }
+
+    // Compile and install deploy/obsr-scratch/mount-check.c exactly as in the
+    // deployment README. Build with `cargo test -p obsr-scratch --lib --no-run`,
+    // then run the printed test binary on a disposable host:
+    // sudo unshare --mount --propagation private /path/to/test-binary \
+    //     --ignored --exact gate::tests::real_userns_capability_probe
+    // Requires initial-namespace root with CAP_SYS_ADMIN, Linux 6.8+ with
+    // user namespaces and idmapped tmpfs with xattrs, and util-linux 2.41+.
+    #[test]
+    #[ignore = "requires installed inspector, host root, and private mounts with idmapped tmpfs"]
+    fn real_userns_capability_probe() -> Result<()> {
+        super::require_host_root()?;
+        ensure!(
+            fs::read_link("/proc/self/ns/mnt")? != fs::read_link("/proc/1/ns/mnt")?,
+            "run the test under unshare --mount --propagation private"
+        );
+        ensure!(
+            fs::read_to_string("/proc/self/mountinfo")?
+                .lines()
+                .all(|line| line.split_once(" - ").is_some_and(|(fields, _)| {
+                    !fields
+                        .split_ascii_whitespace()
+                        .skip(6)
+                        .any(|field| field.starts_with("shared:"))
+                })),
+            "test mount namespace has shared mounts"
+        );
+        let fixture = tempfile::tempdir()?;
+        let source = fixture.path().join("source");
+        let work = fixture.path().join("work");
+        fs::create_dir(&source)?;
+        fs::create_dir(&work)?;
+        let _source = TestMount::new(
+            Command::new("/usr/bin/mount")
+                .args([
+                    "-t",
+                    "tmpfs",
+                    "-o",
+                    "mode=0755,nosuid,nodev,noexec,size=1M",
+                    "tmpfs",
+                ])
+                .arg(&source),
+            &source,
+        )?;
+
+        let mut child = Command::new("/usr/bin/unshare")
+            .args([
+                "--user",
+                "--map-users=0:65536:65536",
+                "--map-groups=0:65536:65536",
+                "--setuid=0",
+                "--setgid=0",
+                "/bin/sh",
+                "-c",
+                "echo ready; read -r unused || :",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let result: Result<()> = (|| {
+            let mut ready = String::new();
+            BufReader::new(child.stdout.as_mut().context("missing child stdout")?)
+                .read_line(&mut ready)?;
+            ensure!(ready == "ready\n", "user namespace did not start");
+            let process = Process::open(child.id())?;
+            for map in ["uid_map", "gid_map"] {
+                assert_eq!(kube_idmap(&process.read(map)?)?, [0, 65536, 65536]);
+            }
+            let userns = process.file("ns/user", OFlags::RDONLY)?;
+            let _work = TestMount::new(
+                Command::new("/usr/bin/mount")
+                    .args(["--bind", "-o"])
+                    .arg(format!(
+                        "X-mount.idmap=/proc/{}/fd/{}",
+                        std::process::id(),
+                        userns.as_raw_fd()
+                    ))
+                    .arg(&source)
+                    .arg(&work),
+                &work,
+            )?;
+            let dir = rfs::open(&work, DIRECTORY, Mode::empty())?;
+            let original = rfs::open(&source, DIRECTORY, Mode::empty())?;
+            let work_id = kernel::mount_id(&dir)?;
+            probe_in_userns(&userns, &dir, work_id)?;
+
+            let original_id = kernel::mount_id(&original)?;
+            assert_ne!(
+                work_id, original_id,
+                "idmapped bind must be a distinct mount"
+            );
+            let error = probe_in_userns(&userns, &dir, original_id)
+                .expect_err("same filesystem via a different mount ID must fail");
+            assert!(
+                error.to_string().contains("different work mount"),
+                "{error}"
+            );
+            Ok(())
+        })();
+        drop(child.stdin.take());
+        let status = child.wait()?;
+        result?;
+        ensure!(status.success(), "namespace holder exited with {status}");
+        Ok(())
+    }
+
+    struct TestMount<'a>(&'a Path);
+
+    impl<'a> TestMount<'a> {
+        fn new(command: &mut Command, destination: &'a Path) -> Result<Self> {
+            let output = command.output()?;
+            ensure!(
+                output.status.success(),
+                "mount {}: {}",
+                destination.display(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+            Ok(Self(destination))
+        }
+    }
+
+    impl Drop for TestMount<'_> {
+        fn drop(&mut self) {
+            // Also isolated by the test process's private mount namespace.
+            let _ = unmount(self.0, UnmountFlags::DETACH);
+        }
     }
 }
