@@ -603,7 +603,8 @@ rotation explicitly requests a new build after verifying the new bytes.
 
 Use a distinct fresh package for each case. `pool case WORK LABEL TARGET
 OUTCOME [ORIGIN RPM]` requests the job and records public result, job history,
-binary list and build log under `WORK/http/`. The four bad cases supply the
+binary list and build log under `WORK/http/`, except that `budget_memory_over`
+records only the public result and job history after submission. The four bad cases supply the
 locked RPM from the same project-chain origin; use a valid ingestible RPM
 with malformed or missing boot members for `bad_package`. Do not corrupt
 storage or substitute a host failure. After each one restore a known-good
@@ -620,13 +621,9 @@ inputs outside the driver through the same test repository upload API.
 | `early_exit` | Test-only kernel exits before ready without host fault | `Failed + Handshake`; no fallback. |
 | `host_fault` | Independently verified KVM/vhost/exec failure on a dedicated disposable slot | Badhost, bounded retry and healthy-slot recovery; not ProjectBoot. |
 | `recipe_failure` | Recipe exits nonzero after Start | Recipe failure, not ProjectBoot or badhost. |
-| `oom` | In the pinned-only control, use a page-touch workload; capture guest memory pressure and run a separate scoped host job-cgroup OOM control | Independent `memory.events` delta for the accepted host OOM telemetry; never classify by a guest's claim alone. Lock the control to a terminal failure with sizing retry disabled. |
+| `oom` | In the pinned-only control, use a page-touch workload; capture guest memory pressure and run a separate scoped host job-cgroup OOM control | Independent `memory.events` delta for the accepted host OOM telemetry; never classify by a guest's claim alone. Lock the control to a terminal failure with sizing retry disabled. This is not a memory admission test. |
 | `cancel` | Long-running recipe; abort after `building` | Cancellation wins over any late result; no package, QEMU reaped, slot reusable. |
-| `budget_input`, `budget_memory`, `budget_disk`, `budget_output`, `budget_files` | Sweep just under and over each configured threshold in fresh builds | Enforced input, memory/reserve, root disk, output bytes and file count independently; collect configured grants and measured usage, not guest self-report alone. |
 
-For the budget sweep, capture a fresh target and separate evidence directory
-per boundary if reusing a label. Resource pressure must occur inside the
-test grant, never by filling the host disk or exhausting host memory.
 For pre-ready faults, use dedicated test kernel/initrd inputs on the approved
 test pool only; the healthy fixed probe must still pass. The host-fault case
 must have standalone host evidence and be reversible before the next case.
@@ -646,6 +643,70 @@ SELECT job_id, attempt, code, worker_id, started_at, finished_at
 FROM build_job_history WHERE job_id = :job_id ORDER BY attempt, finished_at;
 ```
 
+### Budget boundaries
+
+Run each label once per architecture's `WORK`, in a different fresh target
+with no earlier or competing submission. Capture each phase separately and
+give it distinct proof files; do not reuse the same capture, job, or proof
+path to fill both halves of a pair. Measure the actual effective limit and
+demand at the enforcement point, not just recipe settings or guest claims.
+Keep every resource except the one under test nonbinding. Apply pressure
+inside the test grant, never by filling the host disk or exhausting host
+memory. Use `pool case WORK LABEL TARGET OUTCOME` without a candidate upload:
+
+| Within label (`succeeded`) | Over label | Over outcome | Boundary |
+| --- | --- | --- | --- |
+| `budget_input_within` | `budget_input_over` | `failed` | Both resolve the same locked project RPM B in the trusted pool. Change other staged input to bracket the input limit. Above it, require `Failed + Input` with no VM launch or packages. |
+| `budget_memory_within` | `budget_memory_over` | `scheduled` | Pinned-only pool; bracket the advertised idle memory budget and prove non-admission as described below. |
+| `budget_disk_within` | `budget_disk_over` | `failed` | Pinned fixed boot; bracket the guest root filesystem allowance. |
+| `budget_output_within` | `budget_output_over` | `failed` | Pinned fixed boot; bracket the exported byte limit with the file count nonbinding. |
+| `budget_files_within` | `budget_files_over` | `failed` | Pinned fixed boot; bracket the exported file count limit with byte usage nonbinding. |
+
+Lock `expected.budgets.input_bytes`, `filesystem_bytes`, `output_bytes` and
+`output_files` before testing. In `observed.budgets`, each of those fields is
+a `within`/`over` pair. Each half contains `effective_limit`, `requested`,
+`proof` and `run`. The `within.run` is a normal `Success`; `over.run` contains
+`attempt` (the failed `ServerAttempt`) and `rejected_at_limit: true`. The
+over proof must establish rejection at that specific limit, not merely that
+the build failed. Include assignment, settlement and zero published packages
+for each of these four over-limit attempts.
+
+For the memory pair, restrict both jobs to the same idle slot in the
+isolated pinned-only pool. Ensure there is no project extraction memory,
+no other eligible slot, no competing work, and no binding CPU, disk, or
+other admission limit. Lock `expected.budgets.memory` with `available_bytes`
+(the physical memory capacity available to the idle test slot before the
+deductions), `vm_overhead_bytes` and `guest_reserved_bytes`. In each phase,
+independently record the slot's physical availability, the memory the worker
+actually advertises, and the job's requested memory; the advert must equal
+`available_bytes - vm_overhead_bytes - guest_reserved_bytes`.
+
+* For `observed.budgets.memory.within`, record `admission` with
+  `available_bytes`, `advertised_bytes`, `requested_bytes` and `proof`. Use
+  a request at or just below the advert and record the settled `success`.
+  Measure `vm_memory_bytes` from live QEMU `-m`; it must equal the admitted
+  request plus the guest reserve. Record the physical charge in
+  `cgroup_memory_bytes` from the host job cgroup's `memory.max`; it must
+  equal the VM allocation plus VM overhead, not the guest's reported
+  usage or the host's current resident memory.
+* For `observed.budgets.memory.over`, record a separate `admission` with
+  the same fields and its own proof. Use a request just above the advert
+  that still fits physical availability minus VM overhead alone, so the
+  test detects a missing guest reserve. Record the observed build `job_id`
+  (not the package name or the within job's ID). Public `scheduled` and job
+  history from the driver are a snapshot, not proof of the admission gate.
+  Collect independent dispatcher evidence of a scan after submission that
+  evaluated this exact job for the scoped idle slot and ruled it out on
+  memory; the dispatcher can filter it before assignment. Then record
+  `scanned_sequence`, the subsequent `observed_sequence`, and
+  `state: "scheduled"` from the later observation. Reconcile the control
+  plane and publication records through that observation and project the
+  `ledger` with its own proof: no assignment, checkout, boot, settlement,
+  packages, badhost, requeues, sizing retries, or training. No sleep or
+  missing log/artifact response proves this result.
+
+### Local fixed boot
+
 Run local `osc build` from a checkout of the tracked probe recipe. Supply
 `OBSR_NATIVE_KVM_BUNDLE` (the directory with `runner/` and `fallback/`) and
 `OBSR_NATIVE_KVM_PUBLIC_KEY` (the trusted **public key**, 64 hex digits).
@@ -659,7 +720,8 @@ must have a candidate in public buildinfo but never boot its project kernel.
 
 ### Review evidence and clean up
 
-For every attempt collect the job IDs/timestamps, boot selection log, host
+For every assigned server attempt, correlate records using the run ID
+`job_id.attempt.lease_id`. Collect job IDs/timestamps, boot selection log, host
 QEMU argv (`/proc/$pid/cmdline`, NUL-separated), kernel/initrd identity,
 runner, overlay and profile, driver registration or module-load evidence,
 control/log/artifact lane events, read-only object disk and root assembly,
@@ -671,7 +733,9 @@ Save the actual guest recipe output and the RPM install transcript; a host
 `uname -r` or a manifest alone is not a guest observation.
 
 Populate `WORK/observed.json` from the independent host, guest, API and
-database records. Keep referenced evidence beneath `WORK` and redact
+database records. For each matrix phase, keep its raw capture separate from
+the JSON projection and link each `proof` to a distinct, nonempty file from
+the relevant capture. Keep referenced evidence beneath `WORK` and redact
 secrets before export; do not attach unrestricted logs, process environments,
 worker capabilities or DB/osc configurations. Run
 `bash "$runner" pool verify "$WORK"` to check the projection. A verifier

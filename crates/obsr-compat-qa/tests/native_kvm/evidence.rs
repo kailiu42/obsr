@@ -131,9 +131,32 @@ struct Expected {
 #[serde(deny_unknown_fields)]
 struct Limits {
     input_bytes: u64,
+    memory: MemoryLimit,
     filesystem_bytes: u64,
     output_bytes: u64,
     output_files: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MemoryLimit {
+    available_bytes: u64,
+    vm_overhead_bytes: u64,
+    guest_reserved_bytes: u64,
+}
+
+impl MemoryLimit {
+    fn advertised(&self) -> Result<u64> {
+        ensure!(
+            self.guest_reserved_bytes > 0,
+            "guest memory reserve must be positive"
+        );
+        self.available_bytes
+            .checked_sub(self.vm_overhead_bytes)
+            .and_then(|bytes| bytes.checked_sub(self.guest_reserved_bytes))
+            .filter(|&bytes| bytes > 0)
+            .context("locked memory cannot cover VM overhead and guest reserve")
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -403,21 +426,66 @@ struct Cancel {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Budget {
-    attempt: ServerAttempt,
+struct BudgetSample<T> {
+    run: T,
     effective_limit: u64,
     requested: u64,
-    rejected_at_limit: bool,
     proof: PathBuf,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct BudgetBoundary<T, U> {
+    within: T,
+    over: U,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OverBudget {
+    attempt: ServerAttempt,
+    rejected_at_limit: bool,
+}
+
+type BuildBoundary = BudgetBoundary<BudgetSample<Success>, BudgetSample<OverBudget>>;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MemoryAdmission {
+    available_bytes: u64,
+    advertised_bytes: u64,
+    requested_bytes: u64,
+    proof: PathBuf,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdmittedMemory {
+    admission: MemoryAdmission,
+    success: Success,
+    vm_memory_bytes: u64,
+    cgroup_memory_bytes: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RejectedMemory {
+    admission: MemoryAdmission,
+    job_id: u64,
+    scanned_sequence: u64,
+    observed_sequence: u64,
+    state: String,
+    ledger: Ledger,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Budgets {
-    input_bytes: Budget,
-    filesystem_bytes: Budget,
-    output_bytes: Budget,
-    output_files: Budget,
+    input_bytes: BuildBoundary,
+    memory: BudgetBoundary<AdmittedMemory, RejectedMemory>,
+    filesystem_bytes: BuildBoundary,
+    output_bytes: BuildBoundary,
+    output_files: BuildBoundary,
 }
 
 #[derive(Debug, Deserialize)]
@@ -726,6 +794,12 @@ impl Validator<'_> {
             "VM, helper, descriptor, transient files, or slot not reclaimed: {id:?}"
         );
         for selection in &attempt.selections {
+            let run = format!("{}.{}.{}", id.job_id, id.attempt, id.lease_id);
+            ensure!(
+                selection.run == run,
+                "selected run {:?} does not match attempt {run}",
+                selection.run
+            );
             self.selection(selection)?;
         }
         Ok(())
@@ -904,16 +978,136 @@ impl Validator<'_> {
         rpm_products(&local.packages)
     }
 
-    fn fixed_control(&mut self, attempt: &ServerAttempt, expected: &Expected) -> Result<()> {
+    fn fixed_control(&mut self, attempt: &ServerAttempt, fixed: &FixedLock) -> Result<()> {
         self.attempt(attempt)?;
         ensure!(
             attempt.policy == Policy::PinnedOnly,
             "expected the pinned-only control pool"
         );
-        let selection = selected(&attempt.selections, None, &expected.fixed.boot)?;
+        let selection = selected(&attempt.selections, None, &fixed.boot)?;
         ensure!(
             !selection.argv.is_empty(),
             "control did not launch native KVM"
+        );
+        Ok(())
+    }
+
+    fn build_budget(
+        &mut self,
+        boundary: &BuildBoundary,
+        limit: u64,
+        project: Option<&ProjectLock>,
+        fixed: &FixedLock,
+    ) -> Result<()> {
+        let BudgetBoundary { within, over } = boundary;
+        self.proof(&within.proof)?;
+        self.proof(&over.proof)?;
+        ensure!(
+            limit > 0
+                && within.effective_limit == limit
+                && over.effective_limit == limit
+                && (1..=limit).contains(&within.requested)
+                && over.requested > limit,
+            "expected positive requests on both sides of the locked effective limit {limit}"
+        );
+        let rejected = &over.run.attempt;
+        let stage = if let Some(project) = project {
+            self.success(
+                &within.run,
+                Policy::ProjectFirst,
+                Some(&project.rpm),
+                Some(&project.rpm),
+                &project.boot,
+                &project.guest_release,
+            )?;
+            self.attempt(rejected)?;
+            candidate(rejected, Policy::ProjectFirst, Some(&project.rpm))?;
+            ensure!(
+                rejected.selections.is_empty() && !rejected.started && !rejected.ready,
+                "over-budget project boot launched"
+            );
+            Some(Stage::Input)
+        } else {
+            self.success(
+                &within.run,
+                Policy::PinnedOnly,
+                None,
+                None,
+                &fixed.boot,
+                &fixed.guest_release,
+            )?;
+            self.fixed_control(rejected, fixed)?;
+            None
+        };
+        final_settlement(rejected.id, &rejected.ledger, Outcome::Failed, stage)?;
+        ensure!(
+            over.run.rejected_at_limit && rejected.packages.is_empty(),
+            "expected rejection at the locked limit with no RPMs"
+        );
+        Ok(())
+    }
+
+    fn memory_budget(
+        &mut self,
+        boundary: &BudgetBoundary<AdmittedMemory, RejectedMemory>,
+        lock: &MemoryLimit,
+        fixed: &FixedLock,
+    ) -> Result<()> {
+        let BudgetBoundary { within, over } = boundary;
+        let advertised = lock.advertised()?;
+        for admission in [&within.admission, &over.admission] {
+            self.proof(&admission.proof)?;
+            ensure!(
+                admission.available_bytes == lock.available_bytes
+                    && admission.advertised_bytes == advertised,
+                "advertised memory did not deduct the locked VM overhead and guest reserve"
+            );
+        }
+        let requested = within.admission.requested_bytes;
+        ensure!(
+            (1..=advertised).contains(&requested)
+                && requested.checked_add(lock.guest_reserved_bytes) == Some(within.vm_memory_bytes)
+                && within.vm_memory_bytes.checked_add(lock.vm_overhead_bytes)
+                    == Some(within.cgroup_memory_bytes),
+            "in-budget memory grant did not preserve the locked guest reserve and host overhead"
+        );
+        self.success(
+            &within.success,
+            Policy::PinnedOnly,
+            None,
+            None,
+            &fixed.boot,
+            &fixed.guest_release,
+        )?;
+        let selection = &within.success.attempt.selections[0];
+        let qemu_mib: u64 = unique_value(&selection.argv, "-m")?
+            .strip_suffix('M')
+            .context("expected QEMU memory in MiB")?
+            .parse()?;
+        ensure!(
+            qemu_mib.checked_mul(1 << 20) == Some(within.vm_memory_bytes),
+            "observed VM allocation differs from QEMU argv"
+        );
+        ensure!(
+            over.admission.requested_bytes > advertised
+                && over.admission.requested_bytes <= lock.available_bytes - lock.vm_overhead_bytes,
+            "over-budget memory request must exceed advertised memory but fit without the guest reserve"
+        );
+        let ledger = &over.ledger;
+        self.proof(&ledger.proof)?;
+        ensure!(
+            over.job_id > 0
+                && self.jobs.insert(over.job_id)
+                && over.scanned_sequence > 0
+                && over.observed_sequence > over.scanned_sequence
+                && over.state == "scheduled"
+                && ledger.assignments.is_empty()
+                && ledger.finishes.is_empty()
+                && ledger.requeues == 0
+                && ledger.badhost_records == 0
+                && ledger.sizing_retries == 0
+                && ledger.training_samples == 0,
+            "over-budget memory job must stay unassigned and scheduled after a dispatch scan"
         );
         Ok(())
     }
@@ -942,7 +1136,7 @@ impl Validator<'_> {
             "host_fault: independent host fault was misclassified: {result:?}"
         );
         let recipe = &observed.recipe_failure;
-        self.fixed_control(&recipe.attempt, expected)
+        self.fixed_control(&recipe.attempt, &expected.fixed)
             .context("recipe_failure")?;
         self.proof(&recipe.proof)?;
         final_settlement(
@@ -962,7 +1156,8 @@ impl Validator<'_> {
         );
 
         let oom = &observed.oom;
-        self.fixed_control(&oom.attempt, expected).context("oom")?;
+        self.fixed_control(&oom.attempt, &expected.fixed)
+            .context("oom")?;
         self.proof(&oom.proof)?;
         final_settlement(oom.attempt.id, &oom.attempt.ledger, Outcome::Failed, None)
             .context("oom")?;
@@ -977,7 +1172,7 @@ impl Validator<'_> {
         );
 
         let cancel = &observed.cancel;
-        self.fixed_control(&cancel.attempt, expected)
+        self.fixed_control(&cancel.attempt, &expected.fixed)
             .context("cancel")?;
         self.proof(&cancel.proof)?;
         let finish = final_settlement(
@@ -996,12 +1191,12 @@ impl Validator<'_> {
             "cancel: missing cancellation before finish or observed late successful publication"
         );
 
-        for (name, limit, budget, stage) in [
+        for (name, limit, budget, project) in [
             (
                 "input_bytes",
                 expected.budgets.input_bytes,
                 &observed.budgets.input_bytes,
-                Some(Stage::Input),
+                Some(&expected.project_b),
             ),
             (
                 "filesystem_bytes",
@@ -1022,40 +1217,15 @@ impl Validator<'_> {
                 None,
             ),
         ] {
-            (|| {
-                if stage.is_some() {
-                    self.attempt(&budget.attempt)?;
-                    candidate(
-                        &budget.attempt,
-                        Policy::ProjectFirst,
-                        Some(&expected.project_b.rpm),
-                    )?;
-                    ensure!(
-                        budget.attempt.selections.is_empty(),
-                        "over-budget project boot launched"
-                    );
-                } else {
-                    self.fixed_control(&budget.attempt, expected)?;
-                }
-                self.proof(&budget.proof)?;
-                final_settlement(
-                    budget.attempt.id,
-                    &budget.attempt.ledger,
-                    Outcome::Failed,
-                    stage,
-                )?;
-                ensure!(
-                    limit > 0
-                        && budget.effective_limit == limit
-                        && budget.requested > limit
-                        && budget.rejected_at_limit
-                        && budget.attempt.packages.is_empty(),
-                    "expected rejection of a request above the locked effective limit with no RPMs"
-                );
-                Ok(())
-            })()
-            .with_context(|| format!("budgets.{name}"))?;
+            self.build_budget(budget, limit, project, &expected.fixed)
+                .with_context(|| format!("budgets.{name}"))?;
         }
+        self.memory_budget(
+            &observed.budgets.memory,
+            &expected.budgets.memory,
+            &expected.fixed,
+        )
+        .context("budgets.memory")?;
         Ok(())
     }
 }
@@ -1347,9 +1517,11 @@ fn live_pool_evidence() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Arch, AttemptId, Boot, Ledger, Outcome, Selection, Settlement, Source, Stage, Validator,
-        check_argv, final_settlement, read_json, selected,
+        Arch, AttemptId, Boot, Budgets, Descriptors, Ledger, Limits, Outcome, Selection,
+        ServerAttempt, Settlement, Source, Stage, Validator, check_argv, final_settlement,
+        read_json, selected,
     };
+    use serde_json::{Value, json};
     use std::{collections::HashSet, fs};
 
     fn boot(kernel: char, initrd: char) -> Boot {
@@ -1362,6 +1534,143 @@ mod tests {
             profile_sha256: digest('d'),
             composition_sha256: digest('e'),
         }
+    }
+
+    fn attempt_json() -> Value {
+        json!({
+            "id": {"job_id": 13, "attempt": 1, "lease_id": 42},
+            "worker": "worker-a", "slot": 0, "policy": "pinned-only",
+            "selections": [], "authenticated_lanes": [], "ready": false,
+            "started": false, "log_bytes": 0, "packages": [],
+            "ledger": {
+                "assignments": [], "finishes": [], "requeues": 0,
+                "badhost_records": 0, "sizing_retries": 0, "training_samples": 0, "proof": "pg"
+            },
+            "cleanup": {
+                "qemu_processes": 0, "helper_processes": 0, "open_boot_fds": 0,
+                "transient_paths": 0, "slot_released": true, "proof": "cleanup"
+            }
+        })
+    }
+
+    #[test]
+    fn rejects_selection_from_another_lease_of_the_same_job() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        for proof in ["pg", "cleanup", "argv"] {
+            fs::write(root.join(proof), "capture")?;
+        }
+        let mut attempt: ServerAttempt = serde_json::from_value(attempt_json())?;
+        attempt.ledger.assignments.push(attempt.id);
+        for (run, matches) in [("13.1.42", true), ("13.1.43", false)] {
+            let boot = boot('a', 'b');
+            attempt.selections = vec![Selection {
+                run: run.into(),
+                source: Source::Fixed,
+                rpm: None,
+                argv: native_argv(run),
+                descriptor_hashes: Some(Descriptors {
+                    kernel_sha256: boot.kernel_sha256.clone(),
+                    initrd_sha256: boot.combined_initrd_sha256.clone(),
+                }),
+                boot,
+                transport: "af-vsock-3lane-v1".into(),
+                proof: "argv".into(),
+            }];
+            let mut verifier = Validator {
+                root: &root,
+                arch: Arch::Aarch64,
+                proofs: HashSet::new(),
+                jobs: HashSet::new(),
+                runs: HashSet::new(),
+            };
+            let result = verifier.attempt(&attempt);
+            if matches {
+                result?;
+            } else {
+                let error = result.expect_err("boot came from a different lease");
+                assert!(error.to_string().contains("does not match attempt 13.1.42"));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn budget_projection_requires_memory_reserve_and_both_sides() -> anyhow::Result<()> {
+        let attempt = attempt_json();
+        let ledger = &attempt["ledger"];
+        let success = json!({
+            "attempt": attempt,
+            "guest": {
+                "run":"13.1.42", "release":"test", "sequence":1, "root_assembled":true,
+                "telemetry_samples":1, "proof":"guest",
+                "drivers":{"virtio_pci":"builtin","virtio_blk":"builtin","vsock":"builtin","ext4":"builtin"}
+            }
+        });
+        let limits = json!({
+            "input_bytes": 32, "filesystem_bytes": 32, "output_bytes": 32, "output_files": 32,
+            "memory": {"available_bytes": 128, "vm_overhead_bytes": 16, "guest_reserved_bytes": 32}
+        });
+        let lock: Limits = serde_json::from_value(limits.clone())?;
+        assert_eq!(lock.memory.advertised()?, 80);
+        let mut missing_reserve = limits;
+        missing_reserve["memory"]
+            .as_object_mut()
+            .unwrap()
+            .remove("guest_reserved_bytes");
+        let error = serde_json::from_value::<Limits>(missing_reserve)
+            .expect_err("guest reserve is required");
+        assert!(
+            error
+                .to_string()
+                .contains("missing field `guest_reserved_bytes`")
+        );
+
+        let pair = json!({
+            "within": {"run": success, "effective_limit":32, "requested":32, "proof":"within"},
+            "over": {"run":{"attempt":attempt,"rejected_at_limit":true},
+                     "effective_limit":32, "requested":33, "proof":"over"}
+        });
+        let budget = json!({
+            "input_bytes": pair, "filesystem_bytes": pair, "output_bytes": pair, "output_files": pair,
+            "memory": {
+                "within": {
+                    "admission":{"available_bytes":128,"advertised_bytes":80,"requested_bytes":80,"proof":"mem-within"},
+                    "success":success, "vm_memory_bytes":112, "cgroup_memory_bytes":128
+                },
+                "over": {
+                    "admission":{"available_bytes":128,"advertised_bytes":80,"requested_bytes":81,"proof":"mem-over"},
+                    "job_id":14, "scanned_sequence":2, "observed_sequence":3, "state":"scheduled", "ledger":ledger
+                }
+            }
+        });
+        serde_json::from_value::<Budgets>(budget.clone())?;
+        let mut missing_memory = budget.clone();
+        missing_memory.as_object_mut().unwrap().remove("memory");
+        let error =
+            serde_json::from_value::<Budgets>(missing_memory).expect_err("missing memory boundary");
+        assert!(error.to_string().contains("missing field `memory`"));
+        for axis in [
+            "input_bytes",
+            "memory",
+            "filesystem_bytes",
+            "output_bytes",
+            "output_files",
+        ] {
+            for side in ["within", "over"] {
+                let mut incomplete = budget.clone();
+                incomplete[axis].as_object_mut().unwrap().remove(side);
+                let error = serde_json::from_value::<Budgets>(incomplete)
+                    .expect_err("missing budget observation");
+                assert!(
+                    error
+                        .to_string()
+                        .contains(&format!("missing field `{side}`")),
+                    "{axis}: {error}"
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -1442,9 +1751,10 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn native_argv_rejects_hidden_firmware_and_accelerator_changes() {
-        let mut argv: Vec<_> = [
+    fn native_argv(run: &str) -> Vec<String> {
+        let append =
+            format!("rdinit=/obsr/runner console=ttyAMA0 obsr.run={run} obsr.vsock=50,51,52");
+        [
             "/usr/bin/qemu-system-aarch64",
             "-machine",
             "virt,gic-version=host",
@@ -1457,13 +1767,18 @@ mod tests {
             "-initrd",
             "/proc/self/fd/12",
             "-append",
-            "rdinit=/obsr/runner console=ttyAMA0 obsr.run=qa obsr.vsock=50,51,52",
+            &append,
             "-device",
             "vhost-vsock-pci,guest-cid=17",
         ]
         .into_iter()
         .map(str::to_owned)
-        .collect();
+        .collect()
+    }
+
+    #[test]
+    fn native_argv_rejects_hidden_firmware_and_accelerator_changes() {
+        let mut argv = native_argv("qa");
         assert!(check_argv(Arch::Aarch64, "qa", &argv).is_ok());
         for (flag, value) in [
             ("-blockdev", r#"{"driver":"pflash"}"#),
