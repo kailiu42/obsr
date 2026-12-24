@@ -2,11 +2,13 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
+use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use obsr_buildrecipe::prjconf::RepositoryFormat;
+use obsr_db::build::diagnostics::prune_decisions;
 use obsr_db::build::jobs::{BuildJobRepository, BuildJobState, FailureStage, PgBuildJobs};
 use obsr_db::build::prpa_state::{
     PackStatusSnapshot, PackageStatus, PgPrpaState, PrpaStateRepository, PrpaStateUpdate,
@@ -38,6 +40,8 @@ const SCORE_INTERVAL: Duration = Duration::from_secs(30);
 const SWEEP_INTERVAL: Duration = Duration::from_secs(10 * 60);
 const CHECK_RETRY: Duration = Duration::from_secs(15);
 const EXHAUSTED_LIMIT: u32 = 64;
+const DIAGNOSTICS_PRUNE_BATCH: NonZeroU32 =
+    NonZeroU32::new(1024).expect("diagnostics maintenance needs a nonzero batch");
 const EXHAUSTED_REASON: &str = "build attempts exhausted";
 
 /// Schedules all configured repositories for one architecture.
@@ -166,6 +170,9 @@ impl Scheduler {
                 }
                 _ = rescore.tick() => {
                     score::refresh(pool, epoch).await.context("refresh periodic dispatch scores")?;
+                    let mut tx = pool.begin().await?;
+                    prune_decisions(&mut tx, DIAGNOSTICS_PRUNE_BATCH).await?;
+                    tx.commit().await?;
                 }
                 wakeup = subscription.recv() => match wakeup {
                     Some(Wakeup::Hint { topic: Topic::Events, .. }) => {
@@ -258,13 +265,25 @@ impl Scheduler {
                                     tracing::warn!(repository_id = id, error = %error, "prpa check failed");
                                 }
                             }
-                            let mut tx = pool.begin().await?;
-                            PgPrpaState.mark_dirty(&mut tx, epoch, std::slice::from_ref(&target.target)).await?;
-                            tx.commit().await?;
-                            state.update_state(id, |previous| previous.dirty = true);
-                            if matches!(retry, CheckRetry::Conflict(ConflictCause::Policy)) {
+                            if matches!(retry, CheckRetry::Conflict(ConflictCause::Snapshot)) {
                                 let mut conn = pool.acquire().await?;
-                                state.reload(&mut conn, &epoch.arch).await.context("reload stale job configuration")?;
+                                if let Some(winner) = PgPrpaState.load(&mut conn, &target.target).await? {
+                                    if notready_packages(state.state(id)) != notready_packages(Some(&winner.content)) {
+                                        for dependent in state.path_dependents(id) {
+                                            queue.push(dependent, Priority::Next);
+                                        }
+                                    }
+                                    state.set_state(id, winner.content);
+                                }
+                            } else {
+                                let mut tx = pool.begin().await?;
+                                PgPrpaState.mark_dirty(&mut tx, epoch, std::slice::from_ref(&target.target)).await?;
+                                tx.commit().await?;
+                                state.update_state(id, |previous| previous.dirty = true);
+                            }
+                            if matches!(retry, CheckRetry::Conflict(ConflictCause::Policy | ConflictCause::Snapshot)) {
+                                let mut conn = pool.acquire().await?;
+                                state.reload(&mut conn, &epoch.arch).await.context("reload scheduling targets after conflict")?;
                             }
                             if state.targets.contains_key(&id) {
                                 retry.enqueue(&mut queue, id, origin.elapsed().as_secs());
@@ -437,7 +456,7 @@ fn record_exhaustion(
     state.dirty = true;
     let lastcheck = state.lastcheck.get_or_insert_with(|| json!({}));
     let binary = format.map(RepositoryFormat::binary);
-    let mut record = json!({"job": job.job.id, "srcmd5": job.srcmd5, "at": at, "binary": binary});
+    let mut record = json!({"job": job.job.id, "attempt": job.job.attempt, "srcmd5": job.srcmd5, "at": at, "binary": binary});
     let name = job.package_name.as_str();
     if let Some(meta) = lastcheck
         .get("jobs")
@@ -480,6 +499,7 @@ impl<'a> LeaderReport<'a> {
             low: 0,
             next: 0,
             notready: 0,
+            oldest_queued_at: None,
             buildavg,
         }));
         Self {
@@ -498,6 +518,7 @@ impl<'a> LeaderReport<'a> {
             low: queue.len(Priority::Low) as u64,
             next: queue.len(Priority::Next) as u64,
             notready: state.notready(),
+            oldest_queued_at: queue.oldest_queued_at(),
             buildavg: buildavg.value(),
         };
         self.gauges.update(&leader);
@@ -773,15 +794,17 @@ mod tests {
             (1, CheckConflict::new(ConflictCause::Jobs).into()),
             (2, CheckConflict::new(ConflictCause::Wipe).into()),
             (3, anyhow::anyhow!("storage unavailable")),
+            (4, CheckConflict::new(ConflictCause::Snapshot).into()),
         ] {
             CheckRetry::for_error(&error)
                 .expect("check failure should be retried")
                 .enqueue(&mut queue, id, now);
         }
-        assert_eq!(queue.len(Priority::Med), 3);
+        assert_eq!(queue.len(Priority::Med), 4);
         assert_eq!(queue.pop(now), Some(2));
         assert_eq!(queue.pop(now + 1), None);
         assert_eq!(queue.pop(now + 2), Some(1));
+        assert_eq!(queue.pop(now + 2), Some(4));
         assert_eq!(queue.pop(now + 14), None);
         assert_eq!(queue.pop(now + 15), Some(3));
         assert!(CheckRetry::for_error(&BuildError::Fenced.into()).is_none());

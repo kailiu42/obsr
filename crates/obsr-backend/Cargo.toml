@@ -37,7 +37,7 @@ serde_json.workspace = true
 sqlx.workspace = true
 tempfile = { workspace = true, optional = true }
 thiserror.workspace = true
-time.workspace = true
+time = { workspace = true, features = ["serde", "formatting"] }
 tokio = { workspace = true, features = ["sync"] }
 tokio-stream = { workspace = true, features = ["net"], optional = true }
 tonic.workspace = true

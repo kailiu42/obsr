@@ -35,6 +35,8 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 mod build_config;
 #[path = "facade/build_control.rs"]
 mod build_control;
+#[path = "facade/diagnostic_failures.rs"]
+mod diagnostic_failures;
 #[path = "facade/published.rs"]
 mod published;
 #[cfg(feature = "testing")]

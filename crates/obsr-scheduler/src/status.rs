@@ -1,5 +1,7 @@
 //! Leadership and queue statistics for one scheduler instance.
 
+use std::time::Instant;
+
 /// The scheduler's current leadership state.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SchedulerStatus {
@@ -26,6 +28,8 @@ pub struct LeaderStatus {
     pub next: u64,
     /// Number of scheduled or blocked packages across the architecture.
     pub notready: u64,
+    /// Monotonic enqueue time of the oldest entry, within this leadership session.
+    pub oldest_queued_at: Option<Instant>,
     /// Exponentially weighted mean time from job readiness to result import, in seconds.
     pub buildavg: f64,
 }

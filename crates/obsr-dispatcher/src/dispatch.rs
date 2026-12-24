@@ -14,9 +14,11 @@ use obsr_db::build::jobs::{
 use obsr_db::build::reservations::{self as stored_reservations, WorkerReservation};
 use obsr_db::build::workers::WorkerHello;
 use obsr_db::lease::Claim;
-use obsr_model::types::{Arch, GrantRecord, JobId, ResourceGrant, ResourceVector, SizingMode};
-use obsr_sizing::RetryDimensions;
+use obsr_model::types::{
+    Arch, GrantRecord, JobId, ResourceGrant, ResourceVector, SizingMode, WaitReason,
+};
 use obsr_sizing::packing::{self, Candidate, Selection, Window};
+use obsr_sizing::{RetryDimensions, SizingParams};
 use time::OffsetDateTime;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
@@ -31,6 +33,48 @@ const DB_BACKOFF_LIMIT_MS: u64 = 30_000;
 const MAX_RESCANS: u32 = 5;
 const RESCAN_BASE_MS: u64 = 25;
 const RESCAN_LIMIT_MS: u64 = 400;
+
+enum MatchSkip {
+    NoResourceCredit,
+    SessionRejected,
+    Policy(WaitReason),
+    RetryFloorCapacity,
+    FixedSpecCapacity,
+    RetryFloorGrant,
+    TotalCapacity,
+    FreeCapacity,
+    PackingCapacity,
+    BackfillNoSelection,
+}
+
+impl MatchSkip {
+    // Counts decisions made by this process, not unique jobs or persistent wait classifications.
+    fn record(self) {
+        macro_rules! count {
+            ($reason:literal) => {
+                metrics::counter!("obsr_dispatcher_match_skips_total", "reason" => $reason)
+            };
+        }
+        let counter = match self {
+            Self::NoResourceCredit => count!("no_resource_credit"),
+            Self::SessionRejected => count!("session_rejected"),
+            Self::Policy(WaitReason::Isolation) => count!("isolation"),
+            Self::Policy(WaitReason::WorkerPool) => count!("worker_pool"),
+            Self::Policy(WaitReason::Capabilities) => count!("capabilities"),
+            Self::Policy(WaitReason::NoWorker) => count!("no_worker"),
+            Self::Policy(WaitReason::Capacity) => count!("capacity"),
+            Self::Policy(WaitReason::Combined) => count!("combined"),
+            Self::RetryFloorCapacity => count!("retry_floor_capacity"),
+            Self::FixedSpecCapacity => count!("fixed_spec_capacity"),
+            Self::RetryFloorGrant => count!("retry_floor_grant"),
+            Self::TotalCapacity => count!("total_capacity"),
+            Self::FreeCapacity => count!("free_capacity"),
+            Self::PackingCapacity => count!("packing_capacity"),
+            Self::BackfillNoSelection => count!("backfill_no_selection"),
+        };
+        counter.increment(1);
+    }
+}
 
 /// Routes claims to the single local coordinator for their build architecture.
 #[derive(Clone, Debug, Default)]
@@ -216,6 +260,7 @@ async fn run_lane(
                 request.profile.protocol_revision,
             );
             if mode == SizingMode::Enforce && !lease::has_resource_credit(request.free) {
+                MatchSkip::NoResourceCredit.record();
                 let _ = request.reply.send(Answer {
                     cursor: request.cursor,
                     result: ClaimResult::Skipped,
@@ -296,8 +341,12 @@ impl Round<'_> {
             .lock()
             .expect("rejections poisoned")
             .contains(candidate.id)
-            || matching::admit(&candidate.policy, self.profile).is_err()
         {
+            MatchSkip::SessionRejected.record();
+            return None;
+        }
+        if let Err(reason) = matching::admit(&candidate.policy, self.profile) {
+            MatchSkip::Policy(reason).record();
             return None;
         }
         let floor = candidate
@@ -305,23 +354,33 @@ impl Round<'_> {
             .filter(|_| self.mode == SizingMode::Enforce)
             .map(|floor| matching::retry_floor(&candidate.policy, floor));
         if floor.is_some_and(|floor| !matching::has_retry_capacity(self.profile, floor)) {
+            MatchSkip::RetryFloorCapacity.record();
             return None;
         }
-        let quote = self.gateway.0.sizing.quote(
+        let Some(quote) = self.gateway.0.sizing.quote(
             candidate,
             self.profile,
             self.mode,
             self.dimensions,
             snapshot,
-        )?;
+        ) else {
+            MatchSkip::FixedSpecCapacity.record();
+            return None;
+        };
         if floor.is_some_and(|floor| !lease::fits(floor, quote.0.actual.charged)) {
+            MatchSkip::RetryFloorGrant.record();
             return None;
         }
         Some(quote)
     }
 
     fn fits_now(&self, record: &GrantRecord) -> bool {
-        self.mode != SizingMode::Enforce || lease::fits(record.actual.charged, self.free)
+        let fits =
+            self.mode != SizingMode::Enforce || lease::fits(record.actual.charged, self.free);
+        if !fits {
+            MatchSkip::FreeCapacity.record();
+        }
+        fits
     }
 
     fn admission(&self, record: &GrantRecord) -> Admission {
@@ -521,6 +580,7 @@ impl Packer {
                     continue;
                 };
                 if !lease::fits(record.actual.charged, capacity) {
+                    MatchSkip::TotalCapacity.record();
                     continue;
                 }
                 self.candidates.push(Candidate {
@@ -532,7 +592,7 @@ impl Packer {
                 });
                 self.records.push((candidate.id, record));
             }
-            match packing::select(
+            match select_packed(
                 &self.candidates,
                 round.free,
                 capacity,
@@ -550,6 +610,27 @@ impl Packer {
         }
         Selection::None
     }
+}
+
+fn select_packed(
+    candidates: &[Candidate],
+    free: ResourceVector,
+    capacity: ResourceVector,
+    now_ms: u64,
+    window: Window,
+    params: &SizingParams,
+) -> Selection {
+    let selected = packing::select(candidates, free, capacity, now_ms, window, params);
+    if selected == Selection::None && !candidates.is_empty() {
+        // Only packing knows which candidates the reservation window excludes. A miss with
+        // an active window is not sufficient evidence that the worker lacks free capacity.
+        match window {
+            Window::BackfillUntil(_) => MatchSkip::BackfillNoSelection,
+            Window::Open | Window::NoReservation => MatchSkip::PackingCapacity,
+        }
+        .record();
+    }
+    selected
 }
 
 fn unix_ms(time: OffsetDateTime) -> u64 {
@@ -895,7 +976,118 @@ impl ArchOrder {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::sync::atomic::Ordering;
+
+    use metrics::atomics::AtomicU64;
+    use metrics::{
+        Counter, Gauge, Histogram, Key, KeyName, Metadata, Recorder, SharedString, Unit,
+    };
+
     use super::*;
+
+    #[derive(Default)]
+    struct MatchCounters(RefCell<HashMap<String, Arc<AtomicU64>>>);
+
+    impl Recorder for MatchCounters {
+        fn describe_counter(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+        fn describe_gauge(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+        fn describe_histogram(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+
+        fn register_counter(&self, key: &Key, _: &Metadata<'_>) -> Counter {
+            assert_eq!(key.name(), "obsr_dispatcher_match_skips_total");
+            let mut labels = key.labels();
+            let label = labels.next().expect("match skip reason label");
+            assert_eq!(label.key(), "reason");
+            assert!(labels.next().is_none());
+            let mut counters = self.0.borrow_mut();
+            let counter = Arc::clone(counters.entry(label.value().to_owned()).or_default());
+            Counter::from_arc(counter)
+        }
+
+        fn register_gauge(&self, _: &Key, _: &Metadata<'_>) -> Gauge {
+            Gauge::noop()
+        }
+
+        fn register_histogram(&self, _: &Key, _: &Metadata<'_>) -> Histogram {
+            Histogram::noop()
+        }
+    }
+
+    #[test]
+    fn diagnostics_packing_records_actual_misses_not_empty_pages_or_reservations() {
+        let recorder = MatchCounters::default();
+        let params = SizingParams::default();
+        let resources = ResourceVector {
+            cpu_millis: 1_000,
+            memory_bytes: 128,
+            disk_bytes: 256,
+        };
+        let no_credit = ResourceVector::default();
+        let candidates = [Candidate {
+            tier: 0,
+            ready_ms: 0,
+            tail_seconds: 1,
+            demand: resources,
+            duration_ms: Some(100),
+        }];
+        let now = params.starvation_wait_seconds.saturating_mul(1_000);
+        metrics::with_local_recorder(&recorder, || {
+            assert_eq!(
+                select_packed(&[], no_credit, resources, now, Window::Open, &params),
+                Selection::None,
+            );
+            assert_eq!(
+                select_packed(
+                    &candidates,
+                    resources,
+                    resources,
+                    now,
+                    Window::Open,
+                    &params
+                ),
+                Selection::Dispatch(0),
+            );
+            assert_eq!(
+                select_packed(
+                    &candidates,
+                    no_credit,
+                    resources,
+                    now,
+                    Window::Open,
+                    &params
+                ),
+                Selection::Reserve(0),
+            );
+            assert_eq!(
+                select_packed(
+                    &candidates,
+                    no_credit,
+                    resources,
+                    now,
+                    Window::NoReservation,
+                    &params
+                ),
+                Selection::None,
+            );
+            assert_eq!(
+                select_packed(
+                    &candidates,
+                    resources,
+                    resources,
+                    now,
+                    Window::BackfillUntil(now + 100),
+                    &params
+                ),
+                Selection::None,
+            );
+        });
+        let counters = recorder.0.into_inner();
+        assert_eq!(counters.len(), 2);
+        for reason in ["packing_capacity", "backfill_no_selection"] {
+            assert_eq!(counters[reason].load(Ordering::Relaxed), 1);
+        }
+    }
 
     #[test]
     fn native_stays_first_while_other_arches_rotate_between_sweeps() {
