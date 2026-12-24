@@ -9,13 +9,13 @@ use anyhow::{Context, Result, ensure};
 use md5::{Digest as _, Md5 as Md5Hasher};
 use moka::future::Cache;
 use obsr_buildrecipe::{prjconf::RepositoryFormat, recipe::RecipeType};
-use obsr_db::build::jobs::{BuildJobRepository, PgBuildJobs};
+use obsr_db::build::jobs::{BuildJobRepository, JobAttempt, PgBuildJobs};
 use obsr_db::build::meta::{
     BuildMetaContents, BuildMetaRepository, BuildMetaSummary, PgBuildMeta, meta_md5,
 };
 use obsr_db::build::scheduling::SchedulingTarget;
 use obsr_db::build::success_meta::{PgSuccessMeta, SuccessMetaRepository};
-use obsr_model::types::{JobId, Md5, MultibuildName, Prpa, RebuildMode, SrcMd5};
+use obsr_model::types::{Attempt, JobId, Md5, MultibuildName, Prpa, RebuildMode, SrcMd5};
 use obsr_model::xml::{self, buildinfo::BuildDependency};
 use obsr_solv::meta::{GenMetaAlgo, MetaInput, add_meta, diffdepth_meta, gen_meta};
 use obsr_storage_client::{StorageClient, v1::BuildMetaKind};
@@ -54,6 +54,25 @@ pub(super) struct ImportedFormat {
     at: (i64, u32),
     meta_md5: Md5,
     binary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    job: Option<(JobId, Attempt)>,
+}
+
+impl MetaSnapshot {
+    pub(super) fn imported_job(
+        &self,
+        name: &MultibuildName,
+        format: RepositoryFormat,
+        source: &SrcMd5,
+    ) -> Option<JobAttempt> {
+        let imported = self.formats.get(name)?;
+        if imported.binary.as_deref() != Some(format.binary())
+            || self.summaries.get(name)?.srcmd5 != *source
+        {
+            return None;
+        }
+        imported.job.map(|(id, attempt)| JobAttempt { id, attempt })
+    }
 }
 
 fn import_time(at: OffsetDateTime) -> (i64, u32) {
@@ -233,6 +252,7 @@ impl Metadata {
             summaries.get(name).is_some_and(|summary| {
                 imported.at == import_time(summary.updated_at)
                     && imported.meta_md5 == summary.meta_md5
+                    && imported.job.is_some()
             })
         });
         let missing: Vec<_> = summaries
@@ -261,6 +281,7 @@ impl Metadata {
                         at: import_time(row.updated_at),
                         meta_md5: row.metadata.meta_md5,
                         binary,
+                        job: Some((row.metadata.job_id, row.metadata.job_attempt)),
                     },
                 );
             }

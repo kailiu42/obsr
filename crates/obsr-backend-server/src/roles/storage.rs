@@ -36,11 +36,13 @@ use obsr_storage_client::{
 use obsr_telemetry::{Health, LogFormat, LogOptions, Readiness, init_logging};
 use sqlx::Connection;
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 use tokio::time::{self, Instant, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
+use super::status_headers::{SpaceSample, StatusHeaders, VolumeReport};
 use super::storage_metrics::StorageMetrics;
-use super::{Component, heartbeat, repostore, search, serve_management, transfer};
+use super::{Component, heartbeat, repostore, search, serve_management_with_status, transfer};
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(5);
 const POSTGRES_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
@@ -130,6 +132,7 @@ struct Checks {
     volume: Readiness,
     database: Readiness,
     registration: Readiness,
+    volume_report: watch::Sender<Option<VolumeReport>>,
 }
 
 impl Checks {
@@ -138,6 +141,7 @@ impl Checks {
             volume: health.component("volume"),
             database: health.component("database"),
             registration: health.component("registration"),
+            volume_report: watch::Sender::new(None),
         }
     }
 
@@ -145,9 +149,14 @@ impl Checks {
         self.volume.set(false);
         self.database.set(false);
         self.registration.set(false);
+        self.volume_report.send_replace(None);
     }
 
-    async fn open_volume(&self, kind: ShardKind, storage: &StorageConfig) -> Result<Volume> {
+    async fn open_volume(
+        &self,
+        kind: ShardKind,
+        storage: &StorageConfig,
+    ) -> Result<(Volume, SpaceSample)> {
         let volume = Volume::open(
             &storage.data_dir,
             VolumeIdentity::new(kind.to_string(), &storage.shard),
@@ -159,16 +168,17 @@ impl Checks {
         )
         .await
         .with_context(|| format!("open storage volume {}", storage.data_dir.display()))?;
-        let free = sample_space(&volume, StorageMetrics::for_shard(kind))
+        let sample = sample_space(&volume, StorageMetrics::for_shard(kind))
             .await
             .context("check storage volume free bytes")?;
+        let free = sample.available_bytes;
         let reserve = storage.reserve_free_bytes;
         ensure!(
             free >= reserve,
             "storage volume has {free} free bytes, below its {reserve}-byte reserve"
         );
         self.volume.set(true);
-        Ok(volume)
+        Ok((volume, sample))
     }
 
     async fn monitor(
@@ -184,9 +194,17 @@ impl Checks {
                 ticks.tick().await;
                 tokio::join!(
                     async {
-                        let ready = sample_space(&dependencies.volume, metrics)
-                            .await
-                            .is_ok_and(|free| free >= dependencies.reserve_free_bytes);
+                        let sample = sample_space(&dependencies.volume, metrics).await.ok();
+                        let ready = sample.is_some_and(|sample| {
+                            sample.available_bytes >= dependencies.reserve_free_bytes
+                        });
+                        self.volume_report
+                            .send_replace(sample.map(|sample| VolumeReport {
+                                shard_id: dependencies.shard_id,
+                                role: dependencies.component.name(),
+                                reserve_bytes: dependencies.reserve_free_bytes,
+                                sample,
+                            }));
                         self.volume.set(ready);
                     },
                     async {
@@ -235,7 +253,13 @@ pub async fn run(args: Args, kind: ShardKind) -> Result<()> {
 
     let shutdown = CancellationToken::new();
     let admin_shutdown = CancellationToken::new();
-    let admin = serve_management(admin, component.status(health), metrics, &admin_shutdown);
+    let admin = serve_management_with_status(
+        admin,
+        component.status(health),
+        metrics,
+        &admin_shutdown,
+        Some(StatusHeaders::Storage(checks.volume_report.subscribe())),
+    );
     let daemon = match kind {
         ShardKind::Source => DaemonKind::Srcserver,
         ShardKind::Repository => DaemonKind::Repserver,
@@ -401,6 +425,8 @@ struct Dependencies {
     db: Db,
     volume: Volume,
     reserve_free_bytes: u64,
+    shard_id: ShardId,
+    component: Component,
 }
 
 async fn initialize(
@@ -410,8 +436,8 @@ async fn initialize(
     checks: &Checks,
 ) -> Result<RunningStorage> {
     let kind = role.kind();
-    let component = Component::Storage(kind).name();
-    let volume = checks.open_volume(kind, &storage).await?;
+    let component = Component::Storage(kind);
+    let (volume, sample) = checks.open_volume(kind, &storage).await?;
 
     let registration = NewStorageShard {
         kind: match kind {
@@ -428,7 +454,7 @@ async fn initialize(
         },
     };
     let auth = load_authenticator(kind, storage.capability_keys, storage.service_auth).await?;
-    let db_options = DbOptions::from(&database).application_name(component);
+    let db_options = DbOptions::from(&database).application_name(component.name());
     let db = Db::connect(&db_options)
         .await
         .context("connect storage to PostgreSQL")?;
@@ -522,6 +548,12 @@ async fn initialize(
             )
         }
     };
+    checks.volume_report.send_replace(Some(VolumeReport {
+        shard_id: id,
+        role: component.name(),
+        reserve_bytes: storage.reserve_free_bytes,
+        sample,
+    }));
     checks.registration.set(true);
     tracing::info!(
         shard = storage.shard,
@@ -535,16 +567,18 @@ async fn initialize(
             db,
             volume,
             reserve_free_bytes: storage.reserve_free_bytes,
+            shard_id: id,
+            component,
         },
         repository,
         source,
     })
 }
 
-async fn sample_space(volume: &Volume, metrics: StorageMetrics) -> Result<u64, StoreError> {
+async fn sample_space(volume: &Volume, metrics: StorageMetrics) -> Result<SpaceSample, StoreError> {
     let free = volume.available_bytes().await?;
     metrics.volume_free(free);
-    Ok(free)
+    Ok(SpaceSample::observe(free))
 }
 
 async fn postgres_ready(db: &Db) -> bool {
@@ -765,6 +799,7 @@ storage:
                 sample_space(&volume, StorageMetrics::for_shard(ShardKind::Repository))
                     .await
                     .expect("measure free space on test volume")
+                    .available_bytes
             })
         });
         let scrape = recorder.handle().render();

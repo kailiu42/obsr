@@ -12,6 +12,7 @@ mod build_control;
 mod build_results;
 mod build_targets;
 mod buildinfo;
+pub mod diagnostics;
 mod download;
 mod logs;
 mod published;

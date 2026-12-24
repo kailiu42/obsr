@@ -11,6 +11,7 @@ mod repostore;
 pub mod scheduler;
 mod search;
 pub mod signer;
+mod status_headers;
 pub mod storage;
 mod storage_metrics;
 mod transfer;
@@ -57,21 +58,35 @@ async fn serve_management(
     metrics: MetricsHandle,
     shutdown: &CancellationToken,
 ) -> anyhow::Result<()> {
+    serve_management_with_status(listener, component, metrics, shutdown, None).await
+}
+
+async fn serve_management_with_status(
+    listener: TcpListener,
+    component: ComponentStatus,
+    metrics: MetricsHandle,
+    shutdown: &CancellationToken,
+    evidence: Option<status_headers::StatusHeaders>,
+) -> anyhow::Result<()> {
     use anyhow::Context as _;
 
     let status = bind_status_listener()
         .await
         .context("bind backend status listener")?;
+    let with_status = |router| match &evidence {
+        Some(evidence) => evidence.clone().layer(router),
+        None => router,
+    };
     tokio::try_join!(
         async {
-            axum::serve(listener, component.admin_router(Some(metrics)))
+            axum::serve(listener, with_status(component.admin_router(Some(metrics))))
                 .with_graceful_shutdown(shutdown.clone().cancelled_owned())
                 .await
                 .context("serve backend admin listener")
         },
         async {
             if let Some(status) = status {
-                axum::serve(status, component.router())
+                axum::serve(status, with_status(component.router()))
                     .with_graceful_shutdown(shutdown.clone().cancelled_owned())
                     .await
                     .context("serve backend status listener")?;

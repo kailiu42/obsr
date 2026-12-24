@@ -2,9 +2,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use obsr_db::build::prpa_state::PackageStatus;
+use obsr_db::build::{diagnostics::SchedulerReason, prpa_state::PackageStatus};
 use obsr_model::types::{
-    FlagKind, FlagState, LinkedBuildMode, MultibuildName, PackageCode, ProjectKind, RebuildMode,
+    BlockMode, FlagKind, FlagState, LinkedBuildMode, MultibuildName, PackageCode, ProjectKind,
+    RebuildMode,
 };
 use obsr_solv::depsort::{SccMode, depsort};
 
@@ -18,11 +19,38 @@ use super::{
 /// Check packages in dependency order, asking for metadata only after earlier gates pass.
 #[must_use]
 pub fn checkpkgs(input: &PrpaInput<'_>) -> CheckResult {
+    run(input, None).0
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct BlockerSources<'a> {
+    pub local_repository: i64,
+    pub remote_producers: &'a HashMap<String, (i64, MultibuildName)>,
+}
+
+pub(crate) type Blockers = BTreeMap<MultibuildName, Vec<SchedulerReason>>;
+
+// One extra reason lets the database mark the already bounded list truncated.
+pub(crate) const REASON_PREFIX_LIMIT: usize = 65;
+
+pub(crate) fn checkpkgs_with_blockers(
+    input: &PrpaInput<'_>,
+    sources: BlockerSources<'_>,
+) -> (CheckResult, Blockers) {
+    run(input, Some(sources))
+}
+
+fn run(
+    input: &PrpaInput<'_>,
+    blocker_sources: Option<BlockerSources<'_>>,
+) -> (CheckResult, Blockers) {
     let mut check = Check {
         input,
         project: ProjectFlags::resolve(input),
         decisions: BTreeMap::new(),
-        notready: BTreeSet::new(),
+        notready: BTreeMap::new(),
+        blockers: BTreeMap::new(),
+        blocker_sources,
     };
 
     let components: BTreeMap<_, _> = input
@@ -42,16 +70,19 @@ pub fn checkpkgs(input: &PrpaInput<'_>) -> CheckResult {
         if let Some(members) = components.get(name) {
             check.cycle(members);
         } else if let Some(package) = input.packages.get(name) {
-            let (decision, _) = check.decide(name, package, Pass::Ordinary);
-            check.record(name, package, decision);
+            let (decision, _, blockers) = check.decide(name, package, Pass::Ordinary);
+            check.record(name, package, decision, blockers);
         }
     }
 
-    CheckResult {
-        state: repo_state::aggregate(check.decisions.values(), check.project.publish),
-        decisions: check.decisions,
-        notready: check.notready,
-    }
+    (
+        CheckResult {
+            state: repo_state::aggregate(check.decisions.values(), check.project.publish),
+            decisions: check.decisions,
+            notready: check.notready.into_keys().cloned().collect(),
+        },
+        check.blockers,
+    )
 }
 
 struct ProjectFlags {
@@ -79,11 +110,13 @@ impl ProjectFlags {
     }
 }
 
-struct Check<'input, 'data> {
+struct Check<'input, 'data, 'sources> {
     input: &'input PrpaInput<'data>,
     project: ProjectFlags,
     decisions: BTreeMap<MultibuildName, Decision>,
-    notready: BTreeSet<MultibuildName>,
+    notready: BTreeMap<&'input MultibuildName, &'input MultibuildName>,
+    blockers: Blockers,
+    blocker_sources: Option<BlockerSources<'sources>>,
 }
 
 enum Pass<'a> {
@@ -92,7 +125,7 @@ enum Pass<'a> {
     BuildAtDepth(Option<CycleLevels<'a>>),
 }
 
-impl Check<'_, '_> {
+impl<'input> Check<'input, '_, '_> {
     fn enabled(&self, package: &PackageInput<'_>, kind: FlagKind, default: FlagState) -> bool {
         flags::enabled(
             package.flags,
@@ -103,7 +136,13 @@ impl Check<'_, '_> {
         )
     }
 
-    fn record(&mut self, name: &MultibuildName, package: &PackageInput<'_>, decision: Decision) {
+    fn record(
+        &mut self,
+        name: &'input MultibuildName,
+        package: &PackageInput<'input>,
+        decision: Decision,
+        blockers: Vec<SchedulerReason>,
+    ) {
         let unfinished = match &decision {
             Decision::Build(_) => true,
             Decision::Status(status) => {
@@ -113,7 +152,10 @@ impl Check<'_, '_> {
         };
         if unfinished && self.enabled(package, FlagKind::UseForBuild, self.project.useforbuild) {
             self.notready
-                .insert(package.source_name.unwrap_or(name).clone());
+                .insert(package.source_name.unwrap_or(name), name);
+        }
+        if !blockers.is_empty() {
+            self.blockers.insert(name.clone(), blockers);
         }
         self.decisions.insert(name.clone(), decision);
     }
@@ -188,9 +230,9 @@ impl Check<'_, '_> {
         name: &MultibuildName,
         package: &PackageInput<'_>,
         pass: Pass<'_>,
-    ) -> (Decision, usize) {
+    ) -> (Decision, usize, Vec<SchedulerReason>) {
         if let Some(decision) = self.gate(name, package) {
-            return (decision, 0);
+            return (decision, 0, Vec::new());
         }
 
         let looking_for_depth = matches!(pass, Pass::FindDepth);
@@ -200,28 +242,47 @@ impl Check<'_, '_> {
         };
         let mode = self.input.rebuild;
         // Local rebuilds do not have to wait if existing metadata still matches the source.
-        let blocked = block::details(
+        let blockers = block::blocking(
             self.input.block,
             package.dependencies,
-            &self.notready,
+            |source| self.notready.contains_key(source),
             cycle_levels,
         );
-        if let Some(blocked) = blocked {
-            if mode != RebuildMode::Local {
-                return (status_with(PackageCode::Blocked, blocked), 0);
-            }
-            return (
+        if let Some(details) = block::details(blockers.clone().map(|(dep, _)| dep.binary)) {
+            if mode == RebuildMode::Local {
                 match package.meta {
-                    None => Decision::NeedsMeta,
-                    Some(meta) if meta.reusable_for_local() => done(package),
-                    Some(_) => status_with(PackageCode::Blocked, blocked),
-                },
-                0,
-            );
+                    None => return (Decision::NeedsMeta, 0, Vec::new()),
+                    Some(meta) if meta.reusable_for_local() => {
+                        return (done(package), 0, Vec::new());
+                    }
+                    Some(_) => {}
+                }
+            }
+            let observed = self.blocker_sources.map_or_else(Vec::new, |sources| {
+                let mut seen = BTreeSet::new();
+                blockers
+                    .flat_map(|(dep, local)| {
+                        let local =
+                            local.then(|| (sources.local_repository, self.notready[dep.source]));
+                        let remote = (self.input.block == BlockMode::All && dep.remote_notready)
+                            .then(|| sources.remote_producers.get(dep.binary))
+                            .flatten()
+                            .map(|(id, package)| (*id, package));
+                        [local, remote].into_iter().flatten()
+                    })
+                    .filter(|&edge| seen.insert(edge))
+                    .take(REASON_PREFIX_LIMIT)
+                    .map(|(repository_id, package)| SchedulerReason::BlockedBy {
+                        repository_id,
+                        package: package.clone(),
+                    })
+                    .collect()
+            });
+            return (status_with(PackageCode::Blocked, details), 0, observed);
         }
 
         let Some(meta) = package.meta else {
-            return (Decision::NeedsMeta, 0);
+            return (Decision::NeedsMeta, 0, Vec::new());
         };
         let rebuild = rebuild::decide(mode, meta, self.input.now, package.exhausted_at);
         let (depth, changes) = match (rebuild, meta) {
@@ -249,10 +310,10 @@ impl Check<'_, '_> {
                 }
             }
         };
-        (decision, depth)
+        (decision, depth, Vec::new())
     }
 
-    fn cycle(&mut self, members: &[MultibuildName]) {
+    fn cycle(&mut self, members: &'input [MultibuildName]) {
         let ordered = cycle_order(members, &self.input.packages);
         let mut first_pass = Vec::with_capacity(ordered.len());
         let mut source_levels = BTreeMap::new();
@@ -261,11 +322,11 @@ impl Check<'_, '_> {
         // in cycle order; deeper changes wait for their dependency depth.
         for name in ordered {
             let package = &self.input.packages[name];
-            let (decision, depth) = self.decide(name, package, Pass::FindDepth);
+            let (decision, depth, blockers) = self.decide(name, package, Pass::FindDepth);
             let source = package.source_name.unwrap_or(name);
             source_levels.insert(source, depth.max(1));
             first_pass.push((name, depth));
-            self.record(name, package, decision);
+            self.record(name, package, decision, blockers);
         }
 
         // Pass 2 visits settled packages by increasing change depth. A package
@@ -284,17 +345,20 @@ impl Check<'_, '_> {
                 members: &source_levels,
             });
             let package = &self.input.packages[name];
-            let (decision, _) = self.decide(name, package, Pass::BuildAtDepth(levels));
-            self.record(name, package, decision);
+            let (decision, _, blockers) = self.decide(name, package, Pass::BuildAtDepth(levels));
+            self.record(name, package, decision, blockers);
         }
 
         // Pass 3 exposes the entire cycle as not ready whenever one member
         // can still change its binaries, so consumers wait for the cycle.
         if source_levels
             .keys()
-            .any(|source| self.notready.contains(*source))
+            .any(|source| self.notready.contains_key(*source))
         {
-            self.notready.extend(source_levels.into_keys().cloned());
+            for (name, _) in first_pass {
+                let source = self.input.packages[name].source_name.unwrap_or(name);
+                self.notready.entry(source).or_insert(name);
+            }
         }
     }
 }
@@ -451,7 +515,13 @@ mod tests {
             excludebuild: &BTreeSet::new(),
             onlybuild: None,
         };
-        let result = checkpkgs(&input);
+        let (result, blockers) = checkpkgs_with_blockers(
+            &input,
+            BlockerSources {
+                local_repository: 42,
+                remote_producers: &HashMap::new(),
+            },
+        );
         assert!(matches!(&result.decisions[&a],
             Decision::Build(job) if job.reason == RebuildReason::MetaChange));
         assert_eq!(
@@ -461,6 +531,13 @@ mod tests {
         assert_eq!(
             result.decisions[&c],
             status_with(PackageCode::Blocked, "libb")
+        );
+        assert_eq!(
+            blockers[&c],
+            [SchedulerReason::BlockedBy {
+                repository_id: 42,
+                package: b.clone(),
+            }],
         );
         assert_eq!(result.state, RepoStateCode::Building);
 

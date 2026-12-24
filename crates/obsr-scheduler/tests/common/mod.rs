@@ -846,6 +846,21 @@ impl Fixture {
         );
     }
 
+    pub fn race_snapshot(&self, project: &str, snapshot: PrpaStateUpdate) {
+        let epoch = self.epoch.clone();
+        self.after_solv_read(
+            project,
+            Box::new(move |tx, target| {
+                Box::pin(async move {
+                    PgPrpaState
+                        .store_if_changed(tx, &epoch, target, &snapshot)
+                        .await?;
+                    Ok(())
+                })
+            }),
+        );
+    }
+
     pub fn race_import(&self, project: &str, lease: JobLease, binary: BinaryInfo) {
         let shard = self.repo_shard;
         self.after_solv_read(

@@ -1,7 +1,6 @@
 //! Blocking policy for unavailable build dependencies.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
+use std::collections::BTreeMap;
 
 use obsr_model::types::{BlockMode, MultibuildName};
 
@@ -11,38 +10,43 @@ use super::Dependency;
 const MAX_BLOCKING_BINARIES: usize = 10;
 
 /// During the second cycle pass, a member can ignore peers at its own or greater change depth.
+#[derive(Clone, Copy)]
 pub(super) struct CycleLevels<'a> {
     pub depth: usize,
     pub members: &'a BTreeMap<&'a MultibuildName, usize>,
 }
 
-pub(super) fn details(
+pub(super) fn blocking<'a>(
     mode: BlockMode,
-    dependencies: &[Dependency<'_>],
-    notready: &BTreeSet<MultibuildName>,
-    cycle: Option<CycleLevels<'_>>,
-) -> Option<String> {
-    let check_remote = match mode {
-        BlockMode::Never => return None,
-        BlockMode::Local => false,
-        BlockMode::All => true,
+    dependencies: &'a [Dependency<'a>],
+    local_notready: impl Fn(&MultibuildName) -> bool + Clone + 'a,
+    cycle: Option<CycleLevels<'a>>,
+) -> impl Iterator<Item = (&'a Dependency<'a>, bool)> + Clone + 'a {
+    let (check_local, check_remote) = match mode {
+        BlockMode::Never => (false, false),
+        BlockMode::Local => (true, false),
+        BlockMode::All => (true, true),
     };
-
-    let mut blocked = dependencies.iter().filter(|dependency| {
-        // Wait for the local source even while the pool still supplies its
-        // binaries from a repository on the search path.
-        (notready.contains(dependency.source) || (check_remote && dependency.remote_notready))
-            && !cycle.as_ref().is_some_and(|cycle| {
+    dependencies.iter().filter_map(move |dependency| {
+        // Wait for the local source even while the pool still supplies
+        // its binaries from a repository on the search path.
+        let local = check_local && local_notready(dependency.source);
+        ((local || (check_remote && dependency.remote_notready))
+            && !cycle.is_some_and(|cycle| {
                 cycle
                     .members
                     .get(dependency.source)
                     .is_some_and(|level| *level >= cycle.depth)
-            })
-    });
+            }))
+        .then_some((dependency, local))
+    })
+}
 
-    let mut details = blocked.next()?.binary.to_owned();
-    for dependency in blocked.by_ref().take(MAX_BLOCKING_BINARIES - 1) {
-        let _ = write!(details, ", {}", dependency.binary);
+pub(super) fn details(mut blocked: impl Iterator<Item = impl AsRef<str>>) -> Option<String> {
+    let mut details = blocked.next()?.as_ref().to_owned();
+    for binary in blocked.by_ref().take(MAX_BLOCKING_BINARIES - 1) {
+        details.push_str(", ");
+        details.push_str(binary.as_ref());
     }
     if blocked.next().is_some() {
         details.push_str(", ...");
@@ -69,21 +73,17 @@ mod tests {
             local: false,
             remote_notready: true,
         });
-        let notready = BTreeSet::new();
+        let render = |mode, deps: &[Dependency<'_>]| {
+            details(blocking(mode, deps, |_| false, None).map(|(dep, _)| dep.binary))
+        };
+        assert_eq!(render(BlockMode::Local, &dependencies), None);
+        assert_eq!(render(BlockMode::Never, &dependencies), None);
         assert_eq!(
-            details(BlockMode::Local, &dependencies, &notready, None),
-            None
-        );
-        assert_eq!(
-            details(BlockMode::Never, &dependencies, &notready, None),
-            None
-        );
-        assert_eq!(
-            details(BlockMode::All, &dependencies[..10], &notready, None).as_deref(),
+            render(BlockMode::All, &dependencies[..10]).as_deref(),
             Some("one, two, three, four, five, six, seven, eight, nine, ten"),
         );
         assert_eq!(
-            details(BlockMode::All, &dependencies, &notready, None).as_deref(),
+            render(BlockMode::All, &dependencies).as_deref(),
             Some("one, two, three, four, five, six, seven, eight, nine, ten, ..."),
         );
     }

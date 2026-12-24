@@ -1,7 +1,7 @@
 //! Build scheduling entry point (RFC-0001 §7; OBSR-19).
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
@@ -22,7 +22,8 @@ use tokio::time::{self, Instant, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
 use super::heartbeat::{self, DaemonIdentity, StateSource};
-use super::{Component, serve_management};
+use super::status_headers::StatusHeaders;
+use super::{Component, serve_management_with_status};
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(5);
 const POSTGRES_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
@@ -102,6 +103,11 @@ pub async fn run(args: Args) -> Result<()> {
     };
     let redis = heartbeat::configure(Some(&config.redis), identity.kind);
     let (publish_status, status) = oneshot::channel();
+    let queue_status = Arc::new(OnceLock::new());
+    let status_headers = StatusHeaders::Scheduler {
+        arch: arch.clone(),
+        status: queue_status.clone(),
+    };
     let scheduler = async {
         let prepare = initialize(
             config.database,
@@ -115,7 +121,9 @@ pub async fn run(args: Args) -> Result<()> {
             () = shutdown.cancelled() => return Ok(()),
             result = prepare => result?,
         };
-        let _ = publish_status.send(scheduler.status());
+        let status = scheduler.status();
+        let _ = queue_status.set(status.clone());
+        let _ = publish_status.send(status);
         serve(
             scheduler,
             &db,
@@ -137,7 +145,14 @@ pub async fn run(args: Args) -> Result<()> {
                 let listener = TcpListener::bind(listen)
                     .await
                     .context("bind scheduler admin listener")?;
-                serve_management(listener, component, metrics, &shutdown).await
+                serve_management_with_status(
+                    listener,
+                    component,
+                    metrics,
+                    &shutdown,
+                    Some(status_headers),
+                )
+                .await
             }
             .await;
             shutdown.cancel();

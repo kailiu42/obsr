@@ -1,11 +1,14 @@
 //! Orchestrate one dependency-ordered target check. The write transaction
 //! starts only after source, repository, and metadata reads are complete.
+
+mod projection;
+
 use crate::{
     aggregate,
     conflict::{CheckConflict, ConflictCause},
     core::{
         CheckResult, Decision, Dependency, PackageInput, PrpaInput, Recipe,
-        check::checkpkgs,
+        check::{BlockerSources, Blockers, checkpkgs_with_blockers},
         critical_path, flags,
         repo_state::{Publication, PublicationChanges, publication},
     },
@@ -32,7 +35,8 @@ use obsr_db::{
         meta::{BuildMetaRepository, PgBuildMeta},
         profiles,
         prpa_state::{
-            PackStatusSnapshot, PackageStatus, PgPrpaState, PrpaStateRepository, PrpaStateUpdate,
+            PackStatusSnapshot, PackageStatus, PgPrpaState, PrpaState, PrpaStateRepository,
+            PrpaStateUpdate,
         },
         scheduling::{SchedulingTarget, list_target_jobs},
     },
@@ -358,7 +362,7 @@ struct Evaluation<'a, 'imports> {
     expanded: &'a Expanded,
     previous: &'a Value,
     metadata: &'a MetaSnapshot,
-    current_jobs: BTreeSet<&'a MultibuildName>,
+    current_jobs: &'a BTreeMap<&'a MultibuildName, JobAttempt>,
     deps: BTreeMap<MultibuildName, Vec<Dependency<'a>>>,
     imports: &'imports BTreeMap<MultibuildName, PackageStatus>,
 }
@@ -367,7 +371,7 @@ impl Evaluation<'_, '_> {
         &self,
         checker: &Checker,
         now: time::OffsetDateTime,
-    ) -> Result<(CheckResult, Comparisons)> {
+    ) -> Result<(CheckResult, Comparisons, Blockers)> {
         let target = self.target;
         let prepared = self.prepared;
         let expanded = self.expanded;
@@ -417,7 +421,7 @@ impl Evaluation<'_, '_> {
                         flags: &package.flags,
                         source_error: package.source_error(),
                         recipe,
-                        current_job: self.current_jobs.contains(name),
+                        current_job: self.current_jobs.contains_key(name),
                         expansion_error: expanded
                             .packages
                             .get(name)
@@ -433,21 +437,27 @@ impl Evaluation<'_, '_> {
                     },
                 );
             }
-            let result = checkpkgs(&PrpaInput {
-                arch: &target.target.arch,
-                repository: &target.repository,
-                project_kind: target.project_kind,
-                flags: &prepared.project_flags,
-                block: target.block.unwrap_or(BlockMode::All),
-                rebuild: target.rebuild.unwrap_or(RebuildMode::Transitive),
-                linked_build: target.linked_build.unwrap_or(LinkedBuildMode::Off),
-                now: now.unix_timestamp(),
-                packages,
-                order: &expanded.order,
-                cycles: &expanded.sccs,
-                excludebuild: &excluded,
-                onlybuild: (!only.is_empty()).then_some(&only),
-            });
+            let (result, blockers) = checkpkgs_with_blockers(
+                &PrpaInput {
+                    arch: &target.target.arch,
+                    repository: &target.repository,
+                    project_kind: target.project_kind,
+                    flags: &prepared.project_flags,
+                    block: target.block.unwrap_or(BlockMode::All),
+                    rebuild: target.rebuild.unwrap_or(RebuildMode::Transitive),
+                    linked_build: target.linked_build.unwrap_or(LinkedBuildMode::Off),
+                    now: now.unix_timestamp(),
+                    packages,
+                    order: &expanded.order,
+                    cycles: &expanded.sccs,
+                    excludebuild: &excluded,
+                    onlybuild: (!only.is_empty()).then_some(&only),
+                },
+                BlockerSources {
+                    local_repository: target.target.repository_id,
+                    remote_producers: &expanded.remote_producers,
+                },
+            );
             let mut requests = BTreeMap::new();
             for (name, decision) in &result.decisions {
                 if !matches!(decision, Decision::NeedsMeta) {
@@ -476,7 +486,7 @@ impl Evaluation<'_, '_> {
                 );
             }
             if requests.is_empty() {
-                return Ok((result, compared));
+                return Ok((result, compared, blockers));
             }
             let batch = checker
                 .metadata
@@ -641,27 +651,35 @@ impl Checker {
         &self,
         epoch: &SchedulerEpoch,
         target: &SchedulingTarget,
-        previous: Option<&PrpaStateUpdate>,
+        previous: Option<&PrpaState>,
         code: RepoStateCode,
         details: String,
     ) -> Result<Checked> {
         let preserve_links = code == RepoStateCode::Blocked;
+        let mut lastcheck = previous.and_then(|s| s.content.lastcheck.clone());
+        projection::clear(&mut lastcheck);
         let state = PrpaStateUpdate {
             state: code,
             details: Some(details),
             dirty: false,
-            packstatus: previous.map(|s| s.packstatus.clone()).unwrap_or_else(|| {
-                PackStatusSnapshot {
+            packstatus: previous
+                .map(|s| s.content.packstatus.clone())
+                .unwrap_or_else(|| PackStatusSnapshot {
                     format: 1,
                     packages: BTreeMap::new(),
-                }
-            }),
-            lastcheck: previous.and_then(|s| s.lastcheck.clone()),
+                }),
+            lastcheck,
         };
         let mut tx = self.pool.begin().await?;
-        PgPrpaState
-            .store_if_changed(&mut tx, epoch, &target.target, &state)
-            .await?;
+        projection::store(
+            &mut tx,
+            epoch,
+            &target.target,
+            previous.map(|old| old.generation),
+            &state,
+            &BTreeMap::new(),
+        )
+        .await?;
         tx.commit().await?;
         Ok(Checked {
             stale: BTreeSet::new(),
@@ -683,7 +701,11 @@ impl Checker {
         if target.target.arch != epoch.arch {
             return Err(BuildError::Fenced.into());
         }
-        let old = states.get(&id);
+        let persisted = {
+            let mut conn = self.pool.acquire().await?;
+            PgPrpaState.load(&mut conn, &target.target).await?
+        };
+        let old = persisted.as_ref().map(|row| &row.content);
         let previous = old
             .and_then(|s| s.lastcheck.as_ref())
             .unwrap_or(&Value::Null);
@@ -695,7 +717,7 @@ impl Checker {
                     .store_without_package_check(
                         epoch,
                         target,
-                        old,
+                        persisted.as_ref(),
                         RepoStateCode::Broken,
                         e.to_string(),
                     )
@@ -719,7 +741,7 @@ impl Checker {
                     .store_without_package_check(
                         epoch,
                         target,
-                        old,
+                        persisted.as_ref(),
                         RepoStateCode::Blocked,
                         "source update running".into(),
                     )
@@ -730,7 +752,7 @@ impl Checker {
                     .store_without_package_check(
                         epoch,
                         target,
-                        old,
+                        persisted.as_ref(),
                         RepoStateCode::Broken,
                         e.to_string(),
                     )
@@ -765,7 +787,7 @@ impl Checker {
                     .store_without_package_check(
                         epoch,
                         target,
-                        old,
+                        persisted.as_ref(),
                         RepoStateCode::Broken,
                         e.to_string(),
                     )
@@ -789,7 +811,7 @@ impl Checker {
                     .is_ok()
             })
             .await?;
-        let mut current_jobs = BTreeSet::new();
+        let mut current_jobs = BTreeMap::new();
         let mut other_formats = BTreeSet::new();
         for job in &jobs {
             if self.metadata.job_format(&mut conn, job.job.id).await? != Some(expanded.format) {
@@ -800,7 +822,7 @@ impl Checker {
                     .get(&job.package_name)
                     .is_some_and(|p| p.srcmd5.as_ref() == Some(&job.srcmd5))
             {
-                current_jobs.insert(&job.package_name);
+                current_jobs.insert(&job.package_name, job.job);
             }
         }
         let metadata = self.metadata.snapshot(&mut conn, target, previous).await?;
@@ -816,11 +838,11 @@ impl Checker {
             expanded: &expanded,
             previous,
             metadata: &metadata,
-            current_jobs,
+            current_jobs: &current_jobs,
             deps: dependencies(&expanded, &path, states),
             imports: &imports.statuses,
         };
-        let (mut result, mut compared) = evaluation.decide(self, now).await?;
+        let (mut result, mut compared, mut blockers) = evaluation.decide(self, now).await?;
         let mut released = BTreeMap::new();
         let mut release_rebuild: BTreeMap<MultibuildName, Option<i64>> = previous
             .get("release_rebuild")
@@ -870,9 +892,7 @@ impl Checker {
                 },
             );
         }
-        let Evaluation {
-            deps, current_jobs, ..
-        } = evaluation;
+        let Evaluation { deps, .. } = evaluation;
         let deps = if release_statuses.is_empty() {
             deps
         } else {
@@ -883,11 +903,11 @@ impl Checker {
                 expanded: &expanded,
                 previous,
                 metadata: &metadata,
-                current_jobs,
+                current_jobs: &current_jobs,
                 deps,
                 imports: &imports.statuses,
             };
-            (result, compared) = evaluation.decide(self, now).await?;
+            (result, compared, blockers) = evaluation.decide(self, now).await?;
             evaluation.deps
         };
         let tails = if jobs.iter().any(|job| job.state == BuildJobState::Scheduled)
@@ -1021,6 +1041,7 @@ impl Checker {
         };
         let mut reserved = BTreeMap::new();
         let mut job_tails = Vec::new();
+        let mut observed_jobs = BTreeMap::new();
         for job in &current {
             let name = &job.package_name;
             let cancel = prepared
@@ -1048,6 +1069,16 @@ impl Checker {
                     Some(Decision::NeedsMeta) => bail!("unresolved decision"),
                 };
             if !cancel {
+                if current_jobs
+                    .get(name)
+                    .is_some_and(|prior| prior.id == job.job.id)
+                    && matches!(
+                        result.decisions.get(name),
+                        Some(Decision::Status(status)) if status.code == PackageCode::Scheduled
+                    )
+                {
+                    observed_jobs.insert(name, job.job);
+                }
                 if job.state == BuildJobState::Scheduled
                     && let Some(&tail) = tails.get(name)
                 {
@@ -1087,15 +1118,42 @@ impl Checker {
         for (name, decision) in result.decisions {
             let status = match decision {
                 Decision::Status(status) => {
-                    if status.code == PackageCode::Scheduled
-                        && let Some(digest) = previous["jobs"][name.as_str()].as_str()
-                    {
-                        digests.insert(name.clone(), digest);
-                    }
-                    if status.code == PackageCode::Failed
-                        && let Some(record) = exhaustion(previous, &name, expanded.format.binary())
-                    {
-                        exhausted.insert(name.clone(), record);
+                    let (prepared_name, package) = prepared
+                        .packages
+                        .get_key_value(&name)
+                        .expect("checked package was prepared");
+                    match status.code {
+                        PackageCode::Scheduled => {
+                            if let Some(digest) = previous["jobs"][name.as_str()].as_str() {
+                                digests.insert(name.clone(), digest);
+                            }
+                            if let Some(&job) = current_jobs.get(&name) {
+                                observed_jobs.entry(prepared_name).or_insert(job);
+                            }
+                        }
+                        PackageCode::Succeeded | PackageCode::Failed => {
+                            let record = (status.code == PackageCode::Failed)
+                                .then(|| exhaustion(previous, &name, expanded.format.binary()))
+                                .flatten();
+                            let job = if let Some(record) = record {
+                                exhausted.insert(name.clone(), record);
+                                projection::exhausted_attempt(record)
+                            } else if imports.statuses.contains_key(&name) {
+                                None
+                            } else {
+                                package
+                                    .verifymd5
+                                    .as_ref()
+                                    .or(package.srcmd5.as_ref())
+                                    .and_then(|source| {
+                                        metadata.imported_job(&name, expanded.format, source)
+                                    })
+                            };
+                            if let Some(job) = job {
+                                observed_jobs.insert(prepared_name, job);
+                            }
+                        }
+                        _ => {}
                     }
                     status
                 }
@@ -1112,13 +1170,16 @@ impl Checker {
                             .context("job meta missing")?;
                         let reason = request.reason.as_str();
                         let id = writer.enqueue(&mut tx, &name, info, meta, reason).await?;
-                        job_tails.push((
-                            JobAttempt {
-                                id,
-                                attempt: Attempt::new(0),
-                            },
-                            Some(tails[&name]),
-                        ));
+                        let job = JobAttempt {
+                            id,
+                            attempt: Attempt::new(0),
+                        };
+                        let (prepared_name, _) = prepared
+                            .packages
+                            .get_key_value(&name)
+                            .expect("enqueued package was prepared");
+                        observed_jobs.insert(prepared_name, job);
+                        job_tails.push((job, Some(tails[&name])));
                         reasons.push(reason);
                         digests.insert(name.clone(), meta.md5.as_str());
                         if !request.packagechange.is_empty() {
@@ -1259,7 +1320,7 @@ impl Checker {
                 lastcheck["publication_pending"] = Value::Bool(true);
             }
         }
-        let state = PrpaStateUpdate {
+        let mut state = PrpaStateUpdate {
             state: result.state,
             details: None,
             dirty: !stale.is_empty(),
@@ -1269,9 +1330,32 @@ impl Checker {
             },
             lastcheck: Some(lastcheck),
         };
-        PgPrpaState
-            .store_if_changed(&mut tx, epoch, &target.target, &state)
-            .await?;
+        let versions = projection::versions(&path, states, &prepared, &expanded, &state)?;
+        if !state.dirty {
+            projection::set_checkpoint(
+                state
+                    .lastcheck
+                    .as_mut()
+                    .expect("package check has a checkpoint"),
+                &versions,
+            )?;
+        }
+        let evidence = projection::evidence(
+            &state,
+            &versions,
+            &blockers,
+            &expanded.missing_providers,
+            &observed_jobs,
+        );
+        projection::store(
+            &mut tx,
+            epoch,
+            &target.target,
+            persisted.as_ref().map(|old| old.generation),
+            &state,
+            &evidence,
+        )
+        .await?;
         if aggregate_ready {
             // An import event may reach a downstream scheduler before this
             // scheduler validates the installed aggregate and stores readiness.

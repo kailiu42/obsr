@@ -168,6 +168,7 @@ fn daemon_status(status: SchedulerStatus) -> (DaemonState, Option<SchedulerStats
         next,
         notready,
         buildavg,
+        ..
     }) = status
     else {
         return (DaemonState::Running, None);
@@ -312,6 +313,7 @@ mod tests {
                     low: 0,
                     next: 0,
                     notready: 0,
+                    oldest_queued_at: None,
                     buildavg: 1200.0,
                 };
                 state.send_replace(SchedulerStatus::Leader(leader));

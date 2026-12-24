@@ -2,6 +2,7 @@
 
 use std::{
     borrow::Cow,
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet, HashMap},
     str,
 };
@@ -17,6 +18,7 @@ use obsr_buildrecipe::{
     recipe::RecipeType,
 };
 use obsr_db::build::binaries::BinaryKind;
+use obsr_db::build::diagnostics::SchedulerReason;
 use obsr_db::build::scheduling::SchedulingTarget;
 use obsr_model::{
     types::{FileName, FlagKind, FlagState, LinkedBuildMode, MultibuildName, Producer, Prpa},
@@ -25,7 +27,7 @@ use obsr_model::{
 use obsr_solv::{
     BinaryInfo, Pool, PreparedHashes, RepoOrder,
     depsort::{SccMode, depsort2},
-    expander::{ExpandRequest as SolvRequest, Expander, ExpanderConfig},
+    expander::{ExpandProblem, ExpandRequest as SolvRequest, Expander, ExpanderConfig},
 };
 
 use crate::{
@@ -33,7 +35,7 @@ use crate::{
         BinaryInputs, BuildInfoView, IndexedBinaries, InstallLists, JobInfo, LOCAL_DEPS_REPO, fixup,
     },
     conflict::{CheckConflict, ConflictCause},
-    core::{LinkOrigin, flags},
+    core::{LinkOrigin, check::REASON_PREFIX_LIMIT, flags},
     solv::pool_for,
     sources::{Prepared, PreparedPackage, PreparedRecipe, recipe_format},
 };
@@ -53,6 +55,8 @@ pub struct Expanded {
     pub source_names: BTreeMap<MultibuildName, MultibuildName>,
     /// Readiness keys for remote binaries whose worker pin names a different producer.
     pub(crate) remote_sources: HashMap<String, MultibuildName>,
+    pub(crate) remote_producers: HashMap<String, (i64, MultibuildName)>,
+    pub(crate) missing_providers: BTreeMap<MultibuildName, Vec<SchedulerReason>>,
     /// Known local dependency source names for recipes whose expansion failed.
     pub(crate) unresolved: BTreeMap<MultibuildName, Vec<MultibuildName>>,
     /// Build inputs or rebuild-dependency expansion errors, keyed by OBS package name.
@@ -114,6 +118,10 @@ impl Expanded {
                 {
                     return Err(CheckConflict::new(ConflictCause::Producers).into());
                 }
+                if !local && let Producer::Package(package) = &stored.package {
+                    self.remote_producers
+                        .insert(binary.clone(), (repo.target.repository_id, package.clone()));
+                }
                 origins.insert(
                     binary.as_str(),
                     BinaryOrigin {
@@ -169,6 +177,7 @@ struct BinaryOrigin {
 struct SolvExpander<'a> {
     pool: &'a mut Pool,
     engine: &'a Expander,
+    missing: Option<&'a RefCell<Vec<SchedulerReason>>>,
 }
 
 impl DepExpander for SolvExpander<'_> {
@@ -184,11 +193,27 @@ impl DepExpander for SolvExpander<'_> {
         let result = self
             .engine
             .expand(self.pool, &SolvRequest::from_args(args))
-            .map_err(|problems| ExpandError {
-                diagnostics: problems
-                    .into_iter()
-                    .map(|problem| problem.to_string().into())
-                    .collect(),
+            .map_err(|problems| {
+                if let Some(missing) = self.missing {
+                    let mut missing = missing.borrow_mut();
+                    let available = REASON_PREFIX_LIMIT - missing.len();
+                    missing.extend(
+                        problems
+                            .iter()
+                            .filter_map(|problem| match problem {
+                                ExpandProblem::NoProvider { dependency, .. } => Some(dependency),
+                                _ => None,
+                            })
+                            .take(available)
+                            .map(|dependency| missing_provider(dependency)),
+                    );
+                }
+                ExpandError {
+                    diagnostics: problems
+                        .into_iter()
+                        .map(|problem| problem.to_string().into())
+                        .collect(),
+                }
             })?;
         Ok(ExpandResult {
             packages: result.packages.into_iter().map(BString::from).collect(),
@@ -269,7 +294,18 @@ struct Pending {
 
 struct CheckedInstalls {
     lists: InstallLists,
-    missing: Option<String>,
+    missing: Option<InstallFailure>,
+}
+
+struct InstallFailure {
+    details: String,
+    reasons: Vec<SchedulerReason>,
+}
+
+#[derive(Default)]
+struct ExpansionState<'a> {
+    installs: Option<CheckedInstalls>,
+    observed: Option<&'a RefCell<Vec<SchedulerReason>>>,
 }
 
 fn load_repositories(input: &Prepared, pool: &mut Pool) -> Result<()> {
@@ -286,7 +322,7 @@ fn expand_package(
     env: &mut BuildEnv<'_, SolvExpander<'_>>,
     config: &BuildConfig,
     hashes: &PreparedHashes,
-    installs: &mut Option<CheckedInstalls>,
+    state: &mut ExpansionState<'_>,
     recipe: &PreparedRecipe,
     previous_subpacks: &[String],
     add: &[String],
@@ -300,10 +336,16 @@ fn expand_package(
         .get_deps(&subpacks, &request)
         .map_err(|error| details(&error))?
         .packages;
-    let installs = installs.get_or_insert_with(|| {
+    let installs = state.installs.get_or_insert_with(|| {
         let (system, error) = match env.get_sysbuild(None, &[]) {
             Ok(system) => (system.unwrap_or_default(), None),
-            Err(error) => (Vec::new(), Some(details(&error))),
+            Err(error) => (
+                Vec::new(),
+                Some(InstallFailure {
+                    details: details(&error),
+                    reasons: state.observed.map_or_else(Vec::new, RefCell::take),
+                }),
+            ),
         };
         let lists = InstallLists {
             preinstall: env.get_preinstalls().into_owned(),
@@ -315,7 +357,10 @@ fn expand_package(
         CheckedInstalls { lists, missing }
     });
     let build = if let Some(missing) = &installs.missing {
-        Err(missing.clone())
+        if let Some(observed) = state.observed {
+            observed.borrow_mut().extend_from_slice(&missing.reasons);
+        }
+        Err(missing.details.clone())
     } else {
         request.flags.ignore_config_ignores |= !installs.lists.system.is_empty();
         request
@@ -371,7 +416,12 @@ pub fn expand(input: &Prepared) -> Result<Expanded> {
     );
     let mut pending = BTreeMap::new();
     let mut producers = HashMap::new();
-    let mut installs = None;
+    let observed = RefCell::default();
+    let mut state = ExpansionState {
+        observed: Some(&observed),
+        ..ExpansionState::default()
+    };
+    let mut missing_providers = BTreeMap::new();
     {
         let config =
             config_for_solv(&input.config).map_err(|error| anyhow!("project config: {error}"))?;
@@ -379,6 +429,7 @@ pub fn expand(input: &Prepared) -> Result<Expanded> {
         let adapter = SolvExpander {
             pool: &mut pool,
             engine: &engine,
+            missing: Some(&observed),
         };
         let mut env = BuildEnv::new(&input.config, adapter);
         for (name, package) in &input.packages {
@@ -421,12 +472,16 @@ pub fn expand(input: &Prepared) -> Result<Expanded> {
                     &mut env,
                     &input.config,
                     &hashes,
-                    &mut installs,
+                    &mut state,
                     recipe,
                     subpackages(source_name(name, recipe), &hashes),
                     &[],
                 ),
             );
+            let reasons = observed.take();
+            if !reasons.is_empty() {
+                missing_providers.insert(name.clone(), reasons);
+            }
         }
     }
 
@@ -451,7 +506,8 @@ pub fn expand(input: &Prepared) -> Result<Expanded> {
                 .as_ref()
                 .expect("expanded packages have recipes");
             let result = result.and_then(|pending| {
-                let installs = &installs
+                let installs = &state
+                    .installs
                     .as_ref()
                     .expect("dependencies resolved after install checks")
                     .lists;
@@ -494,6 +550,8 @@ pub fn expand(input: &Prepared) -> Result<Expanded> {
         sccs: order.sccs,
         source_names: order.source_names,
         remote_sources: HashMap::new(),
+        remote_producers: HashMap::new(),
+        missing_providers,
         unresolved: order.unresolved,
         packages,
         build_errors,
@@ -637,7 +695,7 @@ fn solve_buildinfo(
         config.expand_debug = 4; // Capture without printing user-controlled trace text.
     }
     let engine = Expander::new(&mut pool, &config);
-    let mut installs = None;
+    let mut state = ExpansionState::default();
     // Newc selects the actual recipe independently of the repository Binarytype.
     let recipe_type = recipe_format(recipe.kind)
         .expect("only supported formats prepare a recipe")
@@ -654,13 +712,14 @@ fn solve_buildinfo(
         let adapter = SolvExpander {
             pool: &mut pool,
             engine: &engine,
+            missing: None,
         };
         let mut env = BuildEnv::new(&build_config, adapter);
         expand_package(
             &mut env,
             &build_config,
             &hashes,
-            &mut installs,
+            &mut state,
             recipe,
             previous_subpacks,
             options.add,
@@ -675,7 +734,8 @@ fn solve_buildinfo(
     }
     let pending = pending.map_err(BuildInfoIssue::Unresolvable)?;
     let build = pending.build.map_err(BuildInfoIssue::Unresolvable)?;
-    let installs = &installs
+    let installs = &state
+        .installs
         .as_ref()
         .expect("dependencies resolved after install checks")
         .lists;
@@ -820,7 +880,41 @@ fn details(error: &ExpandError) -> String {
         .join(", ")
 }
 
-fn missing_installs(hashes: &PreparedHashes, installs: &InstallLists) -> Option<String> {
+fn missing_provider(dependency: &str) -> SchedulerReason {
+    // The solver supplies the canonical requirement, not a rendered problem.
+    // Rich expressions remain intact: projecting one alternative as mandatory
+    // would misrepresent the solver's result.
+    let (capability, constraint) = dependency
+        .split_once(' ')
+        .filter(|(name, constraint)| {
+            let mut tokens = constraint.split_ascii_whitespace();
+            let op = tokens.next();
+            let _version = tokens.next();
+            !name.starts_with('(')
+                && matches!(
+                    op,
+                    Some("<" | "<=" | "=" | "==" | ">=" | ">" | "!=" | "<>" | "<=>")
+                )
+                && tokens.next().is_none()
+        })
+        .map_or((dependency, None), |(name, tail)| (name, Some(tail)));
+    let multiarch = capability
+        .strip_suffix(":any")
+        .filter(|name| !name.is_empty() && !name.bytes().any(|byte| byte.is_ascii_whitespace()));
+    let (capability, constraint) = if let Some(name) = multiarch {
+        let value =
+            constraint.map_or_else(|| ":any".to_owned(), |version| format!(":any {version}"));
+        (name, Some(value))
+    } else {
+        (capability, constraint.map(str::to_owned))
+    };
+    SchedulerReason::MissingProvider {
+        capability: capability.to_owned(),
+        constraint,
+    }
+}
+
+fn missing_installs(hashes: &PreparedHashes, installs: &InstallLists) -> Option<InstallFailure> {
     let missing: BTreeSet<_> = installs
         .preinstall
         .iter()
@@ -828,11 +922,16 @@ fn missing_installs(hashes: &PreparedHashes, installs: &InstallLists) -> Option<
         .filter(|name| solv_text(name).map_or(true, |name| !hashes.dep2pkg.contains_key(name)))
         .collect();
     (!missing.is_empty()).then(|| {
-        let names = missing
-            .into_iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>();
-        format!("missing pre/vminstalls: {}", names.join(", "))
+        let names: Vec<_> = missing.iter().map(ToString::to_string).collect();
+        InstallFailure {
+            details: format!("missing pre/vminstalls: {}", names.join(", ")),
+            reasons: missing
+                .into_iter()
+                .filter_map(|name| solv_text(name).ok())
+                .take(REASON_PREFIX_LIMIT)
+                .map(missing_provider)
+                .collect(),
+        }
     })
 }
 
@@ -1008,6 +1107,7 @@ mod tests {
         let adapter = SolvExpander {
             pool: &mut pool,
             engine: &engine,
+            missing: None,
         };
         let mut env = BuildEnv::new(&config, adapter);
         let deps = env
@@ -1026,17 +1126,35 @@ mod tests {
             .expect("empty provider index");
         let config = read_config(b"x86_64", b"Type: spec");
         let engine = Expander::new(&mut pool, &config_for_solv(&config).expect("valid config"));
+        let observed = RefCell::default();
         let adapter = SolvExpander {
             pool: &mut pool,
             engine: &engine,
+            missing: Some(&observed),
         };
         let mut env = BuildEnv::new(&config, adapter);
         let error = env
-            .get_deps(&[], &ExpandRequest::from_args(["missing-a", "missing-b"]))
+            .get_deps(
+                &[],
+                &ExpandRequest::from_args(["missing-a >= 2", "missing-b"]),
+            )
             .expect_err("requirements have no providers");
         assert_eq!(
             details(&error),
-            "nothing provides missing-a, nothing provides missing-b"
+            "nothing provides missing-a >= 2, nothing provides missing-b"
+        );
+        assert_eq!(
+            observed.take(),
+            [
+                SchedulerReason::MissingProvider {
+                    capability: "missing-a".to_owned(),
+                    constraint: Some(">= 2".to_owned()),
+                },
+                SchedulerReason::MissingProvider {
+                    capability: "missing-b".to_owned(),
+                    constraint: None,
+                },
+            ]
         );
     }
 
@@ -1070,6 +1188,7 @@ mod tests {
         let adapter = SolvExpander {
             pool: &mut pool,
             engine: &engine,
+            missing: None,
         };
         let mut env = BuildEnv::new(&config, adapter);
         let mut info = RecipeInfo::default();
@@ -1084,7 +1203,7 @@ mod tests {
             &mut env,
             &config,
             &hashes,
-            &mut None,
+            &mut ExpansionState::default(),
             &recipe,
             &[],
             &["addon".to_owned()],
@@ -1127,6 +1246,7 @@ mod tests {
         let adapter = SolvExpander {
             pool: &mut pool,
             engine: &engine,
+            missing: None,
         };
         let mut env = BuildEnv::new(&config, adapter);
 
@@ -1197,14 +1317,14 @@ mod tests {
             let adapter = SolvExpander {
                 pool: &mut pool,
                 engine: &engine,
+                missing: None,
             };
             let mut env = BuildEnv::new(&config, adapter);
-            let mut installs = None;
-            let pending =
-                expand_package(&mut env, &config, &hashes, &mut installs, &recipe, &[], &[])
-                    .map_err(anyhow::Error::msg)?;
+            let mut state = ExpansionState::default();
+            let pending = expand_package(&mut env, &config, &hashes, &mut state, &recipe, &[], &[])
+                .map_err(anyhow::Error::msg)?;
             let build = pending.build.map_err(anyhow::Error::msg)?;
-            let lists = installs.expect("install lists").lists;
+            let lists = state.installs.expect("install lists").lists;
             let deps = BinaryInputs::new(&pool, &hashes, &target, HashMap::new(), [])
                 .dependencies(&lists, &pending.tracked, &build)
                 .map_err(anyhow::Error::msg)?;

@@ -8,7 +8,9 @@ use common::{ARCH, Fixture, HDR, binary};
 use obsr_buildrecipe::prjconf::RepositoryFormat;
 use obsr_db::build::{
     binaries::{BinaryRepository, PgBinaries},
+    diagnostics::{DecisionInput, SchedulerReason, read_decision},
     meta::{BuildMetaRepository, PgBuildMeta},
+    prpa_state::{PgPrpaState, PrpaStateRepository, PrpaStateUpdate},
 };
 use obsr_model::{
     types::{BuildOutcome, MultibuildName, PackageCode, RepoStateCode},
@@ -41,6 +43,14 @@ async fn local_import_during_check_defers_completion_until_a_clean_check() -> Re
     let imported = f.check(project).await?;
     assert_eq!(imported.stale, BTreeSet::from([ConflictCause::Generation]));
     assert!(imported.state.dirty);
+    assert!(
+        imported
+            .state
+            .lastcheck
+            .context("dirty checkpoint")?
+            .get("diagnostics_v1")
+            .is_none()
+    );
     assert!(f.events("repo.finished").await?.is_empty());
 
     // Exercise suppression when the check would otherwise publish completion.
@@ -71,6 +81,116 @@ async fn local_import_during_check_defers_completion_until_a_clean_check() -> Re
         f.events("repo.finished").await?,
         [f.finished_event(project, None)]
     );
+    f.close().await;
+    Ok(())
+}
+
+fn diagnostic_input(state: &PrpaStateUpdate, package: &str) -> Result<DecisionInput> {
+    let input = &state.lastcheck.as_ref().context("checkpoint")?["diagnostics_v1"][package];
+    Ok(DecisionInput {
+        rev: serde_json::from_value(input["rev"].clone())?,
+        version: serde_json::from_value(input["version"].clone())?,
+    })
+}
+
+#[tokio::test]
+async fn a_superseded_snapshot_rolls_back_enqueued_jobs_and_is_retried() -> Result<()> {
+    let mut f = Fixture::start("first_build").await?;
+    let project = "Starter";
+    let target = f.target(project).target.clone();
+    let mut winner = f.check(project).await?.state;
+    let input = diagnostic_input(&winner, "app")?;
+    f.change_source(project, "app").await?;
+    winner.details = Some("another writer won".to_owned());
+    f.race_snapshot(project, winner.clone());
+
+    let error = f
+        .check(project)
+        .await
+        .err()
+        .context("snapshot must conflict")?;
+    assert_eq!(
+        error
+            .downcast_ref::<CheckConflict>()
+            .map(|error| error.cause),
+        Some(ConflictCause::Snapshot),
+    );
+    assert_eq!(
+        f.job_count(project).await?,
+        1,
+        "rolled back the replacement job"
+    );
+    let mut conn = f.pool().acquire().await?;
+    assert_eq!(
+        PgPrpaState
+            .load(&mut conn, &target)
+            .await?
+            .context("winner")?
+            .content,
+        winner,
+    );
+    let package = "app".parse()?;
+    assert!(
+        read_decision(&mut conn, &target, &package, &input)
+            .await?
+            .is_none()
+    );
+
+    let checked = f.check(project).await?;
+    assert_eq!(checked.created, 1);
+    let next = diagnostic_input(&checked.state, "app")?;
+    assert_ne!(next.version, input.version, "source inputs changed");
+    let lease = f.claim(project, "app").await?;
+    let checked = f.check(project).await?;
+    assert_eq!(
+        diagnostic_input(&checked.state, "app")?,
+        next,
+        "dispatch is not a solve input"
+    );
+    let evidence = read_decision(&mut conn, &target, &package, &next)
+        .await?
+        .context("clean evidence")?;
+    assert_eq!(evidence.job, Some(lease.job));
+    drop(conn);
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_missing_versioned_provider_is_persisted_without_parsing_status_details() -> Result<()> {
+    let mut f = Fixture::start_inline(
+        r#"
+projects:
+  Missing:
+    config: "Type: spec"
+    packages:
+      app:
+        files:
+          app.spec: |
+            Name: app
+            Version: 1
+            Release: 1
+            BuildRequires: absent >= 2
+"#,
+    )
+    .await?;
+    let checked = f.check("Missing").await?;
+    let package = "app".parse()?;
+    let input = diagnostic_input(&checked.state, "app")?;
+    let mut conn = f.pool().acquire().await?;
+    let evidence = read_decision(&mut conn, &f.target("Missing").target, &package, &input)
+        .await?
+        .context("missing provider evidence")?;
+    assert_eq!(evidence.code, PackageCode::Unresolvable);
+    assert_eq!(
+        evidence.reasons,
+        [SchedulerReason::MissingProvider {
+            capability: "absent".to_owned(),
+            constraint: Some(">= 2".to_owned()),
+        }]
+    );
+    assert_eq!(evidence.job, None);
+    drop(conn);
     f.close().await;
     Ok(())
 }
@@ -285,6 +405,19 @@ projects:
     assert_eq!(status.code, PackageCode::Blocked);
     assert_eq!(status.details.as_deref(), Some(dependency));
     assert_eq!(f.job_count(downstream).await?, 0);
+    let input = diagnostic_input(&blocked.state, CONSUMER)?;
+    let mut conn = f.pool().acquire().await?;
+    let evidence = read_decision(&mut conn, &f.target(downstream).target, &consumer, &input)
+        .await?
+        .context("remote blocker evidence")?;
+    assert_eq!(
+        evidence.reasons,
+        [SchedulerReason::BlockedBy {
+            repository_id: f.target(upstream).target.repository_id,
+            package: producer.parse()?,
+        }]
+    );
+    drop(conn);
 
     f.import_binary(
         upstream,
@@ -297,7 +430,11 @@ projects:
         f.check(upstream).await?.state.state,
         RepoStateCode::Finished
     );
-    assert_eq!(f.check(downstream).await?.created, 1);
+    let unblocked = f.check(downstream).await?;
+    assert_eq!(unblocked.created, 1);
+    let next = diagnostic_input(&unblocked.state, CONSUMER)?;
+    assert_eq!(next.rev, input.rev);
+    assert_ne!(next.version, input.version, "dependency inputs changed");
     let info = scheduled_buildinfo(&f, downstream, CONSUMER).await?;
     let dep = info
         .build_dependencies

@@ -24,6 +24,8 @@ pub enum ConflictCause {
     Policy,
     /// The source revision or floating expansion changed during the check.
     Source,
+    /// The persisted snapshot was superseded during the check.
+    Snapshot,
     /// Another build state conflict occurred.
     Other,
 }
@@ -41,6 +43,7 @@ impl ConflictCause {
             Self::Meta => "meta",
             Self::Policy => "policy",
             Self::Source => "source",
+            Self::Snapshot => "snapshot",
             Self::Other => "other",
         }
     }
@@ -208,6 +211,7 @@ mod tests {
             (ConflictCause::Meta, "meta"),
             (ConflictCause::Policy, "policy"),
             (ConflictCause::Source, "source"),
+            (ConflictCause::Snapshot, "snapshot"),
             (ConflictCause::Other, "other"),
         ] {
             assert_eq!(cause.as_str(), label);

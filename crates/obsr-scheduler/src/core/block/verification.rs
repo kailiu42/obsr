@@ -12,8 +12,9 @@ fn never_ignores_unfinished_dependencies() {
         local: kani::any(),
         remote_notready: kani::any(),
     }];
-    assert_eq!(
-        details(BlockMode::Never, &deps, &BTreeSet::new(), None),
-        None
+    assert!(
+        blocking(BlockMode::Never, &deps, |_| kani::any(), None)
+            .next()
+            .is_none()
     );
 }
