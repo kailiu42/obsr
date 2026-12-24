@@ -17,6 +17,8 @@ clap.workspace = true
 cookie.workspace = true
 futures-util.workspace = true
 governor.workspace = true
+hyper = { workspace = true, features = ["server", "http1"] }
+hyper-util = { workspace = true, features = ["tokio", "service"] }
 ipnet.workspace = true
 md-5.workspace = true
 metrics.workspace = true
@@ -30,6 +32,7 @@ obsr-telemetry.workspace = true
 percent-encoding.workspace = true
 quick-xml.workspace = true
 reqwest.workspace = true
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -37,6 +40,7 @@ sqlx.workspace = true
 thiserror.workspace = true
 time = { workspace = true, features = ["formatting"] }
 tokio = { workspace = true, features = ["signal"] }
+tokio-rustls.workspace = true
 tokio-stream = { workspace = true, features = ["sync"] }
 tokio-util.workspace = true
 tower.workspace = true
@@ -50,6 +54,7 @@ uuid.workspace = true
 [dev-dependencies]
 obsr-backend = { workspace = true, features = ["testing"] }
 obsr-db = { workspace = true, features = ["redis", "testing"] }
+rcgen.workspace = true
 roxmltree.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "test-util"] }

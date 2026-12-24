@@ -18,10 +18,11 @@ mod verification;
 
 const LICENSE: &str = "GPL-2.0-or-later";
 const UNSAFE_EXCEPTION: &str = "obsr-solv-sys";
-/// Crates that bundle third-party source under another license. The
-/// expression must match exactly.
-const LICENSE_EXCEPTIONS: &[(&str, &str)] =
-    &[("obsr-solv-sys", "GPL-2.0-or-later AND BSD-3-Clause")];
+/// Crates whose distribution license differs from the workspace default.
+const LICENSE_EXCEPTIONS: &[(&str, &str)] = &[
+    ("obsr-mcp", "GPL-3.0-or-later"),
+    ("obsr-solv-sys", "GPL-2.0-or-later AND BSD-3-Clause"),
+];
 
 fn expected_license(name: &str) -> &'static str {
     LICENSE_EXCEPTIONS

@@ -1,0 +1,41 @@
+{
+  "api/queries/meta.ts GET `/ui-api/v1/projects/{project}/${kind}`": [
+    "GET /ui-api/v1/projects/{project}/meta",
+    "GET /ui-api/v1/projects/{project}/prjconf"
+  ],
+  "api/queries/meta.ts PUT `/ui-api/v1/projects/{project}/${kind}`": [
+    "PUT /ui-api/v1/projects/{project}/meta",
+    "PUT /ui-api/v1/projects/{project}/prjconf"
+  ],
+  "api/sse.ts fetch new URL(url, window.location.origin)": [
+    "GET /ui-api/v1/projects/{project}/results/events",
+    "GET /ui-api/v1/projects/{project}/packages/{package}/repositories/{repository}/{arch}/log/events",
+    "GET /ui-api/v1/projects/{project}/packages/{package}/services/events"
+  ],
+  "auth/index.ts window.location.assign logoutDestination(data.logout_url)": [
+    "POST /ui-api/v1/auth/logout",
+    "GET /ui-api/v1/auth/logout/redirect"
+  ],
+  "build/useResultsStream.ts subscribe `${path}?${search}`": [
+    "GET /ui-api/v1/projects/{project}/results/events"
+  ],
+  "layout/AppShell.tsx loginHref location.href": [
+    "GET /ui-api/v1/auth/login",
+    "GET /ui-api/v1/auth/callback"
+  ],
+  "log/LogViewer.tsx logUrl target": [
+    "GET /ui-api/v1/projects/{project}/packages/{package}/repositories/{repository}/{arch}/log/download"
+  ],
+  "log/useLiveLog.ts logUrl target": [
+    "GET /ui-api/v1/projects/{project}/packages/{package}/repositories/{repository}/{arch}/log/events"
+  ],
+  "log/useLiveLog.ts subscribe `${logUrl(target)}/events?${search}`": [
+    "GET /ui-api/v1/projects/{project}/packages/{package}/repositories/{repository}/{arch}/log/events"
+  ],
+  "pages/package/LiveBuildLogPage.tsx logUrl target": [
+    "GET /ui-api/v1/projects/{project}/packages/{package}/repositories/{repository}/{arch}/log"
+  ],
+  "pages/package/useServiceStream.ts subscribe serviceEventsHref(project, pkg)": [
+    "GET /ui-api/v1/projects/{project}/packages/{package}/services/events"
+  ]
+}

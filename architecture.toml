@@ -237,6 +237,11 @@ allowed-dependencies = [
     "obsr-telemetry",
 ]
 
+[crates.obsr-mcp]
+domain = "obsr-api"
+allowed-dependencies = ["obsr-model", "obsr-telemetry"]
+allowed-closure = ["obsr-model", "obsr-telemetry"]
+
 [crates.obsr-webui]
 domain = "obsr-webui"
 allowed-dependencies = ["obsr-telemetry"]

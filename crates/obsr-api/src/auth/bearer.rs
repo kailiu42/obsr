@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
-use obsr_config::sections::ApiOidcConfig;
-use obsr_oidc::{IntrospectionConfig, Verifier, VerifierConfig};
+use obsr_config::{components::McpConfig, sections::ApiOidcConfig};
+use obsr_oidc::{IntrospectionConfig, VerifiedToken, Verifier, VerifierConfig, VerifyError};
 use sqlx::PgPool;
 
 use super::{AuthPolicy, Principal, identity::Identity};
@@ -13,6 +13,7 @@ pub(crate) struct Bearer {
     pub(crate) verifier: Arc<Verifier>,
     pub(crate) identity: Identity,
     challenge: HeaderValue,
+    mcp_audiences: Option<[String; 2]>,
 }
 
 impl Bearer {
@@ -21,7 +22,15 @@ impl Bearer {
         pool: PgPool,
         authz: &Authz,
         metadata_url: &url::Url,
+        mcp: Option<&McpConfig>,
     ) -> anyhow::Result<Self> {
+        let mcp_audiences = mcp.map(|mcp| [mcp.rw_audience().into(), mcp.ro_audience().into()]);
+        anyhow::ensure!(
+            !mcp_audiences.as_ref().is_some_and(|reserved| {
+                config.audiences.iter().any(|aud| reserved.contains(aud))
+            }),
+            "public OIDC audiences must not overlap MCP audiences"
+        );
         let challenge = HeaderValue::from_str(&format!(
             "Bearer realm=\"obsr\", resource_metadata=\"{metadata_url}\""
         ))?;
@@ -45,7 +54,20 @@ impl Bearer {
             verifier: Arc::new(verifier),
             identity: Identity::new(pool, config, authz.clone()),
             challenge,
+            mcp_audiences,
         })
+    }
+
+    pub(crate) async fn verify(&self, token: &str) -> Result<VerifiedToken, VerifyError> {
+        let verified = self.verifier.verify(token).await?;
+        if self
+            .mcp_audiences
+            .as_ref()
+            .is_some_and(|reserved| verified.audiences.iter().any(|aud| reserved.contains(aud)))
+        {
+            return Err(VerifyError::InvalidAudience);
+        }
+        Ok(verified)
     }
 
     pub(crate) async fn authenticate(
@@ -81,7 +103,7 @@ impl Bearer {
         if values.next().is_some() || !valid_bearer(token) {
             return Err(self.unauthorized(Some("Malformed bearer token")));
         }
-        let token = self.verifier.verify(token).await.map_err(|error| {
+        let token = self.verify(token).await.map_err(|error| {
             if error.is_unavailable() {
                 ApiError::new(
                     StatusCode::SERVICE_UNAVAILABLE,

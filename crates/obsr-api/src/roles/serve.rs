@@ -98,6 +98,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         TcpListener::bind(config.probes.listen),
     )
     .context("bind API and admin listeners")?;
+    let mcp_listener = api.bind_mcp_listener().await?;
 
     let shutdown = CancellationToken::new();
     #[cfg(unix)]
@@ -132,25 +133,41 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
             );
         }
     });
-    let result = tokio::try_join!(
-        async {
-            axum::serve(
-                listener,
-                api.router()
-                    .into_make_service_with_connect_info::<std::net::SocketAddr>(),
-            )
-            .with_graceful_shutdown(shutdown.clone().cancelled_owned())
-            .await
-            .context("serve API")
-        },
-        async {
-            axum::serve(admin_listener, api.admin_router(metrics))
+    let serve_mcp = async {
+        if let Some(listener) = mcp_listener
+            && let Err(error) = listener.serve(shutdown.clone()).await
+        {
+            tracing::error!(%error, "internal MCP listener stopped");
+        }
+    };
+    let serve_public = async {
+        tokio::try_join!(
+            async {
+                axum::serve(
+                    listener,
+                    api.router()
+                        .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                )
                 .with_graceful_shutdown(shutdown.clone().cancelled_owned())
                 .await
-                .context("serve API probes")
+                .context("serve API")
+            },
+            async {
+                axum::serve(admin_listener, api.admin_router(metrics))
+                    .with_graceful_shutdown(shutdown.clone().cancelled_owned())
+                    .await
+                    .context("serve API probes")
+            },
+        )
+    };
+    let (result, ()) = tokio::join!(
+        async {
+            let result = serve_public.await;
+            shutdown.cancel();
+            result
         },
+        serve_mcp,
     );
-    shutdown.cancel();
     signals.abort();
     cleanup.await.context("join API cleanup")?;
     result.map(|_| ())

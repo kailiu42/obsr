@@ -45,14 +45,18 @@ pub(crate) fn router() -> Router<AppState> {
 }
 
 async fn about() -> Result<Response, ApiError> {
-    xml::response(&About {
+    xml::response(&about_data())
+}
+
+pub(crate) fn about_data() -> About {
+    About {
         title: "Open Build Service API".into(),
         description: "API to the Open Build Service".into(),
         revision: "2.10.50".into(),
         last_deployment: None,
         commit: Some(concat!("obsr-", env!("CARGO_PKG_VERSION")).into()),
         documentation: Vec::new(),
-    })
+    }
 }
 
 /// Loads the instance's architecture names and current scheduling availability.
