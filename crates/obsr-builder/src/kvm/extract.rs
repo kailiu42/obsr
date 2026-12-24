@@ -16,7 +16,7 @@ use std::{
             process::{CommandExt, ExitStatusExt},
         },
     },
-    process::{Child, Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -39,7 +39,7 @@ use super::{
 };
 use crate::{
     core::{ValidatedSpec, checked_span},
-    driver::Cancellation,
+    driver::{Cancellation, ReapError},
     runtime::read_boot_rpm,
 };
 
@@ -60,6 +60,7 @@ const TAIL: u64 = 64 * 1024;
 const BUFFER: usize = 32 * 1024;
 const WALL: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(20);
+const REAP_TIMEOUT: Duration = Duration::from_secs(5);
 const HOST_EXIT: i32 = 2;
 const PROJECT_EXIT: i32 = 3;
 const RESPONSE: u64 = (META * 2 + 1024) as u64;
@@ -90,6 +91,15 @@ pub enum SelectionError {
     /// The controller canceled or lost the lease.
     #[error("project kernel extraction canceled")]
     Canceled,
+    /// The selection failed and termination of the extractor could not be confirmed.
+    #[error("{selection}; {cleanup}")]
+    ExitUnconfirmed {
+        /// The original selection failure, before attempting cleanup.
+        #[source]
+        selection: Box<SelectionError>,
+        /// The independent isolation-boundary failure.
+        cleanup: ReapError,
+    },
 }
 
 fn candidate(spec: &ValidatedSpec) -> Result<Option<(&Dependency, &Blob)>, SelectionError> {
@@ -150,6 +160,7 @@ fn candidate_dependency<'a>(
 ///
 /// # Errors
 /// Distinguishes bad project input, object storage integrity, host error, and cancellation.
+/// An unconfirmed extractor exit carries both the selection failure and the cleanup error.
 pub fn select(
     spec: &ValidatedSpec,
     objects: &File,
@@ -336,13 +347,79 @@ fn visit_object(
     Ok(())
 }
 
-struct Extractor(Child);
+trait ExtractorChild {
+    fn kill(&mut self) -> io::Result<()>;
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>>;
+}
 
-impl Drop for Extractor {
+impl ExtractorChild for Child {
+    fn kill(&mut self) -> io::Result<()> {
+        Child::kill(self)
+    }
+
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        Child::try_wait(self)
+    }
+}
+
+struct Extractor<C: ExtractorChild> {
+    child: C,
+    needs_cleanup: bool,
+}
+
+impl<C: ExtractorChild> Extractor<C> {
+    fn new(child: C) -> Self {
+        Self {
+            child,
+            needs_cleanup: true,
+        }
+    }
+
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        let status = self.child.try_wait()?;
+        if status.is_some() {
+            self.needs_cleanup = false;
+        }
+        Ok(status)
+    }
+
+    fn terminate(&mut self, timeout: Duration) -> Result<()> {
+        // An explicit cleanup attempt owns its outcome; Drop must not retry it.
+        self.needs_cleanup = false;
+        let kill = self.child.kill();
+        let result = self.reap_until(Instant::now() + timeout);
+        match (result, kill) {
+            (Ok(()), _) => Ok(()),
+            (Err(error), Ok(())) => Err(error),
+            (Err(error), Err(kill)) => {
+                Err(error.context(format!("kill project RPM extractor: {kill}")))
+            }
+        }
+    }
+
+    fn reap_until(&mut self, deadline: Instant) -> Result<()> {
+        loop {
+            match self.try_wait() {
+                Ok(Some(_)) => return Ok(()),
+                Ok(None) => (),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => (),
+                Err(error) => return Err(error).context("reap project RPM extractor"),
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            ensure!(
+                !remaining.is_zero(),
+                "could not confirm project RPM extractor exit"
+            );
+            thread::sleep(POLL.min(remaining));
+        }
+    }
+}
+
+impl<C: ExtractorChild> Drop for Extractor<C> {
     fn drop(&mut self) {
-        // Child is already reaped when try_wait reported termination.
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        if self.needs_cleanup {
+            let _ = self.terminate(REAP_TIMEOUT);
+        }
     }
 }
 
@@ -368,20 +445,7 @@ struct Request<'a> {
 }
 
 fn run_helper(request: Request<'_>) -> Result<Reply, SelectionError> {
-    let Request {
-        objects,
-        blob,
-        digest,
-        nevra,
-        hdrmd5,
-        expanded,
-        memory,
-        kernel,
-        initrd,
-        cancel,
-        deadline,
-    } = request;
-    let (mut control, input) = UnixStream::pair()
+    let (control, input) = UnixStream::pair()
         .context("create extractor channel")
         .map_err(SelectionError::Host)?;
     control
@@ -393,24 +457,26 @@ fn run_helper(request: Request<'_>) -> Result<Reply, SelectionError> {
     command
         .arg(CHILD_ARG)
         .arg(std::process::id().to_string())
-        .arg(blob.size_bytes.to_string())
-        .arg(expanded.to_string())
-        .arg(memory.to_string())
-        .arg(nevra.version.as_deref().unwrap_or_default())
-        .arg(nevra.release.as_deref().unwrap_or_default())
-        .arg(nevra.epoch.as_deref().unwrap_or_default())
-        .arg(hdrmd5.map(hex::encode).unwrap_or_default())
+        .arg(request.blob.size_bytes.to_string())
+        .arg(request.expanded.to_string())
+        .arg(request.memory.to_string())
+        .arg(request.nevra.version.as_deref().unwrap_or_default())
+        .arg(request.nevra.release.as_deref().unwrap_or_default())
+        .arg(request.nevra.epoch.as_deref().unwrap_or_default())
+        .arg(request.hdrmd5.map(hex::encode).unwrap_or_default())
         .env_clear()
         .current_dir("/")
         .stdin(Stdio::from(std::os::fd::OwnedFd::from(input)))
         .stdout(
-            kernel
+            request
+                .kernel
                 .try_clone()
                 .context("duplicate boot kernel descriptor")
                 .map_err(SelectionError::Host)?,
         )
         .stderr(
-            initrd
+            request
+                .initrd
                 .try_clone()
                 .context("duplicate boot initrd descriptor")
                 .map_err(SelectionError::Host)?,
@@ -418,13 +484,82 @@ fn run_helper(request: Request<'_>) -> Result<Reply, SelectionError> {
     if geteuid().is_root() {
         command.uid(65_534).gid(65_534);
     }
-    let mut child = Extractor(
+    let mut child = Extractor::new(
         command
             .spawn()
             .context("start project RPM extractor")
             .map_err(SelectionError::Host)?,
     );
     drop(command);
+    exchange(&request, control, &mut child, REAP_TIMEOUT)
+}
+
+fn exchange(
+    request: &Request<'_>,
+    mut control: UnixStream,
+    child: &mut Extractor<impl ExtractorChild>,
+    reap_timeout: Duration,
+) -> Result<Reply, SelectionError> {
+    let status = match send_and_reap(request, &mut control, child) {
+        Ok(status) => status,
+        Err(selection) => {
+            drop(control);
+            return Err(match child.terminate(reap_timeout) {
+                Ok(()) => selection,
+                Err(error) => SelectionError::ExitUnconfirmed {
+                    selection: Box::new(selection),
+                    cleanup: ReapError::new(error),
+                },
+            });
+        }
+    };
+    let mut response = Vec::new();
+    let read_result = control.take(RESPONSE + 1).read_to_end(&mut response);
+    check_cancel(request.cancel)?;
+    match status.code() {
+        Some(0) => {
+            read_result
+                .context("read extractor response")
+                .map_err(SelectionError::Host)?;
+            if response.len() as u64 > RESPONSE {
+                return Err(SelectionError::Host(anyhow!(
+                    "oversized extractor response"
+                )));
+            }
+            serde_json::from_slice(&response)
+                .context("decode extractor response")
+                .map_err(SelectionError::Host)
+        }
+        Some(HOST_EXIT) => Err(SelectionError::Host(anyhow!(
+            "extractor setup or output I/O failed: {}",
+            diagnostic(&response)
+        ))),
+        Some(PROJECT_EXIT) => Err(SelectionError::Project(anyhow!(
+            "{}",
+            diagnostic(&response)
+        ))),
+        _ if status.signal() == Some(libc::SIGSYS) => Err(SelectionError::Host(anyhow!(
+            "extractor violated its syscall policy"
+        ))),
+        _ => Err(SelectionError::Project(anyhow!(
+            "extractor stopped before completing: {status}"
+        ))),
+    }
+}
+
+fn send_and_reap(
+    request: &Request<'_>,
+    control: &mut UnixStream,
+    child: &mut Extractor<impl ExtractorChild>,
+) -> Result<ExitStatus, SelectionError> {
+    let Request {
+        objects,
+        blob,
+        digest,
+        cancel,
+        deadline,
+        ..
+    } = *request;
     let mut receiver_open = true;
     visit_object(objects, blob, digest, cancel, deadline, |mut data| {
         while receiver_open && !data.is_empty() {
@@ -438,7 +573,7 @@ fn run_helper(request: Request<'_>) -> Result<Reply, SelectionError> {
                         tv_sec: 0,
                         tv_nsec: POLL.as_nanos() as _,
                     };
-                    match poll(&mut [PollFd::new(&control, PollFlags::OUT)], Some(&timeout)) {
+                    match poll(&mut [PollFd::new(control, PollFlags::OUT)], Some(&timeout)) {
                         Ok(_) | Err(rustix::io::Errno::INTR) => (),
                         Err(e) => {
                             return Err(SelectionError::Host(
@@ -473,49 +608,16 @@ fn run_helper(request: Request<'_>) -> Result<Reply, SelectionError> {
             ));
         }
     }
-    let status = loop {
+    loop {
         check_deadline(cancel, deadline)?;
         if let Some(status) = child
-            .0
             .try_wait()
             .context("reap project RPM extractor")
             .map_err(SelectionError::Host)?
         {
-            break status;
+            return Ok(status);
         }
         thread::sleep(POLL);
-    };
-    let mut response = Vec::new();
-    let read_result = control.take(RESPONSE + 1).read_to_end(&mut response);
-    check_cancel(cancel)?;
-    match status.code() {
-        Some(0) => {
-            read_result
-                .context("read extractor response")
-                .map_err(SelectionError::Host)?;
-            if response.len() as u64 > RESPONSE {
-                return Err(SelectionError::Host(anyhow!(
-                    "oversized extractor response"
-                )));
-            }
-            serde_json::from_slice(&response)
-                .context("decode extractor response")
-                .map_err(SelectionError::Host)
-        }
-        Some(HOST_EXIT) => Err(SelectionError::Host(anyhow!(
-            "extractor setup or output I/O failed: {}",
-            diagnostic(&response)
-        ))),
-        Some(PROJECT_EXIT) => Err(SelectionError::Project(anyhow!(
-            "{}",
-            diagnostic(&response)
-        ))),
-        _ if status.signal() == Some(libc::SIGSYS) => Err(SelectionError::Host(anyhow!(
-            "extractor violated its syscall policy"
-        ))),
-        _ => Err(SelectionError::Project(anyhow!(
-            "extractor stopped before completing: {status}"
-        ))),
     }
 }
 
@@ -1149,11 +1251,106 @@ fn boot_bounds() {
 #[cfg(test)]
 mod tests {
     use super::{
-        Blob, Cancellation, Dependency, Instant, Nevra, PACKAGE, SelectionError, WALL,
-        candidate_dependency, read_cpio, visit_object,
+        Blob, Cancellation, Dependency, Extractor, ExtractorChild, Instant, Nevra, PACKAGE,
+        Request, SelectionError, WALL, candidate_dependency, exchange, read_cpio, visit_object,
     };
+    use obsr_proto::builder::v1::StopReason;
     use sha2::{Digest, Sha256};
-    use std::io::{Write, sink};
+    use std::{
+        io::{self, Write, sink},
+        os::unix::{net::UnixStream, process::ExitStatusExt},
+        process::ExitStatus,
+        time::Duration,
+    };
+
+    #[derive(Default)]
+    struct TestChild {
+        exits_after_kill: bool,
+        killed: bool,
+        reaped: bool,
+    }
+
+    impl ExtractorChild for TestChild {
+        fn kill(&mut self) -> io::Result<()> {
+            self.killed = true;
+            Ok(())
+        }
+
+        fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+            self.reaped = self.killed && self.exits_after_kill;
+            Ok(self.reaped.then(|| ExitStatus::from_raw(libc::SIGKILL)))
+        }
+    }
+
+    fn fail_during_visit(
+        cancel: &Cancellation,
+        child: &mut Extractor<TestChild>,
+    ) -> SelectionError {
+        let objects = tempfile::tempfile().expect("empty object file");
+        let (control, _input) = UnixStream::pair().expect("extractor channel");
+        exchange(
+            &Request {
+                objects: &objects,
+                blob: &Blob {
+                    size_bytes: 1,
+                    ..Blob::default()
+                },
+                digest: &[0; 32],
+                nevra: &Nevra::default(),
+                hdrmd5: None,
+                expanded: 0,
+                memory: 0,
+                kernel: &objects,
+                initrd: &objects,
+                cancel,
+                deadline: Instant::now() + WALL,
+            },
+            control,
+            child,
+            Duration::ZERO,
+        )
+        .expect_err("visiting the object must fail before sending data")
+    }
+
+    #[test]
+    fn canceled_visit_returns_only_after_explicitly_reaping_the_extractor() {
+        let cancel = Cancellation::default();
+        cancel.stop(StopReason::Canceled);
+        let mut child = Extractor::new(TestChild {
+            exits_after_kill: true,
+            ..TestChild::default()
+        });
+
+        let error = fail_during_visit(&cancel, &mut child);
+
+        assert!(matches!(error, SelectionError::Canceled));
+        assert!(child.child.reaped, "reap must not be deferred to Drop");
+    }
+
+    #[test]
+    fn failed_visit_and_unconfirmed_exit_keep_both_errors() {
+        let mut child = Extractor::new(TestChild::default());
+
+        let error = fail_during_visit(&Cancellation::default(), &mut child);
+
+        let SelectionError::ExitUnconfirmed { selection, cleanup } = error else {
+            panic!("expected both selection and cleanup errors, got {error:?}");
+        };
+        let SelectionError::Storage(storage) = *selection else {
+            panic!("expected the original storage error, got {selection:?}");
+        };
+        assert_eq!(
+            storage.downcast_ref::<io::Error>().map(io::Error::kind),
+            Some(io::ErrorKind::UnexpectedEof)
+        );
+        assert!(
+            cleanup
+                .to_string()
+                .contains("could not confirm project RPM extractor exit"),
+            "{cleanup}"
+        );
+        assert!(child.child.killed);
+    }
 
     fn entry(out: &mut Vec<u8>, name: &[u8], mode: u32, links: u32, data: &[u8], crc: Option<u32>) {
         let marker = if crc.is_some() { "070702" } else { "070701" };

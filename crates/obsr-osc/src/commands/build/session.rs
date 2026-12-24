@@ -22,8 +22,8 @@ use anyhow::{Context, Result, bail, ensure};
 use obsr_builder::{
     kvm::BootPlan,
     local::{
-        self, ContainerConnection, ContainerLaunch, ContainerLauncher, LocalBudget, LocalProfile,
-        PtyInput, PtyIo, ReapError,
+        self, ContainerConnection, ContainerLaunch, ContainerLauncher, LocalBudget,
+        LocalCancellation, LocalProfile, PtyInput, PtyIo, ReapError,
     },
 };
 use rustix::{
@@ -36,6 +36,7 @@ use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
 use super::BackendChoice;
+use crate::context::Context as CliContext;
 
 const PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
 const MIB: u64 = 1024 * 1024;
@@ -50,25 +51,29 @@ pub(super) enum Runtime {
 }
 
 impl Runtime {
-    pub(super) fn load(backend: BackendChoice, arch: &str) -> Result<Self> {
+    pub(super) async fn load(
+        context: &CliContext,
+        backend: BackendChoice,
+        arch: &str,
+    ) -> Result<Self> {
+        let host_arch = super::host_arch();
         ensure!(
-            arch == super::host_arch(),
+            arch == host_arch,
             "the local RPM builder requires native architecture (requested {arch})"
         );
         match backend {
             BackendChoice::Kvm => {
-                let path = required_path("OBSR_NATIVE_KVM_BUNDLE")?;
-                let key = required_digest("OBSR_NATIVE_KVM_PUBLIC_KEY")?;
-                let bundle = BootPlan::load_directory(&path, key).context(
-                    "OBSR_NATIVE_KVM_BUNDLE must contain signed runner/ and fallback/ directories",
-                )?;
-                ensure!(
-                    bundle.profile().architecture == arch,
-                    "signed KVM profile does not match architecture {arch}"
-                );
-                bundle.probe()?;
-                let id = format!("kvm:{}", hex::encode(bundle.manifest_sha256()));
-                Ok(Self::Kvm(Kvm { bundle, id }))
+                context
+                    .with_local_interrupt(async |interrupt| {
+                        super::run_local_with_interrupt(
+                            move |cancel| Kvm::load(host_arch, cancel).map(Self::Kvm),
+                            async {
+                                let _ = interrupt.await;
+                            },
+                        )
+                        .await
+                    })
+                    .await
             }
             BackendChoice::Podman => Ok(Self::Podman(Podman::load(arch)?)),
         }
@@ -204,6 +209,23 @@ impl Runtime {
 pub(super) struct Kvm {
     bundle: BootPlan,
     id: String,
+}
+
+impl Kvm {
+    fn load(arch: &str, cancel: &LocalCancellation) -> Result<Self> {
+        let path = required_path("OBSR_NATIVE_KVM_BUNDLE")?;
+        let key = required_digest("OBSR_NATIVE_KVM_PUBLIC_KEY")?;
+        let bundle = BootPlan::load_directory(&path, key).context(
+            "OBSR_NATIVE_KVM_BUNDLE must contain signed runner/ and fallback/ directories",
+        )?;
+        ensure!(
+            bundle.profile().architecture == arch,
+            "signed KVM profile does not match architecture {arch}"
+        );
+        bundle.probe_with_cancellation(cancel.as_driver())?;
+        let id = format!("kvm:{}", hex::encode(bundle.manifest_sha256()));
+        Ok(Self { bundle, id })
+    }
 }
 
 #[derive(Debug)]

@@ -42,6 +42,11 @@ fn main() -> ExitCode {
         let interrupted = Cell::new(false);
         let interrupt = async {
             tokio::signal::ctrl_c().await?;
+            #[cfg(target_os = "linux")]
+            if context.forward_local_interrupt() {
+                // The command owns cancellation and must join the probe to confirm cleanup.
+                return std::future::pending().await;
+            }
             interrupted.set(true);
             // The command future must keep running while a confirmed commit needs its refetch.
             context.commit_critical().wait_for_safe_stop().await;

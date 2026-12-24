@@ -7,7 +7,7 @@ use std::{
     os::{
         fd::{AsRawFd as _, OwnedFd},
         unix::{
-            fs::{FileTypeExt as _, OpenOptionsExt as _},
+            fs::{FileExt as _, FileTypeExt as _, OpenOptionsExt as _},
             net::UnixStream,
         },
     },
@@ -20,8 +20,8 @@ use std::{
 use anyhow::{Context as _, Result, bail, ensure};
 use obsr_proto::builder::v1::{Envelope, Outcome, StopReason, envelope::Body};
 use rustix::fs::{
-    Access, FallocateFlags, MemfdFlags, OFlags, SealFlags, access, fallocate, fcntl_add_seals,
-    fcntl_getfl, memfd_create,
+    FallocateFlags, MemfdFlags, OFlags, SealFlags, fallocate, fcntl_add_seals, fcntl_getfl,
+    memfd_create,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -53,14 +53,23 @@ const MAX_DIAGNOSTIC_BYTES: u64 = 8192;
 
 // setpriv binds process lifetime to the spawning worker thread. The PPID
 // check closes the window where the worker died before setpriv could arm it.
-// Move the current process, not a child, before QEMU creates any threads.
+// Move the current process before QEMU creates threads. Record the attempted
+// exec and any failure on a separate host-only descriptor, never in guest logs.
 const ENTER: &str = r#"
+shopt -s execfail
+status=$3
 [ "$PPID" = "$1" ] || exit 125
 if [ -n "$2" ]; then
-    printf '%s\n' "$$" > "$2/cgroup.procs" || exit 125
+    if ! printf '%s\n' "$$" > "$2/cgroup.procs"; then
+        printf C >> "$status"
+        exit 125
+    fi
 fi
-shift 2
+shift 3
+printf R >> "$status" || exit 125
 exec "$@"
+printf E >> "$status"
+exit 125
 "#;
 
 /// The host-observed stage of a native KVM attempt.
@@ -197,7 +206,7 @@ pub fn execute_in_cgroup(
                 }
                 stage.set(BootStage::Launch);
                 let mut vm = launch(plan, budget, run_dir, group, cancellation, objects, spec)?;
-                stage.set(BootStage::Ready);
+                stage.set(BootStage::Start);
                 vm.stage = Some(&stage);
                 Ok(vm)
             },
@@ -427,9 +436,15 @@ fn launch_vm<'a>(
         let ports = listener.ports()?;
         let cid = guest_cid()?;
         let machine = plan.machine();
-        access(machine.binary, Access::EXEC_OK).context("access native QEMU executable")?;
-        let mut command =
-            native_command(machine, (plan.kernel(), plan.initrd()), group, cid, budget);
+        let launcher = LaunchStatus::new()?;
+        let mut command = native_command(
+            machine,
+            (plan.kernel(), plan.initrd()),
+            group,
+            &launcher,
+            cid,
+            budget,
+        );
         let directory = directory.configure(&mut command);
         command.args([
             "-append",
@@ -446,17 +461,23 @@ fn launch_vm<'a>(
         disk(&mut command, "obsr-auth", &auth, true);
         check_boot_stop(cancellation)?;
         if Instant::now() >= deadlines.boot {
-            return BootError::at(
-                Err(anyhow::anyhow!(
-                    "KVM boot authentication timed out before spawn"
-                )),
-                BootStage::Authenticate,
-            );
+            bail!("KVM launcher deadline expired before spawn");
         }
-        let process = Process::spawn(&mut command, directory)?;
-        authenticate_process(process, cancellation, &deadlines, &stage, |heartbeat| {
-            listener.authenticate(cid, boot, &secret, deadlines.boot, &stage, heartbeat)
-        })
+        let mut process = Process::spawn(&mut command, directory)?;
+        if let Err(error) = launcher.wait_ready(&mut process, cancellation, deadlines.boot) {
+            let cleanup = process.stop(Duration::ZERO);
+            return ReapError::after(Err(error), cleanup);
+        }
+        authenticate_process(
+            process,
+            cancellation,
+            &deadlines,
+            &stage,
+            &launcher,
+            |heartbeat| {
+                listener.authenticate(cid, boot, &secret, deadlines.boot, &stage, heartbeat)
+            },
+        )
     })();
     BootError::at(result, stage.get())
 }
@@ -466,17 +487,19 @@ fn authenticate_process<'a>(
     cancellation: &'a Cancellation,
     deadlines: &Deadlines,
     stage: &Cell<BootStage>,
+    launcher: &LaunchStatus,
     authenticate: impl FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<Lanes>,
 ) -> Result<Vm<'a>> {
     stage.set(BootStage::Authenticate);
-    let lanes = authenticate(&mut || boot_alive(&mut process, cancellation)).and_then(|lanes| {
-        check_boot_stop(cancellation)?;
-        ensure!(
-            Instant::now() < deadlines.boot,
-            "KVM boot authentication timed out"
-        );
-        Ok(lanes)
-    });
+    let lanes =
+        authenticate(&mut || boot_alive(&mut process, cancellation, launcher)).and_then(|lanes| {
+            check_boot_stop(cancellation)?;
+            ensure!(
+                Instant::now() < deadlines.boot,
+                "KVM boot authentication timed out"
+            );
+            Ok(lanes)
+        });
     match lanes {
         Ok(lanes) => Ok(Vm {
             lanes,
@@ -487,7 +510,13 @@ fn authenticate_process<'a>(
             stage: None,
         }),
         Err(error) => {
+            // A launcher error can arrive after the parent observed the exec
+            // attempt, even if the socket deadline fired first.
             let cleanup = process.stop(Duration::ZERO);
+            let error = check_boot_stop(cancellation)
+                .err()
+                .or_else(|| launcher.check_failure().err())
+                .unwrap_or(error);
             let diagnostic = process.diagnostic();
             let error = if diagnostic.is_empty() {
                 error
@@ -504,9 +533,14 @@ fn check_boot_stop(cancellation: &Cancellation) -> Result<()> {
     Ok(())
 }
 
-fn boot_alive(process: &mut Process, cancellation: &Cancellation) -> Result<()> {
+fn boot_alive(
+    process: &mut Process,
+    cancellation: &Cancellation,
+    launcher: &LaunchStatus,
+) -> Result<()> {
     check_boot_stop(cancellation)?;
     if let Some(status) = BootError::at(process.status(), BootStage::Launch)? {
+        launcher.check_failure()?;
         bail!("QEMU exited before the boot handshake completed: {status}");
     }
     Ok(())
@@ -558,14 +592,59 @@ fn fd_path(file: &File) -> PathBuf {
     ))
 }
 
-fn native_command(
-    machine: &Machine,
-    (kernel, initrd): (&File, &File),
-    group: Option<&Path>,
-    cid: u32,
-    budget: VmBudget,
-) -> Command {
-    let cpus = budget.jobs;
+struct LaunchStatus(File);
+
+impl LaunchStatus {
+    fn new() -> Result<Self> {
+        Ok(Self(File::from(memfd_create(
+            "obsr-kvm-launch",
+            MemfdFlags::CLOEXEC,
+        )?)))
+    }
+
+    fn check_failure(&self) -> Result<bool> {
+        let result = (|| {
+            let mut record = [0; 2];
+            let size = self.0.read_at(&mut record, 0)?;
+            match &record[..size] {
+                b"" => Ok(false),
+                b"R" => Ok(true),
+                b"C" => bail!("KVM launcher could not enter the delegated cgroup"),
+                b"RE" => bail!("KVM launcher could not execute QEMU"),
+                _ => bail!("invalid KVM launcher status"),
+            }
+        })();
+        BootError::at(result, BootStage::Launch)
+    }
+
+    fn wait_ready(
+        &self,
+        process: &mut Process,
+        cancellation: &Cancellation,
+        deadline: Instant,
+    ) -> Result<()> {
+        loop {
+            check_boot_stop(cancellation)?;
+            if let Some(status) = process.status()? {
+                if self.check_failure()? {
+                    return Ok(());
+                }
+                bail!("KVM launcher exited before attempting QEMU exec: {status}");
+            }
+            if self.check_failure()? {
+                return Ok(());
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            ensure!(
+                !remaining.is_zero(),
+                "KVM launcher timed out before QEMU exec"
+            );
+            thread::sleep(PROCESS_POLL.min(remaining));
+        }
+    }
+}
+
+fn launcher_command(group: Option<&Path>, status: &LaunchStatus) -> Command {
     let mut command = Command::new("/usr/bin/setpriv");
     command
         .env_clear()
@@ -574,13 +653,28 @@ fn native_command(
             "KILL",
             "--no-new-privs",
             "--",
-            "/bin/sh",
+            "/bin/bash",
             "-c",
             ENTER,
             "obsr-qemu",
         ])
         .arg(std::process::id().to_string())
         .arg(group.unwrap_or_else(|| Path::new("")))
+        .arg(fd_path(&status.0));
+    command
+}
+
+fn native_command(
+    machine: &Machine,
+    (kernel, initrd): (&File, &File),
+    group: Option<&Path>,
+    status: &LaunchStatus,
+    cid: u32,
+    budget: VmBudget,
+) -> Command {
+    let cpus = budget.jobs;
+    let mut command = launcher_command(group, status);
+    command
         .arg(machine.binary)
         .args([
             "-no-user-config",
@@ -665,8 +759,9 @@ fn check_devices() -> Result<()> {
     Ok(())
 }
 
-pub(super) fn probe(plan: &BootPlan) -> Result<()> {
+pub(super) fn probe(plan: &BootPlan, cancellation: &Cancellation) -> Result<()> {
     let setup = (|| {
+        check_boot_stop(cancellation)?;
         let mut nonce = [0; 16];
         vsock::random(&mut nonce)?;
         let run_id = format!("probe-{}", hex::encode(nonce));
@@ -675,11 +770,10 @@ pub(super) fn probe(plan: &BootPlan) -> Result<()> {
         Ok((run_id, directory, root))
     })();
     let (run_id, directory, root) = BootError::at(setup, BootStage::Launch)?;
-    let cancellation = Cancellation::default();
     let vm = launch_vm(
         plan,
         PROBE_BUDGET,
-        &cancellation,
+        cancellation,
         Launch {
             group: None,
             directory: RunDirectory::Scratch(directory),
@@ -694,7 +788,11 @@ pub(super) fn probe(plan: &BootPlan) -> Result<()> {
     )?;
     // No job specification or Start is sent. The fixed pair is ready once the
     // lanes and Capabilities have been authenticated.
-    BootError::at(ReapError::after(Ok(()), vm.reap()), BootStage::Ready)
+    let cleanup = vm.reap();
+    BootError::at(
+        ReapError::after(check_boot_stop(cancellation), cleanup),
+        BootStage::Ready,
+    )
 }
 
 struct Vm<'a> {
@@ -707,6 +805,10 @@ struct Vm<'a> {
 }
 
 impl Transport for Vm<'_> {
+    fn start_timeout_is_error(&self) -> bool {
+        true
+    }
+
     fn control_prefix(&self) -> u64 {
         1
     }
@@ -719,11 +821,6 @@ impl Transport for Vm<'_> {
 
     fn send(&mut self, envelope: Envelope, deadline: Instant) -> Result<()> {
         let cancel = matches!(envelope.body, Some(Body::Cancel(_)));
-        if let Some(stage) = self.stage
-            && matches!(envelope.body, Some(Body::Start(_)))
-        {
-            stage.set(BootStage::Start);
-        }
         let deadline = if cancel {
             deadline
         } else {
@@ -733,7 +830,9 @@ impl Transport for Vm<'_> {
         let result = self.lanes.send(&envelope, deadline, || {
             cancel || cancellation.reason().is_none()
         });
-        self.check_wall();
+        if !cancel {
+            self.check_wall();
+        }
         result.with_context(|| format!("send native KVM frame; {}", self.process.diagnostic()))?;
         self.cancel_forwarded |= cancel;
         Ok(())
@@ -765,7 +864,11 @@ impl Transport for Vm<'_> {
 
 impl Vm<'_> {
     fn check_wall(&self) {
-        if Instant::now() >= self.wall {
+        if self
+            .stage
+            .is_none_or(|stage| stage.get() == BootStage::Report)
+            && Instant::now() >= self.wall
+        {
             self.cancellation.stop(StopReason::Timeout);
         }
     }
@@ -942,8 +1045,6 @@ impl Drop for Process {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::FileExt as _;
-
     use socket2::{SockAddr, Socket, Type};
 
     use super::*;
@@ -962,7 +1063,15 @@ mod tests {
             ),
         ] {
             let machine = Machine::for_architecture(architecture).context("native machine")?;
-            let command = native_command(&machine, (&kernel, &initrd), None, 17, PROBE_BUDGET);
+            let status = LaunchStatus::new()?;
+            let command = native_command(
+                &machine,
+                (&kernel, &initrd),
+                None,
+                &status,
+                17,
+                PROBE_BUDGET,
+            );
             let args: Vec<_> = command.get_args().collect();
             let qemu = args
                 .iter()
@@ -1037,10 +1146,16 @@ mod tests {
             architecture: "x86_64",
         };
         let secret = Secret::new([0; SECRET_LEN]);
-        let result =
-            authenticate_process(process, &cancellation, &deadlines, &stage, |heartbeat| {
+        let result = authenticate_process(
+            process,
+            &cancellation,
+            &deadlines,
+            &stage,
+            &LaunchStatus::new()?,
+            |heartbeat| {
                 listeners.authenticate(17, boot, &secret, deadlines.boot, &stage, heartbeat)
-            });
+            },
+        );
         let error = result
             .err()
             .context("silent VM unexpectedly authenticated")?;
@@ -1057,18 +1172,87 @@ mod tests {
 
     #[test]
     fn early_exit_has_no_host_blame_and_lease_expiry_takes_priority() -> Result<()> {
-        let mut process = Process::spawn(&mut Command::new("/bin/false"), None)?;
+        let launcher = LaunchStatus::new()?;
+        let mut process =
+            Process::spawn(launcher_command(None, &launcher).arg("/bin/false"), None)?;
         let wall = Instant::now() + Duration::from_secs(2);
-        assert!(process.until(wall)?.is_some());
         let cancellation = Cancellation::default();
-        let exit = boot_alive(&mut process, &cancellation)
+        launcher.wait_ready(&mut process, &cancellation, wall)?;
+        assert!(process.until(wall)?.is_some());
+        let exit = boot_alive(&mut process, &cancellation, &launcher)
             .expect_err("a stopped guest cannot accept lanes");
         assert!(!exit.is::<BootError>());
         assert!(exit.to_string().contains("before the boot handshake"));
         cancellation.stop(StopReason::LeaseExpired);
-        let stopped =
-            boot_alive(&mut process, &cancellation).expect_err("lease expiry must stop boot");
+        let stopped = boot_alive(&mut process, &cancellation, &launcher)
+            .expect_err("lease expiry must stop boot");
         assert!(stopped.to_string().contains("boot canceled"));
+        Ok(())
+    }
+
+    #[test]
+    fn launcher_reports_cgroup_and_exec_failures_as_launch() -> Result<()> {
+        let group = tempfile::tempdir()?;
+        // A directory at cgroup.procs cannot be opened for writing.
+        fs::create_dir(group.path().join("cgroup.procs"))?;
+        let missing = group.path().join("missing-qemu");
+        for (group, program, message) in [
+            (
+                Some(group.path()),
+                Path::new("/bin/true"),
+                "delegated cgroup",
+            ),
+            (None, missing.as_path(), "execute QEMU"),
+        ] {
+            let launcher = LaunchStatus::new()?;
+            let mut process =
+                Process::spawn(launcher_command(group, &launcher).arg(program), None)?;
+            let cancellation = Cancellation::default();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let result = launcher
+                .wait_ready(&mut process, &cancellation, deadline)
+                .and_then(|()| {
+                    assert!(process.until(deadline)?.is_some());
+                    boot_alive(&mut process, &cancellation, &launcher)
+                });
+            let error = result.expect_err("invalid launcher setup cannot proceed");
+            assert_eq!(
+                error.downcast_ref::<BootError>().map(|error| error.stage),
+                Some(BootStage::Launch)
+            );
+            assert!(format!("{error:#}").contains(message));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn interrupt_during_authentication_reaps_probe_before_return() -> Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let scratch_path = scratch.path().to_owned();
+        let process = Process::spawn(
+            Command::new("/bin/cat").stdin(Stdio::piped()),
+            Some(scratch),
+        )?;
+        let cancellation = Cancellation::default();
+        let stage = Cell::new(BootStage::Launch);
+        let deadlines = Deadlines::new(Duration::from_secs(5), Duration::from_secs(2))?;
+        let result = authenticate_process(
+            process,
+            &cancellation,
+            &deadlines,
+            &stage,
+            &LaunchStatus::new()?,
+            |heartbeat| {
+                heartbeat()?;
+                cancellation.stop(StopReason::Canceled);
+                heartbeat()?;
+                unreachable!("a canceled probe cannot keep authenticating");
+            },
+        );
+        let error = result.err().context("interrupted probe succeeded")?;
+        assert!(format!("{error:#}").contains("boot canceled"));
+        assert!(!error.is::<ReapError>());
+        assert!(!scratch_path.exists());
         Ok(())
     }
 

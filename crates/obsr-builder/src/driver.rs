@@ -68,6 +68,11 @@ pub trait Transport {
     /// Observe the driver's first verified acceptance of Start.
     fn accepted(&mut self) {}
 
+    /// Report expiry of the Start handshake, independently of the wall limit, as an error.
+    fn start_timeout_is_error(&self) -> bool {
+        false
+    }
+
     /// Transmit a bounded control message without waiting on an output consumer.
     ///
     /// # Errors
@@ -283,9 +288,15 @@ fn supervise(
         events,
     );
     if !control.cancel_sent
-        && let Some(reason) = cancellation
-            .reason()
-            .or_else(|| result.is_err().then_some(StopReason::Canceled))
+        && let Some(reason) = cancellation.reason().or_else(|| {
+            result.as_ref().err().map(|error| {
+                if error.is::<StartTimeout>() {
+                    StopReason::Timeout
+                } else {
+                    StopReason::Canceled
+                }
+            })
+        })
     {
         // Never wait for a guest terminal report after closing the local result gate.
         // The launcher still has to confirm destruction, regardless of this send.
@@ -309,19 +320,25 @@ fn receive_run(
         wall: after(started, limits.wall_timeout_ms)?,
         heartbeat: None,
         idle: None,
+        start_timeout_is_error: control.transport.start_timeout_is_error(),
     };
     let digest: [u8; 32] = start.spec_sha256.as_slice().try_into()?;
     let mut receive = Receive {
         control: control.seq,
         ..Receive::default()
     };
-    if let Some(reason) = deadlines.stop(Instant::now(), cancellation) {
+    if let Some(reason) = deadlines.stop(Instant::now(), cancellation)? {
         return Ok(stopped(reason));
     }
-    control.send(Body::Start(start), deadlines.next())?;
+    if let Err(error) = control.send(Body::Start(start), deadlines.next()) {
+        return match deadlines.stop(Instant::now(), cancellation)? {
+            Some(reason) => Ok(stopped(reason)),
+            None => Err(error),
+        };
+    }
     loop {
         let now = Instant::now();
-        if let Some(reason) = deadlines.stop(now, cancellation) {
+        if let Some(reason) = deadlines.stop(now, cancellation)? {
             if reason == StopReason::Canceled && receive.accepted {
                 stopped_sample(control, &mut receive, None, deadlines.wall, events);
             }
@@ -331,7 +348,7 @@ fn receive_run(
             .transport
             .receive(deadlines.next().min(now + Duration::from_millis(25)));
         let now = Instant::now();
-        if let Some(reason) = deadlines.stop(now, cancellation) {
+        if let Some(reason) = deadlines.stop(now, cancellation)? {
             if reason == StopReason::Canceled
                 && receive.accepted
                 && let Ok(frame) = message
@@ -463,7 +480,7 @@ fn receive_run(
                     );
                     None
                 };
-                if let Some(reason) = deadlines.stop(Instant::now(), cancellation) {
+                if let Some(reason) = deadlines.stop(Instant::now(), cancellation)? {
                     return Ok(stopped(reason));
                 }
                 return Ok(RunResult { report, artifacts });
@@ -608,7 +625,12 @@ struct Deadlines {
     wall: Instant,
     heartbeat: Option<Instant>,
     idle: Option<Instant>,
+    start_timeout_is_error: bool,
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error("runner did not accept Start before the handshake deadline")]
+struct StartTimeout;
 
 impl Deadlines {
     fn next(&self) -> Instant {
@@ -616,11 +638,20 @@ impl Deadlines {
         self.idle.map_or(deadline, |idle| deadline.min(idle))
     }
 
-    fn stop(&self, now: Instant, cancellation: &Cancellation) -> Option<StopReason> {
-        if now >= self.next() {
-            cancellation.stop(StopReason::Timeout);
+    fn stop(&self, now: Instant, cancellation: &Cancellation) -> Result<Option<StopReason>> {
+        if let Some(reason) = cancellation.reason() {
+            return Ok(Some(reason));
         }
-        cancellation.reason()
+        if now < self.next() {
+            return Ok(None);
+        }
+        if self.start_timeout_is_error && self.heartbeat.is_none() && self.handshake <= self.wall {
+            // Do not latch this protocol failure as a run timeout: an external
+            // stop can still win while the driver tears down the boundary.
+            return Err(StartTimeout.into());
+        }
+        cancellation.stop(StopReason::Timeout);
+        Ok(cancellation.reason())
     }
 }
 
@@ -856,13 +887,14 @@ mod tests {
     use sha2::{Digest, Sha256};
 
     use super::{
-        Body, Cancellation, Deadlines, ReapError, RunRequest, RunResult, Stage, Transport,
-        envelope, execute,
+        Body, Cancellation, Deadlines, ReapError, RunRequest, RunResult, Stage, StartTimeout,
+        Transport, envelope, execute,
     };
     use crate::core::tests::{RUN, profile, spec, start};
 
     #[derive(Default)]
     struct Trace {
+        start_sent: Cell<bool>,
         verified: Cell<Option<u64>>,
         sent: RefCell<Vec<u64>>,
         reaped: Cell<bool>,
@@ -870,7 +902,9 @@ mod tests {
         logs: Cell<usize>,
         acceptances: Cell<usize>,
         prefix: u64,
+        start_timeout_is_error: bool,
         reap_failure: bool,
+        stop_on_reap: Option<StopReason>,
         lease_on_finish: bool,
         disconnect: bool,
     }
@@ -887,9 +921,14 @@ mod tests {
             self.trace.prefix
         }
 
+        fn start_timeout_is_error(&self) -> bool {
+            self.trace.start_timeout_is_error
+        }
+
         fn send(&mut self, message: v1::Envelope, _: Instant) -> Result<()> {
             self.trace.sent.borrow_mut().push(message.seq);
             match message.body {
+                Some(Body::Start(_)) => self.trace.start_sent.set(true),
                 Some(Body::VerifiedAck(ack)) => self.trace.verified.set(Some(ack.manifest_seq)),
                 Some(Body::Cancel(cancel)) => self.trace.cancel.set(Some(cancel.reason())),
                 _ => {}
@@ -920,6 +959,9 @@ mod tests {
 
         fn reap(self) -> Result<()> {
             self.trace.reaped.set(true);
+            if let Some(reason) = self.trace.stop_on_reap {
+                self.cancellation.stop(reason);
+            }
             anyhow::ensure!(!self.trace.reap_failure, "boundary still present");
             Ok(())
         }
@@ -1095,12 +1137,56 @@ mod tests {
     #[test]
     fn silent_bootstrap_times_out_and_reaps() -> Result<()> {
         let staging = tempfile::tempdir()?;
-        let trace = Trace::default();
-        let result = execute_replay(staging.path(), &trace, |_| {})?;
-        assert_eq!(result.report.outcome(), v1::Outcome::Timeout);
-        assert!(result.artifacts.is_none());
-        assert_eq!(trace.cancel.get(), Some(StopReason::Timeout));
-        assert!(trace.reaped.get());
+        for start_timeout_is_error in [false, true] {
+            let trace = Trace {
+                start_timeout_is_error,
+                ..Trace::default()
+            };
+            let result = execute_replay(staging.path(), &trace, |_| {})?;
+            assert_eq!(result.report.outcome(), v1::Outcome::Timeout);
+            assert!(result.artifacts.is_none());
+            assert_eq!(trace.cancel.get(), Some(StopReason::Timeout));
+            assert!(trace.reaped.get());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn silent_start_is_a_handshake_error_only_when_requested_by_transport() -> Result<()> {
+        let staging = tempfile::tempdir()?;
+        for start_timeout_is_error in [false, true] {
+            let trace = Trace {
+                start_timeout_is_error,
+                ..Trace::default()
+            };
+            let result = execute_replay(staging.path(), &trace, |run| run.frames.clear());
+            if start_timeout_is_error {
+                let error = result.expect_err("silent Start must fail the handshake");
+                assert!(error.is::<StartTimeout>());
+            } else {
+                assert_eq!(result?.report.outcome(), v1::Outcome::Timeout);
+            }
+            assert!(trace.start_sent.get());
+            assert_eq!(trace.cancel.get(), Some(StopReason::Timeout));
+            assert!(trace.reaped.get());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn external_stop_during_start_timeout_cleanup_takes_priority() -> Result<()> {
+        let staging = tempfile::tempdir()?;
+        for reason in [StopReason::Canceled, StopReason::LeaseExpired] {
+            let trace = Trace {
+                start_timeout_is_error: true,
+                stop_on_reap: Some(reason),
+                ..Trace::default()
+            };
+            let result = execute_replay(staging.path(), &trace, |run| run.frames.clear())?;
+            assert_eq!(result.report.outcome(), v1::Outcome::Canceled);
+            assert_eq!(trace.cancel.get(), Some(StopReason::Timeout));
+            assert!(trace.reaped.get());
+        }
         Ok(())
     }
 
@@ -1235,7 +1321,7 @@ mod tests {
     }
 
     #[test]
-    fn each_of_handshake_wall_heartbeat_and_idle_can_time_out() {
+    fn each_of_handshake_wall_heartbeat_and_idle_can_time_out() -> Result<()> {
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
         for (wall, heartbeat, idle) in [
@@ -1249,16 +1335,44 @@ mod tests {
                 wall: at(wall),
                 heartbeat: heartbeat.map(at),
                 idle: idle.map(at),
+                start_timeout_is_error: false,
             };
             let cancellation = Cancellation::default();
-            assert_eq!(deadlines.stop(start, &cancellation), None);
+            assert_eq!(deadlines.stop(start, &cancellation)?, None);
             assert_eq!(
-                deadlines.stop(at(1), &cancellation),
+                deadlines.stop(at(1), &cancellation)?,
                 Some(StopReason::Timeout)
             );
         }
+        Ok(())
     }
 
+    #[test]
+    fn delayed_start_deadline_check_does_not_turn_handshake_into_wall_timeout() -> Result<()> {
+        let now = Instant::now();
+        for wall_first in [false, true] {
+            let deadlines = Deadlines {
+                handshake: now + Duration::from_millis(2),
+                wall: now + Duration::from_millis(if wall_first { 1 } else { 2 }),
+                heartbeat: None,
+                idle: None,
+                start_timeout_is_error: true,
+            };
+            let cancellation = Cancellation::default();
+            let result = deadlines.stop(now + Duration::from_millis(3), &cancellation);
+            if wall_first {
+                assert_eq!(result?, Some(StopReason::Timeout));
+            } else {
+                assert!(
+                    result
+                        .expect_err("handshake deadline won")
+                        .is::<StartTimeout>()
+                );
+                assert!(cancellation.reason().is_none());
+            }
+        }
+        Ok(())
+    }
     #[test]
     fn gaps_and_overruns_are_rejected_before_emitting_log_events() -> Result<()> {
         let staging = tempfile::tempdir()?;
