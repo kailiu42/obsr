@@ -5,7 +5,7 @@ Repotype: rpm-md
 Preinstall: aaa_base filesystem attr bash bash-sh coreutils diffutils
 Preinstall: fillup glibc grep pam permissions rpm sed tar
 Preinstall: libbz2-1 libgcc_s1 libncurses6 libreadline8 libz1 libselinux1
-Preinstall: libgcrypt20 libgpg-error0 liblzma5 libcap2 libacl1 libattr1
+Preinstall: libgcrypt20 libgpg-error0 libjitterentropy3 liblzma5 libcap2 libacl1 libattr1
 Preinstall: libpopt0 libelf1 libzstd1 libpcre2-8-0 libeconf0 liblua5_4-5
 VMinstall: util-linux libmount1 perl-base libblkid1 libuuid1 libsmartcols1 libcrypt1 kernel-obs-build
 
@@ -33,6 +33,7 @@ Prefer: -sdbootutil-rpm-scriptlets
 %define opensuse_bs 1
 %define do_profiling 1
 %define want_reproducible_builds 1
+%define install_info_prereq /bin/sh
 
 Macros:
 %suse_version 1600
@@ -44,6 +45,7 @@ Macros:
 %distribution openSUSE Leap 16.0
 %do_profiling 1
 %want_reproducible_builds 1
+%install_info_prereq /bin/sh
 %set_mtime_to_source_date_epoch Y
 %build_mtime_policy clamp_to_buildtime
 %use_source_date_epoch_as_buildtime Y

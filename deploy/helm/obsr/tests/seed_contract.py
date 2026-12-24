@@ -279,6 +279,54 @@ class Handler(BaseHTTPRequestHandler):
     do_PUT = do_POST = do_GET
 
 
+class SeedConfigContract(unittest.TestCase):
+    def test_bootstrap_dependencies_are_locked_in_the_correct_stage(self):
+        directives, _, _ = (SEED / "prjconf").read_text().partition("\nMacros:\n")
+        locked = {line.split()[0] for line in (SEED / "base.lock").read_text().splitlines()
+                  if line.strip() and not line.lstrip().startswith("#")}
+        stages = {
+            "preinstall": {"rpm", "glibc", "libgcrypt20", "libjitterentropy3", "bash", "bash-sh"},
+            "vminstall": {"util-linux", "perl-base", "kernel-obs-build"},
+        }
+        for stage in (*stages, "required", "support"):
+            with self.subTest(stage=stage):
+                packages = set()
+                for line in directives.splitlines():
+                    key, _, value = line.partition("#")[0].partition(":")
+                    if key.strip().lower() == stage:
+                        packages.update(value.split())
+                self.assertEqual(stages.get(stage, set()) - packages, set(), f"missing from {stage}")
+                self.assertEqual(packages - locked, set(), f"unlocked packages in {stage}")
+
+    def test_install_info_prereq_has_a_locked_shell_provider_in_both_phases(self):
+        directives, start, rest = (SEED / "prjconf").read_text().partition("\nMacros:\n")
+        macros, end, _ = rest.partition("\n:Macros")
+        self.assertTrue(start and end, "missing Macros block")
+        for text, prefix in ((directives, "%define install_info_prereq"),
+                             (macros, "%install_info_prereq")):
+            with self.subTest(definition=prefix):
+                key = prefix.split()
+                definitions = []
+                for line in text.splitlines():
+                    words = line.partition("#")[0].split()
+                    if words[:len(key)] == key:
+                        definitions.append(words[len(key):])
+                self.assertEqual(definitions, [["/bin/sh"]])
+
+        shell_providers = set()
+        preferences = set()
+        for line in directives.splitlines():
+            key, _, value = line.partition("#")[0].partition(":")
+            words = value.split()
+            if key.strip().lower() == "fileprovides" and words[:1] == ["/bin/sh"]:
+                shell_providers.update(words[1:])
+            elif key.strip().lower() == "prefer":
+                preferences.update(words)
+        self.assertIn("bash-sh", shell_providers)
+        self.assertIn("bash-sh", preferences)
+        self.assertNotIn("-bash-sh", preferences)
+
+
 class SeedContract(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix="obsr-seed-contract-")
