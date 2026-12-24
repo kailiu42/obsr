@@ -826,24 +826,28 @@ fn validate_result<'a>(id: &Provenance, result: &'a Map<String, Value>) -> Resul
         .transpose()?
         .flatten();
     let marker = result.get("same_result_marker");
+    // The reason is recorded in hashed provenance and compared as a paired input.
+    let counter_sync = id.input.get("reason").map(String::as_str) == Some("rebuild counter sync");
     if id.engine == "legacy" {
         let marker = marker
             .map(|value| boolean(value, "same_result_marker"))
             .transpose()?
             .unwrap_or(false);
-        let expected = match (legacy_code, package_error, marker) {
-            (Some(0), false, false) => "succeeded",
-            (Some(0), false, true) | (Some(2), false, false) => "unchanged",
-            (Some(3 | 4), true, false) => "failed",
-            (Some(3 | 4), false, false) => "retry",
-            (Some(1 | 5..=255), false, false) => "failed",
+        let expected = match (legacy_code, package_error) {
+            (Some(0), false) if marker && !counter_sync && id.format != "apk" => "unchanged",
+            (Some(0), false) => "succeeded",
+            (Some(2), false) if counter_sync => "succeeded",
+            (Some(2), false) => "unchanged",
+            (Some(3 | 4), true) => "failed",
+            (Some(3 | 4), false) => "retry",
+            (Some(1 | 5..=255), false) => "failed",
             // A stopped run can have only controller attribution and a tool signal.
-            (None, false, false)
+            (None, false)
                 if signal.is_some() && matches!(status, "failed" | "cancelled" | "retry") =>
             {
                 status
             }
-            _ => bail!("invalid legacy_code, package_error, or same_result_marker combination"),
+            _ => bail!("invalid legacy_code and package_error combination"),
         };
         ensure!(
             status == expected,
@@ -857,7 +861,11 @@ fn validate_result<'a>(id: &Provenance, result: &'a Map<String, Value>) -> Resul
     }
     match status {
         "succeeded" => ensure!(
-            exit == Some(0) && !package_error,
+            !package_error
+                && (exit == Some(0)
+                    || (counter_sync
+                        && exit == Some(2)
+                        && (id.engine == "native" || legacy_code == Some(2)))),
             "successful result contradicts tool exit or package error"
         ),
         "unchanged" => {

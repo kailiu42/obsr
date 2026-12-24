@@ -454,7 +454,11 @@ submission outcomes, result, log stages, buildenv, statistics, and resources).
 Successful runs include `buildenv.xml` and statistics; unchanged runs
 include statistics only. Failed, cancelled, and retry runs omit both;
 all outcomes require independent resource measurements. Record the old
-protocol result separately from the tool exit or signal.
+protocol result separately from the tool exit or signal. Record the build
+reason as `input.reason` on both sides when replaying `rebuild counter sync`.
+For those runs, legacy code 2 is success and the same-result marker does not
+override success. APK also ignores the marker; ordinary non-APK runs with
+legacy code 0 and the marker are unchanged.
 
 `input.receipt` names the hashed SHA-256 inventory (`input.sha256` for captured
 baselines). `input.receipt_sha256` is its digest, and `input.worker_image`
