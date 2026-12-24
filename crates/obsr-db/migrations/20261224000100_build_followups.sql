@@ -92,7 +92,7 @@ BEGIN
     END IF;
 
     IF NEW.state = 'finished' AND OLD.state <> 'finished' AND NEW.result <> 'failed' THEN
-        IF NEW.result = 'succeeded' AND EXISTS (
+        IF OLD.state = 'signing' AND NEW.result = 'succeeded' AND EXISTS (
             SELECT FROM jsonb_array_elements(NEW.manifest) AS file
             WHERE file->>'name' ~ '[.]rsasign([.]sig)?$'
         ) THEN
