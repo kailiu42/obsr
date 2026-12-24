@@ -120,11 +120,11 @@ async fn collect_inner(
     let verified = async {
         let Collected {
             mut result,
-            source_links,
+            dsc_sources,
             mut stats,
         } = collected?;
         if result.outcome == JobOutcome::Succeeded && layout.is_debian() {
-            debian::verify(&result.files, &source_links).await?;
+            debian::verify(&result.files, &dsc_sources).await?;
         }
         if let Some(metadata) = metadata {
             metadata.write(root, &mut result, &mut stats).await?;
@@ -246,7 +246,7 @@ impl Layout {
 #[derive(Debug)]
 struct Collected {
     result: BuildResult,
-    source_links: BTreeSet<String>,
+    dsc_sources: BTreeSet<String>,
     stats: ObsStatistics,
 }
 
@@ -265,7 +265,7 @@ fn collect_files(
         );
         return Ok(Collected {
             result,
-            source_links: BTreeSet::new(),
+            dsc_sources: BTreeSet::new(),
             stats: ObsStatistics::default(),
         });
     };
@@ -335,7 +335,7 @@ fn collect_files(
     result.files = staged.files;
     Ok(Collected {
         result,
-        source_links: staged.source_links,
+        dsc_sources: staged.dsc_sources,
         stats: stats.map_or_else(ObsStatistics::default, |text| {
             ObsStatistics::parse(&text, vm)
         }),
@@ -476,7 +476,7 @@ struct Stage {
     path: PathBuf,
     layout: Layout,
     files: BTreeMap<String, PathBuf>,
-    source_links: BTreeSet<String>,
+    dsc_sources: BTreeSet<String>,
     primary: bool,
 }
 
@@ -490,7 +490,7 @@ impl Stage {
             path,
             layout,
             files: BTreeMap::new(),
-            source_links: BTreeSet::new(),
+            dsc_sources: BTreeSet::new(),
             primary: false,
         })
     }
@@ -515,10 +515,20 @@ impl Stage {
                 || self.layout.is_debian() && upstream_signature(name),
             "reserved build result signature {name}"
         );
-        ensure!(
-            !self.files.contains_key(name),
-            "duplicate build result basename {name}"
-        );
+        if self.files.contains_key(name) {
+            // DEBS is flat and visited after the topdir, before OTHER.
+            // dpkg-source leaves an upstream tarball in the topdir; obs-build
+            // also links the original from its source directory into DEBS.
+            if let Origin::NativeDeb(topdir) = origin
+                && upstream_tarball(name)
+            {
+                let source = open_source_link(topdir, from, basename, meta)?;
+                self.check_source_copy(basename, meta, source)?;
+                self.dsc_sources.insert(name.to_owned());
+                return Ok(());
+            }
+            bail!("duplicate build result basename {name}");
+        }
         ensure!(
             self.files.len() < MAX_RESULT_FILES - 4,
             "too many result artifacts"
@@ -542,8 +552,9 @@ impl Stage {
                         .iter()
                         .any(|&suffix| name.ends_with(suffix)) =>
             {
-                self.copy_source_link(topdir, from, basename, meta)?;
-                self.source_links.insert(name.to_owned());
+                let source = open_source_link(topdir, from, basename, meta)?;
+                self.copy_source_link(basename, meta, source)?;
+                self.dsc_sources.insert(name.to_owned());
             }
             _ => bail!("unsafe hardlink on build result {name}"),
         }
@@ -645,53 +656,87 @@ impl Stage {
         Ok(())
     }
 
-    fn copy_source_link(
-        &self,
-        topdir: &OwnedFd,
-        from: &OwnedFd,
-        name: &CStr,
-        meta: &Stat,
-    ) -> Result<()> {
-        // The build has finished and its mounts have been released. obs-build
-        // links original .dsc inputs and their sources into native DEBS.
-        let source_flags = OFlags::PATH | OFlags::CLOEXEC;
-        let mut matched = false;
-        for dir in [c"SOURCES", c"SOURCES.DEB"] {
-            let Some(dir) = child_dir(topdir, dir)? else {
-                continue;
-            };
-            let fd = match openat2(&dir, name, source_flags, Mode::empty(), CONFINED) {
-                Ok(fd) => fd,
-                Err(Errno::NOENT) => continue,
-                Err(Errno::NOTDIR | Errno::LOOP | Errno::XDEV) => {
-                    bail!("unsafe Debian source companion {name:?}")
-                }
-                Err(error) => return Err(error).context("opening Debian source companion"),
-            };
-            if same_source(meta, &fstat(&fd)?) {
-                matched = true;
-                break;
-            }
-        }
-        ensure!(matched, "no confined Debian source companion for {name:?}");
-        let source = openat2(from, name, FILE_FLAGS, Mode::empty(), CONFINED)?;
-        ensure!(
-            same_source(meta, &fstat(&source)?),
-            "Debian source link changed for {name:?}"
-        );
+    fn copy_source_link(&self, name: &CStr, meta: &Stat, mut source: File) -> Result<()> {
         let dest = openat(
             &self.dir,
             name,
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
             Mode::RUSR | Mode::WUSR,
         )?;
-        let copied = io::copy(&mut File::from(source), &mut File::from(dest))?;
+        let copied = io::copy(&mut source, &mut File::from(dest))?;
         ensure!(
             copied == u64::try_from(meta.st_size)?,
             "Debian source size changed for {name:?}"
         );
         Ok(())
     }
+
+    fn check_source_copy(&self, name: &CStr, meta: &Stat, mut source: File) -> Result<()> {
+        let staged = openat2(&self.dir, name, FILE_FLAGS, Mode::empty(), CONFINED)?;
+        let staged_meta = fstat(&staged)?;
+        ensure!(
+            staged_meta.st_nlink == 1 && FileType::from_raw_mode(staged_meta.st_mode).is_file(),
+            "unsafe staged result {name:?}"
+        );
+        ensure!(
+            staged_meta.st_size == meta.st_size,
+            "duplicate Debian source size differs for {name:?}"
+        );
+
+        let mut staged = File::from(staged);
+        let mut remaining = u64::try_from(meta.st_size)?;
+        let mut original = [0; 8192];
+        let mut duplicate = [0; 8192];
+        while remaining != 0 {
+            let size = remaining.min(original.len() as u64) as usize;
+            source.read_exact(&mut original[..size])?;
+            staged.read_exact(&mut duplicate[..size])?;
+            ensure!(
+                original[..size] == duplicate[..size],
+                "duplicate Debian source contents differ for {name:?}"
+            );
+            remaining -= size as u64;
+        }
+        Ok(())
+    }
+}
+
+fn open_source_link(topdir: &OwnedFd, from: &OwnedFd, name: &CStr, meta: &Stat) -> Result<File> {
+    // The build has finished and its mounts have been released. obs-build
+    // links original .dsc inputs and their sources into native DEBS.
+    ensure!(
+        meta.st_nlink == 2 && FileType::from_raw_mode(meta.st_mode).is_file(),
+        "unsafe Debian source link {name:?}"
+    );
+    for dir in [c"SOURCES", c"SOURCES.DEB"] {
+        let Some(dir) = child_dir(topdir, dir)? else {
+            continue;
+        };
+        let fd = match openat2(
+            &dir,
+            name,
+            OFlags::PATH | OFlags::CLOEXEC,
+            Mode::empty(),
+            CONFINED,
+        ) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => continue,
+            Err(Errno::NOTDIR | Errno::LOOP | Errno::XDEV) => {
+                bail!("unsafe Debian source companion {name:?}")
+            }
+            Err(error) => return Err(error).context("opening Debian source companion"),
+        };
+        if same_source(meta, &fstat(&fd)?) {
+            let source = openat2(from, name, FILE_FLAGS, Mode::empty(), CONFINED)?;
+            let actual = fstat(&source)?;
+            ensure!(
+                same_source(meta, &actual) && meta.st_size == actual.st_size,
+                "Debian source link changed for {name:?}"
+            );
+            return Ok(File::from(source));
+        }
+    }
+    bail!("no confined Debian source companion for {name:?}")
 }
 
 fn check_apk_magic(dir: &OwnedFd, name: &CStr) -> Result<()> {
@@ -718,19 +763,18 @@ fn same_source(expected: &Stat, actual: &Stat) -> bool {
 }
 
 fn upstream_signature(name: &str) -> bool {
-    [
-        ".tar.gz.asc",
-        ".tar.bz2.asc",
-        ".tar.lzma.asc",
-        ".tar.xz.asc",
-    ]
-    .iter()
-    .filter_map(|&suffix| name.strip_suffix(suffix))
-    .filter_map(|stem| stem.rsplit_once(".orig"))
-    .any(|(package, component)| {
-        !package.is_empty()
-            && (component.is_empty() || component.len() > 1 && component.starts_with('-'))
-    })
+    name.strip_suffix(".asc").is_some_and(upstream_tarball)
+}
+
+fn upstream_tarball(name: &str) -> bool {
+    [".tar.gz", ".tar.bz2", ".tar.lzma", ".tar.xz"]
+        .iter()
+        .filter_map(|&suffix| name.strip_suffix(suffix))
+        .filter_map(|stem| stem.rsplit_once(".orig"))
+        .any(|(package, component)| {
+            !package.is_empty()
+                && (component.is_empty() || component.len() > 1 && component.starts_with('-'))
+        })
 }
 
 #[cfg(test)]
@@ -1193,6 +1237,113 @@ mod tests {
             let result = collect_success(slot.path(), layout).await?;
             assert_eq!(result.outcome, JobOutcome::Failed, "{case}");
             assert!(result.files.is_empty(), "{case}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn merges_only_identical_declared_native_debian_upstream_copies() -> Result<()> {
+        const MAIN: &str = "demo_1_amd64.deb";
+        const DEBUG: &str = "demo-dbgsym_1_amd64.deb";
+        const CHANGES: &[u8] = b"Files:\n\
+             \x20900150983cd24fb0d6963f7d28e17f72 3 misc optional demo_1_amd64.deb\n\
+             \x20900150983cd24fb0d6963f7d28e17f72 3 debug optional demo-dbgsym_1_amd64.deb\n";
+        let cases = [
+            "valid",
+            "different_content",
+            "different_size",
+            "wrong_digest",
+            "wrong_declared_size",
+            "undeclared",
+            "third_result",
+            "wrong_origin",
+            "unlinked_duplicate",
+            "wrong_companion",
+            "extra_link",
+            "symlink",
+            "duplicate_binary",
+            "duplicate_control",
+            "debbuild",
+        ];
+        for case in cases {
+            let slot = tempfile::tempdir()?;
+            let topdir = vm::build_root(slot.path()).join(RESULT_DIR);
+            let debbuild = case == "debbuild";
+            let debs = topdir.join(if debbuild { "DEBS/amd64" } else { "DEBS" });
+            let source = topdir.join("SOURCES");
+            write_result(&topdir, ARCHIVE, b"abc")?;
+            write_result(&source, ARCHIVE, b"abc")?;
+            for package in [MAIN, DEBUG] {
+                write_result(&debs, package, b"abc")?;
+            }
+            write_result(&debs, "demo_1_amd64.changes", CHANGES)?;
+            match case {
+                "undeclared" => {}
+                "wrong_digest" => write_result(
+                    &debs,
+                    "demo_1.dsc",
+                    b"Files:\n 00000000000000000000000000000000 3 demo_1.orig.tar.gz\n",
+                )?,
+                "wrong_declared_size" => write_result(
+                    &debs,
+                    "demo_1.dsc",
+                    b"Files:\n 900150983cd24fb0d6963f7d28e17f72 4 demo_1.orig.tar.gz\n",
+                )?,
+                _ => {
+                    write_result(&source, "demo_1.dsc", DSC)?;
+                    fs::hard_link(source.join("demo_1.dsc"), debs.join("demo_1.dsc"))?;
+                }
+            }
+            let companion = source.join(ARCHIVE);
+            let duplicate = debs.join(ARCHIVE);
+            match case {
+                "wrong_origin" => write_result(&topdir.join("OTHER"), ARCHIVE, b"abc")?,
+                "unlinked_duplicate" => write_result(&debs, ARCHIVE, b"abc")?,
+                "symlink" => symlink(&companion, &duplicate)?,
+                "wrong_companion" => {
+                    fs::write(slot.path().join(ARCHIVE), b"abc")?;
+                    fs::hard_link(slot.path().join(ARCHIVE), &duplicate)?;
+                }
+                _ => fs::hard_link(&companion, &duplicate)?,
+            }
+            match case {
+                "different_content" => fs::write(topdir.join(ARCHIVE), b"abd")?,
+                "different_size" => fs::write(topdir.join(ARCHIVE), b"abcd")?,
+                "third_result" => write_result(&topdir.join("OTHER"), ARCHIVE, b"abc")?,
+                "extra_link" => fs::hard_link(companion, slot.path().join(ARCHIVE))?,
+                "duplicate_binary" => write_result(&topdir, MAIN, b"abc")?,
+                "duplicate_control" => write_result(&topdir, "demo_1_amd64.changes", CHANGES)?,
+                _ => {}
+            }
+
+            let layout = if debbuild {
+                Layout::Debbuild
+            } else {
+                Layout::NativeDeb
+            };
+            let result = collect_success(slot.path(), layout).await?;
+            if case == "valid" {
+                assert_eq!(result.outcome, JobOutcome::Succeeded);
+                assert_eq!(
+                    result.files.keys().map(String::as_str).collect::<Vec<_>>(),
+                    [
+                        "_buildenv",
+                        "_statistics",
+                        DEBUG,
+                        "demo_1.dsc",
+                        ARCHIVE,
+                        "demo_1_amd64.changes",
+                        MAIN,
+                    ]
+                );
+                for name in [ARCHIVE, MAIN, DEBUG] {
+                    assert_eq!(fs::read(&result.files[name])?, b"abc", "{name}");
+                }
+                assert_eq!(fs::metadata(&result.files[ARCHIVE])?.nlink(), 1);
+            } else {
+                assert_eq!(result.outcome, JobOutcome::Failed, "{case}");
+                assert!(result.files.is_empty(), "{case}");
+            }
         }
         Ok(())
     }
