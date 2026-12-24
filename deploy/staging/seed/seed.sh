@@ -5,7 +5,8 @@ shopt -s nullglob dotglob
 umask 077
 export LC_ALL=C
 
-base=openSUSE:Leap:16.0
+leap=openSUSE:Leap:16.0
+base=$leap:Base
 home=home:admin
 repo=/build/$base/standard/x86_64/_repository
 api=${OBSR_SEED_API:-http://obsr-api.obsr-staging.svc:8080}
@@ -103,6 +104,13 @@ ensure_project() {
     if ! probe "/source/$1/_meta"; then
         put "/source/$1/_meta" application/xml "$2"
         changed "created project $1"
+    fi
+}
+
+ensure_signing_key() {
+    if ! probe "/source/$1/_pubkey"; then
+        write_api POST "/source/$1?cmd=createkey"
+        changed "created signing key for $1"
     fi
 }
 
@@ -209,13 +217,13 @@ extract_srpm() {
 }
 
 seed_package() {
-    local package=$1 target=/source/$home/$1
+    local package=$1 target=/source/$leap/$1
     local owner path sha spec extra keep='' file name attrs digest url
     if ! probe "$target/_meta"; then
         printf '<package name="%s" project="%s"><title>%s</title><description/></package>\n' \
-            "$package" "$home" "$package" > "$work/package.xml"
+            "$package" "$leap" "$package" > "$work/package.xml"
         put "$target/_meta" application/xml "$work/package.xml"
-        changed "created package $home/$package"
+        changed "created package $leap/$package"
     fi
     if has_history "$target"; then
         return
@@ -266,18 +274,17 @@ seed_package() {
             !/[[:space:]]error=/ { committed = 1 }
         END { exit !committed }
     ' "$response" || die "commitfilelist did not commit $package"
-    changed "imported sources for $home/$package"
+    changed "imported sources for $leap/$package"
     rm -rf -- "$work/files"
 }
 
 authenticate
 seed_base
 authenticate
+ensure_project "$leap" "$data/leap.xml"
+ensure_signing_key "$leap"
 ensure_project "$home" "$data/home.xml"
-if ! probe "/source/$home/_pubkey"; then
-    write_api POST "/source/$home?cmd=createkey"
-    changed "created signing key for $home"
-fi
+ensure_signing_key "$home"
 for package in glibc kernel zlib gawk hello; do
     authenticate
     seed_package "$package"

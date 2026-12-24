@@ -722,15 +722,23 @@ Never change the clean CronJob's suspension.
 
 ## Verify and maintain the Staging examples
 
-The seed fills `openSUSE:Leap:16.0/standard/x86_64` with the locked Leap
-16.0 RPM build root, creates `home:admin` and its signing key if missing,
-and imports `glibc`, `kernel` (`kernel-default`), `zlib`, `gawk`, and
-`hello`. The seed import itself preserves existing metadata, config
-revisions, signing keys, same-name RPMs (even at different versions),
-and packages with source history. That makes a separately authorized
-targeted seed retry possible after a partial import. It does not make
-the clean Job non-destructive. A nightly does not repair missing examples
-or upgrade seeded RPMs.
+On a fresh deployment, the seed creates three projects maintained by
+`admin`, each with a `standard` repository for `x86_64`:
+
+| Project | Repository path | Seed contents |
+| --- | --- | --- |
+| `openSUSE:Leap:16.0:Base` | None | Pinned Leap 16.0 build-root RPMs in `_repository` and `prjconf`. Build and publish are disabled; no signing key is seeded. |
+| `openSUSE:Leap:16.0` | `openSUSE:Leap:16.0:Base/standard` | Signing key and five source packages: `glibc`, `kernel` (`kernel-default`), `zlib`, `gawk`, and `hello`. Build and publish are enabled. |
+| `home:admin` | `openSUSE:Leap:16.0/standard` | Its own signing key; empty for personal test packages. |
+
+The seed only fills missing data. It preserves existing metadata, config
+history (including a saved deletion), signing keys, same-name RPMs (even
+at different versions), and packages with source history. After a partial
+import, use a separately authorized seed-only retry, without a concurrent
+deploy, seed run, or project edit. A complete retry reports
+`seed: no changes; all seed data already present`. The seed does not
+migrate old project metadata or remove old packages; the clean Job remains
+destructive. Nightly does not retry the seed or upgrade seeded RPMs.
 
 To refresh `base.lock` and `sources.lock`, run `bash
 deploy/staging/seed/refresh-lock.sh` from the repository root with Docker
@@ -747,10 +755,14 @@ volume and stream data instead of buffering RPMs in memory. The Job keeps
 its `100m` CPU and `512Mi` memory limits and one-hour deadline, including
 Helm. Imports use the existing `35Gi` source and `60Gi` repository PVCs.
 
-After a clean deployment, use `osc results
-home:admin -r standard -a x86_64` to check all five packages; none should
-report `unresolvable`. Running the builds and checking signatures also
-requires an online `x86_64` KVM Worker.
+After a clean deployment, compare
+`osc api /build/openSUSE:Leap:16.0:Base/standard/x86_64/_repository`
+with `base.lock` and check the Base `_config`. Check `_pubkey` on both
+`openSUSE:Leap:16.0` and `home:admin`, and use `osc ls` on each project to
+confirm the five Leap source packages and the empty home project.
+Use `osc results openSUSE:Leap:16.0 -r standard -a x86_64` to check that
+none of the five packages reports `unresolvable`. Verifying built,
+published, signed RPMs also requires an online `x86_64` KVM Worker.
 
 ## Connect an external Worker
 
