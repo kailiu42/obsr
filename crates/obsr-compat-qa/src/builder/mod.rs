@@ -2,6 +2,7 @@
 
 mod capture;
 mod compare;
+mod receipt;
 mod report;
 
 use std::path::{Path, PathBuf};

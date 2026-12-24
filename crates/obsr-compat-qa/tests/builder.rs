@@ -15,8 +15,16 @@ const EXTRA: &str = "patch-doc-1-1.x86_64.rpm";
 const FILE: &str = "/usr/bin/example";
 const FILE_POINTER: &str = "~1usr~1bin~1example";
 const SHA256_EMPTY: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-const RECEIPT: &str = "builder-test-receipt\n";
-const RECEIPT_SHA256: &str = "78cfc2e74765e9601fa2d6b11011100766dd776ddea2ce71d62f8225f68e8ace";
+const RECEIPT_PATH: &str = "input.sha256";
+const SOURCE_DIGEST: &str = "1a4b78d9b9b2d33688bb0ca4610129613894718ef471ef28249fadd86ff5a6cc";
+const CHANGED_SOURCE_DIGEST: &str =
+    "69cfc427b23383730892c557f2246bda0f876f834893ed0d04b361a95e72a9c0";
+const RECEIPT: &str = "\
+1c8083134485b4a3969dec0864872e7ee01d3cdadfcd1ce261894c2b0f2204f8  build.conf\n\
+90366430d51ae8baba4c9cb0a8f8b7ded599bb428409e458adffdb70fc05231d  packages/tool-1-1.x86_64.rpm\n\
+4a7c9eddbdf756a7fad4ea0435c1dc150eb6dbcad597ded01d98c5b7673ba99c  recipe\n\
+54df91ee04473699ff31ddba9784313efd028709d165a9cab1561757844688bd  rpmlist\n\
+1a4b78d9b9b2d33688bb0ca4610129613894718ef471ef28249fadd86ff5a6cc  source/patch.spec\n";
 const SCENARIOS: [&str; 6] = [
     "baseline",
     "multi_subpackage",
@@ -55,6 +63,19 @@ impl Bundle {
 
     fn write_candidate(&self, id: usize, candidate: Value) -> Result<()> {
         write_run(&self.path().join(format!("pair-{id}/native")), candidate)
+    }
+
+    fn write_candidate_with_receipt(
+        &self,
+        id: usize,
+        candidate: Value,
+        receipt: &str,
+    ) -> Result<()> {
+        write_run_with_receipt(
+            &self.path().join(format!("pair-{id}/native")),
+            candidate,
+            receipt,
+        )
     }
 
     fn compare(&self, exceptions: &[Value]) -> Result<Value> {
@@ -121,11 +142,33 @@ fn package(kind: &str, arch: &str) -> Value {
 
 fn run(id: usize, engine: &str, total_ms: u64) -> Value {
     let scenario = SCENARIOS[id % SCENARIOS.len()];
-    let (status, tool_exit, tool_signal, attribution) = match scenario {
-        "failure" => ("failed", Some(1), None, Some("package command failed")),
-        "resource_limit" => ("failed", None, Some(9), Some("memory limit")),
-        "interruption" => ("cancelled", None, Some(15), Some("interrupted")),
-        _ => ("succeeded", Some(0), None, None),
+    let (status, legacy_code, package_error, tool_exit, tool_signal, attribution) = match scenario {
+        "failure" => (
+            "failed",
+            Some(3),
+            true,
+            Some(1),
+            None,
+            Some("package command failed"),
+        ),
+        "resource_limit" => ("failed", Some(4), true, None, Some(9), Some("memory limit")),
+        "interruption" => (
+            "cancelled",
+            None,
+            false,
+            None,
+            Some(15),
+            Some("interrupted"),
+        ),
+        "dynamic_dependencies" => (
+            "unchanged",
+            Some(2),
+            false,
+            Some(0),
+            None,
+            Some("dynamic dependencies unchanged"),
+        ),
+        _ => ("succeeded", Some(0), false, Some(0), None, None),
     };
     let succeeded = status == "succeeded";
     let mut packages = BTreeMap::new();
@@ -136,9 +179,6 @@ fn run(id: usize, engine: &str, total_ms: u64) -> Value {
         packages.insert(EXTRA, package("subpackage", "x86_64"));
     }
     let artifacts: Vec<_> = packages.keys().copied().collect();
-    let buildenv = format!(
-        r#"<buildinfo package="example" arch="x86_64"><srcmd5>{id:032x}</srcmd5><bdep name="tool" version="1" arch="x86_64"/></buildinfo>"#
-    );
     let mut run = json!({
         "schema_version": 1,
         "engine": engine,
@@ -161,8 +201,7 @@ fn run(id: usize, engine: &str, total_ms: u64) -> Value {
             "toolchain": "toolchain",
             "quota": "quota",
             "worker_image": format!("sha256:{SHA256_EMPTY}"),
-            "receipt": "receipt.txt",
-            "receipt_sha256": RECEIPT_SHA256,
+            "receipt": RECEIPT_PATH,
         },
         "run_id": format!("{engine}-run-{id}"),
         "root_id": format!("{engine}-root-{id}"),
@@ -185,13 +224,11 @@ fn run(id: usize, engine: &str, total_ms: u64) -> Value {
             },
             "result": {
                 "status": status,
-                "package_error": scenario == "failure",
+                "package_error": package_error,
                 "tool_exit": tool_exit,
                 "tool_signal": tool_signal,
             },
             "log": {"phases": ["setup", "main", "post"], "diagnostics": [], "evidence": "build.log"},
-            "buildenv": buildenv,
-            "statistics": {"build": {"unit": "ms", "value": total_ms, "missing": false}},
             "resources": {
                 "setup_ms": 100,
                 "main_ms": total_ms - 200,
@@ -208,8 +245,19 @@ fn run(id: usize, engine: &str, total_ms: u64) -> Value {
     if let Some(attribution) = attribution {
         run["observation"]["result"]["attribution"] = json!(attribution);
     }
-    if engine == "legacy" {
-        run["observation"]["result"]["legacy_code"] = json!(if succeeded { 0 } else { 3 });
+    if engine == "legacy"
+        && let Some(code) = legacy_code
+    {
+        run["observation"]["result"]["legacy_code"] = json!(code);
+    }
+    if succeeded {
+        run["observation"]["buildenv"] = json!(format!(
+            r#"<buildinfo package="example" arch="x86_64"><srcmd5>{id:032x}</srcmd5><bdep name="tool" version="1" arch="x86_64"/></buildinfo>"#
+        ));
+    }
+    if matches!(status, "succeeded" | "unchanged") {
+        run["observation"]["statistics"] =
+            json!({"build": {"unit": "ms", "value": total_ms, "missing": false}});
     }
     run
 }
@@ -219,35 +267,44 @@ fn write_json(path: &Path, value: &Value) -> Result<()> {
     Ok(())
 }
 
-fn write_run(dir: &Path, mut run: Value) -> Result<()> {
+fn write_run(dir: &Path, run: Value) -> Result<()> {
+    write_run_with_receipt(dir, run, RECEIPT)
+}
+
+fn write_run_with_receipt(dir: &Path, mut run: Value, receipt: &str) -> Result<()> {
     fs::create_dir_all(dir)?;
     let observation = run
         .as_object_mut()
         .and_then(|run| run.remove("observation"))
         .context("synthetic run must contain an observation")?;
-    let mut paths = vec![
-        "observation.json",
-        "provenance.json",
-        "buildenv.xml",
-        "receipt.txt",
-    ];
-    fs::write(dir.join("receipt.txt"), RECEIPT)?;
+    let mut paths = vec!["observation.json", "provenance.json"];
+    fs::write(dir.join(RECEIPT_PATH), receipt)?;
+    let receipt_sum = checksums(dir, &[RECEIPT_PATH])?;
+    let receipt_digest = checksum(&receipt_sum)?;
+    run["input"]["receipt_sha256"] = json!(receipt_digest);
     write_json(&dir.join("observation.json"), &observation)?;
     write_json(&dir.join("provenance.json"), &run)?;
-    fs::write(
-        dir.join("buildenv.xml"),
-        observation["buildenv"]
-            .as_str()
-            .context("synthetic buildenv")?,
-    )?;
+    let buildenv_path = dir.join("buildenv.xml");
+    if let Some(buildenv) = observation["buildenv"].as_str() {
+        fs::write(&buildenv_path, buildenv)?;
+        paths.push("buildenv.xml");
+    } else if buildenv_path.try_exists()? {
+        fs::remove_file(buildenv_path)?;
+    }
     for section in ["install", "security", "submission", "log"] {
         let path = observation[section]["evidence"]
             .as_str()
             .context("synthetic log path")?;
-        fs::write(
-            dir.join(path),
-            format!("{section}: {}\n", observation[section]),
-        )?;
+        let contents = if section == "log" {
+            // Distinguish independent test cases even when their outcome has no buildenv.
+            format!(
+                "source {}: {}\n",
+                run["input"]["source"], observation[section]
+            )
+        } else {
+            format!("{section}: {}\n", observation[section])
+        };
+        fs::write(dir.join(path), contents)?;
         paths.push(path);
     }
     for artifact in observation["packages"]
@@ -261,30 +318,35 @@ fn write_run(dir: &Path, mut run: Value) -> Result<()> {
         )?;
         paths.push(artifact);
     }
+    let sums = checksums(dir, &paths)?;
+    let evidence: BTreeMap<_, _> = paths
+        .into_iter()
+        .zip(sums.lines())
+        .map(|(path, line)| Ok((path, checksum(line)?)))
+        .chain(std::iter::once(Ok((RECEIPT_PATH, receipt_digest))))
+        .collect::<Result<_>>()?;
+    run["evidence"] = json!(evidence);
+    run["observation"] = observation;
+    write_json(&dir.join("run.json"), &run)
+}
+
+fn checksums(dir: &Path, paths: &[&str]) -> Result<String> {
     let sums = Command::new("sha256sum")
         .current_dir(dir)
-        .args(&paths)
+        .args(paths)
         .output()?;
     ensure!(
         sums.status.success(),
         "hash synthetic evidence: {}",
         String::from_utf8_lossy(&sums.stderr)
     );
-    let stdout = std::str::from_utf8(&sums.stdout)?;
-    let evidence: BTreeMap<_, _> = paths
-        .into_iter()
-        .zip(stdout.lines())
-        .map(|(path, line)| {
-            let checksum = line
-                .split_ascii_whitespace()
-                .next()
-                .context("missing checksum")?;
-            Ok((path, checksum))
-        })
-        .collect::<Result<_>>()?;
-    run["evidence"] = json!(evidence);
-    run["observation"] = observation;
-    write_json(&dir.join("run.json"), &run)
+    Ok(String::from_utf8(sums.stdout)?)
+}
+
+fn checksum(line: &str) -> Result<&str> {
+    line.split_ascii_whitespace()
+        .next()
+        .context("missing checksum")
 }
 
 fn clean_pair(bundle: &mut Bundle, id: usize, candidate_ms: u64) -> Result<()> {
@@ -444,6 +506,150 @@ fn rejects_unexplained_semantic_and_missing_statistics_differences() -> Result<(
 }
 
 #[test]
+fn compares_verified_receipt_inventory_instead_of_receipt_bytes_or_input_ids() -> Result<()> {
+    let mut bundle = Bundle::new()?;
+    clean_pair(&mut bundle, 0, 1_000)?;
+    let reordered = RECEIPT
+        .lines()
+        .rev()
+        .map(|line| line.replacen("  ", "  ./", 1) + "\n")
+        .collect::<String>();
+    bundle.write_candidate_with_receipt(0, run(0, "native", 1_000), &reordered)?;
+    assert_verdict(&bundle.compare(&[])?, true, false);
+
+    let changed_source = reordered.replace(SOURCE_DIGEST, CHANGED_SOURCE_DIGEST);
+    bundle.write_candidate_with_receipt(0, run(0, "native", 1_000), &changed_source)?;
+    let report = bundle.compare(&[])?;
+    assert_verdict(&report, false, false);
+    assert_difference(&report["pairs"][0], "/input/snapshot/source~1patch.spec");
+    Ok(())
+}
+
+#[test]
+fn validates_output_metadata_by_result() -> Result<()> {
+    let mut bundle = Bundle::new()?;
+    let mut failed = run(2, "native", 1_000);
+    failed["observation"]["buildenv"] = Value::Null;
+    failed["observation"]["statistics"] = Value::Null;
+    bundle.add(2, run(2, "legacy", 1_000), failed)?;
+    clean_pair(&mut bundle, 3, 1_000)?;
+    assert_verdict(&bundle.compare(&[])?, true, false);
+
+    let cases = [
+        (0, "buildenv", None),
+        (6, "statistics", None),
+        (8, "resources", None),
+        (9, "statistics", None),
+        (
+            14,
+            "buildenv",
+            Some(json!("<buildinfo><bdep/></buildinfo>")),
+        ),
+        (
+            20,
+            "statistics",
+            Some(json!({"build": {"unit": "ms", "value": 1_000, "missing": false}})),
+        ),
+    ];
+    for (id, field, value) in &cases {
+        let mut candidate = run(*id, "native", 1_000);
+        let observation = candidate["observation"]
+            .as_object_mut()
+            .context("synthetic observation must be an object")?;
+        if let Some(value) = value {
+            observation.insert((*field).to_owned(), value.clone());
+        } else {
+            observation.remove(*field);
+        }
+        bundle.add(*id, run(*id, "legacy", 1_000), candidate)?;
+    }
+    let report = bundle.compare(&[])?;
+    assert_verdict(&report, false, false);
+    for (index, (_, field, _)) in cases.iter().enumerate() {
+        assert_pair_diagnostic(&report["pairs"][index + 2], field);
+    }
+    Ok(())
+}
+
+#[test]
+fn maps_legacy_protocol_codes_independently_of_tool_exit() -> Result<()> {
+    let mut bundle = Bundle::new()?;
+    clean_pair(&mut bundle, 3, 1_000)?;
+    for (failed_id, retry_id, code) in [(2, 5, 3), (4, 11, 4)] {
+        let mut legacy = run(failed_id, "legacy", 1_000);
+        let mut candidate = run(failed_id, "native", 1_000);
+        if code == 3 {
+            // Raw tool exit 2 does not mean the legacy protocol reported unchanged.
+            legacy["observation"]["result"]["tool_exit"] = json!(2);
+            candidate["observation"]["result"]["tool_exit"] = json!(2);
+        }
+        bundle.add(failed_id, legacy, candidate)?;
+
+        let mut legacy = run(retry_id, "legacy", 1_000);
+        let mut candidate = run(retry_id, "native", 1_000);
+        legacy["observation"]["result"]["legacy_code"] = json!(code);
+        for run in [&mut legacy, &mut candidate] {
+            run["observation"]["result"]["status"] = json!("retry");
+        }
+        bundle.add(retry_id, legacy, candidate)?;
+    }
+    assert_verdict(&bundle.compare(&[])?, true, false);
+
+    let cases = [
+        (0, 2, false, "succeeded"),
+        (9, 0, false, "unchanged"),
+        (8, 3, false, "failed"),
+        (10, 4, false, "failed"),
+        (17, 3, true, "retry"),
+        (23, 4, true, "retry"),
+    ];
+    for (id, code, package_error, status) in cases {
+        let mut legacy = run(id, "legacy", 1_000);
+        let mut candidate = run(id, "native", 1_000);
+        let result = &mut legacy["observation"]["result"];
+        result["legacy_code"] = json!(code);
+        result["package_error"] = json!(package_error);
+        result["status"] = json!(status);
+        candidate["observation"]["result"]["status"] = json!(status);
+        bundle.add(id, legacy, candidate)?;
+    }
+    let report = bundle.compare(&[])?;
+    assert_verdict(&report, false, false);
+    for index in 0..cases.len() {
+        assert_pair_diagnostic(&report["pairs"][index + 5], "legacy_code");
+    }
+    Ok(())
+}
+
+#[test]
+fn constrains_resource_limit_and_interruption_outcomes() -> Result<()> {
+    let mut bundle = Bundle::new()?;
+    clean_pair(&mut bundle, 4, 1_000)?;
+    clean_pair(&mut bundle, 5, 1_000)?;
+    assert_verdict(&bundle.compare(&[])?, true, false);
+
+    for (id, scenario, result) in [
+        (11, "resource_limit", "retry"),
+        (17, "resource_limit", "cancelled"),
+        (10, "interruption", "failed"),
+    ] {
+        let mut legacy = run(id, "legacy", 1_000);
+        let mut candidate = run(id, "native", 1_000);
+        for run in [&mut legacy, &mut candidate] {
+            run["scenario"] = json!(scenario);
+            run["observation"]["result"]["status"] = json!(result);
+        }
+        bundle.add(id, legacy, candidate)?;
+    }
+    let report = bundle.compare(&[])?;
+    assert_verdict(&report, false, false);
+    for index in 2..5 {
+        assert_pair_diagnostic(&report["pairs"][index], "scenario");
+    }
+    Ok(())
+}
+
+#[test]
 fn requires_thirty_unique_pairs_and_includes_exactly_ten_percent_p95() -> Result<()> {
     let mut bundle = Bundle::new()?;
     for id in 0..29 {
@@ -533,7 +739,7 @@ fn does_not_pool_samples_across_rollout_groups() -> Result<()> {
     assert_eq!(counts["other-pool"], 1, "{report}");
 
     let mut candidate = run(29, "native", 1_000);
-    candidate["input"]["worker_image"] = json!(format!("sha256:{RECEIPT_SHA256}"));
+    candidate["input"]["worker_image"] = json!(format!("sha256:{SOURCE_DIGEST}"));
     write_run(
         &bundle.path().join("pair-29/legacy"),
         run(29, "legacy", 1_000),
