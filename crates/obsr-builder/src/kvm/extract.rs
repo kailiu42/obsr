@@ -215,14 +215,7 @@ pub fn select_project_kernel_in_cgroup(
         )));
     }
     // Validate storage first, even when the declared architecture or RPM is wrong.
-    visit_object(objects, blob, &rpm_sha256, cancel, deadline, |_| Ok(())).map_err(|error| {
-        match error {
-            SelectionError::Project(_) => SelectionError::Storage(anyhow!(
-                "project boot object verification exceeded the extraction deadline"
-            )),
-            error => error,
-        }
-    })?;
+    verify_object(objects, blob, &rpm_sha256, cancel, deadline)?;
     let nevra = dep
         .nevra
         .as_ref()
@@ -335,6 +328,16 @@ fn check_deadline(cancel: &Cancellation, deadline: Instant) -> Result<(), Select
         )));
     }
     Ok(())
+}
+
+fn verify_object(
+    objects: &File,
+    blob: &Blob,
+    expected: &[u8; 32],
+    cancel: &Cancellation,
+    deadline: Instant,
+) -> Result<(), SelectionError> {
+    visit_object(objects, blob, expected, cancel, deadline, |_| Ok(()))
 }
 
 fn visit_object(
@@ -1294,7 +1297,8 @@ fn boot_bounds() {
 mod tests {
     use super::{
         Blob, Cancellation, Dependency, Extractor, ExtractorChild, Instant, Nevra, PACKAGE,
-        Request, SelectionError, WALL, candidate_dependency, exchange, read_cpio, visit_object,
+        Request, SelectionError, WALL, candidate_dependency, exchange, read_cpio, verify_object,
+        visit_object,
     };
     use obsr_proto::builder::v1::StopReason;
     use sha2::{Digest, Sha256};
@@ -1538,15 +1542,18 @@ mod tests {
         .expect("matching range");
         assert_eq!(range, b"RPM");
         assert!(matches!(
-            visit_object(
-                &file,
-                &blob,
-                &[0; 32],
-                &cancel,
-                Instant::now() + WALL,
-                |_| Ok(())
-            ),
+            verify_object(&file, &blob, &[0; 32], &cancel, Instant::now() + WALL,),
             Err(SelectionError::Storage(_))
+        ));
+        let expired = Instant::now();
+        assert!(matches!(
+            verify_object(&file, &blob, &expected, &cancel, expired),
+            Err(SelectionError::Project(_))
+        ));
+        cancel.stop(StopReason::LeaseExpired);
+        assert!(matches!(
+            verify_object(&file, &blob, &expected, &cancel, expired),
+            Err(SelectionError::Canceled)
         ));
     }
 
