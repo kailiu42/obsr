@@ -18,7 +18,8 @@ normal releases run inside the cluster.
 - The `infra-services/infra-obsr-staging-gateway` Gateway allows routes from
   this namespace and serves TLS for `obsr-stag.jcsmt.com` and
   `*.obsr-stag.jcsmt.com`. It overwrites `X-Forwarded-*` for Keycloak;
-  restrict direct TCP 8080 ingress to the Gateway. Its gRPC listener
+  restrict Keycloak TCP 8080 ingress to the Gateway and required
+  same-namespace traffic, including seed requests. Its gRPC listener
   supports long-lived HTTP/2 streams to the dispatcher's h2c Service, and
   its storage listeners support long-running GET and 8 MiB PATCH bodies.
 - NetworkPolicies allow DNS and the required app traffic, including API
@@ -46,12 +47,16 @@ normal releases run inside the cluster.
   policies, permissions, or the deployer ServiceAccount.
 - Before running the clean deployer, verify the cluster policy in
   `services/obsr/06-deployer-egress.yaml` for the same deployer Pod selector:
-  allow `downloadcontentcdn.opensuse.org:443` for openSUSE RPMs and
-  `sso.obsr-stag.jcsmt.com:443` for the Staging token endpoint, in addition to
-  the existing GitHub/GHCR hosts. The CDN is the only new public upstream;
-  the seed does not follow redirects. Permit TCP 8080 to the in-namespace
-  `obsr-api.obsr-staging.svc` Service and allow matching API ingress from
-  the deployer.
+  allow `downloadcontentcdn.opensuse.org:443` for openSUSE RPMs in addition
+  to the existing GitHub/GHCR hosts. The seed does not follow redirects.
+  The existing `allow-same-namespace` policy permits the deployer to reach
+  `obsr-api.obsr-staging.svc:8080` and the internal Keycloak Service. By
+  default the seed fetches tokens from
+  `http://keycloak-obsr-staging.obsr-staging.svc:8080/realms/obsr-staging`
+  over cluster-local HTTP, not through the Gateway. Set `OBSR_SEED_ISSUER`
+  to a non-empty realm URL to override where the seed fetches tokens.
+  Keycloak still issues tokens with the public HTTPS issuer
+  `https://sso.obsr-stag.jcsmt.com/realms/obsr-staging`.
 
 Save this non-secret overlay as `staging-site.yaml`. Keep the external
 Secret references, issuer and Staging resource budget intact; the deployer

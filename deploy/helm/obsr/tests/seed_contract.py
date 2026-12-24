@@ -22,6 +22,7 @@ HOME = "/source/home:admin"
 REPO = "/build/openSUSE:Leap:16.0/standard/x86_64/_repository"
 PACKAGES = ("glibc", "kernel", "zlib", "gawk", "hello")
 TOKEN_ENDPOINT = "/protocol/openid-connect/token"
+STAGING_ISSUER = "http://keycloak-obsr-staging.obsr-staging.svc:8080/realms/obsr-staging"
 CLIENT_SECRET = "fixture-client-secret+a&b=c"
 TOKEN_PREFIX = "fixture.oidc.access-token"
 RPM_NAMES = ("gcc", "libgcc", "libgcc-compat")
@@ -291,7 +292,7 @@ class SeedContract(unittest.TestCase):
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
 
-    def seed(self, expected=None):
+    def seed(self, expected=None, *, issuer="fixture", expected_token_url=None):
         url = f"http://127.0.0.1:{self.server.server_port}"
         root = Path("/fixture") if IMAGE else self.root
         env = {
@@ -301,11 +302,34 @@ class SeedContract(unittest.TestCase):
             "NO_PROXY": "127.0.0.1",
             "no_proxy": "127.0.0.1",
             "OBSR_SEED_API": url,
-            "OBSR_SEED_ISSUER": url,
             "OBSR_SEED_UPSTREAM": f"{url}/cdn",
             "OBSR_SEED_SECRET_FILE": str(root / "client-secret"),
             "OBSR_SEED_DATA_DIR": str(root),
         }
+        if issuer is not None:
+            env["OBSR_SEED_ISSUER"] = url if issuer == "fixture" else issuer
+        if expected_token_url is not None:
+            # Check the complete URL before forwarding the request body to the
+            # fixture. All other requests must stay on the loopback API/CDN.
+            (self.root / "curl-fixture.sh").write_text("""\
+curl() {
+    local target=${!#}
+    case "$target" in
+        "$EXPECTED_TOKEN_URL")
+            command curl "${@:1:$#-1}" "$FIXTURE_TOKEN_URL" ;;
+        "$OBSR_SEED_API"/source/* | "$OBSR_SEED_API"/build/* | "$OBSR_SEED_UPSTREAM"/*)
+            command curl "$@" ;;
+        *)
+            printf 'unexpected seed request URL: %s\\n' "$target" >&2
+            return 1 ;;
+    esac
+}
+""", encoding="utf-8")
+            env.update({
+                "BASH_ENV": str(root / "curl-fixture.sh"),
+                "EXPECTED_TOKEN_URL": expected_token_url,
+                "FIXTURE_TOKEN_URL": url + TOKEN_ENDPOINT,
+            })
         args = ["-x", str(root / "seed.sh")]
         if IMAGE:
             # Exercise the pinned image as the fixture owner with no writable
@@ -322,7 +346,10 @@ class SeedContract(unittest.TestCase):
             command += [IMAGE, *args]
         else:
             command = ["bash", *args]
-        run = subprocess.run(command, env=os.environ | env if not IMAGE else None,
+        host_env = os.environ.copy()
+        host_env.pop("OBSR_SEED_ISSUER", None)
+        host_env.pop("BASH_ENV", None)
+        run = subprocess.run(command, env=host_env | env if not IMAGE else host_env,
                              capture_output=True, text=True, timeout=25, check=False)
         output = run.stdout + run.stderr
         for credential in (CLIENT_SECRET, TOKEN_PREFIX):
@@ -334,6 +361,12 @@ class SeedContract(unittest.TestCase):
             self.assertNotEqual(run.returncode, 0, output)
             self.assertIn(expected, output)
         return run.stdout
+
+    def test_token_endpoint_defaults_and_override(self):
+        custom = "https://oidc.example.invalid/realms/custom"
+        for issuer, target in ((None, STAGING_ISSUER), ("", STAGING_ISSUER), (custom + "/", custom)):
+            with self.subTest(issuer=issuer):
+                self.seed(issuer=issuer, expected_token_url=target + TOKEN_ENDPOINT)
 
     def test_create_sign_stage_commit_then_rerun_without_writes(self):
         output = self.seed()
