@@ -246,6 +246,7 @@ pub fn failed_result(assignment: &AssignJob) -> CommitResultRequest {
         outcome: JobOutcome::Failed as i32,
         files: Vec::new(),
         telemetry: None,
+        boot_failure: None,
     }
 }
 

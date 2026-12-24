@@ -1105,6 +1105,7 @@ impl Trace {
                     oom_kills: Some(1),
                     ..v1::ResourceTelemetry::default()
                 }),
+                boot_failure: None,
             },
             testing::WORKER_BEARER,
             Some(&a.capability),

@@ -136,6 +136,23 @@ character boundary to `obsr_proto::MAX_EVIDENCE_BYTES` (4 KiB). Receivers must
 validate lengths and ranges themselves, must not log raw evidence and must
 not use telemetry for authorization.
 
+## Revision 3: ProjectBoot failures
+
+At `obsr_proto::PROJECT_BOOT_PROTOCOL_REVISION` or later, a worker can include
+`CommitResultRequest.boot_failure` in a ProjectBoot `FAILED` result. The
+field identifies a failure during input preparation (`INPUT`), launch
+(`LAUNCH`), handshake (`HANDSHAKE`), or the boot session (`SESSION`). Send
+one of those four phases or omit the field; `UNSPECIFIED` does not identify
+a ProjectBoot failure. The manifest must contain `logfile` and may also
+contain `meta`; other files and duplicate names are invalid. The usual
+staging limits still apply.
+
+A dispatcher may recognize a ProjectBoot failure only under the signed
+`project_boot_capable` grant for the request's lease. A recognized failure
+is terminal `FAILED` regardless of resource telemetry. The grant does not
+replace worker authentication, job or lease fencing, or storage authorization.
+Resource grants and telemetry still use revision 2.
+
 ## Job RPCs
 
 | RPC | Semantics |
@@ -143,7 +160,7 @@ not use telemetry for authorization.
 | `StreamLog` | Separate client stream of `(job_id, attempt, offset, data)` chunks for one attempt. Offsets count bytes. Deduplicate retried bytes by offset and return `received_offset`, the next byte position accepted for resume. The log uploaded with the result, not this live stream, is the archive. |
 | `ResolveInputs` | Returns one entry per source file (name, MD5, SHA-256, size, URL) and per dependency binary (project, repository, arch, package, name, filename, header MD5, SHA-256, size, URL). The worker caches by SHA-256. Storage URL layouts are opaque to the worker. |
 | `BeginUpload` | Returns the attempt's staging URL, `max_chunk_bytes`, and `expires_at`. Retries for the same attempt return the same staging location. |
-| `CommitResult` | Submits the job, attempt, lease, outcome, and manifest entries with name, size, SHA-256, and MD5. At revision 2 it can also carry resource telemetry. Repostore checks the staged bytes against the manifest before acceptance. The operation is idempotent by `(job_id, attempt)`. |
+| `CommitResult` | Submits the job, attempt, lease, outcome, and manifest entries with name, size, SHA-256, and MD5. It can also carry resource telemetry at revision 2 and a ProjectBoot failure phase at revision 3. Repostore checks the staged bytes against the manifest before acceptance. The operation is idempotent by `(job_id, attempt)`. |
 
 On commit, `ACCEPTED` means the result was accepted, `ALREADY_COMMITTED`
 means it had already been accepted (not replaced), and `MISMATCH` identifies
@@ -252,6 +269,9 @@ before parsing claims.
   `(project, package, srcmd5)` tuple. `BinaryGrant` grants a read at an exact
   `(project, repository, arch)` tuple. The job and attempt imply permission to
   write only that attempt's incoming area.
+- `project_boot_capable` grants ProjectBoot failure reporting for the signed
+  lease. A missing claim, including in a token issued before revision 3, is
+  `false`. The claim does not change storage access.
 - Claims may only grant permissions. A restriction that a v1 verifier does
   not understand would be ignored by protobuf decoding and could admit a
   request that must be denied. Such a change requires `obsrcap.v2`.

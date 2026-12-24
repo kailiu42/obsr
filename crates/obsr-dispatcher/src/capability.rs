@@ -80,10 +80,19 @@ impl Grants {
         lease: JobLease,
         deadline: OffsetDateTime,
         buildinfo: &str,
+        project_boot_capable: bool,
     ) -> Result<Self, Status> {
         let buildinfo =
             xml::from_str(buildinfo).map_err(|_| Status::internal("invalid job buildinfo"))?;
-        claims(worker, lease, g.0.clock.now(), deadline, &buildinfo).map(Self)
+        claims(
+            worker,
+            lease,
+            g.0.clock.now(),
+            deadline,
+            &buildinfo,
+            project_boot_capable,
+        )
+        .map(Self)
     }
 
     pub(crate) fn renew(
@@ -176,6 +185,7 @@ fn claims(
     issued_at: OffsetDateTime,
     deadline: OffsetDateTime,
     buildinfo: &BuildInfo,
+    project_boot_capable: bool,
 ) -> Result<CapabilityClaims, Status> {
     let issued_at = unix_seconds(issued_at)?;
     let not_after = lease::not_after(issued_at, unix_seconds(deadline)?);
@@ -194,6 +204,7 @@ fn claims(
             srcmd5: srcmd5.as_str().to_owned(),
         }],
         binaries: binary_grants(buildinfo)?,
+        project_boot_capable,
     })
 }
 
@@ -345,7 +356,7 @@ mod tests {
         let lease = JobLease::from_wire(17, 3, 42).expect("fixture lease");
         let now = OffsetDateTime::from_unix_timestamp(NOW.cast_signed()).expect("fixture clock");
         let deadline = now + time::Duration::seconds(300);
-        claims("worker-1", lease, now, deadline, &buildinfo)
+        claims("worker-1", lease, now, deadline, &buildinfo, false)
     }
 
     #[test]

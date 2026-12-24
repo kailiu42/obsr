@@ -107,6 +107,17 @@ message CommitResultRequest {
   repeated ResultFile files = 5;
   // Only sent when the session negotiated revision 2 or later.
   ResourceTelemetry telemetry = 6;
+  // Only sent for a ProjectBoot FAILED result at revision 3 or later.
+  optional BootFailure boot_failure = 7;
+}
+
+// The phase in which ProjectBoot failed, independent of resource telemetry.
+enum BootFailure {
+  BOOT_FAILURE_UNSPECIFIED = 0;
+  BOOT_FAILURE_INPUT = 1;
+  BOOT_FAILURE_LAUNCH = 2;
+  BOOT_FAILURE_HANDSHAKE = 3;
+  BOOT_FAILURE_SESSION = 4;
 }
 
 // Untrusted observations for this attempt. Absent numeric fields are unknown,

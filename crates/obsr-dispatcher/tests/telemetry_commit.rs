@@ -70,6 +70,7 @@ async fn malformed_values_do_not_block_commit_or_replace_accepted_evidence() -> 
                     evidence: "different retry evidence".into(),
                     ..ResourceTelemetry::default()
                 }),
+                boot_failure: None,
                 ..failed_result(&job)
             },
             CommitResultStatus::AlreadyCommitted,
@@ -196,6 +197,7 @@ async fn oversized_worker_memory_does_not_block_profile_batch() -> anyhow::Resul
             CommitResultRequest {
                 outcome: outcome as i32,
                 telemetry: Some(telemetry),
+                boot_failure: None,
                 ..failed_result(&job)
             },
             WORKER_BEARER,

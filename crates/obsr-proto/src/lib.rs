@@ -19,6 +19,9 @@ pub const MAX_PROJECT_CERTIFICATE_PEM_BYTES: usize = 16 * 1024;
 /// This is a feature threshold, not the revision supported by either peer.
 pub const RESOURCE_PROTOCOL_REVISION: u32 = 2;
 
+/// Minimum negotiated revision for reporting ProjectBoot failures.
+pub const PROJECT_BOOT_PROTOCOL_REVISION: u32 = 3;
+
 /// Maximum length of resource telemetry evidence in UTF-8 bytes.
 pub const MAX_EVIDENCE_BYTES: usize = 4 * 1024;
 

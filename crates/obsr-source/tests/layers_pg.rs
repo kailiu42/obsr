@@ -512,6 +512,7 @@ fn worker_credentials() -> (CapabilityKeyring, CapabilityToken) {
             not_after: now + LEASE.as_secs(),
             sources: vec![],
             binaries: vec![],
+            project_boot_capable: false,
         })
         .expect("issue fixture worker capability");
     (keys, worker)

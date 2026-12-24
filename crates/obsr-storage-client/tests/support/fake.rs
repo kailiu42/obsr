@@ -99,6 +99,7 @@ impl Token {
                     srcmd5: srcmd5.into(),
                 }],
                 binaries: vec![],
+                project_boot_capable: false,
             })
             .expect("issue fixture capability")
     }

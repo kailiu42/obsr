@@ -16,6 +16,8 @@ message CapabilityClaims {
   uint64 not_after = 6;
   repeated SourceGrant sources = 7;
   repeated BinaryGrant binaries = 8;
+  // Grants reporting a ProjectBoot failure for this lease. Absent means false.
+  bool project_boot_capable = 9;
 }
 
 // Grants reads for exactly one source snapshot.

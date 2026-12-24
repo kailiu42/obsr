@@ -813,6 +813,7 @@ fn credentials() -> (
                     srcmd5: SRCMD5.into(),
                 }],
                 binaries: vec![],
+                project_boot_capable: false,
             })
             .expect("issue fixture capability")
     };

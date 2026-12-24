@@ -5,8 +5,8 @@ use obsr_db::storage::ShardKind;
 use obsr_model::types::{FailureResolution, LeaseId};
 use obsr_proto::dataplane::validate_result_name;
 use obsr_proto::worker::v1::{
-    BeginUploadRequest, BeginUploadResponse, CommitResultRequest, CommitResultResponse,
-    CommitResultStatus, JobOutcome, ResultFile,
+    BeginUploadRequest, BeginUploadResponse, BootFailure, CommitResultRequest,
+    CommitResultResponse, CommitResultStatus, JobOutcome, ResultFile,
 };
 use obsr_storage_client::routes::worker_upload_url;
 use obsr_storage_client::v1::{
@@ -68,28 +68,37 @@ pub(crate) async fn begin(
 pub(crate) async fn commit(
     g: &Gateway,
     a: &Authorized,
-    req: CommitResultRequest,
+    mut req: CommitResultRequest,
 ) -> Result<CommitResultResponse, Status> {
     a.capability
         .ensure_lease(req.job_id, req.attempt, req.lease_id)
         .map_err(|_| fenced())?;
+    let boot_failure = project_boot(a, &req)?;
+    if boot_failure.is_some() {
+        // Project kernel reports are not evidence of resource pressure.
+        req.telemetry = None;
+    }
     let disk_evictions = req
         .telemetry
         .as_ref()
         .and_then(|sample| sample.disk_evictions);
     let mut result = manifest(req)?;
-    let grant = match async {
-        let mut connection = g.0.db.pool().acquire().await?;
-        PgBuildJobs
-            .resource_grant(&mut connection, a.inputs.job)
-            .await
-    }
-    .await
-    {
-        Ok(grant) => grant,
-        Err(_) => {
-            tracing::warn!(job = ?a.inputs.job, "could not read attempt grant for telemetry");
-            None
+    let grant = if boot_failure.is_some() {
+        None
+    } else {
+        match async {
+            let mut connection = g.0.db.pool().acquire().await?;
+            PgBuildJobs
+                .resource_grant(&mut connection, a.inputs.job)
+                .await
+        }
+        .await
+        {
+            Ok(grant) => grant,
+            Err(_) => {
+                tracing::warn!(job = ?a.inputs.job, "could not read attempt grant for telemetry");
+                None
+            }
         }
     };
     if let (Some(grant), Some(sample)) = (&grant, &mut result.telemetry) {
@@ -109,6 +118,13 @@ pub(crate) async fn commit(
             .commit_result(ShardId(a.inputs.repo_shard_id), a.inputs.job, &result)
             .await?;
     if matches!(response, CommitResponse::Accepted)
+        && let Some(stage) = boot_failure
+    {
+        tracing::info!(job = ?a.inputs.job, ?stage, "project kernel boot failed");
+        metrics::counter!("obsr_dispatcher_project_boot_failed_total", "stage" => stage.as_str_name())
+            .increment(1);
+    }
+    if matches!(response, CommitResponse::Accepted)
         && matches!(result.resolution, Some(FailureResolution::Retry { .. }))
     {
         tracing::info!(job = ?a.inputs.job, "build retry was not applied at settlement");
@@ -122,6 +138,41 @@ pub(crate) async fn commit(
         telemetry::record_accepted(a.inputs.prpa.arch(), grant, result.telemetry.as_ref());
     }
     commit_response(response)
+}
+
+fn project_boot(a: &Authorized, req: &CommitResultRequest) -> Result<Option<BootFailure>, Status> {
+    let Some(stage) = req.boot_failure else {
+        return Ok(None);
+    };
+    if !a.capability.project_boot_capable() {
+        return Err(Status::permission_denied(
+            "lease does not support project boot failures",
+        ));
+    }
+    let stage = BootFailure::try_from(stage)
+        .ok()
+        .filter(|stage| *stage != BootFailure::Unspecified)
+        .ok_or_else(|| Status::invalid_argument("invalid project boot failure stage"))?;
+    if req.outcome != i32::from(JobOutcome::Failed) {
+        return Err(Status::invalid_argument(
+            "project boot failure requires a failed outcome",
+        ));
+    }
+    // Match the staging contract: a logfile is required, with optional metadata.
+    let diagnostics_only = match req.files.as_slice() {
+        [log] => log.name == "logfile",
+        [first, second] => matches!(
+            (first.name.as_str(), second.name.as_str()),
+            ("logfile", "meta") | ("meta", "logfile")
+        ),
+        _ => false,
+    };
+    if !diagnostics_only {
+        return Err(Status::invalid_argument(
+            "project boot failure requires a logfile and allows only optional meta",
+        ));
+    }
+    Ok(Some(stage))
 }
 
 fn manifest(req: CommitResultRequest) -> Result<CommitRequest, Status> {
@@ -228,6 +279,7 @@ mod tests {
                 sha256: SHA256.into(),
             }],
             telemetry: None,
+            boot_failure: None,
         }
     }
 

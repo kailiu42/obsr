@@ -530,6 +530,7 @@ fn capability(lease: JobLease, age: u64, attempt_offset: u32) -> CapabilityToken
                 repository: REPO.into(),
                 arch: ARCH.into(),
             }],
+            project_boot_capable: false,
         })
         .expect("valid capability")
 }
