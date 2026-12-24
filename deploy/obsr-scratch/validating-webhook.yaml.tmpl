@@ -1,0 +1,53 @@
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: obsr-scratch-native
+webhooks:
+  - name: native.scratch.obsr.build
+    clientConfig:
+      service:
+        name: obsr-scratch-webhook
+        namespace: obsr-scratch-system
+        port: 443
+        path: /validate
+      caBundle: "${SCRATCH_WEBHOOK_CA_B64}"
+    failurePolicy: Fail
+    matchPolicy: Exact
+    timeoutSeconds: 5
+    sideEffects: None
+    admissionReviewVersions: [v1]
+    rules:
+      - operations: [CREATE, UPDATE]
+        apiGroups: [batch]
+        apiVersions: [v1]
+        resources: [jobs]
+        scope: Namespaced
+      - operations: [CREATE, UPDATE]
+        apiGroups: [""]
+        apiVersions: [v1]
+        resources: [pods, pods/ephemeralcontainers, pods/resize]
+        scope: Namespaced
+      - operations: [CONNECT]
+        apiGroups: [""]
+        apiVersions: [v1]
+        resources: [pods/exec, pods/attach, pods/portforward]
+        scope: Namespaced
+    matchConditions:
+      - name: scratch-native
+        # CONNECT carries only options. The dedicated namespace has no legacy Pods.
+        # Object and oldObject both matter: an update must not strip native markers
+        # to escape validation. Object selectors on mutable labels are not sufficient.
+        expression: >-
+          request.operation == 'CONNECT' ?
+            request.namespace == 'obsr-scratch-builds' :
+            [object, oldObject].exists(o, o != null && has(o.spec) &&
+              (request.resource.resource == 'jobs' ?
+                has(o.spec.template) && has(o.spec.template.spec) &&
+                [o.spec.template.spec].exists(s,
+                  (has(s.runtimeClassName) && s.runtimeClassName == 'obsr-scratch-userns') ||
+                  (has(s.volumes) && s.volumes.exists(v, has(v.csi) && v.csi.driver == 'scratch.obsr.build'))
+                ) :
+                (has(o.spec.runtimeClassName) && o.spec.runtimeClassName == 'obsr-scratch-userns') ||
+                (has(o.spec.volumes) && o.spec.volumes.exists(v, has(v.csi) && v.csi.driver == 'scratch.obsr.build'))
+              )
+            )

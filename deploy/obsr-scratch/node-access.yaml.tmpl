@@ -1,0 +1,44 @@
+# Render one copy per node with a unique DNS label SCRATCH_NODE_SA.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ${SCRATCH_NODE_SA}
+  namespace: obsr-scratch-system
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: ${SCRATCH_NODE_SA}
+rules:
+  - apiGroups: [""]
+    resources: [nodes]
+    resourceNames: ["${SCRATCH_NODE_NAME}"]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: ${SCRATCH_NODE_SA}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: ${SCRATCH_NODE_SA}
+subjects:
+  - kind: ServiceAccount
+    name: ${SCRATCH_NODE_SA}
+    namespace: obsr-scratch-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ${SCRATCH_NODE_SA}
+  namespace: obsr-scratch-builds
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: obsr-scratch-workload-reader
+subjects:
+  - kind: ServiceAccount
+    name: ${SCRATCH_NODE_SA}
+    namespace: obsr-scratch-system

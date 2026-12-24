@@ -1,0 +1,38 @@
+[Unit]
+Description=OBSR native scratch CSI, reservation service, and OCI startup gate
+Wants=network-online.target
+After=network-online.target
+RequiresMountsFor=/var/lib/kubelet /var/lib/obsr-scratch
+ConditionPathExists=/etc/obsr-scratch/node.json
+
+[Service]
+Type=exec
+User=root
+Group=root
+UMask=0077
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin
+UnsetEnvironment=HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+ExecStart=/usr/local/libexec/obsr-scratch node /etc/obsr-scratch/node.json
+Restart=on-failure
+RestartSec=5s
+RuntimeDirectory=obsr-scratch
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+StateDirectory=obsr-scratch
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+# Kubelet/CRI must see the CSI mounts, and the gate must inspect the real
+# container mount namespace. Do not add filesystem isolation that unshares mounts.
+PrivateMounts=no
+PrivateDevices=no
+PrivateUsers=no
+PrivateNetwork=no
+
+[Install]
+WantedBy=multi-user.target

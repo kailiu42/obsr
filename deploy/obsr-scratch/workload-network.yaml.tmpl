@@ -1,0 +1,16 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: obsr-scratch-builds
+  namespace: obsr-scratch-builds
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress:
+    - to:
+        - ipBlock:
+            cidr: "${SCRATCH_STORAGE_CIDR}"
+      ports:
+        - protocol: TCP
+          port: 443

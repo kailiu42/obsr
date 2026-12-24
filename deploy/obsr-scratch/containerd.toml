@@ -1,0 +1,10 @@
+# Merge into the existing containerd v2.3.4 config (version = 3) on dedicated nodes.
+# Do not replace the default runtime or install this handler on general-purpose nodes.
+[plugins."io.containerd.cri.v1.runtime".containerd.runtimes.obsr-scratch-userns]
+  runtime_type = "io.containerd.runc.v2"
+
+[plugins."io.containerd.cri.v1.runtime".containerd.runtimes.obsr-scratch-userns.options]
+  BinaryName = "/usr/local/libexec/obsr-scratch-runc"
+  Root = "/run/obsr-scratch/runc"
+  NoPivotRoot = false
+  SystemdCgroup = true
