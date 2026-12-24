@@ -8,6 +8,10 @@ identity or permissions and does not enable Kata. For a separate disposable
 Kata pool, see the [dedicated Kata preflight](kata/README.md). Stock Kata
 does not support this scratch contract.
 
+Before upgrading the node binary, cordon and drain its scratch jobs, then
+stop the old node service. Do not run node binaries with different storage
+locking protocols against the same VG or volume root.
+
 ## 1. Establish the security boundary
 
 Obtain platform/security signoff **before starting the node service or enabling

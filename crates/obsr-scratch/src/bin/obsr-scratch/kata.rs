@@ -115,7 +115,8 @@ fn claim(
     if !kata::valid_sandbox(&sandbox_id) {
         return Err(Error::Invalid);
     }
-    let _io = node.state.volume_io()?;
+    let lock = node.state.attempt_io(id)?;
+    let _io = lock.lock().map_err(|_| Error::Unavailable)?;
     let (geometry, expected, usable_bytes) = {
         let db = node.lock()?;
         let a = db.get(id)?;
@@ -256,7 +257,8 @@ async fn gate(
         let revision = {
             let node = Arc::clone(node);
             blocking(move || {
-                let _io = node.state.volume_io()?;
+                let lock = node.state.attempt_io(id)?;
+                let _io = lock.lock().map_err(|_| Error::Unavailable)?;
                 let evidence = verify(&node, id, vm, &observation)?;
                 node.lock()?.change(id, |a| {
                     let now = ledger::now()?;
@@ -310,7 +312,8 @@ async fn start(
     .map_err(|_| Error::Expired)??;
     let node = Arc::clone(node);
     blocking(move || {
-        let _io = node.state.volume_io()?;
+        let lock = node.state.attempt_io(id)?;
+        let _io = lock.lock().map_err(|_| Error::Unavailable)?;
         let evidence = verify(&node, id, vm, &observation)?;
         node.lock()?.change(id, |a| {
             let now = ledger::now()?;
@@ -409,15 +412,22 @@ fn targets(a: &Attempt) -> Result<BTreeMap<Role, (PathBuf, Device)>, Error> {
         .collect()
 }
 
+pub(super) fn session_lost(shim: Process, vm: Process, consumed: bool) -> bool {
+    match vm.is_alive() {
+        Ok(true) => !matches!(shim.is_alive(), Ok(true)),
+        // Kubelet can report successful teardown after the consumed VM exits.
+        Ok(false) => !consumed,
+        Err(_) => true,
+    }
+}
+
 pub(super) fn mapping_lost(node: &Node, id: Id) -> Result<bool, Error> {
-    let _io = node.state.volume_io()?;
-    let (vm, shim, targets, allocation, request) = {
+    let (vm, targets, allocation, request) = {
         let db = node.lock()?;
         let a = db.get(id)?;
         let session = a.kata.as_ref().ok_or(Error::Conflict)?;
         (
             session.vm,
-            session.shim,
             targets(a)?,
             a.allocation.clone(),
             a.request.clone(),
@@ -437,6 +447,5 @@ pub(super) fn mapping_lost(node: &Node, id: Id) -> Result<bool, Error> {
             Ok(disks)
         })
         .and_then(|disks| vm.holds(disks));
-    Ok((checked.is_err() || !matches!(shim.is_alive(), Ok(true)))
-        && !matches!(vm.is_alive(), Ok(false)))
+    Ok(checked.is_err() && !matches!(vm.is_alive(), Ok(false)))
 }

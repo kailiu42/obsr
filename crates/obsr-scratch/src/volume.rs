@@ -133,10 +133,11 @@ pub struct VolumeInventory {
 
 /// Host-namespace volume manager for one dedicated VG.
 ///
-/// One private root must be shared by every instance managing the VG. In addition
-/// to the process-independent lock there, ownership and publication intent are
-/// committed in LVM metadata. Administrators must not mutate the dedicated VG
-/// or its device-mapper tables while it is managed by the service.
+/// One private root must be shared by every instance managing the VG. Volume
+/// operations lock their reservation and role independently of the VG lock.
+/// Ownership and publication intent are committed in LVM metadata. Administrators
+/// must not mutate the dedicated VG or its device-mapper tables while it is managed
+/// by the service.
 #[derive(Debug)]
 pub struct VolumeStore {
     root: PathBuf,
@@ -190,7 +191,7 @@ impl VolumeStore {
 
     /// Return the dedicated VG's currently unallocated physical extent bytes.
     pub fn physical_free(&self) -> Result<u64, Error> {
-        let transaction = self.lock()?;
+        let transaction = self.lock_vg()?;
         let vg = transaction.vg()?;
         transaction.inventory(vg.extent()?)?;
         vg.bytes_free()
@@ -198,7 +199,7 @@ impl VolumeStore {
 
     /// Return the VG allocation unit in bytes.
     pub fn extent_bytes(&self) -> Result<u64, Error> {
-        self.lock()?.vg()?.extent()
+        self.lock_vg()?.vg()?.extent()
     }
 
     /// List owned allocations for reconciliation against durable reservation IDs.
@@ -208,12 +209,12 @@ impl VolumeStore {
         Ok(self.inventory()?.allocations)
     }
 
-    /// Read the VG and all owned LVs together under the volume lock.
+    /// Read the VG and all owned LVs together under the VG lock.
     ///
     /// # Errors
     /// Reject unknown allocations and any discrepancy in the VG's accounting.
     pub fn inventory(&self) -> Result<VolumeInventory, Error> {
-        let transaction = self.lock()?;
+        let transaction = self.lock_vg()?;
         let vg = transaction.vg()?;
         let extent_bytes = vg.extent()?;
         let total_bytes = vg.bytes_total()?;
@@ -249,8 +250,9 @@ impl VolumeStore {
         geometry: &Geometry,
         target: &Path,
     ) -> Result<VolumeDevice, Error> {
-        self.lock()?
-            .publish(id, role, geometry, target, PublicationMode::Userns)
+        self.with_volume(id, role, Some(target), |transaction, name| {
+            transaction.publish(name, geometry, target, PublicationMode::Userns)
+        })
     }
 
     /// Verify current publication without formatting, mounting, or changing LVM metadata.
@@ -261,15 +263,18 @@ impl VolumeStore {
         geometry: &Geometry,
         target: &Path,
     ) -> Result<VolumeDevice, Error> {
-        self.lock()?
-            .verify(id, role, geometry, target, PublicationMode::Userns)
+        self.with_volume(id, role, Some(target), |transaction, name| {
+            transaction.verify(name, geometry, target, PublicationMode::Userns)
+        })
     }
 
     /// Unmount only the recorded target and detach the verified bounded device.
     ///
     /// No lazy unmount, deferred removal, or force removal is permitted.
     pub fn unpublish(&self, id: Id, role: Role, target: &Path) -> Result<(), Error> {
-        self.lock()?.unpublish(id, role, target)
+        self.with_volume(id, role, Some(target), |transaction, name| {
+            transaction.unpublish(name, target)
+        })
     }
 
     /// Publish a root-only reference to a measured Kata disk, not a host mount.
@@ -286,8 +291,9 @@ impl VolumeStore {
         geometry: &Geometry,
         target: &Path,
     ) -> Result<VolumeDevice, Error> {
-        self.lock()?
-            .publish(id, role, geometry, target, PublicationMode::Kata)
+        self.with_volume(id, role, Some(target), |transaction, name| {
+            transaction.publish(name, geometry, target, PublicationMode::Kata)
+        })
     }
 
     /// Verify a Kata publication and its bounded disk without mounting either.
@@ -301,8 +307,9 @@ impl VolumeStore {
         geometry: &Geometry,
         target: &Path,
     ) -> Result<VolumeDevice, Error> {
-        self.lock()?
-            .verify(id, role, geometry, target, PublicationMode::Kata)
+        self.with_volume(id, role, Some(target), |transaction, name| {
+            transaction.verify(name, geometry, target, PublicationMode::Kata)
+        })
     }
 
     /// Revoke a Kata reference and detach its disk after the sandbox is fenced.
@@ -310,7 +317,9 @@ impl VolumeStore {
     /// # Errors
     /// Reject any open backend, holder, host mount, or conflicting target.
     pub fn unpublish_kata(&self, id: Id, role: Role, target: &Path) -> Result<(), Error> {
-        self.lock()?.unpublish_kata(id, role, target)
+        self.with_volume(id, role, Some(target), |transaction, name| {
+            transaction.unpublish_kata(name, target)
+        })
     }
 
     /// Wipe an unexposed or verified-unpublished LV in full before removing it.
@@ -318,31 +327,135 @@ impl VolumeStore {
     /// A busy device, unknown metadata, or identity mismatch leaves capacity
     /// charged. A retry may repeat the wipe but cannot erase a foreign device.
     pub fn erase(&self, id: Id, role: Role) -> Result<(), Error> {
-        self.lock()?.erase(id, role)
+        self.with_volume(id, role, None, |transaction, name| transaction.erase(name))
     }
 
-    fn lock(&self) -> Result<Transaction<'_>, Error> {
-        let lock = rfs::openat(
-            trusted_dir(&self.root)?,
-            "volume.lock",
-            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+    fn lock_directory(&self) -> Result<LockDirectory, Error> {
+        let dir = trusted_dir(&self.root)?;
+        let stat = verify_private_dir(&dir)?;
+        Ok(LockDirectory {
+            dir,
+            owner: stat.st_uid,
+        })
+    }
+
+    // Lock order is volume, then target, then VG. Inventory never waits on a
+    // volume or target. Every volume operation starts with a fresh VG snapshot,
+    // including after a previous process died while its LVM command ran.
+    fn with_volume<T>(
+        &self,
+        id: Id,
+        role: Role,
+        target: Option<&Path>,
+        run: impl FnOnce(&Transaction<'_>, &str) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let name = volume_name(id, role);
+        let locks = self.lock_directory()?;
+        locks.with_lock(&name, |lock| {
+            let transaction = Transaction { store: self, lock };
+            if let Some(target) = target {
+                transaction.target_parts(target)?;
+                // Different roles must not race to publish to or remove the
+                // same target, even if their callers supply conflicting paths.
+                let key = format!("target_{}", target_digest(target));
+                locks.with_lock(&key, |_target_lock| run(&transaction, &name))
+            } else {
+                run(&transaction, &name)
+            }
+        })
+    }
+
+    fn lock_vg(&self) -> Result<VgTransaction<'_>, Error> {
+        let lock = self.lock_directory()?.lock("volume.lock")?;
+        Ok(VgTransaction { store: self, lock })
+    }
+
+    fn lookup(&self, name: &str) -> Result<(u64, Option<Lv>), Error> {
+        let vg = self.lock_vg()?;
+        let extent = vg.vg()?.extent()?;
+        Ok((extent, vg.lv(name, extent)?))
+    }
+}
+
+struct LockDirectory {
+    dir: OwnedFd,
+    owner: u32,
+}
+
+impl LockDirectory {
+    fn open(&self, name: &str, flags: OFlags) -> Result<OwnedFd, Error> {
+        rfs::openat(
+            &self.dir,
+            name,
+            flags | OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
             Mode::RUSR | Mode::WUSR,
         )
-        .map_err(unavailable)?;
-        let metadata = rfs::fstat(&lock).map_err(unavailable)?;
-        verify_owner(&metadata)?;
-        if metadata.st_nlink != 1
+        .map_err(unavailable)
+    }
+
+    fn validate(&self, lock: &OwnedFd) -> Result<rfs::Stat, Error> {
+        let metadata = rfs::fstat(lock).map_err(unavailable)?;
+        if metadata.st_uid != self.owner
+            || metadata.st_nlink > 1
             || metadata.st_mode & 0o077 != 0
             || rfs::FileType::from_raw_mode(metadata.st_mode) != rfs::FileType::RegularFile
         {
             return Err(Error::Forbidden);
         }
-        rfs::flock(&lock, FlockOperation::LockExclusive).map_err(unavailable)?;
-        Ok(Transaction { store: self, lock })
+        Ok(metadata)
+    }
+
+    fn is_current(&self, name: &str, open: &rfs::Stat) -> Result<bool, Error> {
+        match rfs::statat(&self.dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(named) => Ok(named.st_dev == open.st_dev && named.st_ino == open.st_ino),
+            Err(Errno::NOENT) => Ok(false),
+            Err(error) => Err(unavailable(error)),
+        }
+    }
+
+    fn lock(&self, name: &str) -> Result<OwnedFd, Error> {
+        loop {
+            let lock = self.open(name, OFlags::CREATE)?;
+            let metadata = self.validate(&lock)?;
+            rfs::flock(&lock, FlockOperation::LockExclusive).map_err(unavailable)?;
+            // A waiter may have opened this inode before idle cleanup.
+            // It must not use a detached lock, even if flock succeeds.
+            if self.is_current(name, &metadata)? {
+                return Ok(lock);
+            }
+        }
+    }
+
+    fn with_lock<T>(
+        &self,
+        name: &str,
+        run: impl FnOnce(OwnedFd) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let result = run(self.lock(name)?);
+        self.remove_idle(name);
+        result
+    }
+
+    fn remove_idle(&self, name: &str) {
+        // Reacquire through a new description. A contender or a surviving
+        // subprocess may still hold the old lock. Waiters that opened this
+        // inode but have not acquired the lock must recheck its name.
+        if let Ok(lock) = self.open(name, OFlags::empty())
+            && let Ok(metadata) = self.validate(&lock)
+            && rfs::flock(&lock, FlockOperation::NonBlockingLockExclusive).is_ok()
+            && self.is_current(name, &metadata) == Ok(true)
+        {
+            let _ = rfs::unlinkat(&self.dir, name, AtFlags::empty());
+        }
     }
 }
 
 struct Transaction<'a> {
+    store: &'a VolumeStore,
+    lock: OwnedFd,
+}
+
+struct VgTransaction<'a> {
     store: &'a VolumeStore,
     lock: OwnedFd,
 }
@@ -356,21 +469,16 @@ enum PublicationMode {
 impl Transaction<'_> {
     fn publish(
         &self,
-        id: Id,
-        role: Role,
+        name: &str,
         geometry: &Geometry,
         target: &Path,
         mode: PublicationMode,
     ) -> Result<VolumeDevice, Error> {
-        self.target_parts(target)?;
-        let vg = self.vg()?;
-        let extent = vg.extent()?;
+        let (extent, existing) = self.store.lookup(name)?;
         let length = geometry.allocated_bytes(extent)?;
-        let name = volume_name(id, role);
-        let tag = geometry.tag();
         let target_digest = target_digest(target);
         let target_tag = format!("{TARGET_TAG}{target_digest}");
-        let lv = match self.lv(&name, extent)? {
+        let lv = match existing {
             Some(lv) => lv,
             None => {
                 if mode == PublicationMode::Kata {
@@ -379,49 +487,18 @@ impl Transaction<'_> {
                 } else {
                     self.empty_target(target)?;
                 }
-                if self.dm(&name)?.is_some() {
+                if self.dm(name)?.is_some() {
                     return Err(Error::Conflict);
                 }
-                if vg.bytes_free()? < length {
-                    return Err(Error::Capacity);
-                }
-                let extents = (length / extent).to_string();
-                let kata_tag = (mode == PublicationMode::Kata)
-                    .then_some(["--addtag", KATA_TAG])
-                    .into_iter()
-                    .flatten();
-                self.lvm(
-                    [
-                        "lvcreate",
-                        "--yes",
-                        "--type",
-                        "linear",
-                        "--activate",
-                        "n",
-                        "--zero",
-                        "n",
-                        "--wipesignatures",
-                        "n",
-                        "--extents",
-                        &extents,
-                        "--name",
-                        &name,
-                        "--addtag",
-                        &name,
-                        "--addtag",
-                        &tag,
-                    ]
-                    .into_iter()
-                    .chain(kata_tag)
-                    .chain([self.store.vg_name.as_str()]),
-                )?;
-                self.lv(&name, extent)?.ok_or(Error::Unavailable)?
+                self.store
+                    .lock_vg()?
+                    .allocate(name, &geometry.tag(), extent, length, mode)?
             }
         };
         lv.check_mode(mode)?;
         lv.check_geometry(geometry, length)?;
         if lv.publication()?.is_some() {
-            let evidence = self.published(&name, &lv, geometry, target, mode)?;
+            let evidence = self.published(name, &lv, geometry, target, mode)?;
             if mode == PublicationMode::Kata {
                 let (parent, leaf) = self.target(target)?.ok_or(Error::Conflict)?;
                 sync_dir(&leaf)?;
@@ -437,12 +514,12 @@ impl Transaction<'_> {
         if mode == PublicationMode::Kata {
             verify_private_dir(&leaf)?;
         }
-        let (lv, backing) = self.activate(&name, lv, extent)?;
-        self.remove_mapping(&name, &lv, backing)?;
+        let (lv, backing) = self.activate(name, lv, extent)?;
+        self.remove_mapping(name, &lv, backing)?;
         self.zero(backing, length)?;
-        self.create_mapping(&name, &lv, backing)?;
+        self.create_mapping(name, &lv, backing)?;
         let map = self
-            .mapping(&name, &lv, backing)?
+            .mapping(name, &lv, backing)?
             .ok_or(Error::Unavailable)?;
         let mapped = map.device;
         if mode == PublicationMode::Kata {
@@ -451,7 +528,9 @@ impl Transaction<'_> {
                 return Err(Error::Conflict);
             }
             // A crashed formatter or measurement is ambiguous. Do not try it twice.
-            self.change(&lv, &["--addtag", KATA_FORMAT_STARTED_TAG])?;
+            self.store
+                .lock_vg()?
+                .change(&lv, &["--addtag", KATA_FORMAT_STARTED_TAG])?;
         } else {
             self.check_length(mapped, geometry.length)?;
         }
@@ -464,7 +543,7 @@ impl Transaction<'_> {
             PublicationMode::Userns => Some(mount),
             PublicationMode::Kata => {
                 drop(mount);
-                let current = self.mapping(&name, &lv, backing)?.ok_or(Error::Conflict)?;
+                let current = self.mapping(name, &lv, backing)?.ok_or(Error::Conflict)?;
                 if current.device != mapped || current.opens != 0 {
                     return Err(Error::Conflict);
                 }
@@ -475,8 +554,11 @@ impl Transaction<'_> {
 
         // A missing target after this commit is not permission to mount again.
         let fs_tag = format!("{FS_TAG}{uuid}");
-        self.change(&lv, &["--addtag", &fs_tag, "--addtag", &target_tag])?;
-        let current = self.lv(&name, extent)?.ok_or(Error::Unavailable)?;
+        let current = {
+            let vg = self.store.lock_vg()?;
+            vg.change(&lv, &["--addtag", &fs_tag, "--addtag", &target_tag])?;
+            vg.lv(name, extent)?.ok_or(Error::Unavailable)?
+        };
         if current.lv_uuid != lv.lv_uuid
             || current.device()? != backing
             || current.publication()? != Some((target_digest.as_str(), uuid.as_str()))
@@ -499,33 +581,28 @@ impl Transaction<'_> {
             let marker = kata_marker(&current, &target_digest, &uuid);
             self.create_kata_reference(target, &leaf, &marker)?;
         }
-        self.published(&name, &current, geometry, target, mode)
+        self.published(name, &current, geometry, target, mode)
     }
 
     fn verify(
         &self,
-        id: Id,
-        role: Role,
+        name: &str,
         geometry: &Geometry,
         target: &Path,
         mode: PublicationMode,
     ) -> Result<VolumeDevice, Error> {
-        self.target_parts(target)?;
-        let extent = self.vg()?.extent()?;
+        let (extent, lv) = self.store.lookup(name)?;
         let length = geometry.allocated_bytes(extent)?;
-        let name = volume_name(id, role);
-        let lv = self.lv(&name, extent)?.ok_or(Error::Conflict)?;
+        let lv = lv.ok_or(Error::Conflict)?;
         lv.check_mode(mode)?;
         lv.check_geometry(geometry, length)?;
-        self.published(&name, &lv, geometry, target, mode)
+        self.published(name, &lv, geometry, target, mode)
     }
 
-    fn unpublish(&self, id: Id, role: Role, target: &Path) -> Result<(), Error> {
-        self.target_parts(target)?;
-        let extent = self.vg()?.extent()?;
-        let name = volume_name(id, role);
-        let Some(lv) = self.lv(&name, extent)? else {
-            return self.absent(&name, target);
+    fn unpublish(&self, name: &str, target: &Path) -> Result<(), Error> {
+        let (_, lv) = self.store.lookup(name)?;
+        let Some(lv) = lv else {
+            return self.absent(name, target);
         };
         lv.check_mode(PublicationMode::Userns)?;
         self.target(target)?;
@@ -533,16 +610,16 @@ impl Transaction<'_> {
             if mount_info(target)?.is_some() {
                 return Err(Error::Conflict);
             }
-            if self.dm(&name)?.is_some() {
-                self.remove_mapping(&name, &lv, lv.device()?)?;
+            if self.dm(name)?.is_some() {
+                self.remove_mapping(name, &lv, lv.device()?)?;
             }
             return self.remove_target(target);
         };
         if expected_target != target_digest(target) {
             return Err(Error::Conflict);
         }
-        let mapping = if self.dm(&name)?.is_some() {
-            self.mapping(&name, &lv, lv.device()?)?
+        let mapping = if self.dm(name)?.is_some() {
+            self.mapping(name, &lv, lv.device()?)?
         } else {
             None
         };
@@ -561,21 +638,21 @@ impl Transaction<'_> {
             return Err(Error::Conflict);
         }
         if mapping.is_some() {
-            self.remove_mapping(&name, &lv, lv.device()?)?;
+            self.remove_mapping(name, &lv, lv.device()?)?;
         }
         self.remove_target(target)?;
         if !lv.has(UNPUBLISHED_TAG) {
-            self.change(&lv, &["--addtag", UNPUBLISHED_TAG])?;
+            self.store
+                .lock_vg()?
+                .change(&lv, &["--addtag", UNPUBLISHED_TAG])?;
         }
         Ok(())
     }
 
-    fn unpublish_kata(&self, id: Id, role: Role, target: &Path) -> Result<(), Error> {
-        self.target_parts(target)?;
-        let extent = self.vg()?.extent()?;
-        let name = volume_name(id, role);
-        let Some(lv) = self.lv(&name, extent)? else {
-            return self.absent(&name, target);
+    fn unpublish_kata(&self, name: &str, target: &Path) -> Result<(), Error> {
+        let (_, lv) = self.store.lookup(name)?;
+        let Some(lv) = lv else {
+            return self.absent(name, target);
         };
         lv.check_mode(PublicationMode::Kata)?;
         let marker = match lv.publication()? {
@@ -598,18 +675,18 @@ impl Transaction<'_> {
             return Err(Error::Conflict);
         }
 
-        if let Some(map) = self.dm(&name)? {
+        if let Some(map) = self.dm(name)? {
             let backing = lv.device()?;
             if map.opens != 0 {
                 return Err(Error::Conflict);
             }
             if marker.is_some() {
-                self.check_mapping(&name, &lv, backing, &map)?;
+                self.check_mapping(name, &lv, backing, &map)?;
                 self.check_kata_devices(&lv, backing, &map)?;
             }
             // This is a non-deferred kernel removal, not just an open-count
             // check. An intervening block-device opener must make it fail.
-            self.remove_mapping(&name, &lv, backing)?;
+            self.remove_mapping(name, &lv, backing)?;
         }
         if lv.lv_attr.as_bytes()[4] == b'a' {
             self.check_kata_idle_backing(&lv, lv.device()?)?;
@@ -627,16 +704,17 @@ impl Transaction<'_> {
             sync_dir(&parent)?;
         }
         if marker.is_some() && !lv.has(UNPUBLISHED_TAG) {
-            self.change(&lv, &["--addtag", UNPUBLISHED_TAG])?;
+            self.store
+                .lock_vg()?
+                .change(&lv, &["--addtag", UNPUBLISHED_TAG])?;
         }
         Ok(())
     }
 
-    fn erase(&self, id: Id, role: Role) -> Result<(), Error> {
-        let extent = self.vg()?.extent()?;
-        let name = volume_name(id, role);
-        let Some(lv) = self.lv(&name, extent)? else {
-            return if self.dm(&name)?.is_none() {
+    fn erase(&self, name: &str) -> Result<(), Error> {
+        let (extent, lv) = self.store.lookup(name)?;
+        let Some(lv) = lv else {
+            return if self.dm(name)?.is_none() {
                 Ok(())
             } else {
                 Err(Error::Conflict)
@@ -645,22 +723,84 @@ impl Transaction<'_> {
         if lv.publication()?.is_some() && !lv.has(UNPUBLISHED_TAG) {
             return Err(Error::Conflict);
         }
-        let (lv, backing) = self.activate(&name, lv, extent)?;
-        self.remove_mapping(&name, &lv, backing)?;
+        let (lv, backing) = self.activate(name, lv, extent)?;
+        self.remove_mapping(name, &lv, backing)?;
         if lv.has(KATA_TAG) {
             self.check_kata_idle_backing(&lv, backing)?;
         }
         self.zero(backing, decimal(&lv.lv_size)?)?;
-        self.change(&lv, &["--activate", "n"])?;
-        self.lvm(["lvremove", "--yes", "--select", &self.selector(&lv)])?;
-        if self.lv(&name, extent)?.is_some() || self.dm(&name)?.is_some() {
+        self.store.lock_vg()?.remove(name, &lv, extent)?;
+        if self.dm(name)?.is_some() {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+}
+
+impl VgTransaction<'_> {
+    // Implicit LVM wiping and activation are disabled while holding the VG lock.
+    fn allocate(
+        &self,
+        name: &str,
+        tag: &str,
+        extent: u64,
+        length: u64,
+        mode: PublicationMode,
+    ) -> Result<Lv, Error> {
+        let vg = self.vg()?;
+        if vg.extent()? != extent {
+            return Err(Error::Conflict);
+        }
+        if self.lv(name, extent)?.is_some() {
+            return Err(Error::Conflict);
+        }
+        if vg.bytes_free()? < length {
+            return Err(Error::Capacity);
+        }
+        let extents = (length / extent).to_string();
+        let kata_tag = (mode == PublicationMode::Kata)
+            .then_some(["--addtag", KATA_TAG])
+            .into_iter()
+            .flatten();
+        self.lvm(
+            [
+                "lvcreate",
+                "--yes",
+                "--type",
+                "linear",
+                "--activate",
+                "n",
+                "--zero",
+                "n",
+                "--wipesignatures",
+                "n",
+                "--extents",
+                &extents,
+                "--name",
+                name,
+                "--addtag",
+                name,
+                "--addtag",
+                tag,
+            ]
+            .into_iter()
+            .chain(kata_tag)
+            .chain([self.store.vg_name.as_str()]),
+        )?;
+        self.lv(name, extent)?.ok_or(Error::Unavailable)
+    }
+
+    fn remove(&self, name: &str, lv: &Lv, extent: u64) -> Result<(), Error> {
+        self.change(lv, &["--activate", "n"])?;
+        self.lvm(["lvremove", "--yes", "--select", &self.selector(lv)])?;
+        if self.lv(name, extent)?.is_some() {
             return Err(Error::Conflict);
         }
         Ok(())
     }
 
     fn lvm<'a>(&self, args: impl IntoIterator<Item = &'a str>) -> Result<String, Error> {
-        self.output(command("/usr/sbin/lvm").args(args))
+        locked_output(&self.lock, command("/usr/sbin/lvm").args(args))
     }
 
     fn vg(&self) -> Result<Vg, Error> {
@@ -757,13 +897,16 @@ impl Transaction<'_> {
         )?;
         Ok(())
     }
+}
 
+impl Transaction<'_> {
     fn activate(&self, name: &str, lv: Lv, extent: u64) -> Result<(Lv, Dev), Error> {
         let lv = if lv.lv_attr.as_bytes()[4] == b'a' {
             lv
         } else {
-            self.change(&lv, &["--activate", "y", "--activationmode", "complete"])?;
-            let active = self.lv(name, extent)?.ok_or(Error::Unavailable)?;
+            let vg = self.store.lock_vg()?;
+            vg.change(&lv, &["--activate", "y", "--activationmode", "complete"])?;
+            let active = vg.lv(name, extent)?.ok_or(Error::Unavailable)?;
             if active.lv_uuid != lv.lv_uuid || active.lv_tags != lv.lv_tags {
                 return Err(Error::Conflict);
             }
@@ -1604,19 +1747,23 @@ fn command(program: &str) -> Command {
 
 impl Transaction<'_> {
     fn output(&self, command: &mut Command) -> Result<String, Error> {
-        // Transfer the same open file description to the child on stdin. Even
-        // after a daemon crash the lock remains held until the command exits.
-        // The empty root-only lock file supplies EOF to unexpected prompts.
-        let lock = self.lock.try_clone().map_err(unavailable)?;
-        let result = command
-            .stdin(Stdio::from(lock))
-            .output()
-            .map_err(unavailable)?;
-        if !result.status.success() {
-            return Err(Error::Unavailable);
-        }
-        String::from_utf8(result.stdout).map_err(unavailable)
+        locked_output(&self.lock, command)
     }
+}
+
+fn locked_output(lock: &OwnedFd, command: &mut Command) -> Result<String, Error> {
+    // Transfer the same open file description to the child on stdin. Even
+    // after a daemon crash the lock remains held until the command exits.
+    // The empty root-only lock file supplies EOF to unexpected prompts.
+    let lock = lock.try_clone().map_err(unavailable)?;
+    let result = command
+        .stdin(Stdio::from(lock))
+        .output()
+        .map_err(unavailable)?;
+    if !result.status.success() {
+        return Err(Error::Unavailable);
+    }
+    String::from_utf8(result.stdout).map_err(unavailable)
 }
 
 fn report<T: serde::de::DeserializeOwned>(data: String, section: &str) -> Result<Vec<T>, Error> {
@@ -1757,11 +1904,55 @@ fn unavailable<T>(_: T) -> Error {
 
 #[cfg(test)]
 mod tests {
+    use rustix::fs::{self as rfs, FlockOperation, Mode, OFlags};
+    use rustix::io::Errno;
+
     use super::{
-        FS_TAG, Geometry, KATA_FORMAT_STARTED_TAG, KATA_TAG, Lv, PublicationMode, TARGET_TAG,
-        UNPUBLISHED_TAG, align,
+        DIR, FS_TAG, Geometry, KATA_FORMAT_STARTED_TAG, KATA_TAG, LockDirectory, Lv,
+        PublicationMode, TARGET_TAG, UNPUBLISHED_TAG, align, volume_name,
     };
-    use crate::protocol::Error;
+    use crate::protocol::{Error, Id, Role};
+
+    #[test]
+    fn held_role_lock_does_not_block_other_volumes() -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let dir = rfs::open(root.path(), DIR, Mode::empty())?;
+        let locks = LockDirectory {
+            owner: rfs::fstat(&dir)?.st_uid,
+            dir,
+        };
+        let attempt: Id = "00000000000000000000000000000001".parse()?;
+        let another: Id = "00000000000000000000000000000002".parse()?;
+        let name = volume_name(attempt, Role::D);
+        let held = locks.lock(&name)?;
+        let waiter = locks.open(&name, OFlags::empty())?;
+        let before = locks.validate(&waiter)?;
+
+        assert_eq!(
+            rfs::flock(&waiter, FlockOperation::NonBlockingLockExclusive),
+            Err(Errno::AGAIN)
+        );
+        for unrelated in [
+            volume_name(attempt, Role::A),
+            volume_name(another, Role::D),
+            "volume.lock".to_owned(),
+        ] {
+            let lock = locks.open(&unrelated, OFlags::CREATE)?;
+            rfs::flock(&lock, FlockOperation::NonBlockingLockExclusive)?;
+        }
+
+        let inherited = held.try_clone()?;
+        drop(held);
+        locks.remove_idle(&name);
+        assert!(locks.is_current(&name, &before)?);
+        drop(inherited);
+        locks.remove_idle(&name);
+        rfs::flock(&waiter, FlockOperation::NonBlockingLockExclusive)?;
+        let replacement = locks.lock(&name)?;
+        assert!(!locks.is_current(&name, &before)?);
+        assert!(locks.is_current(&name, &locks.validate(&replacement)?)?);
+        Ok(())
+    }
 
     #[test]
     fn extent_rounding_does_not_change_advertised_blocks() {

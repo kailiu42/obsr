@@ -212,6 +212,8 @@ Audit evidence and logs go to the printed private directory. The default
 probe never issues `DELETE`, kills processes, restarts services, removes Jobs,
 unmounts volumes or changes device-mapper/LVM state. It observes expiry and
 normal reconciliation through `Erased` with no usable release evidence.
+The cleanup deadline is 120 seconds after the later reservation expires,
+not 120 seconds after the Pods finish.
 After that, repeat the passive snapshot using each reservation ID and Pod UID:
 
 ```sh

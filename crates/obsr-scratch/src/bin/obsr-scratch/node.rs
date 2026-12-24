@@ -2,7 +2,7 @@ use std::{
     collections::BTreeMap,
     os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard, TryLockError, Weak},
     time::Duration,
 };
 
@@ -100,16 +100,18 @@ struct Node {
 
 struct StateStore {
     ledger: Mutex<Ledger>,
-    // Only blocking workers take this lock. If both locks are needed, acquire
-    // this one first; authorization never waits for storage I/O.
-    volume_io: Mutex<()>,
+    attempts_io: Mutex<BTreeMap<Id, Weak<Mutex<()>>>>,
+    // Keep an inventory snapshot consistent with ledger capacity refunds.
+    // No preparation, wipe, or mount verification holds this lock.
+    capacity: Mutex<()>,
 }
 
 impl StateStore {
     fn new(ledger: Ledger) -> Self {
         Self {
             ledger: Mutex::new(ledger),
-            volume_io: Mutex::new(()),
+            attempts_io: Mutex::default(),
+            capacity: Mutex::default(),
         }
     }
 
@@ -117,8 +119,140 @@ impl StateStore {
         self.ledger.lock().map_err(|_| Error::Unavailable)
     }
 
-    fn volume_io(&self) -> Result<MutexGuard<'_, ()>, Error> {
-        self.volume_io.lock().map_err(|_| Error::Unavailable)
+    fn attempt_io(&self, id: Id) -> Result<Arc<Mutex<()>>, Error> {
+        let mut locks = self.attempts_io.lock().map_err(|_| Error::Unavailable)?;
+        if let Some(lock) = locks.get(&id).and_then(Weak::upgrade) {
+            return Ok(lock);
+        }
+        locks.retain(|_, lock| lock.strong_count() != 0);
+        let lock = Arc::new(Mutex::new(()));
+        locks.insert(id, Arc::downgrade(&lock));
+        Ok(lock)
+    }
+
+    fn capacity(&self) -> Result<MutexGuard<'_, ()>, Error> {
+        self.capacity.lock().map_err(|_| Error::Unavailable)
+    }
+
+    fn mapping_lost(
+        &self,
+        id: Id,
+        inspect: impl FnOnce() -> Result<bool, Error>,
+    ) -> Result<bool, Error> {
+        let lock = self.attempt_io(id)?;
+        // Do not stall the reconciliation loop on CSI I/O, even for the
+        // same attempt. Process liveness is checked independently.
+        let _io = match lock.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::WouldBlock) => return Ok(false),
+            Err(TryLockError::Poisoned(_)) => return Err(Error::Unavailable),
+        };
+        inspect()
+    }
+
+    fn erase(
+        &self,
+        id: Id,
+        boot: &str,
+        mut erase_role: impl FnMut(Role, &Path) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let lock = self.attempt_io(id)?;
+        let _io = lock.lock().map_err(|_| Error::Unavailable)?;
+        let (targets, fence) = {
+            let db = self.lock()?;
+            let a = db.get(id)?;
+            if a.phase != Phase::Revoking {
+                return Ok(());
+            }
+            (a.targets.clone(), Fence::for_attempt(a, boot))
+        };
+        if !fence.stopped()? {
+            return Err(Error::Conflict);
+        }
+        for (role, target) in targets {
+            erase_role(role, &target.path)?;
+        }
+        let _capacity = self.capacity()?;
+        self.lock()?.change(id, |a| {
+            a.phase = Phase::Erased;
+            Ok(())
+        })
+    }
+
+    fn reconcile_attempt(
+        &self,
+        id: Id,
+        boot: &str,
+        pod: Option<(String, String)>,
+        observed: PodState,
+        inspect_kata: impl FnOnce() -> Result<bool, Error>,
+    ) -> Result<bool, Error> {
+        let (gate, kata) = {
+            let db = self.lock()?;
+            let a = db.get(id)?;
+            if a.pod != pod || a.phase == Phase::Erased {
+                return Ok(false);
+            }
+            let gate = a
+                .gate
+                .as_ref()
+                .filter(|_| a.consumed && a.phase == Phase::ReleasedForRun)
+                .cloned();
+            let kata = a
+                .kata
+                .as_ref()
+                .filter(|_| {
+                    a.boot_id == boot
+                        && matches!(
+                            a.phase,
+                            Phase::Bound | Phase::Published | Phase::ReleasedForRun
+                        )
+                })
+                .map(|s| (s.shim, s.vm, a.consumed, a.revision.is_some()));
+            (gate, kata)
+        };
+        let lost = if let Some((shim, vm, consumed, published)) = kata {
+            kata_node::session_lost(shim, vm, consumed)
+                || (published && self.mapping_lost(id, inspect_kata)?)
+        } else {
+            gate.as_ref()
+                .is_some_and(|request| match gate::is_alive(request) {
+                    Ok(true) => {
+                        gate::validate_mounts(request, MountStage::Running).is_err()
+                            && !matches!(gate::is_alive(request), Ok(false))
+                    }
+                    Ok(false) => false,
+                    Err(_) => true,
+                })
+        };
+        let fence = {
+            let mut db = self.lock()?;
+            let a = db.get(id)?;
+            if a.pod != pod || a.phase == Phase::Erased {
+                return Ok(false);
+            }
+            let now = ledger::now()?;
+            let start_expired = !a.consumed
+                && a.kata
+                    .as_ref()
+                    .is_some_and(|s| s.start_deadline.is_some_and(|deadline| deadline <= now));
+            let invalid = a.eligible(now, boot).is_err()
+                || matches!(observed, PodState::Failed)
+                || (matches!(observed, PodState::Missing) && a.pod.is_some())
+                || lost
+                || start_expired;
+            invalid
+                .then(|| mark_revoking(&mut db, id, boot))
+                .transpose()?
+        };
+        let Some(fence) = fence else {
+            return Ok(false);
+        };
+        fence.kill()?;
+        Ok(matches!(
+            observed,
+            PodState::Missing | PodState::Succeeded | PodState::Failed
+        ))
     }
 
     fn publish(
@@ -130,7 +264,8 @@ impl StateStore {
         boot: &str,
         provision: impl FnOnce(Geometry, &Path, Option<&Device>) -> Result<Device, Error>,
     ) -> Result<(), Error> {
-        let _io = self.volume_io()?;
+        let lock = self.attempt_io(id)?;
+        let _io = lock.lock().map_err(|_| Error::Unavailable)?;
         let (geometry, existing) = {
             let mut db = self.lock()?;
             let a = db.get(id)?;
@@ -498,7 +633,7 @@ async fn reserve(
     }
     node.checked_node().await?;
     let id = tokio::task::spawn_blocking(move || {
-        let _io = node.state.volume_io()?;
+        let _capacity = node.state.capacity()?;
         let inventory = node.volume.inventory()?;
         let allocation = allocation(
             &node.geometry,
@@ -730,7 +865,8 @@ impl CsiBackend for Backend {
             if !finished {
                 node.revoke(id)?;
             }
-            let _io = node.state.volume_io()?;
+            let lock = node.state.attempt_io(id)?;
+            let _io = lock.lock().map_err(|_| Error::Unavailable)?;
             {
                 let db = node.lock()?;
                 let attempt = db.get(id)?;
@@ -1038,67 +1174,11 @@ async fn reconcile(node: Arc<Node>, garbage: mpsc::Sender<Vec<Id>>) -> Result<()
                 },
                 None => PodState::Missing,
             };
-            let result = tokio::task::spawn_blocking(move || -> Result<bool, Error> {
-                let (gate, watch_kata) = {
-                    let db = node.lock()?;
-                    let a = db.get(id)?;
-                    if a.pod != pod || a.phase == Phase::Erased {
-                        return Ok(false);
-                    }
-                    let gate = a
-                        .gate
-                        .as_ref()
-                        .filter(|_| a.consumed && a.phase == Phase::ReleasedForRun)
-                        .cloned();
-                    (
-                        gate,
-                        a.kata.is_some()
-                            && a.revision.is_some()
-                            && a.boot_id == node.boot
-                            && matches!(a.phase, Phase::Published | Phase::ReleasedForRun),
-                    )
-                };
-                let mapping_lost =
-                    gate.as_ref()
-                        .is_some_and(|request| match gate::is_alive(request) {
-                            Ok(true) => {
-                                gate::validate_mounts(request, MountStage::Running).is_err()
-                                    && !matches!(gate::is_alive(request), Ok(false))
-                            }
-                            Ok(false) => false,
-                            Err(_) => true,
-                        })
-                        || (watch_kata && kata_node::mapping_lost(&node, id)?);
-                let revoked = {
-                    let mut db = node.lock()?;
-                    let a = db.get(id)?;
-                    if a.pod != pod || a.phase == Phase::Erased {
-                        return Ok(false);
-                    }
-                    let now = ledger::now()?;
-                    let start_expired = !a.consumed
-                        && a.kata.as_ref().is_some_and(|session| {
-                            session
-                                .start_deadline
-                                .is_some_and(|deadline| deadline <= now)
-                        });
-                    let invalid = a.eligible(now, &node.boot).is_err()
-                        || matches!(observed, PodState::Failed)
-                        || (matches!(observed, PodState::Missing) && a.pod.is_some())
-                        || mapping_lost
-                        || start_expired;
-                    invalid
-                        .then(|| mark_revoking(&mut db, id, &node.boot))
-                        .transpose()?
-                };
-                let Some(gate) = revoked else {
-                    return Ok(false);
-                };
-                gate.kill()?;
-                Ok(matches!(
-                    observed,
-                    PodState::Missing | PodState::Succeeded | PodState::Failed
-                ))
+            let result = tokio::task::spawn_blocking(move || {
+                node.state
+                    .reconcile_attempt(id, &node.boot, pod, observed, || {
+                        kata_node::mapping_lost(&node, id)
+                    })
             })
             .await?;
             match result {
@@ -1130,25 +1210,9 @@ async fn erase_revoked(node: Arc<Node>, mut pending: mpsc::Receiver<Vec<Id>>) ->
 }
 
 fn erase_one(node: &Node, id: Id) -> Result<(), Error> {
-    let _io = node.state.volume_io()?;
-    let (targets, fence) = {
-        let db = node.lock()?;
-        let a = db.get(id)?;
-        if a.phase != Phase::Revoking {
-            return Ok(());
-        }
-        (a.targets.clone(), Fence::for_attempt(a, &node.boot))
-    };
-    if !fence.stopped()? {
-        return Err(Error::Conflict);
-    }
-    for (role, target) in targets {
-        node.unpublish(id, role, &target.path)?;
-        node.volume.erase(id, role)?;
-    }
-    node.lock()?.change(id, |a| {
-        a.phase = Phase::Erased;
-        Ok(())
+    node.state.erase(id, &node.boot, |role, target| {
+        node.unpublish(id, role, target)?;
+        node.volume.erase(id, role)
     })
 }
 
@@ -1162,13 +1226,19 @@ enum PodState {
 
 #[cfg(test)]
 mod tests {
-    use super::{Geometry, Identity, StateStore, allocation, authorize, mark_revoking};
+    use super::{Geometry, Identity, PodState, StateStore, allocation, authorize, mark_revoking};
     use obsr_scratch::{
+        admission::KATA_RUNTIME,
+        kata::{Process, Session},
         ledger::{Device, Ledger, Phase, Target, now},
         protocol::{Error, Release, Reserve, Role},
     };
     use std::{
-        collections::BTreeMap, os::unix::fs::PermissionsExt as _, sync::mpsc, thread,
+        collections::{BTreeMap, BTreeSet},
+        os::unix::fs::PermissionsExt as _,
+        process::{Child, Command},
+        sync::mpsc,
+        thread,
         time::Duration,
     };
 
@@ -1197,6 +1267,207 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    struct Sleeper(Child);
+
+    impl Sleeper {
+        fn spawn() -> anyhow::Result<Self> {
+            Ok(Self(Command::new("sleep").arg("60").spawn()?))
+        }
+    }
+
+    impl Drop for Sleeper {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    fn restarted_node_fences_bound_vm_with_only_input_claimed() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700))?;
+        let mut shim = Sleeper::spawn()?;
+        let mut vm = Sleeper::spawn()?;
+        let mut db = Ledger::open(root.path())?;
+        let mut request: Reserve = serde_json::from_str(FIRST)?;
+        request.runtime = KATA_RUNTIME.into();
+        let geometry = geometry();
+        let layout = allocation(&geometry, &request, VG_UUID, EXTENT)?;
+        let other: Reserve = serde_json::from_str(SECOND)?;
+        let other_layout = allocation(&geometry, &other, VG_UUID, EXTENT)?;
+        let capacity = other_layout.charge()?;
+        let id = db.reserve(request, "boot", now()?, layout, capacity)?;
+        let pod = ("pod-uid".into(), "pod-name".into());
+        let target = Target {
+            volume_id: "input-handle".into(),
+            path: "/kubelet/pod/input".into(),
+        };
+        let vm_identity = Process::identify(vm.0.id())?;
+        let shim_identity = Process::identify(shim.0.id())?;
+        db.change(id, |a| {
+            a.job_uid = Some("job-uid".into());
+            a.bind(Role::I, pod.clone(), target.clone())?;
+            a.kata = Some(Session {
+                sandbox_id: "a".repeat(64),
+                shim: shim_identity,
+                vm: vm_identity,
+                claims: BTreeSet::from([Role::I]),
+                start_deadline: None,
+            });
+            Ok(())
+        })?;
+        drop(db);
+        shim.0.kill()?;
+        shim.0.wait()?;
+
+        let state = StateStore::new(Ledger::open(root.path())?);
+        assert!(vm_identity.is_alive()?);
+        assert_eq!(state.lock()?.get(id)?.phase, Phase::Bound);
+        assert!(!state.reconcile_attempt(
+            id,
+            "boot",
+            Some(pod.clone()),
+            PodState::Present,
+            || { panic!("a single-disk claim must not require three-disk evidence") }
+        )?);
+        assert_eq!(state.lock()?.get(id)?.phase, Phase::Revoking);
+        assert!(!vm.0.wait()?.success());
+        assert!(!vm_identity.is_alive()?);
+        assert_eq!(
+            state.lock()?.reserve(
+                other.clone(),
+                "boot",
+                now()?,
+                other_layout.clone(),
+                capacity
+            ),
+            Err(Error::Capacity)
+        );
+        assert!(
+            state.reconcile_attempt(id, "boot", Some(pod), PodState::Missing, || {
+                panic!("a revoking attempt must not verify publication")
+            })?
+        );
+        assert_eq!(
+            state.erase(id, "boot", |_, _| Err(Error::Conflict)),
+            Err(Error::Conflict)
+        );
+        assert_eq!(state.lock()?.get(id)?.phase, Phase::Revoking);
+        state.erase(id, "boot", |role, path| {
+            assert_eq!((role, path), (Role::I, target.path.as_path()));
+            Ok(())
+        })?;
+        assert_ne!(
+            state
+                .lock()?
+                .reserve(other, "boot", now()?, other_layout, capacity)?,
+            id
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_blocked_erase_does_not_delay_another_kata_gate_or_mapping_check() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700))?;
+        let state = StateStore::new(Ledger::open(root.path())?);
+        let release: Release = serde_json::from_str(RELEASE)?;
+        let identity = Process::identify(std::process::id())?;
+        let geometry = geometry();
+        let pod = (release.pod_uid.clone(), "ready-pod".into());
+        let (ready, erasing) = {
+            let mut db = state.lock()?;
+            let mut reserve = |wire| -> anyhow::Result<_> {
+                let mut request: Reserve = serde_json::from_str(wire)?;
+                request.runtime = KATA_RUNTIME.into();
+                let layout = allocation(&geometry, &request, VG_UUID, EXTENT)?;
+                Ok(db.reserve(request, "boot", now()?, layout, 10 * GIB)?)
+            };
+            let ready = reserve(FIRST)?;
+            let erasing = reserve(SECOND)?;
+            db.change(ready, |a| {
+                a.job_uid = Some(release.job_uid.clone());
+                a.pod = Some(pod.clone());
+                a.revision = Some(release.evidence_revision);
+                a.phase = Phase::Published;
+                a.kata = Some(Session {
+                    sandbox_id: "b".repeat(64),
+                    shim: identity,
+                    vm: identity,
+                    claims: BTreeSet::from(Role::ALL),
+                    start_deadline: Some(now()? + 30),
+                });
+                Ok(())
+            })?;
+            db.change(erasing, |a| {
+                a.job_uid = Some("other-job".into());
+                a.bind(
+                    Role::D,
+                    ("other-pod".into(), "erasing-pod".into()),
+                    Target {
+                        volume_id: "disk".into(),
+                        path: "/kubelet/erasing/work".into(),
+                    },
+                )?;
+                a.phase = Phase::Revoking;
+                Ok(())
+            })?;
+            (ready, erasing)
+        };
+        thread::scope(|scope| -> anyhow::Result<()> {
+            let (entered, entered_rx) = mpsc::channel();
+            let (resume, resume_rx) = mpsc::channel();
+            let (finished, finished_rx) = mpsc::channel();
+            let state = &state;
+            let wipe = scope.spawn(move || {
+                state.erase(erasing, "boot", |_, _| {
+                    entered.send(()).map_err(|_| Error::Unavailable)?;
+                    resume_rx.recv().map_err(|_| Error::Unavailable)
+                })
+            });
+            entered_rx.recv_timeout(Duration::from_secs(2))?;
+            let gate = scope.spawn(move || {
+                let result = (|| -> Result<(), Error> {
+                    state
+                        .lock()?
+                        .change(ready, |a| a.release(&release, now()?, "boot"))?;
+                    {
+                        let lock = state.attempt_io(ready)?;
+                        let _io = lock.lock().map_err(|_| Error::Unavailable)?;
+                        state.lock()?.change(ready, |a| {
+                            a.consume(release.evidence_revision, now()?, "boot")
+                        })?;
+                    }
+                    let mut checked = false;
+                    assert!(!state.reconcile_attempt(
+                        ready,
+                        "boot",
+                        Some(pod),
+                        PodState::Present,
+                        || {
+                            checked = true;
+                            Ok(false)
+                        }
+                    )?);
+                    assert!(checked, "another attempt's wipe hid a running mapping");
+                    assert_eq!(state.lock()?.get(erasing)?.phase, Phase::Revoking);
+                    Ok(())
+                })();
+                let _ = finished.send(result);
+            });
+            let result = finished_rx.recv_timeout(Duration::from_secs(2));
+            resume.send(())?;
+            wipe.join()
+                .map_err(|_| anyhow::anyhow!("wipe worker panicked"))??;
+            gate.join()
+                .map_err(|_| anyhow::anyhow!("gate worker panicked"))?;
+            result??;
+            assert!(state.lock()?.get(ready)?.consumed);
+            assert_eq!(state.lock()?.get(erasing)?.phase, Phase::Erased);
+            Ok(())
+        })
     }
 
     #[test]
