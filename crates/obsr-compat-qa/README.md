@@ -53,11 +53,14 @@ first-round manifest and the final downloads:
   Include both target types; supported module suffixes include `.ko`,
   `.ko.xz`, `.ko.gz` and `.ko.zst`.
 
-Run `pesign.sh verify EVIDENCE` with Cargo, RPM tools, GNU cpio, OpenSSL,
+Run `pesign.sh verify EVIDENCE` with Cargo, RPM tools, OpenSSL,
 the module decompressors and `sbverify` (`sbsigntools`; override the executable
 with `OBSR_PESIGN_SBVERIFY`). This checks the exact RPM set, passthrough
 payloads, detached Linux module PKCS#7 signatures, and embedded PE signatures
-and image integrity. It does not require any signing credentials.
+and image integrity. The verifier streams each repacked RPM named in the
+target list once, checks every target, and fails on missing or duplicate
+targets or any verification error. It does not restore archive paths.
+No signing credentials are required. The upstream baseline also needs GNU cpio.
 
 For controlled runs with the same test key, use
 `pesign.sh archive CERT REQUEST SIGNATURE [REFERENCE]` to independently verify

@@ -12,31 +12,32 @@ const MAX_PATH_BYTES: usize = 16 << 20;
 const MAX_PAYLOAD_BYTES: u64 = 4 << 30;
 const MAX_TRAILING_PADDING: usize = 64 << 10;
 
-pub(super) struct Archive<R> {
+/// Reads newc framing without applying any member extraction policy.
+pub(super) struct Reader<R> {
     input: R,
-    names: BTreeSet<String>,
-    path_bytes: usize,
-    payload_bytes: u64,
-    max_member_size: u64,
+    name: [u8; MAX_NAME_LEN],
 }
 
-pub(super) struct Member {
-    pub(super) name: String,
+/// A newc member's raw metadata, borrowed until its body is read.
+#[derive(Debug)]
+pub(super) struct Header<'a> {
+    /// The recorded name without its terminating NUL.
+    pub(super) name: &'a [u8],
+    pub(super) mode: u32,
+    pub(super) links: u32,
     pub(super) size: u64,
 }
 
-impl<R: Read> Archive<R> {
-    pub(super) fn new(input: R, max_member_size: u64) -> Self {
+impl<R: Read> Reader<R> {
+    pub(super) fn new(input: R) -> Self {
         Self {
             input,
-            names: BTreeSet::new(),
-            path_bytes: 0,
-            payload_bytes: 0,
-            max_member_size,
+            name: [0; MAX_NAME_LEN],
         }
     }
 
-    pub(super) fn next(&mut self) -> Result<Option<Member>> {
+    /// Reads a header or validates the trailer and remaining padding through EOF.
+    pub(super) fn next(&mut self) -> Result<Option<Header<'_>>> {
         let mut header = [0; HEADER_LEN];
         self.input
             .read_exact(&mut header)
@@ -54,77 +55,29 @@ impl<R: Read> Archive<R> {
             "invalid newc name length"
         );
         ensure!(check == 0, "unexpected newc checksum");
-        let mut raw_name = [0; MAX_NAME_LEN];
-        let raw_name = &mut raw_name[..name_len];
         self.input
-            .read_exact(raw_name)
+            .read_exact(&mut self.name[..name_len])
             .context("truncated newc name")?;
-        let name = str::from_utf8(
-            raw_name
-                .strip_suffix(b"\0")
-                .context("unterminated newc name")?,
-        )
-        .context("newc name is not UTF-8")?;
+        ensure!(self.name[name_len - 1] == 0, "unterminated newc name");
         self.padding(pad4((HEADER_LEN + name_len) as u64))?;
-        if name == "TRAILER!!!" {
+        if &self.name[..name_len - 1] == b"TRAILER!!!" {
             ensure!(size == 0, "newc trailer has a payload");
             self.finish()?;
             return Ok(None);
         }
-
-        let name = normalize(name)?;
-        ensure!(mode & 0o170000 == 0o100000, "{name}: not a regular file");
-        ensure!(links == 1, "{name}: expected a single-link regular file");
-        let size = u64::from(size);
-        ensure!(
-            size <= self.max_member_size,
-            "{name}: member exceeds size limit"
-        );
-        self.payload_bytes += size;
-        ensure!(
-            self.payload_bytes <= MAX_PAYLOAD_BYTES,
-            "newc payload limit exceeded"
-        );
-        self.record_name(name)?;
-        Ok(Some(Member {
-            name: name.to_owned(),
-            size,
+        Ok(Some(Header {
+            name: &self.name[..name_len - 1],
+            mode,
+            links,
+            size: u64::from(size),
         }))
     }
 
-    pub(super) fn copy_body(&mut self, member: &Member, dest: &mut impl Write) -> Result<()> {
-        let copied = io::copy(&mut (&mut self.input).take(member.size), dest)
-            .with_context(|| format!("copy newc member {}", member.name))?;
-        ensure!(
-            copied == member.size,
-            "{}: truncated newc member",
-            member.name
-        );
-        self.padding(pad4(member.size))
-    }
-
-    fn record_name(&mut self, name: &str) -> Result<()> {
-        ensure!(self.names.len() < MAX_ENTRIES, "newc member limit exceeded");
-        self.path_bytes += name.len();
-        ensure!(
-            self.path_bytes <= MAX_PATH_BYTES,
-            "newc path budget exceeded"
-        );
-        ensure!(!self.names.contains(name), "{name}: duplicate newc path");
-        let descendant_prefix = format!("{name}/");
-        ensure!(
-            !name
-                .match_indices('/')
-                .any(|(pos, _)| self.names.contains(&name[..pos]))
-                && !self
-                    .names
-                    .range::<str, _>((Included(descendant_prefix.as_str()), Unbounded))
-                    .next()
-                    .is_some_and(|other| other.starts_with(&descendant_prefix)),
-            "{name}: regular file conflicts with a parent directory"
-        );
-        self.names.insert(name.to_owned());
-        Ok(())
+    /// Consumes the body of the last header and its padding before the next header.
+    pub(super) fn copy_body(&mut self, size: u64, dest: &mut impl Write) -> Result<()> {
+        let copied = io::copy(&mut (&mut self.input).take(size), dest).context("copy newc body")?;
+        ensure!(copied == size, "truncated newc member");
+        self.padding(pad4(size))
     }
 
     fn padding(&mut self, len: usize) -> Result<()> {
@@ -138,7 +91,6 @@ impl<R: Read> Archive<R> {
     }
 
     fn finish(&mut self) -> Result<()> {
-        ensure!(!self.names.is_empty(), "empty pesign archive");
         let mut total = 0;
         let mut bytes = [0; 4096];
         loop {
@@ -155,6 +107,87 @@ impl<R: Read> Archive<R> {
                 "invalid data after newc trailer"
             );
         }
+    }
+}
+
+pub(super) struct Archive<R> {
+    reader: Reader<R>,
+    names: BTreeSet<String>,
+    path_bytes: usize,
+    payload_bytes: u64,
+    max_member_size: u64,
+}
+
+pub(super) struct Member {
+    pub(super) name: String,
+    pub(super) size: u64,
+}
+
+impl<R: Read> Archive<R> {
+    pub(super) fn new(input: R, max_member_size: u64) -> Self {
+        Self {
+            reader: Reader::new(input),
+            names: BTreeSet::new(),
+            path_bytes: 0,
+            payload_bytes: 0,
+            max_member_size,
+        }
+    }
+
+    pub(super) fn next(&mut self) -> Result<Option<Member>> {
+        let Some(Header {
+            name,
+            mode,
+            links,
+            size,
+        }) = self.reader.next()?
+        else {
+            ensure!(!self.names.is_empty(), "empty pesign archive");
+            return Ok(None);
+        };
+        let name = normalize(str::from_utf8(name).context("newc name is not UTF-8")?)?;
+        ensure!(mode & 0o170000 == 0o100000, "{name}: not a regular file");
+        ensure!(links == 1, "{name}: expected a single-link regular file");
+        ensure!(
+            size <= self.max_member_size,
+            "{name}: member exceeds size limit"
+        );
+        self.payload_bytes += size;
+        ensure!(
+            self.payload_bytes <= MAX_PAYLOAD_BYTES,
+            "newc payload limit exceeded"
+        );
+        Self::record_name(&mut self.names, &mut self.path_bytes, name)?;
+        Ok(Some(Member {
+            name: name.to_owned(),
+            size,
+        }))
+    }
+
+    pub(super) fn copy_body(&mut self, member: &Member, dest: &mut impl Write) -> Result<()> {
+        self.reader
+            .copy_body(member.size, dest)
+            .with_context(|| format!("copy newc member {}", member.name))
+    }
+
+    fn record_name(names: &mut BTreeSet<String>, path_bytes: &mut usize, name: &str) -> Result<()> {
+        ensure!(names.len() < MAX_ENTRIES, "newc member limit exceeded");
+        *path_bytes += name.len();
+        ensure!(*path_bytes <= MAX_PATH_BYTES, "newc path budget exceeded");
+        ensure!(!names.contains(name), "{name}: duplicate newc path");
+        let descendant_prefix = format!("{name}/");
+        ensure!(
+            !name
+                .match_indices('/')
+                .any(|(pos, _)| names.contains(&name[..pos]))
+                && !names
+                    .range::<str, _>((Included(descendant_prefix.as_str()), Unbounded))
+                    .next()
+                    .is_some_and(|other| other.starts_with(&descendant_prefix)),
+            "{name}: regular file conflicts with a parent directory"
+        );
+        names.insert(name.to_owned());
+        Ok(())
     }
 }
 
