@@ -4,7 +4,10 @@
 import json
 import re
 import sys
+from functools import cache
 from pathlib import Path
+
+import rules
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
@@ -15,6 +18,28 @@ MCP = HERE.parent / "src"
 VERBS = "get|post|put|patch|delete|head|options|trace|any"
 METHOD = re.compile(rf"(?:^|\.)\s*({VERBS})\s*\(")
 STRING = r'"(?:\\.|[^"\\])*"'
+BUILD_ARCH = "GET /build/{project}/{repository}/{arch}"
+BUILD_PACKAGE = BUILD_ARCH + "/{package}"
+BUILD_LOG = BUILD_PACKAGE + "/_log"
+SOURCE_PROJECT = "POST /source/{project}"
+SOURCE_PACKAGE = SOURCE_PROJECT + "/{package}"
+TOKEN_CREATE = "POST /person/{login}/token"
+UI_RESULTS = "GET /ui-api/v1/projects/{project}/results"
+FILE_READ = "GET /source/{project}/{package}/{file}"
+META_READ = "GET /source/{project}/{package}/_meta"
+OSC_SELECTOR_ROUTES = {
+    ("build", "download_binary_archive"): (BUILD_PACKAGE,),
+    ("build", "log_entry"): (BUILD_LOG,),
+    ("build", "rebuild"): ("POST /build/{project}",),
+    ("collaboration/branch", "branch_package"): (SOURCE_PACKAGE,),
+    ("collaboration/copy", "copy_on_server"): (SOURCE_PACKAGE,),
+    ("commit", "submit"): (SOURCE_PACKAGE,),
+    ("token", "create_token"): (TOKEN_CREATE,),
+    ("source", "get_file"): (FILE_READ,),
+    # Project metadata blame targets the _project pseudo-package; prjconf
+    # blame reads that package's _config file.
+    ("source", "meta_get"): (META_READ, FILE_READ),
+}
 
 
 def read(path):
@@ -138,13 +163,18 @@ def api_inventory():
 def openapi_inventory():
     spec = load(ROOT / "webui/openapi/ui-api-v1.json")
     result = {}
+    selectors = set()
     for path, item in spec["paths"].items():
         for method, operation in item.items():
             if re.fullmatch(VERBS, method):
-                put(result, f"{method.upper()} {path}", operation["operationId"])
+                route = f"{method.upper()} {path}"
+                put(result, route, operation["operationId"])
+                for param in operation.get("parameters", []):
+                    if param.get("in") == "query" and param["name"] in ("cmd", "view"):
+                        selectors.update(f"{route} {param['name']}={value}" for value in param["schema"]["enum"])
             elif method not in ("parameters", "summary", "description", "servers") and not method.startswith("x-"):
                 raise ValueError(f"unsupported OpenAPI path item field: {method}")
-    return result
+    return result, selectors
 
 
 def web_inventory(special):
@@ -152,7 +182,7 @@ def web_inventory(special):
         p.relative_to(WEB).as_posix(): re.sub(r"(?m)^\s*//[^\n]*", "", read(p))
         for p in WEB.rglob("*.ts*") if ".test." not in p.name and not p.name.endswith(".d.ts")
     }
-    result, seen_special = {}, set()
+    result, selectors, seen_special = {}, {}, set()
     literal = rf'\bconst\s+(\w+)\s*=\s*({STRING}|`[^`]*`)(?:\s+as const)?;'
     for name, text in all_files.items():
         values = dict(re.findall(literal, text))
@@ -191,6 +221,13 @@ def web_inventory(special):
             else:
                 paths = [f"{method} {expand(expr)}"]
             result.setdefault(source, paths)
+            if UI_RESULTS in paths and re.search(r"\bquery:\s*\{\s*view\b", args[1]):
+                values = re.search(rf"\bview:\s*({STRING}(?:\s*\|\s*{STRING})+)", text)
+                if not values:
+                    raise ValueError(f"{source}: cannot derive Web result views")
+                selectors[source] = {
+                    f"{UI_RESULTS} view={json.loads(value)}" for value in re.findall(STRING, values[1])
+                }
         # Untyped browser routes (SSE, fetch, redirects and downloads) require a concrete mapping.
         for call, args in calls(text, r"(?<![\w.])(subscribe|fetch|window\.location\.assign|loginHref|logUrl)\s*\("):
             if re.search(r"\bfunction\s*$", text[:call.start()]):
@@ -202,7 +239,7 @@ def web_inventory(special):
             seen_special.add(source)
     if set(special) != seen_special:
         raise ValueError(f"stale Web path mappings: {sorted(set(special) - seen_special)}")
-    return result
+    return result, selectors
 
 
 def rust_functions(text):
@@ -216,10 +253,15 @@ def rust_functions(text):
 def osc_inventory():
     scopes = [*OSC.joinpath("remote").rglob("*.rs"), OSC / "diff/remote.rs",
               ROOT / "crates/obsr-osc/src/commands/api.rs"]
-    result = {}
+    result, selectors = {}, {}
     for path in sorted(scopes):
         name = path.relative_to(ROOT / "crates").as_posix().removesuffix(".rs")
-        for fn, body in rust_functions(rust(path)):
+        declarations = rust_functions(rust(path))
+        functions = {}
+        if name == "obsr-osc-core/src/remote/service":
+            functions = dict(declarations)
+            declarations = functions.items()
+        for fn, body in declarations:
             requests = []
             for call, args in calls(body, r"\.(send|send_operation_trigger|xml|send_xml|meta_get|meta_put|directory|collection|post_service|join)\s*\("):
                 if call[1] == "join" and not body[max(0, call.start() - 10):call.start()].strip().endswith(".base"):
@@ -227,8 +269,54 @@ def osc_inventory():
                 requests.append(" ".join(", ".join(args).split()))
             methods = re.findall(r"\bMethod::([A-Z]+)\b", body)
             if requests or methods:
-                put(result, f"{name}:{fn}", {"calls": requests, "methods": methods})
-    return result
+                key = f"{name}:{fn}"
+                put(result, key, {"calls": requests, "methods": methods})
+                targets = osc_selectors(name, fn, body, functions)
+                if targets:
+                    selectors[key] = targets
+    return result, selectors
+
+
+def osc_selectors(name, fn, body, functions):
+    """Bind selector arguments to the concrete requests that send them."""
+    literals = {
+        (selector, json.loads(value)) for selector, value in re.findall(
+            rf'\("(cmd|view)",\s*(?:QueryValue::)?Text\(({STRING})\)\)', body
+        )
+    }
+    scope = name.removeprefix("obsr-osc-core/src/remote/")
+    routes = OSC_SELECTOR_ROUTES.get((scope, fn), ())
+    if name == "obsr-osc-core/src/diff/remote" and fn == "server_diff":
+        views = [f" view={value}" for field, value in literals if field == "view"]
+        return {
+            f"{SOURCE_PACKAGE} cmd={cmd}{suffix}"
+            for selector, cmd in literals if selector == "cmd"
+            for suffix in ("", *views)
+        }
+    if scope == "source" and fn == "change_signing_key":
+        selection = re.search(r"\blet cmd = match change\s*\{([^}]+)\}", body)
+        if not selection:
+            raise ValueError(f"{name}:{fn}: cannot derive signing key commands")
+        literals.update(("cmd", json.loads(value)) for value in re.findall(STRING, selection[1]))
+        routes = (SOURCE_PROJECT,)
+    if scope == "service" and fn in ("project_services", "service_status", "merge_service"):
+        if fn == "project_services":
+            literals.update(("cmd", json.loads(args[2]))
+                            for _, args in calls(body, r"\.post_service\s*\("))
+        else:
+            names = dict(re.findall(rf"Self::(\w+)\s*=>\s*({STRING})", functions["wire_name"]))
+            if fn == "service_status":
+                callers = functions["run_service"] + functions["wait_service"]
+            else:
+                callers = body
+                if re.search(r"\.wait_service\s*\(", body):
+                    callers += functions["wait_service"]
+            literals.update(("cmd", json.loads(names[variant]))
+                            for variant in re.findall(r"ServiceCommand::(\w+)", callers))
+        routes = (SOURCE_PACKAGE,)
+    if literals and not routes:
+        raise ValueError(f"{name}:{fn}: classify caller routes for {sorted(literals)}")
+    return {f"{route} {selector}={value}" for route in routes for selector, value in literals}
 
 
 def difference(label, current, classified):
@@ -242,23 +330,35 @@ def difference(label, current, classified):
 
 def variants_inventory():
     """Capture named cmd/view branches apart from the route's method and path."""
-    scopes = {
-        "POST /source/{project}": ("routes/projects.rs", "project_command", "cmd"),
-        "POST /source/{project}/{package}": ("routes/projects.rs", "package_command", "cmd"),
-        "POST /source/{project}/_yocto": ("routes/yocto.rs", "command", "cmd"),
-        "POST /build/{project}": ("routes/build/command.rs", "parse", "cmd"),
-        "POST /worker": ("routes/worker.rs", "command", "cmd"),
-        "GET /source/{project}": ("routes/projects.rs", "list_packages", "view"),
-        "GET /build/{project}/{repository}/{arch}/{package}": ("routes/build/binaries.rs", "cpio_selection", "view"),
-        "GET /published/{project}/{repository}": ("routes/published.rs", "repository", "view"),
-    }
+    @cache
+    def source(file):
+        return rust(API / file)
+
+    def function(file, fn):
+        text = source(file)
+        impl_name, _, method = fn.rpartition("::")
+        if impl_name:
+            text = text.split(f"impl {impl_name} {{", 1)[1]
+        for name, body in rust_functions(text):
+            if name == method:
+                return body
+        raise ValueError(f"{file}: missing selector handler {fn}")
+
+    scopes = (
+        (SOURCE_PROJECT, "routes/projects.rs", "project_command", "cmd", r"command"),
+        (SOURCE_PACKAGE, "routes/projects.rs", "package_command", "cmd", r"command"),
+        ("POST /source/{project}/_yocto", "routes/yocto.rs", "command", "cmd", r"query\.cmd\.as_deref\(\)"),
+        ("POST /build/{project}", "routes/build/command.rs", "parse", "cmd", r"value"),
+        ("POST /worker", "routes/worker.rs", "command", "cmd", r"cmd\.as_deref\(\)"),
+        ("GET /source/{project}", "routes/projects.rs", "list_packages", "view", r"view"),
+        (BUILD_PACKAGE, "routes/build/binaries.rs", "cpio_selection", "view", r'query\.one\("view"\)'),
+        (BUILD_LOG, "routes/build/log.rs", "get", "view", r'query\.one\("view"\)'),
+        ("GET /build/{project}/_result", "routes/build/results.rs", "Views::new", "view", r"name\.as_str\(\)"),
+        ("GET /published/{project}/{repository}", "routes/published.rs", "repository", "view", r'query\.one\("view"\)'),
+    )
     result = set()
-    for route, (file, fn, selector) in scopes.items():
-        body = dict(rust_functions(rust(API / file)))[fn]
-        # Restrict this to one selector dispatch; package_command has two cmd matches.
-        expr = r"(?:command|value|(?:query\.)?cmd\.as_deref\(\))" if selector == "cmd" else (
-            r'(?:view|query\.one\("view"\))'
-        )
+    for route, file, fn, selector, expr in scopes:
+        body = function(file, fn)
         matches = list(re.finditer(r"\bmatch " + expr + r"\s*\{", body))
         if not matches:
             raise ValueError(f"{route}: no named {selector} selector")
@@ -274,7 +374,44 @@ def variants_inventory():
             for arm in re.finditer(rf"(?:^|\n)\s*((?:Some\()?{STRING}(?:\))?(?:\s*\|\s*(?:Some\()?{STRING}(?:\))?)*)\s*=>", arms):
                 for value in re.findall(STRING, arm[1]):
                     result.add(f"{route} {selector}={json.loads(value)}")
-    legacy = rust(API / "cmd.rs").split("static COMMANDS:", 1)[1].split("];", 1)[0]
+    comparisons = (
+        (BUILD_ARCH, "routes/build/listing.rs", "packages", "view",
+         rf'if let Some\(view\) = params\.one\("view"\)\s*\{{\s*if view != ({STRING})'),
+        (TOKEN_CREATE, "routes/tokens.rs", "create", "cmd",
+         rf"query\.cmd\.as_deref\(\)\.is_some_and\(\|cmd\| cmd != ({STRING})"),
+        (SOURCE_PACKAGE + " cmd=diff", "routes/projects/collaboration.rs", "diff", "view",
+         rf"query\.view\.as_deref\(\) == Some\(({STRING})\)"),
+        (SOURCE_PACKAGE + " cmd=linkdiff", "routes/projects/collaboration.rs", "diff", "view",
+         rf"query\.view\.as_deref\(\) == Some\(({STRING})\)"),
+    )
+    for route, file, fn, selector, pattern in comparisons:
+        matches = re.findall(pattern, function(file, fn))
+        if not matches:
+            raise ValueError(f"{route}: no named {selector} selector")
+        result.update(f"{route} {selector}={json.loads(value)}" for value in matches)
+
+    # The attribute endpoint switches to historical XML on parameter presence,
+    # not on a named value. The ignored string does not enter MCP dispatch.
+    attr_file = "routes/attributes/instances.rs"
+    attributes = source(attr_file)
+    if re.search(r'"view"\s*=>\s*query\.history\s*=\s*true', function(attr_file, "Target::parse")):
+        bases = re.search(r"for base in \[([^]]+)\]", attributes)[1]
+        for value in re.findall(STRING, bases):
+            base = json.loads(value)
+            result.update((f"GET {base} view=*", f"GET {base}/{{attribute}} view=*"))
+
+    # These handlers reject every explicit view; record the named variant a
+    # typed caller actually requests, not an open-ended string selector.
+    for route, file, fn in ((FILE_READ, "routes/files.rs", "download"),
+                            (META_READ, "source/meta/mod.rs", "get_package")):
+        if re.search(r'if query\.view\.is_some\(\)\s*\{\s*return Err\(unsupported\("view"\)\)',
+                     function(file, fn)):
+            result.add(f"{route} view=blame")
+
+    results = source("ui/v1/results.rs")
+    views = re.search(r'#\[serde\(rename_all = "lowercase"\)\]\s*enum ResultView\s*\{([^}]+)\}', results)[1]
+    result.update(f"{UI_RESULTS} view={name.strip().lower()}" for name in views.split(",") if name.strip())
+    legacy = source("cmd.rs").split("static COMMANDS:", 1)[1].split("];", 1)[0]
     paths = {
         "Path::Exact(PERSON)": "/person", "PERSON_ITEM": "/person/{login}",
         "GROUP_ITEM": "/group/{title}", "LEGACY_REGISTRATION": "/person/register",
@@ -286,6 +423,13 @@ def variants_inventory():
         key = f"{method.split('::')[1]} {paths[path]}"
         result.add(f"{key} cmd={json.loads(value[1])}" if value else key)
     return result
+
+
+def verify_selectors(label, caller, targets, classified, routes, variants):
+    for target in classified:
+        if target not in variants or " ".join(target.split()[:2]) not in routes:
+            raise ValueError(f"{caller}: selector is not classified for a mapped route: {target}")
+    return difference(f"{label} selectors {caller}", targets, classified)
 
 
 def verify_classification(row, key, method):
@@ -373,9 +517,9 @@ def verify():
     if contract["version"] != 1:
         raise ValueError("unexpected contract version")
     axum, ui = api_inventory()
-    openapi = openapi_inventory()
-    web = web_inventory(load(directory / "web-special.json"))
-    osc = osc_inventory()
+    openapi, openapi_selectors = openapi_inventory()
+    web, web_selectors = web_inventory(load(directory / "web-special.json"))
+    osc, osc_selectors = osc_inventory()
     good = difference("Axum", axum.items(), (
         (key, row["handler"]) for key, row in contract["api"].items()
     ))
@@ -392,6 +536,15 @@ def verify():
         for path in paths:
             if path not in ui and path not in axum:
                 raise ValueError(f"{source}: no API handler for {path}")
+    variants = variants_inventory()
+    good &= difference("API selectors", variants, contract["variants"])
+    good &= difference("API ↔ OpenAPI selectors",
+                       (key for key in variants if " ".join(key.split()[:2]) in ui),
+                       openapi_selectors)
+    good &= difference("Web selector callers", web_selectors, contract["web_selectors"])
+    for source in web_selectors.keys() & contract["web_selectors"].keys():
+        good &= verify_selectors("Web", source, web_selectors[source],
+                                 contract["web_selectors"][source], web[source], variants)
     good &= difference("osc", osc, contract["osc"])
     for source in osc.keys() & contract["osc"].keys():
         row = contract["osc"][source]
@@ -401,16 +554,16 @@ def verify():
         for target in row.get("routes", []):
             if target not in axum:
                 raise ValueError(f"{source}: no API handler for {target}")
-        for selector in row.get("selectors", []):
-            if selector not in contract["variants"] or selector.rsplit(" ", 1)[0] not in row["routes"]:
-                raise ValueError(f"{source}: selector is not classified for a mapped route: {selector}")
+        good &= verify_selectors("osc", source, osc_selectors.get(source, ()),
+                                 row.get("selectors", []), row.get("routes", []), variants)
         if not row.get("routes") and not row.get("exclusion"):
             raise ValueError(f"{source}: requires a route mapping or exclusion")
-    good &= difference("API selectors", variants_inventory(), contract["variants"])
     for section in ("api", "openapi", "mcp_native", "variants", "diagnostics"):
         for key, row in contract[section].items():
             verify_classification(row, key, key.split()[0])
     good &= verify_dispatch(contract)
+    if good:
+        good = rules.verify(contract, directory)
     if good:
         print(f"MCP v1 inventory: {len(axum)} API routes, {len(ui)} OpenAPI operations, "
               f"{len(web)} Web calls, {len(osc)} osc request shapes and "
