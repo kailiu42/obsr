@@ -1,0 +1,384 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$comment": "Rules and fixture evidence for the v1 operation inventory; not advertised tool schemas. A negative fixture is [positive case name, JSON Merge Patch, expected rejection].",
+  "version": 1,
+  "rfc": "RFC-0007 v2",
+  "limits": {
+    "tools_per_page": 12,
+    "page_default": 25,
+    "page_max": 100,
+    "text_default_bytes": 16384,
+    "text_max_bytes": 65536,
+    "binary_chunk_max_bytes": 49152
+  },
+  "profiles": {
+    "structured": ["structured"],
+    "page": ["structured", "page", "cursor"],
+    "events": ["structured", "page", "cursor", "event"],
+    "text": ["structured", "text"],
+    "log": ["structured", "text", "cursor", "event", "download"],
+    "log_events": ["structured", "text", "cursor", "event"],
+    "download": ["structured", "download"],
+    "text_or_download": ["structured", "text", "download"],
+    "page_or_download": ["structured", "page", "cursor", "download"],
+    "upload": ["structured", "upload"],
+    "confirmation": ["confirmation"],
+    "discovery": ["tools_list"]
+  },
+  "actions": {
+    "obsr_artifact_read": {
+      "structured": ["log_metadata", "published_publishedpath", "published_status"],
+      "page": ["binaries_list", "list_build_binaries", "published_projects", "published_repositories", "published_repository"],
+      "log": ["get_build_log", "log_get"],
+      "log_events": ["stream_build_log"],
+      "download": ["binaries_download", "cpio", "download_build_binary", "download_build_log"],
+      "page_or_download": ["published_descendant"]
+    },
+    "obsr_artifact_write": {"structured": ["repository_delete"], "upload": ["repository_put"]},
+    "obsr_build_evaluate": {"structured": ["buildinfo"]},
+    "obsr_build_read": {
+      "structured": ["buildinfo_get", "get_isolation", "repository_status"],
+      "text": ["buildconfig_get"],
+      "events": ["project_result_events"],
+      "page": ["get_project_results", "get_project_result_summary", "history_jobs", "history_package", "history_project_jobs", "listing_architectures", "listing_packages", "listing_projects", "listing_repositories", "results_binaries", "results_get", "results_summary", "results_versions"]
+    },
+    "obsr_build_write": {"structured": ["abort", "rebuild", "rebuild_packages", "restart", "send_sysrq", "unpublish", "wipe"]},
+    "obsr_diag_dev_read": {"text": ["container-log"], "page": ["events", "pg/activity", "pg/backlog", "pg/locks", "pods"]},
+    "obsr_diag_read": {"structured": ["scheduler/explain", "storage"], "page": ["daemons", "dispatcher/queue", "failures", "metrics", "scheduler/queues", "workers"]},
+    "obsr_identity_read": {"structured": ["group_show", "person_show"], "page": ["group_for_person", "group_list"]},
+    "obsr_instance_read": {
+      "structured": ["about", "architecture", "configuration", "current_principal", "get_configuration"],
+      "page": ["architectures", "get_components", "get_worker_status", "list_architectures", "workerstatus"]
+    },
+    "obsr_instance_write": {"structured": ["put_configuration", "update_configuration"]},
+    "obsr_key_read": {"structured": ["get_project_key", "keyinfo"], "text": ["pubkey"]},
+    "obsr_key_write": {"structured": ["change_project_key", "create_key", "delete_project_key", "delete_pubkey", "extend_key"]},
+    "obsr_meta_read": {
+      "structured": ["show_definition", "show_namespace"],
+      "page": ["get_package_flags", "get_package_role_principals", "get_package_roles", "get_project_flags", "get_project_role_principals", "get_project_roles", "list_definitions", "list_namespaces", "show_binary_attributes", "show_binary_attributes_by_name", "show_package_attributes", "show_package_attributes_by_name", "show_project_attributes", "show_project_attributes_by_name"],
+      "text": ["attribute_history", "get_package_meta", "get_prjconf", "get_project_meta"]
+    },
+    "obsr_meta_write": {"structured": ["delete_binary_attributes_by_name", "delete_definition", "delete_namespace", "delete_package_attributes_by_name", "delete_project_attributes_by_name", "put_definition", "put_namespace", "put_package_flags", "put_package_meta", "put_package_roles", "put_prjconf", "put_project_flags", "put_project_meta", "put_project_roles", "replace_binary_attributes", "replace_binary_attributes_by_name", "replace_package_attributes", "replace_package_attributes_by_name", "replace_project_attributes", "replace_project_attributes_by_name"]},
+    "obsr_project_read": {"structured": ["get_package", "get_project"], "page": ["list_packages", "list_projects"]},
+    "obsr_project_write": {"structured": ["create_package", "create_project", "delete_empty_project", "delete_package", "delete_project", "lock_package", "lock_project", "put_project_repositories", "undelete_package", "undelete_project", "unlock_package", "unlock_project"]},
+    "obsr_resource_read": {
+      "structured": ["get_build_resources", "get_package_resource_policy", "get_project_resource_policy", "get_resource_options"],
+      "page": ["get_resource_pools", "get_resource_statistics"]
+    },
+    "obsr_resource_write": {"structured": ["delete_resource_capability", "put_package_resource_policy", "put_project_resource_policy", "put_resource_capability", "reset_build_resource_profile"]},
+    "obsr_scm_read": {"structured": ["get_package_scmsync", "get_project_scmsync"], "page": ["list_egress_origins", "list_scm_credentials"]},
+    "obsr_scm_write": {"structured": ["add_egress_origin", "delete_scm_credential", "grant_domain_scm_credential", "grant_project_scm_credential", "put_package_scmsync", "put_project_scmsync", "register_scm_credential", "remove_egress_origin", "revoke_domain_scm_credential", "revoke_project_scm_credential", "sync_package_scmsync", "sync_project", "sync_project_scmsync"]},
+    "obsr_search_read": {"page": ["channel", "channel_binary", "channel_binary_id", "issue", "missing_owner", "owner", "package", "package_id", "person", "project", "project_id", "published_binary_id", "published_pattern_id", "published_repoinfo_id", "released_binary", "released_binary_id", "repository_id"]},
+    "obsr_service_read": {"structured": ["wait"], "page": ["get_source_services", "project_services"], "events": ["source_service_events"]},
+    "obsr_service_write": {"structured": ["merge", "merge_source_services", "run", "run_source_services"]},
+    "obsr_source_read": {
+      "page": ["directory", "history", "list_files", "list_revisions"],
+      "text": ["diff", "linkdiff"],
+      "text_or_download": ["get_file", "get_source_file"]
+    },
+    "obsr_source_write": {"structured": ["branch", "commit", "commit_file_list", "commit_sources", "copy", "delete_file", "delete_upload_revision"], "upload": ["put_file", "upload_source_blob"]},
+    "obsr_token_read": {"page": ["list_token"]},
+    "obsr_token_write": {"structured": ["create_token", "edit_token", "revoke_token", "trigger_bound_operation", "trigger_rebuild", "trigger_release", "trigger_runservice", "trigger_scmsync", "trigger_webhook"]},
+    "obsr_yocto_read": {
+      "structured": ["get_config", "get_yocto_config", "get_yocto_role"],
+      "page": ["config_history", "get_layer_tree", "list_layer_snapshots", "list_yocto_config_revisions", "list_yocto_domains"],
+      "text": ["get_layer_diff"],
+      "text_or_download": ["get_layer_file"]
+    },
+    "obsr_yocto_write": {"structured": ["create_yocto_domain", "delete_yocto_domain", "put_config", "put_yocto_config", "put_yocto_project_domain", "put_yocto_role", "set_role", "update_yocto_domain"]}
+  },
+  "high_risk": {
+    "obsr_build_write": {
+      "abort": "confirmation", "rebuild": "confirmation", "rebuild_packages": "confirmation", "restart": "confirmation",
+      "send_sysrq": "confirmation", "unpublish": "confirmation", "wipe": "confirmation"
+    },
+    "obsr_key_write": {
+      "change_project_key": "confirmation", "create_key": "confirmation", "delete_project_key": "confirmation",
+      "delete_pubkey": "confirmation", "extend_key": "confirmation"
+    },
+    "obsr_project_write": {
+      "delete_empty_project": "confirmation", "delete_package": "confirmation", "delete_project": "confirmation"
+    }
+  },
+  "$defs": {
+    "id": {"type": "string", "minLength": 1},
+    "count": {"type": "integer", "minimum": 0},
+    "positive": {"type": "integer", "minimum": 1},
+    "mode": {"type": "string", "enum": ["ro", "rw"]},
+    "structured_content": {
+      "type": "object",
+      "properties": {"data": {}, "revision": {"$ref": "#/$defs/id"}, "next_cursor": {"$ref": "#/$defs/id"}, "truncated": {"type": "boolean"}, "trace_id": {"$ref": "#/$defs/id"}},
+      "required": ["data", "truncated", "trace_id"],
+      "additionalProperties": false
+    },
+    "structured": {
+      "type": "object",
+      "properties": {"structuredContent": {"$ref": "#/$defs/structured_content"}, "summary": {"$ref": "#/$defs/id"}},
+      "required": ["structuredContent", "summary"], "additionalProperties": false
+    },
+    "tools_list": {
+      "type": "object",
+      "properties": {"names": {"type": "array", "items": {"$ref": "#/$defs/id"}}, "schema_dialect": {"type": "string", "enum": ["https://json-schema.org/draft/2020-12/schema"]}, "accepts_unknown_fields": {"type": "boolean", "enum": [false]}},
+      "required": ["names", "schema_dialect", "accepts_unknown_fields"], "additionalProperties": false
+    },
+    "page": {
+      "type": "object",
+      "properties": {"count": {"$ref": "#/$defs/count"}, "limit": {"$ref": "#/$defs/positive"}},
+      "required": ["count"], "additionalProperties": false
+    },
+    "cursor_scope": {
+      "type": "object",
+      "properties": {"subject": {"$ref": "#/$defs/id"}, "mode": {"$ref": "#/$defs/mode"}, "filters": {"type": "object"}, "snapshot": {"$ref": "#/$defs/id"}},
+      "required": ["subject", "mode", "filters", "snapshot"], "additionalProperties": false
+    },
+    "cursor_binding": {
+      "type": "object",
+      "properties": {"scope": {"$ref": "#/$defs/cursor_scope"}, "expires_at": {"$ref": "#/$defs/count"}},
+      "required": ["scope", "expires_at"], "additionalProperties": false
+    },
+    "cursor": {
+      "type": "object",
+      "properties": {"issuer": {"$ref": "#/$defs/id"}, "authorized": {"type": "boolean"}, "now": {"$ref": "#/$defs/count"}, "issued": {"$ref": "#/$defs/cursor_binding"}, "current": {"$ref": "#/$defs/cursor_scope"}},
+      "required": ["issuer", "authorized", "now", "issued", "current"], "additionalProperties": false
+    },
+    "confirmation_scope": {
+      "type": "object",
+      "properties": {"subject": {"$ref": "#/$defs/id"}, "action": {"$ref": "#/$defs/id"}, "target": {"$ref": "#/$defs/id"}, "revision": {"$ref": "#/$defs/id"}, "arguments_digest": {"$ref": "#/$defs/id"}},
+      "required": ["subject", "action", "target", "revision", "arguments_digest"], "additionalProperties": false
+    },
+    "confirmation_binding": {
+      "type": "object",
+      "properties": {"scope": {"$ref": "#/$defs/confirmation_scope"}, "expires_at": {"$ref": "#/$defs/count"}},
+      "required": ["scope", "expires_at"], "additionalProperties": false
+    },
+    "confirmation": {
+      "type": "object",
+      "properties": {"mode": {"$ref": "#/$defs/mode"}, "client_confirmed": {"type": "boolean"}, "now": {"$ref": "#/$defs/count"}, "approval": {"$ref": "#/$defs/confirmation_binding"}, "current": {"$ref": "#/$defs/confirmation_scope"}, "impact": {"$ref": "#/$defs/id"}},
+      "required": ["mode", "client_confirmed", "now", "approval", "current", "impact"], "additionalProperties": false
+    },
+    "text": {
+      "type": "object",
+      "properties": {"source": {"type": "string"}, "text": {"type": "string"}, "byte_offset": {"$ref": "#/$defs/count"}, "truncated": {"type": "boolean"}, "total_known": {"type": "boolean"}, "total_bytes": {"$ref": "#/$defs/count"}, "limit": {"$ref": "#/$defs/positive"}},
+      "required": ["source", "text", "byte_offset", "truncated", "total_known"], "additionalProperties": false
+    },
+    "event": {
+      "type": "object",
+      "properties": {"count": {"$ref": "#/$defs/count"}, "eof": {"type": "boolean"}, "next_cursor": {"$ref": "#/$defs/id"}},
+      "required": ["count", "eof"], "additionalProperties": false
+    },
+    "file_metadata": {
+      "type": "object",
+      "properties": {"id": {"$ref": "#/$defs/id"}, "size": {"$ref": "#/$defs/count"}, "mime": {"$ref": "#/$defs/id"}, "etag": {"$ref": "#/$defs/id"}, "digest": {"$ref": "#/$defs/id"}, "range_supported": {"type": "boolean"}},
+      "required": ["id", "size", "mime", "etag", "range_supported"], "additionalProperties": false
+    },
+    "read_chunk": {
+      "type": "object",
+      "properties": {
+        "id": {"$ref": "#/$defs/id"}, "revision": {"$ref": "#/$defs/id"}, "response_revision": {"$ref": "#/$defs/id"},
+        "offset": {"$ref": "#/$defs/count"}, "range": {"$ref": "#/$defs/id"}, "if_match": {"$ref": "#/$defs/id"},
+        "status": {"$ref": "#/$defs/positive"}, "content_range": {"$ref": "#/$defs/id"},
+        "base64": {"$ref": "#/$defs/id"}, "bounded_stream": {"type": "boolean"}
+      },
+      "required": ["id", "revision", "response_revision", "offset", "if_match", "status", "base64", "bounded_stream"],
+      "additionalProperties": false
+    },
+    "download": {
+      "type": "object",
+      "properties": {"authenticated": {"type": "boolean"}, "binary_requested": {"type": "boolean"}, "metadata": {"$ref": "#/$defs/file_metadata"}, "chunk": {"$ref": "#/$defs/read_chunk"}},
+      "required": ["authenticated", "binary_requested", "metadata"], "additionalProperties": false
+    },
+    "upload_scope": {
+      "type": "object",
+      "properties": {"upload_id": {"$ref": "#/$defs/id"}, "subject": {"$ref": "#/$defs/id"}, "target": {"$ref": "#/$defs/id"}, "size": {"$ref": "#/$defs/count"}, "digest": {"$ref": "#/$defs/id"}},
+      "required": ["upload_id", "subject", "target", "size", "digest"], "additionalProperties": false
+    },
+    "upload_binding": {
+      "type": "object",
+      "properties": {"scope": {"$ref": "#/$defs/upload_scope"}, "expires_at": {"$ref": "#/$defs/count"}},
+      "required": ["scope", "expires_at"], "additionalProperties": false
+    },
+    "write_chunk": {
+      "type": "object",
+      "properties": {"offset": {"$ref": "#/$defs/count"}, "size": {"$ref": "#/$defs/positive"}, "digest": {"$ref": "#/$defs/id"}},
+      "required": ["offset", "size", "digest"], "additionalProperties": false
+    },
+    "upload": {
+      "type": "object",
+      "properties": {
+        "mode": {"$ref": "#/$defs/mode"}, "authenticated": {"type": "boolean"}, "now": {"$ref": "#/$defs/count"},
+        "session": {"$ref": "#/$defs/upload_binding"}, "current": {"$ref": "#/$defs/upload_scope"},
+        "next_offset_before": {"$ref": "#/$defs/count"}, "chunk": {"$ref": "#/$defs/write_chunk"}, "previous_chunk": {"$ref": "#/$defs/write_chunk"},
+        "commit": {"type": "boolean"}, "completed_digest": {"$ref": "#/$defs/id"}
+      },
+      "required": ["mode", "authenticated", "now", "session", "current", "next_offset_before", "chunk", "commit"],
+      "additionalProperties": false
+    }
+  },
+  "fixtures": {
+    "tools_list": {
+      "accept": {"full_page": {"names": ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"], "schema_dialect": "https://json-schema.org/draft/2020-12/schema", "accepts_unknown_fields": false}},
+      "reject": {
+        "thirteen": ["full_page", {"names": ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m"]}, "tools_list.limit"],
+        "unstable_order": ["full_page", {"names": ["b", "a"]}, "tools_list.order"],
+        "duplicate": ["full_page", {"names": ["a", "a"]}, "tools_list.order"],
+        "unknown_fields_allowed": ["full_page", {"accepts_unknown_fields": true}, "tools_list.accepts_unknown_fields"],
+        "old_dialect": ["full_page", {"schema_dialect": "https://json-schema.org/draft/2019-09/schema"}, "tools_list.schema_dialect"]
+      }
+    },
+    "structured": {
+      "accept": {
+        "minimal": {"structuredContent": {"data": {"name": "demo"}, "truncated": false, "trace_id": "trace-1"}, "summary": "One project"},
+        "with_continuation": {"structuredContent": {"data": [], "revision": "rev-1", "next_cursor": "page-2", "truncated": true, "trace_id": "trace-1"}, "summary": "One page"}
+      },
+      "reject": {
+        "missing_data": ["minimal", {"structuredContent": {"data": null}}, "structured.structuredContent.data"],
+        "missing_trace": ["minimal", {"structuredContent": {"trace_id": null}}, "structured.structuredContent.trace_id"],
+        "missing_truncation": ["minimal", {"structuredContent": {"truncated": null}}, "structured.structuredContent.truncated"],
+        "wrong_truncation_type": ["minimal", {"structuredContent": {"truncated": "false"}}, "structured.structuredContent.truncated"],
+        "no_summary": ["minimal", {"summary": null}, "structured.summary"],
+        "unknown_field": ["minimal", {"structuredContent": {"nextCursor": "page-2"}}, "structured.structuredContent.nextCursor"],
+        "bad_revision": ["with_continuation", {"structuredContent": {"revision": 7}}, "structured.structuredContent.revision"],
+        "bad_cursor": ["with_continuation", {"structuredContent": {"next_cursor": ""}}, "structured.structuredContent.next_cursor"]
+      }
+    },
+    "page": {
+      "accept": {"default": {"count": 25}, "hard_max": {"count": 100, "limit": 100}},
+      "reject": {
+        "above_default": ["default", {"count": 26}, "page.count"],
+        "above_max": ["hard_max", {"limit": 101}, "page.limit"],
+        "above_requested": ["hard_max", {"limit": 25}, "page.count"],
+        "zero_limit": ["default", {"limit": 0}, "page.limit"]
+      }
+    },
+    "cursor": {
+      "accept": {"resume": {
+        "issuer": "api", "authorized": true, "now": 10,
+        "issued": {"expires_at": 11, "scope": {"subject": "subject-1", "mode": "ro", "filters": {"project": "demo", "match": [true]}, "snapshot": "rev-1"}},
+        "current": {"subject": "subject-1", "mode": "ro", "filters": {"project": "demo", "match": [true]}, "snapshot": "rev-1"}
+      }},
+      "reject": {
+        "non_api": ["resume", {"issuer": "mcp"}, "cursor.issuer"],
+        "revoked": ["resume", {"authorized": false}, "cursor.authorized"],
+        "expired": ["resume", {"now": 11}, "cursor.expired"],
+        "no_expiry": ["resume", {"issued": {"expires_at": null}}, "cursor.issued.expires_at"],
+        "subject_changed": ["resume", {"current": {"subject": "subject-2"}}, "cursor.subject"],
+        "mode_changed": ["resume", {"current": {"mode": "rw"}}, "cursor.mode"],
+        "filters_changed": ["resume", {"current": {"filters": {"project": "other"}}}, "cursor.filters"],
+        "filter_type_changed": ["resume", {"current": {"filters": {"match": [1]}}}, "cursor.filters"],
+        "snapshot_changed": ["resume", {"current": {"snapshot": "rev-2"}}, "cursor.snapshot"],
+        "no_snapshot": ["resume", {"issued": {"scope": {"snapshot": null}}}, "cursor.issued.scope.snapshot"]
+      }
+    },
+    "confirmation": {
+      "accept": {"confirmed": {
+        "mode": "rw", "client_confirmed": true, "impact": "Wipe retained build results", "now": 20,
+        "approval": {"expires_at": 21, "scope": {"subject": "subject-1", "action": "wipe", "target": "demo:pkg", "revision": "rev-3", "arguments_digest": "digest-1"}},
+        "current": {"subject": "subject-1", "action": "wipe", "target": "demo:pkg", "revision": "rev-3", "arguments_digest": "digest-1"}
+      }},
+      "reject": {
+        "ro": ["confirmed", {"mode": "ro"}, "confirmation.mode"],
+        "no_client_approval": ["confirmed", {"client_confirmed": false}, "confirmation.client"],
+        "confirm_flag_true": ["confirmed", {"confirm": true}, "confirmation.confirm"],
+        "confirm_flag_false": ["confirmed", {"confirm": false}, "confirmation.confirm"],
+        "expired": ["confirmed", {"now": 21}, "confirmation.expired"],
+        "no_expiry": ["confirmed", {"approval": {"expires_at": null}}, "confirmation.approval.expires_at"],
+        "subject_changed": ["confirmed", {"current": {"subject": "subject-2"}}, "confirmation.subject"],
+        "action_changed": ["confirmed", {"current": {"action": "abort"}}, "confirmation.action"],
+        "target_changed": ["confirmed", {"current": {"target": "demo:other"}}, "confirmation.target"],
+        "revision_changed": ["confirmed", {"current": {"revision": "rev-4"}}, "confirmation.revision"],
+        "arguments_changed": ["confirmed", {"current": {"arguments_digest": "digest-2"}}, "confirmation.arguments_digest"],
+        "no_revision": ["confirmed", {"approval": {"scope": {"revision": null}}}, "confirmation.approval.scope.revision"],
+        "no_impact": ["confirmed", {"impact": null}, "confirmation.impact"]
+      }
+    },
+    "text": {
+      "accept": {
+        "at_utf8_boundary": {"source": "Aé文Z", "text": "Aé", "byte_offset": 0, "limit": 4, "truncated": true, "total_known": true, "total_bytes": 7},
+        "offset_and_unknown_total": {"source": "Aé文Z", "text": "文Z", "byte_offset": 3, "truncated": false, "total_known": false}
+      },
+      "reject": {
+        "partial_scalar": ["at_utf8_boundary", {"text": "Aé\uFFFD"}, "text.utf8"],
+        "mid_scalar_offset": ["offset_and_unknown_total", {"byte_offset": 2}, "text.byte_offset"],
+        "wrong_total": ["at_utf8_boundary", {"total_bytes": 5}, "text.total_bytes"],
+        "no_total_when_known": ["at_utf8_boundary", {"total_bytes": null}, "text.total_known"],
+        "no_offset": ["at_utf8_boundary", {"byte_offset": null}, "text.byte_offset"],
+        "silent_truncation": ["at_utf8_boundary", {"truncated": false}, "text.truncated"],
+        "over_hard_limit": ["at_utf8_boundary", {"limit": 65537}, "text.limit"]
+      }
+    },
+    "event": {
+      "accept": {"empty_pending": {"count": 0, "eof": false, "next_cursor": "continue"}, "empty_eof": {"count": 0, "eof": true}},
+      "reject": {
+        "ambiguous_empty": ["empty_eof", {"eof": null}, "event.eof"],
+        "cannot_resume": ["empty_pending", {"next_cursor": null}, "event.continuation"],
+        "eof_with_cursor": ["empty_pending", {"eof": true}, "event.continuation"]
+      }
+    },
+    "download": {
+      "accept": {
+        "metadata_only": {"authenticated": true, "binary_requested": false, "metadata": {"id": "artifact-1", "size": 6, "mime": "application/octet-stream", "etag": "\"artifact-revision\"", "range_supported": true}},
+        "partial": {
+          "authenticated": true, "binary_requested": true,
+          "metadata": {"id": "artifact-1", "size": 6, "mime": "application/octet-stream", "etag": "\"artifact-revision\"", "range_supported": true},
+          "chunk": {"id": "artifact-1", "revision": "attempt-1", "response_revision": "attempt-1", "offset": 2, "range": "bytes=2-4", "if_match": "\"artifact-revision\"", "status": 206, "content_range": "bytes 2-4/6", "base64": "YWJj", "bounded_stream": false}
+        },
+        "api_stream": {
+          "authenticated": true, "binary_requested": true,
+          "metadata": {"id": "artifact-2", "size": 6, "mime": "application/octet-stream", "etag": "\"artifact-revision\"", "range_supported": false},
+          "chunk": {"id": "artifact-2", "revision": "rev-1", "response_revision": "rev-1", "offset": 0, "if_match": "\"artifact-revision\"", "status": 200, "base64": "YWJj", "bounded_stream": true}
+        }
+      },
+      "reject": {
+        "unauthenticated": ["partial", {"authenticated": false}, "download.authenticated"],
+        "implicit_binary": ["partial", {"binary_requested": false}, "download.binary_requested"],
+        "presigned_url": ["metadata_only", {"metadata": {"url": "https://example.invalid/download"}}, "download.metadata.url"],
+        "no_etag": ["metadata_only", {"metadata": {"etag": null}}, "download.metadata.etag"],
+        "wrong_artifact": ["partial", {"chunk": {"id": "artifact-2"}}, "download.id"],
+        "invalid_base64": ["partial", {"chunk": {"base64": "invalid!"}}, "download.base64"],
+        "out_of_bounds": ["partial", {"chunk": {"offset": 4}}, "download.bounds"],
+        "wrong_etag": ["partial", {"chunk": {"if_match": "\"wrong\""}}, "download.if_match"],
+        "old_attempt": ["partial", {"chunk": {"response_revision": "attempt-2"}}, "download.revision"],
+        "full_response": ["partial", {"chunk": {"status": 200}}, "download.range"],
+        "wrong_request_range": ["partial", {"chunk": {"range": "bytes=0-4"}}, "download.range_request"],
+        "wrong_content_range": ["partial", {"chunk": {"content_range": "bytes 2-5/6"}}, "download.content_range"],
+        "unbounded_fallback": ["api_stream", {"chunk": {"bounded_stream": false}}, "download.bounded_stream"]
+      }
+    },
+    "upload": {
+      "accept": {
+        "finish": {
+          "mode": "rw", "authenticated": true, "now": 30,
+          "session": {"expires_at": 31, "scope": {"upload_id": "upload-1", "subject": "subject-1", "target": "demo:file", "size": 6, "digest": "whole-file"}},
+          "current": {"upload_id": "upload-1", "subject": "subject-1", "target": "demo:file", "size": 6, "digest": "whole-file"},
+          "next_offset_before": 3, "chunk": {"offset": 3, "size": 3, "digest": "second-chunk"},
+          "commit": true, "completed_digest": "whole-file"
+        },
+        "retry": {
+          "mode": "rw", "authenticated": true, "now": 30,
+          "session": {"expires_at": 31, "scope": {"upload_id": "upload-1", "subject": "subject-1", "target": "demo:file", "size": 6, "digest": "whole-file"}},
+          "current": {"upload_id": "upload-1", "subject": "subject-1", "target": "demo:file", "size": 6, "digest": "whole-file"},
+          "next_offset_before": 3, "chunk": {"offset": 0, "size": 3, "digest": "first-chunk"},
+          "previous_chunk": {"offset": 0, "size": 3, "digest": "first-chunk"}, "commit": false
+        }
+      },
+      "reject": {
+        "ro": ["finish", {"mode": "ro"}, "upload.mode"],
+        "unauthenticated": ["finish", {"authenticated": false}, "upload.authenticated"],
+        "expired": ["finish", {"now": 31}, "upload.expired"],
+        "no_expiry": ["finish", {"session": {"expires_at": null}}, "upload.session.expires_at"],
+        "wrong_id": ["finish", {"current": {"upload_id": "upload-2"}}, "upload.upload_id"],
+        "wrong_subject": ["finish", {"current": {"subject": "subject-2"}}, "upload.subject"],
+        "wrong_target": ["finish", {"current": {"target": "demo:other"}}, "upload.target"],
+        "wrong_size": ["finish", {"current": {"size": 7}}, "upload.size"],
+        "wrong_digest": ["finish", {"current": {"digest": "other-file"}}, "upload.digest"],
+        "too_long": ["finish", {"chunk": {"size": 4}}, "upload.bounds"],
+        "offset_out_of_bounds": ["finish", {"next_offset_before": 7}, "upload.bounds"],
+        "out_of_order": ["finish", {"next_offset_before": 2}, "upload.order"],
+        "different_retry": ["retry", {"chunk": {"digest": "different-chunk"}}, "upload.retry"],
+        "unrecorded_chunk": ["retry", {"previous_chunk": null}, "upload.retry"],
+        "commit_incomplete": ["finish", {"chunk": {"size": 1}}, "upload.commit"],
+        "commit_wrong_digest": ["finish", {"completed_digest": "different-file"}, "upload.commit"]
+      }
+    }
+  }
+}
