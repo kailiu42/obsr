@@ -14,10 +14,12 @@ use obsr_proto::RESOURCE_PROTOCOL_REVISION;
 use obsr_proto::worker::v1::session_request::Message as FromWorker;
 use obsr_proto::worker::v1::session_response::Message as ToWorker;
 use obsr_proto::worker::v1::{
-    AssignJob, CancelMode, Drain, ExecutionClass, JobFinished, JobOutcome, Ready, RejectJob,
-    RejectReason, ResourceGrant, ResourceVector, ResumeJob, SlotState, Sysrq, UpgradeRequired,
+    AssignJob, CancelMode, CommitResultStatus, Drain, ExecutionClass, JobFinished, JobOutcome,
+    Ready, RejectJob, RejectReason, ResourceGrant, ResourceVector, ResumeJob, SlotState, Sysrq,
+    UpgradeRequired,
 };
 use serde::Deserialize;
+use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use tokio::time::interval;
 use tonic::Status;
@@ -88,6 +90,67 @@ fn outcome(finished: &JobFinished, expected: JobOutcome, committed: bool) {
     assert_eq!(finished.attempt, 1, "{finished:?}");
     assert_eq!(finished.outcome(), expected, "{finished:?}");
     assert_eq!(finished.committed, committed, "{finished:?}");
+}
+
+const TERMINAL_PUBLICATION: &str = "job result not committed";
+const RECLASSIFIED_PUBLICATION: &str = "job result fencing reclassified by cancellation";
+const SUPERSEDED_PUBLICATION: &str = "retrying job result after superseded RPC";
+
+fn publication_events(worker: &Worker, message: &str) -> Vec<Value> {
+    // The child writes JSON logs to non-terminal stderr.
+    worker
+        .stderr()
+        .lines()
+        .filter(|line| line.contains(message))
+        .map(|line| {
+            let event: Value = serde_json::from_str(line).expect("structured publication log");
+            assert_eq!(event["fields"]["message"], message);
+            event
+        })
+        .collect()
+}
+
+fn job_event(worker: &Worker, message: &str, job: u64, level: &str) -> Value {
+    let mut events = publication_events(worker, message)
+        .into_iter()
+        .filter(|event| event["fields"]["job_id"] == job);
+    let mut event = events
+        .next()
+        .unwrap_or_else(|| panic!("missing {message:?} for job {job}"));
+    assert!(
+        events.next().is_none(),
+        "duplicate {message:?} for job {job}"
+    );
+    assert_eq!(event["level"], level, "{event}");
+    event["fields"].take()
+}
+
+fn assert_terminal_warning(
+    worker: &Worker,
+    job: u64,
+    lease: Option<u64>,
+    phase: &str,
+    reason: &str,
+    outcome: JobOutcome,
+    mismatched_count: Option<usize>,
+) {
+    let mut expected = json!({
+        "message": TERMINAL_PUBLICATION,
+        "job_id": job,
+        "attempt": 1,
+        "lease_id": lease.map_or_else(|| json!("none"), |id| json!(id)),
+        "phase": phase,
+        "reason": reason,
+        "outcome": outcome.as_str_name(),
+        "committed": false,
+    });
+    if let Some(count) = mismatched_count {
+        expected["mismatched_count"] = json!(count);
+    }
+    assert_eq!(
+        job_event(worker, TERMINAL_PUBLICATION, job, "WARN"),
+        expected
+    );
 }
 
 #[tokio::test]
@@ -729,6 +792,7 @@ async fn mtls_handshake_heartbeat_and_successful_publication() {
         worker.storage.staged(job, "meta"),
         format!("{}  demo\n{BINARY_MD5}  toolchain\n", revision()).as_bytes(),
     );
+    assert!(publication_events(&worker, TERMINAL_PUBLICATION).is_empty());
 }
 
 #[tokio::test]
@@ -1149,7 +1213,7 @@ async fn check_cancel_modes(mut worker: Worker, assignment: impl Fn(u64, u64) ->
             JobOutcome::Badhost,
             &["logfile"][..],
         ),
-        (3, CancelMode::Discard, JobOutcome::Badhost, &[][..]),
+        (3, CancelMode::Discard, JobOutcome::Failed, &[][..]),
     ] {
         session
             .send(ToWorker::AssignJob(assignment(job, LEASE)))
@@ -1158,12 +1222,15 @@ async fn check_cancel_modes(mut worker: Worker, assignment: impl Fn(u64, u64) ->
         assert_eq!(started.attempt, 1);
         let build = worker.wait_build(started.slot).await;
         session.send(ToWorker::CancelJob(cancel(job, mode))).await;
-        let finished = session.finished(job).await;
+        outcome(
+            &session.finished(job).await,
+            result,
+            mode != CancelMode::Discard,
+        );
         if mode == CancelMode::Discard {
-            assert!(!finished.committed, "discarded build committed");
             worker.gateway.check_publication(job, 0, |_| {});
+            assert_terminal_warning(&worker, job, None, "publication", "discard", result, None);
         } else {
-            outcome(&finished, result, true);
             worker
                 .gateway
                 .check_publication(job, 1, |calls| manifest(calls[0], result, names));
@@ -1174,6 +1241,7 @@ async fn check_cancel_modes(mut worker: Worker, assignment: impl Fn(u64, u64) ->
         assert_eq!(worker.storage.staged_names(job), names);
         build.wait_for_kill().await;
     }
+    assert_eq!(publication_events(&worker, TERMINAL_PUBLICATION).len(), 1);
 }
 
 /// W4: no arrival order permits KILL to supersede DISCARD.
@@ -1276,29 +1344,151 @@ async fn discarded_or_unconfirmed_resume_never_commits() {
 /// W5/W8: gRPC and storage fencing, plus publication mismatch, release failed attempts.
 #[tokio::test]
 async fn fenced_and_mismatched_results_are_not_committed() {
+    const FENCE_DETAIL: &str = "fixture-current-lease-rejection-detail";
+    const INTERNAL_DETAIL: &str = "fixture-commit-internal-error-detail";
+    const BEGIN_DETAIL: &str = "fixture-begin-upload-rejection-detail";
+    const MISMATCH_NAMES: [&str; 2] = ["fixture-mismatch-file-a", "fixture-mismatch-file-b"];
+
     let mut worker = Worker::start(1, 120).await;
     let mut session = ready(&mut worker, 1).await;
 
-    worker.gateway.script([CommitReply::Rejected]);
-    begin(&worker, &mut session, 1).await.finish();
-    assert!(
-        !session.finished(1).await.committed,
-        "gRPC fencing must not commit"
-    );
-    worker.gateway.check_publication(1, 1, |_| {});
+    for (job, reply, reason, result, mismatched) in [
+        (
+            1,
+            CommitReply::Error(Status::failed_precondition(FENCE_DETAIL)),
+            "fenced",
+            JobOutcome::Succeeded,
+            None,
+        ),
+        (
+            2,
+            CommitReply::Mismatch(Vec::new()),
+            "mismatch",
+            JobOutcome::Badhost,
+            Some(0),
+        ),
+        (
+            3,
+            CommitReply::Mismatch(MISMATCH_NAMES.map(str::to_owned).into()),
+            "mismatch",
+            JobOutcome::Badhost,
+            Some(MISMATCH_NAMES.len()),
+        ),
+        (
+            4,
+            CommitReply::Error(Status::internal(INTERNAL_DETAIL)),
+            "outcome",
+            JobOutcome::Failed,
+            None,
+        ),
+    ] {
+        let begins = worker.gateway.begin_count();
+        worker.gateway.script([reply]);
+        begin(&worker, &mut session, job).await.finish();
+        outcome(&session.finished(job).await, result, false);
+        worker.gateway.check_publication(job, 1, |calls| {
+            assert_eq!(calls[0].request.lease_id, LEASE);
+            manifest(calls[0], JobOutcome::Succeeded, SPEC_SUCCESS);
+        });
+        assert_eq!(
+            worker.gateway.begin_count(),
+            begins + 1,
+            "job {job} must not re-stage after {reason}"
+        );
+        assert_terminal_warning(
+            &worker,
+            job,
+            Some(LEASE),
+            "commit",
+            reason,
+            result,
+            mismatched,
+        );
+    }
 
+    let job = 5;
     worker.storage.patch_faults([PatchFault::Fenced]);
-    begin(&worker, &mut session, 2).await.finish();
-    assert!(
-        !session.finished(2).await.committed,
-        "storage fencing must not commit"
+    begin(&worker, &mut session, job).await.finish();
+    outcome(&session.finished(job).await, JobOutcome::Succeeded, false);
+    worker.gateway.check_publication(job, 0, |_| {});
+    assert_terminal_warning(
+        &worker,
+        job,
+        None,
+        "upload_file",
+        "fenced",
+        JobOutcome::Succeeded,
+        None,
     );
-    worker.gateway.check_publication(2, 0, |_| {});
 
-    worker.gateway.script([CommitReply::Mismatch]);
-    begin(&worker, &mut session, 3).await.finish();
-    outcome(&session.finished(3).await, JobOutcome::Badhost, false);
-    worker.gateway.check_publication(3, 1, |_| {});
+    let job = 6;
+    worker
+        .gateway
+        .fail_next_begin_upload(Status::failed_precondition(BEGIN_DETAIL));
+    begin(&worker, &mut session, job).await.finish();
+    outcome(&session.finished(job).await, JobOutcome::Succeeded, false);
+    worker.gateway.check_publication(job, 0, |_| {});
+    assert_terminal_warning(
+        &worker,
+        job,
+        Some(LEASE),
+        "begin_upload",
+        "fenced",
+        JobOutcome::Succeeded,
+        None,
+    );
+
+    let job = 7;
+    let (enter, entered) = oneshot::channel();
+    let (send, reply) = oneshot::channel();
+    worker.gateway.script([CommitReply::Held {
+        entered: enter,
+        reply,
+    }]);
+    begin(&worker, &mut session, job).await.finish();
+    within("commit before replacing the lease", entered)
+        .await
+        .expect("held commit arrived");
+    session
+        .send(ToWorker::LeaseRenewed(renew(job, RENEWED)))
+        .await;
+    session.barrier().await;
+    send.send(Ok(CommitResultStatus::Unspecified))
+        .expect("return unspecified commit response");
+    outcome(&session.finished(job).await, JobOutcome::Succeeded, false);
+    worker.gateway.check_publication(job, 1, |calls| {
+        assert_eq!(calls[0].request.lease_id, LEASE);
+    });
+    assert_terminal_warning(
+        &worker,
+        job,
+        Some(LEASE),
+        "commit",
+        "fenced",
+        JobOutcome::Succeeded,
+        None,
+    );
+    assert!(publication_events(&worker, SUPERSEDED_PUBLICATION).is_empty());
+    assert_eq!(publication_events(&worker, TERMINAL_PUBLICATION).len(), 7);
+    let output = worker.output();
+    for private in [
+        "obsrcap.fixture-",
+        "fixture-access-",
+        "initial-test-secret",
+        "Name: demo",
+        "fake rpm contents",
+        LOG_START,
+        FENCE_DETAIL,
+        INTERNAL_DETAIL,
+        BEGIN_DETAIL,
+        MISMATCH_NAMES[0],
+        MISMATCH_NAMES[1],
+    ] {
+        assert!(
+            !output.contains(private),
+            "daemon emitted private fixture data"
+        );
+    }
 }
 
 /// W5: an authoritative cancellation changes the allowed manifest after a failed fence check.
@@ -1336,6 +1526,20 @@ async fn fencing_reclassifies_a_racing_kill_without_losing_immutable_results() {
             );
         }
     });
+    assert!(publication_events(&worker, TERMINAL_PUBLICATION).is_empty());
+    assert_eq!(
+        job_event(&worker, RECLASSIFIED_PUBLICATION, job, "WARN"),
+        json!({
+            "message": RECLASSIFIED_PUBLICATION,
+            "job_id": job,
+            "attempt": 1,
+            "lease_id": LEASE,
+            "phase": "commit",
+            "reason": "fenced",
+            "outcome": JobOutcome::Failed.as_str_name(),
+            "action": "cancel",
+        }),
+    );
 }
 
 /// W6: both overflow and malformed capability must be rejected before JobStarted.
@@ -1396,40 +1600,63 @@ async fn completed_build_survives_a_prolonged_dispatcher_failover() {
     assert_eq!(worker.gateway.starts(1), 1);
 }
 
-/// W7: retry an idempotent commit on UNAVAILABLE with the newest lease and capability.
+/// W7: an RPC error on a superseded lease retries the same manifest with the new lease.
 #[tokio::test]
-async fn unavailable_commit_retries_with_renewed_lease() {
+async fn superseded_commit_retries_with_renewed_lease() {
     let mut worker = Worker::start(1, 120).await;
     let mut session = ready(&mut worker, 1).await;
-    let (enter, entered) = oneshot::channel();
-    let (send, reply) = oneshot::channel();
-    worker.gateway.script([
-        CommitReply::Held {
-            entered: enter,
-            reply,
-        },
-        CommitReply::AlreadyCommitted,
-    ]);
-    let job = 1;
-    begin(&worker, &mut session, job).await.finish();
-    within("first commit request", entered)
-        .await
-        .expect("held commit arrived");
-    session
-        .send(ToWorker::LeaseRenewed(renew(job, RENEWED)))
-        .await;
-    session.barrier().await;
-    send.send(Err(Status::unavailable(
-        "fixture lost the first commit response",
-    )))
-    .expect("return unavailable commit response");
-    outcome(&session.finished(job).await, JobOutcome::Succeeded, true);
-    worker.gateway.check_publication(job, 2, |calls| {
-        assert_eq!(calls[0].request.lease_id, LEASE);
-        assert_eq!(calls[1].request.lease_id, RENEWED);
-        assert_eq!(calls[1].capability_generation, RENEWED);
-        assert_eq!(calls[0].request.files, calls[1].request.files);
-    });
+    for (job, status, acknowledgment) in [
+        (
+            1,
+            Status::unavailable("fixture lost the first commit response"),
+            CommitResultStatus::AlreadyCommitted,
+        ),
+        (
+            2,
+            Status::failed_precondition("fixture rejected the old lease"),
+            CommitResultStatus::Accepted,
+        ),
+    ] {
+        let (enter, entered) = oneshot::channel();
+        let (send, reply) = oneshot::channel();
+        worker.gateway.script([
+            CommitReply::Held {
+                entered: enter,
+                reply,
+            },
+            CommitReply::Status(acknowledgment),
+        ]);
+        begin(&worker, &mut session, job).await.finish();
+        within("first commit request", entered)
+            .await
+            .expect("held commit arrived");
+        session
+            .send(ToWorker::LeaseRenewed(renew(job, RENEWED)))
+            .await;
+        session.barrier().await;
+        send.send(Err(status))
+            .expect("return superseded commit error");
+        outcome(&session.finished(job).await, JobOutcome::Succeeded, true);
+        worker.gateway.check_publication(job, 2, |calls| {
+            assert_eq!(calls[0].request.lease_id, LEASE);
+            assert_eq!(calls[1].request.lease_id, RENEWED);
+            assert_eq!(calls[1].capability_generation, RENEWED);
+            assert_eq!(calls[0].request.files, calls[1].request.files);
+        });
+        assert_eq!(
+            job_event(&worker, SUPERSEDED_PUBLICATION, job, "DEBUG"),
+            json!({
+                "message": SUPERSEDED_PUBLICATION,
+                "job_id": job,
+                "attempt": 1,
+                "lease_id": LEASE,
+                "phase": "commit",
+                "reason": "superseded_rpc",
+                "outcome": JobOutcome::Succeeded.as_str_name(),
+            }),
+        );
+    }
+    assert!(publication_events(&worker, TERMINAL_PUBLICATION).is_empty());
 }
 
 #[tokio::test]

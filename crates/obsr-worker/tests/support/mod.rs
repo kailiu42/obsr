@@ -251,7 +251,7 @@ telemetry:
             .arg(root.join("worker.yaml"))
             .env("OBSR_TEST_OUTSIDE_ENV", "not-for-builds")
             .env("TOKIO_WORKER_THREADS", "2")
-            .env("RUST_LOG", "info")
+            .env("RUST_LOG", "info,obsr_worker::slot::runner=debug")
             .env("NO_PROXY", "127.0.0.1")
             .env("no_proxy", "127.0.0.1")
             .stdout(stdout)

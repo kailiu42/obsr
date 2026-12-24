@@ -155,9 +155,9 @@ impl Session {
 
 pub(crate) enum CommitReply {
     Unavailable,
-    Rejected,
-    Mismatch,
-    AlreadyCommitted,
+    Error(Status),
+    Mismatch(Vec<String>),
+    Status(CommitResultStatus),
     Held {
         entered: oneshot::Sender<()>,
         reply: oneshot::Receiver<Result<CommitResultStatus, Status>>,
@@ -197,6 +197,7 @@ struct Journal {
     starts: BTreeMap<u64, usize>,
     untrusted_input: Option<String>,
     expire_upload: bool,
+    begin_error: Option<Status>,
     begins: usize,
 }
 
@@ -313,6 +314,10 @@ impl GatewayServer {
 
     pub(crate) fn expire_next_upload(&self) {
         self.journal.lock().expect("gateway journal").expire_upload = true;
+    }
+
+    pub(crate) fn fail_next_begin_upload(&self, status: Status) {
+        self.journal.lock().expect("gateway journal").begin_error = Some(status);
     }
 
     pub(crate) fn begin_count(&self) -> usize {
@@ -540,6 +545,9 @@ impl WorkerGateway for Gateway {
         let expires_at = {
             let mut journal = self.journal.lock().expect("gateway journal");
             journal.begins += 1;
+            if let Some(status) = journal.begin_error.take() {
+                return Err(status);
+            }
             if std::mem::take(&mut journal.expire_upload) {
                 1
             } else {
@@ -566,7 +574,7 @@ impl WorkerGateway for Gateway {
             ));
         }
         let request = request.into_inner();
-        let mismatched = self.store.mismatched(&request);
+        let mut mismatched = self.store.mismatched(&request);
         let reply = {
             let mut journal = self.journal.lock().expect("gateway journal");
             journal
@@ -580,11 +588,13 @@ impl WorkerGateway for Gateway {
         };
         let status = match reply {
             None if mismatched.is_empty() => CommitResultStatus::Accepted,
-            None | Some(CommitReply::Mismatch) => CommitResultStatus::Mismatch,
-            Some(CommitReply::Rejected) => {
-                return Err(Status::failed_precondition("fixture fenced job"));
+            None => CommitResultStatus::Mismatch,
+            Some(CommitReply::Mismatch(names)) => {
+                mismatched = names;
+                CommitResultStatus::Mismatch
             }
-            Some(CommitReply::AlreadyCommitted) => CommitResultStatus::AlreadyCommitted,
+            Some(CommitReply::Error(status)) => return Err(status),
+            Some(CommitReply::Status(status)) => status,
             Some(CommitReply::Unavailable) => {
                 return Err(Status::unavailable("dispatcher failover"));
             }
