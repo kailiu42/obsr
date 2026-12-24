@@ -218,7 +218,11 @@ export function ProjectOverviewPage() {
             <ProjectBuildResults project={project} stream={results} />
           </Card>
         )}
-        <Packages key={project} project={project} results={results.data} />
+        <Packages
+          key={project}
+          project={project}
+          results={layer ? undefined : results.data}
+        />
       </div>
     </div>
   );

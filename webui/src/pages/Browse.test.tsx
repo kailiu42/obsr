@@ -5,6 +5,7 @@ import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { expect, test, vi } from "vitest";
 import { queryClient, type Schema } from "../api/client";
+import { resultsOptions } from "../api/queries/results";
 import { createAppRouter } from "../router";
 import { authenticated } from "../test/fixtures";
 import { files, matrix, pkg, project, revisions } from "../test/fixtures/p1";
@@ -190,7 +191,15 @@ test("does not add a package status column when the result matrix has no targets
   expect(table.queryByRole("columnheader", { name: "Status" })).toBeNull();
 });
 
-test("does not request build results or a result stream for a layer project", async () => {
+test("a layer project hides cached build results without fetching or subscribing", async () => {
+  queryClient.setQueryData(
+    resultsOptions("Factory", undefined, "matrix").queryKey,
+    {
+      ...singleTargetMatrix,
+      rowIndex: new Map([["hello", 0]]),
+      targetCounts: [{ building: 1 }],
+    },
+  );
   const resultRequests = vi.fn(() => HttpResponse.json(singleTargetMatrix));
   const streamRequests = vi.fn(() => new HttpResponse(null, { status: 204 }));
   server.use(
@@ -204,6 +213,7 @@ test("does not request build results or a result stream for a layer project", as
   const table = await packageTable();
   expect(table.getByRole("link", { name: "hello" })).toBeVisible();
   expect(table.queryByRole("columnheader", { name: "Status" })).toBeNull();
+  expect(table.queryByRole("link", { name: /build log/i })).toBeNull();
   expect(screen.queryByRole("heading", { name: "Build Results" })).toBeNull();
   expect(resultRequests).not.toHaveBeenCalled();
   expect(streamRequests).not.toHaveBeenCalled();
