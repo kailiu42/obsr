@@ -1,41 +1,42 @@
-# KVM runner and fallback releases
+# Build the native KVM runner
 
-Build `obsr-guest-agent` as a static Linux executable for `x86_64` or
-`aarch64`, for example with `cargo build --release -p obsr-guest-agent
---target x86_64-unknown-linux-musl` and the matching target toolchain.
-The container executable `obsr-builder-runner` is not a KVM guest entry point.
-
-Run `build.sh` separately for each release artifact. It requires Bash, GNU
-coreutils, `readelf`, `jq`, Python 3, and OpenSSL with Ed25519 support:
+From an OBSR checkout on a native Linux host with Docker or Podman:
 
 ```sh
-./build.sh runner runner-v2 TOOL_ROOT STATIC_GUEST_AGENT PROFILE_JSON MODPROBE MKFS_EXT4 RUNNER_NOTICES ED25519_KEY
-./build.sh fallback fallback-v2 x86_64 BZIMAGE MATCHING_INITRD FALLBACK_NOTICES ED25519_KEY
+./crates/obsr-guest-agent/bundle/build.sh --arch x86_64 --out dist
 ```
 
-Use `aarch64` with an uncompressed `Image` for an Arm fallback. The initrd
-must be a Linux initramfs compatible with its exact kernel. The boot drivers
-must be built in or available with their dependency indexes under
-`/lib/modules/<kernel-release>` in that base initrd. Do not put kernel
-modules, `/init`, or `/obsr` in `TOOL_ROOT`.
+On a native Arm64 host, pass `--arch aarch64`. Use a new output directory.
+You do not need KVM, a signing key, a host kernel or initrd, or an existing
+guest filesystem. Use a clean checkout for a release build.
 
-`TOOL_ROOT` is a curated guest filesystem, not the packaging host root. It
-contains `/usr/bin/rpm`, `/usr/bin/rpmdb`, and `/usr/bin/chroot`, plus the
-loaders, libraries, and runtime configuration for those tools and the supplied
-`modprobe` and `mkfs.ext4`. Include the RPM macros and popt configuration:
-on Leap, RPM uses `rpmpopt-*` to dispatch `rpm --initdb` to `rpmdb`.
-Symlinks must resolve inside the signed overlay. Tooling paths must not mask
-the base initramfs's kernel module tree. Include license notices for each
-artifact's contents.
+The build fetches inputs in a digest-pinned container, verifies the locked
+Leap RPMs against pinned signing keys, and assembles the runner with the
+network disabled. It probes RPM database initialization and querying in a
+disposable copy of the final tooling tree. No privileged container or host
+filesystem mount is needed.
 
-`PROFILE_JSON` contains `id`, `bootstrap_id`, `bootstrap_sha256` (64 hex
-digits), and `architecture`. The packaging script includes it as
-`/obsr/profile`, with the same fields in the runner manifest.
+| File | Purpose |
+| --- | --- |
+| `native-runner.cpio` | Uncompressed newc overlay for the selected architecture |
+| `NOTICE` and `licenses/` | License notices and texts |
+| `packages.json` | RPM versions, architectures, origins, and SHA-256 digests |
+| `sources.json` | Corresponding sources for OBSR, the toolchain, Cargo dependencies, and Leap RPMs |
 
-The runner directory contains `runner.newc`, the fallback directory contains
-`kernel` and `initrd`, and both contain `notices`, `manifest.json`, and the
-detached binary `manifest.ed25519` signature over the exact manifest bytes.
-Publish both directories read-only to workloads. Configure the worker with
-the two directories and the corresponding public key (64 hex digits). For
-local builds using one release directory, place the two artifacts in its
-`runner/` and `fallback/` subdirectories.
+Use a trusted package or configuration management channel to verify the
+release and install the overlay at `/usr/lib/obsr/native-runner.cpio` as
+`root:root` with mode `0644` (parent directory `0755`). The matching worker
+loader supplies the kernel and base initrd separately; neither is included
+in this output. The previous signed runner/fallback directories are not
+produced by this command.
+
+To verify reproducibility on either supported architecture, build twice
+from the same checkout into separate directories and compare:
+
+```sh
+for out in dist-1 dist-2; do
+    ./crates/obsr-guest-agent/bundle/build.sh --arch "$(uname -m)" --out "$out" || exit 1
+done
+diff -r dist-1 dist-2
+sha256sum dist-{1,2}/native-runner.cpio
+```
