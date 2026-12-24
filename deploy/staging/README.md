@@ -48,8 +48,9 @@ normal releases run inside the cluster.
   policies, permissions, or the deployer ServiceAccount.
 - Before running the clean deployer, verify the cluster policy in
   `services/obsr/06-deployer-egress.yaml` for the same deployer Pod selector:
-  allow `downloadcontentcdn.opensuse.org:443` for openSUSE RPMs in addition
-  to the existing GitHub/GHCR hosts, directly or through the optional
+  allow `downloadcontentcdn.opensuse.org:443` for Leap RPMs and
+  `api.opensuse.org:443` for the SLFO build toolchain, in addition to the
+  existing GitHub/GHCR hosts, directly or through the optional
   [download proxy](#optional-download-proxy). The seed does not follow redirects.
   The existing `allow-same-namespace` policy permits the deployer to reach
   `obsr-api.obsr-staging.svc:8080` and the internal Keycloak Service. By
@@ -812,7 +813,7 @@ On a fresh deployment, the seed creates three projects maintained by
 
 | Project | Repository path | Seed contents |
 | --- | --- | --- |
-| `openSUSE:Leap:16.0:Base` | None | Pinned Leap 16.0 build-root RPMs in `_repository` and `prjconf`. Build and publish are disabled; no signing key is seeded. |
+| `openSUSE:Leap:16.0:Base` | None | Pinned Leap 16.0 build-root RPMs and SLFO build compiler wrappers in `_repository`, plus the upstream Leap `standard` build configuration. Build and publish are disabled; no signing key is seeded. |
 | `openSUSE:Leap:16.0` | `openSUSE:Leap:16.0:Base/standard` | Signing key and five source packages: `glibc`, `kernel` (`kernel-default`), `zlib`, `gawk`, and `hello`. Build and publish are enabled. |
 | `home:admin` | `openSUSE:Leap:16.0/standard` | Its own signing key; empty for personal test packages. |
 
@@ -825,16 +826,24 @@ deploy, seed run, or project edit. A complete retry reports
 migrate old project metadata or remove old packages; the clean Job remains
 destructive. Nightly does not retry the seed or upgrade seeded RPMs.
 
-To refresh `base.lock` and `sources.lock`, run `bash
-deploy/staging/seed/refresh-lock.sh` from the repository root with Docker
-or set `CONTAINER_ENGINE=podman`. The helper checks openSUSE signatures
-and selects the combined dependency closure for the five recipes. Review
-the lock diffs before committing; the clean Job uses their pinned
-checksums, not the latest available versions.
+To refresh `prjconf`, `base.lock`, and `sources.lock` together, run
+`bash deploy/staging/seed/refresh-lock.sh` from the repository root with
+Docker (or set `CONTAINER_ENGINE=podman`). The helper preserves the
+upstream Leap `standard`
+[`_buildconfig`](https://api.opensuse.org/public/build/openSUSE:Leap:16.0/standard/_buildconfig)
+byte for byte. The project `_config` is only a delta and does not include
+the Backports and SLFO rules. The helper verifies Leap OSS repodata and
+RPM signatures and supplements the pool with signed compiler wrappers
+from the [SLFO build repository](https://api.opensuse.org/public/build/SUSE:SLFO:1.2/standard/x86_64/_repository),
+which are not shipped on the Leap CDN. It resolves all five recipes
+against the combined pool, then repeats the solve using only the locked
+RPMs. Review the configuration and both lock diffs, especially any
+source RPM changes, before committing. A clean Job uses the checked-in
+configuration and checksum-pinned RPMs; it does not fetch new configuration.
 
-The initial locks contain 211 binary RPMs (271 MB) and six source RPMs
-(238 MB). The first run downloads about 509 MB; the binary RPMs and their
-upload archive temporarily occupy about 542 MB, plus the Git checkout.
+The locks currently contain 210 binary RPMs (205 MB) and six source RPMs
+(238 MB). The first run downloads about 443 MB; the binary RPMs and their
+upload archive temporarily occupy about 410 MB, plus the Git checkout.
 Downloads, extraction and uploads use the disk-backed `2Gi` `/work`
 volume and stream data instead of buffering RPMs in memory. The Job keeps
 its `100m` CPU and `512Mi` memory limits and one-hour deadline, including
@@ -842,12 +851,16 @@ Helm. Imports use the existing `35Gi` source and `60Gi` repository PVCs.
 
 After a clean deployment, compare
 `osc api /build/openSUSE:Leap:16.0:Base/standard/x86_64/_repository`
-with `base.lock` and check the Base `_config`. Check `_pubkey` on both
-`openSUSE:Leap:16.0` and `home:admin`, and use `osc ls` on each project to
-confirm the five Leap source packages and the empty home project.
+with `base.lock` and compare the Base `_config` with `prjconf`. Check
+`_pubkey` on both `openSUSE:Leap:16.0` and `home:admin`, and use `osc ls` on
+each project to confirm the five Leap source packages and the empty home
+project.
 Use `osc results openSUSE:Leap:16.0 -r standard -a x86_64` to check that
-none of the five packages reports `unresolvable`. Verifying built,
-published, signed RPMs also requires an online `x86_64` KVM Worker.
+none of the five packages reports `unresolvable`. Check the `glibc`
+`_buildinfo` for SLFO's `gcc-build` and `gcc-build-PIE` wrappers and the
+GCC 13 compiler. Verify all five builds on an online `x86_64` KVM Worker;
+for `glibc`, check the compiler version and that `timezone/zic.c`
+compiles without the GCC 15 attribute error.
 
 ## Connect an external Worker
 

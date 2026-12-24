@@ -227,7 +227,8 @@ class DeployerContract(unittest.TestCase):
         cls.candidates = [cls.head, cls.previous, cls.feature, *reversed(older_candidates[1:])]
 
     def deploy(self, *, clean=False, images=None, current=None, status=None,
-               upgrade_exit=0, seed_exit=0, seed_secret=True, proxy_env=None, **scenario):
+               upgrade_exit=0, seed_exit=0, seed_secret=True, proxy_env=None,
+               seed_data=None, **scenario):
         with tempfile.TemporaryDirectory(dir=self.root) as scratch:
             scratch_path = Path(scratch)
             log = scratch_path / "calls.jsonl"
@@ -244,6 +245,7 @@ class DeployerContract(unittest.TestCase):
                     "DEPLOY_JOB_NAME": JOB,
                     "DEPLOY_POD_UID": "test-pod-uid",
                     "OBSR_SEED_SECRET_FILE": str(secret),
+                    **({"OBSR_SEED_DATA_DIR": str(seed_data)} if seed_data is not None else {}),
                     "DEPLOYER_TEST_LOG": str(log),
                     "DEPLOYER_TEST_SCENARIO": json.dumps({
                         "status": status if status is not None else ("deployed" if current else None),
@@ -593,6 +595,18 @@ class DeployerContract(unittest.TestCase):
                 self.assert_no_cleanup()
                 self.assertFalse(self.kube_calls("apply"))
                 self.assert_restored_and_unlocked()
+
+    def test_clean_preflight_rejects_missing_build_config_before_cleanup(self):
+        with tempfile.TemporaryDirectory(dir=self.root) as tmp:
+            missing = Path(tmp) / "prjconf"
+            for name in ("base.lock", "sources.lock", "base.xml", "leap.xml", "home.xml"):
+                (missing.parent / name).write_text("fixture\n", encoding="utf-8")
+            self.deploy(clean=True, current=self.previous, images={self.head: TARGETS},
+                        seed_data=missing.parent)
+            self.assert_rejected(f"Required file is missing, empty or unreadable: {missing}.")
+        self.assert_no_cleanup()
+        self.assertFalse(self.kube_calls("apply"))
+        self.assert_restored_and_unlocked()
 
     def test_failed_rebuild_phase_prevents_seed_and_restores_schedule(self):
         cases = [

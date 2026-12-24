@@ -12,6 +12,8 @@ repo=/build/$base/standard/x86_64/_repository
 api=${OBSR_SEED_API:-http://obsr-api.obsr-staging.svc:8080}
 issuer=${OBSR_SEED_ISSUER:-http://keycloak-obsr-staging.obsr-staging.svc:8080/realms/obsr-staging}
 upstream=${OBSR_SEED_UPSTREAM:-https://downloadcontentcdn.opensuse.org}
+obs_upstream=${OBSR_SEED_OBS_UPSTREAM:-https://api.opensuse.org}
+obs_repository=public/build/SUSE:SLFO:1.2/standard/x86_64/_repository
 secret_file=${OBSR_SEED_SECRET_FILE:-/etc/obsr-seed-oidc/client-secret}
 data=${OBSR_SEED_DATA_DIR:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)}
 
@@ -127,11 +129,17 @@ has_history() {
     [[ $seen == 1 ]]
 }
 
+validate_cdn_path() {
+    local path=$1
+    [[ $path =~ ^([a-zA-Z0-9._+~-]+/)*[a-zA-Z0-9._+~-]+\.rpm$ &&
+        /$path/ != */../* && /$path/ != */./* && $path != public/* ]] ||
+        die 'invalid locked CDN RPM path'
+}
+
 download() {
-    local path=$1 sha=$2 output=$3
-    [[ $path =~ ^[a-zA-Z0-9._+/~-]+\.rpm$ && $path != /* && /$path/ != */../* &&
-        $sha =~ ^[a-f0-9]{64}$ ]] || die 'invalid locked RPM path or checksum'
-    exchange "download $path" "$output" "${upstream%/}/$path"
+    local origin=$1 path=$2 sha=$3 output=$4
+    [[ $sha =~ ^[a-f0-9]{64}$ ]] || die 'invalid locked RPM checksum'
+    exchange "download $path" "$output" -- "${origin%/}/$path"
     require_success "download $path"
     printf '%s  %s\n' "$sha" "$output" | sha256sum -c - >/dev/null ||
         die "sha256 mismatch for $path"
@@ -146,7 +154,7 @@ seed_base() {
         changed "created configuration for $base"
     fi
 
-    local name path sha extra file missing=0
+    local name path sha extra origin file missing=0
     local -A present=()
     if probe "$repo"; then
         # Direct uploads use their RPM filenames; build results use NAME.rpm.
@@ -169,9 +177,16 @@ seed_base() {
         [[ -n $name && $name != \#* ]] || continue
         [[ $name =~ ^[a-zA-Z0-9._+-]+$ && -n $path && -n $sha && -z $extra ]] ||
             die 'invalid base.lock entry'
+        if [[ $path == "$obs_repository/"* ]]; then
+            [[ $path == "$obs_repository/$name.rpm" ]] || die 'invalid base.lock OBS path'
+            origin=$obs_upstream
+        else
+            validate_cdn_path "$path"
+            origin=$upstream
+        fi
         [[ ! ${present[$name]+yes} ]] || continue
         file=${path##*/}
-        download "$path" "$sha" "$work/base/$file"
+        download "$origin" "$path" "$sha" "$work/base/$file"
         present[$name]=1
         printf '%s\0' "$file" >> "$work/missing"
         ((missing += 1))
@@ -239,7 +254,8 @@ seed_package() {
                 die "invalid locked recipe for $package"
             keep=$spec
         fi
-        download "$path" "$sha" "$work/source.rpm"
+        validate_cdn_path "$path"
+        download "$upstream" "$path" "$sha" "$work/source.rpm"
         extract_srpm "$work/source.rpm" "$work/payload"
         rm -- "$work/source.rpm"
         for file in "$work/payload/"*; do

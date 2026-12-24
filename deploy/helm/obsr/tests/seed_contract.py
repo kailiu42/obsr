@@ -19,6 +19,7 @@ import yaml
 
 
 SEED = Path(__file__).resolve().parents[3] / "staging" / "seed"
+PROJECT_CONFIG = (SEED / "prjconf").read_bytes()
 BASE_NAME = "openSUSE:Leap:16.0:Base"
 LEAP_NAME = "openSUSE:Leap:16.0"
 HOME_NAME = "home:admin"
@@ -50,9 +51,18 @@ TOKEN_PREFIX = "fixture.oidc.access-token"
 CREDENTIALS = (CLIENT_SECRET, quote(CLIENT_SECRET, safe=""), TOKEN_PREFIX)
 PROXY_ENV = ("http_proxy", "https_proxy", "no_proxy", "all_proxy")
 PROXIED_UPSTREAM = "http://seed-upstream.invalid"
-RPM_NAMES = ("gcc", "libgcc", "libgcc-compat")
-RPM_FILENAMES = {name: f"{name}-1.2-3.x86_64.rpm" for name in RPM_NAMES}
-RPM_FILENAMES["libgcc"] = "libgcc-1.2~rc1-3.x86_64.rpm"
+OBS_ORIGIN = "https://api.opensuse.org"
+SLFO_REPOSITORY = "public/build/SUSE:SLFO:1.2/standard/x86_64/_repository"
+RPM_PATHS = {
+    "gcc": "x86_64/gcc-1.2-3.x86_64.rpm",
+    "libgcc": "x86_64/libgcc-1.2~rc1-3.x86_64.rpm",
+    "libgcc-compat": f"{SLFO_REPOSITORY}/libgcc-compat.rpm",
+}
+RPM_FILENAMES = {name: path.rsplit("/", 1)[1] for name, path in RPM_PATHS.items()}
+RPM_ROUTES = {
+    name: ("/obs/" if path.startswith("public/") else "/cdn/") + path
+    for name, path in RPM_PATHS.items()
+}
 IMAGE = None
 
 
@@ -120,13 +130,13 @@ class State:
         self.invalid_token = False
 
     def fixtures(self, root):
-        def lock_row(name, path, data, spec=""):
-            self.upstream["/cdn/" + path] = data
+        def lock_row(name, path, data, spec="", *, route=None):
+            self.upstream[route or "/cdn/" + path] = data
             return " ".join(filter(None, (name, path, hashlib.sha256(data).hexdigest(), spec)))
 
         base_rows = [
-            lock_row(name, f"x86_64/{filename}", rpm({"binary": name.encode()}))
-            for name, filename in RPM_FILENAMES.items()
+            lock_row(name, path, rpm({"binary": name.encode()}), route=RPM_ROUTES[name])
+            for name, path in RPM_PATHS.items()
         ]
         source_rows = []
         for pkg in PACKAGES:
@@ -150,7 +160,7 @@ class State:
             (root / name).write_text("# pinned fixtures\n\n" + "\n".join(rows) + "\n")
         for name in ("seed.sh", "base.xml", "leap.xml", "home.xml"):
             shutil.copyfile(SEED / name, root / name)
-        (root / "prjconf").write_text("Type: spec\n")
+        (root / "prjconf").write_bytes(PROJECT_CONFIG)
         (root / "client-secret").write_text(CLIENT_SECRET + "\n")
         (root / "client-secret").chmod(0o600)
         # Following redirects or enabling curl diagnostics via a user's
@@ -162,7 +172,8 @@ class State:
         route = unquote(url.path)
         query = parse_qs(url.query)
         auth = headers.get("Authorization")
-        if route == TOKEN_ENDPOINT or route.startswith("/cdn/"):
+        artifact = route.startswith(("/cdn/", "/obs/"))
+        if route == TOKEN_ENDPOINT or artifact:
             assert auth is None, "bearer token outside API"
         else:
             assert self.tokens and auth == f"Bearer {TOKEN_PREFIX}.{self.tokens}", "stale or missing bearer"
@@ -174,6 +185,10 @@ class State:
                 "client_id": ["obsr-staging-seed"],
                 "client_secret": [CLIENT_SECRET],
             }
+        if artifact:
+            assert method == "GET" and not body, "non-GET or request body sent to artifact origin"
+            self.downloads.append(route)
+            self.last_download_token = self.tokens
         if code := self.fail.pop((method, route), None):
             # Error response bodies must not be echoed, even if they contain credentials.
             return code, f"{CLIENT_SECRET} {TOKEN_PREFIX}".encode()
@@ -182,10 +197,7 @@ class State:
             self.tokens += 1
             token = "invalid\nheader" if self.invalid_token else f"{TOKEN_PREFIX}.{self.tokens}"
             return 200, json.dumps({"token_type": "Bearer", "access_token": token, "expires_in": 300}).encode()
-        if route.startswith("/cdn/"):
-            assert method == "GET"
-            self.downloads.append(route)
-            self.last_download_token = self.tokens
+        if artifact:
             return 200, self.upstream[route]
         if method == "GET":
             return self.read(route, query)
@@ -266,7 +278,7 @@ class State:
             return 201, b'<status code="ok"/>'
         if method == "PUT" and route == BASE + "/_config":
             assert not query and BASE + "/_meta" in self.objects and self.config is None
-            assert body == b"Type: spec\n"
+            assert body == PROJECT_CONFIG
             self.config = body
             return 204, b""
         if method == "PUT" and route == REPO + "/base.cpio":
@@ -274,9 +286,10 @@ class State:
             assert BASE + "/_meta" in self.objects and self.config is not None
             assert self.tokens > self.last_download_token, "stale token after RPM downloads"
             files = read_cpio(body)
+            expected = {RPM_FILENAMES[name]: self.upstream[path] for name, path in RPM_ROUTES.items()}
             for filename, contents in files.items():
                 assert filename not in self.repo, "overwriting repository RPM"
-                assert contents == self.upstream["/cdn/x86_64/" + filename]
+                assert contents == expected[filename]
             self.repo.update(files)
             return 200, b'<status code="ok"/>'
         if method == "POST" and route in SIGNED_PROJECTS:
@@ -365,52 +378,36 @@ class ProxyHandler(Handler):
     do_CONNECT = Handler.do_GET
 
 
-class SeedConfigContract(unittest.TestCase):
-    def test_bootstrap_dependencies_are_locked_in_the_correct_stage(self):
-        directives, _, _ = (SEED / "prjconf").read_text().partition("\nMacros:\n")
-        locked = {line.split()[0] for line in (SEED / "base.lock").read_text().splitlines()
-                  if line.strip() and not line.lstrip().startswith("#")}
-        stages = {
-            "preinstall": {"rpm", "glibc", "libgcrypt20", "libjitterentropy3", "bash", "bash-sh"},
-            "vminstall": {"util-linux", "perl-base", "kernel-obs-build"},
-        }
-        for stage in (*stages, "required", "support"):
-            with self.subTest(stage=stage):
-                packages = set()
-                for line in directives.splitlines():
-                    key, _, value = line.partition("#")[0].partition(":")
-                    if key.strip().lower() == stage:
-                        packages.update(value.split())
-                self.assertEqual(stages.get(stage, set()) - packages, set(), f"missing from {stage}")
-                self.assertEqual(packages - locked, set(), f"unlocked packages in {stage}")
+class SeedLockContract(unittest.TestCase):
+    @staticmethod
+    def rows(lock):
+        for line in (SEED / lock).read_text().splitlines():
+            if line.strip() and not line.lstrip().startswith("#"):
+                yield line.split()
 
-    def test_install_info_prereq_has_a_locked_shell_provider_in_both_phases(self):
-        directives, start, rest = (SEED / "prjconf").read_text().partition("\nMacros:\n")
-        macros, end, _ = rest.partition("\n:Macros")
-        self.assertTrue(start and end, "missing Macros block")
-        for text, prefix in ((directives, "%define install_info_prereq"),
-                             (macros, "%install_info_prereq")):
-            with self.subTest(definition=prefix):
-                key = prefix.split()
-                definitions = []
-                for line in text.splitlines():
-                    words = line.partition("#")[0].split()
-                    if words[:len(key)] == key:
-                        definitions.append(words[len(key):])
-                self.assertEqual(definitions, [["/bin/sh"]])
+    def test_binary_lock_pins_both_origins_and_one_rpm_per_package(self):
+        cdn, obs = set(), set()
+        for name, path, sha in self.rows("base.lock"):
+            self.assertNotIn(name, cdn | obs)
+            self.assertRegex(sha, r"^[a-f0-9]{64}$")
+            if path.startswith("public/"):
+                self.assertEqual(path, f"{SLFO_REPOSITORY}/{name}.rpm")
+                obs.add(name)
+            else:
+                self.assertTrue(path.startswith("distribution/leap/16.0/repo/oss/"), path)
+                self.assertTrue(path.endswith(".rpm"), path)
+                cdn.add(name)
+        self.assertTrue(cdn, "missing Leap CDN packages")
+        self.assertTrue(obs, "missing SLFO OBS toolchain")
 
-        shell_providers = set()
-        preferences = set()
-        for line in directives.splitlines():
-            key, _, value = line.partition("#")[0].partition(":")
-            words = value.split()
-            if key.strip().lower() == "fileprovides" and words[:1] == ["/bin/sh"]:
-                shell_providers.update(words[1:])
-            elif key.strip().lower() == "prefer":
-                preferences.update(words)
-        self.assertIn("bash-sh", shell_providers)
-        self.assertIn("bash-sh", preferences)
-        self.assertNotIn("-bash-sh", preferences)
+    def test_source_lock_uses_only_leap_cdn(self):
+        packages = set()
+        for name, path, sha, _ in self.rows("sources.lock"):
+            self.assertTrue(path.startswith("source/distribution/leap/16.0/repo/oss/"), path)
+            self.assertTrue(path.endswith((".src.rpm", ".nosrc.rpm")), path)
+            self.assertRegex(sha, r"^[a-f0-9]{64}$")
+            packages.add(name)
+        self.assertEqual(packages, set(PACKAGES))
 
 
 class SeedContract(unittest.TestCase):
@@ -431,7 +428,8 @@ class SeedContract(unittest.TestCase):
         self.addCleanup(server.shutdown)
         return server
 
-    def seed(self, expected=None, *, issuer="fixture", expected_token_url=None, proxy=None):
+    def seed(self, expected=None, *, issuer="fixture", expected_token_url=None,
+             proxy=None, default_obs=False):
         url = f"http://127.0.0.1:{self.server.server_port}"
         root = Path("/fixture") if IMAGE else self.root
         env = {
@@ -454,16 +452,20 @@ class SeedContract(unittest.TestCase):
                        BASH_ENV=str(root / "common.sh"))
         if issuer is not None:
             env["OBSR_SEED_ISSUER"] = url if issuer == "fixture" else issuer
-        if expected_token_url is not None:
-            # Check the complete URL before forwarding the request body to the
-            # fixture. All other requests must stay on the loopback API/CDN.
+        if not default_obs:
+            obs_upstream = url if proxy is None else PROXIED_UPSTREAM
+            env["OBSR_SEED_OBS_UPSTREAM"] = f"{obs_upstream}/obs"
+        if expected_token_url is not None or default_obs:
+            # Check the complete default URLs before forwarding to loopback.
             (self.root / "curl-fixture.sh").write_text("""\
 curl() {
     local target=${!#}
     case "$target" in
         "$EXPECTED_TOKEN_URL")
             command curl "${@:1:$#-1}" "$FIXTURE_TOKEN_URL" ;;
-        "$OBSR_SEED_API"/source/* | "$OBSR_SEED_API"/build/* | "$OBSR_SEED_UPSTREAM"/*)
+        "$EXPECTED_OBS_URL")
+            command curl "${@:1:$#-1}" "$FIXTURE_OBS_URL" ;;
+        "$OBSR_SEED_API"/source/* | "$OBSR_SEED_API"/build/* | "$OBSR_SEED_UPSTREAM"/* | "${OBSR_SEED_OBS_UPSTREAM:-}"/*)
             command curl "$@" ;;
         *)
             printf 'unexpected seed request URL: %s\\n' "$target" >&2
@@ -473,8 +475,10 @@ curl() {
 """, encoding="utf-8")
             env.update({
                 "BASH_ENV": str(root / "curl-fixture.sh"),
-                "EXPECTED_TOKEN_URL": expected_token_url,
+                "EXPECTED_TOKEN_URL": expected_token_url or url + TOKEN_ENDPOINT,
                 "FIXTURE_TOKEN_URL": url + TOKEN_ENDPOINT,
+                "EXPECTED_OBS_URL": f"{OBS_ORIGIN}/{RPM_PATHS['libgcc-compat']}" if default_obs else "",
+                "FIXTURE_OBS_URL": url + RPM_ROUTES["libgcc-compat"],
             })
         args = ["-x", str(root / "seed.sh")]
         if IMAGE:
@@ -499,6 +503,7 @@ curl() {
             command = ["bash", *args]
         host_env = {key: value for key, value in os.environ.items() if key.lower() not in PROXY_ENV}
         host_env.pop("OBSR_SEED_ISSUER", None)
+        host_env.pop("OBSR_SEED_OBS_UPSTREAM", None)
         host_env.pop("BASH_ENV", None)
         run = subprocess.run(command, env=host_env | env if not IMAGE else host_env,
                              capture_output=True, text=True, timeout=25, check=False)
@@ -530,6 +535,10 @@ curl() {
         self.assertEqual(set(self.state.repo), set(RPM_FILENAMES.values()))
         self.assertEqual(self.state.committed, self.state.expected_sources)
 
+    def test_obs_download_defaults_to_the_public_api_origin(self):
+        self.seed(default_obs=True)
+        self.assertIn(RPM_ROUTES["libgcc-compat"], self.state.downloads)
+
     def test_create_sign_stage_commit_then_rerun_without_writes(self):
         output = self.seed()
         self.assertIn("seed: imported 3 base RPM(s)", output)
@@ -545,6 +554,7 @@ curl() {
         self.assertEqual(self.state.writes[:len(INITIAL_WRITES)], INITIAL_WRITES)
         self.assertEqual(set(self.state.keys), set(SIGNED_PROJECTS))
         self.assertEqual(set(self.state.repo), set(RPM_FILENAMES.values()))
+        self.assertEqual(self.state.downloads[:len(RPM_ROUTES)], list(RPM_ROUTES.values()))
         self.assertEqual(self.state.committed, self.state.expected_sources)
         self.assertEqual([route for method, route in self.state.writes[len(INITIAL_WRITES):] if method == "POST"],
                          list(PACKAGE_ROUTES))
@@ -564,7 +574,7 @@ curl() {
                 self.state.objects.update({p + "/_meta": b"custom project" for p in PROJECTS})
                 self.state.objects.update({f"{LEAP}/{pkg}/_meta": b"custom package" for pkg in PACKAGES[:-1]})
                 self.state.config = b""  # This is a config revision, not a never-created config.
-                self.state.repo = {retained_rpm: b"custom RPM", "libgcc-compat.rpm": b"built alias"}
+                self.state.repo = {retained_rpm: b"custom RPM", "libgcc.rpm": b"built alias"}
                 self.state.committed = {pkg: {"custom.spec": b"source edits"} for pkg in PACKAGES[:-1]}
                 self.state.keys = {LEAP: b"custom Leap key", HOME: b"custom home key"}
                 orig_objects = self.state.objects.copy()
@@ -584,7 +594,7 @@ curl() {
                 self.assertIn("seed: imported 1 base RPM(s)", output)
                 self.assertIn(f"seed: imported sources for {LEAP_NAME}/hello", output)
                 self.assertEqual(self.state.downloads, [
-                    "/cdn/x86_64/" + RPM_FILENAMES["libgcc"], "/cdn/src/hello.src.rpm",
+                    RPM_ROUTES["libgcc-compat"], "/cdn/src/hello.src.rpm",
                 ])
                 self.assertEqual(self.state.writes, [
                     ("PUT", REPO + "/base.cpio"),
@@ -625,9 +635,7 @@ curl() {
                         route for method, route in INITIAL_WRITES[:before_key] if method == "POST"
                     })
                     self.assertEqual(self.state.committed, {})
-                    self.assertEqual(self.state.downloads, [
-                        "/cdn/x86_64/" + filename for filename in RPM_FILENAMES.values()
-                    ])
+                    self.assertEqual(self.state.downloads, list(RPM_ROUTES.values()))
 
                     if status == 503:
                         self.state.writes.clear()
@@ -652,7 +660,7 @@ curl() {
             ("PUT", LEAP + "/glibc/_meta"),
             ("PUT", LEAP + "/glibc/glibc.spec"),
         ])
-        self.assertEqual(self.state.config, b"Type: spec\n")
+        self.assertEqual(self.state.config, PROJECT_CONFIG)
         self.assertEqual(set(self.state.staged["glibc"]), {"glibc.spec"})
         self.assertEqual(self.state.committed, {})
 
@@ -669,15 +677,16 @@ curl() {
         self.assertEqual(self.state.committed, {})
 
     def test_reject_non_success_statuses_and_redirects(self):
-        first_rpm = "/cdn/x86_64/" + RPM_FILENAMES["gcc"]
         cases = (
             ("POST", TOKEN_ENDPOINT, 302),
             ("GET", BASE + "/_meta", 302),
             ("GET", BASE + "/_meta", 403),
             ("GET", BASE + "/_meta", 500),
             ("PUT", BASE + "/_meta", 404),
-            ("GET", first_rpm, 302),
-            ("GET", first_rpm, 404),
+            ("GET", RPM_ROUTES["gcc"], 302),
+            ("GET", RPM_ROUTES["gcc"], 404),
+            ("GET", RPM_ROUTES["libgcc-compat"], 302),
+            ("GET", RPM_ROUTES["libgcc-compat"], 404),
         )
         fixture_upstream = self.state.upstream
         for method, path, status in cases:
@@ -689,9 +698,54 @@ curl() {
                 self.assertNotIn(("PUT", REPO + "/base.cpio"), self.state.writes)
 
     def test_reject_mismatched_checksum_before_upload(self):
-        self.state.upstream["/cdn/x86_64/" + RPM_FILENAMES["gcc"]] = b"wrong bytes"
-        self.seed("sha256 mismatch")
-        self.assertNotIn(("PUT", REPO + "/base.cpio"), self.state.writes)
+        for route in (RPM_ROUTES["gcc"], RPM_ROUTES["libgcc-compat"]):
+            with self.subTest(route=route):
+                self.state = self.server.state = State()
+                self.state.fixtures(self.root)
+                self.state.upstream[route] = b"wrong bytes"
+                self.seed("sha256 mismatch")
+                self.assertEqual(self.state.writes, INITIAL_WRITES[:2])
+                self.assertEqual(self.state.repo, {})
+
+    def test_retry_after_obs_download_failure(self):
+        self.state.fail["GET", RPM_ROUTES["libgcc-compat"]] = 503
+        self.seed("HTTP 503")
+        self.assertEqual(self.state.downloads, list(RPM_ROUTES.values()))
+        self.assertEqual(self.state.writes, INITIAL_WRITES[:2])
+        self.assertEqual(self.state.repo, {})
+
+        self.state.writes.clear()
+        self.state.downloads.clear()
+        self.seed()
+        self.assertEqual(self.state.downloads[:len(RPM_ROUTES)], list(RPM_ROUTES.values()))
+        self.assertEqual(self.state.writes[:len(INITIAL_WRITES) - 2], INITIAL_WRITES[2:])
+        self.assertEqual(set(self.state.repo), set(RPM_FILENAMES.values()))
+
+    def test_reject_unapproved_obs_paths_and_wrong_alias(self):
+        cases = (
+            (SLFO_REPOSITORY.replace("SUSE:SLFO:1.2", "SUSE:SLFO:1.3") + "/gcc.rpm",
+             "invalid locked CDN RPM path"),
+            (SLFO_REPOSITORY.replace("x86_64", "aarch64") + "/gcc.rpm",
+             "invalid locked CDN RPM path"),
+            (f"{SLFO_REPOSITORY}/../gcc.rpm", "invalid base.lock OBS path"),
+            (f"{SLFO_REPOSITORY}/other.rpm", "invalid base.lock OBS path"),
+        )
+        for path, error in cases:
+            with self.subTest(path=path):
+                self.state = self.server.state = State()
+                self.state.fixtures(self.root)
+                (self.root / "base.lock").write_text(f"gcc {path} {'0' * 64}\n")
+                self.seed(error)
+                self.assertEqual(self.state.writes, INITIAL_WRITES[:2])
+                self.assertEqual(self.state.downloads, [])
+
+    def test_reject_obs_paths_in_source_lock(self):
+        (self.root / "sources.lock").write_text(
+            f"glibc {SLFO_REPOSITORY}/glibc.rpm {'0' * 64} glibc.spec\n"
+        )
+        self.seed("invalid locked CDN RPM path")
+        self.assertEqual(self.state.downloads, list(RPM_ROUTES.values()))
+        self.assertEqual(self.state.writes, INITIAL_WRITES + [("PUT", LEAP + "/glibc/_meta")])
 
     def test_reject_invalid_bearer_header(self):
         self.state.invalid_token = True

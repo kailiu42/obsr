@@ -8,6 +8,11 @@ engine=${CONTAINER_ENGINE:-docker}
 out=$(mktemp -d "$seed/.refresh-lock.XXXXXXXX")
 trap 'rm -rf -- "$out"' EXIT
 
+curl --disable --fail --silent --show-error --proto '=https' \
+    https://api.opensuse.org/public/build/openSUSE:Leap:16.0/standard/_buildconfig \
+    --output "$out/prjconf"
+[[ -s "$out/prjconf" ]]
+
 # Expand the setup script in the container, not in the caller's shell.
 # shellcheck disable=SC2016
 "$engine" run --rm --platform linux/amd64 \
@@ -21,7 +26,7 @@ trap 'rm -rf -- "$out"' EXIT
         "${zypp[@]}" install --no-recommends \
             build cpio perl-IO-Compress perl-libwww-perl perl-XML-Parser zstd
         rpm -q build >&2
-        exec perl -I /usr/lib/build /seed/refresh-lock.pl /seed/prjconf /out
+        exec perl -I /usr/lib/build /seed/refresh-lock.pl /out/prjconf /out
     '
 
-mv -- "$out/base.lock" "$out/sources.lock" "$seed/"
+mv -- "$out/base.lock" "$out/sources.lock" "$out/prjconf" "$seed/"
