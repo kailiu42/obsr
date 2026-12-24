@@ -42,7 +42,8 @@ use crate::{
     app::AppState,
     auth::Principal,
     authz::{
-        Authorized, Denial, LockMode, ModifyProject, ProjectScope, Subject,
+        Authorized, Denial, LockMode, ModifyPackage, ModifyProject, PackageScope, ProjectScope,
+        Subject,
         protection::{self, ExistingPackage},
     },
     error::{ApiError, XML_CONTENT_TYPE},
@@ -414,7 +415,7 @@ async fn project_update_spec(
         .await?)
 }
 
-fn authorize_project_update(
+pub(crate) fn authorize_project_update(
     scope: &ProjectScope<'_>,
 ) -> Result<Authorized<ModifyProject>, ApiError> {
     scope.modify(LockMode::Enforce).map_err(|denial| {
@@ -862,16 +863,20 @@ async fn write_package_spec(
 
 async fn package_update_spec(
     state: &AppState,
-    scope: &crate::authz::PackageScope<'_>,
+    scope: &PackageScope<'_>,
 ) -> Result<PackageMetaSpec, ApiError> {
-    let authorized = scope
-        .modify(LockMode::Enforce)
-        .map_err(package_meta_denial)?;
+    let authorized = authorize_package_update(scope)?;
     let target = authorized.target();
     Ok(state
         .sources
         .package_meta(&target.project, &target.package)
         .await?)
+}
+
+pub(crate) fn authorize_package_update(
+    scope: &PackageScope<'_>,
+) -> Result<Authorized<ModifyPackage>, ApiError> {
+    scope.modify(LockMode::Enforce).map_err(package_meta_denial)
 }
 
 /// Amend a matching package metadata snapshot and return the committed spec and XML.

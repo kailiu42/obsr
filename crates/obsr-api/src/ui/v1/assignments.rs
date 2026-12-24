@@ -2,24 +2,34 @@
 
 use axum::{
     Extension, Json,
-    extract::{Path, State},
+    extract::{
+        Path, Query, State,
+        rejection::{PathRejection, QueryRejection},
+    },
     http::{HeaderMap, header},
     response::{IntoResponse, Response},
 };
 use obsr_backend::source::render_package_meta;
-use obsr_db::source::meta::{FlagSpec, GroupSpec, PersonSpec};
+use obsr_db::{
+    auth::{groups::PgGroups, users::PgUsers},
+    source::meta::{FlagSpec, GroupSpec, PersonSpec},
+};
 use obsr_model::types::{
     Arch, FlagKind, FlagState, GroupTitle, LocalRole, Login, PackageName, ProjectName, RepoName,
 };
 use serde::{Deserialize, Serialize};
-use utoipa::ToSchema;
+use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use super::meta::required_if_match;
 use crate::{
     app::AppState,
     auth::Principal,
-    source::meta::{self, ConditionalEdit, render},
+    error::ApiError,
+    source::{
+        invalid,
+        meta::{self, ConditionalEdit, render},
+    },
     ui::{UiError, problem::Problem},
 };
 
@@ -27,8 +37,129 @@ pub(crate) fn router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(get_project_roles, put_project_roles))
         .routes(routes!(get_package_roles, put_package_roles))
+        .routes(routes!(get_project_role_principals))
+        .routes(routes!(get_package_role_principals))
         .routes(routes!(get_project_flags, put_project_flags))
         .routes(routes!(get_package_flags, put_package_flags))
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+enum PrincipalKind {
+    User,
+    Group,
+}
+
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+struct PrincipalQuery {
+    #[param(inline)]
+    kind: PrincipalKind,
+    /// Literal ASCII case-insensitive prefix; must be non-empty after trimming.
+    #[param(min_length = 1)]
+    q: String,
+    #[param(minimum = 1, maximum = 20, default = 10)]
+    limit: Option<u8>,
+}
+
+#[derive(Serialize, ToSchema)]
+struct RolePrincipals {
+    items: Vec<String>,
+}
+
+#[utoipa::path(
+    get,
+    path = "/ui-api/v1/projects/{project}/roles/principals",
+    operation_id = "getProjectRolePrincipals",
+    params(("project" = String, Path), PrincipalQuery),
+    security(("sessionCookie" = [])),
+    responses(
+        (status = 200, body = RolePrincipals),
+        (status = 400, body = Problem<'_>, content_type = "application/problem+json"),
+        (status = 401, body = Problem<'_>, content_type = "application/problem+json"),
+        (status = 403, body = Problem<'_>, content_type = "application/problem+json"),
+        (status = 404, body = Problem<'_>, content_type = "application/problem+json"),
+    ),
+)]
+async fn get_project_role_principals(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    path: Result<Path<Owner>, PathRejection>,
+    query: Result<Query<PrincipalQuery>, QueryRejection>,
+) -> Result<Json<RolePrincipals>, UiError> {
+    role_principals(&state, &principal, path, query).await
+}
+
+#[utoipa::path(
+    get,
+    path = "/ui-api/v1/projects/{project}/packages/{package}/roles/principals",
+    operation_id = "getPackageRolePrincipals",
+    params(("project" = String, Path), ("package" = String, Path), PrincipalQuery),
+    security(("sessionCookie" = [])),
+    responses(
+        (status = 200, body = RolePrincipals),
+        (status = 400, body = Problem<'_>, content_type = "application/problem+json"),
+        (status = 401, body = Problem<'_>, content_type = "application/problem+json"),
+        (status = 403, body = Problem<'_>, content_type = "application/problem+json"),
+        (status = 404, body = Problem<'_>, content_type = "application/problem+json"),
+    ),
+)]
+async fn get_package_role_principals(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Principal>,
+    path: Result<Path<Owner>, PathRejection>,
+    query: Result<Query<PrincipalQuery>, QueryRejection>,
+) -> Result<Json<RolePrincipals>, UiError> {
+    role_principals(&state, &principal, path, query).await
+}
+
+async fn role_principals(
+    state: &AppState,
+    principal: &Principal,
+    path: Result<Path<Owner>, PathRejection>,
+    query: Result<Query<PrincipalQuery>, QueryRejection>,
+) -> Result<Json<RolePrincipals>, UiError> {
+    if matches!(principal, Principal::Anonymous) {
+        return Err(ApiError::authentication_required().into());
+    }
+    let Path(owner) = path.map_err(|_| invalid("resource path"))?;
+    let actor = state.authz.subject(principal).await?;
+    if let Some(package) = &owner.package {
+        let scope = state.authz.package(&actor, &owner.project, package).await?;
+        let _ = meta::authorize_package_update(&scope)?;
+    } else {
+        let scope = state.authz.project(&actor, &owner.project).await?;
+        let _ = meta::authorize_project_update(&scope)?;
+    }
+
+    let Query(query) = query.map_err(|_| invalid("role principal search query"))?;
+    let prefix = query.q.trim();
+    if prefix.is_empty() || prefix.contains('\0') {
+        return Err(invalid("q").into());
+    }
+    let limit = query.limit.unwrap_or(10);
+    if !(1..=20).contains(&limit) {
+        return Err(invalid("limit").into());
+    }
+
+    let mut conn = state.pool.acquire().await.map_err(ApiError::internal)?;
+    let items = match query.kind {
+        PrincipalKind::User => PgUsers
+            .search_logins(&mut conn, prefix, limit)
+            .await
+            .map_err(ApiError::internal)?
+            .into_iter()
+            .map(String::from)
+            .collect(),
+        PrincipalKind::Group => PgGroups
+            .search_titles(&mut conn, prefix, limit)
+            .await
+            .map_err(ApiError::internal)?
+            .into_iter()
+            .map(String::from)
+            .collect(),
+    };
+    Ok(Json(RolePrincipals { items }))
 }
 
 #[derive(Serialize, Deserialize, ToSchema)]
