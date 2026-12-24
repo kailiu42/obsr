@@ -106,6 +106,8 @@ impl StateMachine for BuildJobState {
         (Self::Building, Self::Cancelled),
         (Self::Signing, Self::Finished),
         (Self::Signing, Self::Cancelled),
+        // Only a settled, same-attempt pesign handoff can take this edge.
+        (Self::Signing, Self::Scheduled),
         (Self::Finished, Self::Done),
         (Self::Finished, Self::Cancelled),
         (Self::Finished, Self::Failed),
@@ -1845,6 +1847,8 @@ pub struct Candidate {
     pub repository_id: i64,
     /// Source package, with its flavor if applicable.
     pub package_name: MultibuildName,
+    /// Whether the job is a pesign follow-up rather than a source build.
+    pub pesign_followup: bool,
 }
 
 /// Inputs for pricing a scheduled job without loading its buildinfo.
@@ -1857,6 +1861,8 @@ pub struct PricedCandidate {
     pub repository_id: i64,
     /// Source package, with its flavor if applicable.
     pub package_name: MultibuildName,
+    /// Whether the job is a pesign follow-up rather than a source build.
+    pub pesign_followup: bool,
     /// Combined package version and release.
     pub versrel: String,
     /// Recipe type selected at scheduling time, if known.
@@ -1916,13 +1922,37 @@ pub struct MatchCursor(Option<(f64, i64)>);
 #[derive(Debug, Clone)]
 pub struct PgBuildJobQueue {
     db: Db,
+    pesign_followups: bool,
+}
+
+#[derive(Clone, Copy)]
+struct DispatchWorker<'a> {
+    id: &'a str,
+    pesign_followups: bool,
 }
 
 impl PgBuildJobQueue {
     /// Uses the supplied database's pool for standalone queue operations.
     #[must_use]
     pub fn new(db: &Db) -> Self {
-        Self { db: db.clone() }
+        Self {
+            db: db.clone(),
+            pesign_followups: false,
+        }
+    }
+
+    /// Includes pesign follow-ups when claiming work for a worker that supports them.
+    #[must_use]
+    pub fn with_pesign_followups(mut self) -> Self {
+        self.pesign_followups = true;
+        self
+    }
+
+    fn worker<'a>(&self, id: &'a str) -> DispatchWorker<'a> {
+        DispatchWorker {
+            id,
+            pesign_followups: self.pesign_followups,
+        }
     }
 
     /// Claims compatible work by scanning pages in descending score and ascending ID order.
@@ -1949,6 +1979,7 @@ impl PgBuildJobQueue {
         if limit == 0 {
             return Ok(Vec::new());
         }
+        let worker = self.worker(worker);
         let mut tx = self.db.pool().begin().await?;
         let result =
             matching_in_tx(&mut tx, selector, limit, micros, worker, cursor, matches).await;
@@ -1980,6 +2011,7 @@ impl PgBuildJobQueue {
         price: impl FnMut(&[PricedCandidate]) -> Option<(JobId, GrantRecord)> + Send,
     ) -> Result<Option<Claim<BuildAssignment>>, BuildError> {
         let micros = assignment_args(selector, lease, worker)?;
+        let worker = self.worker(worker);
         let mut tx = self.db.pool().begin().await?;
         let result = priced_in_tx(&mut tx, selector, micros, worker, cursor, price).await;
         let (claim, next_cursor) = pool::finish(tx, result).await?;
@@ -2006,6 +2038,7 @@ impl PgBuildJobQueue {
         price: impl FnOnce(&WorkerReservation, &PricedCandidate) -> Option<GrantRecord> + Send,
     ) -> Result<ReservedClaim, BuildError> {
         let micros = assignment_args(selector, lease, worker)?;
+        let worker = self.worker(worker);
         let mut tx = self.db.pool().begin().await?;
         let result = reserved_in_tx(&mut tx, selector, micros, worker, price).await;
         pool::finish(tx, result).await
@@ -2016,12 +2049,12 @@ async fn reserved_in_tx(
     tx: &mut PgTransaction<'_>,
     selector: &BuildJobSelector,
     micros: i64,
-    worker: &str,
+    worker: DispatchWorker<'_>,
     price: impl FnOnce(&WorkerReservation, &PricedCandidate) -> Option<GrantRecord> + Send,
 ) -> Result<ReservedClaim, BuildError> {
     // Don't lock the reservation before the job: assignment takes those locks
     // in the opposite order. Eligibility is rechecked under the job row lock.
-    let Some(reservation) = reservations::active_for_worker(tx, worker).await? else {
+    let Some(reservation) = reservations::active_for_worker(tx, worker.id).await? else {
         return Ok(ReservedClaim::None);
     };
     if reservation.arch != selector.arch {
@@ -2030,17 +2063,21 @@ async fn reserved_in_tx(
     let id = reservation.job_id.get();
     let row = sqlx::query_as!(
         CandidateRow,
-        r#"SELECT id, repository_id, package_name, versrel, recipe_type, recipe_max_jobs,
+        r#"SELECT j.id, repository_id, package_name, versrel, recipe_type, recipe_max_jobs,
                   dispatch_score, ready_at, tail_seconds, resource_retries,
-                  resource_floor AS "resource_floor: Json<ResourceVector>", retry_jobs_cap
-           FROM build_jobs
-           WHERE id = $1 AND arch = $2 AND state = 'scheduled' AND attempt < max_attempts
+                  resource_floor AS "resource_floor: Json<ResourceVector>", retry_jobs_cap,
+                  (f.job_id IS NOT NULL) AS "pesign_followup!"
+           FROM build_jobs j
+           LEFT JOIN build_followups f ON f.job_id = j.id
+           WHERE j.id = $1 AND arch = $2 AND j.state = 'scheduled' AND attempt < max_attempts
                AND cancel_requested_at IS NULL
                AND ((badhosts ->> $3::text)::timestamptz > clock_timestamp()) IS NOT TRUE
-           FOR UPDATE SKIP LOCKED"#,
+               AND ($4 OR f.job_id IS NULL)
+           FOR UPDATE OF j SKIP LOCKED"#,
         id,
         selector.arch.as_str(),
-        worker,
+        worker.id,
+        worker.pesign_followups,
     )
     .fetch_optional(&mut **tx)
     .await?;
@@ -2063,7 +2100,7 @@ async fn matching_in_tx(
     selector: &BuildJobSelector,
     limit: i64,
     micros: i64,
-    worker: &str,
+    worker: DispatchWorker<'_>,
     cursor: &MatchCursor,
     mut matches: impl FnMut(&Candidate) -> bool + Send,
 ) -> Result<(Vec<Claim<BuildAssignment>>, MatchCursor), BuildError> {
@@ -2089,6 +2126,7 @@ async fn matching_in_tx(
                 id: JobId::new(row.id),
                 repository_id: row.repository_id,
                 package_name: row.package_name.try_into()?,
+                pesign_followup: row.pesign_followup,
             };
             if matches(&candidate) {
                 matched.push(row.id);
@@ -2116,7 +2154,7 @@ async fn priced_in_tx(
     tx: &mut PgTransaction<'_>,
     selector: &BuildJobSelector,
     micros: i64,
-    worker: &str,
+    worker: DispatchWorker<'_>,
     cursor: &MatchCursor,
     mut price: impl FnMut(&[PricedCandidate]) -> Option<(JobId, GrantRecord)> + Send,
 ) -> Result<(Option<Claim<BuildAssignment>>, MatchCursor), BuildError> {
@@ -2172,6 +2210,7 @@ struct CandidateRow {
     resource_retries: i32,
     resource_floor: Option<Json<ResourceVector>>,
     retry_jobs_cap: Option<i32>,
+    pesign_followup: bool,
 }
 
 async fn candidate_page(
@@ -2179,45 +2218,52 @@ async fn candidate_page(
     arch: &Arch,
     (score, id): (f64, i64),
     size: i64,
-    worker: &str,
+    worker: DispatchWorker<'_>,
     priced: bool,
 ) -> Result<Vec<CandidateRow>, BuildError> {
     // Separate tied and lower scores so both index scans start at the cursor.
     Ok(sqlx::query_as!(
         CandidateRow,
         r#"WITH tied AS MATERIALIZED (
-               SELECT id, repository_id, package_name,
+               SELECT j.id, repository_id, package_name,
                    CASE WHEN $6 THEN versrel ELSE '' END AS versrel,
                    CASE WHEN $6 THEN recipe_type END AS recipe_type,
                    CASE WHEN $6 THEN recipe_max_jobs END AS recipe_max_jobs,
                    dispatch_score, ready_at, tail_seconds, resource_retries,
                    CASE WHEN $6 THEN resource_floor END AS resource_floor,
-                   CASE WHEN $6 THEN retry_jobs_cap END AS retry_jobs_cap
-               FROM build_jobs
-               WHERE arch = $1 AND state = 'scheduled' AND dispatch_score = $2 AND id > $3
+                   CASE WHEN $6 THEN retry_jobs_cap END AS retry_jobs_cap,
+                   (f.job_id IS NOT NULL) AS pesign_followup
+               FROM build_jobs j
+               LEFT JOIN build_followups f ON f.job_id = j.id
+               WHERE arch = $1 AND j.state = 'scheduled' AND dispatch_score = $2 AND j.id > $3
                    AND attempt < max_attempts
                    AND ((badhosts ->> $5::text)::timestamptz > clock_timestamp()) IS NOT TRUE
-               ORDER BY id LIMIT $4 FOR UPDATE SKIP LOCKED
+                   AND ($7 OR f.job_id IS NULL)
+               ORDER BY j.id LIMIT $4 FOR UPDATE OF j SKIP LOCKED
            ), lower AS (
-               SELECT id, repository_id, package_name,
+               SELECT j.id, repository_id, package_name,
                    CASE WHEN $6 THEN versrel ELSE '' END AS versrel,
                    CASE WHEN $6 THEN recipe_type END AS recipe_type,
                    CASE WHEN $6 THEN recipe_max_jobs END AS recipe_max_jobs,
                    dispatch_score, ready_at, tail_seconds, resource_retries,
                    CASE WHEN $6 THEN resource_floor END AS resource_floor,
-                   CASE WHEN $6 THEN retry_jobs_cap END AS retry_jobs_cap
-               FROM build_jobs
-               WHERE arch = $1 AND state = 'scheduled' AND dispatch_score < $2
+                   CASE WHEN $6 THEN retry_jobs_cap END AS retry_jobs_cap,
+                   (f.job_id IS NOT NULL) AS pesign_followup
+               FROM build_jobs j
+               LEFT JOIN build_followups f ON f.job_id = j.id
+               WHERE arch = $1 AND j.state = 'scheduled' AND dispatch_score < $2
                    AND attempt < max_attempts
                    AND ((badhosts ->> $5::text)::timestamptz > clock_timestamp()) IS NOT TRUE
-               ORDER BY dispatch_score DESC, id
-               LIMIT ($4 - (SELECT count(*) FROM tied)) FOR UPDATE SKIP LOCKED
+                   AND ($7 OR f.job_id IS NULL)
+               ORDER BY dispatch_score DESC, j.id
+               LIMIT ($4 - (SELECT count(*) FROM tied)) FOR UPDATE OF j SKIP LOCKED
            )
            SELECT id AS "id!", repository_id AS "repository_id!",
                package_name AS "package_name!", versrel AS "versrel!", recipe_type,
                recipe_max_jobs, dispatch_score AS "dispatch_score!",
                ready_at AS "ready_at!", tail_seconds, resource_retries AS "resource_retries!",
-               resource_floor AS "resource_floor: Json<ResourceVector>", retry_jobs_cap
+               resource_floor AS "resource_floor: Json<ResourceVector>", retry_jobs_cap,
+               pesign_followup AS "pesign_followup!"
            FROM tied
            UNION ALL SELECT * FROM lower
            ORDER BY "dispatch_score!" DESC, "id!""#,
@@ -2225,8 +2271,9 @@ async fn candidate_page(
         score,
         id,
         size,
-        worker,
+        worker.id,
         priced,
+        worker.pesign_followups,
     )
     .fetch_all(connection)
     .await?)
@@ -2259,6 +2306,7 @@ async fn priced_page(
                     id: JobId::new(row.id),
                     repository_id: row.repository_id,
                     package_name,
+                    pesign_followup: row.pesign_followup,
                     versrel: row.versrel,
                     recipe_type: row.recipe_type,
                     recipe_max_jobs: row
@@ -2314,7 +2362,7 @@ impl DispatchQueue for PgBuildJobQueue {
             selector,
             i64::from(limit),
             micros,
-            owner,
+            self.worker(owner),
             None,
             None,
         )
@@ -2442,17 +2490,23 @@ async fn assign(
     selector: &BuildJobSelector,
     limit: i64,
     micros: i64,
-    worker: &str,
+    worker: DispatchWorker<'_>,
     matching: Option<&[i64]>,
     grant: Option<&GrantRecord>,
 ) -> Result<Vec<Claim<BuildAssignment>>, BuildError> {
+    // The direct legacy claim can lock a newer job version than its statement
+    // snapshot. A changed attempt could have produced a follow-up not visible
+    // in that snapshot. Matching and pricing paths already hold the job lock.
     let rows = sqlx::query!(
         r#"WITH picked AS (
-               SELECT id FROM build_jobs WHERE arch = $1 AND state = 'scheduled'
+               SELECT j.id, j.attempt AS picked_attempt
+               FROM build_jobs j
+               WHERE arch = $1 AND j.state = 'scheduled'
                    AND attempt < max_attempts
                    AND ((badhosts ->> $4::text)::timestamptz > clock_timestamp()) IS NOT TRUE
-                   AND ($6::bigint[] IS NULL OR id = ANY($6))
-               ORDER BY dispatch_score DESC, id LIMIT $2 FOR UPDATE SKIP LOCKED
+                   AND ($6::bigint[] IS NULL OR j.id = ANY($6))
+                   AND ($9 OR NOT EXISTS (SELECT 1 FROM build_followups f WHERE f.job_id = j.id))
+               ORDER BY dispatch_score DESC, j.id LIMIT $2 FOR UPDATE SKIP LOCKED
            ), assigned AS (
                UPDATE build_jobs j SET state = 'dispatched', attempt = attempt + 1,
                    lease_id = nextval('build_job_lease_seq'),
@@ -2464,6 +2518,9 @@ async fn assign(
                    wait_reason = NULL,
                    updated_at = clock_timestamp()
                FROM picked WHERE j.id = picked.id
+                   AND ($9 OR $6::bigint[] IS NOT NULL OR picked.picked_attempt = (
+                       SELECT observed.attempt FROM build_jobs observed WHERE observed.id = picked.id
+                   ))
                RETURNING j.id, j.attempt, j.lease_id, j.lease_expires_at, j.job_name, j.buildinfo, j.dispatch_score
            ), released AS (
                DELETE FROM dispatch_reservations r USING assigned WHERE r.job_id = assigned.id
@@ -2473,11 +2530,12 @@ async fn assign(
         selector.arch.as_str(),
         limit,
         micros,
-        worker,
+        worker.id,
         selector.session_id.as_str(),
         matching,
         selector.host_arch.as_str(),
         grant.map(Json) as _,
+        worker.pesign_followups,
     )
     .fetch_all(&mut **tx)
     .await
@@ -2580,9 +2638,11 @@ fn fence_updated(rows: u64) -> Result<(), BuildError> {
 
 fn job_write(error: sqlx::Error) -> BuildError {
     match constraint(&error) {
-        Some("build_jobs_transition" | "build_jobs_cancel_monotonic") => {
-            BuildError::InvalidTransition
-        }
+        Some(
+            "build_jobs_transition"
+            | "build_jobs_cancel_monotonic"
+            | "build_jobs_pesign_publication",
+        ) => BuildError::InvalidTransition,
         Some("build_jobs_runnable_key") => BuildError::Conflict,
         Some(
             "build_jobs_arch_fkey"

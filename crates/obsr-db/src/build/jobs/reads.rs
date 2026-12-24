@@ -125,7 +125,7 @@ impl PgBuildJobQueue {
         .collect()
     }
 
-    /// Checks whether the architecture has a scheduled job with attempts left.
+    /// Checks whether the architecture has scheduled work eligible for this queue.
     ///
     /// Unlike [`Self::claim_matching`], this unlocked snapshot counts rows
     /// locked by another transaction (`FOR UPDATE`) and ignores worker-specific
@@ -138,10 +138,14 @@ impl PgBuildJobQueue {
     pub async fn has_claimable(&self, arch: &Arch) -> Result<bool, BuildError> {
         Ok(sqlx::query_scalar!(
             r#"SELECT EXISTS (
-                   SELECT 1 FROM build_jobs
+                   SELECT 1 FROM build_jobs j
                    WHERE arch = $1 AND state = 'scheduled' AND attempt < max_attempts
+                       AND ($2 OR NOT EXISTS (
+                           SELECT 1 FROM build_followups f WHERE f.job_id = j.id
+                       ))
                ) AS "claimable!""#,
             arch.as_str(),
+            self.pesign_followups,
         )
         .fetch_one(self.db.pool())
         .await?)

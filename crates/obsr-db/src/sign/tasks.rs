@@ -7,7 +7,7 @@ use sqlx::postgres::PgTransaction;
 use sqlx::types::Json;
 use time::OffsetDateTime;
 
-use super::SignedOutputs;
+use super::{BuildFollowup, FollowupError, FollowupManifest, PesignBinding, SignedOutputs};
 use crate::build::jobs::ResultFile;
 use crate::dispatch::DispatchQueue;
 use crate::error::constraint;
@@ -191,6 +191,9 @@ impl From<sqlx::Error> for SignTaskError {
     fn from(error: sqlx::Error) -> Self {
         match constraint(&error) {
             Some("sign_tasks_fingerprint_check") => Self::InvalidFingerprint,
+            Some("build_jobs_pesign_publication") => Self::InvalidOutputs(
+                "pesign intermediates or final signing binding do not satisfy publication policy",
+            ),
             _ => Self::Database(error),
         }
     }
@@ -209,6 +212,26 @@ impl PgSignTaskQueue {
         Self {
             pool: db.pool().clone(),
         }
+    }
+
+    /// Settles the winning signing claim without making the source results importable.
+    ///
+    /// A replay of the winning claim with the same binding and manifest returns
+    /// the durable record, even after the job has advanced.
+    ///
+    /// # Errors
+    ///
+    /// A stale claim, changed binding, conflicting runnable job or invalid
+    /// manifest leaves the job and task unchanged.
+    pub async fn complete_for_followup(
+        &self,
+        claim: &Claim<SignTask>,
+        binding: &PesignBinding,
+        manifest: &FollowupManifest,
+    ) -> Result<BuildFollowup, FollowupError> {
+        let mut tx = self.pool.begin().await?;
+        let result = super::followups::complete(&mut tx, claim, binding, manifest).await;
+        pool::finish(tx, result).await
     }
 
     /// Settles a live attempt and makes its job available for import in the same transaction.

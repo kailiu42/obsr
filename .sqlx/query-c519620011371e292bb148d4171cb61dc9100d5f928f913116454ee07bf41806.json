@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, repository_id, package_name, versrel, recipe_type, recipe_max_jobs,\n                  dispatch_score, ready_at, tail_seconds, resource_retries,\n                  resource_floor AS \"resource_floor: Json<ResourceVector>\", retry_jobs_cap\n           FROM build_jobs\n           WHERE id = $1 AND arch = $2 AND state = 'scheduled' AND attempt < max_attempts\n               AND cancel_requested_at IS NULL\n               AND ((badhosts ->> $3::text)::timestamptz > clock_timestamp()) IS NOT TRUE\n           FOR UPDATE SKIP LOCKED",
+  "query": "SELECT j.id, repository_id, package_name, versrel, recipe_type, recipe_max_jobs,\n                  dispatch_score, ready_at, tail_seconds, resource_retries,\n                  resource_floor AS \"resource_floor: Json<ResourceVector>\", retry_jobs_cap,\n                  (f.job_id IS NOT NULL) AS \"pesign_followup!\"\n           FROM build_jobs j\n           LEFT JOIN build_followups f ON f.job_id = j.id\n           WHERE j.id = $1 AND arch = $2 AND j.state = 'scheduled' AND attempt < max_attempts\n               AND cancel_requested_at IS NULL\n               AND ((badhosts ->> $3::text)::timestamptz > clock_timestamp()) IS NOT TRUE\n               AND ($4 OR f.job_id IS NULL)\n           FOR UPDATE OF j SKIP LOCKED",
   "describe": {
     "columns": [
       {
@@ -134,13 +134,20 @@
             "name": "retry_jobs_cap"
           }
         }
+      },
+      {
+        "ordinal": 12,
+        "name": "pesign_followup!",
+        "type_info": "Bool",
+        "origin": "Expression"
       }
     ],
     "parameters": {
       "Left": [
         "Int8",
         "Text",
-        "Text"
+        "Text",
+        "Bool"
       ]
     },
     "nullable": [
@@ -155,8 +162,9 @@
       true,
       false,
       true,
-      true
+      true,
+      null
     ]
   },
-  "hash": "eeb936fbe4105c2e568409d36a2e26fbc8821b0e98eb927a302717c60cad1a5c"
+  "hash": "c519620011371e292bb148d4171cb61dc9100d5f928f913116454ee07bf41806"
 }

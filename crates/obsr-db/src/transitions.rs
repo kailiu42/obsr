@@ -244,7 +244,8 @@ mod tests {
                         ["dispatched", "signing"], ["finished", "cancelled"],
                         ["finished", "done"], ["finished", "failed"],
                         ["scheduled", "cancelled"], ["scheduled", "dispatched"],
-                        ["scheduled", "failed"], ["signing", "cancelled"], ["signing", "finished"]
+                        ["scheduled", "failed"], ["signing", "cancelled"], ["signing", "finished"],
+                        ["signing", "scheduled"]
                     ]
                 },
                 {

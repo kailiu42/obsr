@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT source_attempt FROM build_followups\n             WHERE job_id = $1 AND state = 'active' FOR UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "source_attempt",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "build_followups",
+            "name": "source_attempt"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "ed52d9fbf4d5dd09641b742d87d4075f77099ed3916ba22f26a2662e5dc124c8"
+}

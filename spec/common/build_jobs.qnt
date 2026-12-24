@@ -11,7 +11,7 @@ module build_jobs {
     ("dispatched", "finished"), ("dispatched", "cancelled"),
     ("building", "scheduled"), ("building", "signing"),
     ("building", "finished"), ("building", "cancelled"),
-    ("signing", "finished"), ("signing", "cancelled"),
+    ("signing", "finished"), ("signing", "cancelled"), ("signing", "scheduled"),
     ("finished", "done"), ("finished", "cancelled"), ("finished", "failed")
   )
 }
