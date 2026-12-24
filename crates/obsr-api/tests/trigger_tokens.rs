@@ -710,6 +710,7 @@ async fn package_scmsync_requires_an_exact_source_and_rechecks_the_package_owner
     )
     .await
     .assert_ok();
+    f.put_project(MAINTAINER).await;
 
     trigger_error(
         &token.signed(&f.router, SCM_TRIGGER, SIGNATURE, body).await,
@@ -774,6 +775,26 @@ async fn package_scmsync_requires_an_exact_source_and_rechecks_the_package_owner
             .expect("remove the project SCM registration")
     );
     tx.commit().await.expect("commit removal");
+
+    f.put_project("").await;
+    trigger_error(
+        &token.signed(&f.router, SCM_TRIGGER, SIGNATURE, body).await,
+        StatusCode::FORBIDDEN,
+        "permission_denied",
+    );
+    trigger_error(
+        &token.trigger(&f.router, exact_selector).await,
+        StatusCode::FORBIDDEN,
+        "permission_denied",
+    );
+    f.assert_unused(&token).await;
+    let rerun: bool = sqlx::query_scalar("SELECT rerun FROM scm_sources WHERE id = $1")
+        .bind(package_source)
+        .fetch_one(f.pool())
+        .await
+        .expect("read package follow-up state after permission revocation");
+    assert!(!rerun, "denied triggers must not queue a package rerun");
+    f.put_project(MAINTAINER).await;
 
     trigger_error(
         &token

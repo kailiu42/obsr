@@ -576,8 +576,13 @@ pub(crate) async fn write_package_scmsync(
     let mut tx = write_lock(state, project).await?;
     let actor = state.authz.subject_uncached(principal).await?;
     let scope = state.authz.package(&actor, project, package).await?;
-    let project_id = scope.project().id();
-    let mut spec = package_update_spec(state, &scope).await?;
+    let authorized = scm::authorize_package(&scope).map_err(package_meta_denial)?;
+    let target = authorized.target();
+    let project_id = target.project_id;
+    let mut spec = state
+        .sources
+        .package_meta(&target.project, &target.package)
+        .await?;
     let role = scm::project_role(&mut tx, project_id).await?;
     package_scmsync(&mut tx, project_id, role)
         .await?
@@ -753,24 +758,31 @@ async fn write_package_spec(
     } = edit;
     let mut tx = write_lock(state, project).await?;
     let actor = state.authz.subject_uncached(principal).await?;
-    let (mut previous, project_id) = match state.authz.package(&actor, project, package).await {
-        Ok(_) if precondition == Precondition::CreateOnly => return Err(package_exists()),
-        Ok(scope) => {
-            let previous = package_update_spec(state, &scope).await?;
-            if let Precondition::IfMatch(expected) = precondition {
-                check_match(expected, &render_package_meta(project, package, &previous)?)?;
+    let (mut previous, project_id, project_write) =
+        match state.authz.package(&actor, project, package).await {
+            Ok(_) if precondition == Precondition::CreateOnly => return Err(package_exists()),
+            Ok(scope) => {
+                let previous = package_update_spec(state, &scope).await?;
+                if let Precondition::IfMatch(expected) = precondition {
+                    check_match(expected, &render_package_meta(project, package, &previous)?)?;
+                }
+                (
+                    Some(previous),
+                    scope.project().id(),
+                    scope.project().modify(LockMode::Enforce),
+                )
             }
-            (Some(previous), scope.project().id())
-        }
-        Err(Denial::UnknownPackage { .. }) if !matches!(precondition, Precondition::IfMatch(_)) => {
-            let scope = state.authz.project(&actor, project).await?;
-            let authorized = scope.create_package(package).map_err(package_meta_denial)?;
-            let project_id = authorized.target().project_id;
-            scm::ensure_writable_in(&mut tx, project_id, None).await?;
-            (None, project_id)
-        }
-        Err(denial) => return Err(denial.into()),
-    };
+            Err(Denial::UnknownPackage { .. })
+                if !matches!(precondition, Precondition::IfMatch(_)) =>
+            {
+                let scope = state.authz.project(&actor, project).await?;
+                let authorized = scope.create_package(package).map_err(package_meta_denial)?;
+                let project_id = authorized.target().project_id;
+                scm::ensure_writable_in(&mut tx, project_id, None).await?;
+                (None, project_id, scope.modify(LockMode::Enforce))
+            }
+            Err(denial) => return Err(denial.into()),
+        };
     let role = scm::project_role(&mut tx, project_id).await?;
     if role == Some(YoctoRole::Layer)
         && (explicit_visibility
@@ -802,17 +814,24 @@ async fn write_package_spec(
     spec.scmsync = match scmsync {
         ScmsyncEdit::Preserve => previous_url,
         ScmsyncEdit::Replace(None) if previous_url.is_none() => None,
+        ScmsyncEdit::Replace(Some(raw))
+            if previous_url.as_ref().is_some_and(|stored| {
+                raw == stored.as_str()
+                    || ScmUrl::parse(raw).is_ok_and(|proposed| same_scm_address(stored, &proposed))
+            }) =>
+        {
+            previous_url
+        }
         ScmsyncEdit::Replace(url) => {
             let policy = package_scmsync(&mut tx, project_id, role).await?;
-            if url.is_some() {
-                policy.require_writable()?;
-            }
-            if matches!(policy, PackageScmsync::Writable) {
-                updated_scm_url(previous_url, url, role)?
-            } else {
+            if url.is_none() && !matches!(policy, PackageScmsync::Writable) {
                 // Existing packages may amend metadata without altering SCM
                 // registrations owned by the project.
                 previous_url
+            } else {
+                let _project = project_write.map_err(package_meta_denial)?;
+                policy.require_writable()?;
+                updated_scm_url(previous_url, url, role)?
             }
         }
     };

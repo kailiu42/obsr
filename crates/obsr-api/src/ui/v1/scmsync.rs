@@ -139,7 +139,7 @@ async fn status(
         (
             scope.project().id(),
             Some(scope.id()),
-            scope.modify(LockMode::Enforce).is_ok(),
+            policy::authorize_package(&scope).is_ok(),
         )
     } else {
         let scope = state.authz.project(&subject, project).await?;

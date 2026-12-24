@@ -9,9 +9,23 @@ use obsr_model::{
 };
 use sqlx::{PgConnection, PgTransaction};
 
-use crate::{app::AppState, auth::Principal, authz::LockMode, error::ApiError};
+use crate::{
+    app::AppState,
+    auth::Principal,
+    authz::{Authorized, Denial, LockMode, ModifyPackage, PackageScope},
+    error::ApiError,
+};
 
 use super::meta::{PackageScmsync, package_scmsync, write_lock};
+
+/// Changing or synchronizing a Git source requires authority over both scopes.
+pub(crate) fn authorize_package(
+    scope: &PackageScope<'_>,
+) -> Result<Authorized<ModifyPackage>, Denial> {
+    let authorized = scope.modify(LockMode::Enforce)?;
+    let _project = scope.project().modify(LockMode::Enforce)?;
+    Ok(authorized)
+}
 
 fn check_error(error: impl std::fmt::Display) -> SourceServiceError {
     tracing::error!(%error, "SCM source policy lookup failed");
@@ -151,7 +165,7 @@ async fn sync(
     let subject = state.authz.subject_uncached(actor).await?;
     let (project_id, package_id) = if let Some(package) = package {
         let scope = state.authz.package(&subject, project, package).await?;
-        let authorized = scope.modify(LockMode::Enforce)?;
+        let authorized = authorize_package(&scope)?;
         let target = authorized.target();
         (target.project_id, Some(target.id))
     } else {

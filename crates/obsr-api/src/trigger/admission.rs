@@ -27,7 +27,7 @@ use crate::{
     routes::build::rebuild_selection,
     source::{
         meta::write_lock,
-        scm::{ensure_writable_in, queue_sync},
+        scm::{self, ensure_writable_in, queue_sync},
         services, unsupported,
     },
     ui::events,
@@ -453,7 +453,11 @@ async fn admit(
                 .await
                 .map_err(project_denial)?;
             let (project_id, package_id) = if let Some(package) = package {
-                let authorized = authorize_package(tx, scope, package).await?;
+                let package = scope
+                    .package_in(tx, package)
+                    .await
+                    .map_err(admission_denial)?;
+                let authorized = scm::authorize_package(&package).map_err(admission_denial)?;
                 let target = authorized.target();
                 (target.project_id, Some(target.id))
             } else {
