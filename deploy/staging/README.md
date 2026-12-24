@@ -834,13 +834,72 @@ in dispatcher Service endpoints. If these permissions or connectivity
 are unavailable, leave pesign disabled and consult the namespace owner;
 do not broaden RBAC or bypass a failed probe.
 
-**Rollback:** Pause scheduling and reconcile the site overlay back to
-`pesign.allowedPackages: []` (and remove `externalTokenReview: true`).
-Apply an ordinary release with these disabled values and verify the
-dispatcher, repostore and signer have no pesign policy. Leave project
-keys, certificates, signing history and existing artifacts in place;
-revoking external TokenReview would also break other Staging services.
-Do not use clean or blindly roll back a database migration.
+**Rollback:**
+
+1. Keep the pesign allowlist and key unchanged. Stop automated rebuilds
+   and coordinate with other operators so no one re-enables or rebuilds
+   the target during rollback. With an authorized Staging `osc` profile,
+   edit only the Leap `kernel` package:
+
+   ```sh
+   osc -A https://obsr-stag.jcsmt.com meta pkg -e openSUSE:Leap:16.0 kernel
+   osc -A https://obsr-stag.jcsmt.com api '/build/openSUSE:Leap:16.0/_result?package=kernel'
+   ```
+
+   Save the original package `<build>` flags and replace them with
+   `<build><disable/></build>` for all repositories and architectures.
+   This is the cancellation path: the scheduler may cancel already
+   admitted attempts when it processes the flag. To let an existing
+   build publish instead, wait for it to finish while the allowlist is
+   still active, then disable the package. Confirm the scheduler reports
+   `disabled` on every Staging target that builds this package. A paused
+   deployment CronJob does not stop or drain build work.
+2. With the package still disabled, run the following read-only check
+   from the Staging Kubernetes context. Repeat until it succeeds and
+   returns **zero rows**. It checks all repositories and architectures
+   for the exact project/package, including the gap between first-round
+   signing and KVM dispatch and any signing task that has not settled.
+   If the command fails or work remains, keep the old policy; do not
+   delete or edit database rows to clear the check.
+
+   ```sh
+   kubectl -n obsr-staging exec -i obsr-postgresql-0 -- sh -c \
+     'PGPASSWORD="$(cat /run/secrets/obsr-database/password)" exec psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U obsr -d obsr' <<'SQL'
+   BEGIN READ ONLY;
+   WITH target_jobs AS (
+       SELECT j.id, r.name AS repository, j.arch, j.state
+       FROM build_jobs j
+       JOIN repositories r ON r.id = j.repository_id
+       JOIN projects p ON p.id = r.project_id
+       WHERE p.name = 'openSUSE:Leap:16.0' AND p.deleted_at IS NULL
+         AND j.package_name = 'kernel'
+   )
+   SELECT id AS job_id, repository, arch, 'build' AS work, state
+   FROM target_jobs WHERE state NOT IN ('done', 'cancelled', 'failed')
+   UNION ALL
+   SELECT j.id, j.repository, j.arch, 'follow-up', f.state
+   FROM target_jobs j JOIN build_followups f ON f.job_id = j.id
+   WHERE f.state = 'active'
+   UNION ALL
+   SELECT j.id, j.repository, j.arch, 'signing', s.state
+   FROM target_jobs j JOIN sign_tasks s ON s.job_id = j.id
+   WHERE s.state IN ('pending', 'running')
+   ORDER BY job_id, work;
+   COMMIT;
+   SQL
+   ```
+
+3. Only after that check, persist `pesign.allowedPackages: []` in the
+   site overlay and run the ordinary release. Wait for
+   `deployment/obsr-dispatcher`, `statefulset/obsr-repostore-main` and
+   `deployment/obsr-signer` to roll out. Inspect the mounted configs'
+   ConfigMaps (`obsr-dispatcher-config`, `obsr-repostore-main-config`,
+   `obsr-signer-config`): none should contain a pesign policy, and the
+   signer should no longer have a `pesign_service_account`. Leave the
+   package disabled until the operator deliberately restores its
+   original build flags. Preserve keys, certificates, signing history,
+   existing artifacts and external TokenReview grants. Do not run clean
+   or roll back the database migration.
 
 ### Coordinate deployments
 
