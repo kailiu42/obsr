@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT login FROM users\n            WHERE suspended_at IS NULL\n              AND starts_with(lower(login COLLATE \"C\"), lower($1::text COLLATE \"C\"))\n            ORDER BY lower(login COLLATE \"C\"), login COLLATE \"C\"\n            LIMIT $2\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "login",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "users",
+            "name": "login"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "94f595904a586fcf754b37c8caf80b6723b0defa3f331091ca47ee67da922c22"
+}

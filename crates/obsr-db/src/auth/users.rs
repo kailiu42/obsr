@@ -3,6 +3,7 @@
 use std::fmt;
 use std::future::Future;
 
+use futures_util::TryStreamExt as _;
 use obsr_model::types::{GlobalRole, Login, NameError};
 use sqlx::{PgConnection, PgTransaction};
 use time::OffsetDateTime;
@@ -243,6 +244,45 @@ pub trait UserRepository {
 /// Stateless PostgreSQL implementation of [`UserRepository`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PgUsers;
+
+impl PgUsers {
+    /// Finds active user logins by literal, ASCII case-insensitive prefix.
+    ///
+    /// Preserves spelling and sorts by ASCII-folded login, then original login.
+    /// Returns no results for a blank prefix, a NUL, or a limit outside `1..=20`.
+    /// Otherwise the prefix is used as provided.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if PostgreSQL fails or a matching stored login is invalid.
+    pub async fn search_logins(
+        &self,
+        conn: &mut PgConnection,
+        prefix: &str,
+        limit: u8,
+    ) -> Result<Vec<Login>, UserError> {
+        if !super::valid_candidate_search(prefix, limit) {
+            return Ok(Vec::new());
+        }
+
+        sqlx::query_scalar!(
+            r#"
+            SELECT login FROM users
+            WHERE suspended_at IS NULL
+              AND starts_with(lower(login COLLATE "C"), lower($1::text COLLATE "C"))
+            ORDER BY lower(login COLLATE "C"), login COLLATE "C"
+            LIMIT $2
+            "#,
+            prefix,
+            i64::from(limit),
+        )
+        .fetch(conn)
+        .map_err(UserError::from)
+        .and_then(|login| async move { Login::try_from(login).map_err(UserError::from) })
+        .try_collect()
+        .await
+    }
+}
 
 impl UserRepository for PgUsers {
     async fn login_upsert(
