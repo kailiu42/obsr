@@ -1,0 +1,9 @@
+<!-- Adding BuildRequires keeps the kernel in VMinstall but makes it a metadata input. -->
+<buildinfo project="home:alice:compat-native-kvm" repository="standard" package="vm-also-tracked">
+  <arch>x86_64</arch>
+  <bdep name="compat-filesystem" preinstall="1" runscripts="1" notmeta="1" version="1" release="1" arch="noarch" hdrmd5="8a5ae04416e29428b25366bfacc5434d" project="home:alice:compat-base" repository="standard"/>
+  <bdep name="kernel-obs-build" vminstall="1" version="6.12.1" release="2.1" arch="x86_64" hdrmd5="1234567890abcdef1234567890abcdef" project="home:alice:compat-base" repository="standard"/>
+  <bdep name="compat-devel" version="1" release="1" arch="noarch" hdrmd5="410029656186b88e8e0f67f6d2d2f6c3" project="home:alice:compat-base" repository="standard"/>
+  <path project="home:alice:compat-native-kvm" repository="standard"/>
+  <path project="home:alice:compat-base" repository="standard"/>
+</buildinfo>

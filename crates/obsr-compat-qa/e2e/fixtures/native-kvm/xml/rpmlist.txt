@@ -1,0 +1,8 @@
+compat-filesystem /jobs/0/.pkgs/compat-filesystem-1-1.noarch.rpm
+kernel-obs-build /jobs/0/.pkgs/kernel-obs-build-6.12.1-2.1.x86_64.rpm
+compat-devel /jobs/0/.pkgs/compat-devel-1-1.noarch.rpm
+preinstall: compat-filesystem
+vminstall: kernel-obs-build
+runscripts: compat-filesystem
+noinstall:
+installonly:

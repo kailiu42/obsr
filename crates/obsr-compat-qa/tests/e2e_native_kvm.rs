@@ -1,0 +1,421 @@
+//! Check the public native KVM dependency contract without a worker or a VM.
+
+use std::borrow::Cow;
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, ensure};
+use roxmltree::{Document, Node};
+
+#[path = "native_kvm/evidence.rs"]
+mod evidence;
+
+const KERNEL: &str = "kernel-obs-build";
+const INSTALL_ONLY: &str = "install-only-buildinfo.xml";
+const TRACKED: &str = "tracked-buildinfo.xml";
+const MISSING: &str = "missing-buildinfo.xml";
+const MISSING_RESULT: &str = "missing-result.xml";
+const MISSING_HISTORY: &str = "missing-history.xml";
+
+macro_rules! fixture {
+    ($name:literal) => {
+        include_str!(concat!("../e2e/fixtures/native-kvm/xml/", $name))
+    };
+}
+
+macro_rules! p1_buildinfo {
+    ($name:literal) => {
+        include_str!(concat!("../recordings/upstream/p1/buildinfo/", $name))
+    };
+}
+
+#[test]
+fn public_xml_matches_pinned_p1_buildinfo() -> Result<()> {
+    let expected = Dependency {
+        origin: ("home:alice:compat-base", "standard"),
+        epoch: None,
+        version: "1",
+        release: "1",
+        arch: "noarch",
+    };
+    for (file, xml) in [
+        (
+            "resolved GET",
+            p1_buildinfo!("004-resolved-buildinfo.body.xml"),
+        ),
+        (
+            "submitted POST",
+            p1_buildinfo!("005-submitted-buildinfo.body.xml"),
+        ),
+    ] {
+        let document = Document::parse(xml).with_context(|| format!("P1 {file}"))?;
+        let vm = resolved_vm_dep(document.root_element(), "compat-libc", "x86_64", true)
+            .with_context(|| format!("P1 {file}"))?;
+        assert_eq!(vm, expected, "P1 {file}: VMinstall dependency identity");
+    }
+
+    let document = Document::parse(p1_buildinfo!("006-unresolvable-buildinfo.body.xml"))?;
+    missing_dep(document.root_element(), "compat-absent", "x86_64").context("P1 unresolved GET")
+}
+
+#[test]
+fn native_kvm_public_xml() -> Result<()> {
+    check_kernel_xml(
+        "x86_64",
+        Some(("home:alice:compat-base", "standard")),
+        |file| {
+            let xml = match file {
+                INSTALL_ONLY => fixture!("install-only-buildinfo.xml"),
+                TRACKED => fixture!("tracked-buildinfo.xml"),
+                MISSING => fixture!("missing-buildinfo.xml"),
+                MISSING_RESULT => fixture!("missing-result.xml"),
+                MISSING_HISTORY => fixture!("missing-history.xml"),
+                _ => anyhow::bail!("unknown native KVM XML fixture {file}"),
+            };
+            Ok(Cow::Borrowed(xml))
+        },
+    )
+}
+
+#[test]
+#[ignore = "requires public XML captures from an authorized native KVM pool"]
+fn live_buildinfo() -> Result<()> {
+    let dir = env::var_os("OBSR_QA_KVM_XML_DIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .context("set OBSR_QA_KVM_XML_DIR to the directory of live public XML captures")?;
+    let arch = env::var("OBSR_QA_KVM_ARCH").context("set OBSR_QA_KVM_ARCH to x86_64 or aarch64")?;
+    ensure!(
+        matches!(arch.as_str(), "x86_64" | "aarch64"),
+        "OBSR_QA_KVM_ARCH must be x86_64 or aarch64, got {arch:?}"
+    );
+    let origin = match env::var("OBSR_QA_KVM_ORIGIN") {
+        Ok(origin) => Some(origin),
+        Err(env::VarError::NotPresent) => None,
+        Err(error) => return Err(error).context("read OBSR_QA_KVM_ORIGIN"),
+    };
+    let origin = origin
+        .as_deref()
+        .map(|value| {
+            value
+                .split_once('/')
+                .filter(|(project, repo)| {
+                    !project.trim().is_empty() && !repo.trim().is_empty() && !repo.contains('/')
+                })
+                .context("OBSR_QA_KVM_ORIGIN must be project/repository")
+        })
+        .transpose()?;
+
+    check_kernel_xml(&arch, origin, |file| {
+        let path = dir.join(file);
+        fs::read_to_string(&path)
+            .map(Cow::Owned)
+            .with_context(|| format!("read required live XML capture {}", path.display()))
+    })
+}
+
+fn check_kernel_xml(
+    arch: &str,
+    origin: Option<(&str, &str)>,
+    read: impl Fn(&str) -> Result<Cow<'static, str>>,
+) -> Result<()> {
+    let install_only_xml = read(INSTALL_ONLY)?;
+    let install_only_doc =
+        Document::parse(&install_only_xml).with_context(|| format!("parse {INSTALL_ONLY}"))?;
+    let install_only = resolved_vm_dep(install_only_doc.root_element(), KERNEL, arch, true)
+        .context(INSTALL_ONLY)?;
+    let tracked_xml = read(TRACKED)?;
+    let tracked_doc = Document::parse(&tracked_xml).with_context(|| format!("parse {TRACKED}"))?;
+    let tracked =
+        resolved_vm_dep(tracked_doc.root_element(), KERNEL, arch, false).context(TRACKED)?;
+    ensure!(
+        install_only == tracked,
+        "{KERNEL} must resolve to the same package in {INSTALL_ONLY} and {TRACKED}: \
+         {install_only:?} != {tracked:?}"
+    );
+    ensure!(
+        install_only.arch == arch,
+        "{KERNEL} binary must target {arch}, got {}",
+        install_only.arch
+    );
+    if let Some(origin) = origin {
+        ensure!(
+            install_only.origin == origin,
+            "{KERNEL} must resolve from {origin:?}, got {:?}",
+            install_only.origin
+        );
+    }
+
+    let missing_xml = read(MISSING)?;
+    let missing_doc = Document::parse(&missing_xml).with_context(|| format!("parse {MISSING}"))?;
+    let missing_root = missing_doc.root_element();
+    missing_dep(missing_root, KERNEL, arch).context(MISSING)?;
+    let result_xml = read(MISSING_RESULT)?;
+    let result_doc =
+        Document::parse(&result_xml).with_context(|| format!("parse {MISSING_RESULT}"))?;
+    missing_result(missing_root, result_doc.root_element(), arch).context(MISSING_RESULT)?;
+    let history_xml = read(MISSING_HISTORY)?;
+    let history_doc =
+        Document::parse(&history_xml).with_context(|| format!("parse {MISSING_HISTORY}"))?;
+    let history = history_doc.root_element();
+    ensure!(
+        history.has_tag_name("buildhistory"),
+        "{MISSING_HISTORY}: expected a public <buildhistory> response"
+    );
+    ensure!(
+        !history.children().any(|node| node.is_element()),
+        "{MISSING_HISTORY}: the unresolved package must have an empty build history"
+    );
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Dependency<'a> {
+    origin: (&'a str, &'a str),
+    epoch: Option<&'a str>,
+    version: &'a str,
+    release: &'a str,
+    arch: &'a str,
+}
+
+fn resolved_vm_dep<'a>(
+    root: Node<'a, '_>,
+    name: &str,
+    target_arch: &str,
+    notmeta: bool,
+) -> Result<Dependency<'a>> {
+    public_buildinfo(root, target_arch)?;
+    ensure!(
+        !root.children().any(|node| node.has_tag_name("error")),
+        "{name} must resolve without a buildinfo error"
+    );
+    let dep = exactly_one(named_deps(root, name), &format!("bdep for {name}"))?;
+    ensure!(
+        dep.attribute("vminstall") == Some("1"),
+        "{name} must be marked vminstall=\"1\""
+    );
+    for flag in ["installonly", "noinstall"] {
+        ensure!(
+            dep.attribute(flag).is_none(),
+            "{name}: VMinstall must not set the {flag} directive"
+        );
+    }
+    ensure!(
+        dep.attribute("notmeta") == notmeta.then_some("1"),
+        "{name} must have notmeta={:?}, got {:?}",
+        notmeta.then_some("1"),
+        dep.attribute("notmeta")
+    );
+    let origin = (
+        required_attr(dep, "project")?,
+        required_attr(dep, "repository")?,
+    );
+    ensure!(
+        root.children().any(|node| {
+            node.has_tag_name("path")
+                && node.attribute("project") == Some(origin.0)
+                && node.attribute("repository") == Some(origin.1)
+        }),
+        "{name} origin {origin:?} is not on the public buildinfo search path"
+    );
+    Ok(Dependency {
+        origin,
+        epoch: dep.attribute("epoch"),
+        version: required_attr(dep, "version")?,
+        release: required_attr(dep, "release")?,
+        arch: required_attr(dep, "arch")?,
+    })
+}
+
+fn public_buildinfo(root: Node<'_, '_>, arch: &str) -> Result<()> {
+    ensure!(root.has_tag_name("buildinfo"), "expected <buildinfo>");
+    let target_arch = exactly_one(
+        root.children().filter(|node| node.has_tag_name("arch")),
+        "buildinfo arch",
+    )?;
+    ensure!(
+        target_arch.text() == Some(arch),
+        "expected buildinfo target arch {arch}, got {:?}",
+        target_arch.text()
+    );
+
+    for node in root.descendants().filter(Node::is_element) {
+        for field in [
+            "srcserver",
+            "reposerver",
+            "job",
+            "masterdispatched",
+            "object_id",
+            "repository_arch",
+            "local_path",
+        ] {
+            ensure!(
+                !node.has_tag_name(field) && node.attribute(field).is_none(),
+                "public buildinfo leaked private field {field}"
+            );
+        }
+        if node.has_tag_name("bdep") {
+            for field in ["binary", "package", "repoarch"] {
+                ensure!(
+                    node.attribute(field).is_none()
+                        && !node.children().any(|child| child.has_tag_name(field)),
+                    "public bdep {:?} leaked private field {field}",
+                    node.attribute("name")
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn missing_dep(root: Node<'_, '_>, name: &str, arch: &str) -> Result<()> {
+    public_buildinfo(root, arch)?;
+    let error = exactly_one(
+        root.children().filter(|node| node.has_tag_name("error")),
+        "buildinfo error",
+    )?;
+    let error = error.text().unwrap_or_default();
+    ensure!(
+        error.starts_with("unresolvable:") && mentions_dep(error, name),
+        "expected an unresolvable error naming {name}, got {error:?}"
+    );
+    ensure!(
+        named_deps(root, name).next().is_none(),
+        "missing {name} must not be emitted as a resolved bdep"
+    );
+    Ok(())
+}
+
+fn missing_result(missing: Node<'_, '_>, root: Node<'_, '_>, arch: &str) -> Result<()> {
+    ensure!(root.has_tag_name("resultlist"), "expected <resultlist>");
+    let project = required_attr(missing, "project")?;
+    let repo = required_attr(missing, "repository")?;
+    let package = required_attr(missing, "package")?;
+    let result = exactly_one(
+        root.children().filter(|node| {
+            node.has_tag_name("result")
+                && node.attribute("project") == Some(project)
+                && node.attribute("repository") == Some(repo)
+                && node.attribute("arch") == Some(arch)
+        }),
+        &format!("result for {project}/{repo}/{arch}"),
+    )?;
+    let status = exactly_one(
+        result.children().filter(|node| {
+            node.has_tag_name("status") && node.attribute("package") == Some(package)
+        }),
+        &format!("status for {package}"),
+    )?;
+    ensure!(
+        status.attribute("code") == Some("unresolvable"),
+        "{package} must remain unresolvable, got {:?}",
+        status.attribute("code")
+    );
+    let details = exactly_one(
+        status
+            .children()
+            .filter(|node| node.has_tag_name("details")),
+        "unresolvable status details",
+    )?;
+    let details = details.text().unwrap_or_default();
+    ensure!(
+        mentions_dep(details, KERNEL),
+        "unresolvable details must identify {KERNEL}, got {details:?}"
+    );
+    Ok(())
+}
+
+fn mentions_dep(text: &str, name: &str) -> bool {
+    text.split(|ch: char| !ch.is_ascii_alphanumeric() && !matches!(ch, '-' | '_' | '.'))
+        .any(|word| word == name)
+}
+
+fn named_deps<'a, 'input>(
+    root: Node<'a, 'input>,
+    name: &str,
+) -> impl Iterator<Item = Node<'a, 'input>> {
+    root.children()
+        .filter(move |node| node.has_tag_name("bdep") && node.attribute("name") == Some(name))
+}
+
+fn required_attr<'a>(node: Node<'a, '_>, name: &str) -> Result<&'a str> {
+    node.attribute(name)
+        .filter(|value| !value.trim().is_empty())
+        .with_context(|| format!("<{}> needs a nonempty {name}", node.tag_name().name()))
+}
+
+fn exactly_one<T>(mut nodes: impl Iterator<Item = T>, label: &str) -> Result<T> {
+    let node = nodes.next().with_context(|| format!("missing {label}"))?;
+    ensure!(nodes.next().is_none(), "duplicate {label}");
+    Ok(node)
+}
+
+#[test]
+fn native_kvm_rpmlist_keeps_vm_install_separate_from_metadata_tracking() -> Result<()> {
+    for (file, xml) in [
+        (INSTALL_ONLY, fixture!("install-only-buildinfo.xml")),
+        (TRACKED, fixture!("tracked-buildinfo.xml")),
+    ] {
+        let document = Document::parse(xml).context(file)?;
+        check_rpmlist(document.root_element(), fixture!("rpmlist.txt")).context(file)?;
+    }
+    Ok(())
+}
+
+fn check_rpmlist(root: Node<'_, '_>, rpmlist: &str) -> Result<()> {
+    let deps = || root.children().filter(|node| node.has_tag_name("bdep"));
+    let mut lines = rpmlist.lines();
+    for dep in deps() {
+        let name = required_attr(dep, "name")?;
+        let line = lines
+            .next()
+            .with_context(|| format!("missing rpmlist row for {name}"))?;
+        let (listed_name, path) = line
+            .split_once(' ')
+            .with_context(|| format!("expected rpmlist name and path, got {line:?}"))?;
+        ensure!(
+            listed_name == name,
+            "expected rpmlist row for {name}, got {line:?}"
+        );
+        let path = Path::new(path);
+        let file = format!(
+            "{name}-{}-{}.{}.rpm",
+            required_attr(dep, "version")?,
+            required_attr(dep, "release")?,
+            required_attr(dep, "arch")?
+        );
+        ensure!(
+            path.is_absolute()
+                && path.file_name().and_then(|name| name.to_str()) == Some(file.as_str()),
+            "expected an absolute path to {file}, got {}",
+            path.display()
+        );
+    }
+    for flag in [
+        "preinstall",
+        "vminstall",
+        "runscripts",
+        "noinstall",
+        "installonly",
+    ] {
+        let line = lines
+            .next()
+            .with_context(|| format!("missing rpmlist directive {flag}"))?;
+        let (listed_flag, names) = line
+            .split_once(':')
+            .with_context(|| format!("expected rpmlist directive, got {line:?}"))?;
+        let expected = deps()
+            .filter(|dep| dep.attribute(flag) == Some("1"))
+            .filter_map(|dep| dep.attribute("name"));
+        ensure!(
+            listed_flag == flag && names.split_ascii_whitespace().eq(expected),
+            "rpmlist directive differs from buildinfo: expected {flag}, got {line:?}"
+        );
+    }
+    ensure!(
+        lines.next().is_none(),
+        "unexpected extra rpmlist row or directive"
+    );
+    Ok(())
+}

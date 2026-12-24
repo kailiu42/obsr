@@ -1,0 +1,4 @@
+<buildinfo project="home:alice:compat-native-kvm-missing" repository="standard" package="vm-required-missing">
+  <arch>x86_64</arch>
+  <error>unresolvable: missing pre/vminstalls: kernel-obs-build</error>
+</buildinfo>
