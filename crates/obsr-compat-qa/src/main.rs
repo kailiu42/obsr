@@ -1,5 +1,6 @@
 //! Command-line interface for black-box compatibility checks.
 
+mod builder;
 mod checksum;
 mod compare;
 mod cpio;
@@ -37,6 +38,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Capture and compare independent build execution evidence.
+    #[command(subcommand)]
+    Builder(builder::Command),
     /// Exercise package lifecycles on a disposable kind cluster.
     #[command(subcommand)]
     E2e(e2e::Command),
@@ -89,6 +93,7 @@ enum Action {
 
 async fn run(cli: Cli) -> Result<ExitCode> {
     let command = match cli.command {
+        Action::Builder(command) => return builder::execute(command, &cli.report_dir),
         Action::E2e(command) => {
             return e2e::execute(command, cli.root, cli.report_dir).await;
         }
@@ -148,7 +153,10 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             let recordings = recordings.unwrap_or_else(|| cli.root.join("recordings/upstream"));
             harness.check_recordings(&suite, &recordings, explicit)?
         }
-        Action::E2e(_) | Action::Validate { .. } | Action::Normalize { .. } => {
+        Action::Builder(_)
+        | Action::E2e(_)
+        | Action::Validate { .. }
+        | Action::Normalize { .. } => {
             unreachable!("handled above")
         }
     };

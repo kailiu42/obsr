@@ -427,3 +427,47 @@ still available on the CDN. Only if it has been removed there, run
 resulting package and checksum changes before committing. Use
 `cargo test --locked -p obsr-compat-qa --test e2e_mock` for the offline CLI
 scenarios; they do not start kind or install packages.
+
+## Offline builder evidence
+
+Builder evidence is independent of the HTTP harness and cannot grant promotion
+by itself. Run `builder-replay.sh` only inside an approved disposable worker
+sandbox, using a pinned worker image and a verified snapshot. The script
+checks that the exact inventory matches the SHA-256 receipt and records raw
+build output and tool versions. `builder-install.sh` tests the baseline binary
+in a separate, offline distro image addressed by its local image ID. Neither
+script provisions or certifies the build sandbox.
+
+Export one completed run each under `rpm/`, `deb/`, `arch/`, and `apk/`. Keep
+the exact snapshots under each run's `inputs/` and preserve `input.sha256`,
+`worker-toolchain.txt`, and `worker-tools.sha256`. The controller's
+`worker-image.json` records `digest`, `arch`, `build`, `build_mkbaselibs` and
+`patch_sha256`. Apart from that receipt, preserve the original package files,
+`buildenv.xml`, raw statistics, installation and controller evidence. Do not
+replace missing measurements with zero.
+
+Each export has `provenance.json` (schema version, engine and version,
+baseline, pool, format, arch, profile, configuration, machine, cache,
+scenario, independent run and root IDs, and input identifiers) and
+`observation.json` (packages keyed by artifact path, install/security/
+submission outcomes, result, log stages, buildenv, statistics, and resources).
+`input.receipt` names `input.sha256`; `input.receipt_sha256` is its digest,
+and `input.worker_image` is the observed digest for that architecture. The
+inspector records metadata and content observations using native distro
+tools inside isolation, not by installing packages on the inspector's host.
+
+```sh
+cargo run --locked -p obsr-compat-qa -- builder capture \
+  --runs target/compat/legacy-exports --out target/compat/legacy
+cargo run --locked -p obsr-compat-qa -- builder compare \
+  --bundle target/compat/legacy --report-dir target/compat/legacy-report
+```
+
+`capture` only publishes the bundle after all four exports validate.
+`compare` reads `bundle.json` v1 with explicit `legacy` and `candidate` paths
+to hashed run manifests. It writes `builder-report.json` v1, separating
+semantic success from promotion eligibility. Comparing a legacy bundle to
+itself can establish offline consistency, not native compatibility. An
+exception must name an exact permitted metadata field and the old and new
+values, with a reason and expiry date in UTC. Missing, altered, or repeated
+evidence is not another valid sample.
