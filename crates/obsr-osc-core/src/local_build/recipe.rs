@@ -575,6 +575,12 @@ impl Recipes {
         self.0.is_empty()
     }
 
+    /// Whether discovery found a recipe for the given package format.
+    #[must_use]
+    pub fn supports(&self, kind: Kind) -> bool {
+        self.0.iter().any(|recipe| recipe.kind == kind)
+    }
+
     /// Whether choosing a recipe requires knowing the target's format.
     #[must_use]
     pub fn is_mixed(&self) -> bool {

@@ -243,7 +243,7 @@ allowed-dependencies = ["obsr-model"]
 
 [crates.obsr-osc]
 domain = "obsr-osc"
-allowed-dependencies = ["obsr-osc-core", "obsr-model"]
+allowed-dependencies = ["obsr-osc-core", "obsr-model", "obsr-builder"]
 
 [crates.obsr-compat-qa]
 domain = "obsr-compat-qa"

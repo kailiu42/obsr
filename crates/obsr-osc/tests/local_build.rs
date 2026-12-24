@@ -102,6 +102,36 @@ fn assert_exit(output: &Output, code: i32) {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn explicit_native_backend_never_starts_legacy_without_replay_evidence() -> Result<()> {
+    let api = ScriptedServer::start([]).await;
+    let dir = setup(&api)?;
+    for backend in ["podman", "kvm"] {
+        let output = command(
+            &dir,
+            &[
+                "build",
+                "--offline",
+                "--backend",
+                backend,
+                "standard",
+                "x86_64",
+            ],
+        )
+        .output()
+        .await?;
+        assert!(!output.status.success());
+        let error = String::from_utf8(output.stderr)?;
+        assert!(
+            error.contains("no current qualifying replay evidence"),
+            "{error}"
+        );
+        assert!(!dir.path().join("argv").exists());
+    }
+    Ok(())
+}
+
 // A minimal native Debian binary with an all-architecture control file,
 // repacked from the existing widget fixture with its original data member.
 fn deb_all() -> Vec<u8> {

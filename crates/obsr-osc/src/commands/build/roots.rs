@@ -1,0 +1,594 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context as _, Result, ensure};
+use obsr_builder::local::{
+    self, FreshRoot, LocalCancellation, LocalEvent, LocalRun, PtyIo, ReapError, RootIdentity,
+    ShellExit, WorkRoot,
+};
+use rustix::fs::{CWD, Mode, OFlags, RenameFlags, open, renameat_with};
+use tempfile::{Builder, TempDir};
+
+use super::session::Runtime;
+
+const REGISTRY: &str = ".obsr-local-v1";
+const FORMAT: &[u8; 8] = b"OSCRG\0\x01\n";
+const ID_LEN: usize = 108;
+const ROOT_NAME: &str = "root";
+
+/// Identify a native registry without opting an existing legacy root into it.
+pub(super) fn registered(root: &Path) -> Result<bool> {
+    let registry = root.join(REGISTRY);
+    if !exists(&registry)? {
+        return Ok(false);
+    }
+    check_outer(root)?;
+    check_private_dir(&registry)?;
+    ensure!(
+        &read_record::<8>(&registry.join("format"))? == FORMAT,
+        "unsupported native build root registry: {}",
+        registry.display()
+    );
+    Ok(true)
+}
+
+/// Install or reuse a clean baseline and build in a new writable copy.
+pub(super) fn build(
+    root: &Path,
+    runtime: &mut Runtime,
+    run: LocalRun,
+    key: &str,
+    clean: bool,
+    cancel: &LocalCancellation,
+) -> Result<()> {
+    let store = Store::open(root, key, true)?;
+    let kvm = runtime.is_kvm();
+    let baseline = store.baseline(run.install_key());
+    let working = store.working();
+    let old_work = read_entry(&working, kvm)?;
+    let old_install = read_entry(&baseline, kvm)?;
+    if clean {
+        if old_work.is_some() {
+            store.retire(&working, runtime)?;
+        }
+        if old_install.is_some() {
+            store.retire(&baseline, runtime)?;
+        }
+    }
+
+    let staging = private_temp(".stage-", &store.path)?;
+    let identity = match old_install.filter(|_| !clean) {
+        Some(identity) => identity,
+        None => install(&store, &baseline, runtime, &run, cancel, &staging)?,
+    };
+    let pending = store.pending()?;
+    let entry = pending.entry();
+    private_dir(&entry)?;
+    let target = entry.join(ROOT_NAME);
+    if let Err(error) = runtime.copy_root(&baseline.join(ROOT_NAME), &target) {
+        return pending.discard_after(runtime, error);
+    }
+    write_entry(&entry, identity, kvm)?;
+    sync_dir(&pending.path)?;
+    let result = {
+        let target = Target::open(&target, kvm)?;
+        let mut events = print_event;
+        run.build(
+            target.work(identity),
+            local::Session {
+                backend: runtime.backend(),
+                cancellation: cancel,
+                events: &mut events,
+                staging: staging.path(),
+            },
+        )
+    };
+    let result = pending.check_reaped(result)?;
+    // A definitive failure is still useful for inspecting the failed build.
+    if !clean && old_work.is_some() {
+        store.retire(&working, runtime)?;
+    }
+    pending.publish(&working)?;
+    let outputs = result?;
+    let published = store.publish_outputs(&staging, outputs.path())?;
+    writeln!(
+        io::stdout().lock(),
+        "RPM artifacts: {}",
+        published.display()
+    )?;
+    Ok(())
+}
+
+/// Enter the last registered working copy without opening a clean baseline.
+pub(super) fn enter(
+    root: &Path,
+    runtime: &mut Runtime,
+    key: &str,
+    cancel: &LocalCancellation,
+    tty: &mut dyn PtyIo,
+) -> Result<ShellExit> {
+    let store = Store::open(root, key, false)?;
+    let kvm = runtime.is_kvm();
+    let working = store.working();
+    let identity =
+        read_entry(&working, kvm)?.context("no registered working root; run osc build first")?;
+    let staging = private_temp(".stage-", &store.path)?;
+    let profile = runtime.profile();
+    let budget = runtime.budget();
+    let pending = store.detach(&working)?;
+    let path = pending.entry().join(ROOT_NAME);
+    let result = (|| {
+        let target = Target::open(&path, kvm)?;
+        let mut events = print_event;
+        local::enter(
+            target.work(identity),
+            profile,
+            budget,
+            local::Session {
+                backend: runtime.backend(),
+                cancellation: cancel,
+                events: &mut events,
+                staging: staging.path(),
+            },
+            tty,
+        )
+    })();
+    let result = pending.check_reaped(result)?;
+    pending.publish(&working)?;
+    result
+}
+
+fn install(
+    store: &Store,
+    baseline: &Path,
+    runtime: &mut Runtime,
+    run: &LocalRun,
+    cancel: &LocalCancellation,
+    staging: &TempDir,
+) -> Result<RootIdentity> {
+    let pending = store.pending()?;
+    let entry = pending.entry();
+    private_dir(&entry)?;
+    let path = entry.join(ROOT_NAME);
+    let kvm = runtime.is_kvm();
+    let result = (|| {
+        let target = Target::create(&path, kvm)?;
+        sync_dir(&entry)?;
+        sync_dir(&pending.path)?;
+        let mut events = print_event;
+        let clean = run.install(
+            target.fresh(),
+            local::Session {
+                backend: runtime.backend(),
+                cancellation: cancel,
+                events: &mut events,
+                staging: staging.path(),
+            },
+        )?;
+        if let Target::Raw(file) = target {
+            file.sync_all()?;
+        }
+        Ok(clean.identity())
+    })();
+    let identity = match pending.check_reaped(result)? {
+        Ok(identity) => identity,
+        Err(error) => return pending.discard_after(runtime, error),
+    };
+    write_entry(&entry, identity, kvm)?;
+    pending.publish(baseline)?;
+    Ok(identity)
+}
+
+struct Store {
+    path: PathBuf,
+}
+
+impl Store {
+    fn open(root: &Path, key: &str, create: bool) -> Result<Self> {
+        ensure!(
+            !key.is_empty()
+                && key
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')),
+            "invalid native build context key"
+        );
+        if create && !exists(root)? {
+            private_dir(root)?;
+        }
+        let registry = root.join(REGISTRY);
+        if !registered(root)? {
+            ensure!(
+                create,
+                "no native build root registry at {}",
+                root.display()
+            );
+            check_outer(root)?;
+            ensure!(
+                fs::read_dir(root)?.next().transpose()?.is_none(),
+                "refusing nonempty unregistered build root {}; choose a new build root",
+                root.display()
+            );
+            let staged = private_temp(".registry-", root)?;
+            write_record(&staged.path().join("format"), FORMAT)?;
+            move_entry(staged.path(), &registry)?;
+        }
+        let path = registry.join(key);
+        if !exists(&path)? {
+            ensure!(create, "no registered working root; run osc build first");
+            let staged = private_temp(".context-", &registry)?;
+            private_dir(&staged.path().join("baselines"))?;
+            private_dir(&staged.path().join("artifacts"))?;
+            move_entry(staged.path(), &path)?;
+        }
+        check_private_dir(&path)?;
+        check_private_dir(&path.join("baselines"))?;
+        check_private_dir(&path.join("artifacts"))?;
+        Ok(Self { path })
+    }
+
+    fn baseline(&self, key: [u8; 32]) -> PathBuf {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut name = String::with_capacity(64);
+        for byte in key {
+            name.push(char::from(HEX[usize::from(byte >> 4)]));
+            name.push(char::from(HEX[usize::from(byte & 15)]));
+        }
+        self.path.join("baselines").join(name)
+    }
+
+    fn working(&self) -> PathBuf {
+        self.path.join("working")
+    }
+
+    fn pending(&self) -> Result<Pending> {
+        // Do not give TempDir ownership of a root that could outlive this process.
+        let path = private_temp(".pending-", &self.path)?.keep();
+        sync_dir(&self.path)?;
+        Ok(Pending { path })
+    }
+
+    fn detach(&self, source: &Path) -> Result<Pending> {
+        let pending = self.pending()?;
+        move_entry(source, &pending.entry())?;
+        Ok(pending)
+    }
+
+    fn retire(&self, source: &Path, runtime: &Runtime) -> Result<()> {
+        self.detach(source)?.discard(runtime)
+    }
+
+    fn publish_outputs(&self, staging: &TempDir, verified: &Path) -> Result<PathBuf> {
+        let name = staging
+            .path()
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix(".stage-"))
+            .context("invalid output run name")?;
+        let path = self.path.join("artifacts").join(format!("run-{name}"));
+        for product in fs::read_dir(verified)? {
+            File::open(product?.path())?.sync_all()?;
+        }
+        move_entry(verified, &path)?;
+        Ok(path)
+    }
+}
+
+struct Pending {
+    path: PathBuf,
+}
+
+impl Pending {
+    fn entry(&self) -> PathBuf {
+        self.path.join("entry")
+    }
+
+    fn check_reaped<T>(&self, result: Result<T>) -> Result<Result<T>> {
+        // Check before publishing or deleting anything the backend might still own.
+        match result {
+            Err(error) if error.downcast_ref::<ReapError>().is_some() => {
+                Err(error).with_context(|| format!("root quarantined at {}", self.path.display()))
+            }
+            result => Ok(result),
+        }
+    }
+
+    fn publish(self, destination: &Path) -> Result<()> {
+        move_entry(&self.entry(), destination)?;
+        fs::remove_dir(&self.path)?;
+        Ok(())
+    }
+
+    fn discard(self, runtime: &Runtime) -> Result<()> {
+        let entry = self.entry();
+        let target = entry.join(ROOT_NAME);
+        if exists(&target)? {
+            runtime.remove_root(&target)?;
+        }
+        fs::remove_dir_all(&self.path)?;
+        Ok(())
+    }
+
+    fn discard_after<T>(self, runtime: &Runtime, error: anyhow::Error) -> Result<T> {
+        if let Err(cleanup) = self.discard(runtime) {
+            return Err(error).context(format!("discard incomplete root: {cleanup:#}"));
+        }
+        Err(error)
+    }
+}
+
+enum Target<'a> {
+    Directory(&'a Path),
+    Raw(File),
+}
+
+impl<'a> Target<'a> {
+    fn create(path: &'a Path, kvm: bool) -> Result<Self> {
+        if kvm {
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)?;
+            Ok(Self::Raw(file))
+        } else {
+            private_dir(path)?;
+            // The registry wrapper stays private; the chroot's build UID needs
+            // to traverse its own `/` once the wrapper is no longer visible.
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+            Ok(Self::Directory(path))
+        }
+    }
+
+    fn open(path: &'a Path, kvm: bool) -> Result<Self> {
+        if kvm {
+            let file = File::from(open(
+                path,
+                OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+                Mode::empty(),
+            )?);
+            ensure!(file.metadata()?.is_file(), "KVM root is not a regular file");
+            Ok(Self::Raw(file))
+        } else {
+            Ok(Self::Directory(path))
+        }
+    }
+
+    fn fresh(&self) -> FreshRoot<'_> {
+        match self {
+            Self::Directory(path) => FreshRoot::directory(path),
+            Self::Raw(file) => FreshRoot::raw(file),
+        }
+    }
+
+    fn work(&self, identity: RootIdentity) -> WorkRoot<'_> {
+        match self {
+            Self::Directory(path) => WorkRoot::directory(path, identity),
+            Self::Raw(file) => WorkRoot::raw(file, identity),
+        }
+    }
+}
+
+fn print_event(event: LocalEvent<'_>) {
+    if let LocalEvent::Log(bytes) = event {
+        let _ = io::stderr().lock().write_all(bytes);
+    }
+}
+
+fn exists(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).with_context(|| format!("inspect {}", path.display())),
+    }
+}
+
+fn check_outer(path: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    ensure!(
+        meta.is_dir()
+            && meta.uid() == rustix::process::geteuid().as_raw()
+            && meta.mode() & 0o022 == 0,
+        "native build root must be a directory owned by the current user and not writable by others: {}",
+        path.display()
+    );
+    Ok(())
+}
+
+fn check_private_dir(path: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(path).with_context(|| format!("inspect {}", path.display()))?;
+    ensure!(
+        meta.is_dir()
+            && meta.uid() == rustix::process::geteuid().as_raw()
+            && meta.mode() & 0o077 == 0,
+        "invalid private native build registry directory: {}",
+        path.display()
+    );
+    Ok(())
+}
+
+fn private_dir(path: &Path) -> Result<()> {
+    DirBuilder::new().mode(0o700).create(path)?;
+    Ok(())
+}
+
+fn private_temp(prefix: &str, parent: &Path) -> Result<TempDir> {
+    Ok(Builder::new()
+        .prefix(prefix)
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(parent)?)
+}
+
+fn sync_dir(path: &Path) -> Result<()> {
+    File::open(path)?.sync_all()?;
+    Ok(())
+}
+
+fn move_entry(from: &Path, to: &Path) -> Result<()> {
+    sync_dir(from)?;
+    let from_parent = from.parent().context("missing source directory")?;
+    let to_parent = to.parent().context("missing destination directory")?;
+    renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)
+        .with_context(|| format!("move {} to {}", from.display(), to.display()))?;
+    // The source must stop being visible at its old name before the next launch.
+    sync_dir(from_parent)?;
+    if from_parent != to_parent {
+        sync_dir(to_parent)?;
+    }
+    Ok(())
+}
+
+fn target_meta(entry: &Path, kvm: bool) -> Result<Metadata> {
+    let path = entry.join(ROOT_NAME);
+    let meta =
+        fs::symlink_metadata(&path).with_context(|| format!("inspect {}", path.display()))?;
+    let valid = if kvm {
+        meta.is_file() && meta.nlink() == 1
+    } else {
+        meta.is_dir()
+    };
+    ensure!(valid, "invalid native root: {}", path.display());
+    Ok(meta)
+}
+
+fn read_entry(entry: &Path, kvm: bool) -> Result<Option<RootIdentity>> {
+    if !exists(entry)? {
+        return Ok(None);
+    }
+    check_private_dir(entry)?;
+    let meta = target_meta(entry, kvm)?;
+    let bytes = read_record::<{ ID_LEN + 16 }>(&entry.join("identity"))?;
+    ensure!(
+        bytes[ID_LEN..ID_LEN + 8] == meta.dev().to_le_bytes()
+            && bytes[ID_LEN + 8..] == meta.ino().to_le_bytes(),
+        "foreign native root at {}",
+        entry.display()
+    );
+    Ok(Some(RootIdentity::from_bytes(&bytes[..ID_LEN])?))
+}
+
+fn write_entry(entry: &Path, identity: RootIdentity, kvm: bool) -> Result<()> {
+    let meta = target_meta(entry, kvm)?;
+    let mut bytes = [0; ID_LEN + 16];
+    bytes[..ID_LEN].copy_from_slice(&identity.to_bytes());
+    bytes[ID_LEN..ID_LEN + 8].copy_from_slice(&meta.dev().to_le_bytes());
+    bytes[ID_LEN + 8..].copy_from_slice(&meta.ino().to_le_bytes());
+    write_record(&entry.join("identity"), &bytes)?;
+    sync_dir(entry)
+}
+
+fn read_record<const N: usize>(path: &Path) -> Result<[u8; N]> {
+    let mut file = File::from(
+        open(
+            path,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+            Mode::empty(),
+        )
+        .with_context(|| format!("open native root record {}", path.display()))?,
+    );
+    let meta = file.metadata()?;
+    ensure!(
+        meta.is_file() && meta.len() == N as u64 && meta.nlink() == 1,
+        "invalid native root record: {}",
+        path.display()
+    );
+    let mut bytes = [0; N];
+    file.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn write_record(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::symlink;
+
+    use super::*;
+
+    fn identity() -> Result<RootIdentity> {
+        let mut bytes = [0; ID_LEN];
+        bytes[..4].copy_from_slice(b"ORI1");
+        RootIdentity::from_bytes(&bytes)
+    }
+
+    #[test]
+    fn refuses_to_adopt_legacy_and_symlinked_roots() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        fs::create_dir(root.path().join("usr"))?;
+        assert!(!registered(root.path())?);
+        assert!(Store::open(root.path(), "target", true).is_err());
+        assert!(root.path().join("usr").is_dir());
+        let other = tempfile::tempdir()?;
+        Store::open(other.path(), "target", true)?;
+        symlink(other.path().join(REGISTRY), root.path().join(REGISTRY))?;
+        assert!(registered(root.path()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_entries_stay_invisible_and_contexts_are_isolated() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let a = Store::open(root.path(), "first-target", true)?;
+        let b = Store::open(root.path(), "second-target", true)?;
+        let identity = identity()?;
+        let work = a.working();
+        let pending = a.pending()?;
+        private_dir(&pending.entry())?;
+        private_dir(&pending.entry().join(ROOT_NAME))?;
+        write_entry(&pending.entry(), identity, false)?;
+        pending.publish(&work)?;
+        assert_eq!(read_entry(&work, false)?, Some(identity));
+        assert_eq!(read_entry(&b.working(), false)?, None);
+        let detached = a.detach(&work)?;
+        assert_eq!(read_entry(&a.working(), false)?, None);
+        assert!(detached.entry().join(ROOT_NAME).is_dir());
+        detached.publish(&work)?;
+        assert_eq!(read_entry(&work, false)?, Some(identity));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_replaced_root_even_with_original_registry_record() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let entry = root.path();
+        let target = entry.join(ROOT_NAME);
+        private_dir(&target)?;
+        write_entry(entry, identity()?, false)?;
+        fs::rename(&target, entry.join("old"))?;
+        private_dir(&target)?;
+        assert!(read_entry(entry, false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn publishes_artifact_set_without_replacing_a_previous_result() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::open(root.path(), "target", true)?;
+        let staging = private_temp(".stage-", &store.path)?;
+        let ready = staging.path().join("ready");
+        fs::create_dir(&ready)?;
+        fs::write(ready.join("example.rpm"), b"binary")?;
+        fs::write(ready.join("example.src.rpm"), b"source")?;
+        let published = store.publish_outputs(&staging, &ready)?;
+        assert!(!ready.exists());
+        fs::create_dir(&ready)?;
+        fs::write(ready.join("example.rpm"), b"new binary")?;
+        assert!(store.publish_outputs(&staging, &ready).is_err());
+        assert_eq!(fs::read(published.join("example.rpm"))?, b"binary");
+        assert_eq!(fs::read(published.join("example.src.rpm"))?, b"source");
+        Ok(())
+    }
+}
