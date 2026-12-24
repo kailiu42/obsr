@@ -11,24 +11,64 @@ use obsr_buildrecipe::recipe::RecipeType;
 use obsr_model::{types::FileName, xml::BuildInfo};
 use obsr_proto::worker::v1::ResourceGrant;
 
-use super::{VmType, recipe::RecipeFeatures, results, rpmlist, vm};
-use crate::{config::WorkerConfig, hostinfo, resources::MIB};
+use super::{
+    VmType,
+    pesign::{Mode, RECIPE as PESIGN_SPEC},
+    recipe::RecipeFeatures,
+    results, rpmlist, vm,
+};
+use crate::{
+    config::WorkerConfig,
+    hostinfo, inputs,
+    resources::{Execution, MIB},
+};
 
 /// Rejects unsupported jobs before resolving or downloading their inputs.
-pub(crate) fn validate<'a>(cfg: &WorkerConfig, info: &'a BuildInfo) -> Result<BuildPlan<'a>> {
-    validate_for_arch(&cfg.worker.hostarch, info)
+pub(crate) fn validate<'a>(
+    cfg: &WorkerConfig,
+    info: &'a BuildInfo,
+    pesign_admitted: bool,
+    execution: Execution,
+) -> Result<BuildPlan<'a>> {
+    validate_assignment(
+        &cfg.worker.hostarch,
+        info,
+        pesign_admitted,
+        execution,
+        cfg.build.vm_type,
+    )
 }
 
 pub(crate) fn validate_for_arch<'a>(hostarch: &str, info: &'a BuildInfo) -> Result<BuildPlan<'a>> {
+    validate_assignment(hostarch, info, false, Execution::Legacy, VmType::Kube)
+}
+
+fn validate_assignment<'a>(
+    hostarch: &str,
+    info: &'a BuildInfo,
+    pesign_admitted: bool,
+    execution: Execution,
+    vm_type: VmType,
+) -> Result<BuildPlan<'a>> {
+    let mode = match (
+        info.followupfile.as_ref().map(FileName::as_str),
+        info.followupsteps,
+    ) {
+        (None, None | Some(0)) => Mode::Normal,
+        (Some(PESIGN_SPEC), Some(1)) => {
+            ensure!(
+                pesign_admitted && execution == Execution::Legacy && vm_type == VmType::Kvm,
+                "pesign followup requires a capable obs-build KVM session"
+            );
+            Mode::Followup
+        }
+        _ => bail!("unsupported followup: expected {PESIGN_SPEC} at step 1"),
+    };
     validate_job(hostarch, info)?;
-    BuildPlan::new(info)
+    BuildPlan::with_mode(info, mode)
 }
 
 fn validate_job(hostarch: &str, info: &BuildInfo) -> Result<()> {
-    ensure!(
-        info.followupfile.is_none() && info.followupsteps.unwrap_or_default() == 0,
-        "followup builds are not supported"
-    );
     ensure!(
         info.reprorepoid.is_none() && info.reprojobid.is_none(),
         "_reproduciblecheck builds are not supported"
@@ -124,12 +164,17 @@ pub(crate) struct BuildPlan<'a> {
     pub(crate) info: &'a BuildInfo,
     pub(crate) name: &'a str,
     pub(crate) dependencies: RecipeType,
+    pub(crate) mode: Mode,
     pub(super) kind: RecipeType,
     pub(super) config: BuildConfig,
 }
 
 impl<'a> BuildPlan<'a> {
     pub(crate) fn new(info: &'a BuildInfo) -> Result<Self> {
+        Self::with_mode(info, Mode::Normal)
+    }
+
+    fn with_mode(info: &'a BuildInfo, mode: Mode) -> Result<Self> {
         let (name, kind) = recipe(info)?;
         let arch = info.arch.as_ref().context("missing build architecture")?;
         let text = info
@@ -139,12 +184,34 @@ impl<'a> BuildPlan<'a> {
         let config = prjconf::read_config(arch.as_str().as_bytes(), text.as_bytes());
         let dependencies = check_format(kind, &config)?;
         ensure!(config.modules.is_none(), "modularity is not supported");
+        let name = if mode.is_followup() {
+            ensure!(
+                kind == RecipeType::Spec
+                    && dependencies == RecipeType::Spec
+                    && matches!(config.recipe_type.as_slice(), b"UNDEFINED" | b"spec")
+                    && matches!(config.binarytype.as_slice(), b"UNDEFINED" | b"rpm")
+                    && matches!(effective_engine(kind, &config), None | Some(b"build")),
+                "pesign followup requires an RPM recipe, RPM configuration and the obs-build RPM engine"
+            );
+            ensure!(
+                info.build_dependencies.iter().all(|dep| {
+                    dep.binary.as_ref().is_none_or(|file| {
+                        inputs::matches_binary_suffix(dependencies, file.as_str())
+                    })
+                }),
+                "pesign followup requires RPM build dependencies"
+            );
+            PESIGN_SPEC
+        } else {
+            name
+        };
         Ok(Self {
             info,
             name,
             kind,
             config,
             dependencies,
+            mode,
         })
     }
 
@@ -209,6 +276,18 @@ fn check_format(kind: RecipeType, config: &BuildConfig) -> Result<RecipeType> {
     };
     ensure!(matches, "project Binarytype conflicts with build recipe");
     Ok(dependencies)
+}
+
+pub(crate) fn vm_disk_mib(configured: u32, grant: Option<&ResourceGrant>) -> Result<u64> {
+    match grant {
+        Some(grant) => Ok(grant
+            .charged
+            .as_ref()
+            .context("missing resource charge")?
+            .disk_bytes
+            / MIB),
+        None => Ok(u64::from(configured)),
+    }
 }
 
 /// Identifies the build root (and VM files) for both builds and control commands.
@@ -380,14 +459,18 @@ fn render<'a>(
     args.push("--statistics".into());
     if settings.vm_type == VmType::Kvm {
         args.push("--vm-watchdog".into());
-        let (memory, disk) = if let Some(grant) = settings.grant {
+        let memory = if let Some(grant) = settings.grant {
             let charged = grant.charged.as_ref().context("missing resource charge")?;
-            (charged.memory_bytes / MIB, charged.disk_bytes / MIB)
+            charged.memory_bytes / MIB
         } else {
-            (u64::from(settings.memory), u64::from(settings.disk))
+            u64::from(settings.memory)
         };
         push_nonzero(&mut args, "--memory", memory);
-        push_nonzero(&mut args, "--vmdisk-rootsize", disk);
+        push_nonzero(
+            &mut args,
+            "--vmdisk-rootsize",
+            vm_disk_mib(settings.disk, settings.grant)?,
+        );
         push_nonzero(&mut args, "--vmdisk-swapsize", u64::from(settings.swap));
         let filesystem =
             enabled(b"vmfstype").map_or(settings.filesystem.as_bytes(), FlagValue::as_bytes);
@@ -407,11 +490,14 @@ fn render<'a>(
         }
     }
 
-    args.extend([
-        "--clean".into(),
-        "--changelog".into(),
-        "--baselibs-internal".into(),
-    ]);
+    args.extend(["--clean".into(), "--changelog".into()]);
+    if plan.mode.is_followup() {
+        // Run rpmbuild -bb: preserve any SRPMs copied by the recipe, but
+        // don't create an outer SRPM or regenerate existing baselibs.
+        push_option(&mut args, "--stage", "b");
+    } else {
+        args.push("--baselibs-internal".into());
+    }
     push_option(&mut args, "--dist", root.join(".build.config"));
     push_option(&mut args, "--rpmlist", root.join(".build.rpmlist"));
     if settings.vm_type == VmType::Kube {
@@ -868,10 +954,7 @@ mod tests {
     #[test]
     fn fails_unsupported_buildinfo_features_before_downloading() {
         type FeatureCase = (&'static str, fn(&mut BuildInfo));
-        let cases: [FeatureCase; 11] = [
-            ("followup", |info| {
-                info.followupfile = Some("next.spec".parse().unwrap())
-            }),
+        let cases: [FeatureCase; 10] = [
             ("_reproduciblecheck", |info| {
                 info.reprojobid = info.srcmd5.clone()
             }),
@@ -910,6 +993,103 @@ mod tests {
                 "expected {reason}, got {error}"
             );
         }
+    }
+
+    #[test]
+    fn admits_only_the_first_pesign_followup_and_uses_its_rpm_recipe() -> Result<()> {
+        fn validate(info: &BuildInfo) -> Result<BuildPlan<'_>> {
+            validate_assignment("x86_64", info, true, Execution::Legacy, VmType::Kvm)
+        }
+
+        let mut info = job();
+        for (name, steps) in [
+            (None, Some(1)),
+            (Some(PESIGN_SPEC), None),
+            (Some(PESIGN_SPEC), Some(0)),
+            (Some(PESIGN_SPEC), Some(2)),
+            (Some("next.spec"), Some(1)),
+            (Some("_service:scm:pesign-repackage.spec"), Some(1)),
+        ] {
+            info.followupfile = name.map(str::parse).transpose()?;
+            info.followupsteps = steps;
+            assert!(validate(&info).is_err(), "{name:?} {steps:?}");
+        }
+        info.followupfile = Some(PESIGN_SPEC.parse()?);
+        info.followupsteps = Some(1);
+        {
+            let plan = validate(&info)?;
+            assert!(plan.mode.is_followup());
+            assert_eq!(plan.dependencies, RecipeType::Spec);
+            let invocation = render(
+                &settings(VmType::Kvm),
+                Path::new("/jobs/0"),
+                &plan,
+                RecipeFeatures::default(),
+            )?;
+            assert_eq!(
+                invocation.argv.last().unwrap(),
+                "/jobs/0/.build-srcdir/pesign-repackage.spec"
+            );
+            assert!(
+                invocation
+                    .argv
+                    .windows(2)
+                    .any(|args| args[0] == "--stage" && args[1] == "b")
+            );
+            assert!(
+                !invocation
+                    .argv
+                    .iter()
+                    .any(|arg| arg == "--baselibs-internal")
+            );
+        }
+        for (file, config) in [
+            ("sample.dsc", "Type: dsc"),
+            ("sample.spec", "Type: kiwi"),
+            ("sample.spec", "Binarytype: deb"),
+            ("sample.spec", "BuildEngine: debbuild"),
+            ("sample.spec", "BuildFlags: buildengine.spec:mock"),
+        ] {
+            info.file = Some(file.into());
+            info.config = Some(config.into());
+            assert!(validate(&info).is_err(), "{file} {config}");
+        }
+        info.file = Some("sample.spec".into());
+        info.config = Some("Type: spec".into());
+        let mut dep = BuildDependency::default();
+        dep.name = Some("tool".parse()?);
+        dep.binary = Some("tool.deb".parse()?);
+        info.build_dependencies.push(dep);
+        let error = validate(&info).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("requires RPM build dependencies"),
+            "{error}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn followup_requires_an_admitted_legacy_kvm_assignment() -> Result<()> {
+        let mut info = job();
+        for (admitted, execution, vm_type) in [
+            (false, Execution::Legacy, VmType::Kvm),
+            (true, Execution::NativeKvm, VmType::Kvm),
+            (true, Execution::Legacy, VmType::Podman),
+            (true, Execution::Legacy, VmType::Kube),
+        ] {
+            info.followupfile = Some(PESIGN_SPEC.parse()?);
+            info.followupsteps = Some(1);
+            let invalid = validate_assignment("x86_64", &info, admitted, execution, vm_type);
+            assert!(invalid.is_err(), "{execution:?} {vm_type:?}");
+            info.followupfile = None;
+            info.followupsteps = Some(0);
+            let plan = validate_assignment("x86_64", &info, admitted, execution, vm_type)?;
+            assert!(!plan.mode.is_followup());
+            assert_eq!(plan.name, "sample.spec");
+        }
+        Ok(())
     }
 
     #[test]

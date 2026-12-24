@@ -116,7 +116,7 @@ pub(super) async fn fetch() -> Result<(), PhaseError> {
         .map_err(|_| PhaseError::Infrastructure("reading projected fetch ticket"))?;
     let prepared = loop {
         let previous = tickets.snapshot.borrow().token.clone();
-        match inputs::stage(&plane, None, work, &plan, &resolved, &tickets.cap, None).await {
+        match inputs::stage(&plane, work, &plan, &resolved, &tickets.cap).await {
             Ok(inputs) => break inputs,
             Err(error) if error.unauthorized() => {
                 drop(

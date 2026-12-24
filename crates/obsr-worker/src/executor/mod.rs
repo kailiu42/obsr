@@ -4,6 +4,7 @@ pub(crate) mod args;
 pub(crate) mod meta;
 pub(crate) mod native;
 mod native_inputs;
+pub(crate) mod pesign;
 mod process;
 pub(crate) mod recipe;
 pub(crate) mod result_metadata;
@@ -57,7 +58,7 @@ impl BuildResult {
 pub(crate) struct BuildAttempt<'a> {
     pub(crate) jobid: u64,
     pub(crate) clock: BuildClock,
-    pub(crate) inputs: &'a inputs::PreparedInputs,
+    pub(crate) inputs: inputs::PreparedInputs,
     pub(crate) grant: Option<&'a ResourceGrant>,
     pub(crate) cgroups: Option<&'a Cgroups>,
     pub(crate) slot: u32,
@@ -241,16 +242,29 @@ impl Executor for ObsBuildExecutor {
                     recipe,
                     clock,
                 };
-                results::collect(
-                    root,
-                    vm_type,
-                    layout,
-                    metadata,
-                    code,
-                    package_error,
-                    samples,
-                )
-                .await
+                if let Some(expected) = inputs.pesign_rpms {
+                    results::collect_pesign(
+                        root,
+                        vm_type,
+                        metadata,
+                        code,
+                        package_error,
+                        samples,
+                        expected,
+                    )
+                    .await
+                } else {
+                    results::collect(
+                        root,
+                        vm_type,
+                        layout,
+                        metadata,
+                        code,
+                        package_error,
+                        samples,
+                    )
+                    .await
+                }
             }
             process::End::Stopped(outcome) => Ok(BuildResult::empty(outcome)),
             process::End::Unreaped => Ok(BuildResult {

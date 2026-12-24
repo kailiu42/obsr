@@ -143,6 +143,11 @@ impl BinaryCache {
             .saturating_sub(u64::try_from(bytes).unwrap_or(u64::MAX))
     }
 
+    /// The filesystem on which new cache entries are written.
+    pub(crate) fn directory(&self) -> &Path {
+        &self.dir
+    }
+
     /// Uses an entry only after verifying its SHA-256, or fetches it through the data plane.
     ///
     /// The destination must be a fresh path in the caller's private staging directory.

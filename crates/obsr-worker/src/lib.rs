@@ -22,7 +22,14 @@ mod session;
 mod slot;
 mod upload;
 
-use std::{collections::BTreeSet, ffi::OsStr, path::Path, sync::Arc};
+use std::{
+    collections::BTreeSet,
+    ffi::OsStr,
+    fs::{self, OpenOptions},
+    os::unix::fs::FileTypeExt,
+    path::Path,
+    sync::Arc,
+};
 
 use anyhow::{Result, ensure};
 use obsr_proto::{
@@ -183,6 +190,10 @@ pub async fn run(path: &Path) -> Result<()> {
                 hello
                     .capabilities
                     .push(executor::native::CAPABILITY.to_owned());
+            } else if vm == executor::VmType::Kvm && probe_obs_build_kvm() {
+                hello
+                    .capabilities
+                    .push(executor::pesign::CAPABILITY.to_owned());
             }
         }
         session::run(
@@ -214,6 +225,38 @@ pub async fn run(path: &Path) -> Result<()> {
         result = supervise => result,
         () = monitor => unreachable!(),
     }
+}
+
+fn probe_obs_build_kvm() -> bool {
+    // Check the legacy obs-build host prerequisites separately from the
+    // native runner's fixed-guest probe. The obs-build path was checked by
+    // WorkerConfig::load.
+    let device = OpenOptions::new().read(true).write(true).open("/dev/kvm");
+    if !device
+        .and_then(|file| file.metadata())
+        .is_ok_and(|meta| meta.file_type().is_char_device())
+    {
+        return false;
+    }
+    // Match build-vm-kvm's emulator selection. A build can provide its own
+    // guest kernel via VMinstall, so there needn't be a host kernel pair.
+    let qemu: &[&str] = match std::env::consts::ARCH {
+        "x86" | "x86_64" => &[
+            "/usr/bin/qemu-kvm",
+            "/usr/bin/kvm",
+            "/usr/bin/qemu-system-x86_64",
+        ],
+        "arm" => &["/usr/bin/qemu-system-arm"],
+        "aarch64" => &["/usr/bin/qemu-system-aarch64"],
+        "powerpc" | "powerpc64" => &["/usr/bin/qemu-system-ppc64"],
+        "s390x" => &["/usr/bin/qemu-system-s390x"],
+        "riscv64" => &["/usr/bin/qemu-system-riscv64"],
+        _ => return false,
+    };
+    qemu.iter().any(|&path| {
+        fs::metadata(path).is_ok_and(|meta| meta.is_file())
+            && rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_ok()
+    })
 }
 
 fn stale_slots(config: &WorkerConfig, cgroups: Option<&cgroup::Cgroups>) -> Result<BTreeSet<u32>> {

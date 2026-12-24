@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, OsStr};
 use std::fs::{self, File};
 use std::io::{self, Read};
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Component, Path, PathBuf};
@@ -24,6 +24,7 @@ use rustix::io::Errno;
 
 use super::{BuildResult, VmType};
 use super::{
+    pesign::non_rpm_package,
     process,
     result_metadata::{Metadata, ObsStatistics},
     telemetry::Samples,
@@ -62,7 +63,33 @@ pub(crate) async fn collect(
     collect_inner(
         root,
         vm,
-        layout,
+        Collection::Normal(layout),
+        metadata.info,
+        Some(metadata),
+        (code, package_error),
+        samples,
+    )
+    .await
+}
+
+/// Collects a pesign follow-up only if it produced exactly the expected RPM basenames.
+///
+/// # Errors
+///
+/// Returns an error if collection cannot be supervised or a result diagnostic cannot be written.
+pub(crate) async fn collect_pesign(
+    root: &Path,
+    vm: VmType,
+    metadata: Metadata<'_>,
+    code: Option<i32>,
+    package_error: bool,
+    samples: Samples,
+    expected_rpms: BTreeSet<String>,
+) -> Result<BuildResult> {
+    collect_inner(
+        root,
+        vm,
+        Collection::Pesign(expected_rpms),
         metadata.info,
         Some(metadata),
         (code, package_error),
@@ -82,7 +109,7 @@ pub(crate) async fn collect_pod(
     collect_inner(
         root,
         VmType::Kube,
-        layout,
+        Collection::Normal(layout),
         info,
         None,
         (code, package_error),
@@ -91,16 +118,22 @@ pub(crate) async fn collect_pod(
     .await
 }
 
+enum Collection {
+    Normal(Layout),
+    Pesign(BTreeSet<String>),
+}
+
 async fn collect_inner(
     root: &Path,
     vm: VmType,
-    layout: Layout,
+    collection: Collection,
     info: &BuildInfo,
     metadata: Option<Metadata<'_>>,
     (code, package_error): (Option<i32>, bool),
     samples: Samples,
 ) -> Result<BuildResult> {
-    let counter_sync = info.reason.as_deref() == Some("rebuild counter sync");
+    let counter_sync = matches!(collection, Collection::Normal(_))
+        && info.reason.as_deref() == Some("rebuild counter sync");
     let mut result = exit_result(code, package_error);
     if counter_sync && result.outcome == JobOutcome::Unchanged {
         result.outcome = JobOutcome::Succeeded;
@@ -112,9 +145,21 @@ async fn collect_inner(
         .genbuildreqs
         .as_ref()
         .and_then(|md5| u128::from_str_radix(md5.as_str(), 16).ok());
+    let (layout, pesign_rpms) = match collection {
+        Collection::Normal(layout) => (layout, None),
+        Collection::Pesign(expected_rpms) => (Layout::Rpm, Some(expected_rpms)),
+    };
     let mount = vm::build_root(root);
     let collected = tokio::task::spawn_blocking(move || {
-        collect_files(&mount, layout, expected, counter_sync, vm, result)
+        collect_files(
+            &mount,
+            layout,
+            expected,
+            counter_sync,
+            vm,
+            result,
+            pesign_rpms.as_ref(),
+        )
     })
     .await?;
     let verified = async {
@@ -257,7 +302,11 @@ fn collect_files(
     counter_sync: bool,
     vm: VmType,
     mut result: BuildResult,
+    pesign_rpms: Option<&BTreeSet<String>>,
 ) -> Result<Collected> {
+    if pesign_rpms.is_some() {
+        reject_pesign_unchanged(result.outcome)?;
+    }
     let Some(dir) = result_dir(mount)? else {
         ensure!(
             result.outcome != JobOutcome::Succeeded,
@@ -276,22 +325,41 @@ fn collect_files(
         && regular(&dir, MARKER)?
     {
         result.outcome = JobOutcome::Unchanged;
+        if pesign_rpms.is_some() {
+            reject_pesign_unchanged(result.outcome)?;
+        }
     }
 
     let other = child_dir(&dir, c"OTHER")?;
+    let generated = if let Some(other) = &other {
+        generated_requirements(other, expected)?
+    } else {
+        None
+    };
+    if generated == Some(true) {
+        ensure!(
+            pesign_rpms.is_none(),
+            "pesign follow-up cannot publish generated build requirements"
+        );
+        result.outcome = JobOutcome::Genbuildreqs;
+    }
+    if let Some(expected_rpms) = pesign_rpms
+        && result.outcome == JobOutcome::Succeeded
+    {
+        validate_pesign_artifacts(&dir, expected_rpms)?;
+    }
+
     let mut staged = Stage::new(
         mount.parent().context("build root has no slot directory")?,
         layout,
+        pesign_rpms.is_some(),
     )?;
     if let Some(other) = &other
-        && let Some(changed) = generated_requirements(other, expected)?
+        && generated.is_some()
+        && result.outcome != JobOutcome::Unchanged
+        && (pesign_rpms.is_none() || result.outcome == JobOutcome::Succeeded)
     {
-        if changed {
-            result.outcome = JobOutcome::Genbuildreqs;
-        }
-        if result.outcome != JobOutcome::Unchanged {
-            staged.add_auxiliary(other, GENERATED)?;
-        }
+        staged.add_auxiliary(other, GENERATED)?;
     }
     match result.outcome {
         JobOutcome::Succeeded => {
@@ -309,6 +377,16 @@ fn collect_files(
                 if let Some(other) = &other {
                     staged.add_files(other, Origin::Other)?;
                 }
+            }
+            if let Some(expected_rpms) = pesign_rpms {
+                ensure!(
+                    staged
+                        .files
+                        .keys()
+                        .filter(|name| name.ends_with(".rpm"))
+                        .eq(expected_rpms),
+                    "pesign RPMs do not match the published result layout"
+                );
             }
             ensure!(
                 staged.primary,
@@ -340,6 +418,71 @@ fn collect_files(
             ObsStatistics::parse(&text, vm)
         }),
     })
+}
+
+fn reject_pesign_unchanged(outcome: JobOutcome) -> Result<()> {
+    ensure!(
+        outcome != JobOutcome::Unchanged,
+        "pesign follow-up must produce new results, not report unchanged"
+    );
+    Ok(())
+}
+
+fn validate_pesign_artifacts(topdir: &OwnedFd, expected: &BTreeSet<String>) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    let mut dirs = vec![Dir::read_from(topdir)?];
+    loop {
+        let top_level = dirs.len() == 1;
+        let Some(dir) = dirs.last_mut() else { break };
+        let Some(entry) = dir.next().transpose()? else {
+            dirs.pop();
+            continue;
+        };
+        let name = entry.file_name();
+        if name == c"." || name == c".." {
+            continue;
+        }
+        let bytes = name.to_bytes();
+        ensure!(
+            ![b".spec".as_slice(), b".rsasign", b".rsasign.sig"]
+                .iter()
+                .any(|suffix| bytes.ends_with(suffix)),
+            "pesign follow-up produced a spec or signing sidecar: {name:?}"
+        );
+        ensure!(
+            !non_rpm_package(bytes),
+            "pesign follow-up produced a non-RPM package: {name:?}"
+        );
+        let fd = dir.fd()?;
+        let Some(meta) = metadata(fd, name)? else {
+            continue;
+        };
+        let kind = FileType::from_raw_mode(meta.st_mode);
+        if bytes.ends_with(b".rpm") {
+            let name = name.to_str().context("pesign RPM basename is not UTF-8")?;
+            ensure!(kind.is_file(), "non-regular pesign RPM {name}");
+            let expected_name = expected
+                .get(name)
+                .with_context(|| format!("unexpected pesign RPM {name}"))?;
+            ensure!(
+                seen.insert(expected_name.as_str()),
+                "duplicate pesign RPM {name}"
+            );
+        } else if kind.is_dir() {
+            // In non-exporting VMs .build.packages points to the full RPM
+            // topdir, where these directories hold inputs and build work.
+            if top_level && [c"SOURCES", c"SPECS", c"BUILD", c"BUILDROOT"].contains(&name) {
+                continue;
+            }
+            if let Some(child) = child_dir(fd, name)? {
+                dirs.push(Dir::new(child)?);
+            }
+        }
+    }
+    if let Some(missing) = expected.iter().find(|name| !seen.contains(name.as_str())) {
+        bail!("missing pesign RPM {missing}");
+    }
+    Ok(())
 }
 
 fn result_dir(mount: &Path) -> Result<Option<OwnedFd>> {
@@ -376,7 +519,7 @@ fn result_dir(mount: &Path) -> Result<Option<OwnedFd>> {
     }
 }
 
-fn child_dir(dir: &OwnedFd, name: &CStr) -> Result<Option<OwnedFd>> {
+fn child_dir(dir: impl AsFd, name: &CStr) -> Result<Option<OwnedFd>> {
     match openat2(dir, name, DIR_FLAGS, Mode::empty(), CONFINED) {
         Ok(dir) => Ok(Some(dir)),
         Err(Errno::NOENT) => Ok(None),
@@ -387,7 +530,7 @@ fn child_dir(dir: &OwnedFd, name: &CStr) -> Result<Option<OwnedFd>> {
     }
 }
 
-fn metadata(dir: &OwnedFd, name: &CStr) -> Result<Option<Stat>> {
+fn metadata(dir: impl AsFd, name: &CStr) -> Result<Option<Stat>> {
     match statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(meta) => Ok(Some(meta)),
         Err(Errno::NOENT) => Ok(None),
@@ -475,13 +618,14 @@ struct Stage {
     dir: OwnedFd,
     path: PathBuf,
     layout: Layout,
+    pesign: bool,
     files: BTreeMap<String, PathBuf>,
     source_links: BTreeSet<String>,
     primary: bool,
 }
 
 impl Stage {
-    fn new(root: &Path, layout: Layout) -> Result<Self> {
+    fn new(root: &Path, layout: Layout, pesign: bool) -> Result<Self> {
         let path = root.join(STAGED_RESULTS);
         fs::DirBuilder::new().mode(0o700).create(&path)?;
         let dir = open(&path, DIR_FLAGS, Mode::empty())?;
@@ -489,6 +633,7 @@ impl Stage {
             dir,
             path,
             layout,
+            pesign,
             files: BTreeMap::new(),
             source_links: BTreeSet::new(),
             primary: false,
@@ -528,7 +673,8 @@ impl Stage {
             FileType::from_raw_mode(meta.st_mode).is_file(),
             "non-regular build result {name}"
         );
-        let primary = matches!(origin, Origin::Packages | Origin::NativeDeb(_))
+        // The Leap repackage spec copies debug and excluded RPMs to OTHER.
+        let primary = (self.pesign || matches!(origin, Origin::Packages | Origin::NativeDeb(_)))
             && self.layout.is_primary(name);
         ensure!(!primary || meta.st_size > 0, "empty primary package {name}");
         match (meta.st_nlink, origin) {
@@ -778,6 +924,177 @@ mod tests {
             recipe: "test.spec",
             clock: BuildClock::start(),
         }
+    }
+
+    async fn pesign_result(root: &Path, code: i32, rpms: &BTreeSet<String>) -> Result<BuildResult> {
+        let mut info = BuildInfo::default();
+        info.reason = Some("rebuild counter sync".into());
+        collect_pesign(
+            root,
+            VmType::Podman,
+            test_metadata(&info),
+            Some(code),
+            false,
+            Samples::new(VmType::Podman),
+            rpms.clone(),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn pesign_publishes_attempt_outputs_from_leap_rpm_topdir() -> Result<()> {
+        let slot = tempfile::tempdir()?;
+        let mount = vm::build_root(slot.path());
+        let topdir = mount.join("usr/src/packages");
+        for input in [
+            "SOURCES/repackage.spec",
+            "SOURCES/demo.cpio.rsasign",
+            "SOURCES/demo.cpio.rsasign.sig",
+            "SOURCES/demo-1-1.x86_64.rpm",
+            "SOURCES/previous-report",
+            "BUILD/repackage.spec",
+        ] {
+            write_result(&topdir, input, b"not an output")?;
+        }
+        symlink("usr/src/packages", mount.join(RESULT_DIR))?;
+        let mut expected = BTreeSet::new();
+        for (dir, name) in [
+            ("RPMS/x86_64/", "demo-1-1.x86_64.rpm"),
+            ("RPMS/noarch/", "demo-doc-1-1.noarch.rpm"),
+            ("SRPMS/", "demo-1-1.src.rpm"),
+            ("SRPMS/", "demo-extra-1-1.nosrc.rpm"),
+            ("OTHER/", "demo-debuginfo-1-1.x86_64.rpm"),
+            ("OTHER/", "demo-debugsource-1-1.x86_64.rpm"),
+            ("OTHER/", "demo-32bit-1-1.x86_64.rpm"),
+            ("", "demo-flat-1-1.noarch.rpm"),
+        ] {
+            write_result(&topdir, &format!("{dir}{name}"), name.as_bytes())?;
+            expected.insert(name.to_owned());
+        }
+        write_result(&topdir, "OTHER/rpmlint.log", b"current lint report")?;
+        write_result(&topdir, "OTHER/_statistics", b"TIME_main_build: 17\n")?;
+
+        let result = pesign_result(slot.path(), 0, &expected).await?;
+        assert_eq!(result.outcome, JobOutcome::Succeeded);
+        for name in &expected {
+            assert_eq!(fs::read(&result.files[name])?, name.as_bytes());
+        }
+        assert_eq!(
+            result.files.len(),
+            expected.len() + 3,
+            "only current RPMs, the lint report and worker metadata should be published"
+        );
+        assert_eq!(
+            fs::read(&result.files["rpmlint.log"])?,
+            b"current lint report"
+        );
+        assert!(fs::read_to_string(&result.files["_statistics"])?.contains("<buildstatistics>"));
+        assert!(result.files.contains_key("_buildenv"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pesign_rejects_invalid_artifacts_before_normal_filters() -> Result<()> {
+        for (path, diagnostic) in [
+            ("followup.spec", "spec or signing sidecar"),
+            (
+                "OTHER/intermediate/nested/repackage.spec",
+                "spec or signing sidecar",
+            ),
+            ("RPMS/demo.cpio.rsasign", "spec or signing sidecar"),
+            (
+                "SRPMS/logs/demo.cpio.rsasign.sig",
+                "spec or signing sidecar",
+            ),
+            ("OTHER/demo.cpio.rsasign.sig", "spec or signing sidecar"),
+            ("OTHER/demo.ddeb", "non-RPM package"),
+            ("DEBS/amd64/demo.deb", "non-RPM package"),
+            ("ARCHPKGS/demo.pkg.tar.bz2", "non-RPM package"),
+            ("APKS/demo.apk", "non-RPM package"),
+            ("RPMS/demo-1-1.x86_64.rpm", "duplicate pesign RPM"),
+            ("OTHER/nested/demo-1-1.x86_64.rpm", "duplicate pesign RPM"),
+            (
+                "SRPMS/pesign-repackage-1.0-1.src.rpm",
+                "unexpected pesign RPM",
+            ),
+        ] {
+            let slot = tempfile::tempdir()?;
+            let topdir = vm::build_root(slot.path()).join(RESULT_DIR);
+            let rpm = "demo-1-1.x86_64.rpm";
+            write_result(&topdir, &format!("RPMS/x86_64/{rpm}"), b"package")?;
+            write_result(&topdir, path, b"invalid artifact")?;
+
+            let result = pesign_result(slot.path(), 0, &BTreeSet::from([rpm.to_owned()])).await?;
+            assert_eq!(result.outcome, JobOutcome::Failed, "{path}");
+            assert!(result.files.is_empty(), "{path}");
+            assert!(!slot.path().join(STAGED_RESULTS).exists(), "{path}");
+            let log = fs::read_to_string(slot.path().join(".build.log"))?;
+            assert!(log.contains(diagnostic), "{path}: {log}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pesign_rejects_missing_and_unpublishable_rpms() -> Result<()> {
+        let normal = "demo-1-1.x86_64.rpm";
+        for (extra_path, expected, diagnostic) in [
+            (None, "demo-1-1.src.rpm", "missing pesign RPM"),
+            (None, "demo-doc-1-1.noarch.rpm", "missing pesign RPM"),
+            (None, "demo-debuginfo-1-1.x86_64.rpm", "missing pesign RPM"),
+            (
+                Some("OTHER/logs/demo-1-1.src.rpm"),
+                "demo-1-1.src.rpm",
+                "do not match the published result layout",
+            ),
+        ] {
+            let slot = tempfile::tempdir()?;
+            let topdir = vm::build_root(slot.path()).join(RESULT_DIR);
+            write_result(&topdir, &format!("RPMS/x86_64/{normal}"), b"package")?;
+            if let Some(path) = extra_path {
+                write_result(&topdir, path, b"hidden package")?;
+            }
+            let rpms = BTreeSet::from([normal.to_owned(), expected.to_owned()]);
+            let result = pesign_result(slot.path(), 0, &rpms).await?;
+            assert_eq!(result.outcome, JobOutcome::Failed, "{expected}");
+            assert!(result.files.is_empty(), "{expected}");
+            let log = fs::read_to_string(slot.path().join(".build.log"))?;
+            assert!(log.contains(diagnostic), "{expected}: {log}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pesign_cannot_publish_unchanged_or_generated_buildreqs() -> Result<()> {
+        for (code, artifact, diagnostic) in [
+            (2, None, "not report unchanged"),
+            (0, Some("same_result_marker"), "not report unchanged"),
+            (
+                0,
+                Some("OTHER/_generated_buildreqs"),
+                "generated build requirements",
+            ),
+            (
+                9,
+                Some("OTHER/_generated_buildreqs"),
+                "generated build requirements",
+            ),
+        ] {
+            let slot = tempfile::tempdir()?;
+            let topdir = vm::build_root(slot.path()).join(RESULT_DIR);
+            let rpm = "demo-1-1.x86_64.rpm";
+            write_result(&topdir, &format!("RPMS/x86_64/{rpm}"), b"package")?;
+            if let Some(path) = artifact {
+                write_result(&topdir, path, b"dependency\n")?;
+            }
+
+            let result =
+                pesign_result(slot.path(), code, &BTreeSet::from([rpm.to_owned()])).await?;
+            assert_eq!(result.outcome, JobOutcome::Failed, "{code}: {artifact:?}");
+            assert!(result.files.is_empty(), "{code}: {artifact:?}");
+            let log = fs::read_to_string(slot.path().join(".build.log"))?;
+            assert!(log.contains(diagnostic), "{code}: {log}");
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -1229,8 +1546,16 @@ mod tests {
             fs::write(dir.join("same.rpm"), arch)?;
         }
         let result = exit_result(Some(0), false);
-        let error = collect_files(&mount, Layout::Rpm, None, false, VmType::Podman, result)
-            .expect_err("duplicate result basenames must not overwrite each other");
+        let error = collect_files(
+            &mount,
+            Layout::Rpm,
+            None,
+            false,
+            VmType::Podman,
+            result,
+            None,
+        )
+        .expect_err("duplicate result basenames must not overwrite each other");
         assert!(
             error
                 .to_string()
@@ -1265,6 +1590,7 @@ mod tests {
                 false,
                 VmType::Podman,
                 exit_result(Some(0), false),
+                None,
             );
             assert_eq!(
                 actual

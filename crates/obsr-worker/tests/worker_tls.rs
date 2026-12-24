@@ -39,6 +39,29 @@ const CERTIFICATE_RECIPE: &[(&str, &[u8])] = &[(
     RECIPE_NAME,
     b"Name: demo\n \t#\tneedssslcertforbuild \r\nObs: needssslcertforbuild\n",
 )];
+const PESIGN_CAPABILITY: &str = "pesign-followup-v1";
+const PESIGN_SOURCES: &[(&str, &[u8])] = &[
+    (
+        "pesign-repackage.spec",
+        b"Name: pesign-repackage\ncat >cert.crt <<EOF\nEOF\n",
+    ),
+    ("demo.rpm", b"first attempt RPM"),
+    ("demo.cpio.rsasign", b"request archive"),
+    ("demo.cpio.rsasign.sig", b"signed archive"),
+];
+
+fn pesign_assignment(job: u64, sources: &[(&str, &[u8])]) -> AssignJob {
+    let mut assign = assign_sources(job, LEASE, sources);
+    let xml = String::from_utf8(assign.buildinfo).expect("fixture buildinfo is UTF-8");
+    assign.buildinfo = xml
+        .replace(
+            "</buildinfo>",
+            "<followupfile>pesign-repackage.spec</followupfile>\
+             <followupsteps>1</followupsteps></buildinfo>",
+        )
+        .into_bytes();
+    assign
+}
 
 #[tokio::test]
 async fn hello_advertises_worker_build_metadata() {
@@ -344,6 +367,101 @@ async fn project_certificate_rpc_uses_the_current_lease_and_stops_on_fencing_or_
     let _ = reply.send(Ok(CERTIFICATE.to_vec()));
     worker.gateway.check_publication(3, 0, |_| {});
     assert!(!String::from_utf8_lossy(&worker.gateway.live_log(3)).contains(LOG_START));
+}
+
+#[tokio::test]
+async fn pesign_is_rejected_by_a_legacy_session_before_download() {
+    let mut worker = Worker::with_certificate(PESIGN_SOURCES, true).await;
+    let mut session = ready(&mut worker, 1).await;
+    session
+        .send(ToWorker::AssignJob(pesign_assignment(1, PESIGN_SOURCES)))
+        .await;
+    session.started(1).await;
+    outcome(&session.finished(1).await, JobOutcome::Failed, true);
+    assert_eq!(worker.storage.source_fetches(), 0);
+    assert!(worker.gateway.certificate_requests().is_empty());
+    worker.gateway.check_publication(1, 1, |calls| {
+        manifest(calls[0], JobOutcome::Failed, &["logfile", "meta"]);
+    });
+}
+
+async fn wait_pesign_build(worker: &Worker, session: &mut Session, job: u64) -> Build {
+    let slot = session.started(job).await.slot;
+    tokio::select! {
+        build = worker.wait_build(slot) => build,
+        finished = session.finished(job) => panic!(
+            "pesign job finished before launching: {finished:?}\n{}\n{}",
+            worker.output(),
+            String::from_utf8_lossy(&worker.gateway.live_log(job)),
+        ),
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires an accessible KVM device and legacy KVM host prerequisites"]
+async fn pesign_uses_the_lease_certificate_and_never_commits_after_fencing() {
+    let mut worker = Worker::with_certificate(PESIGN_SOURCES, true).await;
+    worker.expect_build_certificate(CERTIFICATE);
+    worker.gateway.project_certificate(CERTIFICATE.to_vec());
+    let mut session = worker.connect().await;
+    assert!(
+        session
+            .hello
+            .capabilities
+            .iter()
+            .any(|cap| cap == PESIGN_CAPABILITY)
+    );
+    session.welcome_revision(RESOURCE_PROTOCOL_REVISION).await;
+    session.ready().await;
+
+    session
+        .send(ToWorker::AssignJob(pesign_assignment(1, PESIGN_SOURCES)))
+        .await;
+    wait_pesign_build(&worker, &mut session, 1).await.finish();
+    outcome(&session.finished(1).await, JobOutcome::Succeeded, true);
+    worker.gateway.check_publication(1, 1, |calls| {
+        manifest(calls[0], JobOutcome::Succeeded, SPEC_SUCCESS);
+    });
+    assert_eq!(
+        worker.gateway.certificate_requests(),
+        [(1, 1, session.access_generation, LEASE)]
+    );
+    session.ready().await;
+
+    let (entered, pending) = oneshot::channel();
+    let (_reply, held) = oneshot::channel();
+    worker.gateway.script_certificate([CertificateReply::Held {
+        entered,
+        reply: held,
+    }]);
+    session
+        .send(ToWorker::AssignJob(pesign_assignment(2, PESIGN_SOURCES)))
+        .await;
+    session.started(2).await;
+    within("follow-up certificate RPC", pending).await.unwrap();
+    session
+        .send(ToWorker::CancelJob(cancel(2, CancelMode::Discard)))
+        .await;
+    outcome(&session.finished(2).await, JobOutcome::Failed, false);
+    worker.gateway.check_publication(2, 0, |_| {});
+    assert!(!String::from_utf8_lossy(&worker.gateway.live_log(2)).contains(LOG_START));
+    session.ready().await;
+
+    worker.gateway.project_certificate(CERTIFICATE.to_vec());
+    session
+        .send(ToWorker::AssignJob(pesign_assignment(3, PESIGN_SOURCES)))
+        .await;
+    let build = wait_pesign_build(&worker, &mut session, 3).await;
+    session.cut().await;
+    let mut session = worker.connect().await;
+    session.welcome().await;
+    assert_eq!(session.ready().await.free_slots, 0);
+    session
+        .send(ToWorker::LeaseRenewed(renew(3, RENEWED)))
+        .await;
+    build.finish();
+    assert!(!session.finished(3).await.committed);
+    worker.gateway.check_publication(3, 0, |_| {});
 }
 
 fn manifest(commit: &Published, expected_outcome: JobOutcome, names: &[&str]) {
@@ -1022,7 +1140,16 @@ async fn rev2_grants_hold_capacity_through_cancellation_reconnect_and_restart() 
     assert_eq!(session.hello.protocol_revision, 2);
     assert_eq!(session.hello.capacity, Some(capacity));
     assert_eq!(session.hello.execution_class(), ExecutionClass::Kvm);
-    assert_eq!(session.hello.capabilities, ["fixture-resource"]);
+    assert_eq!(
+        session
+            .hello
+            .capabilities
+            .iter()
+            .filter(|cap| cap.as_str() != PESIGN_CAPABILITY)
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["fixture-resource"]
+    );
     session.welcome_revision(2).await;
     assert_free(&mut session, 2, capacity).await;
 

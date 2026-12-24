@@ -18,7 +18,10 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serializer, de};
 use url::Url;
 
-use crate::{executor::VmType, hostinfo};
+use crate::{
+    executor::{VmType, native, pesign},
+    hostinfo,
+};
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -386,8 +389,16 @@ impl WorkerConfig {
                 .worker
                 .capabilities
                 .iter()
-                .any(|label| label == crate::executor::native::CAPABILITY),
+                .any(|label| label == native::CAPABILITY),
             "worker.capabilities must not override the probed native KVM capability"
+        );
+        ensure!(
+            !self
+                .worker
+                .capabilities
+                .iter()
+                .any(|label| label == pesign::CAPABILITY),
+            "worker.capabilities must not override the probed pesign followup capability"
         );
         if let Some(capacity) = &self.capacity {
             ensure!(
@@ -1037,6 +1048,22 @@ cache: {dir: /var/cache/obsr-worker}
         fs::write(&path, text)?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o664))?;
         assert!(read_native_key(&path).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn startup_rejects_manual_pesign_capability() -> Result<()> {
+        let config = WorkerConfig::parse(&YAML.replace(
+            "pool: default",
+            "pool: default, capabilities: [pesign-followup-v1]",
+        ))?;
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("probed pesign followup capability")
+        );
         Ok(())
     }
 

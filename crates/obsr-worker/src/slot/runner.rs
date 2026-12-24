@@ -20,6 +20,7 @@ use super::{
 use crate::{
     executor::{
         self, BuildAttempt, BuildClock, BuildPlan, BuildResult, Executor, ObsBuildExecutor, native,
+        pesign::Mode,
     },
     inputs, kube, logs,
     project_certificate::ProjectCertificate,
@@ -143,16 +144,17 @@ impl Job {
             let _ = events.send(super::Event::Drain);
             return Disposition::not_committed(JobOutcome::Badhost, "job_directory");
         }
-        let result = self.follow_build(xml, &stop, sysrq).await;
+        let mut mode = Mode::Normal;
+        let result = self.follow_build(xml, &stop, sysrq, &mut mode).await;
         let report = match result {
             Ok(result) => {
                 if result.drain {
                     let _ = events.send(super::Event::Drain);
                     // The tool may have left a VM running. Retain its control
                     // files for startup cleanup instead of deleting a live root.
-                    return self.publish(result).await;
+                    return self.publish_result(result, &[], mode).await;
                 }
-                self.publish(result).await
+                self.publish_result(result, &[], mode).await
             }
             Err(Superseded) => Disposition::Finished(
                 JobOutcome::Failed,
@@ -171,11 +173,12 @@ impl Job {
         xml: Vec<u8>,
         stop: &watch::Sender<CancelMode>,
         sysrq: mpsc::Receiver<String>,
+        mode: &mut Mode,
     ) -> Result<BuildResult, Superseded> {
         let (done, finished) = watch::channel(false);
         let follow = logs::stream(self, finished, stop);
         tokio::pin!(follow);
-        let build = self.build(xml, sysrq);
+        let build = self.build(xml, sysrq, mode);
         tokio::pin!(build);
         tokio::select! {
             result = &mut build => {
@@ -210,6 +213,7 @@ impl Job {
         &self,
         bytes: Vec<u8>,
         sysrq: mpsc::Receiver<String>,
+        mode: &mut Mode,
     ) -> Result<BuildResult, Superseded> {
         let clock = BuildClock::start();
         let Some(info) = std::str::from_utf8(&bytes)
@@ -221,9 +225,17 @@ impl Job {
                 .await);
         };
         drop(bytes);
-        let (plan, meta) = match executor::validate(&self.runtime.config, &info)
-            .and_then(|plan| Ok((plan, executor::meta::render(&info)?)))
-        {
+        let plan = match executor::validate(
+            &self.runtime.config,
+            &info,
+            self.pesign_admitted,
+            self.execution,
+        ) {
+            Ok(plan) => plan,
+            Err(err) => return Ok(self.failed(JobOutcome::Failed, &err.to_string()).await),
+        };
+        *mode = plan.mode;
+        let meta = match executor::meta::render(&info) {
             Ok(meta) => meta,
             Err(err) => return Ok(self.failed(JobOutcome::Failed, &err.to_string()).await),
         };
@@ -291,7 +303,7 @@ impl Job {
                     BuildAttempt {
                         jobid: self.id,
                         clock,
-                        inputs: &inputs,
+                        inputs,
                         grant: self.grant.as_ref(),
                         cgroups: self.runtime.cgroups.as_ref(),
                         slot: self.slot,
@@ -315,7 +327,8 @@ impl Job {
         let resolved = loop {
             match self
                 .rpc(
-                    |_| {
+                    |connection| {
+                        connection.check_mode(plan.mode)?;
                         Ok(ResolveInputsRequest {
                             job_id: self.id,
                             attempt: self.attempt,
@@ -353,6 +366,7 @@ impl Job {
                 &resolved,
                 &self.cap,
                 native_cap,
+                self.grant.as_ref(),
             )
             .await
             {
@@ -372,19 +386,32 @@ impl Job {
                 }
             }
         };
-        if prepared.recipe.needs_project_certificate {
-            prepared.project_certificate = Some(self.project_certificate().await?);
+        if plan.mode.is_followup() || prepared.recipe.needs_project_certificate {
+            let certificate = self.project_certificate(plan.mode).await?;
+            if plan.mode.is_followup() {
+                executor::pesign::check_certificate(
+                    &self.root.join(inputs::SOURCES).join(plan.name),
+                    &certificate,
+                )
+                .await
+                .map_err(|error| PrepareError::Diagnostic(JobOutcome::Failed, error))?;
+            }
+            prepared.project_certificate = Some(certificate);
+        }
+        if plan.mode.is_followup() {
+            self.pesign_lease().await?;
         }
         Ok(prepared)
     }
 
-    async fn project_certificate(&self) -> Result<ProjectCertificate, PrepareError> {
+    async fn project_certificate(&self, mode: Mode) -> Result<ProjectCertificate, PrepareError> {
         let mut retries = 0;
         let (outcome, reason) = loop {
             let result = self
                 .rpc_with(
                     self.runtime.gateway.project_certificate_client(),
-                    |_| {
+                    |connection| {
+                        connection.check_mode(mode)?;
                         Ok(ProjectCertificateGetRequest {
                             job_id: self.id,
                             attempt: self.attempt,
@@ -429,10 +456,6 @@ impl Job {
         Err(PrepareError::Diagnostic(outcome, anyhow::anyhow!(reason)))
     }
 
-    async fn publish(&self, result: BuildResult) -> Disposition {
-        self.publish_result(result, &[]).await
-    }
-
     async fn publish_kube(&self, report: kube::Report) -> Disposition {
         let outcome = JobOutcome::try_from(report.outcome).unwrap_or(JobOutcome::Badhost);
         let files = crate::pod::metadata_paths(&self.root);
@@ -443,6 +466,7 @@ impl Job {
                 ..BuildResult::empty(outcome)
             },
             &report.files,
+            Mode::Normal,
         )
         .await
     }
@@ -451,6 +475,7 @@ impl Job {
         &self,
         result: BuildResult,
         staged: &[obsr_proto::worker::v1::ResultFile],
+        mode: Mode,
     ) -> Disposition {
         let kind = result.boot_failure.map_or(
             ResultKind::Outcome(result.outcome),
@@ -476,7 +501,7 @@ impl Job {
                 Effect::Stage(_) => tokio::select! {
                     biased;
                     _ = cancel.changed() => continue,
-                    result = upload::stage(self, kind, &result.files) => result.map(|files| {
+                    result = upload::stage(self, kind, &result.files, mode) => result.map(|files| {
                         manifest = files;
                         if kind.includes_outputs() {
                             manifest.extend_from_slice(staged);
@@ -486,7 +511,7 @@ impl Job {
                 },
                 Effect::Commit(_) => {
                     // Check cancellation at dispatch; never abort an issued commit.
-                    upload::commit(self, kind, &manifest, result.telemetry.as_ref())
+                    upload::commit(self, kind, &manifest, result.telemetry.as_ref(), mode)
                         .await
                         .map(|response| match response {
                             upload::Commit::Accepted => Event::Accepted,
