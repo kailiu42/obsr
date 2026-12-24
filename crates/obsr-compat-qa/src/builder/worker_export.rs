@@ -87,6 +87,10 @@ pub(super) fn export(archive: &Path, confirmed: &Path, run: &Path, out: &Path) -
         expected == files,
         "archive inventory does not match worker commit receipt"
     );
+    let submitted_bytes = expected
+        .values()
+        .try_fold(0_u64, |total, file| total.checked_add(file.size))
+        .context("submitted file sizes exceed the resource ledger range")?;
     for entry in fs::read_dir(&attempt)? {
         let name = entry?.file_name();
         ensure!(
@@ -125,7 +129,7 @@ pub(super) fn export(archive: &Path, confirmed: &Path, run: &Path, out: &Path) -
             == Some("succeeded"),
         "observation result differs from the committed worker outcome"
     );
-    validate_resources(&bundle, &observation, identity)?;
+    validate_resources(&bundle, &observation, identity, submitted_bytes)?;
     let install = observation
         .pointer("/install/evidence")
         .and_then(Value::as_str)
@@ -349,7 +353,12 @@ fn sha256(file: File) -> Result<String> {
         .to_owned())
 }
 
-fn validate_resources(bundle: &Path, observation: &Value, identity: (i64, u32)) -> Result<()> {
+fn validate_resources(
+    bundle: &Path,
+    observation: &Value,
+    identity: (i64, u32),
+    submitted_bytes: u64,
+) -> Result<()> {
     let ledger: Ledger = read_json(&bundle.join(LEDGER))?;
     ensure!(
         (ledger.job_id, ledger.attempt) == identity,
@@ -362,6 +371,12 @@ fn validate_resources(bundle: &Path, observation: &Value, identity: (i64, u32)) 
     ensure!(
         serde_json::to_value(ledger.resources)? == *values,
         "resource ledger measurements differ from observation.resources"
+    );
+    ensure!(
+        ledger.resources.staging_bytes >= submitted_bytes,
+        "measured staging bytes {} are below {} confirmed submitted bytes",
+        ledger.resources.staging_bytes,
+        submitted_bytes
     );
     Ok(())
 }
@@ -565,7 +580,7 @@ mod tests {
             fs::write(run.join("provenance.json"), b"{\"schema_version\":1}")?;
             let resources = json!({
                 "setup_ms": 100, "main_ms": 700, "post_ms": 200, "total_ms": 1000,
-                "peak_memory_bytes": 80, "root_bytes": 90, "staging_bytes": 100,
+                "peak_memory_bytes": 80, "root_bytes": 90, "staging_bytes": 512,
                 "host_bytes": 200, "jobs": 2
             });
             write_json(
@@ -765,6 +780,43 @@ mod tests {
             observation["buildenv"] = json!(ENV_XML.trim());
         })?;
         fixture.rejects("observation.buildenv differs");
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_matching_ledger_and_observation_below_submitted_size() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let confirmed: Confirmation = read_json(&fixture.confirmed)?;
+        let total: u64 = confirmed.files.iter().map(|file| file.size).sum();
+        for path in ["resource-ledger.json", "observation.json"] {
+            mutate(&fixture.run.join(path), |document| {
+                document["resources"]["staging_bytes"] = json!(total - 1);
+            })?;
+        }
+        fixture.rejects("confirmed submitted bytes");
+        for path in ["resource-ledger.json", "observation.json"] {
+            mutate(&fixture.run.join(path), |document| {
+                document["resources"]["staging_bytes"] = json!(total);
+            })?;
+        }
+        fixture.export()?;
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_overflowing_confirmed_file_sizes() -> Result<()> {
+        let fixture = Fixture::new()?;
+        for receipt in [&fixture.confirmed, &fixture.attempt.join("manifest.json")] {
+            mutate(receipt, |document| {
+                document["files"]
+                    .as_array_mut()
+                    .expect("fixture files")
+                    .iter_mut()
+                    .find(|file| file["name"] == PACKAGE)
+                    .expect("fixture package")["size"] = json!(u64::MAX);
+            })?;
+        }
+        fixture.rejects("submitted file sizes exceed the resource ledger range");
         Ok(())
     }
 
