@@ -3,6 +3,8 @@
 
 use obsr_proto::worker::v1::{CancelMode, JobOutcome};
 
+use crate::upload::ResultKind;
+
 pub(crate) fn allowed(mode: CancelMode, outcome: JobOutcome) -> bool {
     match mode {
         CancelMode::Unspecified => true,
@@ -26,8 +28,8 @@ pub(super) fn strengthen(current: &mut CancelMode, next: CancelMode) -> bool {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Effect {
-    Stage(JobOutcome),
-    Commit(JobOutcome),
+    Stage(ResultKind),
+    Commit(ResultKind),
     Report(JobOutcome, bool),
 }
 
@@ -46,30 +48,31 @@ pub(super) struct Publication {
 }
 
 impl Publication {
-    pub fn new(outcome: JobOutcome) -> Self {
+    pub fn new(kind: ResultKind) -> Self {
         Self {
             informed: CancelMode::Unspecified,
-            effect: Effect::Stage(outcome),
+            effect: Effect::Stage(kind),
         }
     }
 
     pub fn step(&mut self, event: Event) {
         use Effect::{Commit, Report, Stage};
         use JobOutcome::{Badhost, Failed};
+        use ResultKind::Outcome;
         self.effect = match (self.effect, event) {
             (Report(..), _) => return,
             // W3: a positive reply wins even if a cancellation arrived in flight.
-            (Commit(outcome), Event::Accepted) => Report(outcome, true),
+            (Commit(kind), Event::Accepted) => Report(kind.outcome(), true),
             (_, Event::Mismatch) => Report(Badhost, false),
             // W4/W5: only a stronger cancellation can permit a different submission.
             (_, Event::Cancel(mode)) if strengthen(&mut self.informed, mode) => match mode {
-                CancelMode::Kill => Stage(Failed),
-                CancelMode::Badhost => Stage(Badhost),
+                CancelMode::Kill => Stage(Outcome(Failed)),
+                CancelMode::Badhost => Stage(Outcome(Badhost)),
                 CancelMode::Discard => Report(Failed, false),
                 CancelMode::Unspecified => unreachable!(),
             },
-            (Stage(outcome), Event::Staged) => Commit(outcome),
-            (Stage(outcome) | Commit(outcome), Event::Fenced) => Report(outcome, false),
+            (Stage(kind), Event::Staged) => Commit(kind),
+            (Stage(kind) | Commit(kind), Event::Fenced) => Report(kind.outcome(), false),
             _ => return,
         };
     }
@@ -78,12 +81,41 @@ impl Publication {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use obsr_proto::worker::v1::BootFailure;
     use proptest::prelude::*;
+
+    #[test]
+    fn cancellation_replaces_a_project_failure_even_when_outcome_stays_failed() {
+        let project_failure = ResultKind::ProjectBootFailure(BootFailure::Session);
+        let mut state = Publication::new(project_failure);
+        state.step(Event::Staged);
+        assert_eq!(state.effect, Effect::Commit(project_failure));
+
+        state.step(Event::Cancel(CancelMode::Kill));
+        assert_eq!(
+            state.effect,
+            Effect::Stage(ResultKind::Outcome(JobOutcome::Failed)),
+        );
+        state.step(Event::Staged);
+        assert_eq!(
+            state.effect,
+            Effect::Commit(ResultKind::Outcome(JobOutcome::Failed)),
+        );
+    }
+
+    #[test]
+    fn acknowledged_project_failure_survives_a_late_cancellation() {
+        let mut state = Publication::new(ResultKind::ProjectBootFailure(BootFailure::Launch));
+        state.step(Event::Staged);
+        state.step(Event::Accepted);
+        state.step(Event::Cancel(CancelMode::Discard));
+        assert_eq!(state.effect, Effect::Report(JobOutcome::Failed, true));
+    }
 
     proptest! {
         #[test]
         fn only_permitted_commits_and_terminal_report(events in prop::collection::vec(0u8..7, 1..64)) {
-            let mut state = Publication::new(JobOutcome::Succeeded);
+            let mut state = Publication::new(ResultKind::Outcome(JobOutcome::Succeeded));
             let mut strongest = 0;
             for code in events {
                 let before = state.effect;
@@ -102,15 +134,15 @@ mod tests {
                     continue;
                 }
                 if (1..=3).contains(&code) { strongest = strongest.max(code); }
-                if let Effect::Commit(outcome) = state.effect {
+                if let Effect::Commit(kind) = state.effect {
                     let allowed = [JobOutcome::Succeeded,JobOutcome::Badhost,JobOutcome::Failed];
-                    prop_assert_eq!(allowed.get(strongest as usize),Some(&outcome));
+                    prop_assert_eq!(allowed.get(strongest as usize),Some(&kind.outcome()));
                 }
                 if strongest == 3 || code == 5 {
                     prop_assert!(matches!(state.effect,Effect::Report(_,false)));
                 }
                 if let Effect::Report(outcome,true) = state.effect {
-                    prop_assert_eq!(before, Effect::Commit(outcome));
+                    prop_assert_eq!(before, Effect::Commit(ResultKind::Outcome(outcome)));
                     prop_assert_eq!(code, 4);
                 }
             }

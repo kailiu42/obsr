@@ -30,6 +30,7 @@ pub(crate) struct Resources {
 struct NativeCharge {
     architecture: String,
     disk_overhead: u64,
+    memory_overhead: u64,
     static_charge: ResourceVector,
 }
 
@@ -38,6 +39,7 @@ impl Resources {
         config: &WorkerConfig,
         cache_growth: u64,
         delegated: bool,
+        native_boot: Option<&obsr_builder::kvm::BootPlan>,
     ) -> Result<Self> {
         if let Some(kube) = &config.kubernetes {
             let explicit = config
@@ -124,35 +126,53 @@ impl Resources {
             static_charge.memory_bytes = u64::from(build.vm.memory) * MIB + overhead.memory_bytes;
             static_charge.disk_bytes = u64::from(build.vm.disk) * MIB + overhead.disk_bytes;
         }
-        let native = build.native_kvm.as_ref().map(|profile| {
-            let disk_overhead = (u64::from(profile.input_mib)
-                + u64::from(profile.output_mib)
-                + u64::from(profile.filesystem_mib))
-                * MIB;
-            NativeCharge {
-                architecture: config.worker.hostarch.clone(),
-                disk_overhead,
-                static_charge: ResourceVector {
-                    disk_bytes: u64::from(build.vm.disk) * MIB + disk_overhead,
-                    ..static_charge
-                },
-            }
-        });
+        let native = build
+            .native_kvm
+            .as_ref()
+            .zip(native_boot)
+            .map(|(profile, boot)| -> Result<_> {
+                let disk_overhead = (u64::from(profile.input_mib)
+                    + u64::from(profile.output_mib)
+                    + u64::from(profile.filesystem_mib))
+                    * MIB;
+                let memory_overhead =
+                    crate::executor::native::memory_overhead(config, profile, boot)?;
+                Ok(NativeCharge {
+                    architecture: config.worker.hostarch.clone(),
+                    disk_overhead,
+                    memory_overhead,
+                    static_charge: ResourceVector {
+                        disk_bytes: u64::from(build.vm.disk) * MIB + disk_overhead,
+                        memory_bytes: (u64::from(build.vm.memory) * MIB)
+                            .checked_add(memory_overhead)
+                            .context("native static KVM memory exceeds accounting")?,
+                        ..static_charge
+                    },
+                })
+            })
+            .transpose()?;
         let slots = u128::from(config.worker.slots);
-        let worst_disk = native.as_ref().map_or(static_charge.disk_bytes, |native| {
-            native
-                .static_charge
-                .disk_bytes
-                .max(static_charge.disk_bytes)
-        });
+        let worst = native
+            .as_ref()
+            .map_or(static_charge, |native| ResourceVector {
+                disk_bytes: native
+                    .static_charge
+                    .disk_bytes
+                    .max(static_charge.disk_bytes),
+                memory_bytes: native
+                    .static_charge
+                    .memory_bytes
+                    .max(static_charge.memory_bytes),
+                ..static_charge
+            });
         if slots * u128::from(static_charge.cpu_millis) > u128::from(capacity.cpu_millis)
-            || slots * u128::from(static_charge.memory_bytes) > u128::from(capacity.memory_bytes)
-            || slots * u128::from(worst_disk) > u128::from(capacity.disk_bytes)
+            || slots * u128::from(worst.memory_bytes) > u128::from(capacity.memory_bytes)
+            || slots * u128::from(worst.disk_bytes) > u128::from(capacity.disk_bytes)
         {
             tracing::warn!(
                 slots,
                 ?capacity,
-                ?static_charge,
+                ?worst,
                 "configured slots at static sizing exceed the resource budget; grants may reduce usable concurrency"
             );
         }
@@ -221,17 +241,16 @@ impl Resources {
             // Without CPU delegation --jobs is the only enforceable CPU cap.
             return Err(RejectReason::ExceedsCapacity);
         }
-        let overhead = ResourceVector {
-            disk_bytes: match execution {
-                Execution::Legacy => self.overhead.disk_bytes,
-                Execution::NativeKvm => {
-                    self.native
-                        .as_ref()
-                        .ok_or(RejectReason::ExceedsCapacity)?
-                        .disk_overhead
+        let overhead = match execution {
+            Execution::Legacy => self.overhead,
+            Execution::NativeKvm => {
+                let native = self.native.as_ref().ok_or(RejectReason::ExceedsCapacity)?;
+                ResourceVector {
+                    disk_bytes: native.disk_overhead,
+                    memory_bytes: native.memory_overhead,
+                    ..self.overhead
                 }
-            },
-            ..self.overhead
+            }
         };
         let available = subtract(self.capacity, overhead);
         if !fits(charge, available)
@@ -255,19 +274,15 @@ impl Resources {
     pub(crate) fn advertised(&self, remaining: ResourceVector) -> ResourceVector {
         // Wire quantities are the largest grant we can still accept, excluding
         // the overhead that would be added when accepting that next grant.
-        let disk_bytes = self
+        let worst = self
             .native
             .as_ref()
-            .map_or(self.overhead.disk_bytes, |native| {
-                native.disk_overhead.max(self.overhead.disk_bytes)
-            });
-        subtract(
-            remaining,
-            ResourceVector {
-                disk_bytes,
+            .map_or(self.overhead, |native| ResourceVector {
+                disk_bytes: native.disk_overhead.max(self.overhead.disk_bytes),
+                memory_bytes: native.memory_overhead.max(self.overhead.memory_bytes),
                 ..self.overhead
-            },
-        )
+            });
+        subtract(remaining, worst)
     }
 
     pub(crate) fn metrics(&self, available: ResourceVector) {
@@ -472,13 +487,14 @@ mod tests {
     #[test]
     fn native_and_legacy_share_capacity_without_charging_native_for_swap() {
         let capacity = vector(4000, 8192 * MIB, 30 * MIB);
-        let static_native = vector(1000, 2048 * MIB, 19 * MIB);
+        let static_native = vector(1000, 2304 * MIB, 19 * MIB);
         let resources = Resources {
             vm: VmType::Kvm,
             overhead: vector(0, 512 * MIB, 10 * MIB),
             native: Some(NativeCharge {
                 architecture: "x86_64".to_owned(),
                 disk_overhead: 7 * MIB,
+                memory_overhead: 768 * MIB,
                 static_charge: static_native,
             }),
             ..Resources::fixture(capacity, vector(1000, 2048 * MIB, 22 * MIB))
@@ -498,6 +514,15 @@ mod tests {
         assert_eq!(legacy.disk_bytes, 22 * MIB);
         assert!(!fits(legacy, resources.remaining([static_native])));
         assert_eq!(resources.advertised(capacity).disk_bytes, 20 * MIB);
+        assert_eq!(resources.advertised(capacity).memory_bytes, 7424 * MIB);
+        let oversized = ResourceGrant {
+            charged: Some(vector(1000, 7424 * MIB + 1, MIB)),
+            ..grant
+        };
+        assert_eq!(
+            resources.charge(&oversized, Execution::NativeKvm),
+            Err(RejectReason::ExceedsCapacity)
+        );
         assert_eq!(resources.remaining([]), capacity);
     }
 

@@ -37,6 +37,19 @@ build:
   vm_type: kvm
   vm:
     overhead: 512  # MiB reserved per KVM build for QEMU
+  # Optional native RPM runner; omit this whole block for legacy obs-build.
+  # native_kvm:
+  #   policy: pinned-only
+  #   # To use policy: project-first, explicitly trust this exact worker.pool:
+  #   # trusted_pool: default
+  #   runner: /var/lib/obsr-worker/boot/runner
+  #   fallback: /var/lib/obsr-worker/boot/fallback
+  #   public_key_file: /etc/obsr/boot.pub
+  #   input_mib: 1024
+  #   output_mib: 128
+  #   filesystem_mib: 1024
+  #   guest_reserved_mib: 128
+  #   max_output_files: 128
 
 cache:
   dir: /var/cache/obsr-worker

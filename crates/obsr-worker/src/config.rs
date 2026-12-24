@@ -164,6 +164,10 @@ pub(crate) struct Build {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct NativeKvm {
+    /// Exact worker.pool whose full guest boot chain the administrator trusts.
+    trusted_pool: Option<String>,
+    /// Boot routing; defaults to project-first only when trusted_pool is set.
+    policy: Option<NativeBootPolicy>,
     /// Absolute directory of the signed runner overlay and profile.
     pub(crate) runner: PathBuf,
     /// Absolute directory of the independently signed, fixed kernel and initrd.
@@ -176,10 +180,20 @@ pub(crate) struct NativeKvm {
     pub(crate) output_mib: u32,
     /// Filesystem and metadata reservation for the native path (MiB).
     pub(crate) filesystem_mib: u32,
-    /// Guest system reservation included in `build.vm.overhead` (MiB).
+    /// Guest system memory reserved in addition to `build.vm.overhead` (MiB).
     pub(crate) guest_reserved_mib: u32,
     /// Maximum number of returned files for one build.
     pub(crate) max_output_files: u32,
+}
+
+/// Native KVM boot routing for a validated worker configuration.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum NativeBootPolicy {
+    /// Use only the administrator's signed kernel and initrd.
+    PinnedOnly,
+    /// Prefer the project boot chain when the signed runner profile can route it.
+    ProjectFirst,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -448,6 +462,7 @@ impl WorkerConfig {
             );
         }
         if let Some(native) = &self.build.native_kvm {
+            native.boot_policy(&self.worker.pool)?;
             ensure!(
                 self.build.vm_type == VmType::Kvm
                     && native.runner.is_absolute()
@@ -460,7 +475,7 @@ impl WorkerConfig {
                     && native.output_mib > 0
                     && native.filesystem_mib > 1
                     && native.guest_reserved_mib > 0
-                    && native.guest_reserved_mib < self.build.vm.overhead
+                    && self.build.vm.overhead > 0
                     && native.max_output_files > 0,
                 "invalid build.native_kvm storage, memory or file budget"
             );
@@ -540,6 +555,14 @@ impl WorkerConfig {
         Ok(())
     }
 
+    /// Returns the effective boot policy for a validated native worker.
+    pub(crate) fn native_boot_policy(&self) -> Option<NativeBootPolicy> {
+        self.build
+            .native_kvm
+            .as_ref()
+            .and_then(|native| native.boot_policy(&self.worker.pool).ok())
+    }
+
     /// Returns storage trust settings that can be passed to a build Pod.
     pub(crate) fn pod_storage(&self) -> Result<(Vec<String>, Option<String>)> {
         let ca = self
@@ -581,6 +604,19 @@ impl WorkerConfig {
 }
 
 impl NativeKvm {
+    fn boot_policy(&self, pool: &str) -> Result<NativeBootPolicy> {
+        match (self.trusted_pool.as_deref(), self.policy) {
+            (Some(trusted), _) if trusted != pool => {
+                bail!("build.native_kvm.trusted_pool must exactly match worker.pool")
+            }
+            (Some(_), policy) => Ok(policy.unwrap_or(NativeBootPolicy::ProjectFirst)),
+            (None, Some(NativeBootPolicy::PinnedOnly)) => Ok(NativeBootPolicy::PinnedOnly),
+            (None, _) => {
+                bail!("build.native_kvm without trusted_pool requires explicit policy: pinned-only")
+            }
+        }
+    }
+
     pub(crate) fn public_key(&self) -> Result<[u8; 32]> {
         obsr_builder::kvm::read_boot_public_key(&self.public_key_file)
             .context("read build.native_kvm.public_key_file")
@@ -880,6 +916,84 @@ cache: {dir: /var/cache/obsr-worker}
         assert_eq!(WorkerConfig::parse(YAML)?.build.vm_type, VmType::Podman);
         let kvm = YAML.replace("vm_type: podman", "vm_type: kvm");
         assert_eq!(WorkerConfig::parse(&kvm)?.build.vm_type, VmType::Kvm);
+        Ok(())
+    }
+
+    #[test]
+    fn native_boot_policy_requires_an_exact_trusted_pool_or_explicit_pinning() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let secret = dir.path().join("secret");
+        fs::write(&secret, b"test-secret")?;
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o600))?;
+        let executable = dir.path().join("build");
+        fs::write(&executable, b"#!/bin/sh\n")?;
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))?;
+
+        assert_eq!(WorkerConfig::parse(YAML)?.native_boot_policy(), None);
+        for (settings, expected) in [
+            ("", Err("requires explicit policy: pinned-only")),
+            (
+                ", policy: project-first",
+                Err("requires explicit policy: pinned-only"),
+            ),
+            (
+                ", trusted_pool: null",
+                Err("requires explicit policy: pinned-only"),
+            ),
+            (", trusted_pool: ''", Err("must exactly match worker.pool")),
+            (", trusted_pool: '*'", Err("must exactly match worker.pool")),
+            (
+                ", trusted_pool: 'default '",
+                Err("must exactly match worker.pool"),
+            ),
+            (
+                ", trusted_pool: Default",
+                Err("must exactly match worker.pool"),
+            ),
+            (
+                ", trusted_pool: other, policy: pinned-only",
+                Err("must exactly match worker.pool"),
+            ),
+            (", policy: pinned-only", Ok(NativeBootPolicy::PinnedOnly)),
+            (
+                ", trusted_pool: default",
+                Ok(NativeBootPolicy::ProjectFirst),
+            ),
+            (
+                ", trusted_pool: default, policy: project-first",
+                Ok(NativeBootPolicy::ProjectFirst),
+            ),
+            (
+                ", trusted_pool: default, policy: pinned-only",
+                Ok(NativeBootPolicy::PinnedOnly),
+            ),
+        ] {
+            let yaml = YAML.replace(
+                "vm_type: podman}",
+                &format!(
+                    "vm_type: kvm, native_kvm: {{runner: /runner, fallback: /fallback, \
+                     public_key_file: /boot.pub, input_mib: 1024, output_mib: 32, \
+                     filesystem_mib: 272, guest_reserved_mib: 128, max_output_files: 32\
+                     {settings}}}}}"
+                ),
+            );
+            let mut config = WorkerConfig::parse(&yaml)?;
+            config.oidc.client_secret_file = secret.clone();
+            config.build.obs_build = executable.clone();
+            config.build.root_dir = dir.path().join("roots");
+            config.cache.dir = dir.path().join("cache");
+            match expected {
+                Ok(policy) => {
+                    config.validate()?;
+                    assert_eq!(config.native_boot_policy(), Some(policy), "{settings}");
+                }
+                Err(message) => {
+                    let error = config.validate().unwrap_err().to_string();
+                    assert!(error.contains(message), "{settings}: {error}");
+                    assert_eq!(config.native_boot_policy(), None, "{settings}");
+                }
+            }
+        }
         Ok(())
     }
 

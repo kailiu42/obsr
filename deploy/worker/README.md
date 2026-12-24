@@ -40,6 +40,46 @@ for the request and the migration, repostore, scheduler, dispatcher and
 worker rollout order. Do not downgrade to a dispatcher that ignores
 isolation policies.
 
+## Native KVM boot policy
+
+This policy applies only to the native RPM runner (`build.native_kvm`).
+Ordinary KVM, Podman, and Kubernetes workers need no configuration changes.
+Both native policies require `/dev/kvm`, a signed runner and profile, a
+separately signed fixed kernel and initrd, and the administrator-managed
+public key. The worker checks the signed fixed chain at startup before
+advertising native capability.
+
+* `build.native_kvm.policy: pinned-only` always uses the signed fixed boot
+  chain. Set this explicitly on existing native workers before upgrading
+  if you do not intend to trust project-controlled boot material.
+* `build.native_kvm.policy: project-first` allows project-supplied
+  kernels and initrds to run with the signed runner overlay. This gives
+  inputs from the pool control of guest boot, not just build scripts.
+  Use it only for a pool whose project inputs you trust with that
+  authority. Set `build.native_kvm.trusted_pool` to the exact
+  `worker.pool` for that worker; wildcards and labels do not grant trust.
+  With an exact binding, omitting `policy` selects `project-first`.
+  A mismatched binding or a missing binding without explicit
+  `pinned-only` is a startup error. Project boot failures are reported
+  as failed builds; the worker does not retry them with the fixed chain.
+
+For a rollout, first upgrade the dispatcher to worker protocol revision 3.
+Drain the native worker, install the updated worker and signed boot
+components, then validate its updated configuration. Start with
+`pinned-only` unless the pool is already approved for full guest boot
+control. For `project-first`, delegate cgroup v2 CPU and memory
+controllers to the worker (`Delegate=yes` for systemd) and check `/readyz`
+after restart. Project-first workers must negotiate revision 3 when
+connecting or reconnecting and do not become ready against an older
+dispatcher. Pinned-only workers still accept the older protocol.
+
+To roll back project-first, drain its workers while the revision 3
+dispatcher is still available so they can report in-flight results.
+Remove `trusted_pool`, set `policy: pinned-only`, and restart. If also
+rolling back the worker binary, restore its compatible fixed-only
+configuration before starting it. Downgrade the dispatcher only after
+project-first workers are drained and no longer reconnect in that mode.
+
 ## Project signing certificate in local worker builds
 
 A recipe can request the effective project signing certificate with a
@@ -87,7 +127,10 @@ capacity that exceeds available resources.
 `worker.slots` remains the maximum number of concurrent builds, but builds
 with a resource grant must also fit the remaining budget. When sizing a
 KVM worker for full concurrency, add `build.vm.overhead` (default 512 MiB)
-to each guest's memory, and twice `build.vm.swap` to each build's disk.
+to each guest's memory. For ordinary KVM also add twice `build.vm.swap`
+to each build's disk. Native KVM charges `build.native_kvm.guest_reserved_mib`
+separately from QEMU overhead, and project-first reserves additional memory
+for preparing the project kernel and initrd.
 For static builds, use `build.vm.memory` and `build.vm.disk` as the
 guest sizes. If the configured static builds cannot all fit, the worker
 warns at startup. Builds without a grant still use the static arguments
@@ -101,7 +144,9 @@ Podman needs writable delegation with the `cpu`, `memory` and `pids`
 controllers. Without it, Podman falls back to revision 1 and fixed build
 specs **only if the entire `capacity` block is omitted**; otherwise startup
 fails. KVM stays on revision 2 without delegation and still applies guest
-specs through QEMU, but loses cgroup measurement and enforcement.
+specs through QEMU, but loses cgroup measurement and enforcement. This
+revision 2 behavior is for ordinary KVM; probed native KVM advertises
+revision 3, and its `project-first` mode requires delegation as above.
 
 Podman builds in delegated cgroups are subject to the worker's service
 limits, including `MemoryMax`. Check the limits before upgrading if past

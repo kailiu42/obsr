@@ -126,7 +126,7 @@ pub(crate) async fn stage(
 ) -> Result<PreparedInputs, InputError> {
     let sources = Source::check_manifest(plan, &resolved.sources)?;
     let binaries = binaries(plan, resolved)?;
-    if let Some(limit) = native_input_cap {
+    let native_staged_bytes = if let Some(limit) = native_input_cap {
         // Cache materialization can copy across filesystems or retain an unlinked
         // cache inode. Charge the full staged size before downloading anything.
         let size = resolved
@@ -138,12 +138,13 @@ pub(crate) async fn stage(
                 // Include block rounding and per-input staging metadata.
                 total.checked_add(bytes.checked_next_multiple_of(4096)?.checked_add(4096)?)
             });
-        if size.is_none_or(|size| size > limit) {
-            return Err(InputError::Manifest(
+        size.filter(|&size| size <= limit)
+            .ok_or(InputError::Manifest(
                 "native input staging exceeds its budget",
-            ));
-        }
-    }
+            ))?
+    } else {
+        0
+    };
     let root = if root.is_absolute() {
         Cow::Borrowed(root)
     } else {
@@ -181,6 +182,7 @@ pub(crate) async fn stage(
         dependencies: Vec::with_capacity(binaries.len()),
         sources: prepared_sources,
         package_pins: BTreeMap::new(),
+        native_staged_bytes,
     };
     let packages = root.join(PACKAGES);
     for (index, binary) in binaries {
@@ -229,6 +231,7 @@ pub(crate) struct PreparedInputs {
     pub(crate) dependencies: Vec<BuildDependency>,
     pub(crate) sources: Vec<PreparedSource>,
     pub(crate) package_pins: BTreeMap<String, (u64, String)>,
+    pub(crate) native_staged_bytes: u64,
 }
 
 pub(crate) struct PreparedSource {

@@ -2,13 +2,13 @@
 
 use crate::{
     inputs,
-    slot::{Failure, Job, RpcFailure},
+    slot::{Failure, Job, LeaseConnection, RpcFailure},
 };
-use obsr_proto::RESOURCE_PROTOCOL_REVISION;
 use obsr_proto::worker::v1::{
-    BeginUploadRequest, CancelMode, CommitResultRequest, CommitResultStatus, JobOutcome,
-    ResourceTelemetry, ResultFile,
+    BeginUploadRequest, BootFailure, CancelMode, CommitResultRequest, CommitResultStatus,
+    JobOutcome, ResourceTelemetry, ResultFile,
 };
+use obsr_proto::{PROJECT_BOOT_PROTOCOL_REVISION, RESOURCE_PROTOCOL_REVISION};
 use obsr_storage_client::worker::{DataPlaneError, UploadTarget};
 use std::{
     collections::BTreeMap,
@@ -38,6 +38,45 @@ pub(crate) enum Commit {
     Fenced { lease_id: u64 },
 }
 
+/// Project boot failures are `Failed` results with a distinct, diagnostics-only payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResultKind {
+    Outcome(JobOutcome),
+    ProjectBootFailure(BootFailure),
+}
+
+impl ResultKind {
+    pub(crate) fn outcome(self) -> JobOutcome {
+        match self {
+            Self::Outcome(outcome) => outcome,
+            Self::ProjectBootFailure(_) => JobOutcome::Failed,
+        }
+    }
+
+    pub(crate) fn includes_outputs(self) -> bool {
+        matches!(
+            self,
+            Self::Outcome(JobOutcome::Succeeded | JobOutcome::Genbuildreqs | JobOutcome::Unchanged)
+        )
+    }
+
+    pub(crate) fn allowed(self, mode: CancelMode) -> bool {
+        match self {
+            Self::Outcome(outcome) => crate::slot::allowed(mode, outcome),
+            Self::ProjectBootFailure(_) => mode == CancelMode::Unspecified,
+        }
+    }
+
+    fn check_revision(self, revision: u32) -> Result<(), Failure> {
+        if matches!(self, Self::ProjectBootFailure(_)) && revision < PROJECT_BOOT_PROTOCOL_REVISION
+        {
+            // An ordinary FAILED result is not a replay of a ProjectBoot failure.
+            return Err(Failure::Fenced);
+        }
+        Ok(())
+    }
+}
+
 fn classify(err: DataPlaneError) -> Failure {
     match err {
         DataPlaneError::UploadExpired => Failure::Retry,
@@ -45,10 +84,11 @@ fn classify(err: DataPlaneError) -> Failure {
     }
 }
 
-async fn begin(job: &Job) -> Result<UploadTarget, Problem> {
+async fn begin(job: &Job, kind: ResultKind) -> Result<UploadTarget, Problem> {
     let (response, lease_id) = job
         .rpc_tracked(
-            |_| {
+            |connection| {
+                kind.check_revision(connection.revision)?;
                 Ok(BeginUploadRequest {
                     job_id: job.id,
                     attempt: job.attempt,
@@ -75,6 +115,7 @@ async fn begin(job: &Job) -> Result<UploadTarget, Problem> {
 
 async fn file(
     job: &Job,
+    kind: ResultKind,
     target: &mut UploadTarget,
     name: &str,
     path: &Path,
@@ -102,7 +143,7 @@ async fn file(
             }
             Err(DataPlaneError::UploadExpired) if !expired => {
                 expired = true;
-                *target = begin(job).await?;
+                *target = begin(job, kind).await?;
             }
             Err(DataPlaneError::Unauthorized) if !renewed => {
                 renewed = true;
@@ -115,20 +156,19 @@ async fn file(
 
 pub(crate) async fn stage(
     job: &Job,
-    outcome: JobOutcome,
+    kind: ResultKind,
     files: &BTreeMap<String, PathBuf>,
 ) -> Result<Vec<ResultFile>, Problem> {
-    let mut target = begin(job).await?;
-    let mut manifest = vec![file(job, &mut target, "logfile", &job.root.join(".build.log")).await?];
-    if outcome != JobOutcome::Badhost {
-        manifest.push(file(job, &mut target, "meta", &job.root.join(".build.meta")).await?);
+    let mut target = begin(job, kind).await?;
+    let log = job.root.join(".build.log");
+    let mut manifest = vec![file(job, kind, &mut target, "logfile", &log).await?];
+    if kind.outcome() != JobOutcome::Badhost {
+        let meta = job.root.join(".build.meta");
+        manifest.push(file(job, kind, &mut target, "meta", &meta).await?);
     }
-    if matches!(
-        outcome,
-        JobOutcome::Succeeded | JobOutcome::Genbuildreqs | JobOutcome::Unchanged
-    ) {
+    if kind.includes_outputs() {
         for (name, path) in files {
-            manifest.push(file(job, &mut target, name, path).await?);
+            manifest.push(file(job, kind, &mut target, name, path).await?);
         }
     }
     Ok(manifest)
@@ -136,33 +176,20 @@ pub(crate) async fn stage(
 
 pub(crate) async fn commit(
     job: &Job,
-    outcome: JobOutcome,
+    kind: ResultKind,
     files: &[ResultFile],
     telemetry: Option<&ResourceTelemetry>,
 ) -> Result<Commit, Problem> {
+    let payload = CommitPayload {
+        job_id: job.id,
+        attempt: job.attempt,
+        kind,
+        files,
+        telemetry,
+    };
     let (response, lease_id) = job
         .rpc_tracked(
-            |connection| {
-                let cancel = *job.cancel.borrow();
-                if !crate::slot::allowed(cancel, outcome) {
-                    return Err(Failure::Fenced);
-                }
-                Ok(CommitResultRequest {
-                    job_id: job.id,
-                    attempt: job.attempt,
-                    lease_id: connection.id,
-                    outcome: outcome.into(),
-                    files: files.to_vec(),
-                    telemetry: if connection.revision >= RESOURCE_PROTOCOL_REVISION
-                        && cancel == CancelMode::Unspecified
-                    {
-                        telemetry.cloned()
-                    } else {
-                        None
-                    },
-                    boot_failure: None,
-                })
-            },
+            |connection| payload.request(connection, *job.cancel.borrow()),
             |mut client, req| async move { client.commit_result(req).await },
         )
         .await
@@ -178,4 +205,107 @@ pub(crate) async fn commit(
         },
         CommitResultStatus::Unspecified => Commit::Fenced { lease_id },
     })
+}
+
+struct CommitPayload<'a> {
+    job_id: u64,
+    attempt: u32,
+    kind: ResultKind,
+    files: &'a [ResultFile],
+    telemetry: Option<&'a ResourceTelemetry>,
+}
+
+impl CommitPayload<'_> {
+    fn request(
+        &self,
+        connection: LeaseConnection,
+        cancel: CancelMode,
+    ) -> Result<CommitResultRequest, Failure> {
+        if !self.kind.allowed(cancel) {
+            return Err(Failure::Fenced);
+        }
+        self.kind.check_revision(connection.revision)?;
+        let (boot_failure, telemetry) = match self.kind {
+            ResultKind::ProjectBootFailure(phase) => (Some(phase.into()), None),
+            ResultKind::Outcome(_)
+                if connection.revision >= RESOURCE_PROTOCOL_REVISION
+                    && cancel == CancelMode::Unspecified =>
+            {
+                (None, self.telemetry.cloned())
+            }
+            ResultKind::Outcome(_) => (None, None),
+        };
+        Ok(CommitResultRequest {
+            job_id: self.job_id,
+            attempt: self.attempt,
+            lease_id: connection.id,
+            outcome: self.kind.outcome().into(),
+            files: self.files.to_vec(),
+            telemetry,
+            boot_failure,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::time::Instant;
+
+    #[test]
+    fn project_boot_failure_replays_on_the_current_lease_without_downgrading() {
+        let files = [ResultFile {
+            name: "logfile".into(),
+            ..ResultFile::default()
+        }];
+        let telemetry = ResourceTelemetry {
+            setup_wall_ms: Some(45),
+            ..ResourceTelemetry::default()
+        };
+        let payload = CommitPayload {
+            job_id: 42,
+            attempt: 3,
+            kind: ResultKind::ProjectBootFailure(BootFailure::Handshake),
+            files: &files,
+            telemetry: Some(&telemetry),
+        };
+        let connection = LeaseConnection {
+            id: 123,
+            revision: PROJECT_BOOT_PROTOCOL_REVISION,
+            deadline: Instant::now(),
+        };
+        let first = payload
+            .request(connection, CancelMode::Unspecified)
+            .expect("revision 3 supports project boot failure");
+        assert_eq!(first.lease_id, connection.id);
+        assert_eq!(first.outcome(), JobOutcome::Failed);
+        assert_eq!(first.files, files);
+        assert_eq!(first.boot_failure, Some(BootFailure::Handshake.into()));
+        assert!(first.telemetry.is_none());
+        let resumed = LeaseConnection {
+            id: 124,
+            ..connection
+        };
+        assert_eq!(
+            payload.request(resumed, CancelMode::Unspecified),
+            Ok(CommitResultRequest {
+                lease_id: resumed.id,
+                ..first
+            }),
+        );
+        assert_eq!(
+            payload.request(
+                LeaseConnection {
+                    revision: RESOURCE_PROTOCOL_REVISION,
+                    ..resumed
+                },
+                CancelMode::Unspecified,
+            ),
+            Err(Failure::Fenced),
+        );
+        assert_eq!(
+            payload.request(resumed, CancelMode::Kill),
+            Err(Failure::Fenced),
+        );
+    }
 }

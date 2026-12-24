@@ -25,14 +25,16 @@ mod upload;
 use std::{collections::BTreeSet, ffi::OsStr, path::Path, sync::Arc};
 
 use anyhow::{Result, ensure};
-use obsr_proto::{RESOURCE_PROTOCOL_REVISION, worker::v1::ExecutionClass};
+use obsr_proto::{
+    PROJECT_BOOT_PROTOCOL_REVISION, RESOURCE_PROTOCOL_REVISION, worker::v1::ExecutionClass,
+};
 use obsr_storage_client::worker::WorkerDataPlane;
 use obsr_telemetry::{
     Health, LogFormat, LogOptions, admin_router, init_logging, install_metrics, serve_admin,
 };
 use tokio::sync::watch;
 
-use config::WorkerConfig;
+use config::{NativeBootPolicy, WorkerConfig};
 
 mod component {
     include!(concat!(env!("OUT_DIR"), "/component.rs"));
@@ -73,6 +75,7 @@ pub async fn run(path: &Path) -> Result<()> {
     })?;
     let config = WorkerConfig::load(path)?;
     let native_kvm = executor::native::load(&config)?;
+    let project_first = config.native_boot_policy() == Some(NativeBootPolicy::ProjectFirst);
     let health = Health::new();
     let session_ready = health.component("gateway");
     let router = admin_router(health, Some(install_metrics()?));
@@ -103,6 +106,11 @@ pub async fn run(path: &Path) -> Result<()> {
                     let error = error.context(
                         "build cgroup v2 delegation unavailable (systemd needs Delegate=yes)",
                     );
+                    if project_first {
+                        return Err(error.context(
+                            "native KVM project-first requires memory cgroup delegation",
+                        ));
+                    }
                     match vm {
                         executor::VmType::Podman if config.capacity.is_some() => return Err(error),
                         executor::VmType::Podman => tracing::warn!(
@@ -119,6 +127,10 @@ pub async fn run(path: &Path) -> Result<()> {
                 }
             }
         };
+        ensure!(
+            !project_first || cgroups.as_ref().is_some_and(cgroup::Cgroups::has_memory),
+            "native KVM project-first requires cgroup v2 memory controller delegation"
+        );
         for slot in if kube.is_none() {
             stale_slots(&config, cgroups.as_ref())?
         } else {
@@ -142,6 +154,7 @@ pub async fn run(path: &Path) -> Result<()> {
             &config,
             cache.remaining_growth().await,
             cgroups.is_some(),
+            native_kvm.as_ref(),
         )?;
         let mut hello = hostinfo::hello(&config)?;
         if let Some(kube) = &kube {
@@ -166,6 +179,7 @@ pub async fn run(path: &Path) -> Result<()> {
             } as i32;
             hello.capabilities.clone_from(&config.worker.capabilities);
             if native_kvm.is_some() {
+                hello.protocol_revision = PROJECT_BOOT_PROTOCOL_REVISION;
                 hello
                     .capabilities
                     .push(executor::native::CAPABILITY.to_owned());

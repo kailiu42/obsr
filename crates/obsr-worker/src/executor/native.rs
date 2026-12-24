@@ -1,6 +1,9 @@
 //! Native KVM is chosen before admission; this executor never publishes a result.
 
+mod boot;
+
 use std::{
+    cell::Cell,
     fs::OpenOptions,
     io::Write,
     path::{Path, PathBuf},
@@ -11,14 +14,14 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use md5::{Digest, Md5};
 use obsr_builder::{
-    driver::{Cancellation, ReapError, RunRequest, RunResult},
+    driver::{Cancellation, RunRequest, RunResult},
     kvm::{self, BootPlan, VmBudget},
 };
 use obsr_buildrecipe::recipe::RecipeType;
 use obsr_model::xml::{self, BuildInfo};
 use obsr_proto::{
     builder::v1::{self as wire, Outcome, Phase, Sample, StopReason, envelope::Body},
-    worker::v1::{CancelMode, JobOutcome, ResourceGrant, ResourceTelemetry},
+    worker::v1::{BootFailure, CancelMode, JobOutcome, ResourceGrant, ResourceTelemetry},
 };
 use tokio::sync::watch;
 
@@ -28,7 +31,7 @@ use super::{
 };
 use crate::{
     Runtime,
-    config::{NativeKvm, WorkerConfig},
+    config::{NativeBootPolicy, NativeKvm, WorkerConfig},
     inputs::PreparedInputs,
     resources::MIB,
 };
@@ -81,8 +84,23 @@ pub(crate) fn supports(buildinfo: &[u8], architecture: &str) -> bool {
 }
 
 pub(crate) fn input_stage_cap(config: &NativeKvm) -> u64 {
-    // Half for original input materialization, half for the object disk.
-    u64::from(config.input_mib) * MIB / 2
+    u64::from(config.input_mib) * MIB
+}
+
+pub(crate) fn memory_overhead(
+    config: &WorkerConfig,
+    native: &NativeKvm,
+    fixed: &BootPlan,
+) -> Result<u64> {
+    let vm = (u64::from(config.build.vm.overhead) + u64::from(native.guest_reserved_mib)) * MIB;
+    let project = if config.native_boot_policy() == Some(NativeBootPolicy::ProjectFirst) {
+        boot::memory_reservation(input_stage_cap(native), fixed.overlay_bytes())
+            .context("native boot memory reservation exceeds accounting")?
+    } else {
+        0
+    };
+    vm.checked_add(project)
+        .context("native KVM memory exceeds accounting")
 }
 
 pub(crate) struct Attempt {
@@ -132,34 +150,75 @@ pub(crate) async fn execute(
     };
     let mut result = match joined {
         Ok((build, observed)) => {
-            let telemetry = observed.telemetry();
             let mut result = match build {
                 Ok((attempt, report)) => {
-                    match collect(attempt, report, observed.statistics()).await {
-                        Ok(result) => result,
-                        Err(error) => failure(&root, &error, false).await,
+                    if let Some(settlement) = rejected_report(&report, &observed) {
+                        let outcome = Outcome::try_from(report.report.outcome);
+                        failure(
+                            &root,
+                            &anyhow::anyhow!("native KVM report: {outcome:?}"),
+                            settlement,
+                        )
+                        .await
+                    } else {
+                        let stats = if observed.project {
+                            ObsStatistics::default()
+                        } else {
+                            observed.statistics()
+                        };
+                        match collect(attempt, report, stats).await {
+                            Ok(result) => result,
+                            Err(error) => {
+                                failure(&root, &error, boot::classify(&error, false)).await
+                            }
+                        }
                     }
                 }
                 Err(error) => {
-                    let drain = error.downcast_ref::<ReapError>().is_some();
-                    let stopped = *stop.borrow() != CancelMode::Unspecified;
-                    if !drain && cancellation.reason().is_some() && stopped {
-                        BuildResult::empty(JobOutcome::Failed)
-                    } else {
-                        failure(&root, &error, drain).await
+                    let mut settlement = boot::classify(&error, observed.project);
+                    if observed.oom_kills.is_some() {
+                        settlement.outcome = JobOutcome::Failed;
+                        settlement.stage = None;
+                    } else if observed.log_failed {
+                        settlement.outcome = JobOutcome::Badhost;
+                        settlement.stage = None;
                     }
+                    failure(&root, &error, settlement).await
                 }
             };
-            result.telemetry = telemetry;
+            if result.boot_failure.is_none() {
+                result.telemetry = observed.publication_telemetry();
+            }
             result
         }
-        Err(error) => failure(&root, &error.into(), true).await,
+        Err(error) => {
+            failure(
+                &root,
+                &error.into(),
+                boot::Settlement {
+                    drain: true,
+                    ..boot::Settlement::plain(JobOutcome::Badhost)
+                },
+            )
+            .await
+        }
     };
     if !result.drain
         && let Some(groups) = &runtime.cgroups
         && let Err(error) = groups.cleanup(slot, runtime.config.build.kill_grace).await
     {
-        result = failure(&root, &error, true).await;
+        tracing::error!(slot, %error, "native KVM cgroup cleanup failed");
+        if result.outcome == JobOutcome::Succeeded {
+            // A success cannot survive unconfirmed destruction of the VM.
+            result = BuildResult::empty(JobOutcome::Badhost);
+        }
+        result.drain = true;
+    }
+    if *stop.borrow() != CancelMode::Unspecified || stop.has_changed().is_err() {
+        return BuildResult {
+            drain: result.drain,
+            ..BuildResult::empty(JobOutcome::Failed)
+        };
     }
     result
 }
@@ -172,13 +231,36 @@ fn stop_reason(mode: CancelMode) -> Option<StopReason> {
     }
 }
 
-async fn failure(root: &Path, error: &anyhow::Error, drain: bool) -> BuildResult {
-    if let Err(log_error) = process::note(root, &format!("native KVM: {error:#}")).await {
+async fn failure(root: &Path, error: &anyhow::Error, settlement: boot::Settlement) -> BuildResult {
+    let stage = settlement.stage;
+    let diagnostic = format!("native KVM {stage:?}: {error:#}");
+    let end = diagnostic.floor_char_boundary(8192);
+    tracing::warn!(?stage, outcome = ?settlement.outcome, drain = settlement.drain, "native KVM attempt failed");
+    if let Err(log_error) = process::note(root, &diagnostic[..end]).await {
         tracing::warn!(%log_error, "could not write native KVM diagnostic");
     }
     BuildResult {
-        drain,
-        ..BuildResult::empty(JobOutcome::Badhost)
+        drain: settlement.drain,
+        boot_failure: stage,
+        ..BuildResult::empty(settlement.outcome)
+    }
+}
+
+fn rejected_report(run: &RunResult, observed: &Observed) -> Option<boot::Settlement> {
+    let outcome = Outcome::try_from(run.report.outcome).ok()?;
+    if observed.oom_kills.is_some() {
+        Some(boot::Settlement::plain(JobOutcome::Failed))
+    } else if matches!(outcome, Outcome::InfrastructureFailure | Outcome::Capacity)
+        || (observed.project && outcome == Outcome::Timeout && observed.started.is_none())
+    {
+        // A guest report is not independent evidence of a host fault or sizing error.
+        Some(if observed.project {
+            boot::Settlement::project(BootFailure::Session)
+        } else {
+            boot::Settlement::plain(JobOutcome::Failed)
+        })
+    } else {
+        None
     }
 }
 
@@ -194,29 +276,54 @@ fn build(
         .native_kvm
         .as_ref()
         .context("missing native KVM configuration")?;
-    let bundle = runtime
+    let fixed = runtime
         .native_kvm
         .as_ref()
         .context("missing probed native KVM bundle")?;
+    let policy = config
+        .native_boot_policy()
+        .context("missing native KVM boot policy")?;
     let plan = BuildPlan::new(&attempt.info)?;
     let run_id = format!(
         "{}.{}.{}",
         attempt.identity.job_id, attempt.identity.attempt, attempt.identity.lease_generation
     );
     let (limits, vm, cpu_limit) = limits(config, native, &attempt.info, attempt.grant.as_ref())?;
+    let input_bytes = input_stage_cap(native);
+    let staged = attempt.inputs.native_staged_bytes;
+    let object_budget = boot::object_budget(input_bytes, staged)?;
     let packed = native_inputs::build(
         &attempt.root,
         &plan,
         &attempt.inputs,
         (&run_id, attempt.identity, cancellation),
-        bundle.profile(),
+        fixed.profile(),
         limits,
-        input_stage_cap(native),
+        object_budget,
     )?;
+    let remaining = boot::input_remaining(
+        input_bytes,
+        staged,
+        packed.objects.as_file().metadata()?.len(),
+    )
+    .context("native object disk exceeds the admitted input budget")?;
+    // vm.memory_bytes already includes the guest-side boot reservation.
+    let host_memory = vm
+        .memory_bytes
+        .checked_add(
+            memory_overhead(config, native, fixed)? - u64::from(native.guest_reserved_mib) * MIB,
+        )
+        .context("native cgroup limit exceeds admitted memory")?;
     let group = runtime
         .cgroups
         .as_ref()
-        .map(|groups| groups.create(attempt.slot, Some(cpu_limit), None))
+        .map(|groups| {
+            groups.create(
+                attempt.slot,
+                Some(cpu_limit),
+                groups.has_memory().then_some(host_memory),
+            )
+        })
         .transpose()?;
     let mut log = OpenOptions::new()
         .append(true)
@@ -226,16 +333,34 @@ fn build(
         run_id: &run_id,
         start: packed.start,
         objects: packed.objects.as_file(),
-        profile: bundle.profile(),
+        profile: fixed.profile(),
         staging: &attempt.root,
         cancellation,
     };
-    let result = kvm::execute_in_cgroup(
-        bundle,
+    let project = Cell::new(false);
+    let qemu_oom_before = Cell::new(None);
+    let group_path = group.as_ref().map(crate::cgroup::JobCgroup::path);
+    let result = kvm::execute_selected_in_cgroup(
+        fixed,
         vm,
         &attempt.root,
-        group.as_ref().map(crate::cgroup::JobCgroup::path),
+        group_path,
         request,
+        |objects, spec| {
+            let selected = boot::select(
+                fixed,
+                policy,
+                spec,
+                objects,
+                remaining,
+                cancellation,
+                group_path,
+            )?;
+            project.set(selected.is_some());
+            boot::record(&run_id, policy, selected.as_ref().unwrap_or(fixed));
+            qemu_oom_before.set(group.as_ref().and_then(crate::cgroup::JobCgroup::oom_kills));
+            Ok(selected)
+        },
         |body| {
             if let Body::Log(entry) = body
                 && log_error.is_none()
@@ -247,12 +372,19 @@ fn build(
             observed.event(body);
         },
     );
+    observed.project = project.get();
     if let Some(group) = group {
         // Host accounting is kept separate from the guest measurements.
         if let Some(peak) = read_counter(&group.path().join("memory.peak")) {
             metrics::gauge!("obsr_worker_native_qemu_memory_peak_bytes").set(peak as f64);
         }
+        observed.oom_kills = qemu_oom_before
+            .get()
+            .zip(group.oom_kills())
+            .and_then(|(before, after)| after.checked_sub(before))
+            .filter(|&count| count != 0);
     }
+    observed.log_failed = log_error.is_some();
     let result = result?;
     if let Some(error) = log_error {
         return Err(error).context("writing native KVM log");
@@ -369,8 +501,11 @@ async fn collect(
     let report = run.report;
     let outcome = match Outcome::try_from(report.outcome)? {
         Outcome::Success => JobOutcome::Succeeded,
-        Outcome::RecipeFailure | Outcome::Canceled | Outcome::Timeout => JobOutcome::Failed,
-        Outcome::InfrastructureFailure | Outcome::Capacity => JobOutcome::Badhost,
+        Outcome::RecipeFailure
+        | Outcome::Canceled
+        | Outcome::Timeout
+        | Outcome::InfrastructureFailure
+        | Outcome::Capacity => JobOutcome::Failed,
         // A guest declaration isn't an OBS same-result comparison.
         Outcome::Unchanged | Outcome::Unspecified => anyhow::bail!("unverified native outcome"),
     };
@@ -442,6 +577,9 @@ fn generated(requirements: &[String]) -> Result<Vec<u8>> {
 
 #[derive(Default)]
 struct Observed {
+    project: bool,
+    log_failed: bool,
+    oom_kills: Option<u32>,
     last: Sample,
     pressure: [Option<u64>; 3],
     count: u32,
@@ -455,6 +593,19 @@ struct Observed {
 }
 
 impl Observed {
+    fn publication_telemetry(&self) -> Option<ResourceTelemetry> {
+        if let Some(oom_kills) = self.oom_kills {
+            return Some(ResourceTelemetry {
+                oom_kills: Some(oom_kills),
+                ..Default::default()
+            });
+        }
+        if self.project {
+            return None;
+        }
+        self.telemetry()
+    }
+
     fn event(&mut self, body: &Body) {
         let now = Instant::now();
         self.finished = Some(now);
@@ -622,6 +773,40 @@ mod tests {
         assert_eq!(
             observed.telemetry().and_then(|value| value.oom_kills),
             Some(2)
+        );
+    }
+
+    #[test]
+    fn project_guest_cannot_turn_infrastructure_or_oom_claims_into_host_evidence() {
+        let run = RunResult {
+            report: wire::BuildReport {
+                outcome: Outcome::Capacity.into(),
+                ..Default::default()
+            },
+            artifacts: None,
+        };
+        let mut observed = Observed {
+            project: true,
+            ..Default::default()
+        };
+        observed.event(&Body::Sample(Sample {
+            oom_kills: Some(5),
+            ..Default::default()
+        }));
+        let rejected = rejected_report(&run, &observed).expect("not a host resource failure");
+        assert_eq!(rejected.outcome, JobOutcome::Failed);
+        assert_eq!(rejected.stage, Some(BootFailure::Session));
+        assert!(observed.publication_telemetry().is_none());
+
+        observed.oom_kills = Some(1);
+        let verified = rejected_report(&run, &observed).expect("host resource failure");
+        assert_eq!(verified.outcome, JobOutcome::Failed);
+        assert_eq!(verified.stage, None);
+        assert_eq!(
+            observed
+                .publication_telemetry()
+                .and_then(|sample| sample.oom_kills),
+            Some(1)
         );
     }
 
