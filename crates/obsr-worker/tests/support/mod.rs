@@ -23,7 +23,7 @@ use tempfile::TempDir;
 use tokio::process::{Child, Command};
 use tokio::time::{interval, timeout};
 
-pub(crate) use self::gateway::{CommitReply, GatewayServer, Published, Session};
+pub(crate) use self::gateway::{CertificateReply, CommitReply, GatewayServer, Published, Session};
 use self::idp::{CLIENT_ID, Idp, SECRET};
 use self::storage::ReplayInputs;
 pub(crate) use self::storage::{PatchFault, StoreServer};
@@ -50,7 +50,13 @@ pub(crate) struct Worker {
 
 enum BuildRunner {
     Fixture,
-    Resources { timeout: &'static str },
+    Certificate {
+        sources: &'static [(&'static str, &'static [u8])],
+        service: bool,
+    },
+    Resources {
+        timeout: &'static str,
+    },
     ObsBuild,
 }
 
@@ -67,6 +73,28 @@ impl Worker {
         Self::launch(slots, 120, "kvm", BuildRunner::Resources { timeout }, None).await
     }
 
+    pub(crate) async fn with_certificate(
+        sources: &'static [(&'static str, &'static [u8])],
+        service: bool,
+    ) -> Self {
+        Self::launch(
+            1,
+            120,
+            "kvm",
+            BuildRunner::Certificate { sources, service },
+            None,
+        )
+        .await
+    }
+
+    pub(crate) fn expect_build_certificate(&self, pem: &[u8]) {
+        fs::write(
+            self.root.path().join("control/project-certificate.pem"),
+            pem,
+        )
+        .expect("write expected public certificate");
+    }
+
     async fn launch(
         slots: u32,
         token_ttl: u64,
@@ -75,9 +103,18 @@ impl Worker {
         replay: Option<ReplayInputs>,
     ) -> Self {
         let pki = Pki::new();
-        let storage = StoreServer::start(&pki, replay).await;
+        let storage = if let BuildRunner::Certificate { sources, .. } = runner {
+            StoreServer::start_with_sources(&pki, replay, sources).await
+        } else {
+            StoreServer::start(&pki, replay).await
+        };
         let idp = Idp::start(&pki, token_ttl).await;
-        let gateway = GatewayServer::start(&pki, idp.credentials.clone(), &storage).await;
+        let gateway = if matches!(runner, BuildRunner::Certificate { service: true, .. }) {
+            GatewayServer::start_with_project_certificate(&pki, idp.credentials.clone(), &storage)
+                .await
+        } else {
+            GatewayServer::start(&pki, idp.credentials.clone(), &storage).await
+        };
         let root = tempfile::tempdir().expect("create worker test directory");
         let ca = root.path().join("ca.pem");
         let cert = root.path().join("client.pem");
@@ -86,7 +123,9 @@ impl Worker {
         let config = root.path().join("worker.yaml");
         let (build, build_timeout, idle_timeout) = match runner {
             BuildRunner::ObsBuild => (PathBuf::from("/usr/bin/build"), "20m", "5m"),
-            BuildRunner::Fixture | BuildRunner::Resources { .. } => {
+            BuildRunner::Fixture
+            | BuildRunner::Certificate { .. }
+            | BuildRunner::Resources { .. } => {
                 let build = root.path().join("fake-obs-build");
                 fs::create_dir(root.path().join("control")).expect("create build controls");
                 fs::write(&build, FIXTURE).expect("write fake build executable");
@@ -112,7 +151,7 @@ impl Worker {
                 "",
                 "  size: 1073741824",
             ),
-            BuildRunner::Fixture => ("", "", "", ""),
+            BuildRunner::Fixture | BuildRunner::Certificate { .. } => ("", "", "", ""),
         };
         let roots = root.path().join("roots");
         let cache = root.path().join("cache");
@@ -375,7 +414,11 @@ impl Build {
 }
 
 pub(crate) fn assign(job: u64, lease: u64) -> AssignJob {
-    let revision = revision();
+    assign_sources(job, lease, &[(RECIPE_NAME, RECIPE)])
+}
+
+pub(crate) fn assign_sources(job: u64, lease: u64, sources: &[(&str, &[u8])]) -> AssignJob {
+    let revision = source_revision(sources);
     let buildinfo = format!(
         r#"<buildinfo project="Test" package="demo" repository="standard">
   <arch>x86_64</arch>

@@ -40,6 +40,23 @@ for the request and the migration, repostore, scheduler, dispatcher and
 worker rollout order. Do not downgrade to a dispatcher that ignores
 isolation policies.
 
+## Project signing certificate in local worker builds
+
+A recipe can request the effective project signing certificate with a
+standalone `# needssslcertforbuild` or `Obs: needssslcertforbuild` line.
+The worker fetches it from the dispatcher for that build attempt and makes
+the public PEM available as `_projectcert.crt` in the build's source
+directory for local obs-build and native KVM builds. Kubernetes builds
+do not support this directive. The file is not part of the stored source
+snapshot; recipes that request it must not supply a source of the same name.
+
+Upgrade the dispatcher before enabling the directive on upgraded workers.
+For native KVM, also roll out a builder bundle that supports the injected
+file. Builds not using the directive do not call the certificate RPC.
+If a requesting build fails, check for dispatcher support and that the
+effective project signing key has a current, valid certificate. The build
+log reports certificate failures without printing the PEM.
+
 ## Upgrade from a removed backend
 
 Workers configured with `build.vm_type: chroot`, `lxc`, or `qemu` will

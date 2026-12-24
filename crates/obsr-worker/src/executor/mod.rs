@@ -5,6 +5,7 @@ pub(crate) mod meta;
 pub(crate) mod native;
 mod native_inputs;
 mod process;
+pub(crate) mod recipe;
 pub(crate) mod result_metadata;
 pub(crate) mod results;
 pub(crate) mod rpmlist;
@@ -17,7 +18,6 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use obsr_proto::worker::v1::{CancelMode, JobOutcome, ResourceGrant, ResourceTelemetry};
 use tokio::fs;
-use tokio::io::AsyncReadExt;
 use tokio::sync::{mpsc, watch};
 
 use crate::cgroup::Cgroups;
@@ -26,10 +26,9 @@ use crate::inputs;
 
 pub(crate) use args::{BuildPlan, validate};
 pub(crate) use process::{LOG_TAIL, note, package_fault};
+pub(crate) use recipe::MAX_RECIPE_BYTES;
 pub(crate) use result_metadata::BuildClock;
 pub(crate) use vm::{VmType, clear_root};
-
-pub(crate) const MAX_RECIPE_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug)]
 pub(crate) struct BuildResult {
@@ -95,34 +94,38 @@ impl Executor for ObsBuildExecutor {
         } = attempt;
         let info = plan.info;
         let recipe = plan.name;
-        let recipe_path = root.join(".build-srcdir").join(recipe);
-        let recipe_file = fs::File::open(&recipe_path)
-            .await
-            .context("opening build recipe")?;
-        let length = recipe_file.metadata().await?.len();
-        if length > MAX_RECIPE_BYTES {
-            return failed(root, &anyhow::anyhow!("build recipe exceeds 16 MiB")).await;
-        }
-        let mut recipe_bytes = Vec::with_capacity(length as usize);
-        recipe_file
-            .take(MAX_RECIPE_BYTES + 1)
-            .read_to_end(&mut recipe_bytes)
-            .await
-            .context("reading build recipe")?;
-        if recipe_bytes.len() as u64 > MAX_RECIPE_BYTES {
-            return failed(root, &anyhow::anyhow!("build recipe exceeds 16 MiB")).await;
-        }
+        let sources = root.join(inputs::SOURCES);
+        let recipe_path = sources.join(recipe);
         let args::Invocation {
             mut argv,
             jobs,
             exposes_binary_archives,
             layout,
             config,
-        } = match args::build(cfg, root, plan, &recipe_bytes, grant) {
+        } = match args::build(cfg, root, plan, inputs.recipe, grant) {
             Ok(invocation) => invocation,
             Err(error) => return failed(root, &error).await,
         };
-        drop(recipe_bytes);
+        if let Some(certificate) = &inputs.project_certificate {
+            if *stop.borrow() != CancelMode::Unspecified {
+                return failed(
+                    root,
+                    &anyhow::anyhow!("job cancelled before certificate injection"),
+                )
+                .await;
+            }
+            match certificate.write_new(&sources).await {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    return failed(
+                        root,
+                        &anyhow::anyhow!("source file collides with _projectcert.crt"),
+                    )
+                    .await;
+                }
+                Err(error) => return Err(error).context("writing _projectcert.crt"),
+            }
+        }
         if exposes_binary_archives {
             inputs::isolate_packages(&inputs.packages)
                 .await

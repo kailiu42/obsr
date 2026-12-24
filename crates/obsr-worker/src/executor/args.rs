@@ -11,7 +11,7 @@ use obsr_buildrecipe::recipe::RecipeType;
 use obsr_model::{types::FileName, xml::BuildInfo};
 use obsr_proto::worker::v1::ResourceGrant;
 
-use super::{VmType, results, rpmlist, vm};
+use super::{VmType, recipe::RecipeFeatures, results, rpmlist, vm};
 use crate::{config::WorkerConfig, hostinfo, resources::MIB};
 
 /// Rejects unsupported jobs before resolving or downloading their inputs.
@@ -248,6 +248,11 @@ pub(crate) fn pod_build<'a>(
     plan: &BuildPlan<'a>,
     recipe: &[u8],
 ) -> Result<Invocation<'a>> {
+    let features = RecipeFeatures::inspect(recipe)?;
+    ensure!(
+        !features.needs_project_certificate,
+        "needssslcertforbuild is not supported by Kubernetes builds"
+    );
     render(
         &Settings {
             hostarch,
@@ -263,16 +268,16 @@ pub(crate) fn pod_build<'a>(
         },
         root,
         plan,
-        recipe,
+        features,
     )
 }
 
-/// Inspects the recipe and renders argv, including the tool or cando helper at index zero.
+/// Renders argv from the verified recipe features, including the tool or cando helper.
 pub(super) fn build<'a>(
     cfg: &WorkerConfig,
     root: &Path,
     plan: &BuildPlan<'a>,
-    recipe: &[u8],
+    features: RecipeFeatures,
     grant: Option<&ResourceGrant>,
 ) -> Result<Invocation<'a>> {
     render(
@@ -290,7 +295,7 @@ pub(super) fn build<'a>(
         },
         root,
         plan,
-        recipe,
+        features,
     )
 }
 
@@ -355,12 +360,11 @@ fn render<'a>(
     settings: &Settings<'_>,
     root: &Path,
     plan: &BuildPlan<'a>,
-    recipe: &[u8],
+    features: RecipeFeatures,
 ) -> Result<Invocation<'a>> {
     let info = plan.info;
     let job = CommandInfo::new(info)?;
     let recipe_name = plan.name;
-    let features = inspect_recipe(recipe)?;
     let prjconf = &plan.config;
     let kind = plan.kind;
     let engine = effective_engine(kind, prjconf);
@@ -512,41 +516,6 @@ pub(super) fn effective_engine(kind: RecipeType, config: &BuildConfig) -> Option
     }
 }
 
-#[derive(Debug, Default)]
-struct RecipeFeatures {
-    needs_binaries: bool,
-    needs_obspackage: bool,
-}
-
-fn inspect_recipe(recipe: &[u8]) -> Result<RecipeFeatures> {
-    const OBS_PACKAGE: &[u8] = b"@OBS_PACKAGE@";
-    let mut features = RecipeFeatures::default();
-    for line in recipe.split(|byte| *byte == b'\n') {
-        if let Some(marker) = line
-            .strip_prefix(b"#")
-            .or_else(|| line.strip_prefix(b"Obs:"))
-        {
-            match marker.trim_ascii() {
-                b"needsbinariesforbuild" if line.starts_with(b"#") => {
-                    features.needs_binaries = true;
-                }
-                b"needspubkeyforbuild" if line.starts_with(b"#") => {
-                    bail!("needspubkeyforbuild is not supported");
-                }
-                b"needssslcertforbuild" => bail!("needssslcertforbuild is not supported"),
-                b"needsappxsslcertforbuild" => bail!("needsappxsslcertforbuild is not supported"),
-                _ => {}
-            }
-        }
-        if !features.needs_obspackage {
-            features.needs_obspackage = line
-                .windows(OBS_PACKAGE.len())
-                .any(|window| window == OBS_PACKAGE);
-        }
-    }
-    Ok(features)
-}
-
 fn push_option(args: &mut Vec<OsString>, key: &'static str, value: impl Into<OsString>) {
     args.push(key.into());
     args.push(value.into());
@@ -570,7 +539,12 @@ mod tests {
         info: &'a BuildInfo,
         recipe: &[u8],
     ) -> Result<Invocation<'a>> {
-        render(settings, root, &BuildPlan::new(info)?, recipe)
+        render(
+            settings,
+            root,
+            &BuildPlan::new(info)?,
+            RecipeFeatures::inspect(recipe)?,
+        )
     }
 
     fn job() -> BuildInfo {
@@ -808,7 +782,7 @@ mod tests {
                 &settings(VmType::Podman),
                 root,
                 &plan,
-                b"pkgname=sample\npkgver=1.2.3\npkgrel=4\n",
+                RecipeFeatures::default(),
             )
             .expect("render native APK build");
             assert_eq!(
@@ -939,17 +913,42 @@ mod tests {
     }
 
     #[test]
-    fn fails_certificate_and_key_requests_in_downloaded_recipes() {
+    fn project_certificate_does_not_add_obs_build_arguments() -> Result<()> {
+        let info = job();
+        let settings = settings(VmType::Kvm);
+        let root = Path::new("/jobs/1");
+        let plain = invocation(&settings, root, &info, b"Name: demo")?;
+        let requesting = invocation(&settings, root, &info, b"# needssslcertforbuild")?;
+        assert_eq!(plain.argv, requesting.argv);
+        Ok(())
+    }
+
+    #[test]
+    fn pod_build_rejects_project_certificate_requests() -> Result<()> {
+        let info = job();
+        let plan = BuildPlan::new(&info)?;
+        let root = Path::new("/jobs/1");
+        pod_build("x86_64", 1, root, &plan, b"Name: demo")?;
+        let error = pod_build("x86_64", 1, root, &plan, b"Obs: needssslcertforbuild").unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("not supported by Kubernetes builds"),
+            "{error}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_unsupported_certificate_and_key_requests() {
         for (recipe, marker) in [
             ("Name: pkg\n# needspubkeyforbuild\n", "needspubkeyforbuild"),
-            ("#\tneedssslcertforbuild  \r\n", "needssslcertforbuild"),
-            ("Obs: needssslcertforbuild\n", "needssslcertforbuild"),
             (
                 "Obs: needsappxsslcertforbuild\n",
                 "needsappxsslcertforbuild",
             ),
         ] {
-            let error = inspect_recipe(recipe.as_bytes()).unwrap_err();
+            let error = RecipeFeatures::inspect(recipe.as_bytes()).unwrap_err();
             assert!(error.to_string().contains(marker), "{error}");
         }
     }

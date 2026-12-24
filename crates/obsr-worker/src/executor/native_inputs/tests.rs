@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, fs, io::Write as _};
+use std::{collections::BTreeMap, fs, io::Write as _, os::unix::fs::symlink, path::Path};
 
 use anyhow::{Context as _, Result};
 use md5::{Digest as _, Md5};
@@ -10,8 +10,52 @@ use obsr_model::xml::{BuildInfo, buildinfo::BuildDependency};
 use obsr_proto::builder::v1;
 use sha2::Sha256;
 
-use super::{BuildPlan, NativeInputs, ObjectDisk, PackingStopped, PreparedInputs, build, options};
-use crate::inputs::PreparedSource;
+use super::{
+    BuildPlan, MAX_OBJECTS, NativeInputs, ObjectDisk, PROJECT_CERTIFICATE_NAME, PackingStopped,
+    PreparedInputs, RecipeFeatures, build, options,
+};
+use crate::{inputs::PreparedSource, project_certificate::ProjectCertificate};
+
+const CERTIFICATE: &[u8] = include_bytes!("../../../tests/fixtures/project-certificate.pem");
+const CERT_RECIPE: &[u8] = b"Name: sample\n \tObs:\tneedssslcertforbuild\r\n";
+const CERT_CONFIG: &str = "Type: spec\n";
+
+fn profile() -> TrustedProfile {
+    TrustedProfile {
+        id: "test-v1".into(),
+        bootstrap_id: "test-bootstrap".into(),
+        bootstrap_sha256: [7; 32],
+        isolation: v1::IsolationClass::Kvm,
+        architecture: "x86_64".into(),
+    }
+}
+
+fn limits(disk_bytes: u64) -> v1::BuildLimits {
+    v1::BuildLimits {
+        budget: Some(v1::build_limits::Budget::StaticBudget(v1::StaticBudget {
+            memory_bytes: 4096,
+            disk_bytes,
+            jobs: 3,
+            cpu_limit_millis: 3000,
+        })),
+        wall_timeout_ms: 5_000,
+        log_idle_timeout_ms: 5_000,
+        max_log_bytes: 8192,
+        max_output_bytes: 8192,
+        max_output_files: 2,
+        handshake_timeout_ms: 5_000,
+        heartbeat_timeout_ms: 5_000,
+    }
+}
+
+fn identity() -> v1::ServerIdentity {
+    v1::ServerIdentity {
+        job_id: 42,
+        attempt: 2,
+        lease_generation: 9,
+        lane: v1::BuildLane::Shadow.into(),
+    }
+}
 
 #[test]
 fn packs_pinned_bytes_and_keeps_logical_metadata_and_explicit_empty_lists() -> Result<()> {
@@ -62,6 +106,8 @@ fn packs_pinned_bytes_and_keeps_logical_metadata_and_explicit_empty_lists() -> R
             "rpm".into(),
             (package.len() as u64, hex::encode(Sha256::digest(package))),
         )]),
+        recipe: RecipeFeatures::default(),
+        project_certificate: None,
         sources: vec![
             PreparedSource {
                 name: recipe_name.into(),
@@ -79,44 +125,14 @@ fn packs_pinned_bytes_and_keeps_logical_metadata_and_explicit_empty_lists() -> R
             },
         ],
     };
-    let profile = TrustedProfile {
-        id: "test-v1".into(),
-        bootstrap_id: "test-bootstrap".into(),
-        bootstrap_sha256: [7; 32],
-        isolation: v1::IsolationClass::Kvm,
-        architecture: "x86_64".into(),
-    };
-    let limits = v1::BuildLimits {
-        budget: Some(v1::build_limits::Budget::StaticBudget(v1::StaticBudget {
-            memory_bytes: 4096,
-            disk_bytes: 4096,
-            jobs: 3,
-            cpu_limit_millis: 3000,
-        })),
-        wall_timeout_ms: 5_000,
-        log_idle_timeout_ms: 5_000,
-        max_log_bytes: 8192,
-        max_output_bytes: 8192,
-        max_output_files: 2,
-        handshake_timeout_ms: 5_000,
-        heartbeat_timeout_ms: 5_000,
-    };
+    let profile = profile();
     let NativeInputs { start, mut objects } = build(
         root.path(),
         &BuildPlan::new(&info)?,
         &prepared,
-        (
-            "job-42-shadow",
-            v1::ServerIdentity {
-                job_id: 42,
-                attempt: 2,
-                lease_generation: 9,
-                lane: v1::BuildLane::Shadow.into(),
-            },
-            &Cancellation::default(),
-        ),
+        ("job-42-shadow", identity(), &Cancellation::default()),
         &profile,
-        limits,
+        limits(4096),
         512,
     )?;
     assert_eq!(start.spec_sha256, Sha256::digest(&start.spec).to_vec());
@@ -156,7 +172,9 @@ fn packs_pinned_bytes_and_keeps_logical_metadata_and_explicit_empty_lists() -> R
 
     let inputs = spec.inputs.as_ref().context("test inputs")?;
     assert_eq!(inputs.verifymd5.as_deref(), Some(manifest_md5.as_str()));
-    let source = &inputs.sources.as_ref().context("test sources")?.entries[0];
+    let sources = &inputs.sources.as_ref().context("test sources")?.entries;
+    assert_eq!(sources.len(), 2);
+    let source = &sources[0];
     assert_eq!(
         source.md5.as_deref(),
         Some(hex::decode(recipe_md5)?.as_slice())
@@ -204,6 +222,192 @@ fn packs_pinned_bytes_and_keeps_logical_metadata_and_explicit_empty_lists() -> R
     Ok(())
 }
 
+fn cert_inputs(root: &Path, recipe: &[u8]) -> Result<(BuildInfo, PreparedInputs)> {
+    let path = root.join("sample.spec");
+    fs::write(&path, recipe)?;
+    let source = PreparedSource {
+        name: "sample.spec".into(),
+        path,
+        md5: hex::encode(Md5::digest(recipe)),
+        size: recipe.len() as u64,
+        sha256: hex::encode(Sha256::digest(recipe)),
+    };
+    let listing = format!("{}  {}\n", source.md5, source.name);
+    let mut info = BuildInfo::default();
+    info.file = Some(source.name.clone());
+    info.project = Some("build:project".parse()?);
+    info.repository = Some("standard".parse()?);
+    info.package = Some("sample".parse()?);
+    info.arch = Some("x86_64".parse()?);
+    info.config = Some(CERT_CONFIG.into());
+    info.srcmd5 = Some("00112233445566778899aabbccddeeff".parse()?);
+    info.verifymd5 = Some(hex::encode(Md5::digest(listing)).parse()?);
+    Ok((
+        info,
+        PreparedInputs {
+            packages: BTreeMap::new(),
+            dependencies: Vec::new(),
+            sources: vec![source],
+            package_pins: BTreeMap::new(),
+            recipe: RecipeFeatures {
+                needs_project_certificate: true,
+                ..RecipeFeatures::default()
+            },
+            project_certificate: Some(ProjectCertificate::parse(CERTIFICATE.to_vec())?),
+        },
+    ))
+}
+
+fn pack(
+    root: &Path,
+    info: &BuildInfo,
+    prepared: &PreparedInputs,
+    root_capacity: u64,
+    disk_cap: u64,
+) -> Result<NativeInputs> {
+    build(
+        root,
+        &BuildPlan::new(info)?,
+        prepared,
+        ("job-42-shadow", identity(), &Cancellation::default()),
+        &profile(),
+        limits(root_capacity),
+        disk_cap,
+    )
+}
+
+fn assert_pack_error(result: Result<NativeInputs>, expected: &str) {
+    let Err(error) = result else {
+        panic!("expected native input packing to fail with {expected}");
+    };
+    assert!(error.to_string().contains(expected), "{error:#}");
+}
+
+#[test]
+fn packs_exact_project_certificate_bytes_without_changing_source_identity() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (info, prepared) = cert_inputs(root.path(), CERT_RECIPE)?;
+    let NativeInputs { start, objects } = pack(root.path(), &info, &prepared, 4096, 4096)?;
+    let disk = fs::read(objects.path())?;
+    let validated = validate(&start, "job-42-shadow", &profile(), disk.len() as u64)?;
+    assert_eq!(validated.sources()[1].name, PROJECT_CERTIFICATE_NAME);
+    let inputs = validated.spec().inputs.as_ref().context("test inputs")?;
+    assert_eq!(
+        inputs.srcmd5.as_deref(),
+        info.srcmd5.as_ref().map(|pin| pin.as_str())
+    );
+    assert_eq!(
+        inputs.verifymd5.as_deref(),
+        info.verifymd5.as_ref().map(|pin| pin.as_str())
+    );
+    let sources = &inputs.sources.as_ref().context("test sources")?.entries;
+    assert_eq!(sources.len(), 2);
+    let certificate = &sources[1];
+    assert_eq!(certificate.name, PROJECT_CERTIFICATE_NAME);
+    assert_eq!(
+        certificate.md5.as_deref(),
+        Some(Md5::digest(CERTIFICATE).as_slice())
+    );
+    let blob = inputs
+        .objects
+        .iter()
+        .find(|blob| blob.id == certificate.object_id)
+        .context("missing test certificate object")?;
+    assert_eq!(blob.size_bytes, CERTIFICATE.len() as u64);
+    assert_eq!(blob.sha256, Sha256::digest(CERTIFICATE).to_vec());
+    let offset = usize::try_from(blob.disk_offset)?;
+    assert_eq!(&disk[offset..offset + CERTIFICATE.len()], CERTIFICATE);
+    Ok(())
+}
+
+#[test]
+fn rejects_missing_certificate_and_changed_recipe_requirement() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (info, mut prepared) = cert_inputs(root.path(), CERT_RECIPE)?;
+    prepared.project_certificate = None;
+    assert_pack_error(
+        pack(root.path(), &info, &prepared, 4096, 4096),
+        "required native project certificate is missing",
+    );
+    prepared.recipe.needs_project_certificate = false;
+    assert_pack_error(
+        pack(root.path(), &info, &prepared, 4096, 4096),
+        "recipe project certificate requirement changed",
+    );
+    let (info, prepared) = cert_inputs(root.path(), b"Name: sample\n")?;
+    assert_pack_error(
+        pack(root.path(), &info, &prepared, 4096, 4096),
+        "recipe project certificate requirement changed",
+    );
+    Ok(())
+}
+
+#[test]
+fn rejects_manifest_and_path_collisions_with_project_certificate() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (info, mut prepared) = cert_inputs(root.path(), CERT_RECIPE)?;
+    let expected = "native source conflicts with reserved project certificate";
+    for name in [
+        PROJECT_CERTIFICATE_NAME.to_owned(),
+        format!("_service:scm:{PROJECT_CERTIFICATE_NAME}"),
+    ] {
+        prepared.sources.push(PreparedSource {
+            name,
+            path: root.path().join("unavailable"),
+            md5: String::new(),
+            size: 0,
+            sha256: String::new(),
+        });
+        assert_pack_error(pack(root.path(), &info, &prepared, 4096, 4096), expected);
+        prepared.sources.truncate(1);
+    }
+    let sources_dir = root.path().join(".build-srcdir");
+    fs::create_dir(&sources_dir)?;
+    let reserved = sources_dir.join(PROJECT_CERTIFICATE_NAME);
+    fs::create_dir(&reserved)?;
+    assert_pack_error(pack(root.path(), &info, &prepared, 4096, 4096), expected);
+    fs::remove_dir(&reserved)?;
+    symlink("missing", &reserved)?;
+    assert_pack_error(pack(root.path(), &info, &prepared, 4096, 4096), expected);
+    Ok(())
+}
+
+#[test]
+fn preflight_charges_project_certificate_to_root_disk_and_object_limits() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (info, mut prepared) = cert_inputs(root.path(), CERT_RECIPE)?;
+    let input_size = (CERT_RECIPE.len() + CERT_CONFIG.len() + CERTIFICATE.len()) as u64;
+    let disk_size = input_size.next_multiple_of(512);
+    assert!(
+        input_size < disk_size,
+        "test input must need sector padding"
+    );
+    // A missing source would fail if packing started before validating the budget.
+    fs::remove_file(&prepared.sources[0].path)?;
+    assert_pack_error(
+        pack(root.path(), &info, &prepared, input_size - 1, disk_size),
+        "native inputs exceed the guest writable root",
+    );
+    assert_pack_error(
+        pack(root.path(), &info, &prepared, input_size, disk_size - 1),
+        "native object disk exceeds its byte limit",
+    );
+    for index in prepared.sources.len()..MAX_OBJECTS - 1 {
+        prepared.sources.push(PreparedSource {
+            name: format!("source-{index}"),
+            path: root.path().join("unavailable"),
+            md5: String::new(),
+            size: 0,
+            sha256: String::new(),
+        });
+    }
+    assert_pack_error(
+        pack(root.path(), &info, &prepared, input_size, disk_size),
+        "too many native build input objects",
+    );
+    Ok(())
+}
+
 #[test]
 fn rejects_changed_pins_and_applies_size_limit_to_sector_padding() -> Result<()> {
     let root = tempfile::tempdir()?;
@@ -236,10 +440,16 @@ fn rejects_changed_pins_and_applies_size_limit_to_sector_padding() -> Result<()>
 fn rejects_recipes_requesting_unavailable_obs_inputs() -> Result<()> {
     let root = tempfile::tempdir()?;
     let cancel = Cancellation::default();
-    let mut disk = ObjectDisk::new(root.path(), 512, 512, 1, &cancel)?;
-    let recipe = b"Name: sample\n# needsbinariesforbuild\n";
-    disk.bytes(recipe)?;
-    assert!(disk.inspect_recipe(recipe.len() as u64).is_err());
+    for recipe in [
+        b"Name: sample\n# needsbinariesforbuild\n".as_slice(),
+        b"Name: sample\n# needspubkeyforbuild\n",
+        b"Name: sample\nObs: needsappxsslcertforbuild\n",
+        b"Name: sample\n# \xff\n",
+    ] {
+        let mut disk = ObjectDisk::new(root.path(), 512, 512, 1, &cancel)?;
+        disk.bytes(recipe)?;
+        assert!(disk.inspect_recipe(recipe.len() as u64).is_err());
+    }
     Ok(())
 }
 

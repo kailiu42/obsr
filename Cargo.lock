@@ -4631,6 +4631,7 @@ dependencies = [
  "tonic",
  "tracing",
  "url",
+ "x509-parser",
 ]
 
 [[package]]

@@ -139,6 +139,14 @@ pub(crate) struct StoreServer {
 
 impl StoreServer {
     pub(super) async fn start(pki: &Pki, replay: Option<ReplayInputs>) -> Self {
+        Self::start_with_sources(pki, replay, &[(RECIPE_NAME, RECIPE)]).await
+    }
+
+    pub(super) async fn start_with_sources(
+        pki: &Pki,
+        replay: Option<ReplayInputs>,
+        fixture_sources: &[(&str, &'static [u8])],
+    ) -> Self {
         let (listener, address) = tls::bind().await;
         let origin = format!("https://{address}");
         let mut downloads = Downloads::default();
@@ -156,7 +164,9 @@ impl StoreServer {
             }
             REPLAY_CHUNK
         } else {
-            downloads.source(&origin, RECIPE_NAME, RECIPE);
+            for &(name, bytes) in fixture_sources {
+                downloads.source(&origin, name, bytes);
+            }
             downloads.binary(
                 &origin,
                 BinaryInput {

@@ -2,12 +2,15 @@ use std::{collections::BTreeMap, time::Duration};
 
 use obsr_model::xml::{self, BuildInfo};
 use obsr_proto::builder::v1::{BuildLane, ServerIdentity};
-use obsr_proto::worker::v1::{CancelMode, CommitResultStatus, JobOutcome, ResolveInputsRequest};
+use obsr_proto::worker::v1::{
+    CancelMode, CommitResultStatus, JobOutcome, ProjectCertificateGetRequest, ResolveInputsRequest,
+};
 use tokio::{
     fs,
     sync::{mpsc, watch},
     time::{sleep, timeout},
 };
+use tonic::Code;
 
 use super::{
     Failure, Job,
@@ -18,6 +21,7 @@ use crate::{
         self, BuildAttempt, BuildClock, BuildPlan, BuildResult, Executor, ObsBuildExecutor, native,
     },
     inputs, kube, logs,
+    project_certificate::ProjectCertificate,
     resources::Execution,
     upload,
 };
@@ -29,6 +33,17 @@ struct Superseded;
 pub(super) enum Disposition {
     Finished(JobOutcome, bool),
     Unschedulable,
+}
+
+enum PrepareError {
+    Rpc(Failure),
+    Diagnostic(JobOutcome, anyhow::Error),
+}
+
+impl From<Failure> for PrepareError {
+    fn from(error: Failure) -> Self {
+        Self::Rpc(error)
+    }
 }
 
 impl Job {
@@ -184,15 +199,18 @@ impl Job {
                     .failed(JobOutcome::Failed, "job cancelled during preparation")
                     .await);
             }
-            Some(Err(Failure::Outcome(outcome))) => {
+            Some(Err(PrepareError::Diagnostic(outcome, error))) => {
+                return Ok(self.failed(outcome, &error.to_string()).await);
+            }
+            Some(Err(PrepareError::Rpc(Failure::Outcome(outcome)))) => {
                 return Ok(self.failed(outcome, "input preparation failed").await);
             }
-            Some(Err(Failure::Retry)) => {
+            Some(Err(PrepareError::Rpc(Failure::Retry))) => {
                 return Ok(self
                     .failed(JobOutcome::Badhost, "cannot resolve inputs")
                     .await);
             }
-            Some(Err(Failure::Fenced)) => return Err(Superseded),
+            Some(Err(PrepareError::Rpc(Failure::Fenced))) => return Err(Superseded),
             Some(Ok(inputs)) => inputs,
         };
         if self.execution == Execution::NativeKvm {
@@ -244,7 +262,7 @@ impl Job {
         )
     }
 
-    async fn prepare(&self, plan: &BuildPlan<'_>) -> Result<inputs::PreparedInputs, Failure> {
+    async fn prepare(&self, plan: &BuildPlan<'_>) -> Result<inputs::PreparedInputs, PrepareError> {
         let mut retries = 0;
         let resolved = loop {
             match self
@@ -277,7 +295,7 @@ impl Job {
         } else {
             None
         };
-        loop {
+        let mut prepared = loop {
             self.connected().await?;
             let previous = self.cap.borrow().clone();
             match inputs::prepare(
@@ -290,14 +308,75 @@ impl Job {
             )
             .await
             {
-                Ok(inputs) => return Ok(inputs),
+                Ok(inputs) => break inputs,
                 Err(err) if err.unauthorized() && !renewed => {
                     self.refreshed(&previous).await?;
                     renewed = true;
                 }
-                Err(err) => return Err(err.outcome().map_or(Failure::Fenced, Failure::Outcome)),
+                Err(inputs::InputError::Recipe(error)) => {
+                    return Err(PrepareError::Diagnostic(JobOutcome::Failed, error));
+                }
+                Err(err) => {
+                    return Err(err
+                        .outcome()
+                        .map_or(Failure::Fenced, Failure::Outcome)
+                        .into());
+                }
             }
+        };
+        if prepared.recipe.needs_project_certificate {
+            prepared.project_certificate = Some(self.project_certificate().await?);
         }
+        Ok(prepared)
+    }
+
+    async fn project_certificate(&self) -> Result<ProjectCertificate, PrepareError> {
+        let mut retries = 0;
+        let (outcome, reason) = loop {
+            let result = self
+                .rpc_with(
+                    self.runtime.gateway.project_certificate_client(),
+                    |_| {
+                        Ok(ProjectCertificateGetRequest {
+                            job_id: self.id,
+                            attempt: self.attempt,
+                        })
+                    },
+                    |mut client, request| async move { client.get(request).await },
+                    true,
+                )
+                .await;
+            match result {
+                Ok(Ok(response)) => {
+                    return ProjectCertificate::parse(response.certificate_pem).map_err(|error| {
+                        PrepareError::Diagnostic(JobOutcome::Failed, error.into())
+                    });
+                }
+                Ok(Err(code)) => {
+                    let reason = match code {
+                        Code::Unimplemented => "dispatcher does not support project certificates",
+                        Code::NotFound => "effective project signing key or certificate is missing",
+                        Code::Internal => {
+                            "effective project signing key has expired or its certificate is invalid"
+                        }
+                        Code::OutOfRange | Code::ResourceExhausted => {
+                            "project certificate response exceeds its size limit"
+                        }
+                        _ => "dispatcher rejected project certificate request",
+                    };
+                    break (JobOutcome::Failed, reason);
+                }
+                Err(Failure::Retry) if retries < 4 => {
+                    retries += 1;
+                    sleep(RETRY * retries).await;
+                }
+                Err(Failure::Retry) => {
+                    break (JobOutcome::Badhost, "cannot fetch project certificate");
+                }
+                Err(error) => return Err(error.into()),
+            }
+        };
+        Err(PrepareError::Diagnostic(outcome, anyhow::anyhow!(reason)))
     }
 
     async fn publish(&self, result: BuildResult) -> (JobOutcome, bool) {

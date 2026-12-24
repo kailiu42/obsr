@@ -13,13 +13,20 @@
 //! OBSR_LEAP_PATCH_FIXTURE=/tmp/obsr-leap-patch \
 //!   cargo test --locked -p obsr-worker --test native_kvm -- --ignored --nocapture
 //! ```
-//! Docker is used only to inspect/install the resulting RPMs in the pinned Leap
-//! image with networking disabled, never to run the build under test.
+//! Docker is used only to inspect RPM headers and inspect/install the resulting
+//! RPMs in the pinned offline Leap image, never to run the build under test.
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 #[path = "../../obsr-builder/tests/fixtures/leap_patch/support.rs"]
 mod fixture;
+#[expect(
+    dead_code,
+    unused_imports,
+    reason = "the TLS harness is shared with worker_tls"
+)]
+#[path = "support/native_kvm.rs"]
+mod support;
 
 use std::{
     borrow::Cow,
@@ -382,6 +389,13 @@ fn signed_bundle() -> Result<Bundle> {
     );
     bundle.probe()?;
     Ok(bundle)
+}
+
+#[tokio::test]
+#[ignore = "requires a signed native KVM bundle and verified Leap RPM fixtures"]
+async fn worker_build_checks_project_certificate_from_tls_gateway() -> Result<()> {
+    let bundle = signed_bundle()?;
+    support::check_native_project_certificate(&bundle).await
 }
 
 #[test]

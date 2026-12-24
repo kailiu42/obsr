@@ -16,6 +16,7 @@ mod inputs;
 mod kube;
 mod logs;
 pub mod pod;
+mod project_certificate;
 mod resources;
 mod session;
 mod slot;
