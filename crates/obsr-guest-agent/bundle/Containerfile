@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+FROM docker.io/library/rust:1.100.1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d
+
+# Use signed, dated Debian indexes for the build tools. Refreshes require
+# updating the snapshot date, not live package resolution.
+RUN rm -f /etc/apt/sources.list.d/debian.sources \
+    && printf '%s\n' \
+       'deb [check-valid-until=no] https://snapshot.debian.org/archive/debian/20261219T000000Z bookworm main' \
+       'deb [check-valid-until=no] https://snapshot.debian.org/archive/debian-security/20261219T000000Z bookworm-security main' \
+       > /etc/apt/sources.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends python3 rpm cpio \
+    && rm -rf /var/lib/apt/lists/*
+
+ARG ARCH
+ARG REVISION
+ENV LC_ALL=C \
+    SOURCE_DATE_EPOCH=0 \
+    CARGO_INCREMENTAL=0 \
+    RUNNER_ARCH=$ARCH \
+    RUNNER_REVISION=$REVISION
+WORKDIR /src
+COPY . .
+RUN test "$(uname -m)" = "$ARCH" \
+    && rustup show active-toolchain \
+    && rustup target add "$ARCH-unknown-linux-musl" \
+    && cargo fetch --locked --target "$ARCH-unknown-linux-musl" \
+    && python3 crates/obsr-guest-agent/bundle/assemble.py fetch
+
+ENTRYPOINT ["python3", "crates/obsr-guest-agent/bundle/assemble.py", "assemble"]
