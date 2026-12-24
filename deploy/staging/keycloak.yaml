@@ -129,6 +129,21 @@ data:
           "optionalClientScopes": []
         },
         {
+          "clientId": "obsr-osc",
+          "protocol": "openid-connect",
+          "enabled": true,
+          "publicClient": true,
+          "standardFlowEnabled": false,
+          "implicitFlowEnabled": false,
+          "directAccessGrantsEnabled": false,
+          "serviceAccountsEnabled": false,
+          "attributes": {
+            "oauth2.device.authorization.grant.enabled": "true"
+          },
+          "defaultClientScopes": ["basic", "profile", "email", "obsr-token"],
+          "optionalClientScopes": ["offline_access"]
+        },
+        {
           "clientId": "obsr-staging-introspection",
           "protocol": "openid-connect",
           "enabled": true,
@@ -193,6 +208,7 @@ data:
           "credentials": [
             { "type": "password", "value": "${OBSR_STAGING_ALICE_PASSWORD}", "temporary": false }
           ],
+          "realmRoles": ["offline_access"],
           "groups": ["/obsr-users"]
         },
         {
