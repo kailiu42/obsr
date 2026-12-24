@@ -109,6 +109,7 @@ fn packs_pinned_bytes_and_keeps_logical_metadata_and_explicit_empty_lists() -> R
         )]),
         recipe: RecipeFeatures::default(),
         project_certificate: None,
+        pesign_rpms: None,
         sources: vec![
             PreparedSource {
                 name: recipe_name.into(),
@@ -256,6 +257,7 @@ fn cert_inputs(root: &Path, recipe: &[u8]) -> Result<(BuildInfo, PreparedInputs)
                 ..RecipeFeatures::default()
             },
             project_certificate: Some(ProjectCertificate::parse(CERTIFICATE.to_vec())?),
+            pesign_rpms: None,
         },
     ))
 }

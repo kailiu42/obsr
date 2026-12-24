@@ -30,6 +30,7 @@ use tokio_stream::{StreamExt, wrappers::ReceiverStream};
 use tonic::Streaming;
 
 use crate::config::NativeBootPolicy;
+use crate::executor::pesign;
 use crate::gateway::Gateway;
 use crate::resources::{self, Execution, Resources};
 use crate::{Runtime, slot};
@@ -153,12 +154,17 @@ type Outbox = mpsc::Sender<Frame>;
 struct SessionSink<'a> {
     outbox: &'a Outbox,
     revision: u32,
+    advertised_pesign: bool,
     persistence: Option<&'a Runtime>,
 }
 
 impl SessionSink<'_> {
     fn sends_resources(self) -> bool {
         self.revision >= RESOURCE_PROTOCOL_REVISION
+    }
+
+    fn admits_pesign(self) -> bool {
+        self.sends_resources() && self.advertised_pesign
     }
 }
 
@@ -206,6 +212,7 @@ struct Connection {
     heartbeat: Duration,
     token_expires: Instant,
     revision: u32,
+    advertised_pesign: bool,
 }
 
 async fn open(
@@ -214,6 +221,10 @@ async fn open(
     native_boot_policy: Option<NativeBootPolicy>,
 ) -> Result<Connection, HandshakeError> {
     let revision = hello.protocol_revision;
+    let advertised_pesign = hello
+        .capabilities
+        .iter()
+        .any(|label| label == pesign::CAPABILITY);
     let (mut client, token_expires) = gateway
         .session_client()
         .await
@@ -247,6 +258,7 @@ async fn open(
                     heartbeat: Duration::from_secs(u64::from(welcome.heartbeat_interval)),
                     token_expires,
                     revision: welcome.protocol_revision,
+                    advertised_pesign,
                 });
             }
             Incoming::UpgradeRequired(required) => {
@@ -416,11 +428,13 @@ impl Supervisor {
             heartbeat,
             token_expires,
             revision,
+            advertised_pesign,
         } = connection;
         let runtime = self.runtime.clone();
         let sink = SessionSink {
             outbox,
             revision: *revision,
+            advertised_pesign: *advertised_pesign,
             persistence: runtime.kube.is_some().then_some(runtime.as_ref()),
         };
         let (heartbeat, token_expires) = (*heartbeat, *token_expires);
@@ -820,6 +834,7 @@ impl Slots {
             execution,
             deadline: expiry.deadline,
             revision: sink.revision,
+            pesign_admitted: sink.admits_pesign(),
         };
         self.entries[index] = Some(Assignment {
             job_id: assign.job_id,
@@ -1441,6 +1456,7 @@ mod tests {
         SessionSink {
             outbox,
             revision: 1,
+            advertised_pesign: false,
             persistence: None,
         }
     }
@@ -1449,8 +1465,29 @@ mod tests {
         SessionSink {
             outbox,
             revision: RESOURCE_PROTOCOL_REVISION,
+            advertised_pesign: false,
             persistence: None,
         }
+    }
+
+    #[test]
+    fn pesign_admission_requires_current_session_revision_and_hello_capability() {
+        let (outbox, _receive) = mpsc::channel(1);
+        assert!(!rev2(&outbox).admits_pesign());
+        assert!(
+            !SessionSink {
+                advertised_pesign: true,
+                ..legacy(&outbox)
+            }
+            .admits_pesign()
+        );
+        assert!(
+            SessionSink {
+                advertised_pesign: true,
+                ..rev2(&outbox)
+            }
+            .admits_pesign()
+        );
     }
 
     fn grant(id: u64, token: &str) -> Grant {

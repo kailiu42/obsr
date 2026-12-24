@@ -1,6 +1,7 @@
 //! Staging is resumable and strictly sequential. Only CommitResult publishes.
 
 use crate::{
+    executor::pesign::Mode,
     inputs,
     slot::{Failure, Job, LeaseConnection, RpcFailure},
 };
@@ -84,11 +85,12 @@ fn classify(err: DataPlaneError) -> Failure {
     }
 }
 
-async fn begin(job: &Job, kind: ResultKind) -> Result<UploadTarget, Problem> {
+async fn begin(job: &Job, kind: ResultKind, mode: Mode) -> Result<UploadTarget, Problem> {
     let (response, lease_id) = job
         .rpc_tracked(
             |connection| {
                 kind.check_revision(connection.revision)?;
+                connection.check_mode(mode)?;
                 Ok(BeginUploadRequest {
                     job_id: job.id,
                     attempt: job.attempt,
@@ -119,6 +121,7 @@ async fn file(
     target: &mut UploadTarget,
     name: &str,
     path: &Path,
+    mode: Mode,
 ) -> Result<ResultFile, Problem> {
     if !tokio::fs::symlink_metadata(path)
         .await
@@ -129,7 +132,11 @@ async fn file(
     let mut renewed = false;
     let mut expired = false;
     loop {
-        job.connected().await.map_err(Problem::file)?;
+        if mode.is_followup() {
+            job.pesign_lease().await.map_err(Problem::file)?;
+        } else {
+            job.connected().await.map_err(Problem::file)?;
+        }
         let previous = job.cap.borrow().clone();
         match job
             .runtime
@@ -143,7 +150,7 @@ async fn file(
             }
             Err(DataPlaneError::UploadExpired) if !expired => {
                 expired = true;
-                *target = begin(job, kind).await?;
+                *target = begin(job, kind, mode).await?;
             }
             Err(DataPlaneError::Unauthorized) if !renewed => {
                 renewed = true;
@@ -158,17 +165,18 @@ pub(crate) async fn stage(
     job: &Job,
     kind: ResultKind,
     files: &BTreeMap<String, PathBuf>,
+    mode: Mode,
 ) -> Result<Vec<ResultFile>, Problem> {
-    let mut target = begin(job, kind).await?;
+    let mut target = begin(job, kind, mode).await?;
     let log = job.root.join(".build.log");
-    let mut manifest = vec![file(job, kind, &mut target, "logfile", &log).await?];
+    let mut manifest = vec![file(job, kind, &mut target, "logfile", &log, mode).await?];
     if kind.outcome() != JobOutcome::Badhost {
         let meta = job.root.join(".build.meta");
-        manifest.push(file(job, kind, &mut target, "meta", &meta).await?);
+        manifest.push(file(job, kind, &mut target, "meta", &meta, mode).await?);
     }
     if kind.includes_outputs() {
         for (name, path) in files {
-            manifest.push(file(job, kind, &mut target, name, path).await?);
+            manifest.push(file(job, kind, &mut target, name, path, mode).await?);
         }
     }
     Ok(manifest)
@@ -179,6 +187,7 @@ pub(crate) async fn commit(
     kind: ResultKind,
     files: &[ResultFile],
     telemetry: Option<&ResourceTelemetry>,
+    mode: Mode,
 ) -> Result<Commit, Problem> {
     let payload = CommitPayload {
         job_id: job.id,
@@ -189,7 +198,10 @@ pub(crate) async fn commit(
     };
     let (response, lease_id) = job
         .rpc_tracked(
-            |connection| payload.request(connection, *job.cancel.borrow()),
+            |connection| {
+                connection.check_mode(mode)?;
+                payload.request(connection, *job.cancel.borrow())
+            },
             |mut client, req| async move { client.commit_result(req).await },
         )
         .await

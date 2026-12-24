@@ -7,6 +7,7 @@ pub(crate) use state::allowed;
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use obsr_proto::{
+    RESOURCE_PROTOCOL_REVISION,
     capability::CapabilityToken,
     worker::v1::{AssignJob, CancelMode, JobFinished, JobOutcome, ResourceGrant},
 };
@@ -16,7 +17,7 @@ use tokio::{
 };
 use tonic::{Code, Request, Response, Status};
 
-use crate::{Runtime, gateway, resources::Execution};
+use crate::{Runtime, executor::pesign::Mode, gateway, resources::Execution};
 
 pub(crate) const OWNER: &str = ".obsr-slot";
 
@@ -57,10 +58,21 @@ pub(crate) struct LeaseConnection {
     pub deadline: Instant,
 }
 
+impl LeaseConnection {
+    pub(crate) fn check_mode(self, mode: Mode) -> Result<(), Failure> {
+        if mode.is_followup() && self.revision < RESOURCE_PROTOCOL_REVISION {
+            Err(Failure::Fenced)
+        } else {
+            Ok(())
+        }
+    }
+}
+
 pub(crate) struct Launch {
     pub(super) execution: Execution,
     pub(super) revision: u32,
     pub(super) deadline: Instant,
+    pub(super) pesign_admitted: bool,
 }
 
 pub(crate) fn spawn(
@@ -107,7 +119,7 @@ fn start(
     let kube = runtime.kube.as_ref();
     let initialized =
         accepted.is_none() || kube.is_none_or(|kube| kube.initialize(slot, &assign).is_ok());
-    let (cap, lease, execution) = match accepted {
+    let (cap, lease, execution, pesign_admitted) = match accepted {
         Some((token, launch)) => (
             token,
             Some(LeaseConnection {
@@ -116,6 +128,7 @@ fn start(
                 deadline: launch.deadline,
             }),
             launch.execution,
+            launch.pesign_admitted,
         ),
         // The recovery task must not consume this value. No gateway or storage
         // call is allowed before the session confirms a fresh lease.
@@ -124,6 +137,7 @@ fn start(
                 .expect("fixed inert recovery token is syntactically valid"),
             None,
             Execution::Legacy,
+            false,
         ),
     };
     let (cap, cap_rx) = watch::channel(cap);
@@ -136,6 +150,7 @@ fn start(
         slot,
         grant: assign.grant,
         execution,
+        pesign_admitted,
         generation: assign.lease_id,
         root: kube.map_or_else(
             || runtime.config.build.root_dir.join(slot.to_string()),
@@ -207,6 +222,7 @@ pub(crate) struct Job {
     pub(crate) slot: u32,
     pub(crate) grant: Option<ResourceGrant>,
     execution: Execution,
+    pesign_admitted: bool,
     generation: u64,
     pub root: PathBuf,
     pub runtime: Arc<Runtime>,
@@ -265,6 +281,7 @@ impl Job {
                 slot,
                 grant: assign.grant,
                 execution: Execution::Legacy,
+                pesign_admitted: false,
                 generation: assign.lease_id,
                 root,
                 runtime,
@@ -283,6 +300,22 @@ impl Job {
             .await
             .map(drop)
             .map_err(|_| Failure::Fenced)
+    }
+
+    pub(super) async fn pesign_lease(&self) -> Result<(), Failure> {
+        let mut lease = self.lease.clone();
+        let mut cancel = self.cancel.clone();
+        tokio::select! {
+            biased;
+            _ = cancel.wait_for(|mode| *mode == CancelMode::Discard) => Err(Failure::Fenced),
+            result = lease.wait_for(Option::is_some) => {
+                let connection = (*result.map_err(|_| Failure::Fenced)?).ok_or(Failure::Fenced)?;
+                if Instant::now() >= connection.deadline {
+                    return Err(Failure::Fenced);
+                }
+                connection.check_mode(Mode::Followup)
+            }
+        }
     }
 
     pub async fn rpc<B, T, F>(
@@ -400,5 +433,21 @@ impl Job {
         .map_err(|_| Failure::Fenced)?
         .map(|_| ())
         .map_err(|_| Failure::Fenced)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_renewal_only_fences_pesign_rpc_requests() {
+        let renewed = LeaseConnection {
+            id: 11,
+            revision: RESOURCE_PROTOCOL_REVISION - 1,
+            deadline: Instant::now() + Duration::from_secs(60),
+        };
+        assert_eq!(renewed.check_mode(Mode::Followup), Err(Failure::Fenced));
+        assert_eq!(renewed.check_mode(Mode::Normal), Ok(()));
     }
 }

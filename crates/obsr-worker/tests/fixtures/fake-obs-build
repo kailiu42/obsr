@@ -10,6 +10,7 @@ dist=
 statistics=no
 kill_build=no
 recipe=
+stage=
 sysrq=
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -18,9 +19,10 @@ while [ "$#" -gt 0 ]; do
         --logfile) log=$2; shift ;;
         --dist) dist=$2; shift ;;
         --statistics) statistics=yes ;;
+        --stage) stage=$2; shift ;;
         --kill) kill_build=yes ;;
         --sysrq) sysrq=$2; shift ;;
-        */demo.spec|*/_service:replay:APKBUILD|*/_service:obsr-*:demo.spec|*/_service:obsr-*:APKBUILD) recipe=$1 ;;
+        */demo.spec|*/pesign-repackage.spec|*/_service:replay:APKBUILD|*/_service:obsr-*:demo.spec|*/_service:obsr-*:APKBUILD) recipe=$1 ;;
     esac
     shift
 done
@@ -57,10 +59,21 @@ case "$recipe" in
         printf '%s\n' 'an unpublished partial APK' >"$results/APKS/obsr-replay-apk-1.0-r1.apk"
         ;;
     *)
-        if [ -z "$recipe" ] || ! grep -Fqx 'Name: demo' "$recipe"; then
-            printf '%s\n' 'downloaded recipe missing or corrupt' >>"$log"
-            exit 1
-        fi
+        case "$recipe" in
+            */pesign-repackage.spec)
+                [ "$stage" = b ]
+                grep -Fqx 'Name: pesign-repackage' "$recipe"
+                for name in demo.rpm demo.cpio.rsasign demo.cpio.rsasign.sig; do
+                    test -s "${recipe%/*}/$name"
+                done
+                ;;
+            *)
+                if [ -z "$recipe" ] || ! grep -Fqx 'Name: demo' "$recipe"; then
+                    printf '%s\n' 'downloaded recipe missing or corrupt' >>"$log"
+                    exit 1
+                fi
+                ;;
+        esac
         if [ -f "$control/project-certificate.pem" ]; then
             cmp -s "$control/project-certificate.pem" "${recipe%/*}/_projectcert.crt"
         else
