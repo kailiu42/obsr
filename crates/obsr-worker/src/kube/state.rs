@@ -31,6 +31,8 @@ pub(super) struct Progress {
     pub(super) last_log: u64,
     pub(super) source_offset: u64,
     pub(super) log_bytes: u64,
+    #[serde(default)]
+    pub(super) log_finalized: bool,
     pub(super) sample_seq: Option<u64>,
     sample: Vec<u8>,
 }
@@ -75,6 +77,7 @@ impl Progress {
         self.wait_since = None;
         self.pull_since = None;
         self.source_offset = 0;
+        self.log_finalized = false;
         self.sample_seq = None;
         self.sample.clear();
     }

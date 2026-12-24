@@ -2,7 +2,7 @@
 
 use serde_json::Value;
 
-use crate::pod::PREFLIGHT_EXIT_CODE;
+use crate::pod::{PHASE_FAILED_EXIT_CODE, PHASE_FENCED_EXIT_CODE, PREFLIGHT_EXIT_CODE};
 
 /// A controller observation. Transfer start must be retained across later snapshots.
 #[derive(Debug, PartialEq, Eq)]
@@ -10,6 +10,7 @@ pub(super) struct PodState<'a> {
     pub node: Option<&'a str>,
     pub scheduled: bool,
     pub transfer_started: bool,
+    pub build_terminated: bool,
     pub outcome: Outcome,
 }
 
@@ -24,6 +25,8 @@ pub(super) enum Outcome {
     DiskLimit,
     NodeFailure,
     PhaseFailed,
+    Badhost,
+    Fenced,
     DeadlineExceeded,
 }
 
@@ -34,14 +37,15 @@ pub(super) fn classify(pod: &Value) -> PodState<'_> {
         .filter(|name| !name.is_empty());
     let status = &pod["status"];
     let scheduled = node.is_some() || condition(status, "PodScheduled", "True").is_some();
-    let transfer_started = container_statuses(status)
-        .find(|container| container["name"] == "transfer")
-        .is_some_and(container_started);
+    let transfer = container_status(status, "containerStatuses", "transfer");
+    let transfer_started = transfer.is_some_and(container_started);
+    let build = container_statuses(status).find(|container| container["name"] == "build");
     PodState {
         node,
         scheduled,
         transfer_started,
-        outcome: outcome(status, scheduled),
+        build_terminated: transfer_started || build.and_then(current_termination).is_some(),
+        outcome: outcome(status, scheduled, build, transfer),
     }
 }
 
@@ -54,10 +58,23 @@ pub(super) fn deadline_exceeded(job: &Value) -> bool {
     })
 }
 
-fn outcome(status: &Value, scheduled: bool) -> Outcome {
+fn outcome(
+    status: &Value,
+    scheduled: bool,
+    build: Option<&Value>,
+    transfer: Option<&Value>,
+) -> Outcome {
     let phase = status["phase"].as_str();
     if phase == Some("Succeeded") {
         return Outcome::Succeeded;
+    }
+    let fetch = container_status(status, "initContainerStatuses", "fetch");
+    let fetch_outcome = fetch.and_then(storage_outcome);
+    let transfer_outcome = transfer.and_then(storage_outcome);
+    // A storage fence must not become a node retry even when the Pod is also
+    // being terminated by Kubernetes.
+    if fetch_outcome == Some(Outcome::Fenced) || transfer_outcome == Some(Outcome::Fenced) {
+        return Outcome::Fenced;
     }
     match status["reason"].as_str() {
         Some("DeadlineExceeded") => return Outcome::DeadlineExceeded,
@@ -74,7 +91,7 @@ fn outcome(status: &Value, scheduled: bool) -> Outcome {
         _ => {}
     }
 
-    if let Some(build) = container_statuses(status).find(|container| container["name"] == "build") {
+    if let Some(build) = build {
         for termination in terminations(build) {
             if termination["reason"] == "OOMKilled" {
                 return Outcome::OomKilled;
@@ -99,8 +116,18 @@ fn outcome(status: &Value, scheduled: bool) -> Outcome {
     {
         return Outcome::NodeFailure;
     }
-    if phase == Some("Failed") {
-        return Outcome::PhaseFailed;
+    if let Some(outcome) = fetch_outcome.or(transfer_outcome) {
+        return outcome;
+    }
+    if phase == Some("Failed")
+        || build
+            .and_then(current_termination)
+            .and_then(exit_code)
+            .is_some_and(|code| code != 0)
+    {
+        // Package outcomes travel through the handoff; an unexplained Pod or
+        // build process failure has no valid package result.
+        return Outcome::Badhost;
     }
 
     if !scheduled
@@ -153,6 +180,52 @@ fn container_statuses(status: &Value) -> impl Iterator<Item = &Value> {
         .flat_map(move |key| status[key].as_array().into_iter().flatten())
 }
 
+fn container_status<'a>(status: &'a Value, group: &str, name: &str) -> Option<&'a Value> {
+    status[group]
+        .as_array()?
+        .iter()
+        .find(|container| container["name"] == name)
+}
+
+fn current_termination(container: &Value) -> Option<&Value> {
+    container["state"]
+        .get("terminated")
+        .filter(|termination| termination.is_object())
+}
+
+fn exit_code(termination: &Value) -> Option<i32> {
+    i32::try_from(termination["exitCode"].as_i64()?).ok()
+}
+
+fn storage_outcome(container: &Value) -> Option<Outcome> {
+    let termination = current_termination(container)?;
+    if synthetic_termination(termination) {
+        return None;
+    }
+    let code = exit_code(termination)?;
+    if termination["reason"] == "OOMKilled"
+        || termination["signal"]
+            .as_i64()
+            .is_some_and(|signal| signal != 0)
+    {
+        return Some(Outcome::Badhost);
+    }
+    match code {
+        0 => None,
+        PHASE_FAILED_EXIT_CODE => Some(Outcome::PhaseFailed),
+        PHASE_FENCED_EXIT_CODE => Some(Outcome::Fenced),
+        // The explicit infrastructure exit and unexplained exits are both BADHOST.
+        _ => Some(Outcome::Badhost),
+    }
+}
+
+fn synthetic_termination(termination: &Value) -> bool {
+    matches!(
+        termination["reason"].as_str(),
+        Some("ContainerStatusUnknown" | "ContainerCannotRun" | "StartError")
+    )
+}
+
 fn terminations(container: &Value) -> impl Iterator<Item = &Value> {
     ["state", "lastState"]
         .into_iter()
@@ -173,10 +246,7 @@ fn container_started(container: &Value) -> bool {
         }
         // A very short transfer can finish before the first poll. Kubelet
         // may also synthesize a termination for a container that never ran.
-        !matches!(
-            termination["reason"].as_str(),
-            Some("ContainerStatusUnknown" | "ContainerCannotRun" | "StartError")
-        ) && termination["exitCode"].is_i64()
+        !synthetic_termination(termination) && termination["exitCode"].is_i64()
     })
 }
 
@@ -234,12 +304,70 @@ mod tests {
                 ]
             }
         });
-        assert_eq!(classify(&pod).outcome, Outcome::PhaseFailed);
+        assert_eq!(classify(&pod).outcome, Outcome::Badhost);
         pod["status"]["initContainerStatuses"][1]["state"]["terminated"]["reason"] =
             json!("OOMKilled");
         assert_eq!(classify(&pod).outcome, Outcome::OomKilled);
         pod["status"]["initContainerStatuses"][1]["name"] = json!("fetch");
-        assert_eq!(classify(&pod).outcome, Outcome::PhaseFailed);
+        assert_eq!(classify(&pod).outcome, Outcome::Badhost);
+    }
+
+    #[test]
+    fn uses_reserved_exits_only_for_current_fetch_and_transfer_processes() {
+        let init = "initContainerStatuses";
+        let app = "containerStatuses";
+        for (group, name, reason, state, code, expected) in [
+            (init, "fetch", "Error", "state", 71, Outcome::PhaseFailed),
+            (init, "fetch", "Error", "state", 72, Outcome::Badhost),
+            (app, "transfer", "Error", "state", 73, Outcome::Fenced),
+            (app, "transfer", "Error", "state", 1, Outcome::Badhost),
+            (init, "build", "Error", "state", 73, Outcome::Badhost),
+            (app, "fetch", "Error", "state", 73, Outcome::Badhost),
+            (init, "transfer", "Error", "state", 73, Outcome::Badhost),
+            (app, "transfer", "Error", "lastState", 73, Outcome::Badhost),
+            (app, "transfer", "StartError", "state", 73, Outcome::Badhost),
+            (app, "transfer", "OOMKilled", "state", 73, Outcome::Badhost),
+        ] {
+            let mut pod = json!({"status": {"phase": "Failed"}});
+            let mut container = json!({"name": name});
+            container[state] = json!({"terminated": {"reason": reason, "exitCode": code}});
+            pod["status"][group] = json!([container]);
+            assert_eq!(classify(&pod).outcome, expected, "{pod}");
+        }
+    }
+
+    #[test]
+    fn a_confirmed_storage_fence_prevents_node_replacement() {
+        let pod = json!({"status": {
+            "phase": "Failed",
+            "reason": "NodeLost",
+            "initContainerStatuses": [
+                {"name": "fetch", "state": {"terminated": {"reason": "Error", "exitCode": 73}}}
+            ],
+        }});
+        assert_eq!(classify(&pod).outcome, Outcome::Fenced);
+    }
+
+    #[test]
+    fn build_termination_requires_current_status_or_transfer_start() {
+        let mut pod = json!({"status": {
+            "initContainerStatuses": [{
+                "name": "build",
+                "state": {"running": {}},
+                "lastState": {"terminated": {"exitCode": 0}},
+            }],
+        }});
+        assert!(!classify(&pod).build_terminated);
+        pod["status"]["initContainerStatuses"][0]["state"] = json!({"terminated": {"exitCode": 0}});
+        let built = classify(&pod);
+        assert!(built.build_terminated);
+        assert!(!built.transfer_started);
+        pod["status"]["initContainerStatuses"] = json!([]);
+        pod["status"]["containerStatuses"] =
+            json!([{"name": "transfer", "state": {"running": {}}}]);
+        let transferring = classify(&pod);
+        assert!(transferring.build_terminated);
+        assert!(transferring.transfer_started);
     }
 
     #[test]

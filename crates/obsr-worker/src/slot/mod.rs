@@ -215,6 +215,42 @@ pub(crate) enum Failure {
 }
 
 impl Job {
+    #[cfg(test)]
+    pub(crate) fn kube_fixture(
+        runtime: Arc<Runtime>,
+        slot: u32,
+        assign: AssignJob,
+        capability: CapabilityToken,
+    ) -> (Self, watch::Sender<CancelMode>) {
+        let root = runtime
+            .kube
+            .as_ref()
+            .expect("Kubernetes fixture needs a controller")
+            .slot_root(slot);
+        let (_, lease) = watch::channel(Some(LeaseConnection {
+            id: assign.lease_id,
+            revision: 0,
+            deadline: Instant::now() + Duration::from_secs(60),
+        }));
+        let (cancel, cancellation) = watch::channel(CancelMode::Unspecified);
+        (
+            Self {
+                id: assign.job_id,
+                attempt: assign.attempt,
+                slot,
+                grant: assign.grant,
+                execution: Execution::Legacy,
+                generation: assign.lease_id,
+                root,
+                runtime,
+                cap: watch::channel(capability).1,
+                lease,
+                cancel: cancellation,
+            },
+            cancel,
+        )
+    }
+
     pub async fn connected(&self) -> Result<(), Failure> {
         let mut lease = self.lease.clone();
         lease

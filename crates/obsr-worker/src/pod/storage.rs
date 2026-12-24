@@ -12,7 +12,7 @@ use obsr_proto::{
         BeginUploadResponse, JobOutcome, ResolveInputsResponse, ResourceTelemetry, ResultFile,
     },
 };
-use obsr_storage_client::worker::{DataPlaneError, TrustedOrigins, WorkerDataPlane};
+use obsr_storage_client::worker::{ConflictKind, DataPlaneError, TrustedOrigins, WorkerDataPlane};
 use prost::Message;
 use rustix::fs::{FileType, Mode, OFlags, ResolveFlags, fstat, open, openat2};
 use tokio::{
@@ -22,6 +22,7 @@ use tokio::{
 };
 
 use super::{
+    PHASE_BADHOST_EXIT_CODE, PHASE_FAILED_EXIT_CODE, PHASE_FENCED_EXIT_CODE,
     frames::{MAX_FRAME_BYTES, Manifest, validate_names, validate_telemetry},
     local_arch, parse_buildinfo,
     payload::{BuildInput, Payload, WORK, bounded},
@@ -46,7 +47,51 @@ const CONFINED: ResolveFlags = ResolveFlags::BENEATH
     .union(ResolveFlags::NO_SYMLINKS)
     .union(ResolveFlags::NO_XDEV);
 
-pub(super) async fn fetch() -> Result<()> {
+// The phase diagnostic must not print projected tokens, upload URLs, or raw
+// job payload errors. InputError and DataPlaneError already redact those.
+#[derive(Debug, thiserror::Error)]
+pub(super) enum PhaseError {
+    #[error("{0}")]
+    InvalidJob(&'static str),
+    #[error("{0}")]
+    Infrastructure(&'static str),
+    #[error("verifying and fetching inputs: {0}")]
+    Inputs(inputs::InputError),
+    #[error("staging build artifact: {0}")]
+    Upload(DataPlaneError),
+}
+
+impl PhaseError {
+    pub(super) fn exit_code(&self) -> i32 {
+        match self {
+            Self::InvalidJob(_) => PHASE_FAILED_EXIT_CODE,
+            Self::Infrastructure(_) => PHASE_BADHOST_EXIT_CODE,
+            Self::Inputs(inputs::InputError::Storage(DataPlaneError::Conflict(
+                ConflictKind::Fenced,
+            )))
+            | Self::Upload(DataPlaneError::Conflict(ConflictKind::Fenced)) => {
+                PHASE_FENCED_EXIT_CODE
+            }
+            Self::Inputs(error) => phase_outcome(error.outcome()),
+            // An upload protocol error or unclassified conflict describes the
+            // staging service, not the validity of the completed package.
+            Self::Upload(DataPlaneError::Protocol | DataPlaneError::Conflict(_)) => {
+                PHASE_BADHOST_EXIT_CODE
+            }
+            Self::Upload(error) => phase_outcome(inputs::classify(error)),
+        }
+    }
+}
+
+fn phase_outcome(outcome: Option<JobOutcome>) -> i32 {
+    match outcome {
+        Some(JobOutcome::Failed) => PHASE_FAILED_EXIT_CODE,
+        // A rejected credential is not evidence that the attempt was fenced.
+        _ => PHASE_BADHOST_EXIT_CODE,
+    }
+}
+
+pub(super) async fn fetch() -> Result<(), PhaseError> {
     let work = Path::new(WORK);
     let Payload {
         buildinfo,
@@ -55,69 +100,105 @@ pub(super) async fn fetch() -> Result<()> {
         storage_ca,
         jobs,
         ..
-    } = Payload::read()?;
-    let info = parse_buildinfo(&buildinfo)?;
-    let arch = local_arch()?;
-    let plan = args::validate_for_arch(&arch, &info)?;
+    } = Payload::read().map_err(|_| PhaseError::Infrastructure("reading projected job payload"))?;
+    let info =
+        parse_buildinfo(&buildinfo).map_err(|_| PhaseError::InvalidJob("invalid buildinfo XML"))?;
+    let arch =
+        local_arch().map_err(|_| PhaseError::Infrastructure("detecting worker architecture"))?;
+    let plan = args::validate_for_arch(&arch, &info)
+        .map_err(|_| PhaseError::InvalidJob("invalid or unsupported buildinfo"))?;
     let resolved = ResolveInputsResponse::decode(inputs.as_slice())
-        .context("invalid resolved input manifest")?;
+        .map_err(|_| PhaseError::InvalidJob("invalid resolved input manifest"))?;
     drop(inputs);
     let plane = data_plane(trusted_origins, storage_ca.as_deref())?;
-    let mut tickets = Tickets::start(Phase::Fetch).await?;
+    let mut tickets = Tickets::start(Phase::Fetch)
+        .await
+        .map_err(|_| PhaseError::Infrastructure("reading projected fetch ticket"))?;
     let prepared = loop {
         let previous = tickets.snapshot.borrow().token.clone();
         match inputs::stage(&plane, None, work, &plan, &resolved, &tickets.cap, None).await {
             Ok(inputs) => break inputs,
             Err(error) if error.unauthorized() => {
-                tickets
-                    .wait(|ticket| ticket.token != previous)
-                    .await
-                    .context("waiting for a renewed fetch ticket")?;
+                drop(
+                    tickets
+                        .wait(
+                            |ticket| ticket.token != previous,
+                            "waiting for a renewed fetch ticket",
+                        )
+                        .await?,
+                );
             }
-            Err(error) => return Err(error).context("verifying and fetching inputs"),
+            Err(error) => return Err(PhaseError::Inputs(error)),
         }
     };
-    let list = rpmlist::render(&info, &prepared.packages)?;
-    fs::write(work.join(".build.rpmlist"), list)?;
-    BuildInput { buildinfo, jobs }.write(work)
+    let list = rpmlist::render(&info, &prepared.packages)
+        .map_err(|_| PhaseError::InvalidJob("invalid build dependency list"))?;
+    fs::write(work.join(".build.rpmlist"), list)
+        .map_err(|_| PhaseError::Infrastructure("writing build dependency list"))?;
+    BuildInput { buildinfo, jobs }
+        .write(work)
+        .map_err(|_| PhaseError::Infrastructure("writing build input handoff"))
 }
 
-pub(super) async fn transfer() -> Result<()> {
+pub(super) async fn transfer() -> Result<(), PhaseError> {
     let work = Path::new(WORK);
-    let result = Handoff::read(work)?;
-    let outcome = JobOutcome::try_from(result.outcome).context("invalid build outcome")?;
-    let files = artifact_paths(work, &result.names)?;
+    let (result, outcome) = Handoff::read(work)
+        .map_err(|_| PhaseError::Infrastructure("reading build result handoff"))?;
+    let files = artifact_paths(work, &result.names)
+        .map_err(|_| PhaseError::Infrastructure("checking staged build artifacts"))?;
     let Payload {
         trusted_origins,
         storage_ca,
         ..
-    } = Payload::read()?;
+    } = Payload::read().map_err(|_| PhaseError::Infrastructure("reading projected job payload"))?;
     let plane = data_plane(trusted_origins, storage_ca.as_deref())?;
-    let mut tickets = Tickets::start(Phase::Transfer).await?;
+    let mut tickets = Tickets::start(Phase::Transfer)
+        .await
+        .map_err(|_| PhaseError::Infrastructure("reading projected transfer ticket"))?;
     if files.is_empty() {
-        tickets.wait(|ticket| ticket.upload.is_some()).await?;
+        drop(tickets.wait_for_upload().await?);
     }
     let mut manifest = Vec::with_capacity(files.len());
     for (name, path) in result.names.iter().zip(files) {
         let uploaded = loop {
-            let ticket = tickets.wait(|ticket| ticket.upload.is_some()).await?;
-            let begin = ticket.upload.as_ref().context("upload target is missing")?;
-            let target = plane.upload_target(begin)?;
+            let (token, target, expires_at) = {
+                let ticket = tickets.wait_for_upload().await?;
+                let begin = ticket
+                    .upload
+                    .as_ref()
+                    .expect("wait matched a ticket with an upload target");
+                let target = plane
+                    .upload_target(begin)
+                    .map_err(|_| PhaseError::Infrastructure("invalid projected upload target"))?;
+                (ticket.token.clone(), target, begin.expires_at)
+            };
             match plane.upload_file(&target, name, &tickets.cap, &path).await {
                 Ok(uploaded) => break uploaded,
                 Err(DataPlaneError::Unauthorized) => {
-                    tickets.wait(|next| next.token != ticket.token).await?;
+                    drop(
+                        tickets
+                            .wait(
+                                |next| next.token != token,
+                                "waiting for a renewed transfer ticket",
+                            )
+                            .await?,
+                    );
                 }
                 Err(DataPlaneError::UploadExpired) => {
-                    tickets
-                        .wait(|next| {
-                            next.upload
-                                .as_ref()
-                                .is_some_and(|upload| upload.expires_at > begin.expires_at)
-                        })
-                        .await?;
+                    drop(
+                        tickets
+                            .wait(
+                                |next| {
+                                    next.upload
+                                        .as_ref()
+                                        .is_some_and(|upload| upload.expires_at > expires_at)
+                                },
+                                "waiting for a renewed upload target",
+                            )
+                            .await?,
+                    );
                 }
-                Err(error) => return Err(error).context("staging build artifact"),
+                Err(error) => return Err(PhaseError::Upload(error)),
             }
         };
         manifest.push(ResultFile::from(&uploaded));
@@ -128,14 +209,20 @@ pub(super) async fn transfer() -> Result<()> {
         telemetry: result.telemetry,
     }
     .emit()
+    .map_err(|_| PhaseError::Infrastructure("emitting transfer manifest"))
 }
 
-fn data_plane(origins: Vec<String>, ca: Option<&str>) -> Result<WorkerDataPlane> {
-    let mut plane = WorkerDataPlane::builder(TrustedOrigins::new(origins)?);
+fn data_plane(origins: Vec<String>, ca: Option<&str>) -> Result<WorkerDataPlane, PhaseError> {
+    let mut plane = WorkerDataPlane::builder(
+        TrustedOrigins::new(origins)
+            .map_err(|_| PhaseError::Infrastructure("invalid configured storage origins"))?,
+    );
     if let Some(ca) = ca {
         plane = plane.ca_pem(ca.as_bytes());
     }
-    Ok(plane.build()?)
+    plane
+        .build()
+        .map_err(|_| PhaseError::Infrastructure("configuring worker storage client"))
 }
 
 fn check_regular(dir: &OwnedFd, path: impl AsRef<Path>) -> Result<OwnedFd> {
@@ -196,22 +283,23 @@ impl Handoff {
         Ok(())
     }
 
-    fn read(root: &Path) -> Result<Self> {
+    fn read(root: &Path) -> Result<(Self, JobOutcome)> {
         let dir = open(root, DIRECTORY, Mode::empty())?;
         let data = bounded(open_regular(&dir, HANDOFF)?, MAX_FRAME_BYTES)?;
         let result = Self::decode(data.as_slice())?;
-        result.validate()?;
-        Ok(result)
+        let outcome = result.validate()?;
+        Ok((result, outcome))
     }
 
-    fn validate(&self) -> Result<()> {
+    fn validate(&self) -> Result<JobOutcome> {
         let outcome = JobOutcome::try_from(self.outcome).context("invalid build outcome")?;
         validate_names(
             outcome,
             self.names.iter().map(String::as_str),
             self.names.len(),
         )?;
-        validate_telemetry(self.telemetry.as_ref())
+        validate_telemetry(self.telemetry.as_ref())?;
+        Ok(outcome)
     }
 }
 
@@ -221,7 +309,7 @@ enum Phase {
     Transfer,
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(PartialEq)]
 struct Ticket {
     token: CapabilityToken,
     upload: Option<BeginUploadResponse>,
@@ -316,11 +404,23 @@ impl Tickets {
         })
     }
 
-    async fn wait(&mut self, mut predicate: impl FnMut(&Ticket) -> bool) -> Result<Ticket> {
-        let ticket = timeout(ROTATION_TIMEOUT, self.snapshot.wait_for(&mut predicate))
+    async fn wait(
+        &mut self,
+        predicate: impl FnMut(&Ticket) -> bool,
+        message: &'static str,
+    ) -> Result<watch::Ref<'_, Ticket>, PhaseError> {
+        timeout(ROTATION_TIMEOUT, self.snapshot.wait_for(predicate))
             .await
-            .context("timed out waiting for upload target or ticket renewal")??;
-        Ok((*ticket).clone())
+            .map_err(|_| PhaseError::Infrastructure(message))?
+            .map_err(|_| PhaseError::Infrastructure(message))
+    }
+
+    async fn wait_for_upload(&mut self) -> Result<watch::Ref<'_, Ticket>, PhaseError> {
+        self.wait(
+            |ticket| ticket.upload.is_some(),
+            "waiting for projected upload target",
+        )
+        .await
     }
 }
 
@@ -335,6 +435,53 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     use super::*;
+
+    #[test]
+    fn phase_errors_distinguish_job_input_host_and_fencing() {
+        use DataPlaneError as Error;
+        use PhaseError::{Inputs, Upload};
+
+        for (error, code) in [
+            (
+                Inputs(inputs::InputError::Manifest("invalid source manifest")),
+                PHASE_FAILED_EXIT_CODE,
+            ),
+            (Inputs(Error::NotFound.into()), PHASE_FAILED_EXIT_CODE),
+            (
+                Inputs(Error::DigestMismatch.into()),
+                PHASE_BADHOST_EXIT_CODE,
+            ),
+            (Inputs(Error::Unauthorized.into()), PHASE_BADHOST_EXIT_CODE),
+            (
+                Inputs(Error::Conflict(ConflictKind::Fenced).into()),
+                PHASE_FENCED_EXIT_CODE,
+            ),
+            (Upload(Error::TooLarge), PHASE_FAILED_EXIT_CODE),
+            (Upload(Error::Timeout), PHASE_BADHOST_EXIT_CODE),
+            (Upload(Error::Protocol), PHASE_BADHOST_EXIT_CODE),
+            (Upload(Error::Unauthorized), PHASE_BADHOST_EXIT_CODE),
+            (Upload(Error::UploadExpired), PHASE_BADHOST_EXIT_CODE),
+            (
+                Upload(Error::Conflict(ConflictKind::Unknown)),
+                PHASE_BADHOST_EXIT_CODE,
+            ),
+            (
+                Upload(Error::Conflict(ConflictKind::Fenced)),
+                PHASE_FENCED_EXIT_CODE,
+            ),
+        ] {
+            assert_eq!(error.exit_code(), code, "{error}");
+        }
+    }
+
+    #[test]
+    fn invalid_storage_configuration_reports_badhost_without_echoing_credentials() {
+        let error = data_plane(vec!["https://user:private@store.test".into()], None)
+            .err()
+            .expect("storage origins must not embed credentials");
+        assert_eq!(error.exit_code(), PHASE_BADHOST_EXIT_CODE);
+        assert!(!error.to_string().contains("private"));
+    }
 
     #[test]
     fn pending_target_is_absent_until_projected_revision_changes() {
