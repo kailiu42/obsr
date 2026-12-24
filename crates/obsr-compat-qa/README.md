@@ -9,6 +9,63 @@ schema validation.
 For the full RPM lifecycle on a disposable cluster, see the
 [kind end-to-end runbook](e2e/README.md).
 
+## Leap kernel and EFI signing
+
+On a disposable x86-64 Linux build host with KVM, run the upstream baseline
+from the repository root. The output directory must not already exist.
+The baseline does not require a running OBSR instance or staging credentials.
+It uses Podman, QEMU, dracut, `mke2fs`, an installed host kernel with matching
+modules, and the offline verifier tools listed below. Building the pinned
+`obs-sign` needs Git, make, a C compiler, Perl and GnuPG. `OBSR_PESIGN_CACHE`
+selects the cache for downloaded Leap RPMs.
+
+```sh
+bash crates/obsr-compat-qa/scripts/pesign.sh baseline target/pesign-report
+bash crates/obsr-compat-qa/scripts/pesign.sh verify target/pesign-report
+```
+
+The baseline builds the tiny fixture using Leap 16.0 `brp-99-pesign`
+(`pesign-obs-integration-10.2+git20250219.c99462c-160000.3.1.x86_64`).
+The real upstream `obs-sign` bulk CPIO signatures are compared with the
+same key's per-file signatures and checked with `openssl dgst`. The generated
+`pesign-repackage.spec` runs once in a KVM guest. Only the certificate and
+signed inputs enter the guest, never the temporary private key. The harness
+checks that the source and exempt RPMs are byte-for-byte unchanged before
+signing the final RPM headers. The report includes the toolchain versions,
+certificate fingerprint, ordered archive member paths, types, sizes and
+SHA-256 hashes, and verification results.
+
+For offline OBSR acceptance, prepare an evidence directory from a trusted
+first-round manifest and the final downloads:
+
+- `_projectcert.crt`: trusted project X.509 certificate in PEM format.
+- `project.asc`: trusted project OpenPGP public key. The verifier uses a fresh
+  RPM database containing only this key and requires a valid RSA header signature.
+- `rpms/`: the complete expected set of signed final RPMs.
+- `expected.tsv`: one headerless row per first-round RPM:
+  `repacked|source|exempt<TAB>NEVRA<TAB>payload-SHA256`. Use `-` for repacked
+  RPMs. Use `NAME-EPOCH:VERSION-RELEASE.ARCH` with explicit epoch `0` when
+  absent and `.src` for source RPMs. For source and exempt RPMs, hash the
+  **uncompressed cpio stream** from `rpm2cpio` before repackaging.
+- `targets.tsv`: one headerless `module|pe<TAB>RPM-basename<TAB>/payload/path`
+  row per module or image to verify. For example:
+  `module<TAB>example-1-1.x86_64.rpm<TAB>/usr/lib/modules/example.ko.zst`.
+  Include both target types; supported module suffixes include `.ko`,
+  `.ko.xz`, `.ko.gz` and `.ko.zst`.
+
+Run `pesign.sh verify EVIDENCE` with Cargo, RPM tools, GNU cpio, OpenSSL,
+the module decompressors and `sbverify` (`sbsigntools`; override the executable
+with `OBSR_PESIGN_SBVERIFY`). This checks the exact RPM set, passthrough
+payloads, detached Linux module PKCS#7 signatures, and embedded PE signatures
+and image integrity. It does not require any signing credentials.
+
+For controlled runs with the same test key, use
+`pesign.sh archive CERT REQUEST SIGNATURE [REFERENCE]` to independently verify
+the bulk signature archive and optionally compare it to a second archive.
+Both signature archives must use the request basename plus `.sig`; keep them
+in separate directories. Do not compare raw signatures across different keys
+or publish staging intermediate archives.
+
 ## Record and replay
 
 Start the [local upstream oracle](oracle/README.md) and record the smoke suite:
