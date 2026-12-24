@@ -130,6 +130,10 @@ impl EvidenceStore {
         let mut entries: Vec<_> = files.iter().collect();
         for file in &entries {
             validate_result_name(&file.name).map_err(|_| anyhow!("invalid evidence filename"))?;
+            ensure!(
+                !sensitive_name(&file.name),
+                "sensitive marker in evidence filename"
+            );
         }
         entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
         ensure!(
@@ -157,6 +161,13 @@ impl EvidenceStore {
             })
             .filter(|size| *size <= archive.max_bytes)
             .context("evidence attempt exceeds archive budget")?;
+        // The caller holds the attempt write lock across both passes. Check
+        // every pinned seal file before writing a manifest or any archive bytes.
+        for file in &entries {
+            let source = open_sealed(volume, job, file).await?;
+            let size = file.size;
+            blocking(move || scan_content(source, size)).await?;
+        }
         let pending = blocking(move || {
             archive.recover()?;
             if archive.existing_matches(job, &manifest)? {
@@ -181,13 +192,7 @@ impl EvidenceStore {
             return Ok(None);
         };
         for file in entries {
-            let source = RepoLayout::job_file(job.id, job.attempt, &file.name)
-                .map_err(|_| anyhow!("invalid sealed evidence path"))?;
-            let source = volume
-                .open_object(&source)
-                .await
-                .map_err(|_| anyhow!("cannot open sealed evidence file"))?;
-            ensure!(source.len() == file.size, "sealed evidence size mismatch");
+            let source = open_sealed(volume, job, file).await?;
             let path = pending.archive().control(PENDING).join(FILES);
             let name = file.name.clone();
             let size = file.size;
@@ -195,7 +200,7 @@ impl EvidenceStore {
             hex::decode_to_slice(file.sha256.as_str(), &mut expected)
                 .map_err(|_| anyhow!("invalid sealed evidence digest"))?;
             pending = blocking(move || {
-                copy_verified(source.into_file(), path, &name, size, expected)?;
+                copy_verified(source, path, &name, size, expected)?;
                 Ok(pending)
             })
             .await?;
@@ -210,6 +215,157 @@ impl EvidenceStore {
             })
             .await?,
         ))
+    }
+}
+
+async fn open_sealed(volume: &Volume, job: JobAttempt, file: &CommitFile) -> Result<File> {
+    let path = RepoLayout::job_file(job.id, job.attempt, &file.name)
+        .map_err(|_| anyhow!("invalid sealed evidence path"))?;
+    let source = volume
+        .open_object(&path)
+        .await
+        .map_err(|_| anyhow!("cannot open sealed evidence file"))?;
+    ensure!(source.len() == file.size, "sealed evidence size mismatch");
+    Ok(source.into_file())
+}
+
+const TOKEN_PREFIXES: &[&[u8]] = &[
+    b"ghp_",
+    b"gho_",
+    b"ghu_",
+    b"ghs_",
+    b"ghr_",
+    b"github_pat_",
+    b"glpat-",
+    b"xoxb-",
+    b"xoxp-",
+];
+const SECRET_FIELDS: &[&[u8]] = &[
+    b"password",
+    b"passwd",
+    b"credential",
+    b"credentials",
+    b"secret",
+    b"token",
+    b"api_key",
+    b"api-key",
+    b"authorization",
+    b"ticket",
+    b"lease_key",
+    b"signing_key",
+    b"private_key",
+];
+const PRIVATE_KEY_HEADERS: &[&[u8]] = &[
+    b"-----begin private key-----",
+    b"-----begin encrypted private key-----",
+    b"-----begin rsa private key-----",
+    b"-----begin dsa private key-----",
+    b"-----begin ec private key-----",
+    b"-----begin openssh private key-----",
+    b"-----begin pgp private key block-----",
+];
+// Keep enough lookahead for the longest field/header plus optional quotes
+// and up to 16 bytes of ASCII spacing before a field separator.
+const MARKER_LOOKAHEAD: usize = 64;
+
+fn starts_marker(bytes: &[u8], marker: &[u8]) -> bool {
+    bytes
+        .get(..marker.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(marker))
+}
+
+fn sensitive_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.split('/').any(|component| {
+        let stem = component.split('.').next().unwrap_or_default();
+        matches!(
+            component,
+            ".netrc"
+                | ".git-credentials"
+                | ".env"
+                | "id_rsa"
+                | "id_dsa"
+                | "id_ecdsa"
+                | "id_ed25519"
+        ) || matches!(
+            stem,
+            "private_key" | "signing_key" | "lease_key" | "ticket" | "credentials"
+        ) || TOKEN_PREFIXES.iter().any(|prefix| {
+            component
+                .as_bytes()
+                .windows(prefix.len())
+                .any(|window| window == *prefix)
+        })
+    }) || sensitive_bytes(name.as_bytes(), name.len())
+}
+
+fn sensitive_bytes(bytes: &[u8], starts: usize) -> bool {
+    for (offset, &first) in bytes[..starts].iter().enumerate() {
+        let suffix = &bytes[offset..];
+        match first.to_ascii_lowercase() {
+            b'-' if PRIVATE_KEY_HEADERS
+                .iter()
+                .any(|marker| starts_marker(suffix, marker)) =>
+            {
+                return true;
+            }
+            b'g' | b'x'
+                if TOKEN_PREFIXES
+                    .iter()
+                    .any(|marker| starts_marker(suffix, marker)) =>
+            {
+                return true;
+            }
+            b'b' if starts_marker(suffix, b"bearer ") => return true,
+            b'a' | b'c' | b'l' | b'p' | b's' | b't' => {
+                for field in SECRET_FIELDS {
+                    if first.eq_ignore_ascii_case(&field[0]) && starts_marker(suffix, field) {
+                        let mut tail = &suffix[field.len()..];
+                        if tail.starts_with(b"\"") || tail.starts_with(b"'") {
+                            tail = &tail[1..];
+                        }
+                        let separator = tail
+                            .iter()
+                            .take(17)
+                            .find(|&&byte| !matches!(byte, b' ' | b'\t'));
+                        if matches!(separator, Some(b'=' | b':')) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn scan_content(source: File, size: u64) -> Result<()> {
+    ensure!(
+        source.metadata()?.nlink() == 1,
+        "sealed evidence file has multiple links"
+    );
+    let mut source = source.take(size);
+    let mut buffer = [0; BUFFER_SIZE + MARKER_LOOKAHEAD];
+    let mut carried = 0;
+    loop {
+        let read = source.read(&mut buffer[carried..])?;
+        let filled = carried + read;
+        let starts = if read == 0 {
+            filled
+        } else {
+            filled.saturating_sub(MARKER_LOOKAHEAD)
+        };
+        ensure!(
+            !sensitive_bytes(&buffer[..filled], starts),
+            "sensitive marker in evidence file"
+        );
+        if read == 0 {
+            ensure!(source.limit() == 0, "sealed evidence size mismatch");
+            return Ok(());
+        }
+        buffer.copy_within(starts..filled, 0);
+        carried = filled - starts;
     }
 }
 
@@ -1040,6 +1196,39 @@ mod tests {
         fs::set_permissions(&fixture.root, Permissions::from_mode(0o750))?;
         let _store = fixture.open(1024).await?;
         assert_eq!(fs::metadata(&fixture.root)?.mode() & 0o777, 0o750);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sensitive_markers_split_across_reads_never_stage_or_evict() -> Result<()> {
+        let fixture = Fixture::new().await?;
+        let store = fixture.open((BUFFER_SIZE + 640) as u64).await?;
+        fixture.publish(&store, job(1, 1)).await?;
+        fixture.publish(&store, job(2, 1)).await?;
+        fixture.publish(&store, job(3, 1)).await?;
+        let sample = job(4, 1);
+        for marker in [
+            b"Authorization: Basic synthetic".as_slice(),
+            b"\"TiCkEt\" \t: \"synthetic\"",
+            b"-----BEGIN OPENSSH PRIVATE KEY-----",
+            b"ghp_synthetic",
+            b"lease_key=synthetic",
+        ] {
+            for split in 1..marker.len() {
+                let mut body = vec![0xff; BUFFER_SIZE + MARKER_LOOKAHEAD - split];
+                body.extend_from_slice(marker);
+                let file = fixture.write(sample, "logfile", &body)?;
+                let error = store
+                    .prepare(&fixture.volume, sample, &[file])
+                    .await
+                    .err()
+                    .context("split marker must reject evidence")?;
+                assert_eq!(error.to_string(), "sensitive marker in evidence file");
+                assert!(!fixture.root.join(CONTROL).join(PENDING).try_exists()?);
+                assert!(!fixture.root.join("4").try_exists()?);
+                assert!(fixture.root.join("1/1/manifest.json").is_file());
+            }
+        }
         Ok(())
     }
 
