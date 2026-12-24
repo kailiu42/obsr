@@ -187,6 +187,12 @@ impl LocalBudget {
 pub struct LocalCancellation(Cancellation);
 
 impl LocalCancellation {
+    /// Borrow the same stop signal for a fixed-pair health probe.
+    #[must_use]
+    pub fn as_driver(&self) -> &Cancellation {
+        &self.0
+    }
+
     /// Latch cancellation, including while waiting for terminal activity.
     pub fn cancel(&self) {
         self.0.stop(StopReason::Canceled);

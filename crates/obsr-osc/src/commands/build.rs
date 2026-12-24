@@ -509,7 +509,7 @@ pub(crate) async fn run(context: &Context, args: Args, shell: bool) -> Result<()
                 )
                 .await?
             };
-            let mut runtime = session::Runtime::load(qualification.backend, arch)?;
+            let mut runtime = session::Runtime::load(context, qualification.backend, arch).await?;
             ensure!(
                 runtime.profile_id() == qualification.profile,
                 "local backend profile changed since the RPM qualification"
@@ -876,7 +876,7 @@ async fn enter_native(
         key == entry.key,
         "native root belongs to a different API identity; rebuild before entering"
     );
-    let mut runtime = session::Runtime::load(entry.backend, &entry.arch)?;
+    let mut runtime = session::Runtime::load(context, entry.backend, &entry.arch).await?;
     ensure!(
         runtime.profile_id() == entry.profile,
         "native root profile changed; rebuild before entering"
@@ -1095,21 +1095,47 @@ fn native_scope(cache: &Path, scope: &str, create: bool) -> Result<PathBuf> {
 async fn run_local<T: Send + 'static>(
     operation: impl FnOnce(&obsr_builder::local::LocalCancellation) -> Result<T> + Send + 'static,
 ) -> Result<T> {
-    use std::sync::Arc;
     use tokio::signal::unix::{SignalKind, signal};
     let mut interrupt = signal(SignalKind::interrupt())?;
+    run_local_with_interrupt(operation, async {
+        interrupt.recv().await;
+    })
+    .await
+}
+
+#[cfg(target_os = "linux")]
+async fn run_local_with_interrupt<T: Send + 'static>(
+    operation: impl FnOnce(&obsr_builder::local::LocalCancellation) -> Result<T> + Send + 'static,
+    interrupt: impl Future<Output = ()>,
+) -> Result<T> {
+    use tokio::signal::unix::{SignalKind, signal};
     let mut terminate = signal(SignalKind::terminate())?;
     let mut hangup = signal(SignalKind::hangup())?;
     let mut quit = signal(SignalKind::quit())?;
+    run_local_until_signal(operation, async {
+        tokio::select! {
+            _ = interrupt => 2,
+            _ = quit.recv() => 3,
+            _ = terminate.recv() => 15,
+            _ = hangup.recv() => 1,
+        }
+    })
+    .await
+}
+
+#[cfg(target_os = "linux")]
+async fn run_local_until_signal<T: Send + 'static>(
+    operation: impl FnOnce(&obsr_builder::local::LocalCancellation) -> Result<T> + Send + 'static,
+    signal: impl Future<Output = u8>,
+) -> Result<T> {
+    use std::sync::Arc;
     let stop = Arc::new(obsr_builder::local::LocalCancellation::default());
     let worker = Arc::clone(&stop);
     let mut join = tokio::task::spawn_blocking(move || operation(&worker));
     let signal = tokio::select! {
+        biased;
+        signal = signal => signal,
         result = &mut join => return result.context("local builder thread failed")?,
-        _ = interrupt.recv() => 2,
-        _ = quit.recv() => 3,
-        _ = terminate.recv() => 15,
-        _ = hangup.recv() => 1,
     };
     stop.cancel();
     let result = join
@@ -1408,6 +1434,54 @@ fn exit_code(status: ExitStatus) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn interrupted_blocking_probe_waits_for_cleanup() -> Result<()> {
+        use std::{future::poll_fn, sync::mpsc, task::Poll, time::Duration};
+        use tokio::sync::oneshot;
+
+        let (started, wait_started) = oneshot::channel();
+        let (interrupt, wait_interrupt) = oneshot::channel();
+        let (release, wait_release) = mpsc::channel();
+        let probe = run_local_until_signal(
+            move |cancel| -> Result<()> {
+                started.send(()).expect("probe start receiver dropped");
+                wait_release.recv_timeout(Duration::from_secs(5))?;
+                ensure!(
+                    cancel.as_driver().reason().is_some(),
+                    "probe did not receive cancellation"
+                );
+                Err(obsr_builder::local::ReapError::new(anyhow::anyhow!("cleanup failed")).into())
+            },
+            async {
+                wait_interrupt.await.expect("interrupt sender dropped");
+                2
+            },
+        );
+        tokio::pin!(probe);
+        tokio::select! {
+            started = wait_started => started?,
+            result = &mut probe => panic!("probe returned before interruption: {result:?}"),
+        }
+
+        interrupt
+            .send(())
+            .expect("probe interrupt receiver dropped");
+        poll_fn(|cx| {
+            assert!(
+                probe.as_mut().poll(cx).is_pending(),
+                "interrupted probe returned before cleanup finished"
+            );
+            Poll::Ready(())
+        })
+        .await;
+        release.send(())?;
+
+        let error = probe.await.expect_err("probe cleanup failure was lost");
+        assert!(error.is::<obsr_builder::local::ReapError>(), "{error:#}");
+        Ok(())
+    }
 
     #[test]
     fn architecture_and_recipe_can_be_supplied_without_repository() -> Result<()> {

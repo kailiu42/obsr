@@ -15,6 +15,7 @@ use super::bundle::{Profile, seal};
 const HEADER_BYTES: usize = 110;
 const PATH_BYTES: u32 = 4096;
 const MAX_ENTRIES: usize = 65_536;
+const MAX_SYMLINK_HOPS: usize = 40;
 const RUNNER: &str = "obsr/runner";
 const PROFILE: &str = "obsr/profile";
 const MODULE_TREES: [&str; 4] = [
@@ -139,8 +140,11 @@ pub(super) fn validate(file: &File, bytes: u64, profile: &Profile) -> Result<[u8
             0o120000 if links == 1 && (1..PATH_BYTES).contains(&len) => {
                 let mut target = vec![0; len as usize];
                 reader.read_exact(&mut target)?;
-                let target = std::str::from_utf8(&target)?;
-                Entry::Symlink(link_target(name, target).context("invalid runner symlink target")?)
+                ensure!(
+                    !target.iter().any(u8::is_ascii_control),
+                    "invalid runner symlink target"
+                );
+                Entry::Symlink(String::from_utf8(target)?)
             }
             0o020000 if name == "dev/console" && links == 1 && (major, minor, len) == (5, 1, 0) => {
                 Entry::Console
@@ -172,17 +176,7 @@ pub(super) fn validate(file: &File, bytes: u64, profile: &Profile) -> Result<[u8
         );
     }
     for name in ["usr/bin/rpm", "usr/bin/rpmdb", "usr/bin/chroot"] {
-        let mut path = name;
-        let mut hops = 0;
-        while let Some(Entry::Symlink(target)) = entries.get(path) {
-            hops += 1;
-            ensure!(hops <= 40, "runner tool has a cyclic symlink");
-            path = target;
-        }
-        ensure!(
-            matches!(entries.get(path), Some(Entry::Regular { executable: true })),
-            "runner overlay is missing executable {name}"
-        );
+        validate_tool(&entries, name)?;
     }
     profile_sha256.context("runner overlay is missing its signed profile")
 }
@@ -192,28 +186,53 @@ fn valid_path(path: &str) -> bool {
         .all(|part| !matches!(part, "" | "." | "..") && !part.bytes().any(|b| b.is_ascii_control()))
 }
 
-fn link_target(name: &str, target: &str) -> Option<String> {
-    let (mut parts, target) = if let Some(relative) = target.strip_prefix('/') {
-        (Vec::new(), relative)
-    } else {
-        (
-            name.rsplit_once('/')
-                .map_or_else(Vec::new, |(dir, _)| dir.split('/').collect()),
-            target,
-        )
-    };
-    for part in target.split('/') {
-        match part {
-            "" => return None,
-            "." => (),
-            ".." => {
-                parts.pop()?;
+fn validate_tool(entries: &HashMap<String, Entry>, name: &str) -> Result<()> {
+    let mut pending: Vec<_> = name.rsplit('/').collect();
+    let mut path = String::new();
+    let mut hops = 0;
+    // Expand links before processing the remaining components, as overlay.py does.
+    while let Some(part) = pending.pop() {
+        if matches!(part, "" | ".") {
+            continue;
+        }
+        if part == ".." {
+            ensure!(
+                !path.is_empty(),
+                "runner tool symlink escapes the overlay: {name}"
+            );
+            path.truncate(path.rfind('/').unwrap_or(0));
+            continue;
+        }
+        let parent_len = path.len();
+        if parent_len != 0 {
+            path.push('/');
+        }
+        path.push_str(part);
+        let entry = entries
+            .get(&path)
+            .with_context(|| format!("runner overlay is missing executable {name}: no {path}"))?;
+        if let Entry::Symlink(target) = entry {
+            hops += 1;
+            ensure!(
+                hops <= MAX_SYMLINK_HOPS,
+                "runner tool has too many symlinks: {name}"
+            );
+            if target.starts_with('/') {
+                path.clear();
+            } else {
+                path.truncate(parent_len);
             }
-            part if valid_path(part) => parts.push(part),
-            _ => return None,
+            pending.extend(target.rsplit('/'));
         }
     }
-    (!parts.is_empty()).then(|| parts.join("/"))
+    ensure!(
+        matches!(
+            entries.get(&path),
+            Some(Entry::Regular { executable: true })
+        ),
+        "runner overlay is missing executable {name}"
+    );
+    Ok(())
 }
 
 fn static_runner(file: &File, offset: u64, len: u64) -> Result<()> {
@@ -312,10 +331,105 @@ pub(super) fn combine(initrd: &File, overlay: &File, overlay_bytes: u64) -> Resu
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        fs,
+        os::unix::fs::{PermissionsExt as _, symlink},
+        process::Command,
+    };
+
     use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 
     use super::*;
     use crate::kvm::bundle::boot_memfd;
+
+    #[test]
+    fn accepts_packaged_tools_with_directory_aliases_and_parent_components() -> Result<()> {
+        let arch = std::env::consts::ARCH;
+        let machine = match arch {
+            "x86_64" => 62,
+            "aarch64" => 183,
+            _ => return Ok(()),
+        };
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("root");
+        fs::create_dir_all(root.join("usr/bin"))?;
+        fs::create_dir_all(root.join("usr/libexec/inner"))?;
+        symlink("usr/bin", root.join("bin"))?;
+        symlink("/bin/rpm-real", root.join("usr/bin/rpm"))?;
+        symlink("usr/libexec/inner", root.join("alias"))?;
+        symlink("../../alias/../../rpmdb-real", root.join("usr/bin/rpmdb"))?;
+        for name in ["usr/bin/rpm-real", "usr/rpmdb-real", "usr/bin/chroot"] {
+            let path = root.join(name);
+            fs::write(&path, b"tool fixture")?;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+        }
+
+        let runner = dir.path().join("runner");
+        let mut elf = [0; 120];
+        elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        elf[16] = 2;
+        elf[18] = machine;
+        elf[32] = 64;
+        elf[54] = 56;
+        elf[56] = 1;
+        elf[64] = 1;
+        fs::write(&runner, elf)?;
+        let profile_path = dir.path().join("profile");
+        let profile_data = serde_json::to_vec(&serde_json::json!({
+            "id": "native",
+            "bootstrap_id": "rpm",
+            "architecture": arch,
+            "bootstrap_sha256": "05".repeat(32),
+        }))?;
+        fs::write(&profile_path, &profile_data)?;
+        let profile: Profile = serde_json::from_slice(&profile_data)?;
+
+        let overlay = boot_memfd("test-packaged-overlay")?;
+        let output = Command::new("python3")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../obsr-guest-agent/bundle/overlay.py"
+            ))
+            .arg(&root)
+            .arg(&runner)
+            .arg(&profile_path)
+            .arg(root.join("usr/bin/chroot"))
+            .arg(root.join("usr/bin/chroot"))
+            .stdout(overlay.try_clone()?)
+            .output()
+            .context("run overlay.py with test tooling")?;
+        assert!(
+            output.status.success(),
+            "overlay.py failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            validate(&overlay, overlay.metadata()?.len(), &profile)?,
+            <[u8; 32]>::from(Sha256::digest(&profile_data))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tool_hop_limit_includes_directory_aliases() -> Result<()> {
+        let mut entries = HashMap::from([
+            ("tools".into(), Entry::Directory),
+            ("tools/rpm".into(), Entry::Regular { executable: true }),
+        ]);
+        for hop in 1..40 {
+            entries.insert(hop.to_string(), Entry::Symlink((hop + 1).to_string()));
+        }
+        entries.insert("40".into(), Entry::Symlink("tools".into()));
+        validate_tool(&entries, "1/rpm")?;
+        entries.insert("alias".into(), Entry::Symlink("1".into()));
+        assert!(
+            validate_tool(&entries, "alias/rpm")
+                .expect_err("more than 40 symlinks")
+                .to_string()
+                .contains("too many symlinks")
+        );
+        Ok(())
+    }
 
     #[test]
     fn combination_preserves_compressed_members_and_appends_at_aligned_offset() -> Result<()> {

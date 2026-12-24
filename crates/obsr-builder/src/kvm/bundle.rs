@@ -400,18 +400,23 @@ pub(super) fn seal(file: &File) -> Result<()> {
 pub(super) fn validate_native_kernel(file: &File) -> Result<()> {
     match ARCH {
         "x86_64" => {
-            let mut header = [0; 0x208];
-            ensure!(
-                file.metadata()?.len() >= header.len() as u64,
-                "truncated bzImage header"
-            );
+            // Linux boot protocol 2.12 introduced the two-byte xloadflags field.
+            const XLOADFLAGS_PROTOCOL: u16 = 0x020c;
+            const LOADED_HIGH: u8 = 0x01;
+            const XLF_KERNEL_64: u16 = 0x01;
+
+            let mut header = [0; 0x238];
+            let len = file.metadata()?.len();
+            ensure!(len >= header.len() as u64, "truncated bzImage header");
             file.read_exact_at(&mut header, 0)?;
             let setup = u64::from(if header[0x1f1] == 0 { 4 } else { header[0x1f1] });
             ensure!(
                 header[0x1fe..0x200] == [0x55, 0xaa]
                     && &header[0x202..0x206] == b"HdrS"
-                    && u16::from_le_bytes([header[0x206], header[0x207]]) >= 0x200
-                    && file.metadata()?.len() > (setup + 1) * 512,
+                    && u16::from_le_bytes([header[0x206], header[0x207]]) >= XLOADFLAGS_PROTOCOL
+                    && header[0x211] & LOADED_HIGH != 0
+                    && u16::from_le_bytes([header[0x236], header[0x237]]) & XLF_KERNEL_64 != 0
+                    && len > (setup + 1) * 512,
                 "kernel is not a native bzImage"
             );
         }
@@ -471,6 +476,47 @@ mod tests {
         Ok(())
     }
 
+    fn write_x86_64_boot_header(kernel: &mut [u8]) {
+        kernel[0x1fe..0x200].copy_from_slice(&[0x55, 0xaa]);
+        kernel[0x202..0x208].copy_from_slice(b"HdrS\x0c\x02");
+        kernel[0x211] = 1;
+        kernel[0x236..0x238].copy_from_slice(&[1, 0]);
+    }
+
+    #[test]
+    fn rejects_32_bit_low_loaded_and_old_protocol_bzimages() -> Result<()> {
+        if ARCH != "x86_64" {
+            return Ok(());
+        }
+        for (offset, value, case) in [
+            (0x236, 0x02, "32-bit kernel"),
+            (0x211, 0x20, "low-loaded kernel"),
+            (0x206, 0x0b, "protocol predating xloadflags"),
+        ] {
+            let mut kernel = [0; 4096];
+            write_x86_64_boot_header(&mut kernel);
+            kernel[offset] = value;
+            let mut file = boot_memfd("obsr-test-kernel")?;
+            file.write_all(&kernel)?;
+            assert!(validate_native_kernel(&file).is_err(), "accepted {case}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_bzimage_truncated_inside_xloadflags() -> Result<()> {
+        if ARCH != "x86_64" {
+            return Ok(());
+        }
+        let mut header = [0; 0x238];
+        write_x86_64_boot_header(&mut header);
+        let mut file = boot_memfd("obsr-test-kernel")?;
+        file.write_all(&header[..0x237])?;
+        let error = validate_native_kernel(&file).expect_err("one byte of xloadflags is missing");
+        assert_eq!(error.to_string(), "truncated bzImage header");
+        Ok(())
+    }
+
     #[test]
     fn signed_pair_pins_content_and_rejects_role_key_arch_and_overlay_mismatch() -> Result<()> {
         let Some(machine) = Machine::for_architecture(ARCH) else {
@@ -526,8 +572,7 @@ mod tests {
         sign(&runner, &runner_manifest, &key)?;
         let mut kernel = vec![0; 4096];
         if ARCH == "x86_64" {
-            kernel[0x1fe..0x200].copy_from_slice(&[0x55, 0xaa]);
-            kernel[0x202..0x208].copy_from_slice(b"HdrS\x00\x02");
+            write_x86_64_boot_header(&mut kernel);
         } else {
             kernel[0x38..0x3c].copy_from_slice(b"ARM\x64");
         }

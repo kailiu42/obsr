@@ -11,7 +11,7 @@ use super::{
     extract::ProjectPair,
     overlay, qemu,
 };
-use crate::core::TrustedProfile;
+use crate::{core::TrustedProfile, driver::Cancellation};
 
 /// Provenance of the kernel and raw initrd chosen for one native VM.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -181,15 +181,26 @@ impl BootPlan {
     /// # Errors
     /// Reports host admission and fixed guest launch or handshake errors.
     pub fn probe(&self) -> Result<()> {
+        self.probe_with_cancellation(&Cancellation::default())
+    }
+
+    /// Probe the fixed boot pair and reap the VM before returning on cancellation.
+    ///
+    /// # Errors
+    /// Reports cancellation, host admission, fixed guest launch or handshake errors.
+    pub fn probe_with_cancellation(&self, cancellation: &Cancellation) -> Result<()> {
         if self.project.is_none() {
-            qemu::probe(self)
+            qemu::probe(self, cancellation)
         } else {
-            qemu::probe(&Self {
-                machine: self.machine,
-                runner: Arc::clone(&self.runner),
-                fixed: Arc::clone(&self.fixed),
-                project: None,
-            })
+            qemu::probe(
+                &Self {
+                    machine: self.machine,
+                    runner: Arc::clone(&self.runner),
+                    fixed: Arc::clone(&self.fixed),
+                    project: None,
+                },
+                cancellation,
+            )
         }
     }
 

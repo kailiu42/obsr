@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+use std::cell::Cell;
 use std::env;
 use std::io::{self, IsTerminal as _};
 use std::path::{Path, PathBuf};
@@ -9,6 +11,8 @@ use obsr_osc_core::auth::{self, CacheScopeEnvironment};
 use obsr_osc_core::config::{self, Config, GeneralOptions, Host, TokenMode};
 use obsr_osc_core::store::{Store, StoreKind};
 use obsr_osc_core::wc::commit::CommitCritical;
+#[cfg(target_os = "linux")]
+use tokio::sync::oneshot;
 use url::Url;
 
 use crate::cli::Cli;
@@ -19,6 +23,8 @@ pub(crate) struct Context {
     no_keyring: bool,
     explicit_api: bool,
     commit_critical: CommitCritical,
+    #[cfg(target_os = "linux")]
+    local_interrupt: Cell<Option<oneshot::Sender<()>>>,
 }
 
 impl Context {
@@ -57,6 +63,8 @@ impl Context {
             no_keyring: cli.no_keyring,
             explicit_api,
             commit_critical: CommitCritical::default(),
+            #[cfg(target_os = "linux")]
+            local_interrupt: Cell::default(),
         })
     }
 
@@ -70,6 +78,32 @@ impl Context {
 
     pub fn commit_critical(&self) -> &CommitCritical {
         &self.commit_critical
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn forward_local_interrupt(&self) -> bool {
+        self.local_interrupt
+            .take()
+            .is_some_and(|sender| sender.send(()).is_ok())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn with_local_interrupt<T>(
+        &self,
+        operation: impl AsyncFnOnce(oneshot::Receiver<()>) -> T,
+    ) -> T {
+        struct ClearInterrupt<'a>(&'a Cell<Option<oneshot::Sender<()>>>);
+
+        impl Drop for ClearInterrupt<'_> {
+            fn drop(&mut self) {
+                self.0.take();
+            }
+        }
+
+        let (sender, receiver) = oneshot::channel();
+        self.local_interrupt.set(Some(sender));
+        let _clear = ClearInterrupt(&self.local_interrupt);
+        operation(receiver).await
     }
 
     pub fn for_working_copy(&self, path: &Path) -> Result<&Host> {
