@@ -18,7 +18,7 @@ use obsr_scratch::{
     admission::{self, Access, Reservation},
     csi::{self, CsiBackend, Publish, Unpublish},
     gate::{self, GateCommand, GateReply, GateRequest, MountStage},
-    ledger::{self, Device, Evidence, Ledger, Phase, Target},
+    ledger::{self, Allocation, Device, Evidence, Ledger, Phase, Target},
     protocol::{Bytes, Error, Id, RegisterJob, Release, Reserve, Role, valid_digest},
     volume::{Geometry, VolumeStore},
 };
@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::UnixListener,
-    sync::Semaphore,
+    sync::{Semaphore, mpsc},
     time,
 };
 
@@ -81,8 +81,9 @@ struct Calibrated {
 }
 
 struct Node {
-    ledger: Mutex<Ledger>,
+    state: StateStore,
     volume: VolumeStore,
+    vg_uuid: String,
     geometry: BTreeMap<u64, Geometry>,
     admission: admission::Config,
     peers: BTreeMap<String, Identity>,
@@ -91,6 +92,84 @@ struct Node {
     node_uid: String,
     boot: String,
     watermark: u64,
+}
+
+struct StateStore {
+    ledger: Mutex<Ledger>,
+    // Only blocking workers take this lock. If both locks are needed, acquire
+    // this one first; authorization never waits for storage I/O.
+    volume_io: Mutex<()>,
+}
+
+impl StateStore {
+    fn new(ledger: Ledger) -> Self {
+        Self {
+            ledger: Mutex::new(ledger),
+            volume_io: Mutex::new(()),
+        }
+    }
+
+    fn lock(&self) -> Result<MutexGuard<'_, Ledger>, Error> {
+        self.ledger.lock().map_err(|_| Error::Unavailable)
+    }
+
+    fn volume_io(&self) -> Result<MutexGuard<'_, ()>, Error> {
+        self.volume_io.lock().map_err(|_| Error::Unavailable)
+    }
+
+    fn publish(
+        &self,
+        id: Id,
+        role: Role,
+        target: Target,
+        binding: (String, String),
+        boot: &str,
+        provision: impl FnOnce(Geometry, &Path, Option<&Device>) -> Result<Device, Error>,
+    ) -> Result<(), Error> {
+        let _io = self.volume_io()?;
+        let (geometry, existing) = {
+            let mut db = self.lock()?;
+            let a = db.get(id)?;
+            a.eligible(ledger::now()?, boot)?;
+            if a.job_uid.is_none()
+                || a.pod.as_ref().is_some_and(|current| *current != binding)
+                || a.targets
+                    .get(&role)
+                    .is_some_and(|current| *current != target)
+            {
+                return Err(Error::Conflict);
+            }
+            let geometry = a.allocation.geometry(role);
+            let existing = a.devices.get(&role).cloned();
+            if existing.is_none() {
+                db.change(id, |record| {
+                    record.bind(role, binding.clone(), target.clone())
+                })?;
+            }
+            (geometry, existing)
+        };
+        let observed = provision(geometry, &target.path, existing.as_ref());
+        let mut db = self.lock()?;
+        let a = db.get(id)?;
+        a.eligible(ledger::now()?, boot)?;
+        if a.pod.as_ref() != Some(&binding) || a.targets.get(&role) != Some(&target) {
+            return Err(Error::Conflict);
+        }
+        if let Some(existing) = existing {
+            if observed.is_ok_and(|observed| observed == existing) {
+                return Ok(());
+            }
+            let gate = mark_revoking(&mut db, id)?;
+            drop(db);
+            kill_gate(gate.as_ref(), boot)?;
+            return Err(Error::Conflict);
+        }
+        let observed = observed?;
+        db.change(id, |a| {
+            a.devices.insert(role, observed);
+            Ok(())
+        })
+    }
 }
 
 pub(super) async fn run(config: Config) -> Result<()> {
@@ -146,17 +225,25 @@ pub(super) async fn run(config: Config) -> Result<()> {
         &config.vg_uuid,
         &config.mkfs_config,
     )?;
-    let extent = volume.extent_bytes()?;
+    let ledger = Ledger::open(&config.state_dir)?;
+    let inventory = volume.inventory()?;
     for entry in geometry.values() {
-        entry.allocated_bytes(extent)?;
+        entry.allocated_bytes(inventory.extent_bytes)?;
     }
     let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?
         .trim()
         .to_owned();
     anyhow::ensure!(!boot.is_empty(), "missing boot identity");
+    ledger.validate_storage(
+        &config.vg_uuid,
+        inventory.extent_bytes,
+        &geometry,
+        &inventory.allocations,
+    )?;
     let node = Arc::new(Node {
-        ledger: Mutex::new(Ledger::open(&config.state_dir)?),
+        state: StateStore::new(ledger),
         volume,
+        vg_uuid: config.vg_uuid,
         geometry,
         admission: config.admission,
         peers: config.peers,
@@ -180,18 +267,20 @@ pub(super) async fn run(config: Config) -> Result<()> {
         .route("/v1/reservations/{id}/job", put(register))
         .route("/v1/reservations/{id}/release", post(release))
         .with_state(Arc::clone(&node));
+    let (garbage, pending) = mpsc::channel(1);
     tokio::select! {
         result = transport::serve(config.tls, router) => result,
         result = csi::serve(csi_config, Backend(Arc::clone(&node)), std::future::pending()) =>
             result.map_err(|error| anyhow::anyhow!("{error}")),
         result = serve_gate(config.gate_socket, Arc::clone(&node)) => result,
-        result = reconcile(node) => result,
+        result = reconcile(Arc::clone(&node), garbage) => result,
+        result = erase_revoked(node, pending) => result,
     }
 }
 
 impl Node {
     fn lock(&self) -> Result<MutexGuard<'_, Ledger>, Error> {
-        self.ledger.lock().map_err(|_| Error::Unavailable)
+        self.state.lock()
     }
 
     fn identity(&self, peer: &Peer) -> Result<&Identity, Error> {
@@ -199,10 +288,6 @@ impl Node {
             .as_deref()
             .and_then(|uri| self.peers.get(uri))
             .ok_or(Error::Forbidden)
-    }
-
-    fn geometry(&self, bytes: u64) -> Result<&Geometry, Error> {
-        self.geometry.get(&bytes).ok_or(Error::Geometry)
     }
 
     async fn checked_node(&self) -> Result<Value, Error> {
@@ -228,20 +313,32 @@ impl Node {
         Ok(node)
     }
 
-    fn revoke(&self, db: &mut Ledger, id: Id) -> Result<(), Error> {
-        if !matches!(db.get(id)?.phase, Phase::Revoking | Phase::Erased) {
-            db.change(id, |record| {
-                record.phase = Phase::Revoking;
-                Ok(())
-            })?;
-        }
-        if let Some(gate) = &db.get(id)?.gate
-            && gate.boot_id == self.boot
-        {
-            gate::kill(gate).map_err(|_| Error::Unavailable)?;
-        }
-        Ok(())
+    fn revoke(&self, id: Id) -> Result<(), Error> {
+        let gate = {
+            let mut db = self.lock()?;
+            mark_revoking(&mut db, id)?
+        };
+        kill_gate(gate.as_ref(), &self.boot)
     }
+}
+
+fn mark_revoking(db: &mut Ledger, id: Id) -> Result<Option<GateRequest>, Error> {
+    match db.get(id)?.phase {
+        Phase::Erased => return Ok(None),
+        Phase::Revoking => {}
+        _ => db.change(id, |record| {
+            record.phase = Phase::Revoking;
+            Ok(())
+        })?,
+    }
+    Ok(db.get(id)?.gate.clone())
+}
+
+fn kill_gate(gate: Option<&GateRequest>, boot: &str) -> Result<(), Error> {
+    if let Some(gate) = gate.filter(|gate| gate.boot_id == boot) {
+        gate::kill(gate).map_err(|_| Error::Unavailable)?;
+    }
+    Ok(())
 }
 
 impl Access for Node {
@@ -282,16 +379,23 @@ fn authorize(identity: &Identity, request: &Reserve) -> Result<(), Error> {
     }
 }
 
-fn charge(
+fn allocation(
     geometry: &BTreeMap<u64, Geometry>,
     request: &Reserve,
+    vg_uuid: &str,
     extent: u64,
-) -> Result<u64, Error> {
-    Role::ALL.into_iter().try_fold(0_u64, |sum, role| {
-        let entry = geometry.get(&request.bytes(role)).ok_or(Error::Geometry)?;
-        sum.checked_add(entry.allocated_bytes(extent)?)
+) -> Result<Allocation, Error> {
+    let role = |role| {
+        geometry
+            .get(&request.bytes(role))
+            .copied()
             .ok_or(Error::Geometry)
-    })
+    };
+    Allocation::new(
+        vg_uuid,
+        extent,
+        [role(Role::D)?, role(Role::I)?, role(Role::A)?],
+    )
 }
 
 struct ApiError(Error);
@@ -338,29 +442,27 @@ async fn reserve(
     }
     node.checked_node().await?;
     let id = tokio::task::spawn_blocking(move || {
+        let _io = node.state.volume_io()?;
+        let inventory = node.volume.inventory()?;
+        let allocation = allocation(
+            &node.geometry,
+            &request,
+            &node.vg_uuid,
+            inventory.extent_bytes,
+        )?;
         let mut db = node.lock()?;
-        let extent = node.volume.extent_bytes()?;
-        let charge = charge(&node.geometry, &request, extent)?;
-        let total = node.volume.total_bytes()?;
-        // The difference between reserved and realized bytes has not yet been deducted by LVM.
-        let mut realized = 0_u64;
-        for (id, role, bytes) in node.volume.owned_allocations()? {
-            let record = db.get(id).map_err(|_| Error::Unavailable)?;
-            if record.phase == Phase::Erased || !record.targets.contains_key(&role) {
-                return Err(Error::Unavailable);
-            }
-            realized = realized.checked_add(bytes).ok_or(Error::Unavailable)?;
-        }
-        let free = node.volume.physical_free()?;
-        if free.checked_add(realized) != Some(total) {
-            return Err(Error::Unavailable);
-        }
+        db.validate_storage(
+            &node.vg_uuid,
+            inventory.extent_bytes,
+            &node.geometry,
+            &inventory.allocations,
+        )?;
         db.reserve(
             request,
             &node.boot,
             ledger::now()?,
-            charge,
-            total.saturating_sub(node.watermark),
+            allocation,
+            inventory.total_bytes.saturating_sub(node.watermark),
         )
     })
     .await
@@ -462,9 +564,12 @@ async fn revoke(
 ) -> Result<StatusCode, ApiError> {
     let identity = node.identity(&peer)?;
     let id = id.parse()?;
-    let mut db = node.lock()?;
-    authorize(identity, &db.get(id)?.request)?;
-    node.revoke(&mut db, id)?;
+    let gate = {
+        let mut db = node.lock()?;
+        authorize(identity, &db.get(id)?.request)?;
+        mark_revoking(&mut db, id)?
+    };
+    kill_gate(gate.as_ref(), &node.boot)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -502,46 +607,27 @@ impl CsiBackend for Backend {
         )
         .await?;
         tokio::task::spawn_blocking(move || {
-            let mut db = node.lock()?;
             let role = request.role;
             let target = Target {
                 volume_id: request.volume_id,
                 path: request.target_path,
             };
             let binding = (request.pod.uid, request.pod.name);
-            let a = db.get(id)?;
-            a.eligible(ledger::now()?, &node.boot)?;
-            if a.job_uid.is_none()
-                || a.pod.as_ref().is_some_and(|current| *current != binding)
-                || a.targets
-                    .get(&role)
-                    .is_some_and(|existing| *existing != target)
-            {
-                return Err(Error::Conflict);
-            }
-            if let Some(previous) = a.devices.get(&role) {
-                let fresh = node.volume.verify_published(
-                    id,
-                    role,
-                    node.geometry(a.request.bytes(role))?,
-                    &target.path,
-                );
-                if fresh.is_ok_and(|fresh| device(fresh) == *previous) {
-                    return Ok(());
-                }
-                node.revoke(&mut db, id)?;
-                return Err(Error::Conflict);
-            }
-            db.change(id, |record| record.bind(role, binding, target))?;
-            let a = db.get(id)?;
-            let geometry = node.geometry(a.request.bytes(role))?;
-            let fresh = node
-                .volume
-                .publish(id, role, geometry, &a.targets[&role].path)?;
-            db.change(id, |a| {
-                a.devices.insert(role, device(fresh));
-                Ok(())
-            })
+            node.state.publish(
+                id,
+                role,
+                target,
+                binding,
+                &node.boot,
+                |geometry, path, existing| {
+                    if existing.is_some() {
+                        node.volume.verify_published(id, role, &geometry, path)
+                    } else {
+                        node.volume.publish(id, role, &geometry, path)
+                    }
+                    .map(device)
+                },
+            )
         })
         .await
         .map_err(|_| Error::Unavailable)?
@@ -550,7 +636,7 @@ impl CsiBackend for Backend {
     async fn unpublish(&self, request: Unpublish) -> Result<(), Error> {
         let node = Arc::clone(&self.0);
         tokio::task::spawn_blocking(move || {
-            let mut db = node.lock()?;
+            let db = node.lock()?;
             let binding = db
                 .attempts()?
                 .iter()
@@ -572,14 +658,22 @@ impl CsiBackend for Backend {
             // Succeeded. Preserve historical evidence for result verification in that case.
             // A stopped process cannot use its already consumed start grant again.
             let attempt = db.get(id)?;
-            let finished = attempt.consumed
-                && attempt.eligible(ledger::now()?, &node.boot).is_ok()
-                && attempt
-                    .gate
-                    .as_ref()
-                    .is_some_and(|g| matches!(gate::is_alive(g), Ok(false)));
+            let completed_gate =
+                if attempt.consumed && attempt.eligible(ledger::now()?, &node.boot).is_ok() {
+                    attempt.gate.clone()
+                } else {
+                    None
+                };
+            drop(db);
+            let finished = completed_gate
+                .as_ref()
+                .is_some_and(|g| matches!(gate::is_alive(g), Ok(false)));
             if !finished {
-                node.revoke(&mut db, id)?;
+                node.revoke(id)?;
+            }
+            let _io = node.state.volume_io()?;
+            if node.lock()?.get(id)?.phase == Phase::Erased {
+                return Ok(());
             }
             node.volume.unpublish(id, role, &request.target_path)
         })
@@ -715,7 +809,7 @@ async fn run_gate(node: &Arc<Node>, request: GateRequest) -> Result<(), Error> {
             .map(|(mount, role)| {
                 let device = a.devices.get(&role).ok_or(Error::Conflict)?;
                 let bytes = a.request.bytes(role);
-                let g = node.geometry(bytes)?;
+                let g = a.allocation.geometry(role);
                 if mount.role != role
                     || mount.major != device.major
                     || mount.minor != device.minor
@@ -760,22 +854,29 @@ async fn run_gate(node: &Arc<Node>, request: GateRequest) -> Result<(), Error> {
     })?;
     let deadline = time::Instant::now() + Duration::from_secs(35);
     loop {
-        {
-            let mut db = node.lock()?;
+        let ready = {
+            let db = node.lock()?;
             let a = db.get(id)?;
             a.eligible(ledger::now()?, &node.boot)?;
             if a.phase == Phase::ReleasedForRun && a.revision == Some(revision) && !a.consumed {
-                let request = a.gate.as_ref().ok_or(Error::Conflict)?;
-                if gate::validate_mounts(request, MountStage::Creating).is_err() {
-                    node.revoke(&mut db, id)?;
-                    return Err(Error::Conflict);
-                }
-                return Ok(());
+                Some(a.gate.clone().ok_or(Error::Conflict)?)
+            } else {
+                None
             }
-            if time::Instant::now() >= deadline {
-                node.revoke(&mut db, id)?;
-                return Err(Error::Expired);
+        };
+        if time::Instant::now() >= deadline {
+            node.revoke(id)?;
+            return Err(Error::Expired);
+        }
+        if let Some(request) = ready {
+            if gate::validate_mounts(&request, MountStage::Creating).is_err() {
+                node.revoke(id)?;
+                return Err(Error::Conflict);
             }
+            let db = node.lock()?;
+            let a = db.get(id)?;
+            a.eligible(ledger::now()?, &node.boot)?;
+            return Ok(());
         }
         time::sleep(Duration::from_millis(100)).await;
     }
@@ -807,19 +908,19 @@ async fn consume_gate(node: &Node, request: &GateRequest) -> Result<(), Error> {
         .and_then(Value::as_str)
         .ok_or(Error::Conflict)?
         .parse()?;
+    gate::validate_mounts(request, MountStage::Running).map_err(|_| Error::Conflict)?;
     let mut db = node.lock()?;
     let record = db.get(id)?;
     if record.gate.as_ref() != Some(request) {
         return Err(Error::Conflict);
     }
     let revision = record.revision.ok_or(Error::Conflict)?;
-    gate::validate_mounts(request, MountStage::Running).map_err(|_| Error::Conflict)?;
     db.change(id, |record| {
         record.consume(revision, ledger::now()?, &node.boot)
     })
 }
 
-async fn reconcile(node: Arc<Node>) -> Result<()> {
+async fn reconcile(node: Arc<Node>, garbage: mpsc::Sender<Vec<Id>>) -> Result<()> {
     let mut tick = time::interval(Duration::from_secs(2));
     loop {
         tick.tick().await;
@@ -830,6 +931,7 @@ async fn reconcile(node: Arc<Node>) -> Result<()> {
                 .filter_map(|(&id, a)| (a.phase != Phase::Erased).then_some(id))
                 .collect()
         };
+        let mut reclaim = Vec::new();
         for id in ids {
             let node = Arc::clone(&node);
             let (namespace, pod) = {
@@ -855,58 +957,102 @@ async fn reconcile(node: Arc<Node>) -> Result<()> {
                 },
                 None => PodState::Missing,
             };
-            let result = tokio::task::spawn_blocking(move || -> Result<(), Error> {
-                let mut db = node.lock()?;
-                let a = db.get(id)?;
-                if a.pod != pod || a.phase == Phase::Erased {
-                    return Ok(());
-                }
-                let invalid = a.eligible(ledger::now()?, &node.boot).is_err()
-                    || matches!(observed, PodState::Failed)
-                    || (matches!(observed, PodState::Missing) && a.pod.is_some())
-                    || a.consumed
-                        && a.gate.as_ref().is_none_or(|request| {
-                            match gate::is_alive(request) {
-                                // During the create→start hand-off one of the two trusted views must exist.
-                                Ok(true) => {
-                                    gate::validate_mounts(request, MountStage::Running).is_err()
-                                        && gate::validate_mounts(request, MountStage::Creating)
-                                            .is_err()
-                                }
-                                Ok(false) => false,
-                                Err(_) => true,
+            let result = tokio::task::spawn_blocking(move || -> Result<bool, Error> {
+                let gate = {
+                    let db = node.lock()?;
+                    let a = db.get(id)?;
+                    if a.pod != pod || a.phase == Phase::Erased {
+                        return Ok(false);
+                    }
+                    a.gate
+                        .as_ref()
+                        .filter(|_| a.consumed && a.phase == Phase::ReleasedForRun)
+                        .cloned()
+                };
+                let mapping_lost =
+                    gate.as_ref()
+                        .is_some_and(|request| match gate::is_alive(request) {
+                            Ok(true) => {
+                                gate::validate_mounts(request, MountStage::Running).is_err()
+                                    && !matches!(gate::is_alive(request), Ok(false))
                             }
+                            Ok(false) => false,
+                            Err(_) => true,
                         });
-                if invalid {
-                    node.revoke(&mut db, id)?;
-                }
-                let a = db.get(id)?;
-                if a.phase != Phase::Revoking
-                    || !matches!(
-                        observed,
-                        PodState::Missing | PodState::Succeeded | PodState::Failed
-                    )
-                    || a.gate.as_ref().is_some_and(|g| {
-                        g.boot_id == node.boot && !matches!(gate::is_alive(g), Ok(false))
-                    })
-                {
-                    return Ok(());
-                }
-                for (&role, target) in &a.targets {
-                    node.volume.unpublish(id, role, &target.path)?;
-                    node.volume.erase(id, role)?;
-                }
-                db.change(id, |a| {
-                    a.phase = Phase::Erased;
-                    Ok(())
-                })
+                let revoked = {
+                    let mut db = node.lock()?;
+                    let a = db.get(id)?;
+                    if a.pod != pod || a.phase == Phase::Erased {
+                        return Ok(false);
+                    }
+                    let invalid = a.eligible(ledger::now()?, &node.boot).is_err()
+                        || matches!(observed, PodState::Failed)
+                        || (matches!(observed, PodState::Missing) && a.pod.is_some())
+                        || mapping_lost;
+                    invalid.then(|| mark_revoking(&mut db, id)).transpose()?
+                };
+                let Some(gate) = revoked else {
+                    return Ok(false);
+                };
+                kill_gate(gate.as_ref(), &node.boot)?;
+                Ok(matches!(
+                    observed,
+                    PodState::Missing | PodState::Succeeded | PodState::Failed
+                ))
             })
             .await?;
-            if let Err(error) = result {
-                eprintln!("scratch reconciliation deferred for {id}: {error}");
+            match result {
+                Ok(true) => reclaim.push(id),
+                Ok(false) => {}
+                Err(error) => eprintln!("scratch reconciliation deferred for {id}: {error}"),
             }
         }
+        if !reclaim.is_empty() {
+            // A busy eraser already has work; the next inventory pass will retry.
+            let _ = garbage.try_send(reclaim);
+        }
     }
+}
+
+async fn erase_revoked(node: Arc<Node>, mut pending: mpsc::Receiver<Vec<Id>>) -> Result<()> {
+    while let Some(ids) = pending.recv().await {
+        let node = Arc::clone(&node);
+        tokio::task::spawn_blocking(move || {
+            for id in ids {
+                if let Err(error) = erase_one(&node, id) {
+                    eprintln!("scratch erasure deferred for {id}: {error}");
+                }
+            }
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+fn erase_one(node: &Node, id: Id) -> Result<(), Error> {
+    let _io = node.state.volume_io()?;
+    let (targets, gate) = {
+        let db = node.lock()?;
+        let a = db.get(id)?;
+        if a.phase != Phase::Revoking {
+            return Ok(());
+        }
+        (a.targets.clone(), a.gate.clone())
+    };
+    if gate
+        .as_ref()
+        .is_some_and(|g| g.boot_id == node.boot && !matches!(gate::is_alive(g), Ok(false)))
+    {
+        return Err(Error::Conflict);
+    }
+    for (role, target) in targets {
+        node.volume.unpublish(id, role, &target.path)?;
+        node.volume.erase(id, role)?;
+    }
+    node.lock()?.change(id, |a| {
+        a.phase = Phase::Erased;
+        Ok(())
+    })
 }
 
 enum PodState {
@@ -919,25 +1065,33 @@ enum PodState {
 
 #[cfg(test)]
 mod tests {
-    use super::{Geometry, Identity, authorize, charge};
-    use obsr_scratch::protocol::{Error, Reserve};
-    use std::collections::BTreeMap;
+    use super::{Geometry, Identity, StateStore, allocation, authorize, mark_revoking};
+    use obsr_scratch::{
+        ledger::{Device, Ledger, Phase, Target, now},
+        protocol::{Error, Release, Reserve, Role},
+    };
+    use std::{
+        collections::BTreeMap, os::unix::fs::PermissionsExt as _, sync::mpsc, thread,
+        time::Duration,
+    };
 
     const FIRST: &str = include_str!("../../../tests/vectors/v1/reserve-1g.json");
     const SECOND: &str = include_str!("../../../tests/vectors/v1/reserve-2g.json");
     const UNALIGNED: &str = include_str!("../../../tests/vectors/v1/reserve-unaligned.json");
+    const RELEASE: &str = include_str!("../../../tests/vectors/v1/release.json");
+    const VG_UUID: &str = "abcdef-abcd-abcd-abcd-abcd-abcd-abcdef";
 
-    #[test]
-    fn charge_uses_only_calibrated_grants_and_includes_each_extent_tail() -> anyhow::Result<()> {
-        let gib = 1_u64 << 30;
-        let extent = 4_u64 << 20;
-        let geometry: BTreeMap<_, _> = [gib, 2 * gib]
+    const GIB: u64 = 1 << 30;
+    const EXTENT: u64 = 4 << 20;
+
+    fn geometry() -> BTreeMap<u64, Geometry> {
+        [GIB, 2 * GIB]
             .into_iter()
             .map(|bytes| {
                 (
                     bytes,
                     Geometry {
-                        length: bytes + 5 * extent + 4096,
+                        length: bytes + 5 * EXTENT + 4096,
                         advertised_blocks: bytes / 4096,
                         free_blocks: bytes / 4096 - 10,
                         inodes: 8192,
@@ -945,20 +1099,126 @@ mod tests {
                     },
                 )
             })
-            .collect();
+            .collect()
+    }
+
+    #[test]
+    fn charge_uses_only_calibrated_grants_and_includes_each_extent_tail() -> anyhow::Result<()> {
+        let geometry = geometry();
         assert_eq!(
-            charge(&geometry, &serde_json::from_str(FIRST)?, extent),
-            Ok(3 * gib + 18 * extent)
+            allocation(&geometry, &serde_json::from_str(FIRST)?, VG_UUID, EXTENT)?.charge(),
+            Ok(3 * GIB + 18 * EXTENT)
         );
         assert_eq!(
-            charge(&geometry, &serde_json::from_str(SECOND)?, extent),
-            Ok(4 * gib + 18 * extent)
+            allocation(&geometry, &serde_json::from_str(SECOND)?, VG_UUID, EXTENT)?.charge(),
+            Ok(4 * GIB + 18 * EXTENT)
         );
         assert_eq!(
-            charge(&geometry, &serde_json::from_str(UNALIGNED)?, extent),
+            allocation(
+                &geometry,
+                &serde_json::from_str(UNALIGNED)?,
+                VG_UUID,
+                EXTENT
+            ),
             Err(Error::Geometry)
         );
         Ok(())
+    }
+
+    #[test]
+    fn suspended_publish_does_not_delay_authorization_and_cannot_resurrect() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700))?;
+        let state = StateStore::new(Ledger::open(root.path())?);
+        let ready: Reserve = serde_json::from_str(FIRST)?;
+        let publishing: Reserve = serde_json::from_str(SECOND)?;
+        let release: Release = serde_json::from_str(RELEASE)?;
+        let geometry = geometry();
+        let time = now()?;
+        let (ready, publishing) = {
+            let mut db = state.lock()?;
+            let mut reserve = |request: Reserve| {
+                let allocation = allocation(&geometry, &request, VG_UUID, EXTENT)?;
+                db.reserve(request, "boot", time, allocation, 10 * GIB)
+            };
+            let ready = reserve(ready)?;
+            let publishing = reserve(publishing)?;
+            db.change(ready, |a| {
+                a.job_uid = Some(release.job_uid.clone());
+                a.pod = Some((release.pod_uid.clone(), "ready-pod".into()));
+                a.revision = Some(release.evidence_revision);
+                a.phase = Phase::Published;
+                Ok(())
+            })?;
+            db.change(publishing, |a| {
+                a.job_uid = Some("other-job".into());
+                Ok(())
+            })?;
+            (ready, publishing)
+        };
+        let target = Target {
+            volume_id: "handle".into(),
+            path: "/kubelet/other-pod/work".into(),
+        };
+        thread::scope(|scope| -> anyhow::Result<()> {
+            let (entered, entered_rx) = mpsc::channel();
+            let (resume, resume_rx) = mpsc::channel();
+            let (finished, finished_rx) = mpsc::channel();
+            let state = &state;
+            let target = &target;
+            let volume_work = scope.spawn(move || {
+                state.publish(
+                    publishing,
+                    Role::D,
+                    target.clone(),
+                    ("other-pod-uid".into(), "other-pod".into()),
+                    "boot",
+                    |g, _, _| {
+                        entered.send(()).map_err(|_| Error::Unavailable)?;
+                        resume_rx.recv().map_err(|_| Error::Unavailable)?;
+                        Ok(Device {
+                            lv_uuid: "lv".into(),
+                            fs_uuid: "fs".into(),
+                            major: 251,
+                            minor: 1,
+                            length: g.length,
+                            free_blocks: g.free_blocks,
+                        })
+                    },
+                )
+            });
+            entered_rx.recv_timeout(Duration::from_secs(5))?;
+            let authorization = scope.spawn(move || {
+                let result = || -> Result<(), Error> {
+                    let mut db = state.lock()?;
+                    if db.get(publishing)?.targets.get(&Role::D) != Some(target) {
+                        return Err(Error::Conflict);
+                    }
+                    mark_revoking(&mut db, publishing)?;
+                    db.change(ready, |a| a.release(&release, now()?, "boot"))?;
+                    db.change(ready, |a| {
+                        a.consume(release.evidence_revision, now()?, "boot")
+                    })?;
+                    Ok(())
+                }();
+                finished.send(result)
+            });
+            let result = finished_rx.recv_timeout(Duration::from_secs(5));
+            resume.send(())?;
+            let operation = volume_work
+                .join()
+                .map_err(|_| anyhow::anyhow!("storage worker panicked"))?;
+            authorization
+                .join()
+                .map_err(|_| anyhow::anyhow!("authorization worker panicked"))??;
+            result??;
+            assert_eq!(operation, Err(Error::Conflict));
+            let db = state.lock()?;
+            assert_eq!(db.get(publishing)?.phase, Phase::Revoking);
+            assert!(!db.get(publishing)?.devices.contains_key(&Role::D));
+            assert!(db.get(ready)?.consumed);
+            Ok(())
+        })
     }
 
     #[test]

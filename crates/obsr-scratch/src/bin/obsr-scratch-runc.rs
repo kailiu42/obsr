@@ -26,7 +26,6 @@ const WRAPPER: &str = "/usr/local/libexec/obsr-scratch-runc";
 const RUNC: &str = "/usr/bin/runc";
 const STATE_ROOT: &str = "/run/obsr-scratch/runc/k8s.io";
 const HOOK: &str = "--obsr-scratch-hook";
-const PROBE: &str = "--obsr-scratch-xattr";
 const PROOF: &str = "obsr-scratch-gate.json";
 const CONFIG_LIMIT: usize = 1024 * 1024;
 
@@ -63,11 +62,6 @@ fn main() {
 
 fn run() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    if let [arg, mount_id] = args.as_slice()
-        && arg == PROBE
-    {
-        return gate::probe_xattr(mount_id.to_str().context("non-UTF-8 mount ID")?.parse()?);
-    }
     gate::require_host_root()?;
     if let [arg] = args.as_slice()
         && arg == HOOK
@@ -239,7 +233,7 @@ fn oci_hook() -> Result<()> {
         matches_cri(&request, &cri),
         "runc state changed CRI context"
     );
-    gate::run_probe(&request, Path::new(WRAPPER), PROBE)?;
+    gate::run_probe(&request)?;
     let command = GateCommand {
         stage: MountStage::Creating,
         request,

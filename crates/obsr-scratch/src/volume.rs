@@ -15,13 +15,13 @@ use rustix::mount::{
     fsconfig_create_exclusive, fsconfig_set_string, fsmount, fsopen, mount_change, move_mount,
     unmount,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::protocol::{Error, Id, Role};
 
-const BLOCK: u64 = 4096;
+pub(crate) const BLOCK: u64 = 4096;
 const SECTOR: u64 = 512;
 const FEATURES: &str = "has_journal,ext_attr,dir_index,filetype,extent,64bit,sparse_super,large_file,huge_file,metadata_csum";
 const GEOMETRY_TAG: &str = "obsr_geo_";
@@ -34,7 +34,8 @@ const DIR: OFlags = OFlags::DIRECTORY
     .union(OFlags::PATH);
 
 /// An offline-calibrated 4 KiB ext4 layout for one advertised grant.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Geometry {
     /// Exact length of the bounded device, in bytes.
     pub length: u64,
@@ -99,6 +100,19 @@ pub struct VolumeDevice {
     pub advertised_blocks: u64,
     /// Verified empty filesystem baseline in 4 KiB blocks.
     pub free_blocks: u64,
+}
+
+/// One locked view of the dedicated VG and its thick logical volumes.
+#[derive(Debug)]
+pub struct VolumeInventory {
+    /// Allocation unit in bytes.
+    pub extent_bytes: u64,
+    /// Total physical extent bytes, before any watermark.
+    pub total_bytes: u64,
+    /// Physical extent bytes not yet allocated to LVs.
+    pub physical_free: u64,
+    /// Each realized allocation's reservation, role, physical bytes, and recorded layout.
+    pub allocations: Vec<(Id, Role, u64, Geometry)>,
 }
 
 /// Host-namespace volume manager for one dedicated VG.
@@ -166,14 +180,6 @@ impl VolumeStore {
         vg.bytes_free()
     }
 
-    /// Return the dedicated VG's total physical extent bytes, before any watermark.
-    pub fn total_bytes(&self) -> Result<u64, Error> {
-        let transaction = self.lock()?;
-        let vg = transaction.vg()?;
-        transaction.inventory(vg.extent()?)?;
-        vg.bytes_total()
-    }
-
     /// Return the VG allocation unit in bytes.
     pub fn extent_bytes(&self) -> Result<u64, Error> {
         self.lock()?.vg()?.extent()
@@ -182,16 +188,38 @@ impl VolumeStore {
     /// List owned allocations for reconciliation against durable reservation IDs.
     ///
     /// Any unrecognized or inconsistent LV in the pinned VG fails the inventory.
-    pub fn owned_allocations(&self) -> Result<Vec<(Id, Role, u64)>, Error> {
+    pub fn owned_allocations(&self) -> Result<Vec<(Id, Role, u64, Geometry)>, Error> {
+        Ok(self.inventory()?.allocations)
+    }
+
+    /// Read the VG and all owned LVs together under the volume lock.
+    ///
+    /// # Errors
+    /// Reject unknown allocations and any discrepancy in the VG's accounting.
+    pub fn inventory(&self) -> Result<VolumeInventory, Error> {
         let transaction = self.lock()?;
-        transaction
-            .inventory(transaction.vg()?.extent()?)?
-            .into_iter()
-            .map(|(name, lv)| {
-                let (id, role) = identify(&name)?;
-                Ok((id, role, decimal(&lv.lv_size)?))
-            })
-            .collect()
+        let vg = transaction.vg()?;
+        let extent_bytes = vg.extent()?;
+        let total_bytes = vg.bytes_total()?;
+        let physical_free = vg.bytes_free()?;
+        let volumes = transaction.inventory(extent_bytes)?;
+        let mut allocations = Vec::with_capacity(volumes.len());
+        let mut accounted = physical_free;
+        for (name, lv) in volumes {
+            let (id, role) = identify(&name)?;
+            let bytes = decimal(&lv.lv_size)?;
+            accounted = accounted.checked_add(bytes).ok_or(Error::Unavailable)?;
+            allocations.push((id, role, bytes, lv.geometry()?));
+        }
+        if accounted != total_bytes {
+            return Err(Error::Unavailable);
+        }
+        Ok(VolumeInventory {
+            extent_bytes,
+            total_bytes,
+            physical_free,
+            allocations,
+        })
     }
 
     /// Provision, measure, and publish a volume at an authenticated kubelet target.

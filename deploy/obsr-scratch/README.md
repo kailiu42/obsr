@@ -137,9 +137,9 @@ and Docker build context.
 Install LVM2, device-mapper, util-linux and e2fsprogs. The daemon calls
 `/usr/sbin/lvm`, `/usr/sbin/dmsetup`, `/usr/sbin/blockdev`,
 `/usr/sbin/mke2fs` and `/usr/sbin/dumpe2fs`. The startup gate needs util-linux
-`/usr/bin/nsenter` and the bundled, read-only `obsr-scratch-mount-check`
-helper. Use an ext4-capable kernel with
-device-mapper linear targets, AppArmor enforcement and the userns/idmapped
+`/usr/bin/nsenter` and the bundled `obsr-scratch-mount-check` helper for
+mount inspection and the namespaced file-capability probe. Use an
+ext4-capable kernel with device-mapper linear targets, AppArmor enforcement and the userns/idmapped
 mounts above. Make sure kubelet and containerd see the same host kubelet
 mounts. Use the default kubelet root `/var/lib/kubelet` and containerd
 `/run/containerd` state directory; do not change the shim's `k8s.io` bundle
@@ -543,6 +543,10 @@ reply or unreachable node is not success; query the same attempt or stop
 it. Capacity only returns after the designated node verifies detachment and
 erasure. A foreign or orphaned allocation with no matching durable intent
 freezes capacity; never reassign or blindly erase it.
+Drain and erase all outstanding attempts before changing the VG, extent size,
+or a calibration in use. If the node refuses to start on an inventory or
+calibration mismatch, do not recreate the ledger: restore the recorded
+configuration and reconcile on the original node before making the change.
 
 The original request and release payloads for OBSR-433 are in
 `crates/obsr-scratch/tests/vectors/v1/`. The normal worker verifies the exact
