@@ -51,9 +51,10 @@ test("creates a project and package, checks in source changes and rebuilds the p
   await page.getByRole("button", { name: "Add path" }).click();
   const pathProject = page.getByRole("combobox", { name: "Path project" });
   await pathProject.fill("Fact");
-  await expect(page.getByRole("option", { name: "Factory" })).toBeVisible();
-  await pathProject.press("ArrowDown");
-  await pathProject.press("Enter");
+  const factoryOption = page.getByRole("option", { name: "Factory" });
+  await expect(factoryOption).toBeInViewport({ ratio: 1 });
+  await expect(pathProject).toBeInViewport({ ratio: 1 });
+  await factoryOption.click();
   await expect(pathProject).toHaveValue("Factory");
   const pathRepository = page.getByRole("combobox", {
     name: "Path repository",
