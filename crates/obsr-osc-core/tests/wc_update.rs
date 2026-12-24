@@ -1810,8 +1810,8 @@ async fn project_checkout_includes_server_service_results_in_package_checkouts()
             200,
             r#"<directory><entry name="pkg"/><entry name="alias"/></directory>"#,
         ),
-        ScriptedStep::new("GET", "/source/project/pkg?rev=latest", 200, &raw),
         ScriptedStep::new("GET", "/source/project/pkg/_meta", 200, "<package />"),
+        ScriptedStep::new("GET", "/source/project/pkg?rev=latest", 200, &raw),
         ScriptedStep::new("GET", "/source/project/pkg?rev=latest", 200, &raw),
         ScriptedStep::new("GET", "/source/project/pkg?rev=2&expand=1", 200, expanded),
         ScriptedStep::new(
@@ -1821,6 +1821,7 @@ async fn project_checkout_includes_server_service_results_in_package_checkouts()
             PRODUCT_BYTES,
         ),
         ScriptedStep::new("GET", "/source/project/pkg/_meta", 200, "<package />"),
+        ScriptedStep::new("GET", "/source/project/alias/_meta", 200, "<package />"),
         ScriptedStep::new(
             "GET",
             "/source/project/alias?rev=latest",

@@ -35,6 +35,11 @@ pub(super) async fn run(context: &Context, mut args: Args) -> Result<()> {
     if is_scm_managed(Path::new("."))? {
         return Err(commit_error(WcError::Scm));
     }
+    for path in &args.paths {
+        if is_scm_managed(path)? {
+            return Err(commit_error(WcError::Scm));
+        }
+    }
     args.no_message |= args.message.is_some() || args.file.is_some();
     let mut message = match args.message.take() {
         Some(message) => message,

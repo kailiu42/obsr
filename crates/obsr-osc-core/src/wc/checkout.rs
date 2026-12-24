@@ -1,5 +1,7 @@
 //! Create projects, packages, and standalone source file checkouts.
 
+mod scm;
+
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -384,7 +386,12 @@ pub async fn checkout_package(
     .await
 }
 
-pub(super) struct Prepared {
+pub(super) enum Prepared {
+    Native(NativeCheckout),
+    Scm(Box<scm::Checkout>),
+}
+
+pub(super) struct NativeCheckout {
     revision: Option<String>,
     frozen: bool,
     listing: Option<bytes::Bytes>,
@@ -403,18 +410,42 @@ pub(super) async fn prepare(
     options: &CheckoutOptions,
     general: &GeneralOptions,
 ) -> Result<Prepared, WcError> {
+    if let Some(scm) = package_scm(source, options.revision.as_deref()).await? {
+        return Ok(Prepared::Scm(Box::new(scm)));
+    }
+    if let Some(revision) = options.revision.as_deref()
+        && !source
+            .check_revision(revision, default_linkrev(general))
+            .await?
+    {
+        return Err(WcError::Invalid(format!(
+            "Revision '{revision}' does not exist"
+        )));
+    }
+    prepare_native(source, options, general).await
+}
+
+async fn package_scm(
+    source: Source<'_>,
+    revision: Option<&str>,
+) -> Result<Option<scm::Checkout>, WcError> {
     let raw = source.metadata().await?;
     let meta: PackageMeta = xml::from_str(xml_text(&raw)?)?;
-    if meta
-        .children
-        .iter()
-        .any(|item| matches!(item, PackageChild::ScmSync(url) if !url.is_empty()))
-    {
-        return Err(WcError::Invalid(
-            "checkout of scmsync packages is not supported yet".into(),
-        ));
-    }
-    let mut prepared = Prepared {
+    let Some(url) = meta.children.iter().find_map(|item| match item {
+        PackageChild::ScmSync(url) if !url.is_empty() => Some(url.as_str()),
+        _ => None,
+    }) else {
+        return Ok(None);
+    };
+    Ok(Some(scm::package(url, source, revision).await?))
+}
+
+async fn prepare_native(
+    source: Source<'_>,
+    options: &CheckoutOptions,
+    general: &GeneralOptions,
+) -> Result<Prepared, WcError> {
+    let mut prepared = NativeCheckout {
         revision: options.revision.clone(),
         frozen: false,
         listing: None,
@@ -453,7 +484,7 @@ pub(super) async fn prepare(
             prepared.revision = expanded;
         }
     }
-    Ok(prepared)
+    Ok(Prepared::Native(prepared))
 }
 
 #[expect(
@@ -470,6 +501,21 @@ pub(super) async fn write_package(
     general: &GeneralOptions,
     output: &mut impl FnMut(&str),
 ) -> Result<(), WcError> {
+    let prepared = match prepared {
+        Prepared::Native(prepared) => prepared,
+        Prepared::Scm(checkout) => {
+            let exported = checkout.is_export();
+            checkout
+                .install(path, apiurl, source.project, Some(source.package))
+                .await?;
+            if let Some((store, tracker)) = track {
+                track_package(tracker, source.package);
+                set_packages(store, tracker)?;
+            }
+            scm_progress(path, exported, output);
+            return Ok(());
+        }
+    };
     if path
         .symlink_metadata()
         .is_ok_and(|metadata| metadata.is_symlink())
@@ -512,7 +558,7 @@ pub(super) async fn write_package(
     Ok(())
 }
 
-/// Check out all native packages in a project, skipping links to sibling packages.
+/// Clone an SCM-managed project or check out its packages, skipping native sibling links.
 ///
 /// # Errors
 ///
@@ -539,14 +585,15 @@ pub async fn checkout_project(
         )));
     }
     let meta = remote.project_metadata(project).await?;
-    if meta
-        .children
-        .iter()
-        .any(|item| matches!(item, ProjectChild::ScmSync(url) if !url.is_empty()))
-    {
-        return Err(WcError::Invalid(
-            "checkout of scmsync projects is not supported yet".into(),
-        ));
+    if let Some(url) = meta.children.iter().find_map(|item| match item {
+        ProjectChild::ScmSync(url) if !url.is_empty() => Some(url.as_str()),
+        _ => None,
+    }) {
+        let checkout = scm::Checkout::new(url)?;
+        let exported = checkout.is_export();
+        checkout.install(root, apiurl, project, None).await?;
+        scm_progress(root, exported, &mut output);
+        return Ok(());
     }
     let wc = init_project(root, apiurl, project, general)?;
     let names = list_packages(remote, project).await?;
@@ -565,12 +612,14 @@ pub async fn checkout_project(
             project,
             package: &package,
         };
-        if let Ok(listing) = source
-            .directory(FilesQuery {
-                link_revision: default_linkrev(general),
-                ..FilesQuery::default()
-            })
-            .await
+        let scm = package_scm(source, None).await?;
+        if scm.is_none()
+            && let Ok(listing) = source
+                .directory(FilesQuery {
+                    link_revision: default_linkrev(general),
+                    ..FilesQuery::default()
+                })
+                .await
             && let Some(info) = link(&listing)
             && info.error.as_deref().is_none_or(str::is_empty)
             && info
@@ -583,7 +632,11 @@ pub async fn checkout_project(
             continue;
         }
         let mut unexpanded;
-        let (prepared, options) = match prepare(source, &package_options, general).await {
+        let prepared = match scm {
+            Some(checkout) => Ok(Prepared::Scm(Box::new(checkout))),
+            None => prepare_native(source, &package_options, general).await,
+        };
+        let (prepared, options) = match prepared {
             Err(WcError::Invalid(message)) if message.starts_with("LinkExpandError: ") => {
                 warning(&format!(
                     "Link cannot be expanded:\n {message}\nUse \"osc repairlink\" for fixing merge conflicts:\n\n"
@@ -591,7 +644,10 @@ pub async fn checkout_project(
                 unexpanded = package_options.clone();
                 unexpanded.link = LinkMode::Unexpand;
                 unexpanded.linkrev = None;
-                (prepare(source, &unexpanded, general).await?, &unexpanded)
+                (
+                    prepare_native(source, &unexpanded, general).await?,
+                    &unexpanded,
+                )
             }
             result => (result?, &package_options),
         };
@@ -611,6 +667,13 @@ pub async fn checkout_project(
         .await?;
     }
     Ok(())
+}
+
+fn scm_progress(path: &Path, exported: bool, output: &mut impl FnMut(&str)) {
+    output(&format!("A    {}\n", path.display()));
+    if exported {
+        output("Exported a Git subdirectory. Run Git commands in the original repository.\n");
+    }
 }
 
 pub(super) async fn list_packages(
@@ -655,9 +718,13 @@ pub(super) fn load_tracker(
             continue;
         };
         let store = Store::open_unchecked(&entry.path())?;
-        if store.kind()? == Some(StoreKind::Package)
-            && PackageWc::open(&entry.path())?.store.package()?.as_deref() == Some(name)
-        {
+        if store.kind()? != Some(StoreKind::Package) {
+            continue;
+        }
+        if !store.exists("_scm")? {
+            PackageWc::open(store.root())?;
+        }
+        if store.package()?.as_deref() == Some(name) {
             track_package(&mut tracker, name);
         }
     }
