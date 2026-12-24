@@ -26,14 +26,20 @@ export function Autocomplete({
   const listId = useId();
   const [open, setOpen] = useState(false);
   const [active, setActive] = useState<string>();
+  const list = useRef<HTMLUListElement>(null);
   const activeOption = useRef<HTMLLIElement>(null);
   const expanded = open && suggestions.length > 0;
   const activeIndex =
     expanded && active !== undefined ? suggestions.indexOf(active) : -1;
 
   useEffect(() => {
-    activeOption.current?.scrollIntoView?.({ block: "nearest" });
-  }, [activeIndex]);
+    // The input can sit at the bottom of a scrollable dialog. Reveal the
+    // popup as soon as it opens, including for pointer users.
+    if (expanded)
+      (activeOption.current ?? list.current)?.scrollIntoView?.({
+        block: "nearest",
+      });
+  }, [expanded, activeIndex]);
 
   function close() {
     setOpen(false);
@@ -136,6 +142,7 @@ export function Autocomplete({
       {expanded && (
         <ul
           id={listId}
+          ref={list}
           role="listbox"
           aria-label="Suggestions"
           className="tw:absolute tw:inset-x-0 tw:top-full tw:z-10 tw:m-0 tw:mt-1 tw:max-h-48 tw:list-none tw:overflow-auto tw:rounded-md tw:border tw:border-border tw:bg-popover tw:p-1 tw:text-popover-foreground tw:shadow-md"
