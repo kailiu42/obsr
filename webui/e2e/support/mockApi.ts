@@ -41,6 +41,7 @@ export async function mockProjects(page: Page, writes = mockWrites()) {
       case "yocto":
         return route.fulfill({ json: { role: null } });
       case "scmsync":
+        if (request.method() !== "GET") return route.fulfill({ status: 405 });
         return route.fulfill({
           json: { source: null, can_edit: false, can_sync: false },
         });

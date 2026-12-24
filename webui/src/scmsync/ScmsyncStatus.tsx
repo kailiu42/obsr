@@ -2,8 +2,9 @@ import { useQuery } from "@tanstack/react-query";
 import type { Schema } from "../api/client";
 import { problemMessage } from "../api/problemMessage";
 import {
+  packageScmsyncOptions,
   projectScmsyncOptions,
-  useProjectScmsyncAction,
+  useScmsyncAction,
 } from "../api/queries/scmsync";
 import { Button } from "../components/ui/button";
 
@@ -62,8 +63,9 @@ export function ScmsyncDetails({
       )}
       {source.sync_required_after_unlock && (
         <p className="tw:m-0 tw:text-muted-foreground">
-          This source is pinned to a commit. After unlocking the project, select
-          Sync now to synchronize it.
+          This source is pinned to a commit. After unlocking the{" "}
+          {source.last_error?.code === "package_locked" ? "package" : "project"}
+          , select Sync now on the Overview tab to synchronize it.
         </p>
       )}
     </div>
@@ -93,11 +95,22 @@ export function SyncNowButton({
   );
 }
 
-export function ScmsyncStatus({ project }: { project: string }) {
-  const status = useQuery(projectScmsyncOptions(project));
-  const action = useProjectScmsyncAction(project);
-  const source = status.data?.source;
+export function ScmsyncStatus({
+  project,
+  pkg,
+}: {
+  project: string;
+  pkg?: string;
+}) {
+  const status = useQuery(
+    pkg === undefined
+      ? projectScmsyncOptions(project)
+      : packageScmsyncOptions(project, pkg),
+  );
+  const action = useScmsyncAction(project, pkg);
   const readError = status.data?.denied ?? status.error;
+  const source =
+    pkg !== undefined && readError ? undefined : status.data?.source;
   if (!source && !readError) return null;
 
   return (

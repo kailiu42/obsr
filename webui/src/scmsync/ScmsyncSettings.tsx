@@ -2,8 +2,9 @@ import { useQuery } from "@tanstack/react-query";
 import { useId, useRef, useState, type FormEvent } from "react";
 import { problemMessage } from "../api/problemMessage";
 import {
+  packageScmsyncOptions,
   projectScmsyncOptions,
-  useProjectScmsyncAction,
+  useScmsyncAction,
 } from "../api/queries/scmsync";
 import {
   AlertDialog,
@@ -22,23 +23,30 @@ import { ScmsyncDetails, SyncNowButton } from "./ScmsyncStatus";
 
 export function ScmsyncSettings({
   project,
-  layer,
+  pkg,
+  layer = false,
 }: {
   project: string;
-  layer: boolean;
+  pkg?: string;
+  layer?: boolean;
 }) {
   const id = useId();
-  const status = useQuery(projectScmsyncOptions(project));
-  const action = useProjectScmsyncAction(project);
+  const status = useQuery(
+    pkg === undefined
+      ? projectScmsyncOptions(project)
+      : packageScmsyncOptions(project, pkg),
+  );
+  const action = useScmsyncAction(project, pkg);
   const cancel = useRef<HTMLButtonElement>(null);
   const input = useRef<HTMLInputElement>(null);
   const remove = useRef<HTMLButtonElement>(null);
   const result = useRef<HTMLDivElement>(null);
   const [draft, setDraft] = useState<string | null>(null);
   const [removing, setRemoving] = useState<string | null>(null);
-  const source = status.data?.source;
   const readError = status.data?.denied ?? status.error;
-  const canEdit = status.data?.can_edit === true;
+  const unavailable = pkg !== undefined && Boolean(readError);
+  const source = unavailable ? undefined : status.data?.source;
+  const canEdit = !unavailable && status.data?.can_edit === true;
   const canRemove = canEdit && source?.url === removing;
   const busy = action.isPending;
   const isRemoval =
@@ -70,7 +78,7 @@ export function ScmsyncSettings({
       )}
       {source ? (
         <ScmsyncDetails source={source} />
-      ) : status.data?.source === null ? (
+      ) : source === null ? (
         <p className="tw:m-0 tw:text-sm tw:text-muted-foreground">
           No Git source configured.
         </p>
@@ -122,7 +130,7 @@ export function ScmsyncSettings({
       )}
 
       <div className="tw:flex tw:flex-wrap tw:gap-2 tw:empty:hidden">
-        {source && status.data?.can_sync && (
+        {pkg === undefined && source && status.data?.can_sync && (
           <SyncNowButton
             source={source}
             busy={busy}

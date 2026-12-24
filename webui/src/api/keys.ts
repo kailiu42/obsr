@@ -22,6 +22,10 @@ export const keys = {
   packages: (project: string) => ["project", project, "packages"] as const,
   package: (project: string, pkg: string) =>
     ["project", project, "package", pkg, "overview"] as const,
+  scmsync: (project: string, pkg?: string) =>
+    pkg === undefined
+      ? (["project", project, "scmsync"] as const)
+      : (["project", project, "package", pkg, "scmsync"] as const),
   files: (project: string, pkg: string, rev?: string) =>
     ["project", project, "package", pkg, "files", rev] as const,
   revisions: (project: string, pkg: string) =>

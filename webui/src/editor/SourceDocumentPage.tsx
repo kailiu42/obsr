@@ -15,6 +15,7 @@ import { Textarea } from "../components/ui/textarea";
 import { isLayerProject } from "../pages/project/isLayerProject";
 import { isKirkstone, kirkstoneAdvisory } from "../pages/project/yoctoRelease";
 import { YoctoSettings } from "../pages/project/YoctoSettings";
+import { PackageScmsync } from "../scmsync/PackageScmsync";
 import { ScmsyncSettings } from "../scmsync/ScmsyncSettings";
 import { CodeEditor, type EditorHandle } from "./CodeEditor";
 import { projectConfig, xmlSource, yamlSource } from "./languages";
@@ -276,13 +277,18 @@ export function PackageMetaPage() {
   });
   const { data } = useSuspenseQuery(packageOptions(project, pkg));
   return (
-    <SourceDocumentPage
-      key={`${project}/${pkg}`}
-      project={project}
-      pkg={pkg}
-      kind="meta"
-      canEdit={data.permissions.edit_meta}
-    />
+    <div
+      className="tw:grid tw:min-w-0 tw:gap-6"
+      key={JSON.stringify([project, pkg])}
+    >
+      <SourceDocumentPage
+        project={project}
+        pkg={pkg}
+        kind="meta"
+        canEdit={data.permissions.edit_meta}
+      />
+      <PackageScmsync project={project} pkg={pkg} view="meta" />
+    </div>
   );
 }
 
