@@ -366,6 +366,7 @@ impl Services<'_> {
             &host.repo,
             self.db,
             self.auth.clone(),
+            Default::default(),
         )
         .await?;
         Ok((srcstore::router(source), repo))

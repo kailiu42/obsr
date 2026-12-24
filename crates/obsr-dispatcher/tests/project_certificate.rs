@@ -11,7 +11,7 @@ use obsr_db::sign::{NewSigningKey, PgSigningKeys, SigningKeyRepository, WrappedS
 use obsr_db::source::meta::{ProjectMetaChildren, RepositorySpec};
 use obsr_db::source::projects::{PgProjects, ProjectMetaSpec, ProjectRepository};
 use obsr_dispatcher::Clock;
-use obsr_dispatcher::testing::{OTHER_WORKER_BEARER, WORKER_BEARER, rpc_request};
+use obsr_dispatcher::testing::{OTHER_WORKER_BEARER, WORKER_BEARER, rpc_request, settings};
 use obsr_model::types::Prpa;
 use obsr_proto::MAX_PROJECT_CERTIFICATE_PEM_BYTES;
 use obsr_proto::worker::v1::{AssignJob, ProjectCertificateGetRequest};
@@ -130,7 +130,7 @@ async fn certificate(replica: &Replica, job: &AssignJob) -> Result<Vec<u8>, Stat
     .await
 }
 
-async fn seed_linked_target(fixture: &Fixture) -> anyhow::Result<(i64, i64, i64)> {
+async fn seed_linked_target(fixture: &Fixture, sign: bool) -> anyhow::Result<(i64, i64, i64)> {
     let prpa: Prpa = "Test:Target/standard/x86_64".parse()?;
     let mut tx = fixture.db().pool().begin().await?;
     let ancestor = PgProjects
@@ -164,7 +164,7 @@ async fn seed_linked_target(fixture: &Fixture) -> anyhow::Result<(i64, i64, i64)
         .context("fixture target not found")?;
     let srcmd5 = "0123456789abcdef0123456789abcdef";
     let buildinfo = format!(
-        r#"<buildinfo project="Test:Target" repository="standard" package="linked"><project>Source</project><arch>x86_64</arch><srcmd5>{srcmd5}</srcmd5></buildinfo>"#
+        r#"<buildinfo project="Test:Target" repository="standard" package="linked"><project>Source</project><arch>x86_64</arch><srcmd5>{srcmd5}</srcmd5><file>linked.spec</file></buildinfo>"#
     );
     PgBuildJobs
         .create(
@@ -185,7 +185,7 @@ async fn seed_linked_target(fixture: &Fixture) -> anyhow::Result<(i64, i64, i64)
                 bcnt: 1,
                 reason: None,
                 buildinfo: &buildinfo,
-                sign: false,
+                sign,
                 dispatch_score: 0.0,
             },
         )
@@ -198,7 +198,7 @@ async fn seed_linked_target(fixture: &Fixture) -> anyhow::Result<(i64, i64, i64)
 async fn selects_target_inheritance_on_every_call_and_enforces_worker_binding() -> anyhow::Result<()>
 {
     let fixture = Fixture::start().await;
-    let (target, ancestor, source) = seed_linked_target(&fixture).await?;
+    let (target, ancestor, source) = seed_linked_target(&fixture, false).await?;
     let replica = fixture.replica(None).await;
     let mut worker = replica.worker("certificate-worker", 1).await;
     let job = assign(&mut worker).await;
@@ -295,9 +295,57 @@ async fn selects_target_inheritance_on_every_call_and_enforces_worker_binding() 
 }
 
 #[tokio::test]
+async fn allowed_rpm_rejects_inherited_certificate_and_key_rotation_after_binding()
+-> anyhow::Result<()> {
+    let fixture = Fixture::start().await;
+    let (target, ancestor, _) = seed_linked_target(&fixture, true).await?;
+    let mut settings = settings();
+    settings.pesign = serde_json::from_value(serde_json::json!({
+        "allowed_packages": [{"project": "Test:Target", "package": "linked"}]
+    }))?;
+    let replica = fixture.replica_with(fixture.db().clone(), settings).await;
+    let mut worker = replica.worker("pesign-certificate-worker", 1).await;
+    let job = assign(&mut worker).await;
+    let now = fixture.clock.now();
+    let first = SigningKey::new(now)?;
+    let second = SigningKey::new(now)?;
+    let ancestor_pem = first
+        .certificate(&certificate_params("ancestor", now))?
+        .pem();
+    first
+        .install(&fixture, Some(ancestor), Some(&ancestor_pem), None)
+        .await?;
+    assert_eq!(
+        certificate(&replica, &job).await.unwrap_err().code(),
+        Code::FailedPrecondition
+    );
+
+    let own_pem = first.certificate(&certificate_params("target", now))?.pem();
+    first
+        .install(&fixture, Some(target), Some(&own_pem), None)
+        .await?;
+    assert_eq!(certificate(&replica, &job).await?, own_pem.as_bytes());
+    assert_eq!(certificate(&replica, &job).await?, own_pem.as_bytes());
+
+    let rotated = second
+        .certificate(&certificate_params("rotated", now))?
+        .pem();
+    second
+        .install(&fixture, Some(target), Some(&rotated), None)
+        .await?;
+    assert_eq!(
+        certificate(&replica, &job).await.unwrap_err().code(),
+        Code::FailedPrecondition
+    );
+    drop((worker, replica));
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn rejects_bad_effective_material_without_falling_back_to_global() -> anyhow::Result<()> {
     let fixture = Fixture::start().await;
-    let (target, _, _) = seed_linked_target(&fixture).await?;
+    let (target, _, _) = seed_linked_target(&fixture, false).await?;
     let replica = fixture.replica(None).await;
     let mut worker = replica.worker("certificate-worker", 1).await;
     let job = assign(&mut worker).await;

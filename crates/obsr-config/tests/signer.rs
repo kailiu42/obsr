@@ -23,6 +23,9 @@ const SIGNING_ACCOUNT: &str = "system:serviceaccount:obsr:obsr-repostore";
 const ADMIN_ACCOUNT: &str = "system:serviceaccount:obsr:obsr-api";
 const SIGNING_ACCOUNTS_PATH: &str = "signer.service_auth.allowed_service_accounts";
 const ADMIN_ACCOUNTS_PATH: &str = "signer.key_admin_service_accounts";
+const PESIGN_ACCOUNT_PATH: &str = "signer.service_auth.pesign_service_account";
+const PESIGN: &str =
+    "  pesign:\n    allowed_packages: [{project: 'Secure:Boot', package: 'kernel:efi'}]\n";
 
 fn options(dir: &Path, yaml: &str, backend: &str, vars: &[(&str, &str)]) -> LoadOptions {
     let path = dir.join("signer.yaml");
@@ -92,6 +95,40 @@ fn signer_requires_service_auth_and_a_nonempty_signing_allowlist() {
 
     let yaml = CONFIG.replace(&format!("[{SIGNING_ACCOUNT}]"), "[]");
     assert_invalid(&yaml, SIGNING_ACCOUNTS_PATH);
+}
+
+#[test]
+fn enabled_pesign_requires_one_exact_identity_separate_from_key_administration() {
+    assert_invalid(&format!("{CONFIG}{PESIGN}"), PESIGN_ACCOUNT_PATH);
+
+    for subject in [
+        "",
+        "system:serviceaccount:obsr:*",
+        "system:serviceaccount:obsr",
+    ] {
+        let yaml = format!("{CONFIG}    pesign_service_account: '{subject}'\n{PESIGN}");
+        assert_invalid(&yaml, PESIGN_ACCOUNT_PATH);
+    }
+
+    let yaml = format!(
+        "{CONFIG}    pesign_service_account: {ADMIN_ACCOUNT}\n{PESIGN}  key_admin_service_accounts: [{ADMIN_ACCOUNT}]\n",
+    );
+    assert_invalid(&yaml, PESIGN_ACCOUNT_PATH);
+
+    let dedicated = "system:serviceaccount:obsr:isolated-repostore";
+    let yaml = format!("{CONFIG}    pesign_service_account: {dedicated}\n{PESIGN}");
+    let signer =
+        load_signer(&yaml, &[]).expect("dedicated identity need not sign ordinary artifacts");
+    assert_eq!(
+        signer.service_auth.pesign_service_account.as_deref(),
+        Some(dedicated),
+    );
+    assert_eq!(
+        signer.service_auth.allowed_service_accounts,
+        [SIGNING_ACCOUNT],
+    );
+    assert!(signer.pesign.allows("Secure:Boot", "kernel:efi"));
+    assert!(!signer.pesign.allows("Secure:Boot", "kernel"));
 }
 
 #[test]

@@ -33,7 +33,7 @@ mod arch;
 mod transfer;
 
 pub(super) const PROJECT: &str = "Test:Signing";
-const PACKAGE: &str = "package";
+pub(super) const PACKAGE: &str = "package";
 const REPO: &str = "standard";
 const ARCH: &str = "x86_64";
 const REPO_INTERNAL: &str = "http://repo.internal.test";
@@ -60,6 +60,12 @@ pub(super) struct State {
 
 impl Fixture {
     pub(super) async fn start() -> Result<Self> {
+        Self::start_with_policy(Default::default()).await
+    }
+
+    pub(super) async fn start_with_policy(
+        pesign: obsr_config::components::PesignPolicy,
+    ) -> Result<Self> {
         let db = TestDb::start().await;
         let dir = tempfile::tempdir()?;
         let root = dir.path().join("repo");
@@ -115,7 +121,14 @@ impl Fixture {
             .await?
             .context("resolve the signing job's repository target")?;
         tx.commit().await?;
-        let store = open_repo(&root, &endpoint, db.db(), authenticator(REPO_TOKEN)?).await?;
+        let store = open_repo(
+            &root,
+            &endpoint,
+            db.db(),
+            authenticator(REPO_TOKEN)?,
+            pesign,
+        )
+        .await?;
         let signing = SignerFixture::new(db.db(), dir.path()).await?;
         let build = Build::new(db.db(), root, target, PACKAGE.parse()?, package.id);
         Ok(Self {

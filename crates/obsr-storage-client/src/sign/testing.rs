@@ -25,7 +25,8 @@ use super::proto::{
     ApkV2Purpose, CreateKeyRequest, CreateKeyResponse, DeleteKeyRequest, DeleteKeyResponse,
     ExtendKeyRequest, ExtendKeyResponse, HashAlgorithm as WireHash, PrepareSignatureRequest,
     PrepareSignatureResponse, PublicKeyAlgorithm, SignApkV2DigestRequest, SignApkV2DigestResponse,
-    SignDigestRequest, SignDigestResponse, SignatureType,
+    SignDigestRequest, SignDigestResponse, SignPesignDigestsRequest, SignPesignDigestsResponse,
+    SignatureType,
 };
 
 const TEST_KEY_ID: i64 = 1;
@@ -381,6 +382,40 @@ impl SignService for TestService {
         Ok(Response::new(SignApkV2DigestResponse {
             signature: self.sign_sha256(input.sha256, fault, true).await?,
         }))
+    }
+
+    async fn sign_pesign_digests(
+        &self,
+        request: Request<SignPesignDigestsRequest>,
+    ) -> Result<Response<SignPesignDigestsResponse>, Status> {
+        let fault = self.check_signing(&request)?;
+        let input = request.into_inner();
+        if input.project.is_empty()
+            || input.job_id <= 0
+            || input.job_attempt == 0
+            || input.task_id <= 0
+            || input.claim_attempt <= 0
+            || input.cert_der_sha256.len() != 32
+            || !(1..=64).contains(&input.sha256.len())
+            || input.sha256.iter().any(|digest| digest.len() != 32)
+        {
+            return Err(Status::invalid_argument(
+                "invalid test pesign claim or digest batch",
+            ));
+        }
+        if input.key_id != self.fixture.params.key_id
+            || input.fingerprint != self.fixture.params.fingerprint
+            || fault == Fault::MissingKey
+        {
+            return Err(Status::failed_precondition(
+                "test pesign signing key changed",
+            ));
+        }
+        let mut signatures = Vec::with_capacity(input.sha256.len());
+        for digest in input.sha256 {
+            signatures.push(self.sign_sha256(digest, fault, true).await?);
+        }
+        Ok(Response::new(SignPesignDigestsResponse { signatures }))
     }
 
     async fn create_key(

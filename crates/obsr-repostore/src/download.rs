@@ -1,3 +1,5 @@
+mod followup;
+
 use std::fmt::Display;
 
 use axum::Router;
@@ -59,7 +61,9 @@ pub(crate) fn routes() -> Router<RepostoreHandle> {
 }
 
 pub(crate) fn worker_routes() -> Router<RepostoreHandle> {
-    Router::new().route(WORKER_BINARY_PATH, get(worker_binary).head(worker_binary))
+    Router::new()
+        .route(WORKER_BINARY_PATH, get(worker_binary).head(worker_binary))
+        .merge(followup::routes())
 }
 
 async fn package_binary(

@@ -13,6 +13,7 @@ mbt = ["testing"]
 
 [dependencies]
 anyhow.workspace = true
+md-5.workspace = true
 metrics.workspace = true
 obsr-buildrecipe.workspace = true
 obsr-config.workspace = true
@@ -27,6 +28,7 @@ rsa.workspace = true
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 time.workspace = true
 tokio = { workspace = true, features = ["fs", "sync"] }
 tokio-stream = { workspace = true, features = ["net"] }

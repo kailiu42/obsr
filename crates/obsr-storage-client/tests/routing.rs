@@ -6,8 +6,8 @@ use std::time::Duration;
 use obsr_model::types::{Attempt, FileName, JobId, PackageName, Producer, ProjectName, SrcMd5};
 use obsr_storage_client::routes::{
     commit_url, repository_binary_put_url, repository_binary_url, source_put_url,
-    source_tree_mtimes_url, worker_binary_url, worker_result_url, worker_source_url,
-    worker_upload_url,
+    source_tree_mtimes_url, worker_binary_url, worker_followup_metadata_url, worker_followup_url,
+    worker_result_url, worker_source_url, worker_upload_url,
 };
 use obsr_storage_client::v1::{
     CpioQuery, RepositoryUploadOptions, decode_binary_name, encode_binary_name,
@@ -360,6 +360,26 @@ fn worker_binary_url_uses_the_dependency_target_and_keeps_the_filename_literal()
             .expect("upload dependency URL")
             .as_str(),
         "https://gateway.example/repo/other/v1/worker/repo/home:source/standard/x86_64/_volatile/example%231.rpm"
+    );
+}
+
+#[test]
+fn worker_followup_routes_preserve_the_shard_prefix_and_literal_basename() {
+    let base = Url::parse("https://gateway.example/repos/repo%20store/").expect("shard URL");
+    let job = JobId::from(45);
+    let attempt = Attempt::from(2);
+    let name = "nested#input.cpio.rsasign.sig".parse().expect("basename");
+    assert_eq!(
+        worker_followup_url(&base, job, attempt, &name)
+            .expect("input URL")
+            .as_str(),
+        "https://gateway.example/repos/repo%20store/v1/worker/followup/45/2/nested%23input.cpio.rsasign.sig"
+    );
+    assert_eq!(
+        worker_followup_metadata_url(&base, job, attempt)
+            .expect("metadata URL")
+            .as_str(),
+        "https://gateway.example/repos/repo%20store/v1/worker/followup-metadata/45/2"
     );
 }
 

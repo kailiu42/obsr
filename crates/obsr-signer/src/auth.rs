@@ -20,6 +20,7 @@ pub struct SignerAuthLayer(ServiceAuthLayer<Policies>);
 /// Method-specific verifier selection for the signer.
 pub struct Policies {
     signing: Box<dyn ServiceTokenVerifier>,
+    pesign: Option<Box<dyn ServiceTokenVerifier>>,
     administration: Option<Box<dyn ServiceTokenVerifier>>,
 }
 
@@ -52,6 +53,12 @@ impl SignerAuthLayer {
             )
         };
         let signing = TokenReviewVerifier::new(options(&auth.allowed_service_accounts)).await?;
+        let pesign = if let Some(account) = &auth.pesign_service_account {
+            let verifier = TokenReviewVerifier::new(options(std::slice::from_ref(account))).await?;
+            Some(Box::new(verifier) as Box<dyn ServiceTokenVerifier>)
+        } else {
+            None
+        };
         let administration = if settings.key_admin_service_accounts.is_empty() {
             None
         } else {
@@ -61,6 +68,7 @@ impl SignerAuthLayer {
         };
         Ok(Self(ServiceAuthLayer::new(Policies {
             signing: Box::new(signing),
+            pesign,
             administration,
         })))
     }
@@ -72,6 +80,10 @@ impl AuthPolicy for Policies {
             "/obsr.sign.v1.SignService/PrepareSignature"
             | "/obsr.sign.v1.SignService/SignDigest"
             | "/obsr.sign.v1.SignService/SignApkV2Digest" => Ok(self.signing.as_ref()),
+            "/obsr.sign.v1.SignService/SignPesignDigests" => self
+                .pesign
+                .as_deref()
+                .ok_or_else(|| Status::permission_denied("pesign signing is not allowed")),
             "/obsr.sign.v1.SignService/CreateKey"
             | "/obsr.sign.v1.SignService/ExtendKey"
             | "/obsr.sign.v1.SignService/DeleteKey" => self
@@ -140,15 +152,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn signing_and_administration_do_not_grant_each_other() {
+    async fn rpc_permissions_do_not_grant_each_other() {
         let policy = SignerAuthLayer(ServiceAuthLayer::new(Policies {
             signing: Box::new(Allow("signer")),
+            pesign: Some(Box::new(Allow("pesign"))),
             administration: Some(Box::new(Allow("admin"))),
         }));
         for method in ["PrepareSignature", "SignDigest", "SignApkV2Digest"] {
             assert_eq!(rpc(&policy, method, &["Bearer signer"]).await, Code::Ok);
             assert_eq!(
                 rpc(&policy, method, &["Bearer admin"]).await,
+                Code::PermissionDenied
+            );
+            assert_eq!(
+                rpc(&policy, method, &["Bearer pesign"]).await,
                 Code::PermissionDenied
             );
         }
@@ -162,13 +179,36 @@ mod tests {
                 rpc(&policy, method, &["Bearer signer"]).await,
                 Code::PermissionDenied
             );
+            assert_eq!(
+                rpc(&policy, method, &["Bearer pesign"]).await,
+                Code::PermissionDenied
+            );
         }
+        let method = "SignPesignDigests";
+        assert_eq!(rpc(&policy, method, &["Bearer pesign"]).await, Code::Ok);
+        for bearer in [
+            "Bearer signer",
+            "Bearer admin",
+            "Bearer worker",
+            "Bearer pesign-extra",
+        ] {
+            assert_eq!(
+                rpc(&policy, method, &[bearer]).await,
+                Code::PermissionDenied
+            );
+        }
+        assert_eq!(rpc(&policy, method, &[]).await, Code::Unauthenticated);
+        assert_eq!(
+            rpc(&policy, method, &["Bearer review-down"]).await,
+            Code::Unavailable
+        );
     }
 
     #[tokio::test]
     async fn missing_invalid_or_ambiguous_tokens_and_unavailable_reviews_fail_closed() {
         let policy = SignerAuthLayer(ServiceAuthLayer::new(Policies {
             signing: Box::new(Allow("signer")),
+            pesign: None,
             administration: None,
         }));
         for headers in [
@@ -192,6 +232,10 @@ mod tests {
                 Code::PermissionDenied
             );
         }
+        assert_eq!(
+            rpc(&policy, "SignPesignDigests", &["Bearer signer"]).await,
+            Code::PermissionDenied
+        );
         assert_eq!(
             rpc(&policy, "FutureMethod", &["Bearer signer"]).await,
             Code::Unimplemented

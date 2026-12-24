@@ -144,6 +144,50 @@
         }
       ]
     },
+    "PesignPackage": {
+      "additionalProperties": false,
+      "properties": {
+        "package": {
+          "description": "Exact OBS package or `package:flavor` name.",
+          "maxLength": 200,
+          "not": {
+            "pattern": "^0(:|$)"
+          },
+          "pattern": "^([A-Za-z0-9][A-Za-z0-9_+.-]*(:[A-Za-z0-9+-][A-Za-z0-9_+.-]*)?|_(project|pattern)|_(product|patchinfo)(:[A-Za-z0-9][A-Za-z0-9_+.-]*)?)$",
+          "type": "string"
+        },
+        "project": {
+          "description": "Exact OBS project name.",
+          "maxLength": 200,
+          "not": {
+            "const": "0"
+          },
+          "pattern": "^[A-Za-z0-9+-][A-Za-z0-9_+.-]*(:[A-Za-z0-9+-][A-Za-z0-9_+.-]*)*$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "project",
+        "package"
+      ],
+      "type": "object"
+    },
+    "PesignPolicy": {
+      "additionalProperties": false,
+      "description": "An opt-in allowlist for the pesign repackage step.",
+      "properties": {
+        "allowed_packages": {
+          "default": [],
+          "description": "Exact project and full multibuild package pairs. An empty list denies all packages.",
+          "items": {
+            "$ref": "#/$defs/PesignPackage"
+          },
+          "type": "array",
+          "uniqueItems": true
+        }
+      },
+      "type": "object"
+    },
     "ProbesConfig": {
       "additionalProperties": false,
       "description": "Bind address for health, readiness, and metrics probes.",
@@ -383,6 +427,13 @@
         "format": "auto"
       },
       "description": "Process-wide logging settings."
+    },
+    "pesign": {
+      "$ref": "#/$defs/PesignPolicy",
+      "default": {
+        "allowed_packages": []
+      },
+      "description": "Allowlist for processing pesign signing inputs."
     },
     "probes": {
       "$ref": "#/$defs/ProbesConfig",

@@ -3,7 +3,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use obsr_config::components::{KeyBackend as BackendConfig, SignerSettings};
+use obsr_config::components::{KeyBackend as BackendConfig, PesignPolicy, SignerSettings};
 use obsr_db::{
     config::{ConfigError, ConfigurationRepository, PgConfiguration},
     pool::Db,
@@ -16,7 +16,8 @@ use obsr_storage_client::sign::proto::{
     ApkV2Purpose, CreateKeyRequest, CreateKeyResponse, DeleteKeyRequest, DeleteKeyResponse,
     ExtendKeyRequest, ExtendKeyResponse, HashAlgorithm, PrepareSignatureRequest,
     PrepareSignatureResponse, PublicKeyAlgorithm, RetiredKey, SignApkV2DigestRequest,
-    SignApkV2DigestResponse, SignDigestRequest, SignDigestResponse, SignatureType,
+    SignApkV2DigestResponse, SignDigestRequest, SignDigestResponse, SignPesignDigestsRequest,
+    SignPesignDigestsResponse, SignatureType,
     sign_service_server::{SignService, SignServiceServer},
 };
 use obsr_storage_client::{ServiceTokenError, server::token_review::TokenReviewSetupError};
@@ -35,6 +36,7 @@ use crate::keys::{self, DEFAULT_EXPIRY_DAYS, KeyMaterial, MAX_EXPIRY_DAYS};
 use crate::project_cert;
 
 mod backfill;
+mod pesign;
 
 const READINESS_TIMEOUT: Duration = Duration::from_secs(2);
 const AUTO_EXTEND_WINDOW: time::Duration = time::Duration::days(14);
@@ -73,6 +75,7 @@ pub enum SignerSetupError {
 pub struct Signer {
     db: Db,
     private_keys: PrivateKeys,
+    pesign: PesignPolicy,
 }
 
 impl fmt::Debug for Signer {
@@ -106,6 +109,7 @@ impl Signer {
                 settings.max_concurrency.get() as usize,
                 settings.key_cache_ttl.as_std(),
             ),
+            pesign: settings.pesign.clone(),
         })
     }
 
@@ -486,6 +490,14 @@ impl SignService for Signer {
         result.map(|signature| Response::new(SignApkV2DigestResponse { signature }))
     }
 
+    async fn sign_pesign_digests(
+        &self,
+        request: Request<SignPesignDigestsRequest>,
+    ) -> Result<Response<SignPesignDigestsResponse>, Status> {
+        let signatures = self.sign_pesign_batch(request.into_inner()).await?;
+        Ok(Response::new(SignPesignDigestsResponse { signatures }))
+    }
+
     async fn create_key(
         &self,
         request: Request<CreateKeyRequest>,
@@ -685,6 +697,7 @@ mod tests {
                 1,
                 Duration::from_secs(300),
             ),
+            pesign: PesignPolicy::default(),
         };
         let (a, b) = (replica(), replica());
         let key = a

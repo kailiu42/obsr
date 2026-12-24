@@ -138,6 +138,16 @@ expect_schema_error /dispatcher/tls/existingSecret dispatcher.tls.clientCaKey=cl
 expect_schema_error_args /routing/routes/worker/backend/port --set routing.routes.worker.backend.port=8080
 expect_schema_error /worker/config/capacity/cpu_millis worker.config.capacity.cpu_millis=500m
 expect_schema_error_args /worker/config/capacity/memory --set worker.config.capacity.memory=0
+expect_schema_error_args /pesign/allowedPackages \
+  --set-json 'pesign.allowedPackages={"project":"Secure:Boot","package":"kernel:efi"}'
+expect_schema_error_args /pesign/allowedPackages/0 \
+  --set-json 'pesign.allowedPackages=[{"project":"Secure:Boot"}]'
+expect_schema_error_args /pesign/allowedPackages/0/project \
+  --set-json 'pesign.allowedPackages=[{"project":"*","package":"kernel:efi"}]'
+expect_schema_error_args /pesign/allowedPackages/0/package \
+  --set-json 'pesign.allowedPackages=[{"project":"Secure:Boot","package":"kernel:"}]'
+expect_schema_error_args /pesign/allowedPackages \
+  --set-json 'pesign.allowedPackages=[{"project":"Secure:Boot","package":"kernel:efi"},{"package":"kernel:efi","project":"Secure:Boot"}]'
 
 expect_schema_error /redis redis.uriKey=uri
 expect_schema_error /redis/url 'redis.url=https://cache.example.test'
@@ -156,6 +166,20 @@ fixtures="$chart_dir/ci"
 storage_values=(--values "$fixtures/storage-values.yaml")
 scheduler_values=("${storage_values[@]}" --values "$fixtures/scheduler-values.yaml" --set networkPolicy.egress.enabled=true)
 signer_values=(--values "$fixtures/signer-values.yaml")
+pesign_values=(--values "$fixtures/gateway-values.yaml" "${signer_values[@]}" \
+  --set-json 'pesign.allowedPackages=[{"project":"Secure:Boot","package":"kernel:efi"}]')
+expect_pesign_render_error() {
+  local reason=$1
+  shift
+  if "$helm" template check "$chart_dir" "${pesign_values[@]}" "$@" > "$schema_error" 2>&1 ||
+      ! grep -Fq "$reason" "$schema_error"; then
+    cat "$schema_error" >&2
+    printf 'Expected pesign render rejection: %s\n' "$reason" >&2
+    exit 1
+  fi
+}
+expect_pesign_render_error 'pesign.allowedPackages requires dispatcher.enabled' --set dispatcher.enabled=false
+expect_pesign_render_error 'pesign.allowedPackages requires rbac.create' --set rbac.create=false
 service_runner_values=("${storage_values[@]}" --values "$fixtures/service-runner-values.yaml")
 layer_sync_values=("${service_runner_values[@]}" --set serviceRunner.layerSync.enabled=true \
   --set serviceRunner.proxy.enabled=true --set networkPolicy.egress.enabled=true \

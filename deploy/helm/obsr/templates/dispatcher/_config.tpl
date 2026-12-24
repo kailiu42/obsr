@@ -24,6 +24,12 @@ oidc:
 {{- if or (hasKey $settings "capability") (hasKey $settings "tls") -}}
   {{- fail "use dispatcher.capability and dispatcher.tls in chart values, not in dispatcher.config" -}}
 {{- end -}}
+{{- if hasKey $settings "pesign" -}}
+  {{- fail "use pesign.allowedPackages in chart values, not dispatcher.config.dispatcher.pesign" -}}
+{{- end -}}
+{{- with .root.Values.pesign.allowedPackages -}}
+  {{- $_ := set $settings "pesign" (dict "allowed_packages" .) -}}
+{{- end -}}
 {{- $capability := $values.capability -}}
 {{- $keys := include "obsr.capabilityKeyConfig" (dict "refs" $capability.verificationKeys "valuesPath" "dispatcher.capability.verificationKeys" "signingKid" $capability.signingKid) | fromYamlArray -}}
 {{- $_ := set $settings "capability" (dict

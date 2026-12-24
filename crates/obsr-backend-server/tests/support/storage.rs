@@ -93,6 +93,7 @@ pub(crate) async fn open_repo(
     endpoint: &ShardEndpoint,
     db: &Db,
     auth: CallerAuthenticator,
+    pesign: obsr_config::components::PesignPolicy,
 ) -> Result<Repostore> {
     Repostore::open(
         open_volume(root, endpoint).await?,
@@ -103,6 +104,7 @@ pub(crate) async fn open_repo(
             root: root.to_owned(),
             max_object_bytes: 12 * 1024 * 1024,
             evidence: None,
+            pesign,
         },
     )
     .await

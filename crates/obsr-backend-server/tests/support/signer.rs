@@ -51,6 +51,13 @@ impl SignerFixture {
         listen: SocketAddr,
     ) -> Result<(RunningSigner, SocketAddr)> {
         let settings = self.settings(name, kek, listen).await?;
+        self.serve(settings).await
+    }
+
+    pub(crate) async fn serve(
+        &self,
+        settings: SignerSettings,
+    ) -> Result<(RunningSigner, SocketAddr)> {
         let signer = Signer::from_settings(self.db.clone(), &settings)?;
         ensure!(signer.is_ready().await, "signer fixture not ready");
         let auth = SignerAuthLayer::from_settings(&settings).await?;

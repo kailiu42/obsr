@@ -1,6 +1,8 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use pgp::composed::{Deserializable as _, SignedPublicKey};
+use pgp::types::KeyDetails as _;
 use reqwest::header::{AUTHORIZATION, HeaderMap};
 use tonic::metadata::MetadataMap;
 use tonic::transport::{Channel, Endpoint};
@@ -8,7 +10,6 @@ use tonic::{Request, Status};
 
 use crate::{ServiceToken, ServiceTokenError};
 
-use super::apk;
 use super::openpgp::{Detached, SigParams};
 use super::proto::sign_service_client::SignServiceClient;
 use super::proto::{
@@ -16,6 +17,7 @@ use super::proto::{
     ExtendKeyRequest, ExtendKeyResponse, PrepareSignatureRequest, SignApkV2DigestRequest,
     SignDigestRequest, SignatureType,
 };
+use super::{SignPesignDigestsRequest, apk};
 
 /// Mount path for the service-account token projected for the signer audience.
 pub const DEFAULT_SIGNER_TOKEN_PATH: &str = "/var/run/secrets/obsr/signer/token";
@@ -107,6 +109,57 @@ impl SignClient {
             .signature;
         apk::verify_signature(apk::rsa_key(key.public_key())?, &sha256, &signature)?;
         Ok(signature)
+    }
+
+    /// Signs an ordered batch of pesign SHA-256 digests for a live first-round signing claim.
+    ///
+    /// The caller supplies the OpenPGP public key previously checked against the binding.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on refusal, transport failure, or any missing or invalid signature.
+    pub async fn sign_pesign_digests(
+        &self,
+        request: SignPesignDigestsRequest,
+        armored_public_key: &str,
+    ) -> Result<Vec<Vec<u8>>, Status> {
+        if !(1..=64).contains(&request.sha256.len()) {
+            return Err(Status::invalid_argument("expected 1 to 64 pesign digests"));
+        }
+        // Keep only the fixed-size prehashes needed to verify the response in request order.
+        let digests = request
+            .sha256
+            .iter()
+            .map(|digest| {
+                <[u8; 32]>::try_from(digest.as_slice())
+                    .map_err(|_| Status::invalid_argument("expected a SHA-256 digest"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let (cert, _) = SignedPublicKey::from_armor_single(armored_public_key.as_bytes())
+            .map_err(|_| Status::data_loss("invalid pesign public key"))?;
+        if !cert
+            .fingerprint()
+            .to_string()
+            .eq_ignore_ascii_case(&request.fingerprint)
+        {
+            return Err(Status::data_loss("pesign public key fingerprint mismatch"));
+        }
+        let rsa = apk::rsa_key(&cert)?;
+        let request = self.authenticated(request).await?;
+        let signatures = self
+            .rpc
+            .clone()
+            .sign_pesign_digests(request)
+            .await?
+            .into_inner()
+            .signatures;
+        if signatures.len() != digests.len() {
+            return Err(Status::data_loss("incorrect pesign signature count"));
+        }
+        for (digest, signature) in digests.iter().zip(&signatures) {
+            apk::verify_signature(rsa, digest, signature)?;
+        }
+        Ok(signatures)
     }
 
     /// Generates a project signing key, replacing any current key owned by the project.

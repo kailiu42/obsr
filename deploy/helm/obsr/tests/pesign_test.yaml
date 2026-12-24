@@ -1,0 +1,60 @@
+suite: pesign policy
+templates:
+  - templates/dispatcher/configmap.yaml
+  - templates/signer/configmap.yaml
+  - templates/storage/shards.yaml
+release:
+  name: check
+  namespace: build
+tests:
+  - it: grants one exact multibuild package to all three roles and binds pesign to the repostore pod identity
+    values: [../ci/gateway-values.yaml, ../ci/signer-values.yaml]
+    set:
+      fullnameOverride: signed-builds
+      pesign.allowedPackages:
+        - {project: 'Secure:Boot', package: 'kernel:efi'}
+      signer.serviceAuth.allowedServiceAccounts:
+        - system:serviceaccount:build:legacy-client
+    asserts:
+      - equal:
+          path: data["dispatcher.yaml"]
+          parse: yaml
+          innerPath: dispatcher.pesign.allowed_packages
+          value: [{project: 'Secure:Boot', package: 'kernel:efi'}]
+        template: templates/dispatcher/configmap.yaml
+      - equal:
+          path: data["repostore.yaml"]
+          parse: yaml
+          innerPath: pesign.allowed_packages
+          value: [{project: 'Secure:Boot', package: 'kernel:efi'}]
+        template: templates/storage/shards.yaml
+        documentSelector:
+          path: metadata.name
+          value: signed-builds-repostore-main-config
+      - equal:
+          path: data["signer.yaml"]
+          parse: yaml
+          innerPath: signer.pesign.allowed_packages
+          value: [{project: 'Secure:Boot', package: 'kernel:efi'}]
+        template: templates/signer/configmap.yaml
+      - equal:
+          path: data["signer.yaml"]
+          parse: yaml
+          innerPath: signer.service_auth.pesign_service_account
+          value: system:serviceaccount:build:signed-builds-repostore
+        template: templates/signer/configmap.yaml
+      - equal:
+          path: data["signer.yaml"]
+          parse: yaml
+          innerPath: signer.service_auth.allowed_service_accounts
+          value:
+            - system:serviceaccount:build:legacy-client
+            - system:serviceaccount:build:signed-builds-repostore
+        template: templates/signer/configmap.yaml
+      - equal:
+          path: spec.template.spec.serviceAccountName
+          value: signed-builds-repostore
+        template: templates/storage/shards.yaml
+        documentSelector:
+          path: metadata.name
+          value: signed-builds-repostore-main

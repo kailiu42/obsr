@@ -123,7 +123,7 @@ impl TokenReviewConfig {
     }
 }
 
-fn is_service_account(account: &str) -> bool {
+pub(crate) fn is_service_account(account: &str) -> bool {
     account
         .strip_prefix("system:serviceaccount:")
         .and_then(|identity| identity.split_once(':'))

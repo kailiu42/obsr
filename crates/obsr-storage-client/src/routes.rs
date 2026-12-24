@@ -85,6 +85,10 @@ pub const WORKER_SOURCE_READ_PATH: &str = "/v1/worker/src/{project}/{package}/{s
 pub const WORKER_UPLOAD_PATH: &str = "/v1/worker/incoming/{job}/{attempt}/{*name}";
 /// Worker-facing read of a build dependency.
 pub const WORKER_BINARY_PATH: &str = "/v1/worker/repo/{project}/{repo}/{arch}/{package}/{name}";
+/// Capability-authenticated read of one frozen repackage input by basename.
+pub const WORKER_FOLLOWUP_PATH: &str = "/v1/worker/followup/{job}/{attempt}/{name}";
+/// Capability-authenticated checksums for a repackage attempt's frozen inputs.
+pub const WORKER_FOLLOWUP_METADATA_PATH: &str = "/v1/worker/followup-metadata/{job}/{attempt}";
 /// Service-facing package result file.
 pub const REPO_BINARY_PATH: &str = "/v1/repo/{project}/{repo}/{arch}/{package}/{name}";
 /// Service-facing read by `_repository` filename, or write of a repository upload.
@@ -477,6 +481,52 @@ pub fn worker_upload_url(
             "v1",
             "worker",
             "incoming",
+            &job.to_string(),
+            &attempt.to_string(),
+        ],
+    )
+}
+
+/// Builds the download URL for one frozen input of the current repackage attempt.
+///
+/// # Errors
+///
+/// Returns [`RouteError`] if `external_url` is not a valid HTTP base URL.
+pub fn worker_followup_url(
+    external_url: &Url,
+    job: JobId,
+    attempt: Attempt,
+    name: &FileName,
+) -> Result<Url, RouteError> {
+    append(
+        external_url,
+        [
+            "v1",
+            "worker",
+            "followup",
+            &job.to_string(),
+            &attempt.to_string(),
+            name.as_str(),
+        ],
+    )
+}
+
+/// Builds the URL for a repackage attempt's frozen input checksums.
+///
+/// # Errors
+///
+/// Returns [`RouteError`] if `external_url` is not a valid HTTP base URL.
+pub fn worker_followup_metadata_url(
+    external_url: &Url,
+    job: JobId,
+    attempt: Attempt,
+) -> Result<Url, RouteError> {
+    append(
+        external_url,
+        [
+            "v1",
+            "worker",
+            "followup-metadata",
             &job.to_string(),
             &attempt.to_string(),
         ],

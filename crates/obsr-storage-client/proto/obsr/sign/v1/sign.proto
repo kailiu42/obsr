@@ -7,6 +7,7 @@ service SignService {
   rpc PrepareSignature(PrepareSignatureRequest) returns (PrepareSignatureResponse);
   rpc SignDigest(SignDigestRequest) returns (SignDigestResponse);
   rpc SignApkV2Digest(SignApkV2DigestRequest) returns (SignApkV2DigestResponse);
+  rpc SignPesignDigests(SignPesignDigestsRequest) returns (SignPesignDigestsResponse);
   rpc CreateKey(CreateKeyRequest) returns (CreateKeyResponse);
   rpc ExtendKey(ExtendKeyRequest) returns (ExtendKeyResponse);
   // Retires only the project's own key. The global key cannot be deleted.
@@ -72,6 +73,22 @@ message SignApkV2DigestRequest {
 
 message SignApkV2DigestResponse {
   bytes signature = 1;  // RSA PKCS#1 v1.5 SHA-256 signature, exactly the modulus width.
+}
+
+message SignPesignDigestsRequest {
+  string project = 1;
+  int64 job_id = 2;
+  uint32 job_attempt = 3;
+  int64 task_id = 4;
+  int32 claim_attempt = 5;
+  int64 key_id = 6;
+  string fingerprint = 7;  // Exact stored OpenPGP fingerprint.
+  bytes cert_der_sha256 = 8;  // SHA-256 of the bound X.509 certificate DER.
+  repeated bytes sha256 = 9;  // 1–64 precomputed SHA-256 digests, each exactly 32 bytes.
+}
+
+message SignPesignDigestsResponse {
+  repeated bytes signatures = 1;  // Modulus-width RSA PKCS#1 v1.5 signatures, in request order.
 }
 
 message CreateKeyRequest {

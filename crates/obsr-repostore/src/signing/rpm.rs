@@ -30,6 +30,16 @@ pub(super) struct RpmFile {
     pub(super) payload: File,
 }
 
+#[derive(PartialEq, Eq)]
+pub(super) struct RpmIdentity<'a> {
+    name: &'a str,
+    epoch: u32,
+    version: &'a str,
+    release: &'a str,
+    arch: &'a str,
+    source: bool,
+}
+
 impl RpmFile {
     pub(super) fn read(mut file: File, file_len: u64) -> Result<Self, StepError> {
         let RpmHeaders {
@@ -49,6 +59,24 @@ impl RpmFile {
         self.metadata
             .get_build_time()
             .map_err(|_| StepError::permanent("RPM header has no valid build time"))
+    }
+
+    pub(super) fn identity(&self) -> Result<RpmIdentity<'_>, StepError> {
+        let rpm = &self.metadata;
+        let invalid = |_| StepError::permanent("invalid RPM identity in pesign result");
+        let epoch = match rpm.get_epoch() {
+            Ok(value) => value,
+            Err(rpm::Error::TagNotFound(_)) => 0,
+            Err(error) => return Err(invalid(error)),
+        };
+        Ok(RpmIdentity {
+            name: rpm.get_name().map_err(invalid)?,
+            epoch,
+            version: rpm.get_version().map_err(invalid)?,
+            release: rpm.get_release().map_err(invalid)?,
+            arch: rpm.get_arch().map_err(invalid)?,
+            source: rpm.is_source_package(),
+        })
     }
 
     pub(super) fn already_signed(&self, key: &Detached<SigParams>, created: u32) -> bool {

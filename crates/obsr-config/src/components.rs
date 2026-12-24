@@ -3,6 +3,7 @@
 mod admin;
 mod api;
 mod dispatcher;
+mod pesign;
 mod publisher;
 mod scheduler;
 mod signer;
@@ -17,6 +18,7 @@ pub use dispatcher::{
     DispatcherConfig, DispatcherSettings, DispatcherTlsConfig, PoolSizingConfig, SizingDimension,
     SizingSettings,
 };
+pub use pesign::PesignPolicy;
 pub use publisher::{PublisherConfig, PublisherSettings};
 pub use scheduler::{
     BuildInfoAuthConfig, BuildInfoServerConfig, SchedulerConfig, SchedulerSettings,

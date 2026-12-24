@@ -148,6 +148,50 @@
         }
       ]
     },
+    "PesignPackage": {
+      "additionalProperties": false,
+      "properties": {
+        "package": {
+          "description": "Exact OBS package or `package:flavor` name.",
+          "maxLength": 200,
+          "not": {
+            "pattern": "^0(:|$)"
+          },
+          "pattern": "^([A-Za-z0-9][A-Za-z0-9_+.-]*(:[A-Za-z0-9+-][A-Za-z0-9_+.-]*)?|_(project|pattern)|_(product|patchinfo)(:[A-Za-z0-9][A-Za-z0-9_+.-]*)?)$",
+          "type": "string"
+        },
+        "project": {
+          "description": "Exact OBS project name.",
+          "maxLength": 200,
+          "not": {
+            "const": "0"
+          },
+          "pattern": "^[A-Za-z0-9+-][A-Za-z0-9_+.-]*(:[A-Za-z0-9+-][A-Za-z0-9_+.-]*)*$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "project",
+        "package"
+      ],
+      "type": "object"
+    },
+    "PesignPolicy": {
+      "additionalProperties": false,
+      "description": "An opt-in allowlist for the pesign repackage step.",
+      "properties": {
+        "allowed_packages": {
+          "default": [],
+          "description": "Exact project and full multibuild package pairs. An empty list denies all packages.",
+          "items": {
+            "$ref": "#/$defs/PesignPackage"
+          },
+          "type": "array",
+          "uniqueItems": true
+        }
+      },
+      "type": "object"
+    },
     "PrivateFileSecret": {
       "description": "Sensitive text loaded from a file that grants no permissions to other users.\n\n[`crate::load`] enforces the file requirement and permissions. Debug and\ndisplay representations never reveal the value.",
       "type": "string"
@@ -210,7 +254,7 @@
     },
     "SignerAuthConfig": {
       "additionalProperties": false,
-      "description": "Authenticate callers from either account list, then authorize each RPC separately.",
+      "description": "Authenticate caller identities, then authorize each RPC separately.",
       "properties": {
         "allowed_service_accounts": {
           "description": "Accounts allowed to call `PrepareSignature` and `SignDigest`, in\n`system:serviceaccount:<namespace>:<name>` form.",
@@ -233,6 +277,13 @@
           "$ref": "#/$defs/Duration",
           "default": "5m",
           "description": "How long to cache a token review, up to 10m; 0s disables caching."
+        },
+        "pesign_service_account": {
+          "description": "Exact repostore ServiceAccount subject allowed to call pesign RPCs.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "token_review": {
           "$ref": "#/$defs/TokenReviewConfig",
@@ -278,6 +329,13 @@
           "format": "uint32",
           "minimum": 1,
           "type": "integer"
+        },
+        "pesign": {
+          "$ref": "#/$defs/PesignPolicy",
+          "default": {
+            "allowed_packages": []
+          },
+          "description": "Allowlist for authorizing pesign signing requests."
         },
         "service_auth": {
           "$ref": "#/$defs/SignerAuthConfig",

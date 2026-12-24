@@ -25,6 +25,8 @@ mod coordinator;
 mod fixture;
 #[path = "support/server.rs"]
 mod fixture_server;
+#[path = "signing_e2e/pesign.rs"]
+mod pesign;
 #[path = "signing_e2e/project_certificate.rs"]
 mod project_certificate;
 #[path = "support/release_source.rs"]

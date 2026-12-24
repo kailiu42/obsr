@@ -23,6 +23,7 @@ hex.workspace = true
 httpdate = "1.0.3"
 metrics.workspace = true
 obsr-buildrecipe.workspace = true
+obsr-config.workspace = true
 obsr-db.workspace = true
 obsr-filestore.workspace = true
 obsr-model.workspace = true

@@ -38,6 +38,19 @@ pub struct Authorized {
     pub capability: VerifiedCapability,
 }
 
+impl Authorized {
+    pub(crate) fn live_lease(&self) -> Result<JobLease, Status> {
+        let lease_id = self
+            .inputs
+            .lease_id
+            .ok_or_else(|| Status::failed_precondition("job lease is no longer current"))?;
+        Ok(JobLease {
+            job: self.inputs.job,
+            lease_id,
+        })
+    }
+}
+
 /// Loads the signing key and verification keyring and checks they agree.
 ///
 /// # Errors
@@ -81,18 +94,30 @@ impl Grants {
         deadline: OffsetDateTime,
         buildinfo: &str,
         project_boot_capable: bool,
+        followup: bool,
     ) -> Result<Self, Status> {
-        let buildinfo =
+        let buildinfo: BuildInfo =
             xml::from_str(buildinfo).map_err(|_| Status::internal("invalid job buildinfo"))?;
-        claims(
+        if !followup
+            && (buildinfo.followupfile.is_some()
+                || buildinfo.followupsteps.is_some_and(|step| step != 0))
+        {
+            return Err(Status::failed_precondition(
+                "build has no authorized follow-up",
+            ));
+        }
+        let mut claims = claims(
             worker,
             lease,
             g.0.clock.now(),
             deadline,
             &buildinfo,
             project_boot_capable,
-        )
-        .map(Self)
+        )?;
+        if followup {
+            claims.sources.clear();
+        }
+        Ok(Self(claims))
     }
 
     pub(crate) fn renew(
@@ -111,6 +136,34 @@ impl Grants {
             .map(|token| token.into_string())
             .map_err(|_| Status::internal("could not issue job capability"))
     }
+}
+
+pub(crate) fn followup_metadata_token(
+    g: &Gateway,
+    worker: &str,
+    lease: JobLease,
+    deadline: OffsetDateTime,
+) -> Result<String, Status> {
+    let issued_at = unix_seconds(g.0.clock.now())?;
+    let not_after = unix_seconds(deadline)?.min(issued_at.saturating_add(60));
+    if not_after <= issued_at {
+        return Err(Status::failed_precondition(
+            "pesign read reservation expired",
+        ));
+    }
+    g.0.signer
+        .issue(&CapabilityClaims {
+            job_id: u64::try_from(lease.job.id.get())
+                .map_err(|_| Status::internal("job ID is out of range"))?,
+            attempt: lease.job.attempt.get(),
+            lease_id: lease.lease_id.get(),
+            worker_id: worker.to_owned(),
+            issued_at,
+            not_after,
+            ..CapabilityClaims::default()
+        })
+        .map(|token| token.into_string())
+        .map_err(|_| Status::internal("could not issue pesign read capability"))
 }
 
 /// Selects which durable assignment checks the RPC needs.
