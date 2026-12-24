@@ -23,6 +23,7 @@ pub(crate) struct Resources {
     overhead: ResourceVector,
     static_charge: ResourceVector,
     native: Option<NativeCharge>,
+    native_pod: Option<crate::kube::NativePod>,
     vm: VmType,
     delegated: bool,
 }
@@ -64,6 +65,7 @@ impl Resources {
                 },
                 static_charge: capacity,
                 native: None,
+                native_pod: kube.native.clone(),
                 vm: VmType::Kube,
                 delegated: false,
             });
@@ -181,6 +183,7 @@ impl Resources {
             overhead,
             static_charge,
             native,
+            native_pod: None,
             vm: build.vm_type,
             delegated,
         })
@@ -194,6 +197,18 @@ impl Resources {
         } else {
             Execution::Legacy
         }
+    }
+
+    pub(crate) fn check_assignment(
+        &self,
+        assign: &AssignJob,
+        arch: &str,
+    ) -> Result<(), RejectReason> {
+        if self.native_pod.is_some() && !crate::executor::native::supports(&assign.buildinfo, arch)
+        {
+            return Err(RejectReason::InvalidGrant);
+        }
+        Ok(())
     }
 
     pub(crate) fn enforces_static_budget(&self) -> bool {
@@ -241,8 +256,22 @@ impl Resources {
             // Without CPU delegation --jobs is the only enforceable CPU cap.
             return Err(RejectReason::ExceedsCapacity);
         }
+        if self
+            .native_pod
+            .as_ref()
+            .is_some_and(|native| !native.accepts(grant))
+        {
+            return Err(RejectReason::InvalidGrant);
+        }
         let overhead = match execution {
-            Execution::Legacy => self.overhead,
+            Execution::Legacy => ResourceVector {
+                disk_bytes: self.overhead.disk_bytes
+                    + self
+                        .native_pod
+                        .as_ref()
+                        .map_or(0, |native| native.disk_overhead(Some(charge.disk_bytes))),
+                ..self.overhead
+            },
             Execution::NativeKvm => {
                 let native = self.native.as_ref().ok_or(RejectReason::ExceedsCapacity)?;
                 ResourceVector {
@@ -274,7 +303,7 @@ impl Resources {
     pub(crate) fn advertised(&self, remaining: ResourceVector) -> ResourceVector {
         // Wire quantities are the largest grant we can still accept, excluding
         // the overhead that would be added when accepting that next grant.
-        let worst = self
+        let mut worst = self
             .native
             .as_ref()
             .map_or(self.overhead, |native| ResourceVector {
@@ -282,6 +311,9 @@ impl Resources {
                 memory_bytes: native.memory_overhead.max(self.overhead.memory_bytes),
                 ..self.overhead
             });
+        if let Some(native) = &self.native_pod {
+            worst.disk_bytes += native.disk_overhead(None);
+        }
         subtract(remaining, worst)
     }
 
@@ -307,7 +339,10 @@ impl Resources {
         self.overhead.cpu_millis = overhead.cpu_millis;
         self.overhead.memory_bytes = overhead.memory_bytes;
         ensure!(
-            fits(self.overhead, self.capacity),
+            fits(self.overhead, self.capacity)
+                && self.native_pod.as_ref().is_none_or(|native| {
+                    self.overhead.disk_bytes + native.disk_overhead(None) < self.capacity.disk_bytes
+                }),
             "Kubernetes overhead exceeds worker capacity"
         );
         Ok(())
@@ -320,6 +355,7 @@ impl Resources {
             overhead: ResourceVector::default(),
             static_charge,
             native: None,
+            native_pod: None,
             vm: VmType::Podman,
             delegated: true,
         }

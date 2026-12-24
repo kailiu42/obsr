@@ -2,11 +2,14 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::path::Path;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use flate2::{Compression, read::MultiGzDecoder, write::GzEncoder};
 use serde::{Deserialize, Serialize};
 
 pub(super) const WORK: &str = "/work";
+pub(super) const INPUT: &str = "/input";
+pub(super) const OUTPUT: &str = "/output";
+pub(super) const ENGINE: &str = "OBSR_POD_ENGINE";
 const JOB: &str = "/job/input.gz";
 pub(super) const BUILD_INPUT: &str = ".pod-build-input.gz";
 
@@ -32,6 +35,35 @@ pub struct Payload {
     pub job_id: u64,
     /// Dispatcher worker identity for OBS metadata.
     pub worker_id: String,
+    /// Dedicated scratch resource limits for a native RPM attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native: Option<NativeInput>,
+}
+
+/// Controller-selected budget for a native RPM Pod, without lease credentials.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeInput {
+    /// Dispatcher attempt number.
+    pub attempt: u32,
+    /// Prost-encoded scheduler `ResourceGrant`.
+    pub grant: Vec<u8>,
+    /// Maximum elapsed build time.
+    pub wall_timeout_ms: u64,
+    /// Maximum retained build log size.
+    pub max_log_bytes: u64,
+    /// Dedicated input filesystem size.
+    pub input_bytes: u64,
+    /// Dedicated artifact filesystem size.
+    pub output_bytes: u64,
+}
+
+pub(super) fn native_engine() -> Result<bool> {
+    match std::env::var(ENGINE) {
+        Ok(value) if value == "native-rpm" => Ok(true),
+        Err(std::env::VarError::NotPresent) => Ok(false),
+        _ => bail!("invalid Pod build engine"),
+    }
 }
 
 impl Payload {
@@ -53,6 +85,10 @@ impl Payload {
         let bytes = bounded(File::open(JOB)?, MAX_COMPRESSED_BYTES)?;
         let payload: Self = decompress(bytes.as_slice())?;
         payload.validate()?;
+        ensure!(
+            payload.native.is_some() == native_engine()?,
+            "Pod build engine disagrees with projected job payload"
+        );
         Ok(payload)
     }
 
@@ -61,6 +97,18 @@ impl Payload {
             self.jobs != 0,
             "job payload must request nonzero build jobs"
         );
+        if let Some(native) = &self.native {
+            ensure!(
+                self.job_id != 0
+                    && native.attempt != 0
+                    && !native.grant.is_empty()
+                    && native.wall_timeout_ms != 0
+                    && native.max_log_bytes != 0
+                    && native.input_bytes != 0
+                    && native.output_bytes != 0,
+                "missing native RPM Pod limits or identity"
+            );
+        }
         Ok(())
     }
 }

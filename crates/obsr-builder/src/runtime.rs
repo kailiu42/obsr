@@ -49,10 +49,12 @@ pub mod archive;
 mod guest;
 mod isolation;
 mod outputs;
+mod pod;
 mod pty;
 mod rpm;
 
 pub use guest::run_guest;
+pub use pod::{PodRuntime, run_pod, run_pod_preflight};
 pub(crate) use rpm::read_boot_rpm;
 pub use rpm::verify_rpm_artifacts;
 
@@ -96,7 +98,8 @@ pub fn run_once(
             object_bytes: meta.len(),
             root,
             profile,
-            cgroup: isolation::CGROUP,
+            cgroup: Some(isolation::CGROUP),
+            procfs: "/proc",
             local: None,
             preflight: |budget, _: &mut dyn FnMut() -> Result<()>| {
                 isolation::preflight(root, Some(objects), budget, None)?;
@@ -172,7 +175,8 @@ pub fn run_local_container(mode: &str, profile: &TrustedProfile) -> Result<()> {
             object_bytes: meta.len(),
             root,
             profile,
-            cgroup: isolation::CGROUP,
+            cgroup: Some(isolation::CGROUP),
+            procfs: "/proc",
             local: Some(local),
             preflight: |budget, _: &mut dyn FnMut() -> Result<()>| {
                 isolation::preflight(root, Some(&objects), budget, Some(local))?;
@@ -182,20 +186,23 @@ pub fn run_local_container(mode: &str, profile: &TrustedProfile) -> Result<()> {
     )
 }
 
-/// Dispatch the container's private child helper for a controlling terminal.
+/// Dispatch the container's private terminal or file-capability probe helper.
 ///
 /// # Errors
-/// Returns an error if the terminal or command cannot be started.
+/// Returns an error if the requested helper cannot be started.
 #[doc(hidden)]
 pub fn dispatch_container_tool() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
-    if args.next().is_some_and(|arg| arg == guest::PTY_HELPER) {
-        let program = args.next().context("missing terminal tool path")?;
-        let mut command = Command::new(program);
-        command.args(args);
-        return guest::exec_pty(command).map(|never| match never {});
+    match args.next().as_deref() {
+        Some(arg) if arg == guest::PTY_HELPER => {
+            let program = args.next().context("missing terminal tool path")?;
+            let mut command = Command::new(program);
+            command.args(args);
+            guest::exec_pty(command).map(|never| match never {})
+        }
+        Some(arg) if arg == pod::PROBE_ARG => pod::exec_capability_probe(args),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 fn read_local_start(input: &mut dyn Read, mode: LocalMode) -> Result<LocalStart> {
@@ -242,7 +249,8 @@ struct StartContext<'a, F> {
     object_bytes: u64,
     root: &'a Path,
     profile: &'a TrustedProfile,
-    cgroup: &'static str,
+    cgroup: Option<&'a str>,
+    procfs: &'static str,
     local: Option<LocalStart>,
     preflight: F,
 }
@@ -294,6 +302,7 @@ fn run_session(
         root,
         profile,
         cgroup,
+        procfs,
         local,
         preflight,
     } = startup;
@@ -451,6 +460,7 @@ fn run_session(
         spec: &spec,
         root,
         cgroup,
+        procfs,
         launcher,
         work: &work,
         objects,
@@ -504,7 +514,7 @@ fn run_session(
         context.report.manifest = Some(manifest);
         Ok::<_, anyhow::Error>(())
     })();
-    isolation::reap_children()?;
+    isolation::reap_children_in(procfs)?;
     context.sample(SampleKind::Final)?;
     let proposed = if let Err(error) = run {
         eprintln!("{error:#}");
@@ -866,7 +876,8 @@ impl Wire<'_> {
 struct Context<'a> {
     spec: &'a ValidatedSpec,
     root: &'a Path,
-    cgroup: &'static str,
+    cgroup: Option<&'a str>,
+    procfs: &'static str,
     launcher: guest::ToolLauncher,
     work: &'a Path,
     objects: &'a File,
@@ -1102,7 +1113,7 @@ impl Context<'_> {
                 }
                 let status = child.try_wait()?;
                 if status.is_some() {
-                    isolation::reap_children()?;
+                    isolation::reap_children_in(self.procfs)?;
                 }
                 let mut progress = false;
                 for (input, is_stdout) in [(&mut out as &mut dyn Read, true), (&mut err, false)] {
@@ -1152,10 +1163,10 @@ impl Context<'_> {
             }
         })();
         if result.is_err() {
-            isolation::kill_children()?;
+            isolation::kill_children_in(self.procfs)?;
             let status = child.wait()?;
             self.report.tool_status = Some(tool_status(status));
-            isolation::reap_children()?;
+            isolation::reap_children_in(self.procfs)?;
         }
         result
     }
@@ -1468,7 +1479,8 @@ mod tests {
                         object_bytes: 1,
                         root: root.path(),
                         profile: &profile(),
-                        cgroup: super::isolation::CGROUP,
+                        cgroup: Some(super::isolation::CGROUP),
+                        procfs: "/proc",
                         local: None,
                         preflight: |_budget, progress: &mut dyn FnMut() -> Result<()>| loop {
                             progress()?;

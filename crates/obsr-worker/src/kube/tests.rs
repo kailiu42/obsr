@@ -25,6 +25,7 @@ use obsr_proto::{
         worker_gateway_server::{WorkerGateway, WorkerGatewayServer},
     },
 };
+use obsr_scratch::protocol::{Id, Reserve};
 use prost::Message as _;
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, KeyUsagePurpose};
 use rustls::{ServerConfig, pki_types::PrivatePkcs8KeyDer};
@@ -156,6 +157,146 @@ async fn restart_preserves_active_round_cleans_owned_orphans_and_deletes_on_disc
         state.jobs.contains_key(FOREIGN),
         "discard touched an unrelated Job"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn scratch_discard_recovers_lost_reserve_and_retains_job_until_revoke_ack() -> Result<()> {
+    let api = Api::start().await?;
+    let root = tempfile::tempdir()?;
+    let config = api.config(root.path())?;
+    let configured = config.kubernetes.as_ref().context("Kubernetes settings")?;
+    let mut controller = api.controller(configured, root.path()).await?;
+    let profile: NativePod = serde_json::from_value(json!({
+        "runtime":"obsr-scratch-userns",
+        "profile_digest":format!("sha256:{}", "0".repeat(64)),
+        "node_name":"native-node",
+        "node_uid":"80feef34-b19d-4f4a-a8f5-aa9e49485ea7",
+        "broker_url":"https://10.0.0.1:9443",
+        "ca":"/ca.crt", "identity":"/identity.pem",
+        "cpu_request_millis":500, "cpu_limit_millis":1000, "memory_bytes":536870912,
+        "input_bytes":1073741824, "output_bytes":1073741824, "preflight_bytes":1073741824,
+        "geometry":{"1073741824":{"length":1107296256,"free_blocks":200000,"inodes":65536,"journal_blocks":16384}}
+    }))?;
+    let roots =
+        reqwest::Certificate::from_pem_bundle(&fs::read(api.account.path().join("ca.crt"))?)?;
+    controller.scratch = Some(scratch::Scratch::fixture(
+        reqwest::Client::builder()
+            .no_proxy()
+            .tls_certs_only(roots)
+            .build()?,
+        Url::parse(&format!("https://{}", api.address))?,
+    ));
+    let mut intent = profile.plan(
+        &controller.cfg,
+        FIRST_JOB.to_owned(),
+        Some(1 << 30),
+        state::now() + 300,
+    );
+    controller.cfg.native = Some(profile);
+    let id = Id::new_random();
+    api.state.lock().expect("fake API state").scratch = Some(ScratchState {
+        request: intent.request.clone(),
+        id,
+        accept_revoke: false,
+        revoked: false,
+        reserve_count: 0,
+    });
+    let assignment = AssignJob {
+        job_id: JOB_ID,
+        attempt: ATTEMPT,
+        lease_id: 10,
+        ..Default::default()
+    };
+    controller.initialize(SLOT, &assignment)?;
+    let path = controller.slot_root(SLOT);
+    intent.save(&path)?;
+    let runtime = runtime(config, controller).await?;
+    let (job, cancel) = slot::Job::kube_fixture(
+        Arc::clone(&runtime),
+        SLOT,
+        assignment,
+        CapabilityToken::try_from(CAPABILITY.to_owned())?,
+    );
+    cancel.send_replace(CancelMode::Discard);
+    let controller = runtime.kube.as_ref().context("controller")?;
+    let (events, mut event) = mpsc::unbounded_channel();
+    assert!(matches!(
+        timeout(
+            Duration::from_secs(3),
+            controller.execute(&job, BUILDINFO, &events)
+        )
+        .await?,
+        Completion::Discard
+    ));
+    assert!(matches!(event.try_recv(), Ok(slot::Event::Drain)));
+    let recovered = scratch::Attempt::load(&path)?.context("lost reply erased intent")?;
+    assert_eq!(recovered.request, intent.request);
+    assert_eq!(recovered.id, Some(id));
+    assert!(controller.forget(SLOT).is_err());
+
+    // Simulate a separately resumed cancellation after Kubernetes had created
+    // the authorized Job, but before the controller's revoke was acknowledged.
+    intent.id = Some(id);
+    let spec = manifest::JobSpec {
+        name: FIRST_JOB,
+        charged_cpu_millis: 500,
+        cpu_limit_millis: 1000,
+        memory_bytes: 512 << 20,
+        disk_bytes: 1 << 30,
+        deadline_seconds: 120,
+        excluded_nodes: &[],
+    };
+    let object = controller
+        .create(
+            "jobs",
+            FIRST_JOB,
+            &manifest::native_job(&controller.cfg, &spec, &id.to_string(), "native-node"),
+        )
+        .await?;
+    intent.job_uid = Some(uid(&object)?.to_owned());
+    intent.save(&path)?;
+    assert!(matches!(
+        timeout(
+            Duration::from_secs(3),
+            controller.execute(&job, BUILDINFO, &events)
+        )
+        .await?,
+        Completion::Discard
+    ));
+    assert!(
+        api.state
+            .lock()
+            .expect("fake API state")
+            .jobs
+            .contains_key(FIRST_JOB)
+    );
+    {
+        let mut cluster = api.state.lock().expect("fake API state");
+        let node = cluster.scratch.as_mut().context("fixture reservation")?;
+        assert_eq!(
+            node.reserve_count, 1,
+            "restart changed the persisted reservation"
+        );
+        node.accept_revoke = true;
+    }
+    assert!(matches!(
+        timeout(
+            Duration::from_secs(3),
+            controller.execute(&job, BUILDINFO, &events)
+        )
+        .await?,
+        Completion::Discard
+    ));
+    assert!(
+        !api.state
+            .lock()
+            .expect("fake API state")
+            .jobs
+            .contains_key(FIRST_JOB)
+    );
+    assert!(scratch::Attempt::load(&path)?.is_none());
+    controller.forget(SLOT)?;
     Ok(())
 }
 
@@ -425,6 +566,15 @@ struct Cluster {
     preflight_pod_read: bool,
     scenario: Option<Scenario>,
     now: u64,
+    scratch: Option<ScratchState>,
+}
+
+struct ScratchState {
+    request: Reserve,
+    id: Id,
+    accept_revoke: bool,
+    revoked: bool,
+    reserve_count: u32,
 }
 
 struct Api {
@@ -697,6 +847,50 @@ impl Listener for Https {
 
 async fn request(State(state): State<Arc<Mutex<Cluster>>>, request: Request) -> Response {
     let (parts, body) = request.into_parts();
+    let path = parts.uri.path();
+    if path.starts_with("/v1/reservations") {
+        let bytes = match body::to_bytes(body, 16 * 1024).await {
+            Ok(bytes) => bytes,
+            Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+        };
+        let mut cluster = state.lock().expect("fake API state");
+        let empty = cluster.jobs.is_empty();
+        let Some(node) = &mut cluster.scratch else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        if parts.headers.contains_key(header::AUTHORIZATION) {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        return match (parts.method, path) {
+            (Method::POST, "/v1/reservations")
+                if serde_json::from_slice::<Reserve>(&bytes)
+                    .is_ok_and(|body| body == node.request) =>
+            {
+                node.reserve_count += 1;
+                Json(json!({"reservationID":node.id})).into_response()
+            }
+            (Method::DELETE, path) if path == format!("/v1/reservations/{}", node.id) => {
+                if node.accept_revoke {
+                    node.revoked = true;
+                    StatusCode::NO_CONTENT.into_response()
+                } else {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({"code":"unavailable"})),
+                    )
+                        .into_response()
+                }
+            }
+            (Method::GET, path)
+                if path == format!("/v1/reservations/{}", node.id) && node.revoked && empty =>
+            {
+                Json(json!({"status":"Erased","jobUID":null,"podUID":null,
+                    "evidenceRevision":null,"consumed":false,"evidence":[]}))
+                .into_response()
+            }
+            _ => StatusCode::BAD_REQUEST.into_response(),
+        };
+    }
     if parts
         .headers
         .get(header::AUTHORIZATION)
@@ -819,7 +1013,8 @@ async fn request(State(state): State<Arc<Mutex<Cluster>>>, request: Request) -> 
                 Method::GET => Json(existing).into_response(),
                 Method::DELETE
                     if body["propagationPolicy"] == "Foreground"
-                        && body["preconditions"]["uid"] == existing["metadata"]["uid"] =>
+                        && body["preconditions"]["uid"] == existing["metadata"]["uid"]
+                        && cluster.scratch.as_ref().is_none_or(|node| node.revoked) =>
                 {
                     cluster.jobs.remove(job);
                     for collection in [CONFIGMAPS, SECRETS] {

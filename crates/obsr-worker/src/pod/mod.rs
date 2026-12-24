@@ -3,6 +3,7 @@
 mod build;
 mod frames;
 mod isolation;
+mod native;
 mod payload;
 mod storage;
 
@@ -29,7 +30,7 @@ use crate::{
 pub(crate) use crate::executor::result_metadata::STAGED_METADATA as METADATA_DIR;
 pub use frames::{BuildLog, BuildSample, MAX_FRAME_BYTES, Manifest};
 pub use isolation::PREFLIGHT_EXIT_CODE;
-pub use payload::Payload;
+pub use payload::{NativeInput, Payload};
 
 // Reserved for the credential-bearing fetch and transfer entry points.
 pub(crate) const PHASE_FAILED_EXIT_CODE: i32 = 71;
@@ -41,7 +42,7 @@ pub(crate) const PHASE_FENCED_EXIT_CODE: i32 = 73;
 pub enum Phase {
     /// Download and verify build inputs.
     Fetch,
-    /// Run obs-build without network access or credentials.
+    /// Run the selected build engine without network access or credentials.
     Build,
     /// Upload the staged result to storage.
     Transfer,
@@ -66,18 +67,37 @@ pub async fn run(phase: Phase) -> Result<()> {
     match phase {
         Phase::Fetch => storage_result("fetch", storage::fetch().await),
         Phase::Transfer => storage_result("transfer", storage::transfer().await),
-        Phase::Build | Phase::Preflight => {
-            if let Err(error) = isolation::enter(matches!(phase, Phase::Preflight)) {
-                eprintln!("worker sandbox could not start: {error:#}");
-                std::process::exit(PREFLIGHT_EXIT_CODE);
+        Phase::Build | Phase::Preflight => match payload::native_engine() {
+            Ok(true) if matches!(phase, Phase::Build) => {
+                if let Err(error) = native::run().await {
+                    isolation::build_error(error);
+                }
             }
-        }
+            mode => {
+                let result = match mode {
+                    Ok(true) => native::preflight().await,
+                    Ok(false) => isolation::enter(matches!(phase, Phase::Preflight)),
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = result {
+                    eprintln!("worker sandbox could not start: {error:#}");
+                    std::process::exit(PREFLIGHT_EXIT_CODE);
+                }
+            }
+        },
         Phase::Isolated {
             net,
             mount,
             preflight,
         } => {
-            if let Err(error) = isolation::verify(net, mount, preflight).await {
+            let verify = async {
+                anyhow::ensure!(
+                    !payload::native_engine()?,
+                    "native RPM cannot use obs-build"
+                );
+                isolation::verify(net, mount, preflight).await
+            };
+            if let Err(error) = verify.await {
                 eprintln!("worker sandbox checks failed: {error:#}");
                 std::process::exit(PREFLIGHT_EXIT_CODE);
             }

@@ -178,7 +178,7 @@ pub async fn run(path: &Path) -> Result<()> {
                     if config
                         .kubernetes
                         .as_ref()
-                        .is_some_and(|k| k.runtime_class.is_some()) =>
+                        .is_some_and(kube::Kubernetes::is_kata) =>
                 {
                     ExecutionClass::Kata
                 }
@@ -194,6 +194,13 @@ pub async fn run(path: &Path) -> Result<()> {
                 hello
                     .capabilities
                     .push(executor::pesign::CAPABILITY.to_owned());
+            }
+            if config
+                .kubernetes
+                .as_ref()
+                .is_some_and(|kube| kube.native.is_some())
+            {
+                hello.capabilities.push(kube::NATIVE_CAPABILITY.to_owned());
             }
         }
         session::run(

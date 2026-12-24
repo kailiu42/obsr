@@ -389,8 +389,8 @@ impl WorkerConfig {
                 .worker
                 .capabilities
                 .iter()
-                .any(|label| label == native::CAPABILITY),
-            "worker.capabilities must not override the probed native KVM capability"
+                .any(|label| label == native::CAPABILITY || label == crate::kube::NATIVE_CAPABILITY),
+            "worker.capabilities must not override verified native execution capabilities"
         );
         ensure!(
             !self

@@ -1,6 +1,7 @@
 {{- if .Values.podWorker.enabled -}}
 {{- $ctx := dict "root" . "component" "podWorker" -}}
 {{- $kube := .Values.podWorker.config.kubernetes -}}
+{{- $native := $kube.native -}}
 {{- range $kind := list "job" "pod" "input" "ticket" "access" }}
 {{- $job := eq $kind "job" }}
 {{- $access := eq $kind "access" }}
@@ -120,7 +121,14 @@ spec:
         (!has(variables.pod.resourceClaims) || size(variables.pod.resourceClaims) == 0)
       message: Build Pods may not use host namespaces, a service-account token, or cluster resources.
     - expression: >-
-        {{- if $kube.runtime_class }}
+        {{- if $native }}
+        variables.pod.runtimeClassName == {{ $native.runtime | mustToJson }} &&
+        {{- if eq $native.runtime "obsr-scratch-userns" }}
+        has(variables.pod.hostUsers) && !variables.pod.hostUsers &&
+        {{- else }}
+        (!has(variables.pod.hostUsers) || variables.pod.hostUsers) &&
+        {{- end }}
+        {{- else if $kube.runtime_class }}
         variables.pod.runtimeClassName == {{ $kube.runtime_class | mustToJson }} &&
         (!has(variables.pod.hostUsers) || variables.pod.hostUsers) &&
         {{- else }}
@@ -135,6 +143,52 @@ spec:
         {{- if $job }}
         (!has(variables.pod.nodeName) || variables.pod.nodeName == '') &&
         {{- end }}
+        {{- if $native }}
+        {{- if $job }}
+        (!has(variables.pod.tolerations) || size(variables.pod.tolerations) == 0) &&
+        !has(variables.pod.overhead) &&
+        {{- else }}
+        {{- $pool := ternary "kata-v1" "native-v1" (eq $native.runtime "obsr-scratch-kata") }}
+        size(variables.pod.tolerations) in [1, 2, 3] &&
+        variables.pod.tolerations.filter(t, t.key == 'scratch.obsr.build/pool').size() == 1 &&
+        variables.pod.tolerations.filter(t, t.key == 'node.kubernetes.io/not-ready').size() <= 1 &&
+        variables.pod.tolerations.filter(t, t.key == 'node.kubernetes.io/unreachable').size() <= 1 &&
+        variables.pod.tolerations.all(t,
+          t.key == 'scratch.obsr.build/pool' ?
+            t.operator == 'Equal' && t.value == {{ $pool | mustToJson }} &&
+            t.effect == 'NoSchedule' && !has(t.tolerationSeconds) :
+            t.key in ['node.kubernetes.io/not-ready', 'node.kubernetes.io/unreachable'] &&
+            t.operator == 'Exists' && t.effect == 'NoExecute' && (!has(t.value) || t.value == '') &&
+            has(t.tolerationSeconds) && t.tolerationSeconds >= 0 && t.tolerationSeconds <= 300) &&
+        {{- if eq $native.runtime "obsr-scratch-kata" }}
+        size(variables.pod.overhead) == 2 &&
+        quantity(variables.pod.overhead['cpu']).compareTo(quantity('500m')) == 0 &&
+        quantity(variables.pod.overhead['memory']).compareTo(quantity('512Mi')) == 0 &&
+        {{- else }}
+        !has(variables.pod.overhead) &&
+        {{- end }}
+        (!has(variables.pod.nodeName) || variables.pod.nodeName == '' ||
+          variables.pod.nodeName == {{ $native.node_name | mustToJson }}) &&
+        {{- end }}
+        {{- $selectors := deepCopy $kube.node_selector }}
+        {{- if not $job }}
+        {{- $_ := set $selectors "kubernetes.io/os" "linux" }}
+        {{- $_ := set $selectors "scratch.obsr.build.node-restriction.kubernetes.io/pool" (ternary "kata-v1" "native-v1" (eq $native.runtime "obsr-scratch-kata")) }}
+        {{- if eq $native.runtime "obsr-scratch-kata" }}
+        {{- $_ := set $selectors "kubernetes.io/arch" "amd64" }}
+        {{- end }}
+        {{- end }}
+        size(variables.pod.nodeSelector) == {{ len $selectors }} &&
+        {{- range $key, $value := $selectors }}
+        variables.pod.nodeSelector[{{ $key | mustToJson }}] == {{ $value | mustToJson }} &&
+        {{- end }}
+        !has(variables.pod.affinity.podAffinity) && !has(variables.pod.affinity.podAntiAffinity) &&
+        !has(variables.pod.affinity.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution) &&
+        [variables.pod.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms].all(terms,
+          size(terms) == 1 && !has(terms[0].matchExpressions) && size(terms[0].matchFields) == 1 &&
+          [terms[0].matchFields[0]].all(f, f.key == 'metadata.name' && f.operator == 'In' &&
+            f.values == [{{ $native.node_name | mustToJson }}]))
+        {{- else }}
         {{- if or $job (not $kube.runtime_class) }}
         {{- if $job }}
         (!has(variables.pod.tolerations) || size(variables.pod.tolerations) == 0) &&
@@ -161,6 +215,7 @@ spec:
               size(terms[0].matchFields) in [1, 2] &&
               {{ include "obsr.podWorker.nodeExclusion" 0 | nindent 14 | trim }} &&
               (size(terms[0].matchFields) == 1 || {{ include "obsr.podWorker.nodeExclusion" 1 }}))))
+        {{- end }}
       message: Build Pods must use the configured isolation runtime and dedicated nodes.
     - expression: >-
         variables.pod.dnsPolicy == 'None' &&
@@ -197,17 +252,30 @@ spec:
         {{ include "obsr.podWorker.container" (merge (dict "container" $container "phase" $phase "build" false) $ctx) | nindent 8 | trim }}
       message: The {{ $phase }} phase must use the pinned executable and only the same Job's input and tickets.
     {{- end }}
+    {{- $inputIndex := 1 }}
+    {{- $ticketIndex := 2 }}
+    {{- if $native }}
+    {{- $inputIndex = 3 }}
+    {{- $ticketIndex = 4 }}
+    {{- end }}
     - expression: >-
+        {{- if $native }}
+        size(variables.pod.volumes) == (variables.preflight ? 3 : 5) &&
+        {{ include "obsr.podWorker.scratchVolume" (dict "index" 0 "role" "D" "name" "work") | nindent 8 | trim }} &&
+        {{ include "obsr.podWorker.scratchVolume" (dict "index" 1 "role" "I" "name" "input") | nindent 8 | trim }} &&
+        {{ include "obsr.podWorker.scratchVolume" (dict "index" 2 "role" "A" "name" "output") | nindent 8 | trim }} &&
+        {{- else }}
         size(variables.pod.volumes) == (variables.preflight ? 1 : 3) &&
         variables.pod.volumes[0].name == 'work' && has(variables.pod.volumes[0].emptyDir) &&
         (!has(variables.pod.volumes[0].emptyDir.medium) || variables.pod.volumes[0].emptyDir.medium == '') &&
+        {{- end }}
         (variables.preflight ||
-          ([variables.pod.volumes[1]].all(v,
+          ([variables.pod.volumes[{{ $inputIndex }}]].all(v,
             v.name == 'job' && v.configMap.name == variables.jobName && v.configMap.defaultMode == 292 &&
             (!has(v.configMap.optional) || !v.configMap.optional) && size(v.configMap.items) == 1 &&
             v.configMap.items[0].key == 'input.gz' && v.configMap.items[0].path == 'input.gz' &&
             !has(v.configMap.items[0].mode)) &&
-           [variables.pod.volumes[2]].all(v,
+           [variables.pod.volumes[{{ $ticketIndex }}]].all(v,
             v.name == 'ticket' && v.secret.secretName == variables.jobName && v.secret.defaultMode == 256 &&
             (!has(v.secret.optional) || !v.secret.optional) && size(v.secret.items) == 2 &&
             v.secret.items[0].key == 'token' && v.secret.items[0].path == 'token' && !has(v.secret.items[0].mode) &&

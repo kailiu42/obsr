@@ -1,4 +1,4 @@
-{{- if .Values.podWorker.enabled -}}
+{{- if and .Values.podWorker.enabled (not .Values.podWorker.config.kubernetes.native) -}}
 {{- $kube := .Values.podWorker.config.kubernetes -}}
 apiVersion: v1
 kind: Namespace

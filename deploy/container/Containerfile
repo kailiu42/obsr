@@ -56,6 +56,13 @@ RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/root/.cargo/regis
     cargo build --release --locked -p obsr-worker \
     && install -Dm755 -t /out target/release/obsr-worker
 
+FROM worker-binary AS builder-runner-binary
+ARG TARGETARCH
+RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/root/.cargo/registry,sharing=locked \
+    --mount=type=cache,id=cargo-target-${TARGETARCH},target=/src/target,sharing=locked \
+    cargo build --release --locked -p obsr-builder --bin obsr-builder-runner \
+    && install -Dm755 -t /out target/release/obsr-builder-runner
+
 FROM builder AS service-runner-binary
 ARG TARGETARCH
 COPY --exclude=webui . .
@@ -225,6 +232,7 @@ FROM worker-obs-build AS pod-worker
 RUN mkdir -p /run && touch /run/.containerenv
 COPY --from=licenses /out/ /usr/share/licenses/obsr/
 COPY --from=worker-binary /out/obsr-worker /usr/local/bin/
+COPY --from=builder-runner-binary /out/obsr-builder-runner /usr/local/bin/
 USER 0:0
 ENTRYPOINT ["/usr/local/bin/obsr-worker"]
 

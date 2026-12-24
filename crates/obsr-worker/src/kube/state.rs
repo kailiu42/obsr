@@ -15,6 +15,18 @@ use serde::{Deserialize, Serialize};
 pub(super) const ASSIGNMENT: &str = "assignment.pb";
 const LEASE: &str = "lease";
 const PROGRESS: &str = "progress.json";
+pub(super) const RESULT: &str = "result.pb";
+pub(super) const REJECT: &str = "rejected";
+pub(super) const DISCARD: &str = "discarded";
+
+pub(super) fn terminal(root: &Path) -> Result<bool> {
+    for marker in [RESULT, REJECT, DISCARD] {
+        if root.join(marker).try_exists()? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
 
 #[derive(Default, Deserialize, Serialize)]
 pub(super) struct Progress {

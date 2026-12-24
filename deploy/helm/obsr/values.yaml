@@ -325,6 +325,9 @@ podWorker:
     existingSecret: ""
     certKey: tls.crt
     keyKey: tls.key
+  scratch:
+    # Required only for native; contains ca.crt and identity.pem.
+    existingSecret: ""
   config:
     worker:
       pool: default
@@ -351,6 +354,8 @@ podWorker:
       storage_hostname: ""
       node_selector: {}
       disk_overhead_mib: 4096
+      # Set to a certified native profile (see docs/k3s-pod-worker.md) to opt in.
+      native: null
 serviceRunner:
   enabled: false
   # Digest-pinned obsr-service-runner image; also used for Job transfers.

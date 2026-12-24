@@ -17,12 +17,12 @@ const TOOL_ERROR: i32 = 70;
 const ISOLATION: &str = "OBSR_POD_ISOLATION";
 
 #[derive(Debug, PartialEq, Eq)]
-enum Runtime {
+pub(super) enum Runtime {
     Userns,
     Kata,
 }
 
-fn runtime() -> Result<Runtime> {
+pub(super) fn runtime() -> Result<Runtime> {
     match std::env::var(ISOLATION) {
         Ok(value) if value == "kata" => Ok(Runtime::Kata),
         Err(std::env::VarError::NotPresent) => Ok(Runtime::Userns),
@@ -67,6 +67,12 @@ fn namespace(name: &str) -> Result<u64> {
 pub(super) fn isolated_command() -> Command {
     let mut command = Command::from(command());
     command.kill_on_drop(true);
+    command
+}
+
+pub(super) fn native_command() -> process::Command {
+    let mut command = command();
+    command.args(["--net", "--"]);
     command
 }
 
@@ -133,6 +139,18 @@ pub(super) async fn verify(net: u64, mount: u64, preflight: bool) -> Result<()> 
         no_ipv4_routes(&fs::read_to_string("/proc/net/route")?),
         "the private build network has unexpected routes"
     );
+    no_credentials()?;
+    ensure!(
+        fs::metadata(POD_OBS_BUILD)?.is_file(),
+        "obs-build is not installed"
+    );
+    if preflight {
+        positive_preflight().await?;
+    }
+    Ok(())
+}
+
+pub(super) fn no_credentials() -> Result<()> {
     for path in [
         "/ticket/token",
         "/ticket/upload",
@@ -146,13 +164,6 @@ pub(super) async fn verify(net: u64, mount: u64, preflight: bool) -> Result<()> 
                 return Err(error).with_context(|| format!("checking absent volume {path}"));
             }
         }
-    }
-    ensure!(
-        fs::metadata(POD_OBS_BUILD)?.is_file(),
-        "obs-build is not installed"
-    );
-    if preflight {
-        positive_preflight().await?;
     }
     Ok(())
 }

@@ -37,8 +37,8 @@ use super::{
     Controller, POLL, has_owner, job_name,
     manifest::{self, JobSpec},
     monitor::{self, Outcome},
-    name,
-    state::{self, Progress},
+    name, scratch,
+    state::{self, DISCARD, Progress, REJECT, RESULT},
     uid,
 };
 
@@ -47,8 +47,6 @@ const PULL_SECONDS: u64 = 300;
 const SCHEDULE_SECONDS: u64 = 600;
 const LOG_POLL: Duration = Duration::from_millis(250);
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(15);
-const RESULT: &str = "result.pb";
-const REJECT: &str = "rejected";
 const INPUTS: &str = "inputs.pb";
 
 pub(crate) enum Completion {
@@ -143,9 +141,21 @@ impl Controller {
         let mut cancel = job.cancel.clone();
         let mut progress = match Progress::load(&job.root) {
             Ok(progress) => progress,
-            Err(_) => return Completion::Report(Report::failure(JobOutcome::Badhost)),
+            Err(_) => {
+                if self.scratch.is_some() {
+                    let current = job_name(job.id, job.attempt, 0);
+                    if let Err(error) = self.retire_scratch(&job.root, &current).await {
+                        tracing::warn!(job_id = job.id, %error, "native scratch cleanup requires recovery");
+                        let _ = events.send(Event::Drain);
+                    }
+                }
+                return Completion::Report(Report::failure(JobOutcome::Badhost));
+            }
         };
         let attempt = async {
+            if state::read_optional(&job.root, DISCARD)?.is_some() {
+                return Ok(Completion::Discard);
+            }
             if state::read_optional(&job.root, REJECT)?.is_some() {
                 return Ok(Completion::Unschedulable);
             }
@@ -180,16 +190,26 @@ impl Controller {
         let durable = match &completed {
             Completion::Report(result) => state::atomic(&job.root, RESULT, &result.encode_to_vec()),
             Completion::Unschedulable => state::atomic(&job.root, REJECT, b""),
+            Completion::Discard if self.scratch.is_some() => state::atomic(&job.root, DISCARD, b""),
             Completion::Discard => Ok(()),
         };
+        let current = job_name(job.id, job.attempt, progress.round);
+        let cleanup = if self.scratch.is_some()
+            || scratch::Attempt::load(&job.root).is_ok_and(|attempt| attempt.is_some())
+        {
+            self.retire_scratch(&job.root, &current).await
+        } else if durable.is_ok() {
+            self.delete_job(&current).await
+        } else {
+            Ok(())
+        };
+        if let Err(error) = cleanup {
+            tracing::warn!(job_id = job.id, %error, "Kubernetes execution cleanup incomplete; retaining durable state");
+            let _ = events.send(Event::Drain);
+        }
         if durable.is_err() {
             let _ = events.send(Event::Drain);
             return Completion::Report(Report::failure(JobOutcome::Badhost));
-        }
-        let current = job_name(job.id, job.attempt, progress.round);
-        if let Err(error) = self.delete_job(&current).await {
-            tracing::warn!(job_id = job.id, %error, "Kubernetes job cleanup deferred to TTL or restart");
-            let _ = events.send(Event::Drain);
         }
         completed
     }
@@ -212,6 +232,13 @@ impl Controller {
             .context("missing Kubernetes charged resources")?;
         let config = &job.runtime.config;
         let build = &config.build;
+        if let Some(native) = &self.cfg.native {
+            ensure!(
+                native.accepts(grant)
+                    && crate::executor::native::supports(xml, &config.worker.hostarch),
+                "assignment does not match the native RPM profile"
+            );
+        }
         let meta = match pod::render_meta(xml) {
             Ok(meta) => meta,
             Err(_) => return report_note(job, JobOutcome::Failed, "invalid buildinfo").await,
@@ -237,12 +264,19 @@ impl Controller {
             frame: Vec::new(),
         };
         loop {
+            if self.scratch.is_some() && job.current_lease().is_none() {
+                return Ok(Completion::Discard);
+            }
             let remaining = progress.deadline.saturating_sub(clock());
             if remaining == 0 {
                 return report_note(job, JobOutcome::Failed, "Kubernetes build timed out").await;
             }
             let current = job_name(job.id, job.attempt, progress.round);
             if let Some(replacement) = progress.replacement.take() {
+                ensure!(
+                    self.scratch.is_none(),
+                    "native scratch does not permit a node replacement"
+                );
                 self.delete_job(&current).await?;
                 if replacement.wait_for_ticket {
                     // The Pod may still run on a disconnected node. Stop
@@ -279,12 +313,76 @@ impl Controller {
                 charged_cpu_millis: charged.cpu_millis,
                 cpu_limit_millis: grant.cpu_limit_millis,
                 memory_bytes: charged.memory_bytes,
-                disk_bytes: charged.disk_bytes + self.cfg.disk_overhead_mib * MIB,
+                disk_bytes: self.cfg.disk_overhead_mib * MIB
+                    + if self.scratch.is_some() {
+                        0
+                    } else {
+                        charged.disk_bytes
+                    },
                 deadline_seconds: remaining,
                 excluded_nodes: &progress.excluded,
             };
+            let mut scratch = if let Some(native) = &self.cfg.native {
+                let node = self.native_node(native).await?;
+                native.boot(&node)?;
+                let mut attempt = match scratch::Attempt::load(&job.root)? {
+                    Some(attempt) => {
+                        ensure!(
+                            native.matches(&self.cfg, &attempt, &current)
+                                && attempt.request.d.0 == charged.disk_bytes
+                                && attempt.request.i.0 == native.input_bytes
+                                && attempt.request.a.0 == native.output_bytes
+                                && attempt.request.expiry.0 == progress.deadline,
+                            "durable scratch attempt does not match the assigned grant"
+                        );
+                        attempt
+                    }
+                    None => {
+                        let attempt = native.plan(
+                            &self.cfg,
+                            current.clone(),
+                            Some(charged.disk_bytes),
+                            progress.deadline,
+                        );
+                        attempt.save(&job.root)?;
+                        attempt
+                    }
+                };
+                if attempt.id.is_none() {
+                    let broker = self.native().1;
+                    attempt.id = Some(match broker.reserve(&attempt.request).await {
+                        Ok(id) => id,
+                        Err(error)
+                            if error.downcast_ref::<obsr_scratch::protocol::Error>()
+                                == Some(&obsr_scratch::protocol::Error::Capacity) =>
+                        {
+                            return Ok(Completion::Unschedulable);
+                        }
+                        Err(error) => return Err(error),
+                    });
+                    attempt.save(&job.root)?;
+                }
+                Some(attempt)
+            } else {
+                ensure!(
+                    scratch::Attempt::load(&job.root)?.is_none(),
+                    "durable scratch attempt does not permit legacy execution"
+                );
+                None
+            };
             let object = match self.get("jobs", &current).await? {
                 Some(object) => object,
+                None if scratch
+                    .as_ref()
+                    .is_some_and(|attempt| attempt.job_uid.is_some()) =>
+                {
+                    return report_note(
+                        job,
+                        JobOutcome::Badhost,
+                        "registered native Kubernetes Job disappeared",
+                    )
+                    .await;
+                }
                 None if progress.transfer_started => {
                     return report_note(
                         job,
@@ -295,11 +393,30 @@ impl Controller {
                 }
                 None => {
                     // Pagination/transport errors must never look like a missing Job.
-                    self.create("jobs", &current, &manifest::job(&self.cfg, &spec))
-                        .await?
+                    let manifest = match (&scratch, &self.cfg.native) {
+                        (Some(attempt), Some(native)) => {
+                            if job.current_lease().is_none() {
+                                return Ok(Completion::Discard);
+                            }
+                            manifest::native_job(
+                                &self.cfg,
+                                &spec,
+                                &attempt.id()?.to_string(),
+                                &native.node_name,
+                            )
+                        }
+                        _ => manifest::job(&self.cfg, &spec),
+                    };
+                    self.create("jobs", &current, &manifest).await?
                 }
             };
             let job_uid = uid(&object)?;
+            if let Some(attempt) = &mut scratch {
+                if job.current_lease().is_none() {
+                    return Ok(Completion::Discard);
+                }
+                self.register_scratch(&job.root, attempt, &object).await?;
+            }
             if monitor::deadline_exceeded(&object) {
                 return report_note(job, JobOutcome::Failed, "Kubernetes build timed out").await;
             }
@@ -325,6 +442,17 @@ impl Controller {
                     jobs: grant.jobs,
                     job_id: job.id,
                     worker_id: config.worker.id.clone(),
+                    native: self.cfg.native.as_ref().map(|native| pod::NativeInput {
+                        attempt: job.attempt,
+                        grant: grant.encode_to_vec(),
+                        wall_timeout_ms: u64::try_from(build.timeout.as_millis())
+                            .unwrap_or(u64::MAX)
+                            .min(remaining.saturating_mul(1000))
+                            .max(1),
+                        max_log_bytes: build.logsizelimit,
+                        input_bytes: native.input_bytes,
+                        output_bytes: native.output_bytes,
+                    }),
                 };
                 let encoded = match input.encode() {
                     Ok(encoded) => encoded,
@@ -349,7 +477,12 @@ impl Controller {
             }
             let mut projected = None;
             let mut attempted_final_snapshot = false;
+            let mut consumed = scratch.is_none();
+            let mut next_gate_poll = Instant::now();
             loop {
+                if scratch.is_some() && job.current_lease().is_none() {
+                    return Ok(Completion::Discard);
+                }
                 let now = clock();
                 if now >= progress.deadline {
                     return report_note(job, JobOutcome::Failed, "Kubernetes build timed out")
@@ -390,6 +523,17 @@ impl Controller {
                     }
                 }
                 let Some(pod_object) = self.pod(&current, job_uid).await? else {
+                    if scratch
+                        .as_ref()
+                        .is_some_and(|attempt| attempt.release.is_some())
+                    {
+                        return report_note(
+                            job,
+                            JobOutcome::Badhost,
+                            "native Kubernetes Pod disappeared after scratch evidence was verified",
+                        )
+                        .await;
+                    }
                     let waiting_since = *progress.wait_since.get_or_insert(now);
                     if now.saturating_sub(waiting_since) >= SCHEDULE_SECONDS {
                         return report_note(
@@ -405,7 +549,33 @@ impl Controller {
                 };
                 let pod_name = name(&pod_object)?;
                 let status = monitor::classify(&pod_object);
-                if status.scheduled && !progress.started {
+                if let Some(attempt) = &mut scratch {
+                    if consumed {
+                        ensure!(
+                            attempt
+                                .release
+                                .as_ref()
+                                .is_some_and(
+                                    |release| pod_object["metadata"]["uid"] == release.pod_uid
+                                ),
+                            "native Kubernetes Pod identity changed"
+                        );
+                    } else if status.scheduled
+                        && (status.outcome == Outcome::Succeeded
+                            || (status.outcome == Outcome::Running
+                                && Instant::now() >= next_gate_poll))
+                    {
+                        let gated = self
+                            .scratch_gate(&job.root, attempt, &pod_object, now, Some(job))
+                            .await;
+                        if job.current_lease().is_none() {
+                            return Ok(Completion::Discard);
+                        }
+                        consumed = gated?;
+                        next_gate_poll = Instant::now() + POLL;
+                    }
+                }
+                if status.scheduled && consumed && !progress.started {
                     progress.started = true;
                     progress.last_log = now;
                     progress.save(&job.root)?;
@@ -414,12 +584,12 @@ impl Controller {
                 progress.transfer_started |= status.transfer_started;
                 let decision = decide(status.outcome, progress, now);
                 match decision {
-                    Decision::Wait if status.build_terminated => {
+                    Decision::Wait if consumed && status.build_terminated => {
                         if !std::mem::replace(&mut attempted_final_snapshot, true) {
                             log.finish(self, pod_name, progress, job).await?;
                         }
                     }
-                    Decision::Wait if progress.started && !attempted_final_snapshot => {
+                    Decision::Wait if consumed && progress.started && !attempted_final_snapshot => {
                         log.follow(self, pod_name, progress, job).await?;
                     }
                     Decision::Report(_) | Decision::Manifest | Decision::ReplaceNode => {
@@ -481,6 +651,10 @@ impl Controller {
                         }));
                     }
                     Decision::Manifest => {
+                        ensure!(
+                            consumed,
+                            "native Kubernetes Job finished without a verified release"
+                        );
                         if progress.log_bytes >= build.logsizelimit {
                             return report_note(
                                 job,
@@ -528,6 +702,10 @@ impl Controller {
                         }));
                     }
                     Decision::ReplaceNode => {
+                        if scratch.is_some() {
+                            return report_note(job, JobOutcome::Badhost,
+                                "pinned scratch node failed; a dispatcher retry requires a fresh attempt").await;
+                        }
                         let Some(node) = status.node.filter(|_| {
                             !progress.transfer_started && progress.round < MAX_REBUILDS
                         }) else {

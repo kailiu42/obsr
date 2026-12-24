@@ -87,6 +87,11 @@ spec:
               readOnly: true
             - name: workspace
               mountPath: /var/lib/obsr-worker
+            {{- if $worker.config.kubernetes.native }}
+            - name: scratch-broker
+              mountPath: /etc/obsr/secrets/scratch
+              readOnly: true
+            {{- end }}
             {{- if $worker.gatewayMtls.existingSecret }}
             - name: gateway-mtls
               mountPath: /etc/obsr/secrets/gateway
@@ -128,6 +133,17 @@ spec:
         - name: workspace
           persistentVolumeClaim:
             claimName: {{ $name }}
+        {{- if $worker.config.kubernetes.native }}
+        - name: scratch-broker
+          secret:
+            secretName: {{ $worker.scratch.existingSecret | quote }}
+            defaultMode: 384 # 0600
+            items:
+              - key: ca.crt
+                path: ca.crt
+              - key: identity.pem
+                path: identity.pem
+        {{- end }}
         {{- if $worker.gatewayMtls.existingSecret }}
         - name: gateway-mtls
           secret:

@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use md5::{Digest as _, Md5};
 use obsr_proto::{
     capability::CapabilityToken,
     worker::v1::{
@@ -24,8 +25,8 @@ use tokio::{
 use super::{
     PHASE_BADHOST_EXIT_CODE, PHASE_FAILED_EXIT_CODE, PHASE_FENCED_EXIT_CODE,
     frames::{MAX_FRAME_BYTES, Manifest, validate_names, validate_telemetry},
-    local_arch, parse_buildinfo,
-    payload::{BuildInput, Payload, WORK, bounded},
+    local_arch, native, parse_buildinfo,
+    payload::{BuildInput, INPUT, OUTPUT, Payload, WORK, bounded},
 };
 use crate::{
     executor::{BuildResult, args, results::STAGED_RESULTS, rpmlist},
@@ -92,13 +93,14 @@ fn phase_outcome(outcome: Option<JobOutcome>) -> i32 {
 }
 
 pub(super) async fn fetch() -> Result<(), PhaseError> {
-    let work = Path::new(WORK);
     let Payload {
         buildinfo,
         inputs,
         trusted_origins,
         storage_ca,
         jobs,
+        job_id,
+        native,
         ..
     } = Payload::read().map_err(|_| PhaseError::Infrastructure("reading projected job payload"))?;
     let info =
@@ -110,13 +112,27 @@ pub(super) async fn fetch() -> Result<(), PhaseError> {
     let resolved = ResolveInputsResponse::decode(inputs.as_slice())
         .map_err(|_| PhaseError::InvalidJob("invalid resolved input manifest"))?;
     drop(inputs);
+    let native_stage = if let Some(native) = native {
+        let cap = native::input_budget(&native)
+            .map_err(|_| PhaseError::Infrastructure("checking native RPM input scratch"))?;
+        let stage = tempfile::tempdir_in(INPUT)
+            .map_err(|_| PhaseError::Infrastructure("creating native RPM input staging"))?;
+        Some((native, stage, cap))
+    } else {
+        None
+    };
+    let (work, cap) = native_stage
+        .as_ref()
+        .map_or((Path::new(WORK), None), |(_, stage, cap)| {
+            (stage.path(), Some(*cap))
+        });
     let plane = data_plane(trusted_origins, storage_ca.as_deref())?;
     let mut tickets = Tickets::start(Phase::Fetch)
         .await
         .map_err(|_| PhaseError::Infrastructure("reading projected fetch ticket"))?;
     let prepared = loop {
         let previous = tickets.snapshot.borrow().token.clone();
-        match inputs::stage(&plane, work, &plan, &resolved, &tickets.cap).await {
+        match inputs::stage(&plane, work, &plan, &resolved, &tickets.cap, cap).await {
             Ok(inputs) => break inputs,
             Err(error) if error.unauthorized() => {
                 drop(
@@ -131,6 +147,24 @@ pub(super) async fn fetch() -> Result<(), PhaseError> {
             Err(error) => return Err(PhaseError::Inputs(error)),
         }
     };
+    if let Some((native, stage, cap)) = native_stage {
+        native::pack(stage.path(), &plan, &prepared, native, job_id, jobs, cap).map_err(
+            |error| {
+                if error.is::<std::io::Error>()
+                    || error.is::<rustix::io::Errno>()
+                    || error.is::<tempfile::PersistError>()
+                {
+                    PhaseError::Infrastructure("packing native RPM inputs")
+                } else {
+                    PhaseError::InvalidJob("invalid or unsupported native RPM inputs")
+                }
+            },
+        )?;
+        return stage
+            .close()
+            .map_err(|_| PhaseError::Infrastructure("clearing unpacked native RPM inputs"));
+    }
+    let work = Path::new(WORK);
     let list = rpmlist::render(&info, &prepared.packages)
         .map_err(|_| PhaseError::InvalidJob("invalid build dependency list"))?;
     fs::write(work.join(".build.rpmlist"), list)
@@ -141,16 +175,47 @@ pub(super) async fn fetch() -> Result<(), PhaseError> {
 }
 
 pub(super) async fn transfer() -> Result<(), PhaseError> {
-    let work = Path::new(WORK);
-    let (result, outcome) = Handoff::read(work)
-        .map_err(|_| PhaseError::Infrastructure("reading build result handoff"))?;
-    let files = artifact_paths(work, &result.names)
-        .map_err(|_| PhaseError::Infrastructure("checking staged build artifacts"))?;
     let Payload {
         trusted_origins,
         storage_ca,
+        native,
+        buildinfo,
         ..
     } = Payload::read().map_err(|_| PhaseError::Infrastructure("reading projected job payload"))?;
+    let work = Path::new(if native.is_some() { OUTPUT } else { WORK });
+    let (mut result, mut outcome) = Handoff::read(work)
+        .map_err(|_| PhaseError::Infrastructure("reading build result handoff"))?;
+    let mut files = if let Some(native) = &native {
+        native::scratch(work, true, Some(native.output_bytes))
+            .map_err(|_| PhaseError::Infrastructure("checking native RPM output scratch"))?;
+        let (bytes, count) = native::output_budget(native.output_bytes)
+            .map_err(|_| PhaseError::Infrastructure("checking native RPM output limits"))?;
+        if outcome == JobOutcome::Succeeded
+            && !result.names.iter().all(|name| name.ends_with(".rpm"))
+        {
+            return Err(PhaseError::Infrastructure(
+                "invalid native RPM artifact name",
+            ));
+        }
+        checked_artifacts(work, &result.names, Some((bytes, count)))
+    } else {
+        artifact_paths(work, &result.names)
+    }
+    .map_err(|_| PhaseError::Infrastructure("checking staged build artifacts"))?;
+    if native.is_some() && outcome == JobOutcome::Genbuildreqs {
+        let info = parse_buildinfo(&buildinfo)
+            .map_err(|_| PhaseError::InvalidJob("invalid buildinfo XML"))?;
+        let repeated =
+            repeated_requirements(work, info.genbuildreqs.as_ref().map(|pin| pin.as_str()))
+                .map_err(|_| {
+                    PhaseError::Infrastructure("checking native RPM dynamic requirements")
+                })?;
+        if repeated {
+            files.clear();
+            result.names.clear();
+            outcome = JobOutcome::Failed;
+        }
+    }
     let plane = data_plane(trusted_origins, storage_ca.as_deref())?;
     let mut tickets = Tickets::start(Phase::Transfer)
         .await
@@ -246,16 +311,58 @@ fn open_regular(dir: &OwnedFd, path: impl AsRef<Path>) -> Result<File> {
     Ok(File::open(format!("/proc/self/fd/{}", fd.as_raw_fd()))?)
 }
 
+pub(super) fn open_phase_file(root: &Path, name: impl AsRef<Path>) -> Result<File> {
+    open_regular(&open(root, DIRECTORY, Mode::empty())?, name)
+}
+
+fn repeated_requirements(root: &Path, pin: Option<&str>) -> Result<bool> {
+    let path = Path::new(STAGED_RESULTS).join(native::GENERATED);
+    let bytes = bounded(open_phase_file(root, path)?, native::GENERATED_MAX_BYTES)?;
+    let lines = bytes
+        .strip_suffix(b"\n")
+        .context("missing final newline in native RPM dynamic requirements")?;
+    ensure!(
+        lines.split(|&byte| byte == b'\n').all(|line| {
+            !line.trim_ascii().is_empty() && line.iter().all(|byte| (b' '..=b'~').contains(byte))
+        }),
+        "invalid native RPM dynamic requirements"
+    );
+    Ok(pin.is_some_and(|pin| {
+        let digest: [u8; 16] = Md5::digest(&bytes).into();
+        u128::from_str_radix(pin, 16).ok() == Some(u128::from_be_bytes(digest))
+    }))
+}
+
 fn artifact_paths(root: &Path, names: &[String]) -> Result<Vec<std::path::PathBuf>> {
+    checked_artifacts(root, names, None)
+}
+
+fn checked_artifacts(
+    root: &Path,
+    names: &[String],
+    budget: Option<(u64, u32)>,
+) -> Result<Vec<std::path::PathBuf>> {
     if names.is_empty() {
         return Ok(Vec::new());
     }
+    ensure!(
+        budget.is_none_or(|(_, count)| names.len() <= count as usize),
+        "too many native RPM artifacts"
+    );
     let dir = open(root, DIRECTORY, Mode::empty())?;
+    let mut bytes_left = budget.map(|(bytes, _)| bytes);
     names
         .iter()
         .map(|name| {
             let relative = Path::new(STAGED_RESULTS).join(name);
-            check_regular(&dir, &relative).context("checking staged build artifact")?;
+            let fd = check_regular(&dir, &relative).context("checking staged build artifact")?;
+            if let Some(left) = &mut bytes_left {
+                let size = u64::try_from(fstat(&fd)?.st_size)?;
+                ensure!(size != 0, "empty native RPM artifact");
+                *left = left
+                    .checked_sub(size)
+                    .context("native RPM artifacts exceed their byte limit")?;
+            }
             Ok(root.join(relative))
         })
         .collect()
@@ -279,6 +386,10 @@ impl Handoff {
             telemetry: result.telemetry,
         };
         result.validate()?;
+        ensure!(
+            result.encoded_len() <= MAX_FRAME_BYTES,
+            "oversized build result handoff"
+        );
         File::create_new(root.join(HANDOFF))?.write_all(&result.encode_to_vec())?;
         Ok(())
     }
@@ -536,5 +647,36 @@ mod tests {
         fs::rename(&staged, root.join("other")).unwrap();
         symlink("other", staged).unwrap();
         assert!(artifact_paths(root, &["valid.rpm".into()]).is_err());
+    }
+
+    #[test]
+    fn native_transfer_checks_the_aggregate_size_before_upload() -> Result<()> {
+        let volume = tempfile::tempdir()?;
+        let staged = volume.path().join(STAGED_RESULTS);
+        fs::create_dir(&staged)?;
+        let names = ["main.rpm".into(), "source.src.rpm".into()];
+        fs::write(staged.join(&names[0]), b"main")?;
+        fs::write(staged.join(&names[1]), b"source")?;
+        assert!(checked_artifacts(volume.path(), &names, Some((9, 2))).is_err());
+        assert!(checked_artifacts(volume.path(), &names, Some((10, 1))).is_err());
+        assert_eq!(
+            checked_artifacts(volume.path(), &names, Some((10, 2)))?,
+            [staged.join(&names[0]), staged.join(&names[1])]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn native_transfer_suppresses_only_repeated_dynamic_requirements() -> Result<()> {
+        let volume = tempfile::tempdir()?;
+        let staged = volume.path().join(STAGED_RESULTS);
+        fs::create_dir(&staged)?;
+        let bytes = b"pkgconfig(demo)\n";
+        fs::write(staged.join(native::GENERATED), bytes)?;
+        let pin = hex::encode(Md5::digest(bytes));
+        assert!(repeated_requirements(volume.path(), Some(&pin))?);
+        fs::write(staged.join(native::GENERATED), b"pkgconfig(changed)\n")?;
+        assert!(!repeated_requirements(volume.path(), Some(&pin))?);
+        Ok(())
     }
 }

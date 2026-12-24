@@ -256,6 +256,12 @@ impl From<Failure> for RpcFailure {
 }
 
 impl Job {
+    pub(crate) fn current_lease(&self) -> Option<LeaseConnection> {
+        self.lease.borrow().filter(|lease| {
+            Instant::now() < lease.deadline && *self.cancel.borrow() == CancelMode::Unspecified
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn kube_fixture(
         runtime: Arc<Runtime>,
