@@ -24,7 +24,7 @@ use obsr_db::storage::{
 };
 use obsr_filestore::{StoreError, Volume, VolumeIdentity, VolumeOptions};
 use obsr_proto::capability::CapabilityKeyring;
-use obsr_repostore::{Repostore, VolumeSettings};
+use obsr_repostore::{EvidenceSettings, Repostore, VolumeSettings};
 use obsr_source::placement::PgShardCatalog;
 use obsr_source::srcstore::SrcstoreState;
 use obsr_storage_client::server::auth::CallerAuthenticator;
@@ -63,14 +63,17 @@ struct Config {
 
 enum StorageRole {
     Source(SourceServicePolicy, LayerLimitsConfig, ScmsyncConfig),
-    Repository(SignClient),
+    Repository {
+        signer: SignClient,
+        evidence: Option<EvidenceSettings>,
+    },
 }
 
 impl StorageRole {
     fn kind(&self) -> ShardKind {
         match self {
             Self::Source(..) => ShardKind::Source,
-            Self::Repository(_) => ShardKind::Repository,
+            Self::Repository { .. } => ShardKind::Repository,
         }
     }
 }
@@ -96,13 +99,17 @@ impl Config {
             ShardKind::Repository => {
                 let config = load::<RepostoreConfig>(&options)?;
                 Self {
-                    role: StorageRole::Repository(
-                        SignClient::new(
+                    role: StorageRole::Repository {
+                        signer: SignClient::new(
                             config.signer_endpoint.as_str(),
                             DEFAULT_SIGNER_TOKEN_PATH.into(),
                         )
                         .context("configure signer endpoint")?,
-                    ),
+                        evidence: config.evidence.map(|evidence| EvidenceSettings {
+                            root: evidence.root,
+                            max_bytes: evidence.max_bytes,
+                        }),
+                    },
                     log: config.log,
                     probes: config.probes,
                     database: config.database,
@@ -474,7 +481,7 @@ async fn initialize(
                 Some((state, id)),
             )
         }
-        StorageRole::Repository(signer) => {
+        StorageRole::Repository { signer, evidence } => {
             let peers = StorageClient::new(
                 ShardRouter::new(Arc::new(PgShardCatalog::new(db.clone()))),
                 ServiceToken::default(),
@@ -489,6 +496,7 @@ async fn initialize(
                 VolumeSettings {
                     root: storage.data_dir,
                     max_object_bytes: storage.max_object_bytes.get(),
+                    evidence,
                 },
             )
             .await

@@ -7,6 +7,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::future::{Future, poll_fn};
 use std::io::{Read as _, Write as _};
+use std::num::NonZeroU64;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::PathBuf;
 use std::pin::pin;
@@ -27,6 +28,7 @@ use obsr_db::sign::{
 };
 use obsr_db::testing::expire_sign_task_lease;
 use obsr_db::wakeup::{PgWakeupBus, Subscription as _, Topic, Wakeup, WakeupBus as _};
+use obsr_model::types::ResourceTelemetry;
 use obsr_storage_client::sign::SignClient;
 use obsr_storage_client::sign::proto::SignatureType;
 use obsr_storage_client::sign::testing::{Fault, TestSigner};
@@ -365,10 +367,61 @@ async fn failed_verification_never_publishes_and_verified_outputs_cannot_be_repl
 
 #[tokio::test]
 async fn executor_finishes_and_wakes_import_without_mutating_an_existing_link() -> Result<()> {
-    let fixture = Fixture::start().await?;
+    const SUBMITTED: &[(&str, &[u8])] = &[
+        (RPM_NAME, RPM_1),
+        ("_statistics", b"wallclock=5\n"),
+        ("nested/rpmlint.log", b"lint completed\n"),
+        ("logfile", LOG),
+        ("meta", b"fedcba9876543210fedcba9876543210  pkg\n"),
+        ("_buildenv", b"LC_ALL=C\n"),
+    ];
+
+    let fixture = Fixture::start_with_evidence(NonZeroU64::new(1024 * 1024).unwrap()).await?;
     let signer = TestSigner::new().await?;
     let client = signer.client();
-    let lease = commit(&fixture, &[(RPM_NAME, RPM_1)]).await?;
+    let lease = fixture
+        .schedule_job(
+            &format!("{VERIFY}  {PACKAGE}\n"),
+            true,
+            "<buildinfo><buildtime>1700000011</buildtime></buildinfo>",
+        )
+        .await?;
+    let mut manifest = fixture.stage(lease, SUBMITTED).await;
+    assert_eq!(
+        settlement(
+            fixture
+                .commit_with_resolution(
+                    lease,
+                    BuildOutcome::Succeeded,
+                    manifest.clone(),
+                    Some(ResourceTelemetry {
+                        main_wall_ms: Some(50),
+                        evidence: Some("control-plane observation".into()),
+                        ..ResourceTelemetry::default()
+                    }),
+                    None,
+                )
+                .await,
+        )
+        .await,
+        CommitResponse::Accepted,
+    );
+    assert_eq!(fixture.state(lease).await?, BuildJobState::Signing);
+    fixture.assert_evidence(lease, SUBMITTED)?;
+    manifest.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    let db_manifest: serde_json::Value =
+        sqlx::query_scalar("SELECT manifest FROM build_jobs WHERE id = $1")
+            .bind(lease.job.id.get())
+            .fetch_one(fixture.db().pool())
+            .await?;
+    assert_eq!(db_manifest, serde_json::to_value(&manifest)?);
+    let seal = RepoLayout::job_manifest(lease.job.id, lease.job.attempt)?;
+    let sealed_manifest: serde_json::Value =
+        serde_json::from_slice(&tokio::fs::read(fixture.dir.path().join(seal.as_str())).await?)?;
+    assert_eq!(
+        sealed_manifest,
+        serde_json::json!({"lease_id": lease.lease_id, "outcome": "succeeded", "files": db_manifest}),
+    );
     let path = rpm_path(&fixture, lease)?;
     let pinned = fixture.dir.path().join("pinned.rpm");
     tokio::fs::hard_link(&path, &pinned).await?;
@@ -399,6 +452,27 @@ async fn executor_finishes_and_wakes_import_without_mutating_an_existing_link() 
         .await?;
     assert_eq!(created, prepared.created());
     assert_eq!(tokio::fs::read(pinned).await?, RPM_1);
+    assert_ne!(signed, RPM_1);
+
+    importer::interrupt_import(&fixture.store.state, importer::CrashPoint::PgCommitted).await?;
+    importer::recover(&fixture.store.state).await?;
+    assert_eq!(fixture.state(lease).await?, BuildJobState::Done);
+    let response = fixture
+        .download(&format!("{REPO_URL}/{PACKAGE}/{RPM_NAME}"))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(bytes(response).await.as_ref(), signed.as_slice());
+    let sealed = RepoLayout::job_attempt(lease.job.id, lease.job.attempt)?;
+    assert!(!fixture.dir.path().join(sealed.as_str()).try_exists()?);
+    fixture.assert_evidence(lease, SUBMITTED)?;
+    let archive = fixture.archived_attempt(lease);
+    for (path, expected) in [
+        (archive.join("files"), 6),
+        (archive.join("files/nested"), 1),
+        (archive, 2),
+    ] {
+        assert_eq!(std::fs::read_dir(&path)?.count(), expected, "{path:?}");
+    }
     fixture.close().await;
     Ok(())
 }
