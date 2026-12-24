@@ -41,7 +41,6 @@ x509-parser = { workspace = true, features = ["verify"] }
 base64.workspace = true
 hex.workspace = true
 obsr-db = { workspace = true, features = ["testing"] }
-obsr-signer.workspace = true
 proptest.workspace = true
 proptest-state-machine.workspace = true
 quint-connect.workspace = true

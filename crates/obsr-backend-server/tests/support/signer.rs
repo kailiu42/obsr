@@ -50,9 +50,7 @@ impl SignerFixture {
         kek: [u8; 32],
         listen: SocketAddr,
     ) -> Result<(RunningSigner, SocketAddr)> {
-        let dir = self.root.join(name);
-        fs::create_dir(&dir).await?;
-        let settings = self.settings(&dir, kek, listen).await?;
+        let settings = self.settings(name, kek, listen).await?;
         let signer = Signer::from_settings(self.db.clone(), &settings)?;
         ensure!(signer.is_ready().await, "signer fixture not ready");
         let auth = SignerAuthLayer::from_settings(&settings).await?;
@@ -77,12 +75,14 @@ impl SignerFixture {
         ))
     }
 
-    async fn settings(
+    pub(crate) async fn settings(
         &self,
-        dir: &Path,
+        name: &str,
         kek: [u8; 32],
         listen: SocketAddr,
     ) -> Result<SignerSettings> {
+        let dir = self.root.join(name);
+        fs::create_dir(&dir).await?;
         let kek_file = dir.join("kek");
         let mut key = OpenOptions::new()
             .write(true)
