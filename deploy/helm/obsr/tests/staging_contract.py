@@ -12,6 +12,7 @@ import yaml
 
 NAMESPACE = "obsr-staging"
 RELEASE = "obsr"
+API_SERVICE_ACCOUNT = f"system:serviceaccount:{NAMESPACE}:{RELEASE}-api"
 DOMAIN = "obsr-stag.jcsmt.com"
 STORAGE_CLASS = "longhorn-1r-del"
 COMPONENT = "app.kubernetes.io/component"
@@ -877,6 +878,14 @@ def check_database_connections(chart, postgresql, keycloak):
 
 
 def check_bundle(chart, databases, keycloak, deployer, clean_deployer):
+    for component in ("srcstore", "repostore"):
+        config_map = find_object(chart, "ConfigMap", f"{RELEASE}-{component}-main-config")
+        config = yaml.safe_load(config_map["data"][f"{component}.yaml"])
+        accounts = config.get("storage", {}).get("service_auth", {}).get("allowed_service_accounts")
+        require(isinstance(accounts, list) and API_SERVICE_ACCOUNT in accounts,
+                f"ConfigMap/{name(config_map)}: storage.service_auth.allowed_service_accounts "
+                f"must include {API_SERVICE_ACCOUNT}")
+
     services = {}
     compute = Counter()
     storage = 0
@@ -971,6 +980,18 @@ def expect_rejection(bundle, expected):
 
 def check_negative_cases(chart, databases, keycloak, deployer, clean_deployer):
     bundle = (chart, databases, keycloak, deployer, clean_deployer)
+    for component in ("srcstore", "repostore"):
+        changed = deepcopy(chart)
+        config_map = find_object(changed, "ConfigMap", f"{RELEASE}-{component}-main-config")
+        data = config_map["data"]
+        key = f"{component}.yaml"
+        config = yaml.safe_load(data[key])
+        config["storage"]["service_auth"]["allowed_service_accounts"].remove(API_SERVICE_ACCOUNT)
+        data[key] = yaml.safe_dump(config)
+        expect_rejection((changed, *bundle[1:]),
+                         f"ConfigMap/{name(config_map)}: storage.service_auth.allowed_service_accounts "
+                         f"must include {API_SERVICE_ACCOUNT}")
+
     api = next(doc for doc in chart if doc["kind"] == "Deployment"
                and doc["metadata"]["labels"][COMPONENT] == "api")
     pod = api["spec"]["template"]["spec"]

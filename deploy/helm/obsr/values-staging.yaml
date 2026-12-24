@@ -105,6 +105,8 @@ srcstore:
         limits: {cpu: 500m, memory: 768Mi}
 repostore:
   enabled: true
+  serviceAuth:
+    allowedServiceAccounts: [system:serviceaccount:obsr-staging:obsr-api]
   capabilityKeys:
     - kid: staging-1
       existingSecret: obsr-capability-public
