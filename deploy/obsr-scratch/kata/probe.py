@@ -25,6 +25,7 @@ POOL_TAINT = "scratch.obsr.build/pool"
 ROLES = (("D", "work", "/work"), ("I", "input", "/input"), ("A", "staging", "/output"))
 ROUTE = "/v1/reservations"
 GIB = 1 << 30
+CLEANUP_WINDOW = 120
 
 
 def require(condition, message):
@@ -191,9 +192,12 @@ class Probe:
     def reserve(self, grant, expected):
         nonce = secrets.token_hex(16)
         name = "kata-preflight-" + nonce[:16]
+        wall_now = time.time()
+        monotonic_now = time.monotonic()
+        expiry = int(wall_now) + 150
         request = {"namespace": NS, "owner": self.args.owner, "jobName": name,
                    "attemptNonce": nonce, "nodeUID": self.uid, "runtime": RUNTIME,
-                   "profileDigest": self.digest, "expiry": str(int(time.time()) + 150),
+                   "profileDigest": self.digest, "expiry": str(expiry),
                    "D": str(grant), "I": str(GIB if grant == GIB + 1 else grant),
                    "A": str(GIB if grant == GIB + 1 else grant)}
         self.save(name + "-request.json", request)
@@ -205,7 +209,8 @@ class Probe:
         rid = reply["reservationID"]
         require(matches(r"[0-9a-f]{32}", rid), "invalid reservation ID")
         print(f"{name}: {rid} ({grant} bytes per role)", flush=True)
-        return {"request": request, "name": name, "path": ROUTE + "/" + rid, "id": rid}
+        return {"request": request, "name": name, "path": ROUTE + "/" + rid, "id": rid,
+                "expires_at": monotonic_now + (expiry - wall_now)}
 
     def submit(self, attempt):
         name = attempt["name"]
@@ -361,10 +366,16 @@ class Probe:
         require(observed and len(completed) == len(attempts),
                 "did not observe both Pods allocating on A while both D volumes remained full")
         print("Both probes remained Running after two ENOSPC rounds and then completed", flush=True)
-        deadline = time.monotonic() + 120
+        self.collect_erased(attempts)
+
+    def collect_erased(self, attempts):
+        latest_expiry = max(attempt["expires_at"] for attempt in attempts)
+        deadline = latest_expiry + CLEANUP_WINDOW
         pending = attempts[:]
         while pending and time.monotonic() < deadline:
             for attempt in pending[:]:
+                if time.monotonic() >= deadline:
+                    break
                 status = self.api.call("GET", attempt["path"], 200)
                 if status["status"] == "Erased":
                     require(status["evidence"] == [] and status["evidenceRevision"] is None,
@@ -372,7 +383,9 @@ class Probe:
                     self.save(attempt["name"] + "-erased.json", status)
                     pending.remove(attempt)
             if pending:
-                time.sleep(2)
+                remaining = deadline - time.monotonic()
+                if remaining > 0:
+                    time.sleep(min(2, remaining))
         require(not pending, "node did not report Erased; inspect host cleanup without modifying it")
         print("Both reservations report Erased; compare passive host diagnostics", flush=True)
 
