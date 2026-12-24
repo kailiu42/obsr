@@ -26,10 +26,10 @@ const SIGNATURE_END: &str = "-----END PGP SIGNATURE-----";
 /// # Errors
 ///
 /// Fails if declarations are unsafe, inconsistent, or reference missing or mismatched artifacts,
-/// or if a copied source or detached upstream signature is not declared by a `.dsc`.
+/// or if a linked or deduplicated source or upstream signature is not declared by a `.dsc`.
 pub(super) async fn verify(
     files: &BTreeMap<String, PathBuf>,
-    source_links: &BTreeSet<String>,
+    dsc_sources: &BTreeSet<String>,
 ) -> Result<()> {
     let mut contents = Vec::new();
     let mut remaining = MAX_TOTAL_DECLARATION_BYTES;
@@ -73,7 +73,7 @@ pub(super) async fn verify(
         }
     }
 
-    for name in source_links
+    for name in dsc_sources
         .iter()
         .filter(|name| !name.ends_with(".dsc"))
         .chain(files.keys().filter(|name| name.ends_with(".asc")))
