@@ -2,7 +2,7 @@
   {{- if not (and .Values.dispatcher.enabled .Values.repostore.enabled .Values.signer.enabled) -}}
     {{- fail "pesign.allowedPackages requires dispatcher.enabled, repostore.enabled, and signer.enabled" -}}
   {{- end -}}
-  {{- if not .Values.rbac.create -}}
-    {{- fail "pesign.allowedPackages requires rbac.create for signer and repostore TokenReview authentication" -}}
+  {{- if not (or .Values.rbac.create .Values.pesign.externalTokenReview) -}}
+    {{- fail "pesign.allowedPackages requires rbac.create or pesign.externalTokenReview for signer and repostore TokenReview authentication" -}}
   {{- end -}}
 {{- end -}}

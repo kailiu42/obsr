@@ -29,6 +29,7 @@ obsr-signer.workspace = true
 obsr-source.workspace = true
 obsr-storage-client = { workspace = true, features = ["server", "sign"] }
 obsr-telemetry.workspace = true
+schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true

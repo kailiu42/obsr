@@ -15,6 +15,8 @@ TARGETS = {name: f"sha256:{i:064x}" for i, name in enumerate(
 )}
 MARKER = Path("deploy/staging/deployer-cronjob.yaml")
 SEED = Path("deploy/staging/seed/seed.sh")
+PESIGN_PREFLIGHT = SEED.with_name("pesign-preflight.sh")
+PESIGN_TARGET = {"project": "openSUSE:Leap:16.0", "package": "kernel"}
 SEED_ASSETS = ("base.lock", "sources.lock", "slfo.xml", "backports.xml", "leap.xml",
                "home.xml", "slfo.prjconf", "backports.prjconf", "prjconf")
 LOCK = "obsr-staging-deploy-lock"
@@ -39,7 +41,7 @@ import sys
 kind, args = Path(sys.argv[0]).name, sys.argv[1:]
 scenario = json.loads(os.environ["DEPLOYER_TEST_SCENARIO"])
 event = [kind, *args]
-if kind == "seed" or (kind == "helm" and args[0] == "upgrade"):
+if kind in ("seed", "pesign-preflight") or (kind == "helm" and args[0] == "upgrade"):
     event.append(subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip())
 log_path = Path(os.environ["DEPLOYER_TEST_LOG"])
 with log_path.open("a") as log:
@@ -71,7 +73,30 @@ elif kind == "helm" and args == [
 elif kind == "helm" and args[0] == "upgrade":
     sys.exit(scenario["upgrade_exit"])
 elif kind == "helm" and args[0] == "template":
-    print("selected")
+    values = Path(args[max(i for i, arg in enumerate(args) if arg == "-f") + 1])
+    if values.read_text() != "fixture site values\\n":
+        sys.exit("Staging site values were not carried to the Helm render")
+    assignments = dict(args[i + 1].split("=", 1) for i, arg in enumerate(args) if arg == "--set-string")
+    image = (f"{assignments['global.image.registry']}/{assignments['dispatcher.image.name']}:"
+             f"{assignments['dispatcher.image.tag']}@{assignments['dispatcher.image.digest']}")
+    config = {
+        "kind": "ConfigMap",
+        "metadata": {"name": "obsr-dispatcher-config", "annotations": {}},
+        "data": {"dispatcher.yaml": "candidate configuration"},
+    }
+    if not scenario.get("absent_policy"):
+        config["metadata"]["annotations"]["obsr.io/pesign-allowed-packages"] = json.dumps(
+            scenario.get("pesign_policy", [])
+        )
+    deployment = {
+        "kind": "Deployment",
+        "metadata": {"name": "obsr-dispatcher"},
+        "spec": {"template": {"spec": {"containers": [{
+            "name": "dispatcher", "image": scenario.get("dispatcher_image", image),
+            **scenario.get("dispatcher_container", {}),
+        }]}}},
+    }
+    print(json.dumps([config, deployment, *scenario.get("extra_resources", [])]))
     sys.exit(scenario.get("template_exit", 0))
 elif kind == "helm" and args[:3] == ["get", "manifest", "obsr"]:
     print("installed")
@@ -108,6 +133,9 @@ elif kind == "kubectl" and args[:2] == ["-n", "obsr-staging"]:
         print(json.dumps({"serverVersion": {"gitVersion": "v1.33.0"}}))
     elif args[:2] == ["create", "--dry-run=client"]:
         source = sys.stdin.read().strip() if args[args.index("-f") + 1] == "-" else "staging"
+        candidate = json.loads(source) if source.startswith("[") else []
+        if candidate:
+            source = "selected"
         resource = scenario.get("protected_resources", {}).get(source) or {
             "kind": "Deployment",
             "metadata": {"name": "test-workload", "namespace": "obsr-staging"},
@@ -116,7 +144,7 @@ elif kind == "kubectl" and args[:2] == ["-n", "obsr-staging"]:
                                                 "items": [{"key": "password"}]}},
             ]}}},
         }
-        print(json.dumps(resource))
+        print(json.dumps({"kind": "List", "items": [resource, *candidate]}))
     elif args[:2] == ["get", "secret"]:
         if scenario.get("missing_secret") == args[2]:
             sys.exit(1)
@@ -125,8 +153,10 @@ elif kind == "kubectl" and args[:2] == ["-n", "obsr-staging"]:
         if args[2] == os.environ["DEPLOY_JOB_NAME"]:
             result = {"metadata": {
                 "ownerReferences": [{"kind": "CronJob", "name": "obsr-staging-clean-deploy"}],
-                "annotations": ({"cronjob.kubernetes.io/instantiate": "manual"}
-                                if scenario.get("manual", True) else {}),
+                "annotations": {
+                    **({"cronjob.kubernetes.io/instantiate": "manual"} if scenario.get("manual", True) else {}),
+                    **({"obsr.io/pesign-init": scenario["pesign_init"]} if "pesign_init" in scenario else {}),
+                },
             }}
         else:
             result = scenario.get("hook_jobs", {}).get(args[2])
@@ -144,8 +174,21 @@ elif kind == "kubectl" and args[:2] == ["-n", "obsr-staging"]:
             sys.exit(25)
     else:
         sys.exit(f"unexpected kubectl command: {args}")
-elif kind == "seed" and not args:
+elif kind == "seed" and args in ([], ["--init-pesign", "--exclusive-write-window"]):
+    if args:
+        subprocess.run(["bash", "deploy/staging/seed/pesign-preflight.sh"], check=True)
     sys.exit(scenario["seed_exit"])
+elif kind == "pesign-preflight":
+    if args == ["--check-permissions"]:
+        sys.exit(scenario.get("pesign_permissions_exit", 0))
+    if args:
+        deployment, config = (json.loads(Path(path).read_text()) for path in args)
+        container, = deployment["spec"]["template"]["spec"]["containers"]
+        checkout = event[-1]
+        assert container["image"] == f"ghcr.io/kailiu42/backend:sha-{checkout}@sha256:{2:064x}"
+        assert config["data"]["dispatcher.yaml"] == "candidate configuration"
+    print(json.dumps({"status": scenario.get("pesign_status", "ready")}))
+    sys.exit(scenario.get("pesign_exit", 0))
 else:
     sys.exit(f"unexpected command: {kind} {args}")
 """
@@ -161,7 +204,7 @@ class DeployerContract(unittest.TestCase):
         cls.repo.mkdir()
         cls.bin = cls.root / "bin"
         cls.bin.mkdir()
-        for name in ("helm", "kubectl", "registry", "seed"):
+        for name in ("helm", "kubectl", "registry", "seed", "pesign-preflight"):
             command = cls.bin / name
             command.write_text(STUB, encoding="utf-8")
             command.chmod(0o755)
@@ -214,7 +257,8 @@ class DeployerContract(unittest.TestCase):
         git("checkout", "--quiet", "main")
         seed = cls.repo / SEED
         seed.parent.mkdir()
-        seed.write_text("exec seed\n", encoding="utf-8")
+        seed.write_text('exec seed "$@"\n', encoding="utf-8")
+        (cls.repo / PESIGN_PREFLIGHT).write_text('exec pesign-preflight "$@"\n', encoding="utf-8")
         chart = cls.repo / "deploy/helm/obsr"
         chart.mkdir(parents=True)
         for path in (chart / "Chart.yaml", chart / "values-staging.yaml",
@@ -236,8 +280,17 @@ class DeployerContract(unittest.TestCase):
             secret = scratch_path / "seed-secret"
             if seed_secret:
                 secret.write_text("fixture\n", encoding="utf-8")
+            source_script = self.clean_script if clean else self.script
+            entry = scratch_path / source_script.name
+            entry.write_text(source_script.read_text(encoding="utf-8"), encoding="utf-8")
+            site = scratch_path / "site"
+            site.write_text("fixture site values\n", encoding="utf-8")
+            common = source_script.with_name("common.sh").read_text(encoding="utf-8")
+            (scratch_path / "common.sh").write_text(common.replace(
+                "site_values=/etc/obsr-site/values.yaml", f"site_values={site}",
+            ), encoding="utf-8")
             result = subprocess.run(
-                ["bash", self.clean_script if clean else self.script],
+                ["bash", entry],
                 cwd=scratch,
                 env={
                     **self.env,
@@ -291,7 +344,12 @@ class DeployerContract(unittest.TestCase):
             "--install", "obsr", "deploy/helm/obsr", "--namespace", "obsr-staging",
         ])
         values = [args[i + 1] for i, arg in enumerate(args) if arg == "-f"]
-        self.assertEqual(values, ["deploy/helm/obsr/values-staging.yaml", "/etc/obsr-site/values.yaml"])
+        self.assertEqual(values[0], "deploy/helm/obsr/values-staging.yaml")
+        self.assertEqual(len(values), 2)
+        self.assertEqual(Path(values[1]).name, "site-values.yaml")
+        template, = (call[2:] for call in self.calls if call[:2] == ["helm", "template"])
+        self.assertEqual(template[2:-2], args[3:-4])
+        self.assertIn("--reset-values", args)
         self.assertEqual(args[-3:], ["--wait", "--timeout", "10m"])
         self.assertNotIn("--rollback-on-failure", args)
         pins = [args[i + 1] for i, arg in enumerate(args) if arg == "--set-string"]
@@ -333,6 +391,69 @@ class DeployerContract(unittest.TestCase):
         self.deploy(images={self.head: TARGETS})
         self.assert_deployed(self.head)
         self.assert_checked(self.head)
+        self.assertFalse(any(call[0] == "pesign-preflight" for call in self.calls))
+
+    def test_enabled_nightly_probes_candidate_before_upgrade(self):
+        self.deploy(images={self.head: TARGETS}, current=self.previous, seed_secret=False,
+                    pesign_policy=[PESIGN_TARGET])
+        self.assert_deployed(self.head)
+        probe, = (i for i, call in enumerate(self.calls) if call[0] == "pesign-preflight")
+        upgrade, = (i for i, call in enumerate(self.calls) if call[:2] == ["helm", "upgrade"])
+        self.assertLess(probe, upgrade)
+
+    def test_nightly_rejects_unready_candidate_before_upgrade(self):
+        for overrides, diagnostic in (
+            ({"pesign_status": "missing-own-key"}, "active project-owned key"),
+            ({"pesign_status": "missing-certificate"}, "active project-owned key"),
+            ({"pesign_exit": 1}, "failed the read-only Staging pesign preflight"),
+            ({"dispatcher_image": "wrong:sha"}, "does not match the selected backend digest"),
+        ):
+            with self.subTest(overrides=overrides):
+                self.deploy(images={self.head: TARGETS}, current=self.previous,
+                            pesign_policy=[PESIGN_TARGET], **overrides)
+                self.assert_rejected(diagnostic)
+
+    def test_both_deployers_reject_unsafe_merged_pesign_policy(self):
+        for clean in (False, True):
+            for overrides, diagnostic in (
+                ({"absent_policy": True}, "policy must be exactly"),
+                ({"pesign_policy": [PESIGN_TARGET, PESIGN_TARGET]}, "policy must be exactly"),
+                ({"pesign_policy": [PESIGN_TARGET | {"package": "kernel:other"}]}, "policy must be exactly"),
+                ({"dispatcher_container": {"env": [{"name": "OBSR__Dispatcher__PESIGN"}]}},
+                 "must not be overridden by the environment"),
+                ({"extra_resources": [{"kind": "ClusterRole", "apiVersion": "rbac.authorization.k8s.io/v1"}]},
+                 "externally managed RBAC"),
+            ):
+                with self.subTest(clean=clean, overrides=overrides):
+                    self.deploy(clean=clean, images={self.head: TARGETS}, **overrides)
+                    self.assert_rejected(diagnostic)
+                    self.assert_no_cleanup()
+
+    def test_clean_activation_requires_disabled_site_and_explicit_init_authorization(self):
+        self.deploy(clean=True, images={self.head: TARGETS}, pesign_policy=[PESIGN_TARGET],
+                    pesign_init="exclusive-write-window")
+        self.assert_rejected("Clean deploy requires pesign.allowedPackages: []")
+        self.assert_no_cleanup()
+        self.assert_restored_and_unlocked()
+
+        self.deploy(clean=True, images={self.head: TARGETS}, pesign_init="yes")
+        self.assert_rejected("Invalid obsr.io/pesign-init annotation")
+        self.assert_no_cleanup()
+
+        self.deploy(clean=True, images={self.head: TARGETS}, pesign_init="exclusive-write-window",
+                    pesign_permissions_exit=9)
+        self.assert_rejected("preflight permissions are unavailable")
+        self.assert_no_cleanup()
+        self.assert_restored_and_unlocked()
+
+        self.deploy(clean=True, images={self.head: TARGETS}, pesign_init="exclusive-write-window")
+        self.assert_deployed(self.head, clean=True)
+        relevant = [call for call in self.calls if call[0] in ("seed", "pesign-preflight")
+                    or call[:2] == ["helm", "upgrade"]]
+        self.assertEqual([call[0] for call in relevant], ["pesign-preflight", "helm", "seed", "pesign-preflight"])
+        self.assertEqual(relevant[0][1:-1], ["--check-permissions"])
+        self.assertEqual(relevant[2][1:-1], ["--init-pesign", "--exclusive-write-window"])
+        self.assertEqual(relevant[3][1:-1], [])
 
     def test_both_jobs_pass_optional_proxy_settings_to_their_clients(self):
         upper = {"HTTP_PROXY": "http://proxy.example.test:3128",

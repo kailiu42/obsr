@@ -1,5 +1,6 @@
 {{- if .Values.dispatcher.enabled -}}
 {{- $context := dict "root" . "component" "dispatcher" "dependencies" (list "database" "redis") -}}
 {{- $_ := set $context "configData" (include "obsr.dispatcher.configData" $context) -}}
+{{- $_ := set $context "annotations" (dict "obsr.io/pesign-allowed-packages" (mustToJson .Values.pesign.allowedPackages)) -}}
 {{- include "obsr.configMap" $context -}}
 {{- end -}}

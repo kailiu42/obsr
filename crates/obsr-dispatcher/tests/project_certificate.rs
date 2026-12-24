@@ -10,8 +10,8 @@ use obsr_db::build::resolve_target;
 use obsr_db::sign::{NewSigningKey, PgSigningKeys, SigningKeyRepository, WrappedSecret};
 use obsr_db::source::meta::{ProjectMetaChildren, RepositorySpec};
 use obsr_db::source::projects::{PgProjects, ProjectMetaSpec, ProjectRepository};
-use obsr_dispatcher::Clock;
 use obsr_dispatcher::testing::{OTHER_WORKER_BEARER, WORKER_BEARER, rpc_request, settings};
+use obsr_dispatcher::{Clock, pesign_preflight};
 use obsr_model::types::Prpa;
 use obsr_proto::MAX_PROJECT_CERTIFICATE_PEM_BYTES;
 use obsr_proto::worker::v1::{AssignJob, ProjectCertificateGetRequest};
@@ -22,6 +22,8 @@ use pgp::types::{KeyDetails, KeyVersion, PublicParams, RsaPublicParams, Timestam
 use rcgen::{BasicConstraints, Certificate, CertificateParams, CustomExtension, DnType, IsCa};
 use rcgen::{KeyPair, KeyUsagePurpose, PKCS_RSA_SHA256};
 use rsa::BoxedUint;
+use serde_json::{json, to_value};
+use sha2::{Digest as _, Sha256};
 use time::{Duration, OffsetDateTime};
 use tonic::{Code, Status};
 use x509_parser::{prelude::FromDer, public_key::RSAPublicKey};
@@ -101,6 +103,90 @@ fn certificate_params(name: &str, now: OffsetDateTime) -> CertificateParams {
     params.key_usages.push(KeyUsagePurpose::DigitalSignature);
     params.distinguished_name.push(DnType::CommonName, name);
     params
+}
+
+#[tokio::test]
+async fn pesign_preflight_reports_only_valid_active_own_material() -> anyhow::Result<()> {
+    let fixture = Fixture::start().await;
+    let db = fixture.db();
+    let ancestor = "Test".parse()?;
+    let child = "Test:Preflight".parse()?;
+    let mut tx = db.pool().begin().await?;
+    let parent = PgProjects
+        .get_by_name(&mut tx, &ancestor)
+        .await?
+        .context("fixture ancestor not found")?;
+    let project = PgProjects.create(&mut tx, &child).await?;
+    tx.commit().await?;
+
+    let preflight = || pesign_preflight(db, &child);
+    let missing = json!({"status": "missing-own-key"});
+    assert_eq!(to_value(preflight().await?)?, missing);
+
+    let now = fixture.clock.now();
+    let mut key = SigningKey::new(now)?;
+    let cert = key.certificate(&certificate_params("preflight", now))?;
+    let pem = cert.pem();
+    key.install(&fixture, None, Some(&pem), None).await?;
+    assert_eq!(to_value(preflight().await?)?, missing, "global key");
+    assert_eq!(
+        pesign_preflight(db, &"Test:Missing".parse()?)
+            .await
+            .unwrap_err()
+            .code(),
+        Code::NotFound
+    );
+    key.install(&fixture, Some(parent.id), Some(&pem), None)
+        .await?;
+    assert_eq!(to_value(preflight().await?)?, missing, "inherited key");
+
+    let own = Some(project.id);
+    key.install(&fixture, own, None, Some(now)).await?;
+    assert_eq!(
+        preflight().await.unwrap_err().code(),
+        Code::FailedPrecondition
+    );
+    let fingerprint = std::mem::replace(&mut key.fingerprint, "00".repeat(20));
+    key.install(&fixture, own, None, None).await?;
+    assert_eq!(
+        preflight().await.unwrap_err().code(),
+        Code::FailedPrecondition
+    );
+    key.fingerprint = fingerprint;
+    key.install(&fixture, own, None, None).await?;
+    assert_eq!(
+        to_value(preflight().await?)?,
+        json!({"status": "missing-certificate", "fingerprint": key.fingerprint})
+    );
+
+    let mismatched = SigningKey::new(now)?
+        .certificate(&certificate_params("different key", now))?
+        .pem();
+    key.install(&fixture, own, Some(&mismatched), None).await?;
+    assert_eq!(
+        preflight().await.unwrap_err().message(),
+        "effective project signing certificate does not match the signing key"
+    );
+    key.install(&fixture, own, Some(&pem), None).await?;
+    assert_eq!(
+        to_value(preflight().await?)?,
+        json!({
+            "status": "ready",
+            "fingerprint": key.fingerprint,
+            "certificate_sha256": hex::encode(Sha256::digest(cert.der())),
+        })
+    );
+
+    let mut tx = db.pool().begin().await?;
+    PgSigningKeys
+        .retire_project_key(&mut tx, project.id)
+        .await?
+        .context("retire the project's key")?;
+    tx.commit().await?;
+    assert_eq!(to_value(preflight().await?)?, missing, "retired own key");
+
+    fixture.close().await;
+    Ok(())
 }
 
 async fn request(

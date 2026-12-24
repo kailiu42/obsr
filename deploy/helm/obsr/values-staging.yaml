@@ -5,6 +5,11 @@ global:
 
 rbac:
   create: false
+pesign:
+  externalTokenReview: true
+  allowedPackages:
+    - project: 'openSUSE:Leap:16.0'
+      package: kernel
 networkPolicy:
   enabled: false
 componentStatus:

@@ -178,8 +178,17 @@ expect_pesign_render_error() {
     exit 1
   fi
 }
-expect_pesign_render_error 'pesign.allowedPackages requires dispatcher.enabled' --set dispatcher.enabled=false
-expect_pesign_render_error 'pesign.allowedPackages requires rbac.create' --set rbac.create=false
+external_pesign_values=(--set rbac.create=false --set pesign.externalTokenReview=true)
+expect_pesign_render_error 'pesign.allowedPackages requires rbac.create or pesign.externalTokenReview' \
+  --set rbac.create=false
+expect_pesign_render_error 'pesign.allowedPackages requires dispatcher.enabled' \
+  "${external_pesign_values[@]}" --set dispatcher.enabled=false
+expect_pesign_render_error 'pesign.allowedPackages requires dispatcher.enabled' \
+  "${external_pesign_values[@]}" --set signer.enabled=false \
+  --set-string repostore.config.signer_endpoint=https://signer.example.test/
+expect_pesign_render_error 'pesign requires the repostore ServiceAccount' \
+  "${external_pesign_values[@]}" --set repostore.enabled=false \
+  --set-json 'signer.serviceAuth.allowedServiceAccounts=["system:serviceaccount:build:legacy-client"]'
 service_runner_values=("${storage_values[@]}" --values "$fixtures/service-runner-values.yaml")
 layer_sync_values=("${service_runner_values[@]}" --set serviceRunner.layerSync.enabled=true \
   --set serviceRunner.proxy.enabled=true --set networkPolicy.egress.enabled=true \
@@ -394,6 +403,13 @@ validate_config() {
     --no-env --skip-secret-files
 }
 
+validate_staging_pesign_configs() {
+  local rendered=$1
+  validate_config "$rendered" dispatcher obsr-dispatcher-config
+  validate_config "$rendered" repostore obsr-repostore-main-config
+  validate_config "$rendered" signer obsr-signer-config
+}
+
 staging_values=(--values "$chart_dir/values-staging.yaml")
 staging_dir="$chart_dir/../../staging"
 nightly_manifest="$staging_dir/deployer-cronjob.yaml"
@@ -436,6 +452,13 @@ for version in 1.33.0 1.34.0 1.37.0; do
   python3 "$chart_dir/tests/staging_contract.py" "${staging_checks[@]}" "$staging_render" "${staging_manifests[@]}"
 
   if [[ "$version" == 1.33.0 ]]; then
+    staging_disabled="$tmp_dir/staging-pesign-disabled.yaml"
+    "$helm" template obsr "$chart_dir" --namespace obsr-staging --kube-version "$version" \
+      "${staging_values[@]}" --set-json 'pesign.allowedPackages=[]' > "$staging_disabled"
+    python3 "$chart_dir/tests/staging_contract.py" --pesign-disabled "$staging_disabled" "${staging_manifests[@]}"
+    if [[ -n ${OBSR_ADMIN_BIN:-} ]]; then
+      validate_staging_pesign_configs "$staging_disabled"
+    fi
     deploy_script="$tmp_dir/deploy.sh"
     common_script="$tmp_dir/common.sh"
     clean_script="$tmp_dir/clean-deploy.sh"
@@ -450,12 +473,10 @@ for version in 1.33.0 1.34.0 1.37.0; do
   if [[ -n ${OBSR_ADMIN_BIN:-} ]]; then
     validate_config "$staging_render" admin obsr-migrate-config
     validate_config "$staging_render" api obsr-api-config
-    validate_config "$staging_render" dispatcher obsr-dispatcher-config
+    validate_staging_pesign_configs "$staging_render"
     validate_config "$staging_render" srcstore obsr-srcstore-main-config
-    validate_config "$staging_render" repostore obsr-repostore-main-config
     validate_config "$staging_render" publisher obsr-publisher-main-config
     validate_config "$staging_render" scheduler obsr-scheduler-aarch64-config
-    validate_config "$staging_render" signer obsr-signer-config
   fi
 done
 
