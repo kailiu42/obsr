@@ -5,13 +5,14 @@ mod install;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
+    os::unix::fs::DirBuilderExt as _,
     path::Path,
     process::Command,
 };
 
 use anyhow::{Context as _, Result, bail, ensure};
 use obsr_proto::builder::v1::{self, FileRole, Outcome, Phase};
-use rustix::fs::{Mode, OFlags, open, openat};
+use rustix::fs::{Gid, Mode, OFlags, Uid, chown, open, openat};
 
 use super::{BUILD_GID, BUILD_UID, Context};
 use crate::core::{debian as declarations, debian_arch};
@@ -26,10 +27,18 @@ pub(super) const WORK_TREE: &str = "tree";
 const SOURCES: &str = "/obsr-build/SOURCES";
 const DECLARED: &str = "/obsr-build/debian-input";
 const OUTPUT: &str = "/obsr-build/DEBS";
+const HOME: &str = "/obsr-build/home";
 
 pub(super) fn build(context: &mut Context<'_>) -> Result<()> {
     context.prepare_identity()?;
     context.phase(Phase::Build)?;
+    let home = context.root.join(HOME.trim_start_matches('/'));
+    fs::DirBuilder::new().mode(0o700).create(&home)?;
+    chown(
+        &home,
+        Some(Uid::from_raw(BUILD_UID)),
+        Some(Gid::from_raw(BUILD_GID)),
+    )?;
     let recipe = context.spec.recipe();
     let sources = context.root.join(SOURCES.trim_start_matches('/'));
     let dir = open(
@@ -140,7 +149,7 @@ fn as_build_user(root: &Path, cwd: &str, tool: &str) -> Command {
             cwd,
             tool,
         ])
-        .env("HOME", OUTPUT);
+        .env("HOME", HOME);
     command
 }
 

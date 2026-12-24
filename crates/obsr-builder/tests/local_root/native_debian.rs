@@ -17,7 +17,10 @@ use super::{
 };
 use anyhow::{Context as _, Result, bail, ensure};
 use sha2::{Digest as _, Sha256};
-use std::{env, fs, path::Path};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+};
 use tempfile::tempdir;
 
 const DSC: &str = "patch_2.7.6-7.dsc";
@@ -122,9 +125,16 @@ fn inputs(fixture: &Path) -> Result<PublicInputs> {
     })
 }
 
-#[test]
-#[ignore = "requires a capped rootless Podman filesystem and pinned Debian patch inputs"]
-fn builds_patch_twice_on_fresh_merged_usr_roots() -> Result<()> {
+struct TestSetup {
+    fixture: PathBuf,
+    mounts: PathBuf,
+    budget: LocalBudget,
+    profile: LocalProfile,
+    staging: tempfile::TempDir,
+    harness: Harness<'static>,
+}
+
+fn setup() -> Result<TestSetup> {
     let fixture = required_path("OBSR_DEBIAN_PATCH_FIXTURE")?;
     let mounts = required_path("OBSR_LOCAL_PODMAN_ROOTS")?;
     let cap = rustix::fs::statvfs(&mounts)?;
@@ -138,7 +148,6 @@ fn builds_patch_twice_on_fresh_merged_usr_roots() -> Result<()> {
         ..budget(false)
     };
     let image = env::var("OBSR_DEBIAN_TOOL_IMAGE")?;
-    let install_image = env::var("OBSR_DEBIAN_INSTALL_IMAGE")?;
     let profile = LocalProfile::container(
         "bookworm-local-root-fixture".into(),
         "bookworm-dpkg".into(),
@@ -149,10 +158,32 @@ fn builds_patch_twice_on_fresh_merged_usr_roots() -> Result<()> {
     let staging = tempdir()?;
     let runner_path = staging.path().join("runner");
     fs::copy(env!("CARGO_BIN_EXE_obsr-builder-runner"), &runner_path)?;
-    let mut harness = Harness::Oci(Podman {
+    let harness = Harness::Oci(Podman {
         runner: runner_path,
         image,
     });
+    Ok(TestSetup {
+        fixture,
+        mounts,
+        budget,
+        profile,
+        staging,
+        harness,
+    })
+}
+
+#[test]
+#[ignore = "requires a capped rootless Podman filesystem and pinned Debian patch inputs"]
+fn builds_patch_twice_on_fresh_merged_usr_roots() -> Result<()> {
+    let TestSetup {
+        fixture,
+        mounts,
+        budget,
+        profile,
+        staging,
+        mut harness,
+    } = setup()?;
+    let install_image = env::var("OBSR_DEBIAN_INSTALL_IMAGE")?;
     let run = LocalRun::new(inputs(&fixture)?, profile.clone(), budget)?;
     for _ in 0..2 {
         let baseline = OciRoot::new(&mounts)?;
@@ -308,5 +339,135 @@ exit $?
         "expected maintainer script failure, got {error:#}:\n{}",
         log_tail(&log)
     );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a capped rootless Podman filesystem and pinned Debian build dependencies"]
+fn collects_debian_artifacts_after_recipe_writes_home_cache() -> Result<()> {
+    let TestSetup {
+        fixture,
+        mounts,
+        budget,
+        profile,
+        staging,
+        mut harness,
+    } = setup()?;
+    const PACKAGE: &str = "obsr-home-cache";
+    const RECIPE: &str = "obsr-home-cache_1.dsc";
+    const TARBALL: &str = "obsr-home-cache_1.tar.gz";
+    let archive_path = staging.path().join(TARBALL);
+    let mut archive = tar::Builder::new(flate2::write::GzEncoder::new(
+        File::create(&archive_path)?,
+        flate2::Compression::fast(),
+    ));
+    for (name, contents, mode) in [
+        ("source/format", "3.0 (native)\n", 0o644),
+        (
+            "control",
+            "Source: obsr-home-cache\nMaintainer: OBSR <obsr@example.invalid>\nBuild-Depends: debhelper-compat (= 13)\n\nPackage: obsr-home-cache\nArchitecture: all\nDescription: build home regression fixture\n",
+            0o644,
+        ),
+        (
+            "changelog",
+            "obsr-home-cache (1) unstable; urgency=medium\n\n  * Exercise the build home.\n\n -- OBSR <obsr@example.invalid>  Thu, 24 Dec 2026 00:00:00 +0000\n",
+            0o644,
+        ),
+        (
+            "rules",
+            "#!/usr/bin/make -f\n%:\n\tdh $@\noverride_dh_auto_build:\n\tmkdir -p \"$$HOME/.cache\"\n\tprintf 'cache survived\\n' > \"$$HOME/.cache/proof\"\n",
+            0o755,
+        ),
+    ] {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(contents.len() as u64);
+        header.set_mode(mode);
+        archive.append_data(
+            &mut header,
+            format!("{PACKAGE}-1/debian/{name}"),
+            contents.as_bytes(),
+        )?;
+    }
+    archive.into_inner()?.finish()?;
+    let bytes = fs::read(&archive_path)?;
+    let sha = hex::encode(Sha256::digest(&bytes));
+    let md5 = hex::encode(md5::Md5::digest(&bytes));
+    let size = bytes.len() as u64;
+    let recipe = format!(
+        "Format: 3.0 (native)\nSource: {PACKAGE}\nBinary: {PACKAGE}\nArchitecture: all\nVersion: 1\nMaintainer: OBSR <obsr@example.invalid>\nChecksums-Sha256:\n {sha} {size} {TARBALL}\nFiles:\n {md5} {size} {TARBALL}\n"
+    );
+    let recipe_path = staging.path().join(RECIPE);
+    fs::write(&recipe_path, &recipe)?;
+    let mut input = inputs(&fixture)?;
+    input.package = PACKAGE.into();
+    input.recipe = RECIPE.into();
+    input.sources = vec![
+        Source {
+            name: RECIPE.into(),
+            md5: None,
+            object: object(
+                &recipe_path,
+                recipe.len() as u64,
+                &hex::encode(Sha256::digest(recipe)),
+            )?,
+        },
+        Source {
+            name: TARBALL.into(),
+            md5: None,
+            object: object(&archive_path, size, &sha)?,
+        },
+    ];
+    let run = LocalRun::new(input, profile, budget)?;
+    let baseline = OciRoot::new(&mounts)?;
+    let working = OciRoot::new(&mounts)?;
+    let mut log = Vec::new();
+    let mut capture = |event: LocalEvent<'_>| {
+        if let LocalEvent::Log(bytes) = event {
+            log.extend_from_slice(bytes);
+        }
+    };
+    let identity = run
+        .install(
+            FreshRoot::directory(baseline.0.path()),
+            Session {
+                backend: harness.backend(),
+                cancellation: &LocalCancellation::default(),
+                events: &mut capture,
+                staging: staging.path(),
+            },
+        )?
+        .identity();
+    checked(
+        podman_unshare()
+            .args(["cp", "-a", "--reflink=auto", "--"])
+            .arg(baseline.0.path().join("."))
+            .arg(working.0.path()),
+    )?;
+    let result = run
+        .build(
+            WorkRoot::directory(working.0.path(), identity),
+            Session {
+                backend: harness.backend(),
+                cancellation: &LocalCancellation::default(),
+                events: &mut capture,
+                staging: staging.path(),
+            },
+        )
+        .with_context(|| {
+            format!(
+                "collect and verify Debian build with HOME cache:\n{}",
+                log_tail(&log)
+            )
+        })?;
+    assert!(result.path().join("obsr-home-cache_1_all.deb").is_file());
+    let cache = podman_unshare()
+        .arg("cat")
+        .arg(working.0.path().join("obsr-build/home/.cache/proof"))
+        .output()?;
+    assert!(
+        cache.status.success(),
+        "recipe did not leave its cache in the isolated HOME"
+    );
+    assert_eq!(cache.stdout, b"cache survived\n");
     Ok(())
 }

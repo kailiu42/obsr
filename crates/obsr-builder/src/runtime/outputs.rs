@@ -289,3 +289,22 @@ fn regular_file(directory: &impl AsFd, name: &str) -> Result<File> {
     );
     Ok(file)
 }
+
+#[cfg(test)]
+#[test]
+fn debian_output_rejects_a_directory_other_than_the_work_tree() -> Result<()> {
+    let output = tempfile::tempdir()?;
+    std::fs::create_dir(output.path().join(debian::WORK_TREE))?;
+    std::fs::create_dir(output.path().join(".cache"))?;
+    let directory = open(output.path(), dir_flags(), Mode::empty())?;
+    let error = scan(
+        &directory,
+        Layout::Debian,
+        &mut 10,
+        &mut 4096,
+        &mut BTreeMap::new(),
+    )
+    .expect_err("an unexpected subdirectory is not an artifact");
+    assert_eq!(error.to_string(), "non-regular output entry");
+    Ok(())
+}
