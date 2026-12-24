@@ -457,6 +457,10 @@ For each committed attempt, prepare the v1 input snapshot, `provenance.json`,
 matching `observation.json`. Preserve raw monotonic phase readings,
 cgroup peak memory, root disk, staging and host usage, and actual jobs.
 Do not estimate these from XML, substitute limits, or fill gaps with zeros.
+Measure the attempt's apparent staging bytes while the sealed results
+still exist in repostore, before import cleanup. The confirmed sum of file
+sizes is a lower bound, not a measurement; `worker-export` rejects lower
+readings. Recollect the attempt if the sampler misses the sealed files.
 
 Set `PGSERVICE` to a read-only database connection for the disposable
 instance and `OBSR_QA_BINARY` to the built `obsr-compat-qa`. Use the
