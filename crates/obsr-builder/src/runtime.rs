@@ -54,7 +54,7 @@ mod pty;
 mod rpm;
 
 pub use guest::run_guest;
-pub use pod::{PodRuntime, run_pod, run_pod_preflight};
+pub use pod::{POD_PREFLIGHT_EXIT_CODE, PodPreflightError, PodRuntime, run_pod, run_pod_preflight};
 pub(crate) use rpm::read_boot_rpm;
 pub use rpm::verify_rpm_artifacts;
 

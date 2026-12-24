@@ -303,7 +303,7 @@ impl Resources {
     pub(crate) fn advertised(&self, remaining: ResourceVector) -> ResourceVector {
         // Wire quantities are the largest grant we can still accept, excluding
         // the overhead that would be added when accepting that next grant.
-        let mut worst = self
+        let worst = self
             .native
             .as_ref()
             .map_or(self.overhead, |native| ResourceVector {
@@ -311,10 +311,11 @@ impl Resources {
                 memory_bytes: native.memory_overhead.max(self.overhead.memory_bytes),
                 ..self.overhead
             });
+        let mut available = subtract(remaining, worst);
         if let Some(native) = &self.native_pod {
-            worst.disk_bytes += native.disk_overhead(None);
+            available.disk_bytes = native.advertised_disk(available.disk_bytes);
         }
-        subtract(remaining, worst)
+        available
     }
 
     pub(crate) fn metrics(&self, available: ResourceVector) {
@@ -339,10 +340,7 @@ impl Resources {
         self.overhead.cpu_millis = overhead.cpu_millis;
         self.overhead.memory_bytes = overhead.memory_bytes;
         ensure!(
-            fits(self.overhead, self.capacity)
-                && self.native_pod.as_ref().is_none_or(|native| {
-                    self.overhead.disk_bytes + native.disk_overhead(None) < self.capacity.disk_bytes
-                }),
+            fits(self.overhead, self.capacity),
             "Kubernetes overhead exceeds worker capacity"
         );
         Ok(())
@@ -584,6 +582,75 @@ mod tests {
             resources.charge(&grant, Execution::Legacy),
             Err(RejectReason::ExceedsCapacity)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn native_pod_advertises_only_certified_workspace_that_fits_physical_budget() -> Result<()> {
+        let native_pod = serde_json::from_value(serde_json::json!({
+            "runtime": "obsr-scratch-userns",
+            "profile_digest": format!("sha256:{}", "a".repeat(64)),
+            "node_name": "scratch",
+            "node_uid": "20bd5c94-d2ae-47ea-a29e-484dbc03dc26",
+            "broker_url": "https://10.10.0.2:9443",
+            "ca": "/ca.pem",
+            "identity": "/identity.pem",
+            "cpu_request_millis": 1000,
+            "cpu_limit_millis": 2000,
+            "memory_bytes": 2 * MIB,
+            "input_bytes": 4 * MIB,
+            "output_bytes": 8 * MIB,
+            "preflight_bytes": 4 * MIB,
+            "geometry": {
+                ((4 * MIB).to_string()): {
+                    "length": 5 * MIB, "free_blocks": 1000, "inodes": 256, "journal_blocks": 128
+                },
+                ((8 * MIB).to_string()): {
+                    "length": 20 * MIB, "free_blocks": 2000, "inodes": 256, "journal_blocks": 128
+                }
+            }
+        }))?;
+        let capacity = vector(3000, 6 * MIB, 77 * MIB - 1);
+        let mut resources = Resources {
+            vm: VmType::Kube,
+            overhead: vector(0, 0, MIB),
+            native_pod: Some(native_pod),
+            ..Resources::fixture(capacity, capacity)
+        };
+        let runtime_overhead = vector(250, MIB, 0);
+        // I, A and E cost 5 + 20 + 1 MiB before accounting for either D.
+        for (disk_budget, advertised_disk) in [
+            (31 * MIB - 1, 0),
+            (31 * MIB, 4 * MIB),
+            (46 * MIB - 1, 4 * MIB),
+            (46 * MIB, 8 * MIB),
+        ] {
+            resources.capacity.disk_bytes = disk_budget;
+            resources.include_runtime_overhead(runtime_overhead)?;
+            assert_eq!(
+                resources.advertised(resources.remaining([])),
+                vector(2750, 5 * MIB, advertised_disk),
+                "disk budget {disk_budget}"
+            );
+        }
+
+        resources.capacity = capacity;
+        for (workspace, physical_disk, next_workspace) in
+            [(4 * MIB, 31 * MIB, 4 * MIB), (8 * MIB, 46 * MIB, 0)]
+        {
+            let grant = ResourceGrant {
+                charged: Some(vector(1000, 2 * MIB, workspace)),
+                jobs: 1,
+                cpu_limit_millis: 2000,
+            };
+            let charge = resources.charge(&grant, Execution::Legacy).unwrap();
+            assert_eq!(charge, vector(1250, 3 * MIB, physical_disk));
+            assert_eq!(
+                resources.advertised(resources.remaining([charge])),
+                vector(1500, 2 * MIB, next_workspace),
+                "after admitting workspace {workspace}"
+            );
+        }
         Ok(())
     }
 

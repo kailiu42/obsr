@@ -16,11 +16,12 @@ pub(super) const ASSIGNMENT: &str = "assignment.pb";
 const LEASE: &str = "lease";
 const PROGRESS: &str = "progress.json";
 pub(super) const RESULT: &str = "result.pb";
+pub(super) const NATIVE_RESULT: &str = "retired-native-result.pb";
 pub(super) const REJECT: &str = "rejected";
 pub(super) const DISCARD: &str = "discarded";
 
 pub(super) fn terminal(root: &Path) -> Result<bool> {
-    for marker in [RESULT, REJECT, DISCARD] {
+    for marker in [RESULT, NATIVE_RESULT, REJECT, DISCARD] {
         if root.join(marker).try_exists()? {
             return Ok(true);
         }

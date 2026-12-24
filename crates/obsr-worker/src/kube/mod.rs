@@ -13,6 +13,7 @@ use std::{
     fs, io,
     net::IpAddr,
     path::PathBuf,
+    sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
 
@@ -156,6 +157,7 @@ pub(crate) struct Controller {
     root: PathBuf,
     scratch: Option<scratch::Scratch>,
     _scratch_writer: Option<fs::File>,
+    native_quarantined: AtomicBool,
 }
 
 impl Controller {
@@ -214,7 +216,18 @@ impl Controller {
             root,
             scratch: cfg.native.as_ref().map(scratch::Scratch::new).transpose()?,
             _scratch_writer: scratch_writer,
+            native_quarantined: AtomicBool::new(false),
         })
+    }
+
+    pub(crate) fn native_quarantined(&self) -> bool {
+        self.native_quarantined.load(Ordering::Acquire)
+    }
+
+    fn quarantine_native(&self, events: &tokio::sync::mpsc::UnboundedSender<crate::slot::Event>) {
+        if !self.native_quarantined.swap(true, Ordering::AcqRel) {
+            let _ = events.send(crate::slot::Event::Drain);
+        }
     }
 
     async fn verify_boundary(&self) -> Result<()> {

@@ -38,7 +38,7 @@ use super::{
     manifest::{self, JobSpec},
     monitor::{self, Outcome},
     name, scratch,
-    state::{self, DISCARD, Progress, REJECT, RESULT},
+    state::{self, DISCARD, NATIVE_RESULT, Progress, REJECT, RESULT},
     uid,
 };
 
@@ -73,6 +73,13 @@ impl Report {
             telemetry: None,
         }
     }
+
+    fn publishable(&self) -> bool {
+        matches!(
+            JobOutcome::try_from(self.outcome),
+            Ok(JobOutcome::Succeeded | JobOutcome::Genbuildreqs | JobOutcome::Unchanged)
+        )
+    }
 }
 
 enum Decision {
@@ -98,7 +105,7 @@ fn decide(outcome: Outcome, progress: &mut Progress, now: u64) -> Decision {
             Decision::Report(JobOutcome::Failed)
         }
         Outcome::PhaseFailed => Decision::Report(JobOutcome::Failed),
-        Outcome::Badhost => Decision::Report(JobOutcome::Badhost),
+        Outcome::Badhost | Outcome::NativePreflightFailed => Decision::Report(JobOutcome::Badhost),
         Outcome::Fenced => Decision::Discard,
         Outcome::NodeFailure => Decision::ReplaceNode,
         Outcome::Unschedulable
@@ -159,13 +166,25 @@ impl Controller {
             if state::read_optional(&job.root, REJECT)?.is_some() {
                 return Ok(Completion::Unschedulable);
             }
+            if let Some(result) = state::read_optional(&job.root, NATIVE_RESULT)? {
+                let report = Report::decode(result.as_slice())?;
+                ensure!(
+                    self.scratch.is_some() && report.publishable(),
+                    "invalid retired native result"
+                );
+                return Ok(Completion::Report(report));
+            }
             if let Some(result) = state::read_optional(&job.root, RESULT)? {
-                return Ok(Completion::Report(Report::decode(result.as_slice())?));
+                let report = Report::decode(result.as_slice())?;
+                if self.scratch.is_some() && report.publishable() {
+                    return Ok(Completion::Discard);
+                }
+                return Ok(Completion::Report(report));
             }
             self.run(job, xml, events, &mut progress, &clock, poll_interval)
                 .await
         };
-        let completed = tokio::select! {
+        let mut completed = tokio::select! {
             biased;
             changed = async { cancel.wait_for(|mode| *mode != CancelMode::Unspecified).await.map(|value| *value) } => {
                 let Ok(mode) = changed else {
@@ -187,11 +206,14 @@ impl Controller {
                 }
             }
         };
-        let durable = match &completed {
-            Completion::Report(result) => state::atomic(&job.root, RESULT, &result.encode_to_vec()),
-            Completion::Unschedulable => state::atomic(&job.root, REJECT, b""),
-            Completion::Discard if self.scratch.is_some() => state::atomic(&job.root, DISCARD, b""),
-            Completion::Discard => Ok(()),
+        // Only store publishable native results after retirement succeeds. A
+        // restart before then must recheck live evidence or fail closed.
+        let native_success = self.scratch.is_some()
+            && matches!(&completed, Completion::Report(report) if report.publishable());
+        let mut durable = if native_success {
+            Ok(())
+        } else {
+            persist_completion(&job.root, &completed, self.scratch.is_some())
         };
         let current = job_name(job.id, job.attempt, progress.round);
         let cleanup = if self.scratch.is_some()
@@ -206,6 +228,15 @@ impl Controller {
         if let Err(error) = cleanup {
             tracing::warn!(job_id = job.id, %error, "Kubernetes execution cleanup incomplete; retaining durable state");
             let _ = events.send(Event::Drain);
+            if native_success {
+                completed = Completion::Discard;
+            }
+        }
+        if native_success {
+            if job.current_lease().is_none() || *cancel.borrow() != CancelMode::Unspecified {
+                completed = Completion::Discard;
+            }
+            durable = persist_completion(&job.root, &completed, true);
         }
         if durable.is_err() {
             let _ = events.send(Event::Drain);
@@ -415,7 +446,14 @@ impl Controller {
                 if job.current_lease().is_none() {
                     return Ok(Completion::Discard);
                 }
-                self.register_scratch(&job.root, attempt, &object).await?;
+                if attempt.release.is_some() {
+                    if !attempt.owns_job(&object)? {
+                        self.quarantine_native(events);
+                        return Ok(Completion::Discard);
+                    }
+                } else {
+                    self.register_scratch(&job.root, attempt, &object).await?;
+                }
             }
             if monitor::deadline_exceeded(&object) {
                 return report_note(job, JobOutcome::Failed, "Kubernetes build timed out").await;
@@ -549,21 +587,27 @@ impl Controller {
                 };
                 let pod_name = name(&pod_object)?;
                 let status = monitor::classify(&pod_object);
+                if scratch.is_some() && status.outcome == Outcome::NativePreflightFailed {
+                    self.quarantine_native(events);
+                }
                 if let Some(attempt) = &mut scratch {
-                    if consumed {
-                        ensure!(
-                            attempt
-                                .release
-                                .as_ref()
-                                .is_some_and(
-                                    |release| pod_object["metadata"]["uid"] == release.pod_uid
-                                ),
-                            "native Kubernetes Pod identity changed"
-                        );
-                    } else if status.scheduled
-                        && (status.outcome == Outcome::Succeeded
-                            || (status.outcome == Outcome::Running
-                                && Instant::now() >= next_gate_poll))
+                    if status.outcome == Outcome::Succeeded
+                        || (consumed
+                            && status.outcome == Outcome::Running
+                            && Instant::now() >= next_gate_poll)
+                    {
+                        if !self
+                            .accept_scratch_evidence(job, attempt, &pod_object, clock, events)
+                            .await
+                        {
+                            return Ok(Completion::Discard);
+                        }
+                        consumed = true;
+                        next_gate_poll = Instant::now() + POLL;
+                    } else if !consumed
+                        && status.scheduled
+                        && status.outcome == Outcome::Running
+                        && Instant::now() >= next_gate_poll
                     {
                         let gated = self
                             .scratch_gate(&job.root, attempt, &pod_object, now, Some(job))
@@ -571,7 +615,15 @@ impl Controller {
                         if job.current_lease().is_none() {
                             return Ok(Completion::Discard);
                         }
-                        consumed = gated?;
+                        consumed = match gated {
+                            Ok(consumed) => consumed,
+                            Err(error) if attempt.release.is_some() => {
+                                tracing::warn!(job_id = job.id, %error, "native scratch release could not be recovered");
+                                self.quarantine_native(events);
+                                return Ok(Completion::Discard);
+                            }
+                            Err(error) => return Err(error),
+                        };
                         next_gate_poll = Instant::now() + POLL;
                     }
                 }
@@ -618,6 +670,14 @@ impl Controller {
                     Decision::Discard => return Ok(Completion::Discard),
                     Decision::Report(outcome) => {
                         match status.outcome {
+                            Outcome::NativePreflightFailed => {
+                                return report_note(
+                                    job,
+                                    outcome,
+                                    "native RPM sandbox verification failed; profile quarantined",
+                                )
+                                .await;
+                            }
                             Outcome::Badhost => {
                                 return report_note(
                                     job,
@@ -651,10 +711,6 @@ impl Controller {
                         }));
                     }
                     Decision::Manifest => {
-                        ensure!(
-                            consumed,
-                            "native Kubernetes Job finished without a verified release"
-                        );
                         if progress.log_bytes >= build.logsizelimit {
                             return report_note(
                                 job,
@@ -695,6 +751,16 @@ impl Controller {
                                 fs::File::open(path).await?.sync_all().await?;
                             }
                         }
+                        // A successful Pod is not authority to publish: its
+                        // transfer log may arrive after scratch was revoked.
+                        // This also verifies a terminal Pod seen after restart.
+                        if let Some(attempt) = &scratch
+                            && !self
+                                .accept_scratch_evidence(job, attempt, &pod_object, clock, events)
+                                .await
+                        {
+                            return Ok(Completion::Discard);
+                        }
                         return Ok(Completion::Report(Report {
                             outcome: result.outcome.into(),
                             files,
@@ -730,6 +796,44 @@ impl Controller {
                 }
                 time::sleep(poll_interval).await;
             }
+        }
+    }
+
+    async fn accept_scratch_evidence(
+        &self,
+        job: &Job,
+        attempt: &scratch::Attempt,
+        pod: &Value,
+        clock: &impl Fn() -> u64,
+        events: &mpsc::UnboundedSender<Event>,
+    ) -> bool {
+        let Some(lease) = job.current_lease() else {
+            return false;
+        };
+        let verified = async {
+            let (profile, broker) = self.native();
+            let node = self.native_node(profile).await?;
+            let boot = profile.boot(&node)?;
+            let status = broker.status(attempt.id()?).await?;
+            // Normal teardown preserves released evidence on the platform.
+            // A revoked/missing revision must never be reissued here.
+            ensure!(
+                status.consumed
+                    && status
+                        .verify(profile, attempt, pod, boot, clock())?
+                        .is_none(),
+                "scratch release was not consumed"
+            );
+            Ok::<_, anyhow::Error>(())
+        };
+        match time::timeout_at(lease.deadline, verified).await {
+            Ok(Ok(())) => job.current_lease().is_some(),
+            Ok(Err(error)) => {
+                tracing::warn!(job_id = job.id, %error, "native scratch evidence no longer valid");
+                self.quarantine_native(events);
+                false
+            }
+            Err(_) => false,
         }
     }
 
@@ -870,6 +974,23 @@ async fn input_manifest(job: &Job) -> Result<ResolveInputsResponse, Failure> {
 async fn report_note(job: &Job, outcome: JobOutcome, note: &str) -> Result<Completion> {
     crate::executor::note(&job.root, note).await?;
     Ok(Completion::Report(Report::failure(outcome)))
+}
+
+fn persist_completion(root: &std::path::Path, result: &Completion, native: bool) -> Result<()> {
+    match result {
+        Completion::Report(report) => state::atomic(
+            root,
+            if native && report.publishable() {
+                NATIVE_RESULT
+            } else {
+                RESULT
+            },
+            &report.encode_to_vec(),
+        ),
+        Completion::Unschedulable => state::atomic(root, REJECT, b""),
+        Completion::Discard if native => state::atomic(root, DISCARD, b""),
+        Completion::Discard => Ok(()),
+    }
 }
 
 fn checked_manifest(outcome: JobOutcome, files: Vec<ResultFile>) -> Result<Vec<ResultFile>> {

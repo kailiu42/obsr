@@ -25,7 +25,7 @@ use obsr_proto::{
         worker_gateway_server::{WorkerGateway, WorkerGatewayServer},
     },
 };
-use obsr_scratch::protocol::{Id, Reserve};
+use obsr_scratch::protocol::{Id, Release, Reserve};
 use prost::Message as _;
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, KeyUsagePurpose};
 use rustls::{ServerConfig, pki_types::PrivatePkcs8KeyDer};
@@ -64,6 +64,7 @@ const BUILDINFO: &[u8] = br#"<buildinfo project="home:test" repository="standard
 </buildinfo>"#;
 const LIVE_LOG: &[u8] = b"build running\n";
 const FINAL_LOG: &[u8] = b"final build bytes \xff\n";
+const BOOT_ID: &str = "80feef34-b19d-4f4a-a8f5-aa9e49485ea8";
 
 #[tokio::test]
 async fn restart_preserves_active_round_cleans_owned_orphans_and_deletes_on_discard() -> Result<()>
@@ -160,13 +161,7 @@ async fn restart_preserves_active_round_cleans_owned_orphans_and_deletes_on_disc
     Ok(())
 }
 
-#[tokio::test]
-async fn scratch_discard_recovers_lost_reserve_and_retains_job_until_revoke_ack() -> Result<()> {
-    let api = Api::start().await?;
-    let root = tempfile::tempdir()?;
-    let config = api.config(root.path())?;
-    let configured = config.kubernetes.as_ref().context("Kubernetes settings")?;
-    let mut controller = api.controller(configured, root.path()).await?;
+fn configure_scratch(api: &Api, controller: &mut Controller) -> Result<()> {
     let profile: NativePod = serde_json::from_value(json!({
         "runtime":"obsr-scratch-userns",
         "profile_digest":format!("sha256:{}", "0".repeat(64)),
@@ -187,13 +182,24 @@ async fn scratch_discard_recovers_lost_reserve_and_retains_job_until_revoke_ack(
             .build()?,
         Url::parse(&format!("https://{}", api.address))?,
     ));
-    let mut intent = profile.plan(
+    controller.cfg.native = Some(profile);
+    Ok(())
+}
+
+#[tokio::test]
+async fn scratch_discard_recovers_lost_reserve_and_retains_job_until_revoke_ack() -> Result<()> {
+    let api = Api::start().await?;
+    let root = tempfile::tempdir()?;
+    let config = api.config(root.path())?;
+    let configured = config.kubernetes.as_ref().context("Kubernetes settings")?;
+    let mut controller = api.controller(configured, root.path()).await?;
+    configure_scratch(&api, &mut controller)?;
+    let mut intent = controller.native().0.plan(
         &controller.cfg,
         FIRST_JOB.to_owned(),
         Some(1 << 30),
         state::now() + 300,
     );
-    controller.cfg.native = Some(profile);
     let id = Id::new_random();
     api.state.lock().expect("fake API state").scratch = Some(ScratchState {
         request: intent.request.clone(),
@@ -201,6 +207,7 @@ async fn scratch_discard_recovers_lost_reserve_and_retains_job_until_revoke_ack(
         accept_revoke: false,
         revoked: false,
         reserve_count: 0,
+        release: None,
     });
     let assignment = AssignJob {
         job_id: JOB_ID,
@@ -297,6 +304,164 @@ async fn scratch_discard_recovers_lost_reserve_and_retains_job_until_revoke_ack(
     );
     assert!(scratch::Attempt::load(&path)?.is_none());
     controller.forget(SLOT)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn revoked_scratch_rejects_late_success_and_recovery_cannot_publish_it() -> Result<()> {
+    check_native_terminal(Scenario::ScratchLateSuccess, true).await
+}
+
+#[tokio::test]
+async fn native_sandbox_rejection_quarantines_but_recipe_failure_does_not() -> Result<()> {
+    check_native_terminal(Scenario::NativeSandbox, true).await?;
+    check_native_terminal(Scenario::NativeRecipe, false).await
+}
+
+async fn check_native_terminal(scenario: Scenario, quarantine: bool) -> Result<()> {
+    let api = Api::start().await?;
+    let root = tempfile::tempdir()?;
+    let mut config = api.config(root.path())?;
+    config.worker.hostarch = "x86_64".into();
+    assert!(crate::executor::native::supports(
+        BUILDINFO,
+        &config.worker.hostarch
+    ));
+    let mut controller = api
+        .controller(config.kubernetes.as_ref().context("settings")?, root.path())
+        .await?;
+    configure_scratch(&api, &mut controller)?;
+    let disk = 1 << 30;
+    let memory = 512 << 20;
+    let assignment = AssignJob {
+        job_id: JOB_ID,
+        attempt: ATTEMPT,
+        lease_id: 10,
+        grant: Some(ResourceGrant {
+            charged: Some(ResourceVector {
+                cpu_millis: 500,
+                memory_bytes: memory,
+                disk_bytes: disk,
+            }),
+            jobs: 1,
+            cpu_limit_millis: 1000,
+        }),
+        ..Default::default()
+    };
+    controller.initialize(SLOT, &assignment)?;
+    let path = controller.slot_root(SLOT);
+    let now = state::now();
+    let mut progress = state::Progress::default();
+    progress.began = now;
+    progress.deadline = now + 300;
+    progress.started = true;
+    progress.last_log = now;
+    progress.save(&path)?;
+    let mut attempt = controller.native().0.plan(
+        &controller.cfg,
+        FIRST_JOB.into(),
+        Some(disk),
+        progress.deadline,
+    );
+    let id = Id::new_random();
+    attempt.id = Some(id);
+    let spec = manifest::JobSpec {
+        name: FIRST_JOB,
+        charged_cpu_millis: 500,
+        cpu_limit_millis: 1000,
+        memory_bytes: memory,
+        disk_bytes: disk,
+        deadline_seconds: 300,
+        excluded_nodes: &[],
+    };
+    let object = controller
+        .create(
+            "jobs",
+            FIRST_JOB,
+            &manifest::native_job(&controller.cfg, &spec, &id.to_string(), "native-node"),
+        )
+        .await?;
+    let job_uid = uid(&object)?;
+    attempt.job_uid = Some(job_uid.to_owned());
+    attempt.release = Some(Release {
+        job_uid: job_uid.to_owned(),
+        pod_uid: "native-pod".into(),
+        attempt_nonce: attempt.request.attempt_nonce,
+        evidence_revision: Id::new_random(),
+    });
+    attempt.save(&path)?;
+    {
+        let mut cluster = api.state.lock().expect("fake API state");
+        cluster.scenario = Some(scenario);
+        cluster.scratch = Some(ScratchState {
+            request: attempt.request,
+            id,
+            accept_revoke: true,
+            revoked: false,
+            reserve_count: 0,
+            release: attempt.release,
+        });
+        for collection in [CONFIGMAPS, SECRETS] {
+            cluster.companions.insert(
+                format!("{collection}/{FIRST_JOB}"),
+                json!({
+                    "metadata":{
+                        "name":FIRST_JOB,"labels":manifest::labels(&controller.cfg),
+                        "ownerReferences":[{"kind":"Job","uid":job_uid}],"resourceVersion":"1"
+                    }
+                }),
+            );
+        }
+    }
+    let runtime = runtime(config, controller).await?;
+    let (job, _cancel) = slot::Job::kube_fixture(
+        Arc::clone(&runtime),
+        SLOT,
+        assignment,
+        CapabilityToken::try_from(CAPABILITY.to_owned())?,
+    );
+    let controller = runtime.kube.as_ref().context("controller")?;
+    let (events, mut received) = mpsc::unbounded_channel();
+    let run = || controller.execute_with_clock(&job, BUILDINFO, &events, || now, Duration::ZERO);
+    let outcome = timeout(Duration::from_secs(3), run()).await?;
+    assert_eq!(
+        controller.native_quarantined(),
+        quarantine,
+        "{}",
+        String::from_utf8_lossy(&fs::read(path.join(".build.log"))?)
+    );
+    assert_eq!(
+        matches!(received.try_recv(), Ok(slot::Event::Drain)),
+        quarantine
+    );
+    assert!(state::read_optional(&path, state::NATIVE_RESULT)?.is_none());
+    match scenario {
+        Scenario::ScratchLateSuccess => {
+            assert!(matches!(outcome, Completion::Discard));
+            assert!(state::read_optional(&path, state::DISCARD)?.is_some());
+            assert!(matches!(
+                timeout(Duration::from_secs(3), run()).await?,
+                Completion::Discard
+            ));
+            assert_eq!(
+                api.state.lock().expect("fake API state").pod_polls[FIRST_JOB],
+                2,
+                "recovery must not read the late result again"
+            );
+        }
+        Scenario::NativeRecipe | Scenario::NativeSandbox => {
+            let Completion::Report(report) = outcome else {
+                bail!("expected terminal report")
+            };
+            let expected = if quarantine {
+                JobOutcome::Badhost
+            } else {
+                JobOutcome::Failed
+            };
+            assert_eq!(report.outcome, expected as i32);
+        }
+        _ => unreachable!("native terminal fixture only"),
+    }
     Ok(())
 }
 
@@ -554,6 +719,9 @@ enum Scenario {
     TransferInfra,
     TransferNodeLoss,
     TransferFenced,
+    ScratchLateSuccess,
+    NativeSandbox,
+    NativeRecipe,
 }
 
 #[derive(Default)]
@@ -575,6 +743,26 @@ struct ScratchState {
     accept_revoke: bool,
     revoked: bool,
     reserve_count: u32,
+    release: Option<Release>,
+}
+
+impl ScratchState {
+    fn evidence(&self, release: &Release) -> Value {
+        let evidence: Vec<_> = ["D", "I", "A"].into_iter().enumerate().map(|(idx, role)| json!({
+            "reservationID":self.id, "attemptNonce":self.request.attempt_nonce,
+            "jobUID":release.job_uid, "podUID":release.pod_uid, "nodeUID":self.request.node_uid,
+            "bootID":BOOT_ID, "profileDigest":self.request.profile_digest, "role":role,
+            "lvUUID":format!("AIx2a{idx}-kK2J-CrCi-OvCQ-LNWJ-C2Ru-C8Of5O"),
+            "fsUUID":format!("80feef34-b19d-4f4a-a8f5-aa9e49485ea{idx}"),
+            "length":"1107296256", "bytes":self.request.d, "blockSize":"4096",
+            "freeBlocks":"200000", "inodes":"65536", "journalBlocks":"16384",
+            "mountMode":"userns-idmapped-ext4", "mountID":(202+idx).to_string(),
+            "major":"253", "minor":(11+idx).to_string(), "readOnly":role=="I",
+            "expiry":self.request.expiry,
+        })).collect();
+        json!({"status":"ReleasedForRun","jobUID":release.job_uid,"podUID":release.pod_uid,
+            "evidenceRevision":release.evidence_revision,"consumed":true,"evidence":evidence})
+    }
 }
 
 struct Api {
@@ -888,6 +1076,16 @@ async fn request(State(state): State<Arc<Mutex<Cluster>>>, request: Request) -> 
                     "evidenceRevision":null,"consumed":false,"evidence":[]}))
                 .into_response()
             }
+            (Method::GET, path) if path == format!("/v1/reservations/{}", node.id) && node.revoked => {
+                Json(json!({"status":"Revoking","jobUID":format!("{FIRST_JOB}-uid"),"podUID":"native-pod",
+                    "evidenceRevision":null,"consumed":true,"evidence":[]}))
+                .into_response()
+            }
+            (Method::GET, path) if path == format!("/v1/reservations/{}", node.id) && node.release.is_some() => {
+                Json(node.evidence(node.release.as_ref().expect("release fixture"))).into_response()
+            }
+            (Method::PUT, path) if path == format!("/v1/reservations/{}/job", node.id) =>
+                StatusCode::NO_CONTENT.into_response(),
             _ => StatusCode::BAD_REQUEST.into_response(),
         };
     }
@@ -986,6 +1184,11 @@ async fn request(State(state): State<Arc<Mutex<Cluster>>>, request: Request) -> 
             }]}))
             .into_response()
         }
+        (Method::GET, "/api/v1/nodes/native-node") => Json(json!({
+            "metadata":{"name":"native-node","uid":"80feef34-b19d-4f4a-a8f5-aa9e49485ea7"},
+            "status":{"conditions":[{"type":"Ready","status":"True"}],"nodeInfo":{"bootID":BOOT_ID}}
+        }))
+        .into_response(),
         (Method::GET, path) if path.starts_with(PODS) && path.ends_with("/log") => {
             let Some(pod) = path
                 .strip_prefix(PODS)
@@ -1075,6 +1278,17 @@ impl Cluster {
             Scenario::FetchInfra => json!({
                 "phase": "Failed", "initContainerStatuses": [terminated("fetch", 72)]
             }),
+            Scenario::ScratchLateSuccess if *poll == 1 => json!({
+                "phase":"Running", "initContainerStatuses":[terminated("build", 0)],
+                "containerStatuses":[{"name":"transfer","state":{"running":{}}}]
+            }),
+            Scenario::ScratchLateSuccess | Scenario::NativeRecipe => json!({
+                "phase":"Succeeded", "initContainerStatuses":[terminated("build", 0)],
+                "containerStatuses":[terminated("transfer", 0)]
+            }),
+            Scenario::NativeSandbox => json!({
+                "phase":"Failed", "initContainerStatuses":[terminated("build", crate::pod::NATIVE_PREFLIGHT_EXIT_CODE)]
+            }),
             _ if *poll == 1 => json!({
                 "phase": "Pending", "initContainerStatuses": [{"name": "build", "state": {"running": {}}}]
             }),
@@ -1088,9 +1302,17 @@ impl Cluster {
                 "containerStatuses": [terminated("transfer", if matches!(scenario, Scenario::TransferInfra) { 72 } else { 73 })]
             }),
         };
+        if matches!(scenario, Scenario::ScratchLateSuccess) && *poll == 2 {
+            self.scratch.as_mut().expect("scratch fixture").revoked = true;
+        }
+        let node = if self.scratch.is_some() {
+            "native-node".to_owned()
+        } else {
+            format!("node-{round}")
+        };
         Json(json!({"kind": "PodList", "items": [{
-            "metadata": {"name": job, "ownerReferences": [{"kind": "Job", "uid": uid}]},
-            "spec": {"nodeName": format!("node-{round}")},
+            "metadata": {"name": job, "uid":"native-pod", "ownerReferences": [{"kind": "Job", "uid": uid}]},
+            "spec": {"nodeName": node, "runtimeClassName":"obsr-scratch-userns"},
             "status": status
         }]}))
         .into_response()
@@ -1139,6 +1361,16 @@ impl Cluster {
                 _ => {}
             }
         }
+        if container.as_deref() == Some("transfer")
+            && matches!(self.scenario, Some(Scenario::NativeRecipe))
+        {
+            let report = super::Report::failure(JobOutcome::Failed);
+            return format!(
+                "OBSR_WORKER_RESULT_V1 {}\n",
+                STANDARD.encode(report.encode_to_vec())
+            )
+            .into_response();
+        }
         let (Some("build"), Some(follow)) = (container.as_deref(), follow) else {
             return StatusCode::BAD_REQUEST.into_response();
         };
@@ -1148,7 +1380,14 @@ impl Cluster {
         self.build_log_requests.push((poll, follow));
         if !matches!(
             self.scenario,
-            Some(Scenario::TransferInfra | Scenario::TransferFenced | Scenario::TransferNodeLoss)
+            Some(
+                Scenario::TransferInfra
+                    | Scenario::TransferFenced
+                    | Scenario::TransferNodeLoss
+                    | Scenario::ScratchLateSuccess
+                    | Scenario::NativeSandbox
+                    | Scenario::NativeRecipe
+            )
         ) {
             return StatusCode::BAD_REQUEST.into_response();
         }

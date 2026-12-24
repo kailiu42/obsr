@@ -9,7 +9,7 @@ fn main() -> anyhow::Result<()> {
     use anyhow::Context;
     use obsr_builder::{
         core::TrustedProfile,
-        runtime::{self, PodRuntime},
+        runtime::{self, POD_PREFLIGHT_EXIT_CODE, PodPreflightError, PodRuntime},
     };
     use obsr_proto::builder::v1::IsolationClass;
     use rustix::fs::{Mode, OFlags, open};
@@ -58,7 +58,14 @@ fn main() -> anyhow::Result<()> {
     };
     if let Some((runtime, grant)) = pod {
         close_inherited_fds()?;
-        return runtime::run_pod(runtime, grant, &profile);
+        let result = runtime::run_pod(runtime, grant, &profile);
+        if let Err(error) = &result
+            && error.is::<PodPreflightError>()
+        {
+            eprintln!("{error:#}");
+            std::process::exit(POD_PREFLIGHT_EXIT_CODE);
+        }
+        return result;
     }
     if let Some(mode) = local {
         return runtime::run_local_container(mode, &profile);

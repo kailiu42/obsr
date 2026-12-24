@@ -166,6 +166,12 @@ impl SessionSink<'_> {
     fn admits_pesign(self) -> bool {
         self.sends_resources() && self.advertised_pesign
     }
+
+    fn native_quarantined(self) -> bool {
+        self.persistence
+            .and_then(|runtime| runtime.kube.as_ref())
+            .is_some_and(crate::kube::Controller::native_quarantined)
+    }
 }
 
 struct Frame {
@@ -466,7 +472,7 @@ impl Supervisor {
                     .advertise(sink, &self.runtime.resources, self.mode)?
             {
                 advertise = false;
-                if self.mode == Mode::Accepting {
+                if self.mode == Mode::Accepting && !sink.native_quarantined() {
                     self.runtime.ready.send_replace(true);
                 }
             }
@@ -555,7 +561,10 @@ impl Supervisor {
             }
             slot::Event::Drain => {
                 self.drain();
-                false
+                self.runtime
+                    .kube
+                    .as_ref()
+                    .is_some_and(crate::kube::Controller::native_quarantined)
             }
         }
     }
@@ -769,6 +778,11 @@ impl Slots {
         }
 
         let idle = self.entries.iter().position(Option::is_none);
+        let mode = if sink.native_quarantined() {
+            Mode::Draining
+        } else {
+            mode
+        };
         if mode != Mode::Accepting
             || assign.job_id == 0
             || assign.attempt == 0
@@ -904,6 +918,16 @@ impl Slots {
     }
 
     fn advertise(&self, sink: SessionSink<'_>, resources: &Resources, mode: Mode) -> Result<bool> {
+        if sink.native_quarantined() {
+            send(
+                sink.outbox,
+                Outgoing::Ready(Ready {
+                    free_slots: 0,
+                    free: sink.sends_resources().then(ResourceVector::default),
+                }),
+            )?;
+            return Ok(true);
+        }
         if mode != Mode::Accepting {
             return Ok(true);
         }
