@@ -79,6 +79,44 @@ fn native_kvm_public_xml() -> Result<()> {
 }
 
 #[test]
+fn public_buildinfo_rejects_private_native_boot_fields() -> Result<()> {
+    let xml = fixture!("install-only-buildinfo.xml");
+    let deps = r#"<bdep name="kernel-obs-build""#;
+    for (field, anchor, replacement) in [
+        (
+            "boot_failure",
+            "</buildinfo>",
+            "<boot_failure>handshake</boot_failure></buildinfo>",
+        ),
+        (
+            "kernel_sha256",
+            deps,
+            r#"<bdep kernel_sha256="digest" name="kernel-obs-build""#,
+        ),
+        (
+            "kernel_sha256",
+            deps,
+            r#"<bdep xmlns:worker="urn:obsr:worker" worker:kernel_sha256="digest" name="kernel-obs-build""#,
+        ),
+        (
+            "project_boot_capable",
+            "</buildinfo>",
+            r#"<worker:project_boot_capable xmlns:worker="urn:obsr:worker">true</worker:project_boot_capable></buildinfo>"#,
+        ),
+    ] {
+        let modified = xml.replacen(anchor, replacement, 1);
+        let document = Document::parse(&modified).with_context(|| replacement.to_owned())?;
+        let error = public_buildinfo(document.root_element(), "x86_64").expect_err(replacement);
+        assert_eq!(
+            error.to_string(),
+            format!("public buildinfo leaked private field {field}"),
+            "{replacement}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires public XML captures from an authorized native KVM pool"]
 fn live_buildinfo() -> Result<()> {
     let dir = env::var_os("OBSR_QA_KVM_XML_DIR")
@@ -229,6 +267,43 @@ fn resolved_vm_dep<'a>(
 }
 
 fn public_buildinfo(root: Node<'_, '_>, arch: &str) -> Result<()> {
+    const PRIVATE_FIELDS: &[&str] = &[
+        "srcserver",
+        "reposerver",
+        "job",
+        "masterdispatched",
+        "object_id",
+        "repository_arch",
+        "local_path",
+        // Native boot identity and worker trace fields. Public XML may still
+        // name a source package, its repository, and the target arch.
+        "architecture",
+        "machine",
+        "transport",
+        "rpm_sha256",
+        "kernel_sha256",
+        "initrd_sha256",
+        "combined_initrd_sha256",
+        "overlay_sha256",
+        "profile_sha256",
+        "composition_sha256",
+        "cmdline_sha256",
+        "console_hint",
+        "run",
+        "policy",
+        "rpm",
+        "isa",
+        "kernel",
+        "initrd",
+        "overlay",
+        "profile",
+        "composition",
+        "stage",
+        // Private worker protocol fields.
+        "boot_failure",
+        "project_boot_capable",
+    ];
+
     ensure!(root.has_tag_name("buildinfo"), "expected <buildinfo>");
     let target_arch = exactly_one(
         root.children().filter(|node| node.has_tag_name("arch")),
@@ -241,25 +316,22 @@ fn public_buildinfo(root: Node<'_, '_>, arch: &str) -> Result<()> {
     );
 
     for node in root.descendants().filter(Node::is_element) {
-        for field in [
-            "srcserver",
-            "reposerver",
-            "job",
-            "masterdispatched",
-            "object_id",
-            "repository_arch",
-            "local_path",
-        ] {
+        for field in std::iter::once(node.tag_name().name())
+            .chain(node.attributes().map(|attribute| attribute.name()))
+        {
             ensure!(
-                !node.has_tag_name(field) && node.attribute(field).is_none(),
+                !PRIVATE_FIELDS.contains(&field),
                 "public buildinfo leaked private field {field}"
             );
         }
         if node.has_tag_name("bdep") {
-            for field in ["binary", "package", "repoarch"] {
+            for field in node.attributes().map(|attribute| attribute.name()).chain(
+                node.children()
+                    .filter(Node::is_element)
+                    .map(|child| child.tag_name().name()),
+            ) {
                 ensure!(
-                    node.attribute(field).is_none()
-                        && !node.children().any(|child| child.has_tag_name(field)),
+                    !matches!(field, "binary" | "package" | "repoarch"),
                     "public bdep {:?} leaked private field {field}",
                     node.attribute("name")
                 );

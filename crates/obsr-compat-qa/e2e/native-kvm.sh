@@ -21,6 +21,8 @@ native-kvm.sh pool artifact WORK LABEL TARGET INSTALL_IMAGE_ID GUEST_RELEASE
 native-kvm.sh pool verify WORK
 
 ORIGIN = project/repository; TARGET = project/repository/package.
+Budget cases use budget_{input,memory,disk,output,files}_{within,over}.
+Use succeeded for within, failed for over, and scheduled for budget_memory_over.
 See e2e/README.md for the isolated pool, authorization and evidence requirements.
 EOF
 }
@@ -81,12 +83,15 @@ result() {
     api "/build/${origin%/*}/_result?repository=${origin#*/}&arch=$arch&package=${1##*/}"
 }
 
+result_code() {
+    local origin=${1%/*}
+    xmllint --xpath "string(/resultlist/result[@project='${origin%/*}'][@repository='${origin#*/}'][@arch='$arch']/status[@package='${1##*/}']/@code)" "$2"
+}
+
 status() {
     local xml
     xml=$(result "$1") || return
-    # Validate that the result refers to precisely this package.
-    xmllint --xpath "string(/resultlist/result[@arch='$arch']/status[@package='${1##*/}']/@code)" - \
-        <<<"$xml"
+    result_code "$1" - <<<"$xml"
 }
 
 command_build() {
@@ -125,11 +130,21 @@ wait_release() {
     die "$target: waiting for the recipe's in-flight marker timed out"
 }
 
+job_history() {
+    api "/build/${1%/*}/$arch/_jobhistory?package=${1##*/}"
+}
+
 snapshot() {
-    local target=$1 label=$2 base origin=${1%/*} package=${1##*/}
+    local target=$1 label=$2 base result_file="$work/http/$2-result.xml"
+    result "$target" >"$result_file"
+    job_history "$target" >"$work/http/$label-history.xml"
+    if [[ $label == budget_memory_over ]]; then
+        # This captures public status, not proof the dispatcher evaluated the job.
+        [[ $(result_code "$target" "$result_file") == scheduled ]] ||
+            die "$target: expected scheduled in the captured result"
+        return
+    fi
     base=$(build_path "$target")
-    result "$target" >"$work/http/$label-result.xml"
-    api "/build/$origin/$arch/_jobhistory?package=$package" >"$work/http/$label-history.xml"
     api "$base" >"$work/http/$label-binaries.xml"
     api "$base/_log?nostream=1" >"$work/http/$label.log"
 }
@@ -189,9 +204,22 @@ rotate() {
     grep -Fxq "qa-native-kvm: package=${b##*/} release=$release" "$work/http/project_b.log"
 }
 
+record_budget_target() {
+    local label=$1 target=$2 record history
+    [[ ! -e $work/http/$label-target.txt ]] || die "$label already has a target in WORK"
+    for record in "$work/http"/budget_*-target.txt; do
+        [[ -f $record ]] || continue
+        [[ $(<"$record") != "$target" ]] || die "$target was already used for a budget case"
+    done
+    history=$(job_history "$target")
+    [[ $(xmllint --xpath 'count(/jobhistlist[not(*)])' - <<<"$history") == 1 ]] ||
+        die "$target: expected empty job history before running a budget case"
+    (set -o noclobber; printf '%s\n' "$target" >"$work/http/$label-target.txt")
+}
+
 pool_case() {
     (( $# == 3 || $# == 5 )) || die 'case requires LABEL TARGET OUTCOME [ORIGIN RPM]'
-    local label=$1 target=$2 outcome=$3
+    local label=$1 target=$2 outcome=$3 required=
     shift 3
     check_target "$target"
     case $label in
@@ -200,12 +228,23 @@ pool_case() {
             check_origin "$1"
             upload_locked "$1" "$2" "$label"
             ;;
-        fallback|pinned|recovery_bad_package|recovery_missing_vsock|recovery_incomplete_handshake|recovery_early_exit|host_fault|recipe_failure|oom|cancel|budget_input|budget_memory|budget_disk|budget_output|budget_files)
+        budget_input_within|budget_memory_within|budget_disk_within|budget_output_within|budget_files_within)
+            required=succeeded ;;
+        budget_input_over|budget_disk_over|budget_output_over|budget_files_over)
+            required=failed ;;
+        budget_memory_over)
+            required=scheduled ;;
+        fallback|pinned|recovery_bad_package|recovery_missing_vsock|recovery_incomplete_handshake|recovery_early_exit|host_fault|recipe_failure|oom|cancel)
             (( $# == 0 )) || die "$label does not upload a candidate"
             ;;
         *) die "unknown pool case: $label" ;;
     esac
-    case $outcome in succeeded|failed|broken|unresolvable|disabled|excluded) ;; *) die "invalid outcome: $outcome" ;; esac
+    if [[ -n $required ]]; then
+        [[ $# == 0 && $outcome == "$required" ]] || die "$label requires $required without an RPM upload"
+        record_budget_target "$label" "$target"
+    else
+        case $outcome in succeeded|failed|broken|unresolvable|disabled|excluded) ;; *) die "invalid outcome: $outcome" ;; esac
+    fi
     command_build "$target" rebuild >"$work/http/$label-rebuild.xml"
     if [[ $label == cancel ]]; then
         wait_status "$target" building
