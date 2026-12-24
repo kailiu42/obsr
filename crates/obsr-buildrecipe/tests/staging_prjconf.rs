@@ -1,33 +1,73 @@
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 use bstr::BString;
 use obsr_buildrecipe::{
     expand::{BuildExpander, ExpandRequest, IntrepoOptions, MemRepo},
     macros::MacroTable,
     prjconf::{
-        BuildConfig, BuildConfigContext, ConfigLayer, RepositoryFormat, concat_configs_for_arches,
-        effective_format, merged_config, read_config, read_obsr_config,
+        BuildConfig, BuildConfigContext, ConfigLayer, RepositoryFormat, SearchPath,
+        concat_configs_for_arches, effective_format, merged_config, read_config, read_obsr_config,
     },
     recipe::RecipeContext,
     spec::{SpecOptions, SpecParser},
 };
 
-const SNAPSHOT: &str = include_str!("../../../deploy/staging/seed/prjconf");
+const SLFO_CONFIG: &str = include_str!("../../../deploy/staging/seed/slfo.prjconf");
+const BACKPORTS_CONFIG: &str = include_str!("../../../deploy/staging/seed/backports.prjconf");
+const LEAP_CONFIG: &str = include_str!("../../../deploy/staging/seed/prjconf");
 const LOCK: &str = include_str!("../../../deploy/staging/seed/base.lock");
 const ARCH: &[u8] = b"x86_64";
 const REPOSITORY: &str = "standard";
+const SLFO: &str = "SUSE:SLFO:1.2";
+const BACKPORTS: &str = "openSUSE:Backports:SLE-16.0";
 const LEAP: &str = "openSUSE:Leap:16.0";
-const BASE: &str = "openSUSE:Leap:16.0:Base";
 const HOME: &str = "home:admin";
 
-fn scheduler_config(project: &str) -> BuildConfig {
+fn repository_path(project: &'static str, leap_parents: &[&'static str]) -> Vec<&'static str> {
+    let mut path = SearchPath::new(project);
+    while let Some(tail) = path.next_tail() {
+        let parents: &[_] = match tail {
+            HOME => &[LEAP],
+            LEAP => leap_parents,
+            BACKPORTS => &[SLFO],
+            SLFO => &[],
+            _ => unreachable!("unexpected staging project {tail}"),
+        };
+        path.expand(parents.iter().copied());
+    }
+    path.into_path()
+}
+
+fn project_config(project: &str) -> &'static str {
+    match project {
+        SLFO => SLFO_CONFIG,
+        BACKPORTS => BACKPORTS_CONFIG,
+        LEAP => LEAP_CONFIG,
+        HOME => "",
+        _ => unreachable!("unexpected staging project {project}"),
+    }
+}
+
+fn scheduler_config(project: &str, path: &[&str]) -> BuildConfig {
     // Scheduler layers include only projects with an imported config.
-    let text = merged_config(project, std::iter::once((BASE, REPOSITORY, SNAPSHOT)))
-        .expect("Base has an imported project config");
+    let layers = path.iter().rev().filter_map(|&layer| {
+        let config = project_config(layer);
+        (!config.is_empty()).then_some((layer, REPOSITORY, config))
+    });
+    let text = merged_config(project, layers).expect("SLFO has an imported project config");
     read_obsr_config(ARCH, text.as_bytes())
 }
 
-fn queued_config(project: &str, path: &[ConfigLayer<'_>]) -> BuildConfig {
+fn queued_config(project: &str, path: &[&str]) -> BuildConfig {
+    // Srcstore takes the full nearest-first path, including empty project configs.
+    let layers: Vec<_> = path
+        .iter()
+        .map(|&layer| ConfigLayer {
+            project: layer,
+            repository: REPOSITORY,
+            config: project_config(layer),
+        })
+        .collect();
     let text = concat_configs_for_arches(
         &BuildConfigContext {
             project,
@@ -36,23 +76,44 @@ fn queued_config(project: &str, path: &[ConfigLayer<'_>]) -> BuildConfig {
             vendor_project: project,
             download_url: None,
         },
-        path,
+        &layers,
         [ARCH],
     );
     read_config(ARCH, text.as_bytes())
 }
 
-fn locked_names() -> BTreeSet<&'static [u8]> {
-    LOCK.lines()
-        .filter(|line| !line.starts_with('#'))
-        .filter_map(|line| line.split_ascii_whitespace().next().map(str::as_bytes))
-        .collect()
+fn locked_owners() -> BTreeMap<&'static [u8], &'static str> {
+    let mut owners = BTreeMap::new();
+    for line in LOCK.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut fields = line.split_ascii_whitespace();
+        let (Some(owner), Some(package), Some(_path), Some(_sha256), None) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            panic!("expected project, RPM name, path, and SHA-256 in base.lock: {line}");
+        };
+        assert!(
+            matches!(owner, SLFO | BACKPORTS),
+            "unexpected owner for {package}: {owner}"
+        );
+        assert!(
+            owners.insert(package.as_bytes(), owner).is_none(),
+            "duplicate package in base.lock: {package}"
+        );
+    }
+    owners
 }
 
-fn assert_staging_config(label: &str, config: &BuildConfig, locked: &BTreeSet<&[u8]>) {
+fn assert_staging_config(label: &str, config: &BuildConfig, locked: &BTreeMap<&[u8], &str>) {
     assert_eq!(config.parse_error, None, "{label}");
     assert!(config.warnings.is_empty(), "{label}: {:?}", config.warnings);
-    // The non-RPM Type/Repotype blocks in the snapshot must stay inactive.
+    // The non-RPM Type/Repotype blocks in the raw configs must stay inactive.
     assert_eq!(
         effective_format(config),
         Ok(RepositoryFormat::Rpm),
@@ -82,7 +143,7 @@ fn assert_staging_config(label: &str, config: &BuildConfig, locked: &BTreeSet<&[
     // The scheduler looks up literal install entries by binary package name.
     for package in config.preinstall.iter().chain(&config.vminstall) {
         assert!(
-            locked.contains(package.as_slice()),
+            locked.contains_key(package.as_slice()),
             "{label}: pre/vminstall {package} is absent from base.lock"
         );
     }
@@ -135,9 +196,7 @@ fn assert_staging_config(label: &str, config: &BuildConfig, locked: &BTreeSet<&[
     for (input, expected) in [
         (b"%{?lua_pref}".as_slice(), ""),
         (b"%{?gcc_version}", "13"),
-        (b"%{?source_date_epoch_from_changelog}", "Y"),
         (b"%{?_without_obs_scm_testsuite}", ""),
-        (b"%{?_obs_cpu_flag_exclude}", "yes"),
     ] {
         assert_eq!(
             macros
@@ -150,30 +209,86 @@ fn assert_staging_config(label: &str, config: &BuildConfig, locked: &BTreeSet<&[
 }
 
 #[test]
-fn leap_snapshot_keeps_the_staging_bootstrap_and_macro_phases() {
-    let locked = locked_names();
-    assert_staging_config(
-        "upstream snapshot",
-        &read_config(ARCH, SNAPSHOT.as_bytes()),
-        &locked,
-    );
+fn raw_staging_layers_keep_the_bootstrap_and_project_precedence() {
+    let locked = locked_owners();
+    for (project, expected, spec_release, backports_macro) in [
+        (SLFO, &[SLFO][..], "spec:160000.<CI_CNT>.<B_CNT>", ""),
+        (
+            BACKPORTS,
+            &[BACKPORTS, SLFO][..],
+            "spec:bp160.<CI_CNT>.<B_CNT>",
+            "1",
+        ),
+        (
+            LEAP,
+            &[LEAP, BACKPORTS, SLFO][..],
+            "spec:lp160.<CI_CNT>.<B_CNT>",
+            "0",
+        ),
+        (
+            HOME,
+            &[HOME, LEAP, BACKPORTS, SLFO][..],
+            "spec:lp160.<CI_CNT>.<B_CNT>",
+            "0",
+        ),
+    ] {
+        let path = repository_path(project, &[BACKPORTS, SLFO]);
+        assert_eq!(path, expected, "{project}");
+        // The explicit SLFO path produces the same layers as inheriting it via Backports.
+        assert_eq!(path, repository_path(project, &[BACKPORTS]), "{project}");
 
-    // The queue renderer receives the nearest-first path, including empty configs.
-    let home_path =
-        [(HOME, ""), (LEAP, ""), (BASE, SNAPSHOT)].map(|(project, config)| ConfigLayer {
-            project,
-            repository: REPOSITORY,
-            config,
-        });
-    for (project, path) in [(LEAP, &home_path[1..]), (HOME, &home_path[..])] {
-        assert_staging_config(project, &scheduler_config(project), &locked);
-        assert_staging_config(project, &queued_config(project, path), &locked);
+        let release = ["<CI_CNT>.<B_CNT>", spec_release].map(BString::from);
+        for (consumer, config) in [
+            ("scheduler", scheduler_config(project, &path)),
+            ("srcstore", queued_config(project, &path)),
+        ] {
+            let label = format!("{project} ({consumer})");
+            assert_staging_config(&label, &config, &locked);
+            assert_eq!(
+                config.release_templates.as_deref(),
+                Some(release.as_slice()),
+                "{label}: the nearest release directive must win"
+            );
+            assert_eq!(
+                config
+                    .support
+                    .iter()
+                    .any(|name| name.as_slice() == b"rpmlint-strict"),
+                project == LEAP,
+                "{label}: only the Leap project itself enables strict linting"
+            );
+            assert_eq!(
+                config.preferh.contains(b"-wb-cifs-idmap-plugin".as_slice()),
+                project != SLFO,
+                "{label}: the Backports preference must reach Leap and Home"
+            );
+            let mut macros = MacroTable::from_definitions(&config.macros);
+            assert_eq!(
+                macros
+                    .expand_line(b"%{?is_backports}")
+                    .expect("expand the Backports recipe macro"),
+                backports_macro,
+                "{label}"
+            );
+            assert_eq!(
+                macros
+                    .expand_line(b"%{?source_date_epoch_from_changelog}")
+                    .expect("expand the source date epoch macro"),
+                if matches!(project, SLFO | LEAP) {
+                    "Y"
+                } else {
+                    ""
+                },
+                "{label}: project conditions must not leak through inheritance"
+            );
+        }
     }
 }
 
 #[test]
-fn leap_snapshot_selects_the_locked_shell_and_build_compiler() {
-    let config = scheduler_config(LEAP);
+fn raw_staging_layers_select_the_locked_shell_and_slfo_build_compiler() {
+    let path = repository_path(LEAP, &[BACKPORTS, SLFO]);
+    let config = scheduler_config(LEAP, &path);
     let spec = SpecParser::new(&config)
         .parse(
             b"Name: staging-check\n\
@@ -185,7 +300,7 @@ fn leap_snapshot_selects_the_locked_shell_and_build_compiler() {
         .expect("parse the staging spec");
     assert_eq!(spec.prereqs, [BString::from("/bin/sh")]);
 
-    // Deliberately omit file capabilities. /bin/sh must come from the snapshot,
+    // Deliberately omit file capabilities. /bin/sh must come from the config,
     // and the customer's same-name GCC wrappers must lose to the SLFO packages.
     let repo = MemRepo::parse(
         b"P:bash-sh.noarch-0/0/0: bash-sh\n\
@@ -220,11 +335,19 @@ fn leap_snapshot_selects_the_locked_shell_and_build_compiler() {
         ]
         .map(BString::from)
     );
-    let locked = locked_names();
-    for name in expanded.packages {
+    let locked = locked_owners();
+    for name in ["bash-sh", "rpm-build"] {
         assert!(
-            locked.contains(name.as_slice()),
+            locked.contains_key(name.as_bytes()),
             "{name} is absent from base.lock"
         );
+    }
+    for name in [
+        "cpp-build",
+        "gcc-build",
+        "gcc-build-PIE",
+        "libstdc++-build-devel",
+    ] {
+        assert_eq!(locked.get(name.as_bytes()).copied(), Some(SLFO), "{name}");
     }
 }

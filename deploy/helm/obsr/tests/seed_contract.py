@@ -19,27 +19,39 @@ import yaml
 
 
 SEED = Path(__file__).resolve().parents[3] / "staging" / "seed"
-PROJECT_CONFIG = (SEED / "prjconf").read_bytes()
-BASE_NAME = "openSUSE:Leap:16.0:Base"
+SLFO_NAME = "SUSE:SLFO:1.2"
+BACKPORTS_NAME = "openSUSE:Backports:SLE-16.0"
 LEAP_NAME = "openSUSE:Leap:16.0"
 HOME_NAME = "home:admin"
-BASE = f"/source/{BASE_NAME}"
+SLFO = f"/source/{SLFO_NAME}"
+BACKPORTS = f"/source/{BACKPORTS_NAME}"
 LEAP = f"/source/{LEAP_NAME}"
 HOME = f"/source/{HOME_NAME}"
 PROJECTS = {
-    BASE: (BASE_NAME, "disable", None),
-    LEAP: (LEAP_NAME, "enable", BASE_NAME),
-    HOME: (HOME_NAME, None, LEAP_NAME),
+    SLFO: (SLFO_NAME, "disable", (), {}),
+    BACKPORTS: (BACKPORTS_NAME, "disable", (SLFO_NAME,), {"rebuild": "local"}),
+    LEAP: (LEAP_NAME, "enable", (BACKPORTS_NAME, SLFO_NAME), {"rebuild": "local"}),
+    HOME: (HOME_NAME, None, (LEAP_NAME,), {}),
 }
+CONFIG_FILES = {
+    SLFO: "slfo.prjconf",
+    BACKPORTS: "backports.prjconf",
+    LEAP: "prjconf",
+}
+PROJECT_CONFIGS = {project: (SEED / path).read_bytes() for project, path in CONFIG_FILES.items()}
 SIGNED_PROJECTS = (LEAP, HOME)
-REPO = f"/build/{BASE_NAME}/standard/x86_64/_repository"
+REPOS = {name: f"/build/{name}/standard/x86_64/_repository" for name in (SLFO_NAME, BACKPORTS_NAME)}
 PACKAGES = ("glibc", "kernel", "zlib", "gawk", "hello")
 PACKAGE_ROUTES = {f"{LEAP}/{pkg}": pkg for pkg in PACKAGES}
 INITIAL_WRITES = [
-    ("PUT", BASE + "/_meta"),
-    ("PUT", BASE + "/_config"),
-    ("PUT", REPO + "/base.cpio"),
+    ("PUT", SLFO + "/_meta"),
+    ("PUT", SLFO + "/_config"),
+    ("PUT", REPOS[SLFO_NAME] + "/base.cpio"),
+    ("PUT", BACKPORTS + "/_meta"),
+    ("PUT", BACKPORTS + "/_config"),
+    ("PUT", REPOS[BACKPORTS_NAME] + "/base.cpio"),
     ("PUT", LEAP + "/_meta"),
+    ("PUT", LEAP + "/_config"),
     ("POST", LEAP),
     ("PUT", HOME + "/_meta"),
     ("POST", HOME),
@@ -52,17 +64,20 @@ CREDENTIALS = (CLIENT_SECRET, quote(CLIENT_SECRET, safe=""), TOKEN_PREFIX)
 PROXY_ENV = ("http_proxy", "https_proxy", "no_proxy", "all_proxy")
 PROXIED_UPSTREAM = "http://seed-upstream.invalid"
 OBS_ORIGIN = "https://api.opensuse.org"
-SLFO_REPOSITORY = "public/build/SUSE:SLFO:1.2/standard/x86_64/_repository"
-RPM_PATHS = {
-    "gcc": "x86_64/gcc-1.2-3.x86_64.rpm",
-    "libgcc": "x86_64/libgcc-1.2~rc1-3.x86_64.rpm",
-    "libgcc-compat": f"{SLFO_REPOSITORY}/libgcc-compat.rpm",
-}
-RPM_FILENAMES = {name: path.rsplit("/", 1)[1] for name, path in RPM_PATHS.items()}
-RPM_ROUTES = {
-    name: ("/obs/" if path.startswith("public/") else "/cdn/") + path
-    for name, path in RPM_PATHS.items()
-}
+# Equal aliases across owners intentionally have different contents.
+RPM_ROWS = (
+    (SLFO_NAME, "gcc"),
+    (SLFO_NAME, "libgcc"),
+    (BACKPORTS_NAME, "gcc"),
+    (BACKPORTS_NAME, "libgcc-compat"),
+)
+
+
+def rpm_route(owner, name):
+    return f"/obs/public{REPOS[owner]}/{name}.rpm"
+
+
+RPM_ROUTES = [rpm_route(*row) for row in RPM_ROWS]
 IMAGE = None
 
 
@@ -112,8 +127,9 @@ def rpm(files):
 class State:
     def __init__(self):
         self.objects = {}
-        self.config = None  # b"" is a deliberate, versioned deletion.
-        self.repo = {}
+        self.configs = {}  # b"" is a deliberate, versioned deletion.
+        self.repos = {}
+        self.repo_probes = []
         self.keys = {}
         self.missing_key_probes = set()
         self.committed = {}
@@ -123,6 +139,7 @@ class State:
         self.tokens = 0
         self.last_download_token = 0
         self.upstream = {}
+        self.expected_rpms = {}
         self.expected_sources = {}
         self.fail = {}
         self.errors = []
@@ -130,14 +147,17 @@ class State:
         self.invalid_token = False
 
     def fixtures(self, root):
-        def lock_row(name, path, data, spec="", *, route=None):
-            self.upstream[route or "/cdn/" + path] = data
-            return " ".join(filter(None, (name, path, hashlib.sha256(data).hexdigest(), spec)))
+        def lock_source(name, path, data, spec):
+            self.upstream["/cdn/" + path] = data
+            return f"{name} {path} {hashlib.sha256(data).hexdigest()} {spec}"
 
-        base_rows = [
-            lock_row(name, path, rpm({"binary": name.encode()}), route=RPM_ROUTES[name])
-            for name, path in RPM_PATHS.items()
-        ]
+        base_rows = []
+        for owner, name in RPM_ROWS:
+            route = rpm_route(owner, name)
+            binary = rpm({"binary": f"{owner}/{name}".encode()})
+            self.upstream[route] = binary
+            self.expected_rpms.setdefault(owner, {})[f"{name}.rpm"] = binary
+            base_rows.append(f"{owner} {name} {route.removeprefix('/obs/')} {hashlib.sha256(binary).hexdigest()}")
         source_rows = []
         for pkg in PACKAGES:
             spec = f"{pkg}.spec" if pkg != "kernel" else "kernel-default.spec"
@@ -145,7 +165,7 @@ class State:
             files = {spec: recipe, "patch & fix+.patch": b"patch\n"}
             self.expected_sources[pkg] = files
             if pkg == "kernel":
-                source_rows.append(lock_row(
+                source_rows.append(lock_source(
                     pkg, "src/kernel-source.src.rpm",
                     rpm({"kernel-source.spec": b"wrong recipe\n", "patch & fix+.patch": b"patch\n"}), "-"
                 ))
@@ -154,13 +174,12 @@ class State:
             else:
                 data = rpm(files)
                 filename = f"{pkg}.src.rpm"
-            source_rows.append(lock_row(pkg, f"src/{filename}", data, spec))
+            source_rows.append(lock_source(pkg, f"src/{filename}", data, spec))
 
         for name, rows in (("base.lock", base_rows), ("sources.lock", source_rows)):
             (root / name).write_text("# pinned fixtures\n\n" + "\n".join(rows) + "\n")
-        for name in ("seed.sh", "base.xml", "leap.xml", "home.xml"):
+        for name in ("seed.sh", "slfo.xml", "backports.xml", "leap.xml", "home.xml", *CONFIG_FILES.values()):
             shutil.copyfile(SEED / name, root / name)
-        (root / "prjconf").write_bytes(PROJECT_CONFIG)
         (root / "client-secret").write_text(CLIENT_SECRET + "\n")
         (root / "client-secret").chmod(0o600)
         # Following redirects or enabling curl diagnostics via a user's
@@ -212,17 +231,21 @@ class State:
         if route.endswith("/_history"):
             assert query == {"limit": ["1"]}, query
             target = route.removesuffix("/_history")
-            if target == BASE + "/_project":
-                assert BASE + "/_meta" in self.objects
-                configured = self.config is not None
+            if target.endswith("/_project"):
+                project = target.removesuffix("/_project")
+                assert project in PROJECT_CONFIGS and project + "/_meta" in self.objects
+                configured = project in self.configs
             else:
                 assert target + "/_meta" in self.objects
                 configured = PACKAGE_ROUTES[target] in self.committed
             rev = '<revision rev="1"><comment>present</comment></revision>' if configured else ""
             return 200, f"<revisionlist>\n{rev}\n</revisionlist>".encode()
-        if route == REPO:
+        if route in REPOS.values():
+            owner = route.split("/")[2]
+            assert not query and f"/source/{owner}" in self.configs
+            self.repo_probes.append(owner)
             root = ET.Element("binarylist")
-            for name in self.repo:
+            for name in self.repos.get(owner, {}):
                 ET.SubElement(root, "binary", {"filename": name, "size": "1", "mtime": "42"})
             return 200, ET.tostring(root)
         if route.endswith("/_pubkey"):
@@ -237,7 +260,7 @@ class State:
 
     @staticmethod
     def check_project(project, tree):
-        name, flag, parent = PROJECTS[project]
+        name, flag, parents, attributes = PROJECTS[project]
         assert tree.tag == "project" and tree.attrib == {"name": name}
         tags = ["title", "description", "person", "repository"]
         if flag:
@@ -251,12 +274,11 @@ class State:
                 assert not setting.attrib and [child.tag for child in setting] == [flag]
                 assert not setting[0].attrib and not len(setting[0])
         repo = tree.find("repository")
-        assert repo.attrib == {"name": "standard"}
-        assert [child.tag for child in repo] == (["path", "arch"] if parent else ["arch"])
+        assert repo.attrib == {"name": "standard", **attributes}
+        assert [child.tag for child in repo] == ["path"] * len(parents) + ["arch"]
         arch = repo.find("arch")
         assert arch.text == "x86_64" and not arch.attrib and not len(arch)
-        if parent:
-            path = repo.find("path")
+        for path, parent in zip(repo.findall("path"), parents, strict=True):
             assert path.attrib == {"project": parent, "repository": "standard"} and not len(path)
 
     def require_signing_keys(self):
@@ -276,21 +298,26 @@ class State:
                 }
             self.objects[route] = body
             return 201, b'<status code="ok"/>'
-        if method == "PUT" and route == BASE + "/_config":
-            assert not query and BASE + "/_meta" in self.objects and self.config is None
-            assert body == PROJECT_CONFIG
-            self.config = body
+        if method == "PUT" and route.endswith("/_config"):
+            project = route.removesuffix("/_config")
+            assert not query and project + "/_meta" in self.objects and project not in self.configs
+            assert body == PROJECT_CONFIGS[project]
+            self.configs[project] = body
             return 204, b""
-        if method == "PUT" and route == REPO + "/base.cpio":
+        if method == "PUT" and route.endswith("/base.cpio"):
+            owner = route.split("/")[2]
+            assert route == REPOS[owner] + "/base.cpio"
             assert not query, "batch must not wipe existing RPMs"
-            assert BASE + "/_meta" in self.objects and self.config is not None
+            assert f"/source/{owner}" in self.configs
             assert self.tokens > self.last_download_token, "stale token after RPM downloads"
             files = read_cpio(body)
-            expected = {RPM_FILENAMES[name]: self.upstream[path] for name, path in RPM_ROUTES.items()}
+            assert files, "empty repository archive"
+            repo = self.repos.setdefault(owner, {})
+            expected = self.expected_rpms[owner]
             for filename, contents in files.items():
-                assert filename not in self.repo, "overwriting repository RPM"
+                assert filename not in repo, "overwriting repository RPM"
                 assert contents == expected[filename]
-            self.repo.update(files)
+            repo.update(files)
             return 200, b'<status code="ok"/>'
         if method == "POST" and route in SIGNED_PROJECTS:
             assert query == {"cmd": ["createkey"]} and route not in self.keys
@@ -385,20 +412,18 @@ class SeedLockContract(unittest.TestCase):
             if line.strip() and not line.lstrip().startswith("#"):
                 yield line.split()
 
-    def test_binary_lock_pins_both_origins_and_one_rpm_per_package(self):
-        cdn, obs = set(), set()
-        for name, path, sha in self.rows("base.lock"):
-            self.assertNotIn(name, cdn | obs)
+    def test_binary_lock_pins_the_exact_obs_alias_for_each_owner(self):
+        owners = set()
+        seen = set()
+        for owner, name, path, sha in self.rows("base.lock"):
+            self.assertIn(owner, REPOS)
+            self.assertRegex(name, r"^[A-Za-z0-9._+-]+$")
+            self.assertNotIn((owner, name), seen)
             self.assertRegex(sha, r"^[a-f0-9]{64}$")
-            if path.startswith("public/"):
-                self.assertEqual(path, f"{SLFO_REPOSITORY}/{name}.rpm")
-                obs.add(name)
-            else:
-                self.assertTrue(path.startswith("distribution/leap/16.0/repo/oss/"), path)
-                self.assertTrue(path.endswith(".rpm"), path)
-                cdn.add(name)
-        self.assertTrue(cdn, "missing Leap CDN packages")
-        self.assertTrue(obs, "missing SLFO OBS toolchain")
+            self.assertEqual(path, f"public{REPOS[owner]}/{name}.rpm")
+            owners.add(owner)
+            seen.add((owner, name))
+        self.assertEqual(owners, REPOS.keys(), "missing binary seed layer")
 
     def test_source_lock_uses_only_leap_cdn(self):
         packages = set()
@@ -418,6 +443,10 @@ class SeedContract(unittest.TestCase):
         self.state = State()
         self.state.fixtures(self.root)
         self.server = self.serve()
+
+    def reset_state(self):
+        self.state = self.server.state = State()
+        self.state.fixtures(self.root)
 
     def serve(self, handler=Handler, *, allowed_prefixes=()):
         server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
@@ -463,8 +492,8 @@ curl() {
     case "$target" in
         "$EXPECTED_TOKEN_URL")
             command curl "${@:1:$#-1}" "$FIXTURE_TOKEN_URL" ;;
-        "$EXPECTED_OBS_URL")
-            command curl "${@:1:$#-1}" "$FIXTURE_OBS_URL" ;;
+        "$EXPECTED_OBS_ORIGIN"/public/build/*)
+            command curl "${@:1:$#-1}" "$FIXTURE_OBS_ORIGIN${target#"$EXPECTED_OBS_ORIGIN"}" ;;
         "$OBSR_SEED_API"/source/* | "$OBSR_SEED_API"/build/* | "$OBSR_SEED_UPSTREAM"/* | "${OBSR_SEED_OBS_UPSTREAM:-}"/*)
             command curl "$@" ;;
         *)
@@ -477,8 +506,8 @@ curl() {
                 "BASH_ENV": str(root / "curl-fixture.sh"),
                 "EXPECTED_TOKEN_URL": expected_token_url or url + TOKEN_ENDPOINT,
                 "FIXTURE_TOKEN_URL": url + TOKEN_ENDPOINT,
-                "EXPECTED_OBS_URL": f"{OBS_ORIGIN}/{RPM_PATHS['libgcc-compat']}" if default_obs else "",
-                "FIXTURE_OBS_URL": url + RPM_ROUTES["libgcc-compat"],
+                "EXPECTED_OBS_ORIGIN": OBS_ORIGIN if default_obs else "",
+                "FIXTURE_OBS_ORIGIN": url + "/obs",
             })
         args = ["-x", str(root / "seed.sh")]
         if IMAGE:
@@ -532,29 +561,28 @@ curl() {
         self.seed(issuer=f"http://127.0.0.1:{issuer.server_port}", proxy=f"http://127.0.0.1:{proxy.server_port}")
 
         self.assertEqual(proxy.requests, [PROXIED_UPSTREAM + path for path in self.state.upstream])
-        self.assertEqual(set(self.state.repo), set(RPM_FILENAMES.values()))
+        self.assertEqual(self.state.repos, self.state.expected_rpms)
         self.assertEqual(self.state.committed, self.state.expected_sources)
 
     def test_obs_download_defaults_to_the_public_api_origin(self):
         self.seed(default_obs=True)
-        self.assertIn(RPM_ROUTES["libgcc-compat"], self.state.downloads)
+        self.assertEqual([route for route in self.state.downloads if route.startswith("/obs/")], RPM_ROUTES)
 
     def test_create_sign_stage_commit_then_rerun_without_writes(self):
         output = self.seed()
-        self.assertIn("seed: imported 3 base RPM(s)", output)
-        self.assertIn(f"seed: created configuration for {BASE_NAME}", output)
-        for project in (BASE_NAME, LEAP_NAME, HOME_NAME):
+        for project in (SLFO_NAME, BACKPORTS_NAME, LEAP_NAME, HOME_NAME):
             self.assertIn(f"seed: created project {project}\n", output)
         for project in (LEAP_NAME, HOME_NAME):
             self.assertIn(f"seed: created signing key for {project}\n", output)
-        self.assertNotIn(f"seed: created signing key for {BASE_NAME}", output)
         self.assertIn(f"seed: imported sources for {LEAP_NAME}/kernel", output)
         self.assertNotIn(f"{HOME_NAME}/", output)
         self.assertNotIn("no changes", output)
         self.assertEqual(self.state.writes[:len(INITIAL_WRITES)], INITIAL_WRITES)
         self.assertEqual(set(self.state.keys), set(SIGNED_PROJECTS))
-        self.assertEqual(set(self.state.repo), set(RPM_FILENAMES.values()))
-        self.assertEqual(self.state.downloads[:len(RPM_ROUTES)], list(RPM_ROUTES.values()))
+        self.assertEqual(self.state.configs, PROJECT_CONFIGS)
+        self.assertEqual(self.state.repos, self.state.expected_rpms)
+        self.assertEqual(self.state.repo_probes, list(REPOS))
+        self.assertEqual(self.state.downloads[:len(RPM_ROUTES)], RPM_ROUTES)
         self.assertEqual(self.state.committed, self.state.expected_sources)
         self.assertEqual([route for method, route in self.state.writes[len(INITIAL_WRITES):] if method == "POST"],
                          list(PACKAGE_ROUTES))
@@ -567,37 +595,41 @@ curl() {
         self.assertIn("seed: no changes; all seed data already present", output)
 
     def test_keep_edits_and_other_versions_while_only_filling_gaps(self):
-        for retained_rpm in ("gcc-99-1.noarch.rpm", RPM_FILENAMES["gcc"]):
+        for retained_rpm in ("gcc-99-1.noarch.rpm", "gcc.rpm"):
             with self.subTest(retained_rpm=retained_rpm):
-                self.state = self.server.state = State()
-                self.state.fixtures(self.root)
+                self.reset_state()
                 self.state.objects.update({p + "/_meta": b"custom project" for p in PROJECTS})
                 self.state.objects.update({f"{LEAP}/{pkg}/_meta": b"custom package" for pkg in PACKAGES[:-1]})
-                self.state.config = b""  # This is a config revision, not a never-created config.
-                self.state.repo = {retained_rpm: b"custom RPM", "libgcc.rpm": b"built alias"}
+                self.state.configs = {SLFO: b"", LEAP: b"custom Leap config"}
+                orig_slfo = {retained_rpm: b"custom RPM", "libgcc.rpm": b"built alias"}
+                self.state.repos[SLFO_NAME] = orig_slfo.copy()
                 self.state.committed = {pkg: {"custom.spec": b"source edits"} for pkg in PACKAGES[:-1]}
                 self.state.keys = {LEAP: b"custom Leap key", HOME: b"custom home key"}
                 orig_objects = self.state.objects.copy()
-                orig_repo = self.state.repo.copy()
                 orig_sources = self.state.committed.copy()
                 orig_keys = self.state.keys.copy()
                 output = self.seed()
-                self.assertEqual(self.state.config, b"")
+                self.assertEqual(self.state.configs, {
+                    SLFO: b"", BACKPORTS: PROJECT_CONFIGS[BACKPORTS], LEAP: b"custom Leap config",
+                })
                 for path, body in orig_objects.items():
                     self.assertEqual(self.state.objects[path], body)
                 for pkg, files in orig_sources.items():
                     self.assertEqual(self.state.committed[pkg], files)
-                for filename, data in orig_repo.items():
-                    self.assertEqual(self.state.repo[filename], data)
+                self.assertEqual(self.state.repos, {
+                    SLFO_NAME: orig_slfo,
+                    BACKPORTS_NAME: self.state.expected_rpms[BACKPORTS_NAME],
+                })
                 self.assertEqual(self.state.keys, orig_keys)
                 self.assertEqual(self.state.committed["hello"], self.state.expected_sources["hello"])
-                self.assertIn("seed: imported 1 base RPM(s)", output)
                 self.assertIn(f"seed: imported sources for {LEAP_NAME}/hello", output)
                 self.assertEqual(self.state.downloads, [
-                    RPM_ROUTES["libgcc-compat"], "/cdn/src/hello.src.rpm",
+                    rpm_route(BACKPORTS_NAME, "gcc"), rpm_route(BACKPORTS_NAME, "libgcc-compat"),
+                    "/cdn/src/hello.src.rpm",
                 ])
                 self.assertEqual(self.state.writes, [
-                    ("PUT", REPO + "/base.cpio"),
+                    ("PUT", BACKPORTS + "/_config"),
+                    ("PUT", REPOS[BACKPORTS_NAME] + "/base.cpio"),
                     ("PUT", LEAP + "/hello/_meta"),
                     ("PUT", LEAP + "/hello/hello.spec"),
                     ("PUT", LEAP + "/hello/patch & fix+.patch"),
@@ -626,8 +658,7 @@ curl() {
             before_key = INITIAL_WRITES.index(("POST", project))
             for status in (403, 503):
                 with self.subTest(project=project, status=status):
-                    self.state = self.server.state = State()
-                    self.state.fixtures(self.root)
+                    self.reset_state()
                     self.state.fail["GET", project + "/_pubkey"] = status
                     self.seed(f"HTTP {status}")
                     self.assertEqual(self.state.writes, INITIAL_WRITES[:before_key])
@@ -635,7 +666,7 @@ curl() {
                         route for method, route in INITIAL_WRITES[:before_key] if method == "POST"
                     })
                     self.assertEqual(self.state.committed, {})
-                    self.assertEqual(self.state.downloads, list(RPM_ROUTES.values()))
+                    self.assertEqual(self.state.downloads, RPM_ROUTES)
 
                     if status == 503:
                         self.state.writes.clear()
@@ -648,19 +679,22 @@ curl() {
                         self.assertEqual(self.state.committed, self.state.expected_sources)
 
     def test_resume_after_config_and_source_upload_interruptions(self):
-        self.state.fail["PUT", BASE + "/_config"] = 503
+        backports_config = ("PUT", BACKPORTS + "/_config")
+        before_config = INITIAL_WRITES.index(backports_config)
+        self.state.fail[backports_config] = 503
         self.seed("HTTP 503")
-        self.assertEqual(self.state.writes, [("PUT", BASE + "/_meta")])
-        self.assertIsNone(self.state.config)
+        self.assertEqual(self.state.writes, INITIAL_WRITES[:before_config])
+        self.assertEqual(self.state.configs, {SLFO: PROJECT_CONFIGS[SLFO]})
+        self.assertEqual(self.state.repos, {SLFO_NAME: self.state.expected_rpms[SLFO_NAME]})
 
         self.state.fail["PUT", LEAP + "/glibc/patch & fix+.patch"] = 503
         self.state.writes.clear()
         self.seed("HTTP 503")
-        self.assertEqual(self.state.writes, INITIAL_WRITES[1:] + [
+        self.assertEqual(self.state.writes, INITIAL_WRITES[before_config:] + [
             ("PUT", LEAP + "/glibc/_meta"),
             ("PUT", LEAP + "/glibc/glibc.spec"),
         ])
-        self.assertEqual(self.state.config, PROJECT_CONFIG)
+        self.assertEqual(self.state.configs, PROJECT_CONFIGS)
         self.assertEqual(set(self.state.staged["glibc"]), {"glibc.spec"})
         self.assertEqual(self.state.committed, {})
 
@@ -677,74 +711,86 @@ curl() {
         self.assertEqual(self.state.committed, {})
 
     def test_reject_non_success_statuses_and_redirects(self):
+        before_slfo_import = INITIAL_WRITES.index(("PUT", REPOS[SLFO_NAME] + "/base.cpio"))
+        before_backports_import = INITIAL_WRITES.index(("PUT", REPOS[BACKPORTS_NAME] + "/base.cpio"))
         cases = (
-            ("POST", TOKEN_ENDPOINT, 302),
-            ("GET", BASE + "/_meta", 302),
-            ("GET", BASE + "/_meta", 403),
-            ("GET", BASE + "/_meta", 500),
-            ("PUT", BASE + "/_meta", 404),
-            ("GET", RPM_ROUTES["gcc"], 302),
-            ("GET", RPM_ROUTES["gcc"], 404),
-            ("GET", RPM_ROUTES["libgcc-compat"], 302),
-            ("GET", RPM_ROUTES["libgcc-compat"], 404),
+            ("POST", TOKEN_ENDPOINT, 302, 0),
+            ("GET", SLFO + "/_meta", 302, 0),
+            ("GET", SLFO + "/_meta", 403, 0),
+            ("GET", SLFO + "/_meta", 500, 0),
+            ("PUT", SLFO + "/_meta", 404, 0),
+            ("GET", rpm_route(SLFO_NAME, "gcc"), 302, before_slfo_import),
+            ("GET", rpm_route(SLFO_NAME, "gcc"), 404, before_slfo_import),
+            ("GET", rpm_route(BACKPORTS_NAME, "libgcc-compat"), 302, before_backports_import),
+            ("GET", rpm_route(BACKPORTS_NAME, "libgcc-compat"), 404, before_backports_import),
         )
-        fixture_upstream = self.state.upstream
-        for method, path, status in cases:
+        for method, path, status, before_failure in cases:
             with self.subTest(method=method, path=path, status=status):
-                self.state = self.server.state = State()
-                self.state.upstream = fixture_upstream
+                self.reset_state()
                 self.state.fail[method, path] = status
                 self.seed(f"HTTP {status}")
-                self.assertNotIn(("PUT", REPO + "/base.cpio"), self.state.writes)
+                self.assertEqual(self.state.writes, INITIAL_WRITES[:before_failure])
 
-    def test_reject_mismatched_checksum_before_upload(self):
-        for route in (RPM_ROUTES["gcc"], RPM_ROUTES["libgcc-compat"]):
-            with self.subTest(route=route):
-                self.state = self.server.state = State()
-                self.state.fixtures(self.root)
+    def test_reject_mismatched_checksum_without_uploading_the_failed_batch(self):
+        for owner, package, imported in (
+            (SLFO_NAME, "libgcc", ()),
+            (BACKPORTS_NAME, "libgcc-compat", (SLFO_NAME,)),
+        ):
+            with self.subTest(owner=owner):
+                self.reset_state()
+                route = rpm_route(owner, package)
                 self.state.upstream[route] = b"wrong bytes"
-                self.seed("sha256 mismatch")
-                self.assertEqual(self.state.writes, INITIAL_WRITES[:2])
-                self.assertEqual(self.state.repo, {})
+                self.seed(f"sha256 mismatch for {route.removeprefix('/obs/')}")
+                before_import = INITIAL_WRITES.index(("PUT", REPOS[owner] + "/base.cpio"))
+                self.assertEqual(self.state.writes, INITIAL_WRITES[:before_import])
+                self.assertEqual(self.state.repos, {prior: self.state.expected_rpms[prior] for prior in imported})
+                self.assertEqual(self.state.downloads, RPM_ROUTES[:RPM_ROUTES.index(route) + 1])
 
     def test_retry_after_obs_download_failure(self):
-        self.state.fail["GET", RPM_ROUTES["libgcc-compat"]] = 503
+        self.state.fail["GET", rpm_route(BACKPORTS_NAME, "libgcc-compat")] = 503
         self.seed("HTTP 503")
-        self.assertEqual(self.state.downloads, list(RPM_ROUTES.values()))
-        self.assertEqual(self.state.writes, INITIAL_WRITES[:2])
-        self.assertEqual(self.state.repo, {})
+        self.assertEqual(self.state.downloads, RPM_ROUTES)
+        before_import = INITIAL_WRITES.index(("PUT", REPOS[BACKPORTS_NAME] + "/base.cpio"))
+        self.assertEqual(self.state.writes, INITIAL_WRITES[:before_import])
+        self.assertEqual(self.state.repos, {SLFO_NAME: self.state.expected_rpms[SLFO_NAME]})
 
         self.state.writes.clear()
         self.state.downloads.clear()
         self.seed()
-        self.assertEqual(self.state.downloads[:len(RPM_ROUTES)], list(RPM_ROUTES.values()))
-        self.assertEqual(self.state.writes[:len(INITIAL_WRITES) - 2], INITIAL_WRITES[2:])
-        self.assertEqual(set(self.state.repo), set(RPM_FILENAMES.values()))
+        self.assertEqual([route for route in self.state.downloads if route.startswith("/obs/")], [
+            rpm_route(BACKPORTS_NAME, "gcc"), rpm_route(BACKPORTS_NAME, "libgcc-compat"),
+        ])
+        remaining = INITIAL_WRITES[before_import:]
+        self.assertEqual(self.state.writes[:len(remaining)], remaining)
+        self.assertEqual(self.state.repos, self.state.expected_rpms)
 
-    def test_reject_unapproved_obs_paths_and_wrong_alias(self):
+    def test_reject_wrong_binary_owners_and_aliases_before_seed_writes(self):
+        slfo_path = f"public{REPOS[SLFO_NAME]}/gcc.rpm"
         cases = (
-            (SLFO_REPOSITORY.replace("SUSE:SLFO:1.2", "SUSE:SLFO:1.3") + "/gcc.rpm",
-             "invalid locked CDN RPM path"),
-            (SLFO_REPOSITORY.replace("x86_64", "aarch64") + "/gcc.rpm",
-             "invalid locked CDN RPM path"),
-            (f"{SLFO_REPOSITORY}/../gcc.rpm", "invalid base.lock OBS path"),
-            (f"{SLFO_REPOSITORY}/other.rpm", "invalid base.lock OBS path"),
+            (LEAP_NAME, slfo_path, "invalid base.lock owner"),
+            (HOME_NAME, slfo_path, "invalid base.lock owner"),
+            (BACKPORTS_NAME, slfo_path, "invalid base.lock OBS path"),
+            (SLFO_NAME, slfo_path.replace("SUSE:SLFO:1.2", "SUSE:SLFO:1.3"), "invalid base.lock OBS path"),
+            (SLFO_NAME, slfo_path.replace("x86_64", "aarch64"), "invalid base.lock OBS path"),
+            (SLFO_NAME, slfo_path.replace("/gcc.rpm", "/../gcc.rpm"), "invalid base.lock OBS path"),
+            (SLFO_NAME, slfo_path.replace("/gcc.rpm", "/other.rpm"), "invalid base.lock OBS path"),
+            (SLFO_NAME, "distribution/leap/16.0/repo/oss/x86_64/gcc.rpm", "invalid base.lock OBS path"),
         )
-        for path, error in cases:
-            with self.subTest(path=path):
-                self.state = self.server.state = State()
-                self.state.fixtures(self.root)
-                (self.root / "base.lock").write_text(f"gcc {path} {'0' * 64}\n")
+        for owner, path, error in cases:
+            with self.subTest(owner=owner, path=path):
+                self.reset_state()
+                with (self.root / "base.lock").open("a") as lock:
+                    lock.write(f"{owner} gcc {path} {'0' * 64}\n")
                 self.seed(error)
-                self.assertEqual(self.state.writes, INITIAL_WRITES[:2])
+                self.assertEqual(self.state.writes, [])
                 self.assertEqual(self.state.downloads, [])
 
     def test_reject_obs_paths_in_source_lock(self):
         (self.root / "sources.lock").write_text(
-            f"glibc {SLFO_REPOSITORY}/glibc.rpm {'0' * 64} glibc.spec\n"
+            f"glibc public{REPOS[SLFO_NAME]}/glibc.rpm {'0' * 64} glibc.spec\n"
         )
         self.seed("invalid locked CDN RPM path")
-        self.assertEqual(self.state.downloads, list(RPM_ROUTES.values()))
+        self.assertEqual(self.state.downloads, RPM_ROUTES)
         self.assertEqual(self.state.writes, INITIAL_WRITES + [("PUT", LEAP + "/glibc/_meta")])
 
     def test_reject_invalid_bearer_header(self):

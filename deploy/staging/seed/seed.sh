@@ -5,15 +5,14 @@ shopt -s nullglob dotglob
 umask 077
 export LC_ALL=C
 
+slfo=SUSE:SLFO:1.2
+backports=openSUSE:Backports:SLE-16.0
 leap=openSUSE:Leap:16.0
-base=$leap:Base
 home=home:admin
-repo=/build/$base/standard/x86_64/_repository
 api=${OBSR_SEED_API:-http://obsr-api.obsr-staging.svc:8080}
 issuer=${OBSR_SEED_ISSUER:-http://keycloak-obsr-staging.obsr-staging.svc:8080/realms/obsr-staging}
 upstream=${OBSR_SEED_UPSTREAM:-https://downloadcontentcdn.opensuse.org}
 obs_upstream=${OBSR_SEED_OBS_UPSTREAM:-https://api.opensuse.org}
-obs_repository=public/build/SUSE:SLFO:1.2/standard/x86_64/_repository
 secret_file=${OBSR_SEED_SECRET_FILE:-/etc/obsr-seed-oidc/client-secret}
 data=${OBSR_SEED_DATA_DIR:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)}
 
@@ -109,6 +108,17 @@ ensure_project() {
     fi
 }
 
+ensure_layer() {
+    local project=$1
+    ensure_project "$project" "$2"
+    # GET _config returns empty for both a missing config and a saved deletion.
+    # The _project history distinguishes those states, including on restart.
+    if ! has_history "/source/$project/_project"; then
+        put "/source/$project/_config" text/plain "$3"
+        changed "created configuration for $project"
+    fi
+}
+
 ensure_signing_key() {
     if ! probe "/source/$1/_pubkey"; then
         write_api POST "/source/$1?cmd=createkey"
@@ -145,16 +155,27 @@ download() {
         die "sha256 mismatch for $path"
 }
 
-seed_base() {
-    ensure_project "$base" "$data/base.xml"
-    # GET _config returns empty for both a missing config and a saved deletion.
-    # The _project history distinguishes those states, including on restart.
-    if ! has_history "/source/$base/_project"; then
-        put "/source/$base/_config" text/plain "$data/prjconf"
-        changed "created configuration for $base"
-    fi
+prepare_binary_locks() {
+    local owner name path sha extra
+    while read -r owner name path sha extra || [[ -n $owner ]]; do
+        [[ -n $owner && $owner != \#* ]] || continue
+        case "$owner" in
+            "$slfo"|"$backports") ;;
+            *) die 'invalid base.lock owner' ;;
+        esac
+        [[ $name =~ ^[a-zA-Z0-9._+-]+$ && $sha =~ ^[a-f0-9]{64}$ && -z $extra ]] ||
+            die 'invalid base.lock entry'
+        [[ $path == "public/build/$owner/standard/x86_64/_repository/$name.rpm" ]] ||
+            die 'invalid base.lock OBS path'
+        printf '%s %s\n' "$name" "$sha" >> "$work/$owner.lock"
+    done < "$data/base.lock"
+}
 
-    local name path sha extra origin file missing=0
+seed_binaries() {
+    local project=$1 repo=/build/$1/standard/x86_64/_repository lock=$work/$1.lock
+    [[ -f $lock ]] || return 0
+
+    local name sha file missing=0
     local -A present=()
     if probe "$repo"; then
         # Direct uploads use their RPM filenames; build results use NAME.rpm.
@@ -169,36 +190,28 @@ seed_base() {
                     print file
             }
             END { if (!root) exit 1 }
-        ' "$response" > "$work/present" || die 'invalid base repository listing'
+        ' "$response" > "$work/present" || die "invalid repository listing for $project"
         while IFS= read -r name; do present[$name]=1; done < "$work/present"
     fi
-    mkdir -- "$work/base"
-    while read -r name path sha extra || [[ -n $name ]]; do
-        [[ -n $name && $name != \#* ]] || continue
-        [[ $name =~ ^[a-zA-Z0-9._+-]+$ && -n $path && -n $sha && -z $extra ]] ||
-            die 'invalid base.lock entry'
-        if [[ $path == "$obs_repository/"* ]]; then
-            [[ $path == "$obs_repository/$name.rpm" ]] || die 'invalid base.lock OBS path'
-            origin=$obs_upstream
-        else
-            validate_cdn_path "$path"
-            origin=$upstream
-        fi
+    while read -r name sha; do
         [[ ! ${present[$name]+yes} ]] || continue
-        file=${path##*/}
-        download "$origin" "$path" "$sha" "$work/base/$file"
+        if (( missing == 0 )); then
+            mkdir -- "$work/rpms"
+        fi
+        file=$name.rpm
+        download "$obs_upstream" "public$repo/$file" "$sha" "$work/rpms/$file"
         present[$name]=1
         printf '%s\0' "$file" >> "$work/missing"
         ((missing += 1))
-    done < "$data/base.lock"
+    done < "$lock"
     if (( missing > 0 )); then
-        (cd -- "$work/base" && cpio -o -0 -H newc) < "$work/missing" \
+        (cd -- "$work/rpms" && cpio -o -0 -H newc) < "$work/missing" \
             > "$work/base.cpio" 2>/dev/null || die 'cannot create repository archive'
         authenticate
         put "$repo/base.cpio" application/octet-stream "$work/base.cpio"
-        changed "imported $missing base RPM(s)"
+        changed "imported $missing RPM(s) into $project"
+        rm -rf -- "$work/rpms" "$work/base.cpio" "$work/missing"
     fi
-    rm -rf -- "$work/base" "$work/base.cpio"
 }
 
 rpm_header_end() {
@@ -294,10 +307,13 @@ seed_package() {
     rm -rf -- "$work/files"
 }
 
+prepare_binary_locks
 authenticate
-seed_base
-authenticate
-ensure_project "$leap" "$data/leap.xml"
+ensure_layer "$slfo" "$data/slfo.xml" "$data/slfo.prjconf"
+seed_binaries "$slfo"
+ensure_layer "$backports" "$data/backports.xml" "$data/backports.prjconf"
+seed_binaries "$backports"
+ensure_layer "$leap" "$data/leap.xml" "$data/prjconf"
 ensure_signing_key "$leap"
 ensure_project "$home" "$data/home.xml"
 ensure_signing_key "$home"

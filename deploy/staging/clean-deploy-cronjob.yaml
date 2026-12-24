@@ -128,7 +128,8 @@ data:
     for file in "$chart/Chart.yaml" "$chart/values-staging.yaml" \
         "$staging/postgresql.yaml" "$staging/valkey.yaml" "$staging/keycloak.yaml" \
         "$seed" "$seed_data/base.lock" "$seed_data/sources.lock" \
-        "$seed_data/base.xml" "$seed_data/leap.xml" "$seed_data/home.xml" "$seed_data/prjconf"; do
+        "$seed_data/slfo.xml" "$seed_data/backports.xml" "$seed_data/leap.xml" "$seed_data/home.xml" \
+        "$seed_data/slfo.prjconf" "$seed_data/backports.prjconf" "$seed_data/prjconf"; do
       [[ -f "$file" && -r "$file" && -s "$file" ]] || fail "Required file is missing, empty or unreadable: $file."
     done
     [[ -r "$seed_secret" && -s "$seed_secret" ]] || fail "Seed OIDC client Secret file is missing, empty or unreadable."

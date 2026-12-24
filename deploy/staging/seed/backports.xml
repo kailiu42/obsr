@@ -1,0 +1,11 @@
+<project name="openSUSE:Backports:SLE-16.0">
+  <title>openSUSE Backports for SLE 16.0</title>
+  <description>Pinned Backports build dependencies for the staging examples.</description>
+  <person userid="admin" role="maintainer"/>
+  <build><disable/></build>
+  <publish><disable/></publish>
+  <repository name="standard" rebuild="local">
+    <path project="SUSE:SLFO:1.2" repository="standard"/>
+    <arch>x86_64</arch>
+  </repository>
+</project>

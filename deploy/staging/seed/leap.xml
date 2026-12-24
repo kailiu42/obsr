@@ -4,8 +4,9 @@
   <person userid="admin" role="maintainer"/>
   <build><enable/></build>
   <publish><enable/></publish>
-  <repository name="standard">
-    <path project="openSUSE:Leap:16.0:Base" repository="standard"/>
+  <repository name="standard" rebuild="local">
+    <path project="openSUSE:Backports:SLE-16.0" repository="standard"/>
+    <path project="SUSE:SLFO:1.2" repository="standard"/>
     <arch>x86_64</arch>
   </repository>
 </project>

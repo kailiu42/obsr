@@ -1222,6 +1222,9 @@ def check_negative_cases(chart, databases, keycloak, deployer, clean_deployer):
     seed_secret["optional"] = False
     container, = pod["containers"]
     work = mounted_volume(pod, container, container["workingDir"], read_only=False)["emptyDir"]
+    work["sizeLimit"] = "1Gi"
+    expect_rejection((*bundle[:-1], changed), "work volume must be limited to 2Gi")
+    work["sizeLimit"] = "2Gi"
     work["medium"] = "Memory"
     expect_rejection((*bundle[:-1], changed), "work volume must be disk-backed")
     del work["medium"]
