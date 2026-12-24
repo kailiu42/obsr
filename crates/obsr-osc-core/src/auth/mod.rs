@@ -355,6 +355,55 @@ impl Authenticator {
             .and_then(|token| token::claim(&token, &self.host.login_claim)))
     }
 
+    /// Return a local cache namespace for the configured credentials without refreshing them.
+    ///
+    /// This value separates cached inputs; it is not proof of authorization or identity.
+    /// Opaque credentials use a digest of the credential and therefore invalidate the
+    /// snapshot when the credential changes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the configured credential store cannot be read.
+    pub async fn build_cache_scope(&self) -> Result<String, AuthError> {
+        use sha2::{Digest as _, Sha256};
+        use std::fmt::Write as _;
+
+        let mut hash = Sha256::new();
+        let mut field = |value: &[u8]| {
+            hash.update((value.len() as u64).to_le_bytes());
+            hash.update(value);
+        };
+        field(b"osc-build-cache-scope-v1");
+        field(self.host.apiurl.as_str().as_bytes());
+        field(self.host.client_id.as_bytes());
+        if let Some(credential) = self.env_token()? {
+            field(b"external");
+            field(credential.as_bytes());
+        } else if self.is_machine() {
+            field(b"machine");
+            field(self.host.issuer.as_ref().map_or("", Url::as_str).as_bytes());
+        } else if let Some(stored) = self.stored_token().await? {
+            field(b"user");
+            field(stored.issuer.as_str().as_bytes());
+            if let Some(subject) =
+                token::claim(&stored.access_token, "sub").filter(|s| !s.is_empty())
+            {
+                field(b"subject");
+                field(subject.as_bytes());
+            } else {
+                field(b"opaque");
+                field(stored.access_token.as_bytes());
+            }
+        } else {
+            field(b"anonymous");
+        }
+        let mut scope = String::with_capacity(64);
+        for byte in hash.finalize() {
+            write!(scope, "{byte:02x}").expect("writing to String cannot fail");
+        }
+        Ok(scope)
+    }
+
     pub(crate) fn env_token(&self) -> Result<Option<&str>, AuthError> {
         self.access_token
             .as_ref()

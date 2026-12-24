@@ -82,6 +82,91 @@ pub struct DependencyOptions<'a> {
 #[derive(Debug)]
 pub struct BuildDependencies(BuildInfo);
 
+/// Packages materialized in the order selected by buildinfo.
+#[derive(Debug)]
+pub struct PreparedDependencies<'a>(Vec<PreparedDependency<'a>>);
+
+/// A checked local file and its public buildinfo provenance.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct PreparedDependency<'a> {
+    /// Normalized name used by the build recipe.
+    pub name: &'a str,
+    /// Repository coordinates used to resolve this file.
+    pub source: LogTarget<'a>,
+    /// Original selection record, including installation flags.
+    pub selection: &'a BuildDependency,
+    /// Absolute cache path. This is not an immutable content snapshot.
+    pub path: PathBuf,
+    /// Signature check performed in addition to format-specific integrity checks.
+    pub rpm_signature: RpmSignature,
+}
+
+/// The RPM signature verification result for a materialized dependency.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RpmSignature {
+    /// Verified against the local RPM keyring.
+    Verified,
+    /// Not checked because signature verification was disabled.
+    Skipped,
+    /// The file is not an RPM.
+    NotApplicable,
+}
+
+impl PreparedDependency<'_> {
+    /// Check the staged copy of an RPM under the original selection and trust mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for non-RPM records or when the copy fails verification.
+    pub fn verify_copy(&self, path: &Path) -> io::Result<()> {
+        let signatures = match self.rpm_signature {
+            RpmSignature::Verified => true,
+            RpmSignature::Skipped => false,
+            RpmSignature::NotApplicable => return Err(corrupt("dependency is not an RPM")),
+        };
+        verify_file(
+            path,
+            true,
+            self.selection
+                .hdrmd5
+                .as_ref()
+                .map(|md5| hex_md5(md5.as_str())),
+            signatures,
+        )
+    }
+}
+
+impl<'a> PreparedDependencies<'a> {
+    /// Return the ordered dependencies, excluding extra source inputs.
+    #[must_use]
+    pub fn packages(&self) -> &[PreparedDependency<'a>] {
+        &self.0
+    }
+
+    /// Render these dependencies for the legacy external build command.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a path cannot be represented in the legacy list format.
+    pub fn rpmlist(&self) -> Result<String, DependencyError> {
+        let mut list = String::new();
+        for package in self.packages() {
+            let path = package
+                .path
+                .to_str()
+                .filter(|path| !path.contains(['\0', '\r', '\n', '\\']))
+                .ok_or_else(|| invalid("invalid dependency cache path for rpmlist"))?;
+            if package.selection.sysroot == Some(true) {
+                list.push_str("sysroot: ");
+            }
+            writeln!(list, "{} {path}", package.name).expect("writing to String cannot fail");
+        }
+        append_flags(&mut list, self.packages());
+        Ok(list)
+    }
+}
+
 impl BuildDependencies {
     /// Read the buildinfo response without treating a successful HTTP status as a solved build.
     ///
@@ -119,17 +204,23 @@ impl BuildDependencies {
             .map(Arch::as_str)
     }
 
-    /// Verify dependencies in the cache, fetch missing packages, and render a complete rpmlist.
+    /// Public metadata as returned by the resolver, not an internal job assignment.
+    #[must_use]
+    pub const fn info(&self) -> &BuildInfo {
+        &self.0
+    }
+
+    /// Verify or fetch dependencies, returning them in buildinfo order.
     ///
     /// # Errors
     ///
     /// Returns an error for incomplete dependency records or unusable packages. Offline mode
     /// reports every missing or unusable package without contacting the API or changing the cache.
-    pub async fn prepare(
-        &self,
-        options: DependencyOptions<'_>,
+    pub async fn prepare<'a>(
+        &'a self,
+        options: DependencyOptions<'a>,
         kind: Kind,
-    ) -> Result<String, DependencyError> {
+    ) -> Result<PreparedDependencies<'a>, DependencyError> {
         let arch = options.build_arch;
         Arch::try_from(arch).map_err(invalid)?;
         let cache = std::path::absolute(options.cache_dir)?.join(api_cache_key(options.api_url));
@@ -158,18 +249,20 @@ impl BuildDependencies {
             Kind::Debian => cache.join("package-binaries").join("deb"),
             Kind::Arch => cache.join("package-binaries").join("arch"),
         };
-        let mut list = String::new();
         if kind != Kind::Rpm {
             let paths = prepare_archives(&packages, &cache, kind, options.remote).await?;
-            for (package, path) in packages.iter().zip(paths) {
-                package.append_entry(&mut list, &path)?;
-            }
-            append_flags(&mut list, &packages);
-            return Ok(list);
+            return Ok(PreparedDependencies(
+                packages
+                    .into_iter()
+                    .zip(paths)
+                    .map(|(package, path)| package.prepared(path, RpmSignature::NotApplicable))
+                    .collect(),
+            ));
         }
 
         let mut missing = String::new();
-        for package in &packages {
+        let mut prepared = Vec::with_capacity(packages.len());
+        for package in packages {
             let path = package.cache_path(&cache);
             let path = match package.cached(path, options.verify_signatures).await? {
                 (path, Ok(())) => path,
@@ -188,14 +281,18 @@ impl BuildDependencies {
                     }
                 },
             };
-            package.append_entry(&mut list, &path)?;
+            let signature = match (package.is_rpm, options.verify_signatures) {
+                (false, _) => RpmSignature::NotApplicable,
+                (true, true) => RpmSignature::Verified,
+                (true, false) => RpmSignature::Skipped,
+            };
+            prepared.push(package.prepared(path, signature));
         }
         if !missing.is_empty() {
             missing.pop();
             return Err(DependencyError::Offline(missing));
         }
-        append_flags(&mut list, &packages);
-        Ok(list)
+        Ok(PreparedDependencies(prepared))
     }
 }
 
@@ -575,16 +672,14 @@ impl<'a> Package<'a> {
         Ok(())
     }
 
-    fn append_entry(&self, list: &mut String, path: &Path) -> Result<(), DependencyError> {
-        let path = path
-            .to_str()
-            .filter(|path| !path.contains(['\0', '\r', '\n', '\\']))
-            .ok_or_else(|| invalid("invalid dependency cache path for rpmlist"))?;
-        if self.dep.sysroot == Some(true) {
-            list.push_str("sysroot: ");
+    fn prepared(self, path: PathBuf, rpm_signature: RpmSignature) -> PreparedDependency<'a> {
+        PreparedDependency {
+            name: self.name,
+            source: self.target,
+            selection: self.dep,
+            path,
+            rpm_signature,
         }
-        writeln!(list, "{} {path}", self.name).expect("writing to String cannot fail");
-        Ok(())
     }
 }
 
@@ -926,7 +1021,7 @@ fn publish_selection(
     }
 }
 
-fn append_flags(list: &mut String, packages: &[Package<'_>]) {
+fn append_flags(list: &mut String, packages: &[PreparedDependency<'_>]) {
     type Flag = fn(&BuildDependency) -> Option<bool>;
     let flags: [(&str, Flag, bool); 5] = [
         ("preinstall", |dep| dep.preinstall, true),
@@ -938,7 +1033,7 @@ fn append_flags(list: &mut String, packages: &[Package<'_>]) {
     for (key, flag, always) in flags {
         let mut marked = packages
             .iter()
-            .filter(|package| flag(package.dep) == Some(true));
+            .filter(|package| flag(package.selection) == Some(true));
         if let Some(first) = marked.next() {
             write!(list, "{key}: {}", first.name).expect("writing to String cannot fail");
             for package in marked {
@@ -1340,10 +1435,18 @@ mod tests {
                 .expect("write rpmlist");
         }
         expected.push_str("preinstall: filesystem\nvminstall: toolchain\nrunscripts: filesystem\nnoinstall: debugger\ninstallonly: toolchain\n");
-        assert_eq!(
-            deps.prepare(options, Kind::Rpm).await.expect("rpmlist"),
-            expected
-        );
+        let inputs = deps.prepare(options, Kind::Rpm).await.expect("inputs");
+        let [filesystem, toolchain, debugger] = inputs.packages() else {
+            panic!("expected three binaries and no extra source input");
+        };
+        assert_eq!(filesystem.name, "filesystem");
+        assert_eq!(toolchain.name, "toolchain");
+        assert_eq!(debugger.name, "debugger");
+        assert_eq!(toolchain.source.arch, "aarch64");
+        assert_eq!(toolchain.source.package, "compiler:bootstrap");
+        assert_eq!(toolchain.selection.sysroot, Some(true));
+        assert_eq!(toolchain.rpm_signature, RpmSignature::Skipped);
+        assert_eq!(inputs.rpmlist().expect("rpmlist"), expected);
     }
 
     #[tokio::test]

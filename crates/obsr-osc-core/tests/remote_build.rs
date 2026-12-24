@@ -1,6 +1,9 @@
+use std::io;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use obsr_model::types::IsolationPolicy;
 use obsr_osc_core::api::{ApiClient, ApiError, RetryPolicy};
 use obsr_osc_core::config::Config;
 use obsr_osc_core::remote::Remote;
@@ -9,7 +12,7 @@ use reqwest::StatusCode;
 use tempfile::TempDir;
 use tokio::time::timeout;
 use url::Url;
-use wiremock::matchers::{method, path, query_param};
+use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 const INITIAL_DELAY: Duration = Duration::from_millis(20);
@@ -17,6 +20,145 @@ const MAX_DELAY: Duration = Duration::from_millis(40);
 const TEST_TIMEOUT: Duration = Duration::from_secs(2);
 const RESULT_PATH: &str = "/build/testproject/_result";
 const RESULT_XML: &[u8] = include_bytes!("data/upstream-wc/results_fixtures/result.xml");
+
+#[tokio::test]
+async fn build_isolation_fetches_each_current_policy_with_bearer_auth() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (client, url) = client_with_config(
+        &server,
+        &dir,
+        0,
+        "http_headers=Authorization: Bearer policy-test-token\n",
+    );
+    let remote = Remote::new(&client, &url).expect("make remote");
+    let requests = AtomicUsize::new(0);
+    Mock::given(method("GET"))
+        .and(path("/obsr/v1/projects/P/packages/pkg/build-isolation"))
+        .and(header("authorization", "Bearer policy-test-token"))
+        .and(header("accept", "application/json"))
+        .and(|request: &Request| request.url.query().is_none() && request.body.is_empty())
+        .respond_with(move |_: &Request| {
+            let body = match requests.fetch_add(1, Ordering::Relaxed) {
+                0 => r#"{"isolation_policy":"any"}"#,
+                1 => r#"{"isolation_policy":"vm"}"#,
+                2 => r#"{"isolation_policy":"kvm"}"#,
+                _ => return ResponseTemplate::new(500),
+            };
+            ResponseTemplate::new(200).set_body_raw(body, "application/json")
+        })
+        .expect(3)
+        .mount(&server)
+        .await;
+
+    for expected in [
+        IsolationPolicy::Any,
+        IsolationPolicy::Vm,
+        IsolationPolicy::Kvm,
+    ] {
+        let actual = remote
+            .build_isolation("P", "pkg")
+            .await
+            .expect("fetch current build isolation");
+        assert_eq!(actual, expected);
+    }
+}
+
+#[tokio::test]
+async fn build_isolation_propagates_http_errors_without_a_policy() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (client, url) = client_with_config(
+        &server,
+        &dir,
+        0,
+        "http_headers=Authorization: Bearer policy-test-token\n",
+    );
+    let remote = Remote::new(&client, &url).expect("make remote");
+    for (package, status) in [
+        ("unauthorized", StatusCode::UNAUTHORIZED),
+        ("missing", StatusCode::NOT_FOUND),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!(
+                "/obsr/v1/projects/P/packages/{package}/build-isolation"
+            )))
+            .respond_with(
+                ResponseTemplate::new(status.as_u16())
+                    .set_body_raw(r#"{"isolation_policy":"any"}"#, "application/json"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let result = remote.build_isolation("P", package).await;
+        assert!(
+            matches!(result, Err(ApiError::Http { code, .. }) if code == status),
+            "expected HTTP {status}, got {result:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn build_isolation_rejects_invalid_policy_json() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (client, url) = client(&server, &dir, 0);
+    let remote = Remote::new(&client, &url).expect("make remote");
+    for (package, body) in [
+        ("unknown", r#"{"isolation_policy":"VM"}"#),
+        ("missing", "{}"),
+        ("wrong-type", r#"{"isolation_policy":null}"#),
+        ("enum-object", r#"{"isolation_policy":{"any":null}}"#),
+        ("array", r#"["any"]"#),
+        ("extra", r#"{"isolation_policy":"any","extra":true}"#),
+        (
+            "duplicate",
+            r#"{"isolation_policy":"any","isolation_policy":"kvm"}"#,
+        ),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!(
+                "/obsr/v1/projects/P/packages/{package}/build-isolation"
+            )))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(body, "application/json"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let result = remote.build_isolation("P", package).await;
+        assert!(
+            matches!(&result, Err(ApiError::Io(error)) if error.kind() == io::ErrorKind::InvalidData),
+            "expected invalid policy data for {body}, got {result:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn build_isolation_encodes_project_and_package_path_components() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (client, url) = client(&server, &dir, 0);
+    let remote = Remote::new(&client, &url).expect("make remote");
+    Mock::given(method("GET"))
+        .and(|request: &Request| {
+            request.url.path()
+                == "/obsr/v1/projects/home:foo%2Bbar/packages/pkg%2Bsub/build-isolation"
+        })
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(r#"{"isolation_policy":"kvm"}"#, "application/json"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let policy = remote
+        .build_isolation("home:foo+bar", "pkg+sub")
+        .await
+        .expect("fetch build isolation with encoded identifiers");
+    assert_eq!(policy, IsolationPolicy::Kvm);
+}
 
 #[test]
 fn only_single_file_components_are_downloadable() {
@@ -64,12 +206,21 @@ async fn binary_replacement_requires_a_complete_response() {
 }
 
 fn client(server: &MockServer, dir: &TempDir, retries: u32) -> (ApiClient, Url) {
+    client_with_config(server, dir, retries, "")
+}
+
+fn client_with_config(
+    server: &MockServer,
+    dir: &TempDir,
+    retries: u32,
+    extra: &str,
+) -> (ApiClient, Url) {
     let uri = server.uri();
     let config_path = dir.path().join("oscrc");
     std::fs::write(
         &config_path,
         format!(
-            "[general]\napiurl={uri}\n[{uri}]\nallow_http=1\noidc_token_store=file\nhttp_retries={retries}\n"
+            "[general]\napiurl={uri}\n[{uri}]\nallow_http=1\noidc_token_store=file\nhttp_retries={retries}\n{extra}"
         ),
     )
     .expect("write oscrc");

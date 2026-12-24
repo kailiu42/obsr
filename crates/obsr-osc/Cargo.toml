@@ -27,6 +27,13 @@ tokio = { workspace = true, features = ["fs", "io-std", "io-util", "process", "s
 tracing-subscriber.workspace = true
 url.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+hex.workspace = true
+obsr-builder.workspace = true
+rustix = { workspace = true, features = ["termios"] }
+serde_json.workspace = true
+sha2.workspace = true
+
 [dev-dependencies]
 obsr-osc-core = { workspace = true, features = ["test-support"] }
 serde_json.workspace = true

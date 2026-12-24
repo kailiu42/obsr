@@ -1,11 +1,13 @@
-//! Build result, artifact, log, and rebuild endpoints.
+//! Build isolation, result, artifact, log, and rebuild endpoints.
 
+use std::borrow::Cow;
 use std::io::{self, Write as _};
 use std::path::Path;
 
 use bytes::Bytes;
-use obsr_model::types::MultibuildName;
+use obsr_model::types::{IsolationPolicy, MultibuildName};
 use obsr_model::xml::{self, ApiStatus, BinaryList, Directory, ResultList};
+use reqwest::header::{ACCEPT, HeaderMap, HeaderValue};
 use reqwest::{Method, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 
@@ -117,6 +119,13 @@ pub struct RebuildQuery<'a> {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BuildIsolation<'a> {
+    #[serde(borrow)]
+    isolation_policy: Cow<'a, str>,
+}
+
+#[derive(Deserialize)]
 struct LogListing {
     entry: LogEntry,
 }
@@ -158,6 +167,49 @@ pub fn validate_binary_name(name: &str) -> Result<(), ApiError> {
 }
 
 impl Remote<'_> {
+    /// Fetch the current effective build isolation for a source package, not a build flavor.
+    ///
+    /// # Errors
+    ///
+    /// Returns request, authentication, or HTTP errors, or an error for an invalid policy response.
+    pub async fn build_isolation(
+        &self,
+        project: &str,
+        package: &str,
+    ) -> Result<IsolationPolicy, ApiError> {
+        let path = [
+            "obsr",
+            "v1",
+            "projects",
+            project,
+            "packages",
+            package,
+            "build-isolation",
+        ];
+        let url = self.base.join(&path, &[])?;
+        let mut headers = HeaderMap::new();
+        headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+        let response = self
+            .client
+            .send(Method::GET, url, &headers, &RequestBody::Empty, self.ui)
+            .await?;
+        let body = response.bytes().await?;
+        // A derived struct also accepts a positional array; the endpoint returns an object.
+        if !body.trim_ascii_start().starts_with(b"{") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "expected a JSON object in the build isolation response",
+            )
+            .into());
+        }
+        let policy: BuildIsolation<'_> = serde_json::from_slice(&body)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        policy
+            .isolation_policy
+            .parse()
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error).into())
+    }
+
     /// Fetch the repository's expanded configuration without decoding it.
     ///
     /// # Errors

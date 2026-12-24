@@ -25,6 +25,21 @@ kind cluster, not production. It builds spec-based RPMs on `x86_64` only.
 The Web UI supports browsing and editing metadata and project configuration;
 submit source files with `osc`.
 
+For qualified Linux RPM targets, `osc build` uses the local native builder.
+It defaults to rootless Podman only when the source package's effective
+isolation policy permits it. Use `--backend kvm` to require a VM. Native
+execution requires replay evidence for the exact executable and backend
+profile; without it, automatic selection stays on the legacy path and an
+explicit `--backend` is rejected.
+
+An online native build records verified inputs and the effective isolation
+policy for `osc build --offline`. The offline build does not recheck policy
+over the network; run online after policy or inputs change. `osc chroot`
+reenters the last registered working root, or the one selected with `--root`,
+without downloading inputs. Native Podman requires a preloaded digest-pinned
+image, a verified `obsr-builder-runner`, and a dedicated size-capped filesystem
+with reflinks. KVM requires a signed guest bundle and reflink-capable storage.
+
 ## Development
 
 With [rustup](https://rustup.rs/), run `cargo build --workspace --locked` and
