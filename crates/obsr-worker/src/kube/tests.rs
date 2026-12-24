@@ -208,6 +208,7 @@ async fn scratch_discard_recovers_lost_reserve_and_retains_job_until_revoke_ack(
         revoked: false,
         reserve_count: 0,
         release: None,
+        release_count: 0,
     });
     let assignment = AssignJob {
         job_id: JOB_ID,
@@ -318,6 +319,13 @@ async fn native_sandbox_rejection_quarantines_but_recipe_failure_does_not() -> R
     check_native_terminal(Scenario::NativeRecipe, false).await
 }
 
+#[tokio::test]
+async fn first_release_quarantines_only_confirmed_geometry_mismatch() -> Result<()> {
+    check_native_terminal(Scenario::ScratchGeometry, true).await?;
+    check_native_terminal(Scenario::ScratchUnavailable, false).await?;
+    check_native_terminal(Scenario::ScratchReleaseUnavailable, false).await
+}
+
 async fn check_native_terminal(scenario: Scenario, quarantine: bool) -> Result<()> {
     let api = Api::start().await?;
     let root = tempfile::tempdir()?;
@@ -354,7 +362,13 @@ async fn check_native_terminal(scenario: Scenario, quarantine: bool) -> Result<(
     let mut progress = state::Progress::default();
     progress.began = now;
     progress.deadline = now + 300;
-    progress.started = true;
+    let before_first_release = matches!(
+        scenario,
+        Scenario::ScratchGeometry
+            | Scenario::ScratchUnavailable
+            | Scenario::ScratchReleaseUnavailable
+    );
+    progress.started = !before_first_release;
     progress.last_log = now;
     progress.save(&path)?;
     let mut attempt = controller.native().0.plan(
@@ -383,12 +397,15 @@ async fn check_native_terminal(scenario: Scenario, quarantine: bool) -> Result<(
         .await?;
     let job_uid = uid(&object)?;
     attempt.job_uid = Some(job_uid.to_owned());
-    attempt.release = Some(Release {
+    let release = Release {
         job_uid: job_uid.to_owned(),
         pod_uid: "native-pod".into(),
         attempt_nonce: attempt.request.attempt_nonce,
         evidence_revision: Id::new_random(),
-    });
+    };
+    if !before_first_release {
+        attempt.release = Some(release.clone());
+    }
     attempt.save(&path)?;
     {
         let mut cluster = api.state.lock().expect("fake API state");
@@ -399,7 +416,8 @@ async fn check_native_terminal(scenario: Scenario, quarantine: bool) -> Result<(
             accept_revoke: true,
             revoked: false,
             reserve_count: 0,
-            release: attempt.release,
+            release: Some(release),
+            release_count: 0,
         });
         for collection in [CONFIGMAPS, SECRETS] {
             cluster.companions.insert(
@@ -417,7 +435,7 @@ async fn check_native_terminal(scenario: Scenario, quarantine: bool) -> Result<(
     let (job, _cancel) = slot::Job::kube_fixture(
         Arc::clone(&runtime),
         SLOT,
-        assignment,
+        assignment.clone(),
         CapabilityToken::try_from(CAPABILITY.to_owned())?,
     );
     let controller = runtime.kube.as_ref().context("controller")?;
@@ -435,7 +453,27 @@ async fn check_native_terminal(scenario: Scenario, quarantine: bool) -> Result<(
         quarantine
     );
     assert!(state::read_optional(&path, state::NATIVE_RESULT)?.is_none());
+    if before_first_release {
+        assert_eq!(
+            api.state
+                .lock()
+                .expect("fake API state")
+                .scratch
+                .as_ref()
+                .context("scratch fixture")?
+                .release_count,
+            u32::from(matches!(scenario, Scenario::ScratchReleaseUnavailable)),
+        );
+        assert_eq!(
+            controller.initialize(SLOT + 1, &assignment).is_err(),
+            quarantine
+        );
+    }
     match scenario {
+        Scenario::ScratchReleaseUnavailable => {
+            assert!(matches!(outcome, Completion::Discard));
+            assert!(state::read_optional(&path, state::DISCARD)?.is_some());
+        }
         Scenario::ScratchLateSuccess => {
             assert!(matches!(outcome, Completion::Discard));
             assert!(state::read_optional(&path, state::DISCARD)?.is_some());
@@ -449,14 +487,17 @@ async fn check_native_terminal(scenario: Scenario, quarantine: bool) -> Result<(
                 "recovery must not read the late result again"
             );
         }
-        Scenario::NativeRecipe | Scenario::NativeSandbox => {
+        Scenario::NativeRecipe
+        | Scenario::NativeSandbox
+        | Scenario::ScratchGeometry
+        | Scenario::ScratchUnavailable => {
             let Completion::Report(report) = outcome else {
                 bail!("expected terminal report")
             };
-            let expected = if quarantine {
-                JobOutcome::Badhost
-            } else {
+            let expected = if matches!(scenario, Scenario::NativeRecipe) {
                 JobOutcome::Failed
+            } else {
+                JobOutcome::Badhost
             };
             assert_eq!(report.outcome, expected as i32);
         }
@@ -722,6 +763,9 @@ enum Scenario {
     ScratchLateSuccess,
     NativeSandbox,
     NativeRecipe,
+    ScratchGeometry,
+    ScratchUnavailable,
+    ScratchReleaseUnavailable,
 }
 
 #[derive(Default)]
@@ -744,6 +788,7 @@ struct ScratchState {
     revoked: bool,
     reserve_count: u32,
     release: Option<Release>,
+    release_count: u32,
 }
 
 impl ScratchState {
@@ -1043,6 +1088,7 @@ async fn request(State(state): State<Arc<Mutex<Cluster>>>, request: Request) -> 
         };
         let mut cluster = state.lock().expect("fake API state");
         let empty = cluster.jobs.is_empty();
+        let scenario = cluster.scenario;
         let Some(node) = &mut cluster.scratch else {
             return StatusCode::NOT_FOUND.into_response();
         };
@@ -1082,10 +1128,28 @@ async fn request(State(state): State<Arc<Mutex<Cluster>>>, request: Request) -> 
                 .into_response()
             }
             (Method::GET, path) if path == format!("/v1/reservations/{}", node.id) && node.release.is_some() => {
-                Json(node.evidence(node.release.as_ref().expect("release fixture"))).into_response()
+                if matches!(scenario, Some(Scenario::ScratchUnavailable)) {
+                    return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"code":"unavailable"}))).into_response();
+                }
+                let mut evidence = node.evidence(node.release.as_ref().expect("release fixture"));
+                if matches!(scenario, Some(Scenario::ScratchGeometry | Scenario::ScratchReleaseUnavailable)) {
+                    evidence["status"] = json!("Published");
+                    evidence["consumed"] = json!(false);
+                }
+                if matches!(scenario, Some(Scenario::ScratchGeometry)) {
+                    evidence["evidence"][0]["length"] = json!("1107292160");
+                }
+                Json(evidence).into_response()
             }
             (Method::PUT, path) if path == format!("/v1/reservations/{}/job", node.id) =>
                 StatusCode::NO_CONTENT.into_response(),
+            (Method::POST, path) if path == format!("/v1/reservations/{}/release", node.id) => {
+                node.release_count += 1;
+                if matches!(scenario, Some(Scenario::ScratchReleaseUnavailable)) {
+                    return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"code":"unavailable"}))).into_response();
+                }
+                StatusCode::NO_CONTENT.into_response()
+            }
             _ => StatusCode::BAD_REQUEST.into_response(),
         };
     }
@@ -1289,6 +1353,9 @@ impl Cluster {
             Scenario::NativeSandbox => json!({
                 "phase":"Failed", "initContainerStatuses":[terminated("build", crate::pod::NATIVE_PREFLIGHT_EXIT_CODE)]
             }),
+            Scenario::ScratchGeometry
+            | Scenario::ScratchUnavailable
+            | Scenario::ScratchReleaseUnavailable => json!({"phase":"Pending"}),
             _ if *poll == 1 => json!({
                 "phase": "Pending", "initContainerStatuses": [{"name": "build", "state": {"running": {}}}]
             }),

@@ -612,6 +612,12 @@ impl Controller {
                         let gated = self
                             .scratch_gate(&job.root, attempt, &pod_object, now, Some(job))
                             .await;
+                        let geometry_mismatch = gated
+                            .as_ref()
+                            .is_err_and(|error| error.is::<scratch::GeometryMismatch>());
+                        if geometry_mismatch {
+                            self.quarantine_native(events);
+                        }
                         if job.current_lease().is_none() {
                             return Ok(Completion::Discard);
                         }
@@ -619,8 +625,15 @@ impl Controller {
                             Ok(consumed) => consumed,
                             Err(error) if attempt.release.is_some() => {
                                 tracing::warn!(job_id = job.id, %error, "native scratch release could not be recovered");
-                                self.quarantine_native(events);
+                                if progress.started {
+                                    self.quarantine_native(events);
+                                }
                                 return Ok(Completion::Discard);
+                            }
+                            Err(error) if geometry_mismatch => {
+                                tracing::warn!(job_id = job.id, %error, "native scratch geometry mismatch");
+                                return report_note(job, JobOutcome::Badhost,
+                                    "native RPM scratch geometry verification failed; profile quarantined").await;
                             }
                             Err(error) => return Err(error),
                         };

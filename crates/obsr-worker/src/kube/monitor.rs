@@ -79,14 +79,16 @@ fn outcome(
     if fetch_outcome == Some(Outcome::Fenced) || transfer_outcome == Some(Outcome::Fenced) {
         return Outcome::Fenced;
     }
-    if build
-        .and_then(current_termination)
-        .is_some_and(|termination| {
-            !synthetic_termination(termination)
-                && termination["reason"] != "OOMKilled"
-                && termination["signal"].as_i64().unwrap_or(0) == 0
-                && exit_code(termination) == Some(NATIVE_PREFLIGHT_EXIT_CODE)
-        })
+    if fetch_outcome == Some(Outcome::NativePreflightFailed)
+        || transfer_outcome == Some(Outcome::NativePreflightFailed)
+        || build
+            .and_then(current_termination)
+            .is_some_and(|termination| {
+                !synthetic_termination(termination)
+                    && termination["reason"] != "OOMKilled"
+                    && termination["signal"].as_i64().unwrap_or(0) == 0
+                    && exit_code(termination) == Some(NATIVE_PREFLIGHT_EXIT_CODE)
+            })
     {
         return Outcome::NativePreflightFailed;
     }
@@ -228,6 +230,7 @@ fn storage_outcome(container: &Value) -> Option<Outcome> {
         0 => None,
         PHASE_FAILED_EXIT_CODE => Some(Outcome::PhaseFailed),
         PHASE_FENCED_EXIT_CODE => Some(Outcome::Fenced),
+        NATIVE_PREFLIGHT_EXIT_CODE => Some(Outcome::NativePreflightFailed),
         // The explicit infrastructure exit and unexplained exits are both BADHOST.
         _ => Some(Outcome::Badhost),
     }
@@ -420,52 +423,40 @@ mod tests {
     }
 
     #[test]
-    fn only_a_real_build_preflight_exit_can_quarantine_native_execution() {
-        for (name, reason, code, signal, expected) in [
-            (
-                "build",
-                "Error",
-                NATIVE_PREFLIGHT_EXIT_CODE,
-                0,
-                Outcome::NativePreflightFailed,
-            ),
-            ("build", "Error", 70, 0, Outcome::Badhost),
-            (
-                "build",
-                "StartError",
-                NATIVE_PREFLIGHT_EXIT_CODE,
-                0,
-                Outcome::Badhost,
-            ),
-            (
-                "build",
-                "Error",
-                NATIVE_PREFLIGHT_EXIT_CODE,
-                9,
-                Outcome::Badhost,
-            ),
-            (
-                "fetch",
-                "Error",
-                NATIVE_PREFLIGHT_EXIT_CODE,
-                0,
-                Outcome::Badhost,
-            ),
+    fn only_current_native_preflight_process_exits_can_quarantine_execution() {
+        for (group, name) in [
+            ("initContainerStatuses", "fetch"),
+            ("initContainerStatuses", "build"),
+            ("containerStatuses", "transfer"),
         ] {
-            let pod = json!({
-                "status": {
-                    "phase": "Failed",
-                    "initContainerStatuses": [{
-                        "name": name,
-                        "state": {"terminated": {"reason": reason, "exitCode": code, "signal": signal}}
-                    }]
+            let oom = if name == "build" {
+                Outcome::OomKilled
+            } else {
+                Outcome::Badhost
+            };
+            for (state, reason, signal, expected) in [
+                ("state", "Error", 0, Outcome::NativePreflightFailed),
+                ("state", "StartError", 0, Outcome::Badhost),
+                ("state", "Error", 9, Outcome::Badhost),
+                ("lastState", "Error", 0, Outcome::Badhost),
+                ("state", "OOMKilled", 0, oom),
+            ] {
+                let mut container = json!({"name": name});
+                container[state] = json!({
+                    "terminated": {
+                        "reason": reason,
+                        "exitCode": NATIVE_PREFLIGHT_EXIT_CODE,
+                        "signal": signal,
+                    }
+                });
+                let mut pod = json!({"status": {"phase": "Failed"}});
+                pod["status"][group] = json!([container]);
+                assert_eq!(classify(&pod).outcome, expected, "{pod}");
+                if expected == Outcome::NativePreflightFailed {
+                    pod["status"]["reason"] = json!("NodeLost");
+                    assert_eq!(classify(&pod).outcome, expected, "{pod}");
                 }
-            });
-            assert_eq!(
-                classify(&pod).outcome,
-                expected,
-                "{name}, {reason}, {code}, {signal}"
-            );
+            }
         }
     }
 
