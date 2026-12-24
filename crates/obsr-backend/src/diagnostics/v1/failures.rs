@@ -240,40 +240,42 @@ impl Diagnostics<'_> {
         let archive_needed = window.as_ref().is_none_or(|window| {
             matches!(window.stop, Stop::Gap(_))
                 || window.end == Some(offset)
-                || (completed
-                    && matches!(window.stop, Stop::Tail)
-                    && !window.bytes.ends_with(b"\n"))
+                // Best-effort live streaming can stop even at a complete line.
+                || (completed && matches!(window.stop, Stop::Tail))
         });
-        let archive = if archive_needed {
-            let archive = match shard {
-                Some(shard) => timeout(
-                    SOURCE_TIMEOUT,
-                    read_sealed(self.backend, shard, job, offset),
-                )
-                .await
-                .ok()
-                .flatten()
-                .map(|window| (window, SEALED_SOURCE)),
-                None => None,
-            };
-            let state = if archive.is_some() {
-                SourceState::Fresh
-            } else {
-                SourceState::Unavailable
-            };
-            if shard.is_some() || window.is_none() {
-                sources.push(Source::new(SEALED_SOURCE, None, state));
-            }
+        let archive = if let Some(shard) = shard.filter(|_| archive_needed) {
+            let archive = timeout(
+                SOURCE_TIMEOUT,
+                read_sealed(self.backend, shard, job, offset),
+            )
+            .await
+            .unwrap_or(Err(()));
+            sources.push(Source::new(
+                SEALED_SOURCE,
+                None,
+                match &archive {
+                    Ok(Some(_)) => SourceState::Fresh,
+                    Ok(None) => SourceState::Stale,
+                    Err(()) => SourceState::Unavailable,
+                },
+            ));
             archive
         } else {
-            None
+            if window.is_none() {
+                sources.push(Source::new(SEALED_SOURCE, None, SourceState::Unavailable));
+            }
+            Ok(None)
         };
-        let unavailable = if live_missing && completed {
+        let unavailable = if live_missing && completed && matches!(archive, Ok(None)) {
             FailureLogState::Expired
         } else {
             FailureLogState::Unavailable
         };
-        let selected = archive.or_else(|| window.map(|window| (window, LIVE_SOURCE)));
+        let selected = archive
+            .ok()
+            .flatten()
+            .map(|window| (window, SEALED_SOURCE))
+            .or_else(|| window.map(|window| (window, LIVE_SOURCE)));
         let (data, cursor) = if let Some((window, source)) = selected {
             let (mut data, cursor) = window.project(offset, outcome, search);
             data.log_source = Some(source);
@@ -473,7 +475,7 @@ async fn read_sealed(
     shard: ShardId,
     job: JobAttempt,
     offset: u64,
-) -> Option<Window> {
+) -> Result<Option<Window>, ()> {
     let start = offset.saturating_sub(1);
     let end = start.saturating_add(PAGE_BYTES as u64 - 1);
     let response = backend
@@ -487,40 +489,43 @@ async fn read_sealed(
         .await;
     let response = match response {
         Ok(response) if response.status() == StatusCode::PARTIAL_CONTENT => response,
+        Err(ClientError::Http(error)) if error.status() == StatusCode::NOT_FOUND => {
+            return Ok(None);
+        }
         Err(ClientError::Http(error)) if error.status() == StatusCode::RANGE_NOT_SATISFIABLE => {
             let Some(ContentRange::Unsatisfied { complete_length }) = error.content_range() else {
-                return None;
+                return Err(());
             };
             if start < complete_length {
-                return None;
+                return Err(());
             }
-            return Some(Window {
+            return Ok(Some(Window {
                 offset,
                 bytes: Vec::new(),
                 end: Some(complete_length),
                 stop: Stop::Eof,
-            });
+            }));
         }
-        _ => return None,
+        _ => return Err(()),
     };
-    let mut download = Download::from_response(response).ok()?;
-    let range = download.content_range?;
+    let mut download = Download::from_response(response).map_err(|_| ())?;
+    let range = download.content_range.ok_or(())?;
     if range.start != start || range.end != end.min(range.complete_length - 1) {
-        return None;
+        return Err(());
     }
-    let len = usize::try_from(download.len).ok()?;
+    let len = usize::try_from(download.len).map_err(|_| ())?;
     let mut bytes = Vec::with_capacity(len);
     while let Some(chunk) = download.body.next().await {
-        let chunk = chunk.ok()?;
+        let chunk = chunk.map_err(|_| ())?;
         if chunk.len() > len - bytes.len() {
-            return None;
+            return Err(());
         }
         bytes.extend_from_slice(&chunk);
     }
     if bytes.len() != len {
-        return None;
+        return Err(());
     }
-    Some(Window {
+    Ok(Some(Window {
         offset: start,
         bytes,
         end: Some(range.complete_length),
@@ -529,7 +534,7 @@ async fn read_sealed(
         } else {
             Stop::Limit
         },
-    })
+    }))
 }
 
 fn classify(raw: &[u8]) -> Option<(FailureKind, Option<ExitStage>)> {
