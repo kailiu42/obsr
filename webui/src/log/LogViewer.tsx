@@ -1,4 +1,4 @@
-import { useVirtualizer } from "@tanstack/react-virtual";
+import { elementScroll, useVirtualizer } from "@tanstack/react-virtual";
 import {
   ChevronDown,
   ChevronUp,
@@ -18,6 +18,7 @@ import { useLiveLog } from "./useLiveLog";
 import "../build/build-workflow.css";
 
 const lineHeight = 22;
+const scrollEndThreshold = 2;
 type ErrorSelection = { generation: LogBuffer["generation"]; line: number };
 
 function renderLine(line: string, highlight: boolean) {
@@ -52,7 +53,10 @@ export function LogViewer({
   const [selection, setSelection] = useState<ErrorSelection | null>(null);
   const jumpPending = useRef(false);
   const viewport = useRef<HTMLDivElement>(null);
-  const { firstLine, generation, errorLines, tailError } = buffer;
+  const recoveryFrame = useRef<number | null>(null);
+  const writtenScrollTop = useRef<number | null>(null);
+  const { count, offset, firstLine, generation, errorLines, tailError } =
+    buffer;
   const errors = useMemo(
     () =>
       tailError === null
@@ -70,29 +74,95 @@ export function LogViewer({
   const previousError = selected === -1 ? errors.at(-1) : errors[selected - 1];
   const nextError = errors[selected + 1];
   const rowKey = useCallback((index: number) => firstLine + index, [firstLine]);
+  const cancelRecovery = useCallback(() => {
+    if (recoveryFrame.current === null) return;
+    window.cancelAnimationFrame(recoveryFrame.current);
+    recoveryFrame.current = null;
+  }, []);
+
+  function pauseFollowing() {
+    cancelRecovery();
+    setFollowing(false);
+  }
+
   const rows = useVirtualizer({
-    count: buffer.count,
+    count,
     getScrollElement: () => viewport.current,
     estimateSize: () => lineHeight,
     getItemKey: rowKey,
     anchorTo: "end",
     followOnAppend: following,
-    scrollEndThreshold: 2,
+    scrollEndThreshold,
     overscan: 8,
+    scrollToFn(top, options, instance) {
+      const element = instance.scrollElement;
+      const before = element?.scrollTop;
+      elementScroll(top, options, instance);
+      const after = element?.scrollTop;
+      if (after !== undefined && after !== before) {
+        writtenScrollTop.current = after;
+      }
+    },
     onChange(instance, scrolling) {
+      if (!scrolling) return;
+      // Ignore only the read-back of our last write, not other scrolls
+      // delivered in the same frame.
+      const ownScroll =
+        writtenScrollTop.current === instance.scrollElement?.scrollTop;
+      writtenScrollTop.current = null;
       if (
-        scrolling &&
+        following &&
+        !document.hidden &&
+        !ownScroll &&
         instance.scrollDirection === "backward" &&
         !instance.isAtEnd()
       ) {
-        setFollowing(false);
+        pauseFollowing();
       }
     },
   });
 
   useLayoutEffect(() => {
-    if (following) rows.scrollToEnd();
+    if (following && !document.hidden) rows.scrollToEnd();
   }, [rows, following, generation]);
+
+  useLayoutEffect(() => {
+    // An append can miss the virtualizer's end anchor if the viewport
+    // is already behind. Check the committed geometry, not its last scroll event.
+    const element = viewport.current;
+    if (
+      following &&
+      !document.hidden &&
+      element &&
+      element.scrollHeight - element.clientHeight - element.scrollTop >
+        scrollEndThreshold
+    ) {
+      rows.scrollToEnd();
+    }
+  }, [rows, following, count, offset]);
+
+  useLayoutEffect(() => {
+    if (!following) return;
+
+    function recover() {
+      if (document.hidden) {
+        cancelRecovery();
+      } else if (recoveryFrame.current === null) {
+        recoveryFrame.current = window.requestAnimationFrame(() => {
+          recoveryFrame.current = null;
+          if (!document.hidden) rows.scrollToEnd();
+        });
+      }
+    }
+
+    document.addEventListener("visibilitychange", recover);
+    window.addEventListener("focus", recover);
+    return () => {
+      document.removeEventListener("visibilitychange", recover);
+      window.removeEventListener("focus", recover);
+      cancelRecovery();
+    };
+  }, [rows, following, cancelRecovery]);
 
   useLayoutEffect(() => {
     if (!jumpPending.current) return;
@@ -106,7 +176,7 @@ export function LogViewer({
     if (line === undefined) return;
     jumpPending.current = true;
     // Let the virtualizer commit followOnAppend=false before starting the jump.
-    setFollowing(false);
+    pauseFollowing();
     setSelection({ generation, line });
   }
 
@@ -145,8 +215,12 @@ export function LogViewer({
               variant="secondary"
               size="sm"
               onClick={() => {
-                if (!following) setSelection(null);
-                setFollowing(!following);
+                if (following) {
+                  pauseFollowing();
+                } else {
+                  setSelection(null);
+                  setFollowing(true);
+                }
               }}
             >
               {following ? (
