@@ -2,6 +2,7 @@ suite: pesign policy
 templates:
   - templates/dispatcher/configmap.yaml
   - templates/signer/configmap.yaml
+  - templates/storage/auth.yaml
   - templates/storage/shards.yaml
 release:
   name: check
@@ -58,3 +59,68 @@ tests:
         documentSelector:
           path: spec.serviceName
           value: signed-builds-pods-repostore-main
+      - equal:
+          path: subjects
+          value:
+            - {kind: ServiceAccount, name: signed-builds-repostore, namespace: build}
+            - {kind: ServiceAccount, name: signed-builds-signer, namespace: build}
+        template: templates/storage/auth.yaml
+        documentSelector:
+          path: kind
+          value: ClusterRoleBinding
+
+  - it: uses the staging grant without creating RBAC and permits only the exact staged kernel
+    values: [../values-staging.yaml]
+    release:
+      name: obsr
+      namespace: obsr-staging
+    asserts:
+      - hasDocuments:
+          count: 2
+        template: templates/storage/auth.yaml
+      - equal:
+          path: data["dispatcher.yaml"]
+          parse: yaml
+          innerPath: dispatcher.pesign.allowed_packages
+          value: [{project: 'openSUSE:Leap:16.0', package: kernel}]
+        template: templates/dispatcher/configmap.yaml
+      - equal:
+          path: data["repostore.yaml"]
+          parse: yaml
+          innerPath: pesign.allowed_packages
+          value: [{project: 'openSUSE:Leap:16.0', package: kernel}]
+        template: templates/storage/shards.yaml
+        documentSelector:
+          path: metadata.name
+          value: obsr-repostore-main-config
+      - equal:
+          path: data["repostore.yaml"]
+          parse: yaml
+          innerPath: storage.service_auth.token_review
+          value:
+            api_server: https://kubernetes.default.svc/
+            ca_file: /var/run/secrets/obsr/kubernetes/ca.crt
+            token_file: /var/run/secrets/obsr/kubernetes/token
+        template: templates/storage/shards.yaml
+        documentSelector:
+          path: metadata.name
+          value: obsr-repostore-main-config
+      - equal:
+          path: data["signer.yaml"]
+          parse: yaml
+          innerPath: signer.pesign.allowed_packages
+          value: [{project: 'openSUSE:Leap:16.0', package: kernel}]
+        template: templates/signer/configmap.yaml
+      - equal:
+          path: data["signer.yaml"]
+          parse: yaml
+          innerPath: signer.service_auth
+          value:
+            audience: obsr-signer
+            allowed_service_accounts: [system:serviceaccount:obsr-staging:obsr-repostore]
+            pesign_service_account: system:serviceaccount:obsr-staging:obsr-repostore
+            token_review:
+              api_server: https://kubernetes.default.svc/
+              ca_file: /var/run/secrets/obsr/kubernetes/ca.crt
+              token_file: /var/run/secrets/obsr/kubernetes/token
+        template: templates/signer/configmap.yaml

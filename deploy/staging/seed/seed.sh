@@ -9,12 +9,14 @@ slfo=SUSE:SLFO:1.2
 backports=openSUSE:Backports:SLE-16.0
 leap=openSUSE:Leap:16.0
 home=home:admin
-api=${OBSR_SEED_API:-http://obsr-api.obsr-staging.svc:8080}
+staging_api=http://obsr-api.obsr-staging.svc:8080
+api=${OBSR_SEED_API:-$staging_api}
 issuer=${OBSR_SEED_ISSUER:-http://keycloak-obsr-staging.obsr-staging.svc:8080/realms/obsr-staging}
 upstream=${OBSR_SEED_UPSTREAM:-https://downloadcontentcdn.opensuse.org}
 obs_upstream=${OBSR_SEED_OBS_UPSTREAM:-https://api.opensuse.org}
 secret_file=${OBSR_SEED_SECRET_FILE:-/etc/obsr-seed-oidc/client-secret}
-data=${OBSR_SEED_DATA_DIR:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)}
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+data=${OBSR_SEED_DATA_DIR:-$script_dir}
 
 die() {
     printf 'seed: %s\n' "$*" >&2
@@ -26,6 +28,20 @@ changed() {
     printf 'seed: %s\n' "$*"
     ((changes += 1))
 }
+
+case "$#:$*" in
+    '0:') mode=seed ;;
+    '2:--init-pesign --exclusive-write-window') mode=init ;;
+    '2:--supplement-pesign --exclusive-write-window') mode=supplement ;;
+    *) die 'usage: seed.sh OR seed.sh {--init-pesign|--supplement-pesign} --exclusive-write-window' ;;
+esac
+
+api_flags=()
+if [[ $mode != seed ]]; then
+    [[ ${api%/} == "$staging_api" ]] ||
+        die 'pesign key initialization requires the Staging in-cluster API'
+    api_flags=(--noproxy '*')
+fi
 
 [[ -r $secret_file && -s $secret_file ]] || die 'missing OIDC client secret file'
 work=$(mktemp -d "${TMPDIR:-/tmp}/obsr-seed.XXXXXXXX")
@@ -74,14 +90,18 @@ authenticate() {
     rm -- "$response"
 }
 
-api_request() {
+api_exchange() {
     local method=$1 path=$2
     shift 2
     if (( SECONDS >= refresh_at )); then
         authenticate
     fi
-    exchange "$method $path" "$response" --header "@$authorization" \
-        --request "$method" "$@" "${api%/}$path"
+    status=$(curl "${curl_flags[@]}" "${api_flags[@]}" --output "$response" --header "@$authorization" \
+        --request "$method" "$@" "${api%/}$path")
+}
+
+api_request() {
+    api_exchange "$@" || die "$1 $2: transfer failed"
 }
 
 probe() {
@@ -119,11 +139,93 @@ ensure_layer() {
     fi
 }
 
-ensure_signing_key() {
-    if ! probe "/source/$1/_pubkey"; then
-        write_api POST "/source/$1?cmd=createkey"
-        changed "created signing key for $1"
+ensure_home_signing_key() {
+    if ! probe "/source/$home/_pubkey"; then
+        write_api POST "/source/$home?cmd=createkey"
+        changed "created signing key for $home"
     fi
+}
+
+read_pesign_report() {
+    local report fields
+    report=$(bash "$script_dir/pesign-preflight.sh") || die "pesign preflight failed for $leap"
+    fields=$(jq -er '[.status, (.fingerprint // "-"), (.certificate_sha256 // "-")] | join(" ")' \
+        <<< "$report") || die 'could not read pesign preflight report'
+    read -r pesign_status pesign_fingerprint pesign_digest <<< "$fields"
+}
+
+read_leap_keyinfo() {
+    local info
+    api_request GET "/source/$leap/_keyinfo"
+    require_success "GET /source/$leap/_keyinfo"
+    # Recognize the OBS API's serialized keyinfo subset, not XML supplied by
+    # a caller. Do not accept extra root elements, attributes or pubkeys.
+    info=$(jq -Rser '
+        if test("\\A\\s*<keyinfo\\s*(?:/>|>\\s*</keyinfo>)\\s*\\z") then
+            "- -"
+        else
+            capture("\\A\\s*<keyinfo(?: project=\"(?<owner>[A-Za-z0-9_:.-]+)\")?\\s*>\\s*<pubkey(?<attrs>(?:\\s+[a-z_]+=\"[^\"<>]*\")+)\\s*>[^<>]*</pubkey>\\s*</keyinfo>\\s*\\z")
+            | .owner as $owner
+            | [.attrs | scan("\\sfingerprint=\"([^\"]*)\"") | .[0]] as $fingerprints
+            | select(($fingerprints | length) == 1)
+            | ($fingerprints[0] | ascii_upcase | gsub(" "; "")) as $fp
+            | select($fp | test("\\A(?:[0-9A-F]{40}|[0-9A-F]{64})\\z"))
+            | "\($owner // "-") \($fp)"
+        end
+    ' "$response" 2>/dev/null) || die "invalid _keyinfo for $leap"
+    read -r key_owner key_fingerprint <<< "$info"
+}
+
+ensure_leap_pesign_key() {
+    local target=/source/$leap expected=- created=false
+    local pesign_status pesign_fingerprint pesign_digest key_owner key_fingerprint
+    local create_result='' attempt
+    probe "$target/_meta" || die "missing target project $leap"
+    read_pesign_report
+    if [[ $pesign_status == missing-own-key ]]; then
+        read_leap_keyinfo
+        case "$key_owner" in
+            -|openSUSE|openSUSE:Leap) ;;
+            *) die "_keyinfo ownership disagrees with the pesign preflight for $leap" ;;
+        esac
+        # createkey can rotate a key. Recheck the authoritative store after
+        # the API lineage read and issue one POST under the exclusive window.
+        read_pesign_report
+        [[ $pesign_status == missing-own-key ]] || die "key changed before createkey for $leap"
+        if api_exchange POST "$target?cmd=createkey" --max-time 60; then
+            case "$status" in
+                2[0-9][0-9]) ;;
+                5[0-9][0-9]) create_result="HTTP $status" ;;
+                *) die "POST $target?cmd=createkey: HTTP $status" ;;
+            esac
+        else
+            create_result='response lost'
+        fi
+        created=true
+        read_pesign_report
+        if [[ $pesign_status == missing-own-key ]]; then
+            die "createkey for $leap has no confirmed result${create_result:+ ($create_result)}; not retrying"
+        fi
+    fi
+
+    expected=$pesign_fingerprint
+    for ((attempt = 1; attempt <= 6; attempt++)); do
+        [[ $pesign_status == missing-certificate ]] || break
+        # The only allowed recovery for an existing key is the signer's
+        # normal certificate backfill. Retain the exact key across polls.
+        sleep 5
+        read_pesign_report
+        [[ $pesign_fingerprint == "$expected" ]] || die "key changed during pesign preflight for $leap"
+    done
+    [[ $pesign_status == ready ]] || die "certificate backfill did not complete for $leap"
+    if "$created"; then
+        read_leap_keyinfo
+        [[ $key_owner == "$leap" && $key_fingerprint == "$expected" ]] ||
+            die "_keyinfo ownership or fingerprint disagrees after createkey for $leap"
+        changed "created signing key for $leap"
+    fi
+    printf 'seed: pesign ready for %s fingerprint=%s certificate_sha256=%s\n' \
+        "$leap" "$pesign_fingerprint" "$pesign_digest"
 }
 
 has_history() {
@@ -307,6 +409,11 @@ seed_package() {
     rm -rf -- "$work/files"
 }
 
+if [[ $mode == supplement ]]; then
+    ensure_leap_pesign_key
+    exit 0
+fi
+
 prepare_binary_locks
 authenticate
 ensure_layer "$slfo" "$data/slfo.xml" "$data/slfo.prjconf"
@@ -314,9 +421,11 @@ seed_binaries "$slfo"
 ensure_layer "$backports" "$data/backports.xml" "$data/backports.prjconf"
 seed_binaries "$backports"
 ensure_layer "$leap" "$data/leap.xml" "$data/prjconf"
-ensure_signing_key "$leap"
+if [[ $mode == init ]]; then
+    ensure_leap_pesign_key
+fi
 ensure_project "$home" "$data/home.xml"
-ensure_signing_key "$home"
+ensure_home_signing_key
 for package in glibc kernel zlib gawk hello; do
     authenticate
     seed_package "$package"

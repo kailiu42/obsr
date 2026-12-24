@@ -22,6 +22,7 @@ SSO = f"sso.{DOMAIN}"
 DEPLOYER = "obsr-staging-deployer"
 CLEAN_DEPLOYER = "obsr-staging-clean-deploy"
 PROXY_CONFIG_MAP = "obsr-staging-proxy"
+PESIGN_POLICY_ANNOTATION = "obsr.io/pesign-allowed-packages"
 WEB_CLIENT = "obsr-staging-webui"
 REALM_SESSION_TIMEOUTS = {
     "ssoSessionIdleTimeout": 604800,
@@ -896,7 +897,22 @@ def check_database_connections(chart, postgresql, keycloak):
     return used, limit
 
 
-def check_bundle(chart, databases, keycloak, deployer, clean_deployer):
+def check_bundle(chart, databases, keycloak, deployer, clean_deployer, *, pesign_disabled=False):
+    allowed_packages = [] if pesign_disabled else [{"project": "openSUSE:Leap:16.0", "package": "kernel"}]
+    dispatcher = find_object(chart, "ConfigMap", f"{RELEASE}-dispatcher-config")
+    annotation = dispatcher["metadata"].get("annotations", {}).get(PESIGN_POLICY_ANNOTATION, "null")
+    require(json.loads(annotation) == allowed_packages, "Staging pesign policy annotation disagrees with the expected allowlist")
+    for component, shard in (("dispatcher", ""), ("repostore", "-main"), ("signer", "")):
+        config_map = find_object(chart, "ConfigMap", f"{RELEASE}-{component}{shard}-config")
+        config = yaml.safe_load(config_map["data"][f"{component}.yaml"])
+        runtime = config.get(component, {}) if component in ("dispatcher", "signer") else config
+        require(runtime.get("pesign", {}).get("allowed_packages", []) == allowed_packages,
+                f"{component}: Staging pesign policy disagrees with the expected allowlist")
+        if component == "signer":
+            account = runtime.get("service_auth", {}).get("pesign_service_account")
+            expected = None if pesign_disabled else f"system:serviceaccount:{NAMESPACE}:{RELEASE}-repostore"
+            require(account == expected, "signer: incorrect Staging pesign ServiceAccount")
+
     api_config = find_object(chart, "ConfigMap", f"{RELEASE}-api-config")
     config = yaml.safe_load(api_config["data"]["api.yaml"])
     web_client = config.get("oidc", {}).get("web_client", {})
@@ -1009,6 +1025,13 @@ def expect_rejection(bundle, expected):
 
 def check_negative_cases(chart, databases, keycloak, deployer, clean_deployer):
     bundle = (chart, databases, keycloak, deployer, clean_deployer)
+
+    changed = deepcopy(chart)
+    signer = find_object(changed, "ConfigMap", f"{RELEASE}-signer-config")
+    config = yaml.safe_load(signer["data"]["signer.yaml"])
+    config["signer"]["pesign"]["allowed_packages"][0]["package"] = "kernel:other"
+    signer["data"]["signer.yaml"] = yaml.safe_dump(config)
+    expect_rejection((changed, *bundle[1:]), "signer: Staging pesign policy disagrees")
 
     def web_client_case(mutate, expected):
         changed = deepcopy(chart)
@@ -1251,11 +1274,13 @@ def main():
     parser.add_argument("clean_deployer")
     parser.add_argument("--negative", action="store_true",
                         help="exercise deployment, security, quota, route, status, and database regressions")
+    parser.add_argument("--pesign-disabled", action="store_true", help="expect an explicit empty site allowlist")
     args = parser.parse_args()
     bundle = (load(args.chart), (load(args.postgresql), load(args.valkey)),
               load(args.keycloak), load(args.deployer), load(args.clean_deployer))
     try:
-        compute, storage, (connections, max_connections) = check_bundle(*bundle)
+        compute, storage, (connections, max_connections) = check_bundle(
+            *bundle, pesign_disabled=args.pesign_disabled)
         summary = ", ".join(
             f"{scope}.{resource}={value / GIB if resource == 'memory' else value:g}"
             f"{'Gi' if resource == 'memory' else ' cores'}"

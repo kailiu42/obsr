@@ -1,16 +1,19 @@
-//! Serves the effective signing key's public certificate, never its wrapped secret.
+//! Validates public signing material for the worker gateway and operator preflight.
 
+use obsr_db::pool::Db;
 use obsr_db::sign::{
     PesignBinding, PesignBindingError, PgPesignBindings, PgSigningKeys, PublicSigningKey,
     SigningKeyRepository,
 };
 use obsr_db::source::projects::{PgProjects, ProjectRepository};
+use obsr_model::types::ProjectName;
 use obsr_model::xml::{self, BuildInfo};
 use obsr_proto::MAX_PROJECT_CERTIFICATE_PEM_BYTES;
 use pgp::composed::{Deserializable, SignedPublicKey};
 use pgp::crypto::public_key::PublicKeyAlgorithm;
 use pgp::types::{KeyDetails, PublicParams};
 use rsa::{BoxedUint, traits::PublicKeyParts};
+use serde::Serialize;
 use sha2::{Digest as _, Sha256};
 use time::OffsetDateTime;
 use tonic::Status;
@@ -19,6 +22,76 @@ use x509_parser::public_key::PublicKey;
 use x509_parser::{parse_x509_certificate, pem::parse_x509_pem};
 
 use crate::{Gateway, capability::Authorized, pesign, unavailable};
+
+/// Public readiness of an existing project's own pesign signing key.
+#[derive(Debug, Serialize)]
+#[serde(tag = "status", rename_all = "kebab-case")]
+pub enum PesignPreflight {
+    /// No active project-owned key; inherited and global keys are not accepted.
+    MissingOwnKey,
+    /// The active project-owned RSA key is usable but has no certificate yet.
+    MissingCertificate {
+        /// Uppercase OpenPGP fingerprint.
+        fingerprint: String,
+    },
+    /// The certificate is valid and matches the active project-owned RSA key.
+    Ready {
+        /// Uppercase OpenPGP fingerprint.
+        fingerprint: String,
+        /// Lowercase SHA-256 of the certificate's DER bytes.
+        certificate_sha256: String,
+    },
+}
+
+/// Checks public project signing material without enabling pesign or binding a build lease.
+///
+/// Project existence and key ownership are checked in the same read-only database snapshot.
+///
+/// # Errors
+///
+/// Fails if the project does not exist, the database read fails, or the project-owned key or
+/// its certificate is unusable.
+pub async fn pesign_preflight(db: &Db, project: &ProjectName) -> Result<PesignPreflight, Status> {
+    let database_error =
+        |_| Status::unavailable("cannot read pesign preflight state from PostgreSQL");
+    let mut tx = db
+        .pool()
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await
+        .map_err(database_error)?;
+    let owner = PgProjects
+        .get_by_name(&mut tx, project)
+        .await
+        .map_err(|_| Status::unavailable("cannot read pesign preflight project from PostgreSQL"))?
+        .ok_or_else(|| Status::not_found("pesign preflight project does not exist"))?;
+    let key = PgSigningKeys
+        .resolve(&mut tx, project)
+        .await
+        .map_err(|_| {
+            Status::unavailable("cannot read pesign preflight signing key from PostgreSQL")
+        })?
+        .filter(|key| key.project_id == Some(owner.id));
+    tx.commit().await.map_err(database_error)?;
+
+    // Retired keys are not candidates for the effective key and cannot make preflight ready.
+    let Some(key) = key else {
+        return Ok(PesignPreflight::MissingOwnKey);
+    };
+    let now = OffsetDateTime::now_utc();
+    validate_key_metadata(&key, now, true)?;
+    let public_key = parse_public_key(&key.public_key)?;
+    validate_pesign_key(&public_key, &key.fingerprint, key.key_size)?;
+    let Some(pem) = key.ssl_certificate else {
+        return Ok(PesignPreflight::MissingCertificate {
+            fingerprint: key.fingerprint,
+        });
+    };
+    let der = validate_certificate(&pem, &public_key, now)?;
+    Ok(PesignPreflight::Ready {
+        fingerprint: key.fingerprint,
+        certificate_sha256: hex::encode(Sha256::digest(der)),
+    })
+}
 
 pub(crate) async fn get(g: &Gateway, a: &Authorized) -> Result<Vec<u8>, Status> {
     let project = a.inputs.prpa.project();
@@ -37,7 +110,7 @@ pub(crate) async fn get(g: &Gateway, a: &Authorized) -> Result<Vec<u8>, Status> 
             && pesign::original_rpm(&info));
 
     let mut conn = g.0.db.pool().acquire().await.map_err(unavailable)?;
-    let mut key = if let Some(followup) = &followup {
+    let key = if let Some(followup) = &followup {
         PgSigningKeys
             .public_key(&mut conn, followup.binding.key_id)
             .await
@@ -61,30 +134,32 @@ pub(crate) async fn get(g: &Gateway, a: &Authorized) -> Result<Vec<u8>, Status> 
             .await
             .map_err(unavailable)?
             .is_some_and(|owner| Some(owner.id) == key.project_id);
-        if !own || key.algorithm != "RSA" || key.retired_at.is_some() {
+        if !own {
             return Err(unusable());
         }
     }
     drop(conn);
 
     let now = g.0.clock.now();
-    if key.expires_at.is_some_and(|expiry| now >= expiry) {
-        if bound {
-            return Err(unusable());
-        }
-        return Err(Status::internal(
-            "effective project signing key has expired",
-        ));
-    }
-    let pem = key.ssl_certificate.take().ok_or_else(|| {
+    validate_key_metadata(&key, now, bound)?;
+    let pem = key.ssl_certificate.ok_or_else(|| {
         if bound {
             unusable()
         } else {
             Status::not_found("effective project signing key has no certificate")
         }
     })?;
-    let binding = validate(&pem, &key, now, bound)?;
-    if let Some(binding) = binding {
+    let public_key = parse_public_key(&key.public_key)?;
+    if bound {
+        validate_pesign_key(&public_key, &key.fingerprint, key.key_size)?;
+    }
+    let der = validate_certificate(&pem, &public_key, now)?;
+    if bound {
+        let binding = PesignBinding {
+            key_id: key.id,
+            fingerprint: key.fingerprint,
+            cert_der_sha256: Sha256::digest(der).into(),
+        };
         if followup.is_some_and(|value| value.binding != binding) {
             return Err(unusable());
         }
@@ -108,13 +183,74 @@ fn unusable() -> Status {
     Status::failed_precondition("bound project RSA signing certificate is not usable")
 }
 
-fn validate(
-    pem: &str,
+fn invalid_certificate() -> Status {
+    Status::internal("effective project signing certificate is invalid")
+}
+
+fn validate_key_metadata(
     key: &PublicSigningKey,
     now: OffsetDateTime,
     bound: bool,
-) -> Result<Option<PesignBinding>, Status> {
-    let invalid = || Status::internal("effective project signing certificate is invalid");
+) -> Result<(), Status> {
+    if bound && (key.algorithm != "RSA" || key.retired_at.is_some()) {
+        return Err(unusable());
+    }
+    if key.expires_at.is_some_and(|expiry| now >= expiry) {
+        return Err(if bound {
+            unusable()
+        } else {
+            Status::internal("effective project signing key has expired")
+        });
+    }
+    Ok(())
+}
+
+fn parse_public_key(armor: &str) -> Result<SignedPublicKey, Status> {
+    SignedPublicKey::from_armor_single(armor.as_bytes())
+        .map(|(key, _)| key)
+        .map_err(|_| Status::internal("effective project signing public key is invalid"))
+}
+
+fn validate_pesign_key(
+    public_key: &SignedPublicKey,
+    stored_fingerprint: &str,
+    key_size: i32,
+) -> Result<(), Status> {
+    let PublicParams::RSA(primary) = public_key.public_params() else {
+        return Err(unusable());
+    };
+    let bits = primary.key.n().bit_width_vartime();
+    if bits < 2048
+        || i32::try_from(bits).ok() != Some(key_size)
+        || !matches!(
+            public_key.algorithm(),
+            PublicKeyAlgorithm::RSA | PublicKeyAlgorithm::RSASign
+        )
+    {
+        return Err(unusable());
+    }
+    let fingerprint = public_key.fingerprint();
+    let bytes = fingerprint.as_bytes();
+    if bytes.len() * 2 != stored_fingerprint.len()
+        || !bytes
+            .iter()
+            .zip(stored_fingerprint.as_bytes().as_chunks::<2>().0)
+            .all(|(byte, stored)| {
+                const HEX: &[u8; 16] = b"0123456789ABCDEF";
+                [HEX[(byte >> 4) as usize], HEX[(byte & 0xf) as usize]] == *stored
+            })
+    {
+        return Err(unusable());
+    }
+    Ok(())
+}
+
+fn validate_certificate(
+    pem: &str,
+    public_key: &SignedPublicKey,
+    now: OffsetDateTime,
+) -> Result<Vec<u8>, Status> {
+    let invalid = invalid_certificate;
     if pem.len() > MAX_PROJECT_CERTIFICATE_PEM_BYTES {
         return Err(invalid());
     }
@@ -159,10 +295,8 @@ fn validate(
     }
     cert.verify_signature(None).map_err(|_| invalid())?;
 
-    let (pgp, _) =
-        SignedPublicKey::from_armor_single(key.public_key.as_bytes()).map_err(|_| invalid())?;
     let (PublicParams::RSA(primary), PublicKey::RSA(public)) = (
-        pgp.public_params(),
+        public_key.public_params(),
         cert.public_key().parsed().map_err(|_| invalid())?,
     ) else {
         return Err(invalid());
@@ -174,33 +308,7 @@ fn validate(
             "effective project signing certificate does not match the signing key",
         ));
     }
-    if !bound {
-        return Ok(None);
-    }
-    if !matches!(
-        pgp.algorithm(),
-        PublicKeyAlgorithm::RSA | PublicKeyAlgorithm::RSASign
-    ) {
-        return Err(unusable());
-    }
-    let fingerprint = pgp.fingerprint();
-    let bytes = fingerprint.as_bytes();
-    if bytes.len() * 2 != key.fingerprint.len()
-        || !bytes
-            .iter()
-            .zip(key.fingerprint.as_bytes().as_chunks::<2>().0)
-            .all(|(byte, stored)| {
-                const HEX: &[u8; 16] = b"0123456789ABCDEF";
-                [HEX[(byte >> 4) as usize], HEX[(byte & 0xf) as usize]] == *stored
-            })
-    {
-        return Err(unusable());
-    }
-    Ok(Some(PesignBinding {
-        key_id: key.id,
-        fingerprint: key.fingerprint.clone(),
-        cert_der_sha256: Sha256::digest(&pem.contents).into(),
-    }))
+    Ok(pem.contents)
 }
 
 fn rsa_integer(bytes: &[u8]) -> BoxedUint {

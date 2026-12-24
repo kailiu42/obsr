@@ -13,6 +13,7 @@ mbt = ["testing"]
 
 [dependencies]
 anyhow.workspace = true
+hex.workspace = true
 md-5.workspace = true
 metrics.workspace = true
 obsr-buildrecipe.workspace = true
@@ -41,7 +42,6 @@ x509-parser = { workspace = true, features = ["verify"] }
 
 [dev-dependencies]
 base64.workspace = true
-hex.workspace = true
 obsr-db = { workspace = true, features = ["testing"] }
 proptest.workspace = true
 proptest-state-machine.workspace = true

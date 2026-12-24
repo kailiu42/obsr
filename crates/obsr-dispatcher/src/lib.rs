@@ -42,6 +42,7 @@ use tonic::Status;
 pub use clock::Clock;
 #[cfg(feature = "testing")]
 pub use clock::ManualClock;
+pub use project_certificate::{PesignPreflight, pesign_preflight};
 
 /// Shared handle for all connections served by a single dispatcher replica.
 #[derive(Clone)]

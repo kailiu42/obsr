@@ -21,6 +21,7 @@
       "additionalProperties": false,
       "required": ["allowedPackages"],
       "properties": {
+        "externalTokenReview": { "type": "boolean" },
         "allowedPackages": {
           "type": "array",
           "uniqueItems": true,

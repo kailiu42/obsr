@@ -67,8 +67,12 @@ sets the images. Only grant `obsr-admins` membership to intended OBSR
 administrators. Keep `api.trusted_proxies` unset unless you have verified
 proxy addresses and the policy preventing direct access to the API Service.
 Do not override `database.config.database.*` here.
+Keep pesign disabled on both a fresh installation and a clean reset.
+Enable it separately using the [Staging pesign procedure](#staging-pesign).
 
 ```yaml
+pesign:
+  allowedPackages: []
 api:
   config:
     oidc:
@@ -602,7 +606,8 @@ done
 ### Install the Job templates
 
 Wait for `.github/workflows/images.yml` to publish all seven public images
-for a `main` commit containing the Staging manifests and seed. When
+for a `main` commit containing these Staging manifests, the pesign policy
+annotation and the matching seed. When
 replacing the old seeded deployer, **suspend it and drain its Jobs and
 Pods before applying either manifest**, including Jobs manually created
 from the old template. Those Jobs do not participate in the new deploy
@@ -683,9 +688,14 @@ Before deleting data, the clean Job selects a revision with all seven
 images and checks the site values, manifests, required Secrets and seed
 files. It recreates PostgreSQL, Valkey and Keycloak, then installs the
 chart from the selected commit with images pinned by tag and digest.
-Helm runs the migration and signer key hooks. Only after Helm succeeds
-does the Job run the bundled seed script from the same commit. A seed
-failure leaves the installed release and any partial imports in place;
+Helm runs the migration and signer key hooks. The site allowlist must be
+`[]`; clean refuses to wipe a release using an enabled site overlay.
+Only after Helm succeeds does the Job run the bundled seed script from
+the same commit. The normal clean seed does not create a Leap signing
+key. To initialize it before the source imports, use the explicit
+annotation in [Staging pesign](#staging-pesign) **instead of** launching
+the Job above. A seed failure leaves the installed release and any
+partial imports in place;
 see [failure and recovery](#failure-and-recovery).
 
 Complete the Keycloak administrator setup in [section 3](#3-manage-keycloak).
@@ -712,7 +722,8 @@ examples. Use the approved clean procedure to bootstrap a fresh instance.
 Reapplying the base nightly manifest enables the schedule, so do not
 reapply it unchanged while holding a maintenance suspension. Update
 site settings through `obsr-staging-site`. The chart references existing
-Secrets; it does not recreate them.
+Secrets; it does not recreate them. The nightly Job never mounts the
+seed client credential or writes project signing state.
 
 The Job checks `main`'s first-parent history to verify the installed
 commit, even if it is more than 20 commits behind. It then checks only
@@ -722,6 +733,114 @@ release is unchanged. Registry errors also abort the run. If the
 installed SHA cannot be verified on `main`'s first-parent history, check
 for a history rewrite or a manual deployment before resuming. Do not
 edit the recorded SHA to bypass the guard.
+
+### Staging pesign
+
+The only supported values after merging the entire site overlay are an
+empty allowlist and the single exact package `openSUSE:Leap:16.0/kernel`.
+Do not configure a glob, another package (including a flavored identity),
+or direct component configuration or environment overrides.
+
+1. **Keep the site allowlist empty.** On a new install or reset, provision
+   Staging and use the clean workflow above. If initializing the Leap key
+   as part of that workflow, also establish an **exclusive key-write
+   window** before creating the Job: stop automated and manual project key
+   writers, including operators, API clients and other seed jobs. The
+   deployer lock alone does not exclude key writes. Use the approved
+   clean Job template and assert this window at Job creation time:
+
+   ```sh
+   kubectl -n obsr-staging create job "clean-$(date +%s)" \
+     --from=cronjob/obsr-staging-clean-deploy --dry-run=client -o json |
+     jq '.metadata.annotations["obsr.io/pesign-init"] = "exclusive-write-window"' |
+     kubectl -n obsr-staging create -f -
+   ```
+
+   The install remains disabled. The annotated clean Job checks existing
+   permissions before wiping and does the target-only initialization
+   after creating the Leap project and before importing its source
+   packages. Do not release the exclusive window until seed exits.
+   For an existing installation, do not run clean. A separately
+   authorized operator may use the seed-only
+   `bash deploy/staging/seed/seed.sh --supplement-pesign --exclusive-write-window`
+   from an approved in-cluster runner with the protected seed credential,
+   the Staging Kubernetes context, and direct access to the default
+   `http://obsr-api.obsr-staging.svc:8080` endpoint. Do not override the
+   API or send it through a proxy: the write must reach the same Staging
+   instance that the read-only Job checked. This runs the target-only
+   operation without reinstalling OBSR or importing packages.
+2. **Verify the key and certificate read-only.** From an approved Staging
+   context, run `bash deploy/staging/seed/pesign-preflight.sh` at the
+   deployed revision. It uses a short-lived Job with the dispatcher image
+   and database configuration; it does not need seed credentials,
+   the signer KEK, dispatcher private keys, or an API token in the Pod.
+   Require `ready` and record the public key fingerprint and certificate
+   SHA-256. `missing-own-key` means there is no active project-owned
+   key; a parent, global or retired key never satisfies the gate. Do
+   not create a key just because `_pubkey` is missing or resolves to
+   a parent. Only explicitly authorized initialization under the
+   exclusive window can create a missing project key. It leaves key
+   history untouched. `missing-certificate` requires the signer's
+   certificate backfill for the existing key, not rotation. A probe
+   error or ambiguous state blocks activation.
+3. **Confirm external prerequisites.** Verify the cluster supplies
+   TokenReview to the existing Staging service accounts listed under
+   [Cluster prerequisites](#cluster-prerequisites), including
+   `obsr-repostore` and `obsr-signer`. Keep `rbac.create: false`.
+   The site opt-in acknowledges the existing grants; it does not
+   create or expand them. An operator with impersonation rights can check:
+
+   ```sh
+   for component in srcstore repostore scheduler signer; do
+     kubectl auth can-i create tokenreviews.authentication.k8s.io \
+       --as="system:serviceaccount:obsr-staging:obsr-$component"
+   done
+   ```
+
+   Require `yes` for each. Confirm a connected and eligible `x86_64`
+   KVM Worker advertises the pesign capability from its supported RPM
+   execution path. A generic runner or a manually asserted capability
+   is not evidence of support.
+4. **Activate through an ordinary release.** Once the checks pass,
+   update the managed site ConfigMap from `staging-site.yaml` with:
+
+   ```yaml
+   pesign:
+     externalTokenReview: true
+     allowedPackages:
+       - project: "openSUSE:Leap:16.0"
+         package: kernel
+   ```
+
+   Launch the ordinary Job using the on-demand procedure below. It
+   renders and checks the effective values with the pinned candidate
+   image, then runs the read-only probe against that candidate
+   configuration before Helm may change the workloads. If the candidate
+   is not ready, the release is unchanged. Verify the three deployed
+   service configs have that exact allowlist, then verify a rebuilt
+   `kernel` publishes its expected signed PE artifacts and check their
+   signatures against the same project certificate. Confirm another
+   package still uses its normal build path.
+
+The read-only probe uses existing namespace permissions to create, get,
+list and watch Jobs, list Pods and read `pods/log`. The standalone probe
+and annotated clean Job also read `deployment/obsr-dispatcher`; the
+candidate probe creates a temporary Job-owned ConfigMap. Use
+`pesign-preflight.sh --check-permissions` in the appropriate Staging
+context to check the live probe permissions. Ensure the externally
+managed network policy permits DNS and PostgreSQL from the probe Pod
+(`app.kubernetes.io/component: pesign-preflight`), without enrolling it
+in dispatcher Service endpoints. If these permissions or connectivity
+are unavailable, leave pesign disabled and consult the namespace owner;
+do not broaden RBAC or bypass a failed probe.
+
+**Rollback:** Pause scheduling and reconcile the site overlay back to
+`pesign.allowedPackages: []` (and remove `externalTokenReview: true`).
+Apply an ordinary release with these disabled values and verify the
+dispatcher, repostore and signer have no pesign policy. Leave project
+keys, certificates, signing history and existing artifacts in place;
+revoking external TokenReview would also break other Staging services.
+Do not use clean or blindly roll back a database migration.
 
 ### Coordinate deployments
 
@@ -815,7 +934,7 @@ On a fresh deployment, the seed creates four projects maintained by
 | --- | --- | --- |
 | `SUSE:SLFO:1.2` | None | Upstream `_config` and pinned SLFO build-root RPMs. Build and publish are disabled; no signing key is seeded. |
 | `openSUSE:Backports:SLE-16.0` | `SUSE:SLFO:1.2/standard` | Upstream `_config` and the pinned Backports `hello` binary, an example alongside Leap's `hello` source build. Build and publish are disabled; no signing key is seeded. |
-| `openSUSE:Leap:16.0` | `openSUSE:Backports:SLE-16.0/standard`, then `SUSE:SLFO:1.2/standard` | Upstream `_config`, signing key, and five source packages: `glibc`, `kernel` (`kernel-default`), `zlib`, `gawk`, and `hello`. Build and publish are enabled. |
+| `openSUSE:Leap:16.0` | `openSUSE:Backports:SLE-16.0/standard`, then `SUSE:SLFO:1.2/standard` | Upstream `_config` and five source packages: `glibc`, `kernel` (`kernel-default`), `zlib`, `gawk`, and `hello`. Build and publish are enabled. Only the explicitly authorized pesign procedure initializes the project signing key. |
 | `home:admin` | `openSUSE:Leap:16.0/standard` | Its own signing key; empty for personal test packages. |
 
 The seed only fills missing data. It preserves existing metadata, config
@@ -861,8 +980,10 @@ After a clean deployment, compare each of the two upstream projects'
 `base.lock`. Compare all three `/source/<project>/_config` responses with
 their snapshots. Verify the Leap repository path and check that its
 `_buildconfig` includes the Backports and SLFO layers. Check `_pubkey` on
-both `openSUSE:Leap:16.0` and `home:admin`, and use `osc ls` to confirm the
-five Leap source packages and the empty home project.
+`home:admin`. If Leap key initialization was requested, check the
+[Staging pesign](#staging-pesign) read-only report for Leap; `_pubkey`
+alone cannot prove ownership and certificate readiness. Use `osc ls`
+to confirm the five Leap source packages and the empty home project.
 Use `osc results openSUSE:Leap:16.0 -r standard -a x86_64` to check that
 none of the five packages reports `unresolvable`. Check the `glibc`
 `_buildinfo` for SLFO's `gcc-build` and `gcc-build-PIE` wrappers and the

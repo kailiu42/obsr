@@ -164,8 +164,11 @@ storageAuth:
 
 pesign:
   # Exact {project, package} entries, including the build flavor when applicable.
-  # Enabling this requires dispatcher, repostore, signer, and chart-managed TokenReview RBAC.
+  # Enabling this requires dispatcher, repostore, signer, and TokenReview authorization.
   allowedPackages: []
+  # With rbac.create=false, set only after granting signer and repostore
+  # ServiceAccounts permission to create TokenReviews outside the chart.
+  externalTokenReview: false
 
 api:
   enabled: false

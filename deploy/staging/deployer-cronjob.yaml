@@ -21,6 +21,8 @@ data:
     esac
 
     select_revision "$deployed"
+    render_selected_chart
+    preflight_pesign nightly
     install_obsr
   common.sh: |
     # shellcheck shell=bash
@@ -41,6 +43,7 @@ data:
     repository_owner=kailiu42
     chart=deploy/helm/obsr
     site_values=/etc/obsr-site/values.yaml
+    pesign_preflight=deploy/staging/seed/pesign-preflight.sh
     candidate_limit=20
     lock=obsr-staging-deploy-lock
     scratch=
@@ -200,11 +203,15 @@ data:
       [[ -n "$selected" ]] || fail "No eligible commit has all seven images in the first-parent $candidate_limit-commit window."
 
       git checkout --detach "$selected"
+      # A projected ConfigMap can update between preflight and Helm.
+      # Render and apply using the same snapshot.
+      cp -- "$site_values" "$scratch/site-values.yaml" ||
+        fail "Could not snapshot the Staging site values."
       # Bind digests to the exact repositories checked above. The site overlay
       # can change role configuration, but not substitute a different image.
       chart_args=(
         --namespace "$namespace"
-        -f "$chart/values-staging.yaml" -f "$site_values"
+        -f "$chart/values-staging.yaml" -f "$scratch/site-values.yaml"
         --set-string "global.image.registry=ghcr.io/$repository_owner"
       )
       for role in migrations api webui publisher srcstore repostore scheduler dispatcher signer; do
@@ -219,11 +226,85 @@ data:
           --set-string "$role.image.digest=${digests[$target]}"
         )
       done
+      dispatcher_image="ghcr.io/$repository_owner/backend:sha-$selected@${digests[backend]}"
+    }
+
+    manifest_json() {
+      kube create --dry-run=client --validate=false "$@" -o json 2>/dev/null
+    }
+
+    render_selected_chart() {
+      local kube_version
+      kube_version=$(kube version -o json | jq -er '.serverVersion.gitVersion | strings') ||
+        fail "Could not determine the Staging Kubernetes version."
+      chart_json=$scratch/selected-chart.json
+      helm template obsr "$chart" "${chart_args[@]}" --kube-version "$kube_version" 2>/dev/null |
+        manifest_json -f - > "$chart_json" || fail "Could not render the selected Helm chart and site values."
+    }
+
+    rendered_object() {
+      local kind=$1 name=$2
+      jq -es --arg kind "$kind" --arg name "$name" --arg namespace "$namespace" '
+        def resources: if .kind == "List" then .items[] | resources else . end;
+        [ .[] | resources | select(.kind == $kind and .metadata.name == $name
+          and (.metadata.namespace // $namespace) == $namespace) ]
+        | if length == 1 then .[0] else error("expected exactly one rendered object") end
+      ' "$chart_json"
+    }
+
+    preflight_pesign() {
+      local mode=$1 config=$scratch/dispatcher-config.json deployment=$scratch/dispatcher.json policy report
+      jq -es '
+        def resources: if .kind == "List" then .items[] | resources else . end;
+        [ .[] | resources ] | all(.[];
+          ((.apiVersion // "") | startswith("rbac.authorization.k8s.io/") | not)
+          and .kind != "NetworkPolicy")
+      ' "$chart_json" > /dev/null ||
+        fail "Staging requires externally managed RBAC and NetworkPolicies."
+      rendered_object ConfigMap obsr-dispatcher-config > "$config" ||
+        fail "The selected Staging release must render ConfigMap obsr-dispatcher-config."
+      policy=$(jq -er '
+        .metadata.annotations["obsr.io/pesign-allowed-packages"] | fromjson
+        | if . == [] then "disabled"
+          elif . == [{"project":"openSUSE:Leap:16.0","package":"kernel"}] then "enabled"
+          else error("invalid Staging pesign allowlist") end
+      ' "$config" 2>/dev/null) ||
+        fail "Staging pesign policy must be exactly [] or openSUSE:Leap:16.0/kernel."
+
+      jq -es '
+        def resources: if .kind == "List" then .items[] | resources else . end;
+        [ .[] | resources | .spec.template.spec.containers[]?
+          | select(.name | IN("dispatcher", "repostore", "signer")) ]
+        | all(.[];
+            ((.envFrom // []) | length == 0)
+            and all(.env[]?; .name | startswith("OBSR__") | not))
+      ' "$chart_json" > /dev/null ||
+        fail "Staging pesign service policy and database settings must not be overridden by the environment."
+      if [[ "$mode" != nightly && "$policy" != disabled ]]; then
+        fail "Clean deploy requires pesign.allowedPackages: []; enable pesign separately after bootstrap."
+      fi
+      [[ "$policy" == enabled || "$mode" == clean-init ]] || return 0
+      [[ -s "$pesign_preflight" ]] || fail "The selected revision lacks the Staging pesign preflight."
+      rendered_object Deployment obsr-dispatcher > "$deployment" ||
+        fail "The selected Staging release must render Deployment obsr-dispatcher."
+      jq -e --arg image "$dispatcher_image" '
+        [.spec.template.spec.containers[] | select(.name == "dispatcher") | .image] == [$image]
+      ' "$deployment" > /dev/null ||
+        fail "The rendered dispatcher image does not match the selected backend digest."
+      if [[ "$mode" == clean-init ]]; then
+        bash "$pesign_preflight" --check-permissions ||
+          fail "Staging pesign preflight permissions are unavailable; refusing to reset Staging."
+        return 0
+      fi
+      report=$(bash "$pesign_preflight" "$deployment" "$config") ||
+        fail "The selected dispatcher failed the read-only Staging pesign preflight."
+      jq -e '.status == "ready"' <<< "$report" > /dev/null ||
+        fail "Staging pesign requires an active project-owned key with a matching certificate; see deploy/staging/README.md."
     }
 
     install_obsr() {
       printf 'Deploying %s to %s.\n' "$selected" "$namespace"
-      helm upgrade --install obsr "$chart" "${chart_args[@]}" --wait --timeout 10m
+      helm upgrade --install obsr "$chart" "${chart_args[@]}" --reset-values --wait --timeout 10m
     }
 ---
 apiVersion: batch/v1

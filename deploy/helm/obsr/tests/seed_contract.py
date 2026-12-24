@@ -39,7 +39,13 @@ CONFIG_FILES = {
     LEAP: "prjconf",
 }
 PROJECT_CONFIGS = {project: (SEED / path).read_bytes() for project, path in CONFIG_FILES.items()}
-SIGNED_PROJECTS = (LEAP, HOME)
+FINGERPRINT = "0123456789ABCDEF0123456789ABCDEF01234567"
+DIGEST = "ab" * 32
+MISSING_KEY = {"status": "missing-own-key"}
+MISSING_CERT = {"status": "missing-certificate", "fingerprint": FINGERPRINT}
+READY = {"status": "ready", "fingerprint": FINGERPRINT, "certificate_sha256": DIGEST}
+INIT = ("--init-pesign", "--exclusive-write-window")
+SUPPLEMENT = ("--supplement-pesign", "--exclusive-write-window")
 REPOS = {name: f"/build/{name}/standard/x86_64/_repository" for name in (SLFO_NAME, BACKPORTS_NAME)}
 PACKAGES = ("glibc", "kernel", "zlib", "gawk", "hello")
 PACKAGE_ROUTES = {f"{LEAP}/{pkg}": pkg for pkg in PACKAGES}
@@ -52,13 +58,13 @@ INITIAL_WRITES = [
     ("PUT", REPOS[BACKPORTS_NAME] + "/base.cpio"),
     ("PUT", LEAP + "/_meta"),
     ("PUT", LEAP + "/_config"),
-    ("POST", LEAP),
     ("PUT", HOME + "/_meta"),
     ("POST", HOME),
 ]
 TOKEN_ENDPOINT = "/protocol/openid-connect/token"
 STAGING_ISSUER = "http://keycloak-obsr-staging.obsr-staging.svc:8080/realms/obsr-staging"
 CLIENT_SECRET = "fixture-client-secret+a&b=c"
+STAGING_API = "http://obsr-api.obsr-staging.svc:8080"
 TOKEN_PREFIX = "fixture.oidc.access-token"
 CREDENTIALS = (CLIENT_SECRET, quote(CLIENT_SECRET, safe=""), TOKEN_PREFIX)
 PROXY_ENV = ("http_proxy", "https_proxy", "no_proxy", "all_proxy")
@@ -132,6 +138,12 @@ class State:
         self.repo_probes = []
         self.keys = {}
         self.missing_key_probes = set()
+        self.fallback_owner = None
+        self.fallback_key = None
+        self.leap_owner = LEAP_NAME
+        self.leap_fingerprint = FINGERPRINT
+        self.drop_create_response = False
+        self.keyinfo_reads = 0
         self.committed = {}
         self.staged = {}
         self.writes = []
@@ -178,7 +190,8 @@ class State:
 
         for name, rows in (("base.lock", base_rows), ("sources.lock", source_rows)):
             (root / name).write_text("# pinned fixtures\n\n" + "\n".join(rows) + "\n")
-        for name in ("seed.sh", "slfo.xml", "backports.xml", "leap.xml", "home.xml", *CONFIG_FILES.values()):
+        for name in ("seed.sh", "pesign-preflight.sh", "slfo.xml", "backports.xml",
+                     "leap.xml", "home.xml", *CONFIG_FILES.values()):
             shutil.copyfile(SEED / name, root / name)
         (root / "client-secret").write_text(CLIENT_SECRET + "\n")
         (root / "client-secret").chmod(0o600)
@@ -250,12 +263,23 @@ class State:
             return 200, ET.tostring(root)
         if route.endswith("/_pubkey"):
             project = route.removesuffix("/_pubkey")
-            assert project in SIGNED_PROJECTS and project + "/_meta" in self.objects
+            assert project == HOME and project + "/_meta" in self.objects
             assert not query
             if project in self.keys:
                 return 200, self.keys[project]
             self.missing_key_probes.add(project)
             return 404, b""
+        if route == LEAP + "/_keyinfo":
+            assert LEAP + "/_meta" in self.objects and not query
+            self.keyinfo_reads += 1
+            own = LEAP in self.keys
+            owner = self.leap_owner if own else self.fallback_owner
+            fingerprint = self.leap_fingerprint if own else self.fallback_key
+            keyinfo = ET.Element("keyinfo", {"project": owner} if owner else {})
+            if fingerprint is not None:
+                pubkey = ET.SubElement(keyinfo, "pubkey", {"fingerprint": fingerprint.lower()})
+                pubkey.text = "public key armor"
+            return 200, ET.tostring(keyinfo, short_empty_elements=not fingerprint)
         raise AssertionError(f"unexpected GET {route}")
 
     @staticmethod
@@ -281,8 +305,8 @@ class State:
         for path, parent in zip(repo.findall("path"), parents, strict=True):
             assert path.attrib == {"project": parent, "repository": "standard"} and not len(path)
 
-    def require_signing_keys(self):
-        assert all(project in self.keys for project in SIGNED_PROJECTS), "source write before signing keys"
+    def require_home_key(self):
+        assert HOME in self.keys, "source write before home signing key"
 
     def write(self, method, route, query, body):
         if method == "PUT" and route.endswith("/_meta"):
@@ -292,7 +316,7 @@ class State:
             if target in PROJECTS:
                 self.check_project(target, tree)
             else:
-                self.require_signing_keys()
+                self.require_home_key()
                 assert tree.tag == "package" and tree.attrib == {
                     "name": PACKAGE_ROUTES[target], "project": LEAP_NAME
                 }
@@ -319,16 +343,21 @@ class State:
                 assert contents == expected[filename]
             repo.update(files)
             return 200, b'<status code="ok"/>'
-        if method == "POST" and route in SIGNED_PROJECTS:
+        if method == "POST" and route in (HOME, LEAP):
             assert query == {"cmd": ["createkey"]} and route not in self.keys
-            assert route + "/_meta" in self.objects and route in self.missing_key_probes
-            self.missing_key_probes.remove(route)
+            assert route + "/_meta" in self.objects
+            if route == HOME:
+                self.missing_key_probes.remove(route)
+            else:
+                assert self.keyinfo_reads == 1, "createkey without checking Leap lineage"
             self.keys[route] = f"public key for {route}".encode()
+            if route == LEAP and self.drop_create_response:
+                return None, b""
             return 200, b'<status code="ok"/>'
         if route.startswith(LEAP + "/"):
             package, _, name = route.removeprefix(LEAP + "/").partition("/")
             target = f"{LEAP}/{package}"
-            self.require_signing_keys()
+            self.require_home_key()
             assert target in PACKAGE_ROUTES and target + "/_meta" in self.objects
             assert package not in self.committed, "overwriting source revision"
             if method == "PUT":
@@ -375,6 +404,9 @@ class Handler(BaseHTTPRequestHandler):
         except (AssertionError, KeyError, ValueError, ET.ParseError) as error:
             state.errors.append(f"{self.describe_request()}: {error}")
             status, data = 500, b"fixture assertion failed"
+        if status is None:
+            self.close_connection = True
+            return
         self.send_response(status)
         if status == 302:
             self.send_header("Location", "/redirect-must-not-be-followed")
@@ -457,8 +489,96 @@ class SeedContract(unittest.TestCase):
         self.addCleanup(server.shutdown)
         return server
 
+    def preflight_fixtures(self, reports):
+        (self.root / "reports").write_text("".join(
+            (report if isinstance(report, str) else json.dumps(report)) + "\n"
+            for report in reports
+        ))
+        (self.root / "probe-count").write_text("0\n")
+        (self.root / "probe-objects").write_text("")
+        volumes = [
+            {"name": "config", "configMap": {"name": "obsr-dispatcher-config"}},
+            {"name": "database", "secret": {"secretName": "obsr-database"}},
+            *({"name": name, "secret": {"secretName": name}} for name in
+              ("capability-signing", "redis", "signer-kek", "obsr-staging-seed-oidc")),
+        ]
+        mounts = [{"name": volume["name"], "mountPath": f"/etc/obsr/secrets/{volume['name']}",
+                   "readOnly": True} for volume in volumes]
+        mounts[0].update(mountPath="/etc/obsr/dispatcher.yaml", subPath="dispatcher.yaml")
+        deployment = {
+            "kind": "Deployment",
+            "metadata": {"name": "obsr-dispatcher", "namespace": "obsr-staging"},
+            "spec": {"template": {
+                "metadata": {"labels": {"app.kubernetes.io/component": "dispatcher"}},
+                "spec": {
+                    "automountServiceAccountToken": True,
+                    "securityContext": {"runAsNonRoot": True},
+                    "containers": [{
+                        "name": "dispatcher", "image": "registry.example/obsr-backend:fixture",
+                        "imagePullPolicy": "IfNotPresent", "command": ["obsr-backend"],
+                        "args": ["dispatcher", "--config", "/etc/obsr/dispatcher.yaml"],
+                        "volumeMounts": mounts,
+                        "securityContext": {"allowPrivilegeEscalation": False},
+                    }],
+                    "volumes": volumes,
+                },
+            }},
+        }
+        (self.root / "dispatcher.json").write_text(json.dumps(deployment))
+        (self.root / "dispatcher-config.json").write_text(json.dumps({
+            "kind": "ConfigMap",
+            "metadata": {"name": "obsr-dispatcher-config", "namespace": "obsr-staging"},
+            "data": {"dispatcher.yaml": "database:\n  url: postgresql://fixture\n"},
+        }))
+        (self.root / "kubectl-fixture.sh").write_text("""\
+kubectl() {
+    [[ $1 == -n && $2 == obsr-staging ]] || return 91
+    shift 2
+    case "$1 $2" in
+        'get deployment') cat "$HOME/dispatcher.json" ;;
+        'auth can-i') [[ "$*" != *"${DENIED_PERMISSION:-not-a-permission}"* ]] ;;
+        'create -f')
+            local object name
+            object=$(jq -c .) || return 92
+            printf '%s\\n' "$object" >> "$HOME/probe-objects"
+            name=$(jq -r '.metadata.name // "obsr-pesign-preflight-fixture"' <<< "$object")
+            jq -nc --arg name "$name" '{metadata: {name: $name, uid: "job-fixture-uid"}}'
+            ;;
+        'wait --for=condition=complete') [[ -z ${FAIL_JOB:-} ]] ;;
+        logs\\ job/*)
+            local count
+            count=$(<"$HOME/probe-count")
+            printf '%s\\n' "$((++count))" > "$HOME/probe-count"
+            sed -n "${count}p" "$HOME/reports"
+            ;;
+        *) return 93 ;;
+    esac
+}
+sleep() { [[ $# == 1 && $1 == 5 ]]; }
+curl() {
+    local target=${!#}
+    case "$target" in
+        http://obsr-api.obsr-staging.svc:8080/*)
+            command curl "${@:1:$#-1}" "$FIXTURE_API${target#http://obsr-api.obsr-staging.svc:8080}" ;;
+        *) command curl "$@" ;;
+    esac
+}
+""")
+
+    def probe_objects(self):
+        return [json.loads(line) for line in (self.root / "probe-objects").read_text().splitlines()]
+
+    def leap_exists(self):
+        self.state.objects[LEAP + "/_meta"] = (SEED / "leap.xml").read_bytes()
+
+    def run_preflight(self, *options, **env):
+        return subprocess.run(["bash", str(self.root / "pesign-preflight.sh"), *options],
+                              env=os.environ | {"HOME": str(self.root),
+                                                "BASH_ENV": str(self.root / "kubectl-fixture.sh")} | env,
+                              text=True, capture_output=True, timeout=10, check=False)
+
     def seed(self, expected=None, *, issuer="fixture", expected_token_url=None,
-             proxy=None, default_obs=False):
+             proxy=None, default_obs=False, options=(), reports=None):
         url = f"http://127.0.0.1:{self.server.server_port}"
         root = Path("/fixture") if IMAGE else self.root
         env = {
@@ -484,6 +604,11 @@ class SeedContract(unittest.TestCase):
         if not default_obs:
             obs_upstream = url if proxy is None else PROXIED_UPSTREAM
             env["OBSR_SEED_OBS_UPSTREAM"] = f"{obs_upstream}/obs"
+        if reports is not None:
+            self.preflight_fixtures(reports)
+            env["BASH_ENV"] = str(root / "kubectl-fixture.sh")
+            env["FIXTURE_API"] = url
+            env["OBSR_SEED_API"] = STAGING_API
         if expected_token_url is not None or default_obs:
             # Check the complete default URLs before forwarding to loopback.
             (self.root / "curl-fixture.sh").write_text("""\
@@ -509,7 +634,7 @@ curl() {
                 "EXPECTED_OBS_ORIGIN": OBS_ORIGIN if default_obs else "",
                 "FIXTURE_OBS_ORIGIN": url + "/obs",
             })
-        args = ["-x", str(root / "seed.sh")]
+        args = ["-x", str(root / "seed.sh"), *options]
         if IMAGE:
             # Exercise the pinned image as the fixture owner with no writable
             # mount other than the same private work directory used by the host test.
@@ -568,17 +693,16 @@ curl() {
         self.seed(default_obs=True)
         self.assertEqual([route for route in self.state.downloads if route.startswith("/obs/")], RPM_ROUTES)
 
-    def test_create_sign_stage_commit_then_rerun_without_writes(self):
+    def test_default_seed_preserves_home_signing_without_leap_createkey(self):
         output = self.seed()
         for project in (SLFO_NAME, BACKPORTS_NAME, LEAP_NAME, HOME_NAME):
             self.assertIn(f"seed: created project {project}\n", output)
-        for project in (LEAP_NAME, HOME_NAME):
-            self.assertIn(f"seed: created signing key for {project}\n", output)
+        self.assertIn(f"seed: created signing key for {HOME_NAME}\n", output)
         self.assertIn(f"seed: imported sources for {LEAP_NAME}/kernel", output)
         self.assertNotIn(f"{HOME_NAME}/", output)
         self.assertNotIn("no changes", output)
         self.assertEqual(self.state.writes[:len(INITIAL_WRITES)], INITIAL_WRITES)
-        self.assertEqual(set(self.state.keys), set(SIGNED_PROJECTS))
+        self.assertEqual(set(self.state.keys), {HOME})
         self.assertEqual(self.state.configs, PROJECT_CONFIGS)
         self.assertEqual(self.state.repos, self.state.expected_rpms)
         self.assertEqual(self.state.repo_probes, list(REPOS))
@@ -636,47 +760,167 @@ curl() {
                     ("POST", LEAP + "/hello"),
                 ])
 
-    def test_only_create_the_missing_signing_key(self):
+    def test_only_create_the_missing_home_signing_key(self):
         self.seed()
-        saved_keys = {LEAP: b"custom Leap key", HOME: b"custom home key"}
-        for project in SIGNED_PROJECTS:
-            with self.subTest(project=project):
-                self.state.keys = {route: key for route, key in saved_keys.items() if route != project}
-                self.state.writes.clear()
-                self.state.downloads.clear()
-                output = self.seed()
-                self.assertEqual(self.state.writes, [("POST", project)])
+        self.state.keys = {LEAP: b"custom Leap key"}
+        self.state.writes.clear()
+        self.state.downloads.clear()
+        output = self.seed()
+        self.assertEqual(self.state.writes, [("POST", HOME)])
+        self.assertEqual(self.state.downloads, [])
+        self.assertIn(f"seed: created signing key for {HOME_NAME}\n", output)
+        self.assertEqual(self.state.keys[LEAP], b"custom Leap key")
+
+    def test_authorized_init_creates_leap_key_before_import_and_does_not_rotate_it(self):
+        self.seed(options=INIT, reports=[MISSING_KEY, MISSING_KEY, READY])
+        leap_post = self.state.writes.index(("POST", LEAP))
+        self.assertEqual(self.state.writes[leap_post - 1], ("PUT", LEAP + "/_config"))
+        self.assertLess(leap_post, self.state.writes.index(("PUT", LEAP + "/kernel/_meta")))
+        self.state.writes.clear()
+        self.seed(options=INIT, reports=[READY])
+        self.assertEqual(self.state.writes, [])
+        self.assertEqual(self.state.keyinfo_reads, 2)
+
+    def test_failed_init_stops_before_source_import(self):
+        self.seed("pesign preflight failed", options=INIT, reports=["not a valid certificate"])
+        self.assertEqual(self.state.writes, INITIAL_WRITES[:-2])
+        self.assertEqual(self.state.committed, {})
+
+    def test_supplement_requires_window_and_hardcodes_target(self):
+        for options in (("--supplement-pesign",), ("--init-pesign",), SUPPLEMENT + (HOME_NAME,)):
+            with self.subTest(options=options):
+                self.seed("exclusive-write-window", options=options)
+                self.assertEqual(self.state.tokens, 0)
+                self.assertEqual(self.state.writes, [])
+        self.seed("missing target project", options=SUPPLEMENT, reports=[])
+        self.assertEqual(self.probe_objects(), [])
+        self.state.tokens = 0
+        self.seed("requires the Staging in-cluster API", options=SUPPLEMENT)
+        self.assertEqual(self.state.tokens, 0)
+
+    def test_supplement_handles_inherited_and_global_keys_and_a_lost_response(self):
+        for fallback in ("openSUSE:Leap", None):
+            with self.subTest(fallback=fallback):
+                self.reset_state()
+                self.leap_exists()
+                self.state.fallback_owner = fallback
+                self.state.fallback_key = "B" * 40
+                self.state.drop_create_response = True
+                output = self.seed(options=SUPPLEMENT, reports=[MISSING_KEY, MISSING_KEY, MISSING_CERT, READY])
+                self.assertIn(f"fingerprint={FINGERPRINT} certificate_sha256={DIGEST}", output)
+                self.assertEqual(self.state.writes, [("POST", LEAP)])
+                self.assertEqual(self.state.keyinfo_reads, 2)
                 self.assertEqual(self.state.downloads, [])
-                self.assertIn(f"seed: created signing key for {PROJECTS[project][0]}\n", output)
-                self.assertEqual(set(self.state.keys), set(SIGNED_PROJECTS))
-                for route, key in saved_keys.items():
-                    if route != project:
-                        self.assertEqual(self.state.keys[route], key)
 
-    def test_non_404_signing_key_probe_errors_stop_before_source_import(self):
-        for project in SIGNED_PROJECTS:
-            before_key = INITIAL_WRITES.index(("POST", project))
-            for status in (403, 503):
-                with self.subTest(project=project, status=status):
-                    self.reset_state()
-                    self.state.fail["GET", project + "/_pubkey"] = status
-                    self.seed(f"HTTP {status}")
-                    self.assertEqual(self.state.writes, INITIAL_WRITES[:before_key])
-                    self.assertEqual(set(self.state.keys), {
-                        route for method, route in INITIAL_WRITES[:before_key] if method == "POST"
-                    })
-                    self.assertEqual(self.state.committed, {})
-                    self.assertEqual(self.state.downloads, RPM_ROUTES)
+    def test_supplement_stops_on_conflicting_lineage_ownership_or_permissions(self):
+        for owner, status, second_report, error in (
+            (LEAP_NAME, None, None, "_keyinfo ownership disagrees"),
+            ("unrelated", None, None, "_keyinfo ownership disagrees"),
+            (None, 403, None, "HTTP 403"),
+            (None, None, READY, "key changed before createkey"),
+        ):
+            with self.subTest(owner=owner, status=status, second_report=second_report):
+                self.reset_state()
+                self.leap_exists()
+                self.state.fallback_owner = owner
+                if owner:
+                    self.state.fallback_key = FINGERPRINT
+                if status:
+                    self.state.fail["GET", LEAP + "/_keyinfo"] = status
+                self.seed(error, options=SUPPLEMENT,
+                          reports=[MISSING_KEY] + ([second_report] if second_report else []))
+                self.assertEqual(self.state.writes, [])
 
-                    if status == 503:
-                        self.state.writes.clear()
-                        self.state.downloads.clear()
-                        self.seed()
-                        remaining = INITIAL_WRITES[before_key:]
-                        self.assertEqual(self.state.writes[:len(remaining)], remaining)
-                        self.assertEqual(set(self.state.keys), set(SIGNED_PROJECTS))
-                        self.assertTrue(all(route.startswith("/cdn/src/") for route in self.state.downloads))
-                        self.assertEqual(self.state.committed, self.state.expected_sources)
+    def test_supplement_does_not_retry_unconfirmed_create(self):
+        self.leap_exists()
+        self.state.fail["POST", LEAP] = 503
+        self.seed("not retrying", options=SUPPLEMENT, reports=[MISSING_KEY] * 3)
+        self.assertEqual(len(self.probe_objects()), 3)
+        self.assertEqual(self.state.writes, [])
+        self.assertNotIn(LEAP, self.state.keys)
+
+    def test_supplement_rechecks_api_after_create(self):
+        self.leap_exists()
+        self.state.leap_fingerprint = "B" * 40
+        self.seed("fingerprint disagrees after createkey", options=SUPPLEMENT,
+                  reports=[MISSING_KEY, MISSING_KEY, READY])
+        self.assertEqual(self.state.writes, [("POST", LEAP)])
+
+    def test_supplement_does_not_rotate_existing_key_while_waiting_for_certificate(self):
+        for reports, expected in (
+            ([MISSING_CERT, READY], None),
+            ([MISSING_CERT] * 7, "certificate backfill did not complete"),
+            ([MISSING_CERT, READY | {"fingerprint": "B" * 40}], "key changed during pesign"),
+        ):
+            with self.subTest(expected=expected):
+                self.reset_state()
+                self.leap_exists()
+                self.state.keys[LEAP] = b"existing Leap key"
+                self.seed(expected, options=SUPPLEMENT, reports=reports)
+                self.assertEqual(self.state.writes, [])
+                self.assertEqual(self.state.keyinfo_reads, 0)
+                self.assertEqual(self.state.keys[LEAP], b"existing Leap key")
+
+    def test_read_only_candidate_probe_is_isolated_and_uses_rendered_image_and_config(self):
+        self.preflight_fixtures([READY])
+        probe = self.run_preflight(str(self.root / "dispatcher.json"), str(self.root / "dispatcher-config.json"))
+        self.assertEqual(probe.returncode, 0, probe.stderr)
+        self.assertEqual(json.loads(probe.stdout), READY)
+        job, config = self.probe_objects()
+        self.assertEqual(config["metadata"]["name"], job["metadata"]["name"])
+        self.assertNotEqual(config["metadata"]["name"], "obsr-dispatcher-config")
+        self.assertEqual(config["metadata"]["ownerReferences"][0]["uid"], "job-fixture-uid")
+        self.assertEqual(config["data"], {"dispatcher.yaml": "database:\n  url: postgresql://fixture\n"})
+        template = job["spec"]["template"]
+        self.assertNotEqual(template["metadata"]["labels"]["app.kubernetes.io/component"], "dispatcher")
+        pod = template["spec"]
+        self.assertFalse(pod["automountServiceAccountToken"])
+        self.assertEqual({volume["name"] for volume in pod["volumes"]}, {"config", "database"})
+        self.assertEqual(pod["volumes"][0]["configMap"]["name"], config["metadata"]["name"])
+        container, = pod["containers"]
+        self.assertEqual(container["image"], "registry.example/obsr-backend:fixture")
+        self.assertEqual(container["args"][-2:], ["--pesign-preflight", LEAP_NAME])
+        self.assertEqual({mount["name"] for mount in container["volumeMounts"]}, {"config", "database"})
+
+    def test_probe_hides_failed_or_malformed_report_and_checks_permissions_read_only(self):
+        self.preflight_fixtures([READY, json.dumps(READY) + " " + json.dumps(MISSING_KEY), CLIENT_SECRET])
+        unavailable = self.run_preflight(FAIL_JOB="true")
+        self.assertNotEqual(unavailable.returncode, 0)
+        self.assertEqual(unavailable.stdout, "")
+        self.assertEqual(self.run_preflight().returncode, 0)
+        for _ in range(2):
+            malformed = self.run_preflight()
+            self.assertNotEqual(malformed.returncode, 0)
+            self.assertEqual(malformed.stdout, "")
+            self.assertNotIn(CLIENT_SECRET, malformed.stderr)
+        created = self.probe_objects()
+        self.assertTrue(all(obj["kind"] == "Job" for obj in created))
+        allowed = self.run_preflight("--check-permissions")
+        self.assertEqual(allowed.returncode, 0, allowed.stderr)
+        denied = self.run_preflight("--check-permissions", DENIED_PERMISSION="--subresource=log")
+        self.assertNotEqual(denied.returncode, 0)
+        self.assertIn("pods --subresource=log", denied.stderr)
+        self.assertEqual(self.probe_objects(), created)
+
+    def test_non_404_home_signing_key_probe_errors_stop_before_source_import(self):
+        for status in (403, 503):
+            with self.subTest(status=status):
+                self.reset_state()
+                self.state.fail["GET", HOME + "/_pubkey"] = status
+                self.seed(f"HTTP {status}")
+                self.assertEqual(self.state.writes, INITIAL_WRITES[:-1])
+                self.assertEqual(self.state.keys, {})
+                self.assertEqual(self.state.committed, {})
+                self.assertEqual(self.state.downloads, RPM_ROUTES)
+
+                if status == 503:
+                    self.state.writes.clear()
+                    self.state.downloads.clear()
+                    self.seed()
+                    self.assertEqual(self.state.writes[0], ("POST", HOME))
+                    self.assertEqual(set(self.state.keys), {HOME})
+                    self.assertTrue(all(route.startswith("/cdn/src/") for route in self.state.downloads))
+                    self.assertEqual(self.state.committed, self.state.expected_sources)
 
     def test_resume_after_config_and_source_upload_interruptions(self):
         backports_config = ("PUT", BACKPORTS + "/_config")

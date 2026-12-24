@@ -25,10 +25,6 @@ data:
       fi
     }
 
-    manifest_json() {
-      kube create --dry-run=client --validate=false "$@" -o json 2>/dev/null
-    }
-
     reject_protected_resources() {
       jq -es '
         def resources: if .kind == "List" then .items[] | resources else . end;
@@ -100,13 +96,24 @@ data:
     }
 
     # Refuse a controller-scheduled run even if the template was accidentally unsuspended.
-    if ! kube get job "${DEPLOY_JOB_NAME:?Missing Job name}" -o json | jq -e '
+    clean_job=$(kube get job "${DEPLOY_JOB_NAME:?Missing Job name}" -o json)
+    if ! jq -e '
       .metadata
       | .annotations["cronjob.kubernetes.io/instantiate"] == "manual"
         and any(.ownerReferences[]?; .kind == "CronJob" and .name == "obsr-staging-clean-deploy")
-    ' > /dev/null; then
+    ' <<< "$clean_job" > /dev/null; then
       fail "Clean deploy requires a manual Job created from cronjob/obsr-staging-clean-deploy."
     fi
+    seed_args=()
+    policy_mode=clean
+    case $(jq -r '.metadata.annotations["obsr.io/pesign-init"] // ""' <<< "$clean_job") in
+      "") ;;
+      exclusive-write-window)
+        seed_args=(--init-pesign --exclusive-write-window)
+        policy_mode=clean-init
+        ;;
+      *) fail "Invalid obsr.io/pesign-init annotation; see deploy/staging/README.md." ;;
+    esac
     acquire_deploy_lock
     nightly_suspend=$(kube get cronjob "$nightly" -o json | jq -er '
       .spec.suspend | if . == null then "false" elif type == "boolean" then tostring
@@ -135,17 +142,14 @@ data:
     [[ -r "$seed_secret" && -s "$seed_secret" ]] || fail "Seed OIDC client Secret file is missing, empty or unreadable."
     bash -n "$seed" || fail "The selected seed script is invalid."
 
-    kube_version=$(kube version -o json | jq -er '.serverVersion.gitVersion | strings') ||
-      fail "Could not determine the Staging Kubernetes version."
-    chart_json=$scratch/clean-chart.json
+    render_selected_chart
     staging_json=$scratch/clean-staging.json
-    helm template obsr "$chart" "${chart_args[@]}" --kube-version "$kube_version" 2>/dev/null |
-      manifest_json -f - > "$chart_json" || fail "Could not render the selected Helm chart and site values."
     manifest_json -f "$staging/postgresql.yaml" -f "$staging/valkey.yaml" \
       -f "$staging/keycloak.yaml" > "$staging_json" || fail "Could not read the selected staging manifests."
     if ! reject_protected_resources "$chart_json" || ! reject_protected_resources "$staging_json"; then
       fail "Selected manifests are invalid or would manage a protected Secret or site/proxy ConfigMap."
     fi
+    preflight_pesign "$policy_mode"
     check_required_secrets "$chart_json" "$staging_json"
 
     status=$(release_status)
@@ -182,7 +186,7 @@ data:
     kube apply -f "$staging/keycloak.yaml"
     kube rollout status deployment/keycloak-obsr-staging --timeout=12m
     install_obsr
-    bash "$seed"
+    bash "$seed" "${seed_args[@]}"
 ---
 apiVersion: batch/v1
 kind: CronJob
