@@ -23,7 +23,7 @@ use std::{
 };
 
 use obsr_scratch::{
-    admission::{self, Access, Config, Reservation},
+    admission::{self, Access, Config, KATA_RUNTIME, Reservation, USERNS_RUNTIME},
     csi::DRIVER_NAME,
     protocol::{Bytes, Error, Id, Reserve, Role},
 };
@@ -34,7 +34,6 @@ const OTHER_ID: &str = "00000000000000000000000000000002";
 const DIGEST: &str = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const WORKER: &str = "system:serviceaccount:control:worker";
 const CONTROLLER: &str = "system:serviceaccount:kube-system:job-controller";
-const RUNTIME: &str = "obsr-scratch-userns";
 const NS: &str = "native-builds";
 const JOB: &str = "native-1";
 const JOB_UID: &str = "95b1097e-70dc-43ad-ace4-e7a274145c34";
@@ -50,6 +49,10 @@ struct Cluster {
 
 impl Cluster {
     fn new() -> Self {
+        Self::with_runtime(USERNS_RUNTIME)
+    }
+
+    fn with_runtime(runtime: &str) -> Self {
         Self {
             reservation: Reserve {
                 namespace: NS.into(),
@@ -57,7 +60,7 @@ impl Cluster {
                 job_name: JOB.into(),
                 attempt_nonce: OTHER_ID.parse().expect("fixture nonce is canonical"),
                 node_uid: NODE_UID.into(),
-                runtime: RUNTIME.into(),
+                runtime: runtime.into(),
                 profile_digest: DIGEST.into(),
                 d: Bytes(1 << 30),
                 i: Bytes(1 << 30),
@@ -66,7 +69,7 @@ impl Cluster {
             },
             registered_uid: Some(JOB_UID.into()),
             lookup_error: None,
-            job: job(),
+            job: job(runtime),
             node: json!({"apiVersion":"v1","kind":"Node","metadata":{"name":"build-3","uid":NODE_UID}}),
         }
     }
@@ -97,7 +100,7 @@ impl Access for Cluster {
     }
 }
 
-fn spec(preflight: bool) -> Value {
+fn spec(runtime: &str, preflight: bool) -> Value {
     let mount = |name, path, read_only| {
         if read_only {
             json!({"name":name,"mountPath":path,"readOnly":true})
@@ -111,9 +114,14 @@ fn spec(preflight: bool) -> Value {
             "capabilities":{"drop":["ALL"]}
         });
         if build {
-            security["procMount"] = json!("Unmasked");
-            security["appArmorProfile"] =
-                json!({"type":"Localhost","localhostProfile":"obsr-pod-build"});
+            if runtime == USERNS_RUNTIME {
+                security["procMount"] = json!("Unmasked");
+                security["appArmorProfile"] =
+                    json!({"type":"Localhost","localhostProfile":"obsr-pod-build"});
+            } else {
+                security["procMount"] = json!("Default");
+                security["appArmorProfile"] = json!({"type":"RuntimeDefault"});
+            }
             security["capabilities"]["add"] = json!(["SYS_ADMIN"]);
         }
         json!({
@@ -131,19 +139,22 @@ fn spec(preflight: bool) -> Value {
         }})
     };
     let mut result = json!({
-        "os":{"name":"linux"}, "hostUsers":false, "runtimeClassName":RUNTIME,
+        "os":{"name":"linux"}, "runtimeClassName":runtime,
         "automountServiceAccountToken":false, "enableServiceLinks":false, "restartPolicy":"Never",
         "schedulerName":"default-scheduler", "terminationGracePeriodSeconds":5,
         "dnsPolicy":"None", "dnsConfig":{"nameservers":["127.0.0.1"]},
         "securityContext":{"runAsUser":0,"runAsGroup":0,"seccompProfile":{"type":"RuntimeDefault"}},
         "volumes":[volume("work","D"), volume("input","I"), volume("staging","A")]
     });
+    if runtime == USERNS_RUNTIME {
+        result["hostUsers"] = json!(false);
+    }
     if preflight {
         result["containers"] = json!([container(
             "preflight",
             [
                 mount("work", "/work", false),
-                mount("input", "/input", false),
+                mount("input", "/input", runtime == KATA_RUNTIME),
                 mount("staging", "/output", false),
             ],
             true
@@ -205,15 +216,19 @@ fn default_pod_fields(spec: &mut Value) {
 }
 
 fn config() -> Config {
-    let job_pod_spec = spec(false);
+    config_for(USERNS_RUNTIME)
+}
+
+fn config_for(runtime: &str) -> Config {
+    let job_pod_spec = spec(runtime, false);
     let mut pod_spec = job_pod_spec.clone();
     default_pod_fields(&mut pod_spec);
-    let preflight_job = spec(true);
+    let preflight_job = spec(runtime, true);
     let mut preflight_pod = preflight_job.clone();
     default_pod_fields(&mut preflight_pod);
     serde_json::from_value(json!({
         "workerUsernames":{"worker-01":WORKER}, "jobControllerUsername":CONTROLLER,
-        "profiles":{(RUNTIME):{
+        "profiles":{(runtime):{
             "digest":DIGEST,"jobPodSpec":job_pod_spec,"podSpec":pod_spec,
             "preflight":{"jobPodSpec":preflight_job,"podSpec":preflight_pod}
         }}
@@ -221,8 +236,8 @@ fn config() -> Config {
     .expect("fixture is a valid admission configuration")
 }
 
-fn resolved_spec(preflight: bool) -> Value {
-    let mut spec = spec(preflight);
+fn resolved_spec(runtime: &str, preflight: bool) -> Value {
+    let mut spec = spec(runtime, preflight);
     for volume in &mut spec["volumes"]
         .as_array_mut()
         .expect("fixture has CSI volumes")[..3]
@@ -239,7 +254,7 @@ fn resolved_spec(preflight: bool) -> Value {
     spec
 }
 
-fn job() -> Value {
+fn job(runtime: &str) -> Value {
     json!({
         "apiVersion":"batch/v1","kind":"Job",
         "metadata":{"namespace":NS, "name":JOB, "uid":JOB_UID,
@@ -253,7 +268,7 @@ fn job() -> Value {
                 "app.kubernetes.io/name":"obsr-build","obsr.build/owner":"worker-01",
                 "batch.kubernetes.io/controller-uid":JOB_UID,
                 "controller-uid":JOB_UID,"batch.kubernetes.io/job-name":JOB,"job-name":JOB
-            }},"spec":resolved_spec(false)}
+            }},"spec":resolved_spec(runtime, false)}
         }
     })
 }
@@ -444,12 +459,13 @@ async fn even_a_profile_cannot_authorize_unconfined_userns_or_credential_mounts_
     ] {
         let mut pod = original.clone();
         pod["spec"]["initContainers"][index][key] = value.clone();
-        config.profiles.get_mut(RUNTIME).unwrap().pod_spec["initContainers"][index][key] = value;
+        config.profiles.get_mut(USERNS_RUNTIME).unwrap().pod_spec["initContainers"][index][key] =
+            value;
         assert!(
             !allowed(pod, CONTROLLER, &config, &cluster).await,
             "{key} must be rejected"
         );
-        config.profiles.get_mut(RUNTIME).unwrap().pod_spec["initContainers"][index][key] =
+        config.profiles.get_mut(USERNS_RUNTIME).unwrap().pod_spec["initContainers"][index][key] =
             original["spec"]["initContainers"][index][key].clone();
     }
 }
@@ -515,11 +531,127 @@ async fn independent_preflight_profile_has_no_job_or_ticket() {
     let mut cluster = Cluster::new();
     let mut config = config();
     cluster.job["spec"]["activeDeadlineSeconds"] = json!(120);
-    cluster.job["spec"]["template"]["spec"] = resolved_spec(true);
+    cluster.job["spec"]["template"]["spec"] = resolved_spec(USERNS_RUNTIME, true);
     let pod = pod(&cluster.job);
     assert!(allowed(pod.clone(), CONTROLLER, &config, &cluster).await);
-    config.profiles.get_mut(RUNTIME).unwrap().preflight = None;
+    config.profiles.get_mut(USERNS_RUNTIME).unwrap().preflight = None;
     assert!(!allowed(pod, CONTROLLER, &config, &cluster).await);
+}
+
+#[tokio::test]
+async fn kata_accepts_certified_build_and_preflight_jobs_and_pods() {
+    for preflight in [false, true] {
+        let mut cluster = Cluster::with_runtime(KATA_RUNTIME);
+        let mut config = config_for(KATA_RUNTIME);
+        if preflight {
+            let profile = config
+                .profiles
+                .get_mut(KATA_RUNTIME)
+                .unwrap()
+                .preflight
+                .as_mut()
+                .unwrap();
+            profile.job_pod_spec["hostUsers"] = json!(true);
+            profile.pod_spec["hostUsers"] = json!(true);
+            let mut spec = resolved_spec(KATA_RUNTIME, true);
+            spec["hostUsers"] = json!(true);
+            cluster.job["spec"]["template"]["spec"] = spec;
+            cluster.job["spec"]["activeDeadlineSeconds"] = json!(120);
+        }
+        cluster.registered_uid = None;
+        assert!(
+            allowed(cluster.job.clone(), WORKER, &config, &cluster).await,
+            "Kata Job must be admitted (preflight={preflight})"
+        );
+        cluster.registered_uid = Some(JOB_UID.into());
+        assert!(
+            allowed(pod(&cluster.job), CONTROLLER, &config, &cluster).await,
+            "Kata Pod must be admitted (preflight={preflight})"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_generic_runtime_is_rejected_even_if_certified_in_the_profile() {
+    let runtime = "kata";
+    let mut cluster = Cluster::with_runtime(runtime);
+    let config = config_for(runtime);
+    cluster.registered_uid = None;
+    assert!(!allowed(cluster.job.clone(), WORKER, &config, &cluster).await);
+}
+
+#[tokio::test]
+async fn kata_cannot_reuse_a_userns_profile() {
+    let mut cluster = Cluster::new();
+    cluster.reservation.runtime = KATA_RUNTIME.into();
+    cluster.job["spec"]["template"]["spec"]["runtimeClassName"] = json!(KATA_RUNTIME);
+    cluster.registered_uid = None;
+    let mut config = config();
+    let mut profile = config.profiles.remove(USERNS_RUNTIME).unwrap();
+    profile.job_pod_spec["runtimeClassName"] = json!(KATA_RUNTIME);
+    config.profiles.insert(KATA_RUNTIME.into(), profile);
+    assert!(!allowed(cluster.job.clone(), WORKER, &config, &cluster).await);
+}
+
+#[tokio::test]
+async fn kata_preflight_rejects_a_writable_input_mount_even_if_pinned() {
+    let mut cluster = Cluster::with_runtime(KATA_RUNTIME);
+    cluster.job["spec"]["activeDeadlineSeconds"] = json!(120);
+    cluster.job["spec"]["template"]["spec"] = resolved_spec(KATA_RUNTIME, true);
+    let mut pod = pod(&cluster.job);
+    let mut config = config_for(KATA_RUNTIME);
+    let profile = config
+        .profiles
+        .get_mut(KATA_RUNTIME)
+        .unwrap()
+        .preflight
+        .as_mut()
+        .unwrap();
+    profile.pod_spec["containers"][0]["volumeMounts"][1]["readOnly"] = json!(false);
+    pod["spec"]["containers"][0]["volumeMounts"][1]["readOnly"] = json!(false);
+    assert!(!allowed(pod, CONTROLLER, &config, &cluster).await);
+}
+
+#[tokio::test]
+async fn even_a_kata_profile_cannot_override_runtime_or_pod_security() {
+    let cluster = Cluster::with_runtime(KATA_RUNTIME);
+    let original = pod(&cluster.job);
+    for (path, value) in [
+        ("/runtimeClassName", json!(USERNS_RUNTIME)),
+        ("/runtimeClassName", Value::Null),
+        ("/hostUsers", json!(false)),
+        ("/hostNetwork", json!(true)),
+        ("/automountServiceAccountToken", json!(true)),
+        (
+            "/securityContext/seccompProfile",
+            json!({"type":"Unconfined"}),
+        ),
+        (
+            "/securityContext/appArmorProfile",
+            json!({"type":"Localhost","localhostProfile":"obsr-pod-build"}),
+        ),
+        (
+            "/initContainers/1/securityContext/procMount",
+            json!("Unmasked"),
+        ),
+        (
+            "/initContainers/1/securityContext/appArmorProfile",
+            json!({"type":"Localhost","localhostProfile":"obsr-pod-build"}),
+        ),
+        ("/initContainers/1/securityContext/privileged", json!(true)),
+        ("/initContainers/1/volumeMounts/1/readOnly", json!(false)),
+    ] {
+        let mut config = config_for(KATA_RUNTIME);
+        let mut pod = original.clone();
+        let (parent, field) = path.rsplit_once('/').unwrap();
+        let pinned = &mut config.profiles.get_mut(KATA_RUNTIME).unwrap().pod_spec;
+        pinned.pointer_mut(parent).unwrap()[field] = value.clone();
+        pod["spec"].pointer_mut(parent).unwrap()[field] = value;
+        assert!(
+            !allowed(pod, CONTROLLER, &config, &cluster).await,
+            "{path} must be rejected even when pinned by the Kata profile"
+        );
+    }
 }
 
 fn dry_run(context: &str, username: &str, object: &Value) -> Output {

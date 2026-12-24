@@ -1,0 +1,12 @@
+# Standalone handler for dedicated certified nodes; do not set it as the
+# default, pass Kata annotations through CRI, or install a stock Kata handler
+# as a substitute. Use the containerd v2 config schema (version = 3).
+[plugins."io.containerd.cri.v1.runtime".containerd.runtimes.obsr-scratch-kata]
+  runtime_type = "io.containerd.obsr-scratch-kata.v2"
+  runtime_path = "/opt/obsr-scratch-kata/bin/containerd-shim-kata-v2"
+  privileged_without_host_devices = true
+  pod_annotations = []
+  container_annotations = []
+
+[plugins."io.containerd.cri.v1.runtime".containerd.runtimes.obsr-scratch-kata.options]
+  ConfigPath = "/etc/obsr-scratch/kata/configuration.toml"

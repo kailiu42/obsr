@@ -1,0 +1,1919 @@
+diff --git a/src/agent/rustjail/src/container.rs b/src/agent/rustjail/src/container.rs
+index 4586ae3..63a9857 100644
+--- a/src/agent/rustjail/src/container.rs
++++ b/src/agent/rustjail/src/container.rs
+@@ -563,7 +563,15 @@ fn do_init_child(cwfd: RawFd) -> Result<()> {
+ 
+     sched::unshare(to_new & !CloneFlags::CLONE_NEWUSER)?;
+ 
+-    if cgroups::hierarchies::is_cgroup2_unified_mode() {
++    // OBSR's devices-v1 rules live on the parent of the workload cgroup.
++    // Enter a cgroup namespace rooted at the task after the agent has moved
++    // it into that cgroup, so guest CAP_SYS_ADMIN cannot reach the parent.
++    let obsr_scratch = spec.mounts().iter().flatten().any(|mount| {
++        mount.source().as_deref().is_some_and(|source| {
++            source.starts_with("/run/kata-containers/obsr-scratch")
++        })
++    });
++    if obsr_scratch || cgroups::hierarchies::is_cgroup2_unified_mode() {
+         sched::unshare(CloneFlags::CLONE_NEWCGROUP)?;
+     }
+ 
+@@ -795,6 +803,14 @@ fn do_init_child(cwfd: RawFd) -> Result<()> {
+         find_file(exec_file).ok_or_else(|| anyhow!("the file {} was not found", args[0]))?;
+     }
+ 
++    // OBSR verifies the filter in procfs while the init process still waits
++    // on StartContainer, before any workload code is allowed to execute.
++    #[cfg(feature = "seccomp")]
++    if obsr_scratch {
++        let scmp = linux.seccomp().as_ref().context("missing OBSR seccomp profile")?;
++        seccomp::init_seccomp(scmp)?;
++    }
++
+     // notify parent that the child's ready to start
+     write_sync(cwfd, SYNC_SUCCESS, "")?;
+     log_child!(cfd_log, "ready to run exec");
+@@ -841,7 +857,7 @@ fn do_init_child(cwfd: RawFd) -> Result<()> {
+     // do_exec as possible in order to reduce the amount of
+     // system calls in the seccomp profiles.
+     #[cfg(feature = "seccomp")]
+-    if oci_process.no_new_privileges().unwrap_or_default() {
++    if !obsr_scratch && oci_process.no_new_privileges().unwrap_or_default() {
+         if let Some(ref scmp) = linux.seccomp() {
+             seccomp::init_seccomp(scmp)?;
+         }
+diff --git a/src/agent/src/main.rs b/src/agent/src/main.rs
+index 7c1fdd1..c8fe097 100644
+--- a/src/agent/src/main.rs
++++ b/src/agent/src/main.rs
+@@ -53,6 +53,7 @@ mod netlink;
+ mod network;
+ mod passfd_io;
+ mod pci;
++mod obsr_scratch;
+ pub mod random;
+ mod sandbox;
+ mod signal;
+diff --git a/src/agent/src/rpc.rs b/src/agent/src/rpc.rs
+index d3f9db8..f739aef 100644
+--- a/src/agent/src/rpc.rs
++++ b/src/agent/src/rpc.rs
+@@ -279,6 +279,7 @@ impl AgentService {
+         kata_sys_util::validate::verify_id(&cid)?;
+ 
+         let use_sandbox_pidns = req.sandbox_pidns();
++        let obsr_scratch = req.storages.iter().any(|storage| storage.driver == "obsr-scratch");
+ 
+         let mut oci = match req.OCI.into_option() {
+             Some(spec) => spec.into(),
+@@ -357,6 +358,11 @@ impl AgentService {
+ 
+         let mut s = self.sandbox.lock().await;
+         s.container_mounts.insert(cid.clone(), m);
++        if obsr_scratch {
++            anyhow::ensure!(self.init_mode && have_seccomp() && !use_sandbox_pidns,
++                "OBSR scratch requires agent-as-init, guest seccomp and a private PID namespace");
++            crate::obsr_scratch::restrict_devices(&mut oci, &s.id, &cid)?;
++        }
+ 
+         if use_sandbox_pidns {
+             s.ensure_shared_pidns().await?;
+@@ -421,7 +427,13 @@ impl AgentService {
+ 
+         // if starting container failed, we will do some rollback work
+         // to ensure no resources are leaked.
+-        if let Err(err) = ctr.start(p).await {
++        if let Err(err) = async {
++            ctr.start(p).await?;
++            if obsr_scratch {
++                crate::obsr_scratch::verify_device_policy(&ctr)?;
++            }
++            Ok::<_, anyhow::Error>(())
++        }.await {
+             error!(sl(), "failed to start container: {:?}", err);
+             if let Err(e) = ctr.destroy().await {
+                 error!(sl(), "failed to destroy container: {:?}", e);
+@@ -975,6 +987,34 @@ impl agent_ttrpc::AgentService for AgentService {
+         Ok(Empty::new())
+     }
+ 
++    async fn inspect_obsr_scratch(
++        &self,
++        ctx: &TtrpcContext,
++        req: protocols::agent::InspectObsrScratchRequest,
++    ) -> ttrpc::Result<protocols::agent::InspectObsrScratchResponse> {
++        trace_rpc_call!(ctx, "inspect_obsr_scratch", req);
++        is_allowed(&req).await?;
++        let mut sandbox = self.sandbox.lock().await;
++        let ctr = sandbox.get_container(&req.container_id)
++            .ok_or_else(|| anyhow!("unknown OBSR scratch container"))
++            .map_ttrpc_err(same)?;
++        crate::obsr_scratch::inspect(ctr.init_process_pid, &req.paths)
++            .map_ttrpc_err(same)
++    }
++
++    async fn check_obsr_scratch_disk(
++        &self,
++        ctx: &TtrpcContext,
++        req: protocols::agent::CheckObsrScratchDiskRequest,
++    ) -> ttrpc::Result<Empty> {
++        trace_rpc_call!(ctx, "check_obsr_scratch_disk", req);
++        is_allowed(&req).await?;
++        crate::obsr_scratch::check_disk(&self.sandbox, &req.serial, req.absent)
++            .await
++            .map_ttrpc_err(same)?;
++        Ok(Empty::new())
++    }
++
+     async fn remove_container(
+         &self,
+         ctx: &TtrpcContext,
+diff --git a/src/agent/src/storage/mod.rs b/src/agent/src/storage/mod.rs
+index 197c8f2..d98a718 100644
+--- a/src/agent/src/storage/mod.rs
++++ b/src/agent/src/storage/mod.rs
+@@ -152,6 +152,7 @@ lazy_static! {
+         let handlers: Vec<Arc<dyn StorageHandler>> = vec![
+             Arc::new(VirtioBlkMmioHandler {}),
+             Arc::new(VirtioBlkPciHandler {}),
++            Arc::new(crate::obsr_scratch::ObsrScratchHandler),
+             Arc::new(EphemeralHandler {}),
+             Arc::new(LocalHandler {}),
+             Arc::new(PmemHandler {}),
+diff --git a/src/libs/kata-types/src/config/hypervisor/mod.rs b/src/libs/kata-types/src/config/hypervisor/mod.rs
+index 0948995..f93883e 100644
+--- a/src/libs/kata-types/src/config/hypervisor/mod.rs
++++ b/src/libs/kata-types/src/config/hypervisor/mod.rs
+@@ -1734,6 +1734,10 @@ pub struct Factory {
+ /// Common configuration information for hypervisors.
+ #[derive(Clone, Debug, Default, Deserialize, Serialize)]
+ pub struct Hypervisor {
++    /// Enable OBSR's dedicated scratch block protocol. Only supported by QEMU.
++    #[serde(default)]
++    pub obsr_scratch: bool,
++
+     /// Path to the hypervisor executable.
+     #[serde(default)]
+     pub path: String,
+diff --git a/src/libs/protocols/protos/agent.proto b/src/libs/protocols/protos/agent.proto
+index 888b7b2..73ec475 100644
+--- a/src/libs/protocols/protos/agent.proto
++++ b/src/libs/protocols/protos/agent.proto
+@@ -22,6 +22,8 @@ service AgentService {
+ 	// execution
+ 	rpc CreateContainer(CreateContainerRequest) returns (google.protobuf.Empty);
+ 	rpc StartContainer(StartContainerRequest) returns (google.protobuf.Empty);
++	rpc InspectObsrScratch(InspectObsrScratchRequest) returns (InspectObsrScratchResponse);
++	rpc CheckObsrScratchDisk(CheckObsrScratchDiskRequest) returns (google.protobuf.Empty);
+ 
+ 	// RemoveContainer will tear down an existing container by forcibly terminating
+ 	// all processes running inside that container and releasing all internal
+@@ -112,6 +114,34 @@ message StartContainerRequest {
+ 	string container_id = 1;
+ }
+ 
++// Inspect ext4 mounts in the created container's private mount namespace.
++message InspectObsrScratchRequest {
++	string container_id = 1;
++	repeated string paths = 2;
++}
++
++message ObsrScratchMount {
++	string path = 1;
++	string serial = 2;
++	string fs_uuid = 3;
++	uint64 device_bytes = 4;
++	uint64 usable_bytes = 5;
++	uint64 mount_id = 6;
++	bool read_only = 7;
++	bool device_read_only = 8;
++}
++
++message InspectObsrScratchResponse {
++	repeated ObsrScratchMount mounts = 1;
++}
++
++message CheckObsrScratchDiskRequest {
++	string serial = 1;
++	// False before unplug: device must exist without any live mount. True
++	// after QMP confirms removal: wait for the guest's device to disappear.
++	bool absent = 2;
++}
++
+ message RemoveContainerRequest {
+ 	// Avoid accidental reuse of the former field: uint32 timeout = 2;
+ 	reserved 2;
+diff --git a/src/runtime-rs/crates/agent/src/kata/agent.rs b/src/runtime-rs/crates/agent/src/kata/agent.rs
+index 5e947d0..2dc1334 100644
+--- a/src/runtime-rs/crates/agent/src/kata/agent.rs
++++ b/src/runtime-rs/crates/agent/src/kata/agent.rs
+@@ -106,6 +106,8 @@ macro_rules! impl_agent {
+ impl_agent!(
+     create_container | crate::CreateContainerRequest | crate::Empty | None,
+     start_container | crate::ContainerID | crate::Empty | None,
++    inspect_obsr_scratch | crate::InspectObsrScratchRequest | crate::InspectObsrScratchResponse | Some(3000),
++    check_obsr_scratch_disk | crate::CheckObsrScratchDiskRequest | crate::Empty | Some(6000),
+     remove_container | crate::RemoveContainerRequest | crate::Empty | None,
+     exec_process | crate::ExecProcessRequest | crate::Empty | None,
+     signal_process | crate::SignalProcessRequest | crate::Empty | None,
+diff --git a/src/runtime-rs/crates/agent/src/lib.rs b/src/runtime-rs/crates/agent/src/lib.rs
+index 87126d4..5e7cbda 100644
+--- a/src/runtime-rs/crates/agent/src/lib.rs
++++ b/src/runtime-rs/crates/agent/src/lib.rs
+@@ -15,11 +15,13 @@ mod sock;
+ pub mod types;
+ pub use types::{
+     ARPNeighbor, ARPNeighbors, AddArpNeighborRequest, AddSwapPathRequest, AddSwapRequest,
+-    BlkioStatsEntry, CheckRequest, CloseStdinRequest, ContainerID, ContainerProcessID,
++    BlkioStatsEntry, CheckObsrScratchDiskRequest, CheckRequest, CloseStdinRequest, ContainerID,
++    ContainerProcessID,
+     CopyFileRequest, CreateContainerRequest, CreateSandboxRequest, Empty, ExecProcessRequest,
+     FSGroup, FSGroupChangePolicy, GetDiagnosticDataRequest, GetDiagnosticDataResponse,
+     GetGuestDetailsRequest, GetIPTablesRequest, GetIPTablesResponse, GuestDetailsResponse,
+-    HealthCheckResponse, IPAddress, IPFamily, Interface, Interfaces, ListProcessesRequest,
++    HealthCheckResponse, InspectObsrScratchRequest, InspectObsrScratchResponse,
++    IPAddress, IPFamily, Interface, Interfaces, ListProcessesRequest,
+     MemHotplugByProbeRequest, MetricsResponse, OnlineCPUMemRequest, OomEventResponse,
+     ReadStreamRequest, ReadStreamResponse, RemoveContainerRequest, ReseedRandomDevRequest,
+     ResizeVolumeRequest, Route, Routes, SetGuestDateTimeRequest, SetIPTablesRequest,
+@@ -76,6 +78,17 @@ pub trait Agent: AgentManager + HealthService + Send + Sync {
+     async fn remove_container(&self, req: RemoveContainerRequest) -> Result<Empty>;
+     async fn resume_container(&self, req: ContainerID) -> Result<Empty>;
+     async fn start_container(&self, req: ContainerID) -> Result<Empty>;
++    /// Inspect the actual private guest mounts of a created scratch container.
++    async fn inspect_obsr_scratch(
++        &self,
++        _req: InspectObsrScratchRequest,
++    ) -> Result<InspectObsrScratchResponse> {
++        anyhow::bail!("agent does not support OBSR scratch inspection")
++    }
++    /// Confirm a scratch disk is unmounted before unplug, or gone after unplug.
++    async fn check_obsr_scratch_disk(&self, _req: CheckObsrScratchDiskRequest) -> Result<Empty> {
++        anyhow::bail!("agent does not support OBSR scratch hot-unplug")
++    }
+     async fn stats_container(&self, req: ContainerID) -> Result<StatsContainerResponse>;
+     async fn update_container(&self, req: UpdateContainerRequest) -> Result<Empty>;
+ 
+diff --git a/src/runtime-rs/crates/agent/src/types.rs b/src/runtime-rs/crates/agent/src/types.rs
+index 5a5a76a..7b61a3d 100644
+--- a/src/runtime-rs/crates/agent/src/types.rs
++++ b/src/runtime-rs/crates/agent/src/types.rs
+@@ -11,6 +11,10 @@ use serde::{Deserialize, Serialize};
+ 
+ use oci_spec::runtime as oci;
+ 
++pub use protocols::agent::{
++    CheckObsrScratchDiskRequest, InspectObsrScratchRequest, InspectObsrScratchResponse,
++};
++
+ #[derive(PartialEq, Clone, Default)]
+ pub struct Empty {}
+ 
+diff --git a/src/runtime-rs/crates/hypervisor/src/lib.rs b/src/runtime-rs/crates/hypervisor/src/lib.rs
+index 993574e..0571a0c 100644
+--- a/src/runtime-rs/crates/hypervisor/src/lib.rs
++++ b/src/runtime-rs/crates/hypervisor/src/lib.rs
+@@ -131,6 +131,15 @@ pub struct MemoryConfig {
+     pub probe: bool,
+ }
+ 
++/// A scratch device observed in the running QEMU block graph.
++#[derive(Debug)]
++pub struct ObsrScratchDisk {
++    pub device: String,
++    pub serial: String,
++    pub device_bytes: u64,
++    pub read_only: bool,
++}
++
+ #[async_trait]
+ pub trait Hypervisor: std::fmt::Debug + Send + Sync {
+     // vm manager
+@@ -179,6 +188,23 @@ pub trait Hypervisor: std::fmt::Debug + Send + Sync {
+     async fn guest_memory_block_size(&self) -> u32;
+     async fn get_passfd_listener_addr(&self) -> Result<(String, u32)>;
+ 
++    /// Attach a node-claimed raw disk for the lifetime of a dedicated QEMU VM.
++    async fn attach_obsr_scratch(
++        &self, _role: &str, _device: &str, _serial: &str, _read_only: bool,
++    ) -> Result<()> {
++        anyhow::bail!("OBSR scratch requires QEMU")
++    }
++
++    /// Remove an unmounted OBSR disk before changing its frontend access.
++    async fn detach_obsr_scratch(&self, _role: &str) -> Result<()> {
++        anyhow::bail!("OBSR scratch requires QEMU")
++    }
++
++    /// Read the attached disk's identity from QMP, not from its requested configuration.
++    async fn inspect_obsr_scratch(&self, _role: &str) -> Result<ObsrScratchDisk> {
++        anyhow::bail!("OBSR scratch requires QEMU")
++    }
++
+     async fn set_rootless_user(&self, _user: RootlessUser) -> Result<()> {
+         Err(anyhow::anyhow!(
+             "updating the rootless user is not supported for this hypervisor"
+diff --git a/src/runtime-rs/crates/hypervisor/src/qemu/inner.rs b/src/runtime-rs/crates/hypervisor/src/qemu/inner.rs
+index 484f35e..021ba96 100644
+--- a/src/runtime-rs/crates/hypervisor/src/qemu/inner.rs
++++ b/src/runtime-rs/crates/hypervisor/src/qemu/inner.rs
+@@ -579,6 +579,7 @@ impl QemuInner {
+ 
+         selinux::apply_exec_label(&mut command, self.config.effective_selinux_label(), "QEMU")?;
+ 
++        let obsr_shim_pid = self.config.obsr_scratch.then(std::process::id);
+         // Move the QEMU child into its network namespace and set credentials.
+         unsafe {
+             let _pre_exec = command.pre_exec(move || {
+@@ -592,6 +593,18 @@ impl QemuInner {
+                         .map_err(|err| io::Error::other(format!("{err:#}")))?;
+                 }
+ 
++                if let Some(shim) = obsr_shim_pid {
++                    // SAFETY: prctl/getppid are async-signal-safe Linux system
++                    // calls here, with primitive arguments only. The parent
++                    // recheck covers death before the signal was installed.
++                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) == -1 {
++                        return Err(io::Error::last_os_error());
++                    }
++                    if libc::getppid() as u32 != shim {
++                        return Err(io::Error::from_raw_os_error(libc::ESRCH));
++                    }
++                }
++
+                 Ok(())
+             });
+         }
+@@ -831,6 +844,12 @@ impl QemuInner {
+         }
+     }
+ 
++    pub(super) fn obsr_qmp(&mut self) -> Result<&mut Qmp> {
++        anyhow::ensure!(self.config.obsr_scratch, "OBSR scratch is disabled");
++        anyhow::ensure!(!is_rootless(), "OBSR scratch requires a root QEMU shim");
++        self.qmp.as_mut().context("OBSR scratch QMP is unavailable")
++    }
++
+     pub(crate) fn mark_exited(&self) {
+         self.vm_exited
+             .store(true, std::sync::atomic::Ordering::Release);
+diff --git a/src/runtime-rs/crates/hypervisor/src/qemu/mod.rs b/src/runtime-rs/crates/hypervisor/src/qemu/mod.rs
+index f5f73ad..055f198 100644
+--- a/src/runtime-rs/crates/hypervisor/src/qemu/mod.rs
++++ b/src/runtime-rs/crates/hypervisor/src/qemu/mod.rs
+@@ -12,7 +12,7 @@ use crate::device::pci_path::PciPath;
+ use crate::device::DeviceType;
+ use crate::hypervisor_persist::HypervisorState;
+ use crate::utils::{exit_code_from_status, SocketAddress};
+-use crate::{Hypervisor, MemoryConfig, TdxConfig};
++use crate::{Hypervisor, MemoryConfig, ObsrScratchDisk, TdxConfig};
+ use crate::{HypervisorConfig, VcpuThreadIds};
+ use inner::QemuInner;
+ use kata_types::capabilities::{Capabilities, CapabilityBits};
+@@ -82,6 +82,20 @@ impl Hypervisor for Qemu {
+         inner.stop_vm().await
+     }
+ 
++    async fn attach_obsr_scratch(
++        &self, role: &str, device: &str, serial: &str, read_only: bool,
++    ) -> Result<()> {
++        self.inner.write().await.obsr_qmp()?.attach_obsr_scratch(role, device, serial, read_only)
++    }
++
++    async fn detach_obsr_scratch(&self, role: &str) -> Result<()> {
++        self.inner.write().await.obsr_qmp()?.detach_obsr_scratch(role)
++    }
++
++    async fn inspect_obsr_scratch(&self, role: &str) -> Result<ObsrScratchDisk> {
++        self.inner.write().await.obsr_qmp()?.inspect_obsr_scratch(role)
++    }
++
+     async fn wait_vm(&self) -> Result<i32> {
+         info!(sl!(), "Wait QEMU VM");
+ 
+diff --git a/src/runtime-rs/crates/hypervisor/src/qemu/qmp.rs b/src/runtime-rs/crates/hypervisor/src/qemu/qmp.rs
+index d202c63..f98aadb 100644
+--- a/src/runtime-rs/crates/hypervisor/src/qemu/qmp.rs
++++ b/src/runtime-rs/crates/hypervisor/src/qemu/qmp.rs
+@@ -8,9 +8,9 @@ use crate::qemu::block_source::{block_fd_node_name, block_fd_opaque, prepare_blo
+ use crate::qemu::cmdline_generator::{CcwSubChannel, DeviceVirtioNet, Netdev, QMP_SOCKET_FILE};
+ use crate::utils::get_jailer_root;
+ use crate::virtio_blk_modern::BlockSourceFormat;
+-use crate::VcpuThreadIds;
++use crate::{ObsrScratchDisk, VcpuThreadIds};
+ 
+-use anyhow::{anyhow, Context, Result};
++use anyhow::{anyhow, ensure, Context, Result};
+ use kata_types::config::hypervisor::{VIRTIO_BLK_CCW, VIRTIO_SCSI};
+ use kata_types::rootless::is_rootless;
+ use nix::sys::socket::{sendmsg, ControlMessage, MsgFlags};
+@@ -32,6 +32,8 @@ use std::str::FromStr;
+ use std::time::Duration;
+ 
+ use qapi_spec::Dictionary;
++use serde_json::{json, Value};
++use std::os::unix::fs::FileTypeExt;
+ use std::thread;
+ use std::time::Instant;
+ 
+@@ -89,6 +91,52 @@ impl qapi::Command for AnyCommand {
+     const ALLOW_OOB: bool = false;
+ }
+ 
++// Decode only the relevant QMP fields. In particular query-block's qdev is
++// the canonical QOM path of the virtio device, not a claimed serial or path.
++macro_rules! obsr_command {
++    ($type:ident, $name:literal) => {
++        #[derive(serde::Serialize)]
++        #[serde(transparent)]
++        struct $type(Value);
++
++        impl qapi::Command for $type {
++            type Ok = Value;
++            const NAME: &'static str = $name;
++            const ALLOW_OOB: bool = false;
++        }
++    };
++}
++
++obsr_command!(ObsrBlockAdd, "blockdev-add");
++obsr_command!(ObsrQueryBlock, "query-block");
++obsr_command!(ObsrQueryNodes, "query-named-block-nodes");
++obsr_command!(ObsrQomGet, "qom-get");
++
++fn obsr_ids(role: &str) -> Result<(String, String)> {
++    ensure!(
++        matches!(role, "work" | "input" | "output"),
++        "invalid OBSR scratch role"
++    );
++    let id = format!("obsr-scratch-{role}");
++    let backend = format!("{id}-host");
++    Ok((id, backend))
++}
++
++fn obsr_entry<'a>(
++    entries: &'a Value,
++    key: &str,
++    id: &str,
++) -> Result<&'a Value> {
++    let mut matching = entries
++        .as_array()
++        .context("QMP reply is not an array")?
++        .iter()
++        .filter(|item| item[key].as_str() == Some(id));
++    let entry = matching.next().context("missing OBSR QMP entry")?;
++    ensure!(matching.next().is_none(), "ambiguous OBSR QMP entry");
++    Ok(entry)
++}
++
+ // QEMU answers commands in the order it got them. A reply the shim stopped
+ // waiting for still comes, and has to be read before the next command is
+ // sent, or it is taken for the reply to that command.
+@@ -198,6 +246,120 @@ impl Debug for Qmp {
+ }
+ 
+ impl Qmp {
++    pub(super) fn attach_obsr_scratch(
++        &mut self,
++        role: &str,
++        device: &str,
++        serial: &str,
++        read_only: bool,
++    ) -> Result<()> {
++        let (id, backend) = obsr_ids(role)?;
++        ensure!(
++            device.strip_prefix("/dev/dm-").is_some_and(|n| n.parse::<u32>()
++                .is_ok_and(|minor| minor.to_string() == n))
++                && std::fs::symlink_metadata(device)?.file_type().is_block_device(),
++            "not a canonical device-mapper block device"
++        );
++        ensure!(
++            !serial.is_empty() && serial.len() <= 20
++                && serial.bytes().all(|b| b.is_ascii_graphic()),
++            "invalid OBSR virtio serial"
++        );
++
++        let (bus, slot) = self.find_free_slot()?;
++        self.qmp.execute(&ObsrBlockAdd(json!({
++            "node-name": id,
++            "driver": "raw",
++            "read-only": read_only,
++            "auto-read-only": false,
++            "discard": "ignore",
++            "file": {
++                "node-name": backend,
++                "driver": "host_device",
++                "filename": device,
++                "locking": "on",
++                "read-only": read_only,
++                "auto-read-only": false,
++                "discard": "ignore"
++            }
++        })))?;
++        let mut args = Dictionary::new();
++        args.insert("drive".to_owned(), id.clone().into());
++        args.insert("addr".to_owned(), format!("{slot:02x}").into());
++        args.insert("serial".to_owned(), serial.to_owned().into());
++        // Never set share-rw, force-share, detect-zeroes, or copy-on-write.
++        // If QMP fails, the caller fences the VM, including an ambiguous
++        // hotplug whose success reply could have been lost.
++        self.device_add_with_rollback(&id, Some(bus.clone()), "virtio-blk-pci", args)?;
++        self.record_pci_bridge_slot(&bus, slot, &id);
++        Ok(())
++    }
++
++    pub(super) fn detach_obsr_scratch(&mut self, role: &str) -> Result<()> {
++        let (id, backend) = obsr_ids(role)?;
++        self.qmp.execute(&qmp::device_del { id: id.clone() })?;
++        self.wait_for_device_deleted(&id, DEVICE_DELETED_TIMEOUT)?;
++        self.qmp.execute(&qmp::blockdev_del { node_name: id.clone() })?;
++        let nodes = self.qmp.execute(&ObsrQueryNodes(json!({})))?;
++        ensure!(
++            nodes.as_array().context("invalid QMP block nodes")?.iter().all(|node| {
++                node["node-name"] != id && node["node-name"] != backend
++            }),
++            "detached OBSR backend still present"
++        );
++        for occupied in self.pci_bridge_devices.values_mut() {
++            occupied.retain(|_, device| device != &id);
++        }
++        Ok(())
++    }
++
++    pub(super) fn inspect_obsr_scratch(&mut self, role: &str) -> Result<ObsrScratchDisk> {
++        let (id, backend) = obsr_ids(role)?;
++        let path = format!("/machine/peripheral/{id}");
++        let blocks = self.qmp.execute(&ObsrQueryBlock(json!({})))?;
++        let mut attached = blocks.as_array().context("invalid QMP block list")?
++            .iter().filter(|disk| disk["inserted"]["node-name"].as_str() == Some(id.as_str()));
++        let disk = attached.next().context("scratch disk not attached")?;
++        ensure!(attached.next().is_none(), "scratch disk has multiple frontends");
++        let qdev = disk["qdev"].as_str().context("scratch disk has no QOM device")?;
++        ensure!(
++            qdev == id || qdev == path || qdev.strip_prefix(&path) == Some("/virtio-backend"),
++            "unexpected scratch QOM device"
++        );
++        let raw = &disk["inserted"];
++        let read_only = raw["ro"].as_bool().context("missing QMP raw disk access")?;
++        ensure!(
++            raw["drv"] == "raw" && raw["backing_file_depth"] == 0,
++            "scratch block node is not a raw disk"
++        );
++        ensure!(
++            raw["children"] == json!([{ "child": "file", "node-name": backend }]),
++            "unexpected scratch block graph"
++        );
++        let nodes = self.qmp.execute(&ObsrQueryNodes(json!({})))?;
++        let host = obsr_entry(&nodes, "node-name", &backend)?;
++        ensure!(
++            host["drv"] == "host_device" && host["ro"].as_bool() == Some(read_only),
++            "scratch backend mode does not match the raw device"
++        );
++        let device = host["image"]["filename"].as_str().context("missing QMP backend path")?;
++        let device_bytes = raw["image"]["virtual-size"].as_u64().context("missing QMP length")?;
++        ensure!(
++            host["image"]["virtual-size"].as_u64() == Some(device_bytes),
++            "scratch raw and host lengths differ"
++        );
++        let serial = self.qmp.execute(&ObsrQomGet(json!({
++            "path": if qdev == id { path.as_str() } else { qdev },
++            "property": "serial"
++        })))?;
++        Ok(ObsrScratchDisk {
++            device: device.to_owned(),
++            serial: serial.as_str().context("missing actual QOM serial")?.to_owned(),
++            device_bytes,
++            read_only,
++        })
++    }
++
+     // A VMM that is gone will never listen on the socket, and waiting out the
+     // deadline only delays the error and hides its cause.
+     pub fn new(
+diff --git a/src/runtime-rs/crates/runtimes/common/src/types/mod.rs b/src/runtime-rs/crates/runtimes/common/src/types/mod.rs
+index 6e88b15..b0efffb 100644
+--- a/src/runtime-rs/crates/runtimes/common/src/types/mod.rs
++++ b/src/runtime-rs/crates/runtimes/common/src/types/mod.rs
+@@ -175,6 +175,8 @@ pub enum SandboxResponse {
+ #[derive(Clone, Debug)]
+ pub struct SandboxConfig {
+     pub sandbox_id: String,
++    /// Pod UID from trusted CRI metadata, never from Pod-supplied annotations.
++    pub pod_uid: Option<String>,
+     pub hostname: String,
+     pub dns: Vec<String>,
+     pub network_env: SandboxNetworkEnv,
+diff --git a/src/runtime-rs/crates/runtimes/common/src/types/trans_from_shim.rs b/src/runtime-rs/crates/runtimes/common/src/types/trans_from_shim.rs
+index db46a21..11fe6f2 100644
+--- a/src/runtime-rs/crates/runtimes/common/src/types/trans_from_shim.rs
++++ b/src/runtime-rs/crates/runtimes/common/src/types/trans_from_shim.rs
+@@ -126,6 +126,7 @@ impl TryFrom<sandbox_api::CreateSandboxRequest> for SandboxRequest {
+         };
+ 
+         let mut config = cri_api_v1::PodSandboxConfig::parse_from_bytes(&from.options.value)?;
++        let pod_uid = config.metadata.as_ref().map(|m| m.uid.clone()).filter(|uid| !uid.is_empty());
+         update_metadata_annotations(&mut config);
+         update_resource_annotation(&mut config);
+         let cgroup_parent = get_cgroup_parent(&config);
+@@ -138,6 +139,7 @@ impl TryFrom<sandbox_api::CreateSandboxRequest> for SandboxRequest {
+ 
+         Ok(SandboxRequest::CreateSandbox(Box::new(SandboxConfig {
+             sandbox_id: from.sandbox_id.clone(),
++            pod_uid,
+             hostname: config.hostname,
+             dns,
+             network_env: SandboxNetworkEnv {
+diff --git a/src/runtime-rs/crates/runtimes/src/manager.rs b/src/runtime-rs/crates/runtimes/src/manager.rs
+index f444cbb..1c310eb 100644
+--- a/src/runtime-rs/crates/runtimes/src/manager.rs
++++ b/src/runtime-rs/crates/runtimes/src/manager.rs
+@@ -678,6 +678,14 @@ impl RuntimeHandlerManager {
+ 
+         let sandbox_config = SandboxConfig {
+             sandbox_id: inner.id.clone(),
++            pod_uid: spec.annotations().as_ref().and_then(|annotations| {
++                // The task API receives the containerd-generated pause OCI
++                // bundle rather than PodSandboxConfig.metadata.
++                (annotations.get("io.kubernetes.cri.container-type").map(String::as_str)
++                    == Some("sandbox"))
++                    .then(|| annotations.get("io.kubernetes.cri.sandbox-uid").cloned())
++                    .flatten()
++            }),
+             dns,
+             hostname: spec.hostname().clone().unwrap_or_default(),
+             network_env,
+diff --git a/src/runtime-rs/crates/runtimes/virt_container/src/container_manager/container.rs b/src/runtime-rs/crates/runtimes/virt_container/src/container_manager/container.rs
+index e103d04..d436336 100644
+--- a/src/runtime-rs/crates/runtimes/virt_container/src/container_manager/container.rs
++++ b/src/runtime-rs/crates/runtimes/virt_container/src/container_manager/container.rs
+@@ -33,6 +33,7 @@ use resource::{
+ use tokio::sync::RwLock;
+ 
+ use super::{
++    obsr_scratch::{reject_obsr_markers, ScratchContainer, ScratchSandbox},
+     process::{Process, ProcessWatcher},
+     ContainerInner,
+ };
+@@ -53,6 +54,8 @@ pub struct Container {
+     resource_manager: Arc<ResourceManager>,
+     logger: slog::Logger,
+     pub(crate) passfd_listener_addr: Option<(String, u32)>,
++    pub(super) scratch: Option<Arc<ScratchSandbox>>,
++    scratch_mounts: Option<ScratchContainer>,
+ }
+ 
+ fn add_sandbox_file_mount(spec: &mut oci::Spec, filename: &str) -> Result<()> {
+@@ -146,10 +149,12 @@ impl Container {
+             resource_manager,
+             logger,
+             passfd_listener_addr,
++            scratch: None,
++            scratch_mounts: None,
+         })
+     }
+ 
+-    pub async fn create(&self, mut spec: oci::Spec, sandbox_files: &[&str]) -> Result<()> {
++    pub async fn create(&mut self, mut spec: oci::Spec, sandbox_files: &[&str]) -> Result<()> {
+         // process oci spec
+         let mut inner = self.inner.write().await;
+         let toml_config = self.resource_manager.config().await;
+@@ -216,6 +221,19 @@ impl Container {
+         }
+         inner.rootfs.push(rootfs);
+ 
++        // Handle the dedicated CSI publications before generic volume dispatch
++        // can resolve these as files, direct volumes, or shared filesystems.
++        let (mut scratch_mounts, scratch_storages) = if let Some(scratch) = &self.scratch {
++            let (container, mounts, storages) = scratch
++                .prepare(&config.container_id, &mut spec, self.agent.as_ref()).await?;
++            self.scratch_mounts = Some(container);
++            (mounts, storages)
++        } else {
++            reject_obsr_markers(&spec)?;
++            (Vec::new(), Vec::new())
++        };
++        storages.extend(scratch_storages);
++
+         // handler volumes
+         let volumes = self
+             .resource_manager
+@@ -235,6 +253,7 @@ impl Container {
+             }
+             inner.volumes.push(v);
+         }
++        oci_mounts.append(&mut scratch_mounts);
+         spec.set_mounts(Some(oci_mounts));
+         for filename in sandbox_files {
+             add_sandbox_file_mount(&mut spec, filename)?;
+@@ -366,7 +385,24 @@ impl Container {
+         match process.process_type {
+             ProcessType::Container => {
+                 let res: Result<()> = async {
++                    let fence = if let Some(scratch) = &self.scratch {
++                        let fence = scratch.fence_on_failure();
++                        scratch.before_start(
++                            self.agent.as_ref(),
++                            &process.container_id.container_id,
++                            self.scratch_mounts.as_ref().context("missing OBSR container state")?,
++                        ).await?;
++                        Some(fence)
++                    } else {
++                        None
++                    };
+                     inner.start_container(&process.container_id).await?;
++                    if let (Some(scratch), Some(mounts)) = (&self.scratch, &self.scratch_mounts) {
++                        scratch.watch_after_start(mounts);
++                    }
++                    if let Some(fence) = fence {
++                        fence.disarm();
++                    }
+ 
+                     if process_uses_passfd_io(&inner, process)? {
+                         inner
+@@ -406,6 +442,10 @@ impl Container {
+                 }
+             }
+             ProcessType::Exec => {
++                // Exec bypasses StartContainer, which is the only release
++                // path for a created OBSR task. Don't expose an alternate
++                // entry point into any dedicated scratch mount namespace.
++                anyhow::ensure!(self.scratch.is_none(), "exec is disabled in OBSR scratch tasks");
+                 // In passfd io mode, we create vsock connections for io in advance
+                 // and pass port info to agent in `ExecProcessRequest`.
+                 // These vsock connections will be used as stdin/stdout/stderr of the exec process.
+diff --git a/src/runtime-rs/crates/runtimes/virt_container/src/container_manager/manager.rs b/src/runtime-rs/crates/runtimes/virt_container/src/container_manager/manager.rs
+index cbbde6d..134769c 100644
+--- a/src/runtime-rs/crates/runtimes/virt_container/src/container_manager/manager.rs
++++ b/src/runtime-rs/crates/runtimes/virt_container/src/container_manager/manager.rs
+@@ -34,6 +34,7 @@ use crate::container_manager::is_termination_signal;
+ use crate::oom::CrioOomNotifier;
+ 
+ use super::{logger_with_process, Container};
++use super::obsr_scratch::ScratchSandbox;
+ 
+ pub struct VirtContainerManager {
+     sid: String,
+@@ -46,6 +47,7 @@ pub struct VirtContainerManager {
+     oom_notifier: Arc<CrioOomNotifier>,
+     sandbox_annotations: HashMap<String, String>,
+     sandbox_files: Vec<&'static str>,
++    scratch: Option<Arc<ScratchSandbox>>,
+ }
+ 
+ impl std::fmt::Debug for VirtContainerManager {
+@@ -85,6 +87,7 @@ impl VirtContainerManager {
+             oom_notifier,
+             sandbox_annotations,
+             sandbox_files: Vec::new(),
++            scratch: None,
+         }
+     }
+ 
+@@ -93,6 +96,11 @@ impl VirtContainerManager {
+         self
+     }
+ 
++    pub(crate) fn with_obsr_scratch(mut self, scratch: Option<Arc<ScratchSandbox>>) -> Self {
++        self.scratch = scratch;
++        self
++    }
++
+     async fn get_vmm_master_tid(&self) -> Result<u32> {
+         self.vmm_master_tid
+             .get_or_try_init(|| self.hypervisor.get_vmm_master_tid())
+@@ -105,6 +113,11 @@ impl VirtContainerManager {
+ impl ContainerManager for VirtContainerManager {
+     #[instrument(skip_all, fields(container_id = %config.container_id))]
+     async fn create_container(&self, config: ContainerConfig, mut spec: oci::Spec) -> Result<PID> {
++        let fence = self.scratch.as_ref().map(|s| s.fence_on_failure());
++        anyhow::ensure!(
++            self.scratch.is_none() || spec.hooks().as_ref().is_none_or(|h| h == &oci::Hooks::default()),
++            "OCI hooks are not allowed for dedicated OBSR scratch"
++        );
+         let vmm_master_tid = self.get_vmm_master_tid().await?;
+ 
+         let mut container = Container::new(
+@@ -117,6 +130,7 @@ impl ContainerManager for VirtContainerManager {
+         )
+         .await
+         .context("new container")?;
++        container.scratch = self.scratch.clone();
+ 
+         // CreateContainer Hooks:
+         // * should be run in vmm namespace (hook path in runtime namespace)
+@@ -162,6 +176,9 @@ impl ContainerManager for VirtContainerManager {
+         }
+ 
+         containers.insert(container.container_id.to_string(), container);
++        if let Some(fence) = fence {
++            fence.disarm();
++        }
+         Ok(PID {
+             pid: vmm_master_tid,
+         })
+diff --git a/src/runtime-rs/crates/runtimes/virt_container/src/container_manager/mod.rs b/src/runtime-rs/crates/runtimes/virt_container/src/container_manager/mod.rs
+index 96e24b1..1550553 100644
+--- a/src/runtime-rs/crates/runtimes/virt_container/src/container_manager/mod.rs
++++ b/src/runtime-rs/crates/runtimes/virt_container/src/container_manager/mod.rs
+@@ -7,6 +7,7 @@
+ mod container;
+ use container::{Container, Exec};
+ mod container_inner;
++pub(crate) mod obsr_scratch;
+ mod io;
+ use container_inner::ContainerInner;
+ mod manager;
+diff --git a/src/runtime-rs/crates/runtimes/virt_container/src/factory/vm.rs b/src/runtime-rs/crates/runtimes/virt_container/src/factory/vm.rs
+index 2f02ace..9552f6b 100644
+--- a/src/runtime-rs/crates/runtimes/virt_container/src/factory/vm.rs
++++ b/src/runtime-rs/crates/runtimes/virt_container/src/factory/vm.rs
+@@ -162,6 +162,7 @@ impl TemplateVm {
+     fn new_empty_sandbox_config() -> SandboxConfig {
+         SandboxConfig {
+             sandbox_id: String::new(),
++            pod_uid: None,
+             hostname: String::new(),
+             dns: Vec::new(),
+             network_env: SandboxNetworkEnv::default(),
+diff --git a/src/runtime-rs/crates/runtimes/virt_container/src/lib.rs b/src/runtime-rs/crates/runtimes/virt_container/src/lib.rs
+index 936527c..27214e8 100644
+--- a/src/runtime-rs/crates/runtimes/virt_container/src/lib.rs
++++ b/src/runtime-rs/crates/runtimes/virt_container/src/lib.rs
+@@ -27,7 +27,7 @@ use std::path::Path;
+ use std::sync::Arc;
+ 
+ use agent::{kata::KataAgent, Agent, AGENT_KATA};
+-use anyhow::{anyhow, Context, Result};
++use anyhow::{anyhow, ensure, Context, Result};
+ use async_trait::async_trait;
+ use common::{message::Message, types::SandboxConfig, RuntimeHandler, RuntimeInstance};
+ use hypervisor::Hypervisor;
+@@ -136,6 +136,16 @@ impl RuntimeHandler for VirtContainer {
+         sandbox_config: SandboxConfig,
+     ) -> Result<RuntimeInstance> {
+         let mut factory = config.get_factory();
++        let obsr = config.hypervisor.get(&config.runtime.hypervisor_name)
++            .is_some_and(|h| h.obsr_scratch);
++        if obsr || container_manager::obsr_scratch::dedicated_binary()? {
++            ensure!(
++                obsr && config.runtime.hypervisor_name == "qemu"
++                    && !factory.enable_template && !config.runtime.disable_guest_seccomp
++                    && !kata_types::rootless::is_rootless(),
++                "OBSR scratch requires its dedicated root QEMU config, guest seccomp, and no VM template"
++            );
++        }
+         let template_path = if factory.enable_template {
+             match matching_template_path(&config) {
+                 Ok(path) => Some(path),
+@@ -175,6 +185,13 @@ impl RuntimeHandler for VirtContainer {
+         let pid = std::process::id();
+ 
+         let sandbox_annotations = sandbox_config.annotations.clone();
++        let scratch = if obsr {
++            Some(Arc::new(container_manager::obsr_scratch::ScratchSandbox::new(
++                sid, sandbox_config.pod_uid.as_deref(), hypervisor.clone(),
++            )?))
++        } else {
++            None
++        };
+         let mut sandbox_files = Vec::new();
+         if !sandbox_config.dns.is_empty() {
+             sandbox_files.push("resolv.conf");
+@@ -208,7 +225,8 @@ impl RuntimeHandler for VirtContainer {
+             sandbox.oom_notifier(),
+             sandbox_annotations,
+         )
+-        .with_sandbox_files(sandbox_files);
++        .with_sandbox_files(sandbox_files)
++        .with_obsr_scratch(scratch);
+         Ok(RuntimeInstance {
+             sandbox: Arc::new(sandbox),
+             container_manager: Arc::new(container_manager),
+diff --git a/src/agent/src/obsr_scratch.rs b/src/agent/src/obsr_scratch.rs
+new file mode 100644
+index 0000000..8c7cb79
+--- /dev/null
++++ b/src/agent/src/obsr_scratch.rs
+@@ -0,0 +1,416 @@
++// SPDX-License-Identifier: Apache-2.0
++
++use std::collections::HashSet;
++use std::fs::{self, File, OpenOptions};
++use std::os::fd::AsRawFd;
++use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt};
++use std::path::{Path, PathBuf};
++use std::sync::Arc;
++use std::time::Duration;
++
++use anyhow::{ensure, Context, Result};
++use kata_types::mount::StorageDevice;
++use nix::mount::{mount, umount, MsFlags};
++use nix::sys::stat::{major, minor};
++use nix::sys::statfs::fstatfs;
++use oci_spec::runtime as oci;
++use protocols::agent::{InspectObsrScratchResponse, ObsrScratchMount, Storage};
++use rustjail::container::LinuxContainer;
++use tokio::sync::Mutex;
++
++use crate::sandbox::Sandbox;
++use crate::storage::{new_device, StorageContext, StorageHandler};
++
++const ROOT: &str = "/run/kata-containers/obsr-scratch";
++const DESTINATIONS: [&str; 3] = ["/work", "/input", "/output"];
++const EXT4_MAGIC: i64 = 0xef53;
++const BLOCK_BYTES: u64 = 4096;
++
++pub(crate) struct ObsrScratchHandler;
++
++#[async_trait::async_trait]
++impl StorageHandler for ObsrScratchHandler {
++    fn driver_types(&self) -> &[&str] {
++        &["obsr-scratch"]
++    }
++
++    async fn create_device(
++        &self,
++        storage: Storage,
++        _ctx: &mut StorageContext,
++    ) -> Result<Arc<dyn StorageDevice>> {
++        let [uuid, device_bytes, usable_bytes] = storage.driver_options.as_slice() else {
++            anyhow::bail!("missing OBSR scratch geometry");
++        };
++        let read_only = match storage.options.as_slice() {
++            [] => false,
++            [mode] if mode == "ro" => true,
++            _ => anyhow::bail!("invalid OBSR storage mount flags"),
++        };
++        ensure!(
++            storage.fstype == "ext4"
++                && storage.fs_group.is_none()
++                && !storage.shared,
++            "invalid OBSR scratch storage"
++        );
++        let relative = storage.mount_point.strip_prefix(ROOT)
++            .and_then(|p| p.strip_prefix('/')).context("invalid scratch device mountpoint")?;
++        let (cid, role) = relative.split_once('/').context("missing scratch role")?;
++        ensure!(
++            cid.len() == 64 && cid.bytes().all(|c| c.is_ascii_hexdigit())
++                && matches!(role, "work" | "input" | "output"),
++            "invalid scratch device mountpoint"
++        );
++
++        let expected_device_bytes: u64 = device_bytes.parse()?;
++        let expected_usable_bytes: u64 = usable_bytes.parse()?;
++        let (name, device) = tokio::time::timeout(Duration::from_secs(5), async {
++            loop {
++                if let Some(device) = find_serial(&storage.source)?.filter(|(_, path)| path.exists()) {
++                    return Ok::<_, anyhow::Error>(device);
++                }
++                tokio::time::sleep(Duration::from_millis(50)).await;
++            }
++        }).await.context("OBSR virtio disk did not appear")??;
++        let disk = open_device(&name, &device)?;
++        ensure!(
++            disk.bytes == expected_device_bytes && &disk.uuid == uuid && disk.read_only == read_only
++                && (!read_only || disk.clean),
++            "OBSR scratch disk UUID, length, access or journal status mismatch"
++        );
++
++        let mount_point = Path::new(&storage.mount_point);
++        fs::create_dir_all(mount_point.parent().context("missing scratch parent")?)?;
++        fs::create_dir(mount_point)?;
++        let result = (|| {
++            // The agent alone can reach this mount. For build I the frontend
++            // itself is read-only. A stays attached across build/transfer;
++            // only the unprivileged transfer container receives an RO bind.
++            let mut flags = MsFlags::MS_NODEV;
++            // Work must retain file capabilities; NNP and the OCI capability
++            // bounds still apply when the build executes a file from it.
++            flags.set(MsFlags::MS_NOSUID, role != "work");
++            flags.set(MsFlags::MS_RDONLY, read_only);
++            mount(
++                Some(device.as_path()),
++                mount_point,
++                Some("ext4"),
++                flags,
++                read_only.then_some("noload"),
++            )?;
++            let checked = (|| {
++                mount(None::<&str>, mount_point, None::<&str>, MsFlags::MS_PRIVATE, None::<&str>)?;
++                let dir = open_dir(mount_point)?;
++                ensure!(
++                    dir.metadata()?.dev() == disk.rdev
++                        && usable_bytes_on(&dir)? == expected_usable_bytes,
++                    "OBSR scratch mount device or ext4 geometry mismatch"
++                );
++                new_device(storage.mount_point.clone())
++            })();
++            if checked.is_err() {
++                let _ = umount(mount_point);
++            }
++            checked
++        })();
++        if result.is_err() {
++            let _ = fs::remove_dir(mount_point);
++        }
++        result
++    }
++}
++
++fn find_serial(expected: &str) -> Result<Option<(String, PathBuf)>> {
++    ensure!(
++        !expected.is_empty() && expected.len() <= 20 && expected.bytes().all(|b| b.is_ascii_graphic()),
++        "invalid OBSR serial"
++    );
++    let mut found = None;
++    for entry in fs::read_dir("/sys/block")? {
++        let entry = entry?;
++        let name = entry.file_name();
++        let Some(name) = name.to_str().filter(|name| is_virtio_disk(name)) else {
++            continue;
++        };
++        if read_serial(&entry.path())? == expected {
++            ensure!(found.is_none(), "duplicate OBSR serial");
++            let device = Path::new("/dev").join(name);
++            found = Some((name.to_owned(), device));
++        }
++    }
++    Ok(found)
++}
++
++fn is_virtio_disk(name: &str) -> bool {
++    name.strip_prefix("vd").is_some_and(|suffix| {
++        !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_lowercase())
++    })
++}
++
++fn read_serial(sys: &Path) -> Result<String> {
++    Ok(fs::read_to_string(sys.join("serial"))?.trim_end_matches('\n').to_owned())
++}
++
++struct Disk {
++    rdev: u64,
++    bytes: u64,
++    uuid: String,
++    read_only: bool,
++    clean: bool,
++}
++
++fn open_device(name: &str, path: &Path) -> Result<Disk> {
++    ensure!(is_virtio_disk(name), "OBSR scratch is not a whole virtio disk");
++    let file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path)?;
++    let metadata = file.metadata()?;
++    ensure!(metadata.file_type().is_block_device(), "OBSR scratch source is not a block device");
++    let rdev = metadata.rdev();
++    let sys = Path::new("/sys/block").join(name);
++    let dev = fs::read_to_string(sys.join("dev"))?;
++    ensure!(dev.trim() == format!("{}:{}", major(rdev), minor(rdev)), "sysfs device mismatch");
++    let bytes = fs::read_to_string(sys.join("size"))?.trim().parse::<u64>()?
++        .checked_mul(512).context("virtio length overflow")?;
++    let mut superblock = [0; 120];
++    file.read_exact_at(&mut superblock, 1024)?;
++    let uuid = ext4_uuid(&superblock)?;
++    let read_only = match fs::read_to_string(sys.join("ro"))?.trim() {
++        "0" => false,
++        "1" => true,
++        _ => anyhow::bail!("invalid sysfs read-only flag"),
++    };
++    // EXT4_VALID_FS without EXT4_ERROR_FS, and no journal replay required.
++    let clean = superblock[58] & 3 == 1 && superblock[96] & 4 == 0;
++    Ok(Disk { rdev, bytes, uuid, read_only, clean })
++}
++
++fn ext4_uuid(sb: &[u8; 120]) -> Result<String> {
++    ensure!(
++        sb[56..58] == [0x53, 0xef] && sb[24..28] == [2, 0, 0, 0],
++        "OBSR scratch is not a preformatted 4 KiB ext filesystem"
++    );
++    let bytes = &sb[104..120];
++    ensure!(bytes.iter().any(|b| *b != 0), "nil OBSR filesystem UUID");
++    use std::fmt::Write as _;
++    let mut uuid = String::with_capacity(36);
++    for (i, b) in bytes.iter().enumerate() {
++        if matches!(i, 4 | 6 | 8 | 10) {
++            uuid.push('-');
++        }
++        write!(uuid, "{b:02x}")?;
++    }
++    Ok(uuid)
++}
++
++fn open_dir(path: &Path) -> Result<File> {
++    Ok(OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(path)?)
++}
++
++fn usable_bytes_on(dir: &File) -> Result<u64> {
++    let stat = fstatfs(dir)?;
++    ensure!(
++        stat.filesystem_type().0 as i64 == EXT4_MAGIC
++            && stat.block_size() as u64 == BLOCK_BYTES
++            && stat.blocks() != 0,
++        "OBSR mount is not ext4 with 4 KiB blocks"
++    );
++    stat.blocks().checked_mul(BLOCK_BYTES).context("ext4 usable length overflow")
++}
++
++fn mount_entry<'a>(info: &'a str, path: &str) -> Result<(u64, &'a str, bool)> {
++    let mut found = None;
++    for line in info.lines() {
++        let (fields, filesystem) = line.split_once(" - ").context("invalid mountinfo line")?;
++        let mut fields = fields.split_ascii_whitespace();
++        let id = fields.next().context("missing mount ID")?;
++        let _parent = fields.next().context("missing mount parent")?;
++        let dev = fields.next().context("missing mount device")?;
++        let root = fields.next().context("missing mount root")?;
++        let destination = fields.next().context("missing mount path")?;
++        ensure!(
++            !destination.strip_prefix(path).is_some_and(|tail| tail.starts_with('/')),
++            "nested mount over OBSR scratch"
++        );
++        if destination != path {
++            continue;
++        }
++        let options = fields.next().context("missing mount mode")?;
++        ensure!(
++            found.is_none()
++                && root == "/"
++                && filesystem.starts_with("ext4 ")
++                && !fields.any(|option| option != "unbindable"),
++            "OBSR scratch requires a single private ext4 root mount"
++        );
++        let has_option = |flag| options.split(',').any(|option| option == flag);
++        let ro = has_option("ro");
++        ensure!(
++            ro != has_option("rw")
++                && has_option("nosuid") == (path != "/work")
++                && has_option("nodev"),
++            "unsafe OBSR mount mode"
++        );
++        found = Some((id.parse()?, dev, ro));
++    }
++    found.context("missing OBSR mount")
++}
++
++pub(crate) fn inspect(pid: i32, paths: &[String]) -> Result<InspectObsrScratchResponse> {
++    ensure!(pid > 0 && !paths.is_empty() && paths.len() <= 3, "invalid OBSR inspection");
++    let proc = Path::new("/proc").join(pid.to_string());
++    let target_ns = fs::metadata(proc.join("ns/mnt"))?;
++    let agent_ns = fs::metadata("/proc/self/ns/mnt")?;
++    ensure!(
++        (target_ns.dev(), target_ns.ino()) != (agent_ns.dev(), agent_ns.ino()),
++        "OBSR container shares the agent mount namespace"
++    );
++    let info = fs::read_to_string(proc.join("mountinfo"))?;
++    let mut seen = HashSet::new();
++    let mut mounts = Vec::with_capacity(paths.len());
++    for path in paths {
++        ensure!(DESTINATIONS.contains(&path.as_str()) && seen.insert(path), "invalid OBSR destination");
++        let (mount_id, dev, read_only) = mount_entry(&info, path)?;
++        let dir = open_dir(&proc.join("root").join(&path[1..]))?;
++        let rdev = dir.metadata()?.dev();
++        let fdinfo = fs::read_to_string(format!("/proc/self/fdinfo/{}", dir.as_raw_fd()))?;
++        let opened_id = fdinfo.lines().find_map(|line| line.strip_prefix("mnt_id:"))
++            .context("missing OBSR mount fd ID")?.trim().parse::<u64>()?;
++        ensure!(
++            dev == format!("{}:{}", major(rdev), minor(rdev)) && opened_id == mount_id,
++            "scratch mount identity changed"
++        );
++        let sys = fs::canonicalize(Path::new("/sys/dev/block").join(dev))?;
++        let name = sys.file_name().and_then(|name| name.to_str()).context("missing virtio name")?;
++        let disk = open_device(name, &Path::new("/dev").join(name))?;
++        ensure!(disk.rdev == rdev && mount_id != 0, "invalid OBSR mount identity");
++        mounts.push(ObsrScratchMount {
++            path: path.clone(),
++            serial: read_serial(&sys)?,
++            fs_uuid: disk.uuid,
++            device_bytes: disk.bytes,
++            usable_bytes: usable_bytes_on(&dir)?,
++            mount_id,
++            read_only,
++            device_read_only: disk.read_only,
++            ..Default::default()
++        });
++    }
++    Ok(InspectObsrScratchResponse { mounts, ..Default::default() })
++}
++
++pub(crate) async fn check_disk(
++    sandbox: &Arc<Mutex<Sandbox>>,
++    serial: &str,
++    absent: bool,
++) -> Result<()> {
++    if absent {
++        return tokio::time::timeout(Duration::from_secs(5), async {
++            while find_serial(serial)?.is_some() {
++                tokio::time::sleep(Duration::from_millis(50)).await;
++            }
++            Ok(())
++        }).await.context("OBSR disk did not disappear after unplug")?;
++    }
++    let sandbox = sandbox.lock().await;
++    let (name, device) = find_serial(serial)?.context("OBSR disk disappeared before unplug")?;
++    let disk = open_device(&name, &device)?;
++    ensure!(!disk.read_only && disk.clean, "OBSR input was not cleanly unmounted");
++    let dev = format!("{}:{}", major(disk.rdev), minor(disk.rdev));
++    let check = |path| -> Result<()> {
++        let info = fs::read_to_string(path)?;
++        ensure!(
++            !info.lines().any(|line| line.split_ascii_whitespace().nth(2) == Some(&dev)),
++            "OBSR disk is still mounted in the guest"
++        );
++        Ok(())
++    };
++    check("/proc/self/mountinfo".to_owned())?;
++    for container in sandbox.containers.values() {
++        if container.init_process_pid > 0 {
++            let proc = format!("/proc/{}/mountinfo", container.init_process_pid);
++            if Path::new(&proc).exists() {
++                check(proc)?;
++            }
++        }
++    }
++    Ok(())
++}
++
++pub(crate) fn restrict_devices(spec: &mut oci::Spec, sid: &str, cid: &str) -> Result<()> {
++    kata_sys_util::validate::verify_id(sid)?;
++    let linux = spec.linux_mut().as_mut().context("missing OBSR Linux config")?;
++    ensure!(
++        linux.devices().iter().flatten().all(|dev| dev.typ() != oci::LinuxDeviceType::B),
++        "OBSR workload may not receive raw block device nodes"
++    );
++    let cg = PathBuf::from(format!("/obsr-scratch/{sid}/{cid}"));
++    linux.set_cgroups_path(Some(cg));
++    let resources = linux.resources_mut().get_or_insert_with(oci::LinuxResources::default);
++    let block_deny = oci::LinuxDeviceCgroupBuilder::default()
++        .allow(false).typ(oci::LinuxDeviceType::B).major(-1).minor(-1).access("rwm").build()?;
++    // Rustjail applies these resources to both the parent and the task leaf.
++    // Do not inherit device allocations or permissions from the submitted OCI.
++    resources.set_devices(Some(vec![block_deny]));
++    Ok(())
++}
++
++pub(crate) fn verify_device_policy(ctr: &LinuxContainer) -> Result<()> {
++    let leaf = ctr.cgroup_manager.get_cgroup_path("devices")
++        .context("OBSR guest requires the cgroup v1 devices controller")?;
++    let leaf = Path::new(&leaf);
++    let parent = leaf.parent().context("OBSR cgroup has no parent")?;
++    let status = fs::read_to_string(format!("/proc/{}/status", ctr.init_process_pid))?;
++    ensure!(
++        status.lines().any(|line| line.strip_prefix("NoNewPrivs:").is_some_and(|v| v.trim() == "1"))
++            && status.lines().any(|line| line.strip_prefix("Seccomp:").is_some_and(|v| v.trim() == "2")),
++        "OBSR process has no NNP or seccomp enforcement"
++    );
++    let limits = fs::read_to_string(format!("/proc/{}/limits", ctr.init_process_pid))?;
++    ensure!(limits.lines().any(|line| line.strip_prefix("Max open files")
++        .is_some_and(|fields| fields.split_ascii_whitespace().next() == Some("1024"))),
++        "OBSR guest soft RLIMIT_NOFILE differs from the approved profile");
++    let agent = fs::metadata("/proc/self/ns/cgroup")?;
++    let workload = fs::metadata(format!("/proc/{}/ns/cgroup", ctr.init_process_pid))?;
++    ensure!(
++        (agent.dev(), agent.ino()) != (workload.dev(), workload.ino()),
++        "OBSR task has no private cgroup namespace"
++    );
++    for dir in [parent, leaf] {
++        let rules = fs::read_to_string(dir.join("devices.list"))
++            .context("missing OBSR devices controller rule list")?;
++        ensure!(
++            rules.lines().all(|rule| rule.starts_with("c ")),
++            "OBSR guest cgroup permits a bare block device"
++        );
++    }
++    Ok(())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn scratch_inspection_rejects_overlays_and_shared_mounts() {
++        let input = "11 1 8:0 / /input ro,nosuid,nodev - ext4 /dev/vda rw\n";
++        assert_eq!(mount_entry(input, "/input").unwrap(), (11, "8:0", true));
++        let sibling = format!("{input}12 1 5:0 / /inputs rw - tmpfs tmpfs rw\n");
++        assert!(mount_entry(&sibling, "/input").is_ok());
++        let nested = format!("{input}12 11 5:0 / /input/hidden rw - tmpfs tmpfs rw\n");
++        assert!(mount_entry(&nested, "/input").is_err());
++        assert!(mount_entry(&format!("{input}{input}"), "/input").is_err());
++        assert!(mount_entry(&input.replace(" - ", " shared:17 - "), "/input").is_err());
++    }
++
++    #[test]
++    fn scratch_inspection_requires_role_specific_file_capability_policy() {
++        let work = "11 1 8:0 / /work rw,nodev - ext4 /dev/vda rw\n";
++        assert_eq!(mount_entry(work, "/work").unwrap(), (11, "8:0", false));
++        assert!(mount_entry(&work.replace("nodev", "nosuid,nodev"), "/work").is_err());
++        assert!(mount_entry(&work.replace(",nodev", ""), "/work").is_err());
++        for path in ["/input", "/output"] {
++            let non_workspace = work.replace("/work", path);
++            assert!(mount_entry(&non_workspace, path).is_err());
++            assert!(mount_entry(&non_workspace.replace("nodev", "nosuid,nodev"), path).is_ok());
++        }
++    }
++}
+diff --git a/src/runtime-rs/crates/runtimes/virt_container/src/container_manager/obsr_scratch.rs b/src/runtime-rs/crates/runtimes/virt_container/src/container_manager/obsr_scratch.rs
+new file mode 100644
+index 0000000..7e48a8b
+--- /dev/null
++++ b/src/runtime-rs/crates/runtimes/virt_container/src/container_manager/obsr_scratch.rs
+@@ -0,0 +1,599 @@
++// SPDX-License-Identifier: Apache-2.0
++
++use std::collections::HashMap;
++use std::path::Path;
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::Arc;
++use std::time::Duration;
++
++use agent::{Agent, CheckObsrScratchDiskRequest, InspectObsrScratchRequest, Storage};
++use anyhow::{ensure, Context, Result};
++use hypervisor::{Hypervisor, ObsrScratchDisk};
++use oci_spec::runtime as oci;
++use serde::{Deserialize, Serialize};
++use serde_json::json;
++use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
++use tokio::net::UnixStream;
++use tokio::sync::Mutex;
++
++const SOCKET: &str = "/run/obsr-scratch-kata/shim.sock";
++const SHIM: &str = "/opt/obsr-scratch-kata/bin/containerd-shim-kata-v2";
++const UID: &str = "io.kubernetes.cri.sandbox-uid";
++const MAX_WIRE_BYTES: u64 = 8192;
++const SHORT_TIMEOUT: Duration = Duration::from_secs(3);
++const GATE_TIMEOUT: Duration = Duration::from_secs(40);
++
++#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize)]
++#[serde(rename_all = "snake_case")]
++enum Role {
++    Work,
++    Input,
++    Output,
++}
++
++impl Role {
++    const ALL: [Self; 3] = [Self::Work, Self::Input, Self::Output];
++
++    fn name(self) -> &'static str {
++        match self {
++            Self::Work => "work",
++            Self::Input => "input",
++            Self::Output => "output",
++        }
++    }
++
++    fn destination(self) -> String {
++        format!("/{}", self.name())
++    }
++}
++
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++enum Stage {
++    Sandbox,
++    Fetch,
++    Build,
++    Preflight,
++    Transfer,
++}
++
++impl Stage {
++    fn mode(self, role: Role) -> Option<bool> {
++        match (self, role) {
++            (Self::Fetch, Role::Input) => Some(false),
++            (Self::Build | Self::Preflight, Role::Input) => Some(true),
++            (Self::Build | Self::Preflight, _) => Some(false),
++            (Self::Transfer, Role::Output) => Some(true),
++            _ => None,
++        }
++    }
++
++    fn gated(self) -> bool {
++        matches!(self, Self::Build | Self::Preflight)
++    }
++}
++
++#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
++#[serde(deny_unknown_fields)]
++struct Disk {
++    device: String,
++    serial: String,
++    fs_uuid: String,
++    device_bytes: u64,
++    usable_bytes: u64,
++}
++
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++struct Reply {
++    ok: bool,
++    volume: Option<Disk>,
++}
++
++struct Attachment {
++    target: String,
++    disk: Disk,
++    read_only: bool,
++}
++
++struct Binding {
++    role: Role,
++    read_only: bool,
++}
++
++pub(super) struct ScratchContainer {
++    stage: Stage,
++    bindings: Vec<Binding>,
++}
++
++/// Dedicated per-sandbox ownership state. Scratch disks are not in the
++/// generic device tracker and cannot be removed by per-container cleanup.
++pub(crate) struct ScratchSandbox {
++    sid: String,
++    pod_uid: String,
++    hypervisor: Arc<dyn Hypervisor>,
++    disks: Mutex<HashMap<Role, Attachment>>,
++    fenced: AtomicBool,
++    monitoring: AtomicBool,
++}
++
++/// A dropped Create/Start RPC also fences; a successful reply must explicitly
++/// disarm the guard. This covers cancellation after a claim or gate.
++pub(super) struct Fence(Option<Arc<ScratchSandbox>>);
++
++impl Fence {
++    pub(super) fn disarm(mut self) {
++        self.0 = None;
++    }
++}
++
++impl Drop for Fence {
++    fn drop(&mut self) {
++        if let Some(scratch) = self.0.take() {
++            scratch.fenced.store(true, Ordering::Release);
++            tokio::spawn(async move {
++                if let Err(err) = scratch.hypervisor.stop_vm().await {
++                    error!(sl!(), "failed to fence OBSR scratch VM: {err:#}");
++                }
++            });
++        }
++    }
++}
++
++impl ScratchSandbox {
++    pub(crate) fn new(
++        sid: &str,
++        pod_uid: Option<&str>,
++        hypervisor: Arc<dyn Hypervisor>,
++    ) -> Result<Self> {
++        ensure!(is_container_id(sid), "invalid OBSR CRI sandbox ID");
++        let uid = pod_uid.context("OBSR scratch requires a CRI Pod UID")?;
++        ensure!(
++            uuid::Uuid::parse_str(uid).is_ok_and(|parsed| parsed.hyphenated().to_string() == uid),
++            "invalid OBSR CRI Pod UID"
++        );
++        Ok(Self {
++            sid: sid.to_owned(),
++            pod_uid: uid.to_owned(),
++            hypervisor,
++            disks: Mutex::new(HashMap::new()),
++            fenced: AtomicBool::new(false),
++            monitoring: AtomicBool::new(false),
++        })
++    }
++
++    pub(super) fn fence_on_failure(self: &Arc<Self>) -> Fence {
++        Fence(Some(self.clone()))
++    }
++
++    fn require_live(&self) -> Result<()> {
++        ensure!(!self.fenced.load(Ordering::Acquire), "OBSR scratch VM is fenced");
++        Ok(())
++    }
++
++    fn classify(&self, cid: &str, spec: &oci::Spec) -> Result<Stage> {
++        ensure!(is_container_id(cid), "invalid OBSR CRI container ID");
++        let annotations = spec.annotations().as_ref().context("missing CRI annotations")?;
++        let get = |key| annotations.get(key).map(String::as_str);
++        ensure!(get(UID) == Some(self.pod_uid.as_str()), "CRI Pod UID mismatch");
++        match (
++            get("io.kubernetes.cri.container-type"),
++            get("io.kubernetes.cri.container-name"),
++        ) {
++            (Some("sandbox"), None) if cid == self.sid => Ok(Stage::Sandbox),
++            (Some("container"), Some(name)) if cid != self.sid
++                && get("io.kubernetes.cri.sandbox-id") == Some(self.sid.as_str()) => match name {
++                    "fetch" => Ok(Stage::Fetch),
++                    "build" => Ok(Stage::Build),
++                    "preflight" => Ok(Stage::Preflight),
++                    "transfer" => Ok(Stage::Transfer),
++                    _ => anyhow::bail!("unexpected OBSR scratch workload container"),
++                },
++            _ => anyhow::bail!("invalid OBSR CRI container identity"),
++        }
++    }
++
++    async fn claim(&self, target: &str, role: Role, qemu_pid: u32) -> Result<Disk> {
++        let reply = request(json!({
++            "op": "claim",
++            "pod_uid": self.pod_uid,
++            "sandbox_id": self.sid,
++            "qemu_pid": qemu_pid,
++            "role": role,
++            "target": target
++        }), SHORT_TIMEOUT).await?;
++        let disk = reply.volume.context("OBSR claim did not return a disk")?;
++        ensure!(
++            !disk.serial.is_empty() && disk.serial.len() <= 20
++                && disk.serial.bytes().all(|b| b.is_ascii_graphic())
++                && uuid::Uuid::parse_str(&disk.fs_uuid).is_ok_and(|u| u.hyphenated().to_string() == disk.fs_uuid)
++                && disk.usable_bytes != 0 && disk.usable_bytes % 4096 == 0
++                && disk.usable_bytes < disk.device_bytes && disk.device_bytes % 4096 == 0,
++            "invalid OBSR disk claim"
++        );
++        Ok(disk)
++    }
++
++    pub(super) async fn prepare(
++        &self,
++        cid: &str,
++        spec: &mut oci::Spec,
++        agent: &dyn Agent,
++    ) -> Result<(ScratchContainer, Vec<oci::Mount>, Vec<Storage>)> {
++        self.require_live()?;
++        let stage = self.classify(cid, spec)?;
++        if stage != Stage::Sandbox {
++            validate_process(spec, stage)?;
++        }
++        // Validate the entire set before requesting any device; never pass
++        // candidate scratch mounts through generic volume classification.
++        let mut mounts = std::mem::take(spec.mounts_mut()).unwrap_or_default();
++        let mut claimed = HashMap::new();
++        let mut shared = Vec::with_capacity(mounts.len());
++        for mount in mounts.drain(..) {
++            if let Some((role, target)) = classify_mount(&mount, &self.pod_uid, stage)? {
++                ensure!(claimed.insert(role, target).is_none(), "duplicate OBSR mount");
++            } else {
++                shared.push(mount);
++            }
++        }
++        spec.set_mounts(Some(shared));
++        ensure!(
++            Role::ALL.iter().all(|role| claimed.contains_key(role) == stage.mode(*role).is_some()),
++            "missing OBSR scratch stage mount"
++        );
++
++        let mut bindings = Vec::with_capacity(claimed.len());
++        let mut oci_mounts = Vec::with_capacity(claimed.len());
++        let mut storages = Vec::with_capacity(claimed.len());
++        let mut disks = self.disks.lock().await;
++        let pid = self.hypervisor.get_vmm_master_tid().await?;
++
++        for role in Role::ALL {
++            let Some(target) = claimed.remove(&role) else { continue };
++            let read_only = stage.mode(role).context("invalid scratch role for stage")?;
++            let disk = self.claim(&target, role, pid).await?;
++            // The input device's RO mode is enforced by QEMU during build,
++            // even if the build has CAP_SYS_ADMIN in the guest. Transfer has
++            // no capabilities and receives a read-only private bind of A.
++            let backend_read_only = read_only && role == Role::Input;
++            if let Some(existing) = disks.get_mut(&role) {
++                ensure!(existing.target == target && existing.disk == disk, "OBSR disk changed");
++                if existing.read_only != backend_read_only {
++                    ensure!(role == Role::Input && stage == Stage::Build && backend_read_only,
++                        "invalid OBSR backend access transition");
++                    for absent in [false, true] {
++                        agent.check_obsr_scratch_disk(CheckObsrScratchDiskRequest {
++                            serial: disk.serial.clone(), absent, ..Default::default()
++                        }).await?;
++                        if !absent {
++                            self.hypervisor.detach_obsr_scratch(role.name()).await?;
++                        }
++                    }
++                    self.hypervisor.attach_obsr_scratch(role.name(), &disk.device, &disk.serial, true).await?;
++                    existing.read_only = true;
++                }
++            } else {
++                ensure!(
++                    !disks.values().any(|other| other.disk.device == disk.device || other.disk.serial == disk.serial),
++                    "OBSR roles alias one disk"
++                );
++                self.hypervisor.attach_obsr_scratch(role.name(), &disk.device, &disk.serial, backend_read_only).await?;
++                disks.insert(role, Attachment { target, disk: disk.clone(), read_only: backend_read_only });
++            }
++            let actual = self.hypervisor.inspect_obsr_scratch(role.name()).await?;
++            disk.require_qmp(&actual, backend_read_only)?;
++
++            let path = format!("/run/kata-containers/obsr-scratch/{cid}/{}", role.name());
++            storages.push(Storage {
++                driver: "obsr-scratch".into(),
++                driver_options: vec![
++                    disk.fs_uuid, disk.device_bytes.to_string(), disk.usable_bytes.to_string(),
++                ],
++                source: disk.serial,
++                fs_type: "ext4".into(),
++                mount_point: path.clone(),
++                options: if backend_read_only { vec!["ro".into()] } else { Vec::new() },
++                ..Default::default()
++            });
++            let mut options = vec![
++                "bind".into(), "rprivate".into(), "nodev".into(),
++                if read_only { "ro".into() } else { "rw".into() },
++            ];
++            if role != Role::Work {
++                options.push("nosuid".into());
++            }
++            oci_mounts.push(oci::MountBuilder::default()
++                .destination(role.destination())
++                .typ("bind")
++                .source(path)
++                .options(options)
++                .build()?);
++            bindings.push(Binding { role, read_only });
++        }
++        Ok((ScratchContainer { stage, bindings }, oci_mounts, storages))
++    }
++
++    async fn observe(
++        &self,
++        agent: &dyn Agent,
++        cid: &str,
++        container: &ScratchContainer,
++        op: &str,
++        timeout: Duration,
++    ) -> Result<()> {
++        let pid = self.hypervisor.get_vmm_master_tid().await?;
++        let disks = self.disks.lock().await;
++        let guest = agent.inspect_obsr_scratch(InspectObsrScratchRequest {
++            container_id: cid.to_owned(),
++            paths: container.bindings.iter().map(|binding| binding.role.destination()).collect(),
++            ..Default::default()
++        }).await?;
++        ensure!(guest.mounts.len() == container.bindings.len(), "incomplete OBSR guest evidence");
++        let mut mounts = Vec::with_capacity(guest.mounts.len());
++        for (binding, actual) in container.bindings.iter().zip(guest.mounts) {
++            let role = binding.role;
++            let attachment = disks.get(&role).context("missing OBSR attachment")?;
++            let claimed = &attachment.disk;
++            let qmp = self.hypervisor.inspect_obsr_scratch(role.name()).await?;
++            claimed.require_qmp(&qmp, attachment.read_only)?;
++            ensure!(
++                actual.path == role.destination() && actual.read_only == binding.read_only
++                    && actual.device_read_only == attachment.read_only
++                    && actual.serial == claimed.serial && actual.fs_uuid == claimed.fs_uuid
++                    && actual.device_bytes == claimed.device_bytes
++                    && actual.usable_bytes == claimed.usable_bytes && actual.mount_id != 0,
++                "OBSR guest mount does not match the claimed disk and stage"
++            );
++            if container.stage.gated() {
++                mounts.push(GateMount {
++                    role, target: &attachment.target, device: qmp.device, serial: qmp.serial,
++                    device_bytes: qmp.device_bytes, guest_serial: actual.serial,
++                    guest_fs_uuid: actual.fs_uuid, guest_device_bytes: actual.device_bytes,
++                    guest_usable_bytes: actual.usable_bytes, guest_mount_id: actual.mount_id,
++                    guest_path: actual.path, guest_read_only: actual.read_only,
++                });
++            } else {
++                ensure!(
++                    self.claim(&attachment.target, role, pid).await? == *claimed,
++                    "OBSR attachment changed before stage start"
++                );
++            }
++        }
++        if container.stage.gated() {
++            let reply = request(json!({
++                "op": op, "pod_uid": self.pod_uid, "sandbox_id": self.sid, "qemu_pid": pid,
++                "mounts": mounts
++            }), timeout).await?;
++            ensure!(reply.volume.is_none(), "invalid OBSR gate response");
++        }
++        self.require_live()
++    }
++
++    pub(super) async fn before_start(
++        &self, agent: &dyn Agent, cid: &str, container: &ScratchContainer,
++    ) -> Result<()> {
++        self.require_live()?;
++        if container.stage == Stage::Sandbox {
++            return Ok(());
++        }
++        self.observe(agent, cid, container, "gate", GATE_TIMEOUT).await?;
++        if container.stage.gated() {
++            self.observe(agent, cid, container, "start", SHORT_TIMEOUT).await?;
++        }
++        Ok(())
++    }
++
++    pub(super) fn watch_after_start(self: &Arc<Self>, container: &ScratchContainer) {
++        if !container.stage.gated() || self.monitoring.swap(true, Ordering::AcqRel) {
++            return;
++        }
++        let weak = Arc::downgrade(self);
++        tokio::spawn(async move {
++            loop {
++                tokio::time::sleep(Duration::from_secs(2)).await;
++                let Some(scratch) = weak.upgrade() else { break };
++                if scratch.fenced.load(Ordering::Acquire) {
++                    break;
++                }
++                let result = async {
++                    let disks = scratch.disks.lock().await;
++                    for role in Role::ALL {
++                        let attachment = disks.get(&role).context("lost OBSR attachment")?;
++                        let qmp = scratch.hypervisor.inspect_obsr_scratch(role.name()).await?;
++                        attachment.disk.require_qmp(&qmp, attachment.read_only)?;
++                    }
++                    Ok::<_, anyhow::Error>(())
++                }.await;
++                if let Err(err) = result {
++                    error!(sl!(), "OBSR scratch lost its QMP attachment: {err:#}");
++                    drop(scratch.fence_on_failure());
++                    break;
++                }
++            }
++        });
++    }
++}
++
++impl Disk {
++    fn require_qmp(&self, qmp: &ObsrScratchDisk, read_only: bool) -> Result<()> {
++        ensure!(
++            self.device == qmp.device && self.serial == qmp.serial
++                && self.device_bytes == qmp.device_bytes && read_only == qmp.read_only,
++            "QMP disk does not match the OBSR claim"
++        );
++        Ok(())
++    }
++}
++
++#[derive(Serialize)]
++struct GateMount<'a> {
++    role: Role,
++    target: &'a str,
++    device: String,
++    serial: String,
++    device_bytes: u64,
++    guest_serial: String,
++    guest_fs_uuid: String,
++    guest_device_bytes: u64,
++    guest_usable_bytes: u64,
++    guest_mount_id: u64,
++    guest_path: String,
++    guest_read_only: bool,
++}
++
++async fn request(value: serde_json::Value, timeout: Duration) -> Result<Reply> {
++    tokio::time::timeout(timeout, async {
++        let mut stream = UnixStream::connect(SOCKET).await.context("connect OBSR node socket")?;
++        ensure!(stream.peer_cred()?.uid() == 0, "OBSR node socket peer is not root");
++        let mut msg = serde_json::to_vec(&value)?;
++        ensure!(msg.len() < MAX_WIRE_BYTES as usize, "OBSR request exceeds limit");
++        msg.push(b'\n');
++        stream.write_all(&msg).await?;
++        let mut reply = Vec::new();
++        BufReader::new(stream).take(MAX_WIRE_BYTES + 1).read_until(b'\n', &mut reply).await?;
++        ensure!(
++            reply.len() <= MAX_WIRE_BYTES as usize && reply.last() == Some(&b'\n'),
++            "unbounded or incomplete OBSR reply"
++        );
++        let reply: Reply = serde_json::from_slice(&reply)?;
++        ensure!(reply.ok, "OBSR node rejected the request");
++        Ok(reply)
++    }).await.context("OBSR node request timed out")?
++}
++
++pub(crate) fn dedicated_binary() -> Result<bool> {
++    Ok(std::env::current_exe()? == Path::new(SHIM))
++}
++
++pub(super) fn reject_obsr_markers(spec: &oci::Spec) -> Result<()> {
++    for source in spec.mounts().iter().flatten().filter_map(|m| m.source().as_deref()) {
++        let Some(target) = source.to_str() else { continue };
++        if target.contains("/volumes/kubernetes.io~csi/") && target.ends_with("/mount") {
++            for entry in std::fs::read_dir(source).context("inspect CSI source")? {
++                ensure!(
++                    !entry?.file_name().as_encoded_bytes().starts_with(b".obsr-kata-"),
++                    "OBSR scratch publication requires the dedicated Kata configuration"
++                );
++            }
++        }
++    }
++    Ok(())
++}
++
++fn is_container_id(id: &str) -> bool {
++    id.len() == 64 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
++}
++
++fn validate_process(spec: &mut oci::Spec, stage: Stage) -> Result<()> {
++    let process = spec.process().as_ref().context("missing OCI scratch process")?;
++    let linux = spec.linux().as_ref().context("missing OCI scratch Linux config")?;
++    ensure!(
++        process.no_new_privileges() == Some(true)
++            && process.capabilities().is_some()
++            && spec.root().as_ref().and_then(|root| root.readonly()) == Some(true)
++            && linux.seccomp().is_some()
++            && linux.namespaces().iter().flatten().any(|ns| {
++                ns.typ() == oci::LinuxNamespaceType::Mount && ns.path().is_none()
++            })
++            && linux.devices().iter().flatten().all(|dev| dev.typ() != oci::LinuxDeviceType::B),
++        "OBSR requires read-only root, NNP, seccomp, restricted devices and a new mount namespace"
++    );
++    for mask in linux.masked_paths().iter().chain(linux.readonly_paths()).flatten() {
++        ensure!(
++            Role::ALL.iter().all(|role| !overlaps(Path::new(mask), Path::new(&role.destination()))),
++            "OCI masking overlaps OBSR scratch"
++        );
++    }
++    if !stage.gated() {
++        let caps = process.capabilities().as_ref().context("missing OCI capability sets")?;
++        ensure!(
++            [caps.bounding(), caps.effective(), caps.inheritable(), caps.permitted(), caps.ambient()]
++                .iter().copied().flatten().all(|set| set.is_empty()),
++            "OBSR fetch and transfer require no capabilities"
++        );
++    }
++    let process = spec.process_mut().as_mut().context("missing OCI scratch process")?;
++    let limits = process.rlimits().as_deref().unwrap_or_default();
++    let mut nofile = limits.iter().filter(|lim| lim.typ() == oci::PosixRlimitType::RlimitNofile);
++    if let Some(limit) = nofile.next() {
++        ensure!(limit.soft() == 1024 && limit.hard() >= 1024 && nofile.next().is_none(),
++            "OBSR scratch requires the approved soft RLIMIT_NOFILE of 1024");
++    } else {
++        let mut limits = limits.to_vec();
++        limits.push(oci::PosixRlimitBuilder::default()
++            .typ(oci::PosixRlimitType::RlimitNofile).soft(1024u64).hard(1024u64).build()?);
++        process.set_rlimits(Some(limits));
++    }
++    Ok(())
++}
++
++fn overlaps(a: &Path, b: &Path) -> bool {
++    a.starts_with(b) || b.starts_with(a)
++}
++
++fn classify_mount(mount: &oci::Mount, uid: &str, stage: Stage) -> Result<Option<(Role, String)>> {
++    let path = mount.destination();
++    let mut parts = path.components();
++    ensure!(
++        matches!(parts.next(), Some(std::path::Component::RootDir))
++            && parts.all(|c| matches!(c, std::path::Component::Normal(_))),
++        "noncanonical OCI mount destination"
++    );
++    let target = mount.source().as_deref().and_then(Path::to_str).unwrap_or_default();
++    let role = Role::ALL.iter().copied().find(|role| path == Path::new(&role.destination()));
++    let Some(role) = role else {
++        ensure!(
++            Role::ALL.iter().all(|role| !overlaps(path, Path::new(&role.destination())))
++                && !target.contains("/volumes/kubernetes.io~csi/")
++                && !target.contains("/volume-subpaths/")
++                && !target.starts_with("/dev/dm-"),
++            "non-OBSR mount overlaps or bypasses scratch"
++        );
++        return Ok(None);
++    };
++    ensure!(path.as_os_str() == role.destination().as_str(), "aliased OBSR destination");
++    let read_only = stage.mode(role).context("unexpected OBSR mount for stage")?;
++    let source = target.split('/').collect::<Vec<_>>();
++    let ["", "var", "lib", "kubelet", "pods", pod, "volumes", "kubernetes.io~csi", vol, "mount"] =
++        source.as_slice() else {
++            anyhow::bail!("not an exact kubelet CSI scratch source");
++        };
++    ensure!(
++        *pod == uid && !vol.is_empty() && vol.len() <= 253
++            && vol.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'.')
++            && *vol != "." && *vol != "..",
++        "invalid OBSR CSI mount source"
++    );
++    let options = mount.options().as_deref().unwrap_or_default();
++    ensure!(
++        mount.typ().as_deref() == Some("bind")
++            && options.iter().all(|option| matches!(option.as_str(),
++                "bind" | "rbind" | "private" | "rprivate" | "ro" | "rw" | "nosuid" | "nodev" | "noexec"))
++            && options.iter().any(|option| option == "ro") == read_only
++            && !(read_only && options.iter().any(|option| option == "rw")),
++        "invalid OBSR bind options"
++    );
++    Ok(Some((role, target.to_owned())))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn rejects_wrong_pod_phase_subpath_and_nonprivate_scratch_mount() {
++        let uid = "7a9bc818-f78a-4d82-a501-bfd6bbc65062";
++        let source = format!("/var/lib/kubelet/pods/{uid}/volumes/kubernetes.io~csi/scratch-i/mount");
++        let mount = |source: String, option: &str| {
++            oci::MountBuilder::default().destination("/input").typ("bind")
++                .source(source).options(vec!["rbind".into(), "rprivate".into(), option.into()])
++                .build().unwrap()
++        };
++        assert!(classify_mount(&mount(source.clone(), "ro"), uid, Stage::Build).is_ok());
++        assert!(classify_mount(&mount(source.clone(), "ro"), uid, Stage::Fetch).is_err());
++        assert!(classify_mount(&mount(source.clone(), "rw"), uid, Stage::Build).is_err());
++        assert!(classify_mount(&mount(format!("{source}/subpath"), "ro"), uid, Stage::Build).is_err());
++        assert!(classify_mount(&mount(source.clone(), "rshared"), uid, Stage::Fetch).is_err());
++        assert!(classify_mount(&mount(source, "ro"), "other-pod", Stage::Build).is_err());
++    }
++}

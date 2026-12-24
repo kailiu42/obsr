@@ -1,0 +1,38 @@
+[Unit]
+Description=OBSR native scratch CSI, reservation service, and Kata startup gate
+Wants=network-online.target
+After=network-online.target
+RequiresMountsFor=/var/lib/kubelet /var/lib/obsr-scratch-kata
+ConditionPathExists=/etc/obsr-scratch/kata/node.json
+ConditionPathExists=!/etc/obsr-scratch/node.json
+
+[Service]
+Type=exec
+User=root
+Group=root
+UMask=0077
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin
+UnsetEnvironment=HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+ExecStart=/usr/local/libexec/obsr-scratch node /etc/obsr-scratch/kata/node.json
+Restart=on-failure
+RestartSec=5s
+RuntimeDirectory=obsr-scratch-kata
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+StateDirectory=obsr-scratch-kata
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+# CSI target/DM verification and the startup gate use the host namespaces.
+PrivateMounts=no
+PrivateDevices=no
+PrivateUsers=no
+PrivateNetwork=no
+
+[Install]
+WantedBy=multi-user.target

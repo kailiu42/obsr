@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io,
     os::unix::fs::PermissionsExt as _,
     sync::{Barrier, Mutex},
@@ -7,6 +7,8 @@ use std::{
 };
 
 use obsr_scratch::{
+    admission::KATA_RUNTIME,
+    kata::{Process, Session},
     ledger::{Allocation, Device, Ledger, Phase, Target},
     protocol::{Bytes, Error, Id, Release, Reserve, Role},
     volume::Geometry,
@@ -235,6 +237,54 @@ fn partial_publish_recovery_keeps_the_first_pod_across_all_roles() -> anyhow::Re
     db.change(id, |a| a.bind(Role::I, first.clone(), target("fetch")))?;
     db.change(id, |a| a.bind(Role::D, first, target("work")))?;
     assert_eq!(db.get(id)?.targets.get(&Role::I), Some(&target("fetch")));
+    Ok(())
+}
+
+#[test]
+fn kata_attachment_and_start_deadline_survive_node_restart() -> anyhow::Result<()> {
+    let temp = state_dir()?;
+    let mut request: Reserve = serde_json::from_str(FIRST)?;
+    request.runtime = KATA_RUNTIME.into();
+    let release: Release = serde_json::from_str(RELEASE)?;
+    let alloc = allocation(&request)?;
+    let capacity = alloc.charge()?;
+    let mut db = Ledger::open(temp.path())?;
+    let id = db.reserve(request, "boot", 1, alloc, capacity)?;
+    let process = Process::identify(std::process::id())?;
+    db.change(id, |a| {
+        a.job_uid = Some(release.job_uid.clone());
+        a.pod = Some((release.pod_uid.clone(), "rpm-example-kata".into()));
+        a.revision = Some(release.evidence_revision);
+        a.phase = Phase::Published;
+        a.kata = Some(Session {
+            sandbox_id: "b".repeat(64),
+            vm: process,
+            shim: process,
+            claims: BTreeSet::from(Role::ALL),
+            start_deadline: Some(10),
+        });
+        Ok(())
+    })?;
+    db.change(id, |a| a.release(&release, 9, "boot"))?;
+    drop(db);
+
+    let mut db = Ledger::open(temp.path())?;
+    let session = db.get(id)?.kata.as_ref().ok_or(Error::Conflict)?;
+    assert_eq!(session.vm, process);
+    assert_eq!(session.claims, BTreeSet::from(Role::ALL));
+    assert_eq!(
+        db.change(id, |a| a.consume(release.evidence_revision, 10, "boot")),
+        Err(Error::Expired)
+    );
+    assert!(!db.get(id)?.consumed);
+    db.change(id, |a| {
+        a.phase = Phase::Revoking;
+        Ok(())
+    })?;
+    assert_eq!(
+        db.change(id, |a| a.consume(release.evidence_revision, 9, "boot")),
+        Err(Error::Conflict)
+    );
     Ok(())
 }
 
