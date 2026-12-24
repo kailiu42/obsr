@@ -622,6 +622,80 @@ fn maps_legacy_protocol_codes_independently_of_tool_exit() -> Result<()> {
 }
 
 #[test]
+fn legacy_same_result_marker_respects_format_and_rebuild_reason() -> Result<()> {
+    for (format, code, reason, status, expected) in [
+        ("apk", 0, None, "succeeded", None),
+        ("apk", 0, None, "unchanged", Some("legacy_code")),
+        ("rpm", 0, None, "unchanged", None),
+        ("rpm", 0, None, "succeeded", Some("legacy_code")),
+        ("rpm", 2, None, "unchanged", None),
+        ("rpm", 0, Some("rebuild counter sync"), "succeeded", None),
+        ("rpm", 2, Some("rebuild counter sync"), "succeeded", None),
+        (
+            "rpm",
+            0,
+            Some("rebuild counter sync"),
+            "unchanged",
+            Some("legacy_code"),
+        ),
+        (
+            "rpm",
+            2,
+            Some("rebuild counter sync"),
+            "unchanged",
+            Some("legacy_code"),
+        ),
+    ] {
+        let id = if status == "succeeded" { 0 } else { 3 };
+        let mut legacy = run(id, "legacy", 1_000);
+        let mut candidate = run(id, "native", 1_000);
+        for run in [&mut legacy, &mut candidate] {
+            run["format"] = json!(format);
+            run["scenario"] = json!("dynamic_dependencies");
+            if let Some(reason) = reason {
+                run["input"]["reason"] = json!(reason);
+            }
+            if format == "apk" && status == "succeeded" {
+                let packages = run["observation"]["packages"]
+                    .as_object_mut()
+                    .context("synthetic package inventory")?;
+                let main = packages.remove(MAIN).context("synthetic main package")?;
+                packages.insert("patch-1-r0.apk".to_owned(), main);
+                run["observation"]["submission"]["artifacts"] = json!(["patch-1-r0.apk"]);
+            }
+            if code == 2 && reason.is_some() && status == "succeeded" {
+                run["observation"]["result"]["tool_exit"] = json!(2);
+            }
+        }
+        legacy["observation"]["result"]["legacy_code"] = json!(code);
+        legacy["observation"]["result"]["same_result_marker"] = json!(true);
+        let mut bundle = Bundle::new()?;
+        bundle.add(id, legacy, candidate.clone())?;
+        let report = bundle.compare(&[])?;
+        assert_verdict(&report, expected.is_none(), false);
+        if let Some(diagnostic) = expected {
+            assert_pair_diagnostic(&report["pairs"][0], diagnostic);
+        }
+        if code == 0 && reason.is_some() && status == "succeeded" {
+            // The counter-sync reason is a paired input, not a legacy-only waiver.
+            candidate["input"]["reason"] = json!("ordinary rebuild");
+            bundle.write_candidate(id, candidate)?;
+            let report = bundle.compare(&[])?;
+            assert_verdict(&report, false, false);
+            assert_difference(&report["pairs"][0], "/input/reason");
+        } else if code == 2 && reason.is_some() && status == "succeeded" {
+            // The semantic exception must not hide different raw tool exits.
+            candidate["observation"]["result"]["tool_exit"] = json!(0);
+            bundle.write_candidate(id, candidate)?;
+            let report = bundle.compare(&[])?;
+            assert_verdict(&report, false, false);
+            assert_difference(&report["pairs"][0], "/observation/result/tool_exit");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn constrains_resource_limit_and_interruption_outcomes() -> Result<()> {
     let mut bundle = Bundle::new()?;
     clean_pair(&mut bundle, 4, 1_000)?;
