@@ -17,10 +17,30 @@ from xml.etree import ElementTree as ET
 
 
 SEED = Path(__file__).resolve().parents[3] / "staging" / "seed"
-BASE = "/source/openSUSE:Leap:16.0"
-HOME = "/source/home:admin"
-REPO = "/build/openSUSE:Leap:16.0/standard/x86_64/_repository"
+BASE_NAME = "openSUSE:Leap:16.0:Base"
+LEAP_NAME = "openSUSE:Leap:16.0"
+HOME_NAME = "home:admin"
+BASE = f"/source/{BASE_NAME}"
+LEAP = f"/source/{LEAP_NAME}"
+HOME = f"/source/{HOME_NAME}"
+PROJECTS = {
+    BASE: (BASE_NAME, "disable", None),
+    LEAP: (LEAP_NAME, "enable", BASE_NAME),
+    HOME: (HOME_NAME, None, LEAP_NAME),
+}
+SIGNED_PROJECTS = (LEAP, HOME)
+REPO = f"/build/{BASE_NAME}/standard/x86_64/_repository"
 PACKAGES = ("glibc", "kernel", "zlib", "gawk", "hello")
+PACKAGE_ROUTES = {f"{LEAP}/{pkg}": pkg for pkg in PACKAGES}
+INITIAL_WRITES = [
+    ("PUT", BASE + "/_meta"),
+    ("PUT", BASE + "/_config"),
+    ("PUT", REPO + "/base.cpio"),
+    ("PUT", LEAP + "/_meta"),
+    ("POST", LEAP),
+    ("PUT", HOME + "/_meta"),
+    ("POST", HOME),
+]
 TOKEN_ENDPOINT = "/protocol/openid-connect/token"
 STAGING_ISSUER = "http://keycloak-obsr-staging.obsr-staging.svc:8080/realms/obsr-staging"
 CLIENT_SECRET = "fixture-client-secret+a&b=c"
@@ -79,7 +99,8 @@ class State:
         self.objects = {}
         self.config = None  # b"" is a deliberate, versioned deletion.
         self.repo = {}
-        self.has_key = False
+        self.keys = {}
+        self.missing_key_probes = set()
         self.committed = {}
         self.staged = {}
         self.writes = []
@@ -122,7 +143,7 @@ class State:
 
         for name, rows in (("base.lock", base_rows), ("sources.lock", source_rows)):
             (root / name).write_text("# pinned fixtures\n\n" + "\n".join(rows) + "\n")
-        for name in ("seed.sh", "base.xml", "home.xml"):
+        for name in ("seed.sh", "base.xml", "leap.xml", "home.xml"):
             shutil.copyfile(SEED / name, root / name)
         (root / "prjconf").write_text("Type: spec\n")
         (root / "client-secret").write_text(CLIENT_SECRET + "\n")
@@ -168,6 +189,8 @@ class State:
 
     def read(self, route, query):
         if route.endswith("/_meta"):
+            target = route.removesuffix("/_meta")
+            assert target in PROJECTS or target in PACKAGE_ROUTES
             return (200, self.objects[route]) if route in self.objects else (404, b"")
         if route.endswith("/_history"):
             assert query == {"limit": ["1"]}, query
@@ -177,7 +200,7 @@ class State:
                 configured = self.config is not None
             else:
                 assert target + "/_meta" in self.objects
-                configured = target.rsplit("/", 1)[1] in self.committed
+                configured = PACKAGE_ROUTES[target] in self.committed
             rev = '<revision rev="1"><comment>present</comment></revision>' if configured else ""
             return 200, f"<revisionlist>\n{rev}\n</revisionlist>".encode()
         if route == REPO:
@@ -185,38 +208,65 @@ class State:
             for name in self.repo:
                 ET.SubElement(root, "binary", {"filename": name, "size": "1", "mtime": "42"})
             return 200, ET.tostring(root)
-        if route == HOME + "/_pubkey":
-            assert HOME + "/_meta" in self.objects
-            return (200, b"public key") if self.has_key else (404, b"")
+        if route.endswith("/_pubkey"):
+            project = route.removesuffix("/_pubkey")
+            assert project in SIGNED_PROJECTS and project + "/_meta" in self.objects
+            assert not query
+            if project in self.keys:
+                return 200, self.keys[project]
+            self.missing_key_probes.add(project)
+            return 404, b""
         raise AssertionError(f"unexpected GET {route}")
+
+    @staticmethod
+    def check_project(project, tree):
+        name, flag, parent = PROJECTS[project]
+        assert tree.tag == "project" and tree.attrib == {"name": name}
+        tags = ["title", "description", "person", "repository"]
+        if flag:
+            tags += ["build", "publish"]
+        assert sorted(child.tag for child in tree) == sorted(tags)
+        person = tree.find("person")
+        assert person.attrib == {"userid": "admin", "role": "maintainer"} and not len(person)
+        if flag:
+            for tag in ("build", "publish"):
+                setting = tree.find(tag)
+                assert not setting.attrib and [child.tag for child in setting] == [flag]
+                assert not setting[0].attrib and not len(setting[0])
+        repo = tree.find("repository")
+        assert repo.attrib == {"name": "standard"}
+        assert [child.tag for child in repo] == (["path", "arch"] if parent else ["arch"])
+        arch = repo.find("arch")
+        assert arch.text == "x86_64" and not arch.attrib and not len(arch)
+        if parent:
+            path = repo.find("path")
+            assert path.attrib == {"project": parent, "repository": "standard"} and not len(path)
+
+    def require_signing_keys(self):
+        assert all(project in self.keys for project in SIGNED_PROJECTS), "source write before signing keys"
 
     def write(self, method, route, query, body):
         if method == "PUT" and route.endswith("/_meta"):
-            assert route not in self.objects, f"overwriting {route}"
+            assert not query and route not in self.objects, f"invalid metadata write to {route}"
+            target = route.removesuffix("/_meta")
             tree = ET.fromstring(body)
-            if tree.tag == "project":
-                assert route in (BASE + "/_meta", HOME + "/_meta") and tree.get("name") == route.split("/")[2]
-                assert tree.find("./person[@userid='admin'][@role='maintainer']") is not None
-                assert tree.findtext("./repository[@name='standard']/arch") == "x86_64"
-                if route.startswith(BASE):
-                    for flag in ("build", "publish"):
-                        assert tree.find(f"./{flag}/disable") is not None
-                else:
-                    path = tree.find("./repository/path")
-                    assert path.attrib == {"project": BASE.split("/")[2], "repository": "standard"}
+            if target in PROJECTS:
+                self.check_project(target, tree)
             else:
-                assert self.has_key, "package created before signing key"
+                self.require_signing_keys()
                 assert tree.tag == "package" and tree.attrib == {
-                    "name": route.split("/")[3], "project": "home:admin"
+                    "name": PACKAGE_ROUTES[target], "project": LEAP_NAME
                 }
             self.objects[route] = body
             return 201, b'<status code="ok"/>'
         if method == "PUT" and route == BASE + "/_config":
-            assert BASE + "/_meta" in self.objects and self.config is None
+            assert not query and BASE + "/_meta" in self.objects and self.config is None
+            assert body == b"Type: spec\n"
             self.config = body
             return 204, b""
         if method == "PUT" and route == REPO + "/base.cpio":
             assert not query, "batch must not wipe existing RPMs"
+            assert BASE + "/_meta" in self.objects and self.config is not None
             assert self.tokens > self.last_download_token, "stale token after RPM downloads"
             files = read_cpio(body)
             for filename, contents in files.items():
@@ -224,14 +274,17 @@ class State:
                 assert contents == self.upstream["/cdn/x86_64/" + filename]
             self.repo.update(files)
             return 200, b'<status code="ok"/>'
-        if method == "POST" and route == HOME:
-            assert query == {"cmd": ["createkey"]} and not self.has_key
-            assert HOME + "/_meta" in self.objects
-            self.has_key = True
+        if method == "POST" and route in SIGNED_PROJECTS:
+            assert query == {"cmd": ["createkey"]} and route not in self.keys
+            assert route + "/_meta" in self.objects and route in self.missing_key_probes
+            self.missing_key_probes.remove(route)
+            self.keys[route] = f"public key for {route}".encode()
             return 200, b'<status code="ok"/>'
-        if route.startswith(HOME + "/"):
-            package, _, name = route.removeprefix(HOME + "/").partition("/")
-            assert self.has_key and f"{HOME}/{package}/_meta" in self.objects
+        if route.startswith(LEAP + "/"):
+            package, _, name = route.removeprefix(LEAP + "/").partition("/")
+            target = f"{LEAP}/{package}"
+            self.require_signing_keys()
+            assert target in PACKAGE_ROUTES and target + "/_meta" in self.objects
             assert package not in self.committed, "overwriting source revision"
             if method == "PUT":
                 assert query == {"rev": ["repository"]} and name, "PUT must stage without committing"
@@ -371,19 +424,21 @@ curl() {
     def test_create_sign_stage_commit_then_rerun_without_writes(self):
         output = self.seed()
         self.assertIn("seed: imported 3 base RPM(s)", output)
-        self.assertIn("seed: imported sources for home:admin/kernel", output)
+        self.assertIn(f"seed: created configuration for {BASE_NAME}", output)
+        for project in (BASE_NAME, LEAP_NAME, HOME_NAME):
+            self.assertIn(f"seed: created project {project}\n", output)
+        for project in (LEAP_NAME, HOME_NAME):
+            self.assertIn(f"seed: created signing key for {project}\n", output)
+        self.assertNotIn(f"seed: created signing key for {BASE_NAME}", output)
+        self.assertIn(f"seed: imported sources for {LEAP_NAME}/kernel", output)
+        self.assertNotIn(f"{HOME_NAME}/", output)
         self.assertNotIn("no changes", output)
-        self.assertEqual(self.state.writes[:5], [
-            ("PUT", BASE + "/_meta"),
-            ("PUT", BASE + "/_config"),
-            ("PUT", REPO + "/base.cpio"),
-            ("PUT", HOME + "/_meta"),
-            ("POST", HOME),
-        ])
+        self.assertEqual(self.state.writes[:len(INITIAL_WRITES)], INITIAL_WRITES)
+        self.assertEqual(set(self.state.keys), set(SIGNED_PROJECTS))
         self.assertEqual(set(self.state.repo), set(RPM_FILENAMES.values()))
         self.assertEqual(self.state.committed, self.state.expected_sources)
-        self.assertEqual([route for method, route in self.state.writes[5:] if method == "POST"],
-                         [f"{HOME}/{pkg}" for pkg in PACKAGES])
+        self.assertEqual([route for method, route in self.state.writes[len(INITIAL_WRITES):] if method == "POST"],
+                         list(PACKAGE_ROUTES))
         self.assertGreater(self.state.tokens, 1, "token is only obtained once")
         self.state.writes.clear()
         self.state.downloads.clear()
@@ -393,31 +448,87 @@ curl() {
         self.assertIn("seed: no changes; all seed data already present", output)
 
     def test_keep_edits_and_other_versions_while_only_filling_gaps(self):
-        self.state.objects.update({p + "/_meta": b"custom project" for p in (BASE, HOME)})
-        self.state.objects.update({f"{HOME}/{pkg}/_meta": b"custom package" for pkg in PACKAGES[:-1]})
-        self.state.config = b""  # This is a config revision, not a never-created config.
-        self.state.repo = {"gcc-99-1.noarch.rpm": b"another version", "libgcc-compat.rpm": b"built alias"}
-        self.state.committed = {pkg: {"custom.spec": b"source edits"} for pkg in PACKAGES[:-1]}
-        orig_objects = self.state.objects.copy()
-        orig_sources = self.state.committed.copy()
-        self.state.has_key = True
+        for retained_rpm in ("gcc-99-1.noarch.rpm", RPM_FILENAMES["gcc"]):
+            with self.subTest(retained_rpm=retained_rpm):
+                self.state = self.server.state = State()
+                self.state.fixtures(self.root)
+                self.state.objects.update({p + "/_meta": b"custom project" for p in PROJECTS})
+                self.state.objects.update({f"{LEAP}/{pkg}/_meta": b"custom package" for pkg in PACKAGES[:-1]})
+                self.state.config = b""  # This is a config revision, not a never-created config.
+                self.state.repo = {retained_rpm: b"custom RPM", "libgcc-compat.rpm": b"built alias"}
+                self.state.committed = {pkg: {"custom.spec": b"source edits"} for pkg in PACKAGES[:-1]}
+                self.state.keys = {LEAP: b"custom Leap key", HOME: b"custom home key"}
+                orig_objects = self.state.objects.copy()
+                orig_repo = self.state.repo.copy()
+                orig_sources = self.state.committed.copy()
+                orig_keys = self.state.keys.copy()
+                output = self.seed()
+                self.assertEqual(self.state.config, b"")
+                for path, body in orig_objects.items():
+                    self.assertEqual(self.state.objects[path], body)
+                for pkg, files in orig_sources.items():
+                    self.assertEqual(self.state.committed[pkg], files)
+                for filename, data in orig_repo.items():
+                    self.assertEqual(self.state.repo[filename], data)
+                self.assertEqual(self.state.keys, orig_keys)
+                self.assertEqual(self.state.committed["hello"], self.state.expected_sources["hello"])
+                self.assertIn("seed: imported 1 base RPM(s)", output)
+                self.assertIn(f"seed: imported sources for {LEAP_NAME}/hello", output)
+                self.assertEqual(self.state.downloads, [
+                    "/cdn/x86_64/" + RPM_FILENAMES["libgcc"], "/cdn/src/hello.src.rpm",
+                ])
+                self.assertEqual(self.state.writes, [
+                    ("PUT", REPO + "/base.cpio"),
+                    ("PUT", LEAP + "/hello/_meta"),
+                    ("PUT", LEAP + "/hello/hello.spec"),
+                    ("PUT", LEAP + "/hello/patch & fix+.patch"),
+                    ("POST", LEAP + "/hello"),
+                ])
+
+    def test_only_create_the_missing_signing_key(self):
         self.seed()
-        self.assertEqual(self.state.config, b"")
-        for path, body in orig_objects.items():
-            self.assertEqual(self.state.objects[path], body)
-        for pkg, files in orig_sources.items():
-            self.assertEqual(self.state.committed[pkg], files)
-        self.assertEqual(self.state.downloads, [
-            "/cdn/x86_64/" + RPM_FILENAMES["libgcc"], "/cdn/src/hello.src.rpm",
-        ])
-        self.assertEqual(self.state.repo["gcc-99-1.noarch.rpm"], b"another version")
-        self.assertEqual(self.state.writes, [
-            ("PUT", REPO + "/base.cpio"),
-            ("PUT", HOME + "/hello/_meta"),
-            ("PUT", HOME + "/hello/hello.spec"),
-            ("PUT", HOME + "/hello/patch & fix+.patch"),
-            ("POST", HOME + "/hello"),
-        ])
+        saved_keys = {LEAP: b"custom Leap key", HOME: b"custom home key"}
+        for project in SIGNED_PROJECTS:
+            with self.subTest(project=project):
+                self.state.keys = {route: key for route, key in saved_keys.items() if route != project}
+                self.state.writes.clear()
+                self.state.downloads.clear()
+                output = self.seed()
+                self.assertEqual(self.state.writes, [("POST", project)])
+                self.assertEqual(self.state.downloads, [])
+                self.assertIn(f"seed: created signing key for {PROJECTS[project][0]}\n", output)
+                self.assertEqual(set(self.state.keys), set(SIGNED_PROJECTS))
+                for route, key in saved_keys.items():
+                    if route != project:
+                        self.assertEqual(self.state.keys[route], key)
+
+    def test_non_404_signing_key_probe_errors_stop_before_source_import(self):
+        for project in SIGNED_PROJECTS:
+            before_key = INITIAL_WRITES.index(("POST", project))
+            for status in (403, 503):
+                with self.subTest(project=project, status=status):
+                    self.state = self.server.state = State()
+                    self.state.fixtures(self.root)
+                    self.state.fail["GET", project + "/_pubkey"] = status
+                    self.seed(f"HTTP {status}")
+                    self.assertEqual(self.state.writes, INITIAL_WRITES[:before_key])
+                    self.assertEqual(set(self.state.keys), {
+                        route for method, route in INITIAL_WRITES[:before_key] if method == "POST"
+                    })
+                    self.assertEqual(self.state.committed, {})
+                    self.assertEqual(self.state.downloads, [
+                        "/cdn/x86_64/" + filename for filename in RPM_FILENAMES.values()
+                    ])
+
+                    if status == 503:
+                        self.state.writes.clear()
+                        self.state.downloads.clear()
+                        self.seed()
+                        remaining = INITIAL_WRITES[before_key:]
+                        self.assertEqual(self.state.writes[:len(remaining)], remaining)
+                        self.assertEqual(set(self.state.keys), set(SIGNED_PROJECTS))
+                        self.assertTrue(all(route.startswith("/cdn/src/") for route in self.state.downloads))
+                        self.assertEqual(self.state.committed, self.state.expected_sources)
 
     def test_resume_after_config_and_source_upload_interruptions(self):
         self.state.fail["PUT", BASE + "/_config"] = 503
@@ -425,18 +536,22 @@ curl() {
         self.assertEqual(self.state.writes, [("PUT", BASE + "/_meta")])
         self.assertIsNone(self.state.config)
 
-        self.state.fail["PUT", HOME + "/glibc/patch & fix+.patch"] = 503
+        self.state.fail["PUT", LEAP + "/glibc/patch & fix+.patch"] = 503
         self.state.writes.clear()
         self.seed("HTTP 503")
-        self.assertNotIn(("PUT", BASE + "/_meta"), self.state.writes)
+        self.assertEqual(self.state.writes, INITIAL_WRITES[1:] + [
+            ("PUT", LEAP + "/glibc/_meta"),
+            ("PUT", LEAP + "/glibc/glibc.spec"),
+        ])
         self.assertEqual(self.state.config, b"Type: spec\n")
         self.assertEqual(set(self.state.staged["glibc"]), {"glibc.spec"})
         self.assertEqual(self.state.committed, {})
 
         self.state.writes.clear()
         self.seed()
-        self.assertNotIn(("PUT", HOME + "/glibc/_meta"), self.state.writes)
-        self.assertNotIn(("PUT", REPO + "/base.cpio"), self.state.writes)
+        self.assertNotIn(("PUT", LEAP + "/glibc/_meta"), self.state.writes)
+        for write in INITIAL_WRITES:
+            self.assertNotIn(write, self.state.writes)
         self.assertEqual(self.state.committed, self.state.expected_sources)
 
     def test_successful_http_commit_negotiation_without_revision_is_failure(self):

@@ -1,0 +1,11 @@
+<project name="openSUSE:Leap:16.0">
+  <title>openSUSE Leap 16.0</title>
+  <description>Example packages built against the pinned Leap 16.0 build root.</description>
+  <person userid="admin" role="maintainer"/>
+  <build><enable/></build>
+  <publish><enable/></publish>
+  <repository name="standard">
+    <path project="openSUSE:Leap:16.0:Base" repository="standard"/>
+    <arch>x86_64</arch>
+  </repository>
+</project>

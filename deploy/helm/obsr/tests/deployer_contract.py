@@ -198,6 +198,10 @@ class DeployerContract(unittest.TestCase):
         git("add", MARKER)
         cls.feature = commit("introduce staging deployer")
         git("checkout", "--quiet", "-b", "topic")
+        leap = cls.repo / SEED.with_name("leap.xml")
+        leap.parent.mkdir()
+        leap.write_text("fixture\n", encoding="utf-8")
+        git("add", leap)
         cls.side_commit = commit("topic change")
         git("checkout", "--quiet", "main")
         seed = cls.repo / SEED
@@ -543,6 +547,15 @@ class DeployerContract(unittest.TestCase):
                 self.assert_no_cleanup()
                 self.assertFalse(self.kube_calls("apply"))
                 self.assert_restored_and_unlocked()
+
+    def test_clean_preflight_rejects_missing_leap_xml(self):
+        self.deploy(clean=True, current=self.previous, images={self.previous: TARGETS})
+        self.assert_rejected(
+            f"Required file is missing, empty or unreadable: {SEED.with_name('leap.xml')}."
+        )
+        self.assert_no_cleanup()
+        self.assertFalse(self.kube_calls("apply"))
+        self.assert_restored_and_unlocked()
 
     def test_failed_rebuild_phase_prevents_seed_and_restores_schedule(self):
         cases = [

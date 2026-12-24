@@ -1,5 +1,5 @@
-<project name="openSUSE:Leap:16.0">
-  <title>openSUSE Leap 16.0</title>
+<project name="openSUSE:Leap:16.0:Base">
+  <title>openSUSE Leap 16.0 Base</title>
   <description>Pinned build dependencies for the staging examples.</description>
   <person userid="admin" role="maintainer"/>
   <build><disable/></build>
