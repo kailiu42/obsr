@@ -59,21 +59,21 @@ const PROJECT: &str = "Signing";
 const CHILD: &str = "Signing:Child";
 const UNKEYED: &str = "Unkeyed";
 const PESIGN_LEASE: StdDuration = StdDuration::from_secs(120);
-
-#[tokio::test]
-async fn pesign_only_signs_the_bound_key_for_a_live_allowlisted_first_round() {
-    const POLICY: &str = "    pesign_service_account: system:serviceaccount:obsr:pesign
+const PESIGN_POLICY: &str = "    pesign_service_account: system:serviceaccount:obsr:pesign
   pesign:
     allowed_packages:
       - {project: Signing, package: 'driver:efi'}
       - {project: 'Signing:Child', package: 'driver:efi'}
 ";
-    const MD5: &str = "0123456789abcdef0123456789abcdef";
-    const SHA256: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const PESIGN_MD5: &str = "0123456789abcdef0123456789abcdef";
+const PESIGN_SHA256: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+#[tokio::test]
+async fn pesign_only_signs_the_bound_key_for_a_live_allowlisted_first_round() {
     let test = TestDb::start().await;
     let db = test.db();
     let dir = tempfile::tempdir().expect("temporary signer config");
-    let settings = |name, kek: &[u8]| settings_with_extra(dir.path(), name, kek, POLICY);
+    let settings = |name, kek: &[u8]| settings_with_extra(dir.path(), name, kek, PESIGN_POLICY);
     let signer = Signer::from_settings(db.clone(), &settings("pesign", &[1; 32]).signer)
         .expect("load allowlisted signer");
     let wrong_kek = Signer::from_settings(db.clone(), &settings("wrong", &[2; 32]).signer)
@@ -97,41 +97,14 @@ async fn pesign_only_signs_the_bound_key_for_a_live_allowlisted_first_round() {
             .try_into()
             .expect("SHA-256 certificate digest"),
     };
-    let shard: i64 = sqlx::query_scalar(
-        "WITH repo AS (
-             INSERT INTO repositories (project_id, name)
-             SELECT id, 'standard' FROM projects WHERE name = $1 RETURNING id, project_id
-         )
-         INSERT INTO build_jobs (repository_id, arch, package_name, repo_shard_id, job_name,
-                                 srcmd5, versrel, bcnt, buildinfo, sign, epoch, max_attempts)
-         SELECT repo.id, 'x86_64', 'driver:efi', p.repo_shard_id, 'pesign-test',
-                $2, '1-1', 1, '<buildinfo/>', true, 1, 2
-         FROM repo JOIN projects p ON p.id = repo.project_id RETURNING repo_shard_id",
-    )
-    .bind(PROJECT)
-    .bind(MD5)
-    .fetch_one(db.pool())
-    .await
-    .expect("schedule a pesign build");
-
+    let shard = schedule_pesign_build(db).await;
     let builds = PgBuildJobQueue::new(db).with_pesign_followups();
     let lease = claim_pesign_build(&builds).await;
     PgPesignBindings::new(db)
         .bind(lease, &binding)
         .await
         .expect("bind the project key to the first build");
-    let file = |name: &str| ResultFile {
-        name: name.into(),
-        size: 7,
-        md5: MD5.parse().expect("file MD5"),
-        sha256: SHA256.parse().expect("file SHA-256"),
-    };
-    let originals = [
-        "driver-unsigned.rpm",
-        "driver.cpio.rsasign",
-        PESIGN_REPACKAGE_RECIPE,
-    ]
-    .map(file);
+    let originals = pesign_originals();
     commit_pesign_build(db, lease, &originals).await;
     let tasks = PgSignTaskQueue::new(db);
     let claim = claim_pesign_task(&tasks, shard).await;
@@ -280,7 +253,7 @@ async fn pesign_only_signs_the_bound_key_for_a_live_allowlisted_first_round() {
             name: "driver.cpio.rsasign.sig".into(),
             volume_ref: "sign/test/driver.cpio.rsasign.sig".into(),
             size: 7,
-            sha256: SHA256.parse().expect("signature SHA-256"),
+            sha256: PESIGN_SHA256.parse().expect("signature SHA-256"),
         }],
     };
     tasks
@@ -288,7 +261,7 @@ async fn pesign_only_signs_the_bound_key_for_a_live_allowlisted_first_round() {
         .await
         .expect("handoff to repackage");
     let repackage = claim_pesign_build(&builds).await;
-    commit_pesign_build(db, repackage, &[file("driver-1-1.x86_64.rpm")]).await;
+    commit_pesign_build(db, repackage, &[pesign_file("driver-1-1.x86_64.rpm")]).await;
     let claim = claim_pesign_task(&tasks, shard).await;
     let request = pesign_request(&claim, &binding);
     PgPesignBindings::new(db)
@@ -308,6 +281,111 @@ async fn pesign_only_signs_the_bound_key_for_a_live_allowlisted_first_round() {
         Code::PermissionDenied
     );
     test.close().await;
+}
+
+#[tokio::test]
+async fn pesign_refuses_an_expired_certificate_on_a_live_bound_key() {
+    let test = TestDb::start().await;
+    let db = test.db();
+    let dir = tempfile::tempdir().expect("temporary signer config");
+    let settings = |name, kek: &[u8]| settings_with_extra(dir.path(), name, kek, PESIGN_POLICY);
+    let signer = Signer::from_settings(db.clone(), &settings("pesign", &[1; 32]).signer)
+        .expect("load allowlisted signer");
+    let wrong_kek = Signer::from_settings(db.clone(), &settings("wrong", &[2; 32]).signer)
+        .expect("load signer with a different KEK");
+    seed_projects(db).await;
+    let created = create(&signer, PROJECT, Some(30)).await;
+    let key = stored_key(db, created.key_id).await;
+
+    // Use a fixed past interval rather than waiting for the certificate or claim to expire.
+    let mut params = rcgen::CertificateParams::new(Vec::new()).expect("certificate parameters");
+    params.not_before = rcgen::date_time_ymd(2000, 1, 1);
+    params.not_after = rcgen::date_time_ymd(2001, 1, 1);
+    let issuer = rcgen::KeyPair::generate().expect("generate certificate key");
+    let expired = params
+        .self_signed(&issuer)
+        .expect("issue expired certificate");
+    sqlx::query("UPDATE signing_keys SET ssl_certificate = $2 WHERE id = $1")
+        .bind(key.id)
+        .bind(expired.pem())
+        .execute(db.pool())
+        .await
+        .expect("store expired certificate without expiring the key");
+    let binding = PesignBinding {
+        key_id: key.id,
+        fingerprint: key.fingerprint,
+        cert_der_sha256: aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, expired.der())
+            .as_ref()
+            .try_into()
+            .expect("SHA-256 certificate digest"),
+    };
+    let shard = schedule_pesign_build(db).await;
+    let builds = PgBuildJobQueue::new(db).with_pesign_followups();
+    let lease = claim_pesign_build(&builds).await;
+    let bindings = PgPesignBindings::new(db);
+    bindings
+        .bind(lease, &binding)
+        .await
+        .expect("bind the expired certificate's exact DER digest");
+    commit_pesign_build(db, lease, &pesign_originals()).await;
+    let claim = claim_pesign_task(&PgSignTaskQueue::new(db), shard).await;
+    let (live, _) = bindings
+        .load_for_signing(
+            PesignSignClaim::from(&claim),
+            &PROJECT.parse().expect("valid project"),
+            &"driver:efi".parse().expect("valid package"),
+            &binding,
+        )
+        .await
+        .expect("the claim and key remain live and the stored DER digest matches");
+    assert!(live.expires_at.expect("expiring key") > OffsetDateTime::now_utc());
+
+    // The wrong KEK would fail with Internal if the signer tried private-key operations first.
+    for server in [&signer, &wrong_kek] {
+        let error = sign_pesign(server, pesign_request(&claim, &binding))
+            .await
+            .expect_err("refuse to sign after the bound certificate expires");
+        assert_eq!(error.code(), Code::FailedPrecondition);
+        assert_eq!(error.message(), "the bound pesign certificate has expired");
+    }
+    test.close().await;
+}
+
+async fn schedule_pesign_build(db: &Db) -> i64 {
+    sqlx::query_scalar(
+        "WITH repo AS (
+             INSERT INTO repositories (project_id, name)
+             SELECT id, 'standard' FROM projects WHERE name = $1 RETURNING id, project_id
+         )
+         INSERT INTO build_jobs (repository_id, arch, package_name, repo_shard_id, job_name,
+                                 srcmd5, versrel, bcnt, buildinfo, sign, epoch, max_attempts)
+         SELECT repo.id, 'x86_64', 'driver:efi', p.repo_shard_id, 'pesign-test',
+                $2, '1-1', 1, '<buildinfo/>', true, 1, 2
+         FROM repo JOIN projects p ON p.id = repo.project_id RETURNING repo_shard_id",
+    )
+    .bind(PROJECT)
+    .bind(PESIGN_MD5)
+    .fetch_one(db.pool())
+    .await
+    .expect("schedule a pesign build")
+}
+
+fn pesign_file(name: &str) -> ResultFile {
+    ResultFile {
+        name: name.into(),
+        size: 7,
+        md5: PESIGN_MD5.parse().expect("file MD5"),
+        sha256: PESIGN_SHA256.parse().expect("file SHA-256"),
+    }
+}
+
+fn pesign_originals() -> [ResultFile; 3] {
+    [
+        "driver-unsigned.rpm",
+        "driver.cpio.rsasign",
+        PESIGN_REPACKAGE_RECIPE,
+    ]
+    .map(pesign_file)
 }
 
 async fn claim_pesign_build(queue: &PgBuildJobQueue) -> JobLease {

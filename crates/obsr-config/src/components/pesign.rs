@@ -27,7 +27,9 @@ impl PesignPolicy {
             .any(|entry| entry.project.as_str() == project && entry.package.as_str() == package)
     }
 
-    pub(super) fn is_enabled(&self) -> bool {
+    /// Returns whether any package is allowed to use pesign.
+    #[must_use]
+    pub fn is_enabled(&self) -> bool {
         !self.allowed_packages.is_empty()
     }
 }

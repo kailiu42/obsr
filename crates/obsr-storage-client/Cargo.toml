@@ -27,9 +27,11 @@ sign = [
     "dep:protox",
     "dep:rsa",
     "dep:tar",
+    "dep:time",
     "dep:tonic",
     "dep:tonic-prost",
     "dep:tonic-prost-build",
+    "dep:x509-parser",
 ]
 sign-rpm = ["sign", "dep:rpm"]
 sign-testing = [
@@ -63,12 +65,14 @@ sha2.workspace = true
 tar = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 thiserror.workspace = true
+time = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["fs", "io-util", "sync"] }
 tokio-stream = { workspace = true, features = ["net"], optional = true }
 tonic = { workspace = true, features = ["channel"], optional = true }
 tonic-prost = { workspace = true, optional = true }
 tower = { workspace = true, optional = true }
 url.workspace = true
+x509-parser = { workspace = true, optional = true }
 
 [build-dependencies]
 protox = { workspace = true, optional = true }

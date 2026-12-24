@@ -9,6 +9,8 @@ use obsr_db::{
     },
 };
 use obsr_model::types::{Attempt, JobId, MultibuildName, ProjectName};
+use obsr_storage_client::sign::validate_bound_certificate;
+use time::OffsetDateTime;
 use tonic::Status;
 
 use super::{SHA256_BYTES, SignPesignDigestsRequest, Signer, database_failure, repository_failure};
@@ -88,7 +90,7 @@ impl Signer {
                     .collect()
             })
             .await?;
-        // The lease, project key, or handoff may have changed while waiting for crypto.
+        // The lease or certificate may have expired, or the binding changed, during crypto.
         self.load_pesign_key(claim, &project, &location.package_name, &binding)
             .await?;
         Ok(signatures)
@@ -114,7 +116,7 @@ impl Signer {
         {
             return Err(claim_denied());
         }
-        PgPesignBindings::new(&self.db)
+        let (public, secret) = PgPesignBindings::new(&self.db)
             .load_for_signing(claim, project, package, binding)
             .await
             .map_err(|error| match error {
@@ -125,7 +127,13 @@ impl Signer {
                 PesignBindingError::Database(error) => database_failure(error),
                 PesignBindingError::SigningKey(error) => repository_failure(error),
                 _ => Status::internal("could not load bound pesign signing key"),
-            })
+            })?;
+        let pem = public.ssl_certificate.as_deref().ok_or_else(|| {
+            Status::failed_precondition("the bound pesign certificate is missing")
+        })?;
+        validate_bound_certificate(pem, &binding.cert_der_sha256, OffsetDateTime::now_utc())
+            .map_err(|error| Status::failed_precondition(error.to_string()))?;
+        Ok((public, secret))
     }
 }
 

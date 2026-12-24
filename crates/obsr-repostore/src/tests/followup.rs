@@ -18,11 +18,13 @@ use obsr_model::types::{BuildOutcome, FileName, LeaseId, Md5};
 use obsr_storage_client::sign::testing::TestSigner;
 use obsr_storage_client::v1::{CommitResponse, MAX_FOLLOWUP_METADATA_BYTES};
 use obsr_storage_client::{ShardEndpoint, ShardKind};
+use rcgen::{CertificateParams, KeyPair};
 use sha2::{Digest as _, Sha256};
+use time::{Duration as TimeDuration, OffsetDateTime};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    BuildJobState, Fixture, JobLease, MAX_OBJECT_BYTES, PACKAGE, PROJECT, RPM_1, SERVICE,
+    BuildJobState, Fixture, JobLease, MAX_OBJECT_BYTES, PACKAGE, PROJECT, REPO_URL, RPM_1, SERVICE,
     SchedulerEpoch, capability, file, importer, send, settlement,
 };
 use crate::signing::{PESIGN_MD5_METADATA, run_claim, steps};
@@ -31,14 +33,50 @@ use crate::{Repostore, VolumeSettings};
 const REQUEST: &str = "nested/driver.cpio.rsasign";
 const SIDECAR: &str = "driver.cpio.rsasign.sig";
 const SIGNATURE: &[u8] = b"verified sidecar";
-const CERTIFICATE: &str = "-----BEGIN CERTIFICATE-----\nZml4dHVyZS1h\n-----END CERTIFICATE-----";
 const FINGERPRINT: &str = "0123456789abcdef0123456789abcdef01234567";
+
+#[tokio::test]
+async fn unsigned_rpm_without_pesign_inputs_is_rejected_only_for_allowlisted_package()
+-> anyhow::Result<()> {
+    for (policy_package, expected_state, expected_http) in [
+        (
+            PACKAGE.to_owned(),
+            BuildJobState::Failed,
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            format!("{PACKAGE}:other"),
+            BuildJobState::Done,
+            StatusCode::OK,
+        ),
+    ] {
+        let policy = serde_json::from_value(serde_json::json!({
+            "allowed_packages": [{"project":PROJECT, "package":policy_package}]
+        }))?;
+        let fixture = Fixture::start_with_settings(MAX_OBJECT_BYTES, None, policy).await?;
+        // Simulate a scheduler that disabled signing because no usable key was found.
+        let lease = fixture.commit_rpm(RPM_1, b"unsigned first build").await?;
+        assert_eq!(fixture.state(lease).await?, BuildJobState::Finished);
+        assert!(importer::import_one(&fixture.store.state).await?);
+        assert_eq!(fixture.state(lease).await?, expected_state);
+        assert_eq!(
+            fixture
+                .download(&format!("{REPO_URL}/{PACKAGE}/payload.rpm"))
+                .await
+                .status(),
+            expected_http
+        );
+        fixture.close().await;
+    }
+    Ok(())
+}
 
 #[tokio::test]
 async fn followup_reads_require_the_current_lease_and_retain_only_the_winning_source()
 -> anyhow::Result<()> {
     let fixture = start().await?;
-    let (source, winning_claim) = publish_followup(&fixture).await?;
+    let (source, winning_claim) =
+        publish_followup(&fixture, OffsetDateTime::now_utc() + TimeDuration::days(1)).await?;
     let later = fixture
         .claim_using(PgBuildJobQueue::new(fixture.db()).with_pesign_followups())
         .await?;
@@ -207,10 +245,65 @@ async fn followup_reads_require_the_current_lease_and_retain_only_the_winning_so
 }
 
 #[tokio::test]
+async fn pesign_import_rejects_expired_certificate_for_an_unexpired_key() -> anyhow::Result<()> {
+    let fixture = start().await?;
+    let (source, _) =
+        publish_followup(&fixture, OffsetDateTime::now_utc() - TimeDuration::days(1)).await?;
+    let final_build = fixture
+        .claim_using(PgBuildJobQueue::new(fixture.db()).with_pesign_followups())
+        .await?;
+    assert_eq!(final_build.job.id, source.job.id);
+    let files = fixture.stage_rpm(final_build, RPM_1).await;
+    assert_eq!(
+        settlement(
+            fixture
+                .commit(final_build, BuildOutcome::Succeeded, files)
+                .await
+        )
+        .await,
+        CommitResponse::Accepted,
+    );
+    // Model successful signer settlement before certificate expiry without waiting
+    // for the clock: the importer must enforce validity independently.
+    let queue = PgSignTaskQueue::new(fixture.db());
+    let claim = steps::claim(&queue, fixture.store.state.shard.id.0, 1, "test/pod/boot")
+        .await?
+        .pop()
+        .context("final signing claim")?;
+    assert_eq!(claim.item.job_attempt, final_build.job.attempt);
+    steps::complete(&queue, &claim, FINGERPRINT).await?;
+    assert!(importer::import_one(&fixture.store.state).await?);
+    assert_eq!(fixture.state(final_build).await?, BuildJobState::Failed);
+    let diagnostic: Option<String> =
+        sqlx::query_scalar("SELECT failure_reason FROM build_jobs WHERE id = $1")
+            .bind(final_build.job.id.get())
+            .fetch_one(fixture.db().pool())
+            .await?;
+    assert_eq!(
+        diagnostic.as_deref(),
+        Some("pesign key or certificate is no longer valid for import")
+    );
+    assert_eq!(
+        fixture
+            .download(&format!("{REPO_URL}/{PACKAGE}/payload.rpm"))
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn pesign_low_disk_space_never_settles_the_first_round() -> anyhow::Result<()> {
     let fixture = start().await?;
     let source = fixture.schedule_job("", true, "<buildinfo/>").await?;
-    bind_source(&fixture, source).await?;
+    bind_source(
+        &fixture,
+        source,
+        OffsetDateTime::now_utc() + TimeDuration::days(1),
+    )
+    .await?;
     const CPIO: &[u8] = concat!(
         "070701",
         "00000001",
@@ -351,7 +444,16 @@ async fn start() -> anyhow::Result<Fixture> {
     Fixture::start_with_settings(MAX_OBJECT_BYTES, None, policy).await
 }
 
-async fn bind_source(fixture: &Fixture, source: JobLease) -> anyhow::Result<PesignBinding> {
+async fn bind_source(
+    fixture: &Fixture,
+    source: JobLease,
+    not_after: OffsetDateTime,
+) -> anyhow::Result<PesignBinding> {
+    let mut params = CertificateParams::default();
+    params.not_before = not_after - TimeDuration::days(2);
+    params.not_after = not_after;
+    let cert = params.self_signed(&KeyPair::generate()?)?;
+    let pem = cert.pem();
     let mut tx = fixture.db().pool().begin().await?;
     let project: i64 = sqlx::query_scalar("SELECT project_id FROM repositories WHERE id = $1")
         .bind(fixture.target.repository_id)
@@ -366,7 +468,7 @@ async fn bind_source(fixture: &Fixture, source: JobLease) -> anyhow::Result<Pesi
             key_size: 2048,
             user_id: "Test signer",
             public_key: "-----BEGIN PGP PUBLIC KEY BLOCK-----\nfixture\n-----END PGP PUBLIC KEY BLOCK-----",
-            ssl_certificate: Some(CERTIFICATE),
+            ssl_certificate: Some(&pem),
             expires_at: None,
         },
         &WrappedSecret::new("test".into(), vec![1]),
@@ -376,7 +478,7 @@ async fn bind_source(fixture: &Fixture, source: JobLease) -> anyhow::Result<Pesi
     let binding = PesignBinding {
         key_id: key.id,
         fingerprint: FINGERPRINT.into(),
-        cert_der_sha256: Sha256::digest(b"fixture-a").into(),
+        cert_der_sha256: Sha256::digest(cert.der()).into(),
     };
     PgPesignBindings::new(fixture.db())
         .bind(source, &binding)
@@ -384,9 +486,12 @@ async fn bind_source(fixture: &Fixture, source: JobLease) -> anyhow::Result<Pesi
     Ok(binding)
 }
 
-async fn publish_followup(fixture: &Fixture) -> anyhow::Result<(JobLease, i32)> {
+async fn publish_followup(
+    fixture: &Fixture,
+    not_after: OffsetDateTime,
+) -> anyhow::Result<(JobLease, i32)> {
     let source = fixture.schedule_job("", true, "<buildinfo/>").await?;
-    let binding = bind_source(fixture, source).await?;
+    let binding = bind_source(fixture, source, not_after).await?;
     let inputs: [(&str, &[u8]); 4] = [
         (PESIGN_REPACKAGE_RECIPE, b"recipe"),
         ("payload.rpm", b"rpm"),
