@@ -190,6 +190,39 @@ pub trait SigningKeyRepository: Sync {
         key_id: i64,
     ) -> impl Future<Output = Result<Option<PublicSigningKey>, SigningKeyError>> + Send;
 
+    /// Lists unretired keys without a certificate, including expired and global keys.
+    ///
+    /// Start with `after_id = None`, then pass the last ID from each page.
+    /// A zero limit returns an empty page. Rows behind the cursor that become
+    /// eligible during a scan are picked up on the next scan.
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage error if the query fails.
+    fn list_missing_certificates(
+        &self,
+        conn: &mut PgConnection,
+        after_id: Option<i64>,
+        limit: u8,
+    ) -> impl Future<Output = Result<Vec<PublicSigningKey>, SigningKeyError>> + Send;
+
+    /// Stores a public certificate only if the active key still matches the snapshot.
+    ///
+    /// The caller supplies the PEM for the expected public armor and expiration.
+    /// Under READ COMMITTED, returns `false` if the row is missing, retired, or
+    /// its armor, expiration or previous certificate has changed.
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage error if the update fails. At stronger isolation
+    /// levels a competing update may produce a serialization error.
+    fn set_certificate_if_current(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        expected: &PublicSigningKey,
+        pem: &str,
+    ) -> impl Future<Output = Result<bool, SigningKeyError>> + Send;
+
     /// Retires the previous public key, removes its envelope, and installs the new key pair.
     ///
     /// Use READ COMMITTED. Rotations and retirements serialize on the live project
@@ -231,7 +264,10 @@ pub trait SigningKeyRepository: Sync {
         project_id: i64,
     ) -> impl Future<Output = Result<Option<PublicSigningKey>, SigningKeyError>> + Send;
 
-    /// Updates the public armor and expiration of a still-active key without changing its secret.
+    /// Updates an active key's public armor and expiration, clearing its certificate.
+    ///
+    /// To replace the certificate atomically, pass the returned snapshot to
+    /// [`Self::set_certificate_if_current`] in the same transaction.
     fn extend(
         &self,
         tx: &mut PgTransaction<'_>,
@@ -325,6 +361,52 @@ impl SigningKeyRepository for PgSigningKeys {
         .await?)
     }
 
+    async fn list_missing_certificates(
+        &self,
+        conn: &mut PgConnection,
+        after_id: Option<i64>,
+        limit: u8,
+    ) -> Result<Vec<PublicSigningKey>, SigningKeyError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        Ok(sqlx::query_as!(
+            PublicSigningKey,
+            "SELECT id, project_id, fingerprint, algorithm, key_size, user_id, public_key,
+                    ssl_certificate, created_at, expires_at, retired_at
+             FROM signing_keys
+             WHERE retired_at IS NULL AND ssl_certificate IS NULL
+               AND ($1::bigint IS NULL OR id > $1)
+             ORDER BY id LIMIT $2",
+            after_id,
+            i64::from(limit),
+        )
+        .fetch_all(conn)
+        .await?)
+    }
+
+    async fn set_certificate_if_current(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        expected: &PublicSigningKey,
+        pem: &str,
+    ) -> Result<bool, SigningKeyError> {
+        let result = sqlx::query!(
+            "UPDATE signing_keys SET ssl_certificate = $5
+             WHERE id = $1 AND retired_at IS NULL AND public_key = $2
+               AND expires_at IS NOT DISTINCT FROM $3
+               AND ssl_certificate IS NOT DISTINCT FROM $4",
+            expected.id,
+            expected.public_key,
+            expected.expires_at,
+            expected.ssl_certificate.as_deref(),
+            pem,
+        )
+        .execute(&mut **tx)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
     async fn create_or_replace(
         &self,
         tx: &mut PgTransaction<'_>,
@@ -355,7 +437,7 @@ impl SigningKeyRepository for PgSigningKeys {
     ) -> Result<PublicSigningKey, SigningKeyError> {
         sqlx::query_as!(
             PublicSigningKey,
-            "UPDATE signing_keys SET public_key = $2, expires_at = $3
+            "UPDATE signing_keys SET public_key = $2, expires_at = $3, ssl_certificate = NULL
              WHERE id = $1 AND retired_at IS NULL
              RETURNING id, project_id, fingerprint, algorithm, key_size, user_id, public_key,
                        ssl_certificate, created_at, expires_at, retired_at",

@@ -41,6 +41,11 @@ use test_metrics::CountingRecorder;
 
 const V4: &str = "0123456789abcdef0123456789abcdef01234567";
 const V6: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const EXTENDED_ARMOR: &str =
+    "-----BEGIN PGP PUBLIC KEY BLOCK-----\nextended\n-----END PGP PUBLIC KEY BLOCK-----";
+const CERTIFICATE_A: &str = "-----BEGIN CERTIFICATE-----\nfixture-a\n-----END CERTIFICATE-----";
+const CERTIFICATE_B: &str = "-----BEGIN CERTIFICATE-----\nfixture-b\n-----END CERTIFICATE-----";
+const CERTIFICATE_C: &str = "-----BEGIN CERTIFICATE-----\nfixture-c\n-----END CERTIFICATE-----";
 const LEASE: Duration = Duration::from_secs(30);
 const DEADLINE: Duration = Duration::from_secs(5);
 const SIGNED: SignOutcome<'static> = SignOutcome::Succeeded {
@@ -104,16 +109,14 @@ async fn signing_keys_inherit_only_from_live_projects_and_rotate_per_scope() {
     );
 
     let expires_at = OffsetDateTime::from_unix_timestamp(2_000_000_000).expect("valid expiration");
-    let replacement_armor =
-        "-----BEGIN PGP PUBLIC KEY BLOCK-----\nextended\n-----END PGP PUBLIC KEY BLOCK-----";
     let mut tx = pool.begin().await.expect("begin extension");
     let extended = keys
-        .extend(&mut tx, key_b.id, replacement_armor, Some(expires_at))
+        .extend(&mut tx, key_b.id, EXTENDED_ARMOR, Some(expires_at))
         .await
         .expect("extend active key");
     tx.commit().await.expect("commit extension");
     assert_eq!(extended.fingerprint, key_b.fingerprint);
-    assert_eq!(extended.public_key, replacement_armor);
+    assert_eq!(extended.public_key, EXTENDED_ARMOR);
     assert_eq!(extended.expires_at, Some(expires_at));
 
     // Public lookups must work without touching the table that holds encrypted material.
@@ -199,11 +202,389 @@ async fn signing_keys_inherit_only_from_live_projects_and_rotate_per_scope() {
         );
         let mut tx = pool.begin().await.expect("begin retired extension");
         assert!(matches!(
-            keys.extend(&mut tx, id, replacement_armor, None).await,
+            keys.extend(&mut tx, id, EXTENDED_ARMOR, None).await,
             Err(SigningKeyError::ActiveKeyNotFound)
         ));
         tx.rollback().await.expect("discard rejected extension");
     }
+    drop(conn);
+    test.close().await;
+}
+
+#[tokio::test]
+async fn missing_certificates_page_by_id_while_eligibility_changes() {
+    let test = TestDb::start().await;
+    let pool = test.db().pool();
+    let keys = PgSigningKeys;
+    let src = shard(pool, "src", "sources").await;
+    let repo = shard(pool, "repo", "repositories").await;
+    let retired_project = project(pool, "Retired", src, repo).await;
+    let certified_project = project(pool, "Certified", src, repo).await;
+    let expired_project = project(pool, "Expired", src, repo).await;
+    let later_project = project(pool, "Later", src, repo).await;
+    let last_project = project(pool, "Last", src, repo).await;
+
+    let global = install_key(pool, None, V4).await;
+    install_key(pool, Some(retired_project), V4).await;
+    let certified = install_key(pool, Some(certified_project), V4).await;
+    let expired = install_key(pool, Some(expired_project), V4).await;
+    let later = install_key(pool, Some(later_project), V4).await;
+    let last = install_key(pool, Some(last_project), V4).await;
+    let mut tx = begin_read_committed(pool).await;
+    keys.retire_project_key(&mut tx, retired_project)
+        .await
+        .expect("retire key before scanning")
+        .expect("project had an active key");
+    assert!(
+        keys.set_certificate_if_current(&mut tx, &certified, CERTIFICATE_A)
+            .await
+            .expect("certify one key before scanning")
+    );
+    let expired = keys
+        .extend(
+            &mut tx,
+            expired.id,
+            &expired.public_key,
+            Some(OffsetDateTime::UNIX_EPOCH),
+        )
+        .await
+        .expect("give one candidate an elapsed expiration");
+    tx.commit().await.expect("commit scan fixtures");
+
+    let mut conn = pool.acquire().await.expect("connect for certificate scans");
+    assert!(
+        keys.list_missing_certificates(&mut conn, None, 0)
+            .await
+            .expect("scan with a zero limit")
+            .is_empty()
+    );
+    let first = keys
+        .list_missing_certificates(&mut conn, None, 2)
+        .await
+        .expect("read first page");
+    assert_eq!(first, [global, expired]);
+    let cursor = first.last().expect("first page has a cursor");
+
+    // The cursor row disappears from the result set, and an older row becomes eligible.
+    let mut tx = begin_read_committed(pool).await;
+    assert!(
+        keys.set_certificate_if_current(&mut tx, cursor, CERTIFICATE_A)
+            .await
+            .expect("certify the cursor row")
+    );
+    let newly_eligible = keys
+        .extend(&mut tx, certified.id, EXTENDED_ARMOR, None)
+        .await
+        .expect("invalidate the earlier certificate");
+    tx.commit().await.expect("commit changes between pages");
+
+    let second = keys
+        .list_missing_certificates(&mut conn, Some(cursor.id), 2)
+        .await
+        .expect("resume after the now-certified cursor");
+    let last_id = last.id;
+    assert_eq!(second, [later, last]);
+    assert!(
+        keys.list_missing_certificates(&mut conn, Some(last_id), 2)
+            .await
+            .expect("scan after the last ID")
+            .is_empty()
+    );
+    let restarted = keys
+        .list_missing_certificates(&mut conn, None, 3)
+        .await
+        .expect("restart scan to find newly eligible older keys");
+    assert!(
+        restarted
+            .iter()
+            .eq([&first[0], &newly_eligible, &second[0]]),
+        "unexpected candidates after restarting scan: {restarted:?}",
+    );
+    let largest = keys
+        .list_missing_certificates(&mut conn, None, u8::MAX)
+        .await
+        .expect("scan with the largest supported page size");
+    assert!(
+        largest
+            .iter()
+            .eq([&first[0], &newly_eligible, &second[0], &second[1]]),
+        "unexpected candidates in largest page: {largest:?}",
+    );
+    drop(conn);
+    test.close().await;
+}
+
+#[tokio::test]
+async fn certificate_writes_recheck_the_expected_certificate_after_a_lock_wait() {
+    let test = TestDb::start().await;
+    let pool = test.db().pool();
+    let keys = PgSigningKeys;
+    let missing = install_key(pool, None, V4).await;
+    let mut winner = begin_read_committed(pool).await;
+    let mut loser = begin_read_committed(pool).await;
+    let blocker = backend_pid(&mut winner).await;
+    let waiter = backend_pid(&mut loser).await;
+
+    assert!(
+        keys.set_certificate_if_current(&mut winner, &missing, CERTIFICATE_A)
+            .await
+            .expect("first writer sets the missing certificate")
+    );
+    assert!(
+        !after_lock_release(
+            pool,
+            blocker,
+            Some(waiter),
+            keys.set_certificate_if_current(&mut loser, &missing, CERTIFICATE_B),
+            winner.commit(),
+        )
+        .await
+        .expect("losing write returns a CAS miss")
+    );
+    loser
+        .commit()
+        .await
+        .expect("commit without overwriting winner");
+
+    let mut conn = pool.acquire().await.expect("connect for certificate reads");
+    let first = keys
+        .public_key(&mut conn, missing.id)
+        .await
+        .expect("read winning certificate")
+        .expect("key still exists");
+    assert_eq!(first.ssl_certificate.as_deref(), Some(CERTIFICATE_A));
+
+    let mut refresh = begin_read_committed(pool).await;
+    assert!(
+        keys.set_certificate_if_current(&mut refresh, &first, CERTIFICATE_B)
+            .await
+            .expect("replace a matching non-null certificate")
+    );
+    refresh.commit().await.expect("commit certificate refresh");
+    let mut stale = begin_read_committed(pool).await;
+    assert!(
+        !keys
+            .set_certificate_if_current(&mut stale, &first, CERTIFICATE_C)
+            .await
+            .expect("reject a different non-null certificate")
+    );
+    stale
+        .commit()
+        .await
+        .expect("commit without overwriting refresh");
+    assert_eq!(
+        keys.public_key(&mut conn, missing.id)
+            .await
+            .expect("read refreshed certificate")
+            .expect("key still exists")
+            .ssl_certificate
+            .as_deref(),
+        Some(CERTIFICATE_B),
+    );
+    drop(conn);
+    test.close().await;
+}
+
+#[tokio::test]
+async fn certificate_writes_reject_stale_material_and_inactive_key_ids() {
+    let test = TestDb::start().await;
+    let pool = test.db().pool();
+    let keys = PgSigningKeys;
+    let src = shard(pool, "src", "sources").await;
+    let repo = shard(pool, "repo", "repositories").await;
+    let project_id = project(pool, "Renewed", src, repo).await;
+    let mut current = install_key(pool, Some(project_id), V4).await;
+    let first_expiry =
+        OffsetDateTime::from_unix_timestamp(2_000_000_000).expect("valid expiration");
+    let later_expiry =
+        OffsetDateTime::from_unix_timestamp(2_100_000_000).expect("valid expiration");
+    let mut conn = pool.acquire().await.expect("connect for certificate reads");
+
+    // Change only one CAS field at a time, including both directions for NULL expiration.
+    for (armor, expires_at) in [
+        (EXTENDED_ARMOR, None),
+        (EXTENDED_ARMOR, Some(first_expiry)),
+        (EXTENDED_ARMOR, Some(later_expiry)),
+        (EXTENDED_ARMOR, None),
+    ] {
+        let mut tx = begin_read_committed(pool).await;
+        let extended = keys
+            .extend(&mut tx, current.id, armor, expires_at)
+            .await
+            .expect("extend the key without changing its fingerprint");
+        tx.commit().await.expect("commit the new key version");
+        assert_eq!(extended.id, current.id);
+        assert_eq!(extended.fingerprint, current.fingerprint);
+        assert_eq!(extended.public_key, armor);
+        assert_eq!(extended.expires_at, expires_at);
+
+        let mut tx = begin_read_committed(pool).await;
+        assert!(
+            !keys
+                .set_certificate_if_current(&mut tx, &current, CERTIFICATE_A)
+                .await
+                .expect("check the pre-extension snapshot"),
+            "stale snapshot must not certify armor {armor:?} with expiration {expires_at:?}",
+        );
+        tx.commit()
+            .await
+            .expect("commit without certifying the key");
+        current = extended;
+    }
+
+    let mut tx = begin_read_committed(pool).await;
+    let replacement = keys
+        .create_or_replace(
+            &mut tx,
+            Some(project_id),
+            &NewSigningKey {
+                public_key: EXTENDED_ARMOR,
+                ..signing_key(V4)
+            },
+            &signing_secret(),
+        )
+        .await
+        .expect("rotate to identical public material under a new ID");
+    tx.commit().await.expect("commit rotation");
+    assert_ne!(replacement.id, current.id);
+
+    let mut tx = begin_read_committed(pool).await;
+    assert!(
+        !keys
+            .set_certificate_if_current(&mut tx, &current, CERTIFICATE_A)
+            .await
+            .expect("reject the retired ID")
+    );
+    tx.commit()
+        .await
+        .expect("commit without certifying retired key");
+    assert_eq!(
+        keys.public_key(&mut conn, replacement.id)
+            .await
+            .expect("read replacement after stale write")
+            .as_ref(),
+        Some(&replacement),
+    );
+
+    sqlx::query("DELETE FROM projects WHERE id = $1")
+        .bind(project_id)
+        .execute(pool)
+        .await
+        .expect("delete the project and its signing keys");
+    let mut tx = begin_read_committed(pool).await;
+    assert!(
+        !keys
+            .set_certificate_if_current(&mut tx, &replacement, CERTIFICATE_B)
+            .await
+            .expect("reject the deleted ID")
+    );
+    tx.commit()
+        .await
+        .expect("commit without certifying deleted key");
+    assert_eq!(
+        keys.public_key(&mut conn, replacement.id)
+            .await
+            .expect("check deleted key ID"),
+        None,
+    );
+    drop(conn);
+    test.close().await;
+}
+
+#[tokio::test]
+async fn certificate_invalidation_and_replacement_are_atomic_and_public_only() {
+    let test = TestDb::start().await;
+    let pool = test.db().pool();
+    let keys = PgSigningKeys;
+    let secret = signing_secret();
+    let initial = expect_global_install(
+        install_global(
+            pool,
+            &NewSigningKey {
+                ssl_certificate: Some(CERTIFICATE_A),
+                ..signing_key(V4)
+            },
+            &secret,
+        )
+        .await,
+    );
+    let mut conn = pool.acquire().await.expect("connect for key reads");
+    let mut private = pool.begin().await.expect("begin private table lock");
+    sqlx::query("LOCK TABLE signing_key_secrets IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *private)
+        .await
+        .expect("lock secret storage");
+
+    timeout(DEADLINE, async {
+        let expiry = OffsetDateTime::from_unix_timestamp(2_000_000_000).expect("valid expiration");
+        let mut tx = begin_read_committed(pool).await;
+        let mut refreshed = keys
+            .extend(&mut tx, initial.id, EXTENDED_ARMOR, Some(expiry))
+            .await
+            .expect("extend before issuing a new certificate");
+        assert_eq!(refreshed.ssl_certificate, None);
+        assert!(
+            keys.set_certificate_if_current(&mut tx, &refreshed, CERTIFICATE_B)
+                .await
+                .expect("certify the returned snapshot in the extension transaction")
+        );
+        assert_eq!(
+            keys.public_key(&mut conn, initial.id)
+                .await
+                .expect("read material and certificate while extension is uncommitted")
+                .as_ref(),
+            Some(&initial),
+        );
+        tx.commit().await.expect("commit extension and certificate");
+        refreshed.ssl_certificate = Some(CERTIFICATE_B.into());
+        assert_eq!(
+            keys.public_key(&mut conn, initial.id)
+                .await
+                .expect("read committed material and certificate")
+                .as_ref(),
+            Some(&refreshed),
+        );
+
+        let mut tx = begin_read_committed(pool).await;
+        let abandoned = keys
+            .extend(&mut tx, initial.id, &initial.public_key, None)
+            .await
+            .expect("extend before rolling back");
+        assert_eq!(abandoned.ssl_certificate, None);
+        assert!(
+            keys.set_certificate_if_current(&mut tx, &abandoned, CERTIFICATE_C)
+                .await
+                .expect("stage another certificate before rolling back")
+        );
+        tx.rollback()
+            .await
+            .expect("roll back extension and certificate");
+        assert_eq!(
+            keys.public_key(&mut conn, initial.id)
+                .await
+                .expect("read original material, expiration and certificate after rollback")
+                .as_ref(),
+            Some(&refreshed),
+        );
+
+        let mut tx = begin_read_committed(pool).await;
+        let extended = keys
+            .extend(&mut tx, initial.id, &initial.public_key, None)
+            .await
+            .expect("extend without replacing the certificate");
+        tx.commit().await.expect("commit standalone extension");
+        assert_eq!(extended.ssl_certificate, None);
+        let missing = keys
+            .list_missing_certificates(&mut conn, None, 1)
+            .await
+            .expect("scan the committed extension");
+        assert_eq!(missing.as_slice(), std::slice::from_ref(&extended));
+    })
+    .await
+    .expect("public certificate operations must not wait for secret storage");
+
+    private.rollback().await.expect("unlock secret storage");
+    assert_key_secret(&mut conn, initial.id, &secret).await;
     drop(conn);
     test.close().await;
 }
