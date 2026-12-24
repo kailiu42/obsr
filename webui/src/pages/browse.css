@@ -91,6 +91,15 @@
   border-block-start: 1px solid var(--border);
 }
 
+.browse-packages .virtual-table th:first-child,
+.browse-packages .virtual-table thead th:nth-child(2) {
+  min-inline-size: 6rem;
+}
+
+.browse-packages .virtual-table thead th:nth-child(3) {
+  min-inline-size: 7.5rem;
+}
+
 .core-browse .browse-files {
   min-inline-size: 34rem;
 }

@@ -5,29 +5,27 @@ import { checkA11y, expect, test } from "./support/mockApi";
 const monitor = "/project/monitor/Factory";
 const log = "/package/live_build_log/Factory/hello/standard/x86_64";
 
-for (const { surface, url, view, pkg } of [
+for (const { surface, url, pkg } of [
   {
     surface: "project summary",
     url: "/project/show/Factory",
-    view: "summary",
     pkg: null,
   },
   {
     surface: "package results",
     url: "/package/show/Factory/hello",
-    view: "matrix",
     pkg: "hello",
   },
   {
     surface: "filtered monitor",
     url: `${monitor}?repository=standard&arch=x86_64&package=HELLO`,
-    view: "matrix",
     pkg: null,
   },
 ]) {
   test(`refreshes ${surface} with one snapshot GET and resumes live updates`, async ({
     page,
   }) => {
+    const overview = surface === "project summary";
     const reads: { view: string | null; pkg: string | null }[] = [];
     let documents = 0;
     page.on("request", (request) => {
@@ -52,27 +50,17 @@ for (const { surface, url, view, pkg } of [
       if (read === 2) await refresh;
       const status =
         read === 1 ? "building" : read === 2 ? "failed" : "succeeded";
-      const cursor = `snapshot-${read}`;
-      const target = matrix.targets[0]!;
       await route.fulfill({
-        json:
-          view === "summary"
-            ? {
-                cursor,
-                targets: [{ ...target, counts: { [status]: 1 } }],
-              }
-            : {
-                cursor,
-                targets: [target],
-                rows: [
-                  { package: "hello", details: {}, codes: [status] },
-                  ...(pkg
-                    ? []
-                    : [
-                        { package: "other", details: {}, codes: ["succeeded"] },
-                      ]),
-                ],
-              },
+        json: {
+          cursor: `snapshot-${read}`,
+          targets: [matrix.targets[0]!],
+          rows: [
+            { package: "hello", details: {}, codes: [status] },
+            ...(pkg
+              ? []
+              : [{ package: "other", details: {}, codes: ["succeeded"] }]),
+          ],
+        },
       });
     });
 
@@ -99,42 +87,45 @@ for (const { surface, url, view, pkg } of [
       await route.fulfill({ contentType: "text/event-stream", body });
     });
 
-    const result = (status: string) =>
+    const badge = (status: string) =>
       page.getByRole("link", {
-        name:
-          view === "summary"
-            ? `1 ${status}: standard x86_64`
-            : `${status}: hello standard x86_64 build log`,
+        name: `${status}: hello standard x86_64 build log`,
         exact: true,
       });
+    async function expectStatus(status: string) {
+      await expect(badge(status)).toBeVisible();
+      if (overview) {
+        const count = status === "succeeded" ? 2 : 1;
+        await expect(
+          page.getByRole("link", {
+            name: `${count} ${status}: standard x86_64`,
+          }),
+        ).toBeVisible();
+      }
+    }
     try {
       await page.goto(url);
       const originalUrl = page.url();
       const button = page.getByRole("button", { name: "Refresh", exact: true });
-      await expect(result("building")).toBeVisible();
+      await expectStatus("building");
       await button.click();
       await expect(button).toBeDisabled();
       await expect(
         page.getByText("Refreshing…", { exact: true }),
       ).toBeVisible();
-      await expect(result("building")).toBeVisible();
+      await expectStatus("building");
       finishRefresh();
-      await expect(result("failed")).toBeVisible();
+      await expectStatus("failed");
       await expect(button).toBeEnabled();
       expect(reads).toEqual([
-        { view, pkg },
-        { view, pkg },
+        { view: "matrix", pkg },
+        { view: "matrix", pkg },
       ]);
       expect(documents).toBe(1);
 
       publish();
-      await expect(result("succeeded")).toBeVisible();
-      expect(reads).toEqual(
-        Array.from({ length: view === "summary" ? 3 : 2 }, () => ({
-          view,
-          pkg,
-        })),
-      );
+      await expectStatus("succeeded");
+      expect(reads).toHaveLength(2);
       if (surface === "filtered monitor") {
         await expect(page).toHaveURL(originalUrl);
         await expect(
@@ -242,7 +233,22 @@ test("filters on visible target columns and restores all filters from the URL", 
 test("links target counts to the monitor and package results to the matching log", async ({
   page,
 }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
   await page.goto("/project/show/Factory");
+  const packages = page.getByRole("table", { name: "Packages" });
+  const status = packages.getByRole("link", {
+    name: "1 building / 4: hello build results",
+  });
+  await expect(status).toHaveAccessibleDescription(
+    "standard / x86_64: building; standard / aarch64: succeeded; testing / x86_64: succeeded; testing / aarch64: succeeded",
+  );
+  await packages.getByRole("link", { name: "hello", exact: true }).focus();
+  await page.keyboard.press("Tab");
+  await expect(status).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(page.getByLabel("Package name")).toHaveValue("hello");
+  await expect(page.getByText("1 of 5000 packages")).toBeVisible();
+  await page.goBack();
   await page.getByRole("link", { name: "1 building: standard x86_64" }).click();
   await expect(page.getByText("1 of 5000 packages")).toBeVisible();
   await expect(page.getByLabel("Repository", { exact: true })).toHaveValue(

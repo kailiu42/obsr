@@ -65,6 +65,9 @@ for (const visual of visualCases) {
       await expect(
         page.getByRole("heading", { name: "Build Results", exact: true }),
       ).toBeVisible();
+      await expect(
+        page.getByRole("columnheader", { name: "Status", exact: true }),
+      ).toBeVisible();
       await auditVisual(page, info, visual, "project-overview");
 
       await page.getByRole("button", { name: "Trigger Rebuild" }).click();
