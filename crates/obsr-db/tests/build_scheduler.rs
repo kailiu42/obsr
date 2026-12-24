@@ -1,7 +1,11 @@
 #![cfg(feature = "testing")]
 
-use std::{collections::BTreeMap, time::Duration};
+use std::{collections::BTreeMap, num::NonZeroU32, time::Duration};
 
+use obsr_db::build::diagnostics::{
+    DecisionEvidence, DecisionInput, SchedulerReason, prune_decisions, read_decision,
+    store_decisions,
+};
 use obsr_db::build::jobs::{BuildJobRepository, PgBuildJobs};
 use obsr_db::build::meta::{BuildMeta, BuildMetaContents, BuildMetaRepository, PgBuildMeta};
 use obsr_db::build::prpa_state::{
@@ -10,7 +14,7 @@ use obsr_db::build::prpa_state::{
 use obsr_db::build::{BuildError, SchedulerEpoch, Target};
 use obsr_db::leader::LeaderElector;
 use obsr_db::testing::TestDb;
-use obsr_model::types::{Attempt, JobId, MultibuildName, PackageCode, RepoStateCode};
+use obsr_model::types::{Attempt, JobId, MultibuildName, PackageCode, RepoStateCode, Rev};
 use serde_json::json;
 use sqlx::PgPool;
 use tokio::time::{sleep, timeout};
@@ -53,6 +57,251 @@ async fn load_state(pool: &PgPool, target: &Target) -> PrpaState {
         .await
         .expect("load scheduler state")
         .expect("scheduler state was persisted")
+}
+
+fn evidence<'a>(
+    input: &'a DecisionInput,
+    reasons: &'a [SchedulerReason],
+    package: &MultibuildName,
+) -> (MultibuildName, DecisionEvidence<'a>) {
+    (
+        package.clone(),
+        DecisionEvidence {
+            input,
+            reasons,
+            job: None,
+        },
+    )
+}
+
+#[tokio::test]
+async fn decision_replacement_is_versioned_atomic_and_expires()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = TestDb::start().await;
+    let pool = db.db().pool();
+    let target = target(pool).await;
+    sqlx::query("INSERT INTO repository_architectures VALUES ($1, $2, 0)")
+        .bind(target.repository_id)
+        .bind(target.arch.as_str())
+        .execute(pool)
+        .await?;
+    let first = DecisionInput {
+        rev: Rev::new(2),
+        version: "1".repeat(64).parse()?,
+    };
+    let second = DecisionInput {
+        rev: first.rev,
+        version: "2".repeat(64).parse()?,
+    };
+    let third = DecisionInput {
+        rev: first.rev,
+        version: "3".repeat(64).parse()?,
+    };
+    let package: MultibuildName = "tool:tests".parse()?;
+    let sibling: MultibuildName = "tool:docs".parse()?;
+    let reasons = [SchedulerReason::MissingProvider {
+        capability: "libmissing.so".to_owned(),
+        constraint: Some(">= 2".to_owned()),
+    }];
+    let status = PackageStatus {
+        code: PackageCode::Blocked,
+        details: None,
+    };
+    let update = PrpaStateUpdate {
+        state: RepoStateCode::Building,
+        details: None,
+        dirty: false,
+        packstatus: PackStatusSnapshot {
+            format: 1,
+            packages: BTreeMap::from([
+                (package.clone(), status.clone()),
+                (sibling.clone(), status),
+            ]),
+        },
+        lastcheck: None,
+    };
+    let elector = LeaderElector::new(db.db());
+    let leader = elector
+        .acquire(ELECTION, "first")
+        .await?
+        .expect("elect scheduler");
+    let epoch = SchedulerEpoch {
+        arch: target.arch.clone(),
+        epoch: leader.epoch(),
+    };
+    let mut tx = pool.begin().await?;
+    assert!(
+        store_decisions(
+            &mut tx,
+            &epoch,
+            &target,
+            None,
+            &update,
+            &BTreeMap::from([
+                evidence(&first, &reasons, &package),
+                evidence(&third, &reasons, &sibling)
+            ]),
+        )
+        .await?
+    );
+    tx.commit().await?;
+    let base = load_state(pool, &target).await;
+    let mut conn = pool.acquire().await?;
+    let read = |input: DecisionInput, package: MultibuildName| {
+        let target = &target;
+        async move {
+            let mut conn = pool
+                .acquire()
+                .await
+                .expect("open an independent diagnostic connection");
+            read_decision(&mut conn, target, &package, &input)
+                .await
+                .expect("read a decision")
+        }
+    };
+    assert_eq!(
+        read(first.clone(), package.clone())
+            .await
+            .expect("read initial evidence")
+            .reasons,
+        reasons
+    );
+    assert!(read(first.clone(), sibling.clone()).await.is_none());
+    assert!(read(third.clone(), sibling.clone()).await.is_some());
+
+    let mut tx = pool.begin().await?;
+    assert!(
+        !store_decisions(
+            &mut tx,
+            &epoch,
+            &target,
+            Some(base.generation),
+            &update,
+            &BTreeMap::from([evidence(&second, &reasons, &package)]),
+        )
+        .await?
+    );
+    assert!(read(second.clone(), package.clone()).await.is_none());
+    tx.rollback().await?;
+    assert!(read(first.clone(), package.clone()).await.is_some());
+
+    let replace = |input: DecisionInput| {
+        let target = &target;
+        let epoch = &epoch;
+        let update = &update;
+        let reasons = &reasons;
+        let package = &package;
+        let generation = base.generation;
+        async move {
+            let mut tx = pool.begin().await?;
+            let result = store_decisions(
+                &mut tx,
+                epoch,
+                target,
+                Some(generation),
+                update,
+                &BTreeMap::from([evidence(&input, reasons, package)]),
+            )
+            .await;
+            tx.commit().await?;
+            result
+        }
+    };
+    let (left, right) = tokio::join!(replace(second.clone()), replace(third.clone()));
+    let current = match (left, right) {
+        (Ok(false), Err(BuildError::Conflict)) => second,
+        (Err(BuildError::Conflict), Ok(false)) => third,
+        outcomes => panic!("exactly one replacement must win: {outcomes:?}"),
+    };
+    assert_eq!(load_state(pool, &target).await.checked_at, base.checked_at);
+    assert!(read(first, package.clone()).await.is_none());
+    assert!(read(current.clone(), sibling.clone()).await.is_none());
+    assert_eq!(
+        read(current.clone(), package.clone())
+            .await
+            .expect("read winning decision")
+            .code,
+        PackageCode::Blocked
+    );
+
+    drop(leader);
+    let successor = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(lease) = elector.acquire(ELECTION, "second").await? {
+                break Ok::<_, sqlx::Error>(lease);
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await??;
+    let generation = load_state(pool, &target).await.generation;
+    let mut tx = pool.begin().await?;
+    assert!(matches!(
+        store_decisions(
+            &mut tx,
+            &epoch,
+            &target,
+            Some(generation),
+            &update,
+            &BTreeMap::new()
+        )
+        .await,
+        Err(BuildError::Fenced)
+    ));
+    tx.rollback().await?;
+
+    sqlx::query("UPDATE scheduler_decisions SET expires_at = statement_timestamp()")
+        .execute(&mut *conn)
+        .await?;
+    assert!(read(current.clone(), package.clone()).await.is_none());
+    let one = NonZeroU32::MIN;
+    let mut tx = pool.begin().await?;
+    assert_eq!(prune_decisions(&mut tx, one).await?, 1);
+    assert_eq!(prune_decisions(&mut tx, one).await?, 0);
+    tx.commit().await?;
+    assert_eq!(load_state(pool, &target).await.content, update);
+
+    let epoch = SchedulerEpoch {
+        arch: target.arch.clone(),
+        epoch: successor.epoch(),
+    };
+    let mut tx = pool.begin().await?;
+    store_decisions(
+        &mut tx,
+        &epoch,
+        &target,
+        Some(generation),
+        &update,
+        &BTreeMap::from([evidence(&current, &reasons, &package)]),
+    )
+    .await?;
+    tx.commit().await?;
+    assert!(read(current.clone(), package.clone()).await.is_some());
+    let mut tx = pool.begin().await?;
+    PgPrpaState
+        .mark_dirty(&mut tx, &epoch, std::slice::from_ref(&target))
+        .await?;
+    tx.commit().await?;
+    assert!(read(current.clone(), package.clone()).await.is_none());
+
+    let generation = load_state(pool, &target).await.generation;
+    let mut tx = pool.begin().await?;
+    store_decisions(
+        &mut tx,
+        &epoch,
+        &target,
+        Some(generation),
+        &update,
+        &BTreeMap::from([evidence(&current, &reasons, &package)]),
+    )
+    .await?;
+    tx.commit().await?;
+    sqlx::query("DELETE FROM repository_architectures WHERE repository_id = $1")
+        .bind(target.repository_id)
+        .execute(&mut *conn)
+        .await?;
+    assert!(read(current, package).await.is_none());
+    Ok(())
 }
 
 #[tokio::test]
@@ -219,9 +468,11 @@ async fn scheduler_state_fences_old_epochs_and_preserves_unchanged_rows() {
     tx.commit().await.expect("persist dirty flag");
     let dirty = load_state(pool, &target).await;
     assert!(dirty.updated_at > initial.updated_at);
+    assert_ne!(dirty.generation, initial.generation);
     let mut expected = initial;
     expected.content.dirty = true;
     expected.updated_at = dirty.updated_at;
+    expected.generation = dirty.generation;
     assert_eq!(dirty, expected);
 
     update

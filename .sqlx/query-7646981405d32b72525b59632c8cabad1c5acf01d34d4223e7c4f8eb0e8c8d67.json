@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT decision_generation FROM prpa_state\n             WHERE repository_id = $1 AND arch = $2 FOR UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "decision_generation",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "prpa_state",
+            "name": "decision_generation"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "7646981405d32b72525b59632c8cabad1c5acf01d34d4223e7c4f8eb0e8c8d67"
+}

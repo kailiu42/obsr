@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use obsr_db::build::SchedulerEpoch;
+use obsr_db::build::diagnostic_queue::QueueFilter;
 use obsr_db::build::jobs::{
     BuildAssignment, BuildJobRepository, BuildJobSelector, CancelMode, CommitStatus, JobAttempt,
     JobLease, PgBuildJobQueue, PgBuildJobs, ResultFile,
@@ -412,12 +413,22 @@ async fn restart_dispatch_retry_and_final_import_keep_source_files_until_readers
         Err(FollowupError::Fenced)
     ));
     let ordinary = PgBuildJobQueue::new(&restarted);
+    let filter = QueueFilter {
+        job_id: Some(source_job.id),
+        ..QueueFilter::default()
+    };
     assert!(
         !ordinary
             .has_claimable(&selector().arch)
             .await
             .expect("ordinary readiness")
     );
+    let ordinary_page = ordinary
+        .diagnostic_queue(filter, None, 1)
+        .await
+        .expect("read the ordinary dispatcher queue");
+    assert_eq!(ordinary_page.waiting, 0);
+    assert!(ordinary_page.jobs.is_empty());
     assert!(
         ordinary
             .claim(&selector(), 1, LEASE, "ordinary-worker")
@@ -432,6 +443,12 @@ async fn restart_dispatch_retry_and_final_import_keep_source_files_until_readers
             .await
             .expect("pesign readiness")
     );
+    let capable_page = capable
+        .diagnostic_queue(filter, None, 1)
+        .await
+        .expect("read the pesign-capable dispatcher queue");
+    assert_eq!(capable_page.waiting, 1);
+    assert_eq!(capable_page.jobs[0].job, source_job);
     let first = claim_build(&capable).await;
     assert_eq!(first.item.lease.job.id, source_job.id);
     assert_eq!(

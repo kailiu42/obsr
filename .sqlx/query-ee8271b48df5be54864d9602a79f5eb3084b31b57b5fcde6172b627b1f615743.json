@@ -1,0 +1,52 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT mode AS \"mode!\", granted AS \"granted!\", lock_count AS \"lock_count!\"\n           FROM obsr_dev_diagnostics.locks ORDER BY lock_count DESC, mode, granted LIMIT $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "mode!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "obsr_dev_diagnostics.locks",
+            "name": "mode"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "granted!",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "obsr_dev_diagnostics.locks",
+            "name": "granted"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "lock_count!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "obsr_dev_diagnostics.locks",
+            "name": "lock_count"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "ee8271b48df5be54864d9602a79f5eb3084b31b57b5fcde6172b627b1f615743"
+}

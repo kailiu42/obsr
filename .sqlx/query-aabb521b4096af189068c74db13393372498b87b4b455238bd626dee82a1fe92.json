@@ -1,0 +1,115 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT statement_timestamp() AS \"observed_at!\",\n                      project_name AS \"project_name!\", repository_name AS \"repository_name!\",\n                      arch AS \"arch!\", package_name AS \"package_name!\", worker_id,\n                      ready_at AS \"ready_at!\", started_at, finished_at, outcome AS \"outcome?\",\n                      state AS \"state?\", repo_shard_id AS \"repo_shard_id?\", lease_id, lease_expires_at\n               FROM (\n                   SELECT p.name AS project_name, r.name AS repository_name, j.arch, j.package_name,\n                          j.worker_id, j.ready_at, j.started_at, j.finished_at, j.result AS outcome,\n                          j.state, j.repo_shard_id, j.lease_id, j.lease_expires_at\n                   FROM build_jobs j\n                   JOIN repositories r ON r.id = j.repository_id\n                   JOIN projects p ON p.id = r.project_id\n                   WHERE j.id = $1 AND j.attempt = $2 AND j.state <> 'scheduled'\n\n                   UNION ALL\n\n                   SELECT project_name, repository_name, arch, package_name, worker_id,\n                          ready_at, started_at, finished_at, code, NULL, NULL, NULL, NULL\n                   FROM build_job_history\n                   WHERE job_id = $1 AND attempt = $2\n               ) matches\n               ORDER BY matches.state NULLS FIRST, matches.finished_at DESC NULLS LAST LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "observed_at!",
+        "type_info": "Timestamptz",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "project_name!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "repository_name!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "arch!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "package_name!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "worker_id",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "ready_at!",
+        "type_info": "Timestamptz",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "started_at",
+        "type_info": "Timestamptz",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 8,
+        "name": "finished_at",
+        "type_info": "Timestamptz",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 9,
+        "name": "outcome?",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 10,
+        "name": "state?",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 11,
+        "name": "repo_shard_id?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 12,
+        "name": "lease_id",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 13,
+        "name": "lease_expires_at",
+        "type_info": "Timestamptz",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int4"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "aabb521b4096af189068c74db13393372498b87b4b455238bd626dee82a1fe92"
+}

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT epoch, state, details, dirty,\n                      packstatus AS \"packstatus: Json<PackStatusSnapshot>\", lastcheck,\n                      checked_at, updated_at\n               FROM prpa_state WHERE repository_id = $1 AND arch = $2",
+  "query": "SELECT epoch, state, details, dirty,\n                      packstatus AS \"packstatus: Json<PackStatusSnapshot>\", lastcheck,\n                      checked_at, updated_at, decision_generation\n               FROM prpa_state WHERE repository_id = $1 AND arch = $2",
   "describe": {
     "columns": [
       {
@@ -90,6 +90,17 @@
             "name": "updated_at"
           }
         }
+      },
+      {
+        "ordinal": 8,
+        "name": "decision_generation",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "prpa_state",
+            "name": "decision_generation"
+          }
+        }
       }
     ],
     "parameters": {
@@ -106,8 +117,9 @@
       false,
       true,
       false,
+      false,
       false
     ]
   },
-  "hash": "23f7280619592fda9e9a6284ca38db6b8661846a69cbc483ac8cb4aafd512c5e"
+  "hash": "4e9bcee9983ab515ecce18843e7eb89b7b0b06157a778be5afa1c9ad943da1d1"
 }

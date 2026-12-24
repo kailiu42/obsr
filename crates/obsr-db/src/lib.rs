@@ -18,6 +18,7 @@ pub mod advisory;
 pub mod auth;
 pub mod build;
 pub mod config;
+pub mod dev_diagnostics;
 pub mod dispatch;
 pub mod egress;
 pub mod error;

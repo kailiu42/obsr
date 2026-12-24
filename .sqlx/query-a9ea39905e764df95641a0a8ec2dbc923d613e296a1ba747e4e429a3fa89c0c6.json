@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH expired AS (\n             SELECT repository_id, arch, package_name FROM scheduler_decisions\n             WHERE expires_at <= statement_timestamp()\n             ORDER BY expires_at, repository_id, arch, package_name\n             LIMIT $1 FOR UPDATE SKIP LOCKED\n         )\n         DELETE FROM scheduler_decisions d USING expired e\n         WHERE (d.repository_id, d.arch, d.package_name) = (e.repository_id, e.arch, e.package_name)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a9ea39905e764df95641a0a8ec2dbc923d613e296a1ba747e4e429a3fa89c0c6"
+}
