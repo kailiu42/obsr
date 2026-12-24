@@ -424,6 +424,45 @@
         }
       ]
     },
+    "McpConfig": {
+      "additionalProperties": false,
+      "description": "Separate mTLS listener for workloads, using the issuer in `oidc.issuer`.",
+      "properties": {
+        "cert_file": {
+          "description": "PEM server certificate chain.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "client_ca_file": {
+          "description": "PEM CA bundle dedicated to authenticating workload client certificates.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "key_file": {
+          "description": "PEM private key for the server certificate.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "listen": {
+          "description": "Bind address for the MCP listener.",
+          "type": "string"
+        },
+        "resource": {
+          "description": "HTTPS origin for MCP audiences, with an optional port and root slash.",
+          "format": "uri",
+          "pattern": "^[Hh][Tt][Tt][Pp][Ss]://[^/?#@\\\\%\\s]+/?$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "listen",
+        "cert_file",
+        "key_file",
+        "client_ca_file",
+        "resource"
+      ],
+      "type": "object"
+    },
     "OwnerSearchLimits": {
       "additionalProperties": false,
       "description": "Work limits for a single owner or missing-owner search request.",
@@ -772,6 +811,17 @@
         "format": "auto"
       },
       "description": "Process-wide logging settings."
+    },
+    "mcp": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/McpConfig"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Workload MCP listener. Omit to leave it disabled."
     },
     "oidc": {
       "$ref": "#/$defs/ApiOidcConfig",

@@ -10,7 +10,7 @@ mod storage;
 
 pub use admin::AdminConfig;
 pub use api::{
-    ApiConfig, ApiSettings, BuildInfoClientConfig, OwnerSearchLimits, RateLimitConfig,
+    ApiConfig, ApiSettings, BuildInfoClientConfig, McpConfig, OwnerSearchLimits, RateLimitConfig,
     RateLimitQuota, SignerClientConfig,
 };
 pub use dispatcher::{

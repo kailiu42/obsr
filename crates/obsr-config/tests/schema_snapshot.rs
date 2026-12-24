@@ -36,6 +36,52 @@ fn api_schema_signer_section_is_optional() {
 }
 
 #[test]
+fn api_schema_mcp_section_is_optional_but_requires_all_listener_settings() {
+    let validator = jsonschema::validator_for(&schema(Component::Api)).expect("compile API schema");
+    let mut sample: Value =
+        serde_saphyr::from_str(include_str!("../samples/api.yaml")).expect("parse API sample");
+    assert!(sample.get("mcp").is_none(), "sample leaves MCP disabled");
+    assert!(validator.is_valid(&sample));
+
+    let listener = json!({
+        "listen": "[::1]:8443",
+        "cert_file": "/tls/server.crt",
+        "key_file": "/tls/server.key",
+        "client_ca_file": "/tls/workload-ca.crt",
+        "resource": "https://mcp.example.test:8443/",
+    });
+    sample["mcp"] = listener.clone();
+    assert!(validator.is_valid(&sample));
+
+    for key in [
+        "listen",
+        "cert_file",
+        "key_file",
+        "client_ca_file",
+        "resource",
+    ] {
+        sample["mcp"]
+            .as_object_mut()
+            .expect("listener mapping")
+            .remove(key);
+        assert!(!validator.is_valid(&sample), "missing {key}");
+        sample["mcp"][key] = listener[key].clone();
+    }
+    for key in ["cert_file", "key_file", "client_ca_file"] {
+        sample["mcp"][key] = json!("");
+        assert!(!validator.is_valid(&sample), "empty {key}");
+        sample["mcp"][key] = listener[key].clone();
+    }
+    for resource in ["http://mcp.example.test", "https://mcp.example.test/./"] {
+        sample["mcp"]["resource"] = json!(resource);
+        assert!(!validator.is_valid(&sample), "invalid origin {resource}");
+    }
+    sample["mcp"]["resource"] = listener["resource"].clone();
+    sample["mcp"]["issuer"] = json!("https://other.example.test");
+    assert!(!validator.is_valid(&sample), "unknown MCP field");
+}
+
+#[test]
 fn api_schema_allows_partial_owner_search_limits_but_rejects_invalid_fields() {
     let validator = jsonschema::validator_for(&schema(Component::Api)).expect("compile API schema");
     let mut sample: Value =
