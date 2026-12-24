@@ -25,6 +25,13 @@ data:
   common.sh: |
     # shellcheck shell=bash
 
+    # curl only accepts lowercase http_proxy. Preserve explicitly set overrides.
+    for proxy_var in HTTP_PROXY HTTPS_PROXY NO_PROXY; do
+      if [[ ! -v ${proxy_var,,} && -v $proxy_var ]]; then
+        export "${proxy_var,,}=${!proxy_var}"
+      fi
+    done
+
     fail() {
       printf '%s\n' "$*" >&2
       exit 1
@@ -260,6 +267,10 @@ spec:
               image: docker.io/dtzar/helm-kubectl:4.3.3@sha256:b59634a14004a56692a2e6d8f3946883f05eb33e9a1f57d12f54c57c9e727bbf
               command: [/bin/bash, /etc/obsr-deployer/deploy.sh]
               workingDir: /work
+              envFrom:
+                - configMapRef:
+                    name: obsr-staging-proxy
+                    optional: true
               env:
                 - name: HOME
                   value: /home/deployer
