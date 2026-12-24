@@ -23,7 +23,8 @@ use tokio::{
 };
 
 use super::{
-    PHASE_BADHOST_EXIT_CODE, PHASE_FAILED_EXIT_CODE, PHASE_FENCED_EXIT_CODE,
+    NATIVE_PREFLIGHT_EXIT_CODE, PHASE_BADHOST_EXIT_CODE, PHASE_FAILED_EXIT_CODE,
+    PHASE_FENCED_EXIT_CODE,
     frames::{MAX_FRAME_BYTES, Manifest, validate_names, validate_telemetry},
     local_arch, native, parse_buildinfo,
     payload::{BuildInput, INPUT, OUTPUT, Payload, WORK, bounded},
@@ -56,6 +57,8 @@ pub(super) enum PhaseError {
     InvalidJob(&'static str),
     #[error("{0}")]
     Infrastructure(&'static str),
+    #[error("{0}")]
+    NativePreflight(#[source] native::PreflightFailure),
     #[error("verifying and fetching inputs: {0}")]
     Inputs(inputs::InputError),
     #[error("staging build artifact: {0}")]
@@ -63,10 +66,18 @@ pub(super) enum PhaseError {
 }
 
 impl PhaseError {
+    fn scratch(error: anyhow::Error, operation: &'static str) -> Self {
+        match error.downcast::<native::PreflightFailure>() {
+            Ok(refusal) => Self::NativePreflight(refusal),
+            Err(_) => Self::Infrastructure(operation),
+        }
+    }
+
     pub(super) fn exit_code(&self) -> i32 {
         match self {
             Self::InvalidJob(_) => PHASE_FAILED_EXIT_CODE,
             Self::Infrastructure(_) => PHASE_BADHOST_EXIT_CODE,
+            Self::NativePreflight(_) => NATIVE_PREFLIGHT_EXIT_CODE,
             Self::Inputs(inputs::InputError::Storage(DataPlaneError::Conflict(
                 ConflictKind::Fenced,
             )))
@@ -114,7 +125,7 @@ pub(super) async fn fetch() -> Result<(), PhaseError> {
     drop(inputs);
     let native_stage = if let Some(native) = native {
         let cap = native::input_budget(&native)
-            .map_err(|_| PhaseError::Infrastructure("checking native RPM input scratch"))?;
+            .map_err(|error| PhaseError::scratch(error, "checking native RPM input scratch"))?;
         let stage = tempfile::tempdir_in(INPUT)
             .map_err(|_| PhaseError::Infrastructure("creating native RPM input staging"))?;
         Some((native, stage, cap))
@@ -182,13 +193,11 @@ pub(super) async fn transfer() -> Result<(), PhaseError> {
         buildinfo,
         ..
     } = Payload::read().map_err(|_| PhaseError::Infrastructure("reading projected job payload"))?;
-    let work = Path::new(if native.is_some() { OUTPUT } else { WORK });
-    let (mut result, mut outcome) = Handoff::read(work)
-        .map_err(|_| PhaseError::Infrastructure("reading build result handoff"))?;
-    let mut files = if let Some(native) = &native {
-        native::scratch(work, true, Some(native.output_bytes))
-            .map_err(|_| PhaseError::Infrastructure("checking native RPM output scratch"))?;
-        let (bytes, count) = native::output_budget(native.output_bytes)
+    let native_bytes = native.map(|input| input.output_bytes);
+    let work = Path::new(if native_bytes.is_some() { OUTPUT } else { WORK });
+    let (mut result, mut outcome) = transfer_handoff(work, native_bytes)?;
+    let mut files = if let Some(native_bytes) = native_bytes {
+        let (bytes, count) = native::output_budget(native_bytes)
             .map_err(|_| PhaseError::Infrastructure("checking native RPM output limits"))?;
         if outcome == JobOutcome::Succeeded
             && !result.names.iter().all(|name| name.ends_with(".rpm"))
@@ -202,7 +211,7 @@ pub(super) async fn transfer() -> Result<(), PhaseError> {
         artifact_paths(work, &result.names)
     }
     .map_err(|_| PhaseError::Infrastructure("checking staged build artifacts"))?;
-    if native.is_some() && outcome == JobOutcome::Genbuildreqs {
+    if native_bytes.is_some() && outcome == JobOutcome::Genbuildreqs {
         let info = parse_buildinfo(&buildinfo)
             .map_err(|_| PhaseError::InvalidJob("invalid buildinfo XML"))?;
         let repeated =
@@ -275,6 +284,17 @@ pub(super) async fn transfer() -> Result<(), PhaseError> {
     }
     .emit()
     .map_err(|_| PhaseError::Infrastructure("emitting transfer manifest"))
+}
+
+fn transfer_handoff(
+    work: &Path,
+    native_bytes: Option<u64>,
+) -> Result<(Handoff, JobOutcome), PhaseError> {
+    if let Some(bytes) = native_bytes {
+        native::scratch(work, true, Some(bytes))
+            .map_err(|error| PhaseError::scratch(error, "checking native RPM output scratch"))?;
+    }
+    Handoff::read(work).map_err(|_| PhaseError::Infrastructure("reading build result handoff"))
 }
 
 fn data_plane(origins: Vec<String>, ca: Option<&str>) -> Result<WorkerDataPlane, PhaseError> {
@@ -583,6 +603,38 @@ mod tests {
         ] {
             assert_eq!(error.exit_code(), code, "{error}");
         }
+    }
+
+    #[test]
+    fn native_scratch_errors_reserve_preflight_exit_for_confirmed_mismatch() -> Result<()> {
+        let volume = tempfile::tempdir()?;
+        let missing = volume.path().join("missing");
+        let operation = "checking native RPM input scratch";
+        for (path, expected) in [
+            (volume.path(), NATIVE_PREFLIGHT_EXIT_CODE),
+            (missing.as_path(), PHASE_BADHOST_EXIT_CODE),
+        ] {
+            let error = native::scratch(path, false, Some(0)).unwrap_err();
+            assert_eq!(PhaseError::scratch(error, operation).exit_code(), expected);
+        }
+        let budget_error = native::output_budget(0).unwrap_err();
+        assert_eq!(
+            PhaseError::scratch(budget_error, operation).exit_code(),
+            PHASE_BADHOST_EXIT_CODE
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn native_transfer_checks_geometry_before_opening_the_handoff() -> Result<()> {
+        let volume = tempfile::tempdir()?;
+        let missing_handoff = transfer_handoff(volume.path(), None).unwrap_err();
+        assert_eq!(missing_handoff.exit_code(), PHASE_BADHOST_EXIT_CODE);
+        let mismatch = transfer_handoff(volume.path(), Some(0)).unwrap_err();
+        assert_eq!(mismatch.exit_code(), NATIVE_PREFLIGHT_EXIT_CODE);
+        let missing_volume = transfer_handoff(&volume.path().join("missing"), Some(0)).unwrap_err();
+        assert_eq!(missing_volume.exit_code(), PHASE_BADHOST_EXIT_CODE);
+        Ok(())
     }
 
     #[test]

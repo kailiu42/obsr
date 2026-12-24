@@ -472,6 +472,10 @@ impl Scratch {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("scratch geometry does not match the certified layout for role {0}")]
+pub(super) struct GeometryMismatch(Role);
+
 impl Status {
     pub(super) fn erased(&self) -> bool {
         self.status == Phase::Erased
@@ -519,6 +523,18 @@ impl Status {
                 && self.evidence.len() == Role::ALL.len(),
             "scratch release lacks a live pinned Pod and complete mount evidence"
         );
+        let evidence_revision = self
+            .evidence_revision
+            .context("missing scratch evidence revision")?;
+        ensure!(
+            attempt.release.as_ref().is_none_or(|previous| {
+                previous.job_uid == job_uid
+                    && previous.pod_uid == pod_uid
+                    && previous.attempt_nonce == expected.attempt_nonce
+                    && previous.evidence_revision == evidence_revision
+            }),
+            "scratch evidence revision changed"
+        );
         let id = attempt.id()?;
         let is_kata = config.runtime == KATA_RUNTIME;
         let container = if expected.job_name == super::PREFLIGHT_JOB {
@@ -526,6 +542,7 @@ impl Status {
         } else {
             "build"
         };
+        let mut mismatched_role = None;
         for (index, role) in Role::ALL.into_iter().enumerate() {
             let e = &self.evidence[index];
             let bytes = expected.bytes(role);
@@ -543,12 +560,6 @@ impl Status {
                     && e.boot_id == boot
                     && e.profile_digest == expected.profile_digest
                     && e.expiry == expected.expiry
-                    && e.block_size.0 == BLOCK
-                    && e.bytes.0 == bytes
-                    && e.length.0 == geometry.length
-                    && e.free_blocks.0 == geometry.free_blocks
-                    && e.inodes.0 == geometry.inodes
-                    && e.journal_blocks.0 == geometry.journal_blocks
                     && e.read_only
                         == (if is_kata {
                             role == Role::I
@@ -575,7 +586,6 @@ impl Status {
                         && gate::valid_container_id(&disk.sandbox_id)
                         && disk.serial == kata::serial(&e.lv_uuid)
                         && disk.guest_path == Path::new(role.destination())
-                        && disk.guest_device_bytes == e.length
                         && self.evidence[..index].iter().all(|other| other
                             .kata
                             .as_ref()
@@ -590,22 +600,23 @@ impl Status {
                     "invalid userns mount evidence for role {role}"
                 );
             }
+            if e.block_size.0 != BLOCK
+                || e.bytes.0 != bytes
+                || e.length.0 != geometry.length
+                || e.free_blocks.0 != geometry.free_blocks
+                || e.inodes.0 != geometry.inodes
+                || e.journal_blocks.0 != geometry.journal_blocks
+                || e.kata
+                    .as_ref()
+                    .is_some_and(|disk| disk.guest_device_bytes != e.length)
+            {
+                mismatched_role.get_or_insert(role);
+            }
         }
-        let release = Release {
-            job_uid: job_uid.to_owned(),
-            pod_uid: pod_uid.to_owned(),
-            attempt_nonce: expected.attempt_nonce,
-            evidence_revision: self
-                .evidence_revision
-                .context("missing scratch evidence revision")?,
-        };
-        ensure!(
-            attempt
-                .release
-                .as_ref()
-                .is_none_or(|previous| *previous == release),
-            "scratch evidence revision changed"
-        );
+        // Only a complete, attempt-bound observation can quarantine a profile.
+        if let Some(role) = mismatched_role {
+            return Err(GeometryMismatch(role).into());
+        }
         if self.status == Phase::ReleasedForRun {
             return Ok(None);
         }
@@ -626,7 +637,12 @@ impl Status {
                 }),
             "scratch Pod ran before release"
         );
-        Ok(Some(release))
+        Ok(Some(Release {
+            job_uid: job_uid.to_owned(),
+            pod_uid: pod_uid.to_owned(),
+            attempt_nonce: expected.attempt_nonce,
+            evidence_revision,
+        }))
     }
 }
 
@@ -783,6 +799,18 @@ mod tests {
                 verify(body.clone(), &pod, BOOT, now, &attempt)?,
                 Some(expected_release.clone())
             );
+            let mut pending = body.clone();
+            pending["status"] = json!("Bound");
+            pending["evidenceRevision"] = Value::Null;
+            pending["evidence"] = json!([]);
+            assert!(verify(pending, &pod, BOOT, now, &attempt)?.is_none());
+            let mut mismatched = body.clone();
+            mismatched["evidence"][0]["length"] = json!("1107292160");
+            let error = verify(mismatched, &pod, BOOT, now, &attempt).unwrap_err();
+            assert!(matches!(
+                error.downcast_ref(),
+                Some(GeometryMismatch(Role::D))
+            ));
             assert!(verify(body.clone(), &pod, "rebooted-node", now, &attempt).is_err());
             assert!(verify(body.clone(), &pod, BOOT, now + 1, &attempt).is_err());
             let mut running = pod.clone();
@@ -795,7 +823,6 @@ mod tests {
                 ("/evidenceRevision", Value::Null),
                 ("/podUID", json!("different-pod")),
                 ("/status", json!("Revoking")),
-                ("/evidence/0/length", json!("1107292160")),
                 ("/evidence/1/readOnly", json!(false)),
                 ("/evidence/2/mountID", json!("202")),
                 ("/evidence/2/minor", json!("11")),

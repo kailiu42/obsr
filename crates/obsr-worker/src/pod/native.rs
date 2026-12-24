@@ -85,24 +85,26 @@ fn profile() -> Result<(TrustedProfile, &'static str, &'static [u8])> {
 }
 
 pub(super) fn scratch(path: &Path, readonly: bool, expected: Option<u64>) -> Result<(u64, u64)> {
-    check_scratch(path, readonly, expected).map_err(|error| PreflightFailure(error).into())
-}
-
-fn check_scratch(path: &Path, readonly: bool, expected: Option<u64>) -> Result<(u64, u64)> {
     let fs = statfs(path)?;
-    let bytes = fs.f_blocks.checked_mul(BLOCK_BYTES);
-    ensure!(
-        fs.f_type == 0xef53
-            && fs.f_frsize == 4096
-            && fs.f_bsize == 4096
-            && fs.f_blocks != 0
-            && (fs.f_flags & 1 != 0) == readonly
-            && expected.is_none_or(|expected| bytes == Some(expected)),
-        "unexpected geometry or mode for Pod scratch at {}",
-        path.display()
-    );
+    let bytes = fs
+        .f_blocks
+        .checked_mul(BLOCK_BYTES)
+        .context("invalid Pod scratch capacity")?;
+    if fs.f_type != 0xef53
+        || fs.f_frsize != 4096
+        || fs.f_bsize != 4096
+        || fs.f_blocks == 0
+        || (fs.f_flags & 1 != 0) != readonly
+        || expected.is_some_and(|expected| bytes != expected)
+    {
+        return Err(PreflightFailure(anyhow::anyhow!(
+            "unexpected geometry or mode for Pod scratch at {}",
+            path.display()
+        ))
+        .into());
+    }
     Ok((
-        bytes.context("invalid Pod scratch capacity")?,
+        bytes,
         fs.f_bavail
             .checked_mul(BLOCK_BYTES)
             .context("invalid Pod scratch free capacity")?,
@@ -259,7 +261,7 @@ fn build() -> Result<()> {
     let (disk, _) = scratch(Path::new(WORK), false, None)?;
     scratch(input, true, None)?;
     let (output_bytes, _) = scratch(output, false, None)?;
-    let (bytes, files) = output_budget(output_bytes).map_err(PreflightFailure)?;
+    let (bytes, files) = output_budget(output_bytes)?;
     let mut start = open_phase_file(input, START)?;
     let frame = driver::read_frame(&mut start)?;
     ensure!(
@@ -534,10 +536,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn scratch_geometry_mismatch_is_a_preflight_refusal() -> Result<()> {
+    fn only_confirmed_scratch_geometry_mismatch_is_a_preflight_refusal() -> Result<()> {
         let scratch_dir = tempfile::tempdir()?;
         let error = scratch(scratch_dir.path(), false, Some(0)).unwrap_err();
         assert!(error.is::<PreflightFailure>(), "{error:#}");
+        let error = scratch(&scratch_dir.path().join("missing"), false, Some(0)).unwrap_err();
+        assert!(error.is::<rustix::io::Errno>(), "{error:#}");
+        assert!(!error.is::<PreflightFailure>(), "{error:#}");
         Ok(())
     }
 

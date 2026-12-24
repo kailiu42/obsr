@@ -429,6 +429,10 @@ impl Controller {
     }
 
     pub(crate) fn initialize(&self, slot: u32, assign: &AssignJob) -> Result<()> {
+        ensure!(
+            !self.native_quarantined(),
+            "native RPM profile is quarantined"
+        );
         state::initialize(&self.slot_root(slot), assign)
     }
 
