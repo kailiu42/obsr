@@ -2,7 +2,7 @@ use std::{fs, path::Path, time::Duration};
 
 use obsr_config::{
     Component, ComponentConfig, ConfigError, ConfigSource, EnvSource, FileSource, LoadOptions,
-    components::{RepostoreConfig, SrcstoreConfig, StorageConfig},
+    components::{RepostoreConfig, RepostoreEvidenceConfig, SrcstoreConfig, StorageConfig},
     load, schema,
 };
 use serde_json::{Value, json};
@@ -112,6 +112,70 @@ fn both_storage_roles_load_defaults_and_base_urls() {
             auth.token_review.token_file.as_path(),
             Path::new(TOKEN_FILE)
         );
+    }
+}
+
+#[test]
+fn repostore_evidence_is_opt_in_and_accepts_file_and_environment_settings() {
+    let config = load_storage_config::<RepostoreConfig>(CONFIG, &[])
+        .expect("load repostore without evidence");
+    assert!(config.evidence.is_none());
+
+    let yaml =
+        format!("{CONFIG}evidence: {{root: /var/lib/obsr/storage-evidence, max_bytes: 64}}\n");
+    let config = load_storage_config::<RepostoreConfig>(&yaml, &[])
+        .expect("load evidence separate from the storage directory");
+    let evidence: RepostoreEvidenceConfig = config.evidence.expect("configured evidence");
+    assert_eq!(evidence.root, Path::new("/var/lib/obsr/storage-evidence"));
+    assert_eq!(evidence.max_bytes.get(), 64);
+
+    let config = load_storage_config::<RepostoreConfig>(
+        CONFIG,
+        &[
+            ("OBSR__EVIDENCE__ROOT", "/archive/run"),
+            ("OBSR__EVIDENCE__MAX_BYTES", "128"),
+        ],
+    )
+    .expect("configure evidence through the environment");
+    let evidence = config.evidence.expect("configured evidence");
+    assert_eq!(evidence.root, Path::new("/archive/run"));
+    assert_eq!(evidence.max_bytes.get(), 128);
+}
+
+#[test]
+fn repostore_evidence_requires_a_clean_absolute_root_and_positive_quota() {
+    for (fields, invalid_field) in [
+        ("max_bytes: 64", "root"),
+        ("root: /archive/run", "max_bytes"),
+        ("root: /archive/run, max_bytes: 0", "max_bytes"),
+        ("root: /archive/run, max_bytes: -1", "max_bytes"),
+        ("root: /archive/run, max_bytes: 1.5", "max_bytes"),
+        ("root: /archive/run, max_bytes: 64, extra: true", "extra"),
+        ("root: '', max_bytes: 64", "root"),
+        ("root: archive/run, max_bytes: 64", "root"),
+        ("root: /, max_bytes: 64", "root"),
+        ("root: /archive/../run, max_bytes: 64", "root"),
+        ("root: /archive/./run, max_bytes: 64", "root"),
+        ("root: /archive/run/., max_bytes: 64", "root"),
+    ] {
+        let yaml = format!("{CONFIG}evidence: {{{fields}}}\n");
+        assert_invalid(
+            Component::Repostore,
+            &yaml,
+            &format!("evidence.{invalid_field}"),
+        );
+    }
+}
+
+#[test]
+fn repostore_evidence_rejects_lexical_overlap_with_storage() {
+    for root in [
+        "/var/lib/obsr/storage",
+        "/var/lib/obsr/storage/archive",
+        "/var/lib/obsr",
+    ] {
+        let yaml = format!("{CONFIG}evidence: {{root: {root}, max_bytes: 64}}\n");
+        assert_invalid(Component::Repostore, &yaml, "evidence.root");
     }
 }
 

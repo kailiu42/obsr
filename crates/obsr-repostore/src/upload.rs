@@ -425,8 +425,32 @@ async fn commit_locked(
         }
     }
 
+    // Signers and cleanup use the same attempt lock. Never try to backfill an
+    // already committed attempt: its seal may have been signed or removed.
+    let evidence = if let Some(archive) = &state.evidence
+        && location.committed_lease_id.is_none()
+        && request.outcome != BuildOutcome::BadHost
+    {
+        match archive.prepare(volume, job, &request.files).await {
+            Ok(pending) => pending,
+            Err(error) => {
+                tracing::warn!(job = %job.id, attempt = %job.attempt, %error, "could not stage QA evidence");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let CommitRequest { outcome, files, .. } = request;
-    match settle(&state, lease, &outcome, files, telemetry, resolution).await {
+    let settlement = settle(&state, lease, &outcome, files, telemetry, resolution).await;
+    if let Some(pending) = evidence
+        && let Err(error) = pending
+            .finish(matches!(settlement, Ok(CommitStatus::Accepted)))
+            .await
+    {
+        tracing::warn!(job = %job.id, attempt = %job.attempt, %error, "could not finalize QA evidence");
+    }
+    match settlement {
         Ok(status) => {
             // A duplicate can encounter a seal left behind after the DB committed.
             // Use the stored state, not the new advisory decision, to clean it up.

@@ -8,6 +8,7 @@
 mod cpio;
 mod cpio_view;
 mod download;
+mod evidence;
 mod full;
 mod headers;
 mod importer;
@@ -25,6 +26,7 @@ mod upload;
 mod wipe;
 mod writer;
 
+pub use evidence::EvidenceSettings;
 pub use signing::steps::{StepError, WrittenOutputs, complete_with_outputs, write_arch_outputs};
 
 use std::path::PathBuf;
@@ -56,6 +58,8 @@ pub struct VolumeSettings {
     pub root: PathBuf,
     /// Maximum aggregate bytes staged by one build attempt.
     pub max_object_bytes: u64,
+    /// Optional pre-signing evidence archive for isolated QA shards.
+    pub evidence: Option<EvidenceSettings>,
 }
 
 /// The HTTP endpoints and durable import loop for one repository shard.
@@ -71,8 +75,9 @@ impl Repostore {
     /// # Errors
     ///
     /// Returns an error for an endpoint of the wrong kind, an invalid route
-    /// prefix, a pool too small for concurrent imports and reads, or failure
-    /// to recover a pending volume transaction.
+    /// prefix, a pool too small for concurrent imports and reads, failure to
+    /// open the configured QA archive, or failure to recover a pending
+    /// volume transaction.
     pub async fn open(
         volume: Volume,
         endpoint: &ShardEndpoint,
@@ -93,6 +98,10 @@ impl Repostore {
             path.starts_with('/') && !path.contains(['{', '}']),
             "invalid repository gateway prefix"
         );
+        let evidence = match settings.evidence {
+            Some(config) => Some(evidence::EvidenceStore::open(config, &settings.root).await?),
+            None => None,
+        };
         let state = RepostoreHandle(Arc::new(RepostoreState {
             db,
             volume,
@@ -104,6 +113,7 @@ impl Repostore {
             auth,
             root: settings.root,
             max_object_bytes: settings.max_object_bytes,
+            evidence,
             staging_id: Default::default(),
             staging: Default::default(),
             attempts: Default::default(),

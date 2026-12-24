@@ -9,7 +9,7 @@ mod signing;
 mod transfer;
 mod wipe;
 
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -66,7 +66,7 @@ use tempfile::TempDir;
 use tokio::time::{sleep, timeout};
 use tower::ServiceExt as _;
 
-use super::{Repostore, VolumeSettings, importer};
+use super::{EvidenceSettings, Repostore, VolumeSettings, importer};
 
 const PROJECT: &str = "Test:Core";
 const PACKAGE: &str = "pkg";
@@ -86,6 +86,7 @@ const FIRST_LOG: &[u8] = b"first build ok\n";
 const SECOND_LOG: &[u8] = b"later build ok\n";
 const VIEW_TIMEOUT: Duration = Duration::from_secs(30);
 const EVENT_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_OBJECT_BYTES: u64 = 12 * 1024 * 1024;
 
 struct InternalService;
 
@@ -104,6 +105,7 @@ impl ServiceTokenVerifier for InternalService {
 struct Fixture {
     test: TestDb,
     dir: TempDir,
+    workspace: TempDir,
     store: Repostore,
     app: Router,
     target: Target,
@@ -113,10 +115,21 @@ struct Fixture {
 
 impl Fixture {
     async fn start() -> anyhow::Result<Self> {
-        Self::start_with_max_object_bytes(12 * 1024 * 1024).await
+        Self::start_with_max_object_bytes(MAX_OBJECT_BYTES).await
     }
 
     async fn start_with_max_object_bytes(max_object_bytes: u64) -> anyhow::Result<Self> {
+        Self::start_with_settings(max_object_bytes, None).await
+    }
+
+    async fn start_with_evidence(max_bytes: NonZeroU64) -> anyhow::Result<Self> {
+        Self::start_with_settings(MAX_OBJECT_BYTES, Some(max_bytes)).await
+    }
+
+    async fn start_with_settings(
+        max_object_bytes: u64,
+        evidence_max_bytes: Option<NonZeroU64>,
+    ) -> anyhow::Result<Self> {
         let test = TestDb::start().await;
         let mut tx = test.db().pool().begin().await?;
         let internal_url = "http://repo.test";
@@ -191,7 +204,8 @@ impl Fixture {
             .await?
             .expect("configured target");
         tx.commit().await?;
-        let dir = tempfile::tempdir()?;
+        let workspace = tempfile::tempdir()?;
+        let dir = tempfile::tempdir_in(workspace.path())?;
         let volume = Volume::open(
             dir.path(),
             VolumeIdentity::new("repo", "main"),
@@ -220,6 +234,10 @@ impl Fixture {
             VolumeSettings {
                 root: dir.path().to_owned(),
                 max_object_bytes,
+                evidence: evidence_max_bytes.map(|max_bytes| EvidenceSettings {
+                    root: workspace.path().join("evidence"),
+                    max_bytes,
+                }),
             },
         )
         .await?;
@@ -227,6 +245,7 @@ impl Fixture {
         Ok(Self {
             test,
             dir,
+            workspace,
             store,
             app,
             target,
@@ -237,6 +256,49 @@ impl Fixture {
 
     fn db(&self) -> &Db {
         self.test.db()
+    }
+
+    fn evidence_root(&self) -> PathBuf {
+        self.workspace.path().join("evidence")
+    }
+
+    fn archived_attempt(&self, lease: JobLease) -> PathBuf {
+        self.evidence_root()
+            .join(lease.job.id.to_string())
+            .join(lease.job.attempt.to_string())
+    }
+
+    fn assert_evidence(&self, lease: JobLease, submitted: &[(&str, &[u8])]) -> anyhow::Result<()> {
+        let archive = self.archived_attempt(lease);
+        let mut submitted = submitted.to_vec();
+        submitted.sort_unstable_by_key(|&(name, _)| name);
+        let files: Vec<_> = submitted
+            .into_iter()
+            .map(|(name, body)| {
+                assert_eq!(
+                    std::fs::read(archive.join("files").join(name))?,
+                    body,
+                    "{name}",
+                );
+                Ok(serde_json::json!({
+                    "name": name,
+                    "size": body.len(),
+                    "sha256": hex::encode(Sha256::digest(body)),
+                }))
+            })
+            .collect::<anyhow::Result<_>>()?;
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(archive.join("manifest.json"))?)?;
+        assert_eq!(
+            manifest,
+            serde_json::json!({
+                "version": 1,
+                "job_id": lease.job.id.get(),
+                "attempt": lease.job.attempt.get(),
+                "files": files,
+            }),
+        );
+        Ok(())
     }
 
     async fn schedule(&self) -> anyhow::Result<JobLease> {
@@ -672,6 +734,8 @@ async fn telemetry_is_archived_on_acceptance_but_excluded_from_the_seal() -> any
     assert_eq!(row.outcome, BuildOutcome::Failed);
     assert_eq!(row.observations, first);
     drop(connection);
+    assert!(importer::import_one(&fixture.store.state).await?);
+    assert!(!fixture.evidence_root().try_exists()?);
     fixture.close().await;
     Ok(())
 }
@@ -679,7 +743,7 @@ async fn telemetry_is_archived_on_acceptance_but_excluded_from_the_seal() -> any
 #[tokio::test]
 async fn resource_retry_discards_the_seal_and_a_duplicate_finishes_interrupted_cleanup()
 -> anyhow::Result<()> {
-    let fixture = Fixture::start().await?;
+    let fixture = Fixture::start_with_evidence(NonZeroU64::new(4096).unwrap()).await?;
     let first = fixture.schedule().await?;
     let files = fixture.stage(first, &[("logfile", FIRST_LOG)]).await;
     let retry = FailureResolution::Retry {
@@ -712,6 +776,7 @@ async fn resource_retry_discards_the_seal_and_a_duplicate_finishes_interrupted_c
     let incoming = fixture.dir.path().join(incoming.as_str());
     assert!(!sealed.exists());
     assert!(!incoming.exists());
+    assert!(!fixture.archived_attempt(first).try_exists()?);
     assert!(!importer::import_one(&fixture.store.state).await?);
 
     // Model an interruption after settlement but before removal of the sealed tree.
@@ -729,6 +794,7 @@ async fn resource_retry_discards_the_seal_and_a_duplicate_finishes_interrupted_c
         );
         assert!(!sealed.exists());
         assert!(!incoming.exists());
+        assert!(!fixture.archived_attempt(first).try_exists()?);
     }
 
     let second = fixture.claim().await?;
@@ -769,13 +835,15 @@ async fn resource_retry_discards_the_seal_and_a_duplicate_finishes_interrupted_c
         serde_json::json!({"lease_id": second.lease_id, "outcome": "failed", "files": files}),
     );
     assert!(importer::import_one(&fixture.store.state).await?);
+    assert!(!fixture.archived_attempt(first).try_exists()?);
+    fixture.assert_evidence(second, &[("logfile", SECOND_LOG)])?;
     fixture.close().await;
     Ok(())
 }
 
 #[tokio::test]
 async fn resume_commit_and_fence_an_expired_attempt() -> anyhow::Result<()> {
-    let fixture = Fixture::start().await?;
+    let fixture = Fixture::start_with_evidence(NonZeroU64::new(4096).unwrap()).await?;
     let lease = fixture.schedule().await?;
     let token = capability(lease, 0, 0);
     let path = upload_path(lease, "logfile");
@@ -846,6 +914,7 @@ async fn resume_commit_and_fence_an_expired_attempt() -> anyhow::Result<()> {
             }
         );
         assert_eq!(fixture.state(lease).await?, BuildJobState::Dispatched);
+        assert!(!fixture.archived_attempt(lease).try_exists()?);
     }
     assert_eq!(
         settlement(
@@ -880,6 +949,7 @@ async fn resume_commit_and_fence_an_expired_attempt() -> anyhow::Result<()> {
         StatusCode::CONFLICT
     );
     assert!(importer::import_one(&fixture.store.state).await?);
+    fixture.assert_evidence(lease, &[("logfile", b"Hello log\n")])?;
     assert_eq!(
         patch(&fixture.app, &path, token.as_str(), "0", "late")
             .await
@@ -910,6 +980,73 @@ async fn resume_commit_and_fence_an_expired_attempt() -> anyhow::Result<()> {
     );
     let sealed = RepoLayout::job_attempt(expired.job.id, expired.job.attempt)?;
     assert!(!fixture.dir.path().join(sealed.as_str()).exists());
+    assert!(!fixture.archived_attempt(expired).try_exists()?);
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn evidence_budget_evicts_old_attempts_without_affecting_import() -> anyhow::Result<()> {
+    const OLD_LOG: &[u8] = &[b'a'; 1100];
+    const NEW_LOG: &[u8] = &[b'b'; 1100];
+    const OVERSIZED_LOG: &[u8] = &[b'x'; 2049];
+
+    let fixture = Fixture::start_with_evidence(NonZeroU64::new(2048).unwrap()).await?;
+    let mut previous = None;
+    for log in [OLD_LOG, NEW_LOG] {
+        let lease = fixture.schedule().await?;
+        let files = fixture.stage(lease, &[("logfile", log)]).await;
+        assert_eq!(
+            settlement(fixture.commit(lease, BuildOutcome::Failed, files).await).await,
+            CommitResponse::Accepted,
+        );
+        assert!(importer::import_one(&fixture.store.state).await?);
+        fixture.assert_evidence(lease, &[("logfile", log)])?;
+        if let Some(old) = previous.replace(lease) {
+            assert!(!fixture.archived_attempt(old).try_exists()?);
+        }
+    }
+    let latest = previous.context("second accepted attempt")?;
+    let oversized = fixture.commit_rpm(RPM_1, OVERSIZED_LOG).await?;
+    assert!(importer::import_one(&fixture.store.state).await?);
+    assert_eq!(fixture.state(oversized).await?, BuildJobState::Done);
+    assert!(!fixture.archived_attempt(oversized).try_exists()?);
+    fixture.assert_evidence(latest, &[("logfile", NEW_LOG)])?;
+
+    let published = fixture
+        .download(&format!("{REPO_URL}/_repository/{FULL_NAME}"))
+        .await;
+    assert_eq!(published.status(), StatusCode::OK);
+    assert_eq!(bytes(published).await, RPM_1);
+    fixture.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn unarchivable_and_bad_host_commits_follow_normal_settlement() -> anyhow::Result<()> {
+    let fixture = Fixture::start_with_evidence(NonZeroU64::new(4096).unwrap()).await?;
+    let lease = fixture.schedule().await?;
+    let occupied_job = fixture.evidence_root().join(lease.job.id.to_string());
+    std::fs::write(&occupied_job, b"not an archive directory")?;
+    let files = fixture.stage(lease, &[("logfile", FIRST_LOG)]).await;
+    assert_eq!(
+        settlement(fixture.commit(lease, BuildOutcome::Failed, files).await).await,
+        CommitResponse::Accepted,
+    );
+    assert!(importer::import_one(&fixture.store.state).await?);
+    assert_eq!(fixture.state(lease).await?, BuildJobState::Done);
+    assert_eq!(std::fs::read(&occupied_job)?, b"not an archive directory");
+    std::fs::remove_file(occupied_job)?;
+
+    let bad_host = fixture.schedule().await?;
+    let files = fixture.stage(bad_host, &[("logfile", SECOND_LOG)]).await;
+    assert_eq!(
+        settlement(fixture.commit(bad_host, BuildOutcome::BadHost, files).await).await,
+        CommitResponse::Accepted,
+    );
+    assert_eq!(fixture.state(bad_host).await?, BuildJobState::Scheduled);
+    assert!(!fixture.archived_attempt(bad_host).try_exists()?);
+    assert!(!importer::import_one(&fixture.store.state).await?);
     fixture.close().await;
     Ok(())
 }

@@ -1,7 +1,7 @@
 use std::{
     net::SocketAddr,
     num::{NonZeroU32, NonZeroU64},
-    path::PathBuf,
+    path::{self, Path, PathBuf},
 };
 
 use schemars::JsonSchema;
@@ -121,6 +121,8 @@ pub struct RepostoreConfig {
     pub storage: StorageConfig,
     /// Signer service address for artifact signing.
     pub signer_endpoint: Url,
+    /// Local evidence archive for isolated test builds. Omitted by default.
+    pub evidence: Option<RepostoreEvidenceConfig>,
 }
 
 impl ComponentConfig for RepostoreConfig {
@@ -135,6 +137,47 @@ impl Validate for RepostoreConfig {
         }
         self.storage.validate(issues);
         validate_http_endpoint(&self.signer_endpoint, "signer_endpoint", issues);
+        if let Some(evidence) = &self.evidence {
+            evidence.validate_root(&self.storage.data_dir, issues);
+        }
+    }
+}
+
+/// Settings for retaining evidence from accepted repository uploads in test deployments.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct RepostoreEvidenceConfig {
+    /// Exclusive absolute directory outside the shard volume, with an existing parent.
+    pub root: PathBuf,
+    /// Maximum logical archive size in bytes, including manifests and pending captures.
+    pub max_bytes: NonZeroU64,
+}
+
+impl RepostoreEvidenceConfig {
+    fn validate_root(&self, data_dir: &Path, issues: &mut ValidationIssues) {
+        let root = &self.root;
+        // Path::components normalizes away interior `.` segments.
+        if !root.is_absolute()
+            || root.parent().is_none()
+            || root
+                .as_os_str()
+                .as_encoded_bytes()
+                .split(|&byte| byte.is_ascii() && path::is_separator(char::from(byte)))
+                .any(|segment| matches!(segment, b"." | b".."))
+        {
+            issues.add(
+                "evidence.root",
+                "must be an absolute directory other than the filesystem root, without '.' or '..' components",
+            );
+        } else if data_dir.is_absolute()
+            && !data_dir
+                .components()
+                .any(|part| part == path::Component::ParentDir)
+            && (root.starts_with(data_dir) || data_dir.starts_with(root))
+        {
+            issues.add("evidence.root", "must not overlap storage.data_dir");
+        }
     }
 }
 

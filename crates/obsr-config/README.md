@@ -204,6 +204,38 @@ and `storage.data_dir` is the required directory on the persistent volume.
 - `storage.gc_grace` is the time unreferenced objects remain recoverable before
   garbage collection. It defaults to `24h` and must be at least `24h`.
 
+### Repository upload evidence
+
+The evidence archive is off by default. To enable it for isolated test builds,
+add a top-level section to `repostore.yaml`:
+
+```yaml
+evidence:
+  root: /mnt/qa/repostore-evidence
+  max_bytes: 1073741824
+```
+
+Both fields are required. Use an absolute `root` other than `/`, with no
+`.` or `..` components and an existing parent directory. Give one repostore
+instance exclusive write access to this directory and do not use it for
+anything else. It must neither contain nor be contained by `storage.data_dir`,
+even through symlinks. Mount the archive read-only for QA. The environment
+overrides are `OBSR__EVIDENCE__ROOT` and `OBSR__EVIDENCE__MAX_BYTES`.
+
+For a retained attempt, QA can read `<root>/<job_id>/<attempt>/manifest.json`
+and `<root>/<job_id>/<attempt>/files/<original name>`. The version 1 manifest
+identifies the job and attempt and lists file names, byte sizes, and SHA-256
+digests. `max_bytes` is a positive limit on logical bytes, including manifests
+and pending captures, not a filesystem block quota. The oldest published
+evidence is evicted to make room for new captures.
+
+Only enable this for test inputs and outputs known to contain no secrets.
+The archive copies verified result files, not request envelopes, leases,
+tickets, keys, telemetry, or service authentication metadata. It cannot detect
+or redact secrets embedded in arbitrary file content. Capture failures do not
+block normal uploads or change acceptance checks; no protocol changes are
+needed by clients.
+
 ### Source layer limits
 
 In `srcstore.yaml` only, use the top-level `layers` section to set limits

@@ -196,6 +196,27 @@
       ],
       "type": "object"
     },
+    "RepostoreEvidenceConfig": {
+      "additionalProperties": false,
+      "description": "Settings for retaining evidence from accepted repository uploads in test deployments.",
+      "properties": {
+        "max_bytes": {
+          "description": "Maximum logical archive size in bytes, including manifests and pending captures.",
+          "format": "uint64",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "root": {
+          "description": "Exclusive absolute directory outside the shard volume, with an existing parent.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "root",
+        "max_bytes"
+      ],
+      "type": "object"
+    },
     "Secret": {
       "description": "Sensitive text whose debug and display representations never reveal its value.",
       "type": "string"
@@ -343,6 +364,17 @@
     "database": {
       "$ref": "#/$defs/DatabaseConfig",
       "description": "PostgreSQL settings."
+    },
+    "evidence": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RepostoreEvidenceConfig"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Local evidence archive for isolated test builds. Omitted by default."
     },
     "log": {
       "$ref": "#/$defs/LogConfig",

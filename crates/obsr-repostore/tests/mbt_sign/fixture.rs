@@ -440,6 +440,7 @@ async fn open(db: &Db, root: &Path, shard: i64) -> Result<Repostore> {
         VolumeSettings {
             root: root.to_owned(),
             max_object_bytes: 12 * 1024 * 1024,
+            evidence: None,
         },
     )
     .await
