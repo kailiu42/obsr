@@ -4673,6 +4673,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "obsr-yocto"
+version = "0.1.0"
+dependencies = [
+ "obsr-model",
+ "proptest",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+]
+
+[[package]]
 name = "ocb3"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
