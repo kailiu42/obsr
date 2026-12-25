@@ -84,3 +84,42 @@ https://{{ $host }}
   {{- $_ := set $public "ui_url" (include "obsr.api.publicURL" (dict "root" .root "route" $route "host" "build" "key" "ui_url")) -}}
 {{- end -}}
 {{- end -}}
+
+{{- define "obsr.api.setMcp" -}}
+{{- if .root.Values.mcp.enabled -}}
+  {{- $origin := include "obsr.mcp.publicOrigin" .root -}}
+  {{- range .config.oidc.audiences -}}
+    {{- if or (eq . $origin) (eq . (printf "%s/readonly" $origin)) -}}
+      {{- fail "API oidc.audiences must not contain either MCP audience" -}}
+    {{- end -}}
+  {{- end -}}
+  {{- $_ := set .config "mcp" (dict
+    "listen" "0.0.0.0:8443"
+    "cert_file" "/etc/obsr/secrets/mcp-listener/tls.crt"
+    "key_file" "/etc/obsr/secrets/mcp-listener/tls.key"
+    "client_ca_file" "/etc/obsr/secrets/mcp-listener/client-ca.crt"
+    "resource" $origin) -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "obsr.api.devDebugTokenVolume" -}}
+- name: dev-debug-kube
+  projected:
+    defaultMode: 288 # 0440
+    sources:
+      # Omit audience to request a token for the Kubernetes API.
+      - serviceAccountToken:
+          path: token
+          expirationSeconds: 3600
+      - configMap:
+          name: kube-root-ca.crt
+          items:
+            - key: ca.crt
+              path: ca.crt
+{{- end -}}
+
+{{- define "obsr.api.devDebugTokenMount" -}}
+- name: dev-debug-kube
+  mountPath: /var/run/secrets/obsr/dev-debug-kube
+  readOnly: true
+{{- end -}}

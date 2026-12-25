@@ -4,6 +4,8 @@
 {{- $config := $context.configData | fromYaml -}}
 {{- $hasSigner := hasKey $config "signer" -}}
 {{- $hasBuildinfo := hasKey $config "buildinfo" -}}
+{{- $mcp := .Values.mcp -}}
+{{- $devDebug := and $mcp.enabled $mcp.devDebug.enabled -}}
 {{- $api := .Values.api -}}
 {{- $env := $api.extraEnv -}}
 {{- if .Values.componentStatus.enabled -}}
@@ -50,6 +52,11 @@ spec:
             - name: http
               containerPort: 8080
               protocol: TCP
+            {{- if $mcp.enabled }}
+            - name: mcp-mtls
+              containerPort: 8443
+              protocol: TCP
+            {{- end }}
             {{- include "obsr.adminContainerPort" $context | nindent 12 }}
           {{- include "obsr.containerSecurity" $context | nindent 10 }}
           {{- include "obsr.adminProbes" $context | nindent 10 }}
@@ -61,9 +68,11 @@ spec:
           {{- if $hasBuildinfo }}
           {{- include "obsr.api.buildinfoTokenMount" $context | nindent 12 }}
           {{- end }}
-          {{- with $env }}
-          env:
-            {{- toYaml . | nindent 12 }}
+          {{- if $devDebug }}
+          {{- include "obsr.api.devDebugTokenMount" $context | nindent 12 }}
+          {{- end }}
+          {{- with include "obsr.mcp.env" (merge (dict "extraEnv" $env) $context) | trim }}
+          {{- . | nindent 10 }}
           {{- end }}
           {{- with $api.resources }}
           resources:
@@ -76,6 +85,9 @@ spec:
       {{- end }}
       {{- if $hasBuildinfo }}
       {{- include "obsr.api.buildinfoTokenVolume" $context | nindent 8 }}
+      {{- end }}
+      {{- if $devDebug }}
+      {{- include "obsr.api.devDebugTokenVolume" $context | nindent 8 }}
       {{- end }}
       {{- with $api.nodeSelector }}
       nodeSelector:

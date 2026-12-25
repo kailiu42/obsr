@@ -1,0 +1,4 @@
+routing:
+  layout: single
+  hosts:
+    mcp: agents.ci.example.test

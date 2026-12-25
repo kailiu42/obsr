@@ -1,0 +1,10 @@
+routing:
+  publicPort: 8443
+mcp:
+  enabled: true
+  apiTls:
+    existingSecret: ci-mcp-api-client
+  listenerTls:
+    existingSecret: ci-api-mcp-listener
+  cursorKeys:
+    existingSecret: ci-mcp-cursor-keys

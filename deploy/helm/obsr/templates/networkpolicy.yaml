@@ -39,9 +39,12 @@ spec:
 {{- if and .Values.cachestore.enabled .Values.networkPolicy.egress.enabled }}
   {{- $components = concat $components (include "obsr.cachestore.clients" . | fromYamlArray) }}
 {{- end }}
+{{- if .Values.mcp.enabled }}
+  {{- $components = append $components "api" }}
+{{- end }}
 {{- range $name := $components | uniq | sortAlpha }}
   {{- $component := get $.Values $name }}
-  {{- if and (not (has $name (list "webui" "signer"))) $component.enabled }}
+  {{- if and (not (has $name (list "webui" "signer" "mcp"))) $component.enabled }}
     {{- with include "obsr.networkPolicy" (dict "root" $ "component" $name) | trim }}
 ---
 {{ . }}

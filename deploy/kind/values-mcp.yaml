@@ -1,0 +1,14 @@
+global:
+  environment: dev
+
+mcp:
+  enabled: true
+  endpoints: both
+  apiTls:
+    existingSecret: obsr-mcp-api-client
+  listenerTls:
+    existingSecret: obsr-api-mcp-listener
+  cursorKeys:
+    existingSecret: obsr-mcp-cursor-keys
+  devDebug:
+    enabled: false

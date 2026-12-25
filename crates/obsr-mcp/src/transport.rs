@@ -155,7 +155,7 @@ struct Metadata {
     bearer_methods_supported: [&'static str; 1],
 }
 
-/// Builds the MCP router for the two configured OAuth protected resources.
+/// Builds the MCP router for the enabled OAuth protected resources.
 ///
 /// # Errors
 /// Returns an error for invalid public metadata configuration or private API TLS configuration.
@@ -171,12 +171,16 @@ pub fn router(config: Config) -> Result<Router> {
         limits: Limits::new(),
         sdk,
     });
-    Ok(Router::new()
-        .route("/", post(rw))
+    let mut routes = Router::new()
         .route("/readonly", post(ro))
-        .route(DISCOVERY, get(discover_rw).head(not_allowed))
-        .route(DISCOVERY_RO, get(discover_ro).head(not_allowed))
-        .layer(middleware::from_fn_with_state(app.clone(), edge))
+        .route(DISCOVERY_RO, get(discover_ro).head(not_allowed));
+    if !config.read_only {
+        routes = routes
+            .route("/", post(rw))
+            .route(DISCOVERY, get(discover_rw).head(not_allowed));
+    }
+    Ok(routes
+        .route_layer(middleware::from_fn_with_state(app.clone(), edge))
         .with_state(app))
 }
 
@@ -549,6 +553,40 @@ mod tests {
 
     const HOST: &str = "mcp.example.test";
     const ORIGIN: &str = "https://mcp.example.test";
+
+    #[tokio::test]
+    async fn readonly_deployment_removes_rw_transport_and_discovery() {
+        let fixture = serve(Router::new()).await;
+        for read_only in [false, true] {
+            let mut config = fixture.config();
+            config.read_only = read_only;
+            let app = router(config).expect("MCP routes");
+            for (method, uri, active_status) in [
+                (
+                    if read_only { Method::POST } else { Method::GET },
+                    "/",
+                    StatusCode::METHOD_NOT_ALLOWED,
+                ),
+                (Method::GET, DISCOVERY, StatusCode::OK),
+                (Method::GET, "/readonly", StatusCode::METHOD_NOT_ALLOWED),
+                (Method::GET, DISCOVERY_RO, StatusCode::OK),
+            ] {
+                let expected = if read_only && matches!(uri, "/" | DISCOVERY) {
+                    StatusCode::NOT_FOUND
+                } else {
+                    active_status
+                };
+                let mut request = sdk_request("tools/list", json!({}));
+                *request.method_mut() = method;
+                *request.uri_mut() = uri.parse().expect("MCP path");
+                let response = app.clone().oneshot(request).await.expect("MCP response");
+                assert_eq!(response.status(), expected, "{uri}, read_only={read_only}");
+                if expected == StatusCode::NOT_FOUND {
+                    assert!(!response.headers().contains_key("x-request-id"));
+                }
+            }
+        }
+    }
 
     fn edges() -> Edges {
         Edges {

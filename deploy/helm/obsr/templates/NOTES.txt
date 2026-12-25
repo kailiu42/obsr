@@ -18,3 +18,19 @@ If `database.url` is not set, supply it through `global.config` or
 
 The chart uses externally managed Gateway listeners; it does not create a Gateway.
 {{- end }}
+{{- if .Values.mcp.enabled }}
+
+MCP public origin: {{ include "obsr.mcp.publicOrigin" . }} ({{ .Values.mcp.endpoints }}).
+{{- if eq .Values.routing.mode "none" }}
+No public route was created. Configure any external route with exact MCP
+paths on this dedicated TLS hostname.
+{{- end }}
+MCP credentials must already exist in {{ .Release.Namespace }}. The API-only
+mTLS Service {{ include "obsr.mcp.apiServiceName" . }}:8443 is not a route backend.
+{{- if not .Values.networkPolicy.enabled }}
+Install external policies restricting API port 8443 to the MCP Pods,
+MCP ingress to the Gateway and monitoring, and MCP egress to API and DNS.
+{{- end }}
+To roll back, upgrade to mcp.endpoints=readonly; disable the service entirely
+with mcp.enabled=false. Wait for the rollout and verify the public paths.
+{{- end }}

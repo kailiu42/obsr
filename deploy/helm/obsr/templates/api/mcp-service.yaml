@@ -1,0 +1,17 @@
+{{- if and .Values.api.enabled .Values.mcp.enabled -}}
+{{- $context := dict "root" . "component" "api" -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "obsr.mcp.apiServiceName" . }}
+  labels:
+    {{- include "obsr.labels" $context | nindent 4 }}
+spec:
+  selector:
+    {{- include "obsr.selectorLabels" $context | nindent 4 }}
+  ports:
+    - name: mcp-mtls
+      port: 8443
+      targetPort: mcp-mtls
+      protocol: TCP
+{{- end -}}
