@@ -5,11 +5,11 @@
 //! results, or emits production logs or telemetry.
 
 use std::{
-    fs::{File, Permissions},
-    os::unix::fs::PermissionsExt as _,
+    fs::{self, File, Permissions},
+    os::unix::fs::{MetadataExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context as _, Result, ensure};
@@ -20,12 +20,13 @@ use obsr_builder::{
 use obsr_model::xml::BuildInfo;
 use obsr_proto::{
     builder::v1::{
-        self as wire, BuildLane, Manifest, Outcome, RecipeFormat, Sample, ServerIdentity,
-        StopReason, envelope::Body,
+        self as wire, BuildLane, Manifest, Outcome, Phase, RecipeFormat, Sample, ServerIdentity,
+        StopReason, ToolStatus, envelope::Body,
     },
     worker::v1::{CancelMode, ResourceGrant},
 };
 use rustix::fs::{CWD, RenameFlags, renameat_with};
+use serde::Serialize;
 use tempfile::TempDir;
 use tokio::{
     sync::{oneshot, watch},
@@ -35,13 +36,14 @@ use tokio::{
 use crate::{
     cgroup::Cgroups,
     config::WorkerConfig,
-    executor::{BuildPlan, native, native_inputs},
+    executor::{BuildClock, BuildPlan, native, native_inputs},
     inputs::PreparedInputs,
     resources::MIB,
     slot::OWNER,
 };
 
 const LOG_PREFIX_BYTES: usize = 64 * 1024;
+const METADATA_BYTES: usize = 1024 * 1024;
 const OBJECTS: &str = ".objects";
 
 /// Pinned primary inputs and the already reserved identity for a separate replay.
@@ -60,6 +62,7 @@ pub(crate) struct Evidence {
     pub(crate) manifest: Option<Manifest>,
     /// Bounded, verified RPM staging, present only on successful builds.
     pub(crate) artifacts: Option<TempDir>,
+    pub(crate) metadata: Option<MetadataEvidence>,
     pub(crate) log: Vec<u8>,
     pub(crate) log_truncated: bool,
     pub(crate) boot: BootIdentity,
@@ -69,7 +72,51 @@ pub(crate) struct Evidence {
     pub(crate) cpu_limit_millis: u64,
     /// Guest-reported observations, not independent host measurements.
     pub(crate) observations: Vec<Sample>,
+    pub(crate) failure_stage: Option<i32>,
+    pub(crate) tool_status: Option<ToolStatus>,
+    pub(crate) unmet_dynamic_requirements: Vec<String>,
+    pub(crate) provenance: RunProvenance,
     retained_root: Option<PathBuf>,
+}
+
+/// The same worker-formatted XML as a native primary, never a submission.
+pub(crate) struct MetadataEvidence {
+    pub(crate) buildenv: String,
+    pub(crate) statistics: String,
+}
+
+/// Measurements from this run only. Missing observations are not zero or limits.
+#[derive(Serialize)]
+pub(crate) struct RunProvenance {
+    run_id: String,
+    root_device: u64,
+    root_inode: u64,
+    /// Host monotonic offsets from the beginning of this replay.
+    snapshot_ms: u64,
+    phases: Vec<PhaseMark>,
+    reaped_ms: u64,
+    collected_ms: u64,
+    object_bytes: u64,
+    /// Apparent length of verified output files in staging, before removal.
+    staged_artifact_bytes: Option<u64>,
+    /// Apparent size of live slot files at the first authenticated build event.
+    first_event_host_apparent_bytes: Option<u64>,
+    /// Largest observed allocation during VM execution, including the scratch disk.
+    /// Missing if the live slot could not be sampled.
+    running_host_disk_bytes: Option<u64>,
+    /// Allocated bytes after QEMU reaped, before the object disk was removed.
+    collected_host_disk_bytes: Option<u64>,
+    host_memory_peak_bytes: Option<u64>,
+    host_oom_kills: Option<u32>,
+    guest_memory_peak_bytes: Option<u64>,
+    guest_root_peak_bytes: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct PhaseMark {
+    phase: &'static str,
+    started: bool,
+    elapsed_ms: u64,
 }
 
 impl Evidence {
@@ -177,7 +224,8 @@ pub(crate) fn start(
         .memory_bytes
         .checked_add(u64::from(config.build.vm.overhead) * MIB)
         .context("shadow cgroup limit exceeds admitted memory")?;
-    let budgets = Budgets {
+    let settings = Settings {
+        workerid: config.worker.id.clone(),
         limits,
         vm,
         cpu,
@@ -209,7 +257,7 @@ pub(crate) fn start(
                 &worker_root,
                 &boot,
                 &groups,
-                budgets,
+                settings,
                 &worker_signal,
                 ready,
             )
@@ -239,7 +287,8 @@ pub(crate) fn start(
     })
 }
 
-struct Budgets {
+struct Settings {
+    workerid: String,
     limits: wire::BuildLimits,
     vm: VmBudget,
     cpu: u64,
@@ -267,10 +316,12 @@ fn replay(
     root: &Path,
     boot: &BootPlan,
     cgroups: &Cgroups,
-    budgets: Budgets,
+    settings: Settings,
     cancellation: &Cancellation,
     snapshot: oneshot::Sender<bool>,
 ) -> Result<Evidence> {
+    let started = Instant::now();
+    let clock = BuildClock::start();
     // Drop input ownership before signaling, including if packing unwinds.
     let ready = snapshot;
     let Request {
@@ -285,6 +336,8 @@ fn replay(
         "{}.{}.{}.shadow",
         identity.job_id, identity.attempt, identity.lease_generation
     );
+    let jobid = identity.job_id;
+    let root_metadata = fs::metadata(root)?;
     let packed = (|| {
         let (info, prepared) = &*inputs;
         let plan = BuildPlan::new(info)?;
@@ -294,8 +347,8 @@ fn replay(
             prepared,
             (&run_id, identity, cancellation),
             boot.profile(),
-            budgets.limits,
-            budgets.objects,
+            settings.limits,
+            settings.objects,
         )?;
         // Packing checks reserved source paths in the primary root. Move the
         // resulting read-only disk out before the primary can touch that root.
@@ -303,16 +356,39 @@ fn replay(
             .objects
             .persist_noclobber(root.join(OBJECTS))
             .map_err(|error| error.error)?;
-        Ok::<_, anyhow::Error>((packed.start, objects))
+        let metadata = (|| {
+            let metadata = native::metadata(
+                &plan,
+                prepared,
+                (boot.profile().architecture.as_str(), &settings.workerid),
+                jobid,
+                clock,
+            )?;
+            ensure!(
+                metadata.config.len() <= METADATA_BYTES,
+                "shadow buildenv too large"
+            );
+            let buildenv = metadata.buildenv_xml()?;
+            ensure!(
+                buildenv.len() <= METADATA_BYTES,
+                "shadow buildenv too large"
+            );
+            Ok::<_, anyhow::Error>((buildenv, metadata.statistics().into_owned()))
+        })();
+        // Metadata is mandatory only for success; a formatting error must
+        // not replace an actual failure or interruption with a replay error.
+        Ok::<_, anyhow::Error>((packed.start, objects, metadata))
     })();
     drop(inputs);
     let _ = ready.send(packed.is_ok());
-    let (start, objects) = packed?;
+    let snapshot_ms = elapsed_ms(started);
+    let (start, objects, metadata) = packed?;
     let spec_sha256 = start.spec_sha256.as_slice().try_into()?;
+    let object_bytes = objects.metadata()?.len();
     let group = cgroups.create(
         slot,
-        Some(budgets.cpu),
-        cgroups.has_memory().then_some(budgets.host_memory),
+        Some(settings.cpu),
+        cgroups.has_memory().then_some(settings.host_memory),
     )?;
     let request = RunRequest {
         run_id: &run_id,
@@ -324,22 +400,49 @@ fn replay(
     };
     let mut log = Vec::new();
     let mut log_truncated = false;
+    let mut observed = native::GuestObservations::default();
+    let mut phases = Vec::new();
+    let mut first_event_host_apparent_bytes = None;
+    let mut running_host_disk_bytes = None;
+    let mut first_event = true;
+    let oom_before = group.oom_kills();
     let run = kvm::execute_in_cgroup(
         boot,
-        budgets.vm,
+        settings.vm,
         root,
         Some(group.path()),
         request,
         |body| {
+            observed.event(body);
             if let Body::Log(entry) = body {
                 let count = entry.data.len().min(LOG_PREFIX_BYTES - log.len());
                 log.extend_from_slice(&entry.data[..count]);
                 log_truncated |= count < entry.data.len();
             }
+            let phase = phase_mark(body, started);
+            let collected = phase
+                .as_ref()
+                .is_some_and(|mark| !mark.started && mark.phase == Phase::Collect.as_str_name());
+            if first_event || collected {
+                if let Ok((apparent, allocated)) = disk_usage(root) {
+                    if first_event {
+                        first_event_host_apparent_bytes = Some(apparent);
+                    }
+                    running_host_disk_bytes = running_host_disk_bytes.max(Some(allocated));
+                }
+                first_event = false;
+            }
+            phases.extend(phase);
         },
     )?;
+    let reaped_ms = elapsed_ms(started);
+    let host_memory_peak_bytes = native::read_counter(&group.path().join("memory.peak"));
+    let host_oom_kills = oom_before
+        .zip(group.oom_kills())
+        .and_then(|(before, after)| after.checked_sub(before));
+    let (guest_memory_peak_bytes, guest_root_peak_bytes) = observed.peaks();
     let outcome = Outcome::try_from(run.report.outcome)?;
-    let (manifest, artifacts) = if outcome == Outcome::Success {
+    let (manifest, artifacts, metadata, staged_artifact_bytes) = if outcome == Outcome::Success {
         let manifest = run.report.manifest.context("missing shadow manifest")?;
         let dir = run.artifacts.context("missing shadow artifact staging")?;
         obsr_builder::runtime::verify_artifacts(
@@ -348,22 +451,106 @@ fn replay(
             RecipeFormat::Rpm,
             boot.profile().architecture.as_str(),
         )?;
-        (Some(manifest), Some(dir))
+        let staged_artifact_bytes = disk_usage(dir.path())?.0;
+        let (buildenv, statistics) = metadata?;
+        let statistics = statistics.xml(&mut observed.statistics())?;
+        ensure!(
+            statistics.len() <= METADATA_BYTES - buildenv.len(),
+            "shadow result metadata exceeds its budget"
+        );
+        (
+            Some(manifest),
+            Some(dir),
+            Some(MetadataEvidence {
+                buildenv,
+                statistics,
+            }),
+            Some(staged_artifact_bytes),
+        )
     } else {
-        (None, None)
+        (None, None, None, None)
     };
+    let collected_host_disk_bytes = disk_usage(root).ok().map(|(_, allocated)| allocated);
     Ok(Evidence {
         outcome,
         manifest,
         artifacts,
+        metadata,
         log,
         log_truncated,
         boot: boot.identity().clone(),
         spec_sha256,
-        vm_budget: budgets.vm,
-        cpu_limit_millis: budgets.cpu,
+        vm_budget: settings.vm,
+        cpu_limit_millis: settings.cpu,
         observations: run.report.observations,
+        failure_stage: run.report.failure_stage,
+        tool_status: run.report.tool_status,
+        unmet_dynamic_requirements: run.report.unmet_dynamic_requirements,
+        provenance: RunProvenance {
+            run_id,
+            root_device: root_metadata.dev(),
+            root_inode: root_metadata.ino(),
+            snapshot_ms,
+            phases,
+            reaped_ms,
+            collected_ms: elapsed_ms(started),
+            object_bytes,
+            staged_artifact_bytes,
+            first_event_host_apparent_bytes,
+            running_host_disk_bytes,
+            collected_host_disk_bytes,
+            host_memory_peak_bytes,
+            host_oom_kills,
+            guest_memory_peak_bytes,
+            guest_root_peak_bytes,
+        },
         retained_root: None,
+    })
+}
+
+fn elapsed_ms(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+fn phase_mark(body: &Body, origin: Instant) -> Option<PhaseMark> {
+    let (phase, started) = match body {
+        Body::PhaseStarted(event) => (event.phase, true),
+        Body::PhaseEnded(event) => (event.phase, false),
+        _ => return None,
+    };
+    Some(PhaseMark {
+        phase: Phase::try_from(phase).ok()?.as_str_name(),
+        started,
+        elapsed_ms: elapsed_ms(origin),
+    })
+}
+
+// Apparent regular-file sizes and allocated host blocks are different
+// observations. In particular, apparent size is not reliable for sparse disks.
+fn disk_usage(path: &Path) -> Result<(u64, u64)> {
+    let metadata = fs::symlink_metadata(path)?;
+    let allocated = metadata
+        .blocks()
+        .checked_mul(512)
+        .context("host disk size overflow")?;
+    if !metadata.is_dir() {
+        let apparent = if metadata.is_file() {
+            metadata.len()
+        } else {
+            0
+        };
+        return Ok((apparent, allocated));
+    }
+    fs::read_dir(path)?.try_fold((0_u64, allocated), |(apparent, allocated), entry| {
+        let (len, bytes) = disk_usage(&entry?.path())?;
+        Ok((
+            apparent
+                .checked_add(len)
+                .context("apparent size overflow")?,
+            allocated
+                .checked_add(bytes)
+                .context("host disk size overflow")?,
+        ))
     })
 }
 
@@ -397,5 +584,23 @@ async fn cleanup(
     Completion {
         evidence,
         drain: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn staging_bytes_exclude_symlink_targets() -> Result<()> {
+        let parent = tempfile::tempdir()?;
+        let staging = parent.path().join("staging");
+        fs::create_dir_all(staging.join("nested"))?;
+        fs::write(staging.join("nested/result.rpm"), b"actual")?;
+        fs::write(parent.path().join("outside"), b"excluded")?;
+        std::os::unix::fs::symlink(parent.path(), staging.join("out"))?;
+        let (apparent, _) = disk_usage(&staging)?;
+        assert_eq!(apparent, 6);
+        Ok(())
     }
 }

@@ -43,6 +43,8 @@ pub(super) struct GroupKey {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(super) struct Evidence {
     pub(super) report_sha256: String,
+    pub(super) jobs: u32,
+    pub(super) baseline_source: String,
     pub(super) valid_pairs: usize,
     pub(super) worst_p95: WorstP95,
     pub(super) valid_until: u64,
@@ -215,7 +217,13 @@ struct Throughput {
 ///
 /// The caller must obtain the attestation from its trusted collector. Raw
 /// install, isolation, submission and evidence fingerprint checks are replayed
-/// by QA; the report does not contain the underlying observations.
+/// by QA; the report does not contain the underlying observations. The
+/// expected jobs come from the live grant, and the expected baseline source
+/// is the configured digest reported by QA as `input.source`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bind the attestation to the exact group, generation, grant, and baseline"
+)]
 pub(super) fn qualify(
     report: &[u8],
     attestation: &[u8],
@@ -223,6 +231,8 @@ pub(super) fn qualify(
     generation: &str,
     now: u64,
     ttl_secs: u64,
+    expected_jobs: u32,
+    expected_baseline_source: &str,
 ) -> Result<Evidence> {
     let attestation: Attestation =
         serde_json::from_slice(attestation).context("invalid QA attestation")?;
@@ -268,7 +278,8 @@ pub(super) fn qualify(
     let mut seen = Seen::default();
     let mut group_counts = BTreeMap::<&GroupKey, usize>::new();
     let mut scenarios = BTreeSet::new();
-    let mut fresh = 0;
+    let mut cold_baselines = 0;
+    let mut pinned_cold_baselines = 0;
     let mut valid_until = attestation.expires_at;
     let mut samples = BTreeMap::<_, Vec<_>>::new();
     for (index, pair) in report.pairs.iter().enumerate() {
@@ -286,16 +297,30 @@ pub(super) fn qualify(
         }
         *group_counts.entry(&pair.group).or_default() += 1;
         if &pair.group == key {
+            let legacy = &pair.legacy_run;
+            // Pair validation already requires the same jobs and source on both sides.
+            ensure!(
+                legacy.resources.jobs == u64::from(expected_jobs),
+                "builder QA pair {} jobs do not match the resource grant (expected {expected_jobs}, measured {})",
+                index + 1,
+                legacy.resources.jobs
+            );
             scenarios.insert(pair.scenario.as_str());
-            fresh += usize::from(pair.scenario == "baseline" && pair.legacy_run.cache == "cold");
+            if pair.scenario == "baseline" && legacy.cache == "cold" {
+                cold_baselines += 1;
+                pinned_cold_baselines += usize::from(
+                    legacy.input.get("source").map(String::as_str)
+                        == Some(expected_baseline_source),
+                );
+            }
             samples
                 .entry((
-                    pair.legacy_run.machine.as_str(),
-                    pair.legacy_run.cache.as_str(),
-                    pair.legacy_run.resources.jobs,
+                    legacy.machine.as_str(),
+                    legacy.cache.as_str(),
+                    legacy.resources.jobs,
                 ))
                 .or_default()
-                .push((pair.legacy_run.resources, pair.candidate_run.resources));
+                .push((legacy.resources, pair.candidate_run.resources));
         }
     }
     for (key, group) in groups {
@@ -308,9 +333,12 @@ pub(super) fn qualify(
         SCENARIOS
             .iter()
             .all(|scenario| scenarios.contains(scenario))
-            && fresh >= REQUIRED_FRESH_INSTALLS
-            && fresh == group.fresh_baseline_installs,
+            && cold_baselines == group.fresh_baseline_installs,
         "builder QA group is missing required scenarios or fresh cold baseline installs"
+    );
+    ensure!(
+        pinned_cold_baselines >= REQUIRED_FRESH_INSTALLS,
+        "builder QA group has fewer than {REQUIRED_FRESH_INSTALLS} fresh cold installs of the pinned baseline source"
     );
 
     let mut worst = None::<(&BucketKey, u64, u64)>;
@@ -335,6 +363,8 @@ pub(super) fn qualify(
         worst.context("builder QA group has no performance buckets")?;
     Ok(Evidence {
         report_sha256,
+        jobs: expected_jobs,
+        baseline_source: expected_baseline_source.to_owned(),
         valid_pairs: group.valid_pairs,
         worst_p95: WorstP95 {
             machine: bucket.machine.clone(),
@@ -718,6 +748,9 @@ mod tests {
     const NOW: u64 = 1_767_225_600; // 2026-01-01T00:00Z
     const GENERATION: &str = "config-42";
     const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const BASELINE_SOURCE: &str =
+        "1a4b78d9b9b2d33688bb0ca4610129613894718ef471ef28249fadd86ff5a6cc";
+    const JOBS: u32 = 2;
 
     fn key() -> GroupKey {
         GroupKey {
@@ -726,7 +759,7 @@ mod tests {
             arch: "x86_64".into(),
             profile: "kata".into(),
             configuration: "worker-config".into(),
-            baseline: "baseline".into(),
+            baseline: BASELINE_SOURCE.into(),
             legacy_version: "obs-build-v1".into(),
             legacy_worker_image: Some(format!("sha256:{DIGEST}")),
             candidate_engine: "native".into(),
@@ -756,6 +789,11 @@ mod tests {
             };
             fresh += usize::from(cache == "cold" && scenario == "baseline");
             *counts.entry((cache, duration)).or_insert(0u64) += 1;
+            let source = if scenario == "baseline" {
+                BASELINE_SOURCE
+            } else {
+                "scenario-source"
+            };
             let run = |engine: &str, version: &str, total: u64| {
                 let mut evidence = json!({
                     "provenance.json": DIGEST, "observation.json": DIGEST, "receipt": DIGEST,
@@ -774,7 +812,7 @@ mod tests {
                     "run_id": format!("{i}-{engine}-run"), "root_id": format!("{i}-{engine}-root"),
                     "machine": "worker-machine", "cache": cache,
                     "input": {
-                        "source": "src", "config": "cfg", "dependencies": "deps", "macros": "macros",
+                        "source": source, "config": "cfg", "dependencies": "deps", "macros": "macros",
                         "clock": "clock", "grant": "grant", "toolchain": "toolchain",
                         "worker_image": format!("sha256:{DIGEST}"), "quota": "quota",
                         "receipt": "receipt", "receipt_sha256": DIGEST,
@@ -783,7 +821,7 @@ mod tests {
                     "resources": {
                         "setup_ms": 10, "main_ms": 60, "post_ms": 10, "total_ms": total,
                         "peak_memory_bytes": 100, "root_bytes": 100, "staging_bytes": 100,
-                        "host_bytes": 100, "jobs": 2,
+                        "host_bytes": 100, "jobs": JOBS,
                     },
                 })
             };
@@ -816,7 +854,7 @@ mod tests {
                 })
                 .collect();
                 json!({
-                    "key": {"machine": "worker-machine", "cache": cache, "jobs": 2},
+                    "key": {"machine": "worker-machine", "cache": cache, "jobs": JOBS},
                     "pairs": count, "metrics": metrics, "throughput": {
                         "legacy": {"builds": count, "elapsed_ms": count * 100},
                         "candidate": {"builds": count, "elapsed_ms": count * candidate_ms},
@@ -845,7 +883,16 @@ mod tests {
     fn check(report: &Value) -> Result<Evidence> {
         let bytes = serde_json::to_vec(report)?;
         let attestation = serde_json::to_vec(&attestation(&bytes, NOW - 1, NOW + 100))?;
-        qualify(&bytes, &attestation, &key(), GENERATION, NOW, 101)
+        qualify(
+            &bytes,
+            &attestation,
+            &key(),
+            GENERATION,
+            NOW,
+            101,
+            JOBS,
+            BASELINE_SOURCE,
+        )
     }
 
     fn rejected(report: &Value, message: &str) {
@@ -865,9 +912,13 @@ mod tests {
         let assign = AssignJob {
             buildinfo: b"<buildinfo><arch>x86_64</arch><file>patch.spec</file><config>Type: spec</config></buildinfo>".to_vec(),
             grant: Some(ResourceGrant {
-                charged: Some(ResourceVector { cpu_millis: 1000, memory_bytes: 1024, disk_bytes: 1024 }),
-                jobs: 1,
-                cpu_limit_millis: 1000,
+                charged: Some(ResourceVector {
+                    cpu_millis: 2_000,
+                    memory_bytes: 1024,
+                    disk_bytes: 1024,
+                }),
+                jobs: JOBS,
+                cpu_limit_millis: 2_000,
             }),
             ..AssignJob::default()
         };
@@ -891,12 +942,18 @@ mod tests {
             )]),
             shadow_budget: ResourceVector::default(),
         };
-        assert_eq!(rollout.route(&assign)?, Route::Legacy);
+        let admit = |assign| {
+            rollout.admit(assign, |_, route, _, accept| {
+                accept()?;
+                Ok(route)
+            })
+        };
+        assert_eq!(admit(assign.clone())?, Route::Legacy);
         let generation = store::transact(&state_dir, |state| {
             state.compare("test")?;
             Ok(state.read("test").generation.to_owned())
         })?;
-        assert!(matches!(rollout.route(&assign)?, Route::Compare(_)));
+        assert!(matches!(admit(assign.clone())?, Route::Compare(_)));
         let mut report = report(30, 110, None);
         let encoded = serde_json::to_value(&key)?;
         report["groups"][0]["key"] = encoded.clone();
@@ -909,41 +966,113 @@ mod tests {
                 pair[lane]["input"]["quota"] = json!(key.quota);
             }
         }
-        let bytes = serde_json::to_vec(&report)?;
-        let time = now()?;
-        let mut attestation = attestation(&bytes, time, time + 600);
-        attestation["generation"] = json!(generation);
-        std::fs::write(path.join("test.builder-report.json"), &bytes)?;
-        std::fs::write(
-            path.join("test.attestation.json"),
-            serde_json::to_vec(&attestation)?,
-        )?;
-        assert_eq!(rollout.route(&assign)?, Route::Native);
+        let write_evidence = |report: &Value| -> Result<()> {
+            let bytes = serde_json::to_vec(report)?;
+            let time = now()?;
+            let mut attestation = attestation(&bytes, time, time + 600);
+            attestation["generation"] = json!(generation);
+            std::fs::write(path.join("test.builder-report.json"), &bytes)?;
+            std::fs::write(
+                path.join("test.attestation.json"),
+                serde_json::to_vec(&attestation)?,
+            )?;
+            Ok(())
+        };
+        let mut wrong_jobs = report.clone();
+        for pair in wrong_jobs["pairs"]
+            .as_array_mut()
+            .context("test report pairs")?
+        {
+            for lane in ["legacy_run", "candidate_run"] {
+                pair[lane]["resources"]["jobs"] = json!(1);
+            }
+        }
+        wrong_jobs["groups"][0]["performance"][0]["key"]["jobs"] = json!(1);
+        write_evidence(&wrong_jobs)?;
+        assert!(matches!(admit(assign.clone())?, Route::Compare(_)));
+        write_evidence(&report)?;
+        assert_eq!(
+            rollout.admit(assign.clone(), |_, route, _, _| Ok(route))?,
+            Route::Native
+        );
+        assert!(store::transact(&state_dir, |state| {
+            Ok(state.read("test").evidence.is_none())
+        })?);
+        assert_eq!(admit(assign.clone())?, Route::Native);
         let unmatched = AssignJob {
             grant: None,
             ..assign.clone()
         };
-        assert_eq!(rollout.route(&unmatched)?, Route::Legacy);
+        assert_eq!(admit(unmatched.clone())?, Route::Legacy);
         rollout.stop()?;
-        assert_eq!(rollout.route(&assign)?, Route::Stopped);
-        assert_eq!(rollout.route(&unmatched)?, Route::Stopped);
+        assert_eq!(
+            rollout.admit(assign.clone(), |_, route, _, _| Ok(route))?,
+            Route::Stopped
+        );
+        assert_eq!(
+            rollout.admit(unmatched, |_, route, _, _| Ok(route))?,
+            Route::Stopped
+        );
         store::transact(&state_dir, |state| {
             state.rollback("test")?;
             state.resume();
             state.compare("test")
         })?;
-        assert!(matches!(rollout.route(&assign)?, Route::Compare(_)));
+        assert!(matches!(admit(assign)?, Route::Compare(_)));
         Ok(())
     }
 
     #[test]
     fn needs_thirty_distinct_pairs_and_accepts_exactly_ten_percent() {
         rejected(&report(29, 110, None), "group did not pass");
+        let mut overstated = report(29, 110, None);
+        overstated["groups"][0]["valid_pairs"] = json!(30);
+        rejected(&overstated, "pair count does not match");
         let result = check(&report(30, 110, None)).expect("exact limits must qualify");
         assert_eq!(result.valid_pairs, 30);
         assert_eq!(result.worst_p95.legacy_ms, 100);
         assert_eq!(result.worst_p95.candidate_ms, 110);
         rejected(&report(30, 111, None), "p95 regression exceeds");
+    }
+
+    #[test]
+    fn rejects_selected_samples_measured_with_wrong_jobs() -> Result<()> {
+        let mut report = report(30, 100, Some(110));
+        for pair in report["pairs"]
+            .as_array_mut()
+            .context("test report pairs")?
+        {
+            if pair["legacy_run"]["cache"] == "hot" {
+                pair["legacy_run"]["resources"]["jobs"] = json!(JOBS + 1);
+                pair["candidate_run"]["resources"]["jobs"] = json!(JOBS + 1);
+            }
+        }
+        for bucket in report["groups"][0]["performance"]
+            .as_array_mut()
+            .context("test report performance buckets")?
+        {
+            if bucket["key"]["cache"] == "hot" {
+                bucket["key"]["jobs"] = json!(JOBS + 1);
+            }
+        }
+        rejected(&report, "jobs do not match the resource grant");
+        Ok(())
+    }
+
+    #[test]
+    fn only_counts_cold_baselines_with_the_pinned_source() {
+        let mut report = report(30, 100, None);
+        // Five cold baseline pairs, but only the first two match the pin.
+        for i in [12, 18, 24] {
+            report["pairs"][i]["legacy_run"]["input"]["source"] = json!(DIGEST);
+            report["pairs"][i]["candidate_run"]["input"]["source"] = json!(DIGEST);
+        }
+        let result = check(&report).expect("two cold pairs match the pinned baseline");
+        assert_eq!(result.baseline_source, BASELINE_SOURCE);
+
+        report["pairs"][6]["legacy_run"]["input"]["source"] = json!(DIGEST);
+        report["pairs"][6]["candidate_run"]["input"]["source"] = json!(DIGEST);
+        rejected(&report, "fresh cold installs of the pinned baseline source");
     }
 
     #[test]
@@ -1018,15 +1147,37 @@ mod tests {
             pool: "other-pool".into(),
             ..key()
         };
-        assert!(qualify(&bytes, &attestation, &changed, GENERATION, NOW, 100).is_err());
-        assert!(qualify(&bytes, &attestation, &key(), "old-gen", NOW, 100).is_err());
-        assert!(qualify(&bytes, &attestation, &key(), GENERATION, NOW - 1, 100).is_err());
-        assert!(qualify(&bytes, &attestation, &key(), GENERATION, NOW + 100, 100).is_err());
-        assert!(qualify(&bytes, &attestation, &key(), GENERATION, NOW, 99).is_err());
+        let test = |key, generation, now, ttl_secs| {
+            qualify(
+                &bytes,
+                &attestation,
+                key,
+                generation,
+                now,
+                ttl_secs,
+                JOBS,
+                BASELINE_SOURCE,
+            )
+        };
+        let key = key();
+        assert!(test(&changed, GENERATION, NOW, 100).is_err());
+        assert!(test(&key, "old-gen", NOW, 100).is_err());
+        assert!(test(&key, GENERATION, NOW - 1, 100).is_err());
+        assert!(test(&key, GENERATION, NOW + 100, 100).is_err());
+        assert!(test(&key, GENERATION, NOW, 99).is_err());
         report["semantic_success"] = json!(false);
         let tampered = serde_json::to_vec(&report).expect("serialize modified report");
-        let error = qualify(&tampered, &attestation, &key(), GENERATION, NOW, 100)
-            .expect_err("attestation must not accept an altered report");
+        let error = qualify(
+            &tampered,
+            &attestation,
+            &key,
+            GENERATION,
+            NOW,
+            100,
+            JOBS,
+            BASELINE_SOURCE,
+        )
+        .expect_err("attestation must not accept an altered report");
         assert!(error.to_string().contains("report SHA-256"));
     }
 
@@ -1048,11 +1199,22 @@ mod tests {
             GENERATION,
             midnight - 1,
             87_000,
+            JOBS,
+            BASELINE_SOURCE,
         )
         .expect("exception is valid until UTC midnight");
         assert_eq!(qualified.valid_until, midnight);
-        let error = qualify(&bytes, &attestation, &key(), GENERATION, midnight, 87_000)
-            .expect_err("exception must expire at midnight UTC");
+        let error = qualify(
+            &bytes,
+            &attestation,
+            &key(),
+            GENERATION,
+            midnight,
+            87_000,
+            JOBS,
+            BASELINE_SOURCE,
+        )
+        .expect_err("exception must expire at midnight UTC");
         assert!(format!("{error:#}").contains("expired QA normalization"));
     }
 }

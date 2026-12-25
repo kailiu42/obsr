@@ -49,6 +49,17 @@ impl Handle {
             *current = Some(connection);
         });
     }
+
+    pub(super) fn disconnect(&self) {
+        self.lease.send_replace(None);
+    }
+
+    pub(super) fn invalidate(&self) {
+        self.lease.send_modify(|current| {
+            self.stop(CancelMode::Discard);
+            *current = None;
+        });
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -377,13 +388,19 @@ impl Job {
         if self.lease.borrow().is_none() {
             let mut cancellation = self.cancel.clone();
             tokio::select! {
-                _=cancellation.wait_for(|mode|*mode==CancelMode::Discard)=>return Err(Failure::Fenced.into()),
-                result=self.connected()=>{result?;}
+                biased;
+                _ = cancellation.wait_for(|mode| *mode == CancelMode::Discard) => {
+                    return Err(Failure::Fenced.into());
+                }
+                result = self.connected() => result?,
             }
         }
         let client = client.await.map_err(|_| Failure::Retry)?;
         let (connection, req) = {
             let lease = self.lease.borrow();
+            if *self.cancel.borrow() == CancelMode::Discard {
+                return Err(Failure::Fenced.into());
+            }
             let connection = lease.ok_or(Failure::Retry)?;
             if Instant::now() >= connection.deadline {
                 return Err(Failure::Fenced.into());

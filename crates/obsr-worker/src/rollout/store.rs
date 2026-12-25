@@ -56,6 +56,8 @@ pub(super) struct State {
     pending: Option<NamedTempFile>,
     #[serde(skip)]
     store: Store,
+    #[serde(skip)]
+    persisted_audit_len: usize,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -132,24 +134,40 @@ pub(super) fn transact<T>(
 ) -> anyhow::Result<T> {
     let store = Store::open(dir, OFlags::empty())?;
     let snapshot = store.load()?.context("rollout state is not initialized")?;
-    let original = snapshot.audit.len();
     let mut state = State {
+        persisted_audit_len: snapshot.audit.len(),
         snapshot,
         pending: None,
         store,
     };
     let result = edit(&mut state)?;
-    if state.snapshot.audit.len() != original {
-        let temporary = match state.pending.take() {
-            Some(temporary) => temporary,
-            None => state.store.temporary()?,
-        };
-        state.store.save(temporary, &state.snapshot)?;
-    }
+    state.flush()?;
     Ok(result)
 }
 
 impl State {
+    /// Persists changes before an external effect while retaining the pool lock.
+    pub(super) fn flush(&mut self) -> anyhow::Result<()> {
+        if self.snapshot.audit.len() != self.persisted_audit_len {
+            let temporary = match self.pending.take() {
+                Some(temporary) => temporary,
+                None => self.store.temporary()?,
+            };
+            self.store.save(temporary, &self.snapshot)?;
+            self.persisted_audit_len = self.snapshot.audit.len();
+        }
+        Ok(())
+    }
+
+    /// Identifies the most recent stop even after the operator resumes the pool.
+    pub(super) fn stop_epoch(&self) -> usize {
+        self.snapshot
+            .audit
+            .iter()
+            .rposition(|action| matches!(action, Audit::Stop))
+            .map_or(0, |index| index + 1)
+    }
+
     /// Whether the pool must refuse new work regardless of the group's configured mode.
     pub(super) fn stopped(&self) -> bool {
         self.snapshot.stopped
@@ -432,6 +450,32 @@ mod tests {
     }
 
     #[test]
+    fn flushing_admission_does_not_release_the_lock_to_a_pool_stop() -> anyhow::Result<()> {
+        let dir = private_directory()?;
+        let path = dir.path();
+        initialize(path)?;
+        transact(path, |state| {
+            state.compare(GROUP)?;
+            state.flush()?;
+            let competing = File::open(path.join(LOCK))?;
+            assert_eq!(
+                rfs::flock(&competing, FlockOperation::NonBlockingLockExclusive),
+                Err(Errno::AGAIN)
+            );
+            Ok(())
+        })?;
+        transact(path, |state| {
+            assert_eq!(state.read(GROUP).mode, Mode::Compare);
+            state.stop();
+            Ok(())
+        })?;
+        transact(path, |state| {
+            assert!(state.stopped());
+            Ok(())
+        })
+    }
+
+    #[test]
     fn explicit_initialization_and_rollback_survive_reopening() -> anyhow::Result<()> {
         let dir = private_directory()?;
         let path = dir.path();
@@ -530,6 +574,8 @@ mod tests {
         let evidence = Evidence {
             report_sha256: "b".repeat(64),
             valid_pairs: 30,
+            jobs: 1,
+            baseline_source: "a".repeat(64),
             valid_until: u64::MAX,
             worst_p95: WorstP95 {
                 machine: "machine".to_owned(),

@@ -32,6 +32,9 @@
 //! ```
 //! Docker is used only to inspect RPM headers and inspect/install the resulting
 //! RPMs in the pinned offline Leap image, never to run the build under test.
+//! Set `OBSR_NATIVE_KVM_RAW_CAPTURE` to an existing private directory to retain
+//! GNU patch attempt evidence. This is harness evidence, not a production
+//! commit receipt or a validated QA v1 bundle.
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 

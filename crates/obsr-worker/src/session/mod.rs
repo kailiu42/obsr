@@ -31,7 +31,7 @@ use tonic::Streaming;
 
 use crate::config::NativeBootPolicy;
 use crate::executor::pesign;
-use crate::gateway::Gateway;
+use crate::gateway;
 use crate::resources::{self, Execution, Resources};
 use crate::rollout::Route;
 use crate::{Runtime, slot};
@@ -39,10 +39,12 @@ use crate::{Runtime, slot};
 const RETRY_MIN: Duration = Duration::from_millis(250);
 const RETRY_MAX: Duration = Duration::from_secs(10);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+const DISCONNECTED_FENCE_INTERVAL: Duration = Duration::from_secs(1);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 const MIN_REPORT_GRACE: Duration = Duration::from_secs(1);
 const MINIMUM_VERSION_LOG_LIMIT: usize = 80;
 const UNSCHEDULABLE_COOLDOWN: Duration = Duration::from_secs(5 * 60);
+const OUTBOX_UNAVAILABLE: &str = "worker session outbound stream is blocked or closed";
 
 /// Supervises one worker identity across sessions until instructed to exit.
 ///
@@ -200,7 +202,7 @@ impl Frame {
         // The error owns the unsent message; don't attach its payload.
         outbox
             .try_send(self)
-            .map_err(|_| anyhow!("worker session outbound stream is blocked or closed"))
+            .map_err(|_| anyhow!(OUTBOX_UNAVAILABLE))
     }
 }
 
@@ -222,28 +224,46 @@ struct Connection {
     advertised_pesign: bool,
 }
 
+struct Opening {
+    outbox: Outbox,
+    requests: mpsc::Receiver<Frame>,
+    revision: u32,
+    advertised_pesign: bool,
+}
+
+impl Opening {
+    fn new(hello: &Hello) -> Self {
+        // Leave room for simultaneous reports from every slot without letting
+        // a stalled controller accumulate unbounded control messages.
+        let (outbox, requests) = mpsc::channel(3 * hello.slots as usize + 16);
+        Self {
+            outbox,
+            requests,
+            revision: hello.protocol_revision,
+            advertised_pesign: hello
+                .capabilities
+                .iter()
+                .any(|label| label == pesign::CAPABILITY),
+        }
+    }
+}
+
 async fn open(
-    gateway: &Gateway,
-    hello: Hello,
+    mut client: gateway::Client,
+    token_expires: Instant,
+    opening: Opening,
     native_boot_policy: Option<NativeBootPolicy>,
 ) -> Result<Connection, HandshakeError> {
-    let revision = hello.protocol_revision;
-    let advertised_pesign = hello
-        .capabilities
-        .iter()
-        .any(|label| label == pesign::CAPABILITY);
-    let (mut client, token_expires) = gateway
-        .session_client()
-        .await
-        .context("worker session authentication unavailable")?;
-    // Leave room for simultaneous reports from every slot without letting a
-    // stalled controller accumulate an unbounded number of control messages.
-    let (outbox, receive) = mpsc::channel(3 * hello.slots as usize + 16);
-    send(&outbox, Outgoing::Hello(hello))?;
+    let Opening {
+        outbox,
+        requests,
+        revision,
+        advertised_pesign,
+    } = opening;
     let (reported, reports) = mpsc::unbounded_channel();
     // Terminal reports have no gateway acknowledgment. Treat them as sent
     // only once the transport polls them, not while they merely sit in the queue.
-    let requests = ReceiverStream::new(receive).map(move |frame| {
+    let requests = ReceiverStream::new(requests).map(move |frame| {
         if let Some(receipt) = frame.receipt {
             let _ = reported.send(receipt);
         }
@@ -392,10 +412,26 @@ impl Supervisor {
         delay: Duration,
         terminate: &mut Signal,
     ) -> Option<Result<Connection, HandshakeError>> {
+        if !delay.is_zero() {
+            self.during_connect(time::sleep(delay), terminate).await?;
+            metrics::counter!("obsr_worker_reconnects_total").increment(1);
+        }
         let gateway = self.runtime.gateway.clone();
-        let native_boot_policy = self.runtime.config.native_boot_policy();
+        let timeout = Instant::now() + HANDSHAKE_TIMEOUT;
+        let authenticated = self
+            .during_connect(
+                time::timeout_at(timeout, gateway.session_client()),
+                terminate,
+            )
+            .await?;
+        let (client, token_expires) = match authenticated
+            .context("waiting for worker session handshake")
+            .and_then(|result| result.context("worker session authentication unavailable"))
+        {
+            Ok(session) => session,
+            Err(error) => return Some(Err(error.into())),
+        };
         let mut hello = hello.clone();
-        hello.resume = self.slots.resume();
         match self.runtime.resources.native_active() {
             Ok(true) => hello
                 .capabilities
@@ -403,16 +439,38 @@ impl Supervisor {
             Ok(false) => {}
             Err(error) => tracing::error!(%error, "cannot advertise native rollout capability"),
         }
-        let connecting = async {
-            if !delay.is_zero() {
-                time::sleep(delay).await;
-                metrics::counter!("obsr_worker_reconnects_total").increment(1);
-            }
-            time::timeout(HANDSHAKE_TIMEOUT, open(&gateway, hello, native_boot_policy))
-                .await
-                .context("waiting for worker session handshake")?
+        let opening = match self.slots.queue_hello(&self.runtime.resources, hello) {
+            Ok(opening) => opening,
+            Err(error) => return Some(Err(error.into())),
         };
+        let open = open(
+            client,
+            token_expires,
+            opening,
+            self.runtime.config.native_boot_policy(),
+        );
+        let connected = self
+            .during_connect(time::timeout_at(timeout, open), terminate)
+            .await?;
+        Some(
+            match connected.context("waiting for worker session handshake") {
+                Ok(connection) => connection,
+                Err(error) => Err(error.into()),
+            },
+        )
+    }
+
+    async fn during_connect<T>(
+        &mut self,
+        connecting: impl Future<Output = T>,
+        terminate: &mut Signal,
+    ) -> Option<T> {
         tokio::pin!(connecting);
+        let mut fence = time::interval_at(
+            Instant::now() + DISCONNECTED_FENCE_INTERVAL,
+            DISCONNECTED_FENCE_INTERVAL,
+        );
+        fence.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
             self.advance_shutdown();
             self.slots.expire(None, Instant::now());
@@ -427,6 +485,9 @@ impl Supervisor {
             tokio::select! {
                 biased;
                 _ = until(deadline) => {},
+                _ = fence.tick() => {
+                    self.slots.refresh_pool(&self.runtime.resources);
+                }
                 result = &mut connecting => return Some(result),
                 Some(event) = self.events.recv() => { self.event(event); }
                 _ = terminate.recv() => self.terminate(),
@@ -459,6 +520,7 @@ impl Supervisor {
         let resume_deadline = now + heartbeat * 2;
         let mut ticks = time::interval_at(now + heartbeat, heartbeat);
         ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        self.slots.refresh_pool(&runtime.resources);
         let mut advertise = true;
         loop {
             self.advance_shutdown();
@@ -512,19 +574,15 @@ impl Supervisor {
                 }
                 Some(event) = self.events.recv() => advertise |= self.event(event),
                 _ = ticks.tick() => {
-                    let stopped = runtime.resources.stopped();
-                    if stopped && !self.slots.paused {
-                        runtime.ready.send_replace(false);
-                        for assignment in self.slots.entries.iter_mut().flatten() {
-                            assignment.reject();
-                        }
-                    }
-                    advertise |= mem::replace(&mut self.slots.paused, stopped) != stopped;
-                    send(sink.outbox, Outgoing::Heartbeat(self.slots.heartbeat()))?;
+                    let was_paused = self.slots.paused;
+                    self.slots.send_heartbeat(sink.outbox, &runtime.resources)?;
+                    advertise |= self.slots.paused != was_paused;
                 }
                 message = receive_message(stream) => {
                     let message = message?.context("worker session stream ended")?;
+                    let was_paused = self.slots.paused;
                     self.control(sink, message)?;
+                    advertise |= self.slots.paused != was_paused;
                 }
             }
         }
@@ -551,7 +609,12 @@ impl Supervisor {
                 )?;
             }
             Incoming::LeaseRenewed(renewed) => {
-                self.slots.renew(renewed, sink.revision, sink.persistence)?;
+                self.slots.renew(
+                    &self.runtime.resources,
+                    renewed,
+                    sink.revision,
+                    sink.persistence,
+                )?;
             }
             Incoming::CancelJob(cancel) => self.slots.cancel(cancel),
             Incoming::Sysrq(sysrq) => {
@@ -682,6 +745,7 @@ impl Supervisor {
     fn disconnected(&mut self) {
         self.runtime.ready.send_replace(false);
         self.slots.disconnected();
+        self.slots.refresh_pool(&self.runtime.resources);
     }
 }
 
@@ -700,9 +764,24 @@ async fn until(deadline: Option<Instant>) {
     }
 }
 
+#[derive(Clone, Copy)]
+struct AssignmentId {
+    job_id: u64,
+    attempt: u32,
+    lease_id: u64,
+}
+
+enum Admission {
+    Accepted,
+    Refused(Mode),
+    Rejected(RejectReason),
+    OutboxUnavailable,
+}
+
 struct Slots {
     entries: Vec<Option<Assignment>>,
     paused: bool,
+    stop_epoch: usize,
     deferred_start: bool,
     cooldown_until: Option<Instant>,
 }
@@ -712,6 +791,7 @@ impl Slots {
         Self {
             entries: (0..count).map(|_| None).collect(),
             paused: false,
+            stop_epoch: 0,
             deferred_start: false,
             cooldown_until: None,
         }
@@ -779,6 +859,41 @@ impl Slots {
             .filter(|slot| (slot.job_id, slot.attempt) == (job_id, attempt))
     }
 
+    fn observe_pool(&mut self, stopped: bool, stop_epoch: usize) {
+        // A stop can have come and gone while the worker was disconnected.
+        if stopped || stop_epoch != self.stop_epoch {
+            for assignment in self.entries.iter_mut().flatten() {
+                if !matches!(assignment.lease, Lease::Rejected) {
+                    assignment.reject();
+                }
+            }
+        }
+        self.paused = stopped;
+        self.stop_epoch = stop_epoch;
+    }
+
+    fn with_pool_fence<T>(
+        &mut self,
+        resources: &Resources,
+        act: impl FnOnce(&mut Self) -> T,
+    ) -> Option<T> {
+        match resources.with_pool_fence(|stopped, stop_epoch| {
+            self.observe_pool(stopped, stop_epoch);
+            Ok(act(self))
+        }) {
+            Ok(value) => Some(value),
+            Err(error) => {
+                tracing::error!(%error, "cannot read shared rollout state");
+                self.observe_pool(true, self.stop_epoch);
+                None
+            }
+        }
+    }
+
+    fn refresh_pool(&mut self, resources: &Resources) {
+        let _ = self.with_pool_fence(resources, |_| ());
+    }
+
     fn assign(
         &mut self,
         sink: SessionSink<'_>,
@@ -787,18 +902,29 @@ impl Slots {
         mut assign: AssignJob,
         spawn: impl FnOnce(u32, AssignJob, CapabilityToken, slot::Launch) -> slot::Handle,
     ) -> Result<()> {
+        let id = AssignmentId {
+            job_id: assign.job_id,
+            attempt: assign.attempt,
+            lease_id: assign.lease_id,
+        };
         let lease = Grant {
             id: assign.lease_id,
             expires_at: assign.lease_expires_at,
             token: mem::take(&mut assign.capability_token),
         };
-        if let Some((index, assignment)) = self.find(assign.job_id, assign.attempt) {
+        if self.find(id.job_id, id.attempt).is_some() {
             // A duplicate is not a second assignment, even while draining.
             // Only a newer generation can confirm resume via AssignJob.
-            if lease.id > assignment.generation {
-                assignment.renew(index, lease, sink.revision, sink.persistence)?;
-            }
-            return Ok(());
+            return self
+                .with_pool_fence(resources, |slots| {
+                    if let Some((index, assignment)) = slots.find(id.job_id, id.attempt)
+                        && lease.id > assignment.generation
+                    {
+                        return assignment.renew(index, lease, sink.revision, sink.persistence);
+                    }
+                    Ok(())
+                })
+                .unwrap_or(Ok(()));
         }
 
         let idle = self.entries.iter().position(Option::is_none);
@@ -812,21 +938,16 @@ impl Slots {
             || assign.attempt == 0
             || (!sink.sends_resources() && idle.is_none())
         {
-            return self.refuse(sink, resources, mode, &assign);
+            return self.refuse(sink, resources, mode, id);
         }
         let Some((expiry, token)) = lease.validate() else {
-            return self.refuse(sink, resources, mode, &assign);
+            return self.refuse(sink, resources, mode, id);
         };
         if self.cooldown_until.is_some() {
-            return self.reject(
-                sink,
-                resources,
-                &assign,
-                RejectReason::InsufficientResources,
-            );
+            return self.reject(sink, resources, id, RejectReason::InsufficientResources);
         }
         if self.deferred_start && assign.grant.is_none() {
-            return self.reject(sink, resources, &assign, RejectReason::InvalidGrant);
+            return self.reject(sink, resources, id, RejectReason::InvalidGrant);
         }
         if !sink.sends_resources() {
             assign.grant = None;
@@ -835,107 +956,130 @@ impl Slots {
             && let Err(reason) =
                 resources.check_assignment(&assign, &runtime.config.worker.hostarch)
         {
-            return self.reject(sink, resources, &assign, reason);
+            return self.reject(sink, resources, id, reason);
         }
-        let route = match resources.route(&assign) {
-            Ok(route) => route,
-            Err(error) => {
-                tracing::error!(%error, "cannot determine executor rollout state");
-                Route::Stopped
+        let admission = match resources.admit(assign, |assign, route, stop_epoch, accept| {
+            let stopped = route == Route::Stopped;
+            self.observe_pool(stopped, stop_epoch);
+            if stopped {
+                return Ok(Admission::Refused(Mode::Draining));
             }
-        };
-        if route == Route::Stopped {
-            return self.refuse(sink, resources, Mode::Draining, &assign);
-        }
-        let execution = if route == Route::Native {
-            Execution::NativeKvm
-        } else {
-            Execution::Legacy
-        };
-        let remaining = self.remaining(resources);
-        let charge = match assign
-            .grant
-            .as_ref()
-            .map(|grant| resources.charge(grant, execution))
-            .transpose()
-        {
-            Ok(charge) => charge.unwrap_or_else(|| resources.static_charge(execution)),
-            Err(reason) => return self.reject(sink, resources, &assign, reason),
-        };
-        let enforce_static = resources.enforces_static_budget() || assign.grant.is_some();
-        let Some(index) = idle.filter(|_| !enforce_static || resources::fits(charge, remaining))
-        else {
-            if !sink.sends_resources() {
-                return self.refuse(sink, resources, mode, &assign);
-            }
-            return self.reject(
-                sink,
-                resources,
-                &assign,
-                RejectReason::InsufficientResources,
-            );
-        };
-        let compare = if let Route::Compare(comparison) = route {
-            Some(comparison)
-        } else {
-            None
-        };
-        let shadow_charge =
-            if compare.is_some() && self.entries.iter().flatten().all(|entry| !entry.shadow) {
-                assign
-                    .grant
-                    .as_ref()
-                    .and_then(|grant| resources.shadow_charge(grant, charge, remaining))
+            let execution = if route == Route::Native {
+                Execution::NativeKvm
+            } else {
+                Execution::Legacy
+            };
+            let remaining = self.remaining(resources);
+            let charge = match assign
+                .grant
+                .as_ref()
+                .map(|grant| resources.charge(grant, execution))
+                .transpose()
+            {
+                Ok(charge) => charge.unwrap_or_else(|| resources.static_charge(execution)),
+                Err(reason) => return Ok(Admission::Rejected(reason)),
+            };
+            let enforce_static = resources.enforces_static_budget() || assign.grant.is_some();
+            let Some(index) =
+                idle.filter(|_| !enforce_static || resources::fits(charge, remaining))
+            else {
+                return Ok(if sink.sends_resources() {
+                    Admission::Rejected(RejectReason::InsufficientResources)
+                } else {
+                    Admission::Refused(mode)
+                });
+            };
+            let compare = if let Route::Compare(comparison) = route {
+                Some(comparison)
             } else {
                 None
             };
-        if compare.is_some() && shadow_charge.is_none() {
-            tracing::info!(
-                job_id = assign.job_id,
-                attempt = assign.attempt,
-                "shadow replay not covered: independent capacity unavailable"
-            );
-        }
-        let charge = shadow_charge.map_or(charge, |shadow| ResourceVector {
-            cpu_millis: charge.cpu_millis + shadow.cpu_millis,
-            memory_bytes: charge.memory_bytes + shadow.memory_bytes,
-            disk_bytes: charge.disk_bytes + shadow.disk_bytes,
-        });
-        let start = if self.deferred_start {
-            Start::Pending
-        } else {
-            send(
-                sink.outbox,
-                Outgoing::JobStarted(JobStarted {
-                    job_id: assign.job_id,
-                    attempt: assign.attempt,
-                    slot: index as u32,
-                }),
-            )?;
-            Start::Reported
+            let shadow_charge =
+                if compare.is_some() && self.entries.iter().flatten().all(|entry| !entry.shadow) {
+                    assign
+                        .grant
+                        .as_ref()
+                        .and_then(|grant| resources.shadow_charge(grant, charge, remaining))
+                } else {
+                    None
+                };
+            if compare.is_some() && shadow_charge.is_none() {
+                tracing::info!(
+                    job_id = id.job_id,
+                    attempt = id.attempt,
+                    "shadow replay not covered: independent capacity unavailable"
+                );
+            }
+            let charge = shadow_charge.map_or(charge, |shadow| ResourceVector {
+                cpu_millis: charge.cpu_millis + shadow.cpu_millis,
+                memory_bytes: charge.memory_bytes + shadow.memory_bytes,
+                disk_bytes: charge.disk_bytes + shadow.disk_bytes,
+            });
+            // Once promotion is persisted, accepting the job cannot fail because
+            // the outbound stream stopped taking messages.
+            let started = if self.deferred_start {
+                None
+            } else {
+                match sink.outbox.try_reserve() {
+                    Ok(permit) => Some(permit),
+                    Err(_) => return Ok(Admission::OutboxUnavailable),
+                }
+            };
+            if Instant::now() >= expiry.deadline {
+                return Ok(Admission::Refused(mode));
+            }
+            accept()?;
+            let start = if let Some(permit) = started {
+                permit.send(Frame {
+                    body: request(Outgoing::JobStarted(JobStarted {
+                        job_id: id.job_id,
+                        attempt: id.attempt,
+                        slot: index as u32,
+                    })),
+                    receipt: None,
+                });
+                Start::Reported
+            } else {
+                Start::Pending
+            };
+            let launch = slot::Launch {
+                execution,
+                shadow: compare.filter(|_| shadow_charge.is_some()),
+                deadline: expiry.deadline,
+                revision: sink.revision,
+                pesign_admitted: sink.admits_pesign(),
+            };
+            self.entries[index] = Some(Assignment {
+                job_id: id.job_id,
+                attempt: id.attempt,
+                generation: id.lease_id,
+                lease: Lease::Held(expiry),
+                charge,
+                shadow: shadow_charge.is_some(),
+                start,
+                work: Work::Running(spawn(index as u32, assign, token, launch)),
+            });
+            Ok(Admission::Accepted)
+        }) {
+            Ok(admission) => admission,
+            Err(error) => {
+                tracing::error!(%error, "cannot complete executor rollout admission");
+                self.refresh_pool(resources);
+                Admission::Refused(Mode::Draining)
+            }
         };
-        let launch = slot::Launch {
-            execution,
-            shadow: compare.filter(|_| shadow_charge.is_some()),
-            deadline: expiry.deadline,
-            revision: sink.revision,
-            pesign_admitted: sink.admits_pesign(),
-        };
-        self.entries[index] = Some(Assignment {
-            job_id: assign.job_id,
-            attempt: assign.attempt,
-            generation: assign.lease_id,
-            lease: Lease::Held(expiry),
-            charge,
-            shadow: shadow_charge.is_some(),
-            start,
-            work: Work::Running(spawn(index as u32, assign, token, launch)),
-        });
-        self.update_metrics(resources);
-        if sink.sends_resources() && !self.deferred_start {
-            self.advertise(sink, resources, mode)?;
+        match admission {
+            Admission::Accepted => {
+                self.update_metrics(resources);
+                if sink.sends_resources() && !self.deferred_start {
+                    self.advertise(sink, resources, mode)?;
+                }
+                Ok(())
+            }
+            Admission::Refused(mode) => self.refuse(sink, resources, mode, id),
+            Admission::Rejected(reason) => self.reject(sink, resources, id, reason),
+            Admission::OutboxUnavailable => bail!(OUTBOX_UNAVAILABLE),
         }
-        Ok(())
     }
 
     fn refuse(
@@ -943,14 +1087,14 @@ impl Slots {
         sink: SessionSink<'_>,
         resources: &Resources,
         mode: Mode,
-        assign: &AssignJob,
+        id: AssignmentId,
     ) -> Result<()> {
         // W6: a refused assignment never reaches a slot or sends JobStarted.
         send(
             sink.outbox,
             Outgoing::JobFinished(JobFinished {
-                job_id: assign.job_id,
-                attempt: assign.attempt,
+                job_id: id.job_id,
+                attempt: id.attempt,
                 outcome: JobOutcome::Badhost.into(),
                 committed: false,
             }),
@@ -965,7 +1109,7 @@ impl Slots {
         &self,
         sink: SessionSink<'_>,
         resources: &Resources,
-        assign: &AssignJob,
+        id: AssignmentId,
         reason: RejectReason,
     ) -> Result<()> {
         metrics::counter!("obsr_worker_resource_rejections_total", "reason" => reason.as_str_name())
@@ -973,9 +1117,9 @@ impl Slots {
         send(
             sink.outbox,
             Outgoing::RejectJob(RejectJob {
-                job_id: assign.job_id,
-                attempt: assign.attempt,
-                lease_id: assign.lease_id,
+                job_id: id.job_id,
+                attempt: id.attempt,
+                lease_id: id.lease_id,
                 reason: reason.into(),
             }),
         )?;
@@ -1034,11 +1178,25 @@ impl Slots {
         Ok(true)
     }
 
+    fn queue_hello(&mut self, resources: &Resources, mut hello: Hello) -> Result<Opening> {
+        let opening = Opening::new(&hello);
+        self.with_pool_fence(resources, |slots| {
+            hello.resume = slots.resume();
+            send(&opening.outbox, Outgoing::Hello(mem::take(&mut hello)))
+        })
+        .unwrap_or_else(|| {
+            hello.resume.clear();
+            send(&opening.outbox, Outgoing::Hello(hello))
+        })?;
+        Ok(opening)
+    }
+
     fn resume(&self) -> Vec<ResumeJob> {
-        // W1: local termination doesn't release an attempt; JobFinished does.
+        // W1: keep unreported terminal work, but never request a fenced lease.
         self.entries
             .iter()
             .flatten()
+            .filter(|slot| !matches!(slot.lease, Lease::Rejected))
             .map(|slot| ResumeJob {
                 job_id: slot.job_id,
                 attempt: slot.attempt,
@@ -1053,20 +1211,30 @@ impl Slots {
                 .entries
                 .iter()
                 .enumerate()
-                .map(|(index, slot)| {
+                .filter_map(|(index, slot)| {
                     let (state, job_id, attempt) = match slot {
+                        // Teardown still occupies local capacity; it must not
+                        // ask the dispatcher to renew the rejected attempt.
+                        Some(slot) if matches!(slot.lease, Lease::Rejected) => return None,
                         Some(slot) => (SlotState::Busy, slot.job_id, slot.attempt),
                         None => (SlotState::Idle, 0, 0),
                     };
-                    SlotStatus {
+                    Some(SlotStatus {
                         slot: index as u32,
                         state: state.into(),
                         job_id,
                         attempt,
-                    }
+                    })
                 })
                 .collect(),
         }
+    }
+
+    fn send_heartbeat(&mut self, outbox: &Outbox, resources: &Resources) -> Result<()> {
+        self.with_pool_fence(resources, |slots| {
+            send(outbox, Outgoing::Heartbeat(slots.heartbeat()))
+        })
+        .unwrap_or_else(|| send(outbox, Outgoing::Heartbeat(self.heartbeat())))
     }
 
     fn disconnected(&mut self) {
@@ -1080,7 +1248,7 @@ impl Slots {
             if let Lease::Held(expiry) = assignment.lease {
                 assignment.lease = Lease::AwaitingResume(Some(expiry.deadline));
                 if let Work::Running(handle) = &assignment.work {
-                    handle.lease.send_replace(None);
+                    handle.disconnect();
                 }
             }
         }
@@ -1088,25 +1256,29 @@ impl Slots {
 
     fn renew(
         &mut self,
+        resources: &Resources,
         renewed: LeaseRenewed,
         revision: u32,
         runtime: Option<&Runtime>,
     ) -> Result<()> {
         // W10: v1 doesn't yet carry cancellation in LeaseRenewed. Any cancel
         // supplied alongside a renewal follows the same `cancel` path.
-        if let Some((index, assignment)) = self.find(renewed.job_id, renewed.attempt) {
-            assignment.renew(
-                index,
-                Grant {
-                    id: renewed.lease_id,
-                    expires_at: renewed.lease_expires_at,
-                    token: renewed.capability_token,
-                },
-                revision,
-                runtime,
-            )?;
-        }
-        Ok(())
+        self.with_pool_fence(resources, |slots| {
+            if let Some((index, assignment)) = slots.find(renewed.job_id, renewed.attempt) {
+                return assignment.renew(
+                    index,
+                    Grant {
+                        id: renewed.lease_id,
+                        expires_at: renewed.lease_expires_at,
+                        token: renewed.capability_token,
+                    },
+                    revision,
+                    runtime,
+                );
+            }
+            Ok(())
+        })
+        .unwrap_or(Ok(()))
     }
 
     fn cancel(&mut self, cancel: CancelJob) {
@@ -1353,12 +1525,13 @@ struct Grant {
 impl Grant {
     fn validate(self) -> Option<(Expiry, CapabilityToken)> {
         let token = CapabilityToken::try_from(self.token).ok()?;
+        let reference = Instant::now();
         let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
         let remaining = Duration::from_secs(self.expires_at).checked_sub(now)?;
         if self.id == 0 || remaining.is_zero() {
             return None;
         }
-        let deadline = Instant::now().checked_add(remaining)?;
+        let deadline = reference.checked_add(remaining)?;
         Some((
             Expiry {
                 unix_seconds: self.expires_at,
@@ -1446,8 +1619,7 @@ impl Assignment {
     fn reject(&mut self) {
         self.lease = Lease::Rejected;
         if let Work::Running(handle) = &self.work {
-            handle.stop(CancelMode::Discard);
-            handle.lease.send_replace(None);
+            handle.invalidate();
         }
     }
 
@@ -1548,6 +1720,14 @@ mod tests {
 
     fn resource_fixture() -> Resources {
         Resources::fixture(vector(2), vector(1))
+    }
+
+    fn shared_pool_fixture() -> Result<(tempfile::TempDir, Resources, Resources)> {
+        let state = tempfile::tempdir()?;
+        let pool = state.path().join("pool");
+        let worker = Resources::rollout_fixture(vector(2), vector(1), &pool)?;
+        let operator = Resources::rollout_fixture(vector(2), vector(1), &pool)?;
+        Ok((state, worker, operator))
     }
 
     fn legacy(outbox: &Outbox) -> SessionSink<'_> {
@@ -1715,7 +1895,12 @@ mod tests {
         );
         assert_eq!(slots.free(), 0);
 
-        slots.renew(renewed(GENERATION + 1, RENEWED), 1, None)?;
+        slots.renew(
+            &resource_fixture(),
+            renewed(GENERATION + 1, RENEWED),
+            1,
+            None,
+        )?;
         slots.report(&send)?;
         let frame = receive.try_recv()?;
         assert_eq!(frame.body, request(Outgoing::JobFinished(finished(true))));
@@ -1732,15 +1917,22 @@ mod tests {
     fn w2_stale_renewal_cannot_resume_but_same_generation_can_rotate_live_capability() -> Result<()>
     {
         let (mut slots, observed) = fixture()?;
-        slots.renew(renewed(GENERATION, RENEWED), 1, None)?;
+        let resources = resource_fixture();
+        slots.renew(&resources, renewed(GENERATION, RENEWED), 1, None)?;
         assert_eq!(observed.cap.borrow().as_str(), RENEWED);
 
         slots.disconnected();
-        slots.renew(renewed(GENERATION, TOKEN), RESOURCE_PROTOCOL_REVISION, None)?;
+        slots.renew(
+            &resources,
+            renewed(GENERATION, TOKEN),
+            RESOURCE_PROTOCOL_REVISION,
+            None,
+        )?;
         assert_eq!(*observed.lease.borrow(), None);
         assert_eq!(observed.cap.borrow().as_str(), RENEWED);
 
         slots.renew(
+            &resources,
             renewed(GENERATION + 1, TOKEN),
             RESOURCE_PROTOCOL_REVISION,
             None,
@@ -1766,7 +1958,12 @@ mod tests {
         slots.expire(Some(deadline), now);
         assert_eq!(*observed.cancel.borrow(), CancelMode::Unspecified);
         slots.expire(Some(deadline), deadline);
-        slots.renew(renewed(GENERATION + 1, RENEWED), 1, None)?;
+        slots.renew(
+            &resource_fixture(),
+            renewed(GENERATION + 1, RENEWED),
+            1,
+            None,
+        )?;
 
         assert_eq!(*observed.cancel.borrow(), CancelMode::Discard);
         assert_eq!(*observed.lease.borrow(), None);
@@ -1788,12 +1985,82 @@ mod tests {
         assert_eq!(slots.deadlines(None).next(), Some(expiry));
         slots.expire(None, expiry);
         slots.renew(
+            &resource_fixture(),
             renewed(GENERATION + 1, TOKEN),
             RESOURCE_PROTOCOL_REVISION,
             None,
         )?;
         assert_eq!(*observed.cancel.borrow(), CancelMode::Discard);
         assert!(observed.lease.borrow().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn pool_stop_during_disconnect_fences_before_hello_and_heartbeat() -> Result<()> {
+        for hello_first in [false, true] {
+            let (_state, worker, operator) = shared_pool_fixture()?;
+            let (mut slots, observed) = fixture()?;
+            slots.disconnected();
+            operator.stop_rollout()?;
+
+            if hello_first {
+                let mut opening = slots.queue_hello(
+                    &worker,
+                    Hello {
+                        slots: 1,
+                        ..Hello::default()
+                    },
+                )?;
+                let Some(Outgoing::Hello(hello)) = opening.requests.try_recv()?.body.message else {
+                    bail!("reconnect did not queue Hello");
+                };
+                assert!(hello.resume.is_empty());
+            } else {
+                let (outbox, mut receive) = mpsc::channel(1);
+                slots.send_heartbeat(&outbox, &worker)?;
+                assert_eq!(
+                    receive.try_recv()?.body,
+                    request(Outgoing::Heartbeat(Heartbeat { slots: vec![] })),
+                );
+            }
+            assert_eq!(*observed.cancel.borrow(), CancelMode::Discard);
+            assert!(observed.lease.borrow().is_none());
+            assert_eq!(slots.free(), 0, "teardown still occupies local capacity");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pool_stop_and_resume_cannot_revive_disconnected_work_before_heartbeat() -> Result<()> {
+        for duplicate in [false, true] {
+            let (_state, worker, operator) = shared_pool_fixture()?;
+            let (mut slots, observed) = fixture()?;
+            slots.disconnected();
+            operator.stop_rollout()?;
+            operator.resume_rollout()?;
+
+            let (outbox, _receive) = mpsc::channel(1);
+            if duplicate {
+                slots.assign(
+                    rev2(&outbox),
+                    &worker,
+                    Mode::Accepting,
+                    assign(JOB, GENERATION + 1, RENEWED),
+                    unexpected_start,
+                )?;
+            } else {
+                slots.renew(
+                    &worker,
+                    renewed(GENERATION + 1, RENEWED),
+                    RESOURCE_PROTOCOL_REVISION,
+                    None,
+                )?;
+            }
+            assert_eq!(*observed.cancel.borrow(), CancelMode::Discard);
+            assert!(observed.lease.borrow().is_none());
+            assert_eq!(observed.cap.borrow().as_str(), TOKEN);
+            assert!(slots.resume().is_empty());
+        }
         Ok(())
     }
 
@@ -1853,7 +2120,12 @@ mod tests {
 
         slots.cancel(cancel(ATTEMPT, CancelMode::Discard));
         slots.cancel(cancel(ATTEMPT, CancelMode::Kill));
-        slots.renew(renewed(GENERATION + 1, RENEWED), 1, None)?;
+        slots.renew(
+            &resource_fixture(),
+            renewed(GENERATION + 1, RENEWED),
+            1,
+            None,
+        )?;
         assert_eq!(*observed.cancel.borrow(), CancelMode::Discard);
         assert_eq!(*observed.lease.borrow(), None);
 
@@ -1914,7 +2186,7 @@ mod tests {
     fn rev2_rejects_before_start_with_lease_checks_first_and_retains_only_admitted_jobs()
     -> Result<()> {
         let (mut slots, _) = fixture()?;
-        let resources = resource_fixture();
+        let (_state, resources, _operator) = shared_pool_fixture()?;
         let (send, mut receive) = mpsc::channel(2);
         let sink = rev2(&send);
         let job = JOB + 1;
@@ -2053,7 +2325,12 @@ mod tests {
 
         slots.disconnected();
         assert_eq!(slots.resume()[0].lease_id, GENERATION);
-        slots.renew(renewed(GENERATION + 1, RENEWED), 1, None)?;
+        slots.renew(
+            &resource_fixture(),
+            renewed(GENERATION + 1, RENEWED),
+            1,
+            None,
+        )?;
         let (send, mut receive) = mpsc::channel(1);
         slots.report(&send)?;
         assert_eq!(
@@ -2107,7 +2384,7 @@ mod tests {
             let (send, mut receive) = mpsc::channel(2);
             let sink = rev2(&send);
             assert_eq!(slots.resume()[0].lease_id, GENERATION);
-            slots.renew(renewed(GENERATION, TOKEN), sink.revision, None)?;
+            slots.renew(&resources, renewed(GENERATION, TOKEN), sink.revision, None)?;
             assert_eq!(*observed.lease.borrow(), None);
             assert!(!slots.report_starts(sink.outbox)?);
             slots.advertise(sink, &resources, Mode::Accepting)?;
@@ -2117,7 +2394,12 @@ mod tests {
                 assert!(receive.try_recv().is_err(), "start lease is unconfirmed");
             }
 
-            slots.renew(renewed(GENERATION + 1, RENEWED), sink.revision, None)?;
+            slots.renew(
+                &resources,
+                renewed(GENERATION + 1, RENEWED),
+                sink.revision,
+                None,
+            )?;
             assert_eq!(observed.cap.borrow().as_str(), RENEWED);
             assert_eq!(
                 observed.lease.borrow().as_ref().map(|lease| lease.id),
@@ -2160,7 +2442,12 @@ mod tests {
         );
         assert_eq!(slots.resume()[0].lease_id, GENERATION);
 
-        slots.renew(renewed(GENERATION + 1, RENEWED), sink.revision, None)?;
+        slots.renew(
+            &resources,
+            renewed(GENERATION + 1, RENEWED),
+            sink.revision,
+            None,
+        )?;
         slots.report(sink.outbox)?;
         slots.advertise(sink, &resources, Mode::Accepting)?;
         let frame = receive.try_recv()?;
