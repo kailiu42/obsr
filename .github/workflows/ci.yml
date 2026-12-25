@@ -205,11 +205,15 @@ jobs:
           cargo kani "${packages[@]}" -j 2 --output-format terse \
             -Z unstable-options --harness-timeout 120s
 
-  fuzz-smoke:
+  fuzz-plan:
     needs: changes
     if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.fuzz == 'true') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 10
+    outputs:
+      has_targets: ${{ steps.plan.outputs.has_targets }}
+      seconds: ${{ steps.plan.outputs.seconds }}
+      matrix: ${{ steps.plan.outputs.matrix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -236,46 +240,85 @@ jobs:
               "$count" "$budget" "$minimum"
             exit 1
           fi
-          printf 'has_targets=true\nseconds=%s\n' "$((budget / count))" >> "$GITHUB_OUTPUT"
+          matrix=$(jq -ce '.fuzz | group_by(.dir) | map({package: .[0].package, dir: .[0].dir, targets: map(.target)})' "$plan")
+          printf 'has_targets=true\nseconds=%s\nmatrix=%s\n' \
+            "$((budget / count))" "$matrix" >> "$GITHUB_OUTPUT"
+
+  fuzz-smoke-run:
+    name: fuzz-smoke-run (${{ matrix.package }})
+    needs: fuzz-plan
+    if: needs.fuzz-plan.outputs.has_targets == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.fuzz-plan.outputs.matrix) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: fuzz-${{ matrix.package }}
+          workspaces: ${{ matrix.dir }} -> target
       - name: Check fuzz projects
-        if: steps.plan.outputs.has_targets == 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          dirs=$(jq -er '.fuzz | map(.dir) | unique[]' "$RUNNER_TEMP/obsr-verify-plan.json")
-          while IFS= read -r dir; do
-            cargo fmt --manifest-path "$dir/Cargo.toml" -- --check
-            cargo clippy --manifest-path "$dir/Cargo.toml" --locked -- -D warnings
-          done <<< "$dirs"
-      - name: Install cargo-fuzz
-        if: steps.plan.outputs.has_targets == 'true'
-        shell: bash
-        run: |
-          cat .github/verify-tools.env >> "$GITHUB_ENV"
-      - if: steps.plan.outputs.has_targets == 'true'
-        run: cargo install cargo-fuzz --version "$CARGO_FUZZ_VERSION" --locked
-      - name: Run fuzz targets on stable without a sanitizer
-        if: steps.plan.outputs.has_targets == 'true'
         shell: bash
         env:
-          FUZZ_SECONDS: ${{ steps.plan.outputs.seconds }}
+          FUZZ_DIR: ${{ matrix.dir }}
         run: |
           set -euo pipefail
-          targets=$(jq -er '.fuzz[] | [.dir, .target] | @tsv' "$RUNNER_TEMP/obsr-verify-plan.json")
-          while IFS=$'\t' read -r dir target; do
-            printf 'Fuzzing %s/%s for %s seconds\n' "$dir" "$target" "$FUZZ_SECONDS"
-            mkdir -p -- "$dir/corpus/$target"
-            cargo fuzz run --fuzz-dir="$dir" --sanitizer none "$target" \
-              "./$dir/corpus/$target" "./$dir/regressions/$target" \
+          cargo fmt --manifest-path "$FUZZ_DIR/Cargo.toml" -- --check
+          cargo clippy --manifest-path "$FUZZ_DIR/Cargo.toml" --locked -- -D warnings
+      - run: cat .github/verify-tools.env >> "$GITHUB_ENV"
+      - name: Install cargo-fuzz
+        run: |
+          cargo install cargo-fuzz --version "$CARGO_FUZZ_VERSION" --locked
+      - name: Run fuzz targets on stable without a sanitizer
+        shell: bash
+        env:
+          FUZZ_DIR: ${{ matrix.dir }}
+          FUZZ_TARGETS: ${{ toJSON(matrix.targets) }}
+          FUZZ_SECONDS: ${{ needs.fuzz-plan.outputs.seconds }}
+        run: |
+          set -euo pipefail
+          targets=$(jq -er '.[]' <<< "$FUZZ_TARGETS")
+          while IFS= read -r target; do
+            printf 'Fuzzing %s/%s for %s seconds\n' "$FUZZ_DIR" "$target" "$FUZZ_SECONDS"
+            mkdir -p -- "$FUZZ_DIR/corpus/$target"
+            cargo fuzz run --fuzz-dir="$FUZZ_DIR" --sanitizer none "$target" \
+              "./$FUZZ_DIR/corpus/$target" "./$FUZZ_DIR/regressions/$target" \
               -- "-max_total_time=$FUZZ_SECONDS" -seed=1 -timeout=10 -rss_limit_mb=2048
           done <<< "$targets"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
-          name: fuzz-smoke-inputs
-          path: '**/fuzz/artifacts/'
+          name: fuzz-smoke-inputs-${{ matrix.package }}-${{ github.run_attempt }}
+          path: ${{ matrix.dir }}/artifacts/
           if-no-files-found: ignore
           retention-days: 7
+
+  fuzz-smoke:
+    needs: [fuzz-plan, fuzz-smoke-run]
+    if: ${{ !cancelled() && needs.fuzz-plan.result != 'skipped' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check fuzz smoke results
+        shell: bash
+        env:
+          PLAN_RESULT: ${{ needs.fuzz-plan.result }}
+          RUN_RESULT: ${{ needs.fuzz-smoke-run.result }}
+          HAS_TARGETS: ${{ needs.fuzz-plan.outputs.has_targets }}
+        run: |
+          if [[ "$PLAN_RESULT" == success ]] &&
+             [[ "$RUN_RESULT" == success || ( "$HAS_TARGETS" == false && "$RUN_RESULT" == skipped ) ]]; then
+            exit 0
+          fi
+          printf '::error::fuzz-plan=%s fuzz-smoke-run=%s has_targets=%s\n' \
+            "$PLAN_RESULT" "$RUN_RESULT" "$HAS_TARGETS"
+          exit 1
 
   arch:
     runs-on: ubuntu-24.04
