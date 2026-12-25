@@ -203,16 +203,21 @@ async fn settlement_and_explicit_requests_start_same_digest_plans() {
     tasks::store_context(&mut tx, &f.target, &signature(B), &json!({"other": true}))
         .await
         .expect("store a newer context unassociated with the plan");
-    let imported = import_result(
-        &mut tx,
-        &f.target,
-        attempt,
-        LEASE,
-        &report(vec![success("a", B)]),
-    )
-    .await
-    .expect("import and settle the completed build");
-    assert!(matches!(imported, YoctoImport::Applied(_)));
+    let output = report(vec![success("a", B)]);
+    let YoctoImportStart::Pending(handle) =
+        begin_import(&mut tx, f.repo_shard, &f.target, attempt, LEASE, &output)
+            .await
+            .expect("begin importing the completed build")
+    else {
+        panic!("first import must be pending");
+    };
+    handle
+        .apply(
+            &[applied("a", YoctoResultState::Finished, Some(B), None)],
+            &[],
+        )
+        .await
+        .expect("apply and settle the completed build");
     tx.commit().await.expect("commit result import");
     assert_eq!(
         f.result("a").await,
