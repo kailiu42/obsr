@@ -438,6 +438,17 @@
           "minLength": 1,
           "type": "string"
         },
+        "cursor_keys_file": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PrivateFileSecret"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Private key ring file shared by API replicas for MCP cursors and download handles.\nMust not reuse Web UI session or operation token keys."
+        },
         "key_file": {
           "description": "PEM private key for the server certificate.",
           "minLength": 1,

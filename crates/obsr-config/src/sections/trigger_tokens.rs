@@ -1,17 +1,13 @@
 //! API key ring for sealing operation token material.
 
-use base64::{
-    Engine,
-    engine::general_purpose::{STANDARD_PAD_INDIFFERENT, URL_SAFE_PAD_INDIFFERENT},
-};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use super::names;
-use crate::{PrivateFileSecret, Secret, SecretFiles, ValidationIssues};
-
-const MAX_KEYS: usize = 4;
-const KEY_LEN: usize = 32;
+use super::{
+    key_ring::{DecodedKey, KEY_LEN, MAX_KEYS, decode_key},
+    names,
+};
+use crate::{PrivateFileSecret, SecretFiles, ValidationIssues};
 
 /// Encryption key ring used for operation tokens.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -45,12 +41,44 @@ impl TriggerTokenKeyConfig {
     /// Treat the returned bytes as confidential. Runtime loading validates them.
     #[must_use]
     pub fn decode(&self) -> Option<[u8; KEY_LEN]> {
-        decode_key(self.key.expose())
+        decode_key(self.key.expose()).map(|material| *material.bytes())
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct TriggerTokenMaterials([Option<DecodedKey>; MAX_KEYS]);
+
+impl TriggerTokenMaterials {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.iter().all(Option::is_none)
+    }
+
+    pub(crate) fn contains(&self, material: &[u8; KEY_LEN]) -> bool {
+        self.0.iter().flatten().any(|key| key.bytes() == material)
+    }
+
+    pub(crate) fn validate_session_key(
+        &mut self,
+        session_key: &DecodedKey,
+        issues: &mut ValidationIssues,
+    ) {
+        if let Some(index) = self
+            .0
+            .iter()
+            .position(|key| key.as_ref() == Some(session_key))
+        {
+            issues.add(
+                format!("trigger_tokens.keys[{index}].key_file"),
+                "key material must not be reused from web session keys",
+            );
+            self.0[index] = None;
+        }
     }
 }
 
 impl TriggerTokensConfig {
-    pub(crate) fn validate(&self, session_keys: Option<&Secret>, issues: &mut ValidationIssues) {
+    pub(crate) fn validate(&self, issues: &mut ValidationIssues) -> TriggerTokenMaterials {
+        let mut materials = TriggerTokenMaterials::default();
         if !names::is_key_id(&self.active_kid) {
             issues.add(
                 "trigger_tokens.active_kid",
@@ -65,11 +93,10 @@ impl TriggerTokensConfig {
                 "trigger_tokens.keys",
                 "must contain between one and four keys",
             );
-            return;
+            return materials;
         }
 
         let read_material = issues.secret_files == SecretFiles::Read;
-        let mut materials = [None; MAX_KEYS];
         for (index, key) in self.keys.iter().enumerate() {
             if !names::is_key_id(&key.kid) {
                 issues.add(
@@ -86,47 +113,22 @@ impl TriggerTokensConfig {
             if !read_material {
                 continue;
             }
-            let Some(material) = key.decode() else {
+            let Some(material) = decode_key(key.key.expose()) else {
                 issues.add(
                     format!("trigger_tokens.keys[{index}].key_file"),
                     "must contain exactly 32 bytes encoded as base64",
                 );
                 continue;
             };
-            if materials[..index].contains(&Some(material)) {
+            if materials.contains(material.bytes()) {
                 issues.add(
                     format!("trigger_tokens.keys[{index}].key_file"),
                     "key material must be unique",
                 );
             } else {
-                materials[index] = Some(material);
+                materials.0[index] = Some(material);
             }
         }
-
-        if read_material && let Some(session_keys) = session_keys {
-            // Check decoded bytes without changing which session settings the loader accepts.
-            for session_key in session_keys
-                .expose()
-                .split_whitespace()
-                .filter_map(decode_key)
-            {
-                if let Some(index) = materials.iter().position(|key| *key == Some(session_key)) {
-                    issues.add(
-                        format!("trigger_tokens.keys[{index}].key_file"),
-                        "key material must not be reused from web session keys",
-                    );
-                    materials[index] = None;
-                }
-            }
-        }
+        materials
     }
-}
-
-fn decode_key(value: &str) -> Option<[u8; KEY_LEN]> {
-    let mut bytes = [0; KEY_LEN];
-    let len = STANDARD_PAD_INDIFFERENT
-        .decode_slice(value, &mut bytes)
-        .or_else(|_| URL_SAFE_PAD_INDIFFERENT.decode_slice(value, &mut bytes))
-        .ok()?;
-    (len == KEY_LEN).then_some(bytes)
 }

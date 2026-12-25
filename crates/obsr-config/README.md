@@ -380,6 +380,23 @@ scheduler's buildinfo audience, and its service account must be on the
 scheduler's allowlist. If the top-level `buildinfo` section is omitted, GET
 and POST requests to `_buildinfo` return HTTP 503.
 
+### MCP cursor keys
+
+Set `mcp.cursor_keys_file` to a mounted file with one to four distinct,
+independently generated 32-byte keys, encoded as standard or URL-safe base64
+with or without padding. Separate the keys with whitespace. Use a file mode
+such as `0400` or `0600`; group and other users must have no permissions.
+The setting is optional and has no default key. You can override the file
+path with `OBSR__MCP__CURSOR_KEYS_FILE`, but cannot supply the keys inline
+in YAML or through the environment. Do not reuse Web UI session or operation
+token keys.
+
+All API replicas must share the same ring for MCP cursors and download
+handles. The first key issues new cursors and handles; the remaining keys
+only open existing ones. For a rolling rotation, first add the new key after
+the old one on all replicas. Then move the new key to the front and keep the
+old key until every cursor or handle issued with it has expired.
+
 ### Operation token keys
 
 Omit the top-level `trigger_tokens` section to leave operation token issuance

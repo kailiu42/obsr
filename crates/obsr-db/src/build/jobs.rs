@@ -35,11 +35,13 @@ use crate::wakeup::{self, Topic};
 
 mod reads;
 mod retry;
+mod saved;
 mod sysrq;
 mod waiting;
 mod yocto;
 pub use reads::{ActiveJob, BuildingJob, DispatchInputs, ExpiredLease, QueueStats, WorkerGrants};
 pub use retry::RetryContext;
+pub use saved::{SavedBuildInfo, SavedBuildInfoSelector};
 pub use sysrq::{SysrqHint, notify_sysrq};
 pub use waiting::WaitingJob;
 pub use yocto::{FinishedYoctoImport, NewYoctoBuildJob, YoctoBuildJob};
@@ -446,6 +448,22 @@ pub trait BuildJobRepository: Sync {
         connection: &mut PgConnection,
         id: JobId,
     ) -> impl Future<Output = Result<Option<DispatchInputs>, BuildError>> + Send;
+
+    /// Reads persisted worker buildinfo for an authorized target and live source package ID.
+    ///
+    /// This unlocked snapshot never substitutes another revision or package incarnation.
+    /// Unbound legacy jobs and purged jobs are not visible.
+    ///
+    /// # Errors
+    /// Returns an error if the query or decoding fails.
+    fn saved_buildinfo(
+        &self,
+        connection: &mut PgConnection,
+        target: &Target,
+        package_id: i64,
+        package: &MultibuildName,
+        selector: SavedBuildInfoSelector<'_>,
+    ) -> impl Future<Output = Result<Option<SavedBuildInfo>, BuildError>> + Send;
 
     /// Lists active package assignments by worker and job ID. This unlocked snapshot
     /// is for status reporting, not authorization of writes.
@@ -1028,6 +1046,17 @@ impl BuildJobRepository for PgBuildJobs {
         id: JobId,
     ) -> Result<Option<DispatchInputs>, BuildError> {
         reads::dispatch_inputs(connection, id).await
+    }
+
+    async fn saved_buildinfo(
+        &self,
+        connection: &mut PgConnection,
+        target: &Target,
+        package_id: i64,
+        package: &MultibuildName,
+        selector: SavedBuildInfoSelector<'_>,
+    ) -> Result<Option<SavedBuildInfo>, BuildError> {
+        saved::saved_buildinfo(connection, target, package_id, package, selector).await
     }
 
     async fn active_jobs(

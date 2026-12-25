@@ -559,9 +559,10 @@ impl<'de> de::Deserializer<'de> for Input<'_, '_> {
         name: &'static str,
         visitor: V,
     ) -> Result<V::Value, Self::Error> {
-        let private_file = match name {
-            secret::NEWTYPE_NAME => false,
-            secret::PRIVATE_FILE_NEWTYPE_NAME => true,
+        let forbidden_mode = match name {
+            secret::NEWTYPE_NAME => 0,
+            secret::PRIVATE_FILE_NEWTYPE_NAME => 0o007,
+            secret::OWNER_ONLY_FILE_NEWTYPE_NAME => 0o077,
             _ => return visitor.visit_newtype_struct(self),
         };
 
@@ -570,14 +571,17 @@ impl<'de> de::Deserializer<'de> for Input<'_, '_> {
                 let path = self.node.text()?;
                 let (value, mode) =
                     secret::read_file(path, self.secret_files).map_err(DeError::new)?;
-                if private_file && mode.is_some_and(|mode| mode & 0o007 != 0) {
-                    return Err(DeError::new(
-                        "secret file must not grant permissions to other users",
-                    ));
+                if mode.is_some_and(|mode| mode & forbidden_mode != 0) {
+                    secret::clear_bytes(&mut value.into_bytes());
+                    return Err(DeError::new(if forbidden_mode == 0o077 {
+                        "secret file must not grant group or other users permissions"
+                    } else {
+                        "secret file must not grant permissions to other users"
+                    }));
                 }
                 visitor.visit_newtype_struct(value.into_deserializer())
             }
-            Some(SecretInput::Direct) if private_file => Err(DeError::new(
+            Some(SecretInput::Direct) if forbidden_mode != 0 => Err(DeError::new(
                 "this secret must be read from a file; direct values are not accepted",
             )),
             Some(SecretInput::Direct) => {
