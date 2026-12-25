@@ -2,5 +2,12 @@
 
 pub mod config;
 pub mod domains;
+pub mod downloads;
+pub mod hashequiv;
 pub mod layers;
+pub mod plans;
+pub mod pr;
 pub mod projects;
+pub mod publications;
+pub mod results;
+pub mod tasks;

@@ -1,0 +1,89 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT j.id, j.attempt, p.name AS project, r.name AS repository, j.arch, j.package_name\n         FROM unnest($1::bigint[], $2::integer[]) AS cancelled(id, attempt)\n         JOIN build_jobs j ON j.id = cancelled.id AND j.attempt = cancelled.attempt\n         JOIN repositories r ON r.id = j.repository_id\n         JOIN projects p ON p.id = r.project_id\n         WHERE j.kind = 'package'\n         ORDER BY j.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "attempt",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "attempt"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "project",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "projects",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "repository",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "repositories",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "arch",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "arch"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "package_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "package_name"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8Array",
+        "Int4Array"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "10d59b1fcfb5f7c3bb9bbe83c1ec174f66d60cd4f92022ff35b7b4c240b2b91d"
+}

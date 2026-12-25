@@ -37,10 +37,12 @@ mod reads;
 mod retry;
 mod sysrq;
 mod waiting;
+mod yocto;
 pub use reads::{ActiveJob, BuildingJob, DispatchInputs, ExpiredLease, QueueStats, WorkerGrants};
 pub use retry::RetryContext;
 pub use sysrq::{SysrqHint, notify_sysrq};
 pub use waiting::WaitingJob;
+pub use yocto::{NewYoctoBuildJob, YoctoBuildJob};
 
 const MATCH_BATCH: i64 = 64;
 const MATCH_BUDGET: i64 = 4_096;
@@ -445,7 +447,7 @@ pub trait BuildJobRepository: Sync {
         id: JobId,
     ) -> impl Future<Output = Result<Option<DispatchInputs>, BuildError>> + Send;
 
-    /// Lists active assignments by worker and job ID. This unlocked snapshot
+    /// Lists active package assignments by worker and job ID. This unlocked snapshot
     /// is for status reporting, not authorization of writes.
     ///
     /// # Errors
@@ -455,7 +457,7 @@ pub trait BuildJobRepository: Sync {
         connection: &mut PgConnection,
     ) -> impl Future<Output = Result<Vec<ActiveJob>, BuildError>> + Send;
 
-    /// Lists a worker's dispatched and building leases in job ID order.
+    /// Lists a package worker's dispatched and building leases in job ID order.
     /// Unknown workers have no leases.
     ///
     /// Use this unlocked snapshot only to prefilter resume requests. A lease
@@ -503,7 +505,7 @@ pub trait BuildJobRepository: Sync {
         connection: &mut PgConnection,
     ) -> impl Future<Output = Result<Vec<(Arch, u64)>, BuildError>> + Send;
 
-    /// Reads a job without locking it. Use the write methods to fence changes.
+    /// Reads a package job without locking it. Use the write methods to fence changes.
     ///
     /// # Errors
     ///
@@ -657,7 +659,7 @@ pub trait BuildJobRepository: Sync {
         lease: JobLease,
     ) -> impl Future<Output = Result<(), BuildError>> + Send;
 
-    /// Locks up to `limit` committed jobs for one shard until the import transaction ends.
+    /// Locks up to `limit` committed package jobs for one shard until the transaction ends.
     fn claim_imports(
         &self,
         tx: &mut PgTransaction<'_>,
@@ -677,7 +679,7 @@ pub trait BuildJobRepository: Sync {
 
     /// Settles a scheduled or committed job with an unrecoverable error.
     ///
-    /// An import failure records history and an outbox event atomically. For
+    /// A package import failure records history and an outbox event atomically. For
     /// transient import errors, roll back and retry rather than settling the job.
     fn mark_failed(
         &self,
@@ -1075,7 +1077,7 @@ impl BuildJobRepository for PgBuildJobs {
         let row = sqlx::query!(
             "SELECT attempt, state, repository_id, arch, package_name, repo_shard_id,
                     committed_lease_id, cancel_mode
-             FROM build_jobs WHERE id = $1",
+             FROM build_jobs WHERE id = $1 AND kind = 'package'",
             id.get(),
         )
         .fetch_optional(connection)
@@ -1109,7 +1111,8 @@ impl BuildJobRepository for PgBuildJobs {
     ) -> Result<Vec<JobAttempt>, BuildError> {
         sqlx::query!(
             "SELECT id, attempt FROM build_jobs
-             WHERE arch = $1 AND state = 'scheduled' AND attempt >= max_attempts
+             WHERE arch = $1 AND kind = 'package' AND state = 'scheduled'
+                 AND attempt >= max_attempts
              ORDER BY id LIMIT $2",
             arch.as_str(),
             i64::from(limit),
@@ -1130,6 +1133,7 @@ impl BuildJobRepository for PgBuildJobs {
         let row = sqlx::query!(
             "SELECT id, attempt FROM build_jobs
              WHERE repository_id = $1 AND arch = $2 AND package_name = $3
+                 AND kind = 'package'
                  AND state IN ('signing', 'finished')
              ORDER BY id DESC LIMIT 1",
             target.repository_id,
@@ -1435,7 +1439,7 @@ impl BuildJobRepository for PgBuildJobs {
                FROM repositories r JOIN build_jobs j ON j.repository_id = r.id
                LEFT JOIN sign_tasks t ON t.job_id = j.id AND t.job_attempt = j.attempt
                    AND t.state = 'succeeded'
-               WHERE j.repo_shard_id = $1 AND j.state = 'finished'
+               WHERE j.repo_shard_id = $1 AND j.kind = 'package' AND j.state = 'finished'
                ORDER BY j.id LIMIT $2 FOR KEY SHARE OF r SKIP LOCKED FOR UPDATE OF j SKIP LOCKED"#,
             shard,
             i64::from(limit),
@@ -1531,7 +1535,11 @@ impl BuildJobRepository for PgBuildJobs {
         older_than: OffsetDateTime,
     ) -> Result<u64, BuildError> {
         let deleted = sqlx::query!(
-            "DELETE FROM build_jobs WHERE state IN ('done', 'cancelled', 'failed') AND updated_at < $1",
+            "DELETE FROM build_jobs j
+             WHERE state IN ('done', 'cancelled', 'failed') AND updated_at < $1
+               AND (kind = 'package' OR EXISTS (
+                   SELECT FROM yocto_job_settlements s WHERE s.job_id = j.id
+               ))",
             older_than,
         )
         .execute(&mut **tx)
@@ -1633,7 +1641,7 @@ async fn settle_import(
     let mut import = tx.begin().await?;
     let needs_evidence = sqlx::query_scalar!(
         r#"UPDATE build_jobs SET state = 'done', updated_at = clock_timestamp()
-           WHERE id = $1 AND attempt = $2 AND state = 'finished'
+           WHERE id = $1 AND attempt = $2 AND kind = 'package' AND state = 'finished'
            RETURNING (result = 'succeeded' AND EXISTS (
                SELECT FROM build_job_producers p WHERE p.job_id = build_jobs.id
            )) AS "needs_evidence!""#,
@@ -1670,6 +1678,7 @@ async fn cancel_matching(
     let row = sqlx::query!(
         "SELECT id, attempt, state, cancel_mode FROM build_jobs
          WHERE repository_id = $1 AND arch = $2 AND package_name = $3
+             AND kind = 'package'
              AND state IN ('scheduled', 'dispatched', 'building')
              AND ($4 OR state <> 'scheduled')
          FOR UPDATE",
@@ -1773,6 +1782,7 @@ async fn emit_cancelled(tx: &mut PgTransaction<'_>, jobs: &[(i64, i32)]) -> Resu
          JOIN build_jobs j ON j.id = cancelled.id AND j.attempt = cancelled.attempt
          JOIN repositories r ON r.id = j.repository_id
          JOIN projects p ON p.id = r.project_id
+         WHERE j.kind = 'package'
          ORDER BY j.id",
         &ids,
         &attempts,
@@ -1812,7 +1822,9 @@ async fn fail_job(
     let updated = sqlx::query!(
         "UPDATE build_jobs SET state = 'failed', failure_reason = $4, result = NULL,
              finished_at = coalesce(finished_at, clock_timestamp()), updated_at = clock_timestamp()
-         WHERE id = $1 AND attempt = $2 AND state = $3 AND ($5::text IS NULL OR arch = $5)",
+         WHERE id = $1 AND attempt = $2 AND state = $3
+             AND (state <> 'finished' OR kind = 'package')
+             AND ($5::text IS NULL OR arch = $5)",
         id,
         attempt,
         state.as_str(),
@@ -2069,7 +2081,8 @@ async fn reserved_in_tx(
                   (f.job_id IS NOT NULL) AS "pesign_followup!"
            FROM build_jobs j
            LEFT JOIN build_followups f ON f.job_id = j.id
-           WHERE j.id = $1 AND arch = $2 AND j.state = 'scheduled' AND attempt < max_attempts
+           WHERE j.id = $1 AND arch = $2 AND j.kind = 'package' AND j.state = 'scheduled'
+               AND attempt < max_attempts
                AND cancel_requested_at IS NULL
                AND ((badhosts ->> $3::text)::timestamptz > clock_timestamp()) IS NOT TRUE
                AND ($4 OR f.job_id IS NULL)
@@ -2235,7 +2248,8 @@ async fn candidate_page(
                    (f.job_id IS NOT NULL) AS pesign_followup
                FROM build_jobs j
                LEFT JOIN build_followups f ON f.job_id = j.id
-               WHERE arch = $1 AND j.state = 'scheduled' AND dispatch_score = $2 AND j.id > $3
+               WHERE arch = $1 AND j.kind = 'package' AND j.state = 'scheduled'
+                   AND dispatch_score = $2 AND j.id > $3
                    AND attempt < max_attempts
                    AND ((badhosts ->> $5::text)::timestamptz > clock_timestamp()) IS NOT TRUE
                    AND ($7 OR f.job_id IS NULL)
@@ -2251,7 +2265,7 @@ async fn candidate_page(
                    (f.job_id IS NOT NULL) AS pesign_followup
                FROM build_jobs j
                LEFT JOIN build_followups f ON f.job_id = j.id
-               WHERE arch = $1 AND j.state = 'scheduled' AND dispatch_score < $2
+               WHERE arch = $1 AND j.kind = 'package' AND j.state = 'scheduled' AND dispatch_score < $2
                    AND attempt < max_attempts
                    AND ((badhosts ->> $5::text)::timestamptz > clock_timestamp()) IS NOT TRUE
                    AND ($7 OR f.job_id IS NULL)
@@ -2441,7 +2455,7 @@ async fn recover_jobs(
     let rows = sqlx::query!(
             r#"WITH expired AS MATERIALIZED (
                    SELECT id, lease_expires_at FROM build_jobs
-                   WHERE state IN ('dispatched', 'building')
+                   WHERE kind = 'package' AND state IN ('dispatched', 'building')
                        AND lease_expires_at <= clock_timestamp()
                        AND ($1::bigint IS NOT NULL OR (id, attempt, lease_id) IN (
                            SELECT * FROM unnest($2::bigint[], $3::integer[], $4::bigint[])
@@ -2501,7 +2515,7 @@ async fn assign(
         r#"WITH picked AS (
                SELECT j.id, j.attempt AS picked_attempt
                FROM build_jobs j
-               WHERE arch = $1 AND j.state = 'scheduled'
+               WHERE arch = $1 AND j.kind = 'package' AND j.state = 'scheduled'
                    AND attempt < max_attempts
                    AND ((badhosts ->> $4::text)::timestamptz > clock_timestamp()) IS NOT TRUE
                    AND ($6::bigint[] IS NULL OR j.id = ANY($6))
@@ -2526,7 +2540,7 @@ async fn assign(
                DELETE FROM dispatch_reservations r USING assigned WHERE r.job_id = assigned.id
            )
            SELECT id, attempt, lease_id AS "lease_id!", lease_expires_at AS "lease_expires_at!",
-               job_name, buildinfo FROM assigned ORDER BY dispatch_score DESC, id"#,
+               job_name, buildinfo AS "buildinfo!" FROM assigned ORDER BY dispatch_score DESC, id"#,
         selector.arch.as_str(),
         limit,
         micros,

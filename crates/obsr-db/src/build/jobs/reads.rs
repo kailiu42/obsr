@@ -121,7 +121,8 @@ impl PgBuildJobQueue {
         sqlx::query!(
             r#"SELECT id, attempt, lease_id AS "lease_id!", worker_id AS "worker_id!", arch
                FROM build_jobs
-               WHERE state IN ('dispatched', 'building') AND lease_expires_at <= clock_timestamp()
+               WHERE kind = 'package' AND state IN ('dispatched', 'building')
+                   AND lease_expires_at <= clock_timestamp()
                ORDER BY lease_expires_at, id LIMIT $1"#,
             i64::from(limit),
         )
@@ -156,7 +157,7 @@ impl PgBuildJobQueue {
             query_scalar,
             r#"SELECT EXISTS (
                    SELECT 1 FROM build_jobs j
-                   WHERE arch = $1 AND "#,
+                   WHERE arch = $1 AND kind = 'package' AND "#,
             r#"
                        AND ($2 OR NOT EXISTS (
                            SELECT 1 FROM build_followups f WHERE f.job_id = j.id
@@ -193,7 +194,7 @@ impl PgBuildJobQueue {
                    SELECT id, attempt, repository_id, arch, package_name, state, ready_at,
                           wait_reason, lease_id, lease_expires_at, worker_id
                    FROM build_jobs b
-                   WHERE ($1::text IS NULL OR arch = $1)
+                   WHERE b.kind = 'package' AND ($1::text IS NULL OR arch = $1)
                      AND ($2::bigint IS NULL OR id = $2)
                      AND (("#,
             r#" AND ($6 OR NOT EXISTS (
@@ -350,7 +351,8 @@ impl PgBuildJobQueue {
                    FROM build_jobs j
                    JOIN repositories r ON r.id = j.repository_id
                    JOIN projects p ON p.id = r.project_id
-                   WHERE j.id = $1 AND j.attempt = $2 AND j.state <> 'scheduled'
+                   WHERE j.id = $1 AND j.attempt = $2 AND j.kind = 'package'
+                       AND j.state <> 'scheduled'
 
                    UNION ALL
 
@@ -415,12 +417,13 @@ pub(super) async fn dispatch_inputs(
     id: JobId,
 ) -> Result<Option<DispatchInputs>, BuildError> {
     let row = sqlx::query!(
-        "SELECT j.attempt, j.state, j.lease_id, j.repository_id, j.arch, j.package_name,
-                j.repo_shard_id, j.buildinfo, p.name AS project_name, r.name AS repository_name
+        r#"SELECT j.attempt, j.state, j.lease_id, j.repository_id, j.arch, j.package_name,
+                j.repo_shard_id, j.buildinfo AS "buildinfo!", p.name AS project_name,
+                r.name AS repository_name
          FROM build_jobs j
          JOIN repositories r ON r.id = j.repository_id
          JOIN projects p ON p.id = r.project_id
-         WHERE j.id = $1",
+         WHERE j.id = $1 AND j.kind = 'package'"#,
         id.get(),
     )
     .fetch_optional(connection)
@@ -458,7 +461,7 @@ pub(super) async fn active_jobs(
            FROM build_jobs j
            JOIN repositories r ON r.id = j.repository_id
            JOIN projects p ON p.id = r.project_id
-           WHERE j.state IN ('dispatched', 'building')
+           WHERE j.kind = 'package' AND j.state IN ('dispatched', 'building')
            ORDER BY j.worker_id, j.id"#,
     )
     .fetch_all(connection)
@@ -491,7 +494,7 @@ pub(super) async fn active_leases_for_worker(
     sqlx::query!(
         r#"SELECT id, attempt, lease_id AS "lease_id!"
            FROM build_jobs
-           WHERE worker_id = $1 AND state IN ('dispatched', 'building')
+           WHERE worker_id = $1 AND kind = 'package' AND state IN ('dispatched', 'building')
            ORDER BY id"#,
         worker_id,
     )
@@ -559,7 +562,7 @@ pub(super) async fn building_jobs(
 ) -> Result<Vec<BuildingJob>, BuildError> {
     sqlx::query!(
         "SELECT package_name, id, attempt FROM build_jobs
-         WHERE repository_id = $1 AND arch = $2 AND state = 'building'
+         WHERE repository_id = $1 AND arch = $2 AND kind = 'package' AND state = 'building'
          ORDER BY package_name",
         target.repository_id,
         target.arch.as_str(),
@@ -584,6 +587,7 @@ pub(super) async fn active_for_package(
     let row = sqlx::query!(
         "SELECT id, attempt FROM build_jobs
          WHERE repository_id = $1 AND arch = $2 AND package_name = $3
+           AND kind = 'package'
            AND state IN ('dispatched', 'building')",
         target.repository_id,
         target.arch.as_str(),
@@ -601,7 +605,7 @@ pub(super) async fn scheduled_counts(
     dispatch_eligible_query!(
         query,
         r#"SELECT arch, count(*) AS "jobs!" FROM build_jobs
-           WHERE "#,
+           WHERE kind = 'package' AND "#,
         " GROUP BY arch ORDER BY arch",
     )
     .fetch_all(connection)
@@ -629,7 +633,7 @@ pub(super) async fn queue_stats(connection: &mut PgConnection) -> Result<QueueSt
         query,
         r#"SELECT count(*) AS "scheduled_jobs!", max(tail_seconds) AS "max_tail_seconds?"
            FROM build_jobs
-           WHERE "#,
+           WHERE kind = 'package' AND "#,
         "",
     )
     .fetch_one(connection)

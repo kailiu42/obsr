@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE build_jobs SET state = 'done', updated_at = clock_timestamp()\n           WHERE id = $1 AND attempt = $2 AND kind = 'package' AND state = 'finished'\n           RETURNING (result = 'succeeded' AND EXISTS (\n               SELECT FROM build_job_producers p WHERE p.job_id = build_jobs.id\n           )) AS \"needs_evidence!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "needs_evidence!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int4"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "52e70008873cfdca046b8a1ff0d70b3cd32fc420b3516102adecbf79b7d41478"
+}

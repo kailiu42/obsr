@@ -45,7 +45,7 @@ pub struct ReservationRequest<'a> {
     pub expires_at: OffsetDateTime,
 }
 
-/// Inserts a hold if its worker, job, and pool/job architecture are free.
+/// Inserts a hold if its worker, package job, and pool/job architecture are free.
 ///
 /// Locks the job, then the worker, then conflicting reservations in worker
 /// order. Expired conflicts are removed. An ineligible job or worker, an
@@ -65,7 +65,7 @@ pub async fn reserve(
         return Err(BuildError::InvalidInput);
     }
     let arch = sqlx::query_scalar::<_, String>(
-        "SELECT arch FROM build_jobs WHERE id = $1 AND state = 'scheduled'
+        "SELECT arch FROM build_jobs WHERE id = $1 AND kind = 'package' AND state = 'scheduled'
          AND cancel_requested_at IS NULL AND attempt < max_attempts
          AND ((badhosts ->> $2::text)::timestamptz > clock_timestamp()) IS NOT TRUE
          FOR NO KEY UPDATE",
@@ -148,7 +148,8 @@ pub async fn renew(
          FROM build_jobs j
          WHERE r.worker_id = $1 AND r.job_id = $2 AND r.generation = $3
            AND r.expires_at > clock_timestamp() AND $5 > clock_timestamp()
-           AND j.id = r.job_id AND j.state = 'scheduled' AND j.cancel_requested_at IS NULL
+           AND j.id = r.job_id AND j.kind = 'package' AND j.state = 'scheduled'
+           AND j.cancel_requested_at IS NULL
          RETURNING r.worker_id, r.job_id, r.pool, r.arch, r.reserved,
                    r.starts_at, r.expires_at, r.generation",
     )

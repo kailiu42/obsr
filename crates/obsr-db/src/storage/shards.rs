@@ -9,6 +9,7 @@ use crate::advisory;
 use crate::error::constraint;
 
 const WRITE_LOCK_NAMESPACE: &str = "storage-shards";
+const CACHE_KIND: &str = "cache";
 
 /// The service that owns a shard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, sqlx::Type)]
@@ -72,6 +73,35 @@ pub struct StorageShard {
     pub is_default: bool,
 }
 
+/// Addresses to register for a cachestore shard.
+#[derive(Debug, Clone, Copy)]
+pub struct NewCacheShard<'a> {
+    /// Stable cachestore shard name.
+    pub name: &'a str,
+    /// Address for internal service requests.
+    pub internal_url: &'a str,
+    /// Address exposed to external clients.
+    pub external_url: &'a str,
+    /// Whether to make this shard the cachestore fallback.
+    pub default: ShardDefault,
+}
+
+/// A registered cachestore endpoint, independent of project storage assignments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CacheShard {
+    /// Stable identifier for references to cached objects.
+    pub id: i64,
+    /// Cachestore shard name.
+    pub name: String,
+    /// Address for internal service requests.
+    pub internal_url: String,
+    /// Address exposed to external clients.
+    pub external_url: String,
+    /// Whether this shard is the cachestore fallback.
+    pub is_default: bool,
+}
+
 /// A project-name match whose scope always begins at the start of the name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShardMatcher<'a> {
@@ -131,7 +161,7 @@ pub trait StorageShardRepository: Send + Sync {
         shard: NewStorageShard<'_>,
     ) -> impl Future<Output = Result<StorageShard, ShardError>> + Send;
 
-    /// Lists registered endpoints by kind, then by name.
+    /// Lists registered source and repository endpoints by kind, then by name.
     ///
     /// # Errors
     ///
@@ -182,50 +212,162 @@ pub trait StorageShardRepository: Send + Sync {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct PgStorageShards;
 
+impl PgStorageShards {
+    /// Registers a cachestore endpoint without changing its identifier.
+    ///
+    /// # Errors
+    ///
+    /// Returns a database error if registration fails.
+    pub async fn register_cache_shard(
+        &self,
+        tx: &mut PgTransaction<'_>,
+        shard: NewCacheShard<'_>,
+    ) -> Result<CacheShard, ShardError> {
+        let (id, is_default) = register_endpoint(
+            tx,
+            CACHE_KIND,
+            shard.name,
+            shard.internal_url,
+            shard.external_url,
+            shard.default,
+        )
+        .await?;
+        Ok(CacheShard {
+            id,
+            name: shard.name.into(),
+            internal_url: shard.internal_url.into(),
+            external_url: shard.external_url.into(),
+            is_default,
+        })
+    }
+
+    /// Lists cachestore endpoints by name.
+    ///
+    /// # Errors
+    ///
+    /// Returns a database error if the endpoints cannot be read.
+    pub async fn list_cache_shards(
+        &self,
+        conn: &mut PgConnection,
+    ) -> Result<Vec<CacheShard>, ShardError> {
+        Ok(sqlx::query_as!(
+            CacheShard,
+            "SELECT id, name, internal_url, external_url, is_default
+             FROM storage_shards WHERE kind = 'cache' ORDER BY name",
+        )
+        .fetch_all(conn)
+        .await?)
+    }
+
+    /// Looks up a cachestore endpoint for a persisted shard ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns a database error if the endpoint cannot be read.
+    pub async fn cache_shard(
+        &self,
+        conn: &mut PgConnection,
+        id: i64,
+    ) -> Result<Option<CacheShard>, ShardError> {
+        Ok(sqlx::query_as!(
+            CacheShard,
+            "SELECT id, name, internal_url, external_url, is_default
+             FROM storage_shards WHERE kind = 'cache' AND id = $1",
+            id,
+        )
+        .fetch_optional(conn)
+        .await?)
+    }
+
+    /// Reads the configured cachestore default, if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns a database error if the default cannot be read.
+    pub async fn default_cache_shard(
+        &self,
+        conn: &mut PgConnection,
+    ) -> Result<Option<CacheShard>, ShardError> {
+        Ok(sqlx::query_as!(
+            CacheShard,
+            "SELECT id, name, internal_url, external_url, is_default
+             FROM storage_shards WHERE kind = 'cache' AND is_default",
+        )
+        .fetch_optional(conn)
+        .await?)
+    }
+}
+
+async fn register_endpoint(
+    tx: &mut PgTransaction<'_>,
+    kind: &str,
+    name: &str,
+    internal_url: &str,
+    external_url: &str,
+    default: ShardDefault,
+) -> Result<(i64, bool), ShardError> {
+    let promote = default == ShardDefault::Promote;
+    // There might be no default row to lock before changing the fallback.
+    advisory::xact_lock(tx, WRITE_LOCK_NAMESPACE, kind).await?;
+    if promote {
+        sqlx::query!(
+            "UPDATE storage_shards
+             SET is_default = false
+             WHERE kind = $1 AND is_default AND name <> $2",
+            kind,
+            name,
+        )
+        .execute(&mut **tx)
+        .await?;
+    }
+    let row = sqlx::query!(
+        "INSERT INTO storage_shards (kind, name, internal_url, external_url, is_default)
+         VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (kind, name) DO UPDATE
+         SET internal_url = EXCLUDED.internal_url, external_url = EXCLUDED.external_url,
+             is_default = storage_shards.is_default OR EXCLUDED.is_default
+         RETURNING id, is_default",
+        kind,
+        name,
+        internal_url,
+        external_url,
+        promote,
+    )
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok((row.id, row.is_default))
+}
+
 impl StorageShardRepository for PgStorageShards {
     async fn register_shard(
         &self,
         tx: &mut PgTransaction<'_>,
         shard: NewStorageShard<'_>,
     ) -> Result<StorageShard, ShardError> {
-        let kind = shard.kind.as_str();
-        let promote = shard.default == ShardDefault::Promote;
-        // There might be no default row to lock before changing the fallback.
-        advisory::xact_lock(tx, WRITE_LOCK_NAMESPACE, kind).await?;
-        if promote {
-            sqlx::query!(
-                "UPDATE storage_shards
-                 SET is_default = false
-                 WHERE kind = $1 AND is_default AND name <> $2",
-                kind,
-                shard.name,
-            )
-            .execute(&mut **tx)
-            .await?;
-        }
-        Ok(sqlx::query_as!(
-            StorageShard,
-            r#"INSERT INTO storage_shards (kind, name, internal_url, external_url, is_default)
-               VALUES ($1, $2, $3, $4, $5)
-               ON CONFLICT (kind, name) DO UPDATE
-               SET internal_url = EXCLUDED.internal_url, external_url = EXCLUDED.external_url,
-                   is_default = storage_shards.is_default OR EXCLUDED.is_default
-               RETURNING id, kind AS "kind: ShardKind", name, internal_url, external_url, is_default"#,
-            kind,
+        let (id, is_default) = register_endpoint(
+            tx,
+            shard.kind.as_str(),
             shard.name,
             shard.internal_url,
             shard.external_url,
-            promote,
+            shard.default,
         )
-        .fetch_one(&mut **tx)
-        .await?)
+        .await?;
+        Ok(StorageShard {
+            id,
+            kind: shard.kind,
+            name: shard.name.into(),
+            internal_url: shard.internal_url.into(),
+            external_url: shard.external_url.into(),
+            is_default,
+        })
     }
 
     async fn list(&self, conn: &mut PgConnection) -> Result<Vec<StorageShard>, ShardError> {
         Ok(sqlx::query_as!(
             StorageShard,
             r#"SELECT id, kind AS "kind: ShardKind", name, internal_url, external_url, is_default
-               FROM storage_shards ORDER BY kind, name"#,
+               FROM storage_shards WHERE kind IN ('src', 'repo') ORDER BY kind, name"#,
         )
         .fetch_all(conn)
         .await?)
@@ -368,11 +510,11 @@ async fn resolve_candidates(
            FROM (
                SELECT kind, position, match AS matcher, pattern, shard_id
                FROM storage_shard_rules
-               WHERE $1::text IS NULL OR kind = $1
+               WHERE kind IN ('src', 'repo') AND ($1::text IS NULL OR kind = $1)
                UNION ALL
                SELECT kind, NULL, 'default', '', id
                FROM storage_shards
-               WHERE is_default AND ($1::text IS NULL OR kind = $1)
+               WHERE kind IN ('src', 'repo') AND is_default AND ($1::text IS NULL OR kind = $1)
            ) AS candidates
            ORDER BY kind, position NULLS LAST"#,
         filter,

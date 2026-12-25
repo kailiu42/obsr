@@ -1,0 +1,820 @@
+#![cfg(feature = "testing")]
+
+use std::{num::NonZeroU16, time::Duration};
+
+use obsr_db::build::{
+    BuildError, SchedulerEpoch, Target,
+    jobs::{NewYoctoBuildJob, PgBuildJobs},
+};
+use obsr_db::testing::TestDb;
+use obsr_db::yocto::{
+    plans::{self, PlanError, PlanIndex},
+    projects, publications,
+    tasks::{self, Completion, LeasedTask, TaskError, TaskKind, TaskLease},
+};
+use obsr_model::types::Sha256;
+use obsr_model::yocto::{
+    YoctoCause, YoctoDirectCause, YoctoJobMode, YoctoJobSpec, YoctoPackageKind, YoctoPlanUnit,
+    YoctoRole, YoctoSchemaVersion,
+};
+use serde_json::json;
+use sqlx::{PgPool, PgTransaction};
+
+const LEASE: Duration = Duration::from_secs(30);
+
+#[tokio::test]
+async fn contexts_are_immutable_and_scoped_and_queue_claims_skip_locked_rows() {
+    let (fixture, target, _) = setup().await;
+    let pool = fixture.db().pool();
+    let alt = other_arch(&target);
+    let checksum = digest("a");
+    let mut tx = pool.begin().await.expect("begin context setup");
+    let fixed = json!({"commit": "first", "revision": 1});
+    let id = tasks::store_context(&mut tx, &target, &checksum, &fixed)
+        .await
+        .expect("store primary context");
+    assert_eq!(
+        tasks::store_context(
+            &mut tx,
+            &target,
+            &checksum,
+            &json!({"revision": 1, "commit": "first"}),
+        )
+        .await
+        .expect("reuse identical immutable inputs"),
+        id,
+        "structurally matching inputs should reuse the existing immutable row",
+    );
+    let replaced = json!({"commit": "later"});
+    assert!(matches!(
+        tasks::store_context(&mut tx, &target, &checksum, &replaced).await,
+        Err(TaskError::ContextConflict),
+    ));
+    let alt_id = tasks::store_context(&mut tx, &alt, &checksum, &replaced)
+        .await
+        .expect("store independent context for the other architecture");
+    let first = tasks::enqueue(&mut tx, TaskKind::Fetch, id, attempts(1))
+        .await
+        .expect("enqueue primary fetch task");
+    let second = tasks::enqueue(&mut tx, TaskKind::Fetch, alt_id, attempts(1))
+        .await
+        .expect("enqueue alternate fetch task");
+    tx.commit().await.expect("commit both pending fetch tasks");
+
+    let mut worker_one = pool.begin().await.expect("begin first worker claim");
+    let mut worker_two = pool.begin().await.expect("begin competing worker claim");
+    sqlx::query("SET LOCAL lock_timeout = '500ms'")
+        .execute(&mut *worker_two)
+        .await
+        .expect("bound the competing worker's lock wait");
+    let one = claim(&mut worker_one, TaskKind::Fetch).await;
+    let two = claim(&mut worker_two, TaskKind::Fetch).await;
+    assert_eq!((one.lease.task_id, two.lease.task_id), (first, second));
+    assert_eq!(one.target, target);
+    assert_eq!(two.target, alt);
+    assert_eq!(
+        tasks::context(&mut worker_two, two.context_id)
+            .await
+            .expect("read alternate task context")
+            .expect("alternate context exists")
+            .inputs,
+        replaced,
+    );
+    assert_eq!(
+        tasks::context(&mut worker_one, one.context_id)
+            .await
+            .expect("read primary task context")
+            .expect("primary context exists")
+            .inputs,
+        fixed,
+        "deduplication must not replace the original target's inputs",
+    );
+    worker_two
+        .commit()
+        .await
+        .expect("commit competing worker claim");
+    worker_one
+        .commit()
+        .await
+        .expect("commit first worker claim");
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn lease_fences_expiration_retries_and_replacement_with_the_same_attempt_number() {
+    let (fixture, target, epoch) = setup().await;
+    let pool = fixture.db().pool();
+    let context = context(pool, &target).await;
+    let generation = request(pool, &target).await;
+    let task = start(pool, &epoch, &target, generation, context, 2).await;
+    let mut tx = pool.begin().await.expect("begin first planning claim");
+    let first = claim(&mut tx, TaskKind::Plan).await.lease;
+    assert_eq!(first.task_id, task);
+    tx.commit().await.expect("commit first planning claim");
+
+    let mut blocker = pool.begin().await.expect("begin lease blocker");
+    tasks::lock_lease(&mut blocker, first)
+        .await
+        .expect("lock the first lease before renewal");
+    let mut waiter = pool.begin().await.expect("begin waiting renewal");
+    let waiter_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *waiter)
+        .await
+        .expect("identify the renewing PostgreSQL backend");
+    let renewal = tokio::spawn(async move {
+        let result = tasks::renew(&mut waiter, first, LEASE).await;
+        waiter
+            .rollback()
+            .await
+            .expect("close waiting renewal transaction");
+        result
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let blocked: bool = sqlx::query_scalar("SELECT cardinality(pg_blocking_pids($1)) > 0")
+                .bind(waiter_pid)
+                .fetch_one(&mut *blocker)
+                .await
+                .expect("inspect the renewing backend's blockers");
+            if blocked {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("renewal should wait for the locked task");
+    expire(&mut blocker, first).await;
+    blocker
+        .commit()
+        .await
+        .expect("commit lease expiration and release the lock");
+    assert!(matches!(
+        renewal.await.expect("join renewal worker"),
+        Err(TaskError::LeaseLost)
+    ));
+
+    let mut tx = pool.begin().await.expect("begin expired lease recovery");
+    assert!(matches!(
+        tasks::complete(
+            &mut tx,
+            first,
+            Completion::Failed(&json!({"error": "late"}))
+        )
+        .await,
+        Err(TaskError::LeaseLost)
+    ));
+    assert_eq!(
+        tasks::reap_expired(&mut tx, 1)
+            .await
+            .expect("requeue the first expired claim"),
+        1,
+    );
+    let retry = claim(&mut tx, TaskKind::Plan).await.lease;
+    assert_eq!(retry.task_id, first.task_id);
+    assert_eq!(retry.attempt, first.attempt + 1);
+    for invalid in [
+        first,
+        TaskLease {
+            lease_id: first.lease_id,
+            ..retry
+        },
+    ] {
+        assert!(matches!(
+            tasks::renew(&mut tx, invalid, LEASE).await,
+            Err(TaskError::LeaseLost)
+        ));
+    }
+    tasks::renew(&mut tx, retry, LEASE)
+        .await
+        .expect("renew the current retry lease");
+    expire(&mut tx, retry).await;
+    assert_eq!(
+        tasks::reap_expired(&mut tx, 1)
+            .await
+            .expect("reap the exhausted retry"),
+        1,
+    );
+    tx.commit().await.expect("commit exhausted planning task");
+
+    let replacement = start(pool, &epoch, &target, generation, context, 1).await;
+    let mut tx = pool.begin().await.expect("begin replacement task claim");
+    let current = claim(&mut tx, TaskKind::Plan).await.lease;
+    assert_eq!(current.task_id, replacement);
+    assert_ne!(current.task_id, first.task_id);
+    assert_eq!(current.attempt, first.attempt);
+    assert!(matches!(
+        tasks::complete(
+            &mut tx,
+            TaskLease {
+                lease_id: current.lease_id,
+                ..first
+            },
+            Completion::Failed(&json!({"error": "replacement must not accept old task ID"})),
+        )
+        .await,
+        Err(TaskError::LeaseLost)
+    ));
+    tasks::complete(
+        &mut tx,
+        current,
+        Completion::Failed(&json!({"error": "parse failure"})),
+    )
+    .await
+    .expect("record the replacement task's parse failure");
+    let ready = plans::ready_plan(&mut tx, &target)
+        .await
+        .expect("look up the completed replacement task")
+        .expect("replacement failure is ready to install");
+    assert_eq!((ready.task_id, ready.blob_sha256), (replacement, None));
+    let broken = plans::ingest(&mut tx, &epoch, &target, replacement, None)
+        .await
+        .expect("install the failed plan");
+    assert_eq!(
+        plans::state(&mut tx, &target)
+            .await
+            .expect("load the target after failed plan ingestion")
+            .expect("target remains registered")
+            .current_plan_id,
+        Some(broken),
+    );
+    assert!(
+        plans::ready_plan(&mut tx, &target)
+            .await
+            .expect("look for work after installing the failed plan")
+            .is_none()
+    );
+    tx.commit()
+        .await
+        .expect("commit the replacement's failed plan");
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn newer_requests_and_settlements_survive_inflight_planning_and_old_epochs() {
+    let (fixture, target, epoch) = setup().await;
+    let pool = fixture.db().pool();
+    let context = context(pool, &target).await;
+    let generation = request(pool, &target).await;
+    let old_task = start(pool, &epoch, &target, generation, context, 1).await;
+    let mut planner = pool.begin().await.expect("begin original planner claim");
+    let lease = claim(&mut planner, TaskKind::Plan).await.lease;
+    planner
+        .commit()
+        .await
+        .expect("commit the original planner claim");
+    let mut writer = pool.begin().await.expect("begin writes during planning");
+    let after_commit = plans::request(&mut writer, &target)
+        .await
+        .expect("request a plan for a newer source revision");
+    // The settlement writer advances both counters under the same target lock.
+    let latest: i64 = sqlx::query_scalar(
+        "UPDATE yocto_targets
+         SET settle_seq = settle_seq + 1, requested_generation = requested_generation + 1
+         WHERE repository_id = $1 AND arch = $2 RETURNING requested_generation",
+    )
+    .bind(target.repository_id)
+    .bind(target.arch.as_str())
+    .fetch_one(&mut *writer)
+    .await
+    .expect("advance settlement and request watermarks");
+    writer
+        .commit()
+        .await
+        .expect("commit the newer source request and settlement");
+    assert_eq!(latest, after_commit + 1);
+
+    let mut tx = pool.begin().await.expect("begin planner handoff");
+    assert_eq!(
+        plans::start_plan(&mut tx, &epoch, &target, latest, context, attempts(1))
+            .await
+            .expect("check the newer request while the original task is running"),
+        None,
+        "a source update does not cancel or replace a running plan",
+    );
+    let blob = digest("b");
+    finish(&mut tx, lease, &blob).await;
+    let next = plans::start_plan(&mut tx, &epoch, &target, latest, context, attempts(1))
+        .await
+        .expect("start planning after the original task completes")
+        .expect("the newer request is still pending");
+    let next_lease = claim(&mut tx, TaskKind::Plan).await.lease;
+    assert_eq!(next_lease.task_id, next);
+    finish(&mut tx, next_lease, &blob).await;
+    tx.commit().await.expect("commit both planner completions");
+
+    let mut tx = pool
+        .begin()
+        .await
+        .expect("begin ingestion with successor epoch");
+    let successor = set_epoch(&mut tx, &target, 2).await;
+    let units = [unit("demo:native", "b")];
+    let index = PlanIndex {
+        blob_sha256: &blob,
+        units: &units,
+    };
+    assert!(matches!(
+        plans::ingest(&mut tx, &epoch, &target, next, Some(index)).await,
+        Err(PlanError::Scheduler(BuildError::Fenced)),
+    ));
+    let ready = plans::ready_plan(&mut tx, &target)
+        .await
+        .expect("look up completed plans after the rejected write")
+        .expect("the newest completed plan is ready");
+    assert_eq!(ready.task_id, next);
+    let plan_id = plans::ingest(&mut tx, &successor, &target, next, Some(index))
+        .await
+        .expect("install the newest plan with the successor epoch");
+    assert_eq!(
+        plans::ingest(&mut tx, &successor, &target, next, Some(index))
+            .await
+            .expect("replay ingestion of the installed plan"),
+        plan_id,
+    );
+    assert!(matches!(
+        plans::ingest(&mut tx, &successor, &target, old_task, Some(index)).await,
+        Err(PlanError::Superseded),
+    ));
+    let watermarks: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT generation, settled_at FROM yocto_tasks WHERE id IN ($1, $2) ORDER BY id",
+    )
+    .bind(old_task)
+    .bind(next)
+    .fetch_all(&mut *tx)
+    .await
+    .expect("read the original and successor planning watermarks");
+    assert_eq!(watermarks, [(generation, 0), (latest, 1)]);
+    let installed: (i64, i64, i64) =
+        sqlx::query_as("SELECT epoch, generation, settled_at FROM yocto_plans WHERE id = $1")
+            .bind(plan_id)
+            .fetch_one(&mut *tx)
+            .await
+            .expect("read the installed plan's epoch and watermarks");
+    assert_eq!(installed, (successor.epoch, latest, 1));
+    tx.commit().await.expect("commit successor plan ingestion");
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn invalid_unit_index_rolls_back_and_a_correct_artifact_can_be_installed() {
+    let (fixture, target, epoch) = setup().await;
+    let pool = fixture.db().pool();
+    let context = context(pool, &target).await;
+    let generation = request(pool, &target).await;
+    let task = start(pool, &epoch, &target, generation, context, 1).await;
+    let mut tx = pool
+        .begin()
+        .await
+        .expect("begin index validation transaction");
+    let lease = claim(&mut tx, TaskKind::Plan).await.lease;
+    let blob = digest("a");
+    finish(&mut tx, lease, &blob).await;
+    assert!(matches!(
+        plans::ingest(
+            &mut tx,
+            &epoch,
+            &target,
+            task,
+            Some(PlanIndex {
+                blob_sha256: &digest("b"),
+                units: &[],
+            }),
+        )
+        .await,
+        Err(PlanError::ArtifactMismatch),
+    ));
+    let mut oversized = unit("demo", "a");
+    oversized.reason = Some(YoctoCause {
+        direct: vec![YoctoDirectCause::Variable {
+            // Fewer than 8,192 code points but more than 8,192 UTF-8 bytes.
+            name: "λ".repeat(4_100),
+        }],
+        root_unit: None,
+        origin: None,
+    });
+    for index in [vec![oversized], vec![unit("demo", "a"), unit("demo", "b")]] {
+        assert!(matches!(
+            plans::ingest(
+                &mut tx,
+                &epoch,
+                &target,
+                task,
+                Some(PlanIndex {
+                    blob_sha256: &blob,
+                    units: &index,
+                }),
+            )
+            .await,
+            Err(PlanError::Database(sqlx::Error::Database(_))),
+        ));
+        assert_eq!(
+            plans::state(&mut tx, &target)
+                .await
+                .expect("read target state after a rejected index")
+                .expect("target still exists after the savepoint rollback")
+                .current_plan_id,
+            None,
+            "an invalid unit must not leave a partial current plan",
+        );
+    }
+    plans::ingest(
+        &mut tx,
+        &epoch,
+        &target,
+        task,
+        Some(PlanIndex {
+            blob_sha256: &blob,
+            units: &[unit("demo", "a")],
+        }),
+    )
+    .await
+    .expect("install the corrected unit index");
+    tx.commit().await.expect("commit the corrected plan");
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn retention_preserves_references_and_confirms_only_matching_actual_signatures() {
+    let (fixture, target, epoch) = setup().await;
+    let pool = fixture.db().pool();
+    let context_id = context(pool, &target).await;
+    let alt = other_arch(&target);
+    let alt_epoch = {
+        let mut tx = pool
+            .begin()
+            .await
+            .expect("begin alternate scheduler epoch setup");
+        let epoch = set_epoch(&mut tx, &alt, 1).await;
+        tx.commit().await.expect("commit alternate scheduler epoch");
+        epoch
+    };
+    let alt_context = context(pool, &alt).await;
+    let old_arch = install(pool, &alt_epoch, &alt, alt_context, "a").await;
+    let old = install(pool, &epoch, &target, context_id, "a").await;
+    let published = install(pool, &epoch, &target, context_id, "a").await;
+    let unsettled = install(pool, &epoch, &target, context_id, "a").await;
+    let result_plan = install(pool, &epoch, &target, context_id, "a").await;
+    let retained_arch = install(pool, &alt_epoch, &alt, alt_context, "a").await;
+
+    let mut tx = pool.begin().await.expect("begin retention reference setup");
+    publications::pin(&mut tx, &target, published, "snapshot-1")
+        .await
+        .expect("pin the published plan");
+    let pending_job = reference_job(&mut tx, &epoch, &target, unsettled, 1).await;
+    let result_job = reference_job(&mut tx, &epoch, &target, result_plan, 2).await;
+    sqlx::query("UPDATE build_jobs SET state = 'cancelled' WHERE id IN ($1, $2)")
+        .bind(pending_job)
+        .bind(result_job)
+        .execute(&mut *tx)
+        .await
+        .expect("cancel both referenced jobs");
+    mark_settled(&mut tx, result_job).await;
+    sqlx::query(
+        "INSERT INTO yocto_unit_results
+             (repository_id, arch, unit, plan_id, job_id, job_attempt, expected_signature,
+              actual_signature, status)
+         VALUES ($1, $2, 'demo', $3, $4, 0, $5, $6, 'finished'),
+                ($1, $2, 'another', $3, $4, 0, $5, $7, 'finished')",
+    )
+    .bind(target.repository_id)
+    .bind(target.arch.as_str())
+    .bind(result_plan)
+    .bind(result_job)
+    .bind(digest("a").as_str())
+    .bind(digest("b").as_str())
+    .bind(digest("c").as_str())
+    .execute(&mut *tx)
+    .await
+    .expect("record actual signatures awaiting confirmation");
+    tx.commit().await.expect("commit retention references");
+
+    let recent = install(pool, &epoch, &target, context_id, "d").await;
+    let current = install(pool, &epoch, &target, context_id, "b").await;
+    let mut tx = pool.begin().await.expect("begin retention cleanup");
+    let results: Vec<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT unit, status, last_success_signature FROM yocto_unit_results
+         WHERE repository_id = $1 AND arch = $2 ORDER BY unit",
+    )
+    .bind(target.repository_id)
+    .bind(target.arch.as_str())
+    .fetch_all(&mut *tx)
+    .await
+    .expect("read results after signature confirmation");
+    assert_eq!(
+        results,
+        [
+            ("another".to_owned(), "finished".to_owned(), None),
+            (
+                "demo".to_owned(),
+                "succeeded".to_owned(),
+                Some(digest("b").to_string()),
+            ),
+        ],
+    );
+    assert_eq!(
+        plans::prune(&mut tx, target.repository_id, None)
+            .await
+            .expect("prune plans with the default history window"),
+        0,
+        "the fixture is within the default repository history window",
+    );
+    assert_eq!(
+        plans::prune(&mut tx, target.repository_id, Some(2))
+            .await
+            .expect("prune old unreferenced plans across both architectures"),
+        2,
+    );
+    assert_eq!(
+        remaining(&mut tx).await,
+        [
+            published,
+            unsettled,
+            result_plan,
+            retained_arch,
+            recent,
+            current
+        ],
+        "only the old unreferenced plans {old} and {old_arch} should be deleted",
+    );
+    publications::release(&mut tx, &target, "snapshot-1")
+        .await
+        .expect("release the published plan's pin");
+    mark_settled(&mut tx, pending_job).await;
+    assert_eq!(
+        plans::prune(&mut tx, target.repository_id, Some(0))
+            .await
+            .expect("prune plans whose final references were released"),
+        3,
+    );
+    assert_eq!(
+        remaining(&mut tx).await,
+        [result_plan, retained_arch, current]
+    );
+    let receipt: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM yocto_job_settlements WHERE job_id = $1)")
+            .bind(pending_job)
+            .fetch_one(&mut *tx)
+            .await
+            .expect("check the settlement receipt after plan pruning");
+    assert!(
+        receipt,
+        "the durable settlement receipt must outlive its plan"
+    );
+    tx.commit().await.expect("commit retention cleanup");
+    fixture.close().await;
+}
+
+async fn setup() -> (TestDb, Target, SchedulerEpoch) {
+    let fixture = TestDb::start().await;
+    let pool = fixture.db().pool();
+    let mut tx = pool.begin().await.expect("begin composition fixture setup");
+    sqlx::query(
+        "INSERT INTO storage_shards (kind, name, internal_url, external_url) VALUES
+         ('src', 'source', 'https://src.invalid', 'https://src.invalid'),
+         ('repo', 'repo', 'https://repo.invalid', 'https://repo.invalid')",
+    )
+    .execute(&mut *tx)
+    .await
+    .expect("create source and repository shards");
+    let project: i64 = sqlx::query_scalar(
+        "INSERT INTO projects (name, src_shard_id, repo_shard_id)
+         VALUES ('Composition', (SELECT id FROM storage_shards WHERE kind = 'src'),
+                 (SELECT id FROM storage_shards WHERE kind = 'repo')) RETURNING id",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .expect("create the composition project");
+    projects::install_role(&mut tx, project, YoctoRole::Composition)
+        .await
+        .expect("enable the Yocto composition role");
+    let repository_id = sqlx::query_scalar(
+        "INSERT INTO repositories (project_id, name) VALUES ($1, 'machine') RETURNING id",
+    )
+    .bind(project)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("create the composition repository");
+    sqlx::query(
+        "INSERT INTO repository_architectures (repository_id, arch, position)
+         VALUES ($1, 'x86_64', 0), ($1, 'aarch64', 1)",
+    )
+    .bind(repository_id)
+    .execute(&mut *tx)
+    .await
+    .expect("configure both repository architectures");
+    let target = Target {
+        repository_id,
+        arch: "x86_64".parse().expect("valid primary architecture"),
+    };
+    let epoch = set_epoch(&mut tx, &target, 1).await;
+    tx.commit().await.expect("commit composition fixture");
+    (fixture, target, epoch)
+}
+
+fn other_arch(target: &Target) -> Target {
+    Target {
+        repository_id: target.repository_id,
+        arch: "aarch64".parse().expect("valid alternate architecture"),
+    }
+}
+
+async fn set_epoch(tx: &mut PgTransaction<'_>, target: &Target, epoch: i64) -> SchedulerEpoch {
+    sqlx::query(
+        "INSERT INTO leader_epochs (name, epoch, holder, acquired_at)
+         VALUES ($1, $2, 'test', clock_timestamp())
+         ON CONFLICT (name) DO UPDATE SET epoch = EXCLUDED.epoch",
+    )
+    .bind(SchedulerEpoch::election_name(&target.arch))
+    .bind(epoch)
+    .execute(&mut **tx)
+    .await
+    .expect("record the fixture scheduler epoch");
+    SchedulerEpoch {
+        arch: target.arch.clone(),
+        epoch,
+    }
+}
+
+fn attempts(value: u16) -> NonZeroU16 {
+    NonZeroU16::new(value).expect("positive task attempt limit")
+}
+
+fn digest(hex: &str) -> Sha256 {
+    hex.repeat(64).try_into().expect("valid fixture SHA-256")
+}
+
+async fn context(pool: &PgPool, target: &Target) -> i64 {
+    let mut tx = pool.begin().await.expect("begin context registration");
+    let context = tasks::store_context(&mut tx, target, &digest("f"), &json!({"config": 3}))
+        .await
+        .expect("register the immutable planning context");
+    tx.commit().await.expect("commit planning context");
+    context
+}
+
+async fn request(pool: &PgPool, target: &Target) -> i64 {
+    let mut tx = pool.begin().await.expect("begin planning request");
+    let generation = plans::request(&mut tx, target)
+        .await
+        .expect("register the planning request");
+    tx.commit().await.expect("commit planning request");
+    generation
+}
+
+async fn start(
+    pool: &PgPool,
+    epoch: &SchedulerEpoch,
+    target: &Target,
+    generation: i64,
+    context_id: i64,
+    limit: u16,
+) -> i64 {
+    let mut tx = pool.begin().await.expect("begin planning task setup");
+    let task = plans::start_plan(
+        &mut tx,
+        epoch,
+        target,
+        generation,
+        context_id,
+        attempts(limit),
+    )
+    .await
+    .expect("start a plan for the requested generation")
+    .expect("new generation needs a planning task");
+    tx.commit().await.expect("commit pending planning task");
+    task
+}
+
+async fn claim(tx: &mut PgTransaction<'_>, kind: TaskKind) -> LeasedTask {
+    tasks::claim(tx, kind, 1, LEASE)
+        .await
+        .expect("claim a task from the Planner queue")
+        .pop()
+        .expect("one pending Planner task")
+}
+
+async fn expire(tx: &mut PgTransaction<'_>, lease: TaskLease) {
+    sqlx::query("UPDATE yocto_tasks SET lease_expires_at = clock_timestamp() WHERE id = $1")
+        .bind(lease.task_id)
+        .execute(&mut **tx)
+        .await
+        .expect("expire the leased task using the database clock");
+}
+
+async fn finish(tx: &mut PgTransaction<'_>, lease: TaskLease, blob_sha256: &Sha256) {
+    tasks::complete(
+        tx,
+        lease,
+        Completion::Planned {
+            blob_sha256,
+            stats: &json!({"units": 2}),
+        },
+    )
+    .await
+    .expect("complete the Planner task with its artifact receipt");
+}
+
+fn unit(name: &str, signature: &str) -> YoctoPlanUnit {
+    YoctoPlanUnit {
+        unit: name.parse().expect("valid fixture unit name"),
+        pn: name.to_owned(),
+        kind: YoctoPackageKind::Recipe,
+        layer: "TestLayer".parse().expect("valid fixture layer name"),
+        recipe_path: "recipes/demo.bb".parse().expect("valid fixture layer path"),
+        appends: Vec::new(),
+        signature: digest(signature),
+        dependencies: Vec::new(),
+        missing_sstate: Vec::new(),
+        downloads: Vec::new(),
+        skip_reason: None,
+        reason: None,
+    }
+}
+
+async fn install(
+    pool: &PgPool,
+    epoch: &SchedulerEpoch,
+    target: &Target,
+    context_id: i64,
+    signature: &str,
+) -> i64 {
+    let generation = request(pool, target).await;
+    let task = start(pool, epoch, target, generation, context_id, 1).await;
+    let mut tx = pool
+        .begin()
+        .await
+        .expect("begin plan artifact installation");
+    let lease = claim(&mut tx, TaskKind::Plan).await.lease;
+    assert_eq!(lease.task_id, task);
+    let blob = digest(signature);
+    finish(&mut tx, lease, &blob).await;
+    let plan = plans::ingest(
+        &mut tx,
+        epoch,
+        target,
+        task,
+        Some(PlanIndex {
+            blob_sha256: &blob,
+            units: &[unit("demo", signature), unit("another", signature)],
+        }),
+    )
+    .await
+    .expect("install the completed plan and its unit index");
+    tx.commit().await.expect("commit the installed plan");
+    plan
+}
+
+async fn reference_job(
+    tx: &mut PgTransaction<'_>,
+    epoch: &SchedulerEpoch,
+    target: &Target,
+    plan_id: i64,
+    slot: u32,
+) -> i64 {
+    let signature = digest("a");
+    let job = PgBuildJobs
+        .create_yocto(
+            tx,
+            epoch,
+            NewYoctoBuildJob {
+                target,
+                slot,
+                job_name: &format!("retention-job-{slot}"),
+                plan_digest: &signature,
+                task_spec: &YoctoJobSpec {
+                    version: YoctoSchemaVersion::V1,
+                    plan_id,
+                    mode: YoctoJobMode::Precise,
+                },
+                dispatch_score: 0.0,
+            },
+        )
+        .await
+        .expect("create a build job referencing the plan")
+        .get();
+    sqlx::query(
+        "INSERT INTO yocto_job_units (job_id, plan_id, unit, expected_signature)
+         VALUES ($1, $2, 'demo', $3), ($1, $2, 'another', $3)",
+    )
+    .bind(job)
+    .bind(plan_id)
+    .bind(signature.as_str())
+    .execute(&mut **tx)
+    .await
+    .expect("record the job's plan-unit membership");
+    job
+}
+
+async fn mark_settled(tx: &mut PgTransaction<'_>, job: i64) {
+    sqlx::query("INSERT INTO yocto_job_settlements (job_id, attempt) VALUES ($1, 0)")
+        .bind(job)
+        .execute(&mut **tx)
+        .await
+        .expect("record the job's settlement receipt");
+}
+
+async fn remaining(tx: &mut PgTransaction<'_>) -> Vec<i64> {
+    sqlx::query_scalar("SELECT id FROM yocto_plans ORDER BY id")
+        .fetch_all(&mut **tx)
+        .await
+        .expect("read plan IDs remaining after retention")
+}

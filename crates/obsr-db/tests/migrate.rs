@@ -11,6 +11,114 @@ use sqlx::{AssertSqlSafe, PgPool, PgTransaction};
 use tokio::time;
 
 #[tokio::test]
+async fn yocto_payload_migrations_preserve_legacy_job_writes() {
+    static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+    const BASE: i64 = 20261224000400;
+    const EXPAND: i64 = 20261225000100;
+    const VALIDATE: i64 = 20261225000101;
+    let fixture = TestDb::empty().await;
+    let pool = fixture.db().pool();
+    MIGRATOR.run_to(BASE, pool).await.expect("pre-Yocto schema");
+
+    let (repository, shard): (i64, i64) = sqlx::query_as(
+        "WITH shards AS (
+             INSERT INTO storage_shards (kind, name, internal_url, external_url)
+             VALUES ('src', 'source', 'https://src.test', 'https://src.test'),
+                    ('repo', 'results', 'https://repo.test', 'https://repo.test')
+             RETURNING id, kind
+         ), project AS (
+             INSERT INTO projects (name, src_shard_id, repo_shard_id)
+             SELECT 'Legacy', s.id, r.id FROM shards s, shards r
+             WHERE s.kind = 'src' AND r.kind = 'repo'
+             RETURNING id, repo_shard_id
+         )
+         INSERT INTO repositories (project_id, name)
+         SELECT id, 'standard' FROM project
+         RETURNING id, (SELECT repo_shard_id FROM project)",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("legacy target");
+    const LEGACY_INSERT: &str = "INSERT INTO build_jobs (
+            repository_id, arch, package_name, repo_shard_id, job_name, srcmd5, versrel,
+            bcnt, buildinfo, epoch
+         ) VALUES ($1, 'x86_64', $2, $3, $2, repeat('0', 32), '1-1', 1, '<buildinfo/>', 1)";
+    sqlx::query(LEGACY_INSERT)
+        .bind(repository)
+        .bind("before")
+        .bind(shard)
+        .execute(pool)
+        .await
+        .expect("write pre-Yocto job");
+    MIGRATOR.run_to(EXPAND, pool).await.expect("expand payload");
+    sqlx::query(LEGACY_INSERT)
+        .bind(repository)
+        .bind("during")
+        .bind(shard)
+        .execute(pool)
+        .await
+        .expect("old producer can still write during upgrade");
+
+    const INSERT: &str = "INSERT INTO build_jobs (
+            repository_id, arch, package_name, repo_shard_id, job_name, srcmd5, versrel,
+            bcnt, epoch, kind, buildinfo, task_spec
+         ) VALUES ($1, 'x86_64', $2, $3, $2, repeat('0', 32), '1-1', 1, 1, $4, $5, $6)";
+    let spec = serde_json::json!({"version": 1, "plan_id": 1, "mode": "batch"});
+    for (kind, xml, json) in [
+        ("package", None, None),
+        ("package", Some("<buildinfo/>"), Some(&spec)),
+        ("yocto_build", None, None),
+        ("yocto_build", None, Some(&serde_json::Value::Null)),
+        ("yocto_build", Some("<buildinfo/>"), Some(&spec)),
+        ("unexpected", Some("<buildinfo/>"), None),
+    ] {
+        let error = sqlx::query(INSERT)
+            .bind(repository)
+            .bind("_yocto_build:1")
+            .bind(shard)
+            .bind(kind)
+            .bind(xml)
+            .bind(json)
+            .execute(pool)
+            .await
+            .expect_err("mismatched payload must fail even before validation");
+        assert_eq!(
+            error.as_database_error().and_then(|e| e.constraint()),
+            Some("build_jobs_payload_check"),
+            "{kind} {xml:?} {json:?}",
+        );
+    }
+    sqlx::query(INSERT)
+        .bind(repository)
+        .bind("_yocto_build:1")
+        .bind(shard)
+        .bind("yocto_build")
+        .bind(None::<&str>)
+        .bind(&spec)
+        .execute(pool)
+        .await
+        .expect("Yocto job does not need XML");
+    sqlx::query(
+        "INSERT INTO storage_shards (kind, name, internal_url, external_url)
+         VALUES ('cache', 'yocto', 'https://cache.test', 'https://cache.test')",
+    )
+    .execute(pool)
+    .await
+    .expect("cache shard coexists with src and repo");
+    MIGRATOR
+        .run_to(VALIDATE, pool)
+        .await
+        .expect("validate mixed rows");
+    let package_info: Vec<String> =
+        sqlx::query_scalar("SELECT buildinfo FROM build_jobs WHERE kind = 'package' ORDER BY id")
+            .fetch_all(pool)
+            .await
+            .expect("read legacy jobs");
+    assert_eq!(package_info, ["<buildinfo/>", "<buildinfo/>"]);
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn pooled_and_dedicated_sessions_share_the_operator_policy() {
     let fixture = TestDb::empty().await;
     let db = Db::connect(

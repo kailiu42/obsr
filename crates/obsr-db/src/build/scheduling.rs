@@ -536,7 +536,7 @@ fn meta_error(error: MetaError) -> BuildError {
     }
 }
 
-/// Lists scheduled, dispatched, building, signing, and finished jobs for a target.
+/// Lists scheduled, dispatched, building, signing, and finished package jobs for a target.
 ///
 /// # Errors
 ///
@@ -549,7 +549,7 @@ pub async fn list_target_jobs(
         "SELECT id, attempt, package_name, state, srcmd5, job_name, cancel_mode, worker_id,
                 ready_at, result, CASE WHEN state = 'scheduled' THEN wait_reason END AS wait_reason
          FROM build_jobs
-         WHERE repository_id = $1 AND arch = $2
+         WHERE repository_id = $1 AND arch = $2 AND kind = 'package'
            AND state IN ('scheduled', 'dispatched', 'building', 'signing', 'finished')
          ORDER BY package_name, id",
         target.repository_id,
@@ -582,7 +582,7 @@ pub async fn list_target_jobs(
     .collect()
 }
 
-/// Lists jobs awaiting dispatch on `arch`, with their current scores.
+/// Lists package jobs awaiting dispatch on `arch`, with their current scores.
 ///
 /// # Errors
 ///
@@ -596,7 +596,7 @@ pub async fn list_scheduled_for_scoring(
                 job.dispatch_score
          FROM build_jobs job
          JOIN repositories repo ON repo.id = job.repository_id
-         WHERE job.arch = $1 AND job.state = 'scheduled'
+         WHERE job.arch = $1 AND job.kind = 'package' AND job.state = 'scheduled'
          ORDER BY job.dispatch_score DESC, job.id",
         arch.as_str(),
     )
