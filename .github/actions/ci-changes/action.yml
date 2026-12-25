@@ -17,6 +17,9 @@ outputs:
   fuzz:
     description: Whether to run fuzz smoke verification
     value: ${{ steps.plan.outputs.fuzz }}
+  release:
+    description: Whether to build and verify release archives
+    value: ${{ steps.plan.outputs.release }}
 
 runs:
   using: composite
@@ -31,7 +34,7 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        gates='["helm","proto","kani","fuzz"]'
+        gates='["helm","proto","kani","fuzz","release"]'
         targets='["admin","backend","publisher","api","mcp","webui","service-runner","source-services"]'
         plan=$(git diff --name-only --no-renames -z HEAD^1 HEAD -- | cargo xtask ci-changes \
           | jq -ces --argjson gates "$gates" --argjson targets "$targets" '

@@ -16,6 +16,7 @@ const IMAGE_TARGETS: [(&str, &str); 8] = [
     ("service-runner", "obsr-service-runner"),
     ("source-services", "obsr-service-runner"),
 ];
+const RELEASE_PACKAGES: [&str; 3] = ["obsr-worker", "obsr-osc", "obsr-guest-agent"];
 
 // Include optional and target-specific edges conservatively. Dev dependencies
 // are inputs only for a root tested directly, never for its dependencies.
@@ -69,6 +70,7 @@ pub(super) fn select<'a>(
         plan.fuzz.iter().map(|f| f.package.as_str()),
         false,
     )?;
+    let release = closure(workspace, RELEASE_PACKAGES, false)?;
     let mut reasons = BTreeMap::new();
     for path in input.split_terminator('\0') {
         ensure!(
@@ -94,10 +96,9 @@ pub(super) fn select<'a>(
             || path.starts_with("build/")
             || (!source_services && path.starts_with("deploy/container/"))
             || path.starts_with(".github/actions/build-image/");
-        let rust_images = all
-            || (file.ends_with("Cargo.toml")
-                && file.parent().is_some_and(|dir| members.contains_key(dir)))
-            || path.starts_with(".sqlx/");
+        let member_manifest = file.ends_with("Cargo.toml")
+            && file.parent().is_some_and(|dir| members.contains_key(dir));
+        let rust_images = all || member_manifest || path.starts_with(".sqlx/");
         for (target, package) in IMAGE_TARGETS {
             if all_images
                 || rust_images
@@ -134,6 +135,31 @@ pub(super) fn select<'a>(
         if verify || affected(&fuzz) {
             reasons.entry("fuzz").or_insert(path);
         }
+        // The release also uses the shared Cargo license report and build script,
+        // and packages the systemd units and sample config outside the workspace.
+        if all
+            || affected(&release)
+            || member_manifest
+            || path.starts_with("deploy/release/")
+            || path.starts_with("deploy/container/licenses/")
+            || path
+                .strip_prefix("deploy/container/")
+                .is_some_and(|file| file.starts_with("about.") && !file.contains('/'))
+            || matches!(
+                path,
+                ".dockerignore"
+                    | ".github/workflows/release.yml"
+                    | "LICENSE"
+                    | "build/component.rs"
+                    | "crates/obsr-solv-sys/vendor/libsolv/LICENSE.BSD"
+                    | "deploy/container/Containerfile"
+                    | "deploy/worker/obsr-worker.service"
+                    | "deploy/worker/obsr-worker@.service"
+                    | "deploy/worker/worker.example.yaml"
+            )
+        {
+            reasons.entry("release").or_insert(path);
+        }
     }
 
     Ok(ChangePlan {
@@ -146,6 +172,7 @@ pub(super) fn select<'a>(
         proto: reasons.contains_key("proto"),
         kani: reasons.contains_key("kani"),
         fuzz: reasons.contains_key("fuzz"),
+        release: reasons.contains_key("release"),
         reasons,
     })
 }

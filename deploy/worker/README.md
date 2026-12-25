@@ -3,8 +3,11 @@
 Use a dedicated Linux build host. The worker runs as root because obs-build
 sets up an isolated build environment. Install `obsr-worker`, obs-build
 (usually the `build` package on openSUSE), and the host tools for your
-chosen backend. The only supported `build.vm_type` values are `kvm` for
-production and `podman` for development and end-to-end testing. For KVM,
+chosen backend. For official Linux packages, follow the
+[release verification and installation guide](../release/README.md) before
+installing the worker or native KVM runner. The only supported `build.vm_type`
+values are `kvm` for production and `podman` for development and end-to-end
+testing. For KVM,
 enable host virtualization, make `/dev/kvm` available, and install native
 QEMU and the filesystem tools for the configured VM disk format. For
 Podman, install rootful Podman and an OCI runtime. Per-build cgroups also
@@ -96,9 +99,9 @@ build:
   both omitted. When omitted, the worker checks only the dedicated pair
   `/boot/kernel.obs.guest` and `/boot/initrd.obs.guest`; it never scans
   generic host `/boot/vmlinuz*` or `/boot/Image*` files and never follows
-  symlinks. If you configure an explicit kernel/initrd pair, the initrd
-  must be a secret-free, guest-safe image (never pass a host initrd that
-  contains disk-unlock or host credentials).
+  symlinks. If you configure an explicit pair, use a dedicated guest kernel
+  and its matching guest-safe initrd, never the host's kernel and initrd.
+  Host initrds may contain disk-unlock or host credentials.
 * Default native budgets are `input_mib: 4096`, `output_mib: 2048`,
   `filesystem_mib: 1024`, `guest_reserved_mib: 512`, and
   `max_output_files: 4096`. These defaults reserve an extra `7168 MiB` of
@@ -112,7 +115,8 @@ build:
 
 For a rollout, first upgrade the dispatcher to worker protocol revision 3.
 Drain the native worker, install the updated worker and host-managed boot
-files (atomic install as `root:root` mode `0644`, directories `0755`),
+files using [same-directory atomic renames](../release/README.md#install-on-linux)
+(binary `0755`, boot files `0644`, all `root:root`, directories `0755`),
 then validate its updated configuration. Start with `pinned-only` unless
 the pool is already approved for full guest boot control. For
 `project-first`, delegate cgroup v2 CPU and memory controllers to the
@@ -203,8 +207,11 @@ builds relied on running outside them.
 ## Single worker
 
 The legacy `obsr-worker.service` continues to use `/etc/obsr/worker.yaml`.
-Install the binary and configuration, adjusting the binary's source
-location to match your build or package:
+For a release install, the binary, units and sample configuration are
+included in the verified `obsr-worker` archive. Use the
+[production install paths and atomic replacement procedure](../release/README.md#install-on-linux)
+and keep any existing configuration and secrets. The commands below are
+for a fresh installation from a source checkout:
 
 ```sh
 sudo install -m 0755 target/release/obsr-worker /usr/bin/obsr-worker

@@ -1,5 +1,12 @@
 # Build the native KVM runner
 
+For a production installation, use the architecture-matched
+`obsr-native-runner` archive from the
+[official release](../../../deploy/release/README.md). Verify the
+checksums and provenance before unpacking. Install the CPIO overlay with a
+same-directory atomic rename, and provision the dedicated guest kernel and
+initrd from `kernel-obs-build` separately.
+
 From an OBSR checkout on a native Linux host with Docker or Podman:
 
 ```sh
