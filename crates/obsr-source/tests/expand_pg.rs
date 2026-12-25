@@ -1,7 +1,10 @@
+#[path = "support/peer_requests.rs"]
+mod peer_requests;
 #[path = "support/pure_read_pg.rs"]
 mod pure_read_pg;
 mod support;
-#[path = "support/write_audit.rs"]
+// Include the shared audit so this suite also runs without the `testing` feature.
+#[path = "../src/testing/write_audit.rs"]
 mod write_audit;
 
 use std::collections::BTreeMap;
@@ -48,8 +51,8 @@ use obsr_storage_client::{ServiceToken, ShardCatalog, ShardId, ShardRouter, Stor
 use sha2::Sha256;
 use tower::ServiceExt as _;
 
+use peer_requests::{PeerRequests, observe_peer};
 use support::{SERVICE_TOKEN, authenticator, register};
-use write_audit::{PeerRequests, observe_peer};
 
 struct Fixture {
     pg: TestDb,

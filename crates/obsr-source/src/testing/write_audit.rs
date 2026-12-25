@@ -1,75 +1,23 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::SystemTime;
 
-use axum::extract::{Request, State};
-use axum::http::{Method, header};
-use axum::middleware::Next;
-use axum::response::Response;
 use sqlx::PgPool;
 
-#[derive(Clone, Default)]
-pub(super) struct PeerRequests(Arc<Counts>);
-
-#[derive(Default)]
-struct Counts {
-    gets: AtomicUsize,
-    ranged_gets: AtomicUsize,
-    non_reads: AtomicUsize,
-}
-
-#[derive(Clone, Copy)]
-struct PeerSnapshot {
-    gets: usize,
-    ranged_gets: usize,
-    non_reads: usize,
-}
-
-impl PeerRequests {
-    fn snapshot(&self) -> PeerSnapshot {
-        PeerSnapshot {
-            gets: self.0.gets.load(Ordering::Relaxed),
-            ranged_gets: self.0.ranged_gets.load(Ordering::Relaxed),
-            non_reads: self.0.non_reads.load(Ordering::Relaxed),
-        }
-    }
-}
-
-pub(super) async fn observe_peer(
-    State(requests): State<PeerRequests>,
-    request: Request,
-    next: Next,
-) -> Response {
-    match *request.method() {
-        Method::GET => {
-            requests.0.gets.fetch_add(1, Ordering::Relaxed);
-            if request.headers().contains_key(header::RANGE) {
-                requests.0.ranged_gets.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        Method::HEAD => {}
-        _ => {
-            requests.0.non_reads.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-    next.run(request).await
-}
-
-pub(super) struct WriteAudit<'a> {
+/// Audits committed DML in an isolated test database and snapshots source volumes.
+pub struct WriteAudit<'a, const N: usize> {
     pool: &'a PgPool,
-    roots: [&'a Path; 2],
-    peer: &'a PeerRequests,
+    roots: [&'a Path; N],
 }
 
-impl<'a> WriteAudit<'a> {
-    pub(super) async fn install(
-        pool: &'a PgPool,
-        roots: [&'a Path; 2],
-        peer: &'a PeerRequests,
-    ) -> Self {
+impl<'a, const N: usize> WriteAudit<'a, N> {
+    /// Installs statement triggers on all existing public tables in the test database.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the triggers cannot be installed.
+    pub async fn install(pool: &'a PgPool, roots: [&'a Path; N]) -> Self {
         // Statement triggers also catch writes that affect zero rows, such as upserts
         // hitting ON CONFLICT DO NOTHING. Keep the audit table out of public.
         sqlx::raw_sql(
@@ -107,35 +55,39 @@ impl<'a> WriteAudit<'a> {
         .execute(pool)
         .await
         .expect("install PostgreSQL statement-level write audit");
-        Self { pool, roots, peer }
+        Self { pool, roots }
     }
 
-    pub(super) async fn begin(&self) -> Window<'_> {
+    /// Clears setup DML and takes baseline volume snapshots. Windows must not overlap.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the audit log cannot be reset or a source volume cannot be read.
+    pub async fn begin(&self) -> WriteAuditWindow<'_, N> {
         sqlx::query("TRUNCATE pure_read_audit.dml")
             .execute(self.pool)
             .await
             .expect("reset write audit after fixture setup");
-        Window {
+        WriteAuditWindow {
             audit: self,
             volumes: self.roots.map(volume_snapshot),
-            peer: self.peer.snapshot(),
         }
     }
 }
 
-pub(super) struct Window<'a> {
-    audit: &'a WriteAudit<'a>,
-    volumes: [VolumeSnapshot; 2],
-    peer: PeerSnapshot,
+/// A measurement window for one or more pure reads.
+pub struct WriteAuditWindow<'a, const N: usize> {
+    audit: &'a WriteAudit<'a, N>,
+    volumes: [VolumeSnapshot; N],
 }
 
-pub(super) struct ReadCounts {
-    pub(super) gets: usize,
-    pub(super) ranged_gets: usize,
-}
-
-impl Window<'_> {
-    pub(super) async fn assert_no_writes(self) -> ReadCounts {
+impl<const N: usize> WriteAuditWindow<'_, N> {
+    /// Asserts that no DML committed and no volume entries changed in this window.
+    ///
+    /// # Panics
+    ///
+    /// Panics on any recorded DML, snapshot difference, or failure to read either audit.
+    pub async fn assert_no_writes(self) {
         let dml: Vec<(String, String)> =
             sqlx::query_as("SELECT relation, operation FROM pure_read_audit.dml ORDER BY 1, 2")
                 .fetch_all(self.audit.pool)
@@ -149,15 +101,6 @@ impl Window<'_> {
                 "source volume changed: {}",
                 root.display()
             );
-        }
-        let peer = self.audit.peer.snapshot();
-        assert_eq!(
-            peer.non_reads, self.peer.non_reads,
-            "unexpected non-GET/HEAD peer requests"
-        );
-        ReadCounts {
-            gets: peer.gets - self.peer.gets,
-            ranged_gets: peer.ranged_gets - self.peer.ranged_gets,
         }
     }
 }

@@ -39,7 +39,7 @@ pub use candidate::{
 pub use deletion::{DeleteMode, DeleteOptions, MetaRenderer};
 pub use error::{SourceErrorKind, SourceServiceError};
 pub use metadata::render_package_meta;
-pub use pin::{ExpansionPin, HopPin};
+pub use pin::{ExpansionPin, HopPin, SourcePin, StoredTreePin};
 pub use service::BackendSourceService;
 
 /// One source operation, borrowing its arguments until completion.
@@ -227,8 +227,9 @@ pub type PureRead = ReadOptions;
 pub struct PureDirectory {
     /// Selected directory. Ephemeral files need not have a storage modification time.
     pub directory: Directory,
-    /// Replay identity for the expanded files in `directory`, when applicable.
-    pub pin: Option<ExpansionPin>,
+    /// Replay identity for the files in `directory`. `None` means this view
+    /// cannot be replayed as a pure read; do not fall back to `open_file`.
+    pub pin: Option<SourcePin>,
     /// Authorization observations, including inheritance and negative lookups.
     /// Carry these in a revision-bound handle and reauthorize them on each read.
     pub read: Vec<collaboration::ReadObservation>,
@@ -634,16 +635,23 @@ pub trait SourceService: Send + Sync {
     ) -> SourceFuture<'a, FileDownload>;
     /// Streams the exact named entry from a pure directory, optionally with a byte range.
     ///
-    /// Reauthorize the root and all `pin.hops` for every call, including range
-    /// requests. Supply the MD5 from that directory entry, not its tree digest.
+    /// Reauthorize the root and all directory `read` observations for every
+    /// call, including range requests. `access` gates fresh observations when
+    /// replaying a stored link diagnostic. Supply the entry MD5, not the tree
+    /// digest.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "names, replay identity and access are explicit"
+    )]
     fn open_file_pure<'a>(
         &'a self,
         project: &'a ProjectName,
         package: &'a PackageName,
         name: &'a FileName,
-        pin: &'a ExpansionPin,
+        pin: &'a SourcePin,
         md5: &'a Md5,
         range: Option<ByteRange>,
+        access: &'a dyn ServiceAccess,
     ) -> SourceFuture<'a, FileDownload>;
     /// Reads a blob without selecting a revision, returning `None` if the blob is absent.
     ///

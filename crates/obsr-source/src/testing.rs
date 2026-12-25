@@ -1,8 +1,9 @@
 //! Loopback source storage for tests that exercise the internal HTTP protocol.
 
 mod layers;
+mod write_audit;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use axum::extract::{MatchedPath, Request};
@@ -27,6 +28,7 @@ use crate::placement::PgShardCatalog;
 use crate::srcstore::{SrcstoreState, router};
 
 pub use layers::{TestLayerCommit, TestLayerFile, TestLayerSnapshot};
+pub use write_audit::{WriteAudit, WriteAuditWindow};
 
 const SERVICE_TOKEN: &str = "source-loopback-fixture";
 const RUNNER_TOKEN: &str = "source-loopback-fixture-runner";
@@ -41,6 +43,7 @@ pub struct TestSrcstore {
     server: JoinHandle<()>,
     requests: Arc<Mutex<Vec<(Method, MatchedPath)>>>,
     temp: TempDir,
+    volume_path: PathBuf,
     shard: i64,
 }
 
@@ -123,6 +126,7 @@ impl TestSrcstore {
             server,
             requests,
             temp,
+            volume_path,
             shard: shard.id,
         }
     }
@@ -140,6 +144,11 @@ impl TestSrcstore {
     /// Returns the persisted source shard ID.
     pub fn shard_id(&self) -> i64 {
         self.shard
+    }
+
+    /// Returns the root of the source volume.
+    pub fn volume_path(&self) -> &Path {
+        &self.volume_path
     }
 
     /// Returns the projected service token path for a storage client.
