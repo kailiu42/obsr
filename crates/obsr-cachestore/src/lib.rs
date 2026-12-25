@@ -7,7 +7,7 @@ pub mod gc;
 mod routes;
 mod store;
 
-pub use routes::router;
+pub use routes::{BbservSessions, router};
 pub use store::{CacheCandidate, CacheObject, CacheStore, CacheUsage};
 
 /// Exercises the production parser on arbitrary on-disk footer bytes.

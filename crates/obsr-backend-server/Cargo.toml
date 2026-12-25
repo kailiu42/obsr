@@ -17,6 +17,7 @@ axum.workspace = true
 clap.workspace = true
 hyper = { workspace = true, features = ["server", "http1"] }
 hyper-util = { workspace = true, features = ["tokio", "service"] }
+libc.workspace = true
 metrics.workspace = true
 obsr-bbserv = { path = "../obsr-bbserv" }
 obsr-cachestore = { path = "../obsr-cachestore" }

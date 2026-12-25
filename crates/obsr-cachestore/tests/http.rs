@@ -2,7 +2,9 @@ use std::{
     io,
     net::SocketAddr,
     path::Path,
+    pin::pin,
     sync::Arc,
+    task::{Context, Waker},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -14,7 +16,7 @@ use axum::{
     serve::Listener,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use obsr_cachestore::{CacheStore, router};
+use obsr_cachestore::{BbservSessions, CacheStore, router};
 use obsr_db::{
     testing::TestDb,
     yocto::{domains, hashequiv},
@@ -27,8 +29,10 @@ use obsr_proto::{
 };
 use obsr_storage_client::{
     cache::{CacheClass, CacheCreation, CacheKey, CacheMetadata},
+    routes::BBSERV_UPGRADE,
     server::auth::{AuthError, CallerAuthenticator, ServiceTokenVerifier, Verification},
-    worker::{BbservService, CacheClient},
+    v1::ErrorBody,
+    worker::{BbservService, CacheClient, CacheError, DataPlaneError},
 };
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
 use sha2::{Digest as _, Sha256};
@@ -36,7 +40,7 @@ use sqlx::{PgPool, postgres::PgPoolOptions};
 use tokio::{
     io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader},
     net::{TcpListener, TcpStream},
-    time::timeout,
+    time::{sleep, timeout},
 };
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
 use tokio_util::sync::CancellationToken;
@@ -120,12 +124,17 @@ async fn store(path: &Path, reserve_free_bytes: u64) -> CacheStore {
 }
 
 fn app(store: CacheStore, pool: PgPool) -> Router {
+    app_with_sessions(store, pool, BbservSessions::new(4))
+}
+
+fn app_with_sessions(store: CacheStore, pool: PgPool, sessions: BbservSessions) -> Router {
     let keys = CapabilityKeyring::from_pem_entries([(KEY, PUBLIC_PEM)]).expect("test keys");
     router(
         store,
         pool,
         CallerAuthenticator::new(keys, Service(SERVICE)).with_fetch_service(Service(FETCH)),
         1024 * 1024,
+        sessions,
     )
 }
 
@@ -485,7 +494,7 @@ async fn bbserv_upgrade_checks_ancestry_and_never_writes_outside_session_domain(
                     format!("Bearer {}", no_parent.as_str()),
                 )
                 .header(header::CONNECTION, "upgrade")
-                .header(header::UPGRADE, "obsr-bbserv.v1")
+                .header(header::UPGRADE, BBSERV_UPGRADE)
                 .body(Body::empty())
                 .expect("upgrade without parent grant"),
         )
@@ -560,6 +569,121 @@ async fn bbserv_upgrade_checks_ancestry_and_never_writes_outside_session_domain(
         timeout(LIMIT, pr.read_line(&mut String::new()))
             .await
             .expect("shutdown closes upgraded streams")
+            .expect("read EOF"),
+        0
+    );
+    task.abort();
+}
+
+#[tokio::test]
+async fn bbserv_sessions_are_capped_and_drained() {
+    let db = TestDb::start().await;
+    let pool = db.db().pool();
+    let mut tx = pool.begin().await.expect("setup transaction");
+    let domain = domains::create_domain(&mut tx, "session-limit", None)
+        .await
+        .expect("domain")
+        .id;
+    tx.commit().await.expect("commit setup");
+
+    let temp = tempfile::tempdir().expect("volume");
+    let shutdown = CancellationToken::new();
+    let sessions = BbservSessions::new(1);
+    let app = app_with_sessions(store(temp.path(), 0).await, pool.clone(), sessions.clone())
+        .layer(Extension(shutdown.clone()));
+    let tls_app = app.clone();
+    let (listener, ca) = tls().await;
+    let origin = format!("https://{}", listener.local_addr().expect("address"));
+    let task = tokio::spawn(async move { axum::serve(listener, tls_app).await.expect("serve") });
+    let client = CacheClient::builder(&origin)
+        .expect("client")
+        .ca_pem(ca.as_bytes())
+        .connect_timeout(LIMIT)
+        .read_timeout(LIMIT)
+        .build()
+        .expect("TLS client");
+    let acl = token(&[(domain, true, false)]);
+    let mut first = timeout(
+        LIMIT,
+        client.connect_bbserv(domain, BbservService::Hashequiv, &acl),
+    )
+    .await
+    .expect("first upgrade deadline")
+    .expect("first upgrade");
+
+    let rejected = timeout(
+        LIMIT,
+        app.oneshot(
+            Request::get(format!("/v1/bbserv/{domain}/prserv"))
+                .header(header::AUTHORIZATION, format!("Bearer {}", acl.as_str()))
+                .header(header::CONNECTION, "upgrade")
+                .header(header::UPGRADE, BBSERV_UPGRADE)
+                .body(Body::empty())
+                .expect("upgrade at capacity"),
+        ),
+    )
+    .await
+    .expect("rejection deadline")
+    .expect("rejection");
+    assert_eq!(rejected.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(rejected.headers()[header::RETRY_AFTER], "1");
+    let body = to_bytes(rejected.into_body(), 1024).await.expect("body");
+    let error: ErrorBody = serde_json::from_slice(&body).expect("error JSON");
+    assert_eq!(error.error, "bbserv_sessions_exhausted");
+
+    timeout(LIMIT, first.shutdown())
+        .await
+        .expect("first session close deadline")
+        .expect("close first session");
+    drop(first);
+    let second = timeout(LIMIT, async {
+        loop {
+            match client
+                .connect_bbserv(domain, BbservService::Prserv, &acl)
+                .await
+            {
+                Ok(stream) => break stream,
+                Err(CacheError::Transfer(DataPlaneError::Status {
+                    status: StatusCode::SERVICE_UNAVAILABLE,
+                    ..
+                })) => sleep(Duration::from_millis(10)).await,
+                Err(error) => panic!("replacement upgrade failed: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("capacity becomes available again");
+    let mut second = BufReader::new(second);
+    let mut reply = String::new();
+    timeout(LIMIT, async {
+        second
+            .write_all(b"PRSERVICE 1.0\n\n{\"is-readonly\":{}}\n")
+            .await?;
+        second.read_line(&mut reply).await
+    })
+    .await
+    .expect("replacement query deadline")
+    .expect("replacement query reply");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&reply).expect("PR JSON")["readonly"],
+        true
+    );
+
+    let mut drain = pin!(sessions.drain());
+    assert!(
+        drain
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending(),
+        "drain must wait for the upgraded session"
+    );
+
+    shutdown.cancel();
+    timeout(LIMIT, drain).await.expect("BitBake sessions drain");
+    assert_eq!(
+        timeout(LIMIT, second.read_line(&mut String::new()))
+            .await
+            .expect("shutdown closes the replacement session")
             .expect("read EOF"),
         0
     );

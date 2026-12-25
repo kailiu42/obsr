@@ -10,7 +10,7 @@ use axum::{
     extract::{FromRef, Path, State},
     http::{
         HeaderMap, HeaderValue, Method, Request, StatusCode, Version,
-        header::{CONNECTION, UPGRADE},
+        header::{CONNECTION, RETRY_AFTER, UPGRADE},
     },
     response::{IntoResponse, Response},
     routing::{get, put},
@@ -34,11 +34,42 @@ use obsr_storage_client::{
 use sqlx::PgPool;
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
+    sync::Semaphore,
     time::{Instant, timeout, timeout_at},
 };
-use tokio_util::{io::ReaderStream, sync::CancellationToken};
+use tokio_util::{io::ReaderStream, sync::CancellationToken, task::TaskTracker};
 
 use crate::CacheStore;
+
+/// Shared admission limit and task tracker for both BitBake services.
+#[derive(Clone, Debug)]
+pub struct BbservSessions {
+    permits: Arc<Semaphore>,
+    tasks: TaskTracker,
+}
+
+impl BbservSessions {
+    /// Limits concurrent BitBake upgrade requests and their resulting sessions.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `limit` exceeds [`Semaphore::MAX_PERMITS`].
+    #[must_use]
+    pub fn new(limit: usize) -> Self {
+        Self {
+            permits: Arc::new(Semaphore::new(limit)),
+            tasks: TaskTracker::new(),
+        }
+    }
+
+    /// Waits for all tracked sessions to finish after the listener stops dispatching requests.
+    ///
+    /// This does not cancel sessions; cancel the service shutdown token to close them early.
+    pub async fn drain(&self) {
+        self.tasks.close();
+        self.tasks.wait().await;
+    }
+}
 
 #[derive(Clone)]
 struct CacheState {
@@ -47,6 +78,7 @@ struct CacheState {
     auth: CallerAuthenticator,
     max_object_bytes: u64,
     bbserv: Arc<Server>,
+    sessions: BbservSessions,
 }
 
 impl FromRef<CacheState> for CallerAuthenticator {
@@ -61,6 +93,7 @@ pub fn router(
     pool: PgPool,
     auth: CallerAuthenticator,
     max_object_bytes: u64,
+    sessions: BbservSessions,
 ) -> Router {
     Router::new()
         .route(CACHE_OBJECT_PATH, get(worker_read).put(worker_put))
@@ -73,6 +106,7 @@ pub fn router(
             pool,
             auth,
             max_object_bytes,
+            sessions,
         })
 }
 
@@ -245,6 +279,19 @@ async fn bbserv(
     if !read_granted(domain) {
         return Err(AuthError::Forbidden.into_response());
     }
+    let permit = Arc::clone(&state.sessions.permits)
+        .try_acquire_owned()
+        .map_err(|_| {
+            (
+                [(RETRY_AFTER, "1")],
+                ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "bbserv_sessions_exhausted",
+                    "BitBake session limit reached",
+                ),
+            )
+                .into_response()
+        })?;
     let mut conn = state.pool.acquire().await.map_err(bbserv_unavailable)?;
     let parents = domains::ancestors(&mut conn, domain)
         .await
@@ -279,7 +326,8 @@ async fn bbserv(
         parents.into_iter().map(|parent| parent.id).collect(),
         protocol,
     );
-    tokio::spawn(async move {
+    state.sessions.tasks.spawn(async move {
+        let _permit = permit;
         let shutdown = shutdown.as_ref().map(|Extension(token)| token);
         match until_closed(deadline, shutdown, upgrade).await {
             Some(Ok(io)) => {
