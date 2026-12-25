@@ -247,7 +247,8 @@ jobs:
   fuzz-smoke-run:
     name: fuzz-smoke-run (${{ matrix.package }})
     needs: fuzz-plan
-    if: needs.fuzz-plan.outputs.has_targets == 'true'
+    # Non-PR runs skip changes, so check the plan rather than implicit success().
+    if: ${{ !cancelled() && needs.fuzz-plan.result == 'success' && needs.fuzz-plan.outputs.has_targets == 'true' }}
     strategy:
       fail-fast: false
       matrix:
