@@ -1,7 +1,11 @@
 use std::fmt;
 
 use crate::builder::v1::{BuildSpec, Capabilities, File, Hello, Log, Start};
-use crate::worker::v1::{AssignJob, LeaseRenewed, ResourceTelemetry};
+use crate::worker::v1::{
+    AssignJob, CommitResultRequest, JobProgress, LeaseRenewed, ResourceTelemetry, YoctoBlocked,
+    YoctoBuildArtifact, YoctoBuildOutput, YoctoFailed, YoctoInputRef, YoctoLayerSnapshot,
+    YoctoSucceeded, YoctoTask, YoctoUnitResult, yocto_unit_result,
+};
 
 impl fmt::Debug for AssignJob {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -11,6 +15,121 @@ impl fmt::Debug for AssignJob {
             .field("lease_id", &self.lease_id)
             .field("lease_expires_at", &self.lease_expires_at)
             .field("grant", &self.grant)
+            .field("yocto_task", &self.yocto_task)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for CommitResultRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CommitResultRequest")
+            .field("job_id", &self.job_id)
+            .field("attempt", &self.attempt)
+            .field("lease_id", &self.lease_id)
+            .field("outcome", &self.outcome())
+            .field("file_count", &self.files.len())
+            .field("telemetry", &self.telemetry)
+            .field("boot_failure", &self.boot_failure)
+            .field("yocto_output", &self.yocto_output)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for JobProgress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JobProgress")
+            .field("job_id", &self.job_id)
+            .field("attempt", &self.attempt)
+            .field("lease_id", &self.lease_id)
+            .field("sequence", &self.sequence)
+            .field("completed", &self.completed)
+            .field("total", &self.total)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for YoctoTask {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("YoctoTask")
+            .field("schema_version", &self.schema_version)
+            .field("plan_id", &self.plan_id)
+            .field("mode", &self.mode())
+            .field("unit_count", &self.units.len())
+            .field("layer_count", &self.layers.len())
+            .field("input_count", &self.inputs.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for YoctoLayerSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("YoctoLayerSnapshot")
+            .field("snapshot_id", &self.snapshot_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for YoctoInputRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("YoctoInputRef")
+            .field("kind", &self.kind())
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for YoctoBuildOutput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("YoctoBuildOutput")
+            .field("schema_version", &self.schema_version)
+            .field("unit_count", &self.units.len())
+            .field("artifact_count", &self.artifacts.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for YoctoUnitResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("YoctoUnitResult")
+            .field("status", &self.status)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for yocto_unit_result::Status {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Succeeded(value) => value.fmt(f),
+            Self::Failed(value) => value.fmt(f),
+            Self::Blocked(value) => value.fmt(f),
+        }
+    }
+}
+
+impl fmt::Debug for YoctoSucceeded {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("YoctoSucceeded").finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for YoctoFailed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("YoctoFailed")
+            .field("has_signature", &self.actual_signature.is_some())
+            .field("details_bytes", &self.details.as_ref().map(String::len))
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for YoctoBlocked {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("YoctoBlocked").finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for YoctoBuildArtifact {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("YoctoBuildArtifact")
+            .field("size", &self.size)
             .finish_non_exhaustive()
     }
 }

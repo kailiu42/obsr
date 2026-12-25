@@ -1,14 +1,17 @@
 //! Issues repository staging URLs and submits worker result manifests.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use obsr_db::build::jobs::{JobAttempt, PgBuildJobs};
 use obsr_db::storage::ShardKind;
-use obsr_model::types::{FailureResolution, FileName, LeaseId, Md5};
+use obsr_model::types::{FailureResolution, FileName, LeaseId, Md5, MultibuildName};
+use obsr_model::yocto::{
+    YoctoBuildArtifact, YoctoBuildOutput, YoctoSchemaVersion, YoctoUnitResult, YoctoUnitStatus,
+};
 use obsr_proto::dataplane::validate_result_name;
 use obsr_proto::worker::v1::{
     BeginUploadRequest, BeginUploadResponse, BootFailure, CommitResultRequest,
-    CommitResultResponse, CommitResultStatus, JobOutcome, ResultFile,
+    CommitResultResponse, CommitResultStatus, JobOutcome, ResultFile, yocto_unit_result,
 };
 use obsr_storage_client::routes::worker_upload_url;
 use obsr_storage_client::v1::{
@@ -242,6 +245,124 @@ fn manifest(req: CommitResultRequest) -> Result<CommitRequest, Status> {
     })
 }
 
+/// Maps a worker report without trusting it to supply the job's membership or file metadata.
+pub(crate) fn validate_yocto_result<'a>(
+    req: CommitResultRequest,
+    members: impl IntoIterator<Item = &'a MultibuildName>,
+) -> Result<YoctoBuildOutput, Status> {
+    if req.boot_failure.is_some() {
+        return Err(Status::invalid_argument(
+            "Yocto output cannot report ProjectBoot failure",
+        ));
+    }
+    let output = req
+        .yocto_output
+        .ok_or_else(|| Status::invalid_argument("missing Yocto output"))?;
+    let schema_version = YoctoSchemaVersion::try_from(output.schema_version)
+        .map_err(|_| Status::invalid_argument("unsupported Yocto output schema"))?;
+    if req.files.len() > MAX_RESULT_FILES || output.artifacts.len() > req.files.len() {
+        return Err(Status::invalid_argument("invalid Yocto result file count"));
+    }
+    let mut members: HashMap<_, _> = members
+        .into_iter()
+        .map(|member| (member.as_str(), false))
+        .collect();
+    if members.is_empty() || members.len() != output.units.len() {
+        return Err(Status::invalid_argument(
+            "Yocto result does not cover the job units",
+        ));
+    }
+    let units = output
+        .units
+        .into_iter()
+        .map(|result| {
+            if !members
+                .get_mut(result.unit.as_str())
+                .is_some_and(|seen| !std::mem::replace(seen, true))
+            {
+                return Err(Status::invalid_argument(
+                    "unknown or duplicate Yocto result unit",
+                ));
+            }
+            let unit = result
+                .unit
+                .try_into()
+                .map_err(|_| Status::invalid_argument("invalid Yocto unit name"))?;
+            let signature = |value: String| {
+                value
+                    .try_into()
+                    .map_err(|_| Status::invalid_argument("invalid Yocto unit signature"))
+            };
+            let status = match result.status {
+                Some(yocto_unit_result::Status::Succeeded(result)) => YoctoUnitStatus::Succeeded {
+                    actual_signature: signature(result.actual_signature)?,
+                },
+                Some(yocto_unit_result::Status::Failed(result)) => YoctoUnitStatus::Failed {
+                    actual_signature: result.actual_signature.map(signature).transpose()?,
+                    details: result.details,
+                },
+                Some(yocto_unit_result::Status::Blocked(result)) => YoctoUnitStatus::Blocked {
+                    dependency: result
+                        .dependency
+                        .try_into()
+                        .map_err(|_| Status::invalid_argument("invalid Yocto blocking unit"))?,
+                },
+                None => return Err(Status::invalid_argument("missing Yocto unit status")),
+            };
+            Ok(YoctoUnitResult { unit, status })
+        })
+        .collect::<Result<Vec<_>, Status>>()?;
+    let mut files = HashMap::with_capacity(req.files.len());
+    for file in req.files {
+        let file = commit_file(file)?;
+        if files.insert(file.name, (file.size, file.sha256)).is_some() {
+            return Err(Status::invalid_argument("duplicate Yocto result file"));
+        }
+    }
+    let artifacts = output
+        .artifacts
+        .into_iter()
+        .map(|artifact| {
+            if !members.contains_key(artifact.unit.as_str()) {
+                return Err(Status::invalid_argument("unknown Yocto artifact owner"));
+            }
+            let (size, sha256) = files
+                .remove(&artifact.path)
+                .filter(|(size, sha256)| {
+                    *size == artifact.size && sha256.as_str() == artifact.sha256
+                })
+                .ok_or_else(|| {
+                    Status::invalid_argument("Yocto artifact does not match a unique result file")
+                })?;
+            Ok(YoctoBuildArtifact {
+                unit: artifact
+                    .unit
+                    .try_into()
+                    .map_err(|_| Status::invalid_argument("invalid Yocto artifact owner"))?,
+                path: artifact
+                    .path
+                    .try_into()
+                    .map_err(|_| Status::invalid_argument("invalid Yocto artifact path"))?,
+                sha256,
+                size,
+            })
+        })
+        .collect::<Result<Vec<_>, Status>>()?;
+    if files
+        .keys()
+        .any(|name| !matches!(name.as_str(), "logfile" | "meta"))
+    {
+        return Err(Status::invalid_argument(
+            "Yocto result file has no artifact owner",
+        ));
+    }
+    Ok(YoctoBuildOutput {
+        schema_version,
+        units,
+        artifacts,
+    })
+}
+
 fn commit_file(file: ResultFile) -> Result<CommitFile, Status> {
     let ResultFile {
         name,
@@ -335,6 +456,7 @@ mod tests {
             }],
             telemetry: None,
             boot_failure: None,
+            yocto_output: None,
         }
     }
 
@@ -354,6 +476,113 @@ mod tests {
                 Code::InvalidArgument
             );
         }
+    }
+
+    #[test]
+    fn yocto_result_preserves_partial_success_at_the_file_limit() -> anyhow::Result<()> {
+        use obsr_proto::worker::v1::{
+            YoctoBlocked, YoctoBuildArtifact, YoctoBuildOutput, YoctoFailed, YoctoSucceeded,
+            YoctoUnitResult,
+        };
+        use yocto_unit_result::Status::{Blocked, Failed, Succeeded};
+
+        let members = (0..350)
+            .map(|index| format!("recipe-{index}").parse::<MultibuildName>())
+            .collect::<Result<Vec<_>, _>>()?;
+        let units = members
+            .iter()
+            .enumerate()
+            .map(|(index, unit)| YoctoUnitResult {
+                unit: unit.as_str().to_owned(),
+                status: Some(match index {
+                    0 => Failed(YoctoFailed {
+                        actual_signature: None,
+                        details: Some("compiler error".into()),
+                    }),
+                    1 => Blocked(YoctoBlocked {
+                        dependency: "recipe-0".into(),
+                    }),
+                    _ => Succeeded(YoctoSucceeded {
+                        actual_signature: SHA256.into(),
+                    }),
+                }),
+            })
+            .collect();
+        let mut req = request();
+        let mut artifacts = Vec::new();
+        for i in 1..MAX_RESULT_FILES {
+            let path = format!("products/file-{i}.rpm");
+            req.files.push(ResultFile {
+                name: path.clone(),
+                size: 5,
+                sha256: SHA256.into(),
+                md5: MD5.into(),
+            });
+            artifacts.push(YoctoBuildArtifact {
+                path,
+                size: 5,
+                sha256: SHA256.into(),
+                unit: "recipe-2".into(),
+            });
+        }
+        req.yocto_output = Some(YoctoBuildOutput {
+            schema_version: 1,
+            units,
+            artifacts,
+        });
+        let validated = validate_yocto_result(req.clone(), &members)?;
+        assert!(matches!(
+            validated.units[0].status,
+            YoctoUnitStatus::Failed { .. }
+        ));
+        assert!(matches!(
+            validated.units[1].status,
+            YoctoUnitStatus::Blocked { .. }
+        ));
+        assert!(matches!(
+            validated.units[2].status,
+            YoctoUnitStatus::Succeeded { .. }
+        ));
+        assert_eq!(validated.artifacts.len(), MAX_RESULT_FILES - 1);
+
+        let mut excess = req.clone();
+        excess.files.push(ResultFile {
+            name: "meta".into(),
+            ..req.files[0].clone()
+        });
+        let mut unowned = req.clone();
+        unowned.files[1].name = "products/unclaimed.rpm".into();
+        let mut mixed = req.clone();
+        mixed.boot_failure = Some(1);
+        for invalid in [excess, unowned, mixed] {
+            assert_eq!(
+                validate_yocto_result(invalid, &members)
+                    .expect_err("reject invalid Yocto manifest")
+                    .code(),
+                Code::InvalidArgument
+            );
+        }
+
+        let invalid_output: [fn(&mut YoctoBuildOutput); 7] = [
+            |output| output.units[1].unit = output.units[0].unit.clone(),
+            |output| output.units[1].unit = "outside-job".into(),
+            |output| output.artifacts[0].unit = "outside-job".into(),
+            |output| output.artifacts[0].sha256 = "0".repeat(64),
+            |output| output.artifacts[0].size += 1,
+            |output| output.artifacts[0].path = "../logfile".into(),
+            |output| output.artifacts[1] = output.artifacts[0].clone(),
+        ];
+        for mutation in invalid_output {
+            let mut invalid = req.clone();
+            mutation(invalid.yocto_output.as_mut().expect("fixture report"));
+            assert_eq!(
+                validate_yocto_result(invalid, &members)
+                    .expect_err("reject inconsistent Yocto result")
+                    .code(),
+                Code::InvalidArgument
+            );
+        }
+        Ok(())
     }
 
     struct SingleShard(ShardEndpoint);

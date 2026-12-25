@@ -109,6 +109,23 @@ impl WorkerGateway for Gateway {
         request: Request<v1::CommitResultRequest>,
     ) -> Result<Response<v1::CommitResultResponse>, Status> {
         let req = request.get_ref();
+        if req.yocto_output.is_some() {
+            let units = capability::authorize_yocto_result(
+                self,
+                request.metadata(),
+                req.job_id,
+                req.attempt,
+                req.lease_id,
+            )
+            .await?;
+            upload::validate_yocto_result(
+                request.into_inner(),
+                units.iter().map(|member| &member.unit),
+            )?;
+            return Err(Status::unimplemented(
+                "multi-package import is not available",
+            ));
+        }
         let grant = self
             .authorize(
                 request.metadata(),

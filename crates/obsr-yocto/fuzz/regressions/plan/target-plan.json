@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "units": [
+    {
+      "unit": "image",
+      "pn": "image",
+      "kind": "image",
+      "layer": "Acme:meta-base",
+      "recipe_path": "image.bb",
+      "appends": [{"layer": "Acme:meta-base", "path": "image.bbappend"}],
+      "signature": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "dependencies": ["zlib"],
+      "reason": {
+        "direct": [{"kind": "dependency", "unit": "zlib"}],
+        "root_unit": "zlib",
+        "origin": {
+          "kind": "layer_commit",
+          "layer": "Acme:meta-base",
+          "commit": "0123456789abcdef0123456789abcdef01234567"
+        }
+      }
+    },
+    {
+      "unit": "zlib",
+      "pn": "zlib",
+      "kind": "recipe",
+      "layer": "Acme:meta-base",
+      "recipe_path": "zlib.bb",
+      "signature": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    }
+  ],
+  "skipped_targets": {"optional": {"kind": "missing_target"}}
+}

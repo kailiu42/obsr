@@ -66,8 +66,8 @@ pub enum PlanError {
     /// A more recent plan is already current.
     #[error("Yocto plan generation has been superseded")]
     Superseded,
-    /// A successful task requires its matching artifact; a failed task must not supply one.
-    #[error("Yocto plan artifact does not match the completed task")]
+    /// The artifact or requested outcome does not match the receipt or current plan.
+    #[error("Yocto plan artifact or outcome conflicts with the completed task or current plan")]
     ArtifactMismatch,
     /// Stored task receipt or target data could not be read.
     #[error("invalid stored Yocto plan value")]
@@ -262,8 +262,65 @@ pub async fn ingest(
     task_id: i64,
     index: Option<PlanIndex<'_>>,
 ) -> Result<i64, PlanError> {
+    write_plan(
+        tx,
+        epoch,
+        target,
+        task_id,
+        index.map_or(PlanWrite::TaskFailure, PlanWrite::Index),
+    )
+    .await
+}
+
+/// Records a failed plan for a successful task whose artifact is deterministically invalid.
+///
+/// The caller supplies the matching artifact digest and a sanitized, deterministic failure
+/// object. The successful task receipt is unchanged; no units or signatures are installed.
+/// An exact replay of the current rejection returns its plan ID.
+///
+/// # Errors
+///
+/// Rejects a stale epoch, wrong target, superseded task, nonmatching receipt, or conflicting
+/// outcome for the current task. Errors roll back the entire rejection to a savepoint.
+pub async fn reject_invalid(
+    tx: &mut PgTransaction<'_>,
+    epoch: &SchedulerEpoch,
+    target: &Target,
+    task_id: i64,
+    blob_sha256: &Sha256,
+    failure: &Value,
+) -> Result<i64, PlanError> {
+    write_plan(
+        tx,
+        epoch,
+        target,
+        task_id,
+        PlanWrite::Reject {
+            blob_sha256,
+            failure,
+        },
+    )
+    .await
+}
+
+enum PlanWrite<'a> {
+    Index(PlanIndex<'a>),
+    TaskFailure,
+    Reject {
+        blob_sha256: &'a Sha256,
+        failure: &'a Value,
+    },
+}
+
+async fn write_plan(
+    tx: &mut PgTransaction<'_>,
+    epoch: &SchedulerEpoch,
+    target: &Target,
+    task_id: i64,
+    write: PlanWrite<'_>,
+) -> Result<i64, PlanError> {
     let mut savepoint = tx.begin().await?;
-    let result = ingest_locked(&mut savepoint, epoch, target, task_id, index).await;
+    let result = write_plan_locked(&mut savepoint, epoch, target, task_id, write).await;
     pool::finish(savepoint, result).await
 }
 
@@ -276,12 +333,12 @@ struct PlanTask {
     output: Value,
 }
 
-async fn ingest_locked(
+async fn write_plan_locked(
     tx: &mut PgTransaction<'_>,
     epoch: &SchedulerEpoch,
     target: &Target,
     task_id: i64,
-    index: Option<PlanIndex<'_>>,
+    write: PlanWrite<'_>,
 ) -> Result<i64, PlanError> {
     fence_target(tx, epoch, target).await?;
     lock_target(tx, target).await?;
@@ -297,39 +354,55 @@ async fn ingest_locked(
     .fetch_optional(&mut **tx)
     .await?
     .ok_or(PlanError::TaskNotReady)?;
-    let current: Option<(i64, i64, i64)> = sqlx::query_as(
-        "SELECT p.id, p.generation, p.task_id FROM yocto_targets t
+    let (artifact, failure, index) = match write {
+        PlanWrite::Index(index) => (Some(index.blob_sha256), None, Some(index)),
+        PlanWrite::TaskFailure => (None, Some(&task.output), None),
+        PlanWrite::Reject {
+            blob_sha256,
+            failure,
+        } => (Some(blob_sha256), Some(failure), None),
+    };
+    let current: Option<(i64, i64, i64, bool)> = sqlx::query_as(
+        "SELECT p.id, p.generation, p.task_id, p.failure IS NOT DISTINCT FROM $3
+         FROM yocto_targets t
          JOIN yocto_plans p ON p.id = t.current_plan_id
          WHERE t.repository_id = $1 AND t.arch = $2",
     )
     .bind(target.repository_id)
     .bind(target.arch.as_str())
+    .bind(failure)
     .fetch_optional(&mut **tx)
     .await?;
-    if current.is_some_and(|(_, generation, id)| {
+    if current.is_some_and(|(_, generation, id, _)| {
         generation > task.generation || (generation == task.generation && id != task_id)
     }) {
         return Err(PlanError::Superseded);
     }
-    let empty_stats = json!({});
-    let (digest, stats, failure) = match (task.state.as_str(), index) {
-        ("succeeded", Some(index)) => {
+    match (task.state.as_str(), artifact) {
+        ("succeeded", Some(artifact)) => {
             let expected = task.output["blob_sha256"]
                 .as_str()
                 .ok_or(PlanError::InvalidStoredValue)?;
-            if index.blob_sha256.as_str() != expected {
+            if artifact.as_str() != expected {
                 return Err(PlanError::ArtifactMismatch);
             }
-            (Some(expected), &task.output["stats"], None)
         }
-        ("failed", None) => (None, &empty_stats, Some(&task.output)),
+        ("failed", None) => {}
         _ => return Err(PlanError::ArtifactMismatch),
-    };
-    if let Some((id, _, old_task)) = current
+    }
+    if let Some((id, _, old_task, same_failure)) = current
         && old_task == task_id
     {
-        return Ok(id);
+        return if same_failure {
+            Ok(id)
+        } else {
+            Err(PlanError::ArtifactMismatch)
+        };
     }
+    let empty_stats = json!({});
+    let (digest, stats) = index.map_or((None, &empty_stats), |index| {
+        (Some(index.blob_sha256.as_str()), &task.output["stats"])
+    });
     let plan_id = sqlx::query_scalar(
         "INSERT INTO yocto_plans (
              context_id, repository_id, arch, epoch, generation, settled_at,
@@ -451,7 +524,7 @@ pub async fn prune(
     Ok(deleted.rows_affected())
 }
 
-async fn fence_target(
+pub(super) async fn fence_target(
     tx: &mut PgTransaction<'_>,
     epoch: &SchedulerEpoch,
     target: &Target,

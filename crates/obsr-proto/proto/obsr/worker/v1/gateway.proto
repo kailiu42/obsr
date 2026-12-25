@@ -109,6 +109,53 @@ message CommitResultRequest {
   ResourceTelemetry telemetry = 6;
   // Only sent for a ProjectBoot FAILED result at revision 3 or later.
   optional BootFailure boot_failure = 7;
+  // Only sent for a Yocto assignment at revision 3 or later. Mutually
+  // exclusive with boot_failure; artifact claims refer to files above.
+  YoctoBuildOutput yocto_output = 8;
+}
+
+// Untrusted result for one attempt. Unit membership comes from the job lease.
+message YoctoBuildOutput {
+  uint32 schema_version = 1;
+  // Includes successes in partially failed batches.
+  repeated YoctoUnitResult units = 2;
+  repeated YoctoBuildArtifact artifacts = 3;
+}
+
+message YoctoUnitResult {
+  string unit = 1;
+  oneof status {
+    YoctoSucceeded succeeded = 2;
+    YoctoFailed failed = 3;
+    YoctoBlocked blocked = 4;
+  }
+}
+
+message YoctoSucceeded {
+  // Lowercase hexadecimal SHA-256. May differ from the planned signature
+  // even on success, which includes restoration from sstate.
+  string actual_signature = 1;
+}
+
+message YoctoFailed {
+  // Lowercase hexadecimal SHA-256, if BitBake calculated a signature.
+  optional string actual_signature = 1;
+  // Untrusted failure diagnostic. Do not log.
+  optional string details = 2;
+}
+
+message YoctoBlocked {
+  // OBS build unit whose failure prevented execution.
+  string dependency = 1;
+}
+
+message YoctoBuildArtifact {
+  string unit = 1;
+  // Relative to the attempt's upload root; matches an entry's ResultFile.name.
+  string path = 2;
+  // Lowercase hexadecimal SHA-256 of the uploaded bytes.
+  string sha256 = 3;
+  uint64 size = 4;
 }
 
 // The phase in which ProjectBoot failed, independent of resource telemetry.

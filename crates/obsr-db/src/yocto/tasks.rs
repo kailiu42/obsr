@@ -120,6 +120,9 @@ pub enum TaskError {
     /// Plan tasks require a planning request; plan completion requires an artifact reference.
     #[error("operation does not apply to this Yocto task kind")]
     InvalidKind,
+    /// A different resolve is already pending or running for the target.
+    #[error("a Yocto resolve is already in flight for the target")]
+    ResolveInFlight,
     /// Lease duration must fit in a positive number of PostgreSQL microseconds.
     #[error("invalid Yocto task lease duration")]
     InvalidDuration,
@@ -214,8 +217,10 @@ pub async fn context(conn: &mut PgConnection, id: i64) -> Result<Option<Context>
 ///
 /// # Errors
 ///
-/// Plan work must use [`super::plans::start_plan`]. Rejects a missing context
-/// or a target no longer configured for Yocto.
+/// Prefer [`super::planning::reconcile`] for scheduler resolve work. An active
+/// resolve for the same context is reused; a different one cannot be queued
+/// concurrently. Plan work must use [`super::plans::start_plan`].
+/// Rejects a missing context or a target no longer configured for Yocto.
 pub async fn enqueue(
     tx: &mut PgTransaction<'_>,
     kind: TaskKind,
@@ -234,6 +239,24 @@ pub async fn enqueue(
     let target = decode_target(repository_id, arch)?;
     super::plans::lock_target(tx, &target).await?;
     require_live_target(tx, &target).await?;
+    if kind == TaskKind::Resolve
+        && let Some((id, existing)) = sqlx::query_as::<_, (i64, i64)>(
+            "SELECT id, context_id FROM yocto_tasks
+             WHERE repository_id = $1 AND arch = $2 AND kind = 'resolve'
+               AND state IN ('pending', 'running')
+             ORDER BY id DESC LIMIT 1",
+        )
+        .bind(target.repository_id)
+        .bind(target.arch.as_str())
+        .fetch_optional(&mut **tx)
+        .await?
+    {
+        return if existing == context_id {
+            Ok(id)
+        } else {
+            Err(TaskError::ResolveInFlight)
+        };
+    }
     Ok(sqlx::query_scalar(
         "INSERT INTO yocto_tasks (kind, context_id, repository_id, arch, max_attempts)
          VALUES ($1, $2, $3, $4, $5) RETURNING id",

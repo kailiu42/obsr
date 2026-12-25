@@ -3,13 +3,15 @@ use std::fmt::Debug;
 use obsr_proto::worker::v1::{
     AssignJob, BeginUploadRequest, BeginUploadResponse, BinaryInput, BootFailure, CancelJob,
     CancelMode, CommitResultRequest, CommitResultResponse, CommitResultStatus, CrateVersion, Drain,
-    ExecutionClass, Hardware, Heartbeat, Hello, JobFinished, JobOutcome, JobStarted, LeaseRenewed,
-    Linux, LogSignal, ProjectCertificateGetRequest, ProjectCertificateGetResponse, Ready,
-    RejectJob, RejectReason, ResolveInputsRequest, ResolveInputsResponse, ResourceGrant,
+    ExecutionClass, Hardware, Heartbeat, Hello, JobFinished, JobOutcome, JobProgress, JobStarted,
+    LeaseRenewed, Linux, LogSignal, ProjectCertificateGetRequest, ProjectCertificateGetResponse,
+    Ready, RejectJob, RejectReason, ResolveInputsRequest, ResolveInputsResponse, ResourceGrant,
     ResourceTelemetry, ResourceVector, ResultFile, ResumeJob, SessionRequest, SessionResponse,
     SlotState, SlotStatus, SourceInput, StreamLogRequest, StreamLogResponse, Sysrq,
-    UpgradeRequired, Welcome, session_request::Message as RequestMessage,
-    session_response::Message as ResponseMessage,
+    UpgradeRequired, Welcome, YoctoBlocked, YoctoBuildArtifact, YoctoBuildOutput, YoctoFailed,
+    YoctoInputKind, YoctoInputRef, YoctoLayerSnapshot, YoctoMode, YoctoSucceeded, YoctoTask,
+    YoctoUnitResult, session_request::Message as RequestMessage,
+    session_response::Message as ResponseMessage, yocto_unit_result::Status as UnitStatus,
 };
 use prost::Message;
 
@@ -304,6 +306,31 @@ fn reject_job_wire_branch_is_unknown_to_legacy_readers() {
 }
 
 #[test]
+fn job_progress_wire_branch_is_unknown_to_legacy_readers() {
+    let bytes = b"\x3a\x0f\x08\x13\x10\x02\x18\x14\x22\x01f\x28\x03\x30\x05\x38\x08";
+    let request = SessionRequest {
+        message: Some(RequestMessage::JobProgress(JobProgress {
+            job_id: 19,
+            attempt: 2,
+            lease_id: 20,
+            unit: "f".into(),
+            sequence: 3,
+            completed: 5,
+            total: 8,
+        })),
+    };
+    assert_eq!(
+        SessionRequest::decode(&bytes[..]).expect("decode the JobProgress wire fixture"),
+        request
+    );
+    let encoded = request.encode_to_vec();
+    assert_eq!(encoded.as_slice(), bytes);
+    let legacy = legacy::SessionRequest::decode(encoded.as_slice())
+        .expect("legacy reader skips the JobProgress branch");
+    assert_eq!(legacy.message, None);
+}
+
+#[test]
 fn gateway_session_messages_round_trip() {
     for message in [
         ResponseMessage::Welcome(Welcome {
@@ -328,6 +355,7 @@ fn gateway_session_messages_round_trip() {
                 jobs: 4,
                 cpu_limit_millis: 6_000,
             }),
+            yocto_task: None,
         }),
         ResponseMessage::LeaseRenewed(LeaseRenewed {
             job_id: JOB_ID,
@@ -372,6 +400,7 @@ fn assign_job_grant_preserves_v1_wire_compatibility() {
         buildinfo: b"<b>".to_vec(),
         capability_token: "t".into(),
         grant: None,
+        yocto_task: None,
     };
     assert_eq!(
         AssignJob::decode(&legacy[..]).expect("decode legacy AssignJob"),
@@ -387,10 +416,63 @@ fn assign_job_grant_preserves_v1_wire_compatibility() {
         jobs: 2,
         cpu_limit_millis: 10,
     });
-    assert_additive_wire_fields::<_, legacy::AssignJob>(
-        &assignment,
-        legacy,
-        b"\x42\x0c\x0a\x06\x08\x07\x10\x08\x18\x09\x10\x02\x18\x0a",
+    let fields = b"\x42\x0c\x0a\x06\x08\x07\x10\x08\x18\x09\x10\x02\x18\x0a";
+    assert_additive_wire_fields::<_, legacy::AssignJob>(&assignment, legacy, fields);
+    assert_eq!(
+        assignment.encode_to_vec(),
+        [&legacy[..], &fields[..]].concat()
+    );
+}
+
+#[test]
+fn yocto_task_is_an_additive_assign_job_field() {
+    let legacy = b"\x08\x13\x10\x02\x18\x14\x20\x15\x2a\x01j\x3a\x01t\
+                   \x42\x0c\x0a\x06\x08\x07\x10\x08\x18\x09\x10\x02\x18\x0a";
+    let assignment = AssignJob {
+        job_id: 19,
+        attempt: 2,
+        lease_id: 20,
+        lease_expires_at: 21,
+        job_name: "j".into(),
+        buildinfo: Vec::new(),
+        capability_token: "t".into(),
+        grant: Some(ResourceGrant {
+            charged: Some(ResourceVector {
+                cpu_millis: 7,
+                memory_bytes: 8,
+                disk_bytes: 9,
+            }),
+            jobs: 2,
+            cpu_limit_millis: 10,
+        }),
+        yocto_task: Some(YoctoTask {
+            schema_version: 1,
+            plan_id: 24,
+            mode: YoctoMode::Batch.into(),
+            units: vec!["f".into(), "g".into()],
+            layers: vec![YoctoLayerSnapshot {
+                project: "p".into(),
+                commit: "g".into(),
+                snapshot_id: 23,
+            }],
+            inputs: vec![YoctoInputRef {
+                domain: 7,
+                kind: YoctoInputKind::Plan.into(),
+                path: "a".into(),
+                sha256: SHA256.into(),
+            }],
+        }),
+    };
+    let fields = [
+        &b"\x4a\x61\x08\x01\x10\x18\x18\x01\x22\x01f\x22\x01g\
+           \x2a\x08\x0a\x01p\x12\x01g\x18\x17\x32\x49\x08\x07\x10\x03\x1a\x01a\x22\x40"[..],
+        SHA256.as_bytes(),
+    ]
+    .concat();
+    assert_additive_wire_fields::<_, legacy::AssignJob>(&assignment, legacy, &fields);
+    assert_eq!(
+        assignment.encode_to_vec(),
+        [&legacy[..], fields.as_slice()].concat()
     );
 }
 
@@ -489,6 +571,7 @@ fn commit_result_messages_round_trip() {
         }],
         telemetry: Some(telemetry_fixture()),
         boot_failure: None,
+        yocto_output: None,
     });
     round_trip(CommitResultResponse {
         status: CommitResultStatus::Mismatch as i32,
@@ -513,6 +596,7 @@ fn commit_result_telemetry_preserves_v1_wire_compatibility() {
         }],
         telemetry: None,
         boot_failure: None,
+        yocto_output: None,
     };
     assert_eq!(
         CommitResultRequest::decode(&legacy[..]).expect("decode legacy CommitResultRequest"),
@@ -543,6 +627,7 @@ fn project_boot_failures_preserve_revision_two_commit_wire_compatibility() {
             ..Default::default()
         }),
         boot_failure: None,
+        yocto_output: None,
     };
     assert_eq!(
         CommitResultRequest::decode(&revision_two[..]).expect("decode revision 2 commit"),
@@ -569,6 +654,120 @@ fn project_boot_failures_preserve_revision_two_commit_wire_compatibility() {
             "{phase:?}"
         );
     }
+}
+
+fn partial_batch_results() -> Vec<YoctoUnitResult> {
+    vec![
+        YoctoUnitResult {
+            unit: "f".into(),
+            status: Some(UnitStatus::Succeeded(YoctoSucceeded {
+                actual_signature: SHA256.into(),
+            })),
+        },
+        YoctoUnitResult {
+            unit: "g".into(),
+            status: Some(UnitStatus::Failed(YoctoFailed {
+                actual_signature: None,
+                details: Some("x".into()),
+            })),
+        },
+        YoctoUnitResult {
+            unit: "h".into(),
+            status: Some(UnitStatus::Blocked(YoctoBlocked {
+                dependency: "g".into(),
+            })),
+        },
+    ]
+}
+
+#[test]
+fn yocto_result_is_an_additive_commit_result_field() {
+    let legacy = [
+        &b"\x08\x13\x10\x02\x18\x14\x20\x02\x2a\x47\x0a\x01f\x10\x05\x1a\x40"[..],
+        SHA256.as_bytes(),
+    ]
+    .concat();
+    let request = CommitResultRequest {
+        job_id: 19,
+        attempt: 2,
+        lease_id: 20,
+        outcome: JobOutcome::Failed.into(),
+        files: vec![ResultFile {
+            name: "f".into(),
+            size: 5,
+            sha256: SHA256.into(),
+            md5: String::new(),
+        }],
+        telemetry: None,
+        boot_failure: None,
+        yocto_output: Some(YoctoBuildOutput {
+            schema_version: 1,
+            units: partial_batch_results(),
+            artifacts: vec![YoctoBuildArtifact {
+                unit: "f".into(),
+                path: "f".into(),
+                sha256: SHA256.into(),
+                size: 5,
+            }],
+        }),
+    };
+    let fields = [
+        &b"\x42\xab\x01\x08\x01\x12\x47\x0a\x01f\x12\x42\x0a\x40"[..],
+        SHA256.as_bytes(),
+        b"\x12\x08\x0a\x01g\x1a\x03\x12\x01x\x12\x08\x0a\x01h\x22\x03\x0a\x01g\
+          \x1a\x4a\x0a\x01f\x12\x01f\x1a\x40",
+        SHA256.as_bytes(),
+        b"\x20\x05",
+    ]
+    .concat();
+    assert_additive_wire_fields::<_, legacy::ProjectBootCommitResultRequest>(
+        &request, &legacy, &fields,
+    );
+    assert_eq!(request.encode_to_vec(), [&legacy[..], &fields[..]].concat());
+}
+
+#[test]
+fn yocto_batch_round_trips_hundreds_of_units_and_a_full_file_manifest() {
+    let mut units = partial_batch_results();
+    units.extend((0..500).map(|index| YoctoUnitResult {
+        unit: format!("failed:{index}"),
+        status: Some(UnitStatus::Failed(YoctoFailed {
+            actual_signature: Some(SHA256.into()),
+            details: None,
+        })),
+    }));
+    let (files, artifacts) = (0..4096)
+        .map(|index| {
+            let path = format!("deploy/pkg-{index}");
+            (
+                ResultFile {
+                    name: path.clone(),
+                    sha256: SHA256.into(),
+                    md5: MD5.into(),
+                    size: 5,
+                },
+                YoctoBuildArtifact {
+                    unit: "f".into(),
+                    path,
+                    sha256: SHA256.into(),
+                    size: 5,
+                },
+            )
+        })
+        .unzip();
+    round_trip(CommitResultRequest {
+        job_id: JOB_ID,
+        attempt: ATTEMPT,
+        lease_id: LEASE_ID,
+        outcome: JobOutcome::Failed.into(),
+        files,
+        yocto_output: Some(YoctoBuildOutput {
+            schema_version: 1,
+            units,
+            artifacts,
+        }),
+        ..Default::default()
+    });
 }
 
 #[test]
@@ -769,11 +968,97 @@ fn commit_result_debug_does_not_expose_telemetry_evidence() {
     assert!(debug.contains(&format!("evidence_bytes: {}", EVIDENCE.len())));
 }
 
+#[test]
+fn yocto_debug_redacts_sensitive_fields_even_when_logged_directly() {
+    const SECRET: &str = "private yocto value";
+    let layer = YoctoLayerSnapshot {
+        project: SECRET.into(),
+        commit: SECRET.into(),
+        snapshot_id: 23,
+    };
+    let input = YoctoInputRef {
+        domain: 7,
+        kind: YoctoInputKind::Download.into(),
+        path: SECRET.into(),
+        sha256: SECRET.into(),
+    };
+    let failed = YoctoFailed {
+        actual_signature: Some(SECRET.into()),
+        details: Some(SECRET.into()),
+    };
+    let status = YoctoUnitResult {
+        unit: SECRET.into(),
+        status: Some(UnitStatus::Failed(failed.clone())),
+    };
+    let artifact = YoctoBuildArtifact {
+        unit: SECRET.into(),
+        path: SECRET.into(),
+        sha256: SECRET.into(),
+        size: 5,
+    };
+    let leaves = [
+        format!("{layer:?}"),
+        format!("{input:?}"),
+        format!("{failed:?}"),
+        format!("{status:?}"),
+        format!("{artifact:?}"),
+        format!(
+            "{:?}",
+            YoctoSucceeded {
+                actual_signature: SECRET.into(),
+            }
+        ),
+        format!(
+            "{:?}",
+            YoctoBlocked {
+                dependency: SECRET.into(),
+            }
+        ),
+    ];
+    let assignment = SessionResponse {
+        message: Some(ResponseMessage::AssignJob(AssignJob {
+            yocto_task: Some(YoctoTask {
+                units: vec![SECRET.into()],
+                layers: vec![layer],
+                inputs: vec![input],
+                ..Default::default()
+            }),
+            ..Default::default()
+        })),
+    };
+    let progress = SessionRequest {
+        message: Some(RequestMessage::JobProgress(JobProgress {
+            unit: SECRET.into(),
+            ..Default::default()
+        })),
+    };
+    let commit = CommitResultRequest {
+        files: vec![ResultFile {
+            name: SECRET.into(),
+            sha256: SECRET.into(),
+            ..Default::default()
+        }],
+        yocto_output: Some(YoctoBuildOutput {
+            schema_version: 1,
+            units: vec![status],
+            artifacts: vec![artifact],
+        }),
+        ..Default::default()
+    };
+    for debug in leaves.into_iter().chain([
+        format!("{assignment:?}"),
+        format!("{progress:?}"),
+        format!("{commit:?}"),
+    ]) {
+        assert!(!debug.contains(SECRET), "Yocto Debug leaked an input field");
+    }
+}
+
 // History of worker.v1 layouts. Keep their tags independent of the current
 // generated types, reusing only messages that did not change.
 mod legacy {
     use obsr_proto::worker::v1::{
-        CrateVersion, Hardware, Heartbeat, JobFinished, JobOutcome, JobStarted, Linux,
+        BootFailure, CrateVersion, Hardware, Heartbeat, JobFinished, JobOutcome, JobStarted, Linux,
         ResourceTelemetry, ResultFile, ResumeJob,
     };
     use prost::{Message, Oneof};
@@ -862,6 +1147,24 @@ mod legacy {
         files: Vec<ResultFile>,
         #[prost(message, optional, tag = "6")]
         telemetry: Option<ResourceTelemetry>,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    pub(super) struct ProjectBootCommitResultRequest {
+        #[prost(uint64, tag = "1")]
+        job_id: u64,
+        #[prost(uint32, tag = "2")]
+        attempt: u32,
+        #[prost(uint64, tag = "3")]
+        lease_id: u64,
+        #[prost(enumeration = "JobOutcome", tag = "4")]
+        outcome: i32,
+        #[prost(message, repeated, tag = "5")]
+        files: Vec<ResultFile>,
+        #[prost(message, optional, tag = "6")]
+        telemetry: Option<ResourceTelemetry>,
+        #[prost(enumeration = "BootFailure", optional, tag = "7")]
+        boot_failure: Option<i32>,
     }
 
     #[derive(Clone, PartialEq, Message)]

@@ -153,6 +153,47 @@ is terminal `FAILED` regardless of resource telemetry. The grant does not
 replace worker authentication, job or lease fencing, or storage authorization.
 Resource grants and telemetry still use revision 2.
 
+## Revision 3: Yocto
+
+Yocto additionally requires an exact `obsr_proto::YOCTO_CAPABILITY` (`yocto`)
+entry in `Hello.capabilities` and a negotiated revision of at least
+`obsr_proto::YOCTO_PROTOCOL_REVISION`. ProjectBoot-only revision 3 peers do
+not imply Yocto support. The dispatcher must not send a Yocto assignment
+to a peer that does not meet both requirements, including on resume.
+
+- `AssignJob.yocto_task` replaces, and must not accompany, ordinary `buildinfo`.
+  It identifies the schema version, positive plan ID, execution mode, OBS
+  build units (including flavors), ordered immutable layer snapshots, and
+  immutable cache inputs. A layer snapshot is identified by its project and
+  snapshot ID, not its Git commit alone. Cache inputs identify a trust
+  domain, object kind, relative path, and SHA-256; they are not arbitrary
+  URLs or grants. Verify retrieved bytes before use. The ordinary resource
+  grant and lease rules still apply.
+- `SessionRequest.job_progress` is optional and may be coalesced or dropped.
+  Report progress only for a Yocto task the session actually received, with
+  its current job, attempt, lease, and an assigned unit. Advance the sequence
+  across all units for that lease; gaps are allowed and a new lease starts a
+  new sequence. Stale or out-of-order reports do not affect the job. Progress
+  does not renew the lease, commit results, or block heartbeats and terminal
+  messages.
+- `CommitResultRequest.yocto_output` is for a Yocto assignment only and
+  cannot accompany `boot_failure`. It reports outcomes for build units
+  including successes in a partially failed batch. Success includes cache
+  restoration and carries the actual signature, which may differ from the
+  expected one. Failure can include a signature and a diagnostic; do not
+  log raw diagnostics. A blocked unit names the dependency that prevented
+  execution. Signatures and artifact digests are lowercase SHA-256 hex.
+  Artifact paths are relative to the upload root and refer to `ResultFile.name`
+  in `files`, with the same size and digest; payload bytes are not embedded.
+  Use the trusted lease and assigned units, not the report, to determine
+  which units may be imported. Reject duplicate unit results, ambiguous
+  artifact ownership, mismatched reports, and unknown required schema
+  versions or statuses. The usual message and manifest limits still apply.
+
+Never fall back to an ordinary single-package commit for a Yocto job or
+silently ignore a Yocto result on a non-Yocto job. Until Yocto import is
+available, reject the commit rather than publish ordinary results.
+
 ## Job RPCs
 
 | RPC | Semantics |
@@ -160,7 +201,7 @@ Resource grants and telemetry still use revision 2.
 | `StreamLog` | Separate client stream of `(job_id, attempt, offset, data)` chunks for one attempt. Offsets count bytes. Deduplicate retried bytes by offset and return `received_offset`, the next byte position accepted for resume. The log uploaded with the result, not this live stream, is the archive. |
 | `ResolveInputs` | Returns one entry per source file (name, MD5, SHA-256, size, URL) and per dependency binary (project, repository, arch, package, name, filename, header MD5, SHA-256, size, URL). The worker caches by SHA-256. Storage URL layouts are opaque to the worker. |
 | `BeginUpload` | Returns the attempt's staging URL, `max_chunk_bytes`, and `expires_at`. Retries for the same attempt return the same staging location. |
-| `CommitResult` | Submits the job, attempt, lease, outcome, and manifest entries with name, size, SHA-256, and MD5. It can also carry resource telemetry at revision 2 and a ProjectBoot failure phase at revision 3. Repostore checks the staged bytes against the manifest before acceptance. The operation is idempotent by `(job_id, attempt)`. |
+| `CommitResult` | Submits the job, attempt, lease, outcome, and manifest entries with name, size, SHA-256, and MD5. It can also carry resource telemetry at revision 2 and either a ProjectBoot failure phase or Yocto results at revision 3, subject to the rules above. Repostore checks the staged bytes against the manifest before acceptance. The operation is idempotent by `(job_id, attempt)`. |
 
 On commit, `ACCEPTED` means the result was accepted, `ALREADY_COMMITTED`
 means it had already been accepted (not replaced), and `MISMATCH` identifies
@@ -272,6 +313,11 @@ before parsing claims.
 - `project_boot_capable` grants ProjectBoot failure reporting for the signed
   lease. A missing claim, including in a token issued before revision 3, is
   `false`. The claim does not change storage access.
+- `LayerGrant` authorizes reads of the exact `(project, snapshot_id)` pair.
+  `CacheGrant` authorizes reads and writes independently in the exact trust
+  domain. An ancestor domain must be granted explicitly; there is no implicit
+  inheritance or fallback to source or binary grants. A build must not write
+  to the download mirror. Missing layer and cache grants give no access.
 - Claims may only grant permissions. A restriction that a v1 verifier does
   not understand would be ignored by protobuf decoding and could admit a
   request that must be denied. Such a change requires `obsrcap.v2`.
@@ -303,14 +349,35 @@ need a valid token. The Rust worker data-plane client is
 
 ### Download
 
-Fetch inputs only from the trusted URLs returned by `ResolveInputs`, one
-file per `GET` (not a cpio archive). Servers support a single byte `Range`,
+Fetch ordinary build inputs only from the trusted URLs returned by
+`ResolveInputs`, one file per `GET` (not a cpio archive). Servers support a single byte `Range`,
 returning `206` and `Content-Range`, and supply a strong `ETag`. Compare the
 validator when resuming; do not combine bytes from different representations.
 A full response carries `Repr-Digest: sha-256=:…:` ([RFC 9530][digest]),
 with the raw SHA-256 bytes encoded in standard base64 inside the colons.
 Always check the assembled file against the manifest's SHA-256 before using
 or caching it, even if the transfer included a digest header.
+
+### Yocto cachestore
+
+Configure a separate trusted HTTPS cachestore origin independently of jobs.
+On this origin, `/v1/cache/<domain>/<kind>/<path>` identifies an immutable
+object. `domain` is a positive decimal trust-domain ID and `kind` is
+`sstate`, `download`, `plan`, or `attribution`. Encode each validated path
+segment separately; never treat the input reference as an absolute URL.
+Authorize each request by its operation and exact domain. Do not follow
+redirects.
+
+`GET` streams the identity representation with `Content-Length` and
+`Repr-Digest`. Verify the length and digest of the streamed bytes before
+using them. Also compare the digest to the immutable reference when the
+input pins one. BitBake sstate lookups can use the name alone and still
+verify the length and digest of the representation. A build with an
+explicit write grant can create an object outside the download mirror using
+`PUT` with `If-None-Match: *`, `Content-Length` and a SHA-256 `Content-Digest`.
+Verify the body before publishing it atomically. Return `201` for creation,
+`204` for the same bytes already at the key, `409` for different bytes at that
+key, and `422` for a digest mismatch. Do not overwrite an existing object.
 
 ### Resumable upload
 

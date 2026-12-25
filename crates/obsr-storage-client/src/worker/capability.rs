@@ -7,6 +7,13 @@ use tokio::sync::watch;
 
 use super::{DataPlaneError, WorkerDataPlane};
 
+pub(super) fn authorization(token: &CapabilityToken) -> Result<HeaderValue, DataPlaneError> {
+    let mut value = HeaderValue::from_str(&format!("Bearer {}", token.as_str()))
+        .map_err(|_| DataPlaneError::Unauthorized)?;
+    value.set_sensitive(true);
+    Ok(value)
+}
+
 /// Supplies the latest job capability, including renewals between chunks.
 pub trait CapabilitySource: Send + Sync {
     fn current(&self) -> CapabilityToken;
@@ -42,12 +49,10 @@ impl WorkerDataPlane {
         let mut token = cap.current();
         let mut renewed_once = false;
         loop {
-            let mut value = HeaderValue::from_str(&format!("Bearer {}", token.as_str()))
-                .map_err(|_| DataPlaneError::Unauthorized)?;
-            value.set_sensitive(true);
             // All bodies are buffered chunks; cloning shares the underlying bytes.
             let mut next = request.try_clone().ok_or(DataPlaneError::Protocol)?;
-            next.headers_mut().insert(AUTHORIZATION, value);
+            next.headers_mut()
+                .insert(AUTHORIZATION, authorization(&token)?);
             *requests = requests.checked_add(1).ok_or(DataPlaneError::Protocol)?;
             let response = self.client.execute(next).await?;
             if renewed_once || response.status() != StatusCode::UNAUTHORIZED {

@@ -303,7 +303,16 @@ fn valid_claims(claims: &CapabilityClaims) -> bool {
     claims.job_id != 0
         && claims.attempt != 0
         && claims.lease_id != 0
-        && claims.sources.len() + claims.binaries.len() <= MAX_GRANTS
+        && claims.sources.len() + claims.binaries.len() + claims.layers.len() + claims.caches.len()
+            <= MAX_GRANTS
+        && claims
+            .layers
+            .iter()
+            .all(|grant| !grant.project.is_empty() && grant.snapshot_id > 0)
+        && claims
+            .caches
+            .iter()
+            .all(|grant| grant.domain > 0 && (grant.read || grant.write))
         && claims
             .not_after
             .checked_sub(claims.issued_at)
@@ -397,6 +406,24 @@ impl VerifiedCapability {
             StorageAccess::WriteIncoming { job_id, attempt } => {
                 return self.ensure_job(job_id, attempt);
             }
+            StorageAccess::ReadLayer {
+                project,
+                snapshot_id,
+            } => self
+                .claims
+                .layers
+                .iter()
+                .any(|grant| grant.project == project && grant.snapshot_id == snapshot_id),
+            StorageAccess::ReadCache { domain } => self
+                .claims
+                .caches
+                .iter()
+                .any(|grant| grant.domain == domain && grant.read),
+            StorageAccess::WriteCache { domain } => self
+                .claims
+                .caches
+                .iter()
+                .any(|grant| grant.domain == domain && grant.write),
         };
         allowed.then_some(()).ok_or(AccessDenied)
     }
@@ -436,6 +463,23 @@ pub enum StorageAccess<'a> {
         job_id: u64,
         /// Attempt number.
         attempt: u32,
+    },
+    /// Reads one immutable snapshot owned by the named Layer project.
+    ReadLayer {
+        /// Layer project.
+        project: &'a str,
+        /// Stable snapshot ID, not the current snapshot alias or Git ref.
+        snapshot_id: i64,
+    },
+    /// Reads an object in one exact cache trust domain.
+    ReadCache {
+        /// Cache trust domain ID.
+        domain: i64,
+    },
+    /// Creates an object in one exact cache trust domain.
+    WriteCache {
+        /// Cache trust domain ID.
+        domain: i64,
     },
 }
 
