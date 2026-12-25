@@ -1,14 +1,14 @@
 use obsr_db::yocto::hashequiv::{self, OutputMapping, OutputReport};
 use serde_json::{Map, Value, json};
-use sqlx::PgPool;
+use sqlx::{PgPool, PgTransaction};
 
-use crate::{CommandError, SessionAccess, begin_write, storage_error, text};
+use crate::{CommandError, SessionAccess, begin_read, begin_write, storage_error, text};
 
 const PROVENANCE: [&str; 6] = ["owner", "PN", "PV", "PR", "task", "outhash_siginfo"];
 
 pub(crate) async fn execute(
     pool: &PgPool,
-    access: SessionAccess,
+    access: &SessionAccess,
     extended: bool,
     command: &str,
     args: &Value,
@@ -25,13 +25,12 @@ pub(crate) async fn execute(
                 Some(value) => value.as_bool().ok_or(CommandError::Invalid("all"))?,
             };
             if all {
-                let mut conn = pool.acquire().await.map_err(storage_error)?;
-                Ok(
-                    hashequiv::get_task_output(&mut conn, access.domain_id, method, taskhash)
-                        .await
-                        .map_err(storage_error)?
-                        .map_or(Value::Null, |row| detailed(method, row)),
-                )
+                let mut tx = begin_lookup(pool, access).await?;
+                let row = hashequiv::get_task_output(&mut tx, access.domain_id, method, taskhash)
+                    .await
+                    .map_err(storage_error)?;
+                tx.commit().await.map_err(storage_error)?;
+                Ok(row.map_or(Value::Null, |row| detailed(method, row)))
             } else {
                 Ok(get(pool, access, method, taskhash)
                     .await?
@@ -44,13 +43,9 @@ pub(crate) async fn execute(
             // the canonical report for the output, not the querying task.
             token(args, "taskhash")?;
             let outhash = token(args, "outhash")?;
-            let mut conn = pool.acquire().await.map_err(storage_error)?;
-            Ok(
-                hashequiv::get_outhash(&mut conn, access.domain_id, method, outhash)
-                    .await
-                    .map_err(storage_error)?
-                    .map_or(Value::Null, |row| detailed(method, row)),
-            )
+            Ok(get_outhash(pool, access, method, outhash)
+                .await?
+                .map_or(Value::Null, |row| detailed(method, row)))
         }
         "report" => report(pool, access, extended, args).await,
         "report-equiv" => {
@@ -74,7 +69,7 @@ pub(crate) async fn execute(
 
 async fn report(
     pool: &PgPool,
-    access: SessionAccess,
+    access: &SessionAccess,
     extended: bool,
     args: &Value,
 ) -> Result<Value, CommandError> {
@@ -83,10 +78,7 @@ async fn report(
     let outhash = token(args, "outhash")?;
     let unihash = reported_unihash(args, extended)?;
     if !access.can_write() {
-        let mut conn = pool.acquire().await.map_err(storage_error)?;
-        let known = hashequiv::get_outhash(&mut conn, access.domain_id, method, outhash)
-            .await
-            .map_err(storage_error)?;
+        let known = get_outhash(pool, access, method, outhash).await?;
         return Ok(mapping(
             method,
             taskhash,
@@ -146,27 +138,56 @@ pub(crate) fn stream_token(value: &str) -> bool {
     !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_graphic())
 }
 
+async fn begin_lookup(
+    pool: &PgPool,
+    access: &SessionAccess,
+) -> Result<PgTransaction<'static>, CommandError> {
+    let mut tx = begin_read(pool).await?;
+    if access.scope.is_some() {
+        access.ancestors(&mut tx).await?;
+    }
+    Ok(tx)
+}
+
+async fn get_outhash(
+    pool: &PgPool,
+    access: &SessionAccess,
+    method: &str,
+    outhash: &str,
+) -> Result<Option<OutputMapping>, CommandError> {
+    let mut tx = begin_lookup(pool, access).await?;
+    let row = hashequiv::get_outhash(&mut tx, access.domain_id, method, outhash)
+        .await
+        .map_err(storage_error)?;
+    tx.commit().await.map_err(storage_error)?;
+    Ok(row)
+}
+
 pub(crate) async fn get(
     pool: &PgPool,
-    access: SessionAccess,
+    access: &SessionAccess,
     method: &str,
     taskhash: &str,
 ) -> Result<Option<String>, CommandError> {
-    let mut conn = pool.acquire().await.map_err(storage_error)?;
-    hashequiv::get(&mut conn, access.domain_id, method, taskhash)
+    let mut tx = begin_lookup(pool, access).await?;
+    let unihash = hashequiv::get(&mut tx, access.domain_id, method, taskhash)
         .await
-        .map_err(storage_error)
+        .map_err(storage_error)?;
+    tx.commit().await.map_err(storage_error)?;
+    Ok(unihash)
 }
 
 pub(crate) async fn exists(
     pool: &PgPool,
-    access: SessionAccess,
+    access: &SessionAccess,
     unihash: &str,
 ) -> Result<bool, CommandError> {
-    let mut conn = pool.acquire().await.map_err(storage_error)?;
-    hashequiv::exists(&mut conn, access.domain_id, unihash)
+    let mut tx = begin_lookup(pool, access).await?;
+    let exists = hashequiv::exists(&mut tx, access.domain_id, unihash)
         .await
-        .map_err(storage_error)
+        .map_err(storage_error)?;
+    tx.commit().await.map_err(storage_error)?;
+    Ok(exists)
 }
 
 fn mapping(method: &str, taskhash: &str, unihash: &str) -> Value {

@@ -4,6 +4,7 @@ use std::{
     io::Write,
     os::fd::OwnedFd,
     os::unix::fs::MetadataExt,
+    sync::Arc,
     time::SystemTime,
 };
 
@@ -16,7 +17,7 @@ use rustix::{
 use sha2::Sha256;
 
 use crate::{
-    StoreError, Volume, VolumePath,
+    LockedObject, ObjectReader, StoreError, Volume, VolumePath,
     read::hash_file,
     volume::{
         StageEntry, StageKind, blocking, check_destination, entry_stat, new_file, open_regular,
@@ -41,6 +42,17 @@ pub enum WriteOutcome {
     Created,
     /// An identical object had its GC grace period renewed without changing its mtime.
     Deduplicated,
+}
+
+/// Result of creating an immutable object with a format-specific trailer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NewObject {
+    /// No file previously occupied the destination.
+    Created,
+    /// A valid existing object was kept.
+    Present,
+    /// The existing object was invalid and replaced under the path lock.
+    ReplacedInvalid,
 }
 
 /// An unpublished object with incremental checksums and automatic staging cleanup.
@@ -79,6 +91,86 @@ impl Volume {
                 sha256: Sha256::new(),
                 size: 0,
             })
+        })
+        .await
+    }
+
+    /// Appends format metadata and durably publishes a staged body without overwriting.
+    ///
+    /// The trailer counts against free space, but not the body size limit or checksums.
+    /// If another file won publication, `keep_existing` inspects it under the same
+    /// path lock used for conditional removal. It returns `true` to retain it,
+    /// `false` to unlink an invalid object before publishing, or an error to abort.
+    ///
+    /// # Errors
+    ///
+    /// Fails for an incomplete writer, a writer belonging to another volume, an
+    /// unsafe destination, insufficient space, an I/O error, or a callback error.
+    pub async fn commit_new_with_trailer(
+        &self,
+        writer: ObjectWriter,
+        path: &VolumePath,
+        trailer: Vec<u8>,
+        lease: Option<SystemTime>,
+        keep_existing: impl FnOnce(LockedObject<'_>) -> Result<bool, StoreError> + Send + 'static,
+    ) -> Result<NewObject, StoreError> {
+        let mut staged = writer.staged.ok_or(StoreError::IncompleteWrite)?;
+        if !Arc::ptr_eq(&self.0, &staged.entry.volume.0) {
+            return Err(StoreError::CrossDevice);
+        }
+        let length = trailer.len() as u64;
+        writer
+            .size
+            .checked_add(length)
+            .ok_or(StoreError::ObjectTooLarge)?;
+        let staged = blocking(move || {
+            let volume = &staged.entry.volume;
+            {
+                let _space = (volume.0.options.reserve_free_bytes > 0)
+                    .then(|| volume.0.space.lock().expect("volume space mutex poisoned"));
+                volume.check_free_space(writer.size, length)?;
+                staged.file.write_all(&trailer)?;
+            }
+            let now = SystemTime::now();
+            staged
+                .file
+                .set_modified(lease.map_or(now, |lease| lease.max(now)))?;
+            staged.file.sync_all()?;
+            Ok(staged)
+        })
+        .await?;
+        let locks = self.lock_path(path).await;
+        let path = path.clone();
+        blocking(move || {
+            let _locks = locks;
+            let volume = &staged.entry.volume;
+            let parent = volume.ensure_parent(&path)?;
+            let name = path.split_parent().1;
+            let link = || {
+                fs::linkat(
+                    &volume.0.stage,
+                    &staged.entry.name,
+                    &parent,
+                    name,
+                    AtFlags::empty(),
+                )
+            };
+            let outcome = match link() {
+                Ok(()) => NewObject::Created,
+                Err(Errno::EXIST) => {
+                    let existing =
+                        ObjectReader::new(open_regular(&parent, name, volume.0.device)?)?;
+                    if keep_existing(LockedObject::new(&existing))? {
+                        return Ok(NewObject::Present);
+                    }
+                    fs::unlinkat(&parent, name, AtFlags::empty())?;
+                    link()?;
+                    NewObject::ReplacedInvalid
+                }
+                Err(error) => return Err(error.into()),
+            };
+            fs::fsync(parent)?;
+            Ok(outcome)
         })
         .await
     }

@@ -19,6 +19,7 @@ use std::io;
 use std::num::NonZeroUsize;
 use std::time::Duration;
 
+use obsr_db::yocto::domains::{self, YoctoDomain};
 use serde_json::Value;
 use sqlx::{PgPool, PgTransaction};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -33,20 +34,76 @@ pub enum Access {
     ReadWrite,
 }
 
+/// BitBake service selected by the caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Protocol {
+    /// Hash equivalence (`OEHASHEQUIV`).
+    Hash,
+    /// Package revisions (`PRSERVICE`).
+    Pr,
+}
+
 /// Trusted session context; never decoded from a request.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct SessionAccess {
     domain_id: i64,
     access: Access,
+    scope: Option<SessionScope>,
+}
+
+#[derive(Debug, Clone)]
+struct SessionScope {
+    parents: Vec<i64>,
+    protocol: Protocol,
 }
 
 impl SessionAccess {
+    /// Trust the client to choose either protocol and follow current ancestry.
     pub const fn new(domain_id: i64, access: Access) -> Self {
-        Self { domain_id, access }
+        Self {
+            domain_id,
+            access,
+            scope: None,
+        }
     }
 
-    const fn can_write(self) -> bool {
+    /// Bind the session to the admitted protocol and set of ancestor IDs.
+    ///
+    /// If a read would consult ancestry, the session is closed when the current
+    /// lineage includes an ancestor outside this set.
+    pub fn restricted(
+        domain: i64,
+        access: Access,
+        mut parents: Vec<i64>,
+        protocol: Protocol,
+    ) -> Self {
+        parents.sort_unstable();
+        Self {
+            domain_id: domain,
+            access,
+            scope: Some(SessionScope { parents, protocol }),
+        }
+    }
+
+    const fn can_write(&self) -> bool {
         matches!(self.access, Access::ReadWrite)
+    }
+
+    async fn ancestors(
+        &self,
+        tx: &mut PgTransaction<'_>,
+    ) -> Result<Vec<YoctoDomain>, CommandError> {
+        let ancestors = domains::ancestors(tx, self.domain_id)
+            .await
+            .map_err(storage_error)?;
+        if let Some(scope) = &self.scope
+            && ancestors
+                .iter()
+                .any(|domain| scope.parents.binary_search(&domain.id).is_err())
+        {
+            return Err(CommandError::Invalid("session ancestry changed"));
+        }
+        Ok(ancestors)
     }
 }
 
@@ -141,6 +198,13 @@ enum CommandError {
 
 fn storage_error(error: impl StdError + Send + Sync + 'static) -> CommandError {
     CommandError::Storage(Box::new(error))
+}
+
+// Pin the ancestor authorization check and its data lookup to one snapshot.
+async fn begin_read(pool: &PgPool) -> Result<PgTransaction<'static>, CommandError> {
+    pool.begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await
+        .map_err(storage_error)
 }
 
 async fn begin_write(pool: &PgPool) -> Result<PgTransaction<'static>, CommandError> {

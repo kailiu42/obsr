@@ -1,10 +1,10 @@
 //! BitBake package revision commands.
 
-use obsr_db::yocto::{domains, pr};
+use obsr_db::yocto::pr;
 use serde_json::{Value, json};
-use sqlx::{PgConnection, PgPool};
+use sqlx::{PgConnection, PgPool, PgTransaction};
 
-use crate::{CommandError, SessionAccess, begin_write, storage_error, text};
+use crate::{CommandError, SessionAccess, begin_read, begin_write, storage_error, text};
 
 #[derive(Clone, Copy)]
 enum Query<'a> {
@@ -68,19 +68,19 @@ impl Lookup<'_> {
 }
 
 async fn visible(
-    conn: &mut PgConnection,
-    domain_id: i64,
+    tx: &mut PgTransaction<'_>,
+    access: &SessionAccess,
     series: &Series<'_>,
     lookup: Lookup<'_>,
 ) -> Result<Option<(i64, i64)>, CommandError> {
-    if let Some(value) = lookup.local(conn, domain_id, series).await? {
-        return Ok(Some((domain_id, value)));
+    if let Some(value) = lookup.local(tx, access.domain_id, series).await? {
+        if access.scope.is_some() {
+            access.ancestors(tx).await?;
+        }
+        return Ok(Some((access.domain_id, value)));
     }
-    for domain in domains::ancestors(conn, domain_id)
-        .await
-        .map_err(storage_error)?
-    {
-        if let Some(value) = lookup.local(conn, domain.id, series).await? {
+    for domain in access.ancestors(tx).await? {
+        if let Some(value) = lookup.local(tx, domain.id, series).await? {
             return Ok(Some((domain.id, value)));
         }
     }
@@ -89,7 +89,7 @@ async fn visible(
 
 pub(crate) async fn execute(
     pool: &PgPool,
-    access: SessionAccess,
+    access: &SessionAccess,
     command: &str,
     args: &Value,
 ) -> Result<Value, CommandError> {
@@ -116,11 +116,8 @@ pub(crate) async fn execute(
         return Ok(query.response(Some(value)));
     }
 
-    let mut conn = pool
-        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        .await
-        .map_err(storage_error)?;
-    let found = visible(&mut conn, domain_id, &series, query.lookup()).await?;
+    let mut tx = begin_read(pool).await?;
+    let found = visible(&mut tx, access, &series, query.lookup()).await?;
     let value = match query {
         // Use the nearest entire series, not a historical matching checksum
         // in this domain or in an ancestor.
@@ -128,7 +125,7 @@ pub(crate) async fn execute(
             let series_domain = found.map_or(domain_id, |(id, _)| id);
             Some(
                 pr::predict_pr(
-                    &mut conn,
+                    &mut tx,
                     series_domain,
                     series.version,
                     series.pkgarch,
@@ -140,7 +137,7 @@ pub(crate) async fn execute(
         }
         _ => found.map(|(_, value)| value),
     };
-    conn.commit().await.map_err(storage_error)?;
+    tx.commit().await.map_err(storage_error)?;
     Ok(query.response(value))
 }
 

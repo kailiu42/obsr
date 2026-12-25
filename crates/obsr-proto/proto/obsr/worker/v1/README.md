@@ -369,15 +369,35 @@ Authorize each request by its operation and exact domain. Do not follow
 redirects.
 
 `GET` streams the identity representation with `Content-Length` and
-`Repr-Digest`. Verify the length and digest of the streamed bytes before
+`Repr-Digest`; `HEAD` returns the same headers without the body.
+Verify the length and digest of the streamed bytes before
 using them. Also compare the digest to the immutable reference when the
 input pins one. BitBake sstate lookups can use the name alone and still
 verify the length and digest of the representation. A build with an
-explicit write grant can create an object outside the download mirror using
-`PUT` with `If-None-Match: *`, `Content-Length` and a SHA-256 `Content-Digest`.
+explicit write grant can create only `sstate` objects. Worker `PUT` on
+`download`, `plan`, or `attribution` returns `403`. To create an object,
+send `If-None-Match: *`, `Content-Length` and a SHA-256 `Content-Digest`.
 Verify the body before publishing it atomically. Return `201` for creation,
 `204` for the same bytes already at the key, `409` for different bytes at that
-key, and `422` for a digest mismatch. Do not overwrite an existing object.
+key, `422` for a digest mismatch, or `507` with code `insufficient_storage`
+if the volume cannot stage the object. Do not overwrite an existing object.
+
+Only the trusted fetch supervisor may ingest `download` objects, using its
+service credential on `PUT /v1/cache-fetch/<domain>/download/<path>`. Internal
+services read `plan` and `attribution` objects via
+`GET /v1/cache-internal/<domain>/<kind>/<path>` using a service credential.
+This internal route is read-only.
+
+BitBake hash equivalence and PR sessions use the same HTTPS origin.
+Send `GET /v1/bbserv/<domain>/<service>` over HTTP/1.1 with the worker
+capability, `Connection: Upgrade` and `Upgrade: obsr-bbserv.v1`. The service
+is `hashequiv` or `prserv`. The capability needs an explicit read grant for
+the requested domain and for each of its ancestors; otherwise the request
+returns `403`. With an explicit write grant for the requested domain the
+session can also write in that domain, but never in an ancestor. Without
+that write grant the session is read-only. The server responds with
+`101 Switching Protocols` and the matching Upgrade headers; exchange raw
+BitBake protocol bytes over the upgraded TLS stream.
 
 ### Resumable upload
 

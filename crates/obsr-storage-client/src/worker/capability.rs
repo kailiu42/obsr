@@ -1,6 +1,6 @@
 use obsr_proto::capability::CapabilityToken;
 use reqwest::{
-    RequestBuilder, Response, StatusCode,
+    Client, RequestBuilder, Response, StatusCode,
     header::{AUTHORIZATION, HeaderValue},
 };
 use tokio::sync::watch;
@@ -44,6 +44,16 @@ impl WorkerDataPlane {
         cap: &impl CapabilitySource,
         requests: &mut u64,
     ) -> Result<Response, DataPlaneError> {
+        self.send_with(&self.client, request, cap, requests).await
+    }
+
+    pub(super) async fn send_with(
+        &self,
+        client: &Client,
+        request: RequestBuilder,
+        cap: &impl CapabilitySource,
+        requests: &mut u64,
+    ) -> Result<Response, DataPlaneError> {
         let request = request.build()?;
         self.trusted.check(request.url())?;
         let mut token = cap.current();
@@ -54,7 +64,7 @@ impl WorkerDataPlane {
             next.headers_mut()
                 .insert(AUTHORIZATION, authorization(&token)?);
             *requests = requests.checked_add(1).ok_or(DataPlaneError::Protocol)?;
-            let response = self.client.execute(next).await?;
+            let response = client.execute(next).await?;
             if renewed_once || response.status() != StatusCode::UNAUTHORIZED {
                 return Ok(response);
             }

@@ -154,7 +154,8 @@ networkPolicy:
     signer: {}
 
 rbac:
-  # Grant TokenReview to chart-managed storage, signer and buildinfo scheduler accounts.
+  # Grant TokenReview to chart-managed storage (including cachestore), signer
+  # and buildinfo scheduler accounts.
   # Disable only when these accounts already have this grant.
   create: true
 
@@ -208,6 +209,34 @@ repostore:
     # The dispatcher ServiceAccount from this release is included when enabled.
     allowedServiceAccounts: []
   capabilityKeys: []
+cachestore:
+  enabled: false
+  shard: main
+  image: {}
+  config: {}
+  persistence:
+    size: 100Gi
+    # storageClassName: ""
+  capabilityKeys: []
+  # The certificate must cover <release>-cachestore.<namespace>.svc.
+  tls:
+    existingSecret: ""
+    certKey: tls.crt
+    keyKey: tls.key
+  # Existing trusted workload, never the build sandbox or source service runner.
+  fetchSupervisor:
+    namespace: ""
+    serviceAccountName: ""
+    podLabels: {}
+    audience: obsr-cache-fetch
+  # Required when enabled, independently of networkPolicy.egress.enabled.
+  # Choose peers as seen by the cluster CNI (including after Service DNAT).
+  networkPolicy:
+    postgresqlPeers: []
+    postgresqlPort: 5432
+    dnsPeers: []
+    tokenReviewPeers: []
+    tokenReviewPort: 443
 scheduler:
   enabled: false
   # Run a separate leader and standby for each configured build architecture.

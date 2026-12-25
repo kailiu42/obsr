@@ -164,6 +164,7 @@ expect_schema_error /scheduler/buildinfo/maxConcurrency scheduler.buildinfo.maxC
 
 fixtures="$chart_dir/ci"
 storage_values=(--values "$fixtures/storage-values.yaml")
+cachestore_values=(--values "$fixtures/cachestore-values.yaml")
 scheduler_values=("${storage_values[@]}" --values "$fixtures/scheduler-values.yaml" --set networkPolicy.egress.enabled=true)
 signer_values=(--values "$fixtures/signer-values.yaml")
 pesign_values=(--values "$fixtures/gateway-values.yaml" "${signer_values[@]}" \
@@ -202,6 +203,13 @@ expect_schema_error_args /podWorker/config/kubernetes/apparmor_profile "${pod_wo
 expect_schema_error_args /podWorker/config/kubernetes/native "${native_pod_worker_values[@]}" \
   --set-string podWorker.config.kubernetes.native.runtime=unreviewed
 expect_schema_error_args /signer/kek/existingSecret --set signer.enabled=true
+expect_schema_error_args /cachestore/replicas "${cachestore_values[@]}" --set cachestore.replicas=2
+expect_schema_error_args /cachestore/tls/existingSecret "${cachestore_values[@]}" \
+  --set-string cachestore.tls.existingSecret=
+expect_schema_error_args /cachestore/networkPolicy/tokenReviewPeers "${cachestore_values[@]}" \
+  --set-json 'cachestore.networkPolicy.tokenReviewPeers=[]'
+expect_schema_error_args /cachestore/networkPolicy/tokenReviewPeers/0/ipBlock/cidr "${cachestore_values[@]}" \
+  --set-json 'cachestore.networkPolicy.tokenReviewPeers=[{"ipBlock":{"cidr":"0.0.0.0/0"}}]'
 expect_schema_error_args /signer/globalKey/userId "${signer_values[@]}" --set signer.globalKey.enabled=true
 expect_schema_error_args /routing/routes/sign/component "${signer_values[@]}" \
   --set-json 'routing.routes.sign={"component":"signer","kind":"grpc","host":"worker","backend":{"port":9443}}'
@@ -505,6 +513,7 @@ for version in 1.34.0 1.37.0; do
   render_case "$version" "$render_dir" storage-gateway "${storage_values[@]}" --set publisher.enabled=true
   render_case "$version" "$render_dir" storage-ingress "${storage_values[@]}" \
     --values "$fixtures/ingress-traefik-values.yaml" --set rbac.create=false --set publisher.enabled=true
+  render_case "$version" "$render_dir" cachestore "${cachestore_values[@]}"
   render_case "$version" "$render_dir" scheduler "${scheduler_values[@]}"
   render_case "$version" "$render_dir" signer "${signer_values[@]}"
   render_case "$version" "$render_dir" service-runner "${service_runner_values[@]}"

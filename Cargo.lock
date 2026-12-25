@@ -3898,9 +3898,13 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "clap",
+ "hyper",
+ "hyper-util",
  "md-5",
  "metrics",
  "metrics-exporter-prometheus",
+ "obsr-bbserv",
+ "obsr-cachestore",
  "obsr-config",
  "obsr-db",
  "obsr-dispatcher",
@@ -3991,6 +3995,40 @@ dependencies = [
  "serde_json",
  "thiserror",
  "toml",
+]
+
+[[package]]
+name = "obsr-cachestore"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64 0.23.1",
+ "bytes",
+ "hex",
+ "hyper",
+ "hyper-util",
+ "metrics",
+ "obsr-bbserv",
+ "obsr-db",
+ "obsr-filestore",
+ "obsr-model",
+ "obsr-proto",
+ "obsr-storage-client",
+ "proptest",
+ "rcgen",
+ "rustls",
+ "ruzstd",
+ "serde_json",
+ "sha2 0.11.3",
+ "sqlx",
+ "tempfile",
+ "thiserror",
+ "time",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "tower",
+ "tracing",
 ]
 
 [[package]]
@@ -4603,6 +4641,8 @@ dependencies = [
  "bytes",
  "flate2",
  "futures-util",
+ "hyper",
+ "hyper-util",
  "md-5",
  "obsr-model",
  "obsr-proto",

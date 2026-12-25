@@ -1,0 +1,90 @@
+{{- if .Values.cachestore.enabled -}}
+{{- $role := .Values.cachestore -}}
+{{- $context := dict "root" . "component" "cachestore" "imageName" "backend" "dependencies" (list "database") -}}
+{{- $_ := set $context "configData" (include "obsr.cachestore.configData" $context) -}}
+{{- $name := include "obsr.cachestore.name" $context -}}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "obsr.labels" $context | nindent 4 }}
+spec:
+  replicas: 1
+  serviceName: {{ $name }}
+  selector:
+    matchLabels:
+      {{- include "obsr.selectorLabels" $context | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "obsr.labels" $context | nindent 8 }}
+      annotations:
+        {{- include "obsr.podAnnotations" $context | nindent 8 }}
+    spec:
+      serviceAccountName: {{ include "obsr.componentFullname" $context }}
+      {{- include "obsr.podSecurity" $context | nindent 6 }}
+      {{- with $role.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $role.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $role.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: cachestore
+          image: {{ include "obsr.image" $context | quote }}
+          imagePullPolicy: {{ default "IfNotPresent" $role.image.pullPolicy }}
+          command: [obsr-backend]
+          args: [cachestore, --config, /etc/obsr/cachestore.yaml]
+          {{- include "obsr.containerSecurity" $context | nindent 10 }}
+          ports:
+            - name: https
+              containerPort: {{ include "obsr.cachestore.port" $context }}
+            {{- include "obsr.adminContainerPort" $context | nindent 12 }}
+          {{- include "obsr.adminProbes" $context | nindent 10 }}
+          {{- with $role.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with $role.extraEnv }}
+          env:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- include "obsr.volumeMounts" $context | nindent 10 }}
+            - name: data
+              mountPath: {{ include "obsr.storageDataDir" $context }}
+            - name: server-tls
+              mountPath: {{ include "obsr.cachestore.tlsDirectory" $context }}
+              readOnly: true
+            {{- include "obsr.tokenReviewMount" $context | nindent 12 }}
+            {{- include "obsr.capabilityKeyMount" $context | nindent 12 }}
+      {{- include "obsr.volumes" $context | nindent 6 }}
+        - name: server-tls
+          secret:
+            secretName: {{ $role.tls.existingSecret | quote }}
+            defaultMode: 288 # 0440
+            items:
+              - key: {{ $role.tls.certKey | quote }}
+                path: tls.crt
+              - key: {{ $role.tls.keyKey | quote }}
+                path: tls.key
+        {{- include "obsr.tokenReviewVolume" $context | nindent 8 }}
+        {{- include "obsr.capabilityKeyVolume" $role.capabilityKeys | nindent 8 }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        {{- if hasKey $role.persistence "storageClassName" }}
+        storageClassName: {{ $role.persistence.storageClassName | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ $role.persistence.size | quote }}
+{{- end -}}

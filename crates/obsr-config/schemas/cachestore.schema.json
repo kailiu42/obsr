@@ -1,0 +1,421 @@
+{
+  "$defs": {
+    "CacheGcConfig": {
+      "additionalProperties": false,
+      "description": "Schedule and retention for cache garbage collection.",
+      "properties": {
+        "batch": {
+          "default": 1000,
+          "description": "Maximum candidates per LRU batch, retained plans per page, or bindings per domain.",
+          "format": "uint32",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "download_retention": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Duration"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Minimum idle time before unreferenced downloads can be deleted; unset disables deletion."
+        },
+        "hashequiv_retention": {
+          "$ref": "#/$defs/Duration",
+          "default": "30days",
+          "description": "Minimum idle time before hash equivalence records can be deleted."
+        },
+        "interval": {
+          "$ref": "#/$defs/Duration",
+          "default": "5m",
+          "description": "Time between garbage collection passes."
+        },
+        "min_idle": {
+          "$ref": "#/$defs/Duration",
+          "default": "1h",
+          "description": "Minimum idle time before an sstate object can be reclaimed."
+        },
+        "plan_grace": {
+          "$ref": "#/$defs/Duration",
+          "default": "1day",
+          "description": "Grace period before unreferenced plans and attribution can be deleted."
+        }
+      },
+      "type": "object"
+    },
+    "CacheStorageConfig": {
+      "additionalProperties": false,
+      "description": "Routing, local filesystem, and authentication settings for a cache shard.",
+      "properties": {
+        "capability_keys": {
+          "default": [],
+          "description": "Worker capability verification keys; an empty list authorizes no workers.",
+          "items": {
+            "$ref": "#/$defs/CapabilityPublicKeyConfig"
+          },
+          "type": "array"
+        },
+        "data_dir": {
+          "description": "Directory on the shard's persistent volume.",
+          "type": "string"
+        },
+        "default_shard": {
+          "default": false,
+          "description": "Whether this is the default cache shard.",
+          "type": "boolean"
+        },
+        "external_url": {
+          "description": "HTTPS base URL advertised to workers.",
+          "format": "uri",
+          "type": "string"
+        },
+        "fetch_auth": {
+          "$ref": "#/$defs/ServiceAuthConfig",
+          "description": "Identity verification settings for download ingestion by fetch supervisors."
+        },
+        "internal_url": {
+          "description": "Root URL advertised to in-cluster callers.",
+          "format": "uri",
+          "type": "string"
+        },
+        "listen": {
+          "description": "Address for cache and BitBake service requests.",
+          "type": "string"
+        },
+        "max_object_bytes": {
+          "default": 68719476736,
+          "description": "Maximum size of a single object's body in bytes.",
+          "format": "uint64",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "reserve_free_bytes": {
+          "default": 1073741824,
+          "description": "Number of bytes to keep free on the shard's volume.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "service_auth": {
+          "$ref": "#/$defs/ServiceAuthConfig",
+          "description": "Identity verification settings for in-cluster readers."
+        },
+        "shard": {
+          "description": "Stable shard name used by storage routing and registration.",
+          "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$",
+          "type": "string"
+        },
+        "tls": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CachestoreTlsConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "TLS settings when the cache listener terminates HTTPS directly."
+        }
+      },
+      "required": [
+        "listen",
+        "shard",
+        "internal_url",
+        "external_url",
+        "data_dir",
+        "service_auth",
+        "fetch_auth"
+      ],
+      "type": "object"
+    },
+    "CachestoreTlsConfig": {
+      "additionalProperties": false,
+      "description": "PEM identity used for HTTPS on the cache listener.",
+      "properties": {
+        "cert_file": {
+          "description": "Server certificate chain in PEM format.",
+          "type": "string"
+        },
+        "key_file": {
+          "description": "Private key for the server certificate.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "cert_file",
+        "key_file"
+      ],
+      "type": "object"
+    },
+    "CapabilityPublicKeyConfig": {
+      "additionalProperties": false,
+      "description": "A verification key for worker capability tokens.",
+      "properties": {
+        "kid": {
+          "description": "Key ID carried in the token.",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$",
+          "type": "string"
+        },
+        "public_key_file": {
+          "description": "Ed25519 SubjectPublicKeyInfo PEM file read by the verifier.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kid",
+        "public_key_file"
+      ],
+      "type": "object"
+    },
+    "DatabaseConfig": {
+      "additionalProperties": false,
+      "description": "PostgreSQL connection and pool settings.",
+      "properties": {
+        "acquire_timeout": {
+          "$ref": "#/$defs/Duration",
+          "default": "5s",
+          "description": "Maximum time to acquire a connection from the pool."
+        },
+        "max_connections": {
+          "default": 10,
+          "description": "Maximum number of pool connections.",
+          "format": "uint32",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "min_connections": {
+          "default": 0,
+          "description": "Minimum number of pool connections.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "password_file": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Secret"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Password supplied separately from the PostgreSQL URL."
+        },
+        "ssl_mode": {
+          "$ref": "#/$defs/DatabaseSslMode",
+          "description": "TLS policy for the PostgreSQL connection."
+        },
+        "ssl_root_cert_file": {
+          "description": "PEM trust bundle for `verify-ca` or `verify-full`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "url": {
+          "description": "PostgreSQL URL without a password or TLS query parameters.",
+          "format": "uri",
+          "type": "string"
+        }
+      },
+      "required": [
+        "url"
+      ],
+      "type": "object"
+    },
+    "DatabaseSslMode": {
+      "description": "PostgreSQL TLS policy for connections configured by OBSR.",
+      "oneOf": [
+        {
+          "const": "disable",
+          "description": "Do not use TLS.",
+          "type": "string"
+        },
+        {
+          "const": "require",
+          "description": "Require encryption without verifying the server certificate.",
+          "type": "string"
+        },
+        {
+          "const": "verify-ca",
+          "description": "Require TLS and validate the server certificate chain.",
+          "type": "string"
+        },
+        {
+          "const": "verify-full",
+          "description": "Require TLS and validate both the certificate chain and hostname.",
+          "type": "string"
+        }
+      ]
+    },
+    "Duration": {
+      "description": "A configuration duration written with units, for example `30s` or `24h`.",
+      "type": "string"
+    },
+    "LogConfig": {
+      "additionalProperties": false,
+      "description": "Process-wide logging settings.",
+      "properties": {
+        "filter": {
+          "description": "Explicit log filter; if absent, use the process logging configuration.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "format": {
+          "$ref": "#/$defs/LogFormat",
+          "default": "auto",
+          "description": "Format of tracing events."
+        }
+      },
+      "type": "object"
+    },
+    "LogFormat": {
+      "description": "Output format for tracing events.",
+      "oneOf": [
+        {
+          "const": "auto",
+          "description": "Use pretty output on a terminal and JSON otherwise.",
+          "type": "string"
+        },
+        {
+          "const": "json",
+          "description": "Write one JSON object per event.",
+          "type": "string"
+        },
+        {
+          "const": "pretty",
+          "description": "Write human-readable output.",
+          "type": "string"
+        }
+      ]
+    },
+    "ProbesConfig": {
+      "additionalProperties": false,
+      "description": "Bind address for health, readiness, and metrics probes.",
+      "properties": {
+        "listen": {
+          "default": "0.0.0.0:9464",
+          "description": "Address for the probe listener.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "Secret": {
+      "description": "Sensitive text whose debug and display representations never reveal its value.",
+      "type": "string"
+    },
+    "ServiceAuthConfig": {
+      "additionalProperties": false,
+      "description": "Kubernetes identity verification settings for internal service requests.",
+      "properties": {
+        "allowed_service_accounts": {
+          "description": "Allowed identities in `system:serviceaccount:<namespace>:<name>` form.",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "audience": {
+          "default": "obsr-storage",
+          "description": "Audience expected in caller tokens.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "cache_ttl": {
+          "$ref": "#/$defs/Duration",
+          "default": "5m",
+          "description": "How long to cache a token review, up to 10m; 0s disables caching."
+        },
+        "token_review": {
+          "$ref": "#/$defs/TokenReviewConfig",
+          "default": {
+            "api_server": "https://kubernetes.default.svc/",
+            "ca_file": "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt",
+            "token_file": "/var/run/secrets/kubernetes.io/serviceaccount/token"
+          },
+          "description": "Kubernetes TokenReview endpoint and credentials."
+        }
+      },
+      "required": [
+        "allowed_service_accounts"
+      ],
+      "type": "object"
+    },
+    "TokenReviewConfig": {
+      "additionalProperties": false,
+      "description": "Endpoint and mounted files used to call the Kubernetes TokenReview API.",
+      "properties": {
+        "api_server": {
+          "default": "https://kubernetes.default.svc/",
+          "description": "HTTPS base URL of the Kubernetes API server.",
+          "format": "uri",
+          "type": "string"
+        },
+        "ca_file": {
+          "default": "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt",
+          "description": "CA certificate file used to verify the API server.",
+          "type": "string"
+        },
+        "token_file": {
+          "default": "/var/run/secrets/kubernetes.io/serviceaccount/token",
+          "description": "Mounted service account token file for submitting TokenReviews.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Configuration for a Yocto cache storage shard.",
+  "properties": {
+    "database": {
+      "$ref": "#/$defs/DatabaseConfig",
+      "description": "PostgreSQL settings."
+    },
+    "gc": {
+      "$ref": "#/$defs/CacheGcConfig",
+      "default": {
+        "batch": 1000,
+        "download_retention": null,
+        "hashequiv_retention": "30days",
+        "interval": "5m",
+        "min_idle": "1h",
+        "plan_grace": "1day"
+      },
+      "description": "Garbage collection schedule and retention."
+    },
+    "log": {
+      "$ref": "#/$defs/LogConfig",
+      "default": {
+        "filter": null,
+        "format": "auto"
+      },
+      "description": "Process-wide logging settings."
+    },
+    "probes": {
+      "$ref": "#/$defs/ProbesConfig",
+      "default": {
+        "listen": "0.0.0.0:9464"
+      },
+      "description": "Health and metrics listener."
+    },
+    "storage": {
+      "$ref": "#/$defs/CacheStorageConfig",
+      "description": "Cache shard settings."
+    }
+  },
+  "required": [
+    "database",
+    "storage"
+  ],
+  "title": "CachestoreConfig",
+  "type": "object"
+}

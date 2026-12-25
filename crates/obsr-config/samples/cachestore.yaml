@@ -1,0 +1,27 @@
+database:
+  url: postgres://obsr@postgres.example.test/obsr
+  password_file: /run/secrets/obsr/database-password
+storage:
+  listen: "0.0.0.0:8443"
+  shard: main
+  internal_url: https://cachestore.obsr.svc.cluster.local:8443/
+  external_url: https://cache.example.test/
+  default_shard: true
+  data_dir: /var/lib/obsr/cachestore
+  tls:
+    cert_file: /run/secrets/obsr/cache-tls/tls.crt
+    key_file: /run/secrets/obsr/cache-tls/tls.key
+  capability_keys:
+    - kid: dispatcher-main
+      public_key_file: /etc/obsr/keys/dispatcher-main.pub.pem
+  service_auth:
+    allowed_service_accounts:
+      - "system:serviceaccount:obsr:obsr-api"
+      - "system:serviceaccount:obsr:obsr-scheduler"
+  fetch_auth:
+    audience: obsr-cache-fetch
+    allowed_service_accounts:
+      - "system:serviceaccount:obsr:obsr-fetch-supervisor"
+# Download cleanup is disabled until an idle retention period is set.
+# gc:
+#   download_retention: "90d"

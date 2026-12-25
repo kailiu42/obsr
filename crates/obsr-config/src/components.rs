@@ -2,6 +2,7 @@
 
 mod admin;
 mod api;
+mod cachestore;
 mod dispatcher;
 mod pesign;
 mod publisher;
@@ -14,6 +15,7 @@ pub use api::{
     ApiConfig, ApiSettings, BuildInfoClientConfig, McpConfig, OwnerSearchLimits, RateLimitConfig,
     RateLimitQuota, SignerClientConfig,
 };
+pub use cachestore::{CacheGcConfig, CacheStorageConfig, CachestoreConfig, CachestoreTlsConfig};
 pub use dispatcher::{
     DispatcherConfig, DispatcherSettings, DispatcherTlsConfig, PoolSizingConfig, SizingDimension,
     SizingSettings,

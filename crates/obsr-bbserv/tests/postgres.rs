@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use obsr_bbserv::{Access, Error, Limits, Server, SessionAccess};
+use obsr_bbserv::{Access, Error, Limits, Protocol, Server, SessionAccess};
 use obsr_db::testing::TestDb;
 use obsr_db::yocto::domains::{create_domain, set_parent};
 use proptest::prelude::*;
@@ -28,10 +28,13 @@ struct Wire {
 
 impl Wire {
     async fn open(server: &Arc<Server>, id: i64, access: Access, handshake: &[u8]) -> Self {
+        Self::open_with(server, SessionAccess::new(id, access), handshake).await
+    }
+
+    async fn open_with(server: &Arc<Server>, access: SessionAccess, handshake: &[u8]) -> Self {
         let (client, stream) = duplex(8192);
         let server = Arc::clone(server);
-        let session =
-            tokio::spawn(async move { server.serve(stream, SessionAccess::new(id, access)).await });
+        let session = tokio::spawn(async move { server.serve(stream, access).await });
         let mut client = BufReader::new(client);
         client
             .write_all(handshake)
@@ -43,19 +46,31 @@ impl Wire {
     async fn send(&mut self, request: Value) {
         let mut frame = serde_json::to_vec(&request).expect("encode BitBake request");
         frame.push(b'\n');
-        timeout(DEADLINE, self.client.write_all(&frame))
+        self.send_frame(&frame).await;
+    }
+
+    async fn send_frame(&mut self, frame: &[u8]) {
+        timeout(DEADLINE, self.client.write_all(frame))
             .await
             .expect("request write deadline")
             .expect("write BitBake request");
     }
 
-    async fn receive(&mut self) -> Value {
+    async fn receive_line(&mut self) -> String {
         let mut line = String::new();
-        let bytes = timeout(DEADLINE, self.client.read_line(&mut line))
+        timeout(DEADLINE, self.client.read_line(&mut line))
             .await
             .expect("response read deadline")
             .expect("read BitBake response");
-        assert_ne!(bytes, 0, "unexpected EOF instead of BitBake response");
+        line
+    }
+
+    async fn receive(&mut self) -> Value {
+        let line = self.receive_line().await;
+        assert!(
+            !line.is_empty(),
+            "unexpected EOF instead of BitBake response"
+        );
         serde_json::from_str(&line).expect("decode BitBake response")
     }
 
@@ -384,6 +399,120 @@ async fn concurrent_hash_reports_converge_and_survive_a_lost_reply() {
 
 fn pr_request(command: &str, version: &str, arch: &str, checksum: &str) -> Value {
     json!({(command): {"version": version, "pkgarch": arch, "checksum": checksum}})
+}
+
+#[tokio::test]
+async fn restricted_sessions_follow_only_admitted_ancestors_after_reparenting() {
+    let fixture = TestDb::start().await;
+    let pool = fixture.db().pool();
+    let approved = domain(pool, "approved", None).await;
+    let unapproved = domain(pool, "unapproved", None).await;
+    let branch = domain(pool, "branch", Some(approved)).await;
+    let leaf = domain(pool, "leaf", Some(branch)).await;
+    let server = server(pool);
+    let pr = |command| pr_request(command, VERSION, ARCH, "checksum");
+    for (id, unihash) in [(approved, "approved-uni"), (unapproved, "unapproved-uni")] {
+        let mut hash = Wire::open(&server, id, Access::ReadWrite, HASH).await;
+        assert_eq!(
+            hash.call(report("task", "output", unihash, unihash)).await,
+            binding("task", unihash)
+        );
+        hash.disconnect().await.expect("close hash setup session");
+        let mut revisions = Wire::open(&server, id, Access::ReadWrite, PR).await;
+        assert_eq!(revisions.call(pr("get-pr")).await, json!({"value": 0}));
+        revisions
+            .disconnect()
+            .await
+            .expect("close PR setup session");
+    }
+    let restricted = |access, protocol| {
+        SessionAccess::restricted(leaf, access, vec![branch, approved], protocol)
+    };
+    let hash_access = restricted(Access::ReadOnly, Protocol::Hash);
+    let pr_access = restricted(Access::ReadOnly, Protocol::Pr);
+    let mut get_stream = Wire::open_with(&server, hash_access.clone(), HASH).await;
+    let mut exists_stream = Wire::open_with(&server, hash_access.clone(), HASH).await;
+    assert_eq!(get_stream.call(json!({"get-stream": {}})).await, "ok");
+    get_stream.send_frame(b"oe.hash task\n").await;
+    assert_eq!(get_stream.receive_line().await, "approved-uni\n");
+    assert_eq!(exists_stream.call(json!({"exists-stream": {}})).await, "ok");
+
+    let mut hash_reads = Vec::new();
+    for request in [
+        hash_get("task", false),
+        hash_get("task", true),
+        output_get("output"),
+        report("other-task", "output", "proposal", "leaf"),
+    ] {
+        let mut wire = Wire::open_with(&server, hash_access.clone(), HASH).await;
+        assert_eq!(wire.call(json!({"ping": {}})).await, json!({"alive": true}));
+        hash_reads.push((wire, request));
+    }
+    let mut pr_reads = Vec::new();
+    for command in ["get-pr", "test-pr", "test-package", "max-package-pr"] {
+        let mut wire = Wire::open_with(&server, pr_access.clone(), PR).await;
+        assert_eq!(wire.call(pr("test-pr")).await, json!({"value": 0}));
+        pr_reads.push((wire, pr(command)));
+    }
+    let mut hash_writer =
+        Wire::open_with(&server, restricted(Access::ReadWrite, Protocol::Hash), HASH).await;
+    let mut pr_writer =
+        Wire::open_with(&server, restricted(Access::ReadWrite, Protocol::Pr), PR).await;
+
+    // Keep the leaf's immediate parent unchanged. Losing an admitted
+    // grandparent is safe, but adding an unadmitted one is not.
+    for parent in [None, Some(unapproved)] {
+        let mut tx = pool.begin().await.expect("begin ancestry change");
+        set_parent(&mut tx, branch, parent)
+            .await
+            .expect("reparent branch");
+        tx.commit().await.expect("commit ancestry change");
+        if parent.is_none() {
+            get_stream.send_frame(b"oe.hash task\n").await;
+            assert_eq!(get_stream.receive_line().await, "\n");
+            exists_stream.send_frame(b"approved-uni\n").await;
+            assert_eq!(exists_stream.receive_line().await, "false\n");
+            assert_eq!(
+                pr_reads[0].0.call(pr("test-pr")).await,
+                json!({"value": null})
+            );
+        }
+    }
+
+    for (mut wire, request) in hash_reads.into_iter().chain(pr_reads) {
+        assert_eq!(
+            wire.call(request).await,
+            json!({"invoke-error": {"message": "session ancestry changed"}})
+        );
+        assert!(wire.receive_line().await.is_empty());
+        assert!(matches!(wire.disconnect().await, Err(Error::Protocol(_))));
+    }
+    for (mut wire, request) in [
+        (get_stream, &b"oe.hash task\n"[..]),
+        (exists_stream, &b"unapproved-uni\n"[..]),
+    ] {
+        wire.send_frame(request).await;
+        assert!(wire.receive_line().await.is_empty());
+        assert!(matches!(
+            wire.disconnect().await,
+            Err(Error::Protocol("session ancestry changed"))
+        ));
+    }
+
+    assert_eq!(
+        hash_writer.call(equiv("task", "leaf-uni")).await,
+        binding("task", "leaf-uni")
+    );
+    assert_eq!(
+        hash_writer
+            .call(report("report", "output", "local", "leaf"))
+            .await,
+        binding("report", "local")
+    );
+    assert_eq!(pr_writer.call(pr("get-pr")).await, json!({"value": 0}));
+    hash_writer.disconnect().await.expect("close hash writer");
+    pr_writer.disconnect().await.expect("close PR writer");
+    fixture.close().await;
 }
 
 #[tokio::test]

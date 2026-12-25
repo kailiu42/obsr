@@ -5,9 +5,10 @@ use futures_util::stream;
 use obsr_model::types::Sha256;
 use obsr_proto::dataplane::REPR_DIGEST;
 use reqwest::{
-    Body, Response, StatusCode,
+    Body, Client, Response, StatusCode, Upgraded, Version,
     header::{
-        ACCEPT_ENCODING, AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HeaderValue, IF_NONE_MATCH,
+        ACCEPT_ENCODING, AUTHORIZATION, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HeaderValue,
+        IF_NONE_MATCH, UPGRADE,
     },
 };
 use tokio::{
@@ -26,10 +27,29 @@ use crate::{
         CONTENT_DIGEST, CacheBody, CacheBodyError, CacheClass, CacheCreation, CacheKey,
         CacheMetadata, identity_encoding, single_header,
     },
+    routes::BBSERV_UPGRADE,
     v1::{decode_repr_digest, lower_hex, matches_sha256, repr_digest_header},
 };
 
 const BUFFER_BYTES: usize = 64 * 1024;
+
+/// The BitBake service carried over an upgraded HTTP connection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BbservService {
+    /// BitBake hash equivalence.
+    Hashequiv,
+    /// BitBake package revision allocation.
+    Prserv,
+}
+
+impl BbservService {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Hashequiv => "hashequiv",
+            Self::Prserv => "prserv",
+        }
+    }
+}
 
 /// Cache request failures. URLs, credentials and server-supplied text are omitted.
 #[derive(Debug, thiserror::Error)]
@@ -78,6 +98,7 @@ impl From<CacheBodyError> for CacheError {
 pub struct CacheClient {
     origin: Url,
     http: WorkerDataPlane,
+    http1: Client,
 }
 
 impl CacheClient {
@@ -93,6 +114,60 @@ impl CacheClient {
             origin: trusted.parse(origin)?,
             http: WorkerDataPlane::builder(trusted),
         })
+    }
+
+    /// Opens a raw BitBake service stream over the cachestore's authenticated
+    /// HTTPS origin using HTTP/1.1 Upgrade.
+    ///
+    /// The capability must grant read access to the domain and every ancestor.
+    /// A write grant for the selected domain permits writes in this session.
+    ///
+    /// # Errors
+    ///
+    /// Rejects invalid domains, authorization failures and unexpected upgrade
+    /// responses. Network failures use the ordinary cache transfer errors.
+    pub async fn connect_bbserv(
+        &self,
+        domain: i64,
+        service: BbservService,
+        cap: &impl CapabilitySource,
+    ) -> Result<Upgraded, CacheError> {
+        if domain <= 0 {
+            return Err(DataPlaneError::Protocol.into());
+        }
+        let mut url = self.origin.clone();
+        url.path_segments_mut()
+            .map_err(|()| DataPlaneError::UntrustedUrl)?
+            .clear()
+            .extend(["v1", "bbserv", &domain.to_string(), service.as_str()]);
+        let request = self
+            .http1
+            .get(url)
+            .version(Version::HTTP_11)
+            .header(CONNECTION, "upgrade")
+            .header(UPGRADE, BBSERV_UPGRADE);
+        let mut requests = 0;
+        let response = self
+            .http
+            .send_with(&self.http1, request, cap, &mut requests)
+            .await?;
+        if response.status() != StatusCode::SWITCHING_PROTOCOLS {
+            return Err(DataPlaneError::response(response).await.into());
+        }
+        let headers = response.headers();
+        let connection_upgrade = headers
+            .get_all(CONNECTION)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|value| value.split(','))
+            .any(|token| token.trim().eq_ignore_ascii_case("upgrade"));
+        if response.version() != Version::HTTP_11
+            || !connection_upgrade
+            || !single_header(headers, UPGRADE).is_some_and(|value| value == BBSERV_UPGRADE)
+        {
+            return Err(DataPlaneError::Protocol.into());
+        }
+        Ok(response.upgrade().await?)
     }
 
     /// Streams and verifies the full representation against a pinned SHA-256.
@@ -183,7 +258,7 @@ impl CacheClient {
         Ok(CacheMetadata { sha256, size })
     }
 
-    /// Creates a non-download cache object without overwriting an existing key.
+    /// Creates an sstate object without overwriting an existing key.
     ///
     /// Keep `src` unchanged until the operation completes; for capability rotation
     /// the file can be reopened once. Replaying a successful create with the same
@@ -191,7 +266,7 @@ impl CacheClient {
     ///
     /// # Errors
     ///
-    /// Returns an error for a download key, a failed transfer, rejected access,
+    /// Returns an error for a non-sstate key, a failed transfer, rejected access,
     /// invalid source length or checksum, or different content at the same key.
     pub async fn create(
         &self,
@@ -200,8 +275,12 @@ impl CacheClient {
         cap: &impl CapabilitySource,
         src: &Path,
     ) -> Result<CacheCreation, CacheError> {
-        if key.class() == CacheClass::Download {
-            return Err(CacheError::DownloadWriteForbidden);
+        match key.class() {
+            CacheClass::Sstate => {}
+            CacheClass::Download => return Err(CacheError::DownloadWriteForbidden),
+            CacheClass::Plan | CacheClass::Attribution => {
+                return Err(DataPlaneError::Forbidden.into());
+            }
         }
         let url = self.url(key, "cache")?;
         let token = cap.current();
@@ -368,9 +447,18 @@ impl<'a> CacheClientBuilder<'a> {
     ///
     /// Returns an error if the HTTP client or configured TLS material is invalid.
     pub fn build(self) -> Result<CacheClient, DataPlaneError> {
+        // Request version alone does not prevent TLS ALPN or a pooled
+        // connection from choosing HTTP/2.
+        let http1 = self
+            .http
+            .client_builder()?
+            .http1_only()
+            .build()
+            .map_err(|_| DataPlaneError::Configuration)?;
         Ok(CacheClient {
             origin: self.origin,
             http: self.http.build()?,
+            http1,
         })
     }
 }

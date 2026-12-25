@@ -86,6 +86,11 @@ domain = "obsr-backend-core"
 allowed-dependencies = ["obsr-db"]
 verification = { level = "required", modules = ["src/codec", "src/session", "src/pr"], fuzz-targets = ["protocol"] }
 
+[crates.obsr-cachestore]
+domain = "obsr-backend-core"
+allowed-dependencies = ["obsr-model", "obsr-config", "obsr-db", "obsr-filestore", "obsr-proto", "obsr-storage-client", "obsr-bbserv", "obsr-telemetry"]
+verification = { level = "required", modules = ["src/footer", "src/gc/select"], fuzz-targets = ["footer"] }
+
 [crates.obsr-source]
 domain = "obsr-backend-core"
 allowed-dependencies = [
@@ -175,6 +180,8 @@ allowed-dependencies = [
 [crates.obsr-backend-server]
 domain = "obsr-backend-core"
 allowed-dependencies = [
+    "obsr-cachestore",
+    "obsr-bbserv",
     "obsr-model",
     "obsr-config",
     "obsr-db",

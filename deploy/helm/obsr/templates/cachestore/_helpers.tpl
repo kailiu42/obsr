@@ -1,0 +1,79 @@
+{{- define "obsr.cachestore.name" -}}
+{{- /* Leave space for the StatefulSet's -0 Pod ordinal. */ -}}
+{{- include "obsr.suffixedName" (dict "root" .root "suffix" "cachestore" "maxLength" 61) -}}
+{{- end -}}
+
+{{- define "obsr.cachestore.port" -}}8443{{- end -}}
+
+{{- define "obsr.cachestore.tlsDirectory" -}}/etc/obsr/secrets/cachestore-tls{{- end -}}
+
+{{- define "obsr.cachestore.clients" -}}
+{{- toYaml (list "worker" "podWorker" "scheduler" "api") -}}
+{{- end -}}
+
+{{- define "obsr.cachestore.configData" -}}
+{{- $root := .root -}}
+{{- $role := $root.Values.cachestore -}}
+{{- $config := include "obsr.configData" . | fromYaml -}}
+{{- if not ($config.database | default dict).url -}}
+  {{- fail "cachestore requires database.url or a database URL in its runtime config" -}}
+{{- end -}}
+{{- $fetch := $role.fetchSupervisor -}}
+{{- $fetchAccount := printf "system:serviceaccount:%s:%s" $fetch.namespace $fetch.serviceAccountName -}}
+{{- $serviceAccounts := list -}}
+{{- range $component := list "scheduler" "api" -}}
+  {{- $account := include "obsr.componentFullname" (dict "root" $root "component" $component) -}}
+  {{- $serviceAccounts = append $serviceAccounts (printf "system:serviceaccount:%s:%s" $root.Release.Namespace $account) -}}
+{{- end -}}
+{{- if or (eq $fetch.audience $root.Values.storageAuth.audience) (eq $fetch.audience "obsr.source.service.v1") -}}
+  {{- fail "cachestore.fetchSupervisor.audience must differ from the storage and source runner audiences" -}}
+{{- end -}}
+{{- if or (has $fetchAccount $serviceAccounts) (eq $fetchAccount (include "obsr.serviceRunner.identity" $root)) -}}
+  {{- fail "cachestore.fetchSupervisor requires a dedicated ServiceAccount" -}}
+{{- end -}}
+{{- if eq $fetch.namespace $root.Release.Namespace -}}
+  {{- range $component := list "cachestore" "dispatcher" "podWorker" "repostore" "signer" "srcstore" -}}
+    {{- if eq $fetch.serviceAccountName (include "obsr.componentFullname" (dict "root" $root "component" $component)) -}}
+      {{- fail "cachestore.fetchSupervisor requires a dedicated ServiceAccount" -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- if or
+  (and $root.Values.podWorker.enabled (eq $fetch.namespace $root.Values.podWorker.config.kubernetes.namespace))
+  (and $root.Values.serviceRunner.enabled (eq $fetch.namespace $root.Values.serviceRunner.sandbox.namespace)) -}}
+  {{- fail "cachestore.fetchSupervisor must not run in a sandbox namespace" -}}
+{{- end -}}
+{{- $storage := $config.storage | default dict -}}
+{{- $tokenReview := include "obsr.tokenReviewConfig" . | fromYaml -}}
+{{- $serviceAuth := $storage.service_auth | default dict -}}
+{{- $_ := set $serviceAuth "allowed_service_accounts" $serviceAccounts -}}
+{{- $_ := set $serviceAuth "audience" $root.Values.storageAuth.audience -}}
+{{- $_ := set $serviceAuth "token_review" $tokenReview -}}
+{{- $fetchAuth := $storage.fetch_auth | default dict -}}
+{{- $_ := set $fetchAuth "allowed_service_accounts" (list $fetchAccount) -}}
+{{- $_ := set $fetchAuth "audience" $fetch.audience -}}
+{{- $_ := set $fetchAuth "token_review" $tokenReview -}}
+{{- $port := include "obsr.cachestore.port" . -}}
+{{- $url := printf "https://%s.%s.svc:%s/" (include "obsr.cachestore.name" .) $root.Release.Namespace $port -}}
+{{- $tlsDirectory := include "obsr.cachestore.tlsDirectory" . -}}
+{{- $keys := include "obsr.capabilityKeyConfig" (dict "refs" $role.capabilityKeys "valuesPath" "cachestore.capabilityKeys") | fromYamlArray -}}
+{{- range $field, $value := dict
+  "listen" (printf "0.0.0.0:%s" $port)
+  "shard" $role.shard
+  "default_shard" true
+  "internal_url" $url
+  "external_url" $url
+  "data_dir" (include "obsr.storageDataDir" .)
+  "service_auth" $serviceAuth
+  "fetch_auth" $fetchAuth
+  "capability_keys" $keys
+  "tls" (dict "cert_file" (printf "%s/tls.crt" $tlsDirectory) "key_file" (printf "%s/tls.key" $tlsDirectory))
+  -}}
+  {{- $_ := set $storage $field $value -}}
+{{- end -}}
+{{- $_ := set $config "storage" $storage -}}
+{{- $probes := $config.probes | default dict -}}
+{{- $_ := set $probes "listen" (printf "0.0.0.0:%s" (include "obsr.adminPort" .)) -}}
+{{- $_ := set $config "probes" $probes -}}
+{{- toYaml $config -}}
+{{- end -}}

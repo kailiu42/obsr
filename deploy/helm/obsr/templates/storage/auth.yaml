@@ -1,6 +1,6 @@
 {{- $root := . -}}
 {{- $subjects := list -}}
-{{- range $component := list "srcstore" "repostore" -}}
+{{- range $component := list "srcstore" "repostore" "cachestore" -}}
 {{- if (get $root.Values $component).enabled -}}
 {{- $context := dict "root" $root "component" $component -}}
 {{- $name := include "obsr.componentFullname" $context -}}

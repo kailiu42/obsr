@@ -6,13 +6,7 @@ use tokio::io::{AsyncBufRead, AsyncRead, AsyncWrite, BufReader};
 use tokio::time::timeout;
 
 use crate::codec::Framing;
-use crate::{CommandError, Error, Limits, Server, SessionAccess, hash, pr};
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Protocol {
-    Hash,
-    Pr,
-}
+use crate::{CommandError, Error, Limits, Protocol, Server, SessionAccess, hash, pr};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -55,6 +49,7 @@ fn stream_request(mode: Mode, line: &[u8]) -> Result<StreamRequest<'_>, Error> {
 async fn handshake(
     framing: &mut Framing,
     input: &mut (impl AsyncBufRead + Unpin),
+    expected: Option<Protocol>,
 ) -> Result<Option<Handshake>, Error> {
     let protocol = match framing.line(input).await? {
         None => return Ok(None),
@@ -62,6 +57,11 @@ async fn handshake(
         Some(b"PRSERVICE 1.0") => Protocol::Pr,
         _ => return Err(Error::Protocol("unsupported handshake")),
     };
+    if expected.is_some_and(|expected| protocol != expected) {
+        return Err(Error::Protocol(
+            "handshake does not match admitted protocol",
+        ));
+    }
     let needs_headers = match framing.line(input).await? {
         Some(b"") => None,
         Some(line) => {
@@ -117,7 +117,8 @@ pub(crate) async fn serve(
     let mut framing = Framing::new(server.limits);
     let deadline = server.limits.timeout;
     let exchange_handshake = async {
-        let hello = handshake(&mut framing, &mut io).await?;
+        let expected = access.scope.as_ref().map(|scope| scope.protocol);
+        let hello = handshake(&mut framing, &mut io, expected).await?;
         if hello
             .as_ref()
             .is_some_and(|hello| hello.needs_headers == Some(true))
@@ -172,14 +173,14 @@ pub(crate) async fn serve(
                             Protocol::Hash => {
                                 hash::execute(
                                     &server.pool,
-                                    access,
+                                    &access,
                                     needs_headers.is_some(),
                                     name,
                                     args,
                                 )
                                 .await
                             }
-                            Protocol::Pr => pr::execute(&server.pool, access, name, args).await,
+                            Protocol::Pr => pr::execute(&server.pool, &access, name, args).await,
                         }
                     };
                     timeout(deadline, execute)
@@ -221,7 +222,7 @@ pub(crate) async fn serve(
                     StreamRequest::Get(method, taskhash) => {
                         unihash = stream_query(
                             deadline,
-                            hash::get(&server.pool, access, method, taskhash),
+                            hash::get(&server.pool, &access, method, taskhash),
                         )
                         .await?;
                         let value = unihash.as_deref().unwrap_or_default();
@@ -231,7 +232,7 @@ pub(crate) async fn serve(
                         value.as_bytes()
                     }
                     StreamRequest::Exists(unihash) => {
-                        if stream_query(deadline, hash::exists(&server.pool, access, unihash))
+                        if stream_query(deadline, hash::exists(&server.pool, &access, unihash))
                             .await?
                         {
                             b"true"
@@ -279,7 +280,8 @@ pub(crate) fn fuzz(mut data: &[u8]) {
     // Slice-backed AsyncBufRead never suspends or needs an executor.
     let drive = async {
         let mut framing = Framing::new(Limits::default());
-        let Ok(Some(Handshake { protocol, .. })) = handshake(&mut framing, &mut data).await else {
+        let Ok(Some(Handshake { protocol, .. })) = handshake(&mut framing, &mut data, None).await
+        else {
             return;
         };
         let mut mode = Mode::Requests;

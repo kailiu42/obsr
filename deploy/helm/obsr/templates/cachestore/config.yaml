@@ -1,0 +1,5 @@
+{{- if .Values.cachestore.enabled -}}
+{{- $context := dict "root" . "component" "cachestore" "dependencies" (list "database") -}}
+{{- $_ := set $context "configData" (include "obsr.cachestore.configData" $context) -}}
+{{ include "obsr.configMap" $context }}
+{{- end -}}

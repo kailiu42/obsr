@@ -15,7 +15,11 @@ path = "src/main.rs"
 anyhow.workspace = true
 axum.workspace = true
 clap.workspace = true
+hyper = { workspace = true, features = ["server", "http1"] }
+hyper-util = { workspace = true, features = ["tokio", "service"] }
 metrics.workspace = true
+obsr-bbserv = { path = "../obsr-bbserv" }
+obsr-cachestore = { path = "../obsr-cachestore" }
 obsr-config.workspace = true
 obsr-db = { workspace = true, features = ["redis"] }
 obsr-dispatcher.workspace = true
@@ -29,11 +33,13 @@ obsr-signer.workspace = true
 obsr-source.workspace = true
 obsr-storage-client = { workspace = true, features = ["server", "sign"] }
 obsr-telemetry.workspace = true
+rustls.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true
 tokio = { workspace = true, features = ["fs", "signal", "sync"] }
+tokio-rustls.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 
@@ -45,12 +51,10 @@ obsr-db = { workspace = true, features = ["testing"] }
 obsr-dispatcher = { workspace = true, features = ["testing"] }
 obsr-storage-client = { workspace = true, features = ["buildinfo"] }
 rcgen.workspace = true
-rustls.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 testcontainers-modules.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
-tokio-rustls.workspace = true
 tonic.workspace = true
 tower.workspace = true
 x509-parser = { workspace = true, features = ["verify"] }

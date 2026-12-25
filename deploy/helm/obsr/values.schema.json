@@ -339,6 +339,83 @@
     },
     "srcstore": { "$ref": "#/$defs/storageRole" },
     "repostore": { "$ref": "#/$defs/storageRole" },
+    "cachestore": {
+      "allOf": [{ "$ref": "#/$defs/componentBase" }],
+      "unevaluatedProperties": false,
+      "required": ["shard", "persistence", "capabilityKeys", "tls", "fetchSupervisor", "networkPolicy"],
+      "properties": {
+        "replicas": { "const": 1 },
+        "shard": { "$ref": "#/$defs/dnsLabel" },
+        "persistence": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["size"],
+          "properties": {
+            "size": { "$ref": "#/$defs/storageSize" },
+            "storageClassName": { "$ref": "#/$defs/optionalReference" }
+          }
+        },
+        "capabilityKeys": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/capabilityVerificationKey" }
+        },
+        "tls": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["existingSecret", "certKey", "keyKey"],
+          "properties": {
+            "existingSecret": { "$ref": "#/$defs/optionalReference" },
+            "certKey": { "$ref": "#/$defs/secretKey" },
+            "keyKey": { "$ref": "#/$defs/secretKey" }
+          }
+        },
+        "fetchSupervisor": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["namespace", "serviceAccountName", "podLabels", "audience"],
+          "properties": {
+            "namespace": { "anyOf": [{ "const": "" }, { "$ref": "#/$defs/dnsLabel" }] },
+            "serviceAccountName": { "$ref": "#/$defs/optionalReference", "not": { "const": "default" } },
+            "podLabels": { "$ref": "#/$defs/stringMap" },
+            "audience": { "type": "string", "minLength": 1, "pattern": "^\\S+$" }
+          }
+        },
+        "networkPolicy": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["postgresqlPeers", "postgresqlPort", "dnsPeers", "tokenReviewPeers", "tokenReviewPort"],
+          "properties": {
+            "postgresqlPeers": { "$ref": "#/$defs/cachestoreEgressPeers" },
+            "postgresqlPort": { "$ref": "#/$defs/port" },
+            "dnsPeers": { "$ref": "#/$defs/cachestoreEgressPeers" },
+            "tokenReviewPeers": { "$ref": "#/$defs/cachestoreEgressPeers" },
+            "tokenReviewPort": { "$ref": "#/$defs/port" }
+          }
+        }
+      },
+      "if": { "properties": { "enabled": { "const": true } } },
+      "then": {
+        "properties": {
+          "capabilityKeys": { "minItems": 1 },
+          "tls": { "properties": { "existingSecret": { "minLength": 1 } } },
+          "fetchSupervisor": {
+            "properties": {
+              "namespace": { "minLength": 1 },
+              "serviceAccountName": { "minLength": 1 },
+              "podLabels": { "minProperties": 1 }
+            }
+          },
+          "networkPolicy": {
+            "properties": {
+              "postgresqlPeers": { "minItems": 1 },
+              "dnsPeers": { "minItems": 1 },
+              "tokenReviewPeers": { "minItems": 1 }
+            }
+          }
+        }
+      }
+    },
     "dispatcher": {
       "allOf": [{ "$ref": "#/$defs/componentBase" }],
       "unevaluatedProperties": false,
@@ -1171,6 +1248,19 @@
           { "required": ["ipBlock", "namespaceSelector"] },
           { "required": ["ipBlock", "podSelector"] }
         ]
+      }
+    },
+    "cachestoreEgressPeers": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "allOf": [{ "$ref": "#/$defs/peer" }],
+        "anyOf": [{ "required": ["podSelector"] }, { "required": ["ipBlock"] }],
+        "properties": {
+          "ipBlock": {
+            "properties": { "cidr": { "pattern": "^([0-9.]+/32|[0-9a-fA-F:.]+/128)$" } }
+          }
+        }
       }
     },
     "networkAllow": {

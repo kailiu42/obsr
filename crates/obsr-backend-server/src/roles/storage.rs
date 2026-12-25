@@ -588,7 +588,7 @@ async fn sample_space(volume: &Volume, metrics: StorageMetrics) -> Result<SpaceS
     Ok(SpaceSample::observe(free))
 }
 
-async fn postgres_ready(db: &Db) -> bool {
+pub(super) async fn postgres_ready(db: &Db) -> bool {
     time::timeout(POSTGRES_CHECK_TIMEOUT, async {
         let mut connection = db.pool().acquire().await?;
         connection.ping().await
@@ -605,11 +605,9 @@ fn storage_accounts(accounts: Vec<String>) -> (HashSet<String>, HashSet<String>)
     })
 }
 
-async fn load_authenticator(
-    kind: ShardKind,
+pub(super) async fn load_capability_keyring(
     capability_keys: Vec<CapabilityPublicKeyConfig>,
-    auth: ServiceAuthConfig,
-) -> Result<CallerAuthenticator> {
+) -> Result<CapabilityKeyring> {
     let mut entries = Vec::with_capacity(capability_keys.len());
     for key in capability_keys {
         let pem = tokio::fs::read_to_string(&key.public_key_file)
@@ -617,8 +615,15 @@ async fn load_authenticator(
             .with_context(|| format!("read worker capability key {:?}", key.kid))?;
         entries.push((key.kid, pem));
     }
-    let keyring =
-        CapabilityKeyring::from_pem_entries(entries).context("load worker capability keys")?;
+    CapabilityKeyring::from_pem_entries(entries).context("load worker capability keys")
+}
+
+async fn load_authenticator(
+    kind: ShardKind,
+    capability_keys: Vec<CapabilityPublicKeyConfig>,
+    auth: ServiceAuthConfig,
+) -> Result<CallerAuthenticator> {
+    let keyring = load_capability_keyring(capability_keys).await?;
     let reviewer = auth.token_review;
     ServiceToken::new(&reviewer.token_file)
         .authorization()

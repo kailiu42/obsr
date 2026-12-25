@@ -31,11 +31,11 @@ mod retry;
 mod trust;
 mod upload;
 
-use reqwest::{Certificate, Client, Identity, redirect};
+use reqwest::{Certificate, Client, ClientBuilder, Identity, redirect};
 use retry::{Retry, decimal};
 use std::time::Duration;
 
-pub use cache::{CacheClient, CacheClientBuilder, CacheError};
+pub use cache::{BbservService, CacheClient, CacheClientBuilder, CacheError};
 pub use capability::CapabilitySource;
 pub use download::{DownloadOutcome, InputFile};
 pub use error::{ConflictKind, DataPlaneError};
@@ -113,6 +113,18 @@ impl<'a> WorkerDataPlaneBuilder<'a> {
     }
 
     pub fn build(self) -> Result<WorkerDataPlane, DataPlaneError> {
+        Ok(WorkerDataPlane {
+            client: self
+                .client_builder()?
+                .build()
+                .map_err(|_| DataPlaneError::Configuration)?,
+            trusted: self.trusted,
+            request_timeout: self.request_timeout,
+            retry: self.retry,
+        })
+    }
+
+    fn client_builder(&self) -> Result<ClientBuilder, DataPlaneError> {
         let mut builder = Client::builder()
             .https_only(true)
             .no_proxy()
@@ -136,12 +148,7 @@ impl<'a> WorkerDataPlaneBuilder<'a> {
             let identity = Identity::from_pem(pem).map_err(|_| DataPlaneError::Configuration)?;
             builder = builder.identity(identity);
         }
-        Ok(WorkerDataPlane {
-            client: builder.build().map_err(|_| DataPlaneError::Configuration)?,
-            trusted: self.trusted,
-            request_timeout: self.request_timeout,
-            retry: self.retry,
-        })
+        Ok(builder)
     }
 }
 

@@ -4,8 +4,8 @@ use serde_json::Value;
 use crate::{
     Component,
     components::{
-        AdminConfig, ApiConfig, DispatcherConfig, PublisherConfig, RepostoreConfig,
-        SchedulerConfig, SignerConfig, SrcstoreConfig,
+        AdminConfig, ApiConfig, CachestoreConfig, DispatcherConfig, PublisherConfig,
+        RepostoreConfig, SchedulerConfig, SignerConfig, SrcstoreConfig,
     },
 };
 
@@ -19,6 +19,7 @@ pub fn schema(component: Component) -> Value {
         Component::Signer => for_type::<SignerConfig>(),
         Component::Srcstore => for_type::<SrcstoreConfig>(),
         Component::Repostore => for_type::<RepostoreConfig>(),
+        Component::Cachestore => for_type::<CachestoreConfig>(),
         Component::Publisher => for_type::<PublisherConfig>(),
         Component::Admin => for_type::<AdminConfig>(),
     }

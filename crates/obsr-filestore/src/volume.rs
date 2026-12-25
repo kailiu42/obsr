@@ -38,6 +38,15 @@ pub struct VolumeOptions {
     pub reserve_free_bytes: u64,
 }
 
+/// Filesystem block usage for the device containing the volume.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FilesystemUsage {
+    /// Bytes currently allocated on the filesystem.
+    pub used_bytes: u64,
+    /// Total filesystem bytes, including any reserved blocks.
+    pub total_bytes: u64,
+}
+
 /// Stable identity of the shard that owns a volume.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VolumeIdentity {
@@ -204,6 +213,27 @@ impl Volume {
     pub async fn available_bytes(&self) -> Result<u64, StoreError> {
         let volume = self.clone();
         blocking(move || volume.space_info().map(|(_, available)| available)).await
+    }
+
+    /// Reports physical filesystem usage without traversing stored objects.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the filesystem cannot report its usage.
+    pub async fn filesystem_usage(&self) -> Result<FilesystemUsage, StoreError> {
+        let volume = self.clone();
+        blocking(move || {
+            let stats = fs::fstatvfs(&volume.0.root)?;
+            let block = allocation_unit(&stats);
+            Ok(FilesystemUsage {
+                used_bytes: stats
+                    .f_blocks
+                    .saturating_sub(stats.f_bfree)
+                    .saturating_mul(block),
+                total_bytes: stats.f_blocks.saturating_mul(block),
+            })
+        })
+        .await
     }
 
     pub(crate) fn check_free_space(&self, offset: u64, length: u64) -> Result<(), StoreError> {
