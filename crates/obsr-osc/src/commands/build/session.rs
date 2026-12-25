@@ -72,9 +72,14 @@ impl Runtime {
                     .with_local_interrupt(async |interrupt| {
                         super::run_local_with_interrupt(
                             move |cancel| {
+                                let paths = kvm_env_paths()?;
+                                let fallback_pair = paths
+                                    .fallback
+                                    .as_ref()
+                                    .map(|(kernel, initrd)| (kernel.as_path(), initrd.as_path()));
                                 let kvm = Kvm::load_fixed(
-                                    &required_path("OBSR_NATIVE_KVM_BUNDLE")?,
-                                    required_digest("OBSR_NATIVE_KVM_PUBLIC_KEY")?,
+                                    paths.runner.as_deref(),
+                                    fallback_pair,
                                     host_arch,
                                 )?;
                                 ensure!(kvm.id == expected_profile, "{mismatch}");
@@ -230,20 +235,24 @@ pub(super) struct Kvm {
 }
 
 impl Kvm {
-    fn load_fixed(path: &Path, key: [u8; 32], arch: &str) -> Result<Self> {
-        let bundle = BootPlan::load_directory(path, key).map_err(|error| {
-            let message = if error.downcast_ref::<Errno>() == Some(&Errno::NOENT) {
-                "OBSR_NATIVE_KVM_BUNDLE: expected a v2 KVM installation with signed runner/ and fallback/ directories"
-            } else {
-                "OBSR_NATIVE_KVM_BUNDLE: invalid signed KVM boot materials; install valid native-architecture runner/ and fallback/ components"
-            };
-            let diagnostic = format!("{message}: {error:#}");
+    fn load_fixed(
+        runner: Option<&Path>,
+        fallback: Option<(&Path, &Path)>,
+        arch: &str,
+    ) -> Result<Self> {
+        let bundle = BootPlan::load(runner, fallback).map_err(|error| {
+            let diagnostic = format!(
+                "local KVM boot materials are invalid; install a host-managed runner archive (default {}) and dedicated fallback pair ({} and {}) or configure explicit fallback paths: {error:#}",
+                obsr_builder::kvm::DEFAULT_RUNNER_PATH,
+                obsr_builder::kvm::DEFAULT_FALLBACK_KERNEL_PATH,
+                obsr_builder::kvm::DEFAULT_FALLBACK_INITRD_PATH,
+            );
             error.context(diagnostic)
         })?;
         let identity = bundle.identity();
         ensure!(
             identity.architecture == arch,
-            "signed KVM boot materials do not match architecture {arch}"
+            "host-managed KVM boot materials do not match architecture {arch}"
         );
         let id = format!("kvm:{}", hex::encode(identity.composition_sha256));
         Ok(Self { bundle, id })
@@ -377,6 +386,44 @@ impl Podman {
         command.arg("unshare");
         command
     }
+}
+
+fn optional_path(name: &str) -> Result<Option<PathBuf>> {
+    let Some(raw) = env::var_os(name) else {
+        return Ok(None);
+    };
+    let path = PathBuf::from(raw);
+    ensure!(path.is_absolute(), "{name} must be an absolute path");
+    Ok(Some(path))
+}
+
+struct KvmEnvPaths {
+    runner: Option<PathBuf>,
+    fallback: Option<(PathBuf, PathBuf)>,
+}
+
+fn kvm_env_paths() -> Result<KvmEnvPaths> {
+    if env::var_os("OBSR_NATIVE_KVM_BUNDLE").is_some()
+        || env::var_os("OBSR_NATIVE_KVM_PUBLIC_KEY").is_some()
+    {
+        bail!(
+            "OBSR_NATIVE_KVM_BUNDLE and OBSR_NATIVE_KVM_PUBLIC_KEY were removed; use the host-managed runner (default {} or OBSR_NATIVE_KVM_RUNNER) and dedicated {} + {} (or OBSR_NATIVE_KVM_FALLBACK_KERNEL and OBSR_NATIVE_KVM_FALLBACK_INITRD)",
+            obsr_builder::kvm::DEFAULT_RUNNER_PATH,
+            obsr_builder::kvm::DEFAULT_FALLBACK_KERNEL_PATH,
+            obsr_builder::kvm::DEFAULT_FALLBACK_INITRD_PATH,
+        );
+    }
+    let runner = optional_path("OBSR_NATIVE_KVM_RUNNER")?;
+    let kernel = optional_path("OBSR_NATIVE_KVM_FALLBACK_KERNEL")?;
+    let initrd = optional_path("OBSR_NATIVE_KVM_FALLBACK_INITRD")?;
+    let fallback = match (kernel, initrd) {
+        (Some(kernel), Some(initrd)) => Some((kernel, initrd)),
+        (None, None) => None,
+        _ => bail!(
+            "OBSR_NATIVE_KVM_FALLBACK_KERNEL and OBSR_NATIVE_KVM_FALLBACK_INITRD must be set together or both omitted"
+        ),
+    };
+    Ok(KvmEnvPaths { runner, fallback })
 }
 
 fn required_path(name: &str) -> Result<PathBuf> {

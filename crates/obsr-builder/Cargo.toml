@@ -20,7 +20,6 @@ thiserror.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 bzip2.workspace = true
 capctl.workspace = true
-ed25519-dalek.workspace = true
 flate2.workspace = true
 hmac.workspace = true
 libc.workspace = true

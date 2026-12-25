@@ -11,7 +11,7 @@ mod qemu;
 mod vsock;
 
 pub use boot::{BootIdentity, BootPlan, BootSource};
-pub use bundle::read_boot_public_key;
+pub use bundle::{DEFAULT_FALLBACK_INITRD_PATH, DEFAULT_FALLBACK_KERNEL_PATH, DEFAULT_RUNNER_PATH};
 pub use extract::{
     PROJECT_BOOT_EXTRACTOR_MEMORY_BYTES, PROJECT_BOOT_PAIR_MAX_BYTES, ProjectPair, SelectionError,
     select as select_project_kernel, select_project_kernel_in_cgroup,

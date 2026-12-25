@@ -46,7 +46,7 @@ pub(crate) fn load(config: &WorkerConfig) -> Result<Option<BootPlan>> {
     let Some(native) = &config.build.native_kvm else {
         return Ok(None);
     };
-    let bundle = BootPlan::load(&native.runner, &native.fallback, native.public_key()?)?;
+    let bundle = BootPlan::load(Some(&native.runner), native.fallback_pair())?;
     ensure!(
         bundle.profile().architecture == config.worker.hostarch,
         "native KVM profile does not match this worker architecture"
@@ -400,7 +400,7 @@ fn read_counter(path: &Path) -> Option<u64> {
         .ok()
 }
 
-fn fs_allowance(native: &NativeKvm, max_log: u64) -> Option<u64> {
+pub(crate) fn fs_allowance(native: &NativeKvm, max_log: u64) -> Option<u64> {
     let reservation = u64::from(native.filesystem_mib) * MIB;
     let metadata = u64::from(native.max_output_files) * 4096 + 2 * MIB;
     reservation

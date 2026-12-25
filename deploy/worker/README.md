@@ -44,34 +44,82 @@ isolation policies.
 
 This policy applies only to the native RPM runner (`build.native_kvm`).
 Ordinary KVM, Podman, and Kubernetes workers need no configuration changes.
-Both native policies require `/dev/kvm`, a signed runner and profile, a
-separately signed fixed kernel and initrd, and the administrator-managed
-public key. The worker checks the signed fixed chain at startup before
-advertising native capability.
+Both native policies require `/dev/kvm`, a host-managed uncompressed newc
+runner archive (default `/usr/lib/obsr/native-runner.cpio`), and a
+host-managed fixed kernel and initrd pair. Source authenticity is verified
+during package or configuration-management installation; local Ed25519
+signing (`public_key_file`, `manifest.ed25519`, and legacy `runner/` +
+`fallback/` directories) is no longer used. All boot paths must be
+absolute, reside on trusted local mounts, be owned by `root` (`uid 0`),
+and have no group/other write bits across every ancestor directory
+including `/`. The worker pins all three file descriptors, snapshots them
+into sealed memfds, and runs a fixed-guest probe before advertising native
+capability.
 
-* `build.native_kvm.policy: pinned-only` always uses the signed fixed boot
-  chain. Set this explicitly on existing native workers before upgrading
-  if you do not intend to trust project-controlled boot material.
+Minimal multi-tenant configuration (`pinned-only`):
+
+```yaml
+build:
+  obs_build: /usr/bin/build
+  root_dir: /var/lib/obsr-worker/roots
+  vm_type: kvm
+  native_kvm:
+    policy: pinned-only
+```
+
+Minimal dedicated trusted-pool configuration (`project-first` when
+`trusted_pool` matches `worker.pool` verbatim):
+
+```yaml
+build:
+  obs_build: /usr/bin/build
+  root_dir: /var/lib/obsr-worker/roots
+  vm_type: kvm
+  native_kvm:
+    trusted_pool: staging-primary
+```
+
+* `build.native_kvm.policy: pinned-only` always uses the host-managed
+  fixed boot pair. Set this explicitly on multi-tenant workers.
 * `build.native_kvm.policy: project-first` allows project-supplied
-  kernels and initrds to run with the signed runner overlay. This gives
-  inputs from the pool control of guest boot, not just build scripts.
+  kernels and initrds to run with the host-managed runner overlay. This
+  gives inputs from the pool control of guest boot, not just build scripts.
   Use it only for a pool whose project inputs you trust with that
   authority. Set `build.native_kvm.trusted_pool` to the exact
   `worker.pool` for that worker; wildcards and labels do not grant trust.
   With an exact binding, omitting `policy` selects `project-first`.
   A mismatched binding or a missing binding without explicit
   `pinned-only` is a startup error. Project boot failures are reported
-  as failed builds; the worker does not retry them with the fixed chain.
+  as failed builds (`ProjectBoot`); the worker does not retry them with
+  the fixed chain or mark the host `badhost`.
+* `fallback_kernel` and `fallback_initrd` must be configured together or
+  both omitted. When omitted, the worker checks only the dedicated pair
+  `/boot/kernel.obs.guest` and `/boot/initrd.obs.guest`; it never scans
+  generic host `/boot/vmlinuz*` or `/boot/Image*` files and never follows
+  symlinks. If you configure an explicit kernel/initrd pair, the initrd
+  must be a secret-free, guest-safe image (never pass a host initrd that
+  contains disk-unlock or host credentials).
+* Default native budgets are `input_mib: 4096`, `output_mib: 2048`,
+  `filesystem_mib: 1024`, `guest_reserved_mib: 512`, and
+  `max_output_files: 4096`. These defaults reserve an extra `7168 MiB` of
+  disk per concurrent slot (`input_mib + output_mib + filesystem_mib`),
+  separate from recipe usable disk, and require at least `1 MiB` of
+  remaining `filesystem_mib` headroom after deducting `build.logsizelimit`,
+  `4096 B` per output file, and `2 MiB` metadata. Tune budgets upward for
+  extra-large packages (such as `kernel`) based on measured peak usage,
+  for example `input_mib: 8192`, `output_mib: 8192`, `filesystem_mib: 2048`,
+  and `guest_reserved_mib: 1024`.
 
 For a rollout, first upgrade the dispatcher to worker protocol revision 3.
-Drain the native worker, install the updated worker and signed boot
-components, then validate its updated configuration. Start with
-`pinned-only` unless the pool is already approved for full guest boot
-control. For `project-first`, delegate cgroup v2 CPU and memory
-controllers to the worker (`Delegate=yes` for systemd) and check `/readyz`
-after restart. Project-first workers must negotiate revision 3 when
-connecting or reconnecting and do not become ready against an older
-dispatcher. Pinned-only workers still accept the older protocol.
+Drain the native worker, install the updated worker and host-managed boot
+files (atomic install as `root:root` mode `0644`, directories `0755`),
+then validate its updated configuration. Start with `pinned-only` unless
+the pool is already approved for full guest boot control. For
+`project-first`, delegate cgroup v2 CPU and memory controllers to the
+worker (`Delegate=yes` for systemd) and check `/readyz` after restart.
+Project-first workers must negotiate revision 3 when connecting or
+reconnecting and do not become ready against an older dispatcher.
+Pinned-only workers still accept the older protocol.
 
 To roll back project-first, drain its workers while the revision 3
 dispatcher is still available so they can report in-flight results.

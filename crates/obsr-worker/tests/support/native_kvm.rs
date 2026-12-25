@@ -137,14 +137,26 @@ async fn native_worker(replay: ReplayInputs) -> Result<Worker> {
     write_private(&key, &pki.client_key);
     write_private(&secret, SECRET);
 
-    let bundle_dir = fs::canonicalize(
-        std::env::var_os("OBSR_NATIVE_KVM_BUNDLE").context("set OBSR_NATIVE_KVM_BUNDLE")?,
-    )?;
-    let public_key_file = root.path().join("boot.pub");
-    fs::write(
-        &public_key_file,
-        std::env::var("OBSR_NATIVE_KVM_PUBLIC_KEY")?,
-    )?;
+    let mut native_overrides = String::new();
+    if let Some(runner) = std::env::var_os("OBSR_NATIVE_KVM_RUNNER") {
+        let runner = PathBuf::from(runner);
+        writeln!(&mut native_overrides, "    runner: {runner:?}")?;
+    }
+    match (
+        std::env::var_os("OBSR_NATIVE_KVM_FALLBACK_KERNEL"),
+        std::env::var_os("OBSR_NATIVE_KVM_FALLBACK_INITRD"),
+    ) {
+        (Some(kernel), Some(initrd)) => {
+            let kernel = PathBuf::from(kernel);
+            let initrd = PathBuf::from(initrd);
+            writeln!(&mut native_overrides, "    fallback_kernel: {kernel:?}")?;
+            writeln!(&mut native_overrides, "    fallback_initrd: {initrd:?}")?;
+        }
+        (None, None) => {}
+        _ => anyhow::bail!(
+            "set both OBSR_NATIVE_KVM_FALLBACK_KERNEL and OBSR_NATIVE_KVM_FALLBACK_INITRD or omit both"
+        ),
+    }
     // The legacy executable intentionally cannot build, so a route regression
     // cannot accidentally satisfy the native acceptance test.
     fs::write(
@@ -183,10 +195,7 @@ build:
   vm: {{memory: {memory}, disk: {disk}, swap: 128, overhead: 256}}
   native_kvm:
     policy: pinned-only
-    runner: {runner:?}
-    fallback: {fallback:?}
-    public_key_file: {public_key_file:?}
-    input_mib: 1024
+{native_overrides}    input_mib: 1024
     output_mib: 32
     filesystem_mib: 272
     guest_reserved_mib: 128
@@ -206,8 +215,6 @@ telemetry:
             secret = secret.display(),
             roots = root.path().join("roots").display(),
             cache = root.path().join("cache").display(),
-            runner = bundle_dir.join("runner"),
-            fallback = bundle_dir.join("fallback"),
             memory = MEMORY / MIB,
             disk = DISK / MIB,
         ),

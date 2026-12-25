@@ -171,21 +171,32 @@ pub(crate) struct NativeKvm {
     trusted_pool: Option<String>,
     /// Boot routing; defaults to project-first only when trusted_pool is set.
     policy: Option<NativeBootPolicy>,
-    /// Absolute directory of the signed runner overlay and profile.
+    /// Absolute path to the host-managed uncompressed newc runner archive.
+    #[serde(default = "default_native_runner")]
     pub(crate) runner: PathBuf,
-    /// Absolute directory of the independently signed, fixed kernel and initrd.
-    pub(crate) fallback: PathBuf,
-    /// Absolute path to the managed Ed25519 public key (64 hexadecimal digits).
-    pub(crate) public_key_file: PathBuf,
+    /// Optional explicit host-managed kernel path (must be paired with `fallback_initrd`).
+    pub(crate) fallback_kernel: Option<PathBuf>,
+    /// Optional explicit host-managed initrd path (must be paired with `fallback_kernel`).
+    pub(crate) fallback_initrd: Option<PathBuf>,
     /// Aggregate physical allowance for source staging and the immutable object disk (MiB).
+    #[serde(default = "default_native_input_mib")]
+    #[schemars(range(min = 1))]
     pub(crate) input_mib: u32,
     /// Host staging limit for all returned package files (MiB).
+    #[serde(default = "default_native_output_mib")]
+    #[schemars(range(min = 1))]
     pub(crate) output_mib: u32,
     /// Filesystem and metadata reservation for the native path (MiB).
+    #[serde(default = "default_native_filesystem_mib")]
+    #[schemars(range(min = 2))]
     pub(crate) filesystem_mib: u32,
     /// Guest system memory reserved in addition to `build.vm.overhead` (MiB).
+    #[serde(default = "default_native_guest_reserved_mib")]
+    #[schemars(range(min = 1))]
     pub(crate) guest_reserved_mib: u32,
     /// Maximum number of returned files for one build.
+    #[serde(default = "default_native_max_output_files")]
+    #[schemars(range(min = 1))]
     pub(crate) max_output_files: u32,
 }
 
@@ -193,9 +204,9 @@ pub(crate) struct NativeKvm {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum NativeBootPolicy {
-    /// Use only the administrator's signed kernel and initrd.
+    /// Use only the host-managed fixed kernel and initrd.
     PinnedOnly,
-    /// Prefer the project boot chain when the signed runner profile can route it.
+    /// Prefer the project boot chain when the host-managed runner profile can route it.
     ProjectFirst,
 }
 
@@ -249,6 +260,30 @@ const fn default_log_size() -> u64 {
 
 const fn default_cache_size() -> u64 {
     20 * 1024 * 1024 * 1024
+}
+
+fn default_native_runner() -> PathBuf {
+    PathBuf::from(obsr_builder::kvm::DEFAULT_RUNNER_PATH)
+}
+
+const fn default_native_input_mib() -> u32 {
+    4096
+}
+
+const fn default_native_output_mib() -> u32 {
+    2048
+}
+
+const fn default_native_filesystem_mib() -> u32 {
+    1024
+}
+
+const fn default_native_guest_reserved_mib() -> u32 {
+    512
+}
+
+const fn default_native_max_output_files() -> u32 {
+    4096
 }
 
 impl Default for Retry {
@@ -318,14 +353,18 @@ impl WorkerConfig {
                 }
                 serde_saphyr::Error::SerdeUnknownField {
                     field, expected, ..
-                } if expected.contains(&"public_key_file")
+                } if expected.contains(&"fallback_kernel")
                     && matches!(
                         field.as_str(),
-                        "bundle" | "public_key" | "verified_manifest_sha256"
+                        "bundle"
+                            | "public_key"
+                            | "verified_manifest_sha256"
+                            | "fallback"
+                            | "public_key_file"
                     ) =>
                 {
                     Cow::Borrowed(
-                        "legacy build.native_kvm configuration; use signed runner, fallback, and public_key_file paths",
+                        "legacy build.native_kvm configuration; Ed25519 boot signing and signed directories were removed — use host-managed runner (default /usr/lib/obsr/native-runner.cpio) and optional fallback_kernel/fallback_initrd",
                     )
                 }
                 _ => Cow::Borrowed("check field names, value types, and required settings"),
@@ -475,12 +514,23 @@ impl WorkerConfig {
         if let Some(native) = &self.build.native_kvm {
             native.boot_policy(&self.worker.pool)?;
             ensure!(
-                self.build.vm_type == VmType::Kvm
-                    && native.runner.is_absolute()
-                    && native.fallback.is_absolute()
-                    && native.public_key_file.is_absolute(),
-                "build.native_kvm requires KVM and absolute runner, fallback, and public_key_file paths"
+                self.build.vm_type == VmType::Kvm,
+                "build.native_kvm requires build.vm_type: kvm"
             );
+            ensure!(
+                native.runner.is_absolute(),
+                "build.native_kvm.runner must be an absolute path"
+            );
+            ensure!(
+                native.fallback_kernel.is_some() == native.fallback_initrd.is_some(),
+                "build.native_kvm.fallback_kernel and fallback_initrd must be configured together or both omitted"
+            );
+            if let Some((kernel, initrd)) = native.fallback_pair() {
+                ensure!(
+                    kernel.is_absolute() && initrd.is_absolute(),
+                    "build.native_kvm.fallback_kernel and fallback_initrd must be absolute paths"
+                );
+            }
             ensure!(
                 native.input_mib > 0
                     && native.output_mib > 0
@@ -489,6 +539,10 @@ impl WorkerConfig {
                     && self.build.vm.overhead > 0
                     && native.max_output_files > 0,
                 "invalid build.native_kvm storage, memory or file budget"
+            );
+            ensure!(
+                native::fs_allowance(native, self.build.logsizelimit).is_some(),
+                "native KVM filesystem allowance does not cover log and staging metadata"
             );
         }
 
@@ -628,9 +682,10 @@ impl NativeKvm {
         }
     }
 
-    pub(crate) fn public_key(&self) -> Result<[u8; 32]> {
-        obsr_builder::kvm::read_boot_public_key(&self.public_key_file)
-            .context("read build.native_kvm.public_key_file")
+    pub(crate) fn fallback_pair(&self) -> Option<(&Path, &Path)> {
+        self.fallback_kernel
+            .as_deref()
+            .zip(self.fallback_initrd.as_deref())
     }
 }
 
@@ -944,49 +999,41 @@ cache: {dir: /var/cache/obsr-worker}
         for (settings, expected) in [
             ("", Err("requires explicit policy: pinned-only")),
             (
-                ", policy: project-first",
+                "policy: project-first",
                 Err("requires explicit policy: pinned-only"),
             ),
             (
-                ", trusted_pool: null",
+                "trusted_pool: null",
                 Err("requires explicit policy: pinned-only"),
             ),
-            (", trusted_pool: ''", Err("must exactly match worker.pool")),
-            (", trusted_pool: '*'", Err("must exactly match worker.pool")),
+            ("trusted_pool: ''", Err("must exactly match worker.pool")),
+            ("trusted_pool: '*'", Err("must exactly match worker.pool")),
             (
-                ", trusted_pool: 'default '",
+                "trusted_pool: 'default '",
                 Err("must exactly match worker.pool"),
             ),
             (
-                ", trusted_pool: Default",
+                "trusted_pool: Default",
                 Err("must exactly match worker.pool"),
             ),
             (
-                ", trusted_pool: other, policy: pinned-only",
+                "trusted_pool: other, policy: pinned-only",
                 Err("must exactly match worker.pool"),
             ),
-            (", policy: pinned-only", Ok(NativeBootPolicy::PinnedOnly)),
+            ("policy: pinned-only", Ok(NativeBootPolicy::PinnedOnly)),
+            ("trusted_pool: default", Ok(NativeBootPolicy::ProjectFirst)),
             (
-                ", trusted_pool: default",
+                "trusted_pool: default, policy: project-first",
                 Ok(NativeBootPolicy::ProjectFirst),
             ),
             (
-                ", trusted_pool: default, policy: project-first",
-                Ok(NativeBootPolicy::ProjectFirst),
-            ),
-            (
-                ", trusted_pool: default, policy: pinned-only",
+                "trusted_pool: default, policy: pinned-only",
                 Ok(NativeBootPolicy::PinnedOnly),
             ),
         ] {
             let yaml = YAML.replace(
                 "vm_type: podman}",
-                &format!(
-                    "vm_type: kvm, native_kvm: {{runner: /runner, fallback: /fallback, \
-                     public_key_file: /boot.pub, input_mib: 1024, output_mib: 32, \
-                     filesystem_mib: 272, guest_reserved_mib: 128, max_output_files: 32\
-                     {settings}}}}}"
-                ),
+                &format!("vm_type: kvm, native_kvm: {{{settings}}}}}"),
             );
             let mut config = WorkerConfig::parse(&yaml)?;
             config.oidc.client_secret_file = secret.clone();
@@ -997,6 +1044,17 @@ cache: {dir: /var/cache/obsr-worker}
                 Ok(policy) => {
                     config.validate()?;
                     assert_eq!(config.native_boot_policy(), Some(policy), "{settings}");
+                    let native = config.build.native_kvm.as_ref().expect("native_kvm");
+                    assert_eq!(
+                        native.runner,
+                        Path::new(obsr_builder::kvm::DEFAULT_RUNNER_PATH)
+                    );
+                    assert_eq!(native.fallback_pair(), None);
+                    assert_eq!(native.input_mib, 4096);
+                    assert_eq!(native.output_mib, 2048);
+                    assert_eq!(native.filesystem_mib, 1024);
+                    assert_eq!(native.guest_reserved_mib, 512);
+                    assert_eq!(native.max_output_files, 4096);
                 }
                 Err(message) => {
                     let error = config.validate().unwrap_err().to_string();
@@ -1009,46 +1067,107 @@ cache: {dir: /var/cache/obsr-worker}
     }
 
     #[test]
-    fn legacy_kvm_keys_report_the_split_configuration() {
-        for field in ["bundle", "public_key", "verified_manifest_sha256"] {
+    fn native_kvm_validates_fallback_pairs_non_kvm_and_budget_boundaries() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let secret = dir.path().join("secret");
+        fs::write(&secret, b"test-secret")?;
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o600))?;
+        let executable = dir.path().join("build");
+        fs::write(&executable, b"#!/bin/sh\n")?;
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))?;
+
+        let prepare = |yaml: &str| -> Result<WorkerConfig> {
+            let mut config = WorkerConfig::parse(yaml)?;
+            config.oidc.client_secret_file = secret.clone();
+            config.build.obs_build = executable.clone();
+            config.build.root_dir = dir.path().join("roots");
+            config.cache.dir = dir.path().join("cache");
+            Ok(config)
+        };
+
+        // Non-KVM with native_kvm is rejected.
+        let non_kvm = YAML.replace(
+            "vm_type: podman}",
+            "vm_type: podman, native_kvm: {policy: pinned-only}}",
+        );
+        assert!(
+            prepare(&non_kvm)?
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("build.vm_type: kvm")
+        );
+
+        // Half-pairs and relative fallback paths are rejected.
+        for bad in [
+            "policy: pinned-only, fallback_kernel: /boot/vmlinuz",
+            "policy: pinned-only, fallback_initrd: /boot/initrd",
+            "policy: pinned-only, fallback_kernel: boot/vmlinuz, fallback_initrd: /boot/initrd",
+            "policy: pinned-only, runner: relative/runner.cpio",
+            "policy: pinned-only, input_mib: 0",
+            "policy: pinned-only, output_mib: 0",
+            "policy: pinned-only, filesystem_mib: 1",
+            "policy: pinned-only, guest_reserved_mib: 0",
+            "policy: pinned-only, max_output_files: 0",
+            "policy: pinned-only, max_output_files: 4294967295",
+        ] {
+            let yaml = YAML.replace(
+                "vm_type: podman}",
+                &format!("vm_type: kvm, native_kvm: {{{bad}}}}}"),
+            );
+            assert!(prepare(&yaml)?.validate().is_err(), "accepted {bad}");
+        }
+
+        // Exact fs_allowance boundary: reservation - logsizelimit - (max_output_files * 4096 + 2 MiB) == 1 MiB.
+        let mib = crate::resources::MIB;
+        let max_files = 16u32;
+        let fs_mib = 10u32;
+        let exact_log = u64::from(fs_mib) * mib - (u64::from(max_files) * 4096 + 2 * mib) - mib;
+        let base_yaml = YAML.replace(
+            "vm_type: podman}",
+            &format!(
+                "vm_type: kvm, logsizelimit: {exact_log}, native_kvm: {{policy: pinned-only, \
+                 fallback_kernel: /boot/vmlinuz, fallback_initrd: /boot/initrd, \
+                 filesystem_mib: {fs_mib}, max_output_files: {max_files}}}}}"
+            ),
+        );
+        prepare(&base_yaml)?.validate()?;
+
+        // One byte more log leaves 1 MiB - 1 B, which must fail.
+        let over_yaml = base_yaml.replace(
+            &format!("logsizelimit: {exact_log}"),
+            &format!("logsizelimit: {}", exact_log + 1),
+        );
+        assert!(
+            prepare(&over_yaml)?
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("filesystem allowance")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_kvm_keys_report_migration_error_without_echoing_input() {
+        for field in [
+            "bundle",
+            "public_key",
+            "verified_manifest_sha256",
+            "fallback",
+            "public_key_file",
+        ] {
             let yaml = YAML.replace(
                 "vm_type: podman}",
                 &format!("vm_type: kvm, native_kvm: {{{field}: RECOGNIZABLE_VALUE}}}}"),
             );
             let error = WorkerConfig::parse(&yaml).unwrap_err().to_string();
             assert!(
-                error.contains("signed runner, fallback, and public_key_file"),
-                "{error}"
+                error.contains("Ed25519 boot signing and signed directories were removed"),
+                "{field}: {error}"
             );
             assert!(!error.contains("RECOGNIZABLE_VALUE"));
         }
-    }
-
-    #[test]
-    fn native_key_requires_a_bounded_regular_non_link_file() -> Result<()> {
-        use obsr_builder::kvm::read_boot_public_key as read_native_key;
-
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("boot.pub");
-        let text = "ab".repeat(32);
-        for ending in ["", "\n", "\r\n"] {
-            fs::write(&path, format!("{text}{ending}"))?;
-            assert_eq!(read_native_key(&path)?, [0xab; 32]);
-        }
-        for ending in [" ", "\n\n", "\r\nextra"] {
-            fs::write(&path, format!("{text}{ending}"))?;
-            assert!(
-                read_native_key(&path).is_err(),
-                "accepted suffix {ending:?}"
-            );
-        }
-        let link = dir.path().join("alias");
-        std::os::unix::fs::symlink(&path, &link)?;
-        assert!(read_native_key(&link).is_err());
-        fs::write(&path, text)?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o664))?;
-        assert!(read_native_key(&path).is_err());
-        Ok(())
     }
 
     #[test]
