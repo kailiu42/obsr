@@ -105,6 +105,7 @@ tests:
   - it: configures a separate mTLS listener with shared cursor keys on the API
     values: [../ci/gateway-values.yaml, ../ci/mcp-values.yaml]
     set:
+      api.replicas: 2
       mcp.listenerTls.certKey: listener.pem
       mcp.listenerTls.keyKey: listener-key.pem
       mcp.listenerTls.clientCaKey: workload-ca.pem
@@ -118,6 +119,7 @@ tests:
             cert_file: /etc/obsr/secrets/mcp-listener/tls.crt
             key_file: /etc/obsr/secrets/mcp-listener/tls.key
             client_ca_file: /etc/obsr/secrets/mcp-listener/client-ca.crt
+            cursor_keys_file: /etc/obsr/secrets/mcp-cursor/keys
             resource: https://mcp.ci.example.test:8443
         template: templates/api/configmap.yaml
       - contains:
@@ -157,6 +159,22 @@ tests:
           path: spec.ports
           value: [{name: mcp-mtls, port: 8443, targetPort: mcp-mtls, protocol: TCP}]
         template: templates/api/mcp-service.yaml
+
+  - it: removes MCP configuration and the cursor projection even if the Secret is still supplied
+    values: [../ci/gateway-values.yaml, ../ci/mcp-values.yaml]
+    set:
+      mcp.enabled: false
+    asserts:
+      - notExists:
+          path: data["api.yaml"]
+          parse: yaml
+          innerPath: mcp
+        template: templates/api/configmap.yaml
+      - notContains:
+          path: spec.template.spec.volumes
+          content: {name: mcp-cursor}
+          any: true
+        template: templates/api/deployment.yaml
 
   - it: configures the API audience for an externally managed MCP host
     values: [../ci/gateway-values.yaml, ../ci/mcp-values.yaml, ../ci/mcp-single-values.yaml]

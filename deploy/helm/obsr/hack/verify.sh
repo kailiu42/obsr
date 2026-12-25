@@ -548,6 +548,8 @@ for version in 1.34.0 1.37.0; do
     "$render_dir/networkpolicy-off.yaml" "$render_dir/component-status-external.yaml" \
     "$render_dir/component-status-override.yaml" "$status_targets_override"
   render_case "$version" "$render_dir" dev "${dev_values[@]}"
+  render_case "$version" "$render_dir" dev-mcp "${dev_values[@]}" \
+    --values "$chart_dir/../../kind/values-mcp.yaml"
   render_case "$version" "$render_dir" dev-storage "${dev_storage_values[@]}"
   render_case "$version" "$render_dir" dev-build "${dev_storage_values[@]}" \
     --values "$chart_dir/../../kind/values-build.yaml"
@@ -576,7 +578,7 @@ for version in 1.34.0 1.37.0; do
   if [[ -n ${OBSR_ADMIN_BIN:-} ]]; then
     printf '\n==> Validate migration and API configuration (Kubernetes %s)\n' "$version"
     validate_config "$render_dir/gateway.yaml" admin check-migrate-config
-    for profile in gateway single scheduler dev dev-build mcp-{gateway,ingress-generic,ingress-traefik,single,readonly,none,dev-debug}; do
+    for profile in gateway single scheduler dev dev-build dev-mcp mcp-{gateway,ingress-generic,ingress-traefik,single,readonly,none,dev-debug}; do
       validate_config "$render_dir/$profile.yaml" api check-api-config
     done
     printf '\n==> Validate dispatcher configuration (Kubernetes %s)\n' "$version"

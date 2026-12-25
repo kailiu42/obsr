@@ -688,8 +688,9 @@ cursor key ring is one to four lines, each a base64 encoding of a 32-byte key.
 The first key signs new cursors and handles; retain previous keys for
 verification during rotation. Provision one Secret shared by all API replicas
 through your normal Secret delivery process (for example, a SealedSecret in
-production). The chart does not generate keys; it mounts the file but does not
-emit `mcp.cursor_keys_file` until the API supports that setting.
+production). The chart does not generate keys. When MCP is enabled, the API
+loads the shared file through `mcp.cursor_keys_file`; disabling MCP removes
+both the setting and the mount.
 
 In `gateway` and `ingress` mode the chart publishes only exact MCP paths on
 the dedicated TLS host. That host cannot overlap any other rendered route,
