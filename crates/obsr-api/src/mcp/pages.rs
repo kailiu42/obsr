@@ -11,7 +11,7 @@ use base64::prelude::{BASE64_URL_SAFE_NO_PAD, Engine as _};
 use bytes::Bytes;
 use futures_util::StreamExt as _;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -345,27 +345,30 @@ async fn page(
         )
     };
     if is_json(content_type) {
-        let value: Value = serde_json::from_slice(&bounded).map_err(|_| StatusCode::BAD_GATEWAY)?;
+        let mut value: Value =
+            serde_json::from_slice(&bounded).map_err(|_| StatusCode::BAD_GATEWAY)?;
         let limit = limit(25, 100)?;
         if let Value::Array(items) = &value {
-            let remaining = items.get(pos..).ok_or(StatusCode::BAD_REQUEST)?;
-            let mut count = 0;
-            let mut budget = Budget(DATA_LIMIT - 2);
-            for item in remaining.iter().take(limit) {
-                if count > 0 && budget.spend(1).is_err()
-                    || serde_json::to_writer(&mut budget, item).is_err()
-                {
-                    break;
-                }
-                count += 1;
-            }
-            if count == 0 && !remaining.is_empty() {
-                return Err(StatusCode::PAYLOAD_TOO_LARGE);
-            }
-            let end = pos + count;
+            let end = json_page_end(items, pos, limit, Budget(DATA_LIMIT - 2))?;
             let next = (end < items.len()).then(|| continuation(end)).transpose()?;
             return envelope(
-                &remaining[..count],
+                &items[pos..end],
+                revision,
+                next.as_deref(),
+                next.is_some(),
+                request.trace,
+            );
+        }
+        if let Some(key) = collection_key(request)
+            && let Value::Object(object) = &mut value
+            && let Some((items, budget)) = wrapped_collection(object, key)?
+        {
+            let end = json_page_end(items, pos, limit, budget)?;
+            let next = (end < items.len()).then(|| continuation(end)).transpose()?;
+            items.truncate(end);
+            drop(items.drain(..pos));
+            return envelope(
+                &value,
                 revision,
                 next.as_deref(),
                 next.is_some(),
@@ -395,6 +398,70 @@ async fn page(
             request.trace,
         )
     }
+}
+
+fn collection_key(request: &ReadRequest<'_>) -> Option<&'static str> {
+    Some(match (request.tool, request.action) {
+        ("obsr_source_read", "list_files") => "files",
+        // Row codes are positional: every page needs the full target list.
+        ("obsr_build_read", "get_project_results") => "rows",
+        ("obsr_build_read", "get_project_result_summary") => "targets",
+        ("obsr_source_read", "list_revisions")
+        | ("obsr_meta_read", "get_project_role_principals" | "get_package_role_principals")
+        | ("obsr_yocto_read", "list_yocto_config_revisions" | "list_layer_snapshots") => "items",
+        ("obsr_meta_read", "get_project_flags" | "get_package_flags") => "flags",
+        ("obsr_yocto_read", "get_layer_tree") => "entries",
+        ("obsr_yocto_read", "get_layer_diff") => "changes",
+        ("obsr_instance_read", "get_components") => "components",
+        ("obsr_resource_read", "get_resource_pools" | "get_resource_statistics") => "pools",
+        _ => return None,
+    })
+}
+
+fn wrapped_collection<'a>(
+    object: &'a mut Map<String, Value>,
+    collection: &str,
+) -> Result<Option<(&'a mut Vec<Value>, Budget)>, StatusCode> {
+    if !object.get(collection).is_some_and(Value::is_array) {
+        return Ok(None);
+    }
+    let mut budget = Budget(DATA_LIMIT);
+    // Count braces, brackets, one colon per field, and the inter-field commas.
+    budget
+        .spend(4 + object.len() * 2 - 1)
+        .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
+    for (key, value) in &*object {
+        serde_json::to_writer(&mut budget, key).map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
+        if key != collection {
+            serde_json::to_writer(&mut budget, value).map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
+        }
+    }
+    Ok(object
+        .get_mut(collection)
+        .and_then(Value::as_array_mut)
+        .map(|items| (items, budget)))
+}
+
+fn json_page_end(
+    items: &[Value],
+    pos: usize,
+    limit: usize,
+    mut budget: Budget,
+) -> Result<usize, StatusCode> {
+    let remaining = items.get(pos..).ok_or(StatusCode::BAD_REQUEST)?;
+    let mut count = 0;
+    for item in remaining.iter().take(limit) {
+        if count > 0 && budget.spend(1).is_err()
+            || serde_json::to_writer(&mut budget, item).is_err()
+        {
+            break;
+        }
+        count += 1;
+    }
+    if count == 0 && !remaining.is_empty() {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    Ok(pos + count)
 }
 
 async fn page_body(body: Body) -> Result<Bytes, StatusCode> {
@@ -538,7 +605,8 @@ impl io::Write for Bounded {
 
 #[cfg(test)]
 mod tests {
-    use axum::body::to_bytes;
+    use axum::{body::to_bytes, response::IntoResponse as _};
+    use serde_json::json;
 
     use super::*;
 
@@ -566,6 +634,24 @@ mod tests {
             .await
             .expect("bounded serialized envelope");
         serde_json::from_slice(&body).expect("JSON envelope")
+    }
+
+    async fn read_json(
+        keys: &Keys,
+        params: &BTreeMap<String, String>,
+        tool: &str,
+        action: &str,
+        body: &Value,
+    ) -> Result<Response, StatusCode> {
+        let request = ReadRequest {
+            tool,
+            action,
+            ..request(params)
+        };
+        execute(request, keys, "page", async |_| {
+            Ok(axum::Json(body).into_response())
+        })
+        .await
     }
 
     #[tokio::test]
@@ -625,7 +711,6 @@ mod tests {
         let values: Vec<_> = (0..30).collect();
         let mut params = BTreeMap::new();
         let first = execute(request(&params), &keys, "page", async |_| {
-            use axum::response::IntoResponse as _;
             Ok(axum::Json(&values).into_response())
         })
         .await
@@ -637,12 +722,189 @@ mod tests {
             first["next_cursor"].as_str().expect("cursor").into(),
         );
         let last = execute(request(&params), &keys, "page", async |_| {
-            use axum::response::IntoResponse as _;
             Ok(axum::Json(&values).into_response())
         })
         .await
         .expect("last page");
         assert_eq!(data(last).await["data"], serde_json::json!(&values[25..]));
+    }
+
+    #[tokio::test]
+    async fn file_list_pages_preserve_metadata_and_bind_the_full_snapshot() {
+        let keys = Keys::new(&[[1; 32]]).expect("keys");
+        let mut params = BTreeMap::from([("page_limit".into(), "1".into())]);
+        let read = async |params: &BTreeMap<String, String>, body: &Value| {
+            read_json(&keys, params, "obsr_source_read", "list_files", body).await
+        };
+        let metadata = json!({
+            "rev": "3",
+            "vrev": "2",
+            "srcmd5": "00000000000000000000000000000000",
+            "linkinfo": {"project": "upstream", "package": "base"},
+        });
+        let a = json!({"name": "a", "md5": "11111111111111111111111111111111", "size": 1, "mtime": null});
+        let b = json!({"name": "b", "md5": "22222222222222222222222222222222", "size": 2, "mtime": null});
+        let mut body = metadata.clone();
+        body["files"] = json!([a, b]);
+        let first = data(read(&params, &body).await.expect("first page")).await;
+        let mut expected = metadata;
+        expected["files"] = json!([a]);
+        assert_eq!(first["data"], expected);
+        assert_eq!(first["truncated"], true);
+        params.insert(
+            "cursor".into(),
+            first["next_cursor"].as_str().expect("cursor").into(),
+        );
+        let last = data(read(&params, &body).await.expect("last page")).await;
+        expected["files"] = json!([b]);
+        assert_eq!(last["data"], expected);
+        assert_eq!(last["truncated"], false);
+        assert!(last.get("next_cursor").is_none());
+
+        let mut changed_item = body.clone();
+        changed_item["files"][1]["size"] = json!(3);
+        body["linkinfo"]["project"] = json!("other");
+        for changed in [&changed_item, &body] {
+            assert_eq!(
+                read(&params, changed).await.err(),
+                Some(StatusCode::CONFLICT)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn result_matrix_pages_rows_but_summary_pages_targets() {
+        let keys = Keys::new(&[[1; 32]]).expect("keys");
+        let params = BTreeMap::from([("page_limit".into(), "1".into())]);
+        let targets = json!([
+            {"repository": "standard", "arch": "x86_64", "state": "published", "details": null, "dirty": false},
+            {"repository": "standard", "arch": "aarch64", "state": "building", "details": null, "dirty": true},
+        ]);
+        let matrix = json!({
+            "cursor": "snapshot",
+            "targets": targets,
+            "rows": [
+                {"package": "a", "codes": ["succeeded", "building"], "details": {}},
+                {"package": "b", "codes": ["failed", null], "details": {"0": "failed to build"}},
+            ],
+        });
+        let summary = json!({
+            "cursor": "snapshot",
+            "targets": [
+                {"repository": "standard", "arch": "x86_64", "state": "published", "details": null,
+                    "dirty": false, "counts": {"succeeded": 1, "failed": 1}},
+                {"repository": "standard", "arch": "aarch64", "state": "building", "details": null,
+                    "dirty": true, "counts": {"building": 1}},
+            ],
+        });
+        for (action, key, body) in [
+            ("get_project_results", "rows", matrix),
+            ("get_project_result_summary", "targets", summary),
+        ] {
+            let page = read_json(&keys, &params, "obsr_build_read", action, &body)
+                .await
+                .expect("result page");
+            let page = data(page).await;
+            let first = json!([body[key][0]]);
+            let mut expected = body;
+            expected[key] = first;
+            assert_eq!(page["data"], expected);
+            assert_eq!(page["truncated"], true);
+            assert!(page["next_cursor"].is_string());
+        }
+    }
+
+    #[tokio::test]
+    async fn wrapped_collection_counts_metadata_and_delimiters_against_data_budget() {
+        let keys = Keys::new(&[[1; 32]]).expect("keys");
+        let params = BTreeMap::new();
+        let row = json!({"package": "example", "codes": ["succeeded"], "details": {}});
+        let mut expected = json!({
+            "cursor": "snapshot",
+            "targets": [{"repository": "standard", "arch": "x86_64", "state": "published",
+                "details": "", "dirty": false}],
+            "rows": [row],
+        });
+        let base_size = serde_json::to_vec(&expected).expect("JSON").len();
+        let padding = DATA_LIMIT - base_size;
+        let details = "\0".repeat(padding / 6) + &"a".repeat(padding % 6);
+        expected["targets"][0]["details"] = json!(details);
+
+        let mut body = expected.clone();
+        body["rows"] = Value::Array(vec![row; 100]);
+        assert!(serde_json::to_vec(&body).expect("JSON").len() > RESPONSE_LIMIT);
+        let read = async |body: &Value| {
+            read_json(
+                &keys,
+                &params,
+                "obsr_build_read",
+                "get_project_results",
+                body,
+            )
+            .await
+        };
+        let page = data(read(&body).await.expect("one item fits with its metadata")).await;
+        assert_eq!(page["data"], expected);
+        assert_eq!(page["truncated"], true);
+
+        body["targets"][0]["details"] = json!(details + "a");
+        assert_eq!(read(&body).await.err(), Some(StatusCode::PAYLOAD_TOO_LARGE));
+    }
+
+    #[tokio::test]
+    async fn revisions_and_layer_diff_keep_upstream_pagination_metadata() {
+        let keys = Keys::new(&[[1; 32]]).expect("keys");
+        let params = BTreeMap::from([("page_limit".into(), "1".into())]);
+        for (tool, action, key, mut body) in [
+            (
+                "obsr_source_read",
+                "list_revisions",
+                "items",
+                json!({"items": [{"rev": 9}, {"rev": 8}], "next_before": 8}),
+            ),
+            (
+                "obsr_yocto_read",
+                "get_layer_diff",
+                "changes",
+                json!({"changes": [{"path": "a", "kind": "added"}, {"path": "b", "kind": "deleted"}],
+                    "truncated": false}),
+            ),
+        ] {
+            let response = read_json(&keys, &params, tool, action, &body)
+                .await
+                .expect("first page");
+            body[key].as_array_mut().expect("collection").truncate(1);
+            let page = data(response).await;
+            assert_eq!(page["data"], body);
+            assert_eq!(page["truncated"], true);
+            assert!(page["next_cursor"].is_string());
+        }
+    }
+
+    #[tokio::test]
+    async fn unrelated_arrays_and_file_diff_objects_are_not_paged() {
+        let keys = Keys::new(&[[1; 32]]).expect("keys");
+        let params = BTreeMap::from([("page_limit".into(), "1".into())]);
+        for (tool, action, body) in [
+            (
+                "obsr_instance_read",
+                "get_worker_status",
+                json!({"waiting": [{"arch": "x86_64", "count": 1}, {"arch": "aarch64", "count": 2}]}),
+            ),
+            (
+                "obsr_yocto_read",
+                "get_layer_diff",
+                json!({"kind": "text", "patch": "@@ -1 +1 @@\n-old\n+new\n"}),
+            ),
+        ] {
+            let response = read_json(&keys, &params, tool, action, &body)
+                .await
+                .expect("unpaged object");
+            let page = data(response).await;
+            assert_eq!(page["data"], body);
+            assert_eq!(page["truncated"], false);
+            assert!(page.get("next_cursor").is_none());
+        }
     }
 
     #[test]

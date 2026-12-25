@@ -890,20 +890,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn download_handle_accepts_an_authenticated_partial_upstream_response() {
+    async fn long_download_handle_reaches_the_authenticated_partial_upstream_response() {
+        let handle = "H".repeat(12 * 1024);
+        let expected = handle.clone();
         let api = Router::new()
             .route("/internal/mcp/v1/ro/principal", get(principal_fixture))
             .route(
                 "/internal/mcp/v1/ro/read/obsr_artifact_read/binaries_download",
-                get(|| async {
-                    (
-                        StatusCode::PARTIAL_CONTENT,
-                        Json(json!({
-                            "data": {"base64": "YWI=", "byte_offset": 4},
-                            "revision": "\"etag\"",
-                            "truncated": true,
-                        })),
-                    )
+                get(move |request: Request| {
+                    assert!(
+                        url::form_urlencoded::parse(
+                            request.uri().query().unwrap_or_default().as_bytes()
+                        )
+                        .any(|(key, value)| key == "handle" && value == expected)
+                    );
+                    async {
+                        (
+                            StatusCode::PARTIAL_CONTENT,
+                            Json(json!({
+                                "data": {"base64": "YWI=", "byte_offset": 4},
+                                "revision": "\"etag\"",
+                                "truncated": true,
+                            })),
+                        )
+                    }
                 }),
             );
         let fixture = serve(api).await;
@@ -918,7 +928,7 @@ mod tests {
                         "arguments": {
                             "action": "binaries_download", "project": "Project",
                             "repository": "standard", "arch": "x86_64", "package": "pkg",
-                            "file": "pkg.rpm", "handle": "opaque-handle",
+                            "file": "pkg.rpm", "handle": handle,
                             "offset": 4, "length": 2, "encoding": "base64",
                         }
                     }),

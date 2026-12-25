@@ -10,9 +10,9 @@ obsr_artifact_read	log_get	download	/build/{project}/{repository}/{arch}/{packag
 obsr_artifact_read	log_metadata	page	/build/{project}/{repository}/{arch}/{package}/_log?view=entry	start,end,last,lastsucceeded,nostream
 obsr_artifact_read	published_descendant	dynamic	/published/{project}/{repository}/{*path}	
 obsr_artifact_read	published_projects	page	/published	
-obsr_artifact_read	published_publishedpath	page	/published/{project}/{repository}?view=publishedpath	medium
+obsr_artifact_read	published_publishedpath	page	/published/{project}/{repository}?view=publishedpath	
 obsr_artifact_read	published_repositories	page	/published/{project}	
-obsr_artifact_read	published_repository	page	/published/{project}/{repository}	medium
+obsr_artifact_read	published_repository	page	/published/{project}/{repository}	
 obsr_artifact_read	published_status	page	/published/{project}/{repository}?view=status	
 obsr_artifact_read	stream_build_log	page	@stream_build_log	project,repository,arch,package,offset,attempt
 obsr_build_read	buildconfig_get	page	/build/{project}/{repository}/_buildconfig	
