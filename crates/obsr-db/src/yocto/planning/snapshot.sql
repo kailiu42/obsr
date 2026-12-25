@@ -50,7 +50,7 @@ LEFT JOIN LATERAL (
     FROM yocto_tasks q
     WHERE $3 AND q.repository_id = t.repository_id AND q.arch = t.arch AND q.kind = 'plan'
       AND q.state IN ('succeeded', 'failed') AND q.generation > COALESCE(p.generation, 0)
-    ORDER BY q.id DESC LIMIT 1
+    ORDER BY q.generation DESC LIMIT 1
 ) ready ON true
 LEFT JOIN yocto_contexts rc ON rc.id = ready.context_id
 LEFT JOIN LATERAL (

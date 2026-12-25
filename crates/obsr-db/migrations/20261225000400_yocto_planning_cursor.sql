@@ -29,11 +29,3 @@ CREATE TABLE yocto_planning_cursors (
         AND (resolve_task_id IS NULL) = (resolve_round IS NULL)
         AND (resolve_task_id IS NOT NULL OR NOT resolve_consumed))
 );
-
--- Target-scoped recovery walks only one kind of task, newest first.
-CREATE INDEX yocto_tasks_target_kind_idx
-    ON yocto_tasks (repository_id, arch, kind, id DESC);
-
--- Not unique: pre-cursor deployments may have outstanding legacy resolves.
-CREATE INDEX yocto_tasks_active_resolve_idx ON yocto_tasks (repository_id, arch, id DESC)
-    WHERE kind = 'resolve' AND state IN ('pending', 'running');

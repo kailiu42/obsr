@@ -24,6 +24,8 @@ const LEASE: Duration = Duration::from_secs(30);
 
 #[path = "common/yocto_planning_cursor.rs"]
 mod planning_cursor;
+#[path = "common/yocto_planning_indexes.rs"]
+mod planning_indexes;
 
 #[tokio::test]
 async fn contexts_are_immutable_and_scoped_and_queue_claims_skip_locked_rows() {
@@ -818,7 +820,10 @@ async fn retention_preserves_references_and_confirms_only_matching_actual_signat
 }
 
 async fn setup() -> (TestDb, Target, SchedulerEpoch) {
-    let fixture = TestDb::start().await;
+    setup_on(TestDb::start().await).await
+}
+
+async fn setup_on(fixture: TestDb) -> (TestDb, Target, SchedulerEpoch) {
     let pool = fixture.db().pool();
     let mut tx = pool.begin().await.expect("begin composition fixture setup");
     sqlx::query(
