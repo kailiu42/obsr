@@ -29,7 +29,7 @@ use obsr_db::source::{
     packages::{Package, PackageError, PackageRepository, PgPackages},
     projects::{PgProjects, Project, ProjectError, ProjectRepository},
 };
-use obsr_model::types::{Login, PackageName, ProjectName};
+use obsr_model::types::{GlobalRole, Login, PackageName, ProjectName};
 use serde::{Serialize, de::DeserializeOwned};
 use sqlx::{PgConnection, PgPool, PgTransaction};
 use uuid::Uuid;
@@ -44,6 +44,10 @@ pub(crate) use policy::AttributeContainer;
 pub use policy::{LockMode, PackageScope, ProjectScope};
 
 const SETTINGS_TTL: Duration = Duration::from_secs(30);
+
+tokio::task_local! {
+    static UNCACHED_READ: ();
+}
 
 /// Result of looking up a live package under the subject's source-read policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,6 +158,10 @@ impl Subject {
     /// Returns the local login used to audit a write on behalf of this subject.
     pub(crate) fn login(&self) -> Option<&Login> {
         self.facts.as_ref().map(|facts| &facts.login)
+    }
+
+    pub(crate) fn global_roles(&self) -> &[GlobalRole] {
+        self.facts.as_ref().map_or(&[], |facts| &facts.global_roles)
     }
 
     /// Reports whether the account has the current instance-wide `Admin` role.
@@ -294,8 +302,17 @@ impl Authz {
     }
 
     pub(crate) async fn subject(&self, principal: &Principal) -> Result<Subject, ApiError> {
+        if UNCACHED_READ.try_with(|()| ()).is_ok() {
+            return self.subject_uncached(principal).await;
+        }
         let generation = self.0.cache.generation().await;
         self.subject_with_generation(principal, generation).await
+    }
+
+    /// A bounded MCP request must not reintroduce a cached generation when an
+    /// existing handler resolves its principal again.
+    pub(crate) async fn uncached_read<T>(read: impl Future<Output = T>) -> T {
+        UNCACHED_READ.scope((), read).await
     }
 
     /// Re-read policy facts after waiting for a metadata write lock. The

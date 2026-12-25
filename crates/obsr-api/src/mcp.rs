@@ -1,3 +1,8 @@
+mod adapters;
+mod downloads;
+mod ops;
+mod pages;
+mod source;
 mod transport;
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
@@ -5,7 +10,7 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use anyhow::Context;
 use axum::{
     Json, Router,
-    body::to_bytes,
+    body::{Body, to_bytes},
     extract::{Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
@@ -17,17 +22,26 @@ use obsr_oidc::{TokenSource, VerifiedToken, Verifier, VerifierConfig};
 use serde::Serialize;
 use serde_json::Value;
 use sqlx::PgPool;
+use tower::ServiceExt as _;
 use uuid::Uuid;
 
 use crate::{
-    app::REQUEST_ID,
-    auth::{Credential, Principal, PrincipalKind},
-    authz::Authz,
+    app::{AppState, REQUEST_ID},
+    auth::{AuthPolicy, Credential, Principal, PrincipalKind},
+    authz::{Authz, Subject},
+    middleware::audit::ClientIp,
     routes::instance::about_data,
 };
 
 use self::transport::ListenerSettings;
+pub(crate) use pages::PIN_HEADER;
 pub use transport::McpListener;
+
+type Params = BTreeMap<String, String>;
+
+/// The request is a bounded MCP read and must use the pure backend paths.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PureRead;
 
 pub(crate) struct Mcp {
     listener: ListenerSettings,
@@ -41,6 +55,15 @@ struct StateInner {
     client_logins: BTreeMap<String, String>,
     pool: PgPool,
     authz: Authz,
+    catalog: ops::Catalog,
+    keys: pages::Keys,
+}
+
+#[derive(Clone)]
+struct Dispatch {
+    auth: Arc<StateInner>,
+    app: AppState,
+    business: Router,
 }
 
 impl Mcp {
@@ -62,6 +85,9 @@ impl Mcp {
             introspection: None,
         })
         .context("configure MCP OIDC verifier")?;
+        let keys = config
+            .cursor_keys()
+            .context("MCP requires mcp.cursor_keys_file")?;
         Ok(Self {
             listener: ListenerSettings::from(config),
             state: Arc::new(StateInner {
@@ -71,14 +97,21 @@ impl Mcp {
                 client_logins: oidc.client_logins.clone(),
                 pool,
                 authz,
+                catalog: ops::Catalog::load()?,
+                keys: pages::Keys::new(keys.all()).context("configure MCP read keys")?,
             }),
         })
     }
 
-    pub(crate) async fn bind(&self) -> anyhow::Result<McpListener> {
-        let router = Router::new()
-            .fallback(dispatch)
-            .with_state(Arc::clone(&self.state));
+    pub(crate) async fn bind(&self, app: &AppState) -> anyhow::Result<McpListener> {
+        let business = crate::routes::router()
+            .merge(crate::ui::documented_business().split_for_parts().0)
+            .with_state(app.clone());
+        let router = Router::new().fallback(dispatch).with_state(Dispatch {
+            auth: Arc::clone(&self.state),
+            app: app.clone(),
+            business,
+        });
         McpListener::bind(&self.listener, router).await
     }
 }
@@ -89,10 +122,20 @@ enum Mode {
     Ro,
 }
 
-#[derive(Clone, Copy, Debug)]
-enum Read {
+impl Mode {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Rw => "rw",
+            Self::Ro => "ro",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Read<'a> {
     Principal,
     About,
+    Business(&'a ops::ReadOp),
 }
 
 #[derive(Serialize)]
@@ -111,45 +154,99 @@ struct AboutBody {
     commit: Option<String>,
 }
 
-async fn dispatch(State(state): State<Arc<StateInner>>, request: Request) -> Response {
-    let (mode, operation) = match (request.method(), request.uri().path()) {
-        (&Method::GET, "/internal/mcp/v1/rw/principal") => (Mode::Rw, Read::Principal),
-        (&Method::GET, "/internal/mcp/v1/ro/principal") => (Mode::Ro, Read::Principal),
-        (&Method::GET, "/internal/mcp/v1/rw/instance/about") => (Mode::Rw, Read::About),
-        (&Method::GET, "/internal/mcp/v1/ro/instance/about") => (Mode::Ro, Read::About),
-        _ => return StatusCode::NOT_FOUND.into_response(),
-    };
+struct Identity {
+    principal: Principal,
+    subject: Subject,
+    body: PrincipalBody,
+}
 
+fn operation<'a>(state: &'a StateInner, request: &Request) -> Option<(Mode, Read<'a>)> {
+    if request.method() != Method::GET {
+        return None;
+    }
+    let (mode, path) = request
+        .uri()
+        .path()
+        .strip_prefix("/internal/mcp/v1/")?
+        .split_once('/')?;
+    let mode = match mode {
+        "rw" => Mode::Rw,
+        "ro" => Mode::Ro,
+        _ => return None,
+    };
+    let operation = match path {
+        "principal" => Read::Principal,
+        "instance/about" => Read::About,
+        _ => {
+            let (tool, action) = path.strip_prefix("read/")?.split_once('/')?;
+            Read::Business(state.catalog.get(tool, action)?)
+        }
+    };
+    Some((mode, operation))
+}
+
+async fn dispatch(State(state): State<Dispatch>, request: Request) -> Response {
+    let Some((mode, operation)) = operation(&state.auth, &request) else {
+        return crate::ui::no_store(StatusCode::NOT_FOUND.into_response());
+    };
     let start = std::time::Instant::now();
     let (trace_id, result) = match trace_id(request.headers()) {
-        Ok(id) => (
-            id.unwrap_or_else(Uuid::new_v4),
-            read(&state, mode, request).await,
-        ),
+        Ok(id) => (id.unwrap_or_else(Uuid::new_v4), Ok(request)),
         Err(()) => (Uuid::new_v4(), Err(StatusCode::BAD_REQUEST)),
     };
     let mut subject_id = None;
-    let mut response = match result {
-        Ok(principal) => {
-            subject_id = Some(principal.subject_id);
-            match operation {
-                Read::Principal => Json(principal).into_response(),
-                Read::About => {
-                    let about = about_data();
-                    Json(AboutBody {
-                        title: about.title,
-                        description: about.description,
-                        revision: about.revision,
-                        commit: about.commit,
-                    })
-                    .into_response()
+    let result = async {
+        let request = result?;
+        let query = request.uri().query();
+        let params = match operation {
+            Read::Business(op) => Some(op.params(query)?),
+            _ if query.is_none() => None,
+            _ => return Err(StatusCode::BAD_REQUEST),
+        };
+        let identity = read(&state.auth, mode, request).await?;
+        subject_id = Some(identity.body.subject_id);
+        if let (Read::Business(op), Some(params)) = (operation, params) {
+            if let Err(error) = state.app.limits.check(Some(&identity.principal), None) {
+                let response = error.into_response();
+                let mut limited = response.status().into_response();
+                if let Some(retry) = response.headers().get(header::RETRY_AFTER) {
+                    limited
+                        .headers_mut()
+                        .insert(header::RETRY_AFTER, retry.clone());
                 }
+                return Ok(limited);
             }
+            let read = pages::ReadRequest {
+                mode: mode.name(),
+                subject_id: identity.body.subject_id,
+                tool: op.tool,
+                action: op.action,
+                params: &params,
+                trace: trace_id,
+            };
+            return pages::execute(read, &state.auth.keys, op.profile, |fetch| {
+                fetch_business(&state, op, &identity, &params, trace_id, fetch)
+            })
+            .await;
         }
+        Ok(match operation {
+            Read::Principal => Json(identity.body).into_response(),
+            Read::About => about(),
+            Read::Business(_) => return Err(StatusCode::BAD_REQUEST),
+        })
+    }
+    .await;
+    let mut response = match result {
+        Ok(response) => response,
         Err(status) => status.into_response(),
     };
+    let (tool, action) = match operation {
+        Read::Principal => ("obsr_instance_read", "current_principal"),
+        Read::About => ("obsr_instance_read", "about"),
+        Read::Business(op) => (op.tool, op.action),
+    };
     tracing::info!(
-        %trace_id, ?mode, ?operation, subject_id,
+        %trace_id, ?mode, tool, action, subject_id,
         status = response.status().as_u16(),
         elapsed_ms = start.elapsed().as_millis(),
         "MCP internal read"
@@ -160,14 +257,76 @@ async fn dispatch(State(state): State<Arc<StateInner>>, request: Request) -> Res
     response
 }
 
-async fn read(
-    state: &StateInner,
-    mode: Mode,
-    request: Request,
-) -> Result<PrincipalBody, StatusCode> {
+async fn fetch_business(
+    state: &Dispatch,
+    op: &ops::ReadOp,
+    identity: &Identity,
+    params: &Params,
+    trace_id: Uuid,
+    fetch: pages::Fetch,
+) -> Result<Response, StatusCode> {
+    if let Some(adapter) = op.target.strip_prefix('@') {
+        return match adapter {
+            "about" => Ok(about()),
+            "current_principal" => Ok(Json(&identity.body).into_response()),
+            "diff" | "linkdiff" | "directory" | "list_files" | "get_file" | "get_source_file" => {
+                source::execute(&state.app, adapter, &identity.subject, params, fetch).await
+            }
+            _ => {
+                adapters::execute(
+                    &state.app,
+                    adapter,
+                    identity.principal.clone(),
+                    identity.subject.clone(),
+                    params,
+                )
+                .await
+            }
+        };
+    }
+    let mut request = Request::new(Body::empty());
+    *request.uri_mut() = op.uri(params)?;
+    request.headers_mut().insert(
+        REQUEST_ID,
+        HeaderValue::from_str(&trace_id.to_string())
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+    );
+    for (header, value) in [
+        (header::RANGE, fetch.range),
+        (header::IF_MATCH, fetch.if_match),
+    ] {
+        if let Some(value) = value {
+            request.headers_mut().insert(
+                header,
+                HeaderValue::from_str(&value).map_err(|_| StatusCode::BAD_REQUEST)?,
+            );
+        }
+    }
+    request.extensions_mut().insert(identity.principal.clone());
+    request.extensions_mut().insert(identity.subject.clone());
+    request.extensions_mut().insert(ClientIp(None));
+    request.extensions_mut().insert(AuthPolicy::Authenticated);
+    request.extensions_mut().insert(PureRead);
+    match Authz::uncached_read(state.business.clone().oneshot(request)).await {
+        Ok(response) => Ok(response),
+        Err(never) => match never {},
+    }
+}
+
+fn about() -> Response {
+    let about = about_data();
+    Json(AboutBody {
+        title: about.title,
+        description: about.description,
+        revision: about.revision,
+        commit: about.commit,
+    })
+    .into_response()
+}
+
+async fn read(state: &StateInner, mode: Mode, request: Request) -> Result<Identity, StatusCode> {
     let (parts, body) = request.into_parts();
-    if parts.uri.query().is_some()
-        || parts.uri.scheme().is_some()
+    if parts.uri.scheme().is_some()
         || parts.uri.authority().is_some()
         || !valid_headers(&parts.headers)
     {
@@ -200,7 +359,7 @@ async fn read(
 }
 
 impl StateInner {
-    async fn principal(&self, token: VerifiedToken) -> Result<PrincipalBody, StatusCode> {
+    async fn principal(&self, token: VerifiedToken) -> Result<Identity, StatusCode> {
         let user = {
             let mut conn = self
                 .pool
@@ -236,25 +395,32 @@ impl StateInner {
             }
             None => PrincipalKind::Human,
         };
+        let mut principal = Principal::User {
+            user_id: user.id,
+            login: user.login,
+            global_roles: Vec::new(),
+            kind,
+            credential: Credential::Bearer(token),
+        };
         let subject = self
             .authz
-            .subject_uncached(&Principal::User {
-                user_id: user.id,
-                login: user.login,
-                global_roles: Vec::new(),
-                kind,
-                credential: Credential::Bearer(token),
-            })
+            .subject_uncached(&principal)
             .await
             .map_err(|error| match error.status() {
                 StatusCode::FORBIDDEN => StatusCode::FORBIDDEN,
                 _ => StatusCode::SERVICE_UNAVAILABLE,
             })?;
-        Ok(PrincipalBody {
-            subject_id: user.id,
-            admin: subject.is_admin(),
-            // Development diagnostics are not part of this listener.
-            dev_allowed: false,
+        if let Principal::User { global_roles, .. } = &mut principal {
+            global_roles.extend_from_slice(subject.global_roles());
+        }
+        Ok(Identity {
+            principal,
+            body: PrincipalBody {
+                subject_id: user.id,
+                admin: subject.is_admin(),
+                dev_allowed: false,
+            },
+            subject,
         })
     }
 }

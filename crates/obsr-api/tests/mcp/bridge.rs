@@ -200,10 +200,30 @@ async fn dual_endpoint_binary() {
             .await,
         )
         .await;
-        let tools = listed["tools"].as_array().expect("tools array");
-        assert_eq!(tools.len(), 1);
-        assert_eq!(tools[0]["name"], TOOL);
-        assert_eq!(tools[0]["annotations"]["readOnlyHint"], true);
+        let mut tools = listed["tools"].as_array().expect("tools array").clone();
+        assert_eq!(tools.len(), 12);
+        let cursor = listed["nextCursor"].as_str().expect("next tools page");
+        let next = result(
+            rpc(
+                &client,
+                &target,
+                authority,
+                Some(token),
+                "tools/list",
+                json!({"cursor": cursor}),
+            )
+            .await,
+        )
+        .await;
+        tools.extend_from_slice(next["tools"].as_array().expect("final tools page"));
+        assert_eq!(tools.len(), 14);
+        assert!(next["nextCursor"].is_null());
+        assert!(tools.iter().any(|tool| tool["name"] == TOOL));
+        assert!(
+            tools
+                .iter()
+                .all(|tool| tool["annotations"]["readOnlyHint"] == true)
+        );
 
         for action in ["about", "current_principal"] {
             let called = result(

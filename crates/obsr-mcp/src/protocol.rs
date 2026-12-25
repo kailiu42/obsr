@@ -13,7 +13,7 @@ use serde::{
 };
 use serde_json::{Map, Value, json};
 
-use crate::catalog::Action;
+use crate::catalog::{Catalog, Read};
 
 pub(crate) const VERSION: &str = "2026-07-28";
 pub(crate) const MAX_BODY: usize = 16 * 1024;
@@ -184,10 +184,14 @@ fn positive_quality(value: &str) -> bool {
 pub(crate) struct Request {
     pub(crate) id: RequestId,
     pub(crate) rpc: Rpc,
-    pub(crate) action: Option<Action>,
+    pub(crate) read: Option<Read>,
 }
 
-pub(crate) fn validate(headers: &HeaderMap, body: &[u8]) -> Result<Request, Rejection> {
+pub(crate) fn validate(
+    catalog: &Catalog,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Result<Request, Rejection> {
     let body = match serde_json::from_slice::<Unique>(body) {
         Ok(Unique(Value::Object(body))) => body,
         Err(err) if err.is_syntax() || err.is_eof() => {
@@ -276,7 +280,7 @@ pub(crate) fn validate(headers: &HeaderMap, body: &[u8]) -> Result<Request, Reje
         _ => None,
     };
     let name_header = header_value(headers, NAME_HEADER).map_err(|()| mismatch())?;
-    let mut action = None;
+    let mut read = None;
     match source_name_key {
         Some(key) => {
             let name = params
@@ -287,7 +291,7 @@ pub(crate) fn validate(headers: &HeaderMap, body: &[u8]) -> Result<Request, Reje
                 return Err(mismatch());
             }
             if method == "tools/call" {
-                action = Action::resolve(name, params.get("arguments").and_then(Value::as_object));
+                read = catalog.resolve(name, params.get("arguments").and_then(Value::as_object));
             }
         }
         None if name_header.is_some() => return Err(mismatch()),
@@ -349,7 +353,7 @@ pub(crate) fn validate(headers: &HeaderMap, body: &[u8]) -> Result<Request, Reje
             "Invalid parameters",
         ));
     }
-    Ok(Request { id, rpc, action })
+    Ok(Request { id, rpc, read })
 }
 
 fn canonical_name(name: &str, header: &str) -> bool {
@@ -442,7 +446,7 @@ mod tests {
     use axum::{body::to_bytes, http::HeaderValue};
 
     use super::*;
-    use crate::catalog;
+    use crate::catalog::{INSTANCE, Operation};
 
     fn input(method: &'static str, version: &'static str) -> (HeaderMap, Value) {
         let mut headers = HeaderMap::new();
@@ -474,32 +478,34 @@ mod tests {
 
     #[tokio::test]
     async fn refuses_inconsistent_ambiguous_or_legacy_requests() {
+        let catalog = Catalog::new().expect("read catalog");
         let (mut headers, body) = input("tools/list", VERSION);
         let wire = body.to_string();
-        assert!(validate(&headers, wire.as_bytes()).is_ok());
+        assert!(validate(&catalog, &headers, wire.as_bytes()).is_ok());
 
         headers.append(METHOD_HEADER, HeaderValue::from_static("tools/list"));
-        let duplicate = validate(&headers, wire.as_bytes()).expect_err("duplicate method header");
+        let duplicate =
+            validate(&catalog, &headers, wire.as_bytes()).expect_err("duplicate method header");
         assert_eq!(
             result(duplicate, StatusCode::BAD_REQUEST, -32020).await["id"],
             42
         );
 
         let (headers, unsupported) = input("tools/list", "2025-11-25");
-        let unsupported =
-            validate(&headers, unsupported.to_string().as_bytes()).expect_err("legacy version");
+        let unsupported = validate(&catalog, &headers, unsupported.to_string().as_bytes())
+            .expect_err("legacy version");
         let error = result(unsupported, StatusCode::BAD_REQUEST, -32022).await;
         assert_eq!(error["error"]["data"]["supported"], json!([VERSION]));
 
         let (headers, init) = input("initialize", VERSION);
-        let unsupported_method =
-            validate(&headers, init.to_string().as_bytes()).expect_err("legacy initialization");
+        let unsupported_method = validate(&catalog, &headers, init.to_string().as_bytes())
+            .expect_err("legacy initialization");
         result(unsupported_method, StatusCode::NOT_FOUND, -32601).await;
 
         let (headers, _) = input("tools/list", VERSION);
         let duplicate_key = wire.replace(r#""id":42"#, r#""id":42,"\u0069d":43"#);
         result(
-            validate(&headers, duplicate_key.as_bytes()).expect_err("duplicate id"),
+            validate(&catalog, &headers, duplicate_key.as_bytes()).expect_err("duplicate id"),
             StatusCode::BAD_REQUEST,
             -32600,
         )
@@ -507,14 +513,15 @@ mod tests {
         let duplicate_nested =
             wire.replace(r#""name":"fixture""#, r#""name":"fixture","name":"second""#);
         result(
-            validate(&headers, duplicate_nested.as_bytes()).expect_err("duplicate client name"),
+            validate(&catalog, &headers, duplicate_nested.as_bytes())
+                .expect_err("duplicate client name"),
             StatusCode::BAD_REQUEST,
             -32600,
         )
         .await;
         let batch = format!("[{wire}]");
         result(
-            validate(&headers, batch.as_bytes()).expect_err("JSON-RPC batch"),
+            validate(&catalog, &headers, batch.as_bytes()).expect_err("JSON-RPC batch"),
             StatusCode::BAD_REQUEST,
             -32600,
         )
@@ -523,23 +530,28 @@ mod tests {
 
     #[tokio::test]
     async fn validates_canonical_name_and_blocks_extra_tool_arguments() {
+        let catalog = Catalog::new().expect("read catalog");
         let (mut headers, mut body) = input("tools/call", VERSION);
-        headers.insert(NAME_HEADER, HeaderValue::from_static(catalog::NAME));
-        body["params"]["name"] = json!(catalog::NAME);
+        headers.insert(NAME_HEADER, HeaderValue::from_static(INSTANCE));
+        body["params"]["name"] = json!(INSTANCE);
         body["params"]["arguments"] = json!({"action": "current_principal"});
-        let valid = validate(&headers, body.to_string().as_bytes()).expect("valid call");
-        assert!(matches!(valid.action, Some(Action::CurrentPrincipal)));
+        let valid = validate(&catalog, &headers, body.to_string().as_bytes()).expect("valid call");
+        assert_eq!(
+            valid.read.expect("validated read").action().operation,
+            Operation::Principal
+        );
         body["params"]["arguments"]["subject_id"] = json!(12);
-        let rejected = validate(&headers, body.to_string().as_bytes()).expect("valid envelope");
-        assert!(rejected.action.is_none());
+        let rejected =
+            validate(&catalog, &headers, body.to_string().as_bytes()).expect("valid envelope");
+        assert!(rejected.read.is_none());
 
-        let unnecessary = format!("=?base64?{}?=", BASE64_STANDARD.encode(catalog::NAME));
+        let unnecessary = format!("=?base64?{}?=", BASE64_STANDARD.encode(INSTANCE));
         headers.insert(
             NAME_HEADER,
             HeaderValue::from_str(&unnecessary).expect("ASCII encoded name"),
         );
-        let mismatch =
-            validate(&headers, body.to_string().as_bytes()).expect_err("noncanonical name header");
+        let mismatch = validate(&catalog, &headers, body.to_string().as_bytes())
+            .expect_err("noncanonical name header");
         result(mismatch, StatusCode::BAD_REQUEST, -32020).await;
 
         let unicode_name = "世界";
@@ -549,9 +561,9 @@ mod tests {
             HeaderValue::from_str(&encoded).expect("ASCII encoded name"),
         );
         body["params"]["name"] = json!(unicode_name);
-        let unknown_tool =
-            validate(&headers, body.to_string().as_bytes()).expect("valid canonical encoded name");
-        assert!(unknown_tool.action.is_none());
+        let unknown_tool = validate(&catalog, &headers, body.to_string().as_bytes())
+            .expect("valid canonical encoded name");
+        assert!(unknown_tool.read.is_none());
     }
 
     #[test]

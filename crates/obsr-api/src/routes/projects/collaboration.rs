@@ -239,20 +239,7 @@ pub(super) async fn diff(
         only_issues: enabled(query.onlyissues, "onlyissues")?,
     };
     let subject = state.authz.subject_uncached(actor).await?;
-    let zero = |rev: Option<&RevSpec>| rev.is_some_and(|rev| rev.as_str() == "0");
-    let access = DiffAccess {
-        state,
-        subject: &subject,
-        read: Access::new(state, &subject),
-        missing_projects: [
-            (options.missingok || zero(options.rev.as_ref())).then(|| options.new.project.clone()),
-            options
-                .old_project
-                .as_ref()
-                .filter(|_| options.missingok || zero(options.orev.as_ref()))
-                .cloned(),
-        ],
-    };
+    let access = DiffAccess::new(state, &subject, &options);
     let SourceDiff { content_type, body } = state
         .sources
         .diff_sources(options, &access)
@@ -263,6 +250,21 @@ pub(super) async fn diff(
             }
             _ => command_error(error),
         })?;
+    Ok(([(header::CONTENT_TYPE, content_type)], body).into_response())
+}
+
+pub(crate) async fn pure_diff(
+    state: &AppState,
+    subject: &Subject,
+    options: DiffOptions,
+) -> Result<Response, ApiError> {
+    check_origin(options.old_project.as_ref(), options.old_package.as_ref())?;
+    let access = DiffAccess::new(state, subject, &options);
+    let SourceDiff { content_type, body } = state
+        .sources
+        .diff_sources_pure(options, &access)
+        .await
+        .map_err(command_error)?;
     Ok(([(header::CONTENT_TYPE, content_type)], body).into_response())
 }
 
@@ -316,6 +318,26 @@ struct DiffAccess<'a> {
     subject: &'a Subject,
     read: Access<'a>,
     missing_projects: [Option<ProjectName>; 2],
+}
+
+impl<'a> DiffAccess<'a> {
+    fn new(state: &'a AppState, subject: &'a Subject, options: &DiffOptions) -> Self {
+        let zero = |rev: Option<&RevSpec>| rev.is_some_and(|rev| rev.as_str() == "0");
+        Self {
+            state,
+            subject,
+            read: Access::new(state, subject),
+            missing_projects: [
+                (options.missingok || zero(options.rev.as_ref()))
+                    .then(|| options.new.project.clone()),
+                options
+                    .old_project
+                    .as_ref()
+                    .filter(|_| options.missingok || zero(options.orev.as_ref()))
+                    .cloned(),
+            ],
+        }
+    }
 }
 
 impl ServiceAccess for DiffAccess<'_> {

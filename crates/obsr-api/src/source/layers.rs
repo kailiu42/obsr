@@ -79,6 +79,41 @@ impl FlatPackage {
         rev: Option<&str>,
         options: &ReadOptions,
     ) -> Result<Option<Self>, ApiError> {
+        Self::select_revision(state, subject, project, package, rev, options, None).await
+    }
+
+    pub(crate) async fn select_snapshot(
+        state: &AppState,
+        subject: &Subject,
+        project: &ProjectName,
+        package: &PackageName,
+        snapshot_id: i64,
+    ) -> Result<Option<Self>, ApiError> {
+        Self::select_revision(
+            state,
+            subject,
+            project,
+            package,
+            None,
+            &ReadOptions::default(),
+            Some(snapshot_id),
+        )
+        .await
+    }
+
+    pub(crate) fn snapshot_id(&self) -> Option<i64> {
+        self.snapshot.as_ref().map(|snapshot| snapshot.id)
+    }
+
+    async fn select_revision(
+        state: &AppState,
+        subject: &Subject,
+        project: &ProjectName,
+        package: &PackageName,
+        rev: Option<&str>,
+        options: &ReadOptions,
+        snapshot_id: Option<i64>,
+    ) -> Result<Option<Self>, ApiError> {
         if options.meta || package.as_str() == "_project" {
             return Ok(None);
         }
@@ -111,40 +146,14 @@ impl FlatPackage {
                 .map_err(|_| unknown_revision())?,
         };
         let mut conn = state.pool.acquire().await.map_err(ApiError::internal)?;
-        let current = layers::current(&mut conn, scope.id())
-            .await
-            .map_err(ApiError::internal)?;
-        let (snapshot, expected_digest) = match revision {
-            SnapshotRevision::Latest => (current, None),
-            SnapshotRevision::Digest(digest) => (current, Some(digest)),
-            SnapshotRevision::Commit(commit)
-                if current
-                    .as_ref()
-                    .is_some_and(|snapshot| snapshot.commit_sha == commit) =>
-            {
-                (current, None)
-            }
-            SnapshotRevision::Commit(commit) => {
-                let source = scm::find_source(&mut conn, scope.id(), None)
-                    .await
-                    .map_err(ApiError::internal)?;
-                let source_url = source
-                    .as_ref()
-                    .map(|source| source.url.for_layer())
-                    .transpose()
-                    .map_err(ApiError::internal)?;
-                let subdir = match &source_url {
-                    Some(url) => url.subdir(),
-                    None => current
-                        .as_ref()
-                        .and_then(|snapshot| snapshot.subdir.as_ref()),
-                };
-                let snapshot = layers::by_commit(&mut conn, scope.id(), &commit, subdir)
-                    .await
-                    .map_err(ApiError::internal)?
-                    .ok_or_else(unknown_revision)?;
-                (Some(snapshot), None)
-            }
+        let (snapshot, expected_digest) = if let Some(snapshot_id) = snapshot_id {
+            let snapshot = layers::by_id(&mut conn, scope.id(), snapshot_id)
+                .await
+                .map_err(ApiError::internal)?
+                .ok_or_else(unknown_revision)?;
+            (Some(snapshot), None)
+        } else {
+            select_snapshot(&mut conn, scope.id(), revision).await?
         };
         let entries = match &snapshot {
             Some(snapshot) => {
@@ -389,6 +398,48 @@ enum SnapshotRevision {
     Latest,
     Commit(CommitSha),
     Digest(SrcMd5),
+}
+
+async fn select_snapshot(
+    conn: &mut sqlx::PgConnection,
+    project_id: i64,
+    revision: SnapshotRevision,
+) -> Result<(Option<layers::LayerSnapshot>, Option<SrcMd5>), ApiError> {
+    let current = layers::current(conn, project_id)
+        .await
+        .map_err(ApiError::internal)?;
+    match revision {
+        SnapshotRevision::Latest => Ok((current, None)),
+        SnapshotRevision::Digest(digest) => Ok((current, Some(digest))),
+        SnapshotRevision::Commit(commit)
+            if current
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.commit_sha == commit) =>
+        {
+            Ok((current, None))
+        }
+        SnapshotRevision::Commit(commit) => {
+            let source = scm::find_source(conn, project_id, None)
+                .await
+                .map_err(ApiError::internal)?;
+            let source_url = source
+                .as_ref()
+                .map(|source| source.url.for_layer())
+                .transpose()
+                .map_err(ApiError::internal)?;
+            let subdir = match &source_url {
+                Some(url) => url.subdir(),
+                None => current
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.subdir.as_ref()),
+            };
+            let snapshot = layers::by_commit(conn, project_id, &commit, subdir)
+                .await
+                .map_err(ApiError::internal)?
+                .ok_or_else(unknown_revision)?;
+            Ok((Some(snapshot), None))
+        }
+    }
 }
 
 fn basename(path: &str) -> &str {

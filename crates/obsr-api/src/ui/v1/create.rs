@@ -224,7 +224,12 @@ async fn create_package(
         },
     )
     .await?;
-    let detail =
-        sources::package(State(state), Extension(principal), Path((project, name))).await?;
+    let detail = sources::package(
+        State(state),
+        Extension(principal),
+        Path((project, name)),
+        None,
+    )
+    .await?;
     Ok((StatusCode::CREATED, detail))
 }

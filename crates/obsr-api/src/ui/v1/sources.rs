@@ -25,11 +25,12 @@ use crate::{
     auth::Principal,
     authz::{LockMode, Subject},
     error::ApiError,
+    mcp::PureRead,
     routes::{
         files::{SourceRead, read_directory, read_error},
         projects::package_deletable,
     },
-    source::{self, invalid, layers, meta, scm},
+    source::{self, invalid, layers, meta, scm, services::Access},
     ui::UiError,
 };
 
@@ -356,6 +357,7 @@ pub(super) async fn package(
     State(state): State<AppState>,
     Extension(principal): Extension<Principal>,
     Path((project, package)): Path<(ProjectName, PackageName)>,
+    pure: Option<Extension<PureRead>>,
 ) -> Result<Json<PackageDetail>, UiError> {
     let subject = state.authz.subject(&principal).await?;
     let scope = state.authz.package(&subject, &project, &package).await?;
@@ -370,7 +372,15 @@ pub(super) async fn package(
     let writable =
         editable && !scm::is_managed(&state, scope.project().id(), Some(scope.id())).await?;
     let (current, linkinfo) = if source_access && !layer {
-        current_source(&state, &subject, &project, &package, scope.id()).await?
+        current_source(
+            &state,
+            &subject,
+            &project,
+            &package,
+            scope.id(),
+            pure.is_some(),
+        )
+        .await?
     } else {
         (None, None)
     };
@@ -398,6 +408,7 @@ async fn current_source(
     project: &ProjectName,
     package: &PackageName,
     package_id: i64,
+    pure: bool,
 ) -> Result<(Option<Revision>, Option<SourceLink>), ApiError> {
     let mut conn = state.pool.acquire().await.map_err(ApiError::internal)?;
     let Some(head) = PgSources
@@ -418,14 +429,34 @@ async fn current_source(
         return Ok((Some(head.into()), None));
     }
     // Pin the link to this commit even if there is a staged upload or a new head.
-    let selection = SourceRead {
-        rev: Some(head.rev.to_string()),
-        options: ReadOptions::default(),
+    let rev = head.rev.to_string();
+    let directory = if pure {
+        let options = ReadOptions {
+            rev: Some(rev.try_into().map_err(ApiError::internal)?),
+            ..ReadOptions::default()
+        };
+        state
+            .sources
+            .list_files_pure(project, package, &options, &Access::new(state, subject))
+            .await
+            .map(|result| result.directory)
+            .map_err(read_error)
+    } else {
+        let selection = SourceRead {
+            rev: Some(rev),
+            options: ReadOptions::default(),
+        };
+        read_directory(state, subject, project, package, selection, read_error).await
     };
-    let directory = read_directory(state, subject, project, package, selection, read_error).await;
     let linkinfo = match directory {
         Ok(directory) => directory.items.into_iter().find_map(|item| match item {
-            DirectoryItem::LinkInfo(info) => Some(info.into()),
+            DirectoryItem::LinkInfo(mut info) => {
+                if pure && let Some(error) = &mut info.error {
+                    info.xsrcmd5 = None;
+                    "Could not expand source link".clone_into(error);
+                }
+                Some(info.into())
+            }
             _ => None,
         }),
         // A protected link target must not hide the referring package's own metadata.

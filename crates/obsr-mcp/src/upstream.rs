@@ -4,10 +4,14 @@ use anyhow::{Context as _, Result, ensure};
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use reqwest::{Certificate, Client, Identity, Url, redirect, retry};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Map, Value};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::config::{Config, origin};
+use crate::{
+    catalog::{Operation, Read},
+    config::{Config, origin},
+};
 
 #[cfg(test)]
 pub(crate) mod tests;
@@ -15,7 +19,8 @@ pub(crate) mod tests;
 const CONNECT: Duration = Duration::from_secs(2);
 const CALL: Duration = Duration::from_secs(15);
 const IO: Duration = Duration::from_secs(30);
-const RESPONSE_LIMIT: usize = 64 * 1024;
+const LEGACY_RESPONSE_LIMIT: usize = 64 * 1024;
+const BRIDGE_RESPONSE_LIMIT: usize = 68 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum Mode {
@@ -33,7 +38,7 @@ impl Mode {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum ReadOp {
+enum ReadOp {
     Principal,
     About,
 }
@@ -67,6 +72,44 @@ pub(crate) struct About {
     pub(crate) commit: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReadResult {
+    data: Value,
+    revision: Option<String>,
+    next_cursor: Option<String>,
+    truncated: bool,
+    #[serde(rename = "trace_id")]
+    _trace_id: Option<String>,
+}
+
+impl ReadResult {
+    pub(crate) fn local(data: Value, truncated: bool) -> Self {
+        Self {
+            data,
+            revision: None,
+            next_cursor: None,
+            truncated,
+            _trace_id: None,
+        }
+    }
+
+    pub(crate) fn into_content(self, trace: Uuid) -> Value {
+        let mut fields = Map::from_iter([
+            ("data".into(), self.data),
+            ("truncated".into(), self.truncated.into()),
+            ("trace_id".into(), trace.to_string().into()),
+        ]);
+        if let Some(revision) = self.revision {
+            fields.insert("revision".into(), revision.into());
+        }
+        if let Some(cursor) = self.next_cursor {
+            fields.insert("next_cursor".into(), cursor.into());
+        }
+        Value::Object(fields)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Failure {
     pub(crate) status: StatusCode,
@@ -95,10 +138,15 @@ impl Failure {
 
     pub(crate) fn code(self) -> &'static str {
         match self.status {
+            StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => "invalid_arguments",
             StatusCode::UNAUTHORIZED => "invalid_token",
             StatusCode::FORBIDDEN => "forbidden",
             StatusCode::NOT_FOUND => "not_found",
-            StatusCode::CONFLICT => "conflict",
+            StatusCode::CONFLICT => "snapshot_changed",
+            StatusCode::PRECONDITION_FAILED => "precondition_failed",
+            StatusCode::PAYLOAD_TOO_LARGE => "too_large",
+            StatusCode::NOT_ACCEPTABLE => "encoding_required",
+            StatusCode::RANGE_NOT_SATISFIABLE => "range_not_satisfiable",
             StatusCode::TOO_MANY_REQUESTS => "rate_limited",
             StatusCode::GATEWAY_TIMEOUT => "timeout",
             _ => "unavailable",
@@ -150,7 +198,7 @@ impl Api {
         authorization: HeaderValue,
         trace: Uuid,
     ) -> Result<(Principal, usize), Failure> {
-        self.get(ReadOp::Principal, mode, authorization, trace)
+        self.get_fixed(ReadOp::Principal, mode, authorization, trace)
             .await
     }
 
@@ -160,10 +208,51 @@ impl Api {
         authorization: HeaderValue,
         trace: Uuid,
     ) -> Result<(About, usize), Failure> {
-        self.get(ReadOp::About, mode, authorization, trace).await
+        self.get_fixed(ReadOp::About, mode, authorization, trace)
+            .await
     }
 
-    async fn get<T: DeserializeOwned>(
+    pub(crate) async fn read(
+        &self,
+        mode: Mode,
+        read: &Read,
+        authorization: HeaderValue,
+        trace: Uuid,
+    ) -> Result<(ReadResult, usize), Failure> {
+        let action = read.action();
+        if action.operation != Operation::Bridge {
+            return Err(Failure::dependency());
+        }
+        let path = format!(
+            "/internal/mcp/v1/{}/read/{}/{}",
+            mode.name(),
+            action.tool,
+            action.name
+        );
+        let mut url = self.origin.clone();
+        url.set_path(&path);
+        let mut query = read.query().peekable();
+        let chunk = read.query().any(|(key, _)| key == "handle");
+        if query.peek().is_some() {
+            url.query_pairs_mut().extend_pairs(query);
+        }
+        let (result, bytes) = self
+            .get::<ReadResult>(
+                url,
+                &path,
+                authorization,
+                trace,
+                BRIDGE_RESPONSE_LIMIT,
+                chunk,
+            )
+            .await?;
+        if result.revision.as_deref() == Some("") || result.next_cursor.as_deref() == Some("") {
+            return Err(Failure::dependency());
+        }
+        Ok((result, bytes))
+    }
+
+    async fn get_fixed<T: DeserializeOwned>(
         &self,
         op: ReadOp,
         mode: Mode,
@@ -173,6 +262,26 @@ impl Api {
         let path = op.path(mode);
         let mut url = self.origin.clone();
         url.set_path(path);
+        self.get(
+            url,
+            path,
+            authorization,
+            trace,
+            LEGACY_RESPONSE_LIMIT,
+            false,
+        )
+        .await
+    }
+
+    async fn get<T: DeserializeOwned>(
+        &self,
+        url: Url,
+        path: &str,
+        authorization: HeaderValue,
+        trace: Uuid,
+        response_limit: usize,
+        chunk: bool,
+    ) -> Result<(T, usize), Failure> {
         let request = self
             .client
             .get(url)
@@ -184,7 +293,6 @@ impl Api {
         if request.method() != Method::GET
             || request.url().origin() != self.origin.origin()
             || request.url().path() != path
-            || request.url().query().is_some()
             || request.url().fragment().is_some()
         {
             return Err(Failure::dependency());
@@ -196,7 +304,14 @@ impl Api {
             .map_err(Failure::network)?;
         match response.status() {
             StatusCode::OK => {}
-            status @ (StatusCode::UNAUTHORIZED
+            StatusCode::PARTIAL_CONTENT if chunk => {}
+            status @ (StatusCode::BAD_REQUEST
+            | StatusCode::UNPROCESSABLE_ENTITY
+            | StatusCode::RANGE_NOT_SATISFIABLE
+            | StatusCode::PRECONDITION_FAILED
+            | StatusCode::PAYLOAD_TOO_LARGE
+            | StatusCode::NOT_ACCEPTABLE
+            | StatusCode::UNAUTHORIZED
             | StatusCode::FORBIDDEN
             | StatusCode::NOT_FOUND
             | StatusCode::CONFLICT
@@ -222,13 +337,13 @@ impl Api {
             .is_some_and(crate::protocol::is_json)
             || response
                 .content_length()
-                .is_some_and(|n| n > RESPONSE_LIMIT as u64)
+                .is_some_and(|n| n > response_limit as u64)
         {
             return Err(Failure::dependency());
         }
         let mut payload = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(Failure::network)? {
-            if chunk.len() > RESPONSE_LIMIT - payload.len() {
+            if chunk.len() > response_limit - payload.len() {
                 return Err(Failure::dependency());
             }
             payload.extend_from_slice(&chunk);

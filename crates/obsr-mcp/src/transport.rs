@@ -1,5 +1,6 @@
 use std::{
     borrow::Cow,
+    collections::VecDeque,
     net::SocketAddr,
     sync::{Arc, Mutex},
     time::Duration,
@@ -20,7 +21,7 @@ use rmcp::{
     model::{
         CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
         ListToolsResult, PaginatedRequestParams, ProgressNotificationParam, ProtocolVersion,
-        ServerCapabilities, ServerConfig, Tool,
+        ServerCapabilities, ServerConfig,
     },
     service::RequestContext,
     transport::streamable_http_server::{
@@ -38,23 +39,27 @@ use uuid::Uuid;
 
 use crate::{
     audit::Audit,
-    catalog,
+    catalog::{self, Catalog, Operation, Read},
     config::{Config, issuer, origin},
     limits::{Limits, SubjectPermit},
     protocol,
-    upstream::{Api, Failure, Mode, ReadOp},
+    upstream::{Api, Failure, Mode, Principal, ReadResult},
 };
 
 const DISCOVERY: &str = "/.well-known/oauth-protected-resource";
 const DISCOVERY_RO: &str = "/.well-known/oauth-protected-resource/readonly";
 const BODY_BUDGET: Duration = Duration::from_secs(2);
 const CALL_BUDGET: Duration = Duration::from_secs(15);
+const TOOLS_PER_PAGE: usize = 12;
+const LIST_CURSOR_TTL: Duration = Duration::from_secs(300);
+const LIST_CURSOR_CAPACITY: usize = 4096;
 static SUPPORTED: [ProtocolVersion; 1] = [ProtocolVersion::V_2026_07_28];
 
 type Sdk = StreamableHttpService<Arc<Server>, NeverSessionManager>;
 
 struct App {
     api: Arc<Api>,
+    catalog: Arc<Catalog>,
     edges: Edges,
     limits: Limits,
     sdk: Sdk,
@@ -162,11 +167,14 @@ struct Metadata {
 pub fn router(config: Config) -> Result<Router> {
     let edges = Edges::new(&config)?;
     let api = Arc::new(Api::new(&config)?);
+    let catalog = Arc::new(Catalog::new()?);
     let sdk = edges.sdk(Arc::new(Server {
-        tool: catalog::tool()?,
+        catalog: catalog.clone(),
+        cursors: Mutex::default(),
     }));
     let app = Arc::new(App {
         api,
+        catalog,
         edges,
         limits: Limits::new(),
         sdk,
@@ -298,14 +306,14 @@ async fn post_request(
         Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
     };
     Audit::lock(audit).request_bytes = bytes.len();
-    let request = match protocol::validate(&parts.headers, &bytes) {
+    let request = match protocol::validate(&app.catalog, &parts.headers, &bytes) {
         Ok(request) => request,
         Err(rejection) => return rejection.response(),
     };
     let trace = {
         let mut audit = Audit::lock(audit);
         audit.rpc = Some(request.rpc.name());
-        audit.action = request.action;
+        audit.action = request.read.as_ref().map(Read::action);
         audit.trace_id
     };
     let deadline = Instant::now() + CALL_BUDGET;
@@ -342,18 +350,28 @@ async fn post_request(
         Err(delay) => return rate_limit(delay),
     };
 
-    if matches!(request.rpc, protocol::Rpc::Call) {
-        parts.extensions.insert(Arc::new(Invocation {
-            api: app.api.clone(),
-            mode,
-            authorization,
-            trace,
-            deadline,
-            action: request.action,
-            audit: audit.clone(),
-            _pending: pending,
-            _subject: subject,
-        }));
+    match request.rpc {
+        protocol::Rpc::Call => {
+            parts.extensions.insert(Arc::new(Invocation {
+                api: app.api.clone(),
+                mode,
+                authorization,
+                trace,
+                deadline,
+                read: request.read,
+                principal,
+                audit: audit.clone(),
+                _pending: pending,
+                _subject: subject,
+            }));
+        }
+        protocol::Rpc::List => {
+            parts.extensions.insert(ListScope {
+                mode,
+                subject: principal.subject_id,
+            });
+        }
+        protocol::Rpc::Discover => {}
     }
     // Keep the credential in the authenticated call context, not on the SDK's request headers.
     for key in [header::AUTHORIZATION, header::COOKIE] {
@@ -431,15 +449,78 @@ struct Invocation {
     authorization: HeaderValue,
     trace: Uuid,
     deadline: Instant,
-    action: Option<catalog::Action>,
+    read: Option<Read>,
+    principal: Principal,
     audit: Arc<Mutex<Audit>>,
     // The SDK owns the invocation until the stream's work completes or cancellation stops it.
     _pending: OwnedSemaphorePermit,
     _subject: SubjectPermit,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct ListScope {
+    mode: Mode,
+    subject: i64,
+}
+
+struct ListCursor {
+    token: Uuid,
+    scope: ListScope,
+    start: usize,
+    expires: Instant,
+}
+
+#[derive(Default)]
+struct ListCursors(VecDeque<ListCursor>);
+
+impl ListCursors {
+    fn start(
+        &mut self,
+        scope: ListScope,
+        cursor: Option<&str>,
+        now: Instant,
+    ) -> Result<usize, ErrorData> {
+        while self.0.front().is_some_and(|entry| entry.expires <= now) {
+            self.0.pop_front();
+        }
+        let Some(cursor) = cursor else { return Ok(0) };
+        Uuid::try_parse(cursor)
+            .ok()
+            .and_then(|token| {
+                self.0
+                    .iter()
+                    .find(|entry| entry.token == token && entry.scope == scope)
+            })
+            .map(|entry| entry.start)
+            .ok_or_else(|| ErrorData::invalid_params("Invalid cursor", None))
+    }
+
+    fn issue(&mut self, scope: ListScope, start: usize, now: Instant) -> String {
+        if let Some(entry) = self
+            .0
+            .iter()
+            .rev()
+            .find(|entry| entry.scope == scope && entry.start == start)
+        {
+            return entry.token.to_string();
+        }
+        if self.0.len() == LIST_CURSOR_CAPACITY {
+            self.0.pop_front();
+        }
+        let token = Uuid::new_v4();
+        self.0.push_back(ListCursor {
+            token,
+            scope,
+            start,
+            expires: now + LIST_CURSOR_TTL,
+        });
+        token.to_string()
+    }
+}
+
 struct Server {
-    tool: Tool,
+    catalog: Arc<Catalog>,
+    cursors: Mutex<ListCursors>,
 }
 
 impl ServerHandler for Server {
@@ -456,13 +537,31 @@ impl ServerHandler for Server {
     async fn list_tools(
         &self,
         request: Option<PaginatedRequestParams>,
-        _: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        if request.is_some_and(|request| request.cursor.is_some()) {
-            return Err(ErrorData::invalid_params("Invalid cursor", None));
-        }
-        // The full visible catalog fits one page; no opaque cursor is issued.
-        Ok(ListToolsResult::with_all_items(vec![self.tool.clone()]))
+        let scope = context
+            .extensions
+            .get::<axum::http::request::Parts>()
+            .and_then(|parts| parts.extensions.get::<ListScope>())
+            .ok_or_else(|| ErrorData::internal_error("Missing authenticated list context", None))?;
+        let mut cursors = self
+            .cursors
+            .lock()
+            .expect("MCP catalog cursor updates must not panic while locked");
+        let now = Instant::now();
+        let start = cursors.start(
+            *scope,
+            request
+                .as_ref()
+                .and_then(|request| request.cursor.as_deref()),
+            now,
+        )?;
+        let end = (start + TOOLS_PER_PAGE).min(self.catalog.tools.len());
+        let next_cursor = (end < self.catalog.tools.len()).then(|| cursors.issue(*scope, end, now));
+        drop(cursors);
+        let mut page = ListToolsResult::with_all_items(self.catalog.tools[start..end].to_vec());
+        page.next_cursor = next_cursor;
+        Ok(page)
     }
 
     async fn call_tool(
@@ -475,9 +574,11 @@ impl ServerHandler for Server {
             .get::<axum::http::request::Parts>()
             .and_then(|parts| parts.extensions.get::<Arc<Invocation>>())
             .ok_or_else(|| ErrorData::internal_error("Missing authenticated call context", None))?;
-        let action = call
-            .action
+        let read = call
+            .read
+            .as_ref()
             .ok_or_else(|| ErrorData::invalid_params("Unknown tool or invalid arguments", None))?;
+        let action = read.action();
         if let Some(token) = context.meta.get_progress_token() {
             let progress = ProgressNotificationParam::new(token, 0.0);
             tokio::select! {
@@ -489,21 +590,21 @@ impl ServerHandler for Server {
             }
         }
         let operation = async {
-            let authorization = call.authorization.clone();
-            match action.operation() {
-                ReadOp::About => call
+            match action.operation {
+                Operation::About => call
                     .api
-                    .about(call.mode, authorization, call.trace)
+                    .about(call.mode, call.authorization.clone(), call.trace)
                     .await
                     .map(|(mut value, bytes)| {
                         let truncated = catalog::limit_about(&mut value);
-                        (json!(value), truncated, bytes)
+                        (ReadResult::local(json!(value), truncated), bytes)
                     }),
-                ReadOp::Principal => call
-                    .api
-                    .principal(call.mode, authorization, call.trace)
-                    .await
-                    .map(|(value, bytes)| (json!(value), false, bytes)),
+                Operation::Principal => Ok((ReadResult::local(json!(&call.principal), false), 0)),
+                Operation::Bridge => {
+                    call.api
+                        .read(call.mode, read, call.authorization.clone(), call.trace)
+                        .await
+                }
             }
         };
         let result = tokio::select! {
@@ -514,12 +615,10 @@ impl ServerHandler for Server {
             })),
         };
         let (result, status, bytes) = match result {
-            Ok((value, truncated, bytes)) => {
+            Ok((value, bytes)) => {
                 let mut result =
                     CallToolResult::success(vec![ContentBlock::text(action.summary())]);
-                result.structured_content = Some(json!({
-                    "data": value, "truncated": truncated, "trace_id": call.trace.to_string(),
-                }));
+                result.structured_content = Some(value.into_content(call.trace));
                 (result, StatusCode::OK, bytes)
             }
             Err(failure) => {
@@ -534,9 +633,7 @@ impl ServerHandler for Server {
                 (CallToolResult::structured_error(value), failure.status, 0)
             }
         };
-        let mut audit = Audit::lock(&call.audit);
-        audit.upstream_bytes += bytes;
-        audit.upstream_status = Some(status);
+        Audit::lock(&call.audit).complete_read(status, bytes);
         Ok(result.into())
     }
 }
@@ -630,49 +727,112 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pinned_sdk_serves_stateless_json_discovery_and_a_single_complete_catalog_page() {
-        let edges = edges();
-        let sdk = edges.sdk(Arc::new(Server {
-            tool: catalog::tool().expect("valid tool catalog"),
-        }));
-        for (method, params) in [
-            ("server/discover", json!({})),
-            ("tools/list", json!({})),
-            ("tools/list", json!({"cursor": "not-issued"})),
-        ] {
-            let invalid_cursor = !params["cursor"].is_null();
-            let response = sdk
-                .clone()
-                .oneshot(sdk_request(method, params))
-                .await
-                .expect("SDK response");
-            assert_eq!(response.status(), StatusCode::OK);
-            assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
-            assert!(!response.headers().contains_key("mcp-session-id"));
-            let body = to_bytes(Body::new(response.into_body()), protocol::MAX_BODY)
-                .await
-                .expect("SDK body");
-            let envelope: Value = serde_json::from_slice(&body).expect("SDK JSON");
-            assert_eq!(envelope["id"], 1);
-            if method == "server/discover" {
-                assert_eq!(
-                    envelope["result"]["supportedVersions"],
-                    json!([protocol::VERSION])
-                );
-                assert_eq!(envelope["result"]["capabilities"], json!({"tools": {}}));
-            } else if !invalid_cursor {
-                let result = &envelope["result"];
-                assert_eq!(result["tools"][0]["name"], catalog::NAME);
-                assert_eq!(
-                    result["tools"][0]["inputSchema"]["properties"]["action"]["enum"],
-                    json!(["about", "current_principal"])
-                );
-                assert!(result["nextCursor"].is_null());
-                assert_eq!(result["cacheScope"], "private");
+    async fn stateless_catalog_pages_are_ordered_and_bound_to_authenticated_scope() {
+        async fn principal(headers: HeaderMap) -> Json<Value> {
+            let subject = if headers[header::AUTHORIZATION] == "Bearer other-subject" {
+                2
             } else {
-                assert_eq!(envelope["error"]["code"], -32602);
-            }
+                1
+            };
+            Json(json!({"subject_id": subject, "admin": false, "dev_allowed": false}))
         }
+
+        let fixture = serve(
+            Router::new()
+                .route("/internal/mcp/v1/ro/principal", get(principal))
+                .route("/internal/mcp/v1/rw/principal", get(principal)),
+        )
+        .await;
+        let app = router(fixture.config()).expect("MCP fixture");
+
+        let request = authenticated(
+            sdk_request("server/discover", json!({})),
+            "Bearer fixture-token",
+        );
+        let discovery = json_rpc(&app, request).await;
+        assert_eq!(
+            discovery["result"]["supportedVersions"],
+            json!([protocol::VERSION])
+        );
+        assert_eq!(discovery["result"]["capabilities"], json!({"tools": {}}));
+
+        let request = authenticated(sdk_request("tools/list", json!({})), "Bearer fixture-token");
+        let first = json_rpc(&app, request).await;
+        let names = |page: &Value| -> Vec<String> {
+            page["result"]["tools"]
+                .as_array()
+                .expect("tool page")
+                .iter()
+                .map(|tool| {
+                    assert_eq!(
+                        tool["inputSchema"]["$schema"],
+                        "https://json-schema.org/draft/2020-12/schema"
+                    );
+                    assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+                    assert_eq!(tool["annotations"]["readOnlyHint"], true);
+                    tool["name"].as_str().expect("tool name").to_owned()
+                })
+                .collect()
+        };
+        assert_eq!(first["result"]["cacheScope"], "private");
+        let mut published = names(&first);
+        assert_eq!(published.len(), TOOLS_PER_PAGE);
+        let cursor = first["result"]["nextCursor"]
+            .as_str()
+            .expect("second page cursor");
+        for (endpoint, token) in [
+            ("/", "Bearer fixture-token"),
+            ("/readonly", "Bearer other-subject"),
+        ] {
+            let mut request =
+                authenticated(sdk_request("tools/list", json!({"cursor": cursor})), token);
+            *request.uri_mut() = endpoint.parse().expect("MCP endpoint");
+            assert_eq!(json_rpc(&app, request).await["error"]["code"], -32602);
+        }
+        let mut next = Some(cursor.to_owned());
+        while let Some(cursor) = next {
+            let request = authenticated(
+                sdk_request("tools/list", json!({"cursor": cursor})),
+                "Bearer fixture-token",
+            );
+            let page = json_rpc(&app, request).await;
+            let page_names = names(&page);
+            assert!(!page_names.is_empty() && page_names.len() <= TOOLS_PER_PAGE);
+            assert!(published.last().expect("previous page") < &page_names[0]);
+            published.extend(page_names);
+            next = page["result"]["nextCursor"].as_str().map(str::to_owned);
+        }
+        assert!(published.windows(2).all(|pair| pair[0] < pair[1]));
+        for tool in [
+            "obsr_artifact_read",
+            "obsr_instance_read",
+            "obsr_project_read",
+            "obsr_yocto_read",
+        ] {
+            assert!(published.iter().any(|name| name == tool), "missing {tool}");
+        }
+    }
+
+    #[test]
+    fn list_cursors_expire_at_their_deadline() {
+        let scope = ListScope {
+            mode: Mode::Ro,
+            subject: 1,
+        };
+        let now = Instant::now();
+        let mut cursors = ListCursors::default();
+        let token = cursors.issue(scope, TOOLS_PER_PAGE, now);
+        assert_eq!(
+            cursors
+                .start(scope, Some(&token), now)
+                .expect("issued cursor"),
+            TOOLS_PER_PAGE
+        );
+        assert!(
+            cursors
+                .start(scope, Some(&token), now + LIST_CURSOR_TTL)
+                .is_err()
+        );
     }
 
     #[test]
@@ -701,17 +861,170 @@ mod tests {
         Json(json!({"subject_id": 1, "admin": false, "dev_allowed": false}))
     }
 
+    fn authenticated(mut request: Request, token: &'static str) -> Request {
+        request
+            .headers_mut()
+            .insert(header::AUTHORIZATION, HeaderValue::from_static(token));
+        request
+    }
+
+    async fn json_rpc(app: &Router, request: Request) -> Value {
+        let response = app.clone().oneshot(request).await.expect("SDK response");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+        assert!(!response.headers().contains_key("mcp-session-id"));
+        let body = to_bytes(response.into_body(), 256 * 1024)
+            .await
+            .expect("SDK body");
+        let envelope: Value = serde_json::from_slice(&body).expect("SDK JSON");
+        assert_eq!(envelope["id"], 1);
+        envelope
+    }
+
     fn tool_request(action: &str, progress: bool) -> Request {
-        let mut params = json!({"name": catalog::NAME, "arguments": {"action": action}});
+        let mut params = json!({"name": catalog::INSTANCE, "arguments": {"action": action}});
         if progress {
             params["_meta"] = json!({"progressToken": "fixture-progress"});
         }
-        let mut request = sdk_request("tools/call", params);
-        request.headers_mut().insert(
-            header::AUTHORIZATION,
-            HeaderValue::from_static("Bearer fixture-token"),
+        authenticated(sdk_request("tools/call", params), "Bearer fixture-token")
+    }
+
+    #[tokio::test]
+    async fn download_handle_accepts_an_authenticated_partial_upstream_response() {
+        let api = Router::new()
+            .route("/internal/mcp/v1/ro/principal", get(principal_fixture))
+            .route(
+                "/internal/mcp/v1/ro/read/obsr_artifact_read/binaries_download",
+                get(|| async {
+                    (
+                        StatusCode::PARTIAL_CONTENT,
+                        Json(json!({
+                            "data": {"base64": "YWI=", "byte_offset": 4},
+                            "revision": "\"etag\"",
+                            "truncated": true,
+                        })),
+                    )
+                }),
+            );
+        let fixture = serve(api).await;
+        let app = router(fixture.config()).expect("MCP fixture");
+        let result = json_rpc(
+            &app,
+            authenticated(
+                sdk_request(
+                    "tools/call",
+                    json!({
+                        "name": "obsr_artifact_read",
+                        "arguments": {
+                            "action": "binaries_download", "project": "Project",
+                            "repository": "standard", "arch": "x86_64", "package": "pkg",
+                            "file": "pkg.rpm", "handle": "opaque-handle",
+                            "offset": 4, "length": 2, "encoding": "base64",
+                        }
+                    }),
+                ),
+                "Bearer fixture-token",
+            ),
+        )
+        .await;
+        assert_eq!(
+            result["result"]["structuredContent"]["data"]["base64"],
+            "YWI="
         );
-        request
+        assert_eq!(
+            result["result"]["structuredContent"]["data"]["byte_offset"],
+            4
+        );
+    }
+
+    #[tokio::test]
+    async fn generic_read_encodes_allowlisted_query_and_preserves_response_envelope() {
+        let (hits, mut observed) = mpsc::unbounded_channel();
+        let api = Router::new()
+            .route("/internal/mcp/v1/ro/principal", get(principal_fixture))
+            .route(
+                "/internal/mcp/v1/ro/read/obsr_build_read/results_get",
+                get(move |request: Request| {
+                    let hits = hits.clone();
+                    async move {
+                        let (parts, _) = request.into_parts();
+                        hits.send(parts).expect("observe read request");
+                        Json(json!({
+                            "data": [{"value": "untrusted server data"}],
+                            "revision": "rev-17",
+                            "next_cursor": "next-page",
+                            "truncated": true,
+                        }))
+                    }
+                }),
+            );
+        let fixture = serve(api).await;
+        let app = router(fixture.config()).expect("MCP fixture");
+        let tool = "obsr_build_read";
+        let arguments = json!({
+            "action": "results_get",
+            "project": "project:one%2F+#&",
+            "repository": ["r&a", "r\"🦀"],
+            "page_limit": 5,
+        });
+        let mut invalid = arguments.clone();
+        invalid["cmd"] = json!("wipe");
+        for arguments in [
+            invalid,
+            json!({"action": "results_get", "project": "../outside"}),
+        ] {
+            let request = authenticated(
+                sdk_request("tools/call", json!({"name": tool, "arguments": arguments})),
+                "Bearer fixture-token",
+            );
+            assert_eq!(json_rpc(&app, request).await["error"]["code"], -32602);
+            assert!(matches!(
+                observed.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
+        }
+        let request = authenticated(
+            sdk_request("tools/call", json!({"name": tool, "arguments": arguments})),
+            "Bearer fixture-token",
+        );
+        let response = app.oneshot(request).await.expect("MCP read response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let trace = response.headers()["x-request-id"]
+            .to_str()
+            .expect("trace header")
+            .to_owned();
+        let body = to_bytes(response.into_body(), protocol::MAX_BODY)
+            .await
+            .expect("read response");
+        let result: Value = serde_json::from_slice(&body).expect("MCP read result");
+        assert_eq!(
+            result["result"]["structuredContent"],
+            json!({
+                "data": [{"value": "untrusted server data"}],
+                "revision": "rev-17",
+                "next_cursor": "next-page",
+                "truncated": true,
+                "trace_id": trace,
+            })
+        );
+        let hit = observed.try_recv().expect("forwarded GET");
+        assert_eq!(hit.method, Method::GET);
+        assert_eq!(hit.headers[header::AUTHORIZATION], "Bearer fixture-token");
+        assert_eq!(hit.headers["x-request-id"], trace);
+        assert!(!hit.headers.contains_key(header::COOKIE));
+        let query: Vec<_> =
+            url::form_urlencoded::parse(hit.uri.query().expect("query").as_bytes()).collect();
+        assert_eq!(
+            query
+                .iter()
+                .map(|(key, value)| (key.as_ref(), value.as_ref()))
+                .collect::<Vec<_>>(),
+            [
+                ("project", "project:one%2F+#&"),
+                ("repository", r#"["r&a","r\"🦀"]"#),
+                ("page_limit", "5"),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -781,13 +1094,14 @@ mod tests {
     #[tokio::test]
     async fn denial_after_sse_opens_is_a_sanitized_final_tool_result() {
         #[derive(Clone, Default)]
-        struct LogCapture(Arc<Mutex<Vec<u8>>>);
+        struct LogCapture(Arc<Mutex<Vec<u8>>>, Arc<tokio::sync::Notify>);
         impl io::Write for LogCapture {
             fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
                 self.0
                     .lock()
                     .expect("capture writer")
                     .extend_from_slice(bytes);
+                self.1.notify_one();
                 Ok(bytes.len())
             }
 
@@ -802,7 +1116,9 @@ mod tests {
             .with_env_filter("off,obsr_mcp=info")
             .with_writer(move || logs.clone())
             .finish();
-        let _subscriber = tracing::subscriber::set_default(subscriber);
+        // The SDK's worker and the caller can both finish the same stream.
+        // Use one subscriber for both; select this request by trace below.
+        tracing::subscriber::set_global_default(subscriber).expect("test audit subscriber");
         let api = Router::new()
             .route("/internal/mcp/v1/ro/principal", get(principal_fixture))
             .route(
@@ -852,8 +1168,24 @@ mod tests {
                 "code": "forbidden", "upstream_status": 403, "trace_id": trace
             })
         );
-        let bytes = capture.0.lock().expect("capture buffer");
-        let logs = std::str::from_utf8(&bytes).expect("JSON audit UTF-8");
+        let (streamed, logs) = timeout(Duration::from_secs(2), async {
+            loop {
+                {
+                    let bytes = capture.0.lock().expect("capture buffer");
+                    let logs = std::str::from_utf8(&bytes).expect("JSON audit UTF-8");
+                    if let Some(streamed) = logs
+                        .lines()
+                        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                        .find(|record| record["fields"]["trace_id"] == trace)
+                    {
+                        break (streamed, logs.to_owned());
+                    }
+                }
+                capture.1.notified().await;
+            }
+        })
+        .await
+        .expect("correlated audit");
         for secret in [
             "fixture-token",
             "fixture-progress",
@@ -864,11 +1196,6 @@ mod tests {
                 "logged sensitive input or upstream text"
             );
         }
-        let streamed = logs
-            .lines()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .find(|record| record["fields"]["trace_id"] == trace)
-            .expect("correlated audit");
         assert_eq!(streamed["fields"]["subject_id"], 1);
         assert_eq!(streamed["fields"]["mode"], "ro");
         assert_eq!(streamed["fields"]["action"], "about");
