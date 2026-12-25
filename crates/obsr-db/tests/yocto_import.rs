@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use obsr_db::build::jobs::{FinishedYoctoImport, JobAttempt, PgBuildJobs};
+use obsr_db::build::jobs::{BuildJobRepository, FinishedYoctoImport, JobAttempt, PgBuildJobs};
 use obsr_db::build::{BuildError, SchedulerEpoch, Target};
 use obsr_db::testing::TestDb;
 use obsr_db::yocto::plans;
@@ -360,7 +360,7 @@ async fn racing_imports_and_receipt_checks_observe_only_committed_settlement() {
 }
 
 #[tokio::test]
-async fn zero_adoption_can_replay_after_its_pinned_plan_is_pruned() {
+async fn zero_adoption_can_replay_after_plan_pruning_and_recover_after_job_purge() {
     let db = TestDb::start().await;
     let pool = db.db().pool();
     let composition = Composition::seed(pool, "Pruned").await;
@@ -425,6 +425,75 @@ async fn zero_adoption_can_replay_after_its_pinned_plan_is_pruned() {
         settlement_state(pool, job).await,
         (0, 0, 0, 0, 1, "done".into(), 3, 1)
     );
+
+    let other = Composition::seed(pool, "WrongRoute").await;
+    let mut tx = pool.begin().await.expect("begin terminal job purge");
+    let cutoff = sqlx::query_scalar("SELECT clock_timestamp() + interval '1 day'")
+        .fetch_one(&mut *tx)
+        .await
+        .expect("read terminal cutoff");
+    assert_eq!(
+        PgBuildJobs
+            .purge_terminal(&mut tx, cutoff)
+            .await
+            .expect("purge the settled job"),
+        1
+    );
+    tx.commit().await.expect("commit terminal job purge");
+
+    let mut tx = pool.begin().await.expect("begin post-purge recovery");
+    assert!(
+        import_committed(&mut tx, composition.shard, &composition.target, job, LEASE)
+            .await
+            .expect("recover the committed zero-adoption import without a job")
+    );
+    assert!(matches!(
+        begin_import(
+            &mut tx,
+            composition.shard,
+            &composition.target,
+            job,
+            LEASE,
+            &report
+        )
+        .await,
+        Err(BuildError::Fenced)
+    ));
+    let stale = JobAttempt {
+        attempt: Attempt::new(0),
+        ..job
+    };
+    for (shard, target, attempt, lease) in [
+        (composition.shard, &composition.target, stale, LEASE),
+        (
+            composition.shard,
+            &composition.target,
+            job,
+            LeaseId::new(70),
+        ),
+        (other.shard, &composition.target, job, LEASE),
+        (composition.shard, &other.target, job, LEASE),
+    ] {
+        assert!(matches!(
+            import_committed(&mut tx, shard, target, attempt, lease).await,
+            Err(BuildError::Fenced)
+        ));
+    }
+    tx.commit().await.expect("close post-purge recovery");
+
+    let state: (bool, bool, i64, i64) = sqlx::query_as(
+        "SELECT EXISTS (SELECT FROM build_jobs WHERE id = $1),
+                EXISTS (SELECT FROM yocto_job_settlements WHERE job_id = $1),
+                requested_generation, settle_seq
+         FROM yocto_targets WHERE repository_id = $2 AND arch = $3",
+    )
+    .bind(job.id.get())
+    .bind(composition.target.repository_id)
+    .bind(composition.target.arch.as_str())
+    .fetch_one(pool)
+    .await
+    .expect("read job and replay receipt existence and target watermarks");
+    assert_eq!(state, (false, false, 3, 1));
     db.close().await;
 }
 
@@ -433,41 +502,46 @@ async fn import_exposes_unreported_dependency_failure_and_records_batch_recovery
     let db = TestDb::start().await;
     let pool = db.db().pool();
     let composition = Composition::seed(pool, "Dependencies").await;
-    let units = &[("consumer", A), ("dep", B)];
+    // The caller's graph has two direct edges, consumer -> dep and consumer -> other.
+    // The fixture plan only indexes unit identities and signatures; graph policy is outside DB.
+    let units = &[("consumer", A), ("dep", B), ("other", A)];
     let plan = composition.plan(pool, units).await;
-    let dep = finish(
+    let dependencies = finish(
         pool,
-        composition.enqueue(pool, plan, &[&["dep"]]).await[0],
+        composition.enqueue(pool, plan, &[&["dep", "other"]]).await[0],
         false,
     )
     .await;
     let report = output(
-        vec![YoctoUnitResult {
-            unit: unit("dep"),
-            status: YoctoUnitStatus::Failed {
-                actual_signature: Some(signature(B)),
-                details: Some("compile failed".into()),
+        vec![
+            YoctoUnitResult {
+                unit: unit("dep"),
+                status: YoctoUnitStatus::Failed {
+                    actual_signature: Some(signature(B)),
+                    details: Some("compile failed".into()),
+                },
             },
-        }],
+            succeeded("other", A),
+        ],
         vec![],
     );
-    let mut tx = pool.begin().await.expect("begin dependency failure import");
-    let YoctoImportStart::Pending(handle) = composition.begin(&mut tx, dep, &report).await else {
-        panic!("dependency attempt must be pending");
+    let mut tx = pool.begin().await.expect("begin dependency import");
+    let YoctoImportStart::Pending(handle) = composition.begin(&mut tx, dependencies, &report).await
+    else {
+        panic!("dependency batch must be pending");
     };
+    let failure = decision(
+        "dep",
+        YoctoResultState::Failed,
+        Some(B),
+        Some("compile failed"),
+    );
+    let success = decision("other", YoctoResultState::Succeeded, Some(A), None);
     handle
-        .apply(
-            &[decision(
-                "dep",
-                YoctoResultState::Failed,
-                Some(B),
-                Some("compile failed"),
-            )],
-            &[],
-        )
+        .apply(&[failure.clone(), success.clone()], &[])
         .await
-        .expect("settle the failed dependency");
-    tx.commit().await.expect("commit dependency failure");
+        .expect("settle the dependency batch");
+    tx.commit().await.expect("commit dependency results");
 
     let plan = composition.plan(pool, units).await;
     let consumer = finish(
@@ -476,13 +550,15 @@ async fn import_exposes_unreported_dependency_failure_and_records_batch_recovery
         false,
     )
     .await;
-    let blocked = YoctoUnitResult {
-        unit: unit("consumer"),
-        status: YoctoUnitStatus::Blocked {
-            dependency: unit("dep"),
-        },
-    };
-    let report = output(vec![blocked.clone()], vec![]);
+    let report = output(
+        vec![YoctoUnitResult {
+            unit: unit("consumer"),
+            status: YoctoUnitStatus::Blocked {
+                dependency: unit("other"),
+            },
+        }],
+        vec![],
+    );
     let mut tx = pool.begin().await.expect("begin consumer-only import");
     let YoctoImportStart::Pending(handle) = composition.begin(&mut tx, consumer, &report).await
     else {
@@ -491,29 +567,18 @@ async fn import_exposes_unreported_dependency_failure_and_records_batch_recovery
     let view = handle.view();
     assert_eq!(view.members.len(), 1);
     assert_eq!(view.members[0].unit, unit("consumer"));
-    let [prior] = view.unit_results.as_slice() else {
-        panic!("expected the failure of the unreported dependency");
+    assert_eq!(view.current_plan.as_ref().expect("current plan").id, plan);
+    let [failed, named] = view.unit_results.as_slice() else {
+        panic!("expected the current-signature results of both direct dependencies");
     };
-    assert_eq!(prior.job, dep);
-    assert_eq!(
-        prior.result,
-        decision(
-            "dep",
-            YoctoResultState::Failed,
-            Some(B),
-            Some("compile failed")
-        )
-    );
+    assert_eq!(failed.job, dependencies);
+    assert_eq!(failed.expected_signature, signature(B));
+    assert_eq!(failed.result, failure);
+    assert_eq!(named.expected_signature, signature(A));
+    assert_eq!(named.result, success);
+    let blocked = decision("consumer", YoctoResultState::Blocked, None, Some("dep"));
     handle
-        .apply(
-            &[decision(
-                "consumer",
-                YoctoResultState::Blocked,
-                None,
-                Some("dep"),
-            )],
-            &[],
-        )
+        .apply(std::slice::from_ref(&blocked), &[])
         .await
         .expect("apply a caller-confirmed block on an unreported direct dependency");
     tx.commit().await.expect("commit blocked consumer");
@@ -527,18 +592,29 @@ async fn import_exposes_unreported_dependency_failure_and_records_batch_recovery
         false,
     )
     .await;
-    let report = output(vec![blocked, succeeded("dep", B)], vec![]);
+    let report = output(
+        vec![
+            YoctoUnitResult {
+                unit: unit("consumer"),
+                status: YoctoUnitStatus::Blocked {
+                    dependency: unit("dep"),
+                },
+            },
+            succeeded("dep", B),
+        ],
+        vec![],
+    );
     let mut tx = pool.begin().await.expect("begin recovery batch import");
     let YoctoImportStart::Pending(handle) = composition.begin(&mut tx, batch, &report).await else {
         panic!("recovery batch must be pending");
     };
-    assert!(
-        handle
-            .view()
-            .unit_results
-            .iter()
-            .any(|stored| stored.job == dep && stored.result.state == YoctoResultState::Failed)
-    );
+    let [stored_block, failed, _] = handle.view().unit_results.as_slice() else {
+        panic!("expected the persisted block and both dependency results");
+    };
+    assert_eq!(stored_block.job, consumer);
+    assert_eq!(stored_block.result, blocked);
+    assert_eq!(failed.job, dependencies);
+    assert_eq!(failed.result, failure);
     handle
         .apply(
             &[
@@ -564,21 +640,44 @@ async fn import_exposes_unreported_dependency_failure_and_records_batch_recovery
         latest,
         [
             ("consumer".into(), "failed".into(), batch.id.get()),
-            ("dep".into(), "succeeded".into(), batch.id.get())
+            ("dep".into(), "succeeded".into(), batch.id.get()),
+            ("other".into(), "succeeded".into(), dependencies.id.get()),
         ]
     );
-    let history: Vec<(String, String, i64)> =
-        sqlx::query_as("SELECT unit, status, job_id FROM yocto_unit_history ORDER BY job_id, unit")
-            .fetch_all(pool)
-            .await
-            .expect("read all distinct attempts after recovery");
+    let history: Vec<(String, String, i64, Option<String>)> = sqlx::query_as(
+        "SELECT unit, status, job_id, details FROM yocto_unit_history ORDER BY job_id, unit",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("read all distinct attempts after recovery");
     assert_eq!(
         history,
         [
-            ("dep".into(), "failed".into(), dep.id.get()),
-            ("consumer".into(), "blocked".into(), consumer.id.get()),
-            ("consumer".into(), "failed".into(), batch.id.get()),
-            ("dep".into(), "succeeded".into(), batch.id.get()),
+            (
+                "dep".into(),
+                "failed".into(),
+                dependencies.id.get(),
+                Some("compile failed".into())
+            ),
+            (
+                "other".into(),
+                "succeeded".into(),
+                dependencies.id.get(),
+                None
+            ),
+            (
+                "consumer".into(),
+                "blocked".into(),
+                consumer.id.get(),
+                Some("dep".into())
+            ),
+            (
+                "consumer".into(),
+                "failed".into(),
+                batch.id.get(),
+                Some("blocking dependency dep is not failed".into())
+            ),
+            ("dep".into(), "succeeded".into(), batch.id.get(), None),
         ]
     );
     db.close().await;
