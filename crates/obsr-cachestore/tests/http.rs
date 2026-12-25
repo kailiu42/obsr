@@ -1,0 +1,567 @@
+use std::{
+    io,
+    net::SocketAddr,
+    path::Path,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use axum::{
+    Extension, Router,
+    body::{Body, to_bytes},
+    http::{Method, Request, StatusCode, header},
+    response::Response,
+    serve::Listener,
+};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use obsr_cachestore::{CacheStore, router};
+use obsr_db::{
+    testing::TestDb,
+    yocto::{domains, hashequiv},
+};
+use obsr_filestore::{Volume, VolumeIdentity, VolumeOptions};
+use obsr_proto::{
+    capability::{CapabilityKeyring, CapabilitySigner, CapabilityToken},
+    dataplane::REPR_DIGEST,
+    worker::v1::{CacheGrant, CapabilityClaims},
+};
+use obsr_storage_client::{
+    cache::{CacheClass, CacheCreation, CacheKey, CacheMetadata},
+    server::auth::{AuthError, CallerAuthenticator, ServiceTokenVerifier, Verification},
+    worker::{BbservService, CacheClient},
+};
+use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+use sha2::{Digest as _, Sha256};
+use sqlx::{PgPool, postgres::PgPoolOptions};
+use tokio::{
+    io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader},
+    net::{TcpListener, TcpStream},
+    time::timeout,
+};
+use tokio_rustls::{TlsAcceptor, server::TlsStream};
+use tokio_util::sync::CancellationToken;
+use tower::ServiceExt as _;
+
+const PUBLIC_PEM: &str = "\
+-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAA6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg=
+-----END PUBLIC KEY-----
+";
+const KEY: &str = "cache-fixture";
+const FETCH: &str = "fetch-supervisor";
+const SERVICE: &str = "trusted-control-plane";
+const LIMIT: Duration = Duration::from_secs(5);
+
+struct Service(&'static str);
+
+impl ServiceTokenVerifier for Service {
+    fn verify<'a>(&'a self, bearer: &'a str) -> Verification<'a> {
+        Box::pin(async move {
+            if bearer == self.0 {
+                Ok(())
+            } else {
+                Err(AuthError::Forbidden)
+            }
+        })
+    }
+}
+
+fn token(grants: &[(i64, bool, bool)]) -> CapabilityToken {
+    let mut der = [0; 48];
+    der[..16].copy_from_slice(b"\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x22\x04\x20");
+    der[16..]
+        .iter_mut()
+        .zip(0..32)
+        .for_each(|(dst, src)| *dst = src);
+    let label = ["PRIVATE", "KEY"].join(" ");
+    let pem = format!(
+        "-----BEGIN {label}-----\n{}\n-----END {label}-----\n",
+        STANDARD.encode(der)
+    );
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("wall time")
+        .as_secs();
+    CapabilitySigner::from_pkcs8_pem(KEY, &pem)
+        .expect("test signer")
+        .issue(&CapabilityClaims {
+            job_id: 1,
+            attempt: 1,
+            lease_id: 1,
+            worker_id: "build-worker".into(),
+            issued_at: now - 1,
+            not_after: now + 60,
+            caches: grants
+                .iter()
+                .map(|&(domain, read, write)| CacheGrant {
+                    domain,
+                    read,
+                    write,
+                })
+                .collect(),
+            ..Default::default()
+        })
+        .expect("test capability")
+}
+
+async fn store(path: &Path, reserve_free_bytes: u64) -> CacheStore {
+    CacheStore::new(
+        Volume::open(
+            path,
+            VolumeIdentity::new("cache", "test"),
+            VolumeOptions {
+                reserve_free_bytes,
+                ..VolumeOptions::default()
+            },
+        )
+        .await
+        .expect("open test volume"),
+    )
+}
+
+fn app(store: CacheStore, pool: PgPool) -> Router {
+    let keys = CapabilityKeyring::from_pem_entries([(KEY, PUBLIC_PEM)]).expect("test keys");
+    router(
+        store,
+        pool,
+        CallerAuthenticator::new(keys, Service(SERVICE)).with_fetch_service(Service(FETCH)),
+        1024 * 1024,
+    )
+}
+
+fn lazy_pool() -> PgPool {
+    PgPoolOptions::new()
+        .connect_lazy("postgres://127.0.0.1/cachestore_routes_do_not_access_db")
+        .expect("unused cache route pool")
+}
+
+fn digest(bytes: &[u8]) -> String {
+    format!("sha-256=:{}:", STANDARD.encode(Sha256::digest(bytes)))
+}
+
+async fn request(
+    app: &Router,
+    method: Method,
+    route: &str,
+    bearer: &str,
+    payload: &'static [u8],
+    expected: &'static [u8],
+) -> Response {
+    let mut request = Request::builder()
+        .method(method.clone())
+        .uri(route)
+        .header(header::AUTHORIZATION, format!("Bearer {bearer}"));
+    if method == Method::PUT {
+        request = request
+            .header(header::CONTENT_LENGTH, payload.len())
+            .header(header::IF_NONE_MATCH, "*")
+            .header("content-digest", digest(expected));
+    }
+    app.clone()
+        .oneshot(request.body(Body::from(payload)).expect("request"))
+        .await
+        .expect("test response")
+}
+
+#[tokio::test]
+async fn immutable_worker_writes_and_isolated_reads() {
+    let temp = tempfile::tempdir().expect("volume");
+    let app = app(store(temp.path(), 0).await, lazy_pool());
+    let acl = token(&[(1, true, false), (2, true, true), (3, true, false)]);
+    let key = "/v1/cache/2/sstate/dir/item";
+    let bytes: &[u8] = b"one immutable entry";
+    for (body, expected, status) in [
+        (
+            &b"wrong"[..],
+            &b"right"[..],
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (bytes, bytes, StatusCode::CREATED),
+        (bytes, bytes, StatusCode::NO_CONTENT),
+        (&b"other"[..], &b"other"[..], StatusCode::CONFLICT),
+    ] {
+        assert_eq!(
+            request(&app, Method::PUT, key, acl.as_str(), body, expected)
+                .await
+                .status(),
+            status
+        );
+    }
+    for class in ["sstate", "download", "plan", "attribution"] {
+        let domain = if class == "sstate" { 1 } else { 2 };
+        let path = format!("/v1/cache/{domain}/{class}/dir/item");
+        assert_eq!(
+            request(&app, Method::PUT, &path, acl.as_str(), bytes, bytes)
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    for domain in [1, 3, 4] {
+        let path = format!("/v1/cache/{domain}/sstate/dir/item");
+        let status = if domain == 4 {
+            StatusCode::FORBIDDEN
+        } else {
+            StatusCode::NOT_FOUND
+        };
+        assert_eq!(
+            request(&app, Method::GET, &path, acl.as_str(), b"", b"")
+                .await
+                .status(),
+            status
+        );
+    }
+    for method in [Method::GET, Method::HEAD] {
+        let response = request(&app, method.clone(), key, acl.as_str(), b"", b"").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_LENGTH],
+            bytes.len().to_string()
+        );
+        assert_eq!(response.headers()[REPR_DIGEST], digest(bytes));
+        let body = to_bytes(response.into_body(), 1024)
+            .await
+            .expect("read cached bytes");
+        assert_eq!(
+            body.as_ref(),
+            if method == Method::GET { bytes } else { b"" }
+        );
+    }
+    let ancestor = token(&[(2, true, false)]);
+    assert_eq!(
+        request(&app, Method::GET, key, ancestor.as_str(), b"", b"")
+            .await
+            .status(),
+        StatusCode::OK,
+    );
+    let no_ancestor = token(&[(3, true, true)]);
+    assert_eq!(
+        request(&app, Method::GET, key, no_ancestor.as_str(), b"", b"")
+            .await
+            .status(),
+        StatusCode::FORBIDDEN,
+    );
+}
+
+#[tokio::test]
+async fn fetch_and_control_plane_use_separate_credentials() {
+    let temp = tempfile::tempdir().expect("volume");
+    let store = store(temp.path(), 0).await;
+    let plan = CacheKey::new(2, CacheClass::Plan, "plan.json.zst").expect("plan key");
+    let mut writer = store.stage().await.expect("stage plan");
+    writer
+        .write_chunk(b"trusted plan")
+        .await
+        .expect("write plan");
+    store
+        .publish(writer, &plan, None)
+        .await
+        .expect("publish plan");
+    let app = app(store, lazy_pool());
+    let acl = token(&[(2, true, true)]);
+    for (caller, path, status) in [
+        (
+            FETCH,
+            "/v1/cache-fetch/2/download/a.tar",
+            StatusCode::CREATED,
+        ),
+        (
+            FETCH,
+            "/v1/cache-fetch/2/download/a.tar.done",
+            StatusCode::BAD_REQUEST,
+        ),
+        (FETCH, "/v1/cache-fetch/2/plan/path", StatusCode::FORBIDDEN),
+        (
+            SERVICE,
+            "/v1/cache-fetch/2/download/b.tar",
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            acl.as_str(),
+            "/v1/cache-fetch/2/download/c.tar",
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        assert_eq!(
+            request(&app, Method::PUT, path, caller, b"tar", b"tar")
+                .await
+                .status(),
+            status
+        );
+    }
+    for (caller, path, status) in [
+        (
+            SERVICE,
+            "/v1/cache-internal/2/plan/plan.json.zst",
+            StatusCode::OK,
+        ),
+        (
+            SERVICE,
+            "/v1/cache-internal/2/download/a.tar",
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            FETCH,
+            "/v1/cache-internal/2/plan/plan.json.zst",
+            StatusCode::FORBIDDEN,
+        ),
+        (acl.as_str(), "/v1/cache/2/download/a.tar", StatusCode::OK),
+    ] {
+        assert_eq!(
+            request(&app, Method::GET, path, caller, b"", b"")
+                .await
+                .status(),
+            status
+        );
+    }
+}
+
+#[tokio::test]
+async fn space_reserve_rejects_writes_but_allows_reads_after_reopen() {
+    let temp = tempfile::tempdir().expect("volume");
+    let acl = token(&[(2, true, true)]);
+    let key = "/v1/cache/2/sstate/a";
+    let first = app(store(temp.path(), 0).await, lazy_pool());
+    assert_eq!(
+        request(&first, Method::PUT, key, acl.as_str(), b"saved", b"saved")
+            .await
+            .status(),
+        StatusCode::CREATED
+    );
+    drop(first);
+    let full = app(store(temp.path(), u64::MAX).await, lazy_pool());
+    assert_eq!(
+        request(
+            &full,
+            Method::PUT,
+            "/v1/cache/2/sstate/b",
+            acl.as_str(),
+            b"x",
+            b"x"
+        )
+        .await
+        .status(),
+        StatusCode::INSUFFICIENT_STORAGE
+    );
+    let persisted = request(&full, Method::GET, key, acl.as_str(), b"", b"").await;
+    assert_eq!(persisted.status(), StatusCode::OK);
+    assert_eq!(
+        to_bytes(persisted.into_body(), 16).await.expect("body"),
+        "saved"
+    );
+}
+
+struct Tls {
+    tcp: TcpListener,
+    acceptor: TlsAcceptor,
+}
+
+impl Listener for Tls {
+    type Io = TlsStream<TcpStream>;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            let (tcp, addr) = Listener::accept(&mut self.tcp).await;
+            if let Ok(Ok(tls)) = timeout(LIMIT, self.acceptor.accept(tcp)).await {
+                return (tls, addr);
+            }
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.tcp.local_addr()
+    }
+}
+
+async fn tls() -> (Tls, String) {
+    let mut ca = CertificateParams::default();
+    ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca_key = KeyPair::generate().expect("generate local CA");
+    let ca_cert = ca.self_signed(&ca_key).expect("self-sign local CA");
+    let key = KeyPair::generate().expect("generate loopback key");
+    let cert = CertificateParams::new(vec!["127.0.0.1".into()])
+        .expect("loopback SAN")
+        .signed_by(&key, &Issuer::new(ca, ca_key))
+        .expect("issue server certificate");
+    #[expect(
+        deprecated,
+        reason = "loopback fixture uses the project's ring provider"
+    )]
+    let provider = rustls::crypto::ring::default_provider();
+    let mut config = rustls::ServerConfig::builder_with_provider(provider.into())
+        .with_safe_default_protocol_versions()
+        .expect("TLS versions")
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.der().clone()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+        )
+        .expect("TLS cert and key");
+    config.alpn_protocols.push(b"http/1.1".to_vec());
+    let tcp = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    (
+        Tls {
+            tcp,
+            acceptor: TlsAcceptor::from(Arc::new(config)),
+        },
+        ca_cert.pem(),
+    )
+}
+
+#[tokio::test]
+async fn worker_client_transfers_objects_over_tls() {
+    let temp = tempfile::tempdir().expect("volume");
+    let app = app(store(temp.path(), 0).await, lazy_pool());
+    let (listener, ca) = tls().await;
+    let origin = format!("https://{}", listener.local_addr().expect("address"));
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.expect("serve") });
+    let client = CacheClient::builder(&origin)
+        .expect("client")
+        .ca_pem(ca.as_bytes())
+        .connect_timeout(LIMIT)
+        .read_timeout(LIMIT)
+        .create_timeout(LIMIT)
+        .build()
+        .expect("TLS client");
+    let path = temp.path().join("upload");
+    let bytes = b"client transfer";
+    std::fs::write(&path, bytes).expect("fixture");
+    let key = CacheKey::new(2, CacheClass::Sstate, "dir/item").expect("valid key");
+    let meta = CacheMetadata {
+        sha256: hex::encode(Sha256::digest(bytes))
+            .try_into()
+            .expect("hex digest"),
+        size: bytes.len() as u64,
+    };
+    let acl = token(&[(2, true, true)]);
+    assert_eq!(
+        client
+            .create(&key, &meta, &acl, &path)
+            .await
+            .expect("create"),
+        CacheCreation::Created
+    );
+    let mut output = Vec::new();
+    assert_eq!(
+        client
+            .read(&key, &meta.sha256, &acl, &mut output)
+            .await
+            .expect("read"),
+        meta
+    );
+    assert_eq!(output, bytes);
+    task.abort();
+}
+
+#[tokio::test]
+async fn bbserv_upgrade_checks_ancestry_and_never_writes_outside_session_domain() {
+    let db = TestDb::start().await;
+    let pool = db.db().pool();
+    let mut tx = pool.begin().await.expect("setup transaction");
+    let parent = domains::create_domain(&mut tx, "parent", None)
+        .await
+        .expect("parent")
+        .id;
+    let child = domains::create_domain(&mut tx, "child", None)
+        .await
+        .expect("child")
+        .id;
+    domains::set_parent(&mut tx, child, Some(parent))
+        .await
+        .expect("lineage");
+    tx.commit().await.expect("commit setup");
+    let temp = tempfile::tempdir().expect("volume");
+    let shutdown = CancellationToken::new();
+    let app = app(store(temp.path(), 0).await, pool.clone()).layer(Extension(shutdown.clone()));
+    let path = format!("/v1/bbserv/{child}/hashequiv");
+    let no_parent = token(&[(child, true, true)]);
+    let rejection = app
+        .clone()
+        .oneshot(
+            Request::get(path)
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", no_parent.as_str()),
+                )
+                .header(header::CONNECTION, "upgrade")
+                .header(header::UPGRADE, "obsr-bbserv.v1")
+                .body(Body::empty())
+                .expect("upgrade without parent grant"),
+        )
+        .await
+        .expect("rejection");
+    assert_eq!(rejection.status(), StatusCode::FORBIDDEN);
+
+    let (listener, ca) = tls().await;
+    let origin = format!("https://{}", listener.local_addr().expect("address"));
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.expect("serve") });
+    let client = CacheClient::builder(&origin)
+        .expect("client")
+        .ca_pem(ca.as_bytes())
+        .connect_timeout(LIMIT)
+        .read_timeout(LIMIT)
+        .build()
+        .expect("TLS client");
+    for can_write in [false, true] {
+        let acl = token(&[(child, true, can_write), (parent, true, false)]);
+        let stream = client
+            .connect_bbserv(child, BbservService::Hashequiv, &acl)
+            .await
+            .expect("upgrade with explicit ancestry");
+        let mut io = BufReader::new(stream);
+        io.write_all(
+            b"OEHASHEQUIV 1.1\n\n{\"report\":{\"method\":\"oe.hash\",\"taskhash\":\"task\",\"outhash\":\"out\",\"unihash\":\"equiv\"}}\n"
+        ).await.expect("report through upgraded session");
+        let mut reply = String::new();
+        timeout(LIMIT, io.read_line(&mut reply))
+            .await
+            .expect("report deadline")
+            .expect("report reply");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&reply).expect("reply JSON")["unihash"],
+            "equiv"
+        );
+        let mut db_read = pool.acquire().await.expect("inspect reports");
+        assert_eq!(
+            hashequiv::get(&mut db_read, child, "oe.hash", "task")
+                .await
+                .expect("child result"),
+            can_write.then(|| "equiv".to_owned())
+        );
+        assert_eq!(
+            hashequiv::get(&mut db_read, parent, "oe.hash", "task")
+                .await
+                .expect("parent result"),
+            None
+        );
+    }
+    let read_only = token(&[(child, true, false), (parent, true, false)]);
+    let mut pr = BufReader::new(
+        client
+            .connect_bbserv(child, BbservService::Prserv, &read_only)
+            .await
+            .expect("upgrade the PR service"),
+    );
+    pr.write_all(b"PRSERVICE 1.0\n\n{\"is-readonly\":{}}\n")
+        .await
+        .expect("query PR service");
+    let mut reply = String::new();
+    timeout(LIMIT, pr.read_line(&mut reply))
+        .await
+        .expect("PR response deadline")
+        .expect("PR response");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&reply).expect("PR JSON")["readonly"],
+        true
+    );
+    shutdown.cancel();
+    assert_eq!(
+        timeout(LIMIT, pr.read_line(&mut String::new()))
+            .await
+            .expect("shutdown closes upgraded streams")
+            .expect("read EOF"),
+        0
+    );
+    task.abort();
+}

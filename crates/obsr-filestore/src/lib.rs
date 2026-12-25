@@ -20,6 +20,7 @@ pub mod layout;
 mod path;
 mod published;
 mod read;
+mod scan;
 mod snapshot;
 pub mod tree;
 mod volume;
@@ -33,6 +34,7 @@ pub use published::{
     BuildReader, PrpDir, PrpLock, PublishArea, PublishedEntry, PublishedFormat, PublishedKind,
     PublishedListEntry, PublishedPath, SealedSnapshot, SnapshotEntry, SnapshotName, StagedSnapshot,
 };
-pub use read::{ObjectReader, ObjectStream};
-pub use volume::{Volume, VolumeIdentity, VolumeOptions};
-pub use write::{ObjectInfo, ObjectWriter, WriteOutcome};
+pub use read::{LockedObject, ObjectIdentity, ObjectReader, ObjectStream};
+pub use scan::DirectoryEntry;
+pub use volume::{FilesystemUsage, Volume, VolumeIdentity, VolumeOptions};
+pub use write::{NewObject, ObjectInfo, ObjectWriter, WriteOutcome};

@@ -18,6 +18,12 @@ pub const SHARD_PATH: &str = "/v1/shard";
 pub const CACHE_OBJECT_PATH: &str = "/v1/cache/{domain}/{class}/{*path}";
 /// Trusted fetch service ingestion into the download mirror.
 pub const CACHE_FETCH_PATH: &str = "/v1/cache-fetch/{domain}/{class}/{*path}";
+/// Service-only reads of immutable plans and attribution.
+pub const CACHE_INTERNAL_PATH: &str = "/v1/cache-internal/{domain}/{class}/{*path}";
+/// Worker access to BitBake hash equivalence and PR services.
+pub const BBSERV_PATH: &str = "/v1/bbserv/{domain}/{service}";
+/// HTTP/1.1 Upgrade protocol for a BitBake service session.
+pub const BBSERV_UPGRADE: &str = "obsr-bbserv.v1";
 /// Service-side source blob upload.
 pub const SOURCE_PUT_PATH: &str = "/v1/src/{project}/{package}/{name}";
 /// Service-side source blob download or metadata lookup.

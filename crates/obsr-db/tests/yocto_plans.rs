@@ -8,6 +8,7 @@ use obsr_db::build::{
 };
 use obsr_db::testing::TestDb;
 use obsr_db::yocto::{
+    domains,
     plans::{self, PlanError, PlanIndex},
     projects, publications,
     tasks::{self, Completion, LeasedTask, TaskError, TaskKind, TaskLease},
@@ -819,6 +820,101 @@ async fn retention_preserves_references_and_confirms_only_matching_actual_signat
     fixture.close().await;
 }
 
+#[tokio::test]
+async fn retained_blobs_pages_distinct_pairs_in_requested_domains() {
+    let (fixture, root_target, epoch) = setup().await;
+    let pool = fixture.db().pool();
+    let mut tx = pool
+        .begin()
+        .await
+        .expect("begin domain and repository setup");
+    let root = domains::create_domain(&mut tx, "root", None).await.unwrap();
+    let child = domains::create_domain(&mut tx, "child", None)
+        .await
+        .unwrap();
+    let unrelated = domains::create_domain(&mut tx, "unrelated", None)
+        .await
+        .unwrap();
+    domains::set_parent(&mut tx, child.id, Some(root.id))
+        .await
+        .unwrap();
+    let (_, child_target) = add_composition(&mut tx, "ChildComposition").await;
+    let (_, unrelated_target) = add_composition(&mut tx, "UnrelatedComposition").await;
+    for (domain, target) in [
+        (root.id, &root_target),
+        (child.id, &child_target),
+        (unrelated.id, &unrelated_target),
+    ] {
+        let project: i64 = sqlx::query_scalar("SELECT project_id FROM repositories WHERE id = $1")
+            .bind(target.repository_id)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        projects::set_domain(&mut tx, project, Some(domain))
+            .await
+            .unwrap();
+    }
+    tx.commit().await.unwrap();
+    let root_context = context(pool, &root_target).await;
+    let child_context = context(pool, &child_target).await;
+    let unrelated_context = context(pool, &unrelated_target).await;
+    install(pool, &epoch, &root_target, root_context, "b").await;
+    install(pool, &epoch, &root_target, root_context, "b").await;
+    install(pool, &epoch, &root_target, root_context, "a").await;
+    install(pool, &epoch, &child_target, child_context, "a").await;
+    install(pool, &epoch, &unrelated_target, unrelated_context, "c").await;
+    let generation = request(pool, &child_target).await;
+    let failed = start(pool, &epoch, &child_target, generation, child_context, 1).await;
+    let mut tx = pool.begin().await.unwrap();
+    let lease = claim(&mut tx, TaskKind::Plan).await.lease;
+    assert_eq!(lease.task_id, failed);
+    tasks::complete(
+        &mut tx,
+        lease,
+        Completion::Failed(&json!({"error": "failed"})),
+    )
+    .await
+    .unwrap();
+    plans::ingest(&mut tx, &epoch, &child_target, failed, None)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let scope = [child.id, root.id];
+    let mut cursor = None;
+    for expected in [
+        (root.id, digest("a")),
+        (root.id, digest("b")),
+        (child.id, digest("a")),
+    ] {
+        let page = plans::retained_blobs(&mut tx, &scope, cursor.as_ref(), 1)
+            .await
+            .unwrap();
+        assert_eq!(page, [expected]);
+        cursor = page.into_iter().next();
+    }
+    assert!(
+        plans::retained_blobs(&mut tx, &scope, cursor.as_ref(), 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        plans::retained_blobs(&mut tx, &[root.id], None, 10)
+            .await
+            .unwrap(),
+        [(root.id, digest("a")), (root.id, digest("b"))],
+        "the query only includes explicit domains and does not infer ancestry",
+    );
+    tx.commit().await.unwrap();
+    fixture.close().await;
+}
+
 async fn setup() -> (TestDb, Target, SchedulerEpoch) {
     setup_on(TestDb::start().await).await
 }
@@ -834,22 +930,30 @@ async fn setup_on(fixture: TestDb) -> (TestDb, Target, SchedulerEpoch) {
     .execute(&mut *tx)
     .await
     .expect("create source and repository shards");
+    let (_, target) = add_composition(&mut tx, "Composition").await;
+    let epoch = set_epoch(&mut tx, &target, 1).await;
+    tx.commit().await.expect("commit composition fixture");
+    (fixture, target, epoch)
+}
+
+async fn add_composition(tx: &mut PgTransaction<'_>, name: &str) -> (i64, Target) {
     let project: i64 = sqlx::query_scalar(
         "INSERT INTO projects (name, src_shard_id, repo_shard_id)
-         VALUES ('Composition', (SELECT id FROM storage_shards WHERE kind = 'src'),
+         VALUES ($1, (SELECT id FROM storage_shards WHERE kind = 'src'),
                  (SELECT id FROM storage_shards WHERE kind = 'repo')) RETURNING id",
     )
-    .fetch_one(&mut *tx)
+    .bind(name)
+    .fetch_one(&mut **tx)
     .await
     .expect("create the composition project");
-    projects::install_role(&mut tx, project, YoctoRole::Composition)
+    projects::install_role(tx, project, YoctoRole::Composition)
         .await
         .expect("enable the Yocto composition role");
     let repository_id = sqlx::query_scalar(
         "INSERT INTO repositories (project_id, name) VALUES ($1, 'machine') RETURNING id",
     )
     .bind(project)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut **tx)
     .await
     .expect("create the composition repository");
     sqlx::query(
@@ -857,16 +961,14 @@ async fn setup_on(fixture: TestDb) -> (TestDb, Target, SchedulerEpoch) {
          VALUES ($1, 'x86_64', 0), ($1, 'aarch64', 1)",
     )
     .bind(repository_id)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await
     .expect("configure both repository architectures");
     let target = Target {
         repository_id,
         arch: "x86_64".parse().expect("valid primary architecture"),
     };
-    let epoch = set_epoch(&mut tx, &target, 1).await;
-    tx.commit().await.expect("commit composition fixture");
-    (fixture, target, epoch)
+    (project, target)
 }
 
 fn other_arch(target: &Target) -> Target {

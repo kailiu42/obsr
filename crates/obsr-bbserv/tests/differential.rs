@@ -114,7 +114,6 @@ impl Listener {
             .expect("bind Rust TCP listener");
         let addr = listener.local_addr().expect("obtain Rust listener address");
         let server = Arc::new(Server::new(pool.clone(), limits));
-        let session = SessionAccess::new(domain, access);
         let task = tokio::spawn(async move {
             loop {
                 let (stream, _) = listener
@@ -124,7 +123,9 @@ impl Listener {
                 let server = Arc::clone(&server);
                 tokio::spawn(async move {
                     // The wire assertions below are responsible for protocol errors.
-                    let _ = server.serve(stream, session).await;
+                    let _ = server
+                        .serve(stream, SessionAccess::new(domain, access))
+                        .await;
                 });
             }
         });

@@ -1,0 +1,17 @@
+{{- if .Values.cachestore.enabled -}}
+{{- $context := dict "root" . "component" "cachestore" -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "obsr.cachestore.name" $context }}
+  labels:
+    {{- include "obsr.labels" $context | nindent 4 }}
+spec:
+  clusterIP: None
+  selector:
+    {{- include "obsr.selectorLabels" $context | nindent 4 }}
+  ports:
+    - name: https
+      port: {{ include "obsr.cachestore.port" $context }}
+      targetPort: https
+{{- end -}}

@@ -1,8 +1,8 @@
 use crate::{
     Component, ConfigError, LoadOptions, SecretFiles,
     components::{
-        AdminConfig, ApiConfig, DispatcherConfig, PublisherConfig, RepostoreConfig,
-        SchedulerConfig, SignerConfig, SrcstoreConfig,
+        AdminConfig, ApiConfig, CachestoreConfig, DispatcherConfig, PublisherConfig,
+        RepostoreConfig, SchedulerConfig, SignerConfig, SrcstoreConfig,
     },
     loader::load_for_check,
 };
@@ -40,6 +40,7 @@ pub fn check(component: Component, opts: &LoadOptions) -> Result<(), ConfigError
         Component::Signer => load_for_check::<SignerConfig>(opts).map(drop),
         Component::Srcstore => load_for_check::<SrcstoreConfig>(opts).map(drop),
         Component::Repostore => load_for_check::<RepostoreConfig>(opts).map(drop),
+        Component::Cachestore => load_for_check::<CachestoreConfig>(opts).map(drop),
         Component::Publisher => load_for_check::<PublisherConfig>(opts).map(drop),
         Component::Admin => load_for_check::<AdminConfig>(opts).map(drop),
     }

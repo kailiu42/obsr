@@ -524,6 +524,41 @@ pub async fn prune(
     Ok(deleted.rows_affected())
 }
 
+/// Lists distinct retained plan artifacts in `(domain_id, digest)` order.
+///
+/// Pass the last pair as the exclusive cursor for the next page. Failed plans
+/// have no blob. Use a repeatable-read transaction if pages need to share one
+/// snapshot while plans or domain assignments are changing.
+///
+/// # Errors
+///
+/// Returns a database error if the read fails or a stored digest is invalid.
+pub async fn retained_blobs(
+    conn: &mut PgConnection,
+    domain_ids: &[i64],
+    after: Option<&(i64, Sha256)>,
+    limit: u32,
+) -> Result<Vec<(i64, Sha256)>, sqlx::Error> {
+    let rows = sqlx::query_file!(
+        "src/yocto/plans/retained_blobs.sql",
+        domain_ids,
+        after.map(|(domain_id, _)| *domain_id),
+        after.map(|(_, digest)| digest.as_str()),
+        i64::from(limit),
+    )
+    .fetch_all(conn)
+    .await?;
+    rows.into_iter()
+        .map(|row| {
+            let digest = row
+                .blob_sha256
+                .try_into()
+                .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+            Ok((row.domain_id, digest))
+        })
+        .collect()
+}
+
 pub(super) async fn fence_target(
     tx: &mut PgTransaction<'_>,
     epoch: &SchedulerEpoch,

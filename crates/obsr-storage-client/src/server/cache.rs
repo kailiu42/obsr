@@ -6,8 +6,10 @@
 //! then publish with one atomic insert-if-absent operation; never implement
 //! the precondition using a separate existence check followed by an overwrite.
 
+use std::future::Future;
+
 use axum::{
-    body::Body,
+    body::{Body, Bytes},
     extract::{FromRequestParts, Path},
     http::{
         HeaderMap, HeaderValue, StatusCode,
@@ -102,8 +104,8 @@ pub struct CacheCreate {
 }
 
 impl CacheCreate {
-    /// Authorizes a conditional worker write to the exact domain. A download
-    /// write is forbidden even with a valid domain write grant.
+    /// Authorizes a conditional worker sstate write to the exact domain. All
+    /// other classes are forbidden even with a valid domain write grant.
     ///
     /// # Errors
     ///
@@ -115,7 +117,7 @@ impl CacheCreate {
         headers: &HeaderMap,
         max_size: u64,
     ) -> Result<Self, ApiError> {
-        if key.class() == CacheClass::Download
+        if key.class() != CacheClass::Sstate
             || caller
                 .0
                 .authorize(&StorageAccess::WriteCache {
@@ -194,6 +196,21 @@ impl CacheCreate {
         body: Body,
         staging: &mut (impl AsyncWrite + Unpin + Send),
     ) -> Result<VerifiedCacheCreate, ApiError> {
+        self.verify_into(body, &mut AsyncWriteStaging(staging))
+            .await
+    }
+
+    /// Verifies the body while passing each owned chunk to private staging.
+    /// The caller must discard staging on failure and only publish verified bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a body validation error or the sink's staging error unchanged.
+    pub async fn verify_into(
+        self,
+        body: Body,
+        staging: &mut impl CacheStaging,
+    ) -> Result<VerifiedCacheCreate, ApiError> {
         let mut body = body.into_data_stream();
         let mut verifier = CacheBody::new(self.size, self.digest);
         while let Some(chunk) = body
@@ -202,13 +219,10 @@ impl CacheCreate {
             .map_err(|_| invalid_body("could not read cache request body"))?
         {
             verifier.update(&chunk).map_err(body_error)?;
-            staging
-                .write_all(&chunk)
-                .await
-                .map_err(|_| staging_error())?;
+            staging.write_chunk(chunk).await?;
         }
         let actual = verifier.finish().map_err(body_error)?;
-        staging.flush().await.map_err(|_| staging_error())?;
+        staging.flush().await?;
         let sha256 = lower_hex(&actual).try_into().map_err(|_| staging_error())?;
         Ok(VerifiedCacheCreate {
             key: self.key,
@@ -217,6 +231,32 @@ impl CacheCreate {
                 size: self.size,
             },
         })
+    }
+}
+
+/// A private cache staging destination that can take ownership of body chunks.
+///
+/// Neither method may publish the staged object. Publication is only allowed
+/// after [`CacheCreate::verify_into`] succeeds.
+pub trait CacheStaging: Send {
+    /// Stages the given bytes in stream order.
+    fn write_chunk(&mut self, chunk: Bytes) -> impl Future<Output = Result<(), ApiError>> + Send;
+
+    /// Finishes any buffered writes after the body has been verified.
+    fn flush(&mut self) -> impl Future<Output = Result<(), ApiError>> + Send {
+        async { Ok(()) }
+    }
+}
+
+struct AsyncWriteStaging<'a, W>(&'a mut W);
+
+impl<W: AsyncWrite + Unpin + Send> CacheStaging for AsyncWriteStaging<'_, W> {
+    async fn write_chunk(&mut self, chunk: Bytes) -> Result<(), ApiError> {
+        self.0.write_all(&chunk).await.map_err(|_| staging_error())
+    }
+
+    async fn flush(&mut self) -> Result<(), ApiError> {
+        self.0.flush().await.map_err(|_| staging_error())
     }
 }
 
@@ -298,4 +338,62 @@ fn staging_error() -> ApiError {
         "cache_staging_failure",
         "could not stage cache object",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use sha2::{Digest, Sha256};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn staging_receives_owned_chunks_and_can_report_insufficient_storage() {
+        struct Staging {
+            bytes: Option<Bytes>,
+            reserve_exhausted: bool,
+        }
+
+        impl CacheStaging for Staging {
+            async fn write_chunk(&mut self, chunk: Bytes) -> Result<(), ApiError> {
+                if self.reserve_exhausted {
+                    return Err(ApiError::new(
+                        StatusCode::INSUFFICIENT_STORAGE,
+                        "insufficient_storage",
+                        "cache volume reserve exhausted",
+                    ));
+                }
+                self.bytes = Some(chunk);
+                Ok(())
+            }
+        }
+
+        let bytes = Bytes::from(b"sstate archive".to_vec());
+        let create = || CacheCreate {
+            key: CacheKey::new(1, CacheClass::Sstate, "archive").expect("key"),
+            size: bytes.len() as u64,
+            digest: Sha256::digest(&bytes).into(),
+        };
+        let mut staging = Staging {
+            bytes: None,
+            reserve_exhausted: false,
+        };
+        create()
+            .verify_into(Body::from(bytes.clone()), &mut staging)
+            .await
+            .expect("staged verified object");
+        assert_eq!(
+            staging.bytes.take().expect("staged chunk").as_ptr(),
+            bytes.as_ptr()
+        );
+
+        staging.reserve_exhausted = true;
+        let error = create()
+            .verify_into(Body::from(bytes.clone()), &mut staging)
+            .await
+            .expect_err("volume rejected the body");
+        assert_eq!(
+            error.into_response().status(),
+            StatusCode::INSUFFICIENT_STORAGE
+        );
+    }
 }

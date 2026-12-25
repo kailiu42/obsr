@@ -1,0 +1,50 @@
+routing:
+  mode: none
+database:
+  url: postgresql://obsr@ci-postgres.obsr.svc/obsr
+  existingSecret: ci-database
+  passwordKey: pg-password
+  tls:
+    caSecret: ci-db-ca
+storageAuth:
+  audience: ci-storage
+cachestore:
+  enabled: true
+  shard: ci-cache
+  persistence:
+    size: 32Gi
+    storageClassName: ci-storage
+  capabilityKeys:
+    - kid: dispatcher-main
+      existingSecret: ci-dispatcher-public-keys
+      publicKeyKey: public.pem
+  tls:
+    existingSecret: ci-cache-tls
+    certKey: certificate.pem
+    keyKey: private.pem
+  fetchSupervisor:
+    namespace: fetch-system
+    serviceAccountName: ci-fetch-supervisor
+    podLabels:
+      app: ci-fetch-supervisor
+    audience: ci-cache-fetch
+  networkPolicy:
+    postgresqlPeers:
+      - podSelector:
+          matchLabels:
+            cnpg.io/cluster: ci-postgres
+    dnsPeers:
+      - namespaceSelector:
+          matchLabels:
+            kubernetes.io/metadata.name: kube-system
+        podSelector:
+          matchLabels:
+            k8s-app: kube-dns
+    tokenReviewPeers:
+      - ipBlock:
+          cidr: 192.0.2.1/32
+  config:
+    storage:
+      reserve_free_bytes: 2147483648
+    gc:
+      download_retention: 720h

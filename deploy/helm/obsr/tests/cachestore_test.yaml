@@ -1,0 +1,263 @@
+suite: Yocto cachestore
+templates:
+  - templates/cachestore/config.yaml
+  - templates/cachestore/networkpolicy.yaml
+  - templates/cachestore/service.yaml
+  - templates/cachestore/statefulset.yaml
+  - templates/networkpolicy.yaml
+  - templates/storage/auth.yaml
+release:
+  name: check
+  namespace: obsr
+tests:
+  - it: is opt-in, including credentials and RBAC
+    templates:
+      - templates/cachestore/config.yaml
+      - templates/cachestore/networkpolicy.yaml
+      - templates/cachestore/service.yaml
+      - templates/cachestore/statefulset.yaml
+      - templates/storage/auth.yaml
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: runs one cache process on a single independent persistent volume
+    templates: [templates/cachestore/statefulset.yaml]
+    values: [../ci/cachestore-values.yaml]
+    asserts:
+      - hasDocuments:
+          count: 1
+      - isKind:
+          of: StatefulSet
+      - equal:
+          path: spec.replicas
+          value: 1
+      - equal:
+          path: spec.serviceName
+          value: check-cachestore
+      - equal:
+          path: spec.volumeClaimTemplates
+          value:
+            - metadata: {name: data}
+              spec:
+                accessModes: [ReadWriteOnce]
+                storageClassName: ci-storage
+                resources:
+                  requests: {storage: 32Gi}
+      - equal:
+          path: spec.template.spec.containers[0].args
+          value: [cachestore, --config, /etc/obsr/cachestore.yaml]
+      - equal:
+          path: spec.template.spec.containers[0].readinessProbe.httpGet
+          value: {path: /readyz, port: admin}
+      - equal:
+          path: spec.template.spec.automountServiceAccountToken
+          value: false
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: reviewer
+            projected:
+              defaultMode: 288
+              sources:
+                - serviceAccountToken: {path: token, expirationSeconds: 3600}
+                - configMap:
+                    name: kube-root-ca.crt
+                    items: [{key: ca.crt, path: ca.crt}]
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: server-tls
+            secret:
+              secretName: ci-cache-tls
+              defaultMode: 288
+              items:
+                - {key: certificate.pem, path: tls.crt}
+                - {key: private.pem, path: tls.key}
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: capability-keys
+            projected:
+              sources:
+                - secret:
+                    name: ci-dispatcher-public-keys
+                    items:
+                      - {key: public.pem, path: dispatcher-main.pem}
+
+  - it: serves only the TLS data port inside the cluster
+    templates: [templates/cachestore/service.yaml]
+    values: [../ci/cachestore-values.yaml]
+    asserts:
+      - hasDocuments:
+          count: 1
+      - isKind:
+          of: Service
+      - equal:
+          path: spec.clusterIP
+          value: None
+      - equal:
+          path: spec.ports
+          value: [{name: https, port: 8443, targetPort: https}]
+
+  - it: configures capability verification, two separate service identities, and overrides
+    templates: [templates/cachestore/config.yaml]
+    values: [../ci/cachestore-values.yaml]
+    asserts:
+      - equal:
+          path: data["cachestore.yaml"]
+          parse: yaml
+          innerPath: storage
+          value:
+            shard: ci-cache
+            default_shard: true
+            data_dir: /var/lib/obsr/data
+            listen: 0.0.0.0:8443
+            internal_url: https://check-cachestore.obsr.svc:8443/
+            external_url: https://check-cachestore.obsr.svc:8443/
+            reserve_free_bytes: 2147483648
+            capability_keys:
+              - {kid: dispatcher-main, public_key_file: /etc/obsr/keys/dispatcher-main.pem}
+            tls:
+              cert_file: /etc/obsr/secrets/cachestore-tls/tls.crt
+              key_file: /etc/obsr/secrets/cachestore-tls/tls.key
+            service_auth:
+              audience: ci-storage
+              allowed_service_accounts:
+                - system:serviceaccount:obsr:check-scheduler
+                - system:serviceaccount:obsr:check-api
+              token_review: &review
+                api_server: https://kubernetes.default.svc/
+                ca_file: /var/run/secrets/obsr/kubernetes/ca.crt
+                token_file: /var/run/secrets/obsr/kubernetes/token
+            fetch_auth:
+              audience: ci-cache-fetch
+              allowed_service_accounts: [system:serviceaccount:fetch-system:ci-fetch-supervisor]
+              token_review: *review
+      - equal:
+          path: data["cachestore.yaml"]
+          parse: yaml
+          innerPath: database.password_file
+          value: /etc/obsr/secrets/database/password
+      - equal:
+          path: data["cachestore.yaml"]
+          parse: yaml
+          innerPath: gc.download_retention
+          value: 720h
+
+  - it: restricts data access to client pods and egress to PG, DNS, and TokenReview
+    templates: [templates/cachestore/networkpolicy.yaml]
+    values: [../ci/cachestore-values.yaml]
+    asserts:
+      - isKind:
+          of: NetworkPolicy
+      - equal:
+          path: spec.policyTypes
+          value: [Ingress, Egress]
+      - equal:
+          path: spec.ingress
+          value:
+            - from:
+                - podSelector:
+                    matchLabels: {app.kubernetes.io/instance: check, app.kubernetes.io/part-of: obsr, app.kubernetes.io/component: worker}
+                - podSelector:
+                    matchLabels: {app.kubernetes.io/instance: check, app.kubernetes.io/part-of: obsr, app.kubernetes.io/component: pod-worker}
+                - podSelector:
+                    matchLabels: {app.kubernetes.io/instance: check, app.kubernetes.io/part-of: obsr, app.kubernetes.io/component: scheduler}
+                - podSelector:
+                    matchLabels: {app.kubernetes.io/instance: check, app.kubernetes.io/part-of: obsr, app.kubernetes.io/component: api}
+                - namespaceSelector:
+                    matchLabels: {kubernetes.io/metadata.name: fetch-system}
+                  podSelector:
+                    matchLabels: {app: ci-fetch-supervisor}
+              ports: [{protocol: TCP, port: 8443}]
+      - equal:
+          path: spec.egress
+          value:
+            - to:
+                - podSelector:
+                    matchLabels: {cnpg.io/cluster: ci-postgres}
+              ports: [{protocol: TCP, port: 5432}]
+            - to:
+                - namespaceSelector:
+                    matchLabels: {kubernetes.io/metadata.name: kube-system}
+                  podSelector:
+                    matchLabels: {k8s-app: kube-dns}
+              ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
+            - to:
+                - ipBlock:
+                    cidr: 192.0.2.1/32
+              ports: [{protocol: TCP, port: 443}]
+
+  - it: allows an egress-isolated API to reach the cache HTTPS port only
+    templates: [templates/networkpolicy.yaml]
+    values: [../ci/cachestore-values.yaml, ../ci/scheduler-values.yaml]
+    set:
+      global.domain: ci.example.test
+      networkPolicy.egress.enabled: true
+      scheduler.enabled: false
+    documentSelector:
+      path: metadata.name
+      value: check-api
+    asserts:
+      - equal:
+          path: spec.egress
+          value:
+            - to:
+                - podSelector:
+                    matchLabels: {app.kubernetes.io/instance: check, app.kubernetes.io/part-of: obsr, app.kubernetes.io/component: cachestore}
+              ports: [{protocol: TCP, port: 8443}]
+
+  - it: binds TokenReview to the cache rather than to its callers
+    templates: [templates/storage/auth.yaml]
+    values: [../ci/cachestore-values.yaml]
+    documentSelector:
+      path: kind
+      value: ClusterRoleBinding
+    asserts:
+      - equal:
+          path: subjects
+          value:
+            - {kind: ServiceAccount, name: check-cachestore, namespace: obsr}
+
+  - it: keeps only the service identity when RBAC is managed externally
+    templates: [templates/storage/auth.yaml]
+    values: [../ci/cachestore-values.yaml]
+    set:
+      rbac.create: false
+    asserts:
+      - hasDocuments:
+          count: 1
+      - isKind:
+          of: ServiceAccount
+      - equal:
+          path: automountServiceAccountToken
+          value: false
+
+  - it: rejects a shared token audience
+    templates: [templates/cachestore/statefulset.yaml]
+    values: [../ci/cachestore-values.yaml]
+    set:
+      cachestore.fetchSupervisor.audience: ci-storage
+    asserts:
+      - failedTemplate:
+          errorPattern: cachestore.fetchSupervisor.audience must differ
+
+  - it: rejects the API ServiceAccount as a fetch supervisor
+    templates: [templates/cachestore/statefulset.yaml]
+    values: [../ci/cachestore-values.yaml]
+    set:
+      cachestore.fetchSupervisor.namespace: obsr
+      cachestore.fetchSupervisor.serviceAccountName: check-api
+    asserts:
+      - failedTemplate:
+          errorPattern: cachestore.fetchSupervisor requires a dedicated ServiceAccount
+
+  - it: cannot run with the network boundary disabled
+    templates: [templates/cachestore/networkpolicy.yaml]
+    values: [../ci/cachestore-values.yaml]
+    set:
+      networkPolicy.enabled: false
+    asserts:
+      - failedTemplate:
+          errorPattern: cachestore requires networkPolicy.enabled

@@ -138,7 +138,7 @@ fn samples_load_with_mounted_secret_files() {
                 "database.password_file",
                 &document["database"]["password_file"],
             )),
-            (component != Component::Admin)
+            (!matches!(component, Component::Admin | Component::Cachestore))
                 .then(|| ("redis.password_file", &document["redis"]["password_file"])),
             (component == Component::Dispatcher).then(|| {
                 (

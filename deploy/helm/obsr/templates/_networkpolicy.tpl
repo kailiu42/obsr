@@ -78,6 +78,11 @@
   {{- $port := include "obsr.storagePort" . | int -}}
   {{- $egress = append $egress (dict "to" (list (dict "podSelector" (dict "matchLabels" $peer))) "ports" (list (dict "protocol" "TCP" "port" $port))) -}}
 {{- end -}}
+{{- if and $policy.egress.enabled .root.Values.cachestore.enabled (has .component (include "obsr.cachestore.clients" . | fromYamlArray)) -}}
+  {{- $peer := include "obsr.selectorLabels" (dict "root" .root "component" "cachestore") | fromYaml -}}
+  {{- $port := include "obsr.cachestore.port" . | int -}}
+  {{- $egress = append $egress (dict "to" (list (dict "podSelector" (dict "matchLabels" $peer))) "ports" (list (dict "protocol" "TCP" "port" $port))) -}}
+{{- end -}}
 {{- if or $ingress $egress }}
 {{- if and $appIngress (not $ports) -}}
 {{- fail (printf "networkPolicy.allow.%s.ports must list the destination ports for component or Gateway traffic" .component) -}}

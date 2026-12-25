@@ -42,6 +42,8 @@ pub enum Component {
     Srcstore,
     /// Repository storage service.
     Repostore,
+    /// Yocto cache storage service.
+    Cachestore,
     /// Repository publisher.
     Publisher,
     /// Installation administration commands.
@@ -50,13 +52,14 @@ pub enum Component {
 
 impl Component {
     /// All roles whose configuration is supported.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Api,
         Self::Scheduler,
         Self::Dispatcher,
         Self::Signer,
         Self::Srcstore,
         Self::Repostore,
+        Self::Cachestore,
         Self::Publisher,
         Self::Admin,
     ];
@@ -71,6 +74,7 @@ impl Component {
             Self::Signer => "signer",
             Self::Srcstore => "srcstore",
             Self::Repostore => "repostore",
+            Self::Cachestore => "cachestore",
             Self::Publisher => "publisher",
             Self::Admin => "admin",
         }
@@ -89,7 +93,7 @@ pub struct UnknownComponent;
 
 impl fmt::Display for UnknownComponent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("unknown component; choose api, scheduler, dispatcher, signer, srcstore, repostore, publisher, or admin")
+        f.write_str("unknown component; choose api, scheduler, dispatcher, signer, srcstore, repostore, cachestore, publisher, or admin")
     }
 }
 

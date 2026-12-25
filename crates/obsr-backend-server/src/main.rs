@@ -30,6 +30,8 @@ enum Role {
     Srcstore(roles::storage::Args),
     /// Run a build artifact and log storage shard.
     Repostore(roles::storage::Args),
+    /// Serve Yocto cache objects and BitBake services.
+    Cachestore(roles::cachestore::Args),
     /// Publish repository snapshots.
     Publisher(roles::publisher::Args),
 }
@@ -55,6 +57,7 @@ async fn run(role: Role) -> anyhow::Result<()> {
         Role::Signer(args) => roles::signer::run(args).await,
         Role::Srcstore(args) => roles::storage::run(args, ShardKind::Source).await,
         Role::Repostore(args) => roles::storage::run(args, ShardKind::Repository).await,
+        Role::Cachestore(args) => roles::cachestore::run(args).await,
         Role::Publisher(args) => roles::publisher::run(args).await,
     }
 }

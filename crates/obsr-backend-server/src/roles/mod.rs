@@ -4,6 +4,7 @@ use obsr_telemetry::{ComponentStatus, Health, MetricsHandle, bind_status_listene
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
+pub mod cachestore;
 pub mod dispatcher;
 mod heartbeat;
 pub mod publisher;
@@ -26,6 +27,7 @@ enum Component {
     Dispatcher,
     Signer,
     Storage(ShardKind),
+    Cachestore,
     Publisher,
 }
 
@@ -37,6 +39,7 @@ impl Component {
             Self::Signer => DaemonKind::Signer.as_str(),
             Self::Storage(ShardKind::Source) => "srcstore",
             Self::Storage(ShardKind::Repository) => "repostore",
+            Self::Cachestore => "cachestore",
             Self::Publisher => DaemonKind::Publisher.as_str(),
         }
     }
@@ -163,6 +166,7 @@ mod tests {
                 "repostore",
                 "obsr-repostore",
             ),
+            (Component::Cachestore, "cachestore", "obsr-cachestore"),
             (Component::Publisher, "publisher", "obsr-publisher"),
         ] {
             let health = Health::new();

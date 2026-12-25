@@ -80,6 +80,8 @@ tonic-prost-build = { workspace = true, optional = true }
 
 [dev-dependencies]
 axum = { workspace = true, features = ["http2"] }
+hyper.workspace = true
+hyper-util = { workspace = true, features = ["tokio"] }
 proptest.workspace = true
 rcgen.workspace = true
 rustls.workspace = true

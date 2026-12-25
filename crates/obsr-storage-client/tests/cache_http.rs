@@ -16,13 +16,14 @@ use std::{
 use axum::{
     Router,
     body::{Body, Bytes},
-    extract::{FromRef, State},
-    http::{HeaderMap, StatusCode, header},
+    extract::{FromRef, Path, Request, State},
+    http::{HeaderMap, StatusCode, Version, header},
     response::{IntoResponse, Response},
     routing::{any, get, put},
     serve::Listener as _,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use hyper_util::rt::TokioIo;
 use obsr_proto::{
     capability::{CapabilityKeyring, CapabilitySigner, CapabilityToken},
     worker::v1::{CacheGrant, CapabilityClaims},
@@ -30,7 +31,7 @@ use obsr_proto::{
 use obsr_storage_client::{
     ServiceToken,
     cache::{CacheClass, CacheCreation, CacheKey, CacheMetadata},
-    routes::{CACHE_FETCH_PATH, CACHE_OBJECT_PATH},
+    routes::{BBSERV_PATH, BBSERV_UPGRADE, CACHE_FETCH_PATH, CACHE_OBJECT_PATH},
     server::{
         auth::{
             AuthError, CallerAuthenticator, FetchServiceCaller, ServiceTokenVerifier, Verification,
@@ -39,11 +40,16 @@ use obsr_storage_client::{
         cache::{CacheCreate, authorize_read, read_response},
         response::ApiError,
     },
-    worker::{CacheClient, CacheError, DataPlaneError},
+    worker::{BbservService, CacheClient, CacheError, DataPlaneError},
 };
 use sha2::{Digest as _, Sha256};
 use tempfile::TempDir;
-use tokio::{sync::Barrier, task::JoinHandle};
+use tokio::{
+    io::{AsyncReadExt as _, AsyncWriteExt as _},
+    sync::Barrier,
+    task::JoinHandle,
+    time::timeout,
+};
 
 use tls::{Protocol, TlsListener};
 
@@ -143,6 +149,39 @@ async fn fetch_create(
     store.create(create, body).await
 }
 
+async fn bbserv(
+    caller: WorkerCaller,
+    Path((domain, service)): Path<(i64, String)>,
+    request: Request,
+) -> Result<Response, AuthError> {
+    authorize_read(&caller, &key(domain, CacheClass::Sstate, "archive"))?;
+    assert_eq!(request.version(), Version::HTTP_11);
+    assert_eq!(request.headers()[header::CONNECTION], "upgrade");
+    assert_eq!(request.headers()[header::UPGRADE], BBSERV_UPGRADE);
+    let protocol = if domain == ANCESTOR {
+        "wrong-protocol"
+    } else {
+        BBSERV_UPGRADE
+    };
+    let upgrade = hyper::upgrade::on(request);
+    tokio::spawn(async move {
+        let mut stream = TokioIo::new(upgrade.await.expect("upgrade"));
+        stream
+            .write_all(service.as_bytes())
+            .await
+            .expect("send banner");
+        let mut chunk = [0; 4];
+        if stream.read_exact(&mut chunk).await.is_ok() {
+            stream.write_all(&chunk).await.expect("echo raw data");
+        }
+    });
+    Ok((
+        StatusCode::SWITCHING_PROTOCOLS,
+        [(header::CONNECTION, "Upgrade"), (header::UPGRADE, protocol)],
+    )
+        .into_response())
+}
+
 impl Store {
     async fn create(&self, create: CacheCreate, body: Body) -> Result<Response, ApiError> {
         let mut staging = Vec::new();
@@ -188,6 +227,7 @@ impl Fixture {
         let router = Router::new()
             .route(CACHE_OBJECT_PATH, get(read).put(worker_create))
             .route(CACHE_FETCH_PATH, put(fetch_create))
+            .route(BBSERV_PATH, get(bbserv))
             .route(
                 "/redirect-target",
                 any(|State(state): State<Store>| async move {
@@ -434,62 +474,74 @@ async fn class_paths_are_isolated_and_writes_need_only_the_exact_write_grant() {
         let reader = capability(&[(DOMAIN, true, false), (ANCESTOR, true, false)], false);
         let ancestor_writer = capability(&[(ANCESTOR, false, true)], false);
         let path = "same/%2e%2e/with space?#.bin";
-        for (class, data) in [
-            (CacheClass::Sstate, b"shared state".as_slice()),
-            (CacheClass::Plan, b""),
-            (CacheClass::Attribution, b"attribution"),
-        ] {
-            let key = key(DOMAIN, class, path);
-            let meta = metadata(data);
-            let src = fixture.file("object", data);
-            assert_eq!(
-                fixture
-                    .client
-                    .create(&key, &meta, &writer, &src)
-                    .await
-                    .expect("create"),
-                CacheCreation::Created,
-            );
-            assert_eq!(
-                fixture
-                    .client
-                    .create(&key, &meta, &writer, &src)
-                    .await
-                    .expect("duplicate"),
-                CacheCreation::AlreadyPresent,
-            );
+        let sstate = key(DOMAIN, CacheClass::Sstate, path);
+        let meta = metadata(b"");
+        let src = fixture.file("empty-sstate", b"");
+        assert_eq!(
+            fixture
+                .client
+                .create(&sstate, &meta, &writer, &src)
+                .await
+                .expect("create"),
+            CacheCreation::Created,
+        );
+        assert_eq!(
+            fixture
+                .client
+                .create(&sstate, &meta, &writer, &src)
+                .await
+                .expect("duplicate"),
+            CacheCreation::AlreadyPresent,
+        );
+        assert!(matches!(
+            fixture
+                .client
+                .read(&sstate, &meta.sha256, &writer, &mut Vec::new())
+                .await,
+            Err(CacheError::Transfer(DataPlaneError::Forbidden))
+        ));
+        for insufficient in [&reader, &ancestor_writer] {
             assert!(matches!(
                 fixture
                     .client
-                    .read(&key, &meta.sha256, &writer, &mut Vec::new())
-                    .await,
-                Err(CacheError::Transfer(DataPlaneError::Forbidden))
-            ));
-            assert!(matches!(
-                fixture.client.create(&key, &meta, &reader, &src).await,
-                Err(CacheError::Transfer(DataPlaneError::Forbidden))
-            ));
-            assert!(matches!(
-                fixture
-                    .client
-                    .create(&key, &meta, &ancestor_writer, &src)
+                    .create(&sstate, &meta, insufficient, &src)
                     .await,
                 Err(CacheError::Transfer(DataPlaneError::Forbidden))
             ));
         }
+        assert_read(&fixture, &sstate, &meta, &reader, b"").await;
+        let content_digest = format!("sha-256=:{}:", STANDARD.encode(Sha256::digest(b"")));
         for (class, data) in [
-            (CacheClass::Sstate, b"shared state".as_slice()),
-            (CacheClass::Plan, b""),
+            (CacheClass::Plan, b"trusted plan".as_slice()),
             (CacheClass::Attribution, b"attribution"),
         ] {
-            assert_read(
-                &fixture,
-                &key(DOMAIN, class, path),
-                &metadata(data),
-                &reader,
-                data,
-            )
-            .await;
+            let reserved = key(DOMAIN, class, path);
+            assert!(matches!(
+                fixture.client.create(&reserved, &meta, &writer, &src).await,
+                Err(CacheError::Transfer(DataPlaneError::Forbidden))
+            ));
+            let response = fixture
+                .raw
+                .put(format!(
+                    "{}/v1/cache/{DOMAIN}/{}/reserved",
+                    fixture.origin,
+                    class.as_str()
+                ))
+                .bearer_auth(writer.as_str())
+                .header(header::IF_NONE_MATCH, "*")
+                .header(header::CONTENT_LENGTH, "0")
+                .header("content-digest", &content_digest)
+                .send()
+                .await
+                .expect("policy response");
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+            let trusted_meta = metadata(data);
+            fixture.store.objects.lock().expect("store lock").insert(
+                reserved.clone(),
+                (trusted_meta.clone(), Bytes::from_static(data)),
+            );
+            assert_read(&fixture, &reserved, &trusted_meta, &reader, data).await;
         }
         let ancestor_key = key(ANCESTOR, CacheClass::Sstate, path);
         let src = fixture.file("parent", b"parent");
@@ -594,7 +646,7 @@ async fn rotated_capabilities_restart_the_request_and_redirects_are_never_follow
         let bytes = vec![7; 192 * 1024];
         let meta = metadata(&bytes);
         let src = fixture.file("multi-chunk", &bytes);
-        let key_to_read = key(DOMAIN, CacheClass::Plan, "large");
+        let key_to_read = key(DOMAIN, CacheClass::Sstate, "large");
         let observations = AtomicUsize::new(0);
         let rotation = || match observations.fetch_add(1, Ordering::SeqCst) {
             0 => expired.clone(),
@@ -618,7 +670,7 @@ async fn rotated_capabilities_restart_the_request_and_redirects_are_never_follow
         assert_eq!((result, out), (meta.clone(), bytes));
         assert_eq!(observations.load(Ordering::SeqCst), 2);
 
-        let redirect = key(DOMAIN, CacheClass::Plan, "redirect");
+        let redirect = key(DOMAIN, CacheClass::Sstate, "redirect");
         let download = key(DOMAIN, CacheClass::Download, "redirect");
         let service = ServiceToken::new(fixture.file("fetch-token", FETCH_TOKEN.as_bytes()));
         for result in [
@@ -695,7 +747,7 @@ async fn atomic_create_races_do_not_overwrite_and_invalid_bodies_never_publish()
         pair => panic!("unexpected create outcomes: {pair:?}"),
     }
 
-    let absent = key(DOMAIN, CacheClass::Attribution, "invalid");
+    let absent = key(DOMAIN, CacheClass::Sstate, "invalid");
     assert!(matches!(
         fixture
             .client
@@ -710,7 +762,7 @@ async fn atomic_create_races_do_not_overwrite_and_invalid_bodies_never_publish()
             .await,
         Err(CacheError::Transfer(DataPlaneError::NotFound))
     ));
-    let corrupt = key(DOMAIN, CacheClass::Attribution, "corrupt");
+    let corrupt = key(DOMAIN, CacheClass::Sstate, "corrupt");
     fixture
         .client
         .create(&corrupt, &meta_a, &both, &file_a)
@@ -764,4 +816,49 @@ async fn malformed_server_keys_and_nonconditional_put_are_rejected() {
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(response.version(), Protocol::Http1.version());
     assert!(response.headers().contains_key(header::WWW_AUTHENTICATE));
+}
+
+#[tokio::test]
+async fn bbserv_uses_tls_http1_upgrade_and_exposes_the_raw_stream() {
+    let fixture = Fixture::start(Protocol::H2).await;
+    let token = capability(&[(DOMAIN, true, false), (ANCESTOR, true, false)], false);
+    let foreign = capability(&[(ANCESTOR, true, true)], false);
+    assert!(matches!(
+        fixture
+            .client
+            .connect_bbserv(DOMAIN, BbservService::Hashequiv, &foreign)
+            .await,
+        Err(CacheError::Transfer(DataPlaneError::Forbidden))
+    ));
+    assert!(matches!(
+        fixture
+            .client
+            .connect_bbserv(ANCESTOR, BbservService::Hashequiv, &token)
+            .await,
+        Err(CacheError::Transfer(DataPlaneError::Protocol))
+    ));
+    for (service, banner) in [
+        (BbservService::Hashequiv, b"hashequiv".as_slice()),
+        (BbservService::Prserv, b"prserv"),
+    ] {
+        let mut stream = fixture
+            .client
+            .connect_bbserv(DOMAIN, service, &token)
+            .await
+            .expect("authenticated Upgrade");
+        timeout(Duration::from_secs(2), async {
+            let mut bytes = [0; 9];
+            let received = &mut bytes[..banner.len()];
+            stream.read_exact(received).await.expect("receive banner");
+            assert_eq!(received, banner);
+            stream.write_all(b"ping").await.expect("send raw data");
+            stream
+                .read_exact(&mut bytes[..4])
+                .await
+                .expect("receive echo");
+            assert_eq!(&bytes[..4], b"ping");
+        })
+        .await
+        .expect("raw stream round trip");
+    }
 }

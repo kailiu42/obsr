@@ -1,0 +1,31 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT DISTINCT y.domain_id AS \"domain_id!\", p.blob_sha256 AS \"blob_sha256!\"\nFROM yocto_plans p\nJOIN repositories r ON r.id = p.repository_id\nJOIN yocto_projects y ON y.project_id = r.project_id\nWHERE y.domain_id = ANY($1::bigint[]) AND p.blob_sha256 IS NOT NULL\n  AND ($2::bigint IS NULL OR (y.domain_id, p.blob_sha256) > ($2, $3::text))\nORDER BY 1, 2\nLIMIT $4\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "domain_id!",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 1,
+        "name": "blob_sha256!",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8Array",
+        "Int8",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      true,
+      true
+    ]
+  },
+  "hash": "80621b955e75f31c28a1825a35821865f30021b29912411158987ff053a42f8b"
+}

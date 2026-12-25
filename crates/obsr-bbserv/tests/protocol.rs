@@ -2,7 +2,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
-use obsr_bbserv::{Access, Error, Limits, Server, SessionAccess};
+use obsr_bbserv::{Access, Error, Limits, Protocol, Server, SessionAccess};
 use serde_json::{Value, json};
 use sqlx::postgres::PgPoolOptions;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
@@ -20,13 +20,16 @@ fn server(limits: Limits) -> Arc<Server> {
 }
 
 fn connect(server: &Arc<Server>) -> (BufReader<DuplexStream>, JoinHandle<Result<(), Error>>) {
+    connect_with(server, SessionAccess::new(1, Access::ReadOnly))
+}
+
+fn connect_with(
+    server: &Arc<Server>,
+    access: SessionAccess,
+) -> (BufReader<DuplexStream>, JoinHandle<Result<(), Error>>) {
     let (client, stream) = tokio::io::duplex(4096);
     let server = Arc::clone(server);
-    let task = tokio::spawn(async move {
-        server
-            .serve(stream, SessionAccess::new(1, Access::ReadOnly))
-            .await
-    });
+    let task = tokio::spawn(async move { server.serve(stream, access).await });
     (BufReader::new(client), task)
 }
 
@@ -117,6 +120,32 @@ async fn both_protocols_reject_out_of_range_commands() {
         assert!(matches!(
             task.await.expect("session"),
             Err(Error::Protocol(_))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn restricted_sessions_reject_the_other_services_handshake() {
+    let server = server(Limits::default());
+    for (admitted, hello) in [
+        (
+            Protocol::Hash,
+            &b"PRSERVICE 1.0\n\n{\"is-readonly\":{}}\n"[..],
+        ),
+        (
+            Protocol::Pr,
+            &b"OEHASHEQUIV 1.1\nneeds-headers: true\n\n{\"ping\":{}}\n"[..],
+        ),
+    ] {
+        let access = SessionAccess::restricted(1, Access::ReadOnly, vec![], admitted);
+        let (mut client, task) = connect_with(&server, access);
+        send(&mut client, hello).await;
+        assert!(line(&mut client).await.is_empty());
+        assert!(matches!(
+            task.await.expect("session"),
+            Err(Error::Protocol(
+                "handshake does not match admitted protocol"
+            ))
         ));
     }
 }

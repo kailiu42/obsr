@@ -239,10 +239,10 @@ fn min_gc_grace() -> Duration {
     Duration::from_secs(24 * 60 * 60)
 }
 
-const fn default_max_object_bytes() -> NonZeroU64 {
+pub(super) const fn default_max_object_bytes() -> NonZeroU64 {
     NonZeroU64::new(64 * 1024 * 1024 * 1024).expect("64 GiB is nonzero")
 }
 
-const fn default_reserve_free_bytes() -> u64 {
+pub(super) const fn default_reserve_free_bytes() -> u64 {
     1024 * 1024 * 1024
 }

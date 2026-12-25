@@ -2,7 +2,7 @@
 
 This chart supplies the deployment conventions for OBSR and runs the
 OBS-compatible API, browser UI, source and repository storage shards,
-dispatcher, signer, repository publisher, and build workers.
+Yocto cachestore, dispatcher, signer, repository publisher, and build workers.
 Kubernetes 1.33 or newer and Helm 3.18 or newer are required. The optional
 service runner requires Kubernetes 1.34 or newer, and the Kubernetes build
 worker requires 1.36 or newer. See the
@@ -239,6 +239,53 @@ networkPolicy:
   TokenReview, and any other configured upstream such as the signer.
   When `redis.url` is set, also allow the configured Valkey endpoint
   in both stores' egress rules so they can publish status heartbeats.
+
+## Yocto cachestore
+
+`cachestore.enabled` defaults to `false`. The cache runs independently of
+source and repository storage and uses PostgreSQL, not Valkey. It uses one
+StatefulSet replica and one `ReadWriteOnce` claim. Set
+`cachestore.persistence.size` and optionally `storageClassName`; do not
+scale or change the shard name on an existing volume.
+
+- Set the shared PostgreSQL values and ensure database migrations have
+  been applied. Reference the dispatcher's public verification keys in
+  `cachestore.capabilityKeys`.
+- Provide `cachestore.tls.existingSecret` in the release namespace with
+  a server certificate and key. The certificate must cover the rendered
+  Service hostname (`<release>-cachestore.<namespace>.svc`, unless
+  overridden or shortened). Configure clients to trust its CA and use
+  `https://<service>.<namespace>.svc:8443/` as their dedicated cache
+  origin. The chart creates no public route, and raw BitBake connections
+  upgrade over HTTP/1.1 on that same HTTPS port.
+- Worker access uses signed capabilities scoped to the operation and
+  exact trust domain. Scheduler and API use their own ServiceAccounts
+  with projected `storageAuth.audience` tokens for internal reads.
+  Register an existing, trusted fetch supervisor with
+  `cachestore.fetchSupervisor`: its namespace, its dedicated
+  `serviceAccountName`, and `podLabels` that select only its Pods. Project
+  a token for its dedicated `audience` (`obsr-cache-fetch` by default).
+  Do not install that credential in a worker or sandbox. The chart
+  does not create the supervisor or project its caller token.
+- `networkPolicy.enabled` and a NetworkPolicy-enforcing CNI are
+  required. Incoming TCP 8443 is limited to Worker, Pod Worker
+  controller, Scheduler, and API Pods in the release namespace and to
+  the specified fetch supervisor Pods. The cache itself can reach only
+  `cachestore.networkPolicy.postgresqlPeers`, `dnsPeers`, and
+  `tokenReviewPeers` on the corresponding ports. Supply specific Pod
+  selectors or endpoint IPs (`/32` or `/128`); choose the endpoint
+  addresses and ports the CNI matches, including after Service DNAT.
+  If the fetch supervisor is egress-isolated, grant its Pods access to
+  the cache Pods on TCP 8443 and to their cluster DNS. Keep untrusted
+  workloads out of namespaces where they could obtain the allowed
+  ServiceAccounts or labels. Do not add policies that widen cache access.
+- The cache uses its own projected API-server token for TokenReview.
+  If `rbac.create: false`, grant its ServiceAccount only `create` on
+  `authentication.k8s.io/tokenreviews` externally.
+- Set limits and GC settings under `cachestore.config`, such as
+  `storage.reserve_free_bytes` or `gc.download_retention`. Download GC
+  is off by default. See [the backup and restore guide](docs/cachestore-backup.md)
+  before managing the persistent volume.
 
 ## Server-side source services
 
