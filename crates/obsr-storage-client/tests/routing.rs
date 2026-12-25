@@ -3,11 +3,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use obsr_model::types::{Attempt, FileName, JobId, PackageName, Producer, ProjectName, SrcMd5};
+use obsr_model::types::{
+    Attempt, FileName, JobId, PackageName, Producer, ProjectName, Sha256, SrcMd5,
+};
 use obsr_storage_client::routes::{
     commit_url, repository_binary_put_url, repository_binary_url, source_put_url,
     source_tree_mtimes_url, worker_binary_url, worker_followup_metadata_url, worker_followup_url,
-    worker_result_url, worker_source_url, worker_upload_url,
+    worker_layer_blob_url, worker_layer_manifest_url, worker_result_url, worker_source_url,
+    worker_upload_url,
 };
 use obsr_storage_client::v1::{
     CpioQuery, RepositoryUploadOptions, decode_binary_name, encode_binary_name,
@@ -295,6 +298,30 @@ fn route_append_preserves_authority_prefix_and_literal_file_segment() {
                 &name
             )
             .is_err()
+        );
+    }
+}
+
+#[test]
+fn worker_layer_urls_preserve_the_gateway_prefix_and_existing_escapes() {
+    let prefix = "https://gateway.example:9443/src%20store/shard%252Fmain";
+    let project: ProjectName = "home:alice+layers".parse().expect("project");
+    let sha256: Sha256 = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        .parse()
+        .expect("checksum");
+    for base in [prefix.to_owned(), format!("{prefix}/")] {
+        let base = Url::parse(&base).expect("gateway URL");
+        assert_eq!(
+            worker_layer_manifest_url(&base, &project, 42)
+                .expect("manifest URL")
+                .as_str(),
+            format!("{prefix}/v1/layers/home:alice+layers/42/manifest"),
+        );
+        assert_eq!(
+            worker_layer_blob_url(&base, &project, 42, &sha256)
+                .expect("blob URL")
+                .as_str(),
+            format!("{prefix}/v1/layers/home:alice+layers/42/blobs/{sha256}"),
         );
     }
 }

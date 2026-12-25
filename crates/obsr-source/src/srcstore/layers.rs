@@ -47,9 +47,9 @@ type AttemptPath = Result<Path<(i64, i32)>, PathRejection>;
 type BlobPath = Result<Path<(i64, i32, Sha256)>, PathRejection>;
 type Upload = Result<Json<LayerUpload>, JsonRejection>;
 
-pub(super) fn router() -> Router<SrcstoreState> {
+pub(super) fn router(external_prefix: &str) -> Router<SrcstoreState> {
     Router::new()
-        .merge(read::router())
+        .merge(read::router(external_prefix))
         .route(
             LAYER_NEGOTIATE_PATH,
             post(negotiate).layer(DefaultBodyLimit::max(MAX_LAYER_JSON_BYTES)),

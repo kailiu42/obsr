@@ -358,6 +358,27 @@ with the raw SHA-256 bytes encoded in standard base64 inside the colons.
 Always check the assembled file against the manifest's SHA-256 before using
 or caching it, even if the transfer included a digest header.
 
+### Yocto layer snapshots
+
+Use the shard's trusted HTTPS external URL as the base for
+`GET /v1/layers/{project}/{snapshot}/manifest` and
+`GET|HEAD /v1/layers/{project}/{snapshot}/blobs/{sha256}`. Preserve the
+base path and do not follow redirects. `LayerGrant` must exactly match
+both the project and the numeric snapshot ID in the path; neither a
+`current` alias nor a Git commit selects a snapshot. The same rules apply
+to Layer and BitBake snapshots. The tree, file and diff routes remain
+service-only.
+
+A missing, invalid or expired capability returns `401`; a valid token
+without the exact grant returns `403` before lookup. After authorization,
+an absent snapshot or a blob that does not belong to that snapshot
+returns `404`.
+
+Use the validated manifest to select blobs. Request the identity
+representation and verify the streamed byte count and SHA-256 against
+the manifest before using or caching a blob. The worker daemon holds
+the capability; do not pass it into the build sandbox.
+
 ### Yocto cachestore
 
 Configure a separate trusted HTTPS cachestore origin independently of jobs.

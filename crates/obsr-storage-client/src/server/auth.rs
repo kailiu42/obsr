@@ -180,6 +180,33 @@ where
     }
 }
 
+/// Extractor accepting an internal service or an authenticated worker capability.
+/// The route must still check the worker's grant.
+#[derive(Debug)]
+pub enum ServiceOrWorkerCaller {
+    /// An authorized internal service.
+    Service,
+    /// A verified worker capability that still needs route-specific authorization.
+    Worker(VerifiedCapability),
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for ServiceOrWorkerCaller
+where
+    CallerAuthenticator: FromRef<S>,
+{
+    type Rejection = AuthError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let bearer = bearer(&parts.headers)?;
+        let auth = CallerAuthenticator::from_ref(state);
+        if bearer.starts_with("obsrcap.") {
+            return auth.verify_capability(bearer).map(Self::Worker);
+        }
+        auth.inner.service.verify(bearer).await?;
+        Ok(Self::Service)
+    }
+}
+
 /// Extractor restricted to the trusted fetch supervisor's service identity.
 #[derive(Debug)]
 pub struct FetchServiceCaller(());
@@ -250,6 +277,8 @@ where
 mod tests {
     use super::*;
     use axum::http::Request;
+    use obsr_proto::capability::CapabilitySigner;
+    use obsr_proto::worker::v1::CapabilityClaims;
 
     struct NeverReview;
 
@@ -319,6 +348,92 @@ mod tests {
                 }
             })
         }
+    }
+
+    #[tokio::test]
+    async fn service_or_worker_accepts_service_and_rejects_missing_credential() {
+        let keys = CapabilityKeyring::from_pem_entries([] as [(&str, &str); 0]).expect("keyring");
+        let auth = CallerAuthenticator::new(keys, DistinctCredentials);
+        let (mut parts, ()) = Request::new(()).into_parts();
+        assert_eq!(
+            ServiceOrWorkerCaller::from_request_parts(&mut parts, &auth)
+                .await
+                .expect_err("missing credential"),
+            AuthError::InvalidToken
+        );
+
+        parts.headers.insert(
+            AUTHORIZATION,
+            HeaderValue::from_static("Bearer ordinary-service"),
+        );
+        assert!(matches!(
+            ServiceOrWorkerCaller::from_request_parts(&mut parts, &auth).await,
+            Ok(ServiceOrWorkerCaller::Service)
+        ));
+    }
+
+    #[tokio::test]
+    async fn service_or_worker_verifies_capabilities_without_token_review() {
+        const KID: &str = "fixture";
+        let signer = CapabilitySigner::from_pkcs8_pem(
+            KID,
+            concat!(
+                "-----BEGIN PRIVATE KEY-----\n",
+                "MC4CAQAwBQYDK2VwBCIEIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f\n",
+                "-----END PRIVATE KEY-----\n",
+            ),
+        )
+        .expect("signing key");
+        let keys = CapabilityKeyring::from_pem_entries([(
+            KID,
+            concat!(
+                "-----BEGIN PUBLIC KEY-----\n",
+                "MCowBQYDK2VwAyEAA6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg=\n",
+                "-----END PUBLIC KEY-----\n",
+            ),
+        )])
+        .expect("keyring");
+        let auth = CallerAuthenticator::new(keys, NeverReview);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time since epoch")
+            .as_secs();
+        let mut claims = CapabilityClaims {
+            job_id: 1,
+            attempt: 1,
+            lease_id: 1,
+            worker_id: "worker-test".into(),
+            issued_at: now,
+            not_after: now + 120,
+            ..CapabilityClaims::default()
+        };
+        let valid = signer.issue(&claims).expect("valid fixture capability");
+        claims.issued_at -= 240;
+        claims.not_after -= 240;
+        let expired = signer.issue(&claims).expect("expired fixture capability");
+        let (mut parts, ()) = Request::builder()
+            .header(AUTHORIZATION, format!("Bearer {}", valid.as_str()))
+            .body(())
+            .expect("worker request")
+            .into_parts();
+        let caller = ServiceOrWorkerCaller::from_request_parts(&mut parts, &auth)
+            .await
+            .expect("valid worker capability");
+        let ServiceOrWorkerCaller::Worker(capability) = caller else {
+            panic!("capability was not authenticated as a worker");
+        };
+        assert_eq!(capability.worker_id(), "worker-test");
+
+        parts.headers.insert(
+            AUTHORIZATION,
+            HeaderValue::try_from(format!("Bearer {}", expired.as_str())).expect("bearer header"),
+        );
+        assert_eq!(
+            ServiceOrWorkerCaller::from_request_parts(&mut parts, &auth)
+                .await
+                .expect_err("expired worker capability"),
+            AuthError::InvalidToken
+        );
     }
 
     #[tokio::test]

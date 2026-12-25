@@ -46,7 +46,7 @@ pub fn router(state: SrcstoreState) -> Router {
     let mut routes = Router::new()
         .without_v07_checks()
         .merge(super::services::router())
-        .merge(super::layers::router())
+        .merge(super::layers::router(state.external_prefix()))
         .merge(super::scmsync::router())
         .route(
             obsr_storage_client::routes::SOURCE_DIFF_PATH,
