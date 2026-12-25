@@ -101,12 +101,16 @@ async fn read(
     let Some((metadata, bytes)) = objects.get(&key) else {
         return Ok(StatusCode::NOT_FOUND.into_response());
     };
-    let bytes = if key.path().as_str() == "corrupt" {
-        Bytes::from(vec![0; bytes.len()])
-    } else {
-        bytes.clone()
-    };
-    Ok(read_response(metadata, Body::from(bytes)))
+    match key.path().as_str() {
+        "corrupt" => Ok(read_response(metadata, Body::from(vec![0; bytes.len()]))),
+        "truncated" => {
+            let body = Body::from_stream(futures_util::stream::iter([Ok::<_, std::io::Error>(
+                bytes.slice(..bytes.len() - 1),
+            )]));
+            Ok(read_response(metadata, body))
+        }
+        _ => Ok(read_response(metadata, Body::from(bytes.clone()))),
+    }
 }
 
 fn redirect() -> Response {
@@ -307,6 +311,87 @@ async fn assert_read(
         .await
         .expect("verified read");
     assert_eq!((&result, output.as_slice()), (metadata, bytes));
+}
+
+#[tokio::test]
+async fn sstate_lookup_by_name_verifies_bytes_without_an_input_manifest() {
+    for protocol in Protocol::ALL {
+        let fixture = Fixture::start(protocol).await;
+        let writer = capability(&[(DOMAIN, false, true)], false);
+        let reader = capability(&[(DOMAIN, true, false)], false);
+        let other_reader = capability(&[(ANCESTOR, true, false)], false);
+        let bytes = b"existing sstate archive";
+        let meta = metadata(bytes);
+        let src = fixture.file("sstate", bytes);
+        let archive = key(DOMAIN, CacheClass::Sstate, "archive");
+        let corrupt = key(DOMAIN, CacheClass::Sstate, "corrupt");
+        let truncated = key(DOMAIN, CacheClass::Sstate, "truncated");
+        for key in [&archive, &corrupt, &truncated] {
+            fixture
+                .client
+                .create(key, &meta, &writer, &src)
+                .await
+                .expect("an earlier build wrote this archive");
+        }
+        let mut output = Vec::new();
+        let verified = fixture
+            .client
+            .read_sstate_by_name(&archive, &reader, &mut output)
+            .await
+            .expect("another build knows the key only");
+        assert_eq!((verified, output.as_slice()), (meta, bytes.as_slice()));
+        assert!(matches!(
+            fixture
+                .client
+                .read_sstate_by_name(&archive, &other_reader, &mut Vec::new())
+                .await,
+            Err(CacheError::Transfer(DataPlaneError::Forbidden))
+        ));
+        assert!(matches!(
+            fixture
+                .client
+                .read_sstate_by_name(&corrupt, &reader, &mut Vec::new())
+                .await,
+            Err(CacheError::Transfer(DataPlaneError::DigestMismatch))
+        ));
+        assert!(matches!(
+            fixture
+                .client
+                .read_sstate_by_name(&truncated, &reader, &mut Vec::new())
+                .await,
+            Err(CacheError::Transfer(
+                DataPlaneError::Protocol | DataPlaneError::Transport
+            ))
+        ));
+        let mut pinned = Vec::new();
+        assert!(matches!(
+            fixture
+                .client
+                .read(
+                    &archive,
+                    &metadata(b"other archive").sha256,
+                    &reader,
+                    &mut pinned
+                )
+                .await,
+            Err(CacheError::Transfer(DataPlaneError::DigestMismatch))
+        ));
+        assert!(
+            pinned.is_empty(),
+            "do not write a nonmatching representation"
+        );
+        assert!(matches!(
+            fixture
+                .client
+                .read_sstate_by_name(
+                    &key(DOMAIN, CacheClass::Plan, "archive"),
+                    &reader,
+                    &mut Vec::new(),
+                )
+                .await,
+            Err(CacheError::Transfer(DataPlaneError::InvalidName))
+        ));
+    }
 }
 
 #[test]

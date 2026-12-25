@@ -60,11 +60,7 @@ pub fn profile(hello: &Hello) -> Option<WorkerHello> {
         capabilities: hello
             .capabilities
             .iter()
-            .filter(|capability| {
-                revision_two
-                    && (capability.as_str() != YOCTO_CAPABILITY
-                        || hello.protocol_revision >= YOCTO_PROTOCOL_REVISION)
-            })
+            .filter(|_| revision_two)
             .cloned()
             .collect(),
         worker_id: hello.worker_id.clone(),
