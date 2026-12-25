@@ -166,6 +166,8 @@ tests:
                     matchLabels: {app.kubernetes.io/instance: check, app.kubernetes.io/part-of: obsr, app.kubernetes.io/component: scheduler}
                 - podSelector:
                     matchLabels: {app.kubernetes.io/instance: check, app.kubernetes.io/part-of: obsr, app.kubernetes.io/component: api}
+                - podSelector:
+                    matchLabels: {app.kubernetes.io/instance: check, app.kubernetes.io/part-of: obsr, app.kubernetes.io/component: repostore}
                 - namespaceSelector:
                     matchLabels: {kubernetes.io/metadata.name: fetch-system}
                   podSelector:
