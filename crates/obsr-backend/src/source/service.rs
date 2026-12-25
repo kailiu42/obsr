@@ -22,8 +22,8 @@ use obsr_storage_client::{ClientError, StorageClient};
 
 use super::{
     BlobInfo, BlobRead, ByteRange, CommitAccess, CommitCandidate, CommitOptions, CommitTarget,
-    DeleteOptions, ExpansionPin, FileDownload, FileListCommit, FileUpload, MetaRenderer,
-    MetaUpdate, PureDirectory, PureRead, ReadOptions, ServiceAccess, SourceErrorKind, SourceFuture,
+    DeleteOptions, FileDownload, FileListCommit, FileUpload, MetaRenderer, MetaUpdate,
+    PureDirectory, PureRead, ReadOptions, ServiceAccess, SourceErrorKind, SourceFuture, SourcePin,
     SourceService, SourceServiceError, SourceStream, UploadFile, UploadTarget, build_error,
     collaboration, deletion, listing, metadata, release, services,
 };
@@ -878,19 +878,31 @@ impl SourceService for BackendSourceService {
         project: &'a ProjectName,
         package: &'a PackageName,
         name: &'a FileName,
-        pin: &'a ExpansionPin,
+        pin: &'a SourcePin,
         md5: &'a Md5,
         range: Option<ByteRange>,
+        access: &'a dyn ServiceAccess,
     ) -> SourceFuture<'a, FileDownload> {
-        Box::pin(listing::open_file_pure(
-            &self.storage,
-            project,
-            package,
-            name,
-            pin,
-            md5,
-            range,
-        ))
+        match pin {
+            SourcePin::Stored(pin) => Box::pin(listing::open_stored_pure(
+                &self.db,
+                &self.storage,
+                project,
+                package,
+                pin,
+                listing::PinnedFile { name, md5, range },
+                access,
+            )),
+            SourcePin::Expanded(pin) => Box::pin(listing::open_expanded_pure(
+                &self.storage,
+                project,
+                package,
+                name,
+                pin,
+                md5,
+                range,
+            )),
+        }
     }
 
     fn read_blob<'a>(

@@ -17,15 +17,15 @@ use obsr_storage_client::v1::{
     PureExpandResponse,
 };
 
-use super::write_audit::WriteAudit;
+use super::peer_requests::PeerWriteAudit;
 use super::{Fixture, folded};
 
 const PATCH: &[u8] = b"--- text\n+++ text\n@@ -1 +1 @@\n-old\n+new\n";
 const PATCH_LINK: &[u8] =
     br#"<link package="target"><patches><apply name="edit.diff"/></patches></link>"#;
 
-async fn audit(fixture: &Fixture) -> WriteAudit<'_> {
-    WriteAudit::install(
+async fn audit(fixture: &Fixture) -> PeerWriteAudit<'_> {
+    PeerWriteAudit::install(
         fixture.db().pool(),
         [fixture.root.path(), fixture.remote.root.path()],
         &fixture.remote.requests,

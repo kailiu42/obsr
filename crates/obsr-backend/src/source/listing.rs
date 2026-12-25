@@ -8,6 +8,7 @@ use obsr_db::pool::Db;
 use obsr_db::source::meta_revisions::{
     MetaFileName, MetaOwner, MetaRevisionRepository, PgMetaRevisions,
 };
+use obsr_db::source::packages::{PackageRepository, PgPackages};
 use obsr_db::source::prjconf::{PgProjectConfigs, ProjectConfigRepository, ProjectConfigRevision};
 use obsr_db::source::revisions::{
     PgSources, PseudoEntry, RevisionSelector, SourceRepository, SourceRevision, TreeEntry,
@@ -34,7 +35,7 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 
 use super::{
     BlobRead, ByteRange, ContentRange, ExpansionPin, FileDownload, PureDirectory, PureRead,
-    ReadOptions, ServiceAccess, SourceErrorKind, SourceServiceError,
+    ReadOptions, ServiceAccess, SourceErrorKind, SourcePin, SourceServiceError, StoredTreePin,
     collaboration::ReadObservation, metadata, services,
 };
 
@@ -243,13 +244,19 @@ async fn list_view(
                 } else {
                     ListingMtimes::Unavailable
                 };
-                let pin = if matches!(tree.view, TreeView::Expanded { .. }) {
-                    selection
+                let pin = match tree.view {
+                    TreeView::Expanded { .. } => selection
                         .pin
                         .take()
                         .filter(|pin| pin.xsrcmd5 == tree.digest)
-                } else {
-                    None
+                        .map(SourcePin::Expanded),
+                    TreeView::Raw if !requires_expansion(&tree.files) => {
+                        Some(SourcePin::Stored(StoredTreePin {
+                            package_id: tree.package_id,
+                            srcmd5: tree.digest.clone(),
+                        }))
+                    }
+                    TreeView::Raw => None,
                 };
                 if matches!(times, ListingMtimes::Unavailable) && pin.is_none() {
                     return Err(SourceServiceError::internal(
@@ -517,7 +524,71 @@ pub(super) async fn open_file(
     blob_download(response, md5, sha256, Some(size))
 }
 
-pub(super) async fn open_file_pure(
+pub(super) struct PinnedFile<'a> {
+    pub(super) name: &'a FileName,
+    pub(super) md5: &'a Md5,
+    pub(super) range: Option<ByteRange>,
+}
+
+pub(super) async fn open_stored_pure(
+    db: &Db,
+    storage: &StorageClient,
+    project: &ProjectName,
+    package: &PackageName,
+    pin: &StoredTreePin,
+    PinnedFile { name, md5, range }: PinnedFile<'_>,
+    access: &dyn ServiceAccess,
+) -> Result<FileDownload, SourceServiceError> {
+    let mut tx = db
+        .pool()
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await?;
+    let project_id = metadata::project(&mut tx, project).await?.id;
+    let live = PgPackages
+        .get_by_name(&mut tx, project_id, package)
+        .await?
+        .ok_or_else(|| SourceServiceError::unknown_package(package))?;
+    if live.id != pin.package_id {
+        return Err(expansion_changed());
+    }
+    let entries = files(&mut tx, pin.package_id, &pin.srcmd5).await?;
+    if requires_expansion(&entries) {
+        return Err(expansion_changed());
+    }
+    let diagnostic = is_link_diagnostic(&entries, &pin.srcmd5);
+    let Some((sha256, size)) = entries.into_iter().find_map(|entry| match entry {
+        TreeEntry::File {
+            name: entry_name,
+            md5: entry_md5,
+            sha256,
+            size,
+        } if entry_name == *name && entry_md5 == *md5 => Some((sha256, size)),
+        _ => None,
+    }) else {
+        return Err(SourceServiceError::unknown_file(name));
+    };
+    tx.commit().await?;
+    if diagnostic {
+        check_link_diagnostic(
+            storage,
+            project,
+            package,
+            pin.package_id,
+            &pin.srcmd5,
+            &mut Purpose::Pure {
+                access,
+                selection: &mut PureSelection::default(),
+            },
+        )
+        .await?;
+    }
+    let response = storage
+        .get_source_blob(project, package, md5, name, range.map(ByteRange::wire))
+        .await?;
+    blob_download(response, md5.clone(), sha256, Some(size))
+}
+
+pub(super) async fn open_expanded_pure(
     storage: &StorageClient,
     project: &ProjectName,
     package: &PackageName,
@@ -716,7 +787,13 @@ impl Purpose<'_> {
                 },
             )
             .await?;
-        if pin.as_ref().is_some_and(|pin| pin.package_id != package_id) {
+        // Errors (including persisted link diagnostics) carry observations
+        // but no expansion pin. Check the root identity for those too.
+        if !read.iter().any(|input| {
+            input.project == *project
+                && input.package.as_ref() == Some(package)
+                && input.package_id == Some(package_id)
+        }) {
             return Err(expansion_changed());
         }
         let read = read
@@ -926,36 +1003,16 @@ async fn resolve_link(
         info.lsrcmd5 = Some(local);
         return Ok((tree, Some(info)));
     }
-    if let [TreeEntry::File { name, .. }] = tree.files.as_slice()
-        && name.as_str() == "_linkerror"
-        && tree_digest(&tree.files) != tree.digest
-    {
-        // An error tree can be downloaded by digest, but an old diagnostic must not
-        // bypass the link target's current permissions. A resolved chain has hops
-        // even when applying a patch failed; a denied chain never reaches that stage.
-        let (checked, _) = purpose
-            .expand(
-                storage,
-                project,
-                package,
-                tree.package_id,
-                ExpandRequest {
-                    srcmd5: tree.digest.clone(),
-                    linkrev: None,
-                },
-            )
-            .await?;
-        if checked.hops.is_empty() {
-            return Err(checked.error.map_or_else(
-                || SourceServiceError::internal("cached link error has no resolved chain"),
-                SourceServiceError::bad_link,
-            ));
-        }
-        if checked.xsrcmd5 != tree.digest || checked.error.is_none() {
-            return Err(SourceServiceError::internal(
-                "source storage did not resolve the pinned diagnostic",
-            ));
-        }
+    if is_link_diagnostic(&tree.files, &tree.digest) {
+        check_link_diagnostic(
+            storage,
+            project,
+            package,
+            tree.package_id,
+            &tree.digest,
+            purpose,
+        )
+        .await?;
         return Ok((tree, None));
     }
     if !contains_link(&tree.files) || (matches!(purpose, Purpose::Download) && !options.expand) {
@@ -1041,6 +1098,58 @@ fn expansion_changed() -> SourceServiceError {
         "expansion_changed",
         "source expansion no longer matches the selected snapshot",
     )
+}
+
+fn requires_expansion(entries: &[TreeEntry]) -> bool {
+    services::marker(entries, PseudoEntry::LService).is_some()
+        || services::marker(entries, PseudoEntry::Link).is_some()
+            && services::marker(entries, PseudoEntry::Local).is_some()
+}
+
+fn is_link_diagnostic(entries: &[TreeEntry], digest: &SrcMd5) -> bool {
+    matches!(entries, [TreeEntry::File { name, .. }] if name.as_str() == "_linkerror")
+        && tree_digest(entries) != *digest
+}
+
+async fn check_link_diagnostic(
+    storage: &StorageClient,
+    project: &ProjectName,
+    package: &PackageName,
+    package_id: i64,
+    digest: &SrcMd5,
+    purpose: &mut Purpose<'_>,
+) -> Result<(), SourceServiceError> {
+    // A persisted error must not bypass current access to the entire chain.
+    // Patch failures retain the resolved hops; failed lookups may not.
+    let (checked, _) = purpose
+        .expand(
+            storage,
+            project,
+            package,
+            package_id,
+            ExpandRequest {
+                srcmd5: digest.clone(),
+                linkrev: None,
+            },
+        )
+        .await?;
+    if checked.hops.is_empty() {
+        return Err(checked.error.map_or_else(
+            || SourceServiceError::internal("cached link error has no resolved chain"),
+            SourceServiceError::bad_link,
+        ));
+    }
+    if checked.xsrcmd5 != *digest || checked.error.is_none() {
+        if matches!(purpose, Purpose::Pure { .. }) {
+            return Err(SourceServiceError::bad_link(
+                "stored link diagnostic no longer matches the resolved chain",
+            ));
+        }
+        return Err(SourceServiceError::internal(
+            "source storage did not resolve the pinned diagnostic",
+        ));
+    }
+    Ok(())
 }
 
 async fn expanded_files(
