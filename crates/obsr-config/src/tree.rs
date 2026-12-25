@@ -562,7 +562,6 @@ impl<'de> de::Deserializer<'de> for Input<'_, '_> {
         let forbidden_mode = match name {
             secret::NEWTYPE_NAME => 0,
             secret::PRIVATE_FILE_NEWTYPE_NAME => 0o007,
-            secret::OWNER_ONLY_FILE_NEWTYPE_NAME => 0o077,
             _ => return visitor.visit_newtype_struct(self),
         };
 
@@ -573,11 +572,9 @@ impl<'de> de::Deserializer<'de> for Input<'_, '_> {
                     secret::read_file(path, self.secret_files).map_err(DeError::new)?;
                 if mode.is_some_and(|mode| mode & forbidden_mode != 0) {
                     secret::clear_bytes(&mut value.into_bytes());
-                    return Err(DeError::new(if forbidden_mode == 0o077 {
-                        "secret file must not grant group or other users permissions"
-                    } else {
-                        "secret file must not grant permissions to other users"
-                    }));
+                    return Err(DeError::new(
+                        "secret file must not grant permissions to other users",
+                    ));
                 }
                 visitor.visit_newtype_struct(value.into_deserializer())
             }
