@@ -21,14 +21,18 @@ pub struct OutputReport<'a> {
     pub source: Option<&'a Value>,
 }
 
-/// The oldest report for an output in the nearest matching domain.
+/// The oldest matching output report in the nearest domain with evidence.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 #[non_exhaustive]
 pub struct OutputMapping {
+    /// The stored output report's identity.
+    pub id: i64,
     /// The domain where the report was stored.
     pub domain_id: i64,
     /// The task that reported the output.
     pub taskhash: String,
+    /// The signature of the reported output.
+    pub outhash: String,
     /// The equivalent signature assigned to that task.
     pub unihash: String,
     /// The original report's provenance.
@@ -82,7 +86,7 @@ pub async fn get(
     .await
 }
 
-/// Finds the oldest output report in the domain or its nearest matching ancestor.
+/// Finds the oldest report for an output hash in the nearest matching domain.
 ///
 /// The report's identity breaks timestamp ties. This lookup does not mutate any domain.
 ///
@@ -102,10 +106,10 @@ pub async fn get_outhash(
              SELECT d.id, d.parent_id, l.depth + 1
              FROM yocto_domains d JOIN lineage l ON d.id = l.parent_id
          )
-         SELECT l.id AS domain_id, o.taskhash, u.unihash, o.source, o.created_at
+         SELECT o.id, l.id AS domain_id, o.taskhash, o.outhash, u.unihash, o.source, o.created_at
          FROM lineage l
          CROSS JOIN LATERAL (
-             SELECT taskhash, source, created_at
+             SELECT id, taskhash, outhash, source, created_at
              FROM hashequiv_outhashes
              WHERE domain_id = l.id AND method = $2 AND outhash = $3
              ORDER BY created_at, id
@@ -119,6 +123,48 @@ pub async fn get_outhash(
     .bind(domain_id)
     .bind(method)
     .bind(outhash)
+    .fetch_optional(conn)
+    .await
+}
+
+/// Finds the oldest output report for a task in the nearest domain that has one.
+///
+/// Equivalence-only bindings do not shadow an ancestor's output report.
+/// The report's identity breaks timestamp ties. This lookup does not refresh retention.
+///
+/// # Errors
+///
+/// Returns a database error when the lookup fails.
+pub async fn get_task_output(
+    conn: &mut PgConnection,
+    domain_id: i64,
+    method: &str,
+    taskhash: &str,
+) -> Result<Option<OutputMapping>, sqlx::Error> {
+    sqlx::query_as(
+        "WITH RECURSIVE lineage(id, parent_id, depth) AS (
+             SELECT id, parent_id, 0 FROM yocto_domains WHERE id = $1
+             UNION ALL
+             SELECT d.id, d.parent_id, l.depth + 1
+             FROM yocto_domains d JOIN lineage l ON d.id = l.parent_id
+         )
+         SELECT o.id, l.id AS domain_id, o.taskhash, o.outhash, u.unihash, o.source, o.created_at
+         FROM lineage l
+         CROSS JOIN LATERAL (
+             SELECT id, taskhash, outhash, source, created_at
+             FROM hashequiv_outhashes
+             WHERE domain_id = l.id AND method = $2 AND taskhash = $3
+             ORDER BY created_at, id
+             LIMIT 1
+         ) o
+         JOIN hashequiv_unihashes u
+           ON (u.domain_id, u.method, u.taskhash) = (l.id, $2, o.taskhash)
+         ORDER BY l.depth
+         LIMIT 1",
+    )
+    .bind(domain_id)
+    .bind(method)
+    .bind(taskhash)
     .fetch_optional(conn)
     .await
 }
