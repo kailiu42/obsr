@@ -2,7 +2,7 @@
 
 use obsr_model::types::{
     Attempt, FileName, JobId, Md5, MultibuildName, PackageName, Producer, ProjectName, Prp, Prpa,
-    SrcMd5,
+    Sha256, SrcMd5,
 };
 use obsr_proto::dataplane::{InvalidResultName, validate_result_name};
 use thiserror::Error;
@@ -473,6 +473,33 @@ pub fn worker_source_url(
             name.as_str(),
         ],
     )
+}
+
+/// Appends the [`LAYER_MANIFEST_PATH`] route without changing the gateway authority or prefix.
+///
+/// # Errors
+///
+/// Returns [`RouteError`] if `external_url` is not a valid HTTP base URL.
+pub fn worker_layer_manifest_url(
+    external_url: &Url,
+    project: &ProjectName,
+    snapshot: i64,
+) -> Result<Url, RouteError> {
+    layer_snapshot_url(external_url, project, snapshot, ["manifest"])
+}
+
+/// Appends the [`LAYER_BLOB_PATH`] route without changing the gateway authority or prefix.
+///
+/// # Errors
+///
+/// Returns [`RouteError`] if `external_url` is not a valid HTTP base URL.
+pub fn worker_layer_blob_url(
+    external_url: &Url,
+    project: &ProjectName,
+    snapshot: i64,
+    sha256: &Sha256,
+) -> Result<Url, RouteError> {
+    layer_snapshot_url(external_url, project, snapshot, ["blobs", sha256.as_str()])
 }
 
 /// Builds the attempt base returned to the worker by `BeginUpload`.

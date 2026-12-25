@@ -22,11 +22,32 @@
 //!     Ok(ResultFile::from(&file))
 //! }
 //! ```
+//!
+//! With `layer-tree` on Unix, fetch a snapshot and assemble it into the local cache:
+//!
+//! ```no_run
+//! # #[cfg(all(feature = "layer-tree", unix))]
+//! async fn assemble(
+//!     plane: &obsr_storage_client::worker::WorkerDataPlane,
+//!     shard_url: &url::Url,
+//!     project: &obsr_model::types::ProjectName,
+//!     snapshot: i64,
+//!     cap: &impl obsr_storage_client::worker::CapabilitySource,
+//!     cache: &obsr_storage_client::layer_tree::LayerCache,
+//! ) -> Result<obsr_storage_client::layer_tree::LayerTree, Box<dyn std::error::Error>> {
+//!     use obsr_storage_client::worker::WorkerLayerSource;
+//!
+//!     let manifest = plane.layer_manifest(shard_url, project, snapshot, cap).await?;
+//!     let source = WorkerLayerSource::new(plane, shard_url, project, snapshot, cap, &manifest);
+//!     Ok(cache.assemble(manifest, &source).await?)
+//! }
+//! ```
 
 mod cache;
 mod capability;
 mod download;
 mod error;
+mod layers;
 mod retry;
 mod trust;
 mod upload;
@@ -39,6 +60,8 @@ pub use cache::{BbservService, CacheClient, CacheClientBuilder, CacheError};
 pub use capability::CapabilitySource;
 pub use download::{DownloadOutcome, InputFile};
 pub use error::{ConflictKind, DataPlaneError};
+#[cfg(all(feature = "layer-tree", unix))]
+pub use layers::WorkerLayerSource;
 pub use retry::RetryPolicy;
 pub use trust::TrustedOrigins;
 pub use upload::{UploadTarget, UploadedFile};

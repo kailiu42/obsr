@@ -11,10 +11,13 @@ use axum::{Json, Router};
 use obsr_db::yocto::layers::{self, LayerSnapshot};
 use obsr_filestore::ObjectReader;
 use obsr_model::types::{ProjectName, Sha256};
+use obsr_proto::capability::StorageAccess;
 use obsr_storage_client::routes::{
     LAYER_BLOB_PATH, LAYER_DIFF_PATH, LAYER_FILE_PATH, LAYER_MANIFEST_PATH, LAYER_TREE_PATH,
 };
-use obsr_storage_client::server::auth::ServiceCaller;
+use obsr_storage_client::server::auth::{
+    AuthError, ServiceCaller, ServiceOrWorkerCaller, WorkerCaller,
+};
 use obsr_storage_client::server::response::{ApiError, BlobRead, ReadMethod, ReadSelection};
 use obsr_storage_client::v1::layers::{
     LayerDiffChange, LayerDiffChangeKind, LayerDiffQuery, LayerDiffSummary, LayerEntry,
@@ -34,13 +37,26 @@ use super::{blob_path, load_manifest};
 type SnapshotPath = Result<Path<(ProjectName, i64)>, PathRejection>;
 type BlobPath = Result<Path<(ProjectName, i64, Sha256)>, PathRejection>;
 
-pub(in crate::srcstore) fn router() -> Router<SrcstoreState> {
-    Router::new()
+pub(in crate::srcstore) fn router(external_prefix: &str) -> Router<SrcstoreState> {
+    let mut routes = Router::new()
+        .without_v07_checks()
         .route(LAYER_MANIFEST_PATH, get(manifest))
         .route(LAYER_BLOB_PATH, get(blob).head(blob))
         .route(LAYER_TREE_PATH, get(tree))
         .route(LAYER_FILE_PATH, get(file).head(file))
-        .route(LAYER_DIFF_PATH, get(diff))
+        .route(LAYER_DIFF_PATH, get(diff));
+    if !external_prefix.is_empty() {
+        routes = routes
+            .route(
+                &format!("{external_prefix}{LAYER_MANIFEST_PATH}"),
+                get(worker_manifest),
+            )
+            .route(
+                &format!("{external_prefix}{LAYER_BLOB_PATH}"),
+                get(worker_blob).head(worker_blob),
+            );
+    }
+    routes
 }
 
 async fn snapshot(
@@ -65,30 +81,91 @@ async fn project_snapshot(
 }
 
 async fn manifest(
-    _caller: ServiceCaller,
+    caller: ServiceOrWorkerCaller,
     State(state): State<SrcstoreState>,
     route: SnapshotPath,
-) -> Result<Response, ApiError> {
+) -> axum::response::Result<Response> {
+    read_manifest(&caller, &state, route).await
+}
+
+async fn worker_manifest(
+    WorkerCaller(capability): WorkerCaller,
+    State(state): State<SrcstoreState>,
+    route: SnapshotPath,
+) -> axum::response::Result<Response> {
+    read_manifest(&ServiceOrWorkerCaller::Worker(capability), &state, route).await
+}
+
+async fn read_manifest(
+    caller: &ServiceOrWorkerCaller,
+    state: &SrcstoreState,
+    route: SnapshotPath,
+) -> axum::response::Result<Response> {
     let Path((project, id)) = route.map_err(invalid_path)?;
-    let snapshot = project_snapshot(&state, &project, id).await?;
-    let manifest = load_manifest(&state, &snapshot.manifest_sha256).await?;
+    authorize_layer(caller, &project, id)?;
+    let snapshot = project_snapshot(state, &project, id).await?;
+    let manifest = load_manifest(state, &snapshot.manifest_sha256).await?;
     Ok(Json(&manifest.manifest).into_response())
 }
 
 async fn blob(
-    _caller: ServiceCaller,
+    caller: ServiceOrWorkerCaller,
     State(state): State<SrcstoreState>,
     route: BlobPath,
     method: Method,
     headers: HeaderMap,
-) -> Result<Response, ApiError> {
+) -> axum::response::Result<Response> {
+    read_blob(&caller, &state, route, &method, &headers).await
+}
+
+async fn worker_blob(
+    WorkerCaller(capability): WorkerCaller,
+    State(state): State<SrcstoreState>,
+    route: BlobPath,
+    method: Method,
+    headers: HeaderMap,
+) -> axum::response::Result<Response> {
+    read_blob(
+        &ServiceOrWorkerCaller::Worker(capability),
+        &state,
+        route,
+        &method,
+        &headers,
+    )
+    .await
+}
+
+async fn read_blob(
+    caller: &ServiceOrWorkerCaller,
+    state: &SrcstoreState,
+    route: BlobPath,
+    method: &Method,
+    headers: &HeaderMap,
+) -> axum::response::Result<Response> {
     let Path((project, id, digest)) = route.map_err(invalid_path)?;
-    let snapshot = project_snapshot(&state, &project, id).await?;
-    let manifest = load_manifest(&state, &snapshot.manifest_sha256).await?;
+    authorize_layer(caller, &project, id)?;
+    let snapshot = project_snapshot(state, &project, id).await?;
+    let manifest = load_manifest(state, &snapshot.manifest_sha256).await?;
     let size = manifest
         .blob_size(&digest)
         .ok_or_else(|| not_found("blob_not_found", "blob not found in layer snapshot"))?;
-    serve_blob(&state, &digest, size, &method, &headers).await
+    Ok(serve_blob(state, &digest, size, method, headers).await?)
+}
+
+fn authorize_layer(
+    caller: &ServiceOrWorkerCaller,
+    project: &ProjectName,
+    snapshot_id: i64,
+) -> Result<(), AuthError> {
+    match caller {
+        ServiceOrWorkerCaller::Service => Ok(()),
+        ServiceOrWorkerCaller::Worker(capability) => capability
+            .authorize(&StorageAccess::ReadLayer {
+                project: project.as_str(),
+                snapshot_id,
+            })
+            .map_err(|_| AuthError::Forbidden),
+    }
 }
 
 async fn tree(

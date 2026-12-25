@@ -37,7 +37,8 @@ use obsr_model::scm::ScmUrl;
 use obsr_model::types::Sha256;
 use obsr_model::yocto::{YoctoPackageKind, YoctoRole};
 use obsr_proto::capability::{CapabilityKeyring, CapabilitySigner, CapabilityToken};
-use obsr_proto::worker::v1::CapabilityClaims;
+use obsr_proto::dataplane::INVALID_TOKEN_CHALLENGE;
+use obsr_proto::worker::v1::{CapabilityClaims, LayerGrant};
 use obsr_source::placement::PgShardCatalog;
 use obsr_source::srcstore::{SrcstoreState, router};
 use obsr_storage_client::layer_tree::{LayerBlobSource, LayerCache};
@@ -105,31 +106,15 @@ impl Fixture {
             self::shard(ShardKind::Repo, "main", ShardDefault::Promote),
         )
         .await;
-        let mut tx = pg.db().pool().begin().await.expect("begin layer fixture");
-        let project = PgProjects
-            .create(&mut tx, &PROJECT.parse().expect("layer project name"))
-            .await
-            .expect("create layer project");
-        projects::install_role(&mut tx, project.id, YoctoRole::Layer)
-            .await
-            .expect("install layer role");
-        scm::set_source(
-            &mut tx,
-            project.id,
-            None,
-            &ScmUrl::parse(URL).expect("valid SCM URL"),
-        )
-        .await
-        .expect("register layer source");
-        tx.commit().await.expect("publish layer fixture");
+        let project = create_layer_project(pg.db().pool(), PROJECT, YoctoRole::Layer, URL).await;
         let root = tempfile::tempdir().expect("temporary layer shard");
-        let (keys, worker) = worker_credentials();
+        let (keys, worker) = worker_credentials(Vec::new(), unix_time() + LEASE.as_secs());
         let shard = ShardId(shard.id);
         let state = open_state(pg.db(), shard, root.path(), keys).await;
         let app = router(state.clone());
         Self {
             pg,
-            project: project.id,
+            project,
             root,
             state,
             app,
@@ -233,6 +218,27 @@ impl Fixture {
             .expect("load snapshot")
             .expect("snapshot exists")
     }
+}
+
+async fn create_layer_project(pool: &PgPool, project: &str, role: YoctoRole, url: &str) -> i64 {
+    let mut tx = pool.begin().await.expect("begin layer fixture");
+    let project = PgProjects
+        .create(&mut tx, &project.parse().expect("layer project name"))
+        .await
+        .expect("create layer project");
+    projects::install_role(&mut tx, project.id, role)
+        .await
+        .expect("install layer role");
+    scm::set_source(
+        &mut tx,
+        project.id,
+        None,
+        &ScmUrl::parse(url).expect("valid SCM URL"),
+    )
+    .await
+    .expect("register layer source");
+    tx.commit().await.expect("publish layer fixture");
+    project.id
 }
 
 fn shard(kind: ShardKind, name: &'static str, default: ShardDefault) -> NewStorageShard<'static> {
@@ -441,9 +447,13 @@ async fn put(
 }
 
 async fn get(app: &Router, path: &str) -> Response {
+    get_with_token(app, path, SERVICE_TOKEN).await
+}
+
+async fn get_with_token(app: &Router, path: &str, token: &str) -> Response {
     send(
         app,
-        request(Method::GET, path, SERVICE_TOKEN)
+        request(Method::GET, path, token)
             .body(Body::empty())
             .expect("build layer GET request"),
     )
@@ -475,7 +485,17 @@ async fn rejected(response: Response, expected: &str) {
     assert_eq!(error.error, expected, "{status}: {}", error.message);
 }
 
-fn worker_credentials() -> (CapabilityKeyring, CapabilityToken) {
+fn unix_time() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("time since epoch")
+        .as_secs()
+}
+
+fn worker_credentials(
+    layers: Vec<LayerGrant>,
+    not_after: u64,
+) -> (CapabilityKeyring, CapabilityToken) {
     const KID: &str = "fixture";
     // RFC 8410 Ed25519 test fixture, shared with srcstore_http.
     let mut der = [0; 48];
@@ -498,22 +518,230 @@ fn worker_credentials() -> (CapabilityKeyring, CapabilityToken) {
         ),
     )])
     .expect("fixture keyring");
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("time since epoch")
-        .as_secs();
     let worker = signer
         .issue(&CapabilityClaims {
             job_id: 1,
             attempt: 1,
             lease_id: 1,
             worker_id: "worker-test".into(),
-            issued_at: now,
-            not_after: now + LEASE.as_secs(),
+            issued_at: not_after - LEASE.as_secs(),
+            not_after,
+            layers,
             ..CapabilityClaims::default()
         })
         .expect("issue fixture worker capability");
     (keys, worker)
+}
+
+#[tokio::test]
+async fn worker_reads_granted_layer_and_bitbake_snapshots() {
+    const BITBAKE_PROJECT: &str = "BitBakeTest";
+    const BITBAKE_FILE: &[u8] = b"fixture bitbake\n";
+    let fixture = Fixture::start().await;
+    let repo = GitFixture::new("sha1");
+    let files = [
+        ("meta/conf/layer.conf", LAYOUT),
+        ("meta/recipes/test_1.bb", FIRST_FILE),
+    ];
+    let layer = repo.commit("layer snapshot", write_files(&repo, &files));
+    let claim = fixture.claim().await;
+    for (_, bytes) in files {
+        fixture.upload(&claim, bytes).await;
+    }
+    let layer_id = fixture.finish(&claim, &layer).await.snapshot_id;
+
+    let bitbake_project = create_layer_project(
+        fixture.pool(),
+        BITBAKE_PROJECT,
+        YoctoRole::Bitbake,
+        "https://git.example.invalid/bitbake.git#main",
+    )
+    .await;
+    let repo = GitFixture::new("sha1");
+    let bitbake = repo.commit(
+        "bitbake snapshot",
+        write_files(&repo, &[("bin/bitbake", BITBAKE_FILE)]),
+    );
+    let claim = fixture.claim().await;
+    assert_eq!(claim.item.project_id, bitbake_project);
+    fixture.upload(&claim, BITBAKE_FILE).await;
+    let bitbake_id = fixture.finish(&claim, &bitbake).await.snapshot_id;
+
+    let grants = vec![
+        LayerGrant {
+            project: PROJECT.into(),
+            snapshot_id: layer_id,
+        },
+        LayerGrant {
+            project: BITBAKE_PROJECT.into(),
+            snapshot_id: bitbake_id,
+        },
+    ];
+    let now = unix_time();
+    let (_, worker) = worker_credentials(grants.clone(), now + LEASE.as_secs());
+    let (_, expired) = worker_credentials(grants, now - 120);
+    let token = worker.as_str();
+    let (payload, signature) = token.rsplit_once('.').expect("signed token");
+    let replacement = if signature.starts_with('A') { 'B' } else { 'A' };
+    let tampered = format!("{payload}.{replacement}{}", &signature[1..]);
+
+    let scratch = tempfile::tempdir().expect("temporary worker layer cache");
+    let cache = LayerCache::open(scratch.path())
+        .await
+        .expect("open worker layer cache");
+    let downloads = AtomicUsize::new(0);
+    for (project, id, upload, entry, bytes) in [
+        (
+            PROJECT,
+            layer_id,
+            &layer,
+            "meta/recipes/test_1.bb",
+            FIRST_FILE,
+        ),
+        (
+            BITBAKE_PROJECT,
+            bitbake_id,
+            &bitbake,
+            "bin/bitbake",
+            BITBAKE_FILE,
+        ),
+    ] {
+        for prefix in ["", "/worker"] {
+            let base = format!("{prefix}/v1/layers/{project}/{id}");
+            let manifest = assert_worker_layer_reads(&fixture.app, &base, token, bytes).await;
+            assert_eq!(manifest, upload.manifest);
+            if !prefix.is_empty() {
+                let tree = cache
+                    .assemble(
+                        manifest,
+                        &HttpBlobs {
+                            app: &fixture.app,
+                            snapshot: &base,
+                            token,
+                            downloads: &downloads,
+                        },
+                    )
+                    .await
+                    .expect("assemble a worker-authorized snapshot");
+                assert_eq!(
+                    fs::read(tree.path().join(entry)).expect("cached file"),
+                    bytes
+                );
+            }
+        }
+    }
+    assert_eq!(downloads.load(Ordering::Relaxed), 3);
+
+    let digest = sha256(FIRST_FILE);
+    let outsider = sha256(BITBAKE_FILE);
+    for prefix in ["", "/worker"] {
+        let base = format!("{prefix}/v1/layers/{PROJECT}/{layer_id}");
+        for path in [format!("{base}/manifest"), format!("{base}/blobs/{digest}")] {
+            rejected(
+                get_with_token(&fixture.app, &path, fixture.worker.as_str()).await,
+                "forbidden",
+            )
+            .await;
+            if !prefix.is_empty() {
+                rejected(get(&fixture.app, &path).await, "forbidden").await;
+            }
+            for invalid in [expired.as_str(), tampered.as_str()] {
+                let response = get_with_token(&fixture.app, &path, invalid).await;
+                assert_eq!(
+                    response.headers()[header::WWW_AUTHENTICATE],
+                    INVALID_TOKEN_CHALLENGE
+                );
+                let error: ErrorBody = json_response(response, StatusCode::UNAUTHORIZED).await;
+                assert_eq!(error.error, "invalid_token");
+            }
+        }
+        for (project, id) in [(PROJECT, i64::MAX), (BITBAKE_PROJECT, layer_id)] {
+            let base = format!("{prefix}/v1/layers/{project}/{id}");
+            for suffix in ["manifest".to_owned(), format!("blobs/{digest}")] {
+                rejected(
+                    get_with_token(&fixture.app, &format!("{base}/{suffix}"), token).await,
+                    "forbidden",
+                )
+                .await;
+            }
+        }
+        let error: ErrorBody = json_response(
+            get_with_token(&fixture.app, &format!("{base}/blobs/{outsider}"), token).await,
+            StatusCode::NOT_FOUND,
+        )
+        .await;
+        assert_eq!(error.error, "blob_not_found");
+    }
+
+    for path in [
+        format!("/v1/layers/{PROJECT}/{layer_id}/tree?path="),
+        format!("/v1/layers/{PROJECT}/{layer_id}/file?path=recipes/test_1.bb"),
+        format!("/v1/layers/{PROJECT}/diff?from={layer_id}&to={layer_id}"),
+    ] {
+        rejected(
+            get_with_token(&fixture.app, &path, token).await,
+            "forbidden",
+        )
+        .await;
+        assert_eq!(
+            get_with_token(&fixture.app, &format!("/worker{path}"), token)
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+    fixture.close().await;
+}
+
+async fn assert_worker_layer_reads(
+    app: &Router,
+    base: &str,
+    token: &str,
+    bytes: &[u8],
+) -> LayerManifest {
+    let manifest = json_response(
+        get_with_token(app, &format!("{base}/manifest"), token).await,
+        StatusCode::OK,
+    )
+    .await;
+    let blob = format!("{base}/blobs/{}", sha256(bytes));
+    let response = get_with_token(app, &blob, token).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(&body(response).await[..], bytes);
+
+    let response = send(
+        app,
+        request(Method::GET, &blob, token)
+            .header(header::RANGE, "bytes=0-3")
+            .body(Body::empty())
+            .expect("build ranged worker blob request"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        response.headers()[header::CONTENT_RANGE]
+            .to_str()
+            .expect("content range"),
+        format!("bytes 0-3/{}", bytes.len())
+    );
+    assert_eq!(&body(response).await[..], &bytes[..4]);
+
+    let head = send(
+        app,
+        request(Method::HEAD, &blob, token)
+            .body(Body::empty())
+            .expect("build worker blob HEAD request"),
+    )
+    .await;
+    assert_eq!(head.status(), StatusCode::OK);
+    assert_eq!(
+        head.headers()[header::CONTENT_LENGTH]
+            .to_str()
+            .expect("content length"),
+        bytes.len().to_string()
+    );
+    assert!(body(head).await.is_empty());
+    manifest
 }
 
 #[tokio::test]
@@ -937,6 +1165,7 @@ async fn assert_historical_reads(
             &HttpBlobs {
                 app: &fixture.app,
                 snapshot: &first,
+                token: SERVICE_TOKEN,
                 downloads: &downloads,
             },
         )
@@ -958,6 +1187,7 @@ async fn assert_historical_reads(
             &HttpBlobs {
                 app: &fixture.app,
                 snapshot: &next,
+                token: SERVICE_TOKEN,
                 downloads: &downloads,
             },
         )
@@ -988,6 +1218,7 @@ async fn assert_historical_reads(
 struct HttpBlobs<'a> {
     app: &'a Router,
     snapshot: &'a str,
+    token: &'a str,
     downloads: &'a AtomicUsize,
 }
 
@@ -996,7 +1227,12 @@ impl LayerBlobSource for HttpBlobs<'_> {
         &self,
         sha256: &Sha256,
     ) -> io::Result<impl Stream<Item = io::Result<bytes::Bytes>> + Send> {
-        let response = get(self.app, &format!("{}/blobs/{sha256}", self.snapshot)).await;
+        let response = get_with_token(
+            self.app,
+            &format!("{}/blobs/{sha256}", self.snapshot),
+            self.token,
+        )
+        .await;
         if response.status() != StatusCode::OK {
             return Err(io::Error::other(format!(
                 "layer blob returned {}",

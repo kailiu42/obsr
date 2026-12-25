@@ -280,13 +280,13 @@ impl Download {
     }
 }
 
-fn single_header(headers: &HeaderMap, name: HeaderName) -> Option<&HeaderValue> {
+pub(super) fn single_header(headers: &HeaderMap, name: HeaderName) -> Option<&HeaderValue> {
     let mut values = headers.get_all(name).iter();
     let value = values.next()?;
     values.next().is_none().then_some(value)
 }
 
-fn require_identity(headers: &HeaderMap) -> Result<(), DataPlaneError> {
+pub(super) fn require_identity(headers: &HeaderMap) -> Result<(), DataPlaneError> {
     let identity = headers.get_all(CONTENT_ENCODING).iter().all(|value| {
         value
             .as_bytes()
