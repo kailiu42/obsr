@@ -60,6 +60,7 @@ pub enum YoctoImportStart<'a> {
 pub struct YoctoImportHandle<'a> {
     tx: PgTransaction<'a>,
     target: &'a Target,
+    repo_shard_id: i64,
     job: JobAttempt,
     attempt: i32,
     lease: i64,
@@ -119,7 +120,8 @@ pub async fn begin_import<'a>(
 ) -> Result<YoctoImportStart<'a>, BuildError> {
     let lease = i64::try_from(lease.get()).map_err(|_| BuildError::Fenced)?;
     let mut tx = tx.begin().await?;
-    let row = lock_import(&mut tx, repo_shard_id, target, job, lease).await?;
+    lock_target(&mut tx, target).await?;
+    let row = lock_import_job(&mut tx, repo_shard_id, target, job, lease).await?;
     let report = Submission::new(output);
     if let Some(receipt) = settlement(&mut tx, job.id).await? {
         if receipt.attempt == row.attempt
@@ -171,6 +173,7 @@ pub async fn begin_import<'a>(
     Ok(YoctoImportStart::Pending(Box::new(YoctoImportHandle {
         tx,
         target,
+        repo_shard_id,
         job,
         attempt: row.attempt,
         lease,
@@ -186,10 +189,11 @@ pub async fn begin_import<'a>(
 
 /// Tell volume recovery whether a particular batch committed its PostgreSQL import.
 ///
-/// Use READ COMMITTED and call before taking any job row lock. This waits for
-/// an in-flight import under the same locks and keeps the locks until the caller
-/// ends its transaction, so recovery can reconcile the volume before releasing
-/// them. A lost-attempt receipt and a rolled-back import are both uncommitted.
+/// Use READ COMMITTED and call before taking any job row lock. The target lock
+/// waits for in-flight imports and remains held until the caller ends its
+/// transaction. A committed batch can be recovered after its job was purged.
+/// When there is no commit marker, lock and verify the live job before
+/// returning `false`; a lost receipt is not proof of import.
 ///
 /// # Errors
 ///
@@ -203,23 +207,40 @@ pub async fn import_committed(
     lease: LeaseId,
 ) -> Result<bool, BuildError> {
     let lease = i64::try_from(lease.get()).map_err(|_| BuildError::Fenced)?;
+    let attempt = i32::try_from(job.attempt.get()).map_err(|_| BuildError::Fenced)?;
     let mut recovery = tx.begin().await?;
-    let row = lock_import(&mut recovery, repo_shard_id, target, job, lease).await?;
-    let committed = settlement(&mut recovery, job.id)
-        .await?
-        .is_some_and(|receipt| receipt.attempt == row.attempt && receipt.lease_id == Some(lease));
+    lock_target(&mut recovery, target).await?;
+    let committed = sqlx::query_scalar::<_, bool>(
+        "SELECT attempt = $2 AND lease_id = $3 AND repo_shard_id = $4
+                AND repository_id = $5 AND arch = $6
+         FROM yocto_import_commits WHERE job_id = $1",
+    )
+    .bind(job.id.get())
+    .bind(attempt)
+    .bind(lease)
+    .bind(repo_shard_id)
+    .bind(target.repository_id)
+    .bind(target.arch.as_str())
+    .fetch_optional(&mut *recovery)
+    .await?;
+    match committed {
+        Some(false) => return Err(BuildError::Fenced),
+        None => {
+            lock_import_job(&mut recovery, repo_shard_id, target, job, lease).await?;
+        }
+        Some(true) => {}
+    }
     recovery.commit().await?;
-    Ok(committed)
+    Ok(committed == Some(true))
 }
 
-async fn lock_import(
+async fn lock_import_job(
     tx: &mut PgTransaction<'_>,
     repo_shard_id: i64,
     target: &Target,
     job: JobAttempt,
     lease: i64,
 ) -> Result<LockedJob, BuildError> {
-    lock_target(tx, target).await?;
     let row = lock_job(tx, target, job).await?;
     if row.repo_shard_id != repo_shard_id || row.committed_lease_id != Some(lease) {
         return Err(BuildError::Fenced);
@@ -316,6 +337,19 @@ impl YoctoImportHandle<'_> {
             self.attempt,
             Some((self.lease, submission)),
         )
+        .await?;
+        sqlx::query(
+            "INSERT INTO yocto_import_commits
+                 (job_id, attempt, lease_id, repo_shard_id, repository_id, arch)
+             VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(self.job.id.get())
+        .bind(self.attempt)
+        .bind(self.lease)
+        .bind(self.repo_shard_id)
+        .bind(self.target.repository_id)
+        .bind(self.target.arch.as_str())
+        .execute(&mut **tx)
         .await?;
         self.tx.commit().await?;
         Ok(())
