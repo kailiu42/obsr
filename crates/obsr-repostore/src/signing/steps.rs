@@ -207,7 +207,7 @@ pub async fn reap(queue: &PgSignTaskQueue) -> Result<u64, SignTaskError> {
 /// Returns an error if claiming, settling or installing the result fails.
 #[cfg(feature = "mbt")]
 pub async fn import_one(store: &Repostore) -> anyhow::Result<bool> {
-    crate::importer::import_one(&store.state).await
+    crate::importer::import_package(&store.state).await
 }
 
 /// Reopen a crashed executor's volume, cleaning unpublished staging files without touching PG.

@@ -11,7 +11,9 @@ use obsr_db::build::jobs::{BuildImport, BuildJobRepository as _, FailureStage, P
 use obsr_db::build::meta::{BuildMetaRepository as _, PgBuildMeta};
 use obsr_db::build::success_meta::{PgSuccessMeta, SuccessMeta, SuccessMetaRepository as _};
 use obsr_db::build::{BuildError, Target};
+use obsr_db::yocto::results::YoctoImportPlan;
 use obsr_model::types::Producer;
+use obsr_yocto::plan::PlanGraph;
 use sqlx::{Acquire as _, PgTransaction};
 use tokio::sync::{OwnedMutexGuard, OwnedRwLockWriteGuard};
 
@@ -35,15 +37,47 @@ pub(crate) async fn gc(state: &RepostoreState) -> Result<()> {
     recovery::recover(state).await
 }
 
-/// Claims and settles one finished job; returns false when no work is available.
-pub(crate) async fn import_one(state: &RepostoreState) -> Result<bool> {
-    // Scan both queues even if one lacks work or its oldest result needs retrying.
-    let package = import_package(state).await;
-    let composition = yocto::import_one(state).await;
-    Ok(package? | composition?)
+#[derive(Clone, Copy)]
+pub(crate) enum Queue {
+    Package,
+    Yocto,
 }
 
-async fn import_package(state: &RepostoreState) -> Result<bool> {
+impl Queue {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Package => "package",
+            Self::Yocto => "yocto",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Progress {
+    Imported,
+    Idle,
+    Unavailable,
+}
+
+pub(crate) async fn import_one(
+    state: &RepostoreState,
+    queue: Queue,
+    load: &impl AsyncFn(&RepostoreState, &Target, &YoctoImportPlan) -> Result<PlanGraph>,
+) -> Result<Progress> {
+    match queue {
+        Queue::Package => import_package(state).await.map(|advanced| {
+            if advanced {
+                Progress::Imported
+            } else {
+                Progress::Idle
+            }
+        }),
+        Queue::Yocto => yocto::import_one(state, load).await,
+    }
+}
+
+/// Claims and settles one finished package job.
+pub(crate) async fn import_package(state: &RepostoreState) -> Result<bool> {
     let mut attempt = 1;
     loop {
         match import_inner(state).await {

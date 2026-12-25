@@ -124,7 +124,7 @@ async fn transfer_rejects_same_size_wrong_bytes_and_replays_without_finalize() -
         settlement(fixture.commit(build, BuildOutcome::Succeeded, files).await).await,
         CommitResponse::Accepted
     );
-    assert!(importer::import_one(store).await?);
+    assert!(importer::import_package(store).await?);
 
     let producer: MultibuildName = "aggregate".parse()?;
     let binary_name = "payload.rpm".parse()?;

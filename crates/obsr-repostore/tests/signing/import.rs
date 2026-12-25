@@ -28,7 +28,7 @@ pub(in crate::tests) async fn signed(
     crate::write_arch_outputs(&fixture.store, &abandoned, &client)
         .await?
         .context("first attempt")?;
-    assert!(!importer::import_one(&fixture.store.state).await?);
+    assert!(!importer::import_package(&fixture.store.state).await?);
     let winner = reclaim(fixture, &queue, &abandoned).await?;
     run_claim(
         &fixture.store,
@@ -94,7 +94,7 @@ async fn replay_installs_only_the_winning_package_and_signature() -> Result<()> 
     importer::interrupt_import(&fixture.store.state, importer::CrashPoint::PgCommitted).await?;
     importer::recover(&fixture.store.state).await?;
     assert_eq!(fixture.state(lease).await?, BuildJobState::Done);
-    assert!(!importer::import_one(&fixture.store.state).await?);
+    assert!(!importer::import_package(&fixture.store.state).await?);
 
     let mut conn = fixture.db().pool().acquire().await?;
     let files = PgBinaries
@@ -287,7 +287,7 @@ async fn import_debug_build(fixture: &Fixture, lease: JobLease, replay: bool) ->
         importer::recover(state).await?;
         assert!(!journal.try_exists()?, "replay must retire the journal");
     } else {
-        assert!(importer::import_one(state).await?);
+        assert!(importer::import_package(state).await?);
     }
     assert_eq!(fixture.state(lease).await?, BuildJobState::Done);
     Ok(())

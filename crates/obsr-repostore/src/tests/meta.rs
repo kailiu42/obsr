@@ -77,7 +77,7 @@ async fn submit(
         settlement(fixture.commit(lease, outcome, files).await).await,
         CommitResponse::Accepted
     );
-    assert!(importer::import_one(&fixture.store.state).await?);
+    assert!(importer::import_package(&fixture.store.state).await?);
     Ok(())
 }
 

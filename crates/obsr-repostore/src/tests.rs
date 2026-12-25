@@ -743,7 +743,7 @@ async fn telemetry_is_archived_on_acceptance_but_excluded_from_the_seal() -> any
     assert_eq!(row.outcome, BuildOutcome::Failed);
     assert_eq!(row.observations, first);
     drop(connection);
-    assert!(importer::import_one(&fixture.store.state).await?);
+    assert!(importer::import_package(&fixture.store.state).await?);
     assert!(!fixture.evidence_root().try_exists()?);
     fixture.close().await;
     Ok(())
@@ -786,7 +786,7 @@ async fn resource_retry_discards_the_seal_and_a_duplicate_finishes_interrupted_c
     assert!(!sealed.exists());
     assert!(!incoming.exists());
     assert!(!fixture.archived_attempt(first).try_exists()?);
-    assert!(!importer::import_one(&fixture.store.state).await?);
+    assert!(!importer::import_package(&fixture.store.state).await?);
 
     // Model an interruption after settlement but before removal of the sealed tree.
     std::fs::create_dir_all(sealed.join("files"))?;
@@ -843,7 +843,7 @@ async fn resource_retry_discards_the_seal_and_a_duplicate_finishes_interrupted_c
         serde_json::from_slice::<serde_json::Value>(&manifest)?,
         serde_json::json!({"lease_id": second.lease_id, "outcome": "failed", "files": files}),
     );
-    assert!(importer::import_one(&fixture.store.state).await?);
+    assert!(importer::import_package(&fixture.store.state).await?);
     assert!(!fixture.archived_attempt(first).try_exists()?);
     fixture.assert_evidence(second, &[("logfile", SECOND_LOG)])?;
     fixture.close().await;
@@ -957,7 +957,7 @@ async fn resume_commit_and_fence_an_expired_attempt() -> anyhow::Result<()> {
             .status(),
         StatusCode::CONFLICT
     );
-    assert!(importer::import_one(&fixture.store.state).await?);
+    assert!(importer::import_package(&fixture.store.state).await?);
     fixture.assert_evidence(lease, &[("logfile", b"Hello log\n")])?;
     assert_eq!(
         patch(&fixture.app, &path, token.as_str(), "0", "late")
@@ -1009,7 +1009,7 @@ async fn evidence_budget_evicts_old_attempts_without_affecting_import() -> anyho
             settlement(fixture.commit(lease, BuildOutcome::Failed, files).await).await,
             CommitResponse::Accepted,
         );
-        assert!(importer::import_one(&fixture.store.state).await?);
+        assert!(importer::import_package(&fixture.store.state).await?);
         fixture.assert_evidence(lease, &[("logfile", log)])?;
         if let Some(old) = previous.replace(lease) {
             assert!(!fixture.archived_attempt(old).try_exists()?);
@@ -1017,7 +1017,7 @@ async fn evidence_budget_evicts_old_attempts_without_affecting_import() -> anyho
     }
     let latest = previous.context("second accepted attempt")?;
     let oversized = fixture.commit_rpm(RPM_1, OVERSIZED_LOG).await?;
-    assert!(importer::import_one(&fixture.store.state).await?);
+    assert!(importer::import_package(&fixture.store.state).await?);
     assert_eq!(fixture.state(oversized).await?, BuildJobState::Done);
     assert!(!fixture.archived_attempt(oversized).try_exists()?);
     fixture.assert_evidence(latest, &[("logfile", NEW_LOG)])?;
@@ -1049,7 +1049,7 @@ async fn sensitive_evidence_is_not_staged_and_does_not_fence_settlement() -> any
             settlement(fixture.commit(lease, BuildOutcome::Failed, files).await).await,
             CommitResponse::Accepted
         );
-        assert!(importer::import_one(&fixture.store.state).await?);
+        assert!(importer::import_package(&fixture.store.state).await?);
         assert_eq!(fixture.state(lease).await?, BuildJobState::Done);
         assert!(!fixture.archived_attempt(lease).try_exists()?);
         assert!(
@@ -1067,7 +1067,7 @@ async fn sensitive_evidence_is_not_staged_and_does_not_fence_settlement() -> any
         settlement(fixture.commit(lease, BuildOutcome::Failed, files).await).await,
         CommitResponse::Accepted
     );
-    assert!(importer::import_one(&fixture.store.state).await?);
+    assert!(importer::import_package(&fixture.store.state).await?);
     fixture.assert_evidence(lease, &submitted)?;
     fixture.close().await;
     Ok(())
@@ -1084,7 +1084,7 @@ async fn unarchivable_and_bad_host_commits_follow_normal_settlement() -> anyhow:
         settlement(fixture.commit(lease, BuildOutcome::Failed, files).await).await,
         CommitResponse::Accepted,
     );
-    assert!(importer::import_one(&fixture.store.state).await?);
+    assert!(importer::import_package(&fixture.store.state).await?);
     assert_eq!(fixture.state(lease).await?, BuildJobState::Done);
     assert_eq!(std::fs::read(&occupied_job)?, b"not an archive directory");
     std::fs::remove_file(occupied_job)?;
@@ -1097,7 +1097,7 @@ async fn unarchivable_and_bad_host_commits_follow_normal_settlement() -> anyhow:
     );
     assert_eq!(fixture.state(bad_host).await?, BuildJobState::Scheduled);
     assert!(!fixture.archived_attempt(bad_host).try_exists()?);
-    assert!(!importer::import_one(&fixture.store.state).await?);
+    assert!(!importer::import_package(&fixture.store.state).await?);
     fixture.close().await;
     Ok(())
 }
@@ -1298,7 +1298,7 @@ async fn rpm_import_updates_full_and_serves_consistent_ranged_representations() 
         .await;
         assert_eq!(staged_log.status(), StatusCode::OK);
         assert_eq!(bytes(staged_log).await, "build ok\n");
-        assert!(importer::import_one(&fixture.store.state).await?);
+        assert!(importer::import_package(&fixture.store.state).await?);
         assert_eq!(fixture.state(lease).await?, BuildJobState::Done);
         let mut conn = fixture.db().pool().acquire().await?;
         let full = PgBinaries.list_full(&mut conn, &fixture.target).await?;
@@ -1570,7 +1570,7 @@ async fn failed_retry_and_generated_requirements_preserve_the_successful_binary(
         .await,
         CommitResponse::Accepted
     );
-    assert!(importer::import_one(&fixture.store.state).await?);
+    assert!(importer::import_package(&fixture.store.state).await?);
     let original_binary = {
         let mut conn = fixture.db().pool().acquire().await?;
         let full = PgBinaries.list_full(&mut conn, &fixture.target).await?;
@@ -1631,7 +1631,7 @@ async fn failed_retry_and_generated_requirements_preserve_the_successful_binary(
                 importer::interrupt_import(state, importer::CrashPoint::PgCommitted).await?;
                 importer::recover(state).await?;
             }
-            _ => assert!(importer::import_one(state).await?),
+            _ => assert!(importer::import_package(state).await?),
         }
         assert_eq!(fixture.state(lease).await?, BuildJobState::Done);
         if outcome != BuildOutcome::GenBuildReqs {
@@ -1702,7 +1702,7 @@ async fn failed_retry_and_generated_requirements_preserve_the_successful_binary(
         settlement(fixture.commit(empty, BuildOutcome::Succeeded, files).await).await,
         CommitResponse::Accepted,
     );
-    assert!(importer::import_one(&fixture.store.state).await?);
+    assert!(importer::import_package(&fixture.store.state).await?);
     assert_eq!(fixture.state(empty).await?, BuildJobState::Done);
     let mut conn = fixture.db().pool().acquire().await?;
     assert!(
@@ -1754,7 +1754,7 @@ async fn import_recovers_after_each_durable_boundary() -> anyhow::Result<()> {
         importer::interrupt_import(&fixture.store.state, point).await?;
         importer::recover(&fixture.store.state).await?;
         if fixture.state(lease).await? == BuildJobState::Finished {
-            assert!(importer::import_one(&fixture.store.state).await?);
+            assert!(importer::import_package(&fixture.store.state).await?);
         }
         assert_eq!(fixture.state(lease).await?, BuildJobState::Done);
         let mut conn = fixture.db().pool().acquire().await?;
@@ -1894,7 +1894,7 @@ async fn import_recovery_waits_for_an_in_flight_commit() -> anyhow::Result<()> {
                 "rollback repair changed the volume"
             );
             assert!(
-                importer::import_one(state).await?,
+                importer::import_package(state).await?,
                 "sealed input could not be reimported"
             );
         }
@@ -1965,7 +1965,7 @@ async fn assert_full_solv(
 async fn downloads_proceed_while_same_target_import_is_prepared() -> anyhow::Result<()> {
     let fixture = Fixture::start().await?;
     fixture.commit_rpm(RPM_1, FIRST_LOG).await?;
-    assert!(importer::import_one(&fixture.store.state).await?);
+    assert!(importer::import_package(&fixture.store.state).await?);
     let old = fixture.rpm_validators().await?;
     let generation = fixture.generation().await?;
 
@@ -2031,7 +2031,7 @@ async fn downloads_proceed_while_same_target_import_is_prepared() -> anyhow::Res
 async fn publish_waits_only_for_selection_not_streaming() -> anyhow::Result<()> {
     let fixture = Fixture::start().await?;
     fixture.commit_rpm(RPM_1, FIRST_LOG).await?;
-    assert!(importer::import_one(&fixture.store.state).await?);
+    assert!(importer::import_package(&fixture.store.state).await?);
     let path = format!("{REPO_URL}/{PACKAGE}/payload.rpm");
     let old = fixture.download(&path).await;
     assert_eq!(old.status(), StatusCode::OK);
@@ -2063,7 +2063,7 @@ async fn failed_publication_is_repaired_by_next_download() -> anyhow::Result<()>
     assert_eq!(RPM_1.len(), RPM_2.len());
     let fixture = Fixture::start().await?;
     fixture.commit_rpm(RPM_1, FIRST_LOG).await?;
-    assert!(importer::import_one(&fixture.store.state).await?);
+    assert!(importer::import_package(&fixture.store.state).await?);
     let package = format!("{REPO_URL}/{PACKAGE}/payload.rpm");
     let repository = format!("{REPO_URL}/_repository/{FULL_NAME}");
     let solv = format!("{REPO_URL}/_full.solv");
@@ -2112,7 +2112,7 @@ async fn failed_publication_is_repaired_by_next_download() -> anyhow::Result<()>
 async fn log_validators_change_on_reimport_and_control_ranges() -> anyhow::Result<()> {
     let fixture = Fixture::start().await?;
     fixture.commit_rpm(RPM_1, FIRST_LOG).await?;
-    assert!(importer::import_one(&fixture.store.state).await?);
+    assert!(importer::import_package(&fixture.store.state).await?);
     let path = format!("{REPO_URL}/{PACKAGE}/_log?which=succeeded");
     let initial = fixture.download(&path).await;
     assert_eq!(initial.status(), StatusCode::OK);
@@ -2127,7 +2127,7 @@ async fn log_validators_change_on_reimport_and_control_ranges() -> anyhow::Resul
     assert_eq!(bytes(repeated).await, FIRST_LOG);
 
     fixture.commit_rpm(RPM_2, SECOND_LOG).await?;
-    assert!(importer::import_one(&fixture.store.state).await?);
+    assert!(importer::import_package(&fixture.store.state).await?);
     let replaced = fixture.download(&path).await;
     assert_eq!(replaced.status(), StatusCode::OK);
     let new_tag = replaced.headers()[header::ETAG].to_str()?.to_owned();

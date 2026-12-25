@@ -21,7 +21,7 @@ enum Tamper {
 async fn invalid_winning_outputs_do_not_replace_the_successful_view() -> Result<()> {
     let fixture = Fixture::start().await?;
     let previous = fixture.commit_rpm(RPM_1, LOG).await?;
-    assert!(importer::import_one(&fixture.store.state).await?);
+    assert!(importer::import_package(&fixture.store.state).await?);
     let generation = fixture.generation().await?;
     let signer = TestSigner::new().await?;
 
@@ -166,7 +166,7 @@ async fn tamper(
 }
 
 async fn rejects(fixture: &Fixture, lease: JobLease, expected: &str) -> Result<()> {
-    assert!(importer::import_one(&fixture.store.state).await?);
+    assert!(importer::import_package(&fixture.store.state).await?);
     assert_eq!(fixture.state(lease).await?, BuildJobState::Failed);
     let reason: String = sqlx::query_scalar("SELECT failure_reason FROM build_jobs WHERE id = $1")
         .bind(lease.job.id.get())
@@ -215,7 +215,7 @@ async fn untrusted_apk_replacements_leave_the_previous_view_intact() -> Result<(
     const NAME: &str = "packages/alpine-keys-2.5-r0.apk";
     let fixture = Fixture::start().await?;
     fixture.commit_rpm(RPM_1, LOG).await?;
-    assert!(importer::import_one(&fixture.store.state).await?);
+    assert!(importer::import_package(&fixture.store.state).await?);
     let generation = fixture.generation().await?;
     let signer = TestSigner::new().await?;
     install_key(&fixture, &signer).await?;

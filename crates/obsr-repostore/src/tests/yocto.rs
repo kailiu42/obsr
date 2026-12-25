@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use obsr_db::build::jobs::{JobAttempt, PgBuildJobQueue, PgBuildJobs};
-use obsr_db::build::{BuildError, ReaperEpoch};
+use obsr_db::build::{ReaperEpoch, Target};
 use obsr_db::yocto::results::{
     YoctoImportPlan, YoctoResultState, YoctoStoredUnit, YoctoWaveJob, enqueue_wave, unit_results,
 };
@@ -11,9 +13,15 @@ use obsr_model::yocto::{
     YoctoBuildArtifact, YoctoBuildOutput, YoctoJobMode, YoctoJobSpec, YoctoPackageKind,
     YoctoPlanOutput, YoctoPlanUnit, YoctoSchemaVersion, YoctoUnitResult, YoctoUnitStatus,
 };
-use obsr_storage_client::v1::MAX_UPLOAD_CHUNK_BYTES;
-use obsr_yocto::plan::{PlanLimits, parse_installed_graph};
+use obsr_storage_client::{ServiceToken, v1::MAX_UPLOAD_CHUNK_BYTES, worker::CacheClient};
+use obsr_yocto::plan::{PlanGraph, PlanLimits, parse_installed_graph};
 use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
+
+use crate::importer::yocto::PlanError;
+use crate::importer::{Progress, Queue};
+use crate::state::RepostoreState;
+use crate::{IMPORT_CONCURRENCY, PlanCache, drain_imports};
 
 use super::{
     BuildJobState, BuildOutcome, CommitRequest, CommitResponse, Fixture, JobLease, LeaderElector,
@@ -35,10 +43,18 @@ struct Composition {
 
 impl Composition {
     async fn start() -> anyhow::Result<Self> {
-        Self::configure(Fixture::start().await?).await
+        Self::configure(Fixture::start().await?, Some(fixture_cache()?)).await
     }
 
-    async fn configure(repo: Fixture) -> anyhow::Result<Self> {
+    async fn configure(mut repo: Fixture, plan_cache: Option<PlanCache>) -> anyhow::Result<Self> {
+        if plan_cache.is_some() {
+            // The router shares the state; configure it before rebuilding the router.
+            repo.app = axum::Router::new();
+            Arc::get_mut(&mut repo.store.state.0)
+                .expect("fixture owns repository state")
+                .plan_cache = plan_cache;
+            repo.app = repo.store.router();
+        }
         let leadership = LeaderElector::new(repo.db())
             .acquire(
                 &SchedulerEpoch::election_name(&repo.target.arch),
@@ -259,11 +275,41 @@ impl Composition {
     }
 
     async fn import(&self) -> anyhow::Result<bool> {
-        importer::yocto::import_one_with(&self.repo.store.state, async |plan: &YoctoImportPlan| {
-            let bytes = self.graphs.get(&plan.id).expect("installed fixture plan");
-            Ok(parse_installed_graph(bytes, &PlanLimits::default())?)
-        })
-        .await
+        let progress =
+            importer::import_one(&self.repo.store.state, Queue::Yocto, &async |_, _, plan| {
+                self.graph(plan)
+            })
+            .await?;
+        assert!(progress != Progress::Unavailable, "configured fixture");
+        Ok(progress == Progress::Imported)
+    }
+
+    fn graph(&self, plan: &YoctoImportPlan) -> anyhow::Result<PlanGraph> {
+        let bytes = self.graphs.get(&plan.id).ok_or(PlanError::Missing)?;
+        Ok(parse_installed_graph(bytes, &PlanLimits::default())?)
+    }
+
+    async fn finish_foo(&mut self) -> anyhow::Result<JobLease> {
+        let plan = self.install(vec![planned("foo", A, &[])]).await?;
+        let lease = self.schedule(plan, &["foo".parse()?]).await?;
+        let request = self
+            .stage(
+                lease,
+                BuildOutcome::Succeeded,
+                vec![success("foo", A)],
+                &[("foo", ARTIFACT)],
+                &[
+                    (ARTIFACT, b"foo build"),
+                    ("logfile", b"ok!"),
+                    ("meta", FOO_META),
+                ],
+            )
+            .await;
+        assert_eq!(
+            settlement(self.commit(lease, &request).await).await,
+            CommitResponse::Accepted,
+        );
+        Ok(lease)
     }
 
     async fn results(&self) -> anyhow::Result<Vec<YoctoStoredUnit>> {
@@ -303,6 +349,57 @@ impl Composition {
         let path = RepoLayout::job_attempt(lease.job.id, lease.job.attempt)?;
         Ok(self.repo.dir.path().join(path.as_str()))
     }
+
+    fn journal(&self, lease: JobLease) -> anyhow::Result<PathBuf> {
+        let target = &self.repo.target;
+        let tmp = RepoLayout::tmp(target.repository_id, &target.arch)?;
+        let journal = tmp.join(&format!(
+            "yocto-{}.{}.{}",
+            lease.job.id, lease.job.attempt, lease.lease_id,
+        ))?;
+        Ok(self.repo.dir.path().join(journal.as_str()))
+    }
+
+    async fn assert_rejected(&self, lease: JobLease, reason: &str) -> anyhow::Result<()> {
+        assert_eq!(self.job_state(lease).await?, BuildJobState::Failed);
+        let actual: Option<String> =
+            sqlx::query_scalar("SELECT failure_reason FROM build_jobs WHERE id = $1")
+                .bind(lease.job.id.get())
+                .fetch_one(self.repo.db().pool())
+                .await?;
+        assert_eq!(actual.as_deref(), Some(reason));
+        assert!(!self.seal(lease)?.try_exists()?);
+        assert!(!self.journal(lease)?.try_exists()?);
+        assert_eq!(self.counts().await?, (0, 0, 0, 0));
+        Ok(())
+    }
+}
+
+fn fixture_cache() -> anyhow::Result<PlanCache> {
+    // Injected graph loaders never contact this endpoint.
+    let client = CacheClient::builder("https://cache.test")?.build()?;
+    Ok(PlanCache::new(client, ServiceToken::default()))
+}
+
+async fn mixed_queue(
+    plan_cache: Option<PlanCache>,
+) -> anyhow::Result<(Composition, Vec<JobLease>)> {
+    let repo = Fixture::start().await?;
+    // Keep both queues on this fixture's shard and target. A finished package
+    // job no longer blocks scheduling the next build of the same package.
+    let count = 2 * IMPORT_CONCURRENCY + 1;
+    let mut ordinary = Vec::with_capacity(count);
+    for _ in 0..count {
+        ordinary.push(repo.commit_rpm(super::RPM_1, super::FIRST_LOG).await?);
+    }
+    Ok((Composition::configure(repo, plan_cache).await?, ordinary))
+}
+
+async fn assert_ordinary_done(repo: &Fixture, ordinary: &[JobLease]) -> anyhow::Result<()> {
+    for &lease in ordinary {
+        assert_eq!(repo.state(lease).await?, BuildJobState::Done, "{lease:?}");
+    }
+    Ok(())
 }
 
 fn planned(name: &str, signature: &str, dependencies: &[&str]) -> YoctoPlanUnit {
@@ -350,9 +447,9 @@ async fn mixed_batch_publishes_only_confirmed_artifacts_without_touching_full() 
 {
     let repo = Fixture::start().await?;
     repo.commit_rpm(super::RPM_1, super::FIRST_LOG).await?;
-    assert!(importer::import_one(&repo.store.state).await?);
+    assert!(importer::import_package(&repo.store.state).await?);
     let ordinary = ordinary_view(&repo).await?;
-    let mut fixture = Composition::configure(repo).await?;
+    let mut fixture = Composition::configure(repo, Some(fixture_cache()?)).await?;
     let plan = fixture
         .install(vec![
             planned("blocked", A, &["failed"]),
@@ -517,20 +614,6 @@ async fn stale_attempt_and_old_plan_cannot_publish_outdated_artifacts() -> anyho
         CommitResponse::Accepted,
     );
 
-    // A sealed result from the wrong lease must not settle the current attempt.
-    let manifest = fixture.seal(live)?.join("manifest.json");
-    let sealed = std::fs::read(&manifest)?;
-    let mut wrong_lease: CommitRequest = serde_json::from_slice(&sealed)?;
-    wrong_lease.lease_id = stale.lease_id;
-    std::fs::write(&manifest, serde_json::to_vec(&wrong_lease)?)?;
-    assert!(matches!(
-        fixture.import().await.unwrap_err().downcast_ref(),
-        Some(BuildError::Fenced),
-    ));
-    assert_eq!(fixture.job_state(live).await?, BuildJobState::Finished);
-    assert_eq!(fixture.counts().await?, (0, 0, 0, 0));
-    std::fs::write(manifest, sealed)?;
-
     fixture
         .install(vec![planned("foo", B, &[]), planned("keep", A, &[])])
         .await?;
@@ -549,6 +632,104 @@ async fn stale_attempt_and_old_plan_cannot_publish_outdated_artifacts() -> anyho
     );
     assert_eq!(fixture.counts().await?, (1, 1, 1, 1));
     drop(reaper);
+    fixture.repo.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_plan_rejects_yocto_and_drains_all_ordinary_jobs() -> anyhow::Result<()> {
+    let (mut fixture, ordinary) = mixed_queue(Some(fixture_cache()?)).await?;
+    let lease = fixture.finish_foo().await?;
+    fixture.graphs.clear();
+    // Model partial staging left by an interrupted import.
+    std::fs::create_dir_all(fixture.journal(lease)?.join("views/foo"))?;
+
+    drain_imports(
+        &fixture.repo.store.state,
+        &CancellationToken::new(),
+        async |_, _, plan| fixture.graph(plan),
+    )
+    .await;
+
+    fixture
+        .assert_rejected(lease, "installed Yocto plan graph is missing")
+        .await?;
+    assert_ordinary_done(&fixture.repo, &ordinary).await?;
+    fixture.repo.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn transient_plan_error_backs_off_without_stalling_ordinary_imports() -> anyhow::Result<()> {
+    let (mut fixture, ordinary) = mixed_queue(Some(fixture_cache()?)).await?;
+    let lease = fixture.finish_foo().await?;
+    let state = &fixture.repo.store.state;
+    let shutdown = CancellationToken::new();
+    let calls = AtomicUsize::new(0);
+    let transient = async |_: &RepostoreState, _: &Target, _: &YoctoImportPlan| {
+        calls.fetch_add(1, Ordering::Relaxed);
+        Err(PlanError::Transient(anyhow::anyhow!("cache temporarily unreachable")).into())
+    };
+
+    drain_imports(state, &shutdown, &transient).await;
+    let first_count = calls.load(Ordering::Relaxed);
+    drain_imports(state, &shutdown, &transient).await;
+
+    assert_eq!(first_count, 1);
+    assert_eq!(calls.load(Ordering::Relaxed), first_count);
+    assert_ordinary_done(&fixture.repo, &ordinary).await?;
+    assert_eq!(fixture.job_state(lease).await?, BuildJobState::Finished);
+    assert!(fixture.seal(lease)?.try_exists()?);
+
+    state.yocto_backoff.lock().expect("Yocto backoff").clear();
+    drain_imports(state, &shutdown, async |_, _, plan| fixture.graph(plan)).await;
+
+    assert_eq!(fixture.job_state(lease).await?, BuildJobState::Done);
+    assert_eq!(
+        std::fs::read(fixture.package("foo")?.join(ARTIFACT))?,
+        b"foo build",
+    );
+    assert!(!fixture.seal(lease)?.try_exists()?);
+    fixture.repo.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn sealed_manifest_for_another_lease_is_rejected() -> anyhow::Result<()> {
+    let mut fixture = Composition::start().await?;
+    let lease = fixture.finish_foo().await?;
+    let manifest = fixture.seal(lease)?.join("manifest.json");
+    let mut request: CommitRequest = serde_json::from_slice(&std::fs::read(&manifest)?)?;
+    request.lease_id = LeaseId::new(lease.lease_id.get() + 1);
+    std::fs::write(manifest, serde_json::to_vec(&request)?)?;
+
+    assert!(fixture.import().await?);
+    fixture
+        .assert_rejected(lease, "sealed Yocto manifest belongs to another lease")
+        .await?;
+    fixture.repo.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn unconfigured_plan_cache_leaves_yocto_sealed_and_drains_ordinary_jobs() -> anyhow::Result<()>
+{
+    let (mut fixture, ordinary) = mixed_queue(None).await?;
+    let lease = fixture.finish_foo().await?;
+    let manifest = fixture.seal(lease)?.join("manifest.json");
+    let sealed = std::fs::read(&manifest)?;
+
+    drain_imports(
+        &fixture.repo.store.state,
+        &CancellationToken::new(),
+        importer::yocto::installed_plan,
+    )
+    .await;
+
+    assert_eq!(fixture.job_state(lease).await?, BuildJobState::Finished);
+    assert_eq!(std::fs::read(manifest)?, sealed);
+    assert!(!fixture.journal(lease)?.try_exists()?);
+    assert_ordinary_done(&fixture.repo, &ordinary).await?;
     fixture.repo.close().await;
     Ok(())
 }
@@ -745,11 +926,7 @@ async fn committed_batch_is_recovered_after_interrupted_publication() -> anyhow:
     let package = fixture.package("foo")?;
     std::fs::create_dir_all(package.parent().expect("architecture directory"))?;
     std::fs::write(&package, b"obstruct atomic publication")?;
-    let failure = fixture.import().await.unwrap_err();
-    assert!(
-        !failure.is::<BuildError>(),
-        "expected a storage failure: {failure:#}"
-    );
+    assert!(fixture.import().await?);
     assert_eq!(fixture.job_state(lease).await?, BuildJobState::Done);
     let results = fixture.results().await?;
     assert_eq!(results.len(), 2);
