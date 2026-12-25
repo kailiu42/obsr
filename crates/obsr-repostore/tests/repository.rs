@@ -347,7 +347,7 @@ async fn ignoreolder_skips_a_downgrade_but_accepts_an_upgrade() -> anyhow::Resul
 async fn put_wipe_clears_uploads_before_ignoreolder_and_keeps_builds() -> anyhow::Result<()> {
     let fixture = Fixture::start().await?;
     fixture.commit_rpm(RPM_2, FIRST_LOG).await?;
-    assert!(importer::import_one(&fixture.store.state).await?);
+    assert!(importer::import_package(&fixture.store.state).await?);
     upload(&fixture, ARCHIVE, bundle(RPM_2)).await?;
 
     upload(&fixture, &format!("{PAYLOAD}?wipe=1&ignoreolder=1"), RPM_1).await?;
@@ -383,7 +383,7 @@ async fn delete_removes_upload_and_companion_but_not_build_results() -> anyhow::
     assert_scans(&fixture, 2).await?;
 
     fixture.commit_rpm(RPM_2, FIRST_LOG).await?;
-    assert!(importer::import_one(&fixture.store.state).await?);
+    assert!(importer::import_package(&fixture.store.state).await?);
     let generation = fixture.generation().await?;
     for name in [FULL_NAME, PAYLOAD] {
         assert_missing(delete(&fixture, name).await, name).await?;
@@ -402,7 +402,7 @@ async fn a_build_outranks_an_upload_until_the_build_is_wiped() -> anyhow::Result
     assert_selected(&fixture, &Producer::Volatile, RPM_2).await?;
 
     fixture.commit_rpm(RPM_1, FIRST_LOG).await?;
-    assert!(importer::import_one(&fixture.store.state).await?);
+    assert!(importer::import_package(&fixture.store.state).await?);
     assert_selected(&fixture, &Producer::Package(fixture.package.clone()), RPM_1).await?;
     assert_download(&fixture, PAYLOAD, RPM_2).await;
 
@@ -543,7 +543,7 @@ async fn concurrent_uploads_and_import_preserve_every_result() -> anyhow::Result
     let lease = fixture.commit_rpm(RPM_1, FIRST_LOG).await?;
     let (upload, import) = tokio::join!(
         put(&fixture, LATER, RPM_2),
-        importer::import_one(&fixture.store.state)
+        importer::import_package(&fixture.store.state)
     );
     let upload = change(upload).await?;
     assert!(upload.changed);

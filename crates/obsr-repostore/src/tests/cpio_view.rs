@@ -98,7 +98,7 @@ async fn package_cpio_filters_sorted_files_and_distinguishes_missing_targets() -
         .await,
         CommitResponse::Accepted
     );
-    assert!(importer::import_one(&fixture.store.state).await?);
+    assert!(importer::import_package(&fixture.store.state).await?);
 
     let archive = archive_bytes(fixture.download(&all_url).await).await?;
     assert_eq!(

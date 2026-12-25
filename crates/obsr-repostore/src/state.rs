@@ -2,11 +2,13 @@ use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::ops::Deref;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, Weak};
 
 use axum::extract::FromRef;
 use obsr_config::components::PesignPolicy;
 use obsr_db::build::Target;
+use obsr_db::build::jobs::JobAttempt;
 use obsr_db::pool::Db;
 use obsr_filestore::Volume;
 use obsr_model::types::{Attempt, JobId};
@@ -16,6 +18,7 @@ use tokio::sync::{Mutex as AsyncMutex, RwLock};
 
 use crate::PlanCache;
 use crate::evidence::EvidenceStore;
+use crate::importer::yocto::Backoff;
 
 /// Target lock order: imports (staging and replay), views (publication), then PG.
 /// Take the writer advisory lock last among target locks and hold it through COMMIT.
@@ -40,6 +43,8 @@ pub(crate) struct RepostoreState {
     pub(crate) evidence: Option<EvidenceStore>,
     pub(crate) pesign: PesignPolicy,
     pub(crate) plan_cache: Option<PlanCache>,
+    pub(crate) yocto_backoff: Mutex<HashMap<JobAttempt, Backoff>>,
+    pub(crate) yocto_unavailable: AtomicBool,
     pub(super) staging_id: std::sync::atomic::AtomicU64,
     pub(super) staging: Locks<u64, AsyncMutex<()>>,
     // The protected value is the newest signing claim to validate or replace an RPM.

@@ -57,7 +57,7 @@ async fn unsigned_rpm_without_pesign_inputs_is_rejected_only_for_allowlisted_pac
         // Simulate a scheduler that disabled signing because no usable key was found.
         let lease = fixture.commit_rpm(RPM_1, b"unsigned first build").await?;
         assert_eq!(fixture.state(lease).await?, BuildJobState::Finished);
-        assert!(importer::import_one(&fixture.store.state).await?);
+        assert!(importer::import_package(&fixture.store.state).await?);
         assert_eq!(fixture.state(lease).await?, expected_state);
         assert_eq!(
             fixture
@@ -272,7 +272,7 @@ async fn pesign_import_rejects_expired_certificate_for_an_unexpired_key() -> any
         .context("final signing claim")?;
     assert_eq!(claim.item.job_attempt, final_build.job.attempt);
     steps::complete(&queue, &claim, FINGERPRINT).await?;
-    assert!(importer::import_one(&fixture.store.state).await?);
+    assert!(importer::import_package(&fixture.store.state).await?);
     assert_eq!(fixture.state(final_build).await?, BuildJobState::Failed);
     let diagnostic: Option<String> =
         sqlx::query_scalar("SELECT failure_reason FROM build_jobs WHERE id = $1")
@@ -428,7 +428,7 @@ async fn pesign_low_disk_space_never_settles_the_first_round() -> anyhow::Result
             .await?
             .is_none()
     );
-    assert!(!importer::import_one(&replica.state).await?);
+    assert!(!importer::import_package(&replica.state).await?);
     let rpm = RepoLayout::job_file(job.id, job.attempt, "payload.rpm")?;
     assert_eq!(
         tokio::fs::read(exhausted.path().join(rpm.as_str())).await?,

@@ -31,14 +31,17 @@ pub use signing::steps::{StepError, WrittenOutputs, complete_with_outputs, write
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use axum::Router;
 use futures_util::stream::{self, StreamExt as _};
 use obsr_config::components::PesignPolicy;
+use obsr_db::build::Target;
 use obsr_db::pool::Db;
 use obsr_db::wakeup::{PgWakeupBus, Subscription as _, Topic, Wakeup, WakeupBus as _};
+use obsr_db::yocto::results::YoctoImportPlan;
 use obsr_filestore::Volume;
 use obsr_storage_client::server::auth::CallerAuthenticator;
 use obsr_storage_client::sign::SignClient;
@@ -46,9 +49,11 @@ use obsr_storage_client::worker::CacheClient;
 use obsr_storage_client::{
     ServiceToken, ShardDescription, ShardEndpoint, ShardKind, StorageClient,
 };
+use obsr_yocto::plan::PlanGraph;
 use tokio::time::{self, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
+use crate::importer::{Progress, Queue};
 use crate::state::{RepostoreHandle, RepostoreState};
 
 const IMPORT_CONCURRENCY: usize = 4;
@@ -145,6 +150,8 @@ impl Repostore {
             evidence,
             pesign: settings.pesign,
             plan_cache: settings.plan_cache,
+            yocto_backoff: Default::default(),
+            yocto_unavailable: Default::default(),
             staging_id: Default::default(),
             staging: Default::default(),
             attempts: Default::default(),
@@ -226,6 +233,19 @@ impl Repostore {
             "obsr_repostore_import_seconds",
             "Repository result import time"
         );
+        metrics::describe_counter!(
+            "obsr_repostore_yocto_import_failures_total",
+            "Rejected or deferred Yocto result imports"
+        );
+        metrics::describe_gauge!(
+            "obsr_repostore_yocto_imports_deferred",
+            "Yocto result imports waiting to retry"
+        );
+        metrics::describe_gauge!(
+            "obsr_repostore_yocto_import_unavailable",
+            "Pending Yocto result imports are paused because the plan cache is not configured"
+        );
+        metrics::gauge!("obsr_repostore_yocto_import_unavailable").set(0.0);
         loop {
             tokio::select! {
                 biased;
@@ -253,42 +273,83 @@ impl Repostore {
                 }
             }
             importer::recovery::repair_unsettled(state).await;
-            drain_imports(state, shutdown).await;
+            drain_imports(state, shutdown, importer::yocto::installed_plan).await;
         }
     }
 }
 
-async fn drain_imports(state: &RepostoreState, shutdown: &CancellationToken) {
+async fn drain_imports(
+    state: &RepostoreState,
+    shutdown: &CancellationToken,
+    load: impl AsyncFn(&RepostoreState, &Target, &YoctoImportPlan) -> Result<PlanGraph>,
+) {
     // Let periodic volume maintenance run even if the queue stays busy.
     let deadline = time::Instant::now() + RESCAN_INTERVAL;
-    loop {
-        if shutdown.is_cancelled() {
-            return;
-        }
+    let queues = [Queue::Package, Queue::Yocto];
+    let mut active = [true; 2];
+    let mut yocto_unavailable = false;
+    let load = &load;
+    while active.contains(&true) && !shutdown.is_cancelled() {
         let mut batch = stream::iter(0..IMPORT_CONCURRENCY)
-            .map(|_| async {
-                let started = Instant::now();
-                let result = importer::import_one(state).await;
-                if !matches!(result, Ok(false)) {
-                    metrics::histogram!("obsr_repostore_import_seconds")
-                        .record(started.elapsed().as_secs_f64());
+            .map(move |_| async move {
+                let mut outcomes = [const { Ok(Progress::Idle) }; 2];
+                for (i, queue) in queues.into_iter().enumerate() {
+                    if !active[i] {
+                        continue;
+                    }
+                    let started = Instant::now();
+                    let result = importer::import_one(state, queue, load).await;
+                    if !matches!(result, Ok(Progress::Idle | Progress::Unavailable)) {
+                        metrics::histogram!("obsr_repostore_import_seconds", "queue" => queue.label())
+                            .record(started.elapsed().as_secs_f64());
+                    }
+                    outcomes[i] = result;
                 }
-                result
+                outcomes
             })
             .buffer_unordered(IMPORT_CONCURRENCY);
-        let mut advanced = false;
-        let mut failed = false;
-        while let Some(result) = batch.next().await {
-            match result {
-                Ok(imported) => advanced |= imported,
-                Err(error) => {
-                    failed = true;
-                    tracing::error!(?error, "repository result import failed");
+        let mut advanced = [false; 2];
+        let mut stopped = [false; 2];
+        while let Some(outcomes) = batch.next().await {
+            for (i, result) in outcomes.into_iter().enumerate() {
+                match result {
+                    Ok(Progress::Imported) => advanced[i] = true,
+                    Ok(Progress::Idle) => {}
+                    Ok(Progress::Unavailable) => {
+                        stopped[i] = true;
+                        yocto_unavailable = true;
+                    }
+                    Err(error) => {
+                        stopped[i] = true;
+                        tracing::error!(
+                            queue = queues[i].label(),
+                            ?error,
+                            "repository result import failed"
+                        );
+                    }
                 }
             }
         }
-        if failed || !advanced || time::Instant::now() >= deadline {
+        if time::Instant::now() >= deadline {
+            break;
+        }
+        active = std::array::from_fn(|i| advanced[i] && !stopped[i]);
+    }
+    if !yocto_unavailable || shutdown.is_cancelled() {
+        return;
+    }
+    // Check only once per drain for a configuration alert. Unconfigured slots
+    // never scan or stage work, and this probe cannot stop package draining.
+    let pending = match importer::yocto::has_pending(state).await {
+        Ok(pending) => pending,
+        Err(error) => {
+            tracing::warn!(?error, "could not check paused Yocto import queue");
             return;
         }
+    };
+    metrics::gauge!("obsr_repostore_yocto_import_unavailable").set(if pending { 1.0 } else { 0.0 });
+    let was_unavailable = state.yocto_unavailable.swap(pending, Ordering::Relaxed);
+    if pending && !was_unavailable {
+        tracing::error!("Yocto result imports paused: repository plan cache is not configured");
     }
 }

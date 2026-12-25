@@ -243,7 +243,7 @@ async fn import_arch(
     binaries: &[(&str, &'static [u8])],
 ) -> anyhow::Result<JobLease> {
     let (lease, _) = signing::import::signed(fixture, signer, binaries).await?;
-    assert!(importer::import_one(&fixture.store.state).await?);
+    assert!(importer::import_package(&fixture.store.state).await?);
     assert_eq!(fixture.state(lease).await?, BuildJobState::Done);
     let mut conn = fixture.db().pool().acquire().await?;
     let results = PgBinaries
@@ -304,7 +304,7 @@ async fn import(fixture: &Fixture, binaries: &[(&str, &'static [u8])]) -> anyhow
         .await,
         CommitResponse::Accepted
     );
-    assert!(importer::import_one(&fixture.store.state).await?);
+    assert!(importer::import_package(&fixture.store.state).await?);
     Ok(lease)
 }
 

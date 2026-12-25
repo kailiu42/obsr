@@ -76,7 +76,7 @@ async fn signing_race(native_verifiers: bool) -> Result<()> {
     let orphan = steps::write_apk_outputs(&fixture.store, &abandoned, &client)
         .await?
         .context("first attempt wrote the package before crashing")?;
-    assert!(!importer::import_one(&fixture.store.state).await?);
+    assert!(!importer::import_package(&fixture.store.state).await?);
 
     let winner = reclaim(&fixture, &queue, &abandoned).await?;
     assert!(matches!(
@@ -112,7 +112,7 @@ async fn signing_race(native_verifiers: bool) -> Result<()> {
     importer::interrupt_import(&fixture.store.state, importer::CrashPoint::PgCommitted).await?;
     importer::recover(&fixture.store.state).await?;
     assert_eq!(fixture.state(lease).await?, BuildJobState::Done);
-    assert!(!importer::import_one(&fixture.store.state).await?);
+    assert!(!importer::import_package(&fixture.store.state).await?);
     let mut conn = fixture.db().pool().acquire().await?;
     let files = PgBinaries
         .list_package(&mut conn, &fixture.target, &fixture.package.clone().into())

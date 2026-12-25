@@ -216,7 +216,7 @@ async fn a_durable_private_set_does_not_win_without_the_live_lease() -> Result<(
     let abandoned_path = disk_path(&old)?;
     let abandoned_signature = tokio::fs::read(&abandoned_path).await?;
     assert_eq!(fixture.state(lease).await?, BuildJobState::Signing);
-    assert!(!importer::import_one(&fixture.store.state).await?);
+    assert!(!importer::import_package(&fixture.store.state).await?);
 
     let winner = reclaim(&fixture, &queue, &old).await?;
     assert!(matches!(
@@ -562,8 +562,8 @@ async fn competing_claims_preserve_late_valid_writeback_and_skip_it_on_retry() -
     assert_eq!(fixture.state(lease).await?, BuildJobState::Finished);
     assert_eq!(tokio::fs::read(path).await?, written);
     let (first_import, second_import) = tokio::try_join!(
-        importer::import_one(&fixture.store.state),
-        importer::import_one(&fixture.store.state),
+        importer::import_package(&fixture.store.state),
+        importer::import_package(&fixture.store.state),
     )?;
     assert_ne!(
         first_import, second_import,
@@ -692,7 +692,7 @@ async fn signer_faults_leave_bytes_untouched_and_retry_exhaustion_only_archives_
     }
     assert_eq!(task_state(&fixture, task_id).await?, "failed");
     assert_eq!(fixture.state(lease).await?, BuildJobState::Finished);
-    assert!(importer::import_one(&fixture.store.state).await?);
+    assert!(importer::import_package(&fixture.store.state).await?);
     let log = fixture
         .download(&format!("{REPO_URL}/{PACKAGE}/_log"))
         .await;
@@ -727,7 +727,7 @@ async fn prolonged_signer_outage_does_not_exhaust_the_retry_budget() -> Result<(
         assert_task(&fixture, task, ("pending", attempt, attempt)).await?;
         assert_eq!(tokio::fs::read(&path).await?, RPM_1);
         assert_eq!(fixture.state(lease).await?, BuildJobState::Signing);
-        assert!(!importer::import_one(&fixture.store.state).await?);
+        assert!(!importer::import_package(&fixture.store.state).await?);
         assert_eq!(fixture.download(&url).await.status(), StatusCode::NOT_FOUND);
         due(&fixture, task).await?;
     }
@@ -736,7 +736,7 @@ async fn prolonged_signer_outage_does_not_exhaust_the_retry_budget() -> Result<(
     let claim = claim_one(&fixture, &queue).await?;
     run_claim(&fixture.store, &queue, &client, claim, &shutdown).await;
     assert_task(&fixture, task, ("succeeded", 7, 6)).await?;
-    assert!(importer::import_one(&fixture.store.state).await?);
+    assert!(importer::import_package(&fixture.store.state).await?);
     let downloaded = fixture.download(&url).await;
     assert_eq!(downloaded.status(), StatusCode::OK);
     verified_rpm(&bytes(downloaded).await, &client).await?;
@@ -946,7 +946,7 @@ async fn permanent_artifact_errors_finish_with_readable_build_diagnostics() -> R
             diagnostic_on_task.contains(diagnostic),
             "unexpected signing diagnostic: {diagnostic_on_task}"
         );
-        assert!(importer::import_one(&fixture.store.state).await?);
+        assert!(importer::import_package(&fixture.store.state).await?);
         for (name, _) in artifacts {
             let name = name.rsplit('/').next().context("missing basename")?;
             let response = fixture
@@ -982,7 +982,7 @@ async fn future_build_timestamps_fail_on_first_claim_with_an_artifact_diagnostic
         assert!(reason.contains(RPM_NAME), "{reason}");
         assert!(reason.contains(&buildtime.to_string()), "{reason}");
         assert!(reason.contains("too far in the future"), "{reason}");
-        assert!(importer::import_one(&fixture.store.state).await?);
+        assert!(importer::import_package(&fixture.store.state).await?);
     }
     fixture.close().await;
     Ok(())
@@ -1199,7 +1199,7 @@ async fn shutdown_leaves_remaining_files_for_the_next_claim() -> Result<()> {
     assert_eq!(tokio::fs::read(&second).await?, RPM_1);
     assert_task(&fixture, claim.id, ("pending", 1, 1)).await?;
     assert_eq!(fixture.state(lease).await?, BuildJobState::Signing);
-    assert!(!importer::import_one(&fixture.store.state).await?);
+    assert!(!importer::import_package(&fixture.store.state).await?);
 
     let retry = claim_one(&fixture, &queue).await?;
     assert_eq!(retry.id, claim.id);
@@ -1280,7 +1280,7 @@ async fn arch_outage_and_shutdown_defer_without_exposing_partial_signatures() ->
     };
     assert!(sidecar(2, ARCH_NAME)?.is_file());
     assert!(!sidecar(2, SECOND)?.try_exists()?);
-    assert!(!importer::import_one(&fixture.store.state).await?);
+    assert!(!importer::import_package(&fixture.store.state).await?);
 
     let winner = claim_one(&fixture, &queue).await?;
     run_claim(
@@ -1342,7 +1342,7 @@ async fn cancellation_settles_both_deferred_and_running_signing_tasks() -> Resul
     ));
     cancel(&fixture, lease).await?;
     assert_task(&fixture, deferred.id, ("cancelled", 1, 1)).await?;
-    assert!(!importer::import_one(&fixture.store.state).await?);
+    assert!(!importer::import_package(&fixture.store.state).await?);
 
     let lease = commit(&fixture, &[(RPM_NAME, RPM_1)]).await?;
     let running = claim_one(&fixture, &queue).await?;
@@ -1352,7 +1352,7 @@ async fn cancellation_settles_both_deferred_and_running_signing_tasks() -> Resul
         SignDeferred::Cancelled
     );
     assert_task(&fixture, running.id, ("cancelled", 1, 0)).await?;
-    assert!(!importer::import_one(&fixture.store.state).await?);
+    assert!(!importer::import_package(&fixture.store.state).await?);
     fixture.close().await;
     Ok(())
 }
@@ -1381,7 +1381,7 @@ async fn cancelled_arch_claim_settles_without_outputs() -> Result<()> {
     );
     assert_eq!(task_state(&fixture, claim.id).await?, "cancelled");
     assert!(!fixture.store.state.volume.tree_exists(&destination).await?);
-    assert!(!importer::import_one(&fixture.store.state).await?);
+    assert!(!importer::import_package(&fixture.store.state).await?);
     fixture.close().await;
     Ok(())
 }

@@ -1,9 +1,11 @@
 //! Import a committed composition attempt without involving the solver index.
 
+mod backoff;
 pub(super) mod journal;
 mod plan;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 
 use anyhow::{Context, Result};
 use futures_util::TryStreamExt as _;
@@ -27,7 +29,10 @@ use serde::Deserialize;
 use crate::state::RepostoreState;
 use crate::upload::{ManifestError, read_manifest};
 
+pub(crate) use self::backoff::Backoff;
 use self::journal::{Action, Journal, Package};
+pub(crate) use self::plan::PlanError;
+use super::Progress;
 
 const PAGE: u32 = 32;
 const MAX_LOG_INDEX_BYTES: u64 = 4 * 1024 * 1024;
@@ -36,37 +41,77 @@ const MAX_LOG_INDEX_BYTES: u64 = 4 * 1024 * 1024;
 #[error("{0}")]
 struct Invalid(&'static str);
 
-pub(super) async fn import_one(state: &RepostoreState) -> Result<bool> {
-    discover(state, async |target, reference| {
-        let domain = {
-            let mut conn = state.db.pool().acquire().await?;
-            let target = describe_target(&mut conn, target)
-                .await?
-                .context("Yocto import target is no longer registered")?;
-            projects::by_project(&mut conn, target.project_id)
-                .await?
-                .and_then(|project| project.domain_id)
-                .context("Yocto import target has no cache trust domain")?
+#[derive(Debug, thiserror::Error)]
+#[error("could not reject Yocto import")]
+struct RejectFailed;
+
+#[derive(Debug, PartialEq, Eq)]
+enum Disposition {
+    Reject(&'static str),
+    Defer(&'static str),
+}
+
+fn classify(error: &anyhow::Error) -> Disposition {
+    if error.is::<RejectFailed>() {
+        return Disposition::Defer("reject_failed");
+    }
+    if let Some(Invalid(reason)) = error.downcast_ref::<Invalid>() {
+        return Disposition::Reject(reason);
+    }
+    if let Some(error) = error.downcast_ref::<PlanError>() {
+        return match error {
+            PlanError::Missing => Disposition::Reject("installed Yocto plan graph is missing"),
+            PlanError::Corrupt => Disposition::Reject("installed Yocto plan graph is corrupt"),
+            PlanError::Transient(_) => Disposition::Defer("plan_transient"),
+            PlanError::Unavailable => Disposition::Defer("plan_unavailable"),
         };
-        plan::load(state, domain, reference).await
-    })
-    .await
+    }
+    let reason = match error.downcast_ref::<BuildError>() {
+        Some(BuildError::Fenced) => "fenced",
+        Some(BuildError::Conflict) => "conflict",
+        Some(BuildError::Database(_)) => "database",
+        _ if error.is::<sqlx::Error>() => "database",
+        _ if error.is::<StoreError>() || error.is::<io::Error>() => "io",
+        _ => "other",
+    };
+    Disposition::Defer(reason)
 }
 
-#[cfg(test)]
-pub(crate) async fn import_one_with(
+pub(crate) async fn installed_plan(
     state: &RepostoreState,
-    load: impl AsyncFn(&YoctoImportPlan) -> Result<PlanGraph>,
-) -> Result<bool> {
-    discover(state, async |_, reference| load(reference).await).await
+    target: &Target,
+    reference: &YoctoImportPlan,
+) -> Result<PlanGraph> {
+    let domain = {
+        let mut conn = state.db.pool().acquire().await?;
+        let target = describe_target(&mut conn, target)
+            .await?
+            .ok_or(Invalid("Yocto import target is no longer registered"))?;
+        projects::by_project(&mut conn, target.project_id)
+            .await?
+            .and_then(|project| project.domain_id)
+            .ok_or(Invalid("Yocto import target has no cache trust domain"))?
+    };
+    Ok(plan::load(state, domain, reference).await?)
 }
 
-async fn discover(
+pub(crate) async fn has_pending(state: &RepostoreState) -> Result<bool> {
+    let mut conn = state.db.pool().acquire().await?;
+    Ok(!PgBuildJobs
+        .finished_yocto_imports(&mut conn, state.shard.id.0, None, 1)
+        .await?
+        .is_empty())
+}
+
+pub(super) async fn import_one(
     state: &RepostoreState,
-    load: impl AsyncFn(&Target, &YoctoImportPlan) -> Result<PlanGraph>,
-) -> Result<bool> {
+    load: &impl AsyncFn(&RepostoreState, &Target, &YoctoImportPlan) -> Result<PlanGraph>,
+) -> Result<Progress> {
+    if state.plan_cache.is_none() {
+        return Ok(Progress::Unavailable);
+    }
+    let mut unseen = backoff::snapshot(state);
     let mut after = None;
-    let mut failure = None;
     loop {
         let batch = {
             let mut conn = state.db.pool().acquire().await?;
@@ -77,28 +122,54 @@ async fn discover(
         let count = batch.len();
         for candidate in batch {
             after = Some(candidate.job.id);
+            unseen.remove(&candidate.job);
+            if !backoff::ready(state, candidate.job) {
+                continue;
+            }
             let Ok(_import) = state.import_lock(&candidate.target).try_lock_owned() else {
                 continue;
             };
-            match import(state, &candidate, &load).await {
-                Ok(true) => return Ok(true),
-                Ok(false) => {}
+            // Another slot may have deferred this job before we obtained the lock.
+            if !backoff::ready(state, candidate.job) {
+                continue;
+            }
+            match import(state, &candidate, load).await {
+                Ok(imported) => {
+                    backoff::remove(state, candidate.job);
+                    if imported {
+                        return Ok(Progress::Imported);
+                    }
+                }
                 Err(error) => {
-                    tracing::warn!(job = %candidate.job.id, %error, "Yocto import deferred");
-                    failure = Some(error);
+                    let reason = match classify(&error) {
+                        Disposition::Defer(reason) | Disposition::Reject(reason) => reason,
+                    };
+                    backoff::defer(state, candidate.job);
+                    failure("deferred", reason);
+                    tracing::warn!(job = %candidate.job.id, reason, error = %error, "Yocto import deferred");
                 }
             }
         }
         if count < PAGE as usize {
-            return failure.map_or(Ok(false), Err);
+            backoff::prune(state, unseen);
+            return Ok(Progress::Idle);
         }
     }
+}
+
+fn failure(disposition: &'static str, reason: &'static str) {
+    metrics::counter!(
+        "obsr_repostore_yocto_import_failures_total",
+        "disposition" => disposition,
+        "reason" => reason,
+    )
+    .increment(1);
 }
 
 async fn import(
     state: &RepostoreState,
     candidate: &FinishedYoctoImport,
-    load: &impl AsyncFn(&Target, &YoctoImportPlan) -> Result<PlanGraph>,
+    load: &impl AsyncFn(&RepostoreState, &Target, &YoctoImportPlan) -> Result<PlanGraph>,
 ) -> Result<bool> {
     let job = candidate.job;
     let lease = candidate.committed_lease_id;
@@ -128,23 +199,56 @@ async fn import(
         Err(error) => Err(error),
     };
     match result {
-        Err(error) if error.is::<Invalid>() => {
-            // Discard staged work before marking the attempt terminal, so a
-            // crash cannot strand an uncommitted journal after job cleanup.
-            journal.discard(&state.volume).await?;
-            let mut tx = state.db.pool().begin().await?;
-            results::reject_import(&mut tx, target, job, lease, &error.to_string()).await?;
-            tx.commit().await?;
+        Ok(Publication::Complete) => {}
+        Ok(Publication::Pending) => return Ok(true),
+        Err(error) => {
+            let Disposition::Reject(reason) = classify(&error) else {
+                return Err(error);
+            };
+            reject(state, candidate, &journal, reason)
+                .await
+                .context(RejectFailed)?;
+            failure("rejected", reason);
+            tracing::warn!(job = %job.id, reason, "Yocto import rejected");
         }
-        Err(error) => return Err(error),
-        Ok(()) => {}
     }
     let _attempt = lock.write().await;
+    if let Err(error) = cleanup_seal(state, candidate).await {
+        // The DB transition is terminal; the job sweep can retry seal removal.
+        tracing::warn!(job = %job.id, %error, "Yocto import seal cleanup deferred");
+    }
+    Ok(true)
+}
+
+async fn reject(
+    state: &RepostoreState,
+    candidate: &FinishedYoctoImport,
+    journal: &Journal,
+    reason: &'static str,
+) -> Result<()> {
+    // Discard staged work before marking the attempt terminal, so a
+    // crash cannot strand an uncommitted journal after job cleanup.
+    journal.discard(&state.volume).await?;
+    let mut tx = state.db.pool().begin().await?;
+    results::reject_import(
+        &mut tx,
+        &candidate.target,
+        candidate.job,
+        candidate.committed_lease_id,
+        reason,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn cleanup_seal(state: &RepostoreState, candidate: &FinishedYoctoImport) -> Result<()> {
+    let job = candidate.job;
     state
         .volume
         .remove_tree(&RepoLayout::job_attempt(job.id, job.attempt)?)
         .await?;
-    Ok(true)
+    Ok(())
 }
 
 async fn prepare(
@@ -168,7 +272,7 @@ async fn prepare(
             }
         })?;
     if lease_id != candidate.committed_lease_id {
-        return Err(BuildError::Fenced.into());
+        return Err(Invalid("sealed Yocto manifest belongs to another lease").into());
     }
     let output = yocto_output.ok_or(Invalid("missing Yocto output"))?;
     let root = RepoLayout::job_files(job.id, job.attempt)?;
@@ -335,13 +439,18 @@ async fn read_log_index(reader: ObjectReader) -> Result<LogIndex> {
     serde_json::from_slice(&bytes).map_err(|_| Invalid("invalid Yocto log index").into())
 }
 
+enum Publication {
+    Complete,
+    Pending,
+}
+
 async fn settle(
     state: &RepostoreState,
     candidate: &FinishedYoctoImport,
     journal: &Journal,
     output: &YoctoBuildOutput,
-    load: &impl AsyncFn(&Target, &YoctoImportPlan) -> Result<PlanGraph>,
-) -> Result<()> {
+    load: &impl AsyncFn(&RepostoreState, &Target, &YoctoImportPlan) -> Result<PlanGraph>,
+) -> Result<Publication> {
     let target = &candidate.target;
     let mut tx = state.db.pool().begin().await?;
     let handle = match results::begin_import(
@@ -362,14 +471,14 @@ async fn settle(
         YoctoImportStart::Pending(handle) => handle,
         YoctoImportStart::Replay => {
             journal.discard(&state.volume).await?;
-            return Ok(());
+            return Ok(Publication::Complete);
         }
     };
     let view = handle.view();
-    let pinned = load(target, &view.pinned_plan).await?;
+    let pinned = load(state, target, &view.pinned_plan).await?;
     let current = match view.current_plan.as_ref() {
         Some(reference) if reference.failure.is_none() && reference.id != view.pinned_plan.id => {
-            Some(load(target, reference).await?)
+            Some(load(state, target, reference).await?)
         }
         _ => None,
     };
@@ -390,10 +499,20 @@ async fn settle(
     let _view = state.view_lock(target).write_owned().await;
     state.mark_unsettled(target);
     tx.commit().await?;
-    journal.publish(state, target, &packages).await?;
-    journal.discard(&state.volume).await?;
+    if let Err(error) = async {
+        journal.publish(state, target, &packages).await?;
+        journal.discard(&state.volume).await
+    }
+    .await
+    {
+        // The job is already terminal. Leave the journal and unsettled fence
+        // for recovery instead of retrying settlement or removing the seal.
+        failure("deferred", "publication_failed");
+        tracing::warn!(job = %candidate.job.id, %error, "Yocto publication deferred");
+        return Ok(Publication::Pending);
+    }
     state.mark_settled(target);
-    Ok(())
+    Ok(Publication::Complete)
 }
 
 type Decision = (Vec<YoctoAppliedUnit>, Vec<YoctoBuildArtifact>, Vec<Package>);
@@ -488,8 +607,51 @@ fn decide(
 
 #[cfg(test)]
 mod tests {
-    use super::{LogIndex, MultibuildName, YoctoUnitStatus};
-    use std::collections::BTreeMap;
+    use super::*;
+
+    #[test]
+    fn classifies_permanent_and_retryable_import_failures() {
+        use Disposition::{Defer, Reject};
+
+        let cases = [
+            (
+                Invalid("sealed Yocto manifest belongs to another lease").into(),
+                Reject("sealed Yocto manifest belongs to another lease"),
+            ),
+            (
+                PlanError::Missing.into(),
+                Reject("installed Yocto plan graph is missing"),
+            ),
+            (
+                PlanError::Corrupt.into(),
+                Reject("installed Yocto plan graph is corrupt"),
+            ),
+            (
+                PlanError::Transient(anyhow::anyhow!("cache unavailable")).into(),
+                Defer("plan_transient"),
+            ),
+            (PlanError::Unavailable.into(), Defer("plan_unavailable")),
+            (sqlx::Error::PoolTimedOut.into(), Defer("database")),
+            (
+                BuildError::Database(sqlx::Error::PoolClosed).into(),
+                Defer("database"),
+            ),
+            (StoreError::NotFound.into(), Defer("io")),
+            (
+                io::Error::from(io::ErrorKind::PermissionDenied).into(),
+                Defer("io"),
+            ),
+            (BuildError::Fenced.into(), Defer("fenced")),
+            (BuildError::Conflict.into(), Defer("conflict")),
+            (
+                anyhow::Error::from(BuildError::Fenced).context(RejectFailed),
+                Defer("reject_failed"),
+            ),
+        ];
+        for (error, expected) in cases {
+            assert_eq!(classify(&error.context("import stage")), expected);
+        }
+    }
 
     #[test]
     fn log_index_checks_ownership_and_byte_intervals() -> anyhow::Result<()> {
