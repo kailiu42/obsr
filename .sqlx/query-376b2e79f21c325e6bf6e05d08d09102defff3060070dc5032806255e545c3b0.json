@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM mcp_upload_sessions WHERE id IN (\n             SELECT id FROM mcp_upload_sessions\n             WHERE expires_at <= statement_timestamp()\n               AND NOT (state = 'completing' AND completing_until > statement_timestamp())\n             ORDER BY expires_at LIMIT $1 FOR UPDATE SKIP LOCKED\n         )",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "376b2e79f21c325e6bf6e05d08d09102defff3060070dc5032806255e545c3b0"
+}

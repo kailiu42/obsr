@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH appended AS (\n                       INSERT INTO mcp_upload_chunks (upload_id, \"offset\", len, sha256, data)\n                       SELECT $1::uuid, $2::bigint, $3::integer, $4::bytea, $5::bytea\n                       WHERE sha256($5) = $4\n                       RETURNING upload_id\n                   )\n                   UPDATE mcp_upload_sessions SET received = $6\n                   FROM appended WHERE id = appended.upload_id",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8",
+        "Int4",
+        "Bytea",
+        "Bytea",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7a178aac2e08cb056a5d79284aff0435937e5eaeea433a4c1b44175fa913b584"
+}
