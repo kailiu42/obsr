@@ -1,4 +1,4 @@
-name: K3s per-build Pod end-to-end
+name: K3s per-build Pod lifecycle
 
 on:
   schedule:
@@ -47,16 +47,14 @@ jobs:
           tar -C "$RUNNER_TEMP/obsr-bin" -xzf "$archive" crane
           echo "$RUNNER_TEMP/obsr-bin" >> "$GITHUB_PATH"
       - run: rustup toolchain install
-      - name: Run isolated K3s userns acceptance
-        env:
-          OBSR_QA_POD_ISOLATION_EVIDENCE: ${{ runner.temp }}/obsr-pod-isolation.json
+      - name: Run K3s userns lifecycle (independent isolation review not run)
         run: |
           # Start a fresh process with the group added by the install step.
-          sg kvm -c 'bash crates/obsr-compat-qa/e2e/pod-worker.sh userns'
+          sg kvm -c 'bash crates/obsr-compat-qa/e2e/pod-worker.sh userns --lifecycle-only'
       - name: Upload allowlisted report
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: e2e-pod-worker-userns-${{ github.run_attempt }}
+          name: e2e-pod-worker-userns-lifecycle-${{ github.run_attempt }}
           path: target/compat/e2e-pod-worker/report/
           retention-days: 14

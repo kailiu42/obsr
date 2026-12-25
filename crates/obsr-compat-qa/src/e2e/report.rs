@@ -12,6 +12,8 @@ pub(super) enum Status {
     Xfail,
     Xpass,
     Skipped,
+    #[serde(rename = "not_run")]
+    NotRun,
 }
 
 #[derive(Serialize)]
@@ -45,6 +47,14 @@ impl Report {
         });
     }
 
+    pub(super) fn not_run(&mut self, id: &'static str, detail: &str) {
+        self.steps.push(Entry {
+            id,
+            status: Status::NotRun,
+            detail: detail.into(),
+        });
+    }
+
     pub(super) fn record(&mut self, id: &'static str, issue: Option<&str>, error: Option<String>) {
         let (status, detail) = match (issue, error) {
             (None, None) => (Status::Pass, String::new()),
@@ -62,7 +72,7 @@ impl Report {
     pub(super) fn write(&self, dir: &Path, scenario: super::Scenario) -> Result<()> {
         fs::write(dir.join("report.json"), serde_json::to_vec_pretty(self)?)?;
         let platform = match scenario {
-            super::Scenario::PodWorker => "K3s",
+            super::Scenario::PodWorker | super::Scenario::PodWorkerLifecycle => "K3s",
             _ => "kind",
         };
         let mut md = format!(

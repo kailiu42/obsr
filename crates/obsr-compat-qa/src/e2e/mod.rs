@@ -75,6 +75,8 @@ enum Scenario {
     Alpine,
     Sizing,
     PodWorker,
+    /// Run the Pod lifecycle without claiming independent isolation acceptance.
+    PodWorkerLifecycle,
     #[value(skip)]
     P2Source,
 }
@@ -205,6 +207,7 @@ async fn run(args: Args, root: PathBuf, artifacts: PathBuf) -> Result<ExitCode> 
         | Scenario::Alpine
         | Scenario::Sizing
         | Scenario::PodWorker
+        | Scenario::PodWorkerLifecycle
         | Scenario::P2Source) => {
             ensure!(
                 args.pending.is_none(),
@@ -215,7 +218,7 @@ async fn run(args: Args, root: PathBuf, artifacts: PathBuf) -> Result<ExitCode> 
         }
     };
     let pod_worker = match scenario {
-        Scenario::PodWorker => {
+        Scenario::PodWorker | Scenario::PodWorkerLifecycle => {
             let work = std::env::var_os("OBSR_QA_POD_WORK")
                 .context("Pod worker scenario requires a disposable runner workspace")?;
             Some(pod_worker::Config::load(std::path::Path::new(&work))?)

@@ -28,7 +28,7 @@ runner with writable `/dev/kvm`, QEMU, `xorriso`, Docker/Buildx, `crane`,
 and the package tooling below:
 
 ```sh
-bash crates/obsr-compat-qa/e2e/pod-worker.sh userns
+bash crates/obsr-compat-qa/e2e/pod-worker.sh userns --lifecycle-only
 ```
 
 Use a single-node local Buildx builder with OCI export (for example the
@@ -54,8 +54,14 @@ preserves the controller's original volume and verifies a single accepted
 result. Cancellation uses the OBS `abortbuild` command and requires
 cleanup within 120 seconds, followed by observation through 180 seconds.
 
-**Isolation is a separate acceptance gate.** The harness verifies the
-actual Pod permissions, admission policies and storage-only egress rules.
+**Isolation is a separate acceptance gate (OBSR-518).** The scheduled
+nightly runs `--lifecycle-only`: it still checks the actual Pod permissions,
+admission policies and storage-only egress rules, but reports
+`pod.isolation: not_run` and `scope: lifecycle_only`. A green lifecycle
+nightly does not signify isolation approval.
+
+Run `pod-worker.sh userns` without `--lifecycle-only` to require the
+independent evidence gate as part of acceptance.
 An independent security reviewer supplies observed isolation results and
 working positive controls for the same deployment via
 `OBSR_QA_POD_ISOLATION_EVIDENCE`. The file must be privately supplied by
