@@ -5,7 +5,8 @@ use anyhow::{Context, Result};
 use tokio::time::timeout;
 
 use super::{
-    Run, Scenario, alpine, arch, debian, p2_source, pending::Pending, report::Report, sizing,
+    Run, Scenario, alpine, arch, debian, p2_source, pending::Pending, pod_worker, report::Report,
+    sizing,
 };
 
 // Only block consumers of a failed check. In particular, missing build APIs
@@ -47,6 +48,8 @@ fn step_timeout(id: &str, build_timeout: Duration) -> Duration {
         }
         // Let the inner deadline report the last package status first.
         "build.wait" => build_timeout.saturating_add(Duration::from_secs(60)),
+        "pod.arch.seed" => Duration::from_secs(7200),
+        id if id.starts_with("pod.") => build_timeout.saturating_mul(3) + Duration::from_secs(240),
         "arch.build-v1" | "arch.build-v2" | "debian.build-v1" | "debian.build-v2"
         | "alpine.build-v1" | "alpine.build-v2" | "debian.support" | "debian.dsc" => build_timeout
             .saturating_mul(2)
@@ -88,8 +91,13 @@ impl Run {
             }
             Scenario::Sizing => sizing::STEPS,
             Scenario::P2Source => p2_source::STEPS,
+            Scenario::PodWorker => pod_worker::STEPS,
         };
-        for &(id, deps) in steps {
+        let (extra, isolation) = match scenario {
+            Scenario::PodWorker => (pod_worker::PACKAGE_STEPS, pod_worker::ISOLATION_STEPS),
+            _ => (&[][..], &[][..]),
+        };
+        for &(id, deps) in steps.iter().chain(extra).chain(isolation) {
             self.step = id;
             if let Some(dep) = deps.iter().find(|dep| !report.passed(dep)) {
                 report.skip(id, dep);
@@ -125,7 +133,7 @@ impl Run {
                     self.diagnose(alpine::PROJECT, &["obsr-lib", "obsr-app"])
                         .await?
                 }
-                Scenario::P2Source => {}
+                Scenario::P2Source | Scenario::PodWorker => {}
                 Scenario::Sizing => self.diagnose(sizing::PROJECT, sizing::PACKAGES).await?,
             }
             return Ok(ExitCode::FAILURE);
@@ -208,6 +216,7 @@ impl Run {
             "base.upload" => self.base_upload().await,
             "base.ready" => self.base_ready().await,
             id if id.starts_with("sizing.") => sizing::step(self, id).await,
+            id if id.starts_with("pod.") => pod_worker::step(self, id).await,
             "hello.project" => {
                 self.login_admin().await?;
                 self.hello_project().await

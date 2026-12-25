@@ -1,16 +1,19 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
-use reqwest::{Client, redirect};
+use reqwest::{Client, Method, redirect};
+use roxmltree::Document;
 use tokio::process::Command;
+use tokio::time::{sleep, timeout};
 
 use super::{BASE, PROJECT, oracle, snapshot};
 use crate::e2e::{Run, exec};
 
+const FIXTURE: &str = "e2e/fixtures/arch";
 const SNAPSHOT: &str = "https://archive.archlinux.org/repos/2026/12/01/";
 // Check expiry as of the snapshot, not the day this archival replay is run.
 const SNAPSHOT_END: &str = "1796169600";
@@ -275,30 +278,96 @@ async fn cache_package(
     Ok(package)
 }
 
-impl Run {
-    /// Replays the same verified seed into both build roots, observing every snapshot.
-    pub(in crate::e2e) async fn arch_seed(&mut self) -> Result<Vec<PathBuf>> {
-        let fixture = self.root.join("e2e/fixtures/arch");
-        let lock_path = fixture.join("lock.tsv");
-        let keyring = fixture.join("seed-keyring.asc");
-        let lock = fs::read_to_string(&lock_path).context("reading Arch Archive lock")?;
-        let packages = parse_lock(&lock)?;
-        let cache = self.cache.join("arch-2026-12-01");
+struct SeedCache {
+    cache: PathBuf,
+    home: tempfile::TempDir,
+    mirrors: Client,
+}
+
+impl SeedCache {
+    async fn open(run: &Run, fixture: &Path) -> Result<Self> {
+        let cache = run.cache.join("arch-2026-12-01");
         fs::create_dir_all(&cache)?;
         let home = tempfile::tempdir()?;
-        self.exec(gpg(home.path()).arg("--import").arg(keyring))
-            .await?;
+        run.exec(
+            gpg(home.path())
+                .arg("--import")
+                .arg(fixture.join("seed-keyring.asc")),
+        )
+        .await?;
         let mirrors = Client::builder()
             .redirect(redirect::Policy::none())
             .timeout(Duration::from_secs(120))
             .build()?;
+        Ok(Self {
+            cache,
+            home,
+            mirrors,
+        })
+    }
+
+    async fn verified(&self, run: &Run, entry: &LockedPackage<'_>) -> Result<PathBuf> {
+        cache_package(run, entry, &self.mirrors, &self.cache, self.home.path())
+            .await
+            .with_context(|| format!("verifying Arch Archive input {}", entry.filename))
+    }
+}
+
+impl Run {
+    /// Seed OBSR directly from the signed Arch snapshot without an upstream build instance.
+    pub(in crate::e2e) async fn arch_seed_local(&mut self) -> Result<()> {
+        let fixture = self.root.join(FIXTURE);
+        let lock = fs::read_to_string(fixture.join("lock.tsv"))?;
+        let packages = parse_lock(&lock)?;
+        let cache = SeedCache::open(self, &fixture).await?;
+        let mut verified = Vec::with_capacity(packages.len());
+        for entry in &packages {
+            verified.push(cache.verified(self, entry).await?);
+        }
+        // Replay in lock order so the solver sees the same provider ordering.
+        self.login_admin().await?;
+        for (index, (entry, file)) in packages.iter().zip(&verified).enumerate() {
+            let suffix = if index == 0 { "?wipe=1" } else { "" };
+            let path = format!("{BUILD_PATH}/{}{suffix}", entry.filename);
+            self.admin_request(Method::PUT, &path)
+                .header("Content-Type", "application/octet-stream")
+                .body(fs::read(file)?)
+                .send()
+                .await?
+                .error_for_status()
+                .with_context(|| format!("uploading Arch seed {}", entry.filename))?;
+        }
+        let listing = timeout(Duration::from_secs(300), async {
+            loop {
+                self.refresh().await?;
+                let listing = self.get(BUILD_PATH).await?;
+                if seed_visible(&listing, &packages)? {
+                    return Ok::<_, anyhow::Error>(listing);
+                }
+                sleep(self.poll).await;
+            }
+        })
+        .await
+        .context("waiting for the locked Arch seed repository")??;
+        fs::write(
+            self.artifacts.join("pod-arch-seed-binarylist.xml"),
+            self.scrub(&listing),
+        )?;
+        fs::write(self.artifacts.join("pod-arch-seed.tsv"), lock)?;
+        self.pin_project_key(PROJECT, "pacman").await
+    }
+
+    /// Replays the same verified seed into both build roots, observing every snapshot.
+    pub(in crate::e2e) async fn arch_seed(&mut self) -> Result<Vec<PathBuf>> {
+        let fixture = self.root.join(FIXTURE);
+        let lock_path = fixture.join("lock.tsv");
+        let lock = fs::read_to_string(&lock_path).context("reading Arch Archive lock")?;
+        let packages = parse_lock(&lock)?;
+        let cache = SeedCache::open(self, &fixture).await?;
         let pilot = packages.get(..2).context("need two locked Arch packages")?;
         let mut verified = Vec::with_capacity(packages.len());
         for entry in pilot {
-            let path = cache_package(self, entry, &mirrors, &cache, home.path())
-                .await
-                .with_context(|| format!("verifying Arch Archive input {}", entry.filename))?;
-            verified.push(path);
+            verified.push(cache.verified(self, entry).await?);
         }
 
         let reports = self.artifacts.join("arch-oracle");
@@ -308,10 +377,7 @@ impl Run {
 
         // The production-sized replay starts from independently recreated repositories.
         for entry in &packages[pilot.len()..] {
-            let path = cache_package(self, entry, &mirrors, &cache, home.path())
-                .await
-                .with_context(|| format!("verifying Arch Archive input {}", entry.filename))?;
-            verified.push(path);
+            verified.push(cache.verified(self, entry).await?);
         }
         self.arch_projects()
             .await
@@ -325,6 +391,30 @@ impl Run {
         self.pin_project_key(PROJECT, "pacman").await?;
         Ok(verified)
     }
+}
+
+fn seed_visible(listing: &str, packages: &[LockedPackage<'_>]) -> Result<bool> {
+    let doc = Document::parse(listing).context("parsing Arch seed binarylist")?;
+    let root = doc.root_element();
+    ensure!(
+        root.has_tag_name("binarylist"),
+        "expected Arch seed binarylist"
+    );
+    let present = root
+        .children()
+        .filter(|node| node.has_tag_name("binary"))
+        .map(|node| {
+            let name = node
+                .attribute("filename")
+                .context("missing Arch seed filename")?;
+            let size = node.attribute("size").context("missing Arch seed size")?;
+            Ok((name, size.parse::<u64>()?))
+        })
+        .collect::<Result<HashMap<_, _>>>()?;
+    Ok(present.len() == packages.len()
+        && packages
+            .iter()
+            .all(|entry| present.get(entry.filename) == Some(&entry.package.size)))
 }
 
 #[cfg(test)]

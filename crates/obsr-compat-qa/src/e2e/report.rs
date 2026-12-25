@@ -61,8 +61,12 @@ impl Report {
 
     pub(super) fn write(&self, dir: &Path, scenario: super::Scenario) -> Result<()> {
         fs::write(dir.join("report.json"), serde_json::to_vec_pretty(self)?)?;
+        let platform = match scenario {
+            super::Scenario::PodWorker => "K3s",
+            _ => "kind",
+        };
         let mut md = format!(
-            "# kind {scenario:?} lifecycle\n\n| Step | Status | Detail |\n| --- | --- | --- |\n",
+            "# {platform} {scenario:?} lifecycle\n\n| Step | Status | Detail |\n| --- | --- | --- |\n",
         );
         for entry in &self.steps {
             let detail = entry.detail.replace('|', "\\|").replace(['\r', '\n'], " ");
