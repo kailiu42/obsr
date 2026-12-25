@@ -10,7 +10,8 @@ from session import Session, layer_subdir, proxy_settings, relay_address
 
 
 def request(**fields):
-    return {"schema_version": 1, "targets": ["obsr-leaf"], "machine": "qemux86-64", **fields}
+    return {"schema_version": 1, "targets": ["obsr-leaf"], "machine": "qemux86-64",
+            "bitbake_commit": "a" * 40, **fields}
 
 
 class RequestTests(unittest.TestCase):

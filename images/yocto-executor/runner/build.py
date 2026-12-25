@@ -12,7 +12,7 @@ import pickle
 import stat
 import tempfile
 
-from plan import snapshot, target_argument
+from plan import SDK_TASKS, TASK, UNIT, _flavor, _identity, _source, target_argument, unit_signature
 
 
 _RUNQUEUE = "bb.runqueue."
@@ -25,6 +25,92 @@ _EVENTS = _REAL_SUCCESS | {
     "sceneQueueTaskFailed",
 }
 _LICENSE_TASKS = {"do_rootfs", "do_populate_lic_deploy"}
+_runqueue_receipt = None
+
+
+def _capture_runqueue(receipt):
+    """Run inside the BitBake cooker; events only expose taskhash, not unihash."""
+    from bb.runqueue import RunQueue, runQueueComplete, runQueueFailed
+
+    global _runqueue_receipt
+    if _runqueue_receipt is None:
+        execute = RunQueue._execute_runqueue
+
+        def record(queue):
+            try:
+                return execute(queue)
+            finally:
+                if queue.state in (runQueueComplete, runQueueFailed):
+                    tasks = queue.rqdata.runtaskentries
+                    _runqueue_receipt.write_text(json.dumps({
+                        "deps": {tid: sorted(task.depends) for tid, task in tasks.items()},
+                        "unihashes": {tid: task.unihash for tid, task in tasks.items()},
+                    }), encoding="utf-8")
+
+        RunQueue._execute_runqueue = record
+    _runqueue_receipt = receipt
+
+
+def _record_licenses(event, d, release, root):
+    """Run in the task process with the expanded IMAGE_NAME and task overrides."""
+    from bb.data import inherits_class
+
+    task = event.taskname
+    if task not in _LICENSE_TASKS or not inherits_class("license_image", d):
+        return
+    if task == "do_rootfs":
+        command = ("ROOTFS_POSTUNINSTALL_COMMAND" if release == "scarthgap"
+                   else "ROOTFS_POSTPROCESS_COMMAND")
+        funcs = set((d.getVar(command) or "").replace(";", " ").split())
+        names = []
+        if "write_package_manifest" in funcs:
+            names.append("package.manifest")
+        if "license_create_manifest" in funcs:
+            names.append("license.manifest")
+    else:
+        names = ["image_license.manifest"]
+    if not names:
+        return
+    base = Path(d.getVar("LICENSE_DIRECTORY"))
+    if release == "scarthgap":
+        base /= d.getVar("SSTATE_PKGARCH")
+    path = base / d.getVar("IMAGE_NAME")
+    # The worker passes the runqueue recipe filename, including variant and MC.
+    tid = f"{event._fn}:{task}"
+    receipt = root / hashlib.sha256(tid.encode()).hexdigest()
+    pending = receipt.with_suffix(".pending")
+    pending.write_text(json.dumps([tid, [str(path / name) for name in names]]), encoding="utf-8")
+    pending.replace(receipt)
+
+
+def _instrument(s, root, queue):
+    from sources import _temporary_class
+
+    licenses = root / "licenses"
+    licenses.mkdir()
+    runner = str(Path(__file__).resolve().parent)
+    config = _temporary_class(
+        root, "obsr-build-receipts",
+        'addhandler obsr_runqueue_receipt obsr_license_receipt\n'
+        'obsr_runqueue_receipt[eventmask] = "bb.event.ConfigParsed"\n'
+        'obsr_license_receipt[eventmask] = "bb.build.TaskStarted"\n'
+        'python obsr_runqueue_receipt() {\n'
+        '    import sys\n'
+        '    from pathlib import Path\n'
+        f'    sys.path.insert(0, {runner!r})\n'
+        '    from build import _capture_runqueue\n'
+        f'    _capture_runqueue(Path({str(queue)!r}))\n'
+        '}\n'
+        'python obsr_license_receipt() {\n'
+        '    import sys\n'
+        '    from pathlib import Path\n'
+        f'    sys.path.insert(0, {runner!r})\n'
+        '    from build import _record_licenses\n'
+        f'    _record_licenses(e, d, {s.release!r}, Path({str(licenses)!r}))\n'
+        '}\n',
+        "",
+    )
+    return config, licenses
 
 
 class _EventData:
@@ -91,39 +177,77 @@ def _blockers(deps, completed, failed):
     return root
 
 
-def _units(plan, graph, selected, completed, failed, returncode):
-    signatures = {unit["unit"]: unit["signature"] for unit in plan["units"]}
-    tasks = defaultdict(list)
-    for tid, (unit, _) in graph["tids"].items():
-        tasks[unit].append(tid)
-    selected = set(signatures) if selected is None else set(selected)
-    if not selected or selected - signatures.keys():
-        raise ValueError(f"build units missing from BitBake graph: {sorted(selected - signatures.keys())}")
+def _identity_graph(s, handle, deps):
+    """Map executed BitBake filenames to units without generating a second runqueue."""
+    from bb.cache import virtualfn2realfn
+    from bb.data import inherits_class
+    from sources import verify_revisions
+
+    by_recipe = defaultdict(list)
+    for tid in deps:
+        fn, task = tid.rsplit(":", 1)
+        by_recipe[fn].append(task)
+    tids, pns, owners = {}, {}, {}
+    for fn, tasks in by_recipe.items():
+        realfile, variant, mc = virtualfn2realfn(fn)
+        _source(s, realfile)
+        recipe = handle.parse_recipe_file(fn)
+        s.validate(recipe, recipe=True)
+        if "do_fetch" in tasks:
+            verify_revisions(s, recipe)
+        pn = recipe.getVar("PN")
+        inherits = {name for name in ("native", "nativesdk") if inherits_class(name, recipe)}
+        base = _identity(pn, variant, inherits, recipe.getVar("BPN"))
+        if mc:
+            base = _flavor(base, f"mc-{mc}")
+        for task in tasks:
+            sdk = SDK_TASKS.get(task)
+            unit = _flavor(base, sdk) if sdk else base
+            if not UNIT.fullmatch(unit) or not TASK.fullmatch(task):
+                raise ValueError(f"BitBake unit or task cannot be represented: {unit}:{task}")
+            if owners.setdefault(unit, fn) != fn:
+                raise ValueError(f"multiple BitBake recipes map to OBS unit {unit}")
+            pns[unit] = pn
+            tids[f"{fn}:{task}"] = unit, task
+    return {"tids": tids, "deps": deps}, pns
+
+
+def _units(graph, unihashes, selected, completed, failed, returncode):
+    hashes = defaultdict(dict)
+    tasks = defaultdict(set)
+    for tid, (unit, task) in graph["tids"].items():
+        unihash = unihashes[tid]
+        if not unihash:
+            raise RuntimeError(f"no final BitBake unihash for task {tid}")
+        hashes[unit][task] = unihash
+        tasks[unit].add(tid)
+    selected = set(hashes) if selected is None else set(selected)
+    if not selected or selected - hashes.keys():
+        raise ValueError(f"build units missing from BitBake graph: {sorted(selected - hashes.keys())}")
     if not returncode and (failed or graph["tids"].keys() - completed):
         raise RuntimeError("BitBake returned success without completing its runqueue")
 
     blockers = _blockers(graph["deps"], completed, failed)
     units = []
     for unit in sorted(selected):
-        signature = signatures[unit]
-        incomplete = set(tasks[unit]) - completed
+        incomplete = tasks[unit] - completed
         own_failures = incomplete & failed.keys()
         if own_failures:
             task = min(own_failures)
             status = {
                 "code": "failed",
-                "actual_signature": signature,
+                "actual_signature": unit_signature(hashes[unit]),
                 "details": f"{graph['tids'][task][1]} failed (exit {failed[task]})",
             }
         elif not incomplete:
-            status = {"code": "succeeded", "actual_signature": signature}
+            status = {"code": "succeeded", "actual_signature": unit_signature(hashes[unit])}
         elif all(task in blockers for task in incomplete):
             dependency = min(graph["tids"][blockers[task]][0] for task in incomplete)
             status = {"code": "blocked", "dependency": dependency}
         else:
             status = {
                 "code": "failed",
-                "actual_signature": signature,
+                "actual_signature": unit_signature(hashes[unit]),
                 "details": f"BitBake exited with status {returncode} before completing the unit",
             }
         units.append({"unit": unit, "status": status})
@@ -198,55 +322,33 @@ def _claim(owners, path, unit):
         raise RuntimeError(f"ambiguous deployment ownership for {path}: {other}, {unit}")
 
 
-def _declared_licenses(handle, release, graph, deploy, owners):
-    # license_image.bbclass writes these directly, outside the image sstate
-    # manifest. The configured link identifies its possibly timestamped directory.
-    recipes = {}
-    for tid, (unit, task) in graph["tids"].items():
-        if task not in _LICENSE_TASKS:
+def _declared_licenses(receipts, graph, deploy, owners):
+    # These files are written directly instead of via a deployment sstate manifest.
+    for receipt in receipts.iterdir():
+        if receipt.suffix == ".pending":
             continue
-        fn = tid.rsplit(":", 1)[0]
-        if fn not in recipes:
-            recipes[fn] = handle.parse_recipe_file(fn)
-        recipe = recipes[fn]
-        directory = recipe.getVar("LICENSE_DIRECTORY")
-        if not directory:
-            continue
-        base = Path(directory)
-        if release == "scarthgap":
-            base /= recipe.getVar("SSTATE_PKGARCH")
-        link = recipe.getVar("IMAGE_LINK_NAME")
-        alias = base / link if link else None
-        image = recipe.getVar("IMAGE_NAME")
-        if alias is not None and alias.is_symlink():
-            path = alias.resolve()
-        elif image:
-            path = base / image
-        else:
-            continue
-        if path.parent != base or not path.is_relative_to(deploy):
-            raise RuntimeError(f"invalid license output path for {unit}: {path}")
-        filename = "license.manifest" if task == "do_rootfs" else "image_license.manifest"
-        _claim(owners, path / filename, unit)
+        tid, paths = json.loads(receipt.read_text(encoding="utf-8"))
+        unit, _ = graph["tids"][tid]
+        for name in paths:
+            path = Path(name)
+            if not path.is_relative_to(deploy) or path.parent.resolve() != path.parent:
+                raise RuntimeError(f"invalid license output path for {unit}: {path}")
+            _claim(owners, path, unit)
 
 
-def _owners(s, plan, graph):
-    by_unit = {unit["unit"]: unit["pn"] for unit in plan["units"]}
+def _owners(top, d, pns, graph, licenses):
     by_task = defaultdict(set)
     for unit, task in graph["tids"].values():
-        by_task[by_unit[unit], task.removeprefix("do_")].add(unit)
-    needs_recipes = any(task in _LICENSE_TASKS for _, task in graph["tids"].values())
-    with s.tinfoil(config_only=not needs_recipes) as handle:
-        d = handle.config_data
-        deploy = Path(d.getVar("DEPLOY_DIR"))
-        manifests = Path(d.getVar("SSTATE_MANIFESTS"))
-        rpm_lock = Path(d.getVar("DEPLOY_DIR_RPM")) / "rpm.lock"
-        owners = {}
-        if not deploy.exists():
-            return deploy, rpm_lock, owners
-        if not deploy.is_relative_to(s.top) or deploy.resolve() != deploy:
-            raise RuntimeError(f"deployment root is not a workspace directory: {deploy}")
-        _declared_licenses(handle, s.release, graph, deploy, owners)
+        by_task[pns[unit], task.removeprefix("do_")].add(unit)
+    deploy = Path(d.getVar("DEPLOY_DIR"))
+    manifests = Path(d.getVar("SSTATE_MANIFESTS"))
+    rpm_lock = Path(d.getVar("DEPLOY_DIR_RPM")) / "rpm.lock"
+    owners = {}
+    if not deploy.exists():
+        return deploy, rpm_lock, owners
+    if not deploy.is_relative_to(top) or deploy.resolve() != deploy:
+        raise RuntimeError(f"deployment root is not a workspace directory: {deploy}")
+    _declared_licenses(licenses, graph, deploy, owners)
 
     prefixes = _manifest_index(manifests)
     package_writers, pkgdata = set(), {}
@@ -296,8 +398,8 @@ def _walk_error(error):
     raise error
 
 
-def _artifacts(s, plan, graph, succeeded):
-    deploy, rpm_lock, owners = _owners(s, plan, graph)
+def _artifacts(s, d, pns, graph, succeeded, licenses):
+    deploy, rpm_lock, owners = _owners(s.top, d, pns, graph, licenses)
     if not deploy.exists():
         return []
     files = []
@@ -333,14 +435,21 @@ def run(s):
 
     preflight(s)
     targets = s.request["targets"]
-    with tempfile.TemporaryDirectory(prefix="bitbake-events-", dir=s.top) as directory:
-        log = Path(directory) / "events.json"
-        result = s.run("-k", "--write-log", str(log), "--", *(target_argument(t) for t in targets))
+    with tempfile.TemporaryDirectory(prefix="bitbake-receipts-", dir=s.top) as directory:
+        root = Path(directory)
+        log = root / "events.json"
+        queue = root / "runqueue.json"
+        config, licenses = _instrument(s, root, queue)
+        result = s.run("-k", "--write-log", str(log), "--", *(target_argument(t) for t in targets),
+                       extra_conf=(config,))
+        if not queue.is_file():
+            raise RuntimeError(f"BitBake exited with status {result.returncode} without a final runqueue")
+        runtime = json.loads(queue.read_text(encoding="utf-8"))
         completed, failed = _read_outcomes(log)
-        # The build may have added hash equivalences. Reuse the planner's graph
-        # and signature calculation once the updated mappings are visible.
-        plan, graph = snapshot(s, targets=targets)
-        units = _units(plan, graph, s.request.get("units"), completed, failed, result.returncode)
-        succeeded = {unit["unit"] for unit in units if unit["status"]["code"] == "succeeded"}
-        artifacts = _artifacts(s, plan, graph, succeeded)
+        with s.tinfoil() as handle:
+            graph, pns = _identity_graph(s, handle, runtime["deps"])
+            units = _units(graph, runtime["unihashes"], s.request.get("units"),
+                           completed, failed, result.returncode)
+            succeeded = {unit["unit"] for unit in units if unit["status"]["code"] == "succeeded"}
+            artifacts = _artifacts(s, handle.config_data, pns, graph, succeeded, licenses)
     return {"schema_version": 1, "units": units, "artifacts": artifacts}

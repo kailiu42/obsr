@@ -1,7 +1,8 @@
 # Yocto executor image and runner
 
-The kirkstone and scarthgap releases pair a pinned oe-core tree with a pinned
-BitBake. Use the OCI manifest digest from `build.sh`'s output for a container
+The kirkstone and scarthgap executors each contain a pinned oe-core tree.
+`build.sh` exports the matching reference BitBake snapshot separately. Use
+the OCI manifest digest from `build.sh`'s output for a container
 execution, or the kernel, initramfs and read-only rootfs from the same manifest
 for a KVM execution. The runner is a standalone GPL-2.0-only subprocess; neither
 BitBake nor the runner is linked into the OBSR binaries.
@@ -14,6 +15,7 @@ object on stdin. The image determines the release; a request cannot change it.
 ```json
 {
   "schema_version": 1,
+  "bitbake_commit": "a9f09b9e2f187f07a6f6dfd1caa3fd2f3d564a8a",
   "core_project": "Yocto:oe-core",
   "machine": "qemux86-64",
   "distro": "nodistro",
@@ -33,6 +35,12 @@ each source tree read-only at `/obsr/layers/<mount>`; `subdir` is relative to th
 source tree root (default `.`). Mount `/obsr/downloads` read-only, even when empty.
 Mount a fresh writable xfs/ext4 workspace on `/obsr/work` per job. `TOPDIR`,
 `TMPDIR`, `DL_DIR`, the layer and tool paths are identical between jobs.
+
+Select `bitbake_commit` from the immutable build context. The trusted caller
+stages that source snapshot in `/obsr/bitbake/source` with a sibling `commit`
+file identifying the verified snapshot and mounts the parent read-only. The
+runner fails if the mount or commit does not match; it never falls back to a
+bundled BitBake copy. In the guest use `obsr.share=bitbake`.
 
 For KVM, attach the read-only rootfs as the first virtio disk and a fresh ext4
 job disk as the second. Start without a NIC, using the matching kernel and
@@ -99,7 +107,16 @@ unmodified file inodes, timestamps and sizes preserves cache hits.
 
 From this directory, run `python3 -m unittest discover -s tests` for
 input/config checks. For each release, `./build.sh RELEASE` produces the
-manifest and OCI/VM files under `out/`. Before
+manifest, separate reference BitBake snapshot, and OCI/VM files under `out/`.
+Distribute the release directory as a unit: its manifest records the OCI
+manifest digest and the digest of every file. To stage a published bundle,
+verify the bundle checksum before extracting it, then verify the individual
+files against `manifest.json`. Import `image.oci.tar` locally, or copy the
+OCI archive to the installation registry without changing its manifest
+digest; pin deployments to the resulting `repository@sha256:…` reference.
+The contract harness checks
+the exported files against that manifest, imports the OCI archive, and runs
+with the extracted BitBake snapshot mounted read-only. Before
 testing offline, populate the repository's Cargo cache (`cargo fetch --locked`
 from the repository root) and seed the archive with
 `sh tests/seed-uninative.sh RELEASE DOWNLOAD_MIRROR`. Then run
