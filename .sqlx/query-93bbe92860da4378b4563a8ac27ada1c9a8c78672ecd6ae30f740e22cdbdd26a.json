@@ -1,0 +1,32 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO mcp_confirmations (subject_id, tool, action, digest, created_at, expires_at)\n           SELECT $1::bigint, $2::text, $3::text, $4::bytea,\n                  issued_at, issued_at + $5::bigint * interval '1 microsecond'\n           FROM (SELECT clock_timestamp() AS issued_at) AS clock\n           RETURNING id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "mcp_confirmations",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Text",
+        "Text",
+        "Bytea",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "93bbe92860da4378b4563a8ac27ada1c9a8c78672ecd6ae30f740e22cdbdd26a"
+}

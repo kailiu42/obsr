@@ -25,6 +25,7 @@ pub mod error;
 pub mod events;
 pub mod leader;
 pub mod lease;
+pub mod mcp;
 pub mod migrate;
 pub mod pool;
 pub mod publish;

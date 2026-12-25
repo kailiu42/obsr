@@ -1,0 +1,42 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT c.\"offset\", c.data\n           FROM mcp_upload_chunks c JOIN mcp_upload_sessions s ON s.id = c.upload_id\n           WHERE s.id = $1 AND s.subject_id = $2\n             AND s.state = 'completing' AND s.claim_attempt = $3\n           ORDER BY c.\"offset\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "offset",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "mcp_upload_chunks",
+            "name": "offset"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "data",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "mcp_upload_chunks",
+            "name": "data"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8",
+        "Int4"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "517b2390b71d19afcb3b7a04a54dd5a632d470744a70ab20e2f08635cf75e9d3"
+}
