@@ -1,0 +1,77 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT sign, cancel_mode, committed_lease_id, manifest_digest,\n                      sha256(convert_to(jsonb_build_array('obsr.yocto_commit.v1'::text,\n                          $1::bigint, $2::integer, $3::bigint, $5::text, $6::jsonb,\n                          $7::jsonb)::text, 'UTF8')) AS \"digest!\"\n               FROM build_jobs WHERE id = $1 AND attempt = $2\n                   AND (lease_id = $3 OR committed_lease_id = $3)\n                   AND kind = 'yocto_build' AND repo_shard_id = $4\n               FOR UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "sign",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "sign"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "cancel_mode",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "cancel_mode"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "committed_lease_id",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "committed_lease_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "manifest_digest",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "build_jobs",
+            "name": "manifest_digest"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "digest!",
+        "type_info": "Bytea",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int4",
+        "Int8",
+        "Int8",
+        "Text",
+        "Jsonb",
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      true,
+      true,
+      null
+    ]
+  },
+  "hash": "2af6c87a1e3bef2e140129b443f459b66789e48744b6c92c78942f273c9f0b87"
+}
