@@ -55,6 +55,8 @@ pub(crate) struct RepostoreState {
     // Survives cancellation and eviction of both weak lock entries. Startup
     // recovery replays durable intents before the volume starts serving reads.
     pub(super) unsettled: Mutex<HashSet<Target>>,
+    // A scheduling hint, rebuilt from the volume on recovery.
+    pub(super) retained: Mutex<HashSet<Target>>,
     pub(crate) import_claim: AsyncMutex<()>,
 }
 
@@ -112,6 +114,36 @@ impl RepostoreState {
             .lock()
             .expect("publication set poisoned")
             .remove(target);
+    }
+
+    pub(crate) fn track_retained(&self, target: &Target) {
+        let mut retained = self.retained.lock().expect("retained set poisoned");
+        if !retained.contains(target) {
+            retained.insert(target.clone());
+        }
+    }
+
+    pub(crate) fn clear_retained(&self, target: &Target) {
+        self.retained
+            .lock()
+            .expect("retained set poisoned")
+            .remove(target);
+    }
+
+    pub(crate) fn has_retained(&self, target: &Target) -> bool {
+        self.retained
+            .lock()
+            .expect("retained set poisoned")
+            .contains(target)
+    }
+
+    pub(crate) fn retained_targets(&self) -> Vec<Target> {
+        self.retained
+            .lock()
+            .expect("retained set poisoned")
+            .iter()
+            .cloned()
+            .collect()
     }
 }
 

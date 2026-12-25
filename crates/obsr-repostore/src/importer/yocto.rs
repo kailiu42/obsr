@@ -3,6 +3,7 @@
 mod backoff;
 pub(super) mod journal;
 mod plan;
+pub(crate) mod retained;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -212,10 +213,15 @@ async fn import(
             tracing::warn!(job = %job.id, reason, "Yocto import rejected");
         }
     }
-    let _attempt = lock.write().await;
-    if let Err(error) = cleanup_seal(state, candidate).await {
-        // The DB transition is terminal; the job sweep can retry seal removal.
-        tracing::warn!(job = %job.id, %error, "Yocto import seal cleanup deferred");
+    {
+        let _attempt = lock.write().await;
+        if let Err(error) = cleanup_seal(state, candidate).await {
+            // The DB transition is terminal; the job sweep can retry seal removal.
+            tracing::warn!(job = %job.id, %error, "Yocto import seal cleanup deferred");
+        }
+    }
+    if state.has_retained(target) {
+        retained::reconcile_logged(state, target).await;
     }
     Ok(true)
 }
@@ -492,6 +498,11 @@ async fn settle(
         attempt: candidate.job.attempt.get(),
     };
     let (units, artifacts, packages) = decide(view, key, &pinned, current, output)?;
+    if !units.is_empty() && state.has_retained(target) {
+        // The DB target lock prevents a plan from confirming an older result
+        // between this snapshot and the new settlement replacing that row.
+        retained::reconcile(state, target, Some(&view.unit_results)).await?;
+    }
     journal
         .record(&state.volume, state.shard.id.0, &packages)
         .await?;

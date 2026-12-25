@@ -14,6 +14,7 @@ use crate::{full, state::RepostoreState, transfer, upload, writer};
 
 use super::journal::Journal;
 use super::yocto::journal::{DIRECTORY_PREFIX as YOCTO_PREFIX, Journal as YoctoJournal};
+use super::yocto::retained;
 
 // WriteIncoming capabilities last at most 24 hours. Leave an extra hour for skew.
 const INCOMING_GRACE: Duration = Duration::from_secs(25 * 60 * 60);
@@ -38,7 +39,10 @@ pub(super) async fn recover(state: &RepostoreState) -> Result<()> {
                     return Err(error);
                 }
                 tracing::warn!(?target, %error, "deferring repository recovery");
+                state.track_retained(&target);
+                continue;
             }
+            retained::reconcile_logged(state, &target).await;
         }
     }
     sweep_jobs(state).await?;
@@ -374,7 +378,7 @@ async fn sweep_incoming(state: &RepostoreState, now: SystemTime) -> Result<()> {
     Ok(())
 }
 
-async fn directories(volume: &Volume, dir: &VolumePath) -> Result<Vec<TreeDirectory>> {
+pub(super) async fn directories(volume: &Volume, dir: &VolumePath) -> Result<Vec<TreeDirectory>> {
     match volume.list_directories(dir).await {
         Ok(entries) => Ok(entries),
         Err(StoreError::NotFound) => Ok(Vec::new()),
@@ -382,7 +386,7 @@ async fn directories(volume: &Volume, dir: &VolumePath) -> Result<Vec<TreeDirect
     }
 }
 
-fn job_attempt(job: &str, attempt: &str) -> Result<JobAttempt> {
+pub(super) fn job_attempt(job: &str, attempt: &str) -> Result<JobAttempt> {
     let id = positive_id(job).context("invalid job volume directory")?;
     let number: u32 = attempt
         .parse()

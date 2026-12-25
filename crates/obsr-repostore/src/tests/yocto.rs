@@ -1,13 +1,18 @@
 use std::collections::BTreeMap;
+use std::num::NonZeroU16;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use obsr_db::build::jobs::{JobAttempt, PgBuildJobQueue, PgBuildJobs};
 use obsr_db::build::{ReaperEpoch, Target};
+use obsr_db::yocto::plans::{self, PlanIndex};
 use obsr_db::yocto::results::{
     YoctoImportPlan, YoctoResultState, YoctoStoredUnit, YoctoWaveJob, enqueue_wave, unit_results,
 };
+use obsr_db::yocto::tasks::{self, Completion, TaskKind};
+use obsr_filestore::VolumePath;
 use obsr_model::types::{Attempt, JobId, LeaseId, MultibuildName};
 use obsr_model::yocto::{
     YoctoBuildArtifact, YoctoBuildOutput, YoctoJobMode, YoctoJobSpec, YoctoPackageKind,
@@ -31,6 +36,7 @@ use super::{
 
 const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const C: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 const ARTIFACT: &str = "deploy/foo.bin";
 const FOO_META: &[u8] = br#"{"version":1,"logs":[{"unit":"foo","offset":0,"size":3}]}"#;
 
@@ -98,57 +104,46 @@ impl Composition {
             skipped_targets: BTreeMap::new(),
         };
         let bytes = serde_json::to_vec(&output)?;
-        let digest = hex::encode(Sha256::digest(&bytes));
+        let digest = hex::encode(Sha256::digest(&bytes)).parse()?;
+        let target = &self.repo.target;
         let mut tx = self.repo.db().pool().begin().await?;
-        let plan_id: i64 = sqlx::query_scalar(
-            "WITH task AS (
-                 INSERT INTO yocto_tasks (kind, context_id, repository_id, arch, state,
-                     max_attempts, attempt, generation, settled_at, output)
-                 SELECT 'plan', $1, repository_id, arch, 'succeeded', 1, 1,
-                        requested_generation + 1, settle_seq, '{}'
-                 FROM yocto_targets WHERE repository_id = $2 AND arch = $3
-                 RETURNING id, generation, settled_at
-             ) INSERT INTO yocto_plans (context_id, repository_id, arch, epoch, generation,
-                 settled_at, task_id, blob_sha256)
-               SELECT $1, $2, $3, $4, generation, settled_at, id, $5 FROM task RETURNING id",
+        let generation = plans::request(&mut tx, target).await?;
+        tx.commit().await?;
+
+        let mut tx = self.repo.db().pool().begin().await?;
+        let task_id = plans::start_plan(
+            &mut tx,
+            &self.epoch,
+            target,
+            generation,
+            self.context,
+            NonZeroU16::MIN,
         )
-        .bind(self.context)
-        .bind(self.repo.target.repository_id)
-        .bind(self.repo.target.arch.as_str())
-        .bind(self.epoch.epoch)
-        .bind(digest)
-        .fetch_one(&mut *tx)
+        .await?
+        .expect("queue fixture plan");
+        let claims = tasks::claim(&mut tx, TaskKind::Plan, 1, Duration::from_secs(60)).await?;
+        let [claim] = claims.as_slice() else {
+            anyhow::bail!("expected one planning task");
+        };
+        tasks::complete(
+            &mut tx,
+            claim.lease,
+            Completion::Planned {
+                blob_sha256: &digest,
+                stats: &json!({}),
+            },
+        )
         .await?;
-        sqlx::query(
-            "INSERT INTO yocto_plan_units (plan_id, unit, pn, layer, recipe_path, appends, signature)
-             SELECT $1, unit, unit, 'Layer', 'recipes/core.bb', '[]', signature
-             FROM unnest($2::text[], $3::text[]) AS units(unit, signature)",
+        let plan_id = plans::ingest(
+            &mut tx,
+            &self.epoch,
+            target,
+            task_id,
+            Some(PlanIndex {
+                blob_sha256: &digest,
+                units: &output.units,
+            }),
         )
-        .bind(plan_id)
-        .bind(
-            output
-                .units
-                .iter()
-                .map(|unit| unit.unit.as_str())
-                .collect::<Vec<_>>(),
-        )
-        .bind(
-            output
-                .units
-                .iter()
-                .map(|unit| unit.signature.as_str())
-                .collect::<Vec<_>>(),
-        )
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "UPDATE yocto_targets t
-             SET current_plan_id = p.id, requested_generation = p.generation
-             FROM yocto_plans p
-             WHERE p.id = $1 AND (p.repository_id, p.arch) = (t.repository_id, t.arch)",
-        )
-        .bind(plan_id)
-        .execute(&mut *tx)
         .await?;
         tx.commit().await?;
         self.graphs.insert(plan_id, bytes);
@@ -372,6 +367,121 @@ impl Composition {
         assert!(!self.journal(lease)?.try_exists()?);
         assert_eq!(self.counts().await?, (0, 0, 0, 0));
         Ok(())
+    }
+
+    async fn start_with_retained_foo() -> anyhow::Result<(Self, JobLease)> {
+        let mut fixture = Self::start().await?;
+        fixture.publish_foo(A, A, b"confirmed", b"old").await?;
+        let retained = fixture.publish_foo(A, B, b"unconfirmed", b"new").await?;
+        Ok((fixture, retained))
+    }
+
+    async fn install_foo(&mut self, signature: &str) -> anyhow::Result<i64> {
+        self.install(vec![planned("foo", signature, &[])]).await
+    }
+
+    async fn publish_foo(
+        &mut self,
+        expected: &str,
+        actual: &str,
+        artifact: &[u8],
+        log: &[u8; 3],
+    ) -> anyhow::Result<JobLease> {
+        let plan = self.install_foo(expected).await?;
+        let lease = self.schedule(plan, &["foo".parse()?]).await?;
+        let request = self
+            .stage(
+                lease,
+                BuildOutcome::Succeeded,
+                vec![success("foo", actual)],
+                &[("foo", ARTIFACT)],
+                &[(ARTIFACT, artifact), ("logfile", log), ("meta", FOO_META)],
+            )
+            .await;
+        self.commit_and_import(lease, &request).await?;
+        Ok(lease)
+    }
+
+    async fn fail_foo(&mut self, signature: &str) -> anyhow::Result<JobLease> {
+        let plan = self.install_foo(signature).await?;
+        let lease = self.schedule(plan, &["foo".parse()?]).await?;
+        let request = self
+            .stage(
+                lease,
+                BuildOutcome::Failed,
+                vec![YoctoUnitResult {
+                    unit: "foo".parse()?,
+                    status: YoctoUnitStatus::Failed {
+                        actual_signature: Some(signature.parse()?),
+                        details: None,
+                    },
+                }],
+                &[],
+                &[("logfile", b"bad"), ("meta", FOO_META)],
+            )
+            .await;
+        self.commit_and_import(lease, &request).await?;
+        Ok(lease)
+    }
+
+    async fn commit_and_import(
+        &self,
+        lease: JobLease,
+        request: &CommitRequest,
+    ) -> anyhow::Result<()> {
+        assert_eq!(
+            settlement(self.commit(lease, request).await).await,
+            CommitResponse::Accepted,
+        );
+        assert!(self.import().await?);
+        Ok(())
+    }
+
+    async fn foo_result(&self) -> anyhow::Result<YoctoStoredUnit> {
+        let [unit]: [_; 1] = self.results().await?.try_into().expect("one result");
+        assert_eq!(unit.result.unit.as_str(), "foo");
+        Ok(unit)
+    }
+
+    fn retained_foo(&self, lease: JobLease) -> anyhow::Result<PathBuf> {
+        let path = self.retained_foo_volume_path(lease)?;
+        Ok(self.repo.dir.path().join(path.as_str()))
+    }
+
+    fn retained_foo_volume_path(&self, lease: JobLease) -> anyhow::Result<VolumePath> {
+        let target = &self.repo.target;
+        Ok(RepoLayout::yocto_retained_unit(
+            target.repository_id,
+            &target.arch,
+            lease.job.id,
+            lease.job.attempt,
+            &"foo".parse()?,
+        )?)
+    }
+
+    fn foo_archived_logs(&self) -> anyhow::Result<[PathBuf; 2]> {
+        let target = &self.repo.target;
+        let unit = "foo".parse()?;
+        let success = RepoLayout::success_log(target.repository_id, &target.arch, &unit)?;
+        let failure = RepoLayout::failure_log(target.repository_id, &target.arch, &unit)?;
+        let root = self.repo.dir.path();
+        Ok([root.join(success.as_str()), root.join(failure.as_str())])
+    }
+
+    fn assert_foo_unretained(&self, lease: JobLease) -> anyhow::Result<()> {
+        let retained = self.retained_foo(lease)?;
+        assert!(!retained.parent().expect("attempt directory").try_exists()?);
+        Ok(())
+    }
+
+    fn assert_foo_promoted(&self, lease: JobLease) -> anyhow::Result<()> {
+        let package = self.package("foo")?;
+        let [success_log, failure_log] = self.foo_archived_logs()?;
+        assert_eq!(std::fs::read(package.join(ARTIFACT))?, b"unconfirmed");
+        assert_eq!(std::fs::read(package.join("logfile"))?, b"new");
+        assert_eq!(std::fs::read(success_log)?, b"new");
+        assert!(!failure_log.try_exists()?);
+        self.assert_foo_unretained(lease)
     }
 }
 
@@ -848,49 +958,274 @@ async fn bad_seal(stray: bool) -> anyhow::Result<()> {
 #[tokio::test]
 async fn changed_unihash_retains_verified_output_without_replacing_last_success()
 -> anyhow::Result<()> {
-    let mut fixture = Composition::start().await?;
-    let mut latest = None;
-    for (signature, artifact, log) in [
-        (A, b"confirmed".as_slice(), b"old".as_slice()),
-        (B, b"unconfirmed".as_slice(), b"new".as_slice()),
-    ] {
-        let plan = fixture.install(vec![planned("foo", A, &[])]).await?;
-        let lease = fixture.schedule(plan, &["foo".parse()?]).await?;
-        let request = fixture
-            .stage(
-                lease,
-                BuildOutcome::Succeeded,
-                vec![success("foo", signature)],
-                &[("foo", ARTIFACT)],
-                &[(ARTIFACT, artifact), ("logfile", log), ("meta", FOO_META)],
-            )
-            .await;
-        assert_eq!(
-            settlement(fixture.commit(lease, &request).await).await,
-            CommitResponse::Accepted,
-        );
-        assert!(fixture.import().await?);
-        latest = Some(lease);
-    }
-    let lease = latest.expect("second attempt");
-    let results = fixture.results().await?;
-    let [unit] = results.as_slice() else {
-        panic!("expected a single composition unit");
-    };
+    let (fixture, lease) = Composition::start_with_retained_foo().await?;
+    let unit = fixture.foo_result().await?;
+    assert_eq!(unit.job, lease.job);
     assert_eq!(unit.result.state, YoctoResultState::Finished);
     assert_eq!(unit.result.actual_signature.as_ref().unwrap().as_str(), B);
     assert_eq!(unit.last_success_signature.as_ref().unwrap().as_str(), A);
     let package = fixture.package("foo")?;
     assert_eq!(std::fs::read(package.join(ARTIFACT))?, b"confirmed");
     assert_eq!(std::fs::read(package.join("logfile"))?, b"new");
-    let retained = package
-        .parent()
-        .expect("architecture directory")
-        .join(":yocto-retained")
-        .join(format!("{}.{}", lease.job.id, lease.job.attempt))
-        .join("foo");
+    let retained = fixture.retained_foo(lease)?;
     assert_eq!(std::fs::read(retained.join(ARTIFACT))?, b"unconfirmed");
     assert_eq!(fixture.counts().await?, (2, 2, 2, 2));
+    fixture.repo.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn confirmed_retained_output_is_promoted_to_success_view() -> anyhow::Result<()> {
+    let mut fixture = Composition::start().await?;
+    fixture.publish_foo(A, A, b"confirmed", b"old").await?;
+    fixture.fail_foo(A).await?;
+    let lease = fixture.publish_foo(A, B, b"unconfirmed", b"new").await?;
+    let [success_log, failure_log] = fixture.foo_archived_logs()?;
+    assert_eq!(std::fs::read(success_log)?, b"old");
+    assert_eq!(std::fs::read(failure_log)?, b"bad");
+
+    fixture.install_foo(B).await?;
+    let unit = fixture.foo_result().await?;
+    assert_eq!(unit.job, lease.job);
+    assert_eq!(unit.result.state, YoctoResultState::Succeeded);
+    assert_eq!(unit.last_success_signature.as_ref().unwrap().as_str(), B);
+    importer::gc(&fixture.repo.store.state).await?;
+    fixture.assert_foo_promoted(lease)?;
+    fixture.repo.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn successful_import_removes_superseded_unconfirmed_output() -> anyhow::Result<()> {
+    let (mut fixture, retained) = Composition::start_with_retained_foo().await?;
+    let newer = fixture.publish_foo(C, C, b"replacement", b"ok!").await?;
+    let unit = fixture.foo_result().await?;
+    assert_eq!(unit.job, newer.job);
+    assert_eq!(unit.result.state, YoctoResultState::Succeeded);
+    assert_eq!(
+        std::fs::read(fixture.package("foo")?.join(ARTIFACT))?,
+        b"replacement",
+    );
+    let [success_log, failure_log] = fixture.foo_archived_logs()?;
+    assert_eq!(std::fs::read(success_log)?, b"ok!");
+    assert!(!failure_log.try_exists()?);
+    fixture.assert_foo_unretained(retained)?;
+    fixture.repo.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_import_removes_superseded_unconfirmed_output() -> anyhow::Result<()> {
+    let (fixture, retained) = Composition::start_with_retained_foo().await?;
+    assert_failed_import_preserves_last_success(fixture, retained, A, b"confirmed", b"old").await
+}
+
+#[tokio::test]
+async fn failed_import_preserves_confirmed_retained_output_without_gc() -> anyhow::Result<()> {
+    let (mut fixture, retained) = Composition::start_with_retained_foo().await?;
+    fixture.install_foo(B).await?;
+    assert_eq!(
+        fixture.foo_result().await?.result.state,
+        YoctoResultState::Succeeded,
+    );
+    assert_eq!(
+        std::fs::read(fixture.package("foo")?.join(ARTIFACT))?,
+        b"confirmed",
+    );
+    assert_failed_import_preserves_last_success(fixture, retained, B, b"unconfirmed", b"new").await
+}
+
+async fn assert_failed_import_preserves_last_success(
+    mut fixture: Composition,
+    retained: JobLease,
+    signature: &str,
+    artifact: &[u8],
+    success: &[u8],
+) -> anyhow::Result<()> {
+    let failure = fixture.fail_foo(C).await?;
+    let unit = fixture.foo_result().await?;
+    assert_eq!(unit.job, failure.job);
+    assert_eq!(unit.result.state, YoctoResultState::Failed);
+    assert_eq!(
+        unit.last_success_signature.as_ref().unwrap().as_str(),
+        signature,
+    );
+    let package = fixture.package("foo")?;
+    let [success_log, failure_log] = fixture.foo_archived_logs()?;
+    assert_eq!(std::fs::read(package.join(ARTIFACT))?, artifact);
+    assert_eq!(std::fs::read(package.join("logfile"))?, b"bad");
+    assert_eq!(std::fs::read(success_log)?, success);
+    assert_eq!(std::fs::read(failure_log)?, b"bad");
+    fixture.assert_foo_unretained(retained)?;
+    fixture.repo.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn unconfirmed_retained_output_survives_gc_and_a_plan_signature_change() -> anyhow::Result<()>
+{
+    let (mut fixture, lease) = Composition::start_with_retained_foo().await?;
+    let retained = fixture.retained_foo(lease)?;
+    let package = fixture.package("foo")?;
+    let [success_log, _] = fixture.foo_archived_logs()?;
+    let pending = fixture.foo_result().await?;
+    assert_eq!(pending.result.state, YoctoResultState::Finished);
+    importer::gc(&fixture.repo.store.state).await?;
+    assert_eq!(std::fs::read(retained.join(ARTIFACT))?, b"unconfirmed");
+    fixture.install_foo(C).await?;
+    for _ in 0..2 {
+        importer::gc(&fixture.repo.store.state).await?;
+        assert_eq!(fixture.foo_result().await?, pending);
+        assert_eq!(std::fs::read(retained.join(ARTIFACT))?, b"unconfirmed");
+        assert_eq!(std::fs::read(package.join(ARTIFACT))?, b"confirmed");
+        assert_eq!(std::fs::read(&success_log)?, b"old");
+    }
+    fixture.install_foo(B).await?;
+    importer::gc(&fixture.repo.store.state).await?;
+    fixture.assert_foo_promoted(lease)?;
+    fixture.repo.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn pending_reconciliation_recovers_startup_hints_and_skips_busy_imports() -> anyhow::Result<()>
+{
+    use importer::yocto::retained::reconcile_pending;
+
+    let (mut fixture, lease) = Composition::start_with_retained_foo().await?;
+    let target = &fixture.repo.target;
+    let state = &fixture.repo.store.state;
+    // Recover from the durable view with no pending-target hints, as at startup.
+    state.clear_retained(target);
+    importer::recover(state).await?;
+    fixture.install_foo(B).await?;
+
+    let state = &fixture.repo.store.state;
+    let guard = state.import_lock(&fixture.repo.target).lock_owned().await;
+    tokio::time::timeout(Duration::from_secs(1), reconcile_pending(state)).await?;
+    assert_eq!(
+        std::fs::read(fixture.package("foo")?.join(ARTIFACT))?,
+        b"confirmed",
+    );
+    drop(guard);
+    reconcile_pending(state).await;
+    fixture.assert_foo_promoted(lease)?;
+    fixture.repo.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn malformed_retained_marker_without_a_matching_published_view_is_preserved()
+-> anyhow::Result<()> {
+    let (mut fixture, lease) = Composition::start_with_retained_foo().await?;
+    fixture.install_foo(B).await?;
+    let retained = fixture.retained_foo(lease)?;
+    std::fs::write(retained.join(".job"), b"malformed")?;
+
+    importer::recover(&fixture.repo.store.state).await?;
+    assert_eq!(std::fs::read(retained.join(".job"))?, b"malformed");
+    assert_eq!(std::fs::read(retained.join(ARTIFACT))?, b"unconfirmed");
+    assert_eq!(
+        std::fs::read(fixture.package("foo")?.join(ARTIFACT))?,
+        b"confirmed",
+    );
+    let [success_log, _] = fixture.foo_archived_logs()?;
+    assert_eq!(std::fs::read(success_log)?, b"old");
+    fixture.repo.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn promotion_interrupted_before_swap_is_idempotent() -> anyhow::Result<()> {
+    let (mut fixture, lease) = Composition::start_with_retained_foo().await?;
+    fixture.install_foo(B).await?;
+    stage_promoted_log(&fixture, lease)?;
+    assert_eq!(
+        std::fs::read(fixture.package("foo")?.join(ARTIFACT))?,
+        b"confirmed",
+    );
+    recover_foo_twice(fixture, lease).await
+}
+
+#[tokio::test]
+async fn promotion_interrupted_after_swap_is_idempotent() -> anyhow::Result<()> {
+    let (mut fixture, lease) = Composition::start_with_retained_foo().await?;
+    fixture.install_foo(B).await?;
+    stage_promoted_log(&fixture, lease)?;
+    swap_retained_foo(&fixture, lease).await?;
+    assert_eq!(
+        std::fs::read(fixture.retained_foo(lease)?.join(ARTIFACT))?,
+        b"confirmed",
+    );
+    recover_foo_twice(fixture, lease).await
+}
+
+#[tokio::test]
+async fn promotion_interrupted_after_swapping_first_log_only_view_is_idempotent()
+-> anyhow::Result<()> {
+    let mut fixture = Composition::start().await?;
+    let lease = fixture.publish_foo(A, B, b"unconfirmed", b"new").await?;
+    fixture.install_foo(B).await?;
+    stage_promoted_log(&fixture, lease)?;
+    swap_retained_foo(&fixture, lease).await?;
+    let exchanged = fixture.retained_foo(lease)?;
+    assert_eq!(std::fs::read(exchanged.join("logfile"))?, b"new");
+    assert!(!exchanged.join(".job").try_exists()?);
+    recover_foo_twice(fixture, lease).await
+}
+
+#[tokio::test]
+async fn recovery_removes_partially_deleted_detached_view_without_a_marker() -> anyhow::Result<()> {
+    let (mut fixture, lease) = Composition::start_with_retained_foo().await?;
+    fixture.install_foo(B).await?;
+    stage_promoted_log(&fixture, lease)?;
+    swap_retained_foo(&fixture, lease).await?;
+    let retained = fixture.retained_foo(lease)?;
+    let target = &fixture.repo.target;
+    let root = RepoLayout::yocto_retained(target.repository_id, &target.arch)?;
+    let discard = fixture.repo.dir.path().join(root.as_str()).join(":discard");
+    std::fs::rename(retained, &discard)?;
+    std::fs::remove_file(discard.join(".job"))?;
+    assert_eq!(std::fs::read(discard.join(ARTIFACT))?, b"confirmed");
+
+    for _ in 0..2 {
+        importer::recover(&fixture.repo.store.state).await?;
+        fixture.assert_foo_promoted(lease)?;
+        assert!(!discard.try_exists()?);
+    }
+    fixture.repo.close().await;
+    Ok(())
+}
+
+fn stage_promoted_log(fixture: &Composition, lease: JobLease) -> anyhow::Result<()> {
+    let [success_log, _] = fixture.foo_archived_logs()?;
+    if success_log.try_exists()? {
+        std::fs::remove_file(&success_log)?;
+    }
+    std::fs::create_dir_all(success_log.parent().expect("archive directory"))?;
+    std::fs::hard_link(fixture.retained_foo(lease)?.join("logfile"), success_log)?;
+    Ok(())
+}
+
+async fn swap_retained_foo(fixture: &Composition, lease: JobLease) -> anyhow::Result<()> {
+    let target = &fixture.repo.target;
+    let retained = fixture.retained_foo_volume_path(lease)?;
+    let package = RepoLayout::package(target.repository_id, &target.arch, &"foo".parse()?)?;
+    fixture
+        .repo
+        .store
+        .state
+        .volume
+        .replace_tree(&retained, &package)
+        .await?;
+    Ok(())
+}
+
+async fn recover_foo_twice(fixture: Composition, lease: JobLease) -> anyhow::Result<()> {
+    for _ in 0..2 {
+        importer::recover(&fixture.repo.store.state).await?;
+        fixture.assert_foo_promoted(lease)?;
+    }
     fixture.repo.close().await;
     Ok(())
 }
