@@ -3,11 +3,12 @@
 use std::{env::consts::ARCH, fs::File, os::unix::fs::FileExt as _, path::Path, sync::Arc};
 
 use anyhow::{Context as _, Result};
-use ed25519_dalek::VerifyingKey;
 use sha2::{Digest as _, Sha256};
 
 use super::{
-    bundle::{self, Fallback, Machine, RunnerProfile, TRANSPORT},
+    bundle::{
+        self, DEFAULT_RUNNER_PATH, Fallback, Machine, PinnedSource, RunnerProfile, TRANSPORT,
+    },
     extract::ProjectPair,
     overlay, qemu,
 };
@@ -16,7 +17,7 @@ use crate::{core::TrustedProfile, driver::Cancellation};
 /// Provenance of the kernel and raw initrd chosen for one native VM.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BootSource {
-    /// Administrator-signed fixed pair, also used by the admission probe.
+    /// Host-managed fixed pair, also used by the admission probe.
     Fixed,
     /// Pair extracted from the same pinned, authorized RPM object.
     Project {
@@ -32,7 +33,7 @@ pub enum BootSource {
 pub struct BootIdentity {
     /// Provenance of the selected pair.
     pub source: BootSource,
-    /// Native architecture selected by the administrator-signed runner.
+    /// Native architecture selected by the host-managed runner.
     pub architecture: &'static str,
     /// QEMU platform used for this architecture.
     pub machine: &'static str,
@@ -42,7 +43,7 @@ pub struct BootIdentity {
     pub kernel_sha256: [u8; 32],
     /// SHA-256 of the raw initrd before adding the runner overlay.
     pub initrd_sha256: [u8; 32],
-    /// SHA-256 of the signed runner overlay.
+    /// SHA-256 of the host-managed runner overlay.
     pub overlay_sha256: [u8; 32],
     /// SHA-256 of the embedded execution and bootstrap profile.
     pub profile_sha256: [u8; 32],
@@ -72,49 +73,53 @@ struct BootFiles {
 }
 
 impl BootPlan {
-    /// Load the two administrator-signed directories and pin a verified fixed pair.
+    /// Load the host-managed runner archive and fixed kernel/initrd pair.
+    ///
+    /// When `runner` is `None`, defaults to [`DEFAULT_RUNNER_PATH`].
+    /// When `fallback` is `None`, opens only the dedicated `/boot/kernel.obs.guest`
+    /// and `/boot/initrd.obs.guest` pair (never scanning generic host kernels or
+    /// following symlinks).
     ///
     /// # Errors
-    /// Rejects invalid signatures, paths, roles, architecture, protocol and contents.
-    pub fn load(runner: &Path, fallback: &Path, key: [u8; 32]) -> Result<Self> {
-        Self::from_directories(
-            &bundle::directory(runner)?,
-            &bundle::directory(fallback)?,
-            key,
-        )
-    }
-
-    /// Load a complete pinned `runner/` and `fallback/` installation under one directory.
-    ///
-    /// # Errors
-    /// Rejects missing or invalid installation directories and boot materials.
-    pub fn load_directory(path: &Path, key: [u8; 32]) -> Result<Self> {
-        let root = bundle::directory(path)?;
-        Self::from_directories(
-            &bundle::subdirectory(&root, "runner")?,
-            &bundle::subdirectory(&root, "fallback")?,
-            key,
-        )
-    }
-
-    fn from_directories(runner_dir: &File, fallback_dir: &File, key: [u8; 32]) -> Result<Self> {
-        let key = VerifyingKey::from_bytes(&key).context("invalid Ed25519 KVM verification key")?;
+    /// Rejects untrusted mounts/owners/permissions, symlinks, legacy directories,
+    /// concurrent file mutations, architecture/protocol mismatches, and invalid images.
+    pub fn load(runner: Option<&Path>, fallback: Option<(&Path, &Path)>) -> Result<Self> {
         let machine =
             Machine::for_architecture(ARCH).context("unsupported native KVM architecture")?;
-        let runner = RunnerProfile::load(runner_dir, &key).context("load signed runner profile")?;
+        let runner_path = runner.unwrap_or(Path::new(DEFAULT_RUNNER_PATH));
+        // Pin all three host-managed FDs before copying any of them into sealed memfds.
+        let runner_src = bundle::open_trusted_file(runner_path, "runner")?;
+        let (kernel_src, initrd_src) = match fallback {
+            Some((kernel, initrd)) => (
+                bundle::open_trusted_file(kernel, "fallback kernel")?,
+                bundle::open_trusted_file(initrd, "fallback initrd")?,
+            ),
+            None => bundle::open_dedicated_fallback()?,
+        };
+        Self::from_pinned(machine, &runner_src, &kernel_src, &initrd_src)
+    }
+
+    pub(super) fn from_pinned(
+        machine: Machine,
+        runner_src: &PinnedSource,
+        kernel_src: &PinnedSource,
+        initrd_src: &PinnedSource,
+    ) -> Result<Self> {
+        let runner =
+            RunnerProfile::from_pinned(runner_src).context("load host-managed runner archive")?;
         let Fallback {
             kernel,
             initrd,
             kernel_sha256,
             initrd_sha256,
-            manifest_sha256,
-        } = Fallback::load(fallback_dir, &key, machine).context("load signed fallback pair")?;
+        } = Fallback::from_pinned(kernel_src, initrd_src)
+            .context("load host-managed fallback kernel/initrd pair")?;
         overlay::combine(&initrd, &runner.overlay, runner.overlay_bytes)
             .context("compose fixed KVM initrd")?;
         let identity = identity(
             &runner,
             &machine,
-            Provenance::Fixed { manifest_sha256 },
+            Provenance::Fixed,
             kernel_sha256,
             initrd_sha256,
         );
@@ -176,7 +181,7 @@ impl BootPlan {
         })
     }
 
-    /// Confirm native KVM and authenticated guest readiness using only the signed fixed pair.
+    /// Confirm native KVM and authenticated guest readiness using only the fixed pair.
     ///
     /// # Errors
     /// Reports host admission and fixed guest launch or handshake errors.
@@ -212,11 +217,11 @@ impl BootPlan {
 
     /// Returns the versioned boot composition digest for root reuse and recording.
     #[must_use]
-    pub fn manifest_sha256(&self) -> [u8; 32] {
+    pub fn composition_sha256(&self) -> [u8; 32] {
         self.identity().composition_sha256
     }
 
-    /// Returns the signed overlay length; reserve another three bytes for worst-case alignment.
+    /// Returns the runner overlay length; reserve another three bytes for worst-case alignment.
     #[must_use]
     pub fn overlay_bytes(&self) -> u64 {
         self.runner.overlay_bytes
@@ -258,15 +263,18 @@ impl BootPlan {
 }
 
 enum Provenance {
-    Fixed {
-        manifest_sha256: [u8; 32],
-    },
+    Fixed,
     Project {
         repository: String,
         rpm_sha256: [u8; 32],
         cmdline_sha256: Option<[u8; 32]>,
         console: Option<String>,
     },
+}
+
+fn update_len_prefixed(digest: &mut Sha256, value: &[u8]) {
+    digest.update((value.len() as u64).to_le_bytes());
+    digest.update(value);
 }
 
 fn identity(
@@ -277,12 +285,15 @@ fn identity(
     initrd_sha256: [u8; 32],
 ) -> BootIdentity {
     let mut digest = Sha256::new();
-    digest.update(b"obsr-kvm-boot-composition-v2\0");
-    digest.update(runner.manifest_sha256);
+    digest.update(b"obsr-kvm-boot-composition-v3\0");
+    update_len_prefixed(&mut digest, ARCH.as_bytes());
+    update_len_prefixed(&mut digest, machine.model.as_bytes());
+    update_len_prefixed(&mut digest, TRANSPORT.as_bytes());
+    digest.update(runner.overlay_sha256);
+    digest.update(runner.profile_sha256);
     let (source, cmdline_sha256, console_hint) = match provenance {
-        Provenance::Fixed { manifest_sha256 } => {
-            digest.update(b"fixed\0");
-            digest.update(manifest_sha256);
+        Provenance::Fixed => {
+            update_len_prefixed(&mut digest, b"fixed");
             (BootSource::Fixed, None, None)
         }
         Provenance::Project {
@@ -291,7 +302,8 @@ fn identity(
             cmdline_sha256,
             console,
         } => {
-            digest.update(b"project\0");
+            update_len_prefixed(&mut digest, b"project");
+            update_len_prefixed(&mut digest, repository.as_bytes());
             digest.update(rpm_sha256);
             (
                 BootSource::Project {
@@ -337,11 +349,11 @@ fn hash_file(file: &File, bytes: u64) -> Result<[u8; 32]> {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::MetadataExt as _;
+    use std::{fs, os::unix::fs::MetadataExt as _};
 
     use obsr_proto::builder::v1::IsolationClass;
 
-    use super::*;
+    use super::{bundle::test_fixtures::*, *};
 
     fn image(bytes: &[u8], sealed: bool) -> Result<File> {
         let file = bundle::boot_memfd("obsr-test-boot")?;
@@ -350,6 +362,14 @@ mod tests {
             bundle::seal(&file)?;
         }
         Ok(file)
+    }
+
+    fn pinned_file(dir: &Path, name: &str, bytes: &[u8]) -> Result<PinnedSource> {
+        let path = dir.join(name);
+        fs::write(&path, bytes)?;
+        let file = File::open(&path)?;
+        let metadata = file.metadata()?;
+        Ok(PinnedSource { file, metadata })
     }
 
     #[test]
@@ -368,7 +388,6 @@ mod tests {
             overlay: image(b"runner", true)?,
             overlay_bytes: 6,
             overlay_sha256: Sha256::digest(b"runner").into(),
-            manifest_sha256: [2; 32],
             profile_sha256: [3; 32],
         };
         let fixed = BootPlan {
@@ -379,9 +398,7 @@ mod tests {
                 identity: identity(
                     &runner,
                     &machine,
-                    Provenance::Fixed {
-                        manifest_sha256: [4; 32],
-                    },
+                    Provenance::Fixed,
                     Sha256::digest(b"fixed kernel").into(),
                     Sha256::digest(b"fixed initrd").into(),
                 ),
@@ -413,10 +430,72 @@ mod tests {
             plan.identity().initrd_sha256,
             <[u8; 32]>::from(Sha256::digest(b"raw"))
         );
-        assert_ne!(plan.manifest_sha256(), fixed.manifest_sha256());
+        assert_ne!(plan.composition_sha256(), fixed.composition_sha256());
         assert_eq!(fixed.source(), &BootSource::Fixed);
         assert_eq!(fixed.initrd().metadata()?.len(), 12);
         assert!(fixed.with_project(pair(image(b"raw", true)?)?).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn composition_v3_is_path_independent_and_changes_on_any_component_swap() -> Result<()> {
+        let Some(machine) = Machine::for_architecture(ARCH) else {
+            return Ok(());
+        };
+        let dir_a = tempfile::tempdir()?;
+        let dir_b = tempfile::tempdir()?;
+        let runner_a = runner_archive("native", ARCH)?;
+        let runner_alt = runner_archive("native-alt", ARCH)?;
+        let kernel_a = native_kernel(1);
+        let kernel_b = native_kernel(2);
+        let initrd_a = bare_initrd(None)?;
+        let initrd_b = bare_initrd(Some("alt"))?;
+
+        let base_a = BootPlan::from_pinned(
+            machine,
+            &pinned_file(dir_a.path(), "r1.cpio", &runner_a)?,
+            &pinned_file(dir_a.path(), "k1", &kernel_a)?,
+            &pinned_file(dir_a.path(), "i1", &initrd_a)?,
+        )?;
+        let base_b = BootPlan::from_pinned(
+            machine,
+            &pinned_file(dir_b.path(), "renamed-runner.cpio", &runner_a)?,
+            &pinned_file(dir_b.path(), "renamed-kernel", &kernel_a)?,
+            &pinned_file(dir_b.path(), "renamed-initrd", &initrd_a)?,
+        )?;
+        assert_eq!(base_a.identity(), base_b.identity());
+        assert_eq!(base_a.composition_sha256(), base_b.composition_sha256());
+
+        let swap_runner = BootPlan::from_pinned(
+            machine,
+            &pinned_file(dir_a.path(), "r2.cpio", &runner_alt)?,
+            &pinned_file(dir_a.path(), "k1b", &kernel_a)?,
+            &pinned_file(dir_a.path(), "i1b", &initrd_a)?,
+        )?;
+        let swap_kernel = BootPlan::from_pinned(
+            machine,
+            &pinned_file(dir_a.path(), "r1b.cpio", &runner_a)?,
+            &pinned_file(dir_a.path(), "k2", &kernel_b)?,
+            &pinned_file(dir_a.path(), "i1c", &initrd_a)?,
+        )?;
+        let swap_initrd = BootPlan::from_pinned(
+            machine,
+            &pinned_file(dir_a.path(), "r1c.cpio", &runner_a)?,
+            &pinned_file(dir_a.path(), "k1c", &kernel_a)?,
+            &pinned_file(dir_a.path(), "i2", &initrd_b)?,
+        )?;
+        assert_ne!(
+            swap_runner.composition_sha256(),
+            base_a.composition_sha256()
+        );
+        assert_ne!(
+            swap_kernel.composition_sha256(),
+            base_a.composition_sha256()
+        );
+        assert_ne!(
+            swap_initrd.composition_sha256(),
+            base_a.composition_sha256()
+        );
         Ok(())
     }
 }

@@ -38,18 +38,26 @@ build:
   vm:
     overhead: 512  # MiB reserved per KVM build for QEMU
   # Optional native RPM runner; omit this whole block for legacy obs-build.
+  # Minimal multi-tenant configuration (uses default /usr/lib/obsr/native-runner.cpio
+  # and dedicated /boot/kernel.obs.guest + /boot/initrd.obs.guest):
   # native_kvm:
   #   policy: pinned-only
-  #   # To use policy: project-first, explicitly trust this exact worker.pool:
-  #   # trusted_pool: default
-  #   runner: /var/lib/obsr-worker/boot/runner
-  #   fallback: /var/lib/obsr-worker/boot/fallback
-  #   public_key_file: /etc/obsr/boot.pub
-  #   input_mib: 1024
-  #   output_mib: 128
+  #
+  # Minimal trusted-pool configuration (defaults to policy: project-first when
+  # trusted_pool exactly matches worker.pool):
+  # native_kvm:
+  #   trusted_pool: default
+  #
+  # Optional overrides (all default to the values shown; fallback_kernel and
+  # fallback_initrd must be set together or both omitted):
+  #   runner: /usr/lib/obsr/native-runner.cpio
+  #   fallback_kernel: /boot/kernel.obs.guest
+  #   fallback_initrd: /boot/initrd.obs.guest
+  #   input_mib: 4096
+  #   output_mib: 2048
   #   filesystem_mib: 1024
-  #   guest_reserved_mib: 128
-  #   max_output_files: 128
+  #   guest_reserved_mib: 512
+  #   max_output_files: 4096
 
 cache:
   dir: /var/cache/obsr-worker

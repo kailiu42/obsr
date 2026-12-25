@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Real native QEMU/vsock acceptance on Linux x86_64; no emulation fallback.
 //!
-//! Set `OBSR_NATIVE_KVM_BUNDLE` to an administrator-prepared, signed local boot
-//! bundle with the `leap16-rpm-v1` bootstrap identity and SHA-256 of the checked-in
-//! `rpms.lock`. Set `OBSR_NATIVE_KVM_PUBLIC_KEY` to the trusted Ed25519 public key
-//! (64 hex digits). The directory needs signed `runner/` and `fallback/`
-//! components. `/dev/kvm` and `/dev/vhost-vsock` must be accessible.
+//! Install a host-managed native runner archive (default
+//! `/usr/lib/obsr/native-runner.cpio` or `OBSR_NATIVE_KVM_RUNNER`) with the
+//! `leap16-rpm-v1` bootstrap identity and SHA-256 of the checked-in `rpms.lock`,
+//! plus `/boot/kernel.obs.guest` and `/boot/initrd.obs.guest` (or explicit
+//! `OBSR_NATIVE_KVM_FALLBACK_KERNEL` and `OBSR_NATIVE_KVM_FALLBACK_INITRD`).
+//! `/dev/kvm` and `/dev/vhost-vsock` must be accessible.
 //!
 //! From the workspace root, prepare shared replay inputs and then run:
 //! ```text
@@ -371,20 +372,23 @@ fn qemu_child() -> Result<OwnedFd> {
     Ok(fd)
 }
 
-fn signed_bundle() -> Result<BootPlan> {
-    let bundle_dir = env::var_os("OBSR_NATIVE_KVM_BUNDLE").context("set OBSR_NATIVE_KVM_BUNDLE")?;
-    let mut public_key = [0; 32];
-    hex::decode_to_slice(
-        env::var("OBSR_NATIVE_KVM_PUBLIC_KEY").context("set OBSR_NATIVE_KVM_PUBLIC_KEY")?,
-        &mut public_key,
-    )
-    .context("expected 64 hex digits in OBSR_NATIVE_KVM_PUBLIC_KEY")?;
-    let bundle = BootPlan::load_directory(Path::new(&bundle_dir), public_key)?;
+fn host_boot_plan() -> Result<BootPlan> {
+    let runner = env::var_os("OBSR_NATIVE_KVM_RUNNER").map(PathBuf::from);
+    let fallback_kernel = env::var_os("OBSR_NATIVE_KVM_FALLBACK_KERNEL").map(PathBuf::from);
+    let fallback_initrd = env::var_os("OBSR_NATIVE_KVM_FALLBACK_INITRD").map(PathBuf::from);
+    let fallback = match (&fallback_kernel, &fallback_initrd) {
+        (Some(kernel), Some(initrd)) => Some((kernel.as_path(), initrd.as_path())),
+        (None, None) => None,
+        _ => bail!(
+            "set both OBSR_NATIVE_KVM_FALLBACK_KERNEL and OBSR_NATIVE_KVM_FALLBACK_INITRD or omit both"
+        ),
+    };
+    let bundle = BootPlan::load(runner.as_deref(), fallback)?;
     let lock_digest: [u8; 32] = Sha256::digest(LOCK).into();
     ensure!(
         bundle.profile().bootstrap_id == BOOTSTRAP
             && bundle.profile().bootstrap_sha256 == lock_digest,
-        "signed bundle must bind {BOOTSTRAP} to rpms.lock (sha256 {})",
+        "host-managed runner must bind {BOOTSTRAP} to rpms.lock (sha256 {})",
         hex::encode(lock_digest)
     );
     bundle.probe()?;
@@ -392,16 +396,16 @@ fn signed_bundle() -> Result<BootPlan> {
 }
 
 #[tokio::test]
-#[ignore = "requires a signed native KVM bundle and verified Leap RPM fixtures"]
+#[ignore = "requires a host-managed native KVM runner/kernel pair and verified Leap RPM fixtures"]
 async fn worker_build_checks_project_certificate_from_tls_gateway() -> Result<()> {
-    signed_bundle()?;
+    host_boot_plan()?;
     support::check_native_project_certificate().await
 }
 
 #[test]
 #[ignore = "requires a signed native KVM bundle and verified Leap RPM fixtures"]
 fn builds_rpm_and_srpm_and_installs_offline() -> Result<()> {
-    let bundle = signed_bundle()?;
+    let bundle = host_boot_plan()?;
     let mut patch = Fixture::prepare(false)?;
     let built = run(&bundle, &mut patch, Scenario::Patch)?;
     let replay = built.expect(Outcome::Success)?;
@@ -420,7 +424,7 @@ fn builds_rpm_and_srpm_and_installs_offline() -> Result<()> {
 #[test]
 #[ignore = "requires a signed native KVM bundle and verified Leap RPM fixtures"]
 fn isolates_recipe_limits_and_preserves_packaged_permissions_and_caps() -> Result<()> {
-    let bundle = signed_bundle()?;
+    let bundle = host_boot_plan()?;
     let mut attrs = Fixture::prepare(true)?;
     let built = run(&bundle, &mut attrs, Scenario::Attributes)?;
     let checked = built.expect(Outcome::Success)?;
@@ -443,7 +447,7 @@ fn isolates_recipe_limits_and_preserves_packaged_permissions_and_caps() -> Resul
 #[test]
 #[ignore = "requires a signed native KVM bundle and verified Leap RPM fixtures"]
 fn rejects_insufficient_allocation_and_oversized_output() -> Result<()> {
-    let bundle = signed_bundle()?;
+    let bundle = host_boot_plan()?;
     let mut attrs = Fixture::prepare(true)?;
     let insufficient = run(&bundle, &mut attrs, Scenario::InsufficientAllocation)?;
     let Err(error) = insufficient.result else {
@@ -468,7 +472,7 @@ fn rejects_insufficient_allocation_and_oversized_output() -> Result<()> {
 #[test]
 #[ignore = "requires a signed native KVM bundle and verified Leap RPM fixtures"]
 fn cancellation_reaps_qemu_without_artifacts() -> Result<()> {
-    let bundle = signed_bundle()?;
+    let bundle = host_boot_plan()?;
     let mut attrs = Fixture::prepare(true)?;
     let stopped = run(&bundle, &mut attrs, Scenario::Cancel)?;
     stopped.expect(Outcome::Canceled)?;
@@ -483,7 +487,7 @@ fn cancellation_reaps_qemu_without_artifacts() -> Result<()> {
 #[test]
 #[ignore = "requires a signed native KVM bundle and verified Leap RPM fixtures"]
 fn cgroup_oom_reaps_qemu_and_reports_failure_without_artifacts() -> Result<()> {
-    let bundle = signed_bundle()?;
+    let bundle = host_boot_plan()?;
     let mut attrs = Fixture::prepare(true)?;
     let attempt = run(&bundle, &mut attrs, Scenario::LowMemory)?;
     let failed = attempt.expect(Outcome::RecipeFailure)?;
@@ -510,7 +514,7 @@ fn cgroup_oom_reaps_qemu_and_reports_failure_without_artifacts() -> Result<()> {
 #[test]
 #[ignore = "requires a signed native KVM bundle and verified Leap RPM fixtures"]
 fn disconnection_reaps_qemu_without_partial_artifacts() -> Result<()> {
-    let bundle = signed_bundle()?;
+    let bundle = host_boot_plan()?;
     let mut attrs = Fixture::prepare(true)?;
     let dropped = run(&bundle, &mut attrs, Scenario::Disconnect)?;
     let Err(error) = dropped.result else {

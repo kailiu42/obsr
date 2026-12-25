@@ -8,16 +8,20 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, bail, ensure};
+use obsr_proto::builder::{PROTOCOL_MAJOR, PROTOCOL_MINOR};
 use sha2::{Digest as _, Sha256};
 
-use super::bundle::{Profile, seal};
+use super::bundle::{Profile, RunnerProtocol, TRANSPORT, seal};
+use crate::core::TrustedProfile;
 
 const HEADER_BYTES: usize = 110;
 const PATH_BYTES: u32 = 4096;
+const MAX_METADATA_BYTES: u32 = 4096;
 const MAX_ENTRIES: usize = 65_536;
 const MAX_SYMLINK_HOPS: usize = 40;
 const RUNNER: &str = "obsr/runner";
 const PROFILE: &str = "obsr/profile";
+const PROTOCOL: &str = "obsr/protocol";
 const MODULE_TREES: [&str; 4] = [
     "lib/modules",
     "lib64/modules",
@@ -33,12 +37,19 @@ enum Entry {
     Console,
 }
 
-pub(super) fn validate(file: &File, bytes: u64, profile: &Profile) -> Result<[u8; 32]> {
+#[derive(Debug)]
+pub(super) struct ValidatedOverlay {
+    pub(super) profile: TrustedProfile,
+    pub(super) profile_sha256: [u8; 32],
+}
+
+pub(super) fn validate(file: &File, bytes: u64) -> Result<ValidatedOverlay> {
     let mut reader = BufReader::new(file);
     reader.seek(SeekFrom::Start(0))?;
     let mut offset = 0u64;
     let mut entries = HashMap::new();
-    let mut profile_sha256 = None;
+    let mut profile: Option<(Profile, [u8; 32])> = None;
+    let mut protocol: Option<RunnerProtocol> = None;
     loop {
         let mut header = [0; HEADER_BYTES];
         reader
@@ -122,14 +133,34 @@ pub(super) fn validate(file: &File, bytes: u64, profile: &Profile) -> Result<[u8
                         reader.seek(SeekFrom::Start(end))?;
                     }
                     PROFILE => {
-                        ensure!(len <= 4096, "runner profile exceeds its limit");
+                        ensure!(
+                            len <= MAX_METADATA_BYTES,
+                            "runner /obsr/profile exceeds its 4096-byte limit"
+                        );
                         let mut data = vec![0; len as usize];
                         reader.read_exact(&mut data)?;
+                        let parsed: Profile =
+                            serde_json::from_slice(&data).context("parse runner /obsr/profile")?;
+                        let digest: [u8; 32] = Sha256::digest(&data).into();
                         ensure!(
-                            serde_json::from_slice::<Profile>(&data)? == *profile,
-                            "overlay profile differs from the signed runner profile"
+                            profile.replace((parsed, digest)).is_none(),
+                            "duplicate /obsr/profile in runner overlay"
                         );
-                        profile_sha256 = Some(Sha256::digest(&data).into());
+                    }
+                    PROTOCOL => {
+                        ensure!(
+                            len <= MAX_METADATA_BYTES,
+                            "runner /obsr/protocol exceeds its 4096-byte limit"
+                        );
+                        let mut data = vec![0; len as usize];
+                        reader.read_exact(&mut data)?;
+                        let parsed: RunnerProtocol =
+                            serde_json::from_slice(&data).context("parse runner /obsr/protocol")?;
+                        validate_protocol(&parsed)?;
+                        ensure!(
+                            protocol.replace(parsed).is_none(),
+                            "duplicate /obsr/protocol in runner overlay"
+                        );
                     }
                     _ => {
                         reader.seek(SeekFrom::Start(end))?;
@@ -178,7 +209,28 @@ pub(super) fn validate(file: &File, bytes: u64, profile: &Profile) -> Result<[u8
     for name in ["usr/bin/rpm", "usr/bin/rpmdb", "usr/bin/chroot"] {
         validate_tool(&entries, name)?;
     }
-    profile_sha256.context("runner overlay is missing its signed profile")
+    protocol.context("runner overlay is missing /obsr/protocol")?;
+    let (profile, profile_sha256) = profile.context("runner overlay is missing /obsr/profile")?;
+    Ok(ValidatedOverlay {
+        profile: profile.trusted()?,
+        profile_sha256,
+    })
+}
+
+fn validate_protocol(protocol: &RunnerProtocol) -> Result<()> {
+    ensure!(
+        protocol.version == 1,
+        "unsupported runner /obsr/protocol version {}",
+        protocol.version
+    );
+    ensure!(
+        protocol.transport == TRANSPORT
+            && protocol.major == PROTOCOL_MAJOR
+            && protocol.minor_min <= protocol.minor_max
+            && (protocol.minor_min..=protocol.minor_max).contains(&PROTOCOL_MINOR),
+        "runner requires an incompatible guest protocol"
+    );
+    Ok(())
 }
 
 fn valid_path(path: &str) -> bool {
@@ -190,7 +242,6 @@ fn validate_tool(entries: &HashMap<String, Entry>, name: &str) -> Result<()> {
     let mut pending: Vec<_> = name.rsplit('/').collect();
     let mut path = String::new();
     let mut hops = 0;
-    // Expand links before processing the remaining components, as overlay.py does.
     while let Some(part) = pending.pop() {
         if matches!(part, "" | ".") {
             continue;
@@ -331,82 +382,223 @@ pub(super) fn combine(initrd: &File, overlay: &File, overlay_bytes: u64) -> Resu
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        fs,
-        os::unix::fs::{PermissionsExt as _, symlink},
-        process::Command,
-    };
+    use std::env::consts::ARCH;
 
     use flate2::{Compression, read::GzDecoder, write::GzEncoder};
+    use serde_json::{Value, json};
 
     use super::*;
     use crate::kvm::bundle::boot_memfd;
 
-    #[test]
-    fn accepts_packaged_tools_with_directory_aliases_and_parent_components() -> Result<()> {
-        let arch = std::env::consts::ARCH;
-        let machine = match arch {
-            "x86_64" => 62,
-            "aarch64" => 183,
-            _ => return Ok(()),
-        };
-        let dir = tempfile::tempdir()?;
-        let root = dir.path().join("root");
-        fs::create_dir_all(root.join("usr/bin"))?;
-        fs::create_dir_all(root.join("usr/libexec/inner"))?;
-        symlink("usr/bin", root.join("bin"))?;
-        symlink("/bin/rpm-real", root.join("usr/bin/rpm"))?;
-        symlink("usr/libexec/inner", root.join("alias"))?;
-        symlink("../../alias/../../rpmdb-real", root.join("usr/bin/rpmdb"))?;
-        for name in ["usr/bin/rpm-real", "usr/rpmdb-real", "usr/bin/chroot"] {
-            let path = root.join(name);
-            fs::write(&path, b"tool fixture")?;
-            fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
-        }
+    fn newc(data: &mut Vec<u8>, name: &str, mode: u32, content: &[u8]) -> Result<()> {
+        let inode = data.len();
+        write!(
+            data,
+            "070701{:08x}{mode:08x}00000000000000000000000100000000{:08x}00000000000000000000000000000000{:08x}00000000",
+            inode,
+            content.len(),
+            name.len() + 1,
+        )?;
+        data.extend(name.bytes());
+        data.push(0);
+        data.resize(data.len().next_multiple_of(4), 0);
+        data.extend(content);
+        data.resize(data.len().next_multiple_of(4), 0);
+        Ok(())
+    }
 
-        let runner = dir.path().join("runner");
-        let mut elf = [0; 120];
+    fn elf_for(machine: u16) -> [u8; 120] {
+        let mut elf = [0u8; 120];
         elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
         elf[16] = 2;
-        elf[18] = machine;
+        elf[18..20].copy_from_slice(&machine.to_le_bytes());
         elf[32] = 64;
         elf[54] = 56;
         elf[56] = 1;
         elf[64] = 1;
-        fs::write(&runner, elf)?;
-        let profile_path = dir.path().join("profile");
-        let profile_data = serde_json::to_vec(&serde_json::json!({
+        elf
+    }
+
+    fn default_profile(arch: &str) -> Value {
+        json!({
             "id": "native",
             "bootstrap_id": "rpm",
             "architecture": arch,
             "bootstrap_sha256": "05".repeat(32),
-        }))?;
-        fs::write(&profile_path, &profile_data)?;
-        let profile: Profile = serde_json::from_slice(&profile_data)?;
+        })
+    }
 
-        let overlay = boot_memfd("test-packaged-overlay")?;
-        let output = Command::new("python3")
-            .arg(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../obsr-guest-agent/bundle/overlay.py"
-            ))
-            .arg(&root)
-            .arg(&runner)
-            .arg(&profile_path)
-            .arg(root.join("usr/bin/chroot"))
-            .arg(root.join("usr/bin/chroot"))
-            .stdout(overlay.try_clone()?)
-            .output()
-            .context("run overlay.py with test tooling")?;
-        assert!(
-            output.status.success(),
-            "overlay.py failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+    fn default_protocol() -> Value {
+        json!({
+            "version": 1,
+            "transport": TRANSPORT,
+            "major": PROTOCOL_MAJOR,
+            "minor_min": PROTOCOL_MINOR,
+            "minor_max": PROTOCOL_MINOR,
+        })
+    }
+
+    fn build_overlay(
+        machine: u16,
+        profile: Option<&[u8]>,
+        protocol: Option<&[u8]>,
+        extra: &[(&str, u32, &[u8])],
+    ) -> Result<Vec<u8>> {
+        let mut cpio = Vec::new();
+        for dir in [
+            ".",
+            "./obsr",
+            "./usr",
+            "./usr/bin",
+            "./usr/libexec",
+            "./usr/libexec/inner",
+        ] {
+            newc(&mut cpio, dir, 0o040755, &[])?;
+        }
+        newc(&mut cpio, "./obsr/runner", 0o100755, &elf_for(machine))?;
+        if let Some(bytes) = profile {
+            newc(&mut cpio, "./obsr/profile", 0o100644, bytes)?;
+        }
+        if let Some(bytes) = protocol {
+            newc(&mut cpio, "./obsr/protocol", 0o100644, bytes)?;
+        }
+        for name in [
+            "obsr/modprobe",
+            "obsr/mkfs.ext4",
+            "usr/bin/rpm-real",
+            "usr/rpmdb-real",
+            "usr/bin/chroot",
+        ] {
+            newc(&mut cpio, name, 0o100755, b"tool")?;
+        }
+        newc(&mut cpio, "bin", 0o120777, b"usr/bin")?;
+        newc(&mut cpio, "usr/bin/rpm", 0o120777, b"/bin/rpm-real")?;
+        newc(&mut cpio, "alias", 0o120777, b"usr/libexec/inner")?;
+        newc(
+            &mut cpio,
+            "usr/bin/rpmdb",
+            0o120777,
+            b"../../alias/../../rpmdb-real",
+        )?;
+        for &(name, mode, body) in extra {
+            newc(&mut cpio, name, mode, body)?;
+        }
+        newc(&mut cpio, "TRAILER!!!", 0, &[])?;
+        Ok(cpio)
+    }
+
+    fn to_memfd(bytes: &[u8]) -> Result<File> {
+        let mut file = boot_memfd("test-overlay")?;
+        file.write_all(bytes)?;
+        Ok(file)
+    }
+
+    #[test]
+    fn accepts_packaged_tools_with_directory_aliases_and_parent_components() -> Result<()> {
+        let machine = match ARCH {
+            "x86_64" => 62,
+            "aarch64" => 183,
+            _ => return Ok(()),
+        };
+        let profile_bytes = serde_json::to_vec(&default_profile(ARCH))?;
+        let protocol_bytes = serde_json::to_vec(&default_protocol())?;
+        let cpio = build_overlay(machine, Some(&profile_bytes), Some(&protocol_bytes), &[])?;
+        let overlay = to_memfd(&cpio)?;
+        let validated = validate(&overlay, cpio.len() as u64)?;
+        assert_eq!(validated.profile.id, "native");
+        assert_eq!(validated.profile.architecture, ARCH);
         assert_eq!(
-            validate(&overlay, overlay.metadata()?.len(), &profile)?,
-            <[u8; 32]>::from(Sha256::digest(&profile_data))
+            validated.profile_sha256,
+            <[u8; 32]>::from(Sha256::digest(&profile_bytes))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_missing_duplicate_oversized_or_incompatible_metadata_and_arch() -> Result<()> {
+        let (machine, wrong_machine) = match ARCH {
+            "x86_64" => (62, 183),
+            "aarch64" => (183, 62),
+            _ => return Ok(()),
+        };
+        let profile_bytes = serde_json::to_vec(&default_profile(ARCH))?;
+        let protocol_bytes = serde_json::to_vec(&default_protocol())?;
+
+        // Missing /obsr/profile
+        let missing_profile = build_overlay(machine, None, Some(&protocol_bytes), &[])?;
+        assert!(
+            validate(&to_memfd(&missing_profile)?, missing_profile.len() as u64)
+                .unwrap_err()
+                .to_string()
+                .contains("/obsr/profile")
+        );
+
+        // Missing /obsr/protocol
+        let missing_protocol = build_overlay(machine, Some(&profile_bytes), None, &[])?;
+        assert!(
+            validate(&to_memfd(&missing_protocol)?, missing_protocol.len() as u64)
+                .unwrap_err()
+                .to_string()
+                .contains("/obsr/protocol")
+        );
+
+        // Duplicate /obsr/profile and /obsr/protocol
+        for dup in [
+            ("obsr/profile", &profile_bytes[..]),
+            ("obsr/protocol", &protocol_bytes[..]),
+        ] {
+            let duplicated = build_overlay(
+                machine,
+                Some(&profile_bytes),
+                Some(&protocol_bytes),
+                &[(dup.0, 0o100644, dup.1)],
+            )?;
+            assert!(
+                validate(&to_memfd(&duplicated)?, duplicated.len() as u64).is_err(),
+                "accepted duplicate {}",
+                dup.0
+            );
+        }
+
+        // Oversized /obsr/protocol (>4096 B)
+        let huge = vec![b' '; 4097];
+        let oversized = build_overlay(machine, Some(&profile_bytes), Some(&huge), &[])?;
+        assert!(
+            validate(&to_memfd(&oversized)?, oversized.len() as u64)
+                .unwrap_err()
+                .to_string()
+                .contains("4096")
+        );
+
+        // Incompatible protocol version, transport, major, minor range
+        for bad_proto in [
+            json!({"version": 2, "transport": TRANSPORT, "major": PROTOCOL_MAJOR, "minor_min": PROTOCOL_MINOR, "minor_max": PROTOCOL_MINOR}),
+            json!({"version": 1, "transport": "wrong", "major": PROTOCOL_MAJOR, "minor_min": PROTOCOL_MINOR, "minor_max": PROTOCOL_MINOR}),
+            json!({"version": 1, "transport": TRANSPORT, "major": PROTOCOL_MAJOR + 1, "minor_min": PROTOCOL_MINOR, "minor_max": PROTOCOL_MINOR}),
+            json!({"version": 1, "transport": TRANSPORT, "major": PROTOCOL_MAJOR, "minor_min": PROTOCOL_MINOR + 1, "minor_max": PROTOCOL_MINOR + 2}),
+            json!({"version": 1, "transport": TRANSPORT, "major": PROTOCOL_MAJOR, "minor_min": PROTOCOL_MINOR + 1, "minor_max": PROTOCOL_MINOR}),
+        ] {
+            let bytes = serde_json::to_vec(&bad_proto)?;
+            let cpio = build_overlay(machine, Some(&profile_bytes), Some(&bytes), &[])?;
+            assert!(
+                validate(&to_memfd(&cpio)?, cpio.len() as u64).is_err(),
+                "accepted bad protocol {bad_proto}"
+            );
+        }
+
+        // Wrong ELF ISA
+        let wrong_elf = build_overlay(
+            wrong_machine,
+            Some(&profile_bytes),
+            Some(&protocol_bytes),
+            &[],
+        )?;
+        assert!(validate(&to_memfd(&wrong_elf)?, wrong_elf.len() as u64).is_err());
+
+        // Wrong profile architecture
+        let wrong_arch = serde_json::to_vec(&default_profile("s390x"))?;
+        let wrong_profile = build_overlay(machine, Some(&wrong_arch), Some(&protocol_bytes), &[])?;
+        assert!(validate(&to_memfd(&wrong_profile)?, wrong_profile.len() as u64).is_err());
         Ok(())
     }
 
@@ -433,7 +625,7 @@ mod tests {
 
     #[test]
     fn combination_preserves_compressed_members_and_appends_at_aligned_offset() -> Result<()> {
-        let overlay_bytes = b"070701signed-runner";
+        let overlay_bytes = b"070701host-managed-runner";
         let mut overlay = boot_memfd("test-overlay")?;
         overlay.write_all(overlay_bytes)?;
         for extra in 0..4 {

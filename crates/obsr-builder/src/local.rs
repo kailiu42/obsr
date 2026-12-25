@@ -50,7 +50,7 @@ impl LocalProfile {
     pub fn kvm(boot: &BootPlan) -> Self {
         Self {
             trusted: boot.profile().clone(),
-            fingerprint: boot.manifest_sha256(),
+            fingerprint: boot.composition_sha256(),
         }
     }
 
@@ -96,7 +96,8 @@ impl LocalProfile {
                 "container root must be capped at the usable root budget"
             ),
             (v1::IsolationClass::Kvm, Backend::Kvm(bundle)) => ensure!(
-                &self.trusted == bundle.profile() && self.fingerprint == bundle.manifest_sha256(),
+                &self.trusted == bundle.profile()
+                    && self.fingerprint == bundle.composition_sha256(),
                 "local KVM profile does not match the verified boot plan"
             ),
             _ => bail!("local root profile and backend do not match"),

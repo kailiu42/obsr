@@ -767,15 +767,19 @@ fn replay(
 }
 
 #[test]
-#[ignore = "requires a signed native KVM bundle, raw image reflinks and the locked Leap RPMs"]
+#[ignore = "requires a host-managed native KVM runner/kernel pair, raw image reflinks and the locked Leap RPMs"]
 fn local_kvm_build_and_reenter() -> Result<()> {
-    let bundle_dir = required_path("OBSR_NATIVE_KVM_BUNDLE")?;
-    let public_key =
-        env::var("OBSR_NATIVE_KVM_PUBLIC_KEY").context("set OBSR_NATIVE_KVM_PUBLIC_KEY")?;
-    let mut key = [0; 32];
-    hex::decode_to_slice(public_key, &mut key)
-        .context("expected 64 hex digits in OBSR_NATIVE_KVM_PUBLIC_KEY")?;
-    let bundle = BootPlan::load_directory(&bundle_dir, key)?;
+    let runner = env::var_os("OBSR_NATIVE_KVM_RUNNER").map(PathBuf::from);
+    let fallback_kernel = env::var_os("OBSR_NATIVE_KVM_FALLBACK_KERNEL").map(PathBuf::from);
+    let fallback_initrd = env::var_os("OBSR_NATIVE_KVM_FALLBACK_INITRD").map(PathBuf::from);
+    let fallback = match (&fallback_kernel, &fallback_initrd) {
+        (Some(kernel), Some(initrd)) => Some((kernel.as_path(), initrd.as_path())),
+        (None, None) => None,
+        _ => bail!(
+            "set both OBSR_NATIVE_KVM_FALLBACK_KERNEL and OBSR_NATIVE_KVM_FALLBACK_INITRD or omit both"
+        ),
+    };
+    let bundle = BootPlan::load(runner.as_deref(), fallback)?;
     let lock_digest: [u8; 32] = Sha256::digest(LOCK).into();
     ensure!(
         bundle.profile().bootstrap_id == BOOTSTRAP

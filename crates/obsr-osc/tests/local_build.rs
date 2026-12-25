@@ -15,13 +15,6 @@ use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::process::Command;
 use tokio::time::timeout;
 
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-#[path = "fixtures/kvm/support.rs"]
-mod kvm_fixture;
-
 const SPEC: &[u8] = b"Name: pkg\nVersion: 1\nRelease: 1\nSummary: Local build test\nLicense: MIT\n";
 const DIST: &[u8] = b"Type: spec\nPreinstall: compat-filesystem\n";
 const BUILDINFO: &[u8] = br#"<buildinfo project="P" repository="standard" package="pkg"><arch>x86_64</arch>
@@ -184,42 +177,63 @@ async fn native_chroot_rejects_work_registered_for_a_different_credential() -> R
 ))]
 #[tokio::test]
 async fn kvm_chroot_rejects_old_boot_materials_and_changed_profiles_before_entry() -> Result<()> {
-    use obsr_builder::kvm::BootPlan;
-
     let server = ScriptedServer::start([]).await;
     let dir = setup(&server)?;
     let arch = std::env::consts::ARCH;
-    let public_key = kvm_fixture::PUBLIC_KEY_HEX.trim();
-    let mut key = [0; 32];
-    hex::decode_to_slice(public_key, &mut key)?;
-    let original_bundle = tempfile::tempdir()?;
-    kvm_fixture::install(original_bundle.path(), arch, "runner", "fallback")?;
-    let composition = BootPlan::load_directory(original_bundle.path(), key)?
-        .identity()
-        .composition_sha256;
-    let profile = format!("kvm:{}", hex::encode(composition));
+    let profile = format!("kvm:{}", "aa".repeat(32));
     let root = register_native_root(&dir, "kvm", &profile, arch)?;
     let registration = root.join("_obsr_native_root_v1");
     let original = fs::read(&registration)?;
-    let legacy = tempfile::tempdir()?;
-    kvm_fixture::install_legacy(legacy.path(), arch)?;
-    let v2 = tempfile::tempdir()?;
-    kvm_fixture::install(v2.path(), arch, "runner", "fallback-kernel")?;
-    for (bundle, expected) in [
-        (legacy.path(), "expected a v2 KVM installation"),
-        (v2.path(), "osc build --backend kvm --clean online"),
+
+    // Legacy env vars report migration error without echoing values.
+    for (env_name, secret_val) in [
+        (
+            "OBSR_NATIVE_KVM_BUNDLE",
+            "/secret/legacy/bundle/RECOGNIZABLE",
+        ),
+        ("OBSR_NATIVE_KVM_PUBLIC_KEY", "RECOGNIZABLE_KEY_VALUE"),
     ] {
         let output = command(&dir, &["chroot", "--backend", "kvm"])
             .env("OSC_ACCESS_TOKEN", "account-a")
-            .env("OBSR_NATIVE_KVM_BUNDLE", bundle)
-            .env("OBSR_NATIVE_KVM_PUBLIC_KEY", public_key)
+            .env(env_name, secret_val)
             .output()
             .await?;
         assert!(!output.status.success());
         let error = String::from_utf8(output.stderr)?;
-        assert!(error.contains(expected), "{error}");
+        assert!(
+            error.contains("OBSR_NATIVE_KVM_BUNDLE and OBSR_NATIVE_KVM_PUBLIC_KEY were removed"),
+            "{error}"
+        );
+        assert!(!error.contains("RECOGNIZABLE"), "{error}");
         assert_eq!(fs::read(&registration)?, original);
     }
+
+    // Half-pair env vars are rejected without echoing values.
+    for (env_name, val) in [
+        (
+            "OBSR_NATIVE_KVM_FALLBACK_KERNEL",
+            "/boot/RECOGNIZABLE_KERNEL",
+        ),
+        (
+            "OBSR_NATIVE_KVM_FALLBACK_INITRD",
+            "/boot/RECOGNIZABLE_INITRD",
+        ),
+    ] {
+        let output = command(&dir, &["chroot", "--backend", "kvm"])
+            .env("OSC_ACCESS_TOKEN", "account-a")
+            .env(env_name, val)
+            .output()
+            .await?;
+        assert!(!output.status.success());
+        let error = String::from_utf8(output.stderr)?;
+        assert!(
+            error.contains("must be set together or both omitted"),
+            "{error}"
+        );
+        assert!(!error.contains("RECOGNIZABLE"), "{error}");
+        assert_eq!(fs::read(&registration)?, original);
+    }
+
     server.verify().expect("chroot must not send a request");
     Ok(())
 }
