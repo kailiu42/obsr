@@ -26,7 +26,7 @@ use crate::{
         CONTENT_DIGEST, CacheBody, CacheBodyError, CacheClass, CacheCreation, CacheKey,
         CacheMetadata, identity_encoding, single_header,
     },
-    v1::{decode_repr_digest, matches_sha256, repr_digest_header},
+    v1::{decode_repr_digest, lower_hex, matches_sha256, repr_digest_header},
 };
 
 const BUFFER_BYTES: usize = 64 * 1024;
@@ -95,7 +95,7 @@ impl CacheClient {
         })
     }
 
-    /// Streams and verifies the object's full unencoded representation.
+    /// Streams and verifies the full representation against a pinned SHA-256.
     ///
     /// Write to a private temporary destination and discard it on failure or
     /// cancellation. The caller must publish only after verification succeeds.
@@ -108,6 +108,38 @@ impl CacheClient {
         &self,
         key: &CacheKey,
         expected: &Sha256,
+        cap: &impl CapabilitySource,
+        sink: &mut (impl AsyncWrite + Unpin + Send),
+    ) -> Result<CacheMetadata, CacheError> {
+        self.read_object(key, Some(expected), cap, sink).await
+    }
+
+    /// Reads an sstate archive by its name, verifying the response's length and digest.
+    ///
+    /// BitBake can know the archive name without knowing the SHA-256 of its
+    /// bytes. If an input already has a pinned digest, use [`Self::read`].
+    /// Write to a private destination and publish only after verification succeeds.
+    ///
+    /// # Errors
+    ///
+    /// Rejects keys outside sstate, unauthorized reads, failed transfers and
+    /// invalid or mismatched response metadata.
+    pub async fn read_sstate_by_name(
+        &self,
+        key: &CacheKey,
+        cap: &impl CapabilitySource,
+        sink: &mut (impl AsyncWrite + Unpin + Send),
+    ) -> Result<CacheMetadata, CacheError> {
+        if key.class() != CacheClass::Sstate {
+            return Err(DataPlaneError::InvalidName.into());
+        }
+        self.read_object(key, None, cap, sink).await
+    }
+
+    async fn read_object(
+        &self,
+        key: &CacheKey,
+        expected: Option<&Sha256>,
         cap: &impl CapabilitySource,
         sink: &mut (impl AsyncWrite + Unpin + Send),
     ) -> Result<CacheMetadata, CacheError> {
@@ -132,7 +164,7 @@ impl CacheClient {
             .and_then(|value| value.to_str().ok())
             .and_then(|value| decode_repr_digest(value).ok())
             .ok_or(DataPlaneError::Protocol)?;
-        if !matches_sha256(&digest, expected) {
+        if expected.is_some_and(|expected| !matches_sha256(&digest, expected)) {
             return Err(DataPlaneError::DigestMismatch.into());
         }
         let mut body = CacheBody::new(size, digest);
@@ -140,12 +172,15 @@ impl CacheClient {
             body.update(&chunk)?;
             sink.write_all(&chunk).await?;
         }
-        body.finish()?;
+        let actual = body.finish()?;
         sink.flush().await?;
-        Ok(CacheMetadata {
-            sha256: expected.clone(),
-            size,
-        })
+        let sha256 = match expected {
+            Some(expected) => expected.clone(),
+            None => lower_hex(&actual)
+                .try_into()
+                .map_err(|_| DataPlaneError::Protocol)?,
+        };
+        Ok(CacheMetadata { sha256, size })
     }
 
     /// Creates a non-download cache object without overwriting an existing key.

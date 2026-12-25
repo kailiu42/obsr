@@ -369,8 +369,10 @@ Authorize each request by its operation and exact domain. Do not follow
 redirects.
 
 `GET` streams the identity representation with `Content-Length` and
-`Repr-Digest`. Verify the length and digest of the streamed bytes and compare
-the digest to the immutable reference before using them. A build with an
+`Repr-Digest`. Verify the length and digest of the streamed bytes before
+using them. Also compare the digest to the immutable reference when the
+input pins one. BitBake sstate lookups can use the name alone and still
+verify the length and digest of the representation. A build with an
 explicit write grant can create an object outside the download mirror using
 `PUT` with `If-None-Match: *`, `Content-Length` and a SHA-256 `Content-Digest`.
 Verify the body before publishing it atomically. Return `201` for creation,

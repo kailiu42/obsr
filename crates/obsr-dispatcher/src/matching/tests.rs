@@ -3,9 +3,10 @@ use obsr_model::types::{
     EffectivePolicy, ExecutionClass, IsolationPolicy, ResourceVector, WaitReason,
 };
 use obsr_proto::worker::v1::{self as wire, Hello};
+use obsr_proto::{RESOURCE_PROTOCOL_REVISION, YOCTO_CAPABILITY, YOCTO_PROTOCOL_REVISION};
 use proptest::prelude::*;
 
-use super::{admit, execution_class, profile};
+use super::{admit, execution_class, profile, supports_yocto};
 
 fn worker() -> Hello {
     Hello {
@@ -16,6 +17,28 @@ fn worker() -> Hello {
         protocol_revision: 1,
         slots: 1,
         ..Hello::default()
+    }
+}
+
+#[test]
+fn yocto_label_matches_ordinary_jobs_even_without_yocto_protocol() {
+    let policy = EffectivePolicy {
+        capabilities: [YOCTO_CAPABILITY.into()].into(),
+        ..EffectivePolicy::default()
+    };
+    for (revision, typed_supported) in [
+        (RESOURCE_PROTOCOL_REVISION, false),
+        (YOCTO_PROTOCOL_REVISION, true),
+    ] {
+        let worker = profile(&Hello {
+            protocol_revision: revision,
+            execution_class: wire::ExecutionClass::Kvm.into(),
+            capabilities: vec![YOCTO_CAPABILITY.into()],
+            ..worker()
+        })
+        .expect("valid worker");
+        assert_eq!(admit(&policy, &worker), Ok(()));
+        assert_eq!(supports_yocto(&worker), typed_supported);
     }
 }
 
