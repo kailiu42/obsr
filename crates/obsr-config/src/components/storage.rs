@@ -122,6 +122,8 @@ pub struct RepostoreConfig {
     pub storage: StorageConfig,
     /// Signer service address for artifact signing.
     pub signer_endpoint: Url,
+    /// Cachestore connection for importing Yocto results.
+    pub plan_cache: Option<RepostorePlanCacheConfig>,
     /// Allowlist for processing pesign signing inputs.
     #[serde(default)]
     pub pesign: PesignPolicy,
@@ -141,10 +143,34 @@ impl Validate for RepostoreConfig {
         }
         self.storage.validate(issues);
         validate_http_endpoint(&self.signer_endpoint, "signer_endpoint", issues);
+        if let Some(cache) = &self.plan_cache {
+            validate_base_url(&cache.endpoint, "plan_cache.endpoint", true, issues);
+            if cache.endpoint.path() != "/" {
+                issues.add("plan_cache.endpoint", "must use the root path");
+            }
+            if cache
+                .ca_file
+                .as_ref()
+                .is_some_and(|path| !path.is_absolute())
+            {
+                issues.add("plan_cache.ca_file", "must be an absolute path");
+            }
+        }
         if let Some(evidence) = &self.evidence {
             evidence.validate_root(&self.storage.data_dir, issues);
         }
     }
+}
+
+/// Trusted endpoint and TLS roots for repository reads of installed plans.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct RepostorePlanCacheConfig {
+    /// Dedicated cachestore HTTPS origin.
+    pub endpoint: Url,
+    /// Cache CA bundle in PEM format; defaults to the platform trust roots.
+    pub ca_file: Option<PathBuf>,
 }
 
 /// Settings for retaining evidence from accepted repository uploads in test deployments.

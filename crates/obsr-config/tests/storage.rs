@@ -116,6 +116,23 @@ fn both_storage_roles_load_defaults_and_base_urls() {
 }
 
 #[test]
+fn repostore_plan_cache_requires_a_dedicated_https_origin() {
+    for endpoint in [
+        "http://cache.example.test/",
+        "https://cache.example.test/plans/",
+        "https://cache.example.test/?scope=plan",
+        "https://service@cache.example.test/",
+    ] {
+        let yaml = format!("{CONFIG}plan_cache: {{endpoint: '{endpoint}'}}\n");
+        assert_invalid(Component::Repostore, &yaml, "plan_cache.endpoint");
+    }
+    let yaml = format!(
+        "{CONFIG}plan_cache: {{endpoint: 'https://cache.example.test/', ca_file: certs/ca.pem}}\n"
+    );
+    assert_invalid(Component::Repostore, &yaml, "plan_cache.ca_file");
+}
+
+#[test]
 fn repostore_evidence_is_opt_in_and_accepts_file_and_environment_settings() {
     let config = load_storage_config::<RepostoreConfig>(CONFIG, &[])
         .expect("load repostore without evidence");

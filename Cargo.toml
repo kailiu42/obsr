@@ -45,6 +45,7 @@ obsr-source = { path = "crates/obsr-source" }
 obsr-storage-client = { path = "crates/obsr-storage-client" }
 obsr-telemetry = { path = "crates/obsr-telemetry" }
 obsr-worker = { path = "crates/obsr-worker" }
+obsr-yocto = { path = "crates/obsr-yocto" }
 
 anyhow = "1"
 apple-native-keyring-store = { version = "1", features = ["keychain"] }

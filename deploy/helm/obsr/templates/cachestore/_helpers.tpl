@@ -5,10 +5,16 @@
 
 {{- define "obsr.cachestore.port" -}}8443{{- end -}}
 
+{{- define "obsr.cachestore.endpoint" -}}
+{{- printf "https://%s.%s.svc:%s/" (include "obsr.cachestore.name" .) .root.Release.Namespace (include "obsr.cachestore.port" .) -}}
+{{- end -}}
+
 {{- define "obsr.cachestore.tlsDirectory" -}}/etc/obsr/secrets/cachestore-tls{{- end -}}
 
+{{- define "obsr.cachestore.caDirectory" -}}/etc/obsr/secrets/cachestore-ca{{- end -}}
+
 {{- define "obsr.cachestore.clients" -}}
-{{- toYaml (list "worker" "podWorker" "scheduler" "api") -}}
+{{- toYaml (list "worker" "podWorker" "scheduler" "api" "repostore") -}}
 {{- end -}}
 
 {{- define "obsr.cachestore.configData" -}}
@@ -23,6 +29,10 @@
 {{- $serviceAccounts := list -}}
 {{- range $component := list "scheduler" "api" -}}
   {{- $account := include "obsr.componentFullname" (dict "root" $root "component" $component) -}}
+  {{- $serviceAccounts = append $serviceAccounts (printf "system:serviceaccount:%s:%s" $root.Release.Namespace $account) -}}
+{{- end -}}
+{{- if $root.Values.repostore.enabled -}}
+  {{- $account := include "obsr.componentFullname" (dict "root" $root "component" "repostore") -}}
   {{- $serviceAccounts = append $serviceAccounts (printf "system:serviceaccount:%s:%s" $root.Release.Namespace $account) -}}
 {{- end -}}
 {{- if or (eq $fetch.audience $root.Values.storageAuth.audience) (eq $fetch.audience "obsr.source.service.v1") -}}
@@ -54,7 +64,7 @@
 {{- $_ := set $fetchAuth "audience" $fetch.audience -}}
 {{- $_ := set $fetchAuth "token_review" $tokenReview -}}
 {{- $port := include "obsr.cachestore.port" . -}}
-{{- $url := printf "https://%s.%s.svc:%s/" (include "obsr.cachestore.name" .) $root.Release.Namespace $port -}}
+{{- $url := include "obsr.cachestore.endpoint" . -}}
 {{- $tlsDirectory := include "obsr.cachestore.tlsDirectory" . -}}
 {{- $keys := include "obsr.capabilityKeyConfig" (dict "refs" $role.capabilityKeys "valuesPath" "cachestore.capabilityKeys") | fromYamlArray -}}
 {{- range $field, $value := dict

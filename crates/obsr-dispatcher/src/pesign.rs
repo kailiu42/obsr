@@ -316,6 +316,7 @@ mod tests {
                 .collect(),
             telemetry: None,
             resolution: None,
+            yocto_output: None,
         }
     }
 

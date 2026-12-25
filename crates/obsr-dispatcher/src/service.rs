@@ -91,15 +91,9 @@ impl WorkerGateway for Gateway {
         request: Request<v1::BeginUploadRequest>,
     ) -> Result<Response<v1::BeginUploadResponse>, Status> {
         let req = request.get_ref();
-        let grant = self
-            .authorize(
-                request.metadata(),
-                req.job_id,
-                req.attempt,
-                capability::Use::Live,
-            )
-            .await?;
-        upload::begin(self, &grant, request.into_inner())
+        let (job, shard, expires_at) =
+            capability::authorize_upload(self, request.metadata(), req.job_id, req.attempt).await?;
+        upload::begin(self, job, shard, expires_at)
             .await
             .map(Response::new)
     }
@@ -110,7 +104,7 @@ impl WorkerGateway for Gateway {
     ) -> Result<Response<v1::CommitResultResponse>, Status> {
         let req = request.get_ref();
         if req.yocto_output.is_some() {
-            let units = capability::authorize_yocto_result(
+            let (job, shard, units) = capability::authorize_yocto_result(
                 self,
                 request.metadata(),
                 req.job_id,
@@ -118,13 +112,15 @@ impl WorkerGateway for Gateway {
                 req.lease_id,
             )
             .await?;
-            upload::validate_yocto_result(
+            return upload::commit_yocto(
+                self,
+                job,
+                shard,
                 request.into_inner(),
                 units.iter().map(|member| &member.unit),
-            )?;
-            return Err(Status::unimplemented(
-                "multi-package import is not available",
-            ));
+            )
+            .await
+            .map(Response::new);
         }
         let grant = self
             .authorize(

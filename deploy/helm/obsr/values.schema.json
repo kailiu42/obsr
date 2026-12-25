@@ -453,7 +453,8 @@
           "properties": {
             "existingSecret": { "$ref": "#/$defs/optionalReference" },
             "certKey": { "$ref": "#/$defs/secretKey" },
-            "keyKey": { "$ref": "#/$defs/secretKey" }
+            "keyKey": { "$ref": "#/$defs/secretKey" },
+            "caSecret": { "$ref": "#/$defs/optionalReference" }
           }
         },
         "fetchSupervisor": {

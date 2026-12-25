@@ -385,6 +385,7 @@ async fn pesign_low_disk_space_never_settles_the_first_round() -> anyhow::Result
             max_object_bytes: MAX_OBJECT_BYTES,
             evidence: None,
             pesign: state.pesign.clone(),
+            plan_cache: None,
         },
     )
     .await?;

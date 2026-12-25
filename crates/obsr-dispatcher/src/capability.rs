@@ -5,12 +5,12 @@ use std::{collections::HashSet, fs};
 use anyhow::Context as _;
 use obsr_config::components::DispatcherConfig;
 use obsr_db::build::{
-    jobs::{BuildJobRepository, BuildJobState, DispatchInputs, JobLease, PgBuildJobs},
+    jobs::{BuildJobRepository, BuildJobState, DispatchInputs, JobAttempt, JobLease, PgBuildJobs},
     workers::{PgWorkers, Worker, WorkerRepository},
 };
 use obsr_db::yocto::results::{self, YoctoJobUnit};
 use obsr_model::{
-    types::{Arch, JobId, ProjectName, Prp, SrcMd5},
+    types::{Arch, JobId, LeaseId, ProjectName, Prp, SrcMd5},
     xml::{
         self, BuildInfo,
         buildinfo::{BuildDependency, BuildPath},
@@ -200,35 +200,70 @@ pub(crate) async fn authorize(
         .map_err(unavailable)?
         .filter(|inputs| inputs.job.attempt.get() == attempt)
         .ok_or_else(stale)?;
-    match usage {
-        Use::Live => {
-            let fenced = || Status::failed_precondition("job lease is no longer current");
-            let lease_id = inputs
-                .lease_id
-                .filter(|_| {
-                    matches!(
-                        inputs.state,
-                        BuildJobState::Dispatched | BuildJobState::Building
-                    )
-                })
-                .ok_or_else(fenced)?;
-            capability
-                .ensure_lease(job, attempt, lease_id.get())
-                .map_err(|_| fenced())?;
-        }
-        Use::Commit => {}
+    if matches!(usage, Use::Live) {
+        ensure_live_lease(&capability, job, attempt, inputs.state, inputs.lease_id)?;
     }
     Ok(Authorized { inputs, capability })
 }
 
-/// Authorizes the live typed lease, never a package lease, and reads its pinned membership.
+/// Authorizes staging on either kind of live job without giving typed jobs package access.
+pub(crate) async fn authorize_upload(
+    g: &Gateway,
+    metadata: &MetadataMap,
+    job: u64,
+    attempt: u32,
+) -> Result<(JobAttempt, i64, u64), Status> {
+    let identity = g.0.auth.authenticate(metadata).await?;
+    let capability = verified_job(g, metadata, job, attempt)?;
+    let mut conn = g.0.db.pool().acquire().await.map_err(unavailable)?;
+    ensure_worker(
+        &identity,
+        PgWorkers
+            .get(&mut conn, capability.worker_id())
+            .await
+            .map_err(unavailable)?,
+    )?;
+    let stale = || Status::failed_precondition("job attempt is no longer current");
+    let id = JobId::new(i64::try_from(job).map_err(|_| stale())?);
+    let (current, shard, state, lease_id) = if let Some(assignment) = PgBuildJobs
+        .dispatch_inputs(&mut conn, id)
+        .await
+        .map_err(unavailable)?
+    {
+        (
+            assignment.job,
+            assignment.repo_shard_id,
+            assignment.state,
+            assignment.lease_id,
+        )
+    } else {
+        let assignment = PgBuildJobs
+            .yocto_job(&mut conn, id)
+            .await
+            .map_err(unavailable)?
+            .ok_or_else(stale)?;
+        (
+            assignment.job,
+            assignment.repo_shard_id,
+            assignment.state,
+            assignment.lease_id,
+        )
+    };
+    if current.attempt.get() != attempt {
+        return Err(stale());
+    }
+    ensure_live_lease(&capability, job, attempt, state, lease_id)?;
+    Ok((current, shard, capability.not_after()))
+}
+
+/// Authorizes submission or an exact replay, never a typed result from a package lease.
 pub(crate) async fn authorize_yocto_result(
     g: &Gateway,
     metadata: &MetadataMap,
     job: u64,
     attempt: u32,
     lease_id: u64,
-) -> Result<Vec<YoctoJobUnit>, Status> {
+) -> Result<(JobAttempt, i64, Vec<YoctoJobUnit>), Status> {
     let identity = g.0.auth.authenticate(metadata).await?;
     let capability = verified_job(g, metadata, job, attempt)?;
     let stale = || Status::failed_precondition("Yocto result lease is not current");
@@ -252,16 +287,33 @@ pub(crate) async fn authorize_yocto_result(
         .await
         .map_err(unavailable)?
         .ok_or_else(|| Status::permission_denied("result lease does not grant Yocto submission"))?;
-    if assignment.job.attempt.get() != attempt
-        || assignment.lease_id.map(|lease| lease.get()) != Some(lease_id)
-        || !matches!(
-            assignment.state,
-            BuildJobState::Dispatched | BuildJobState::Building
-        )
-    {
+    let live = is_live(assignment.state) && assignment.lease_id == Some(LeaseId::new(lease_id));
+    let committed = assignment.committed_lease_id == Some(LeaseId::new(lease_id));
+    if assignment.job.attempt.get() != attempt || !(live || committed) {
         return Err(stale());
     }
-    results::job_units(&mut conn, id).await.map_err(unavailable)
+    let units = results::job_units(&mut conn, id)
+        .await
+        .map_err(unavailable)?;
+    Ok((assignment.job, assignment.repo_shard_id, units))
+}
+
+fn is_live(state: BuildJobState) -> bool {
+    matches!(state, BuildJobState::Dispatched | BuildJobState::Building)
+}
+
+fn ensure_live_lease(
+    capability: &VerifiedCapability,
+    job: u64,
+    attempt: u32,
+    state: BuildJobState,
+    lease_id: Option<LeaseId>,
+) -> Result<(), Status> {
+    let fenced = || Status::failed_precondition("job lease is no longer current");
+    let lease = lease_id.filter(|_| is_live(state)).ok_or_else(fenced)?;
+    capability
+        .ensure_lease(job, attempt, lease.get())
+        .map_err(|_| fenced())
 }
 
 fn verified_job(

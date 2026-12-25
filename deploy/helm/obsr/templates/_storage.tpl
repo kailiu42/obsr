@@ -119,6 +119,13 @@
     {{- end -}}
     {{- $_ := set $config "signer_endpoint" (include "obsr.signer.endpoint" .) -}}
   {{- end -}}
+  {{- if and .root.Values.cachestore.enabled (not (hasKey $config "plan_cache")) -}}
+    {{- $cache := dict "endpoint" (include "obsr.cachestore.endpoint" .) -}}
+    {{- if .root.Values.cachestore.tls.caSecret -}}
+      {{- $_ := set $cache "ca_file" (printf "%s/ca.crt" (include "obsr.cachestore.caDirectory" .)) -}}
+    {{- end -}}
+    {{- $_ := set $config "plan_cache" $cache -}}
+  {{- end -}}
 {{- end -}}
 {{- $keys := include "obsr.capabilityKeyConfig" (dict "refs" $role.capabilityKeys "valuesPath" (printf "%s.capabilityKeys" .component)) | fromYamlArray -}}
 {{- $probes := $config.probes | default dict -}}
@@ -170,6 +177,14 @@
 {{- include "obsr.tokenReviewVolume" . | nindent 2 }}
 {{- if eq .component "repostore" }}
 {{- include "obsr.signer.tokenVolume" . | nindent 2 }}
+  {{- if and .root.Values.cachestore.enabled .root.Values.cachestore.tls.caSecret }}
+  - name: cache-ca
+    secret:
+      secretName: {{ .root.Values.cachestore.tls.caSecret }}
+      items:
+        - key: ca.crt
+          path: ca.crt
+  {{- end }}
 {{- end }}
 {{- if eq .component "srcstore" "repostore" }}
 {{- include "obsr.storageClientTokenVolume" . | nindent 2 }}
@@ -201,6 +216,11 @@
   {{- end }}
   {{- if or (eq .component "repostore") (eq .component "publisher") }}
   {{- include "obsr.signer.tokenMount" . | nindent 2 }}
+  {{- end }}
+  {{- if and (eq .component "repostore") .root.Values.cachestore.enabled .root.Values.cachestore.tls.caSecret }}
+  - name: cache-ca
+    mountPath: {{ include "obsr.cachestore.caDirectory" . }}
+    readOnly: true
   {{- end }}
   {{- if eq .component "srcstore" "repostore" }}
   {{- include "obsr.storageClientTokenMount" . | nindent 2 }}

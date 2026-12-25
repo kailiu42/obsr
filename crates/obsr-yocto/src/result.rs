@@ -9,7 +9,7 @@ use obsr_model::yocto::{
 };
 
 use crate::impact::History;
-use crate::plan::ValidatedPlan;
+use crate::plan::{PlanGraph, ValidatedPlan};
 
 /// Visible OBS package status. Diagnostics belong in `details`, not the code.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -179,7 +179,7 @@ pub struct AttemptKey {
 pub struct PinnedJob<'a> {
     pub key: AttemptKey,
     pub plan_id: i64,
-    pub plan: &'a ValidatedPlan,
+    pub plan: &'a PlanGraph,
     pub expected: &'a BTreeMap<MultibuildName, Sha256>,
 }
 
@@ -187,7 +187,8 @@ pub struct PinnedJob<'a> {
 #[derive(Clone, Copy, Debug)]
 pub struct Current<'a> {
     pub plan_id: i64,
-    pub plan: &'a ValidatedPlan,
+    /// No graph means no adoption, even though the pinned report is still validated.
+    pub plan: Option<&'a PlanGraph>,
     /// Unit -> job ID of most recently written outcome.
     pub latest_jobs: &'a BTreeMap<MultibuildName, i64>,
     pub history: &'a BTreeMap<MultibuildName, History>,
@@ -300,9 +301,11 @@ pub fn settle<'a>(
         }
     }
 
+    let Some(current_plan) = current.plan else {
+        return Ok(empty_settlement());
+    };
     let mut units: BTreeMap<_, AppliedUnit<'_>> = BTreeMap::new();
-    for wanted in current
-        .plan
+    for wanted in current_plan
         .topological()
         .filter(|unit| unit.skip_reason.is_none())
     {
@@ -346,7 +349,7 @@ pub fn settle<'a>(
                     .dependencies
                     .iter()
                     .filter(|&dependency| {
-                        current.plan.unit(dependency).is_some_and(|dep| {
+                        current_plan.unit(dependency).is_some_and(|dep| {
                             dep.skip_reason.is_none()
                                 && units.get(dependency).map_or_else(
                                     || {
@@ -414,12 +417,14 @@ pub fn settle_lost<'a>(
         return Ok(Settlement::Replay);
     }
     validate_membership(job)?;
+    let Some(current_plan) = current.plan else {
+        return Ok(empty_settlement());
+    };
     let units = job
         .expected
         .iter()
         .filter_map(|(unit, expected)| {
-            let wanted = current
-                .plan
+            let wanted = current_plan
                 .unit(unit)
                 .filter(|u| u.skip_reason.is_none())?;
             accepts(job, current, unit, Some(expected), &wanted.signature).then(|| {
@@ -439,6 +444,13 @@ pub fn settle_lost<'a>(
         units,
         artifacts: BTreeMap::new(),
     })
+}
+
+fn empty_settlement() -> Settlement<'static> {
+    Settlement::Apply {
+        units: BTreeMap::new(),
+        artifacts: BTreeMap::new(),
+    }
 }
 
 fn validate_membership(job: PinnedJob<'_>) -> Result<(), Error> {

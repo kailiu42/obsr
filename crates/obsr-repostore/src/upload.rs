@@ -11,12 +11,15 @@ use axum::{Json, Router};
 use futures_util::StreamExt as _;
 use obsr_db::build::BuildError;
 use obsr_db::build::jobs::{
-    BuildJobRepository, BuildJobState, CommitStatus, JobAttempt, JobLease, JobLocation,
-    PgBuildJobs, ResultFile,
+    BuildJobRepository, BuildJobState, CommitStatus, JobAttempt, JobLease, PgBuildJobs, ResultFile,
+    YoctoCommit,
 };
 use obsr_filestore::layout::RepoLayout;
 use obsr_filestore::{AppendOutcome, ObjectInfo, StoreError, Volume, VolumePath};
-use obsr_model::types::{Attempt, BuildOutcome, FailureResolution, JobId, ResourceTelemetry};
+use obsr_model::types::{
+    Attempt, BuildOutcome, FailureResolution, JobId, LeaseId, ResourceTelemetry,
+};
+use obsr_model::yocto::YoctoBuildOutput;
 use obsr_proto::capability::{StorageAccess, VerifiedCapability};
 use obsr_proto::dataplane::{UPLOAD_CONTENT_TYPE, UPLOAD_OFFSET, validate_result_name};
 use obsr_storage_client::routes::{COMMIT_PATH, WORKER_UPLOAD_PATH};
@@ -28,8 +31,9 @@ use obsr_storage_client::v1::{
 
 use crate::{RepostoreHandle, RepostoreState};
 
-// 4096 names of up to 1024 ASCII bytes, plus digests, sizes and JSON framing.
-const MAX_MANIFEST_BYTES: usize = 6 * 1024 * 1024;
+// A typed report repeats up to 4096 file paths (1024 ASCII bytes each)
+// and includes their digests, owners, unit results, and JSON framing.
+const MAX_MANIFEST_BYTES: usize = 12 * 1024 * 1024;
 // Coalesce HTTP transport frames so each durable append covers multiple frames.
 const APPEND_BATCH_BYTES: usize = 256 * 1024;
 
@@ -56,6 +60,7 @@ async fn upload_head(
     let (job, path) = upload_path(route, &uri, &capability)?;
     let lock = state.attempt_lock(job.id, job.attempt);
     let _guard = lock.read().await;
+    authorize_typed_upload(&state, job, &capability).await?;
     let reader = state.volume.open_object(&path).await.map_err(store_error)?;
     Ok(with_offset(StatusCode::OK.into_response(), reader.len()))
 }
@@ -75,10 +80,12 @@ async fn upload_patch(
         .and_then(|header| header.to_str().ok()?.parse::<u64>().ok());
     // Dropping the HTTP response must not drop the attempt lock while a
     // blocking append is still writing. The task owns the interrupted body.
-    tokio::spawn(patch_locked(state, job, path, offset, length, body))
-        .await
-        .map_err(StoreError::from)
-        .map_err(store_error)?
+    tokio::spawn(patch_locked(
+        state, job, path, offset, length, body, capability,
+    ))
+    .await
+    .map_err(StoreError::from)
+    .map_err(store_error)?
 }
 
 fn upload_path(
@@ -150,11 +157,13 @@ async fn patch_locked(
     offset: u64,
     length: Option<u64>,
     body: Body,
+    capability: VerifiedCapability,
 ) -> axum::response::Result<Response> {
     let lock = state.attempt_lock(job.id, job.attempt);
     // Serializing writes in one attempt makes its aggregate quota and offset
     // checks atomic without reserving bytes for a stream of unknown length.
     let _guard = lock.write().await;
+    let typed = authorize_typed_upload(&state, job, &capability).await?;
     let volume = &state.volume;
     let sealed = RepoLayout::job_attempt(job.id, job.attempt).map_err(store_error)?;
     let temporary = temporary_attempt(job).map_err(store_error)?;
@@ -179,6 +188,7 @@ async fn patch_locked(
     let incoming = RepoLayout::incoming_attempt(job.id, job.attempt).map_err(store_error)?;
     let (files, bytes) = match volume.tree_usage(&incoming, MAX_RESULT_FILES).await {
         Ok(usage) => (usage.files, usage.bytes),
+        Err(StoreError::NotFound) if typed => (0, 0),
         Err(StoreError::NotFound) => {
             // Import removes the sealed files. Their absence is not permission to
             // reopen an attempt; consult PG before creating a new staging tree.
@@ -188,14 +198,7 @@ async fn patch_locked(
                 .await
                 .map_err(db_error)?
                 .ok_or_else(fenced)?;
-            if location.repo_shard_id != state.shard.id.0 {
-                return Err(ApiError::new(
-                    StatusCode::MISDIRECTED_REQUEST,
-                    "misdirected",
-                    "job belongs to another repository shard",
-                )
-                .into());
-            }
+            check_shard(&state, location.repo_shard_id)?;
             if location.job != job {
                 return Err(fenced().into());
             }
@@ -228,6 +231,39 @@ async fn patch_locked(
         return Err(quota_exceeded().into());
     }
     stream_append(volume, path, offset, allowance, body).await
+}
+
+// Tokens grant the attempt's path. Yocto staging additionally requires the
+// current lease generation, even when a staging tree already exists.
+async fn authorize_typed_upload(
+    state: &RepostoreState,
+    job: JobAttempt,
+    capability: &VerifiedCapability,
+) -> Result<bool, ApiError> {
+    let mut connection = state.db.pool().acquire().await.map_err(db_error)?;
+    let Some(location) = PgBuildJobs
+        .yocto_job(&mut connection, job.id)
+        .await
+        .map_err(db_error)?
+    else {
+        return Ok(false);
+    };
+    check_shard(state, location.repo_shard_id)?;
+    if location.job != job {
+        return Err(fenced());
+    }
+    if location.committed_lease_id.is_some() {
+        return Err(conflict("already_committed", "attempt is sealed"));
+    }
+    let lease_id = location
+        .lease_id
+        .filter(|_| is_active(location.state))
+        .ok_or_else(fenced)?;
+    let id = u64::try_from(job.id.get()).map_err(|_| invalid_path())?;
+    capability
+        .ensure_lease(id, job.attempt.get(), lease_id.get())
+        .map_err(|_| fenced())?;
+    Ok(true)
 }
 
 async fn stream_append(
@@ -338,18 +374,29 @@ fn validate_manifest(request: &mut CommitRequest) -> Result<(), ApiError> {
             "manifest exceeds the result file limit",
         ));
     }
-    if !matches!(
+    if let Some(output) = &mut request.yocto_output {
+        if !matches!(
+            request.outcome,
+            BuildOutcome::Succeeded | BuildOutcome::Failed
+        ) || request.telemetry.is_some()
+            || request.resolution.is_some()
+            || output.units.is_empty()
+            || output.artifacts.len() > request.files.len()
+        {
+            return Err(invalid_yocto_manifest());
+        }
+        output.units.sort_unstable_by(|a, b| a.unit.cmp(&b.unit));
+        output
+            .artifacts
+            .sort_unstable_by(|a, b| a.path.as_str().cmp(b.path.as_str()));
+    } else if !matches!(
         request.outcome,
         BuildOutcome::Succeeded
             | BuildOutcome::Failed
             | BuildOutcome::Unchanged
             | BuildOutcome::GenBuildReqs
             | BuildOutcome::BadHost
-    ) || request
-        .files
-        .iter()
-        .any(|file| validate_result_name(&file.name).is_err())
-    {
+    ) {
         return Err(invalid());
     }
     request.files.sort_unstable_by(|a, b| a.name.cmp(&b.name));
@@ -357,6 +404,10 @@ fn validate_manifest(request: &mut CommitRequest) -> Result<(), ApiError> {
         .files
         .windows(2)
         .any(|files| files[0].name == files[1].name)
+        || request
+            .files
+            .iter()
+            .any(|file| validate_result_name(&file.name).is_err())
         || !request.files.iter().any(|file| file.name == "logfile")
     {
         return Err(invalid());
@@ -373,16 +424,20 @@ async fn commit_locked(
     // the advisory resolution may differ when a seal survives a failed transaction.
     let telemetry = request.telemetry.take();
     let resolution = request.resolution.take();
+    let typed = request.yocto_output.is_some();
     let job = lease.job;
     let lock = state.attempt_lock(job.id, job.attempt);
     let _guard = lock.write().await;
     let volume = &state.volume;
     let sealed = RepoLayout::job_attempt(job.id, job.attempt).map_err(store_error)?;
     let temporary = temporary_attempt(job).map_err(store_error)?;
-    let Some(location) = locate_attempt(&state, job).await? else {
+    let Some(location) = locate_attempt(&state, job, typed).await? else {
         return discard_fenced_seal(volume, &sealed, &temporary, lease, "stale_attempt").await;
     };
 
+    if typed && location.committed_lease_id.or(location.live_lease_id) != Some(lease.lease_id) {
+        return Err(fenced());
+    }
     if location.committed_lease_id.is_none() {
         if !is_active(location.state) {
             return discard_fenced_seal(volume, &sealed, &temporary, lease, "inactive_attempt")
@@ -441,8 +496,22 @@ async fn commit_locked(
     } else {
         None
     };
-    let CommitRequest { outcome, files, .. } = request;
-    let settlement = settle(&state, lease, &outcome, files, telemetry, resolution).await;
+    let CommitRequest {
+        outcome,
+        files,
+        yocto_output,
+        ..
+    } = request;
+    let settlement = settle(
+        &state,
+        lease,
+        &outcome,
+        files,
+        telemetry,
+        resolution,
+        yocto_output.as_ref(),
+    )
+    .await;
     if let Some(pending) = evidence
         && let Err(error) = pending
             .finish(matches!(settlement, Ok(CommitStatus::Accepted)))
@@ -474,7 +543,7 @@ async fn commit_locked(
         Err(BuildError::Fenced) => {
             // The pre-seal snapshot cannot tell a superseded lease from a
             // superseded attempt. Leave the files untouched if PG cannot tell us.
-            let action = recover_fenced_seal(&state, job, &sealed, &temporary).await;
+            let action = recover_fenced_seal(&state, job, typed, &sealed, &temporary).await;
             log_commit_fence(
                 lease,
                 "settle_fenced",
@@ -484,30 +553,68 @@ async fn commit_locked(
             Err(fenced())
         }
         Err(BuildError::Conflict) => Err(conflict("conflict", "attempt has a different result")),
+        Err(BuildError::InvalidInput) if typed => {
+            recover_fenced_seal(&state, job, typed, &sealed, &temporary).await?;
+            Err(invalid_yocto_manifest())
+        }
         Err(error) => Err(db_error(error)),
     }
+}
+
+struct AttemptLocation {
+    state: BuildJobState,
+    committed_lease_id: Option<LeaseId>,
+    live_lease_id: Option<LeaseId>,
 }
 
 async fn locate_attempt(
     state: &RepostoreState,
     job: JobAttempt,
-) -> Result<Option<JobLocation>, ApiError> {
+    typed: bool,
+) -> Result<Option<AttemptLocation>, ApiError> {
     let mut connection = state.db.pool().acquire().await.map_err(db_error)?;
-    let location = PgBuildJobs
-        .locate(&mut connection, job.id)
-        .await
-        .map_err(db_error)?;
-    if location
-        .as_ref()
-        .is_some_and(|loc| loc.repo_shard_id != state.shard.id.0)
+    if !typed
+        && let Some(location) = PgBuildJobs
+            .locate(&mut connection, job.id)
+            .await
+            .map_err(db_error)?
     {
-        return Err(ApiError::new(
+        check_shard(state, location.repo_shard_id)?;
+        return Ok((location.job == job).then_some(AttemptLocation {
+            state: location.state,
+            committed_lease_id: location.committed_lease_id,
+            live_lease_id: None,
+        }));
+    }
+    match PgBuildJobs
+        .yocto_job(&mut connection, job.id)
+        .await
+        .map_err(db_error)?
+    {
+        Some(location) if typed => {
+            check_shard(state, location.repo_shard_id)?;
+            Ok((location.job == job).then_some(AttemptLocation {
+                state: location.state,
+                committed_lease_id: location.committed_lease_id,
+                live_lease_id: location.lease_id,
+            }))
+        }
+        None if !typed => Ok(None),
+        // A cross-kind request must not touch another build's seal.
+        _ => Err(fenced()),
+    }
+}
+
+fn check_shard(state: &RepostoreState, repo_shard: i64) -> Result<(), ApiError> {
+    if repo_shard != state.shard.id.0 {
+        Err(ApiError::new(
             StatusCode::MISDIRECTED_REQUEST,
             "misdirected",
             "job belongs to another repository shard",
-        ));
+        ))
+    } else {
+        Ok(())
     }
-    Ok(location.filter(|loc| loc.job == job))
 }
 
 fn is_active(state: BuildJobState) -> bool {
@@ -517,10 +624,11 @@ fn is_active(state: BuildJobState) -> bool {
 async fn recover_fenced_seal(
     state: &RepostoreState,
     job: JobAttempt,
+    typed: bool,
     sealed: &VolumePath,
     temporary: &VolumePath,
 ) -> Result<&'static str, ApiError> {
-    match locate_attempt(state, job).await? {
+    match locate_attempt(state, job, typed).await? {
         Some(location) if location.committed_lease_id.is_some() => Ok("retained_committed"),
         Some(location) if is_active(location.state) => {
             move_seal_to_incoming(&state.volume, job, sealed, temporary)
@@ -567,6 +675,7 @@ async fn settle(
     files: Vec<CommitFile>,
     telemetry: Option<ResourceTelemetry>,
     resolution: Option<FailureResolution>,
+    yocto_output: Option<&YoctoBuildOutput>,
 ) -> Result<CommitStatus, BuildError> {
     let manifest = files
         .into_iter()
@@ -585,9 +694,29 @@ async fn settle(
         )
         .collect::<Vec<_>>();
     let mut tx = state.db.pool().begin().await?;
-    let status = PgBuildJobs
-        .commit_result_with_telemetry(&mut tx, lease, outcome, &manifest, telemetry, resolution)
-        .await?;
+    let status = match yocto_output {
+        Some(output) => {
+            PgBuildJobs
+                .commit_yocto_result(
+                    &mut tx,
+                    state.shard.id.0,
+                    lease,
+                    YoctoCommit {
+                        outcome,
+                        manifest: &manifest,
+                        output,
+                    },
+                )
+                .await?
+        }
+        None => {
+            PgBuildJobs
+                .commit_result_with_telemetry(
+                    &mut tx, lease, outcome, &manifest, telemetry, resolution,
+                )
+                .await?
+        }
+    };
     tx.commit().await?;
     Ok(status)
 }
@@ -775,6 +904,14 @@ fn conflict(code: &'static str, message: &'static str) -> ApiError {
 
 fn fenced() -> ApiError {
     conflict("fenced", "job attempt or lease is no longer current")
+}
+
+fn invalid_yocto_manifest() -> ApiError {
+    ApiError::new(
+        StatusCode::BAD_REQUEST,
+        "invalid_manifest",
+        "invalid Yocto result manifest",
+    )
 }
 
 fn invalid_path() -> ApiError {

@@ -421,6 +421,7 @@ async fn commit_can_return_unlisted_staged_files_beyond_the_normal_metadata_limi
         }],
         telemetry: None,
         resolution: None,
+        yocto_output: None,
     };
     Mock::given(method("POST"))
         .and(path("/v1/jobs/45/2/commit"))

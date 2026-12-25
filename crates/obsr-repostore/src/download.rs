@@ -435,15 +435,15 @@ async fn full_solv(
         } else {
             let writer = state.view_lock(&target).write_owned().await;
             // Publication may have failed while we upgraded the lock.
-            let (_writer, generation) = if state.is_unsettled(&target) {
+            let _writer = if state.is_unsettled(&target) {
                 drop(writer);
                 repair_view(&state, &target).await?
             } else {
-                let generation = crate::full::ensure(&state, &target)
-                    .await
-                    .map_err(view_error)?;
-                (writer, generation)
+                writer
             };
+            let generation = crate::full::ensure(&state, &target)
+                .await
+                .map_err(view_error)?;
             let path =
                 RepoLayout::full_solv(target.repository_id, &target.arch).map_err(store_error)?;
             let reader = state.volume.open_object(&path).await.map_err(store_error)?;
@@ -509,16 +509,13 @@ pub(super) async fn read_view(
         return Ok(guard);
     }
     drop(guard);
-    let (writer, _) = repair_view(state, target).await?;
+    let writer = repair_view(state, target).await?;
     Ok(writer.downgrade())
 }
 
 /// Enter only after observing an interrupted publication and releasing the view.
 /// Another reader may already have repaired it while we waited for the importer.
-async fn repair_view(
-    state: &RepostoreState,
-    target: &Target,
-) -> Result<(OwnedRwLockWriteGuard<()>, u64)> {
+async fn repair_view(state: &RepostoreState, target: &Target) -> Result<OwnedRwLockWriteGuard<()>> {
     let _import = state.import_lock(target).lock_owned().await;
     let writer = state.view_lock(target).write_owned().await;
     if state.is_unsettled(target) {
@@ -526,11 +523,8 @@ async fn repair_view(
             .await
             .map_err(view_error)?;
     }
-    let generation = crate::full::ensure(state, target)
-        .await
-        .map_err(view_error)?;
     state.mark_settled(target);
-    Ok((writer, generation))
+    Ok(writer)
 }
 
 fn view_error(error: anyhow::Error) -> Response {

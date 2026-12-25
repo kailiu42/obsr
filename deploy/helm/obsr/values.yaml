@@ -266,6 +266,8 @@ cachestore:
     existingSecret: ""
     certKey: tls.crt
     keyKey: tls.key
+    # Optional separate Secret holding only the public trust bundle in ca.crt.
+    caSecret: ""
   # Existing trusted workload, never the build sandbox or source service runner.
   fetchSupervisor:
     namespace: ""

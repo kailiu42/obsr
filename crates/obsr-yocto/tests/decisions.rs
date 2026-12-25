@@ -124,7 +124,7 @@ fn pinned<'a>(
     PinnedJob {
         key: KEY,
         plan_id: 1,
-        plan,
+        plan: plan.graph(),
         expected,
     }
 }
@@ -175,7 +175,7 @@ proptest! {
         let plan = plan(FIRST);
         let pinned_members = expected(&plan);
         let job = pinned(&plan, &pinned_members);
-        let current = Current { plan_id: 1, plan: &plan, latest_jobs: &BTreeMap::new(), history: &BTreeMap::new() };
+        let current = Current { plan_id: 1, plan: Some(plan.graph()), latest_jobs: &BTreeMap::new(), history: &BTreeMap::new() };
         let output = output();
         let mut indices = [0, 1, 2];
         indices.sort_unstable_by_key(|&i| (order[i], i));
@@ -206,7 +206,7 @@ fn drift_is_confirmed_on_replan_and_old_attempts_cannot_overwrite() {
     let empty = BTreeMap::new();
     let current = Current {
         plan_id: 1,
-        plan: &first,
+        plan: Some(first.graph()),
         latest_jobs: &BTreeMap::new(),
         history: &empty,
     };
@@ -223,7 +223,7 @@ fn drift_is_confirmed_on_replan_and_old_attempts_cannot_overwrite() {
     let newer = BTreeMap::from([(name("other:native"), KEY.job_id + 1)]);
     let current = Current {
         plan_id: 2,
-        plan: &second,
+        plan: Some(second.graph()),
         latest_jobs: &newer,
         history: &empty,
     };
@@ -291,7 +291,7 @@ fn blocker_recovery_or_orphaning_and_terminal_failure() {
     let mut output = output();
     let current = Current {
         plan_id: 1,
-        plan: &plan,
+        plan: Some(plan.graph()),
         latest_jobs: &BTreeMap::new(),
         history: &BTreeMap::new(),
     };
@@ -364,7 +364,7 @@ fn another_current_failure_keeps_a_reported_block_transient() {
     )]);
     let current = Current {
         plan_id: 1,
-        plan: &plan,
+        plan: Some(plan.graph()),
         latest_jobs: &BTreeMap::new(),
         history: &history,
     };
@@ -435,13 +435,39 @@ fn another_current_failure_keeps_a_reported_block_transient() {
 }
 
 #[test]
+fn missing_current_graph_still_requires_a_valid_pinned_report() {
+    let plan = plan(FIRST);
+    let members = expected(&plan);
+    let job = pinned(&plan, &members);
+    let current = Current {
+        plan_id: 2,
+        plan: None,
+        latest_jobs: &BTreeMap::new(),
+        history: &BTreeMap::new(),
+    };
+    let mut report = output();
+    let Settlement::Apply { units, artifacts } =
+        settle(job, current, KEY, Delivery::Unsettled, &report).expect("valid pinned report")
+    else {
+        panic!("first delivery must apply");
+    };
+    assert!(units.is_empty());
+    assert!(artifacts.is_empty());
+    report.units.pop();
+    assert_eq!(
+        settle(job, current, KEY, Delivery::Unsettled, &report),
+        Err(Error::InvalidMembership)
+    );
+}
+
+#[test]
 fn rejects_invalid_report_before_applying_any_member() {
     let plan = plan(FIRST);
     let members = expected(&plan);
     let job = pinned(&plan, &members);
     let current = Current {
         plan_id: 1,
-        plan: &plan,
+        plan: Some(plan.graph()),
         latest_jobs: &BTreeMap::new(),
         history: &BTreeMap::new(),
     };

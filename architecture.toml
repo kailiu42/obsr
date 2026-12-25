@@ -114,6 +114,7 @@ allowed-dependencies = [
     "obsr-proto",
     "obsr-solv",
     "obsr-storage-client",
+    "obsr-yocto",
 ]
 
 [crates.obsr-scheduler]
