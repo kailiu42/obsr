@@ -63,6 +63,15 @@ RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/root/.cargo/regis
     cargo build --release --locked -p obsr-builder --bin obsr-builder-runner \
     && install -Dm755 -t /out target/release/obsr-builder-runner
 
+FROM builder AS osc-binary
+ARG TARGETARCH
+COPY --exclude=webui . .
+RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/root/.cargo/registry,sharing=locked \
+    --mount=type=cache,id=cargo-target-${TARGETARCH},target=/src/target,sharing=locked \
+    BINDGEN_EXTRA_CLANG_ARGS="-idirafter $(gcc -print-file-name=include)" \
+    cargo build --release --locked -p obsr-osc --bin osc \
+    && install -Dm755 -t /out target/release/osc
+
 FROM builder AS mcp-binary
 ARG TARGETARCH
 COPY --exclude=webui . .
@@ -104,6 +113,12 @@ RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/root/.cargo/regis
          --output-file /out/THIRD-PARTY-LICENSES.html deploy/container/about.hbs \
     && install -m644 crates/obsr-solv-sys/vendor/libsolv/LICENSE.BSD /out/libsolv-LICENSE.BSD
 
+FROM scratch AS release-binaries
+COPY --from=worker-binary /out/obsr-worker /bin/
+COPY --from=osc-binary /out/osc /bin/
+COPY --from=licenses /out/ /licenses/
+COPY --from=builder /builder-glibc-version /
+
 FROM bci-base AS rootfs
 COPY --from=micro / /target/
 COPY --from=builder /builder-glibc-version /builder-glibc-version
@@ -121,6 +136,9 @@ RUN zypper --non-interactive install --no-recommends findutils \
          exit 1; \
        fi
 COPY --from=licenses /out/ /target/usr/share/licenses/obsr/
+
+FROM scratch AS release-smoke
+COPY --from=rootfs /target/ /
 
 FROM rootfs AS publisher-rootfs
 RUN zypper --non-interactive --installroot /target install --no-recommends createrepo_c \
