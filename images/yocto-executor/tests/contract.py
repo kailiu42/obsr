@@ -156,6 +156,14 @@ class Contract:
                     local_conf=self.request["local_conf"] +
                     'BB_BASEHASH_IGNORE_VARS:remove = "PARALLEL_MAKE"\n',
                     targets=["obsr-threads:obsr_parallel"])
+        self.invoke("excluded-immediate-input", layer,
+                    targets=["obsr-threads:obsr_immediate_excluded"])
+        self.invoke("immediate-parallel-input", layer,
+                    error=r"obsr-threads.*do_obsr_immediate:.*PARALLEL_MAKE",
+                    targets=["obsr-threads:obsr_immediate"])
+        self.invoke("immediate-threads-input", layer,
+                    error=r"obsr-threads.*do_obsr_immediate_threads:.*BB_NUMBER_THREADS",
+                    targets=["obsr-threads:obsr_immediate_threads"])
         self.invoke("invalid-version", layer, error=r"schema_version", schema_version=2)
         self.invoke("missing-bitbake", layer, error=r"mount the selected BitBake", mount_bitbake=False)
         self.invoke("wrong-bitbake", layer, error=r"does not match bitbake_commit",

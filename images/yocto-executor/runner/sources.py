@@ -374,14 +374,22 @@ def source_descriptors(s, d):
     return candidates
 
 
+def _mirror_git_archive(mirror, scratch, filename, archives):
+    for archive in archives:
+        name = archive[0]
+        if not _file(mirror, name):
+            continue
+        if _git_archive_has_revisions(mirror, archive, scratch):
+            return name
+        if name == filename:
+            # Refresh the invalid archive when the fetch policy can replace it.
+            break
+    return None
+
+
 def _mirror_has_download(s, filename, archives):
     if archives:
-        # BitBake uses the first available archive, preferring the shallow
-        # archive to the full one. A stale shallow archive masks the full one.
-        for archive in archives:
-            if _file(s.mirror, archive[0]):
-                return _git_archive_has_revisions(s.mirror, archive, s.top)
-        return False
+        return _mirror_git_archive(s.mirror, s.top, filename, archives) is not None
     return _file(s.mirror, filename)
 
 
@@ -444,6 +452,37 @@ def preflight(s):
         if d.getVar("BB_NO_NETWORK") != "1":
             raise ValueError("build must set BB_NO_NETWORK = 1")
         verify_uninative(s, d)
+
+
+def _prepare_full_git_mirrors(d, mirror, scratch):
+    """Stage a full clone before BitBake can accept an invalid shallow tarball."""
+    from bb.fetch2 import Fetch
+
+    if d.getVar("BB_GIT_SHALLOW") != "1" or d.getVar("BB_GENERATE_SHALLOW_TARBALLS") != "0":
+        return
+    local = d.createCopy()
+    local.setVar("BB_NO_NETWORK", "1")
+    pn, selectors, fallback = d.getVar("PN"), {}, []
+    for url in _source_urls(d):
+        if not url.startswith("git://"):
+            continue
+        ud = _fetchdata(local, pn, url, _revision_inputs(local, pn, url, selectors))
+        if not ud.shallow:
+            continue
+        shallow, full = archives = _git_archives(ud)
+        if (
+            _file(mirror, shallow[0])
+            and _mirror_git_archive(mirror, scratch, full[0], archives) == full[0]
+        ):
+            fallback.append(url)
+    if fallback:
+        # The stock Git fetcher prefers a current clone to either tarball.
+        # Change shallow policy only for staging these URLs, not for the task.
+        local.setVar("BB_GIT_SHALLOW", "0")
+        local.setVar("BB_FETCH_PREMIRRORONLY", "1")
+        local.setVar("PREMIRRORS", f"git://.*/.* file://{mirror}")
+        local.setVar("MIRRORS", "")
+        Fetch(fallback, local, cache=False).download()
 
 
 def _fetch_uninative(s, d, expected):

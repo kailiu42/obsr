@@ -117,3 +117,29 @@ class DownloadTests(unittest.TestCase):
         self.assertEqual(downloads((first, "refs/heads/main"), (second, "refs/heads/main")),
                          [requirement])
         self.assertEqual(downloads((first, "refs/heads/main"), ("f" * 40, None)), [requirement])
+
+        shallow_repo = repo.parent / "shallow"
+        git("clone", "-q", "--branch=main", "--depth=1", repo.as_uri(), shallow_repo)
+        shallow = "gitshallow_repo.tar.gz"
+        with tarfile.open(self.session.mirror / shallow, "w:gz") as archive:
+            archive.add(shallow_repo / ".git", arcname=".git")
+        old_shallow = (shallow, True, ((first, "refs/remotes/origin/main"),))
+        old_full = (filename, False, ((first, "refs/heads/main"),))
+        bad_shallow = (shallow, True, ((second, "refs/remotes/origin/other"),))
+        good_full = (filename, False, ((second, "refs/heads/other"),))
+        bad_full = (filename, False, ((second, "refs/heads/main"),))
+        shallow_requirement = {**requirement, "filename": shallow}
+
+        for primary, archives, expected in (
+            (requirement, (bad_shallow, good_full), []),
+            (requirement, (bad_shallow, bad_full), [requirement]),
+            (shallow_requirement, (bad_shallow, good_full), [shallow_requirement]),
+        ):
+            with self.subTest(primary=primary, archives=archives):
+                self.assertEqual(download_requirements(self.session, {
+                    primary["filename"]: (origin, primary, archives),
+                }), expected)
+        (self.session.mirror / filename).unlink()
+        self.assertEqual(download_requirements(self.session, {
+            filename: (origin, requirement, (old_shallow, old_full)),
+        }), [])
