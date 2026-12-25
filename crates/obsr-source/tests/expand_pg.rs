@@ -1,4 +1,8 @@
+#[path = "support/pure_read_pg.rs"]
+mod pure_read_pg;
 mod support;
+#[path = "support/write_audit.rs"]
+mod write_audit;
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -45,6 +49,7 @@ use sha2::Sha256;
 use tower::ServiceExt as _;
 
 use support::{SERVICE_TOKEN, authenticator, register};
+use write_audit::{PeerRequests, observe_peer};
 
 struct Fixture {
     pg: TestDb,
@@ -60,6 +65,7 @@ struct Fixture {
 struct Remote {
     volume: Volume,
     root: tempfile::TempDir,
+    requests: PeerRequests,
     task: tokio::task::JoinHandle<()>,
     primary_task: tokio::task::JoinHandle<()>,
     _token: tempfile::NamedTempFile,
@@ -180,8 +186,13 @@ impl Fixture {
         )
         .expect("initialize remote source shard")
         .with_peer_storage(peers.clone());
+        let requests = PeerRequests::default();
+        let remote_app = router(remote_state).layer(axum::middleware::from_fn_with_state(
+            requests.clone(),
+            observe_peer,
+        ));
         let remote_task = tokio::spawn(async move {
-            axum::serve(listener, router(remote_state))
+            axum::serve(listener, remote_app)
                 .await
                 .expect("serve remote source");
         });
@@ -206,6 +217,7 @@ impl Fixture {
             remote: Remote {
                 volume: remote_volume,
                 root: remote_root,
+                requests,
                 task: remote_task,
                 primary_task,
                 _token: token,

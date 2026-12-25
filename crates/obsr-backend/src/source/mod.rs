@@ -8,6 +8,7 @@ mod error;
 pub mod layers;
 mod listing;
 mod metadata;
+mod pin;
 pub mod release;
 mod service;
 mod services;
@@ -38,6 +39,7 @@ pub use candidate::{
 pub use deletion::{DeleteMode, DeleteOptions, MetaRenderer};
 pub use error::{SourceErrorKind, SourceServiceError};
 pub use metadata::render_package_meta;
+pub use pin::{ExpansionPin, HopPin};
 pub use service::BackendSourceService;
 
 /// One source operation, borrowing its arguments until completion.
@@ -215,6 +217,21 @@ pub struct ReadOptions {
     pub meta: bool,
     /// Deferred options are rejected before loading a tree.
     pub deferred: DeferredOptions,
+}
+
+/// Selects a directory for a read that never materializes source links in storage.
+pub type PureRead = ReadOptions;
+
+/// Directory contents and the observed identities needed to authorize and replay the read.
+#[derive(Debug)]
+pub struct PureDirectory {
+    /// Selected directory. Ephemeral files need not have a storage modification time.
+    pub directory: Directory,
+    /// Replay identity for the expanded files in `directory`, when applicable.
+    pub pin: Option<ExpansionPin>,
+    /// Authorization observations, including inheritance and negative lookups.
+    /// Carry these in a revision-bound handle and reauthorize them on each read.
+    pub read: Vec<collaboration::ReadObservation>,
 }
 
 /// A normalized metadata update and the matching XML snapshot supplied by the API.
@@ -409,6 +426,13 @@ pub trait SourceService: Send + Sync {
         request: collaboration::DiffOptions,
         access: &'a dyn ServiceAccess,
     ) -> SourceFuture<'a, collaboration::SourceDiff>;
+    /// Compares sources with the same two-phase authorization as `diff_sources`,
+    /// without persisting either preview or render expansions.
+    fn diff_sources_pure<'a>(
+        &'a self,
+        request: collaboration::DiffOptions,
+        access: &'a dyn ServiceAccess,
+    ) -> SourceFuture<'a, collaboration::SourceDiff>;
     /// Lists project records in name order.
     fn list_projects(&self, visibility: Visibility) -> SourceFuture<'_, Vec<Project>>;
     /// Creates a project with its initial normalized metadata and `_meta` revision.
@@ -527,6 +551,15 @@ pub trait SourceService: Send + Sync {
         package: &'a PackageName,
         options: &'a ReadOptions,
     ) -> SourceFuture<'a, Directory>;
+    /// Lists sources without persisting an expansion. Authorize the selected
+    /// root; `access` gates observed dependencies before returning the result.
+    fn list_files_pure<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        package: &'a PackageName,
+        options: &'a PureRead,
+        access: &'a dyn ServiceAccess,
+    ) -> SourceFuture<'a, PureDirectory>;
     /// Returns the inherited project portion of the package's service XML.
     fn get_project_services<'a>(
         &'a self,
@@ -574,6 +607,16 @@ pub trait SourceService: Send + Sync {
         project: &'a ProjectName,
         package: &'a PackageName,
     ) -> SourceFuture<'a, Option<String>>;
+    /// Returns the same build source diagnostic without persisting an expansion.
+    ///
+    /// Authorize the root first; `access` checks the observed linked targets
+    /// before any diagnostic is returned. For `_log?view=entry`, use the byte length.
+    fn build_source_error_pure<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        package: &'a PackageName,
+        access: &'a dyn ServiceAccess,
+    ) -> SourceFuture<'a, Option<String>>;
     /// Reads committed source revisions in ascending order.
     fn history<'a>(
         &'a self,
@@ -587,6 +630,19 @@ pub trait SourceService: Send + Sync {
         package: &'a PackageName,
         name: &'a FileName,
         options: &'a ReadOptions,
+        range: Option<ByteRange>,
+    ) -> SourceFuture<'a, FileDownload>;
+    /// Streams the exact named entry from a pure directory, optionally with a byte range.
+    ///
+    /// Reauthorize the root and all `pin.hops` for every call, including range
+    /// requests. Supply the MD5 from that directory entry, not its tree digest.
+    fn open_file_pure<'a>(
+        &'a self,
+        project: &'a ProjectName,
+        package: &'a PackageName,
+        name: &'a FileName,
+        pin: &'a ExpansionPin,
+        md5: &'a Md5,
         range: Option<ByteRange>,
     ) -> SourceFuture<'a, FileDownload>;
     /// Reads a blob without selecting a revision, returning `None` if the blob is absent.

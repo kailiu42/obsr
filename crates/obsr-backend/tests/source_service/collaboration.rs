@@ -21,6 +21,8 @@ use super::*;
 mod branch_policy;
 #[path = "collaboration_aggregate.rs"]
 mod collaboration_aggregate;
+#[path = "pure.rs"]
+mod pure;
 
 const EARLY: &[u8] = b"early content\n";
 const LATE: &[u8] = b"later content\n";

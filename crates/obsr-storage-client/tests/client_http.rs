@@ -11,6 +11,7 @@ use obsr_model::types::{
     Attempt, BuildOutcome, FileName, JobId, LeaseId, Md5, MultibuildName, PackageName, ProjectName,
     Prp, Prpa, Rev, Sha256, SrcMd5, VRev,
 };
+use obsr_storage_client::v1::collaboration::{DiffOptions, DiffRequest, SourcePackage};
 use obsr_storage_client::v1::layers::{LayerRejection, LayerUpload, TreePath};
 use obsr_storage_client::v1::services::{
     ServiceAttempt, ServiceFinishOutcome, ServiceFinishRequest, ServiceOutputFile,
@@ -18,8 +19,9 @@ use obsr_storage_client::v1::services::{
 use obsr_storage_client::v1::transfer::{ReleaseTreeRequest, TransferAttempt, TransferView};
 use obsr_storage_client::v1::{
     BuildMetaKind, ByteRange, CommitEntry, CommitFile, CommitFiles, CommitRequest, CommitResponse,
-    CommitTarget, ContentRange, ExpandRequest, ExpandResponse, LinkHop, MAX_WIPE_PACKAGES,
-    OBSR_FULL_GENERATION, PackageCommitRequest, PackageCommitResponse, SourceTreeMtimes,
+    CommitTarget, ContentRange, ExpandRequest, ExpandResponse, ExpandedBlobRequest, ExpansionEntry,
+    LinkHop, MAX_WIPE_PACKAGES, OBSR_FULL_GENERATION, PackageCommitRequest, PackageCommitResponse,
+    PureExpandRequest, SourceTreeMtimes,
 };
 use obsr_storage_client::{
     BlobInfo, CatalogFuture, ClientError, LayerUploadError, ProjectPlacement, RunnerClient,
@@ -1249,6 +1251,197 @@ async fn expansion_preserves_the_endpoint_prefix_and_returns_link_metadata() {
             error: None,
         }
     );
+}
+
+#[tokio::test]
+async fn pure_expansion_pin_can_open_a_range_and_reports_stale_expansion() {
+    const XMD5: &str = "d41d8cd98f00b204e9800998ecf8427e";
+    const BLOB_PATH: &str = "/storage/v1/package/home:alice/pkg/expanded-blob";
+    let server = MockServer::start().await;
+    let fixture = Fixture::new([vec![endpoint(1, &format!("{}/storage/", server.uri()))]]);
+    let pin = json!({
+        "srcmd5": MD5, "package_id": 12, "xsrcmd5": XMD5,
+        "authorization": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "hops": [{ "project": "upstream", "package": "base", "package_id": 42, "tree": MD5 }]
+    });
+    Mock::given(method("POST"))
+        .and(path("/storage/v1/package/home:alice/pkg/expand-pure"))
+        .and(header("authorization", "Bearer first-token"))
+        .and(body_json(json!({ "srcmd5": MD5, "linkrev": "base" })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "expansion": {
+                "xsrcmd5": XMD5,
+                "hops": [{
+                    "project": "upstream", "package": "base", "package_id": 42,
+                    "srcmd5": MD5, "missingok": false
+                }]
+            },
+            "entries": [
+                { "kind": "link", "md5": MD5 },
+                { "kind": "local", "md5": MD5 },
+                { "kind": "file", "name": "file", "md5": MD5, "sha256": SHA256, "size": 5 }
+            ],
+            "read": [],
+            "pin": pin
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let srcmd5: SrcMd5 = MD5.parse().expect("source digest");
+    let expanded = fixture
+        .client
+        .expand_package_pure(
+            &fixture.project,
+            &fixture.package,
+            &PureExpandRequest {
+                srcmd5: srcmd5.clone(),
+                linkrev: Some("base".to_owned()),
+                pin: None,
+            },
+        )
+        .await
+        .expect("pure expansion");
+    assert_eq!(expanded.expansion.xsrcmd5.as_str(), XMD5);
+    assert_eq!(
+        expanded.entries,
+        [
+            ExpansionEntry::Link {
+                md5: srcmd5.clone()
+            },
+            ExpansionEntry::Local { md5: srcmd5 },
+            ExpansionEntry::File {
+                name: fixture.name.clone(),
+                md5: fixture.md5.clone(),
+                sha256: SHA256.parse().expect("file digest"),
+                size: 5,
+            },
+        ]
+    );
+    fixture.rotate_token("rotated-token\n");
+    let request = ExpandedBlobRequest {
+        pin: expanded.pin.expect("expansion pin"),
+        name: fixture.name,
+        md5: fixture.md5,
+    };
+    let body = json!({ "pin": pin, "name": "file", "md5": MD5 });
+    Mock::given(method("POST"))
+        .and(path(BLOB_PATH))
+        .and(header("authorization", "Bearer rotated-token"))
+        .and(header("content-type", "application/json"))
+        .and(header("range", "bytes=1-3"))
+        .and(body_json(&body))
+        .respond_with(
+            ResponseTemplate::new(206)
+                .insert_header("content-range", "bytes 1-3/5")
+                .set_body_bytes(b"ell"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(BLOB_PATH))
+        .and(header("range", "bytes=4-"))
+        .and(body_json(&body))
+        .respond_with(ResponseTemplate::new(409).set_body_json(json!({
+            "error": "expansion_changed",
+            "message": "linked package changed"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let downloaded = fixture
+        .client
+        .get_expanded_blob(
+            &fixture.project,
+            &fixture.package,
+            &request,
+            Some(ByteRange::Inclusive { start: 1, end: 3 }),
+        )
+        .await
+        .expect("pinned range");
+    assert_eq!(downloaded.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(downloaded.headers()["content-range"], "bytes 1-3/5");
+    assert_eq!(
+        downloaded.bytes().await.expect("range bytes").as_ref(),
+        b"ell"
+    );
+
+    let error = fixture
+        .client
+        .get_expanded_blob(
+            &fixture.project,
+            &fixture.package,
+            &request,
+            Some(ByteRange::From(4)),
+        )
+        .await
+        .expect_err("stale expansion");
+    let ClientError::Http(error) = error else {
+        panic!("expected a conflict, got {error:?}");
+    };
+    assert_eq!(error.status(), StatusCode::CONFLICT);
+    assert_eq!(error.body().expect("JSON error").error, "expansion_changed");
+}
+
+#[tokio::test]
+async fn pure_diff_does_not_fall_back_on_a_shard_without_the_route() {
+    let server = MockServer::start().await;
+    let shard = ShardId(7);
+    let fixture = Fixture::new([vec![endpoint(
+        shard.0,
+        &format!("{}/storage/", server.uri()),
+    )]]);
+    Mock::given(method("POST"))
+        .and(path("/storage/v1/source-collaboration/diff-pure"))
+        .and(header("authorization", "Bearer first-token"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(path("/storage/v1/source-collaboration/diff"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "state": "rendered", "body": "persisted diff"
+        })))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let request = DiffRequest {
+        options: DiffOptions {
+            new: SourcePackage {
+                project: fixture.project,
+                package: fixture.package,
+            },
+            old_project: None,
+            old_package: None,
+            rev: None,
+            orev: None,
+            linkrev: None,
+            olinkrev: None,
+            link_diff: false,
+            expand: true,
+            meta: false,
+            missingok: false,
+            files: Vec::new(),
+            unified: true,
+            xml: false,
+            file_limit: None,
+            tar_limit: None,
+            with_issues: false,
+            only_issues: false,
+        },
+        approved: None,
+    };
+    let error = fixture
+        .client
+        .diff_sources_pure(shard, &request)
+        .await
+        .expect_err("old shard lacks the pure route");
+    let ClientError::Http(error) = error else {
+        panic!("expected a missing route, got {error:?}");
+    };
+    assert_eq!(error.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

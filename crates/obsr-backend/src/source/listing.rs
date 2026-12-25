@@ -13,7 +13,9 @@ use obsr_db::source::revisions::{
     PgSources, PseudoEntry, RevisionSelector, SourceRepository, SourceRevision, TreeEntry,
 };
 use obsr_db::source::services::{RunSelector, RunState};
-use obsr_model::types::{FileName, Md5, PackageName, ProjectName, Rev, RevSpec, SrcMd5, VRev};
+use obsr_model::types::{
+    FileName, Md5, PackageName, ProjectName, Rev, RevSpec, Sha256, SrcMd5, VRev,
+};
 use obsr_model::xml::directory::{
     DirectoryEntry, DirectoryItem, DirectoryRevision, DirectorySource, LinkInfo, ServiceInfo,
 };
@@ -21,7 +23,9 @@ use obsr_model::xml::revision::Revision;
 use obsr_model::xml::{self, Directory, Link, RevisionList};
 use obsr_source::manifest::{EMPTY_SRCMD5, tree_digest};
 use obsr_storage_client::v1::{
-    CommitLink, ContentRange as WireContentRange, ExpandRequest, ExpandServiceState,
+    CommitLink, ContentRange as WireContentRange, ExpandRequest, ExpandResponse,
+    ExpandServiceState, ExpandedBlobRequest, ExpansionEntry, PureExpandRequest, PureExpandResponse,
+    repr_digest_sha256,
 };
 use obsr_storage_client::{ClientError, StorageClient};
 use reqwest::{Response, StatusCode, header};
@@ -29,8 +33,9 @@ use sqlx::PgConnection;
 use tokio::sync::{Semaphore, SemaphorePermit};
 
 use super::{
-    BlobRead, ByteRange, ContentRange, FileDownload, ReadOptions, SourceErrorKind,
-    SourceServiceError, metadata, services,
+    BlobRead, ByteRange, ContentRange, ExpansionPin, FileDownload, PureDirectory, PureRead,
+    ReadOptions, ServiceAccess, SourceErrorKind, SourceServiceError,
+    collaboration::ReadObservation, metadata, services,
 };
 
 const CONFIG: &str = "_config";
@@ -65,6 +70,12 @@ struct ViewInfo {
     service: Option<ServiceInfo>,
 }
 
+#[derive(Clone, Copy)]
+enum ListingMtimes {
+    Stored,
+    Unavailable,
+}
+
 impl Tree {
     async fn listing(
         self,
@@ -72,6 +83,7 @@ impl Tree {
         project: &ProjectName,
         package: &PackageName,
         info: ViewInfo,
+        times: ListingMtimes,
     ) -> Result<Directory, SourceServiceError> {
         // Both sides read the same immutable tree in bytewise name order.
         let file_count = self
@@ -79,7 +91,7 @@ impl Tree {
             .iter()
             .filter(|entry| matches!(entry, TreeEntry::File { .. }))
             .count();
-        let mtimes = if file_count == 0 {
+        let mtimes = if file_count == 0 || matches!(times, ListingMtimes::Unavailable) {
             Vec::new()
         } else {
             storage
@@ -87,7 +99,7 @@ impl Tree {
                 .await?
                 .mtimes
         };
-        if mtimes.len() != file_count {
+        if matches!(times, ListingMtimes::Stored) && mtimes.len() != file_count {
             return Err(SourceServiceError::internal(
                 "source storage returned the wrong number of file mtimes",
             ));
@@ -103,12 +115,13 @@ impl Tree {
         );
         items.extend(info.link.map(DirectoryItem::LinkInfo));
         items.extend(info.service.map(DirectoryItem::ServiceInfo));
+        let mtimes = mtimes.into_iter().map(Some).chain(std::iter::repeat(None));
         for ((name, md5, size), mtime) in files.zip(mtimes) {
             items.push(DirectoryItem::Entry(DirectoryEntry {
                 name: Some(name.into()),
                 md5: Some(md5),
                 size: Some(size),
-                mtime: Some(mtime),
+                mtime,
                 ..DirectoryEntry::default()
             }));
         }
@@ -162,22 +175,102 @@ pub(super) async fn list_files(
     package: &PackageName,
     options: &ReadOptions,
 ) -> Result<Directory, SourceServiceError> {
-    options.deferred.check()?;
-    if options.meta {
-        return meta_listing(db, project, package, options.rev.as_ref()).await;
-    }
-    if package.as_str() == PROJECT_PACKAGE {
-        return config_listing(db, project, package, options).await;
-    }
-    let tree = select(
+    Ok(
+        list_view(db, storage, project, package, options, Purpose::List)
+            .await?
+            .directory,
+    )
+}
+
+pub(super) async fn list_files_pure(
+    db: &Db,
+    storage: &StorageClient,
+    project: &ProjectName,
+    package: &PackageName,
+    options: &PureRead,
+    access: &dyn ServiceAccess,
+) -> Result<PureDirectory, SourceServiceError> {
+    list_view(
         db,
+        storage,
         project,
         package,
-        Selection::parse(options.rev.as_ref())?,
+        options,
+        Purpose::Pure {
+            access,
+            selection: &mut PureSelection::default(),
+        },
     )
-    .await?;
-    let (tree, info) = resolve(db, storage, project, package, tree, options, Purpose::List).await?;
-    tree.listing(storage, project, package, info).await
+    .await
+}
+
+async fn list_view(
+    db: &Db,
+    storage: &StorageClient,
+    project: &ProjectName,
+    package: &PackageName,
+    options: &ReadOptions,
+    mut purpose: Purpose<'_>,
+) -> Result<PureDirectory, SourceServiceError> {
+    options.deferred.check()?;
+    let (directory, pin, read) = if options.meta {
+        (
+            meta_listing(db, project, package, options.rev.as_ref()).await?,
+            None,
+            Vec::new(),
+        )
+    } else if package.as_str() == PROJECT_PACKAGE {
+        (
+            config_listing(db, project, package, options).await?,
+            None,
+            Vec::new(),
+        )
+    } else {
+        let tree = select(
+            db,
+            project,
+            package,
+            Selection::parse(options.rev.as_ref())?,
+        )
+        .await?;
+        let digest = tree.digest.clone();
+        let (tree, info) =
+            resolve(db, storage, project, package, tree, options, &mut purpose).await?;
+        let (times, pin, read) = match purpose {
+            Purpose::Pure { selection, .. } => {
+                let times = if tree.digest == digest {
+                    ListingMtimes::Stored
+                } else {
+                    ListingMtimes::Unavailable
+                };
+                let pin = if matches!(tree.view, TreeView::Expanded { .. }) {
+                    selection
+                        .pin
+                        .take()
+                        .filter(|pin| pin.xsrcmd5 == tree.digest)
+                } else {
+                    None
+                };
+                if matches!(times, ListingMtimes::Unavailable) && pin.is_none() {
+                    return Err(SourceServiceError::internal(
+                        "expanded source listing has no matching replay identity",
+                    ));
+                }
+                (times, pin, std::mem::take(&mut selection.read))
+            }
+            _ => (ListingMtimes::Stored, None, Vec::new()),
+        };
+        (
+            tree.listing(storage, project, package, info, times).await?,
+            pin,
+            read,
+        )
+    };
+    Ok(PureDirectory {
+        directory,
+        pin,
+        read,
+    })
 }
 
 pub(super) enum CommittedView {
@@ -238,7 +331,13 @@ pub(super) async fn committed_listing(
             _ => None,
         };
         return tree
-            .listing(storage, project, package, ViewInfo { link, service })
+            .listing(
+                storage,
+                project,
+                package,
+                ViewInfo { link, service },
+                ListingMtimes::Stored,
+            )
             .await;
     }
     let (tree, info) = resolve(
@@ -248,10 +347,11 @@ pub(super) async fn committed_listing(
         package,
         tree,
         &ReadOptions::default(),
-        Purpose::List,
+        &mut Purpose::List,
     )
     .await?;
-    tree.listing(storage, project, package, info).await
+    tree.listing(storage, project, package, info, ListingMtimes::Stored)
+        .await
 }
 
 async fn committed_service_info(
@@ -384,7 +484,7 @@ pub(super) async fn open_file(
         package,
         tree,
         options,
-        Purpose::Download,
+        &mut Purpose::Download,
     )
     .await?;
     let index = if name.as_str() == MULTIBUILD
@@ -414,7 +514,56 @@ pub(super) async fn open_file(
             range.map(ByteRange::wire),
         )
         .await?;
-    let (content_length, content_range) = blob_extent(&response, size)?;
+    blob_download(response, md5, sha256, Some(size))
+}
+
+pub(super) async fn open_file_pure(
+    storage: &StorageClient,
+    project: &ProjectName,
+    package: &PackageName,
+    name: &FileName,
+    pin: &ExpansionPin,
+    md5: &Md5,
+    range: Option<ByteRange>,
+) -> Result<FileDownload, SourceServiceError> {
+    let response = storage
+        .get_expanded_blob(
+            project,
+            package,
+            &ExpandedBlobRequest {
+                pin: pin.wire(),
+                name: name.clone(),
+                md5: md5.clone(),
+            },
+            range.map(ByteRange::wire),
+        )
+        .await?;
+    let etag = format!("\"{md5}\"");
+    if !response
+        .headers()
+        .get(header::ETAG)
+        .is_some_and(|value| value.as_bytes() == etag.as_bytes())
+    {
+        return Err(SourceServiceError::internal(
+            "expanded source ETag disagrees with pin",
+        ));
+    }
+    let sha256 = response
+        .headers()
+        .get("repr-digest")
+        .and_then(|header| header.to_str().ok())
+        .and_then(|value| repr_digest_sha256(value).ok())
+        .ok_or_else(|| SourceServiceError::internal("expanded source has no SHA-256 digest"))?;
+    blob_download(response, md5.clone(), sha256, None)
+}
+
+fn blob_download(
+    response: Response,
+    md5: Md5,
+    sha256: Sha256,
+    expected_size: Option<u64>,
+) -> Result<FileDownload, SourceServiceError> {
+    let (size, content_length, content_range) = blob_extent(&response, expected_size)?;
     Ok(FileDownload {
         md5,
         sha256: Some(sha256),
@@ -517,10 +666,70 @@ pub(super) async fn select(
     })
 }
 
-#[derive(Clone, Copy)]
-enum Purpose {
+#[derive(Default)]
+struct PureSelection {
+    pin: Option<ExpansionPin>,
+    read: Vec<ReadObservation>,
+}
+
+enum Purpose<'a> {
     List,
     Download,
+    Pure {
+        access: &'a dyn ServiceAccess,
+        selection: &'a mut PureSelection,
+    },
+}
+
+impl Purpose<'_> {
+    fn is_listing(&self) -> bool {
+        !matches!(self, Self::Download)
+    }
+
+    async fn expand(
+        &mut self,
+        storage: &StorageClient,
+        project: &ProjectName,
+        package: &PackageName,
+        package_id: i64,
+        request: ExpandRequest,
+    ) -> Result<(ExpandResponse, Option<Vec<ExpansionEntry>>), SourceServiceError> {
+        let Self::Pure { access, selection } = self else {
+            return Ok((
+                storage.expand_package(project, package, &request).await?,
+                None,
+            ));
+        };
+        let PureExpandResponse {
+            expansion,
+            entries,
+            read,
+            pin,
+        } = storage
+            .expand_package_pure(
+                project,
+                package,
+                &PureExpandRequest {
+                    srcmd5: request.srcmd5,
+                    linkrev: request.linkrev,
+                    pin: None,
+                },
+            )
+            .await?;
+        if pin.as_ref().is_some_and(|pin| pin.package_id != package_id) {
+            return Err(expansion_changed());
+        }
+        let read = read
+            .into_iter()
+            .map(ReadObservation::from)
+            .collect::<Vec<_>>();
+        for input in &read {
+            access.check_observed(input).await?;
+        }
+        selection.pin = pin.map(ExpansionPin::from);
+        selection.read = read;
+        Ok((expansion, Some(entries)))
+    }
 }
 
 async fn resolve(
@@ -530,7 +739,7 @@ async fn resolve(
     package: &PackageName,
     mut tree: Tree,
     options: &ReadOptions,
-    purpose: Purpose,
+    purpose: &mut Purpose<'_>,
 ) -> Result<(Tree, ViewInfo), SourceServiceError> {
     let origin = services::marker(&tree.files, PseudoEntry::LService)
         .cloned()
@@ -556,11 +765,13 @@ async fn resolve(
         return Ok((tree, ViewInfo::default()));
     }
 
-    let expansion = storage
-        .expand_package(
+    let (expansion, entries) = purpose
+        .expand(
+            storage,
             project,
             package,
-            &ExpandRequest {
+            tree.package_id,
+            ExpandRequest {
                 srcmd5: tree.digest.clone(),
                 linkrev: options.linkrev.as_ref().map(ToString::to_string),
             },
@@ -606,12 +817,9 @@ async fn resolve(
     let unexpanded = options.expand.then_some(&tree.digest);
     view.service = Some(succeeded_service_info(source_mark, origin, unexpanded));
     if expansion.xsrcmd5 != tree.digest && (options.expand || linked) {
-        let expanded = {
-            let mut conn = db.pool().acquire().await?;
-            files(&mut conn, tree.package_id, &expansion.xsrcmd5).await?
-        };
+        let expanded = expanded_files(db, tree.package_id, &expansion.xsrcmd5, entries).await?;
         if let Some((target, local)) = expanded_origin(&expanded) {
-            if matches!(purpose, Purpose::List) {
+            if purpose.is_listing() {
                 let link = read_link(storage, project, package, &tree.files).await?;
                 let mut info = link_info(project, package, link);
                 info.srcmd5 = Some(DirectorySource::Digest(target));
@@ -674,14 +882,16 @@ async fn resolve_link(
     package: &PackageName,
     mut tree: Tree,
     options: &ReadOptions,
-    purpose: Purpose,
+    purpose: &mut Purpose<'_>,
 ) -> Result<(Tree, Option<LinkInfo>), SourceServiceError> {
     if let Some((target, local)) = expanded_origin(&tree.files) {
-        let checked = storage
-            .expand_package(
+        let (checked, _) = purpose
+            .expand(
+                storage,
                 project,
                 package,
-                &ExpandRequest {
+                tree.package_id,
+                ExpandRequest {
                     srcmd5: tree.digest.clone(),
                     linkrev: None,
                 },
@@ -723,11 +933,13 @@ async fn resolve_link(
         // An error tree can be downloaded by digest, but an old diagnostic must not
         // bypass the link target's current permissions. A resolved chain has hops
         // even when applying a patch failed; a denied chain never reaches that stage.
-        let checked = storage
-            .expand_package(
+        let (checked, _) = purpose
+            .expand(
+                storage,
                 project,
                 package,
-                &ExpandRequest {
+                tree.package_id,
+                ExpandRequest {
                     srcmd5: tree.digest.clone(),
                     linkrev: None,
                 },
@@ -754,7 +966,9 @@ async fn resolve_link(
         srcmd5: tree.digest.clone(),
         linkrev: options.linkrev.as_ref().map(ToString::to_string),
     };
-    let expansion = storage.expand_package(project, package, &request).await?;
+    let (expansion, entries) = purpose
+        .expand(storage, project, package, tree.package_id, request)
+        .await?;
     if let Some(service) = &expansion.service
         && let Some(error) = services::blocked(service.state, service.error.as_deref())
     {
@@ -786,7 +1000,7 @@ async fn resolve_link(
         }
         return Ok((tree, Some(info)));
     }
-    let mut info = if matches!(purpose, Purpose::List) {
+    let mut info = if purpose.is_listing() {
         link_info(
             project,
             package,
@@ -797,10 +1011,7 @@ async fn resolve_link(
     };
     // Both directory views report /LOCAL and /LINK. For a multi-hop link
     // /LINK is the target's expanded digest, not its revision's digest.
-    let expanded = {
-        let mut conn = db.pool().acquire().await?;
-        files(&mut conn, tree.package_id, &expansion.xsrcmd5).await?
-    };
+    let expanded = expanded_files(db, tree.package_id, &expansion.xsrcmd5, entries).await?;
     let (target, local) = expanded_origin(&expanded).ok_or_else(|| {
         SourceServiceError::internal("successful link expansion did not register /LINK and /LOCAL")
     })?;
@@ -822,6 +1033,52 @@ async fn resolve_link(
     }
     info.lsrcmd5 = Some(local);
     Ok((tree, Some(info)))
+}
+
+fn expansion_changed() -> SourceServiceError {
+    SourceServiceError::new(
+        SourceErrorKind::Conflict,
+        "expansion_changed",
+        "source expansion no longer matches the selected snapshot",
+    )
+}
+
+async fn expanded_files(
+    db: &Db,
+    package_id: i64,
+    digest: &SrcMd5,
+    entries: Option<Vec<ExpansionEntry>>,
+) -> Result<Vec<TreeEntry>, SourceServiceError> {
+    let Some(entries) = entries else {
+        let mut conn = db.pool().acquire().await?;
+        return files(&mut conn, package_id, digest).await;
+    };
+    entries
+        .into_iter()
+        .map(|entry| match entry {
+            ExpansionEntry::File {
+                name,
+                md5,
+                sha256,
+                size,
+            } => Ok(TreeEntry::File {
+                name,
+                md5,
+                sha256,
+                size,
+            }),
+            ExpansionEntry::Link { md5 } => expansion_marker(PseudoEntry::Link, &md5),
+            ExpansionEntry::Local { md5 } => expansion_marker(PseudoEntry::Local, &md5),
+        })
+        .collect()
+}
+
+fn expansion_marker(kind: PseudoEntry, digest: &SrcMd5) -> Result<TreeEntry, SourceServiceError> {
+    let md5 = digest
+        .as_str()
+        .parse()
+        .map_err(SourceServiceError::internal)?;
+    Ok(TreeEntry::Pseudo { kind, md5 })
 }
 
 async fn files(
@@ -983,8 +1240,8 @@ fn link_info(project: &ProjectName, package: &PackageName, link: Option<Link>) -
 
 fn blob_extent(
     response: &Response,
-    size: u64,
-) -> Result<(u64, Option<ContentRange>), SourceServiceError> {
+    expected_size: Option<u64>,
+) -> Result<(u64, u64, Option<ContentRange>), SourceServiceError> {
     let length = response.content_length().ok_or_else(|| {
         SourceServiceError::internal("source storage did not supply Content-Length")
     })?;
@@ -994,13 +1251,18 @@ fn blob_extent(
             .get(header::CONTENT_RANGE)
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.parse::<WireContentRange>().ok());
-        if matches!(range, Some(WireContentRange::Satisfied { start, end, complete_length })
-            if complete_length == size && end - start + 1 == length)
+        if let Some(WireContentRange::Satisfied {
+            start,
+            end,
+            complete_length,
+        }) = range
+            && expected_size.is_none_or(|size| complete_length == size)
+            && end - start + 1 == length
         {
-            return Ok((length, range.map(ContentRange::from_wire)));
+            return Ok((complete_length, length, range.map(ContentRange::from_wire)));
         }
-    } else if length == size {
-        return Ok((length, None));
+    } else if expected_size.is_none_or(|size| length == size) {
+        return Ok((length, length, None));
     }
     Err(SourceServiceError::internal(
         "source storage length disagrees with selected tree",

@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 
 use axum::http::StatusCode;
+use obsr_db::source::meta::FlagSpec;
 use obsr_db::source::packages::{Package, PackageMetaSpec, PackageRepository, PgPackages};
 use obsr_db::source::projects::{PgProjects, Project, ProjectMetaSpec, ProjectRepository};
 use obsr_db::source::revisions::{
@@ -9,7 +10,7 @@ use obsr_db::source::revisions::{
 };
 use obsr_db::source::services::{self, RunSelector, RunState, ServiceRun};
 use obsr_model::service::{ServiceMark, ServiceRunId};
-use obsr_model::types::{PackageName, ProjectName, Rev, Sha256, SrcMd5};
+use obsr_model::types::{FileName, FlagKind, PackageName, ProjectName, Rev, Sha256, SrcMd5};
 use obsr_storage_client::server::response::ApiError;
 use obsr_storage_client::v1::collaboration::{ReadObservation, ReadSelection};
 use obsr_storage_client::v1::{LinkHop, ServiceTarget};
@@ -18,7 +19,7 @@ use sha2::{Digest as _, Sha256 as Hasher};
 use sqlx::PgConnection;
 
 use super::SrcstoreState;
-use super::expand::{self, blob, resolve};
+use super::expand::{self, Origin, blob, resolve};
 use super::routes::lower_hex;
 use crate::manifest::tree_digest;
 
@@ -45,7 +46,7 @@ pub(super) struct Lookup {
 }
 
 /// A selected manifest with an exact physical source for each content address.
-pub(super) struct Snapshot {
+pub(super) struct Snapshot<L = PhysicalLocation> {
     pub(super) project: ProjectName,
     pub(super) package: PackageName,
     pub(super) project_id: i64,
@@ -59,7 +60,7 @@ pub(super) struct Snapshot {
     pub(super) link_target: Option<LinkHop>,
     pub(super) floating_link_base: Option<FloatingLinkBase>,
     pub(super) entries: Vec<TreeEntry>,
-    location: PhysicalLocation,
+    location: L,
     pub(super) hops: Vec<LinkHop>,
     pub(super) has_service: bool,
 }
@@ -71,30 +72,69 @@ pub(super) struct FloatingLinkBase {
     pub(super) digest: SrcMd5,
 }
 
-struct PhysicalLocation {
+pub(super) struct PhysicalLocation {
     project: ProjectName,
     package: PackageName,
     shard: i64,
 }
 
-impl Snapshot {
-    fn location(&self) -> blob::Location<'_> {
-        blob::Location::project(
-            &self.location.project,
-            &self.location.package,
-            self.location.shard,
-        )
+impl PhysicalLocation {
+    fn from_node(node: resolve::Node) -> Self {
+        Self {
+            project: node.project,
+            package: node.package,
+            shard: node.shard,
+        }
     }
 
+    fn as_blob(&self) -> blob::Location<'_> {
+        blob::Location::project(&self.project, &self.package, self.shard)
+    }
+}
+
+pub(super) enum BlobSource {
+    Physical(PhysicalLocation),
+    Ephemeral(BTreeMap<FileName, Origin>),
+}
+
+pub(super) type ReadSnapshot = Snapshot<BlobSource>;
+
+impl ReadSnapshot {
     pub(super) async fn read_blob(
         &self,
         state: &SrcstoreState,
         entry: &TreeEntry,
         limit: usize,
     ) -> Result<Option<Vec<u8>>, ApiError> {
-        let blob = blob::Blob::from_entry(entry)
-            .ok_or_else(|| expand::corrupt_tree("expected a source file"))?;
-        blob::read(state, self.location(), blob, limit as u64).await
+        let TreeEntry::File { name, .. } = entry else {
+            return Err(expand::corrupt_tree("expected a source file"));
+        };
+        let location = match &self.location {
+            BlobSource::Physical(location) => location.as_blob(),
+            BlobSource::Ephemeral(origins) => match origins.get(name) {
+                Some(Origin::Stored {
+                    project,
+                    package,
+                    shard,
+                }) => blob::Location::project(project, package, *shard),
+                Some(Origin::Generated(bytes)) => {
+                    return Ok((bytes.len() <= limit).then(|| bytes.to_vec()));
+                }
+                None => return Err(expand::corrupt_tree("expanded source file has no origin")),
+            },
+        };
+        read_blob(state, location, entry, limit).await
+    }
+}
+
+impl Snapshot {
+    pub(super) async fn read_blob(
+        &self,
+        state: &SrcstoreState,
+        entry: &TreeEntry,
+        limit: usize,
+    ) -> Result<Option<Vec<u8>>, ApiError> {
+        read_blob(state, self.location.as_blob(), entry, limit).await
     }
 
     pub(super) async fn stage_entries(
@@ -106,10 +146,96 @@ impl Snapshot {
         let destination = blob::Location::local(state, target_package);
         for entry in entries {
             if let Some(blob) = blob::Blob::from_entry(entry) {
-                blob::stage(state, self.location(), destination, blob).await?;
+                blob::stage(state, self.location.as_blob(), destination, blob).await?;
             }
         }
         Ok(())
+    }
+}
+
+async fn read_blob(
+    state: &SrcstoreState,
+    location: blob::Location<'_>,
+    entry: &TreeEntry,
+    limit: usize,
+) -> Result<Option<Vec<u8>>, ApiError> {
+    let blob = blob::Blob::from_entry(entry)
+        .ok_or_else(|| expand::corrupt_tree("expected a source file"))?;
+    blob::read(state, location, blob, limit as u64).await
+}
+
+pub(super) trait Materialize {
+    type Location: From<PhysicalLocation>;
+
+    fn is_pure(&self) -> bool;
+
+    async fn materialize(
+        self,
+        state: &SrcstoreState,
+        chain: resolve::Chain,
+    ) -> Result<(SrcMd5, Self::Location, Vec<TreeEntry>), ApiError>;
+}
+
+struct Persist;
+
+impl Materialize for Persist {
+    type Location = PhysicalLocation;
+
+    fn is_pure(&self) -> bool {
+        false
+    }
+
+    async fn materialize(
+        self,
+        state: &SrcstoreState,
+        chain: resolve::Chain,
+    ) -> Result<(SrcMd5, Self::Location, Vec<TreeEntry>), ApiError> {
+        let (digest, node, entries) = expand::materialize(state, chain).await?;
+        Ok((
+            digest,
+            PhysicalLocation::from_node(node),
+            entries.map_err(|_| snapshot_link_error())?,
+        ))
+    }
+}
+
+impl From<PhysicalLocation> for BlobSource {
+    fn from(location: PhysicalLocation) -> Self {
+        Self::Physical(location)
+    }
+}
+
+/// Diff snapshots cannot be passed to staging, regardless of how they were obtained.
+#[derive(Clone, Copy, Default)]
+pub(super) enum DiffMode {
+    #[default]
+    Persist,
+    Pure,
+}
+
+impl Materialize for DiffMode {
+    type Location = BlobSource;
+
+    fn is_pure(&self) -> bool {
+        matches!(self, Self::Pure)
+    }
+
+    async fn materialize(
+        self,
+        state: &SrcstoreState,
+        chain: resolve::Chain,
+    ) -> Result<(SrcMd5, Self::Location, Vec<TreeEntry>), ApiError> {
+        match self {
+            Self::Persist => {
+                let (digest, location, entries) = Persist.materialize(state, chain).await?;
+                Ok((digest, location.into(), entries))
+            }
+            Self::Pure => {
+                let (digest, _, expansion) = expand::materialize_pure(state, chain).await?;
+                let (entries, origins) = expansion.map_err(|_| snapshot_link_error())?;
+                Ok((digest, BlobSource::Ephemeral(origins), entries))
+            }
+        }
     }
 }
 
@@ -145,6 +271,26 @@ pub(super) async fn read_guarded(
     linkrev: Option<&str>,
     guards: &mut Guards,
 ) -> Result<Option<Snapshot>, ApiError> {
+    read_snapshot(
+        state, project, package, selection, view, linkrev, guards, Persist,
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "source selection and authorization context"
+)]
+pub(super) async fn read_snapshot<M: Materialize>(
+    state: &SrcstoreState,
+    project: &ProjectName,
+    package: &PackageName,
+    selection: Selection,
+    view: View,
+    linkrev: Option<&str>,
+    guards: &mut Guards,
+    mode: M,
+) -> Result<Option<Snapshot<M::Location>>, ApiError> {
     resolve::validate_linkrev(linkrev)?;
     let mut conn = state.db().pool().acquire().await.map_err(database_error)?;
     let Some(rows) = lookup_package(&mut conn, project, package, guards).await? else {
@@ -178,9 +324,13 @@ pub(super) async fn read_guarded(
             package: node.package,
             shard,
         };
-        (node.srcmd5, location, node.entries)
+        (node.srcmd5, location.into(), node.entries)
     } else {
-        let resolved = resolve::snapshot_chain(state, node, linkrev, guards).await?;
+        let resolved = if mode.is_pure() {
+            resolve::snapshot_chain_pure(state, node, linkrev, None, guards).await?
+        } else {
+            resolve::snapshot_chain(state, node, linkrev, guards).await?
+        };
         if let Some((original_rev, original_srcmd5)) = resolved.source {
             rev = original_rev;
             srcmd5 = original_srcmd5;
@@ -216,8 +366,7 @@ pub(super) async fn read_guarded(
                 );
                 (target_project, target_package)
             });
-        let (digest, node, expansion) = expand::materialize(state, chain).await?;
-        let entries = expansion.map_err(|_| snapshot_link_error())?;
+        let (digest, location, entries) = mode.materialize(state, chain).await?;
         if let Some((project, package)) = declared_target
             && let Some(md5) = super::plan::marker(&entries, PseudoEntry::Link)
         {
@@ -227,15 +376,7 @@ pub(super) async fn read_guarded(
                 digest: md5.clone().into(),
             });
         }
-        (
-            digest,
-            PhysicalLocation {
-                project: node.project,
-                package: node.package,
-                shard: node.shard,
-            },
-            entries,
-        )
+        (digest, location, entries)
     };
     entries.retain(|entry| matches!(entry, TreeEntry::File { .. }));
     let snapshot = Snapshot {
@@ -294,6 +435,33 @@ pub(super) struct Guards {
     exact_trees: Vec<(i64, SrcMd5)>,
     missing_trees: Vec<(i64, SrcMd5)>,
     pub(super) access: Vec<ServiceTarget>,
+}
+
+#[derive(Default)]
+struct InputHash(Hasher);
+
+impl std::fmt::Write for InputHash {
+    fn write_str(&mut self, part: &str) -> std::fmt::Result {
+        self.0.update(part.as_bytes());
+        Ok(())
+    }
+}
+
+impl InputHash {
+    fn finish(self) -> Sha256 {
+        lower_hex(&self.0.finalize())
+            .parse()
+            .expect("32 digest bytes form SHA-256")
+    }
+
+    fn access_flags(&mut self, flags: &[FlagSpec]) {
+        for flag in flags
+            .iter()
+            .filter(|flag| matches!(flag.kind, FlagKind::Access | FlagKind::SourceAccess))
+        {
+            write!(self, "{flag:?};").expect("writing to a digest cannot fail");
+        }
+    }
 }
 
 /// SQL selectors and the fingerprint of the source observations they produced.
@@ -551,18 +719,30 @@ impl Guards {
     pub(super) fn fingerprint(&self) -> Result<Sha256, ApiError> {
         // These ordered inputs contain both successful identities and negative lookups.
         // Write directly to the digest rather than building a second copy of the metadata.
-        struct InputHash(Hasher);
-        impl std::fmt::Write for InputHash {
-            fn write_str(&mut self, part: &str) -> std::fmt::Result {
-                self.0.update(part.as_bytes());
-                Ok(())
+        let mut hash = InputHash::default();
+        write!(&mut hash, "{self:?}").expect("writing to a digest cannot fail");
+        Ok(hash.finish())
+    }
+
+    /// Bind visibility observations without binding mutable source selectors. The
+    /// caller still authorizes its current subject separately on every request.
+    pub(super) fn expansion_authorization(&self) -> Sha256 {
+        let mut hash = InputHash::default();
+        for (name, input) in &self.projects {
+            let id = input.as_ref().map(|(row, _)| row.id);
+            write!(&mut hash, "project {name:?} {id:?};").expect("writing to a digest cannot fail");
+            if let Some((_, meta)) = input {
+                hash.access_flags(&meta.children.flags);
             }
         }
-        let mut hash = InputHash(Hasher::new());
-        write!(&mut hash, "{self:?}").expect("writing to a digest cannot fail");
-        Ok(lower_hex(&hash.0.finalize())
-            .parse()
-            .expect("32 digest bytes form SHA-256"))
+        for (name, input) in &self.packages {
+            let id = input.as_ref().map(|(row, _)| row.id);
+            write!(&mut hash, "package {name:?} {id:?};").expect("writing to a digest cannot fail");
+            if let Some((_, meta)) = input {
+                hash.access_flags(&meta.children.flags);
+            }
+        }
+        hash.finish()
     }
 
     pub(super) async fn is_current(&self, conn: &mut PgConnection) -> Result<bool, ApiError> {

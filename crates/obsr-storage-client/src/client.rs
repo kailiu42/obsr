@@ -22,10 +22,10 @@ use url::Url;
 use crate::routes::{self, RouteError};
 use crate::v1::{
     BuildMetaKind, ByteRange, CommitRequest, CommitResponse, ContentRange, ErrorBody,
-    ExpandRequest, ExpandResponse, LogSelect, MAX_FOLLOWUP_METADATA_BYTES, MAX_PACKAGE_JSON_BYTES,
-    MAX_WIPE_PACKAGES, PackageCommitRequest, PackageCommitResponse, PublishedListEntry,
-    RepositoryChange, RepositoryUploadOptions, SourceTreeMtimes, WipeResponse, matches_sha256,
-    repr_digest_header,
+    ExpandRequest, ExpandResponse, ExpandedBlobRequest, LogSelect, MAX_FOLLOWUP_METADATA_BYTES,
+    MAX_PACKAGE_JSON_BYTES, MAX_WIPE_PACKAGES, PackageCommitRequest, PackageCommitResponse,
+    PublishedListEntry, PureExpandRequest, PureExpandResponse, RepositoryChange,
+    RepositoryUploadOptions, SourceTreeMtimes, WipeResponse, matches_sha256, repr_digest_header,
 };
 use crate::{
     BlobInfo, RoutingError, ServiceToken, ServiceTokenError, ShardDescription, ShardEndpoint,
@@ -415,6 +415,56 @@ impl StorageClient {
             .await
     }
 
+    /// Expands the package's source link without persisting the result.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] for routing, transport, unexpected status, or invalid
+    /// or oversized JSON. A stale pin can return a conflict.
+    pub async fn expand_package_pure(
+        &self,
+        project: &ProjectName,
+        package: &PackageName,
+        request: &PureExpandRequest,
+    ) -> Result<PureExpandResponse, ClientError> {
+        self.post_package(
+            project,
+            package,
+            routes::source_expand_pure_url,
+            request,
+            None,
+        )
+        .await
+    }
+
+    /// Opens a file from a pinned expansion without persisting the expanded tree.
+    ///
+    /// Consume the returned response incrementally. For a partial response,
+    /// the original `Content-Range` header is available on the response.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] for routing, transport, oversized request JSON,
+    /// or an unsuccessful response, including a conflict if the expansion changed.
+    pub async fn get_expanded_blob(
+        &self,
+        project: &ProjectName,
+        package: &PackageName,
+        request: &ExpandedBlobRequest,
+        range: Option<ByteRange>,
+    ) -> Result<Response, ClientError> {
+        let mut post = self
+            .package_post(project, package, routes::source_expanded_blob_url, request)
+            .await?;
+        if let Some(range) = range {
+            post = post.header(header::RANGE, range.to_string());
+        }
+        let response = self
+            .check_misdirected(Some(project), post.send().await?)
+            .await?;
+        expect_status(response, &[StatusCode::OK, StatusCode::PARTIAL_CONTENT]).await
+    }
+
     async fn post_package<T: DeserializeOwned>(
         &self,
         project: &ProjectName,
@@ -423,21 +473,32 @@ impl StorageClient {
         request: &impl Serialize,
         fingerprint: Option<&Sha256>,
     ) -> Result<T, ClientError> {
-        let body = encode_json(request, MAX_PACKAGE_JSON_BYTES)?;
-        let endpoint = self.router.route(project, ShardKind::Source).await?;
-        let url = url(&endpoint.internal_url, project, package)?;
-        let mut post = self.request(Method::POST, url).await?;
+        let mut post = self.package_post(project, package, url, request).await?;
         if let Some(fingerprint) = fingerprint {
             post = post.header(crate::v1::OBSR_SERVICE_PLAN, fingerprint.as_str());
         }
-        let response = post
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(body)
-            .send()
+        let response = self
+            .check_misdirected(Some(project), post.send().await?)
             .await?;
-        let response = self.check_misdirected(Some(project), response).await?;
         let response = expect_status(response, &[StatusCode::OK]).await?;
         decode_json(response, MAX_PACKAGE_JSON_BYTES).await
+    }
+
+    async fn package_post(
+        &self,
+        project: &ProjectName,
+        package: &PackageName,
+        url: impl FnOnce(&Url, &ProjectName, &PackageName) -> Result<Url, RouteError>,
+        request: &impl Serialize,
+    ) -> Result<RequestBuilder, ClientError> {
+        let body = encode_json(request, MAX_PACKAGE_JSON_BYTES)?;
+        let endpoint = self.router.route(project, ShardKind::Source).await?;
+        let url = url(&endpoint.internal_url, project, package)?;
+        Ok(self
+            .request(Method::POST, url)
+            .await?
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body))
     }
 
     /// Reads the modification times of all files in a source tree from its assigned shard.

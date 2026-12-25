@@ -1,10 +1,15 @@
 use obsr_db::pool::Db;
+use obsr_db::source::packages::{PackageRepository, PgPackages};
+use obsr_db::source::projects::{PgProjects, ProjectRepository};
 use obsr_db::source::revisions::{PseudoEntry, TreeEntry};
 use obsr_model::types::{PackageName, ProjectName};
 use obsr_storage_client::StorageClient;
-use obsr_storage_client::v1::{ExpandRequest, ExpandServiceState};
+use obsr_storage_client::v1::{ExpandRequest, ExpandServiceState, LinkHop, PureExpandRequest};
 
-use super::{BlobRead, SourceErrorKind, SourceServiceError, listing, services};
+use super::{
+    BlobRead, ServiceAccess, SourceErrorKind, SourceServiceError, collaboration::ReadObservation,
+    listing, services,
+};
 
 // Limit how much of a stored diagnostic can be buffered for the build log.
 const MAX_SOURCE_ERROR_BYTES: u64 = 1024 * 1024;
@@ -14,6 +19,7 @@ pub(super) async fn build_source_error(
     storage: &StorageClient,
     project: &ProjectName,
     package: &PackageName,
+    access: Option<&dyn ServiceAccess>,
 ) -> Result<Option<String>, SourceServiceError> {
     if package.as_str() == listing::PROJECT_PACKAGE {
         return Ok(None);
@@ -35,11 +41,46 @@ pub(super) async fn build_source_error(
         return Ok(None);
     }
 
-    let request = ExpandRequest {
-        srcmd5: tree.digest,
-        linkrev: None,
+    let result = if let Some(access) = access {
+        let response = storage
+            .expand_package_pure(
+                project,
+                package,
+                &PureExpandRequest {
+                    srcmd5: tree.digest,
+                    linkrev: None,
+                    pin: None,
+                },
+            )
+            .await?;
+        let expansion = response.expansion;
+        if expansion.error.is_some()
+            || expansion
+                .service
+                .as_ref()
+                .is_some_and(|service| service.state == ExpandServiceState::Failed)
+        {
+            for observation in response.read {
+                access
+                    .check_observed(&ReadObservation::from(observation))
+                    .await?;
+            }
+            recheck_hops(db, &expansion.hops).await?;
+        }
+        Ok(expansion)
+    } else {
+        storage
+            .expand_package(
+                project,
+                package,
+                &ExpandRequest {
+                    srcmd5: tree.digest,
+                    linkrev: None,
+                },
+            )
+            .await
     };
-    let mut message = match storage.expand_package(project, package, &request).await {
+    let mut message = match result {
         Ok(expansion) => {
             if let Some(service) = expansion.service {
                 match service.state {
@@ -101,4 +142,34 @@ pub(super) async fn build_source_error(
         message.push('\n');
     }
     Ok(Some(message))
+}
+
+async fn recheck_hops(db: &Db, hops: &[LinkHop]) -> Result<(), SourceServiceError> {
+    if hops.is_empty() {
+        return Ok(());
+    }
+    // `check` resolves names. Don't use a grant for a replacement package to
+    // release a diagnostic from the previously resolved package incarnation.
+    let mut tx = db
+        .pool()
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await?;
+    for hop in hops {
+        let current = match PgProjects.get_by_name(&mut tx, &hop.project).await? {
+            Some(project) => PgPackages
+                .get_by_name(&mut tx, project.id, &hop.package)
+                .await?
+                .map(|package| package.id),
+            None => None,
+        };
+        if current != hop.package_id {
+            return Err(SourceServiceError::new(
+                SourceErrorKind::Conflict,
+                "expansion_changed",
+                "source expansion no longer matches the selected snapshot",
+            ));
+        }
+    }
+    tx.commit().await?;
+    Ok(())
 }

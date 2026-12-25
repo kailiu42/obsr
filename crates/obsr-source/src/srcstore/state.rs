@@ -17,6 +17,7 @@ use obsr_storage_client::server::response::ApiError;
 use obsr_storage_client::{BlobInfo, ShardDescription, ShardEndpoint, ShardKind};
 use sqlx::PgConnection;
 
+use super::expand::EphemeralCache;
 use crate::commitinfo::{GatedRecipes, RecipeBackend};
 
 const MAX_CACHED_TREES: usize = 64;
@@ -55,6 +56,7 @@ struct Inner {
     auth: CallerAuthenticator,
     trees: Mutex<TreeCache>,
     layer_manifests: Mutex<super::layers::ManifestCache>,
+    ephemeral_expansions: EphemeralCache,
 }
 
 impl std::fmt::Debug for SrcstoreState {
@@ -97,6 +99,7 @@ impl SrcstoreState {
                 auth,
                 trees: Mutex::default(),
                 layer_manifests: Mutex::default(),
+                ephemeral_expansions: EphemeralCache::default(),
             }),
             Arc::new(GatedRecipes),
             Arc::default(),
@@ -152,6 +155,10 @@ impl SrcstoreState {
 
     pub(super) fn layer_manifests(&self) -> &Mutex<super::layers::ManifestCache> {
         &self.0.layer_manifests
+    }
+
+    pub(super) fn ephemeral_expansions(&self) -> &EphemeralCache {
+        &self.0.ephemeral_expansions
     }
 
     /// Removes unreferenced Layer objects older than the configured grace period.
