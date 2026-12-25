@@ -223,7 +223,7 @@ pub(crate) async fn execute(
     result
 }
 
-fn stop_reason(mode: CancelMode) -> Option<StopReason> {
+pub(crate) fn stop_reason(mode: CancelMode) -> Option<StopReason> {
     match mode {
         CancelMode::Unspecified => None,
         CancelMode::Discard => Some(StopReason::LeaseExpired),
@@ -409,7 +409,8 @@ pub(crate) fn fs_allowance(native: &NativeKvm, max_log: u64) -> Option<u64> {
         .filter(|&bytes| bytes >= MIB)
 }
 
-fn limits(
+/// Derive the same guest and VM limits for both primary builds and replays.
+pub(crate) fn limits(
     config: &WorkerConfig,
     native: &NativeKvm,
     info: &BuildInfo,

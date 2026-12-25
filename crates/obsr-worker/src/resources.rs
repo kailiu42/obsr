@@ -7,7 +7,13 @@ use obsr_proto::worker::v1::{AssignJob, RejectReason, ResourceGrant, ResourceVec
 use rustix::fs::statvfs;
 use rustix::thread::{self, CpuSet};
 
-use crate::{cgroup, config::WorkerConfig, executor::VmType, hostinfo};
+use crate::{
+    cgroup,
+    config::WorkerConfig,
+    executor::VmType,
+    hostinfo,
+    rollout::{Comparison, Rollout, Route, shadow},
+};
 
 pub(crate) const MIB: u64 = 1024 * 1024;
 const SUPERVISOR_MEMORY: u64 = 1024 * MIB;
@@ -26,10 +32,10 @@ pub(crate) struct Resources {
     native_pod: Option<crate::kube::NativePod>,
     vm: VmType,
     delegated: bool,
+    rollout: Option<Rollout>,
 }
 
 struct NativeCharge {
-    architecture: String,
     disk_overhead: u64,
     memory_overhead: u64,
     static_charge: ResourceVector,
@@ -68,6 +74,7 @@ impl Resources {
                 native_pod: kube.native.clone(),
                 vm: VmType::Kube,
                 delegated: false,
+                rollout: None,
             });
         }
         let build = &config.build;
@@ -91,7 +98,13 @@ impl Resources {
             } else {
                 0
             };
-        let disk_budget = available.saturating_sub(cache_growth);
+        let capture_reserve = config
+            .rollout
+            .as_ref()
+            .map_or(0, |rollout| rollout.capture_reserve(config));
+        let disk_budget = available
+            .saturating_sub(cache_growth)
+            .saturating_sub(capture_reserve);
         let explicit = config.capacity.as_ref();
         let capacity = ResourceVector {
             cpu_millis: cpu_capacity(
@@ -140,7 +153,6 @@ impl Resources {
                 let memory_overhead =
                     crate::executor::native::memory_overhead(config, profile, boot)?;
                 Ok(NativeCharge {
-                    architecture: config.worker.hostarch.clone(),
                     disk_overhead,
                     memory_overhead,
                     static_charge: ResourceVector {
@@ -186,17 +198,65 @@ impl Resources {
             native_pod: None,
             vm: build.vm_type,
             delegated,
+            rollout: Rollout::load(config, native_boot)?,
         })
     }
 
-    pub(crate) fn execution(&self, assign: &AssignJob) -> Execution {
-        if let Some(native) = &self.native
-            && crate::executor::native::supports(&assign.buildinfo, &native.architecture)
-        {
-            Execution::NativeKvm
-        } else {
-            Execution::Legacy
+    pub(crate) fn route(&self, assign: &AssignJob) -> Result<Route> {
+        self.rollout
+            .as_ref()
+            .map_or(Ok(Route::Legacy), |rollout| rollout.route(assign))
+    }
+
+    pub(crate) fn stopped(&self) -> bool {
+        self.rollout.as_ref().is_some_and(|rollout| {
+            rollout.stopped().unwrap_or_else(|error| {
+                tracing::error!(%error, "cannot read shared rollout state");
+                true
+            })
+        })
+    }
+
+    pub(crate) fn native_active(&self) -> Result<bool> {
+        self.rollout
+            .as_ref()
+            .map_or(Ok(false), Rollout::native_active)
+    }
+
+    pub(crate) fn stop_rollout(&self) -> Result<()> {
+        self.rollout.as_ref().map_or(Ok(()), Rollout::stop)
+    }
+
+    pub(crate) fn capture(
+        &self,
+        comparison: &Comparison,
+        id: (u64, u32),
+        evidence: &shadow::Evidence,
+    ) -> Result<()> {
+        self.rollout
+            .as_ref()
+            .context("missing comparison capture configuration")?
+            .capture(comparison, id, evidence)
+    }
+
+    pub(crate) fn shadow_charge(
+        &self,
+        grant: &ResourceGrant,
+        primary: ResourceVector,
+        remaining: ResourceVector,
+    ) -> Option<ResourceVector> {
+        let rollout = self.rollout.as_ref()?;
+        if !rollout.capture_available() {
+            return None;
         }
+        let shadow = self.charge(grant, Execution::NativeKvm).ok()?;
+        let reserved_cpu = shadow.cpu_millis.max(grant.cpu_limit_millis);
+        let shadow = ResourceVector {
+            cpu_millis: reserved_cpu,
+            ..shadow
+        };
+        (fits(shadow, rollout.shadow_budget) && fits(shadow, subtract(remaining, primary)))
+            .then_some(shadow)
     }
 
     pub(crate) fn check_assignment(
@@ -356,6 +416,7 @@ impl Resources {
             native_pod: None,
             vm: VmType::Podman,
             delegated: true,
+            rollout: None,
         }
     }
 }
@@ -526,7 +587,6 @@ mod tests {
             vm: VmType::Kvm,
             overhead: vector(0, 512 * MIB, 10 * MIB),
             native: Some(NativeCharge {
-                architecture: "x86_64".to_owned(),
                 disk_overhead: 7 * MIB,
                 memory_overhead: 768 * MIB,
                 static_charge: static_native,

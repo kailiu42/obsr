@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use obsr_model::xml::{self, BuildInfo};
 use obsr_proto::builder::v1::{BuildLane, ServerIdentity};
@@ -25,6 +25,7 @@ use crate::{
     inputs, kube, logs,
     project_certificate::ProjectCertificate,
     resources::Execution,
+    rollout::shadow,
     upload::{self, ResultKind},
 };
 
@@ -145,14 +146,27 @@ impl Job {
             return Disposition::not_committed(JobOutcome::Badhost, "job_directory");
         }
         let mut mode = Mode::Normal;
-        let result = self.follow_build(xml, &stop, sysrq, &mut mode).await;
+        let mut replay = None;
+        let result = self
+            .follow_build(xml, &stop, sysrq, &mut mode, &mut replay)
+            .await;
         let report = match result {
             Ok(result) => {
+                if self.execution == Execution::NativeKvm
+                    && (result.drain || result.outcome == JobOutcome::Badhost)
+                {
+                    if let Err(error) = self.runtime.resources.stop_rollout() {
+                        tracing::error!(%error, "cannot fence rollout after native failure");
+                    }
+                    let _ = events.send(super::Event::Drain);
+                }
                 if result.drain {
                     let _ = events.send(super::Event::Drain);
                     // The tool may have left a VM running. Retain its control
                     // files for startup cleanup instead of deleting a live root.
-                    return self.publish_result(result, &[], mode).await;
+                    let report = self.publish_result(result, &[], mode).await;
+                    self.finish_shadow(replay, &events).await;
+                    return report;
                 }
                 self.publish_result(result, &[], mode).await
             }
@@ -161,6 +175,7 @@ impl Job {
                 Err(Uncommitted::new("prepare", "fenced", None)),
             ),
         };
+        self.finish_shadow(replay, &events).await;
         if executor::clear_root(&self.root).await.is_err() {
             tracing::error!(job_id = self.id, "slot cleanup failed; draining host");
             let _ = events.send(super::Event::Drain);
@@ -174,11 +189,12 @@ impl Job {
         stop: &watch::Sender<CancelMode>,
         sysrq: mpsc::Receiver<String>,
         mode: &mut Mode,
+        replay: &mut Option<shadow::Shadow>,
     ) -> Result<BuildResult, Superseded> {
         let (done, finished) = watch::channel(false);
         let follow = logs::stream(self, finished, stop);
         tokio::pin!(follow);
-        let build = self.build(xml, sysrq, mode);
+        let build = self.build(xml, sysrq, mode, replay);
         tokio::pin!(build);
         tokio::select! {
             result = &mut build => {
@@ -214,9 +230,10 @@ impl Job {
         bytes: Vec<u8>,
         sysrq: mpsc::Receiver<String>,
         mode: &mut Mode,
+        replay: &mut Option<shadow::Shadow>,
     ) -> Result<BuildResult, Superseded> {
         let clock = BuildClock::start();
-        let Some(info) = std::str::from_utf8(&bytes)
+        let Some(mut info) = std::str::from_utf8(&bytes)
             .ok()
             .and_then(|s| xml::from_str::<BuildInfo>(s).ok())
         else {
@@ -225,6 +242,12 @@ impl Job {
                 .await);
         };
         drop(bytes);
+        if self.shadow.is_some() && info.buildtime.is_none_or(|time| time == 0) {
+            info.buildtime = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .map(|now| now.as_secs());
+        }
         let plan = match executor::validate(
             &self.runtime.config,
             &info,
@@ -294,32 +317,146 @@ impl Job {
             )
             .await);
         }
-        Ok(
-            match ObsBuildExecutor
-                .execute(
-                    &self.runtime.config,
-                    &self.root,
-                    &plan,
-                    BuildAttempt {
-                        jobid: self.id,
-                        clock,
-                        inputs,
-                        grant: self.grant.as_ref(),
-                        cgroups: self.runtime.cgroups.as_ref(),
-                        slot: self.slot,
+        if self.shadow.is_some() && !inputs.sources.is_empty() {
+            let prepared = Arc::new((info, inputs));
+            if let (Some(boot), Some(cgroups)) = (&self.runtime.native_kvm, &self.runtime.cgroups) {
+                let request = shadow::Request {
+                    slot: self.runtime.config.worker.slots + self.slot,
+                    root: self.root.clone(),
+                    inputs: prepared.clone(),
+                    identity: ServerIdentity {
+                        job_id: self.id,
+                        attempt: self.attempt,
+                        lease_generation: self.generation,
+                        lane: BuildLane::Shadow as i32,
                     },
+                    grant: self.grant,
+                };
+                match shadow::start(
+                    &self.runtime.config,
+                    boot.clone(),
+                    cgroups.clone(),
+                    request,
                     self.cancel.clone(),
-                    sysrq,
-                )
-                .await
-            {
-                Ok(result) => result,
-                Err(_) => {
-                    self.failed(JobOutcome::Badhost, "obs-build execution failed")
-                        .await
+                ) {
+                    Ok(mut shadow) => {
+                        let _ = shadow.snapshot_ready().await;
+                        *replay = Some(shadow);
+                    }
+                    Err(_) => tracing::info!(
+                        job_id = self.id,
+                        attempt = self.attempt,
+                        "shadow replay unavailable"
+                    ),
                 }
-            },
-        )
+            }
+            let Ok((info, inputs)) = Arc::try_unwrap(prepared) else {
+                return Ok(self
+                    .failed(
+                        JobOutcome::Badhost,
+                        "shadow still holds primary input paths",
+                    )
+                    .await);
+            };
+            // `plan` borrows buildinfo; prepare it again after the snapshot
+            // has taken ownership of the original primary inputs.
+            return Ok(self.legacy(&info, inputs, clock, sysrq).await);
+        }
+        Ok(self.execute_legacy(&plan, inputs, clock, sysrq).await)
+    }
+
+    async fn legacy(
+        &self,
+        info: &BuildInfo,
+        inputs: inputs::PreparedInputs,
+        clock: BuildClock,
+        sysrq: mpsc::Receiver<String>,
+    ) -> BuildResult {
+        match executor::validate(
+            &self.runtime.config,
+            info,
+            self.pesign_admitted,
+            self.execution,
+        ) {
+            Ok(plan) => self.execute_legacy(&plan, inputs, clock, sysrq).await,
+            Err(error) => self.failed(JobOutcome::Failed, &error.to_string()).await,
+        }
+    }
+
+    async fn execute_legacy(
+        &self,
+        plan: &BuildPlan<'_>,
+        inputs: inputs::PreparedInputs,
+        clock: BuildClock,
+        sysrq: mpsc::Receiver<String>,
+    ) -> BuildResult {
+        match ObsBuildExecutor
+            .execute(
+                &self.runtime.config,
+                &self.root,
+                plan,
+                BuildAttempt {
+                    jobid: self.id,
+                    clock,
+                    inputs,
+                    grant: self.grant.as_ref(),
+                    cgroups: self.runtime.cgroups.as_deref(),
+                    slot: self.slot,
+                },
+                self.cancel.clone(),
+                sysrq,
+            )
+            .await
+        {
+            Ok(result) => result,
+            Err(_) => {
+                self.failed(JobOutcome::Badhost, "obs-build execution failed")
+                    .await
+            }
+        }
+    }
+
+    async fn finish_shadow(
+        &self,
+        replay: Option<shadow::Shadow>,
+        events: &mpsc::UnboundedSender<super::Event>,
+    ) {
+        let Some(replay) = replay else {
+            return;
+        };
+        let completion = replay.finish().await;
+        if completion.drain {
+            if let Err(error) = self.runtime.resources.stop_rollout() {
+                tracing::error!(%error, "cannot fence rollout after shadow cleanup failure");
+            }
+            let _ = events.send(super::Event::Drain);
+        }
+        match completion.evidence {
+            Ok(evidence) => {
+                if let Some(comparison) = &self.shadow
+                    && let Err(error) = self.runtime.resources.capture(
+                        comparison,
+                        (self.id, self.attempt),
+                        &evidence,
+                    )
+                {
+                    tracing::warn!(job_id = self.id, attempt = self.attempt, %error, "shadow replay not covered: capture failed");
+                }
+                if let Err(error) = evidence.close().await {
+                    tracing::error!(%error, "cannot clean up shadow evidence");
+                    if let Err(error) = self.runtime.resources.stop_rollout() {
+                        tracing::error!(%error, "cannot fence rollout after shadow evidence cleanup failure");
+                    }
+                    let _ = events.send(super::Event::Drain);
+                }
+            }
+            Err(error) => tracing::warn!(
+                job_id = self.id,
+                attempt = self.attempt,
+                error = %format_args!("{error:#}"),
+                "shadow replay did not produce evidence"
+            ),
+        }
     }
 
     async fn prepare(&self, plan: &BuildPlan<'_>) -> Result<inputs::PreparedInputs, PrepareError> {
@@ -346,16 +483,18 @@ impl Job {
             }
         };
         let mut renewed = false;
-        let native_cap = if self.execution == Execution::NativeKvm {
-            self.runtime
-                .config
-                .build
-                .native_kvm
-                .as_ref()
-                .map(native::input_stage_cap)
-        } else {
-            None
-        };
+        let capture = self.runtime.config.build.native_kvm.as_ref().map_or(
+            inputs::Capture::Legacy,
+            |native| {
+                if self.execution == Execution::NativeKvm {
+                    inputs::Capture::Native(native::input_stage_cap(native))
+                } else if self.shadow.is_some() {
+                    inputs::Capture::Compare(native::input_stage_cap(native))
+                } else {
+                    inputs::Capture::Legacy
+                }
+            },
+        );
         let mut prepared = loop {
             self.connected().await?;
             let previous = self.cap.borrow().clone();
@@ -365,7 +504,7 @@ impl Job {
                 plan,
                 &resolved,
                 &self.cap,
-                native_cap,
+                capture,
                 self.grant.as_ref(),
             )
             .await

@@ -18,6 +18,7 @@ mod logs;
 pub mod pod;
 mod project_certificate;
 mod resources;
+mod rollout;
 mod session;
 mod slot;
 mod upload;
@@ -42,6 +43,7 @@ use obsr_telemetry::{
 use tokio::sync::watch;
 
 use config::{NativeBootPolicy, WorkerConfig};
+pub use rollout::{Command as RolloutCommand, control as control_rollout};
 
 mod component {
     include!(concat!(env!("OUT_DIR"), "/component.rs"));
@@ -53,8 +55,8 @@ struct Runtime {
     plane: WorkerDataPlane,
     cache: cache::BinaryCache,
     resources: resources::Resources,
-    native_kvm: Option<obsr_builder::kvm::BootPlan>,
-    cgroups: Option<cgroup::Cgroups>,
+    native_kvm: Option<Arc<obsr_builder::kvm::BootPlan>>,
+    cgroups: Option<Arc<cgroup::Cgroups>>,
     kube: Option<kube::Controller>,
     ready: watch::Sender<bool>,
 }
@@ -67,7 +69,8 @@ pub fn schema() -> schemars::Schema {
 /// Checks local settings and credentials without contacting the dispatcher.
 pub async fn validate(path: &Path) -> Result<()> {
     let config = WorkerConfig::load(path)?;
-    executor::native::load(&config)?;
+    let boot = executor::native::load(&config)?;
+    rollout::Rollout::load(&config, boot.as_ref())?;
     config.plane()?;
     gateway::Gateway::new(&config).await?;
     Ok(())
@@ -81,7 +84,7 @@ pub async fn run(path: &Path) -> Result<()> {
         filter: None,
     })?;
     let config = WorkerConfig::load(path)?;
-    let native_kvm = executor::native::load(&config)?;
+    let native_kvm = executor::native::load(&config)?.map(Arc::new);
     let project_first = config.native_boot_policy() == Some(NativeBootPolicy::ProjectFirst);
     let health = Health::new();
     let session_ready = health.component("gateway");
@@ -108,7 +111,7 @@ pub async fn run(path: &Path) -> Result<()> {
             None
         } else {
             match cgroup::Cgroups::setup(vm, &config.build.root_dir).await {
-                Ok(cgroups) => Some(cgroups),
+                Ok(cgroups) => Some(Arc::new(cgroups)),
                 Err(error) => {
                     let error = error.context(
                         "build cgroup v2 delegation unavailable (systemd needs Delegate=yes)",
@@ -135,11 +138,15 @@ pub async fn run(path: &Path) -> Result<()> {
             }
         };
         ensure!(
-            !project_first || cgroups.as_ref().is_some_and(cgroup::Cgroups::has_memory),
+            !project_first || cgroups.as_deref().is_some_and(cgroup::Cgroups::has_memory),
             "native KVM project-first requires cgroup v2 memory controller delegation"
         );
+        ensure!(
+            config.rollout.is_none() || cgroups.as_deref().is_some_and(cgroup::Cgroups::has_memory),
+            "KVM shadow requires delegated CPU and memory cgroup controllers"
+        );
         for slot in if kube.is_none() {
-            stale_slots(&config, cgroups.as_ref())?
+            stale_slots(&config, cgroups.as_deref())?
         } else {
             BTreeSet::new()
         } {
@@ -151,7 +158,7 @@ pub async fn run(path: &Path) -> Result<()> {
                     "refusing cleanup of an unmanaged slot directory"
                 );
             }
-            executor::cleanup(&config, slot, cgroups.as_ref()).await?;
+            executor::cleanup(&config, slot, cgroups.as_deref()).await?;
             if let Some(groups) = &cgroups {
                 groups.cleanup(slot, config.build.kill_grace).await?;
             }
@@ -161,7 +168,7 @@ pub async fn run(path: &Path) -> Result<()> {
             &config,
             cache.remaining_growth().await,
             cgroups.is_some(),
-            native_kvm.as_ref(),
+            native_kvm.as_deref(),
         )?;
         let mut hello = hostinfo::hello(&config)?;
         if let Some(kube) = &kube {
@@ -187,20 +194,11 @@ pub async fn run(path: &Path) -> Result<()> {
             hello.capabilities.clone_from(&config.worker.capabilities);
             if native_kvm.is_some() {
                 hello.protocol_revision = PROJECT_BOOT_PROTOCOL_REVISION;
-                hello
-                    .capabilities
-                    .push(executor::native::CAPABILITY.to_owned());
-            } else if vm == executor::VmType::Kvm && probe_obs_build_kvm() {
+            }
+            if vm == executor::VmType::Kvm && probe_obs_build_kvm() {
                 hello
                     .capabilities
                     .push(executor::pesign::CAPABILITY.to_owned());
-            }
-            if config
-                .kubernetes
-                .as_ref()
-                .is_some_and(|kube| kube.native.is_some())
-            {
-                hello.capabilities.push(kube::NATIVE_CAPABILITY.to_owned());
             }
         }
         session::run(

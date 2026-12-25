@@ -8,11 +8,27 @@
 //! `OBSR_NATIVE_KVM_FALLBACK_KERNEL` and `OBSR_NATIVE_KVM_FALLBACK_INITRD`).
 //! `/dev/kvm` and `/dev/vhost-vsock` must be accessible.
 //!
+//! The worker compare tests also require a disposable root runner with
+//! `/usr/bin/build`, obs-build's KVM kernel/initrd, two CPUs, 7 GiB of RAM and
+//! 5 GiB of free temporary storage. `OBSR_NATIVE_KVM_CGROUP` must name a
+//! dedicated writable cgroup v2 directory with `cpu` and `memory` enabled in
+//! its `cgroup.subtree_control`; each worker gets a separate child.
+//!
 //! From the workspace root, prepare shared replay inputs and then run:
 //! ```text
 //! bash crates/obsr-builder/tests/fixtures/leap_patch/prepare.sh /tmp/obsr-leap-patch
+//! while read -r digest name epoch version rel arch; do
+//!   file="$name-$version-$rel.$arch.rpm"
+//!   repo=https://download.opensuse.org/distribution/leap/16.0/repo/oss
+//!   if [ "$name" = build-mkbaselibs ]; then
+//!     repo=https://download.opensuse.org/repositories/openSUSE:/Tools/16.1
+//!   fi
+//!   curl -fLSs "$repo/$arch/$file" \
+//!     -o "/tmp/obsr-leap-patch/$file" &&
+//!   printf '%s  %s\n' "$digest" "/tmp/obsr-leap-patch/$file" | sha256sum -c - || exit 1
+//! done < crates/obsr-worker/tests/fixtures/legacy-kvm-rpms.lock
 //! OBSR_LEAP_PATCH_FIXTURE=/tmp/obsr-leap-patch \
-//!   cargo test --locked -p obsr-worker --test native_kvm -- --ignored --nocapture
+//!   cargo test --locked -p obsr-worker --test native_kvm -- --ignored --nocapture --test-threads=1
 //! ```
 //! Docker is used only to inspect RPM headers and inspect/install the resulting
 //! RPMs in the pinned offline Leap image, never to run the build under test.
@@ -396,10 +412,15 @@ fn host_boot_plan() -> Result<BootPlan> {
 }
 
 #[tokio::test]
-#[ignore = "requires a host-managed native KVM runner/kernel pair and verified Leap RPM fixtures"]
+#[ignore = "requires obs-build KVM, a host-managed native KVM runner/kernel pair and verified Leap RPM fixtures"]
 async fn worker_build_checks_project_certificate_from_tls_gateway() -> Result<()> {
-    host_boot_plan()?;
-    support::check_native_project_certificate().await
+    support::check_native_project_certificate(&host_boot_plan()?).await
+}
+
+#[tokio::test]
+#[ignore = "requires obs-build KVM, a host-managed native KVM runner/kernel pair and verified Leap RPM fixtures"]
+async fn worker_compare_rpm_publishes_only_obs_build() -> Result<()> {
+    support::check_rpm_compare(&host_boot_plan()?).await
 }
 
 #[test]
