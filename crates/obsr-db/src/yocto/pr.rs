@@ -19,10 +19,11 @@ pub enum AllocationError {
     Database(#[from] sqlx::Error),
 }
 
-/// Returns the checksum's existing revision or allocates the next one, starting at zero.
+/// Returns the current revision if its checksum matches, otherwise appends the next revision.
 ///
-/// The domain, package version and architecture identify an independent series.
-/// Allocations never search ancestors and remain stable across subsequent allocations.
+/// The domain, package version and architecture identify an independent series that
+/// starts at zero. Allocations never search ancestors. Returning to an older checksum
+/// appends a revision rather than reusing its historical value.
 ///
 /// # Errors
 ///
@@ -46,13 +47,11 @@ pub async fn get_pr(
 
     let lock = format!("{domain_id}:{}:{version}{pkgarch}", version.len());
     advisory::xact_lock(tx, "yocto-pr-series", &lock).await?;
-    if let Some(value) = test_pr(tx, domain_id, version, pkgarch, checksum).await? {
-        return Ok(value);
-    }
 
-    let value = match max_package_pr(tx, domain_id, version, pkgarch).await? {
-        Some(max) => max.checked_add(1).ok_or(AllocationError::Exhausted)?,
-        None => 0,
+    // Read in a separate statement so the snapshot includes the previous lock holder's commit.
+    let value = match resolve_pr(tx, domain_id, version, pkgarch, checksum).await? {
+        Revision::Reuse(value) => return Ok(value),
+        Revision::Append(value) => value,
     };
     sqlx::query(
         "INSERT INTO yocto_pr_values (domain_id, version, pkgarch, checksum, value)
@@ -68,7 +67,78 @@ pub async fn get_pr(
     Ok(value)
 }
 
-/// Looks up a checksum's local revision without allocating a new value.
+/// Returns the current checksum and revision of the local series, if any.
+///
+/// # Errors
+///
+/// Returns a database error when the lookup fails.
+pub async fn current_pr(
+    conn: &mut PgConnection,
+    domain_id: i64,
+    version: &str,
+    pkgarch: &str,
+) -> Result<Option<(String, i64)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT checksum, value FROM yocto_pr_values
+         WHERE domain_id = $1 AND version = $2 AND pkgarch = $3
+         ORDER BY value DESC
+         LIMIT 1",
+    )
+    .bind(domain_id)
+    .bind(version)
+    .bind(pkgarch)
+    .fetch_optional(conn)
+    .await
+}
+
+/// Predicts the revision [`get_pr`] would return for the visible series state.
+///
+/// This does not acquire the allocation lock, write a row, or reserve the revision.
+/// A concurrent allocation can change the result of a subsequent allocation.
+///
+/// # Errors
+///
+/// Returns [`AllocationError::Exhausted`] if a new revision is needed and cannot be
+/// represented, or a database error if the lookup fails.
+pub async fn predict_pr(
+    conn: &mut PgConnection,
+    domain_id: i64,
+    version: &str,
+    pkgarch: &str,
+    checksum: &str,
+) -> Result<i64, AllocationError> {
+    match resolve_pr(conn, domain_id, version, pkgarch, checksum).await? {
+        Revision::Reuse(value) | Revision::Append(value) => Ok(value),
+    }
+}
+
+enum Revision {
+    Reuse(i64),
+    Append(i64),
+}
+
+async fn resolve_pr(
+    conn: &mut PgConnection,
+    domain_id: i64,
+    version: &str,
+    pkgarch: &str,
+    checksum: &str,
+) -> Result<Revision, AllocationError> {
+    match current_pr(conn, domain_id, version, pkgarch).await? {
+        Some((current_checksum, value)) if current_checksum == checksum => {
+            Ok(Revision::Reuse(value))
+        }
+        Some((_, value)) => value
+            .checked_add(1)
+            .map(Revision::Append)
+            .ok_or(AllocationError::Exhausted),
+        None => Ok(Revision::Append(0)),
+    }
+}
+
+/// Looks up the latest local revision assigned to a checksum without allocating.
+///
+/// A historical match can be returned even when the checksum is no longer current.
 ///
 /// # Errors
 ///
@@ -82,7 +152,9 @@ pub async fn test_pr(
 ) -> Result<Option<i64>, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT value FROM yocto_pr_values
-         WHERE domain_id = $1 AND version = $2 AND pkgarch = $3 AND checksum = $4",
+         WHERE domain_id = $1 AND version = $2 AND pkgarch = $3 AND checksum = $4
+         ORDER BY value DESC
+         LIMIT 1",
     )
     .bind(domain_id)
     .bind(version)

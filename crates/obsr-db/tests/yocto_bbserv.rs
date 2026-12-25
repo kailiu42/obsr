@@ -325,7 +325,7 @@ async fn concurrent_output_reports_use_the_oldest_mapping_and_preserve_provenanc
         output("competing-task", "shared-output", "different-uni"),
     );
     assert_eq!(
-        complete_after_commit(pool, waiter, holder, first, competing)
+        complete_after_release(pool, waiter, holder, first.commit(), competing)
             .await
             .expect("the report sees the prior writer's committed mapping"),
         "first-uni"
@@ -504,7 +504,7 @@ async fn gc_skips_in_use_canonical_evidence_and_removes_only_idle_local_rows() {
 }
 
 #[tokio::test]
-async fn package_revisions_allocate_concurrently_without_reusing_values_or_changing_checksums() {
+async fn package_revisions_serialize_switches_retries_and_rollbacks() {
     let fixture = TestDb::start().await;
     let pool = fixture.db().pool();
     let mut setup = pool.begin().await.expect("begin PR setup");
@@ -530,7 +530,7 @@ async fn package_revisions_allocate_concurrently_without_reusing_values_or_chang
     );
     let competing = pr::get_pr(&mut second, id, "foo-1.0", "all", "checksum-b");
     assert_eq!(
-        complete_after_commit(pool, waiter, holder, first, competing)
+        complete_after_release(pool, waiter, holder, first.commit(), competing)
             .await
             .expect("allocate a revision after the prior transaction commits"),
         1
@@ -538,10 +538,10 @@ async fn package_revisions_allocate_concurrently_without_reusing_values_or_chang
 
     let mut retry = pool.begin().await.expect("begin retry from another worker");
     let holder = backend_pid(&mut second).await;
-    let waiter = backend_pid(&mut retry).await;
+    let retry_pid = backend_pid(&mut retry).await;
     let competing = pr::get_pr(&mut retry, id, "foo-1.0", "all", "checksum-b");
     assert_eq!(
-        complete_after_commit(pool, waiter, holder, second, competing)
+        complete_after_release(pool, retry_pid, holder, second.commit(), competing)
             .await
             .expect("retry the just-committed checksum without incrementing"),
         1
@@ -549,28 +549,26 @@ async fn package_revisions_allocate_concurrently_without_reusing_values_or_chang
     assert_eq!(
         pr::get_pr(&mut retry, id, "foo-1.0", "all", "checksum-a")
             .await
-            .expect("repeat the oldest checksum"),
-        0
+            .expect("switch back to a historical checksum"),
+        2
     );
+
+    let mut after_rollback = pool.begin().await.expect("begin competing allocation");
+    let waiter = backend_pid(&mut after_rollback).await;
+    let competing = pr::get_pr(&mut after_rollback, id, "foo-1.0", "all", "checksum-c");
     assert_eq!(
-        pr::test_pr(&mut retry, id, "foo-1.0", "all", "never-allocated")
+        complete_after_release(pool, waiter, retry_pid, retry.rollback(), competing)
             .await
-            .expect("lookup does not allocate"),
-        None
-    );
-    assert_eq!(
-        pr::max_package_pr(&mut retry, id, "foo-1.0", "all")
-            .await
-            .expect("read the series maximum"),
-        Some(1)
+            .expect("reuse the revision abandoned by a rollback"),
+        2
     );
     assert!(
-        pr::test_package(&mut retry, id, "foo-1.0", "all")
+        pr::test_package(&mut after_rollback, id, "foo-1.0", "all")
             .await
             .expect("find allocated package series")
     );
     assert!(
-        !pr::test_package(&mut retry, child, "foo-1.0", "all")
+        !pr::test_package(&mut after_rollback, child, "foo-1.0", "all")
             .await
             .expect("PR reads do not follow ancestors")
     );
@@ -580,17 +578,224 @@ async fn package_revisions_allocate_concurrently_without_reusing_values_or_chang
         (id, "foo-2.0", "all"),
     ] {
         assert_eq!(
-            pr::get_pr(&mut retry, domain, version, arch, "checksum-b")
+            pr::get_pr(&mut after_rollback, domain, version, arch, "checksum-b")
                 .await
                 .expect("allocate in an independent namespace"),
             0
         );
     }
-    retry
+    assert_eq!(
+        pr::current_pr(&mut after_rollback, id, "foo-1.0", "all")
+            .await
+            .expect("child writes leave the parent series unchanged"),
+        Some(("checksum-c".into(), 2))
+    );
+    after_rollback
         .commit()
         .await
         .expect("publish independent allocations");
     fixture.close().await;
+}
+
+#[tokio::test]
+async fn package_revision_predictions_do_not_consume_values_and_history_returns_latest_match() {
+    let fixture = TestDb::start().await;
+    let pool = fixture.db().pool();
+    let id = committed_domain(pool).await;
+    let mut tx = pool.begin().await.expect("begin empty-series prediction");
+    sqlx::query("SET TRANSACTION READ ONLY")
+        .execute(&mut *tx)
+        .await
+        .expect("restrict the transaction to reads");
+    assert_eq!(
+        pr::predict_pr(&mut tx, id, "foo-1.0", "all", "A")
+            .await
+            .expect("predict on an empty series"),
+        0
+    );
+    assert!(pr_history(&mut tx, id).await.is_empty());
+    tx.commit().await.expect("end empty-series prediction");
+
+    let mut tx = pool.begin().await.expect("begin checksum switches");
+    for (checksum, value) in [("A", 0), ("B", 1), ("A", 2), ("A", 2)] {
+        assert_eq!(
+            pr::get_pr(&mut tx, id, "foo-1.0", "all", checksum)
+                .await
+                .expect("allocate or retry"),
+            value
+        );
+        if value == 1 {
+            assert_pr_history_lookups(&mut tx, id, 0, 1).await;
+        }
+    }
+    tx.commit().await.expect("publish checksum switches");
+
+    let mut tx = pool.begin().await.expect("begin repeated predictions");
+    sqlx::query("SET TRANSACTION READ ONLY")
+        .execute(&mut *tx)
+        .await
+        .expect("restrict the transaction to reads");
+    assert_pr_history_lookups(&mut tx, id, 2, 2).await;
+    for (checksum, value) in [("B", 3), ("A", 2), ("B", 3)] {
+        assert_eq!(
+            pr::predict_pr(&mut tx, id, "foo-1.0", "all", checksum)
+                .await
+                .expect("predict without allocating"),
+            value
+        );
+    }
+    assert_eq!(
+        pr_history(&mut tx, id).await,
+        [("A".into(), 0), ("B".into(), 1), ("A".into(), 2)]
+    );
+    assert_eq!(
+        pr::current_pr(&mut tx, id, "foo-1.0", "all")
+            .await
+            .expect("read unchanged current checksum and revision"),
+        Some(("A".into(), 2))
+    );
+    tx.commit().await.expect("end repeated predictions");
+
+    let mut tx = pool.begin().await.expect("begin real allocation");
+    assert_eq!(
+        pr::get_pr(&mut tx, id, "foo-1.0", "all", "B")
+            .await
+            .expect("allocate the predicted revision"),
+        3
+    );
+    tx.commit().await.expect("publish the allocated revision");
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn exhausted_package_revision_allows_retry_but_not_switch() {
+    let fixture = TestDb::start().await;
+    let pool = fixture.db().pool();
+    let id = committed_domain(pool).await;
+    let mut tx = pool.begin().await.expect("begin exhaustion fixture");
+    sqlx::query(
+        "INSERT INTO yocto_pr_values (domain_id, version, pkgarch, checksum, value)
+         VALUES ($1, 'foo-1.0', 'all', 'A', $2)",
+    )
+    .bind(id)
+    .bind(i64::MAX)
+    .execute(&mut *tx)
+    .await
+    .expect("seed an exhausted PR sequence");
+    assert_eq!(
+        pr::predict_pr(&mut tx, id, "foo-1.0", "all", "A")
+            .await
+            .expect("predict a retry at the high water mark"),
+        i64::MAX
+    );
+    assert_eq!(
+        pr::get_pr(&mut tx, id, "foo-1.0", "all", "A")
+            .await
+            .expect("retry at the high water mark"),
+        i64::MAX
+    );
+    assert!(matches!(
+        pr::predict_pr(&mut tx, id, "foo-1.0", "all", "B").await,
+        Err(AllocationError::Exhausted)
+    ));
+    assert!(matches!(
+        pr::get_pr(&mut tx, id, "foo-1.0", "all", "B").await,
+        Err(AllocationError::Exhausted)
+    ));
+    assert_eq!(pr_history(&mut tx, id).await, [("A".into(), i64::MAX)]);
+    tx.commit().await.expect("publish the exhausted sequence");
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn package_revision_history_upgrade_preserves_rows_and_continues_each_series() {
+    static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
+    let fixture = TestDb::empty().await;
+    let pool = fixture.db().pool();
+    MIGRATOR
+        .run_to(20261225041515, pool)
+        .await
+        .expect("install the last schema with checksum uniqueness");
+
+    let mut tx = pool.begin().await.expect("begin legacy setup");
+    let first = domain(&mut tx, "first").await;
+    let second = domain(&mut tx, "second").await;
+    sqlx::query(
+        "INSERT INTO yocto_pr_values (domain_id, version, pkgarch, checksum, value)
+         VALUES ($1, 'foo-1.0', 'all', 'A', 4), ($1, 'foo-1.0', 'all', 'B', 7),
+                ($2, 'foo-1.0', 'all', 'A', 11)",
+    )
+    .bind(first)
+    .bind(second)
+    .execute(&mut *tx)
+    .await
+    .expect("seed legacy sequences at nonzero revisions");
+    tx.commit().await.expect("publish legacy sequences");
+
+    MIGRATOR
+        .run_to(20261225155107, pool)
+        .await
+        .expect("migrate to append-only PR history");
+    let mut tx = pool.begin().await.expect("begin post-upgrade writes");
+    assert_eq!(
+        pr_history(&mut tx, first).await,
+        [("A".into(), 4), ("B".into(), 7)]
+    );
+    assert_eq!(pr_history(&mut tx, second).await, [("A".into(), 11)]);
+    for (domain, checksum, value) in [(first, "B", 7), (first, "A", 8), (second, "B", 12)] {
+        assert_eq!(
+            pr::get_pr(&mut tx, domain, "foo-1.0", "all", checksum)
+                .await
+                .expect("continue from the legacy high water mark"),
+            value
+        );
+    }
+    let mut reader = pool.acquire().await.expect("acquire a separate reader");
+    tx.commit().await.expect("publish the post-upgrade writes");
+    assert_eq!(
+        pr_history(&mut reader, first).await,
+        [("A".into(), 4), ("B".into(), 7), ("A".into(), 8)]
+    );
+    assert_eq!(
+        pr_history(&mut reader, second).await,
+        [("A".into(), 11), ("B".into(), 12)]
+    );
+    drop(reader);
+    fixture.close().await;
+}
+
+async fn pr_history(conn: &mut sqlx::PgConnection, domain: i64) -> Vec<(String, i64)> {
+    sqlx::query_as(
+        "SELECT checksum, value FROM yocto_pr_values
+         WHERE domain_id = $1 AND version = 'foo-1.0' AND pkgarch = 'all'
+         ORDER BY value",
+    )
+    .bind(domain)
+    .fetch_all(conn)
+    .await
+    .expect("read the full stored PR history")
+}
+
+async fn assert_pr_history_lookups(
+    conn: &mut sqlx::PgConnection,
+    domain: i64,
+    latest_a: i64,
+    max_value: i64,
+) {
+    for (checksum, value) in [("A", Some(latest_a)), ("B", Some(1)), ("C", None)] {
+        assert_eq!(
+            pr::test_pr(conn, domain, "foo-1.0", "all", checksum)
+                .await
+                .expect("look up the latest historical match without allocating"),
+            value
+        );
+    }
+    assert_eq!(
+        pr::max_package_pr(conn, domain, "foo-1.0", "all")
+            .await
+            .expect("read the series maximum"),
+        Some(max_value)
+    );
 }
 
 #[tokio::test]
@@ -672,25 +877,25 @@ async fn backend_pid(tx: &mut PgTransaction<'_>) -> i32 {
         .expect("read backend PID")
 }
 
-async fn complete_after_commit<T: Debug>(
+async fn complete_after_release<T: Debug>(
     pool: &PgPool,
     waiter: i32,
     holder: i32,
-    first: PgTransaction<'_>,
+    release: impl Future<Output = Result<(), sqlx::Error>>,
     competing: impl Future<Output = T>,
 ) -> T {
     tokio::pin!(competing);
     tokio::select! {
         result = &mut competing => {
-            panic!("competing write finished before the first commit: {result:?}");
+            panic!("competing write finished before the lock was released: {result:?}");
         }
         () = wait_for_blocker(pool, waiter, holder) => {
-            first.commit().await.expect("commit the first write");
+            release.await.expect("release the transaction lock");
         }
     }
     timeout(LOCK_DEADLINE, competing)
         .await
-        .expect("competing write completes after commit")
+        .expect("competing write completes after the lock is released")
 }
 
 async fn wait_for_blocker(pool: &PgPool, waiter: i32, holder: i32) {
