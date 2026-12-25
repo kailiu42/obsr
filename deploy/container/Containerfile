@@ -209,7 +209,7 @@ RUN set -eu; \
     zypper --non-interactive install --no-recommends --download-as-needed \
         curl dpkg util-linux bzip2 cpio gzip xz zstd; \
     repo=https://download.opensuse.org/repositories/openSUSE:/Tools/16.1; \
-    version=20261221-bp161.1.1; \
+    version=20261221-bp161.1.3; \
     tmp=$(mktemp -d); \
     trap 'rm -rf "$tmp"' EXIT; \
     cd "$tmp"; \
@@ -218,8 +218,8 @@ RUN set -eu; \
     curl -fsSLo build-mkbaselibs.rpm "$repo/noarch/build-mkbaselibs-$version.noarch.rpm"; \
     printf '%s\n' \
         'cd995054b1ae0e9662b61ad41b7bb926d48e72a5acf38812160351f5606b5c23  tools.key' \
-        'd2437f740a82acbeb272705d6ef15c5f020988e2a9362b2204c4686bc74b57ea  build.rpm' \
-        '249aeef146705b0d990838a57935eb3675766bf37e78d4c2a2bb3e7fbb808bf7  build-mkbaselibs.rpm' \
+        'bd7840832582f06e89b959f72bdeeeaca04b731ea0d8057982d27dfa3951a3e4  build.rpm' \
+        'd84187cf2aced1d24bc88bf03ddb0b113e7b9f23604ec28f8be4dee6783372fa  build-mkbaselibs.rpm' \
         | sha256sum --check --strict; \
     rpmkeys --import tools.key; \
     rpmkeys --checksig --verbose build.rpm build-mkbaselibs.rpm; \
