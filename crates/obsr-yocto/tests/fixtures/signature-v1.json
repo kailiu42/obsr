@@ -1,0 +1,11 @@
+{
+  "pairs": [
+    ["do_é", "ue☃"],
+    ["do_compile", "z"],
+    ["do_compile", "a"],
+    ["do_编译", "値"],
+    ["do_\u0000\t\n\"\\", "\u001f\r\b\f"]
+  ],
+  "canonical_json": "[[\"do_\\u0000\\t\\n\\\"\\\\\",\"\\u001f\\r\\b\\f\"],[\"do_compile\",\"a\"],[\"do_compile\",\"z\"],[\"do_é\",\"ue☃\"],[\"do_编译\",\"値\"]]",
+  "sha256": "4be77e60c157ca79be7251d1a70fa0e417ed76aa73d09c65d37bd8b5144b69b7"
+}

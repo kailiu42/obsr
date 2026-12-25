@@ -68,6 +68,15 @@ fuzz-targets = [
     "rich_dep", "spec", "verscmp",
 ]
 
+[crates.obsr-yocto]
+domain = "obsr-backend-core"
+allowed-dependencies = ["obsr-model"]
+
+[crates.obsr-yocto.verification]
+level = "required"
+modules = ["src/plan", "src/impact", "src/result"]
+fuzz-targets = ["plan"]
+
 [crates.obsr-filestore]
 domain = "obsr-backend-core"
 allowed-dependencies = ["obsr-model"]
