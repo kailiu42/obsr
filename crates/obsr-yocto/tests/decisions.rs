@@ -31,9 +31,13 @@ fn sha(s: &str) -> Sha256 {
 }
 
 fn plan(app_signature: &str) -> ValidatedPlan {
+    plan_with_dependencies(app_signature, &["lib"])
+}
+
+fn plan_with_dependencies(app_signature: &str, dependencies: &[&str]) -> ValidatedPlan {
     let units: Vec<_> = [
         ("lib", "lib", "recipe", FIRST, &[][..]),
-        ("app", "app", "image", app_signature, &["lib"][..]),
+        ("app", "app", "image", app_signature, dependencies),
         ("other:native", "other-native", "recipe", FIRST, &[][..]),
     ]
     .into_iter()
@@ -334,6 +338,100 @@ fn blocker_recovery_or_orphaning_and_terminal_failure() {
         classify(&plan, &history, &BTreeMap::new())[&name("app")].code,
         Code::Scheduled
     );
+}
+
+#[test]
+fn another_current_failure_keeps_a_reported_block_transient() {
+    let plan = plan_with_dependencies(FIRST, &["other:native", "lib"]);
+    let members = expected(&plan);
+    let job = pinned(&plan, &members);
+    let mut output = output();
+    output.units[1].status = YoctoUnitStatus::Failed {
+        actual_signature: Some(sha(NEXT)),
+        details: None,
+    };
+    output.units[2].status = YoctoUnitStatus::Failed {
+        actual_signature: None,
+        details: None,
+    };
+    output.artifacts.clear();
+    let history = BTreeMap::from([(
+        name("lib"),
+        History {
+            failed: Some(sha(FIRST)),
+            ..History::default()
+        },
+    )]);
+    let current = Current {
+        plan_id: 1,
+        plan: &plan,
+        latest_jobs: &BTreeMap::new(),
+        history: &history,
+    };
+    let Settlement::Apply { units, .. } =
+        settle(job, current, KEY, Delivery::Unsettled, &output).expect("valid batch")
+    else {
+        panic!("first delivery must apply");
+    };
+    let app = &units[&name("app")];
+    assert_eq!(app.status.code, Code::Blocked);
+    assert_eq!(
+        app.status.details.as_deref(),
+        Some("dependency other:native failed")
+    );
+    assert!(app.failure_signature.is_none());
+
+    let recovered = ["lib", "other:native"]
+        .into_iter()
+        .map(|unit| {
+            (
+                name(unit),
+                History {
+                    last_success: Some(sha(FIRST)),
+                    ..History::default()
+                },
+            )
+        })
+        .chain([(
+            name("app"),
+            History {
+                failed: app.failure_signature.cloned(),
+                ..History::default()
+            },
+        )])
+        .collect();
+    let impact = analyze(&plan, &recovered, &BTreeSet::new());
+    assert_eq!(impact.changed_targets(), [&name("app")]);
+
+    output.units[2] = success("other:native", FIRST);
+    let Settlement::Apply { units, .. } =
+        settle(job, current, KEY, Delivery::Unsettled, &output).expect("valid batch")
+    else {
+        panic!("first delivery must apply");
+    };
+    // The adopted lib result supersedes its old failure at the planned signature.
+    assert_eq!(units[&name("app")].failure_signature, Some(&sha(FIRST)));
+
+    let newer_jobs = BTreeMap::from([(name("other:native"), KEY.job_id + 1)]);
+    let history = BTreeMap::from([(
+        name("other:native"),
+        History {
+            failed: Some(sha(FIRST)),
+            ..History::default()
+        },
+    )]);
+    let current = Current {
+        latest_jobs: &newer_jobs,
+        history: &history,
+        ..current
+    };
+    let Settlement::Apply { units, .. } =
+        settle(job, current, KEY, Delivery::Unsettled, &output).expect("valid batch")
+    else {
+        panic!("first delivery must apply");
+    };
+    assert!(!units.contains_key(&name("other:native")));
+    assert_eq!(units[&name("app")].status.code, Code::Blocked);
 }
 
 #[test]

@@ -327,6 +327,9 @@ fn duplicate_target_matches_and_invalid_skip_reasons_are_rejected() {
 
 #[test]
 fn references_must_match_the_authorized_source_and_immediate_dependencies() {
+    const REMOVED_RECIPE: &str = "recipes/removed.bb";
+    const REMOVED_APPEND: &str = "recipes/removed.bbappend";
+
     let mut source = unit("image", "image", &["bridge"]);
     source["reason"] = json!({
         "direct": [{"kind": "dependency", "unit": "bridge"}],
@@ -335,16 +338,28 @@ fn references_must_match_the_authorized_source_and_immediate_dependencies() {
     });
     let bridge = unit("bridge", "bridge", &["zlib"]);
     let zlib = unit("zlib", "zlib", &[]);
-    let context = context(&["image"]);
+    let mut context = context(&["image"]);
+    context.removed_files.insert(
+        LAYER.parse().expect("fixture layer"),
+        BTreeSet::from([
+            REMOVED_RECIPE.parse().expect("fixture recipe path"),
+            REMOVED_APPEND.parse().expect("fixture append path"),
+        ]),
+    );
     let wire = report(vec![source, bridge, zlib]);
     parse(&wire, &context).expect("accept pinned revision and transitive root");
     for (field, value, expected) in [
         (
             "recipe_path",
-            json!("recipes/untracked.bb"),
+            json!(REMOVED_RECIPE),
             PlanError::InvalidRecipe,
         ),
         ("recipe_path", json!(APPEND_A), PlanError::InvalidRecipe),
+        (
+            "appends",
+            json!([{"layer": LAYER, "path": REMOVED_APPEND}]),
+            PlanError::InvalidAppend,
+        ),
         (
             "appends",
             json!([{"layer": LAYER, "path": APPEND_B}]),
@@ -388,6 +403,42 @@ fn references_must_match_the_authorized_source_and_immediate_dependencies() {
     let mut broken = wire;
     broken["units"][1]["reason"] = json!({"direct":[],"root_unit":"image"});
     assert_eq!(parse(&broken, &context).err(), Some(PlanError::InvalidRoot));
+}
+
+#[test]
+fn file_attribution_requires_a_current_file_or_a_recorded_removal_in_the_same_layer() {
+    const REMOVED: &str = "recipes/removed.inc";
+    const UNKNOWN_LAYER: &str = "Acme:removed-layer";
+
+    let attributed = |layer: &str, path: &str| {
+        let mut image = unit("image", "image", &[]);
+        image["reason"] = json!({
+            "direct": [{"kind": "file", "layer": layer, "path": path}],
+        });
+        report(vec![image])
+    };
+    let mut context = context(&["image"]);
+    parse(&attributed(APPEND_LAYER, APPEND_B), &context).expect("accept current regular file");
+
+    let removed = attributed(LAYER, REMOVED);
+    assert_eq!(
+        parse(&removed, &context).err(),
+        Some(PlanError::InvalidDirectCause)
+    );
+    for layer in [LAYER, UNKNOWN_LAYER] {
+        context.removed_files.insert(
+            layer.parse().expect("fixture layer"),
+            BTreeSet::from([REMOVED.parse().expect("fixture path")]),
+        );
+    }
+    parse(&removed, &context).expect("accept recorded removal from a current layer");
+    for layer in [APPEND_LAYER, UNKNOWN_LAYER] {
+        assert_eq!(
+            parse(&attributed(layer, REMOVED), &context).err(),
+            Some(PlanError::InvalidDirectCause),
+            "{layer}"
+        );
+    }
 }
 
 #[test]
