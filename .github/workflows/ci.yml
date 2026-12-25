@@ -50,6 +50,11 @@ jobs:
         run: |
           bash .github/scripts/apt-install.sh cpio jq python3-yaml
           deploy/helm/obsr/hack/install-check-tools.sh "$RUNNER_TEMP/obsr-helm-check-tools"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/obsr-helm-check-tools/kubeconform-cache
+          key: kubeconform-schemas-v1-${{ hashFiles('deploy/helm/obsr/**', 'deploy/staging/**', 'deploy/kind/values-*.yaml') }}
+          restore-keys: kubeconform-schemas-v1-
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo build --locked -p obsr-admin
