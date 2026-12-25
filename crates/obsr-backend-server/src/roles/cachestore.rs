@@ -1,4 +1,4 @@
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{io, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use axum::{Extension, Router};
@@ -8,7 +8,7 @@ use hyper_util::{
     service::TowerToHyperService,
 };
 use obsr_cachestore::{
-    CacheStore,
+    BbservSessions, CacheStore,
     gc::{self, GcOptions},
 };
 use obsr_config::components::{CacheGcConfig, CachestoreConfig, CachestoreTlsConfig};
@@ -33,7 +33,7 @@ use rustls::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    net::{TcpListener, TcpStream},
+    net::TcpListener,
     task::JoinSet,
     time::{self, Instant, MissedTickBehavior},
 };
@@ -43,10 +43,12 @@ use tokio_util::sync::CancellationToken;
 use super::{Component, serve_management, shutdown_signal, storage};
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(5);
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const HEADER_TIMEOUT: Duration = Duration::from_secs(15);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_CONNECTIONS: usize = 1024;
+const MAX_BBSERV_SESSIONS: usize = 1024;
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -165,6 +167,7 @@ async fn serve(
         listener,
         tls,
         router,
+        sessions,
         volume,
         store,
         db,
@@ -172,11 +175,7 @@ async fn serve(
     let service_shutdown = shutdown.child_token();
     let router = router.layer(Extension(service_shutdown.clone()));
     let (result, (), ()) = tokio::join!(
-        async {
-            let result = serve_http(listener, tls, router, &service_shutdown).await;
-            service_shutdown.cancel();
-            result
-        },
+        serve_http(listener, tls, router, &sessions, &service_shutdown),
         checks.monitor(&volume, &db, &service_shutdown),
         gc::run(
             store,
@@ -192,6 +191,7 @@ struct RunningCache {
     listener: TcpListener,
     tls: Option<TlsAcceptor>,
     router: Router,
+    sessions: BbservSessions,
     volume: Volume,
     store: CacheStore,
     db: Db,
@@ -255,11 +255,13 @@ async fn initialize(config: CachestoreConfig, checks: &Checks) -> Result<Running
         .context("register cache shard")?;
     tx.commit().await.context("commit cache registration")?;
     let store = CacheStore::new(volume.clone());
+    let sessions = BbservSessions::new(MAX_BBSERV_SESSIONS);
     let router = obsr_cachestore::router(
         store.clone(),
         db.pool().clone(),
         auth,
         storage.max_object_bytes.get(),
+        sessions.clone(),
     );
     checks.registration.set(true);
     tracing::info!(
@@ -271,6 +273,7 @@ async fn initialize(config: CachestoreConfig, checks: &Checks) -> Result<Running
         listener,
         tls,
         router,
+        sessions,
         volume,
         store,
         db,
@@ -327,45 +330,103 @@ fn load_tls(settings: &CachestoreTlsConfig) -> Result<TlsAcceptor> {
     Ok(TlsAcceptor::from(Arc::new(tls)))
 }
 
-async fn serve_http(
-    listener: TcpListener,
-    tls: Option<TlsAcceptor>,
-    router: Router,
-    shutdown: &CancellationToken,
-) -> Result<()> {
-    let mut tasks = JoinSet::new();
-    loop {
-        tokio::select! {
-            biased;
-            () = shutdown.cancelled() => break,
-            Some(result) = tasks.join_next(), if !tasks.is_empty() => {
-                result.context("join cachestore connection")?;
-            }
-            accepted = listener.accept(), if tasks.len() < MAX_CONNECTIONS => {
-                let (stream, _) = accepted.context("accept cachestore connection")?;
-                tasks.spawn(serve_stream(stream, tls.clone(), router.clone(), shutdown.clone()));
-            }
-        }
-    }
-    drop(listener);
-    let drained = time::timeout(SHUTDOWN_TIMEOUT, async {
-        while let Some(result) = tasks.join_next().await {
-            result.context("join cachestore connection on shutdown")?;
-        }
-        Ok(())
-    })
-    .await;
-    match drained {
-        Ok(result) => result,
-        Err(_) => {
-            tasks.shutdown().await;
-            Ok(())
-        }
+trait Accept {
+    type Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static;
+
+    fn accept(&mut self) -> impl Future<Output = io::Result<Self::Stream>> + Send;
+}
+
+impl Accept for TcpListener {
+    type Stream = tokio::net::TcpStream;
+
+    async fn accept(&mut self) -> io::Result<Self::Stream> {
+        TcpListener::accept(self).await.map(|(stream, _)| stream)
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum AcceptError {
+    Fatal,
+    Retry,
+    Backoff,
+}
+
+fn classify_accept_error(error: &io::Error) -> AcceptError {
+    match error.raw_os_error() {
+        Some(libc::EBADF | libc::ENOTSOCK | libc::EINVAL | libc::EOPNOTSUPP) => AcceptError::Fatal,
+        Some(
+            libc::ECONNABORTED
+            | libc::ECONNRESET
+            | libc::EPROTO
+            | libc::EPERM
+            | libc::EINTR
+            | libc::EAGAIN,
+        ) => AcceptError::Retry,
+        _ => AcceptError::Backoff,
+    }
+}
+
+async fn serve_http(
+    mut listener: impl Accept,
+    tls: Option<TlsAcceptor>,
+    router: Router,
+    sessions: &BbservSessions,
+    shutdown: &CancellationToken,
+) -> Result<()> {
+    let mut tasks = JoinSet::new();
+    let mut result = loop {
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => break Ok(()),
+            Some(joined) = tasks.join_next(), if !tasks.is_empty() => {
+                if let Err(error) = joined {
+                    break Err(error).context("join cachestore connection");
+                }
+            }
+            accepted = listener.accept(), if tasks.len() < MAX_CONNECTIONS => match accepted {
+                Ok(stream) => {
+                    tasks.spawn(serve_stream(stream, tls.clone(), router.clone(), shutdown.clone()));
+                }
+                Err(error) => match classify_accept_error(&error) {
+                    AcceptError::Fatal => break Err(error).context("accept cachestore connection"),
+                    AcceptError::Retry => {
+                        tracing::debug!(%error, "retrying cachestore connection accept");
+                    }
+                    AcceptError::Backoff => {
+                        tracing::warn!(%error, "backing off after cachestore connection accept error");
+                        tokio::select! {
+                            biased;
+                            () = shutdown.cancelled() => break Ok(()),
+                            () = time::sleep(ACCEPT_BACKOFF) => {}
+                        }
+                    }
+                }
+            }
+        }
+    };
+    drop(listener);
+    if result.is_err() {
+        shutdown.cancel();
+        tasks.abort_all();
+    }
+    let drained = time::timeout(SHUTDOWN_TIMEOUT, async {
+        while let Some(joined) = tasks.join_next().await {
+            if result.is_ok() {
+                result = joined.context("join cachestore connection on shutdown");
+            }
+        }
+        // HTTP handlers can still spawn upgrades until all connection tasks have stopped.
+        sessions.drain().await;
+    })
+    .await;
+    if drained.is_err() {
+        tasks.shutdown().await;
+    }
+    result
+}
+
 async fn serve_stream(
-    stream: TcpStream,
+    stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     tls: Option<TlsAcceptor>,
     router: Router,
     shutdown: CancellationToken,
@@ -401,5 +462,146 @@ async fn serve_connection(
             let _ = connection.await;
         }
         _ = &mut connection => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::VecDeque, future::poll_fn, task::Poll};
+
+    use axum::routing::get;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpStream,
+    };
+
+    use super::*;
+
+    struct FlakyListener {
+        listener: TcpListener,
+        errors: VecDeque<i32>,
+    }
+
+    impl Accept for FlakyListener {
+        type Stream = TcpStream;
+
+        async fn accept(&mut self) -> io::Result<Self::Stream> {
+            if let Some(errno) = self.errors.pop_front() {
+                return Err(io::Error::from_raw_os_error(errno));
+            }
+            Accept::accept(&mut self.listener).await
+        }
+    }
+
+    #[test]
+    fn classifies_accept_errors_by_errno() {
+        for (errno, expected) in [
+            (libc::EBADF, AcceptError::Fatal),
+            (libc::ENOTSOCK, AcceptError::Fatal),
+            (libc::EINVAL, AcceptError::Fatal),
+            (libc::EOPNOTSUPP, AcceptError::Fatal),
+            (libc::ECONNABORTED, AcceptError::Retry),
+            (libc::ECONNRESET, AcceptError::Retry),
+            (libc::EPROTO, AcceptError::Retry),
+            (libc::EPERM, AcceptError::Retry),
+            (libc::EINTR, AcceptError::Retry),
+            (libc::EAGAIN, AcceptError::Retry),
+            (libc::EMFILE, AcceptError::Backoff),
+            (libc::ENFILE, AcceptError::Backoff),
+        ] {
+            assert_eq!(
+                classify_accept_error(&io::Error::from_raw_os_error(errno)),
+                expected,
+                "{errno}",
+            );
+        }
+        assert_eq!(
+            classify_accept_error(&io::Error::other("no raw errno")),
+            AcceptError::Backoff,
+        );
+    }
+
+    #[tokio::test]
+    async fn serves_http_after_recoverable_accept_errors() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let listener = FlakyListener {
+            listener,
+            errors: [libc::EMFILE, libc::ECONNABORTED].into(),
+        };
+        let router = Router::new().route("/", get(|| async { "recovered" }));
+        let shutdown = CancellationToken::new();
+        let sessions = BbservSessions::new(MAX_BBSERV_SESSIONS);
+        let (served, response) = tokio::join!(
+            serve_http(listener, None, router, &sessions, &shutdown),
+            async {
+                let response = time::timeout(Duration::from_secs(2), async {
+                    let mut client = TcpStream::connect(address).await?;
+                    client
+                        .write_all(
+                            b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                        )
+                        .await?;
+                    let mut response = String::new();
+                    client.read_to_string(&mut response).await?;
+                    Ok::<_, io::Error>(response)
+                })
+                .await;
+                shutdown.cancel();
+                response
+            },
+        );
+        served?;
+        let response = response??;
+        assert!(response.starts_with("HTTP/1.1 200 "), "{response:?}");
+        assert!(response.ends_with("\r\n\r\nrecovered"), "{response:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fatal_accept_error_stops_serving() -> Result<()> {
+        let listener = FlakyListener {
+            listener: TcpListener::bind("127.0.0.1:0").await?,
+            errors: [libc::EINVAL].into(),
+        };
+        let shutdown = CancellationToken::new();
+        let sessions = BbservSessions::new(MAX_BBSERV_SESSIONS);
+        let error = time::timeout(
+            Duration::from_secs(2),
+            serve_http(listener, None, Router::new(), &sessions, &shutdown),
+        )
+        .await?
+        .expect_err("EINVAL should stop the listener");
+        assert_eq!(error.to_string(), "accept cachestore connection");
+        assert_eq!(
+            error
+                .downcast_ref::<io::Error>()
+                .and_then(io::Error::raw_os_error),
+            Some(libc::EINVAL),
+        );
+        assert!(shutdown.is_cancelled());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_interrupts_accept_backoff() -> Result<()> {
+        let listener = FlakyListener {
+            listener: TcpListener::bind("127.0.0.1:0").await?,
+            errors: [libc::EMFILE].into(),
+        };
+        let shutdown = CancellationToken::new();
+        let sessions = BbservSessions::new(MAX_BBSERV_SESSIONS);
+        let start = Instant::now();
+        let server = serve_http(listener, None, Router::new(), &sessions, &shutdown);
+        tokio::pin!(server);
+        poll_fn(|cx| {
+            assert!(server.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        shutdown.cancel();
+        server.await?;
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        Ok(())
     }
 }
