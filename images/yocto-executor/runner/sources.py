@@ -1,0 +1,492 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+"""Source planning, AUTOREV resolution, and isolated fetch execution."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import tempfile
+from urllib.parse import urlsplit, urlunsplit
+
+
+_COMMIT = re.compile(r"[0-9a-f]{40}")
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+
+
+def _relative(filename):
+    parts = filename.split("/")
+    if (
+        filename.startswith("-")
+        or "\\" in filename
+        or any(not c.isprintable() for c in filename)
+        or any(
+            part in {"", ".", "..", "git2"}
+            or part.endswith((".done", ".lock", ".tmp", ".temp", ".part", ".partial"))
+            or "_bad-checksum_" in part
+            for part in parts
+        )
+    ):
+        raise ValueError(f"invalid download path: {filename!r}")
+    return parts
+
+
+def _filename(dl, path):
+    try:
+        filename = Path(path).relative_to(dl).as_posix()
+    except ValueError:
+        raise ValueError("BitBake download path is outside DL_DIR") from None
+    _relative(filename)
+    return filename
+
+
+def _file(root, filename, *, digest=False, single_link=False):
+    """Return presence or (digest, size), rejecting symlinks in every component."""
+    *dirs, leaf = _relative(filename)
+    dirflags = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
+    try:
+        parent = os.open(root, dirflags)
+    except FileNotFoundError:
+        return None
+    try:
+        for part in dirs:
+            child = os.open(part, dirflags, dir_fd=parent)
+            os.close(parent)
+            parent = child
+        if not digest:
+            info = os.stat(leaf, dir_fd=parent, follow_symlinks=False)
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError(f"download must be a regular file: {filename}")
+            return True
+        fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or (single_link and info.st_nlink != 1):
+                raise ValueError(f"download must be a regular file: {filename}")
+            sha256 = hashlib.sha256()
+            block = memoryview(bytearray(1024 * 1024))
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                while length := stream.readinto(block):
+                    sha256.update(block[:length])
+            return sha256.hexdigest(), info.st_size
+        finally:
+            os.close(fd)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise ValueError(f"cannot open download {filename!r}: {exc.strerror}") from None
+    finally:
+        os.close(parent)
+
+
+def _source_urls(d):
+    return [url for url in (d.getVar("SRC_URI") or "").split() if not url.startswith("file://")]
+
+
+def _selector(d, pn, name):
+    # Use the same candidate order as both releases' srcrev_internal_helper.
+    named = (f"SRCREV_{name}:pn-{pn}", f"SRCREV_{name}") if name else ()
+    for var in (*named, f"SRCREV:pn-{pn}", "SRCREV"):
+        rev = d.getVar(var)
+        if rev and rev != "INVALID":
+            return var, rev
+    return "SRCREV", None
+
+
+def _revision_inputs(d, pn, url, selectors, *, check_credentials=True):
+    from bb.fetch2 import decodeurl
+
+    _, _, _, user, password, params = decodeurl(url)
+    if check_credentials and (user or password or params.get("user") or params.get("pswd")):
+        raise ValueError(f"{pn}: SRC_URI credentials must be supplied by the proxy")
+    inputs = {}
+    for name in params.get("name", "default").split(","):
+        if name not in selectors:
+            selectors[name] = _selector(d, pn, name)
+        inputs[name] = selectors[name]
+    return inputs
+
+
+def _fetchdata(d, pn, url, inputs, *, resolving=False):
+    from bb.fetch2 import FetchData, NetworkAccess
+
+    try:
+        ud = FetchData(url, d)
+    except NetworkAccess:
+        if resolving:
+            raise
+        variables = ", ".join(sorted({var for var, _ in inputs.values()}))
+        raise ValueError(f"{pn}: {variables} must select a fixed revision") from None
+    if ud.method.supports_srcrev() and not resolving:
+        for var, rev in inputs.values():
+            if rev == "AUTOINC":
+                raise ValueError(f"{pn}: {var} still selects AUTOREV")
+    return ud
+
+
+def _sources(s, d):
+    # Computing names must not query upstream, even in the fetch session.
+    d = _fetch_scope(d)
+    s.validate(d, recipe=True)
+    d.setVar("BB_NO_NETWORK", "1")
+    pn, selectors = d.getVar("PN"), {}
+    for url in _source_urls(d):
+        inputs = _revision_inputs(d, pn, url, selectors)
+        ud = _fetchdata(d, pn, url, inputs)
+        if not ud.mirrortarballs:
+            ud.setup_localpath(d)
+        yield url, ud
+
+
+def _fetch_scope(d):
+    # Match the override BitBake prepends when it runs do_fetch.
+    local = d.createCopy()
+    local.setVar("OVERRIDES", "task-fetch:" + d.getVar("OVERRIDES", False))
+    return local
+
+
+def verify_revisions(s, d):
+    """Reject any source still needing online revision resolution."""
+    for _ in _sources(s, d):
+        pass
+
+
+def _mark_autorev(d, markers):
+    """Executed by BitBake's parser, without reparsing unrelated recipes."""
+    pn = d.getVar("PN")
+    for scope in (d, _fetch_scope(d)):
+        selectors = {}
+        for url in _source_urls(scope):
+            inputs = _revision_inputs(scope, pn, url, selectors, check_credentials=False)
+            if any(rev == "AUTOINC" for _, rev in inputs.values()):
+                with open(markers, "a", encoding="utf-8") as stream:
+                    stream.write(json.dumps(pn) + "\n")
+                return
+
+
+def resolve(s):
+    """Freeze all parsed AUTOREV recipes, including nonpreferred versions."""
+    with tempfile.TemporaryDirectory(dir=s.top) as temp:
+        root = Path(temp)
+        markers = root / "autorev.jsonl"
+        markers.touch()
+        config = _temporary_class(
+            root,
+            "obsr-resolve-autorev",
+            'addhandler obsr_mark_autorev\n'
+            'obsr_mark_autorev[eventmask] = "bb.event.RecipeParsed"\n'
+            'python obsr_mark_autorev() {\n'
+            '    import sys\n'
+            f'    runner = {str(Path(__file__).resolve().parent)!r}\n'
+            '    if runner not in sys.path:\n'
+            '        sys.path.insert(0, runner)\n'
+            '    from sources import _mark_autorev\n'
+            '    _mark_autorev(d, d.getVar("OBSR_RESOLVE_MARKERS"))\n'
+            '}\n',
+            f'OBSR_RESOLVE_MARKERS = "{markers}"\n',
+        )
+        with s.tinfoil(extra_conf=(config,)) as t:
+            with markers.open(encoding="utf-8") as stream:
+                candidates = {json.loads(line) for line in stream}
+            revisions, affected = _resolve_candidates(s, t, candidates)
+        if affected:
+            from session import TOKEN, token
+
+            pins = root / "pins.conf"
+            pins.write_text(
+                "".join(
+                    f'SRCREV:pn-{token(pn, TOKEN, "BitBake PN")} = "{commit}"\n'
+                    for pn, commit in sorted(revisions.items())
+                ),
+                encoding="utf-8",
+            )
+            # Kirkstone needs the recipe collections populated and only
+            # handles virtual filenames through its standard datastore.
+            with s.tinfoil(extra_conf=(pins,)) as pinned:
+                for pn, filename, scopes in affected:
+                    d = pinned.parse_recipe_file(filename)
+                    for fetch_scope, resolved in scopes:
+                        _check_pin(d, pn, fetch_scope, resolved, revisions[pn])
+    return {"schema_version": 1, "revisions": revisions}
+
+
+def _resolve_candidates(s, t, candidates):
+    revisions = {}
+    affected = []
+    recipes = t.cooker.recipecaches[""].pkg_pn
+    for pn in sorted(candidates):
+        # Pinning is by PN, so versions of the same recipe must agree.
+        for filename in sorted(recipes.get(pn, ())):
+            d = t.parse_recipe_file(filename)
+            s.validate(d, recipe=True)
+            scopes = []
+            for fetch_scope in (False, True):
+                src = _fetch_scope(d) if fetch_scope else d.createCopy()
+                resolved = _resolve_recipe(s, src, pn, revisions)
+                if resolved:
+                    scopes.append((fetch_scope, resolved))
+            if scopes:
+                affected.append((pn, filename, scopes))
+    return revisions, affected
+
+
+def _resolve_recipe(s, d, pn, revisions):
+    # Git requires this context marker for symbolic refs even when PV has no SRCPV.
+    d.setVar("__BBSEENSRCREV" if s.release == "kirkstone" else "__BBSRCREV_SEEN", "1")
+    resolved, selectors = {}, {}
+    for url in _source_urls(d):
+        inputs = _revision_inputs(d, pn, url, selectors)
+        if not any(rev == "AUTOINC" for _, rev in inputs.values()):
+            continue
+        ud = _fetchdata(d, pn, url, inputs, resolving=True)
+        if not ud.method.supports_srcrev():
+            continue
+        for name, (var, rev) in inputs.items():
+            if rev != "AUTOINC":
+                continue
+            commit = ud.revisions[name]
+            if var.startswith("SRCREV_") or not isinstance(commit, str) or not _COMMIT.fullmatch(commit):
+                raise ValueError(f"{pn}: cannot freeze {var} with SRCREV:pn-{pn}")
+            if revisions.setdefault(pn, commit) != commit:
+                raise ValueError(f"{pn}: AUTOREV resolved to different commits")
+            resolved[url, name] = commit
+    return resolved
+
+
+def _check_pin(d, pn, fetch_scope, resolved, commit):
+    pin = f"SRCREV:pn-{pn}"
+    if fetch_scope:
+        d = _fetch_scope(d)
+    if d.getVar(pin) != commit:
+        raise ValueError(f"{pn}: recipe overrides {pin}; AUTOREV cannot be frozen")
+    urls, selectors = set(_source_urls(d)), {}
+    for url, name in resolved:
+        if url not in urls:
+            raise ValueError(f"{pn}: {pin} changes the effective AUTOREV source URI")
+        var, rev = _revision_inputs(d, pn, url, selectors)[name]
+        if rev != commit:
+            raise ValueError(f"{pn}: {var} overrides the fixed revision from {pin}")
+
+
+def _source_uri(url):
+    base, *parameters = url.split(";")
+    origin = base.split("#", 1)[0].split("?", 1)[0]
+    return ";".join((origin, *parameters))
+
+
+def _requirement(filename, url, sha256=None):
+    _relative(filename)
+    requirement = {"filename": filename, "source_uri": _source_uri(url)}
+    if sha256:
+        if not _SHA256.fullmatch(sha256):
+            raise ValueError(f"{filename}: invalid SHA256")
+        requirement["sha256"] = sha256
+    return requirement
+
+
+def _download_candidates(s, d):
+    candidates = {}
+    for url, ud in _sources(s, d):
+        if ud.type == "gitsm":
+            raise ValueError(f"{d.getVar('PN')}: gitsm:// has implicit sources not declared in SRC_URI")
+        if ud.mirrortarballs:
+            primary = (
+                ud.shallowtarball
+                if getattr(ud, "shallow", False) and ud.write_shallow_tarballs
+                else ud.mirrortarballs[-1]
+            )
+            present = any(_file(s.mirror, name) for name in ud.mirrortarballs)
+            requirement = _requirement(primary, url)
+        else:
+            filename = _filename(s.dl, ud.localpath)
+            requirement = _requirement(filename, url, ud.sha256_expected)
+            present = _file(s.mirror, filename)
+        candidate = url, requirement, present
+        if candidates.setdefault(requirement["filename"], candidate) != candidate:
+            raise ValueError(f'conflicting SRC_URI entries for {requirement["filename"]}')
+    return candidates
+
+
+def download_requirements(s, d):
+    """Describe downloads missing from the immutable mirror, in filename order."""
+    candidates = _download_candidates(s, d)
+    return [candidates[name][1] for name in sorted(candidates) if not candidates[name][2]]
+
+
+def _uninative(s, d):
+    if not d.getVar("uninative_event_fetchloader", False):
+        return None
+    arch = d.getVar("BUILD_ARCH")
+    sha256 = d.getVarFlag("UNINATIVE_CHECKSUM", arch)
+    if not sha256 or not _SHA256.fullmatch(sha256):
+        raise ValueError(f"invalid or missing UNINATIVE_CHECKSUM[{arch}]")
+    tarball = d.getVar("UNINATIVE_TARBALL") or ""
+    if len(_relative(tarball)) != 1:
+        raise ValueError("UNINATIVE_TARBALL must be a filename")
+    base = d.getVar("UNINATIVE_URL") or ""
+    parsed = urlsplit(base)
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.query
+        or parsed.fragment
+        or not base.endswith("/")
+    ):
+        raise ValueError("UNINATIVE_URL must be an HTTP(S) directory URL without credentials")
+    url = urlunsplit(("https", parsed.netloc, parsed.path + tarball, "", ""))
+    if Path(d.getVar("UNINATIVE_DLDIR")) != s.dl / "uninative":
+        raise ValueError("UNINATIVE_DLDIR must be DL_DIR/uninative")
+    return _requirement(f"uninative/{sha256}/{tarball}", url, sha256)
+
+
+def uninative_requirement(s, d):
+    expected = _uninative(s, d)
+    if expected and not _file(s.mirror, expected["filename"]):
+        return expected
+    return None
+
+
+def verify_uninative(s, d):
+    expected = _uninative(s, d)
+    if expected:
+        filename = expected["filename"]
+        actual = _file(s.mirror, filename, digest=True)
+        if actual is None:
+            raise ValueError(f"missing uninative download: {filename}")
+        if actual[0] != expected["sha256"]:
+            raise ValueError(f"uninative SHA256 mismatch: {filename}")
+
+
+def preflight(s):
+    with s.tinfoil(config_only=True) as t:
+        d = t.config_data
+        if d.getVar("BB_NO_NETWORK") != "1":
+            raise ValueError("build must set BB_NO_NETWORK = 1")
+        verify_uninative(s, d)
+
+
+def _fetch_uninative(s, d, expected):
+    from bb.fetch2 import Fetch
+
+    filename = expected["filename"]
+    target = s.dl / filename
+    target.parent.mkdir(parents=True, exist_ok=True)
+    local = d.createCopy()
+    local.setVar("DL_DIR", str(target.parent))
+    local.setVar("PREMIRRORS", "")
+    local.setVar("MIRRORS", "")
+    url = f'{expected["source_uri"]};sha256sum={expected["sha256"]}'
+    cwd = Path.cwd()
+    try:
+        Fetch([url], local, cache=False).download()
+    finally:
+        os.chdir(cwd)
+
+
+def _temporary_class(root, name, body, conf):
+    classes = root / "classes"
+    classes.mkdir(exist_ok=True)
+    (classes / f"{name}.bbclass").write_text(body, encoding="utf-8")
+    config = root / f"{name}.conf"
+    config.write_text(f'BBPATH .= ":{root}"\nINHERIT += "{name}"\n{conf}', encoding="utf-8")
+    return config
+
+
+def _fetch_recipe(s, recipe, pn, urls, config_dir):
+    selection = config_dir / "selected.json"
+    selection.write_text(json.dumps(sorted(urls)), encoding="utf-8")
+    config = _temporary_class(
+        config_dir,
+        "obsr-fetch-select",
+        'addhandler obsr_limit_fetch\n'
+        'obsr_limit_fetch[eventmask] = "bb.build.TaskStarted"\n'
+        'python obsr_limit_fetch() {\n'
+        '    import json\n'
+        '    if e.taskname != "do_fetch":\n'
+        '        return\n'
+        f'    with open({str(selection)!r}, encoding="utf-8") as stream:\n'
+        '        selected = set(json.load(stream))\n'
+        '    urls = (d.getVar("SRC_URI") or "").split()\n'
+        '    if not selected.issubset(urls):\n'
+        '        bb.fatal("Selected sources are not the effective do_fetch SRC_URI entries")\n'
+        f'    if d.getVar("DL_DIR") != {str(s.dl)!r}:\n'
+        '        bb.fatal("Effective do_fetch DL_DIR overrides the runner directory")\n'
+        '    for name in ("BB_STRICT_CHECKSUM", "BB_GENERATE_MIRROR_TARBALLS"):\n'
+        '        if d.getVar(name) != "1":\n'
+        '            bb.fatal("Effective do_fetch must set %s = 1" % name)\n'
+        '    d.setVar("SRC_URI", " ".join(url for url in urls if url in selected))\n'
+        '}\n',
+        'INHERIT:remove = "uninative"\n',
+    )
+    result = s.run("-R", str(config), "-b", recipe, "-f", "-c", "fetch")
+    if result.returncode != 0:
+        raise RuntimeError(f"{pn}: BitBake do_fetch failed ({result.returncode})")
+
+
+def _report(s, requirement):
+    filename = requirement["filename"]
+    actual = _file(s.dl, filename, digest=True, single_link=True)
+    if actual is None:
+        raise ValueError(f"fetch did not produce the required download: {filename}")
+    sha256, size = actual
+    if "sha256" in requirement and sha256 != requirement["sha256"]:
+        raise ValueError(f"fetched download SHA256 mismatch: {filename}")
+    return {**requirement, "sha256": sha256, "size": size}
+
+
+def fetch(s):
+    """Fetch only the plan records requested by PN (empty PN means uninative)."""
+    selection = s.request.get("downloads")
+    if not isinstance(selection, dict):
+        raise ValueError("fetch requires a downloads object grouped by PN")
+    if any(not isinstance(requirements, list) for requirements in selection.values()):
+        raise ValueError("downloads for each PN must be an array")
+    outputs = {}
+    jobs = []
+    requested = {}
+    with s.tinfoil(config_only=not any(pn and items for pn, items in selection.items())) as t:
+        uninative = None
+        for pn, requirements in sorted(selection.items()):
+            if not requirements:
+                continue
+            if pn:
+                recipe = t.get_recipe_file(pn)
+                d = t.parse_recipe_file(recipe)
+                if d.getVar("PN") != pn:
+                    raise ValueError(f"{pn}: fetch selection must use the recipe PN")
+                candidates = _download_candidates(s, d)
+            else:
+                expected = _uninative(s, t.config_data)
+                candidates = (
+                    {expected["filename"]: (None, expected, bool(_file(s.mirror, expected["filename"])))}
+                    if expected else {}
+                )
+            urls = set()
+            for requirement in requirements:
+                filename = requirement.get("filename") if isinstance(requirement, dict) else None
+                candidate = candidates.get(filename) if isinstance(filename, str) else None
+                if candidate is None or candidate[1] != requirement:
+                    raise ValueError(f"{pn}: requested download does not match the recipe: {filename!r}")
+                if requested.setdefault(filename, requirement) != requirement:
+                    raise ValueError(f"conflicting requests for {filename}")
+                url, _, present = candidate
+                if present:
+                    continue
+                outputs[filename] = requirement
+                if pn:
+                    urls.add(url)
+                else:
+                    uninative = requirement
+            if urls:
+                jobs.append((pn, recipe, urls))
+        if uninative:
+            _fetch_uninative(s, t.config_data, uninative)
+
+    if jobs:
+        with tempfile.TemporaryDirectory(dir=s.top) as config_dir:
+            for pn, recipe, urls in jobs:
+                _fetch_recipe(s, recipe, pn, urls, Path(config_dir))
+    return {"schema_version": 1, "downloads": [_report(s, outputs[name]) for name in sorted(outputs)]}

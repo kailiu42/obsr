@@ -1,0 +1,84 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+import hashlib
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "runner"))
+from sources import _report, uninative_requirement, verify_uninative
+
+
+class DownloadTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        root = Path(scratch.name)
+        self.session = SimpleNamespace(mirror=root / "mirror", dl=root / "downloads")
+        self.session.mirror.mkdir()
+        self.session.dl.mkdir()
+
+    def test_uninative_uses_nested_https_requirement_and_verifies_seed(self):
+        data = b"native shim"
+        sha256 = hashlib.sha256(data).hexdigest()
+        archive = "x86_64-nativesdk-libc.tar.xz"
+        filename = f"uninative/{sha256}/{archive}"
+        values = {
+            "BUILD_ARCH": "x86_64",
+            "UNINATIVE_TARBALL": archive,
+            "UNINATIVE_URL": "http://downloads.example/uninative/",
+            "UNINATIVE_DLDIR": str(self.session.dl / "uninative"),
+            "uninative_event_fetchloader": "nonempty class handler",
+        }
+        checksums = {("UNINATIVE_CHECKSUM", "x86_64"): sha256}
+        d = SimpleNamespace(
+            getVar=lambda key, expand=True: values.get(key),
+            getVarFlag=lambda key, flag: checksums.get((key, flag)),
+        )
+        self.assertEqual(uninative_requirement(self.session, d), {
+            "filename": filename,
+            "source_uri": f"https://downloads.example/uninative/{archive}",
+            "sha256": sha256,
+        })
+        with self.assertRaisesRegex(ValueError, "missing uninative"):
+            verify_uninative(self.session, d)
+        path = self.session.mirror / filename
+        path.parent.mkdir(parents=True)
+        path.write_bytes(data)
+        self.assertIsNone(uninative_requirement(self.session, d))
+        verify_uninative(self.session, d)
+        path.write_bytes(b"wrong bytes")
+        with self.assertRaisesRegex(ValueError, "SHA256 mismatch"):
+            verify_uninative(self.session, d)
+
+    def test_report_only_ordinary_artifacts_not_links_or_fetcher_state(self):
+        origin = "https://source.example/archive.tar.gz"
+        filename = "archive.tar.gz"
+        content = b"archive bytes"
+        outside = self.session.mirror / filename
+        outside.write_bytes(content)
+        artifact = self.session.dl / filename
+        requirement = {"filename": filename, "source_uri": origin}
+
+        artifact.symlink_to(outside)
+        with self.assertRaises(ValueError):
+            _report(self.session, requirement)
+        artifact.unlink()
+        artifact.hardlink_to(outside)
+        with self.assertRaises(ValueError):
+            _report(self.session, requirement)
+        artifact.unlink()
+        (self.session.dl / "linked").symlink_to(self.session.mirror, target_is_directory=True)
+        with self.assertRaises(ValueError):
+            _report(self.session, {**requirement, "filename": f"linked/{filename}"})
+        artifact.write_bytes(content)
+        self.assertEqual(_report(self.session, requirement), {
+            **requirement,
+            "sha256": hashlib.sha256(content).hexdigest(),
+            "size": len(content),
+        })
+        for disallowed in ("archive.done", "archive.lock", "archive.tmp", "git2/archive"):
+            with self.subTest(disallowed=disallowed), self.assertRaisesRegex(ValueError, "path"):
+                _report(self.session, {**requirement, "filename": disallowed})
